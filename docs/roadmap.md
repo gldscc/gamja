@@ -72,6 +72,14 @@ G0에서 작은 값의 header/참조 비용과 clone 절약분·기존 transacti
 
 첫 공유 구현에 foreground refcount/journal이나 온라인 GC를 묶지 않는다. 정확한 disk mark에 Manifest identity를 추가해 공유 body를 한 번 trace한다. locator 산술 슬롯과 증분 GC는 snapshot/COW·세대·삭제 hole·추가 쓰기와 복구 비용을 포함한 별도 비교 후 진행한다. [2026-11-17 Registry 후보](../deploy/verification/2026-11-17-registry-put.md)는 거부·기준 복원했으며 기존 p99 회귀는 미해결이다.
 
+## M10. 멀티노드 authority·OSD 배치 — 설계 구체화·미구현
+
+[정합성/정상 경로 비용](design/multinode-architecture.md), [코드베이스·구현 gate](design/multinode-codebase.md), [계산 모델](design/multinode-costs.json)을 따른다. embedded를 유지하고 distributed를 별도 role 조립으로 구현한다. 최초에는 dataset/export/registry realm 안의 Namespace·Manifest·protocol state·본문을 같은 authority에 둔다. 여러 dataset의 노드 분산·복제·이동과 하나의 dataset 내부 분할을 구분한다.
+
+구현 순서는 owner-local coarse executor → control map/join/identity → 3-replica R0 정합성 기준선 → gateway/NFS state 연결 → R1 Pack/log·exact delta/checkpoint → snapshot/backfill·membership·drain → dataset 내부 분할이다. r=3/q=2의 read fence·durable ACK와 실제 RPC/Ready/commit 통지를 모두 센다. 기존 COW에 WAL을 덧붙이는 R0는 이중 기록 비용이 있어 최종 효율 구조로 간주하지 않는다. R1의 단일 log sync는 새 형식·복구 증명을 통과해야 할 목표다.
+
+메모리·cache·worker를 shard/role 수만큼 복제하지 않는다. RequestId/outcome, 강한 최신 읽기, dataset dedup, 조건부 공개, rename/LIST, NFS locks/replay/grace, quota, shared Manifest/GC를 먼저 보존한다. 한 hot dataset을 모든 노드로 자동 분산한다거나 현재 idle30MB·p99가 멀티노드에서도 보장된다고 표시하지 않는다. prototype·R0·R1·local/remote gateway의 기능/실측 결과를 분리한 뒤 채택한다.
+
 ## 검증 완료 판단
 
 workspace의 fmt·Clippy·테스트 통과 후에도 실제 하드웨어와 규모별 성능 조건을 별도로 통과해야 한다. 측정하지 않은 수치는 목표로 남긴다. 형식 변경은 새 이미지·명시적 마이그레이션을 요구하고 기존 운영 데이터로 자동 시험하지 않는다.

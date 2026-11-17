@@ -12,7 +12,9 @@
 
 ## 배치와 소유권
 
-기본 배치는 메인 프로세스 하나와 그 안의 로컬 Pool 하나다. 외장 Storage Agent·등록 서버·agent ID·원격 디바이스 라우팅은 두지 않는다. 모듈 경계는 테스트와 책임 분리를 위해 유지한다. 모듈을 나중에 별도 서비스로 옮길 수 있는 계약과, 현재 저장소를 외장 에이전트로 운영하는 것은 별개다.
+현재 `embedded` 기본 배치는 메인 프로세스 하나와 그 안의 로컬 Pool 하나다. 이 모드에는 외장 Storage Agent·등록 서버·agent ID·원격 디바이스 라우팅을 두지 않는다. 모듈 경계는 테스트와 책임 분리를 위해 유지한다.
+
+멀티노드 `distributed` 배치는 [별도 아키텍처](design/multinode-architecture.md)와 [코드베이스 설계](design/multinode-codebase.md)로 구체화했다. OSD 역할의 node가 로컬 Pool을 소유하고, gateway는 coarse authority 요청으로 직접 primary에 접근한다. 첫 단계는 dataset/export/registry realm의 정합성 상태와 데이터를 함께 배치한다. quorum·read fence·replication log·membership/GC를 구현하기 전에는 에이전트 설치만으로 멀티노드가 된다고 표시하지 않는다. 이 설계로 현재 실행/저장 형식을 자동 변경하지 않는다.
 
 ```mermaid
 flowchart TD

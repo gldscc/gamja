@@ -52,9 +52,11 @@
 
 `model → contracts` 위에 조율·게이트웨이·저장 구현을 놓는다. `storage`는 구체적인 MetadataStore·DB·로컬 파일을 알지 않는다. S3는 ObjectService/StateStore/credential provider, NFS는 filesystem backend/StateStore, registry는 ObjectService/StateStore/Authorizer를 호출한다. main만 구체 구현과 설정을 조립한다.
 
-현재 **한 메인 + 내장 Pool + drain**이 기본 운영 구조다. 외장 Storage Agent, agent 등록·발견·health controller·원격 device 주소는 없다. 일반 서비스 RPC는 테스트 가능한 모듈 경계로 남겨 두되 물리 저장소를 원격 에이전트로 바꾸는 자동 조립 경로를 제공하지 않는다.
+현재 **한 메인 + 내장 Pool + drain**이 `embedded` 기본 운영 구조다. 구현된 agent 등록·발견·health controller·원격 device 조립 경로는 없다. 멀티노드 `distributed` 배치의 예정 경계는 [별도 코드베이스 설계](design/multinode-codebase.md)에 정리했다. plain `cluster`·`replication`·`node` 책임과 coarse ShardService를 계획하되 아직 빈 crate나 실행 서비스를 추가하지 않는다.
 
 나중에 게이트웨이 등을 별도 서비스로 옮길 때는 계약에 request identity·인증·버전·bounded stream·결과 불명확 상태를 보존해야 한다. native 내부의 DB transaction이나 AtomicBlockWriter를 RPC로 노출하지 않는다. 원격 구현은 prepare/결정/outbox를 사용한다. 서비스 분리를 위해 모든 로컬 요청에 직렬화·IPC를 강제하지 않는다.
+
+멀티노드 정상 경로는 기존 head/read·Metadata/Blob 메서드를 각각 RPC로 proxy하지 않는다. 같은 authority의 read·조건·본문, mutation·quota·replay를 owner 안에서 실행하는 새 capability를 두고, local adapter에서는 같은 함수를 직접 호출한다. replica apply는 primary가 선택한 논리 IDs를 적용하되 physical Address는 로컬에서 만든다. 현재 Pool의 SYSTEM_DATASET·role/counter는 authority scope로 격리해야 하며 Snapshot·EncodedBlob·동일-root hook을 portable command로 직렬화하지 않는다.
 
 ## 수명과 오류
 
