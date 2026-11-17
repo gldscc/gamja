@@ -53,13 +53,15 @@
 
 `model → contracts` 위에 조율·게이트웨이·저장 구현을 놓는다. `storage`는 구체적인 MetadataStore·DB·로컬 파일을 알지 않는다. S3는 ObjectService/StateStore/credential provider, NFS는 filesystem backend/StateStore, registry는 ObjectService/StateStore/Authorizer를 호출한다. main만 구체 구현과 설정을 조립한다.
 
-현재 **한 메인 + 내장 Pool + drain**이 `embedded` 기본 운영 구조다. 구현된 agent 등록·발견·health controller·원격 device 조립 경로는 없다. 멀티노드 `distributed` 배치의 예정 경계는 [별도 코드베이스 설계](design/multinode-codebase.md)에 정리했다. plain `cluster`·`replication`·`node` 책임과 coarse ShardService를 계획하되 아직 빈 crate나 실행 서비스를 추가하지 않는다.
+현재 **한 메인 + 내장 Pool + drain**이 `embedded` 기본 운영 구조다. 구현된 agent 등록·발견·health controller·원격 device 조립 경로는 없다. 멀티노드 `distributed` 배치의 예정 경계는 [별도 코드베이스 설계](design/multinode-codebase.md)에 정리했다. `node`와 로컬 coarse ShardService는 M1에서 구현했으며 `cluster`·`replication`·원격 실행 서비스는 후속 단계다. 빈 crate나 실행 서비스를 미리 추가하지 않는다.
 
 나중에 게이트웨이 등을 별도 서비스로 옮길 때는 계약에 request identity·인증·버전·bounded stream·결과 불명확 상태를 보존해야 한다. native 내부의 DB transaction이나 AtomicBlockWriter를 RPC로 노출하지 않는다. 원격 구현은 prepare/결정/outbox를 사용한다. 서비스 분리를 위해 모든 로컬 요청에 직렬화·IPC를 강제하지 않는다.
 
 멀티노드 정상 경로는 기존 head/read·Metadata/Blob 메서드를 각각 RPC로 proxy하지 않는다. 같은 authority의 read·조건·본문, mutation·quota·replay를 owner 안에서 실행하는 새 capability를 두고, local adapter에서는 같은 함수를 직접 호출한다. replica apply는 primary가 선택한 논리 IDs를 적용하되 physical Address는 로컬에서 만든다. 현재 Pool의 SYSTEM_DATASET·role/counter는 authority scope로 격리해야 하며 Snapshot·EncodedBlob·동일-root hook을 portable command로 직렬화하지 않는다.
 
 [M1 로컬 구현](design/m1-local-owner.md)은 `contracts/shard`의 ReadReply/consume-once ReadBody·Command와 `node/{owner,objects}`를 연결한다. NativeSmallObjects는 metadata를 decode한 Snapshot을 본문에 이동하고 FileObjects는 기존 version-checked 읽기를 재사용한다. native Routes/Catalog는 capability와 admission을 전달한다. S3/Registry는 read 슬롯을 open 전에 확보하고 metadata 조건/range를 검증한 뒤 본문을 한 번 소비한다. NFS state의 원격 실행·replication·cluster identity는 아직 이 경로에 없다.
+
+[내부 아키텍처 검토](design/internal-architecture-review.md)는 이 상태에서 원격화 전에 정리할 책임을 구체화한다. 우선 Catalog의 목록 복제/순회를 직접 routing으로 바꾸고, 큰 반환 결과의 예약 수명을 보강하며, publication/clone을 포함한 owner 검증 경계를 정리한다. protocol use case·NFS authority·논리 ID/시각·공통 node 예산은 그다음 이식한다. 로컬 RAII·동일-root participant·범용 decision/outbox는 재사용하며 저장 형식 변경이나 전면 재작성으로 취급하지 않는다. 검토 문서의 목표 폴더와 계약은 아직 구현된 기능이 아니다.
 
 ## 수명과 오류
 

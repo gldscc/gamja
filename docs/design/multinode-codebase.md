@@ -2,6 +2,8 @@
 
 상태: **M1 로컬 owner/read 계약 구현, 나머지 분산 경계 미구현**. [배치·정합성·비용 설계](multinode-architecture.md)가 기준이며 [M1 실제 범위](m1-local-owner.md)를 구분한다. 아래의 나머지 폴더는 구현 시 만드는 위치이고 빈 crate·daemon·설정 스켈레톤은 추가하지 않는다. `offset` 명명 검토와 실제 실행 파일/환경변수 이름 변경도 분리한다.
 
+[내부 구조 검토](internal-architecture-review.md)는 `1876022`의 실제 호출·수명·의존성을 추적한 후속 설계다. 로컬 routing/반환 예산부터 정리하고 capability 전체의 owner 경계·protocol use case·NFS state·결정적 apply를 이식하는 순서와 완료 조건을 추가한다. 아래 목표 wire/schema를 현재 M1의 빌린 ReadRequest/ReadBody와 혼동하지 않는다.
+
 ## 1. 의존성과 프로세스
 
 ```text

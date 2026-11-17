@@ -18,6 +18,8 @@
 
 [M1 owner executor](design/m1-local-owner.md)는 로컬 직접 호출로 구현했다. 최신 metadata와 본문의 소유권을 한 ReadReply로 연결하고 native 읽기는 같은 Snapshot을 소비한다. 파일 읽기는 기존 버전 검사를 유지한다. read permit·Snapshot·frame lease의 수명을 분리해 취소·오류·drain에서 추가 view나 조기 재사용이 생기지 않게 한다. 새 RPC·worker·cache·저장 형식은 추가하지 않았다. [실제 부하 검증](../deploy/verification/2026-11-17-m1.md)은 기능·복구 통과와 일부 p99 회귀를 함께 기록한다. cluster 권한/복제를 구현한 것으로 간주하지 않는다.
 
+[내부 아키텍처 재검토](design/internal-architecture-review.md)는 현재 owner가 로컬 호환 facade인 점과 업무·자원 소유권의 남은 경계를 다룬다. 정상 라우팅의 목록 복제, StateStore 반환값의 예산 수명, capability 전체의 owner 검증, protocol service의 실행 위치를 먼저 정리한다. 원격화와 블록 기능은 이 계약을 바탕으로 진행하며, 정적 설계만으로 기존 p99 회귀를 해결했다고 간주하지 않는다.
+
 ```mermaid
 flowchart TD
   S3[S3 SigV4] --> Objects[ObjectService]
