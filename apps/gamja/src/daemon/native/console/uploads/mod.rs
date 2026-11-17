@@ -32,15 +32,7 @@ fn map(e: s3::multipart::web::UploadError) -> Error {
 }
 impl Native {
     fn target(&self, owner: String, q: &Command) -> Result<Target> {
-        let c = if q.kind == Kind::Share {
-            self.catalog.share(&q.share)?
-        } else {
-            self.catalog
-                .containers(Kind::Bucket)?
-                .into_iter()
-                .find(|c| c.name == q.share)
-                .ok_or(Error::NotFound)?
-        };
+        let c = self.catalog.container(q.kind, &q.share)?;
         if c.read_only {
             return Err(Error::Unauthorized);
         }

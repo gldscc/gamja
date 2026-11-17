@@ -341,7 +341,7 @@ struct FailRecordBatch {
     armed: std::sync::atomic::AtomicBool,
 }
 impl contracts::StateStore for FailRecordBatch {
-    fn load(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    fn load(&self, key: &str) -> Result<Option<contracts::StateValue>> {
         self.inner.load(key)
     }
     fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {

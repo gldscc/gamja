@@ -13,8 +13,8 @@ use std::{
 #[derive(Default)]
 struct Memory(Mutex<BTreeMap<String, Vec<u8>>>);
 impl StateStore for Memory {
-    fn load(&self, k: &str) -> Result<Option<Vec<u8>>> {
-        Ok(self.0.lock().unwrap().get(k).cloned())
+    fn load(&self, k: &str) -> Result<Option<contracts::StateValue>> {
+        Ok(self.0.lock().unwrap().get(k).cloned().map(Into::into))
     }
     fn save(&self, k: &str, v: &[u8]) -> Result<()> {
         self.0.lock().unwrap().insert(k.into(), v.into());

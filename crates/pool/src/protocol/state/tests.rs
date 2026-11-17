@@ -34,8 +34,8 @@ fn bounded_inline_and_missing_loads_do_not_acquire_serialization() {
     drop(serial);
     worker.join().unwrap();
     let [empty, small, limit, absent] = rows.expect("inline reads waited for serialization");
-    assert_eq!(empty.unwrap(), Some(Vec::new()));
-    assert_eq!(small.unwrap().unwrap(), b"small");
+    assert_eq!(empty.unwrap(), Some(contracts::StateValue::new()));
+    assert_eq!(small.unwrap().unwrap().as_ref(), b"small");
     assert_eq!(limit.unwrap().unwrap(), vec![7; MAX_ATOMIC_STATE_BYTES]);
     assert!(absent.unwrap().is_none());
 }
@@ -90,7 +90,7 @@ fn large_pointer_load_reloads_after_serialization_before_using_a_retired_referen
                 .recv_timeout(Duration::from_secs(2))
                 .unwrap()
                 .unwrap(),
-            replacement.map(<[u8]>::to_vec)
+            replacement.map(contracts::StateValue::copy_from_slice)
         );
         worker.join().unwrap();
     }
@@ -128,7 +128,10 @@ fn inline_fast_load_preserves_envelope_length_bounds_and_hash_validation() {
         pool.raw_store()
             .transaction(|tx| tx.put(&records.key("bad", false)?, &row))
             .unwrap();
+        let before = general_bytes(&pool.raw_store());
         assert!(matches!(records.load("bad"), Err(Error::Corruption(_))));
+        assert_eq!(general_bytes(&pool.raw_store()), before);
+        assert_eq!(pool.raw_store().activity().read_views, 0);
     }
 }
 
@@ -218,7 +221,10 @@ fn atomic_records_wait_for_an_existing_writer_then_check_cas() {
         Err(Error::Conflict(_))
     ));
     worker.join().unwrap();
-    assert_eq!(records.load("revision").unwrap().unwrap(), b"newer");
+    assert_eq!(
+        records.load("revision").unwrap().unwrap().as_ref(),
+        b"newer"
+    );
     records
         .apply(&[StateMutation {
             key: "revision".into(),
@@ -226,7 +232,10 @@ fn atomic_records_wait_for_an_existing_writer_then_check_cas() {
             value: Some(b"after".to_vec()),
         }])
         .unwrap();
-    assert_eq!(records.load("revision").unwrap().unwrap(), b"after");
+    assert_eq!(
+        records.load("revision").unwrap().unwrap().as_ref(),
+        b"after"
+    );
     assert!(!store.is_fenced());
 }
 
@@ -388,8 +397,244 @@ fn empty_cleanup_ignores_large_successors_under_a_small_result_budget() {
     assert_eq!(store.generation().unwrap(), generation);
     let reopened = Records::new(store.clone(), backing, "empty-cleanup").unwrap();
     reopened.save("value", b"kept").unwrap();
-    assert_eq!(reopened.load("value").unwrap(), Some(b"kept".to_vec()));
+    assert_eq!(
+        reopened.load("value").unwrap(),
+        Some(contracts::StateValue::from_static(b"kept"))
+    );
     assert_eq!(store.generation().unwrap(), generation + 1);
     assert_eq!(store.activity().read_views, 0);
     assert_eq!(store.activity().transactions, 0);
+}
+
+fn general_bytes(store: &Store) -> usize {
+    let stats = store.budget_stats();
+    stats.used_bytes - stats.cache_bytes
+}
+#[test]
+fn returned_state_clone_and_slice_keep_budget_without_pinning_owner_or_gc() {
+    use std::time::Duration;
+    let directory = tempfile::tempdir().unwrap();
+    let pool = crate::Pool::create_image(
+        directory.path().join("retained.img"),
+        512 << 20,
+        volume::Limits::default(),
+    )
+    .unwrap();
+    let store = pool.raw_store();
+    let records = pool.protocol_records("retained").unwrap();
+    records.save("large", &vec![7; MAX_STATE_BYTES]).unwrap();
+    records.save("empty", &[]).unwrap();
+    drop(records.load("large").unwrap()); // Warm metadata cache, not a retained payload cache.
+    let baseline = general_bytes(&store);
+    let empty = records.load("empty").unwrap().unwrap();
+    let empty_clone = empty.clone();
+    drop(empty);
+    assert!(empty_clone.is_empty());
+    assert_eq!(general_bytes(&store), baseline);
+    drop(empty_clone);
+    let loaded = records.load("large").unwrap().unwrap();
+    let charged = general_bytes(&store) - baseline;
+    assert!((MAX_STATE_BYTES..=MAX_STATE_BYTES + 512).contains(&charged));
+    let cloned = loaded.clone();
+    let slice = cloned.slice(17..20);
+    drop(loaded);
+    drop(cloned);
+    assert_eq!(slice.as_ref(), &[7; 3]);
+    assert_eq!(general_bytes(&store) - baseline, charged);
+    assert_eq!(store.activity().read_views, 0);
+    let allocations = value::allocation_attempts();
+    assert!(matches!(
+        records.load("large"),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert_eq!(
+        value::allocation_attempts(),
+        allocations,
+        "admission must fail before a second16MiB allocation"
+    );
+    assert_eq!(general_bytes(&store) - baseline, charged);
+    drop(slice);
+    assert_eq!(general_bytes(&store), baseline);
+    let survivor = records.load("large").unwrap().unwrap().slice(100..104);
+    records.remove("large").unwrap();
+    assert_eq!(store.activity().read_views, 0);
+    pool.drain(Duration::from_secs(2)).unwrap();
+    crate::gc::collect(&pool, crate::gc::Options::default()).unwrap();
+    assert_eq!(survivor.as_ref(), &[7; 4]);
+    let weak = Arc::downgrade(&store);
+    drop(records);
+    drop(store);
+    drop(pool);
+    assert!(
+        weak.upgrade().is_none(),
+        "returned bytes must not retain a Store or Snapshot"
+    );
+    assert_eq!(survivor.as_ref(), &[7; 4]);
+    drop(survivor);
+}
+
+struct InvalidBody(&'static str);
+impl ObjectService for InvalidBody {
+    fn head_object(&self, _: DatasetId, _: &str) -> Result<ObjectInfo> {
+        unreachable!()
+    }
+    fn put_object(
+        &self,
+        _: DatasetId,
+        _: &str,
+        _: &mut dyn std::io::Read,
+        _: ObjectCondition,
+        _: &[u8],
+    ) -> Result<ObjectInfo> {
+        unreachable!()
+    }
+    fn delete_object(&self, _: DatasetId, _: &str, _: ObjectCondition) -> Result<()> {
+        unreachable!()
+    }
+    fn list_objects(&self, _: DatasetId, _: &str, _: Option<&str>, _: usize) -> Result<ObjectPage> {
+        unreachable!()
+    }
+    fn rename_object(&self, _: DatasetId, _: &str, _: &str) -> Result<()> {
+        unreachable!()
+    }
+    fn get_range(
+        &self,
+        object: &ObjectInfo,
+        _: u64,
+        _: u64,
+        output: &mut dyn std::io::Write,
+    ) -> Result<()> {
+        match self.0 {
+            "overlong" => {
+                // An invalid backend may even swallow the bounded writer error.
+                for _ in 0..object.size.div_ceil(4096) {
+                    let _ = output.write_all(&[7; 4096]);
+                }
+                Ok(())
+            }
+            "truncated" => {
+                output.write_all(&[7; 16])?;
+                Ok(())
+            }
+            "error" => {
+                output.write_all(&[7; 16])?;
+                Err(Error::Io(std::io::Error::other("body failed")))
+            }
+            "digest" => {
+                let mut left = object.size as usize;
+                while left != 0 {
+                    let count = left.min(4096);
+                    output.write_all(&[9; 4096][..count])?;
+                    left -= count;
+                }
+                Ok(())
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+#[test]
+fn invalid_body_overflow_truncation_digest_and_backend_errors_release_the_reservation() {
+    let directory = tempfile::tempdir().unwrap();
+    let pool = crate::Pool::create_image(
+        directory.path().join("errors.img"),
+        128 << 20,
+        volume::Limits::default(),
+    )
+    .unwrap();
+    let store = pool.raw_store();
+    let length = 80_000usize;
+    let hash = ChunkId::from_bytes(&vec![7; length]);
+    let mut row = vec![1, 1];
+    row.extend(hash.0);
+    row.extend((length as u64).to_be_bytes());
+    row.extend(SYSTEM_DATASET.0.to_be_bytes());
+    row.extend(1u128.to_be_bytes());
+    row.extend(hash.0);
+    row.extend((length as u64).to_be_bytes());
+    row.extend(1u64.to_be_bytes());
+    row.extend(1u16.to_be_bytes());
+    row.push(b'x');
+    for mode in ["overlong", "truncated", "error", "digest"] {
+        let records = Records::new(store.clone(), Arc::new(InvalidBody(mode)), mode).unwrap();
+        store
+            .transaction(|tx| tx.put(&records.key("value", false)?, &row))
+            .unwrap();
+        let before = general_bytes(&store);
+        let result = records.load("value");
+        if mode == "error" {
+            assert!(matches!(result, Err(Error::Io(_))));
+        } else {
+            assert!(matches!(result, Err(Error::Corruption(_))), "{mode}");
+        }
+        assert_eq!(general_bytes(&store), before, "{mode}");
+        assert_eq!(store.activity().read_views, 0);
+    }
+}
+
+#[test]
+fn inline_transfer_reuses_the_row_pointer_and_lease_until_the_last_slice() {
+    use std::time::Duration;
+    let directory = tempfile::tempdir().unwrap();
+    let pool = crate::Pool::create_image(
+        directory.path().join("inline-owner.img"),
+        512 << 20,
+        volume::Limits::default(),
+    )
+    .unwrap();
+    let store = pool.raw_store();
+    let records = Records::new(
+        store.clone(),
+        pool.protocol_objects("inline-owner").unwrap(),
+        "inline-owner",
+    )
+    .unwrap();
+    let expected = vec![11; MAX_ATOMIC_STATE_BYTES];
+    records.save("value", &expected).unwrap();
+    records.save("empty", &[]).unwrap();
+    let baseline = general_bytes(&store);
+    let row = store
+        .get(&records.key("value", false).unwrap())
+        .unwrap()
+        .unwrap();
+    let pointer = row.as_ptr().wrapping_add(42);
+    let charge = general_bytes(&store) - baseline;
+    assert!(charge >= row.len());
+    let allocations = value::allocation_attempts();
+    let loaded = records.load_row(row).unwrap();
+    assert_eq!(
+        loaded.as_ptr(),
+        pointer,
+        "inline payload must remain in the original row allocation"
+    );
+    assert_eq!(loaded.as_ref(), expected.as_slice());
+    assert_eq!(
+        value::allocation_attempts(),
+        allocations,
+        "no second output Vec allocation"
+    );
+    assert_eq!(general_bytes(&store) - baseline, charge);
+    let cloned = loaded.clone();
+    let slice = cloned.slice(3..7);
+    drop(loaded);
+    drop(cloned);
+    assert_eq!(general_bytes(&store) - baseline, charge);
+    assert_eq!(store.activity().read_views, 0);
+    drop(slice);
+    assert_eq!(general_bytes(&store), baseline);
+    let empty = records.load("empty").unwrap().unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(general_bytes(&store), baseline);
+    drop(empty);
+    let survivor = records.load("value").unwrap().unwrap().slice(0..4);
+    records.remove("value").unwrap();
+    pool.drain(Duration::from_secs(2)).unwrap();
+    crate::gc::collect(&pool, crate::gc::Options::default()).unwrap();
+    assert_eq!(survivor.as_ref(), &[11; 4]);
+    let weak = Arc::downgrade(&store);
+    drop(records);
+    drop(store);
+    drop(pool);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(survivor.as_ref(), &[11; 4]);
 }

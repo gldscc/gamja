@@ -1,5 +1,10 @@
 use super::*;
-pub(crate) fn get(state: &State, repo: &str, id: &str, owner: &str) -> Result<(Upload, Vec<u8>)> {
+pub(crate) fn get(
+    state: &State,
+    repo: &str,
+    id: &str,
+    owner: &str,
+) -> Result<(Upload, contracts::StateValue)> {
     if !wire::valid_id(id) {
         return Err(Error::unknown());
     }

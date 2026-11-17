@@ -9,7 +9,7 @@ pub mod registry;
 pub mod shard;
 pub mod state;
 pub mod uploads;
-pub use state::{StateCondition, StateMutation, StatePage, StateStore};
+pub use state::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
 
 use model::{
     CommittedObject, DatasetId, NamespacePage, ObjectCondition, ObjectInfo, ObjectPage,

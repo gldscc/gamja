@@ -26,8 +26,14 @@ struct MemoryStore {
     fail_after_apply: AtomicBool,
 }
 impl StateStore for MemoryStore {
-    fn load(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        Ok(self.values.lock().unwrap().get(key).cloned())
+    fn load(&self, key: &str) -> Result<Option<contracts::StateValue>> {
+        Ok(self
+            .values
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .map(Into::into))
     }
     fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
         if bytes.len() > MAX_STATE_BYTES {
@@ -405,7 +411,7 @@ fn exported_snapshot_imports_to_empty_state_store_and_rejects_malformed_lengths(
     old.shutdown().unwrap();
     let target = Arc::new(MemoryStore::default());
     let config = configuration(target.clone());
-    let mut corrupted = snapshot.clone();
+    let mut corrupted = snapshot.to_vec(); // Deliberately mutable corruption fixture; keep the loaded owner.
     *corrupted.last_mut().unwrap() ^= 1;
     assert!(Server::import_handoff(&config, &token, &corrupted).is_err());
     assert!(target.values.lock().unwrap().is_empty());
@@ -418,7 +424,7 @@ fn exported_snapshot_imports_to_empty_state_store_and_rejects_malformed_lengths(
         d.fixed(n * 32).unwrap();
     }
     let count_offset = d.position();
-    let mut malformed = snapshot.clone();
+    let mut malformed = snapshot.to_vec(); // Separate malformed-input fixture, not a load adapter.
     malformed[count_offset..count_offset + 4].copy_from_slice(&u32::MAX.to_be_bytes());
     let at = malformed.len() - 32;
     let sum = blake3::hash(&malformed[..at]);

@@ -39,7 +39,7 @@ pub(crate) fn finish(
         state
             .records
             .apply(&[change(key(id), Some(&raw), Some(encoded(&value)?))])?;
-        raw = encoded(&value)?;
+        raw = encoded(&value)?.into();
     }
     let source = match clone::verified_source(state, &value, digest) {
         Err(error) if error.code == "DIGEST_INVALID" => {

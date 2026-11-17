@@ -3,20 +3,13 @@ use super::*;
 use contracts::containers::Create;
 impl Directory for Catalog {
     fn containers(&self, kind: Kind) -> Result<Vec<Container>> {
-        Ok(self
-            .active
-            .read()
-            .unwrap()
-            .values()
-            .filter(|c| c.kind == kind)
-            .cloned()
-            .collect())
+        Ok(self.active.read().unwrap().list(kind))
     }
     fn bucket(&self, name: &str) -> Result<DatasetId> {
         self.active
             .read()
             .unwrap()
-            .get(&key(Kind::Bucket, name))
+            .get(Kind::Bucket, name)
             .map(|c| DatasetId(c.dataset))
             .ok_or(Error::NotFound)
     }
@@ -26,8 +19,8 @@ impl Directory for Catalog {
             .active
             .read()
             .unwrap()
-            .values()
-            .any(|c| c.dataset == dataset.0)
+            .datasets
+            .contains_key(&dataset.0)
         {
             return Err(Error::NotFound);
         }
@@ -41,7 +34,7 @@ impl Directory for Catalog {
             return Err(Error::InvalidArgument("protocol listener is not enabled"));
         }
         let _mutation = self.mutation.lock().unwrap();
-        if self.containers(r.kind)?.len()
+        if self.active.read().unwrap().count(r.kind)
             >= if r.kind == Kind::Share {
                 MAX_ACTIVE - 2
             } else {
@@ -53,11 +46,14 @@ impl Directory for Catalog {
             ));
         }
         let k = key(r.kind, &r.name);
-        if self.active.read().unwrap().contains_key(&k) {
+        if self.active.read().unwrap().get(r.kind, &r.name).is_some() {
             return Err(Error::Conflict("container already exists".into()));
         }
         if let Some(bytes) = self.records.load(&k)? {
             let mut pending: Record = decode(&bytes)?;
+            if k != key(pending.container.kind, &pending.container.name) {
+                return Err(Error::Corruption("container key and name disagree".into()));
+            }
             if pending.phase == "creating" {
                 if pending.container.read_only != r.read_only
                     || pending.uid != r.uid.unwrap_or(0)
@@ -75,6 +71,10 @@ impl Directory for Catalog {
                 } else {
                     None
                 };
+                self.active
+                    .read()
+                    .unwrap()
+                    .validate_insert(&pending.container)?;
                 self.initialize(&pending)?;
                 pending.phase = "active".into();
                 self.records.save(&k, &encode(&pending)?)?;
@@ -87,10 +87,11 @@ impl Directory for Catalog {
                         "catalog revisions exhausted".into(),
                     ))?;
                 self.records.save("control", &encode(&control)?)?;
+                let route = self.cached_route(&pending.container)?;
                 self.active
                     .write()
                     .unwrap()
-                    .insert(k, pending.container.clone());
+                    .insert(pending.container.clone(), route)?;
                 self.epoch
                     .store(control.epoch, std::sync::atomic::Ordering::Release);
                 return Ok(pending.container);
@@ -107,7 +108,7 @@ impl Directory for Catalog {
             && let Some(d) = self.legacy
         {
             let cache = self.files.lock().unwrap();
-            let f = cache.get(&d).ok_or(Error::NotFound)?;
+            let f = &cache.get(&d).ok_or(Error::NotFound)?.files;
             match f.lookup(f.root(), &r.name) {
                 Err(filesystem::model::Error::NotFound) => {}
                 Ok(_) => {
@@ -127,7 +128,7 @@ impl Directory for Catalog {
                     .ok_or(Error::ResourceExhausted(
                         "dataset identifiers exhausted".into(),
                     ))?;
-            if self.active.read().unwrap().values().any(|c| c.dataset == d) {
+            if self.active.read().unwrap().datasets.contains_key(&d) {
                 continue;
             }
             if !self
@@ -177,6 +178,7 @@ impl Directory for Catalog {
             slot,
             read_only: r.read_only,
         };
+        self.active.read().unwrap().validate_insert(&c)?;
         let mut record = Record {
             container: c.clone(),
             phase: "creating".into(),
@@ -192,8 +194,9 @@ impl Directory for Catalog {
         self.initialize(&record)?;
         record.phase = "active".into();
         self.records.save(&k, &encode(&record)?)?;
+        let route = self.cached_route(&c)?;
         let mut active = self.active.write().unwrap();
-        active.insert(k, c.clone());
+        active.insert(c.clone(), route)?;
         self.epoch
             .store(control.epoch, std::sync::atomic::Ordering::Release);
         Ok(c)
@@ -205,7 +208,7 @@ impl Directory for Catalog {
             .active
             .read()
             .unwrap()
-            .get(&k)
+            .get(kind, name)
             .cloned()
             .ok_or(Error::NotFound)?;
         if c.revision != revision {
@@ -217,9 +220,12 @@ impl Directory for Catalog {
         }
         if kind == Kind::Share {
             if self
-                .containers(Kind::Bucket)?
-                .iter()
-                .any(|b| b.dataset == c.dataset)
+                .active
+                .read()
+                .unwrap()
+                .datasets
+                .get(&c.dataset)
+                .is_some_and(|d| d.buckets > 0)
             {
                 return Err(Error::Conflict(
                     "filesystem is also bound to a bucket".into(),
@@ -248,7 +254,7 @@ impl Directory for Catalog {
                     .lock()
                     .unwrap()
                     .get(&c.dataset)
-                    .cloned()
+                    .map(|entry| entry.files.clone())
                     .ok_or(Error::NotFound)?;
                 if !f.readdir(f.root(), 0, 1).map_err(map)?.entries.is_empty() {
                     return Err(Error::Conflict("bucket is not empty".into()));
@@ -284,10 +290,17 @@ impl Directory for Catalog {
             ));
         }
         self.records.apply(&changes)?;
-        self.active.write().unwrap().remove(&k);
+        let mut active = self.active.write().unwrap();
+        active.remove(kind, name);
         self.epoch
             .store(control.epoch, std::sync::atomic::Ordering::Release);
-        if kind == Kind::Share && c.slot != 0 {
+        if kind == Kind::Share
+            && c.slot != 0
+            && !active
+                .datasets
+                .get(&c.dataset)
+                .is_some_and(|d| d.share.is_some())
+        {
             self.files.lock().unwrap().remove(&c.dataset);
         }
         Ok(())

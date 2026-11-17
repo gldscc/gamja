@@ -154,7 +154,7 @@ impl State {
         }
         Ok(())
     }
-    pub(crate) fn export_snapshot(&self, token: &HandoffToken) -> Result<Vec<u8>> {
+    pub(crate) fn export_snapshot(&self, token: &HandoffToken) -> Result<contracts::StateValue> {
         if token.export != self.export || self.frozen != Some(token.id) {
             return Err(NfsError(STALE_CLIENTID));
         }

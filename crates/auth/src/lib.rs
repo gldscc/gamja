@@ -240,7 +240,11 @@ impl Authority {
         mac.update(message);
         mac.verify_slice(tag).is_ok()
     }
-    pub(crate) async fn load(&self, key: String, max: usize) -> Result<Option<Vec<u8>>> {
+    pub(crate) async fn load(
+        &self,
+        key: String,
+        max: usize,
+    ) -> Result<Option<contracts::StateValue>> {
         let permit = self
             .state_slots
             .clone()

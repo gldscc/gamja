@@ -178,6 +178,15 @@ pub struct Value {
     bytes: Vec<u8>,
     _lease: Lease,
 }
+// Locked bytes1.12.1 from_owner uses repr(C) { AtomicUsize, T }. The existing
+// result margin covers that requested box layout; it does not bound allocator RSS.
+#[repr(C)]
+struct SharedValueOwnerLayout {
+    _refs: std::sync::atomic::AtomicUsize,
+    _value: Value,
+}
+const _: () = assert!(std::mem::size_of::<SharedValueOwnerLayout>() <= ALLOCATION_OVERHEAD);
+const _: () = assert!(std::mem::align_of::<Value>() <= std::mem::align_of::<usize>());
 impl Value {
     pub fn as_slice(&self) -> &[u8] {
         &self.bytes

@@ -288,7 +288,7 @@ struct LostReplies {
     remaining: AtomicUsize,
 }
 impl StateStore for LostReplies {
-    fn load(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    fn load(&self, key: &str) -> Result<Option<contracts::StateValue>> {
         self.inner.load(key)
     }
     fn save(&self, key: &str, value: &[u8]) -> Result<()> {

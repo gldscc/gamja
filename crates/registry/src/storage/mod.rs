@@ -39,7 +39,10 @@ pub(crate) fn encoded(value: &impl Serialize) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-pub(crate) fn load<T: DeserializeOwned>(state: &State, key: &str) -> Result<Option<(T, Vec<u8>)>> {
+pub(crate) fn load<T: DeserializeOwned>(
+    state: &State,
+    key: &str,
+) -> Result<Option<(T, contracts::StateValue)>> {
     let Some(raw) = state.records.load(key)? else {
         return Ok(None);
     };
@@ -70,7 +73,7 @@ pub(crate) fn any(key: String, value: Option<Vec<u8>>) -> StateMutation {
         value,
     }
 }
-pub(crate) fn counters(state: &State) -> Result<(Counters, Vec<u8>)> {
+pub(crate) fn counters(state: &State) -> Result<(Counters, contracts::StateValue)> {
     load(state, "control")?
         .ok_or_else(|| Error::new(500, "UNKNOWN", "registry control record missing"))
 }

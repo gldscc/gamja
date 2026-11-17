@@ -140,7 +140,7 @@ impl Authority {
             expires_at: expires,
         })
     }
-    async fn session(&self, cookie: &str) -> Result<(String, Session, Vec<u8>)> {
+    async fn session(&self, cookie: &str) -> Result<(String, Session, contracts::StateValue)> {
         if cookie.len() > 256 {
             return Err(Error::Unauthorized);
         }

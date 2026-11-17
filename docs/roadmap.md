@@ -82,6 +82,8 @@ G0에서 작은 값의 header/참조 비용과 clone 절약분·기존 transacti
 
 원격화 전의 [내부 아키텍처 정리](design/internal-architecture-review.md)는 직접 routing → 반환 결과의 예약 소유권 → 기능별 typed owner port → catalog/protocol use case 이동 → NFS authority/file port → 논리 ID·결정적 apply·공통 node 예산 순서다. 각 단계를 독립 변경으로 검증하고 기존 native/reference 의미·내구성·메모리 한도를 유지한다. 이는 검토와 계획이며 전체 리팩토링을 완료한 상태가 아니다.
 
+직접 라우팅과 상태 반환값의 예약 소유권을 구현했다. Catalog는 동적 공유의 route를 재사용하고, 상태 값은 마지막 참조가 해제될 때까지 예산을 보유한다. [구현과 검증 범위](design/catalog-state-ownership.md)
+
 메모리·cache·worker를 shard/role 수만큼 복제하지 않는다. RequestId/outcome, 강한 최신 읽기, dataset dedup, 조건부 공개, rename/LIST, NFS locks/replay/grace, quota, shared Manifest/GC를 먼저 보존한다. 한 hot dataset을 모든 노드로 자동 분산한다거나 현재 idle30MB·p99가 멀티노드에서도 보장된다고 표시하지 않는다. prototype·R0·R1·local/remote gateway의 기능/실측 결과를 분리한 뒤 채택한다.
 
 ## 검증 완료 판단

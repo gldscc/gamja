@@ -5,9 +5,12 @@ struct PausedCleanup {
     release: Mutex<std::sync::mpsc::Receiver<()>>,
 }
 impl contracts::StateStore for PausedCleanup {
-    fn load(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        Ok((key == "control")
-            .then(|| b"{\"version\":1,\"dataset_indexed\":true,\"slots\":0,\"bytes\":0}".to_vec()))
+    fn load(&self, key: &str) -> Result<Option<contracts::StateValue>> {
+        Ok((key == "control").then(|| {
+            contracts::StateValue::from_static(
+                b"{\"version\":1,\"dataset_indexed\":true,\"slots\":0,\"bytes\":0}",
+            )
+        }))
     }
     fn save(&self, _: &str, _: &[u8]) -> Result<()> {
         unreachable!()

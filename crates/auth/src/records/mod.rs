@@ -105,7 +105,7 @@ impl Authority {
     pub(crate) async fn json<T: DeserializeOwned>(
         &self,
         key: String,
-    ) -> Result<Option<(T, Vec<u8>)>> {
+    ) -> Result<Option<(T, contracts::StateValue)>> {
         self.load(key, MAX_RECORD)
             .await?
             .map(|raw| decode(&raw).map(|value| (value, raw)))

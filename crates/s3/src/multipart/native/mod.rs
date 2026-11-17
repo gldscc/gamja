@@ -99,7 +99,7 @@ struct PartRecord {
 
 struct Loaded<T> {
     value: T,
-    bytes: Vec<u8>,
+    bytes: contracts::StateValue,
 }
 
 fn native(state: &crate::server::State) -> &crate::PersistentState {

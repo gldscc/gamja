@@ -9,6 +9,7 @@ use volume::Store;
 mod cleanup;
 #[cfg(test)]
 mod tests;
+mod value;
 
 pub struct Records {
     store: Arc<Store>,
@@ -107,42 +108,52 @@ impl Records {
         }
         Ok(Some(receipt))
     }
-    fn load_row(&self, row: &[u8]) -> Result<Vec<u8>> {
-        let hash = Self::revision(row)?;
+    fn load_row(&self, row: volume::Value) -> Result<contracts::StateValue> {
+        let hash = Self::revision(&row)?;
         let length = u64::from_be_bytes(row[34..42].try_into().unwrap()) as usize;
-        let _memory = self.store.reserve_memory(length)?;
-        let reference = Self::root_receipt(row)?;
-        let bytes = if let Some(receipt) = reference {
-            let generation = u64::from_be_bytes(row[106..114].try_into().unwrap());
-            let key = std::str::from_utf8(&row[116..])
-                .map_err(|_| Error::Corruption("invalid protocol backing key".into()))?
-                .to_owned();
-            let object = ObjectInfo::from_blob(
-                CommittedObject {
-                    dataset_id: SYSTEM_DATASET,
-                    key,
-                    generation,
-                    receipt,
-                },
-                Vec::new(),
-            )?;
-            let mut bytes = Vec::with_capacity(length);
-            self.backing
-                .get_range(&object, 0, object.size, &mut bytes)?;
-            bytes
-        } else {
-            row[42..].to_vec()
+        let Some(receipt) = Self::root_receipt(&row)? else {
+            if ChunkId::from_bytes(&row[42..]) != hash {
+                return Err(Error::Corruption(
+                    "protocol record integrity mismatch".into(),
+                ));
+            }
+            if length == 0 {
+                return Ok(contracts::StateValue::new());
+            }
+            return Ok(contracts::StateValue::from_owner(value::InlineOwner(row)));
         };
-        if bytes.len() != length || ChunkId::from_bytes(&bytes) != hash {
+        let mut record = value::OwnedRecord::allocate(&self.store, length)?;
+        let generation = u64::from_be_bytes(row[106..114].try_into().unwrap());
+        let key = std::str::from_utf8(&row[116..])
+            .map_err(|_| Error::Corruption("invalid protocol backing key".into()))?
+            .to_owned();
+        let object = ObjectInfo::from_blob(
+            CommittedObject {
+                dataset_id: SYSTEM_DATASET,
+                key,
+                generation,
+                receipt,
+            },
+            Vec::new(),
+        )?;
+        let mut output = record.writer(length);
+        let result = self.backing.get_range(&object, 0, object.size, &mut output);
+        if output.overflowed() {
+            return Err(Error::Corruption(
+                "protocol record exceeds declared length".into(),
+            ));
+        }
+        result?;
+        if record.as_ref().len() != length || ChunkId::from_bytes(record.as_ref()) != hash {
             return Err(Error::Corruption(
                 "protocol record integrity mismatch".into(),
             ));
         }
-        Ok(bytes)
+        record.finish()
     }
 }
 impl StateStore for Records {
-    fn load(&self, key: &str) -> Result<Option<Vec<u8>>> {
+    fn load(&self, key: &str) -> Result<Option<contracts::StateValue>> {
         let encoded = self.key(key, false)?;
         {
             let Some(row) = self.store.get(&encoded)? else {
@@ -152,14 +163,14 @@ impl StateStore for Records {
             let length = u64::from_be_bytes(row[34..42].try_into().unwrap());
             if row[1] == 0 && length <= MAX_ATOMIC_STATE_BYTES as u64 {
                 // The complete inline value belongs to one immutable committed snapshot.
-                return self.load_row(&row).map(Some);
+                return self.load_row(row).map(Some);
             }
         }
         // An earlier large-body pointer may have been retired: reload only after serialization.
         let _serial = self.lock()?;
         self.store
             .get(&encoded)?
-            .map(|row| self.load_row(&row))
+            .map(|row| self.load_row(row))
             .transpose()
     }
     fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {

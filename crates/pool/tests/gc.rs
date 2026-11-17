@@ -185,7 +185,7 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_replay
                 .unwrap()
                 .load("large")
                 .unwrap(),
-            Some(vec![9; 80_000])
+            Some(contracts::StateValue::from(vec![9; 80_000]))
         );
         let unique = pool.blob().stats().unwrap().unique_chunks;
         objects

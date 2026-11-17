@@ -253,14 +253,16 @@ impl Uploads {
                 .map_err(error)?;
             let mut sessions = Vec::new();
             for k in &page.keys {
-                let id = String::from_utf8(
-                    native(&state)
+                let id = {
+                    let raw = native(&state)
                         .records
                         .load(k)
                         .map_err(error)?
-                        .ok_or_else(|| s3s::s3_error!(InternalError))?,
-                )
-                .map_err(crate::server::spool::internal)?;
+                        .ok_or_else(|| s3s::s3_error!(InternalError))?;
+                    std::str::from_utf8(&raw)
+                        .map_err(crate::server::spool::internal)?
+                        .to_owned()
+                };
                 let Some(upload) = load::<Upload>(&state, &upload_key(&id))? else {
                     continue;
                 };

@@ -1,7 +1,7 @@
 //! Native protocol records use StateStore only; file reference mode owns one locked directory.
 use crate::wire::*;
 use contracts::{
-    StateCondition, StateMutation, StateStore,
+    StateCondition, StateMutation, StateStore, StateValue,
     state::{MAX_ATOMIC_STATE_BYTES, MAX_STATE_BYTES},
 };
 use std::{
@@ -24,7 +24,7 @@ pub(super) enum Backend {
 }
 pub(crate) struct Persistence {
     backend: Backend,
-    revision: RefCell<Option<Vec<u8>>>,
+    revision: RefCell<Option<StateValue>>,
 }
 
 impl Persistence {
@@ -65,14 +65,14 @@ impl Persistence {
             revision: RefCell::new(None),
         }
     }
-    pub fn load_control(&self) -> Result<Option<Vec<u8>>> {
+    pub fn load_control(&self) -> Result<Option<StateValue>> {
         let raw = match &self.backend {
             Backend::File { path, .. } => read_file(&path.join("state"), 128 + 2048 * 32 + 256)?,
             Backend::Native { store, prefix } => {
                 store.load(&format!("{prefix}recovery")).map_err(error)?
             }
         };
-        let body = match (&self.backend, raw.as_deref()) {
+        let body = match (&self.backend, raw.as_ref()) {
             (Backend::Native { store, prefix }, Some(raw)) if raw.starts_with(b"GAMJAP01") => {
                 let (digest, length) = pointer(raw)?;
                 let bytes = store
@@ -84,11 +84,11 @@ impl Persistence {
                 }
                 Some(bytes)
             }
-            (_, Some(raw)) => {
-                if raw.len() > 128 + 2048 * 32 + 256 {
+            (_, Some(bytes)) => {
+                if bytes.len() > 128 + 2048 * 32 + 256 {
                     return Err(NfsError(RESOURCE));
                 }
-                Some(raw.to_vec())
+                Some(bytes.clone())
             }
             (_, None) => None,
         };
@@ -97,14 +97,14 @@ impl Persistence {
     }
     pub fn replace_control(&self, bytes: &[u8]) -> Result<()> {
         let previous = self.revision.borrow();
-        let raw = match &self.backend {
+        let raw: StateValue = match &self.backend {
             Backend::File { path, .. } => {
                 let current = read_file(&path.join("state"), 128 + 2048 * 32 + 256)?;
                 if current.as_deref() != previous.as_deref() {
                     return Err(NfsError(STALE_CLIENTID));
                 }
                 write_file(&path.join("state"), bytes)?;
-                bytes.to_vec()
+                bytes.to_vec().into()
             }
             Backend::Native { store, prefix } => {
                 let raw = if bytes.len() > MAX_ATOMIC_STATE_BYTES {
@@ -138,7 +138,7 @@ impl Persistence {
                         value: Some(raw.clone()),
                     }])
                     .map_err(error)?;
-                raw
+                raw.into()
             }
         };
         drop(previous);
@@ -164,7 +164,7 @@ impl Persistence {
                 .map_err(error),
         }
     }
-    pub fn load_handoff(&self, id: [u8; 16]) -> Result<Option<Vec<u8>>> {
+    pub fn load_handoff(&self, id: [u8; 16]) -> Result<Option<StateValue>> {
         match &self.backend {
             Backend::File { path, .. } => {
                 read_file(&path.join(format!("handoff-{}", hex(&id))), MAX_STATE_BYTES)
@@ -213,7 +213,7 @@ fn pointer(bytes: &[u8]) -> Result<([u8; 32], usize)> {
     }
     Ok((bytes[12..44].try_into().unwrap(), length))
 }
-fn read_file(path: &Path, max: usize) -> Result<Option<Vec<u8>>> {
+fn read_file(path: &Path, max: usize) -> Result<Option<StateValue>> {
     match File::open(path) {
         Ok(mut file) => {
             let size = usize::try_from(file.metadata()?.len()).map_err(|_| NfsError(RESOURCE))?;
@@ -226,7 +226,7 @@ fn read_file(path: &Path, max: usize) -> Result<Option<Vec<u8>>> {
             if file.read(&mut extra)? != 0 {
                 return Err(NfsError(RESOURCE));
             }
-            Ok(Some(bytes))
+            Ok(Some(bytes.into()))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),

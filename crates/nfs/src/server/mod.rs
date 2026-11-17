@@ -451,7 +451,7 @@ impl RunningServer {
             .freeze_snapshot(&replays, &self.shared.config)
             .map_err(io::Error::other)
     }
-    pub fn export_handoff(&self, token: &crate::HandoffToken) -> io::Result<Vec<u8>> {
+    pub fn export_handoff(&self, token: &crate::HandoffToken) -> io::Result<contracts::StateValue> {
         let state = self
             .shared
             .state

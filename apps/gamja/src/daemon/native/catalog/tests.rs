@@ -168,3 +168,223 @@ fn drain_preserves_unlinked_managed_inodes_until_successor_restores_open_state()
     exports.close(inode).unwrap();
     assert!(exports.getattr(inode).is_err());
 }
+
+#[test]
+fn dataset_alias_indexes_survive_individual_delete_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aliases");
+    let mut settings = settings(&path);
+    let buckets = &mut settings.s3.as_mut().unwrap().buckets;
+    buckets.clear();
+    buckets.insert("alias-one".into(), 2);
+    buckets.insert("alias-two".into(), 2);
+    buckets.insert("ordinary".into(), 3);
+    {
+        let pool =
+            Arc::new(pool::Pool::create_image(&path, 64 << 20, volume::Limits::default()).unwrap());
+        let legacy = pool.filesystem(DatasetId(2), true).unwrap();
+        let catalog = Catalog::open(pool, &settings, Some(legacy)).unwrap();
+        let aliases = catalog.containers(Kind::Bucket).unwrap();
+        let first = aliases.iter().find(|c| c.name == "alias-one").unwrap();
+        let ordinary = aliases.iter().find(|c| c.name == "ordinary").unwrap();
+        let root = catalog.share("dataset-2").unwrap();
+        assert!(
+            catalog.enter_route(DatasetId(2)).unwrap().route.is_none(),
+            "legacy stays on the caller's existing route"
+        );
+        assert!(
+            catalog
+                .delete(root.kind, &root.name, root.revision)
+                .is_err(),
+            "bucket aliases protect the share binding"
+        );
+        catalog
+            .delete(first.kind, &first.name, first.revision)
+            .unwrap();
+        assert_eq!(catalog.bucket("alias-two").unwrap(), DatasetId(2));
+        drop(catalog.enter(DatasetId(2)).unwrap());
+        catalog
+            .delete(ordinary.kind, &ordinary.name, ordinary.revision)
+            .unwrap();
+        assert!(matches!(catalog.enter(DatasetId(3)), Err(Error::NotFound)));
+        let active = catalog.active.read().unwrap();
+        assert_eq!(active.datasets[&2].buckets, 1);
+        assert!(active.datasets[&2].share.is_some());
+    }
+    let pool =
+        Arc::new(pool::Pool::open(std::slice::from_ref(&path), volume::Limits::default()).unwrap());
+    let legacy = pool.filesystem(DatasetId(2), false).unwrap();
+    let catalog = Catalog::open(pool, &settings, Some(legacy)).unwrap();
+    assert!(catalog.bucket("alias-one").is_err());
+    assert_eq!(catalog.bucket("alias-two").unwrap(), DatasetId(2));
+    assert!(catalog.bucket("ordinary").is_err());
+    let alias = catalog.containers(Kind::Bucket).unwrap().remove(0);
+    catalog
+        .delete(alias.kind, &alias.name, alias.revision)
+        .unwrap();
+    drop(catalog.enter(DatasetId(2)).unwrap());
+    let root = catalog.share("dataset-2").unwrap();
+    catalog
+        .delete(root.kind, &root.name, root.revision)
+        .unwrap();
+    assert!(matches!(catalog.enter(DatasetId(2)), Err(Error::NotFound)));
+}
+
+#[test]
+fn dynamic_route_reuses_cached_arc_and_admission_serializes_retire() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reuse");
+    let settings = settings(&path);
+    let pool =
+        Arc::new(pool::Pool::create_image(&path, 64 << 20, volume::Limits::default()).unwrap());
+    let legacy = pool.filesystem(DatasetId(2), true).unwrap();
+    let catalog = Catalog::open(pool, &settings, Some(legacy)).unwrap();
+    let share = catalog.create(create(Kind::Share, "route-cache")).unwrap();
+    let AdmittedRoute { lease, route } = catalog.enter_route(DatasetId(share.dataset)).unwrap();
+    let route = route.unwrap();
+    for _ in 0..64 {
+        let AdmittedRoute {
+            lease: _lease,
+            route: again,
+        } = catalog.enter_route(DatasetId(share.dataset)).unwrap();
+        assert!(Arc::ptr_eq(&route, &again.unwrap()));
+    }
+    let peer = catalog.clone();
+    let target = share.clone();
+    let attempt =
+        std::thread::spawn(move || peer.delete(target.kind, &target.name, target.revision))
+            .join()
+            .unwrap();
+    assert!(matches!(attempt, Err(Error::Conflict(_))));
+    assert!(catalog.reserved(&share.name));
+    drop(lease);
+    catalog
+        .delete(share.kind, &share.name, share.revision)
+        .unwrap();
+    assert!(matches!(
+        catalog.enter_route(DatasetId(share.dataset)),
+        Err(Error::NotFound)
+    ));
+    assert!(catalog.slot(share.slot).is_err());
+    assert!(!catalog.reserved(&share.name));
+    assert!(!catalog.files.lock().unwrap().contains_key(&share.dataset));
+    let newer = catalog.create(create(Kind::Share, "route-cache")).unwrap();
+    let AdmittedRoute {
+        lease: _lease,
+        route: newroute,
+    } = catalog.enter_route(DatasetId(newer.dataset)).unwrap();
+    assert_ne!(newer.dataset, share.dataset);
+    assert_ne!(newer.slot, share.slot);
+    assert!(!Arc::ptr_eq(&route, &newroute.unwrap()));
+}
+
+#[test]
+fn unsupported_identity_and_duplicate_share_slots_fail_closed_without_partial_indexes() {
+    let mut active = Active::default();
+    let root = Container {
+        kind: Kind::Share,
+        name: "dataset-42".into(),
+        id: "dataset-42".into(),
+        dataset: 42,
+        revision: 1,
+        slot: 0,
+        read_only: false,
+    };
+    let mut bad = root.clone();
+    bad.id = "old-alias".into();
+    assert!(active.insert(bad, None).is_err());
+    assert_eq!(active.len(), 0);
+    active.insert(root.clone(), None).unwrap();
+    let mut duplicate = root.clone();
+    duplicate.name = "another-root".into();
+    duplicate.id = duplicate.name.clone();
+    duplicate.dataset = 43;
+    assert!(active.insert(duplicate, None).is_err());
+    let mut duplicate_dataset = root.clone();
+    duplicate_dataset.name = "another-share".into();
+    duplicate_dataset.id = duplicate_dataset.name.clone();
+    duplicate_dataset.slot = 1;
+    assert!(active.insert(duplicate_dataset, None).is_err());
+    assert_eq!(active.len(), 1);
+    assert!(!active.datasets.contains_key(&43));
+    assert!(Arc::ptr_eq(
+        active.share(&root.name).unwrap(),
+        active.slot(0).unwrap()
+    ));
+}
+
+#[test]
+fn indexed_active_limit_stops_creation_before_persistent_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("limits");
+    let settings = settings(&path);
+    let pool =
+        Arc::new(pool::Pool::create_image(&path, 64 << 20, volume::Limits::default()).unwrap());
+    let legacy = pool.filesystem(DatasetId(2), true).unwrap();
+    let catalog = Catalog::open(pool.clone(), &settings, Some(legacy)).unwrap();
+    let mut active = catalog.active.write().unwrap();
+    for n in 1..MAX_ACTIVE {
+        let c = Container {
+            kind: Kind::Bucket,
+            name: format!("synthetic-{n:03}"),
+            id: format!("synthetic-{n:03}"),
+            dataset: 500 + n as u64,
+            revision: 1,
+            slot: 0,
+            read_only: false,
+        };
+        active.insert(c, None).unwrap();
+    }
+    assert_eq!(active.count(Kind::Bucket), MAX_ACTIVE);
+    drop(active);
+    let generation = pool.raw_store().generation().unwrap();
+    assert!(matches!(
+        catalog.create(create(Kind::Bucket, "over-limit")),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert_eq!(pool.raw_store().generation().unwrap(), generation);
+}
+
+#[test]
+fn reopen_rejects_inconsistent_active_primary_and_unsupported_share_identity() {
+    for malformed in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("malformed");
+        let settings = settings(&path);
+        {
+            let pool = Arc::new(
+                pool::Pool::create_image(&path, 64 << 20, volume::Limits::default()).unwrap(),
+            );
+            let legacy = pool.filesystem(DatasetId(2), true).unwrap();
+            let catalog = Catalog::open(pool.clone(), &settings, Some(legacy)).unwrap();
+            let primary = key(Kind::Share, "dataset-2");
+            let bytes = catalog.records.load(&primary).unwrap().unwrap();
+            let mut record: Record = decode(&bytes).unwrap();
+            if malformed == 2 {
+                catalog
+                    .records
+                    .save(&format!("active/{primary}"), &vec![b'x'; 4097])
+                    .unwrap();
+            } else {
+                if malformed == 1 {
+                    record.container.name = "different-name".into();
+                    record.container.id = record.container.name.clone();
+                } else {
+                    record.container.id = "unsupported-old-id".into();
+                }
+                catalog
+                    .records
+                    .save(&primary, &encode(&record).unwrap())
+                    .unwrap();
+            }
+        }
+        let pool = Arc::new(
+            pool::Pool::open(std::slice::from_ref(&path), volume::Limits::default()).unwrap(),
+        );
+        let legacy = pool.filesystem(DatasetId(2), false).unwrap();
+        assert!(matches!(
+            Catalog::open(pool, &settings, Some(legacy)),
+            Err(Error::Corruption(_))
+        ));
+    }
+}

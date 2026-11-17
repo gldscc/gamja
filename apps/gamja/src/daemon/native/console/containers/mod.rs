@@ -26,25 +26,9 @@ pub(crate) struct Dynamic {
 }
 impl Dynamic {
     fn with<T>(&self, share: &str, f: impl FnOnce(&dyn Storage) -> Result<T>) -> Result<T> {
-        let c = if self.kind == Kind::Share {
-            self.catalog.share(share)?
-        } else {
-            self.catalog
-                .containers(Kind::Bucket)?
-                .into_iter()
-                .find(|c| c.name == share)
-                .ok_or(Error::NotFound)?
-        };
+        let c = self.catalog.container(self.kind, share)?;
         let _lease = self.catalog.enter(DatasetId(c.dataset))?;
-        let current = if self.kind == Kind::Share {
-            self.catalog.share(share)?
-        } else {
-            self.catalog
-                .containers(Kind::Bucket)?
-                .into_iter()
-                .find(|c| c.name == share)
-                .ok_or(Error::NotFound)?
-        };
+        let current = self.catalog.container(self.kind, share)?;
         if c.dataset != current.dataset {
             return Err(Error::Conflict("container changed".into()));
         }
@@ -52,7 +36,7 @@ impl Dynamic {
             f(&super::files::Native {
                 files: self.catalog.filesystem(&c)?,
                 share: Share {
-                    id: c.id,
+                    id: c.id.clone(),
                     name: c.name.clone(),
                     host: self.host.clone(),
                     port: self.port.load(Ordering::Acquire),

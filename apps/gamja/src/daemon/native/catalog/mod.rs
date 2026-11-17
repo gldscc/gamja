@@ -2,7 +2,9 @@
 mod admission;
 mod lifecycle;
 mod records;
+mod routing;
 use records::*;
+use routing::{Active, FileEntry};
 pub(super) mod objects;
 use contracts::{
     ObjectService, StateCondition, StateMutation, StateStore,
@@ -16,12 +18,17 @@ use std::{
 const MAX_ACTIVE: usize = 128;
 pub(super) const INODE_BITS: u32 = 40;
 pub(super) const INODE_MAX: u64 = (1 << INODE_BITS) - 1;
+struct AdmittedRoute {
+    // Release service ownership before reopening admission on an unconsumed route.
+    route: Option<Arc<dyn ObjectService>>,
+    lease: admission::Lease,
+}
 pub(super) struct Catalog {
     pool: Arc<pool::Pool>,
     records: Arc<dyn StateStore>,
     objects: Arc<dyn ObjectService>,
-    active: RwLock<BTreeMap<String, Container>>,
-    files: Mutex<BTreeMap<u64, Arc<pool::Files>>>,
+    active: RwLock<Active>,
+    files: Mutex<BTreeMap<u64, FileEntry>>,
     mutation: Mutex<()>,
     uploads: Mutex<Vec<Arc<dyn contracts::containers::UploadActivity>>>,
     gates: [admission::Gate; 64],
@@ -65,7 +72,7 @@ impl Catalog {
             objects: pool.user_objects(),
             pool,
             records: records.clone(),
-            active: RwLock::new(BTreeMap::new()),
+            active: RwLock::new(Active::default()),
             files: Mutex::new(BTreeMap::new()),
             mutation: Mutex::new(()),
             uploads: Mutex::new(Vec::with_capacity(2)),
@@ -79,7 +86,10 @@ impl Catalog {
         });
         if let Some(f) = legacy {
             f.set_inode_limit(INODE_MAX).map_err(map)?;
-            this.files.lock().unwrap().insert(f.dataset_id().0, f);
+            this.files
+                .lock()
+                .unwrap()
+                .insert(f.dataset_id().0, FileEntry::new(f)?);
         }
         if let Some(s3) = &settings.s3 {
             for (name, dataset) in &s3.buckets {
@@ -111,22 +121,40 @@ impl Catalog {
             loop {
                 let page = this.records.list("active/", after.as_deref(), 128)?;
                 for k in page.keys {
-                    let primary = String::from_utf8(
-                        this.records
+                    let primary = {
+                        let bytes = this
+                            .records
                             .load(&k)?
-                            .ok_or_else(|| Error::Corruption("missing container index".into()))?,
-                    )
-                    .map_err(|_| Error::Corruption("invalid container index".into()))?;
+                            .ok_or_else(|| Error::Corruption("missing container index".into()))?;
+                        if bytes.len() > 4096 {
+                            return Err(Error::Corruption("oversized container index".into()));
+                        }
+                        std::str::from_utf8(&bytes)
+                            .map_err(|_| Error::Corruption("invalid container index".into()))?
+                            .to_owned()
+                    };
+                    if k != format!("active/{primary}") {
+                        return Err(Error::Corruption(
+                            "container active index key disagrees with record".into(),
+                        ));
+                    }
                     let mut record: Record =
                         decode(&this.records.load(&primary)?.ok_or_else(|| {
                             Error::Corruption("missing container record".into())
                         })?)?;
+                    if primary != key(record.container.kind, &record.container.name) {
+                        return Err(Error::Corruption("container key and name disagree".into()));
+                    }
                     if record.phase != phase {
                         if record.phase != "active" && record.phase != "creating" {
                             return Err(Error::Corruption("invalid active container phase".into()));
                         }
                         continue;
                     }
+                    this.active
+                        .read()
+                        .unwrap()
+                        .validate_insert(&record.container)?;
                     if record.phase == "creating" {
                         if let Err(error) = this.initialize(&record) {
                             if capacity_error(&error) || matches!(error, Error::Conflict(_)) {
@@ -144,13 +172,14 @@ impl Catalog {
                     if record.container.kind == Kind::Share {
                         this.filesystem(&record.container)?;
                     }
+                    let route = this.cached_route(&record.container)?;
                     let mut active = this.active.write().unwrap();
                     if active.len() >= MAX_ACTIVE * 2 {
                         return Err(Error::ResourceExhausted(
                             "active container limit exceeded".into(),
                         ));
                     }
-                    active.insert(primary, record.container);
+                    active.insert(record.container, route)?;
                 }
                 after = page.next_cursor;
                 if after.is_none() {
@@ -190,7 +219,7 @@ impl Catalog {
                     .lock()
                     .unwrap()
                     .get(&dataset)
-                    .cloned()
+                    .map(|entry| entry.files.clone())
                     .ok_or(Error::NotFound)?;
                 match legacy.lookup(legacy.root(), &r.container.name) {
                     Err(filesystem::model::Error::NotFound) => {}
@@ -219,7 +248,7 @@ impl Catalog {
     pub fn filesystem(&self, c: &Container) -> Result<Arc<pool::Files>> {
         let mut cache = self.files.lock().unwrap();
         if let Some(f) = cache.get(&c.dataset) {
-            return Ok(f.clone());
+            return Ok(f.files.clone());
         }
         if cache.len() >= MAX_ACTIVE {
             return Err(Error::ResourceExhausted(
@@ -229,24 +258,50 @@ impl Catalog {
         let f = self.pool.filesystem(DatasetId(c.dataset), true)?;
         f.set_inode_limit(INODE_MAX).map_err(map)?;
         f.suspend_reclamation();
-        cache.insert(c.dataset, f.clone());
+        cache.insert(c.dataset, FileEntry::new(f.clone())?);
         Ok(f)
     }
-    pub fn share(&self, id: &str) -> Result<Container> {
+    fn cached_route(&self, c: &Container) -> Result<Option<Arc<dyn ObjectService>>> {
+        if c.kind != Kind::Share || c.slot == 0 {
+            return Ok(None);
+        }
+        self.files
+            .lock()
+            .unwrap()
+            .get(&c.dataset)
+            .map(|entry| Some(entry.objects.clone()))
+            .ok_or_else(|| Error::Corruption("active share filesystem route missing".into()))
+    }
+    fn enter_route(&self, dataset: DatasetId) -> Result<AdmittedRoute> {
+        let lease = self.gates[dataset.0 as usize % 64].enter()?;
+        let active = self.active.read().unwrap();
+        let entry = active.datasets.get(&dataset.0).ok_or(Error::NotFound)?;
+        Ok(AdmittedRoute {
+            lease,
+            route: entry.route.clone(),
+        })
+    }
+    pub fn container(&self, kind: Kind, name: &str) -> Result<Arc<Container>> {
         self.active
             .read()
             .unwrap()
-            .values()
-            .find(|c| c.kind == Kind::Share && (c.id == id || c.name == id))
+            .get(kind, name)
             .cloned()
             .ok_or(Error::NotFound)
     }
-    pub fn slot(&self, slot: u32) -> Result<Container> {
+    pub fn share(&self, name: &str) -> Result<Arc<Container>> {
         self.active
             .read()
             .unwrap()
-            .values()
-            .find(|c| c.kind == Kind::Share && c.slot == slot)
+            .share(name)
+            .cloned()
+            .ok_or(Error::NotFound)
+    }
+    pub fn slot(&self, slot: u32) -> Result<Arc<Container>> {
+        self.active
+            .read()
+            .unwrap()
+            .slot(slot)
             .cloned()
             .ok_or(Error::NotFound)
     }
@@ -274,18 +329,14 @@ impl Catalog {
         Ok(self.epoch.load(std::sync::atomic::Ordering::Acquire))
     }
     pub fn reserved(&self, name: &str) -> bool {
-        self.active
-            .read()
-            .unwrap()
-            .values()
-            .any(|c| c.kind == Kind::Share && c.slot != 0 && c.name == name)
+        self.active.read().unwrap().reserved(name)
     }
     pub fn legacy_dataset(&self) -> Option<u64> {
         self.legacy
     }
     pub fn suspend_reclamation(&self) {
         for files in self.files.lock().unwrap().values() {
-            files.suspend_reclamation();
+            files.files.suspend_reclamation();
         }
     }
     pub fn register_uploads(

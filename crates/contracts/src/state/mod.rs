@@ -1,5 +1,9 @@
 use model::Result;
 
+/// Immutable owned result. A native backend retains its reservation through the final clone/slice.
+/// Domain-decoded objects and explicit caller copies are separate allocations, not covered by it.
+pub type StateValue = bytes::Bytes;
+
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_STATE_BATCH: usize = 128;
 pub const MAX_ATOMIC_STATE_BYTES: usize = 60 * 1024;
@@ -28,7 +32,11 @@ pub struct StatePage {
 /// Protocol records owned by the same storage authority as user data.
 /// A successful save is durable; no filesystem namespace is part of this contract.
 pub trait StateStore: Send + Sync {
-    fn load(&self, key: &str) -> Result<Option<Vec<u8>>>;
+    /// Native results own their byte reservation until the last backing-buffer owner drops.
+    /// Cloning/slicing shares that charge; no Snapshot or I/O permit is retained by the result.
+    /// Verified empty results may use a static empty value. Domain decoding and explicit copies
+    /// allocate separately; this contract does not account for those objects or promise RSS.
+    fn load(&self, key: &str) -> Result<Option<StateValue>>;
     fn save(&self, key: &str, bytes: &[u8]) -> Result<()>;
     fn remove(&self, key: &str) -> Result<()>;
     fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage>;

@@ -215,7 +215,7 @@ pub(super) fn save_upload(
     touch_changes(&upload.value, &ttl_key(&old), &mut changes);
     changes.extend_from_slice(extra);
     apply(state, &changes).map_err(error)?;
-    upload.bytes = bytes;
+    upload.bytes = bytes.into();
     Ok(())
 }
 

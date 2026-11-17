@@ -160,7 +160,7 @@ fn typed_publication_io_failure_recovers_current_prepared_pending_and_direct_sta
                 .unwrap()
                 .load("large")
                 .unwrap(),
-            Some(state_bytes)
+            Some(contracts::StateValue::from(state_bytes))
         );
     }
 }

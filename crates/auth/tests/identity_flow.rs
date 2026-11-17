@@ -21,8 +21,8 @@ use std::{
 #[derive(Default)]
 struct Memory(Mutex<BTreeMap<String, Vec<u8>>>);
 impl StateStore for Memory {
-    fn load(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        Ok(self.0.lock().unwrap().get(key).cloned())
+    fn load(&self, key: &str) -> Result<Option<contracts::StateValue>> {
+        Ok(self.0.lock().unwrap().get(key).cloned().map(Into::into))
     }
     fn save(&self, key: &str, value: &[u8]) -> Result<()> {
         self.0.lock().unwrap().insert(key.into(), value.into());
@@ -486,7 +486,7 @@ async fn admin_is_single_persisted_disabled_rate_limited_and_memory_reserved() {
     let authority = Authority::new(state.clone(), config).await.unwrap();
     assert_eq!(live.load(Ordering::SeqCst), 0);
     let raw = state.load("auth/v1/admin").unwrap().unwrap();
-    let encoded = String::from_utf8(raw).unwrap();
+    let encoded = std::str::from_utf8(&raw).unwrap();
     assert!(encoded.contains("argon2id"));
     assert!(!encoded.contains("a-strong-bootstrap-password"));
     let ip = "127.0.0.1".parse().unwrap();
