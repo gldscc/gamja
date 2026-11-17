@@ -1,8 +1,11 @@
 //! Typed collector access to native records; source reads never reopen Store admission.
-pub(crate) use super::format::{Block, Locator, SCHEMA, Stage, StageKind, handle};
+pub(crate) use super::format::{
+    Block, Locator, ManifestId, SCHEMA, SharedManifest, Stage, StageKind, handle,
+};
 pub(crate) use super::keys::{
-    INDEX, LOCATOR, MANIFEST, PREFIX, STAGE, decode_locator, decode_stage, index, kind_prefix,
-    manifest_prefix, offset, stage,
+    INDEX, LOCATOR, MANIFEST, PREFIX, SHARED_MANIFEST, STAGE, decode_locator,
+    decode_shared_manifest_key, decode_stage, index, kind_prefix, manifest_prefix, offset,
+    shared_manifest, stage,
 };
 pub(crate) use super::read::{chunk, locator as read_locator};
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};

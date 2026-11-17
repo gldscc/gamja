@@ -2,6 +2,8 @@
 
 Gamja의 컨테이너 빌드·Docker Compose·Kubernetes Helm 구성을 이 디렉터리에서 관리한다. 배치 단위는 **내장 Pool을 소유하는 메인 하나**다. 외장 Storage Agent나 다중 writer를 배포하지 않는다.
 
+불변 Manifest 공유 버전은 새 Blob schema를 사용하며 기존 v1 저장소를 자동으로 변경하지 않는다. 단일 이미지의 전환은 drain 후 `gamja native migrate-manifest-image OLD-v1.img NEW-v2.img`로 수행한다. 원본과 이전 바이너리를 보존하고 검증된 복사본으로만 설정을 전환한다. 코드만 이전 버전으로 돌려도 새 형식을 읽을 수 있는 것은 아니다. 다중 멤버·raw Block PVC의 변환은 현재 명령 범위 밖이며 init/Helm의 재포맷으로 우회하지 않는다. [형식·전환 조건](../docs/design/shared-manifest.md)을 따른다.
+
 | 경로 | 책임 |
 | --- | --- |
 | `container/` | Rust release 빌드와 최소 런타임 이미지 |

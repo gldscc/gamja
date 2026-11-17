@@ -141,6 +141,11 @@ pub(crate) fn operation(dataset: model::DatasetId, operation: model::OperationId
     key[9..].copy_from_slice(&operation.0.to_be_bytes());
     key
 }
+pub(crate) fn manifest(dataset: model::DatasetId, manifest: super::native::ManifestId) -> Key {
+    let mut key = operation(dataset, model::OperationId(manifest.0));
+    key[0] = 5;
+    key
+}
 pub(crate) fn chunk(dataset: model::DatasetId, handle: u64) -> Key {
     let mut key = [0; 25];
     key[0] = 2;

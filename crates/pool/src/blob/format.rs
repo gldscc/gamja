@@ -2,7 +2,8 @@ use ::blob::{chunking, compression};
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
 use volume::Address;
 
-pub(crate) const SCHEMA: &[u8] = b"native-blob-v1;cdc=16384/65536/262144;codec=zstd\n";
+pub const LEGACY_SCHEMA: &[u8] = b"native-blob-v1;cdc=16384/65536/262144;codec=zstd\n";
+pub const SCHEMA: &[u8] = b"native-blob-v2;cdc=16384/65536/262144;codec=zstd;shared-manifest=2\n";
 pub const MAX_BLOCK_CHUNKS: usize = 16;
 pub(crate) fn corrupt(message: &str) -> Error {
     Error::Corruption(message.into())
@@ -14,6 +15,13 @@ pub enum StageKind {
     Committed,
     Aborted,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ManifestId(pub u128);
+impl From<OperationId> for ManifestId {
+    fn from(operation: OperationId) -> Self {
+        Self(operation.0)
+    }
+}
 #[derive(Clone, Debug)]
 pub(crate) struct Stage {
     pub kind: StageKind,
@@ -21,6 +29,7 @@ pub(crate) struct Stage {
     pub logical: u64,
     pub chunks: u64,
     pub hash: ChunkId,
+    pub shared: Option<ManifestId>,
 }
 impl Stage {
     pub fn pending(epoch: u64) -> Self {
@@ -30,11 +39,19 @@ impl Stage {
             logical: 0,
             chunks: 0,
             hash: ChunkId([0; 32]),
+            shared: None,
         }
     }
-    pub fn encode(&self) -> [u8; 61] {
-        let mut b = [0; 61];
-        b[..4].copy_from_slice(b"NBS1");
+    pub fn manifest_id(&self, operation: OperationId) -> ManifestId {
+        self.shared.unwrap_or(operation.into())
+    }
+    pub fn encode(&self) -> EncodedStage {
+        let mut b = [0; 77];
+        b[..4].copy_from_slice(if self.shared.is_some() {
+            b"NBS2"
+        } else {
+            b"NBS1"
+        });
         b[4] = match self.kind {
             StageKind::Pending => 0,
             StageKind::Prepared => 1,
@@ -44,11 +61,17 @@ impl Stage {
         b[5..13].copy_from_slice(&self.epoch.to_be_bytes());
         b[13..21].copy_from_slice(&self.logical.to_be_bytes());
         b[21..29].copy_from_slice(&self.chunks.to_be_bytes());
-        b[29..].copy_from_slice(&self.hash.0);
-        b
+        b[29..61].copy_from_slice(&self.hash.0);
+        if let Some(id) = self.shared {
+            b[61..].copy_from_slice(&id.0.to_be_bytes());
+        }
+        EncodedStage {
+            bytes: b,
+            length: if self.shared.is_some() { 77 } else { 61 },
+        }
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if b.len() != 61 || &b[..4] != b"NBS1" {
+        if !((b.len() == 61 && &b[..4] == b"NBS1") || (b.len() == 77 && &b[..4] == b"NBS2")) {
             return Err(corrupt("invalid native stage format"));
         }
         let kind = match b[4] {
@@ -63,8 +86,16 @@ impl Stage {
             epoch: u64::from_be_bytes(b[5..13].try_into().unwrap()),
             logical: u64::from_be_bytes(b[13..21].try_into().unwrap()),
             chunks: u64::from_be_bytes(b[21..29].try_into().unwrap()),
-            hash: ChunkId(b[29..].try_into().unwrap()),
+            hash: ChunkId(b[29..61].try_into().unwrap()),
+            shared: if b.len() == 77 {
+                Some(ManifestId(u128::from_be_bytes(b[61..].try_into().unwrap())))
+            } else {
+                None
+            },
         };
+        if stage.shared.is_some() && kind == StageKind::Pending {
+            return Err(corrupt("shared native stage cannot be pending"));
+        }
         if stage.epoch == 0
             || (stage.logical == 0) != (stage.chunks == 0)
             || stage.chunks > stage.logical
@@ -93,6 +124,62 @@ impl Stage {
             content_hash: self.hash,
             logical_bytes: self.logical,
         })
+    }
+}
+pub(crate) struct EncodedStage {
+    bytes: [u8; 77],
+    length: usize,
+}
+impl std::ops::Deref for EncodedStage {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedManifest {
+    pub logical: u64,
+    pub chunks: u64,
+    pub hash: ChunkId,
+}
+impl SharedManifest {
+    pub(crate) fn from_stage(stage: &Stage) -> Self {
+        Self {
+            logical: stage.logical,
+            chunks: stage.chunks,
+            hash: stage.hash,
+        }
+    }
+    pub(crate) fn check_stage(&self, stage: &Stage) -> Result<()> {
+        if *self != Self::from_stage(stage) {
+            return Err(corrupt("shared Manifest and stage dimensions differ"));
+        }
+        Ok(())
+    }
+    pub fn encode(&self) -> [u8; 49] {
+        let mut bytes = [0; 49];
+        bytes[0] = 1;
+        bytes[1..9].copy_from_slice(&self.logical.to_be_bytes());
+        bytes[9..17].copy_from_slice(&self.chunks.to_be_bytes());
+        bytes[17..].copy_from_slice(&self.hash.0);
+        bytes
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != 49 || bytes[0] != 1 {
+            return Err(corrupt("invalid shared Manifest header"));
+        }
+        let value = Self {
+            logical: u64::from_be_bytes(bytes[1..9].try_into().unwrap()),
+            chunks: u64::from_be_bytes(bytes[9..17].try_into().unwrap()),
+            hash: ChunkId(bytes[17..].try_into().unwrap()),
+        };
+        if (value.logical == 0) != (value.chunks == 0)
+            || value.chunks > value.logical
+            || (value.logical == 0 && value.hash != ChunkId::from_bytes(&[]))
+        {
+            return Err(corrupt("invalid shared Manifest dimensions"));
+        }
+        Ok(value)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,4 +299,55 @@ pub(crate) fn handle(b: &[u8]) -> Result<u64> {
         return Err(corrupt("zero native handle"));
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::*;
+    #[test]
+    fn direct_stage_encoding_stays_byte_compatible_and_shared_is_one_hop() {
+        let direct = Stage {
+            kind: StageKind::Committed,
+            epoch: 7,
+            logical: 100,
+            chunks: 5,
+            hash: ChunkId([9; 32]),
+            shared: None,
+        };
+        let bytes = direct.encode();
+        assert_eq!(bytes.len(), 61);
+        assert_eq!(&bytes[..4], b"NBS1");
+        let read = Stage::decode(&bytes).unwrap();
+        assert_eq!(read.shared, None);
+        assert_eq!(read.manifest_id(OperationId(31)), ManifestId(31));
+        let shared = Stage {
+            shared: Some(ManifestId(31)),
+            ..direct.clone()
+        };
+        let bytes = shared.encode();
+        assert_eq!(bytes.len(), 77);
+        assert_eq!(&bytes[..4], b"NBS2");
+        let read = Stage::decode(&bytes).unwrap();
+        assert_eq!(read.manifest_id(OperationId(88)), ManifestId(31));
+        let header = SharedManifest::from_stage(&direct);
+        assert_eq!(header.encode().len(), 49);
+        assert_eq!(SharedManifest::decode(&header.encode()).unwrap(), header);
+        header.check_stage(&shared).unwrap();
+        assert!(
+            header
+                .check_stage(&Stage {
+                    chunks: 6,
+                    ..direct.clone()
+                })
+                .is_err()
+        );
+        let mut bad = bytes.to_vec();
+        bad[4] = 0;
+        assert!(Stage::decode(&bad).is_err());
+        assert!(Stage::decode(&bytes[..61]).is_err());
+        assert!(Stage::decode(&direct.encode()[..60]).is_err());
+        let mut bad = header.encode();
+        bad[0] = 2;
+        assert!(SharedManifest::decode(&bad).is_err());
+    }
 }

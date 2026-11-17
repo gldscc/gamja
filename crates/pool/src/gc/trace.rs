@@ -110,7 +110,23 @@ fn mark_operation(
         return Ok(());
     }
     add(&mut stats.marked_operations, 1)?;
-    let prefix = native::manifest_prefix(dataset, id);
+    let body = stage.manifest_id(id);
+    let shared = source
+        .get(&native::shared_manifest(dataset, body))?
+        .map(|value| native::SharedManifest::decode(&value))
+        .transpose()?;
+    if let Some(shared) = shared {
+        // A header owns canonical blocks independently of the original operation's lifetime.
+        // Check every referencing stage even when another alias already marked the same body.
+        shared.check_stage(stage)?;
+        if !marks.insert(group, &mark::manifest(dataset, body), 1)? {
+            return Ok(());
+        }
+        add(&mut stats.marked_shared_manifests, 1)?;
+    } else if stage.shared.is_some() {
+        return Err(corrupt("live shared Manifest has no independent header"));
+    }
+    let prefix = native::manifest_prefix(dataset, body);
     let mut rows = source.try_clone()?.export(Some(&prefix))?;
     let mut offset = 0u64;
     let mut chunks = 0u64;

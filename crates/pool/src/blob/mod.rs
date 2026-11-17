@@ -7,12 +7,13 @@ mod format;
 pub(crate) mod gc;
 mod identity;
 mod keys;
+mod migration;
 mod read;
 mod stage;
 mod stats;
 
 pub use atomic::EncodedBlob;
-pub use format::{Locator, StageKind};
+pub use format::{LEGACY_SCHEMA, Locator, ManifestId, SCHEMA, SharedManifest, StageKind};
 pub use keys::PREFIX;
 use model::{DatasetId, Error, OperationId, Result};
 pub use read::{ManifestChunk, ManifestCursor, NativeFrameStats};

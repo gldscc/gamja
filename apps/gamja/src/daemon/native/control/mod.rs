@@ -108,8 +108,13 @@ pub struct FrameReadsStatus {
 }
 impl From<pool::blob::NativeFrameStats> for FrameReadsStatus {
     fn from(s: pool::blob::NativeFrameStats) -> Self {
-        Self { ranges: s.ranges, chunks: s.chunks, logical_bytes: s.logical_bytes,
-            live_chunk_loans: s.live_chunk_loans, peak_chunk_loans: s.peak_chunk_loans }
+        Self {
+            ranges: s.ranges,
+            chunks: s.chunks,
+            logical_bytes: s.logical_bytes,
+            live_chunk_loans: s.live_chunk_loans,
+            peak_chunk_loans: s.peak_chunk_loans,
+        }
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

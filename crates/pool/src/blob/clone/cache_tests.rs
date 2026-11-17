@@ -1,0 +1,64 @@
+use super::*;
+use contracts::BlobPort;
+use model::{ChunkId, DatasetId, OperationId};
+use std::sync::Arc;
+#[test]
+fn cached_locator_still_checks_each_manifest_item_length() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        volume::Store::new(
+            volume::device::Group::create_image(directory.path().join("cache"), 64 << 20).unwrap(),
+            volume::Limits::default(),
+        )
+        .unwrap(),
+    );
+    let blob = NativeBlob::initialize(store.clone()).unwrap();
+    let dataset = DatasetId(7);
+    let operation = OperationId(77);
+    let body = vec![7; 8192];
+    let original = blob.prepare(dataset, operation, &mut &body[..]).unwrap();
+    let mut cursor = blob.manifest(&original).unwrap();
+    let item = cursor.next_chunk().unwrap().unwrap();
+    assert!(cursor.next_chunk().unwrap().is_none());
+    drop(cursor);
+    let mut stage = Stage::decode(
+        &store
+            .get(&keys::stage(dataset, operation))
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    stage.logical = 5 * body.len() as u64 - 1;
+    stage.chunks = 5;
+    stage.hash = ChunkId::from_bytes(&vec![7; stage.logical as usize]);
+    let receipt = stage.receipt(dataset, operation).unwrap();
+    let mut items = [format::Item {
+        handle: item.handle,
+        length: item.logical_bytes,
+    }; 5];
+    items[1].length -= 1;
+    store
+        .transaction(|tx| {
+            tx.put(&keys::stage(dataset, operation), &stage.encode())?;
+            tx.put(
+                &keys::manifest(dataset, operation, 0),
+                &Block::encode(&items)?,
+            )
+        })
+        .unwrap();
+    let generation = store.generation().unwrap();
+    let mut tx = store.begin_write().unwrap();
+    let result = blob.clone_receipt_in(&mut tx, &receipt);
+    assert!(
+        matches!(result,Err(Error::Corruption(ref message))if message.contains("locator length")),
+        "second same-handle cache hit must not bypass length validation"
+    );
+    tx.abort().unwrap();
+    assert_eq!(store.generation().unwrap(), generation);
+    assert!(
+        store
+            .get(&keys::shared_manifest(dataset, operation.into()))
+            .unwrap()
+            .is_none()
+    );
+}

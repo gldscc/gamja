@@ -5,7 +5,7 @@ use super::{
     keys,
 };
 use ::blob::chunking;
-use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
+use model::{ChunkId, DatasetId, Error, PreparedReceipt, Result};
 use std::mem::size_of;
 use volume::{Transaction, budget::MemoryLease};
 
@@ -176,38 +176,10 @@ impl NativeBlob {
                 "native atomic Blob batch exceeds limits".into(),
             ));
         }
-        let mut next = match tx.get(&keys::operation_counter())? {
-            Some(bytes) => {
-                if bytes.len() != 16 {
-                    return Err(super::format::corrupt("invalid native operation counter"));
-                }
-                u128::from_be_bytes(bytes.as_ref().try_into().unwrap())
-            }
-            None => 1,
-        };
+        let mut next = super::identity::counter(tx)?;
         let mut operations = Vec::with_capacity(encoded.len());
         for blob in encoded {
-            let mut chosen = None;
-            for _ in 0..128 {
-                if next == 0 || next >= (1u128 << 127) {
-                    return Err(Error::ResourceExhausted(
-                        "native internal operation IDs exhausted".into(),
-                    ));
-                }
-                let operation = OperationId((1u128 << 127) | next);
-                next += 1;
-                if let Some(value) = tx.get(&keys::stage(blob.dataset, operation))? {
-                    Stage::decode(value.as_ref())?;
-                    continue;
-                }
-                chosen = Some(operation);
-                break;
-            }
-            operations.push(chosen.ok_or_else(|| {
-                Error::ResourceExhausted(
-                    "native internal operation ID collision budget exceeded".into(),
-                )
-            })?);
+            operations.push(super::identity::choose(tx, blob.dataset, &mut next)?);
         }
         let sources: Vec<_> = encoded
             .iter()
@@ -224,6 +196,7 @@ impl NativeBlob {
                 logical: blob.logical,
                 chunks: blob.chunks.len() as u64,
                 hash: blob.hash,
+                shared: None,
             };
             tx.put(&keys::stage(blob.dataset, operation), &stage.encode())?;
             receipts.push(stage.receipt(blob.dataset, operation)?);

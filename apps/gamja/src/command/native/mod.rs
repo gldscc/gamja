@@ -9,6 +9,7 @@ use std::{ffi::OsString, path::Path};
 
 const USAGE: &str = "Usage:
   gamja native create-image <NEW-image> <capacity-bytes>
+  gamja native migrate-manifest-image <INACTIVE-v1-image> <NEW-v2-image>
   gamja native format-device <Linux-block-device> --destroy-existing-data [--require-blank-control-area]
   gamja native serve [config.toml] [handoff-token-128hex]
   gamja native check-config [config.toml]

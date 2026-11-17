@@ -32,9 +32,11 @@ pub struct Stats {
     pub input_rows: u64,
     pub output_rows: u64,
     pub marked_operations: u64,
+    pub marked_shared_manifests: u64,
     pub marked_chunks: u64,
     pub scratch_pages: u64,
     pub pruned_manifest_blocks: u64,
+    pub pruned_shared_manifests: u64,
     pub pruned_locators: u64,
     pub pruned_hash_entries: u64,
     pub retired_operations: u64,
@@ -46,6 +48,7 @@ pub struct Stats {
 struct Survey {
     rows: u64,
     stages: u64,
+    shared_manifests: u64,
     locators: u64,
     estimate: BulkEstimate,
 }
@@ -81,13 +84,10 @@ fn collect_with_publish_hook(
         let source = session.snapshot()?;
         let survey = survey(&source)?;
         let maximum = survey
-            .stages
-            .checked_add(
-                survey
-                    .locators
-                    .checked_mul(3)
-                    .ok_or(Error::InvalidArgument("GC mark bound overflow"))?,
-            )
+            .locators
+            .checked_mul(3)
+            .and_then(|count| count.checked_add(survey.stages))
+            .and_then(|count| count.checked_add(survey.shared_manifests))
             .ok_or(Error::InvalidArgument("GC mark bound overflow"))?;
         let pages = mark::Marks::pages_for(maximum)?;
         if pages > options.max_mark_pages {
@@ -175,6 +175,11 @@ fn survey(source: &Snapshot) -> Result<Survey> {
             .copied()
         {
             match kind {
+                native::SHARED_MANIFEST => {
+                    native::decode_shared_manifest_key(row.key())?;
+                    native::SharedManifest::decode(row.value())?;
+                    add(&mut survey.shared_manifests, 1)?;
+                }
                 native::STAGE => {
                     let (dataset, operation) = native::decode_stage(row.key())?;
                     let stage = native::Stage::decode(row.value())?;

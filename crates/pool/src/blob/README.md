@@ -1,22 +1,18 @@
-# Native Blob engine
+# Native immutable Manifest bodies
 
-`NativeBlob` stores chunks, locators, manifests and operation decisions inside the **same authoritative `volume::Store` root** as Metadata and the filesystem. It creates no data files, Pack directories or redb database. Physical payload is appended through `Transaction::append_bytes`; logical metadata is packed in the native COW B+Tree.
+Blob schema v2 keeps the existing key prefix and direct `NBS1` Stage encoding (61bytes). A shared `NBS2` Stage is77bytes and appends a16byte canonical ManifestId. Direct bodies use their creation OperationId as the implicit ManifestId. Shared stages point directly to a canonical body; clone-of-clone never creates reference chains or depends on the original Stage remaining live.
 
-## Ownership and format
+The current `shared-manifest=2` feature flag identifies the `n` key layout; feature1 images are intentionally rejected by normal open. An independent `n` record, keyed by dataset+ManifestId, contains version1, logical length, chunk count and whole BLAKE3 hash (39byte key+49byte value). Every shared reader validates these dimensions against its Stage, then reads the existing canonical `m` block stream. A missing header, mismatched dimensions, bad locator/index or incomplete body fails closed. Source-wide validation remains proportional to chunk/manifest count; sharing is not an O(1) validation claim.
 
-The reserved raw-key prefix is `b"\x80pool/blob/v1/"`, disjoint from the length-tagged KV table namespace. `initialize(Arc<Store>)` atomically creates or verifies the Blob schema; `open` only verifies an existing schema. Unknown schemas and records without a schema are rejected, not reformatted. The schema fixes the CDC and codec interpretation.
+Clone publication still uses one caller transaction for operation allocation, shared header/Stage and namespace publication. Large/shared bodies avoid the old chunk descriptor Vec and block rewrites, while checking the entire source manifest, locator bounds/lengths, current index identities, total bytes and chunk count. The shared path reserves4KiB for its small local metadata; transaction reads/scans/tree/overlay keep their existing separate Store admission. A per-clone16entry direct-mapped stack cache reuses an exact handle's validated Locator/index proof only while the same writer is held and this traversal makes no locator/index mutations or external callbacks. Collisions miss and revalidate; every item still checks length, count and total bounds. The cache array is1536bytes on the tested target and its container plus a2KiB local allowance is statically bounded by the existing4KiB reservation. Small direct clones preserve their original encoded participant and workspace. There are no extra commits, worker/buffer limits or payload buffers.
 
-| Record | Key suffix | Value |
-| --- | --- | --- |
-| Hash index | kind + DatasetId + full BLAKE3 | stable dataset-local u64 handle |
-| Locator | kind + DatasetId + u64 handle | version, codec, logical/stored lengths, digest, Address24 (66 bytes) |
-| Manifest block | kind + DatasetId + OperationId + logical start | up to 16 short handle/length pairs (at most 194 bytes) |
-| Stage | kind + DatasetId + OperationId | kind, epoch, byte/chunk progress, final digest |
-| Counters/schema | reserved bounded keys | monotonic counters and format |
+For a compact direct clone, copied block bytes are `B(n)=ceil(n/16)*49+12*n`. First sharing adds an88byte independent header and16extra Stage bytes:104bytes. Therefore direct bodies with at most4chunks retain the old copy path (`B(4)=97`);5or more share (`B(5)=109`). Already shared bodies always retain sharing. Tests measure197additional native record bytes for an exact4chunk direct clone,204for the first large shared clone, and116for another alias, excluding unchanged namespace metadata.
 
-Handles are not reused after commit. Manifest blocks fit inline in a B+Tree leaf and avoid repeating a full digest or an entire Manifest key for every reference. Hash lookup is exact and dataset-scoped. On hash hits, existing decoded bytes are compared with the source before reuse; digest collisions or inconsistent locators cannot silently substitute different bytes.
+These figures describe incremental cloning while source and target coexist. After source deletion/GC, a single remaining shared alias can retain104more live metadata bytes than a direct manifest. Multiple aliases reduce duplicated body metadata. Physical pages, COW amplification and latency must be measured separately from record bytes; universal disk or p99 improvement is not claimed.
 
-Raw locators are immutable in this implementation. Future relocation must update the authoritative locator and use the owner-provided root/read-view barrier. They refer to packed byte ranges, not 4 KiB-aligned data allocations. Only metadata/tree pages require page alignment.
+An aborted original cannot delete canonical blocks protected by an independent header. Header-owned operation IDs cannot be reused while the original Stage is absent. The collector traces live shared bodies independently, retains Prepared roots, and reclaims header/blocks/payload after the final reference disappears. Input/source hashing and integrity requirements are unchanged.
+
+Normal initialize/open reject the legacy v1 schema and never upgrade automatically. Explicit migration validates an independently copied image before atomically changing its Blob schema. The original image and old reader are preserved; ordinary reads do not reinterpret unknown formats. No in-place migration or compatibility downgrade is implied.
 
 ## Streaming preparation
 

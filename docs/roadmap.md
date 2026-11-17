@@ -62,9 +62,11 @@ v2 준비·게시 경계와 native verified-frame 경로를 구현해 [상한 �
 
 현재 NFS 단일TCP p99 회귀와 Registry 동시32 PUT tail은 남아 있다. 추가10배의 모든 경로 달성을 검증한 것은 아니다. 위 설계는 실구현·실측 성능과 구분한다.
 
-## M9. 불변 구조 공유·반복 순회 제거 — 개발 방향 채택·미구현
+## M9. 불변 구조 공유·반복 순회 제거 — G1 로컬 검증·성능 채택 보류
 
 [불변 Manifest 설계](design/shared-manifest.md)를 따른다. 우선순위는 locator DB 교체보다 독립적인 Manifest identity와 공유다. 현재 clone의 metadata 재생성을 없애고, 다음 단계에서 실제 읽기·snapshot pin에 묶인 검증 proof로 같은 Manifest/Locator 재순회를 없앤다. 두 단계를 혼동해 공유만으로 O(1) 검증이 구현됐다고 표시하지 않는다.
+
+G1은 large clone의 독립 header·16-byte canonical 참조, 작은 direct clone 유지, 단일 멤버 v1 이미지의 원본 보존 변환, 정확한 shared-body GC와 읽기/cleanup을 구현했다. 원본 제거·clone의 clone·마지막 참조·손상·commit fault/reopen과 명시적 migration을 검증했다. [동일 조건 부하와 격리 진단](../deploy/verification/2026-11-17-shared-manifest.md)에서는 키 배치·트랜잭션 내부 재조회 작업을 줄였어도 전체 처리량 개선을 입증하지 못했고 C32 tail 회귀가 남았다. 원자료와 feature branch를 보존하고 main 기준은 유지한다. G2 proof와 locator/증분 GC는 구현하지 않았다. 원본 GC 후 단일 alias의 추가104B 비용과 작은 값 threshold의 범위를 설계 문서에 구분한다.
 
 G0에서 작은 값의 header/참조 비용과 clone 절약분·기존 transaction 예산을 계산한다. G1에서 read/write/resume/cleanup/stats/roots/오프라인 exact GC를 함께 바꾸고 원본 삭제·clone의 clone·마지막 참조·손상·commit fault/reopen을 검증한다. G2에서 proof 수명·stale source·GC 이동·drain·결과 불명확을 검사한다. G3에서 명시적 Blob schema 전환·원본 보존 마이그레이션과 같은 한도의 1-MiB·동시4/16/32 전후 검증을 통과해야 제품에 채택한다. 한도 상향·조기 ACK·무결성 검사 축소는 하지 않는다.
 

@@ -3,6 +3,7 @@ pub mod blob;
 pub mod evacuation;
 mod filesystem;
 pub mod gc;
+pub mod migration;
 mod objects;
 mod owner;
 mod protocol;

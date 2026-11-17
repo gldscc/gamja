@@ -107,12 +107,31 @@ fn next_kept(
             return Ok(Some((row.key().to_vec(), row.value().to_vec())));
         };
         match kind {
+            native::SHARED_MANIFEST => {
+                let (dataset, body) = native::decode_shared_manifest_key(row.key())?;
+                native::SharedManifest::decode(row.value())?;
+                if marks.get(&mark::manifest(dataset, body))?.is_none() {
+                    add(&mut stats.pruned_shared_manifests, 1)?;
+                    continue;
+                }
+            }
             native::MANIFEST => {
                 let (dataset, operation, _) = native::decode_manifest_key(row.key())?;
-                if source.get(&native::stage(dataset, operation))?.is_none() {
-                    return Err(corrupt("native Manifest has no stage identity"));
-                }
-                if marks.get(&mark::operation(dataset, operation))?.is_none() {
+                let body = native::ManifestId(operation.0);
+                let keep =
+                    if let Some(header) = source.get(&native::shared_manifest(dataset, body))? {
+                        native::SharedManifest::decode(&header)?;
+                        marks.get(&mark::manifest(dataset, body))?.is_some()
+                    } else {
+                        let stage = source
+                            .get(&native::stage(dataset, operation))?
+                            .ok_or_else(|| corrupt("native Manifest has no stage identity"))?;
+                        if native::Stage::decode(&stage)?.shared.is_some() {
+                            return Err(corrupt("canonical Manifest has no independent header"));
+                        }
+                        marks.get(&mark::operation(dataset, operation))?.is_some()
+                    };
+                if !keep {
                     add(&mut stats.pruned_manifest_blocks, 1)?;
                     continue;
                 }

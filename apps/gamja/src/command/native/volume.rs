@@ -6,6 +6,7 @@ pub fn handles(command: &str) -> bool {
         command,
         "gc" | "gc-physical"
             | "create-image"
+            | "migrate-manifest-image"
             | "format-device"
             | "info"
             | "join-image"
@@ -16,6 +17,14 @@ pub fn handles(command: &str) -> bool {
 }
 pub fn run(args: &[OsString]) -> Result<()> {
     match args {
+        [command, source, destination] if command == "migrate-manifest-image" => {
+            pool::migration::manifest_image(
+                Path::new(source),
+                Path::new(destination),
+                ::volume::Limits::default(),
+            )?;
+            println!("Shared Manifest image migrated; original image is unchanged.");
+        }
         [command, path, confirm, guard]
             if command == "format-device"
                 && confirm == "--destroy-existing-data"

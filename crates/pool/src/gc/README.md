@@ -10,17 +10,22 @@ Locator payload. It requires no new metadata tree or logical mark table and can
 recover obsolete COW/unindexed extents when a rewrite lacks scratch headroom.
 Full collection performs this sweep first, then:
 
-1. Streams all source rows to validate native record shapes, count stages and
-   locators, and obtain a constant-memory upper bound for the sorted tree rewrite.
+1. Streams all source rows to validate native record shapes, count stages,
+   independent shared-manifest headers and locators, and obtain a constant-memory upper bound for the sorted tree rewrite.
 2. Allocates a fixed-page disk mark table. Full 25-byte keys are compared exactly;
-   no probabilistic filter authorizes deletion. At most S + 3L keys are required
-   for S stages and L locators: operations, chunks, live segment bytes, allocated
-   segment bytes. 32-byte slots at at most half load require
-   `ceil(2 * (S + 3L) / 126)` 4096-byte pages. Each page has a BLAKE3 checksum.
+   no probabilistic filter authorizes deletion. At most S + M + 3L keys are required
+   for S stages, M independent manifest headers and L locators: operations, shared
+   manifest identities, chunks, live segment bytes and allocated segment bytes.
+   32-byte slots at at most half load require
+   `ceil(2 * (S + M + 3L) / 126)` 4096-byte pages. Each page has a BLAKE3 checksum.
 3. Traces current user/system namespace, direct large protocol-state pointers,
    all filesystem bases/dirty blocks/orphans/private stages, and every native
    Pending/Prepared manifest. Receipt/stage identity, manifest continuity/count,
    chunk length, hash-index identity and each unique chunk digest are checked.
+   Independent shared manifests use a separate exact dataset/ManifestId mark:
+   every referencing stage must match the header's dimensions/hash, but canonical
+   blocks are traced once even when many cloned operations reference the body.
+   Header-less direct stages retain the original operation-mark path.
    This is not a full logical-object hash scrub: shared physical chunks are
    verified once, instead of rereading every deduplicated logical reference.
 4. Chooses one mixed sparse data segment after a persisted relocation cursor.
@@ -43,6 +48,16 @@ idempotent COMMITTED notifications and publication-result replay while read or
 prepare attempts for the retired body fail explicitly. DecisionReplay pointers
 can refer to retired/terminal bodies; Live pointers cannot.
 
+The independent header owns canonical blocks even after the original operation
+is retired or absent. Its lifetime comes only from live operations and native
+Prepared stages; retired-stage history and replay-only decisions do not pin it.
+When its final reference disappears, the header and canonical blocks are pruned
+together. Historical NBS2 stages can then retain a dangling body ID without
+keeping payload alive. Missing/mismatched headers on live stages fail closed.
+`marked_shared_manifests` counts distinct traced bodies and
+`pruned_shared_manifests` counts removed independent headers. No in-memory
+refcount map or online collection is introduced.
+
 Options bound scratch pages and exact-hash probes. Exhausting either fails closed.
 Preflight requires whole empty extents for the tree/scratch estimate and a
 conservative relocation packing bound. Insufficient headroom requires a
@@ -60,6 +75,8 @@ idempotency contract.
 Tests cover reopen, namespace/publication/outbox replay, dedup, shared filesystem
 bases/dirty orphans, private detached stages, partial upload resume, direct state
 roots, one-segment passes, repeated tiny live appends without tail exhaustion,
+shared clone-of-clone lifetime after original-stage removal, final-reference
+reclamation, shared Prepared/Aborted stages, cross-dataset/header/body corruption,
 malformed live roots, probe/CRC/space rejection, and typed root publication I/O
 failures with current/Pending/Prepared/state roots. Lower volume tests cover the
 write/flush/witness/free-bank failure matrix separately. None establishes hardware

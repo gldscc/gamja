@@ -1,6 +1,6 @@
 use super::{
     Active, NativeBlob, READ_BYTES,
-    format::{self, Block, Locator, Stage},
+    format::{self, Block, Locator, ManifestId, SharedManifest, Stage},
     keys,
 };
 use ::blob::compression;
@@ -40,6 +40,21 @@ pub(crate) fn stage(
             .ok_or(Error::NotFound)?
             .as_ref(),
     )
+}
+pub(crate) fn manifest_id(
+    snapshot: &Snapshot,
+    dataset: DatasetId,
+    operation: OperationId,
+    stage: &Stage,
+) -> Result<ManifestId> {
+    let id = stage.manifest_id(operation);
+    if stage.shared.is_some() {
+        let header = snapshot
+            .get(&keys::shared_manifest(dataset, id))?
+            .ok_or_else(|| format::corrupt("shared Manifest header missing"))?;
+        SharedManifest::decode(&header)?.check_stage(stage)?;
+    }
+    Ok(id)
 }
 pub(crate) fn locator(snapshot: &Snapshot, dataset: DatasetId, handle: u64) -> Result<Locator> {
     Locator::decode(
@@ -324,7 +339,8 @@ impl NativeBlob {
             content_hash: stage.hash,
             logical_bytes: stage.logical,
         };
-        let prefix = keys::manifest_prefix(dataset, operation);
+        let body = manifest_id(&snapshot, dataset, operation, &stage)?;
+        let prefix = keys::manifest_prefix(dataset, body);
         let export = snapshot.export(Some(&prefix))?;
         Ok(ManifestCursor {
             export,
@@ -349,10 +365,11 @@ impl NativeBlob {
         if stage.receipt(receipt.dataset_id, receipt.operation_id)? != *receipt {
             return Err(format::corrupt("receipt differs from native stage"));
         }
-        let prefix = keys::manifest_prefix(receipt.dataset_id, receipt.operation_id);
+        let body = manifest_id(&snapshot, receipt.dataset_id, receipt.operation_id, &stage)?;
+        let prefix = keys::manifest_prefix(receipt.dataset_id, body);
         let (mut start, mut first, mut after) = (0, None, prefix.clone());
         if offset != 0 && offset < receipt.logical_bytes {
-            let mut inclusive = keys::manifest(receipt.dataset_id, receipt.operation_id, offset);
+            let mut inclusive = keys::manifest(receipt.dataset_id, body, offset);
             inclusive.push(0);
             let page = snapshot.scan_reverse(Some(&inclusive), 1)?;
             let row = page
@@ -456,6 +473,11 @@ impl NativeBlob {
     }
     /// Extract packed payload references while streaming a raw metadata export.
     pub fn payload_reference(key: &[u8], value: &[u8]) -> Result<Option<(volume::Address, usize)>> {
+        if key.starts_with(&keys::kind_prefix(keys::SHARED_MANIFEST)) {
+            keys::decode_shared_manifest_key(key)?;
+            SharedManifest::decode(value)?;
+            return Ok(None);
+        }
         if !key.starts_with(&keys::kind_prefix(keys::LOCATOR)) {
             return Ok(None);
         }

@@ -1,6 +1,6 @@
 # 불변 Manifest 공유와 반복 작업 제거
 
-상태: **개발 방향 채택, 제품 구현·형식 변경 전 설계**. 첫 대상은 native Manifest clone이다. locator 인덱스 교체, 증분 GC, journal/commit 형식 변경은 각각 후속 단계로 분리한다. 한 메인·내장 Pool·drain, 기존 메모리·worker·transaction 한도를 유지한다.
+상태: **G1 공유·명시적 이미지 변환 구현·로컬 기능/복구 검증 완료, 성능 채택 보류**. [실측 보고서](../../deploy/verification/2026-11-17-shared-manifest.md)에 초기 구현·공학적 최적화·동일 형식/파일 진단을 구분했다. 전체 처리량 개선은 입증하지 못했고 C32 p99 회귀가 남아 있다. G2 검증 proof, locator 인덱스 교체, 증분 GC, journal/commit 형식 변경은 미구현이며 각각 후속 단계다. 한 메인·내장 Pool·drain, 기존 메모리·worker·transaction 한도를 유지한다.
 
 ## 근거와 우선순위
 
@@ -19,23 +19,27 @@ CRUSH의 결정적 배치처럼 답을 저장·탐색하던 부분을 규칙으�
 
 ## 비용 모델
 
-`n`은 Manifest의 청크 수, `r`은 원본 외 공유 clone 수, `B(n)`은 한 Manifest의 block key/value 총 bytes, `H`는 독립 header/key 비용, `ΔS`는 Stage 하나에 추가되는 참조 bytes다. 현재 block은 최대 16개 `(handle:u64, length:u32)`와 2-byte header를 기록한다.
+`n`은 Manifest의 청크 수, `r`은 원본 외 공유 clone 수, `B(n)`은 한 Manifest의 block key/value 총 bytes, `H`는 독립 header/key 비용, `ΔS`는 공유 clone의 Stage에 추가되는 참조 bytes다. 최초 생성자의 direct Stage는 기존 크기를 유지하고 ManifestId를 생성 OperationId에서 유도한다. 현재 block은 최대 16개 `(handle:u64, length:u32)`와 2-byte header를 기록한다.
 
 ```text
 현재 Manifest 부분       = (1 + r) × B(n)
-공유 도입의 추가분 포함  = B(n) + H + (1 + r) × ΔS
-순수 encoding 절약       = r × B(n) - H - (1 + r) × ΔS
+공유 도입의 추가분 포함  = B(n) + H + r × ΔS
+순수 encoding 절약       = r × B(n) - H - r × ΔS
 
 clone의 Manifest 갱신량: n개 청크 기술자 → 고정 개수의 참조/Stage 갱신
 ```
 
-이는 트리·allocator·COW 페이지·마이그레이션 여유 공간을 제외한 식이다. 참조 갱신도 현재 트리에서 O(log N)일 수 있다. 작은 Manifest, clone 없는 객체에서는 header와 참조가 공간을 늘릴 수 있다. encoding 구현 전에 실제 byte layout으로 손익분기점을 계산하고 작은 값의 inline/direct 표현과 비교한다. 근거 없는 크기 threshold나 저장 공간 절약률을 고정하지 않는다.
+실제 G1 encoding은 `B(n) = 47 × ceil(n/16) + 2 × ceil(n/16) + 12n`, `H = 39 + 49 = 88`, `ΔS = 16` bytes다. 최초 clone의 손익분기는 `B(n) > 104`다. n=4는97로 기존 direct 복제, n=5는109로 공유를 선택한다. Stage key를 포함한 최초 clone 추가량은 n=4 direct197B, n=5 direct209B/shared204B다. 이미 공유 중인 body의 후속 clone에는 header를 다시 쓰지 않는다. clone이 없는 객체에는 header를 만들지 않는다.
+
+이는 트리·allocator·COW 페이지·마이그레이션 여유 공간을 제외한 식이다. 참조 갱신도 현재 트리에서 O(log N)일 수 있다. 실제 write amplification·disk 사용 감소는 별도로 계측한다. raw encoding의 손익분기만으로 p99나 물리 공간 절약을 보장하지 않는다.
 
 고정 RAM은 전체 Manifest map을 올리지 않고 기존 page cache·read view·작업 예산을 지켜 달성한다. 저장량 증가 시 디스크 인덱스·GC 시간까지 고정된다는 주장은 하지 않는다.
 
+손익식은 원본과 clone들이 공존하는 시점의 비교다. 원본을 삭제하고 GC한 뒤 공유 alias가 하나만 남으면, 기존 direct 한 벌에 비해 header88B와 alias참조16B가 더 남을 수 있다. 따라서 Registry의 private source 정리 전·GC 후·여러 alias 공존 상태를 구분해 계측한다. 이 구현은 단일 alias를 GC에서 다시 direct로 바꾸는 정규화까지 수행하지 않는다.
+
 ## identity와 수명
 
-논리 모델은 다음과 같다. binary layout과 작은 값 표현은 첫 구현 단계에서 별도로 동결한다.
+G1은 기존 direct record와 새 shared record를 다음과 같이 구분한다.
 
 ```text
 Stage(dataset, OperationId)
@@ -48,6 +52,16 @@ Manifest(dataset, ManifestId)
 
 Locator(dataset, handle) → generation을 포함한 물리 Address
 ```
+
+직접 body는 기존61-byte `NBS1` Stage와 원래 Manifest block을 유지한다. 공유 promotion에서만 독립49-byte header를 만들며, 새 clone은 canonical ManifestId16 bytes를 덧붙인77-byte `NBS2` Stage를 기록한다. canonical ID는 원본 OperationId와 수치가 같을 수 있지만 원본 Stage를 따라 읽는 alias가 아니다. 원본 Stage·retired marker가 사라져도 독립 header와 공유 body가 수명을 결정한다. 공유 body를 새 explicit operation으로 덮지 못하도록 ID 선택·claim도 보호한다.
+
+첫 구현은 header를 `b` family에 뒀지만, 큰 `i` hash index·`l` Locator 영역과 `m/o/s` Manifest/counter/Stage 영역 사이의 COW 경로 비용을 늘렸다. 같은 seed의 복제 대조 진단에서 조회 작업은 줄었어도 최초 clone 쓰기량은 평균33,536→35,328B로 늘었다. header를 `n`으로 옮긴16-source 진단에서는33,024B였다. root/4-sync와 검증은 같다. 큰64-source 진단에서도 copy45,760/45,824B 대비 n-share45,568/45,440B(first/repeat)였다. 이를 전체 HTTP p99 개선으로 해석하지 않는다.
+
+`shared-manifest=2` feature marker는 `n` 배치를 명시한다. 초기 실험의 `shared-manifest=1`/`b` 이미지는 새 reader가 거부한다. 명시적 migration은 원래 v1에서만 수행하고 초기 실험 이미지를 조용히 재해석하지 않는다. 낮은 수준의 COW·transaction 작업 진단은 `pool`의 ignored `direct_seed_copy_vs_shared` probe로 재현하며, 호스트 wall time과 CPU 시간을 혼동하지 않는다.
+
+반복 청크에서는 기존 copy plan이 distinct hash에 대해서만 index를 확인하는 반면 초기 share loop는 같은 handle의 Locator/index를 매번 조회했다. 64KiB 반복 입력 진단에서 평균 transaction 작업 수가 copy33.94에 비해 초기 share42.69로 늘었다. 최종 경로는 writer를 잡은 한 clone 안에서만16-slot direct-mapped Locator cache를 사용한다. payload는1,536B이며 container와 보수적 로컬 여유도 기존4KiB 예약 안임을 정적으로 검사한다. handle이 정확히 일치한 hit만 재사용하고 슬롯 충돌은 miss로 처리한다. loop가 Locator/index를 변경하거나 외부 callback을 호출하지 않으므로 같은 transaction 안의 검증 증거만 재사용한다.
+
+각 entry의 길이·offset·총 길이·count 검사는 hit에서도 수행한다. cache-hit entry의 길이 손상은 별도로 거부 시험한다. 같은 반복 진단에서 최종 share 작업 수는21.56으로 줄었고, unique 진단 작업 수·쓰기량은 캐시 전후 동일했다. 전역 cache·heap payload·새 worker·예산 상향은 없다. 이 진단은 HTTP p99나 실제 CPU 시간의 대체 지표가 아니다.
 
 - ManifestId는 dataset 안의 재사용하지 않는 identity다. 내용 hash가 같다는 이유만으로 다른 Manifest를 같은 identity로 취급하지 않는다. 최초 생성 operation ID에서 주입적으로 유도하는 안을 먼저 검토해 별도 ID 할당 커밋을 피한다. 이후 원본 operation의 생존 여부에는 의존하지 않는다.
 - PENDING prefix는 생성 작업만 수정하고 공유하지 않는다. PREPARED 시점에 최종 길이·청크 수·hash와 내용을 seal한다. COMMITTED 통지 지연 중인 PREPARED source도 기존 authoritative Namespace 조건을 만족하면 읽을 수 있어야 한다.
@@ -125,6 +139,16 @@ drain 후 읽기 전용 원본에서 새 대상으로 bounded 변환한다. v1 b
 같은 한도에서 기존 1-MiB·동시 4/16/32 POST+PUT 조건을 기준으로 비교한다. 논리 데이터/clone 작업량, cache·파일 할당·실행 순서·호스트 경합·별도 client 상한을 기록한다. process idle RSS < 30,000,000 bytes, load RSS/예약 peak, app+proxy cgroup anon/file/kernel/sock, 처리량·all-attempt p99, virtual device IOPS와 물리 장치 구분, root/flush 수·write amplification·migration peak disk를 보존한다. 새로운 clone 크기/회수 실험은 기존 PUT 모집단과 섞지 않는다.
 
 범위 밖 S3/NFS 경로도 형식 reader·공유 receipt·재시작/GC 호환성은 검사한다. 성능 개선은 실제 차이가 검증된 경로에만 표시한다. 공유만으로 커밋 수나 전체 처리량이 10배 줄어든다고 약속하지 않는다. raw 결과와 재현 스크립트는 비밀정보 제거 후 보존하고, 테스트 소유 이미지·volume·container·VM·임시 자격증명은 정리한다.
+
+## G1 이미지 전환 명령
+
+```sh
+gamja native migrate-manifest-image INACTIVE-v1.img NEW-v2.img
+```
+
+현재 명령은 단일 멤버의 regular image만 지원한다. 원본은 read-only FD의 exclusive lock을 잡아 활성 owner를 거부하고, 목적지는 `create_new`로 열어 기존 파일을 덮지 않는다. 64KiB 입력·64KiB readback 버퍼로 전체 논리 길이를 읽으며 zero block은 새 sparse 목적지에 쓰지 않는다. nonzero block readback·동기화 뒤 legacy Stage/Manifest/index/Locator/chunk를 검증하고, 복사본의 schema만 원자적으로 바꾼다. typed Pool 유지보수 열기도 통과해야 성공한다.
+
+source는 여는 과정에서도 Group recovery를 실행하지 않아 원본 복구 기록을 변경하지 않는다. 논리 용량 전체를 읽는 setup 비용과 실제 destination 할당량은 따로 기록한다. 실패한 목적지는 불완전한 것으로 취급하고 활성화하지 않는다. 원본을 보존한 채 원인을 확인한다. 두 이미지를 같은 운영 Pool로 동시에 기동하지 않는다. 다중 멤버·raw block 장치의 마이그레이션과 물리 NVMe 전원 장애 검증은 후속 범위다.
 
 ## 후속 분기
 

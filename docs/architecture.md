@@ -8,7 +8,7 @@
 
 추가10배 처리량에 대한 [연구 설계](design/throughput-10x.md)는 직전 처리량 검증의 after 측정값을 기준으로 삼는다. v2 준비·게시 경계와 verified-frame은 아래와 같이 구현했다. NFS overlap pipeline과 v3 journal/delta/checkpoint는 제안 단계이며, 복구·예산·장기성능 gate 이전에는 현재 저장 형식을 대체하지 않는다.
 
-반복 작업 제거의 다음 방향은 [불변 Manifest 공유](design/shared-manifest.md)다. operation과 body 수명을 분리하고 기존 정확한 GC·검증을 유지한 공유를 먼저 구현한 뒤, 실제 읽기의 유효한 proof로 중복 순회를 제거한다. locator 산술 주소와 증분 GC는 별도로 검증한다. 이 방향은 아직 제품 코드나 저장 형식에 반영하지 않았다. [최근 Registry 실험](../deploy/verification/2026-11-17-registry-put.md)의 조회 축소 후보는 p99 악화로 전부 복원했으며, 회귀 해결이나 추가10배 달성을 주장하지 않는다.
+반복 작업 제거의 다음 방향은 [불변 Manifest 공유](design/shared-manifest.md)다. G1은 operation과 body 수명을 분리하고 기존 정확한 GC·검증을 유지한 공유 및 명시적 v1 이미지 복사·변환을 구현했다. 로컬 통합·원본 제거·GC·강제 종료 복구는 통과했지만, [실제 비교](../deploy/verification/2026-11-17-shared-manifest.md)에서 전체 처리량 개선과 C32 p99 회귀 해결은 입증하지 못해 성능 채택을 보류한다. 실제 읽기의 유효한 proof로 중복 순회를 제거하는 G2, locator 산술 주소와 증분 GC는 아직 미구현이다. [직전 Registry 실험](../deploy/verification/2026-11-17-registry-put.md)의 조회 축소 후보는 전부 복원했으며, 그 수치를 새 공유 구현의 결과로 해석하지 않는다.
 
 ## 배치와 소유권
 

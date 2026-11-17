@@ -1,6 +1,6 @@
 use super::{
     NativeBlob,
-    format::{self, Block, Locator, Stage, StageKind},
+    format::{self, Block, Locator, SharedManifest, Stage, StageKind},
     keys,
 };
 use model::{DatasetId, Error, OperationCursor, OperationId, PreparedReceipt, Result};
@@ -118,6 +118,10 @@ impl NativeBlob {
                             .checked_add(entry.length as u64)
                             .ok_or_else(|| format::corrupt("reference size overflow"))?;
                     }
+                }
+                keys::SHARED_MANIFEST => {
+                    keys::decode_shared_manifest_key(row.key())?;
+                    SharedManifest::decode(row.value())?;
                 }
                 keys::INDEX => {
                     format::handle(row.value())?;

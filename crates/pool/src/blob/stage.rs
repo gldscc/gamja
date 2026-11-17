@@ -2,7 +2,7 @@ use super::{
     BASE_WORK_BYTES, MAX_SMALL_BYTES, NativeBlob, WRITER_WAIT,
     batch::{self, Check},
     encoded::Chunk,
-    format::{self, Block, Stage, StageKind},
+    format::{self, Block, ManifestId, SharedManifest, Stage, StageKind},
     keys, read,
 };
 use ::blob::chunking;
@@ -31,6 +31,14 @@ impl NativeBlob {
             Some(stage) => stage,
             None => Stage::pending(1),
         };
+        if stage.kind == StageKind::Pending
+            && let Some(header) = tx.get(&keys::shared_manifest(dataset, operation.into()))?
+        {
+            SharedManifest::decode(&header)?;
+            return Err(Error::Conflict(
+                "operation ID owns a shared Manifest body".into(),
+            ));
+        }
         match stage.kind {
             StageKind::Aborted => {
                 return Err(Error::Conflict("native operation was aborted".into()));
@@ -165,6 +173,18 @@ impl NativeBlob {
                 "only aborted native manifests may be cleaned".into(),
             ));
         }
+        let canonical = stage.manifest_id(operation);
+        if let Some(header) = tx.get(&keys::shared_manifest(dataset, canonical))? {
+            SharedManifest::decode(&header)?.check_stage(&stage)?;
+            tx.abort()?;
+            return Ok(Cleanup {
+                removed_blocks: 0,
+                more: false,
+            });
+        }
+        if stage.shared.is_some() {
+            return Err(format::corrupt("shared Manifest header missing"));
+        }
         let prefix = keys::manifest_prefix(dataset, operation);
         let page = tx.scan(Some(&prefix), limit + 1)?;
         let mut keys = Vec::with_capacity(limit);
@@ -213,6 +233,7 @@ impl BlobPort for NativeBlob {
                 "operation body was garbage collected".into(),
             ));
         }
+        let body = read::manifest_id(&snapshot, dataset, operation, &state)?;
         let terminal = matches!(state.kind, StageKind::Prepared | StageKind::Committed);
         let resume_bytes = state.logical;
         let resume_chunks = state.chunks;
@@ -233,7 +254,7 @@ impl BlobPort for NativeBlob {
                         "operation ID reused with different content".into(),
                     ));
                 }
-                compare_prefix(&snapshot, dataset, operation, position, raw)?;
+                compare_prefix(&snapshot, dataset, body, position, raw)?;
                 verified += 1;
             } else {
                 if chunks.len() == 16 || batch_bytes + raw.len() > MAX_SMALL_BYTES {
@@ -362,7 +383,7 @@ impl BlobPort for NativeBlob {
 fn compare_prefix(
     snapshot: &Snapshot,
     dataset: DatasetId,
-    operation: OperationId,
+    operation: ManifestId,
     offset: u64,
     raw: &[u8],
 ) -> Result<()> {
