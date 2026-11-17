@@ -1,0 +1,9 @@
+# Local owner service (M1)
+
+`Owner` holds one already scoped `Arc<dyn ObjectService>` and implements coarse `ShardService::read/execute` calls. `LocalObjects` forwards ordinary Put/Delete/Rename/List operations through that interface, preserves exact conditions/errors/durability, and bounds List to128entries. Execution is inline in the caller's existing bounded blocking worker; no queue, thread pool, cache, database, storage authority or new admission limit is added.
+
+Reads return owned metadata and a single-use `ReadBody`. A native `open_read` hook can carry its selected immutable Snapshot into body consumption. Missing capability selects a legacy immutable-object-descriptor body before output. An advertised error does not authorize fallback. Scope wrappers can edit the returned object key in place while leaving its body and metadata Vec ownership intact. `get_range(object)` still delegates that immutable receipt directly instead of resolving the current namespace.
+
+The gateways acquire their existing read worker before opening the handle. Header metadata, conditions and ranges use that handle's object. Their private admitted-read wrapper drops the selected body before its worker permit on validation failure. Streaming then moves the same permit into the existing actual-producer-completion/last-frame-credit latch, with64KiB×2default frames and final-frame terminal validation. A one-view native profile selects copy mode upfront.
+
+Native snapshot consistency is supplied by the backend hook. A generic fallback retains its previous backend semantics. The file adapter keeps existing inode/version checks and conflicts on mutation instead of returning mixed data. Cloning/publication/verified-frame capabilities retain their original receiver identity. This milestone adds no remote executor, replication/epoch protocol or NFS state migration.

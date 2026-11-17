@@ -174,7 +174,7 @@ async fn serve(
             catalog: catalog.clone(),
             inner: routes,
         });
-        Some(guarded)
+        Some(backend::local_owner(guarded))
     } else {
         None
     };
@@ -303,7 +303,7 @@ async fn serve(
     let mut registry_gateway = if let Some(config) = &settings.registry {
         let authorization = Arc::new(backend::registry::Identity::new(authority.clone(), config)?);
         Some(::registry::Gateway::new(
-            pool.protocol_objects("registry")?,
+            backend::local_owner(pool.protocol_objects("registry")?),
             pool.protocol_records("registry")?,
             config.build(&pool),
             authorization,

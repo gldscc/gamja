@@ -9,7 +9,32 @@ use model::*;
 
 use crate::{MetadataStore, error::*, format::*};
 
+impl MetadataStore {
+    /// Return the same single admitted owner view after decoding the current namespace row.
+    pub fn describe_at(
+        &self,
+        snapshot: kv::Snapshot,
+        dataset: DatasetId,
+        key: &str,
+    ) -> Result<(CommittedObject, Vec<u8>, kv::Snapshot)> {
+        let encoded = object_key(dataset, key)?;
+        let tx = self.database.begin_read_at(snapshot)?;
+        let (object, metadata) = {
+            let table = tx.open_table(OBJECTS)?;
+            let value = table.get(encoded.as_slice())?.ok_or(Error::NotFound)?;
+            decode_description(value.value(), dataset, key)?
+        };
+        Ok((object, metadata, tx.into_snapshot()?))
+    }
+}
 impl NamespacePort for MetadataStore {
+    fn describe_object(&self, dataset: DatasetId, key: &str) -> Result<(CommittedObject, Vec<u8>)> {
+        let encoded = object_key(dataset, key)?;
+        let tx = self.database.begin_read()?;
+        let table = tx.open_table(OBJECTS)?;
+        let value = table.get(encoded.as_slice())?.ok_or(Error::NotFound)?;
+        decode_description(value.value(), dataset, key)
+    }
     fn publication_metadata(&self) -> Option<&dyn contracts::NamespacePublication> {
         Some(self)
     }

@@ -553,3 +553,48 @@ fn abort_outbox_and_required_feature_survive_reopen_and_reject_corruption() -> R
     );
     Ok(())
 }
+
+#[test]
+fn describe_uses_the_current_namespace_record_for_identity_and_attributes_without_history_lookup()
+-> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = std::sync::Arc::new(MetadataStore::create(
+        directory.path().join("describe"),
+        CACHE,
+    )?);
+    let upload = request(7, 42, "source", 0);
+    store.begin_upload(&upload)?;
+    store.commit_object(
+        &upload,
+        &receipt(&upload, b"body"),
+        ObjectCondition::Missing,
+        b"selected attrs",
+    )?;
+    store.rename_object(DatasetId(7), "source", "renamed")?;
+    let expected = store.head(DatasetId(7), "renamed")?;
+    let tx = store.database.begin_write()?;
+    tx.open_table(OPERATIONS)?
+        .remove(operation_key(DatasetId(7), OperationId(42)).as_slice())?;
+    tx.commit()?;
+    assert!(matches!(
+        store.object_metadata(DatasetId(7), OperationId(42)),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(
+        store.describe_object(DatasetId(7), "renamed")?,
+        (expected, b"selected attrs".to_vec())
+    );
+    let tx = store.database.begin_write()?;
+    let key = object_key(DatasetId(7), "renamed")?;
+    let mut table = tx.open_table(OBJECTS)?;
+    let mut record = OperationRecord::decode(table.get(key.as_slice())?.unwrap().value())?;
+    record.request.key = "wrong namespace identity".into();
+    table.insert(key.as_slice(), record.encode().as_slice())?;
+    drop(table);
+    tx.commit()?;
+    assert!(matches!(
+        store.describe_object(DatasetId(7), "renamed"),
+        Err(Error::Corruption(_))
+    ));
+    Ok(())
+}

@@ -1,0 +1,37 @@
+{
+  "ok": true,
+  "archive": "2026-11-17-m1-raw.tar.gz",
+  "archive_SHA256": "108c151859e84bdcb284c043e49d8f2e7dbe1f5dc0653b3635ee6477c843b1f7",
+  "archive_bytes": 134834716,
+  "all_member_SHA256_verified": 4285,
+  "compiled_Rust_Cargo_files_equal_current_workspace": 530,
+  "final_document_files_equal_current_workspace": 14,
+  "new_M1_document_present": true,
+  "safe_regular_paths_and_no_duplicates": true,
+  "cleanup_live": {
+    "ok": true,
+    "profiles": {
+      "channel-events": "Running",
+      "gamja": "Stopped",
+      "owlet": "Stopped"
+    },
+    "default_docker_context": "default",
+    "private_runtime_absent": true,
+    "temporary_Cargo_target_absent": true,
+    "shared_workspace_target_inode_preserved": 19022461,
+    "task_Python_helpers_remaining": 0,
+    "Docker_project_zero_counts_verified_by_prestop_cleanup_record": true,
+    "Docker_poststop_requery": "not attempted; daemon intentionally stopped",
+    "wall_ns": 1794928017513550000
+  },
+  "report_storage": {
+    "ok": true,
+    "tracked_JSON_bytes_before": 13917367,
+    "tracked_JSON_bytes_after": 570729,
+    "full_original_pooled_and_run_windows_equal_archived_m1_analysis": true,
+    "raw_windows_retained_in_verified_archive": true,
+    "all_36_pooled_metrics_and_144_cell_costs_preserved": true,
+    "CSV_p99_rechecked": true,
+    "tracked_JSON_SHA256": "a226e5093ceb203586485832adfa868e9b0c869e48c3b727c8692fe8189379cd"
+  }
+}

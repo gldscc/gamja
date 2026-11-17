@@ -50,10 +50,7 @@ where
             .map(|_| self as &dyn ObjectPublication)
     }
     fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
-        let object = self.head(dataset, key)?;
-        let metadata = self
-            .metadata
-            .object_metadata(dataset, object.receipt.operation_id)?;
+        let (object, metadata) = self.metadata.describe_object(dataset, key)?;
         ObjectInfo::from_blob(object, metadata)
     }
     fn put_object(

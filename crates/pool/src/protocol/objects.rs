@@ -17,6 +17,12 @@ fn user(dataset: DatasetId) -> Result<()> {
     }
 }
 impl ObjectService for UserObjects {
+    fn open_read(&self, d: DatasetId, k: &str) -> Option<Result<contracts::shard::ReadReply>> {
+        if let Err(error) = user(d) {
+            return Some(Err(error));
+        }
+        self.0.open_read(d, k)
+    }
     fn verified_frames(
         &self,
         object: &ObjectInfo,
@@ -166,6 +172,25 @@ impl ScopedObjects {
     }
 }
 impl ObjectService for ScopedObjects {
+    fn open_read(&self, d: DatasetId, k: &str) -> Option<Result<contracts::shard::ReadReply>> {
+        if let Err(error) = self.dataset(d) {
+            return Some(Err(error));
+        }
+        let key = match self.key(k) {
+            Ok(key) => key,
+            Err(error) => return Some(Err(error)),
+        };
+        self.inner.open_read(d, &key).map(|result| {
+            result.and_then(|mut reply| {
+                if !reply.object.key.starts_with(&self.prefix) {
+                    return Err(Error::Corruption("protocol object escaped its role".into()));
+                }
+                // Keep the charged key allocation and metadata ownership; strip only our ASCII prefix.
+                reply.object.key.drain(..self.prefix.len());
+                Ok(reply)
+            })
+        })
+    }
     fn verified_frames(
         &self,
         object: &ObjectInfo,

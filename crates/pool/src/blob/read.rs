@@ -8,6 +8,7 @@ use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
 use std::io::Write;
 use volume::{Export, Snapshot, budget::MemoryLease};
 mod owned;
+mod session;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NativeFrameStats {
@@ -237,8 +238,19 @@ impl NativeBlob {
             .filter(|end| *end <= receipt.logical_bytes)
             .ok_or(Error::InvalidArgument("invalid native Blob range"))?;
         let memory = self.inner.store.reserve_memory(READ_BYTES)?;
-        let mut cursor = self.manifest_from(receipt, offset)?;
-        if length == 0 {
+        let cursor = self.manifest_from(receipt, offset)?;
+        self.frames_cursor(cursor, offset, end, memory, sink)
+    }
+    fn frames_cursor(
+        &self,
+        mut cursor: ManifestCursor,
+        offset: u64,
+        end: u64,
+        memory: MemoryLease,
+        sink: &mut dyn contracts::frames::FrameSink,
+    ) -> Result<()> {
+        let receipt = cursor.receipt.clone();
+        if offset == end {
             return Ok(());
         }
         if sink.frame_bytes() == 0 {
@@ -361,6 +373,21 @@ impl NativeBlob {
         let active = self.enter()?;
         let memory = self.inner.store.reserve_memory(4096)?;
         let snapshot = self.inner.store.snapshot()?;
+        self.manifest_at(snapshot, receipt, offset, active, memory)
+    }
+    fn manifest_at(
+        &self,
+        snapshot: Snapshot,
+        receipt: &PreparedReceipt,
+        offset: u64,
+        active: Active,
+        memory: MemoryLease,
+    ) -> Result<ManifestCursor> {
+        if !snapshot.belongs_to(self.store()) {
+            return Err(Error::InvalidArgument(
+                "Blob snapshot belongs to another native owner",
+            ));
+        }
         let stage = stage(&snapshot, receipt.dataset_id, receipt.operation_id)?;
         if stage.receipt(receipt.dataset_id, receipt.operation_id)? != *receipt {
             return Err(format::corrupt("receipt differs from native stage"));
@@ -415,9 +442,20 @@ impl NativeBlob {
             .checked_add(length)
             .filter(|end| *end <= receipt.logical_bytes)
             .ok_or(Error::InvalidArgument("invalid native Blob range"))?;
-        let _memory = self.inner.store.reserve_memory(READ_BYTES)?;
-        let mut cursor = self.manifest_from(receipt, offset)?;
-        if length == 0 {
+        let memory = self.inner.store.reserve_memory(READ_BYTES)?;
+        let cursor = self.manifest_from(receipt, offset)?;
+        self.copy_cursor(cursor, offset, end, memory, output)
+    }
+    fn copy_cursor(
+        &self,
+        mut cursor: ManifestCursor,
+        offset: u64,
+        end: u64,
+        _memory: MemoryLease,
+        output: &mut dyn Write,
+    ) -> Result<()> {
+        let receipt = cursor.receipt.clone();
+        if offset == end {
             return Ok(());
         }
         let whole = offset == 0 && end == receipt.logical_bytes;

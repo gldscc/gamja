@@ -263,6 +263,13 @@ pub(crate) async fn handle(
                 }
             }
             let key = record.key.clone();
+            if !head {
+                let opened = gateway.open_object(key).await?;
+                if opened.read.object.size != record.size {
+                    return Err(Error::new(500, "UNKNOWN", "manifest size mismatch"));
+                }
+                return gateway.owned_object_reply(opened, record.media, record.digest, None);
+            }
             let object = gateway
                 .work(move |state| {
                     state

@@ -51,3 +51,30 @@ pub(crate) fn decode_object(
     }
     record.committed_object()
 }
+
+pub(crate) fn decode_description(
+    bytes: &[u8],
+    dataset: DatasetId,
+    key: &str,
+) -> Result<(CommittedObject, Vec<u8>)> {
+    let record = OperationRecord::decode(bytes)?;
+    if record.request.dataset_id != dataset || record.request.key != key {
+        return Err(corrupt("namespace key and record identity differ"));
+    }
+    let Outcome::Committed {
+        generation,
+        receipt,
+    } = record.outcome
+    else {
+        return Err(corrupt("namespace refers to an uncommitted operation"));
+    };
+    Ok((
+        CommittedObject {
+            dataset_id: dataset,
+            key: record.request.key,
+            generation,
+            receipt,
+        },
+        record.application_metadata,
+    ))
+}

@@ -22,7 +22,17 @@ impl Routes {
         self.ordinary.as_ref()
     }
 }
+pub(crate) fn local_owner(objects: Arc<dyn ObjectService>) -> Arc<dyn ObjectService> {
+    Arc::new(node::LocalObjects::new(Arc::new(node::Owner::new(objects))))
+}
 impl ObjectService for Routes {
+    fn open_read(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+    ) -> Option<Result<contracts::shard::ReadReply>> {
+        self.route(dataset).open_read(dataset, key)
+    }
     fn verified_frames(
         &self,
         _object: &ObjectInfo,

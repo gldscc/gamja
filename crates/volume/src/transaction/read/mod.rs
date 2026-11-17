@@ -39,6 +39,10 @@ impl Store {
 }
 
 impl Snapshot {
+    /// An admitted view belongs to one owner instance, even when another opens the same Group ID.
+    pub fn belongs_to(&self, store: &Store) -> bool {
+        Arc::ptr_eq(&self.inner, &store.inner)
+    }
     pub fn space_stats(&self) -> Result<crate::device::SpaceStats> {
         self.reader.space_stats()
     }

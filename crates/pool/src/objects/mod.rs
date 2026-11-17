@@ -104,6 +104,34 @@ impl SmallObjects {
     }
 }
 impl ObjectService for SmallObjects {
+    fn open_read(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+    ) -> Option<Result<contracts::shard::ReadReply>> {
+        Some((|| {
+            // Reserve bounded namespace decoding/head ownership before its allocations.
+            let mut memory = self
+                .blob
+                .store()
+                .reserve_memory(MAX_APPLICATION_METADATA_BYTES + 4 * 4096)?;
+            let snapshot = self.blob.store().snapshot()?;
+            let (object, metadata, snapshot) = self.metadata.describe_at(snapshot, dataset, key)?;
+            let object = ObjectInfo::from_blob(object, metadata)?;
+            let retained = object.key.capacity()
+                + object.application_metadata.capacity()
+                + std::mem::size_of::<ObjectInfo>()
+                + 1024;
+            memory.resize(retained)?;
+            let ObjectReference::Blob(receipt) = &object.reference else {
+                return Err(Error::Corruption(
+                    "native namespace is not Blob data".into(),
+                ));
+            };
+            let body = self.blob.pinned_body(snapshot, receipt.clone(), memory)?;
+            Ok(contracts::shard::ReadReply { object, body })
+        })())
+    }
     fn verified_frames(
         &self,
         object: &ObjectInfo,

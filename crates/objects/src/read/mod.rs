@@ -5,6 +5,7 @@ use filesystem::FileSystem;
 use model::{Error, FileReference, ObjectInfo, ObjectReference, Result};
 
 use crate::{FileObjects, map_error};
+mod session;
 
 struct OpenInode<'a, M: NamespacePort, B: BlobPort> {
     filesystem: &'a FileSystem<M, B>,

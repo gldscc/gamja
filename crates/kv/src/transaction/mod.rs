@@ -57,6 +57,25 @@ impl Database {
             })),
         })
     }
+    /// Consume one already-admitted view from this exact native owner, without cloning its permit.
+    pub fn begin_read_at(&self, snapshot: volume::Snapshot) -> Result<ReadTransaction> {
+        let Backend::Raw { store, namespace } = &self.inner else {
+            return Err(Error::InvalidArgument(
+                "snapshot reads require a native database",
+            ));
+        };
+        if !snapshot.belongs_to(store) {
+            return Err(Error::InvalidArgument(
+                "snapshot belongs to another native owner",
+            ));
+        }
+        Ok(ReadTransaction {
+            inner: ReadBackend::Raw(Arc::new(ReadContext {
+                snapshot,
+                namespace: namespace.clone(),
+            })),
+        })
+    }
     pub fn begin_read(&self) -> Result<ReadTransaction> {
         let inner = match &self.inner {
             Backend::File(database) => {
@@ -87,6 +106,17 @@ impl Database {
     }
 }
 impl ReadTransaction {
+    /// All typed tables/ranges must drop before returning the one owned view to a body reader.
+    pub fn into_snapshot(self) -> Result<volume::Snapshot> {
+        match self.inner {
+            ReadBackend::Raw(context) => Arc::try_unwrap(context)
+                .map(|context| context.snapshot)
+                .map_err(|_| Error::Conflict("typed read guards still retain the snapshot".into())),
+            ReadBackend::File(_) => {
+                Err(Error::InvalidArgument("file reads have no native snapshot"))
+            }
+        }
+    }
     pub fn open_table<K: Key + 'static, V: Value + 'static>(
         &self,
         definition: TableDefinition<'_, K, V>,

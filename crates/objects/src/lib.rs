@@ -84,9 +84,16 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
     }
 }
 
-impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> ObjectService
+impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'static> ObjectService
     for FileObjects<M, B>
 {
+    fn open_read(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+    ) -> Option<Result<contracts::shard::ReadReply>> {
+        Some(self.read_plan(dataset, key))
+    }
     fn verified_frames(
         &self,
         object: &ObjectInfo,

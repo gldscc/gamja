@@ -240,3 +240,40 @@ fn supplied_snapshot_factory_keeps_old_rows_after_ordinary_admission_closes() {
             .is_err()
     );
 }
+
+#[test]
+fn consumed_snapshot_keeps_one_view_and_rejects_other_owner_even_with_same_group_identity() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("source.img");
+    let (db, store) = raw(&path);
+    let tx = db.begin_write().unwrap();
+    tx.open_table(TABLE).unwrap().insert("key", 1).unwrap();
+    tx.commit().unwrap();
+    let snapshot = store.snapshot().unwrap();
+    let generation = snapshot.generation();
+    let read = db.begin_read_at(snapshot).unwrap();
+    assert_eq!(store.activity().read_views, 1);
+    let table = read.open_table(TABLE).unwrap();
+    assert_eq!(table.get("key").unwrap().unwrap().value(), 1);
+    assert!(matches!(read.into_snapshot(), Err(Error::Conflict(_))));
+    assert_eq!(store.activity().read_views, 1);
+    drop(table);
+    assert_eq!(store.activity().read_views, 0);
+    let read = db.begin_read_at(store.snapshot().unwrap()).unwrap();
+    let snapshot = read.into_snapshot().unwrap();
+    assert_eq!(snapshot.generation(), generation);
+    assert_eq!(store.activity().read_views, 1);
+    drop(snapshot);
+    let clone = directory.path().join("same-uuid.img");
+    std::fs::copy(&path, &clone).unwrap();
+    let other = Store::new(Group::open(&[clone]).unwrap(), Limits::default()).unwrap();
+    assert_eq!(store.id(), other.id());
+    let foreign = other.snapshot().unwrap();
+    assert!(!foreign.belongs_to(&store));
+    assert!(matches!(
+        db.begin_read_at(foreign),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(other.activity().read_views, 0);
+    assert_eq!(store.activity().read_views, 0);
+}

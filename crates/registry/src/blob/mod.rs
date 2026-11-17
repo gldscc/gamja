@@ -4,6 +4,7 @@ use crate::{
 };
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
+mod read;
 pub(crate) fn channel(
     state: &crate::server::State,
     length: u64,
@@ -28,19 +29,7 @@ impl Gateway {
         range: Option<(u64, u64)>,
     ) -> Result<Reply> {
         let (offset, length) = range.unwrap_or((0, object.size));
-        let total = object.size;
-        let mut response = wire::empty(if range.is_some() { 206 } else { 200 });
-        wire::header(&mut response, "content-type", &media);
-        wire::header(&mut response, "docker-content-digest", &digest);
-        wire::header(&mut response, "content-length", &length.to_string());
-        wire::header(&mut response, "accept-ranges", "bytes");
-        if range.is_some() {
-            wire::header(
-                &mut response,
-                "content-range",
-                &format!("bytes {}-{}/{}", offset, offset + length - 1, total),
-            );
-        }
+        let mut response = response_headers(object.size, &media, &digest, range);
         if !head && length > 0 {
             let permit = self
                 .state
@@ -103,6 +92,30 @@ impl Gateway {
         method: http::Method,
         headers: http::HeaderMap,
     ) -> Result<Reply> {
+        if method == http::Method::GET {
+            let opened = self
+                .open_object(wire::blob_key(&repo, &digest))
+                .await
+                .map_err(|error| {
+                    if error.status == 404 {
+                        Error::missing_blob()
+                    } else {
+                        error
+                    }
+                })?;
+            let range = wire::range(headers.get("range"), opened.read.object.size).map_err(
+                |mut error| {
+                    error.range = Some(format!("bytes */{}", opened.read.object.size));
+                    error
+                },
+            )?;
+            return self.owned_object_reply(
+                opened,
+                "application/octet-stream".into(),
+                digest,
+                range,
+            );
+        }
         let key = wire::blob_key(&repo, &digest);
         let object = self
             .work(move |state| {
@@ -155,4 +168,21 @@ impl Gateway {
         )
         .await
     }
+}
+
+fn response_headers(total: u64, media: &str, digest: &str, range: Option<(u64, u64)>) -> Reply {
+    let (offset, length) = range.unwrap_or((0, total));
+    let mut response = wire::empty(if range.is_some() { 206 } else { 200 });
+    wire::header(&mut response, "content-type", media);
+    wire::header(&mut response, "docker-content-digest", digest);
+    wire::header(&mut response, "content-length", &length.to_string());
+    wire::header(&mut response, "accept-ranges", "bytes");
+    if range.is_some() {
+        wire::header(
+            &mut response,
+            "content-range",
+            &format!("bytes {}-{}/{}", offset, offset + length - 1, total),
+        );
+    }
+    response
 }

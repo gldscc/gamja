@@ -21,3 +21,11 @@ Write transactions can keep several different typed tables open. One `RefCell<vo
 Read guards on the reference backend retain real redb guards. Native guards retain `volume::Value` or `Arc<volume::Scan>`, keeping the returned data's budget leases alive. Range cursors and bound keys use charged owned buffers. Iteration fetches a single bounded row at a time; reverse iteration seeks with `scan_reverse`, and mixed front/back iteration observes exact inclusive/exclusive bounds without a whole-table materialization. Explicit caller copies of returned values are outside the storage budget, as are unrelated allocations by embedding applications.
 
 Only actual useful redb types are reexported; facade read methods are inherent. No placeholder compatibility traits are used. This is a migration facade, not a complete reimplementation of redb's API, multimap/savepoint support or custom native value codecs.
+
+`begin_read_at(snapshot)` consumes an existing view from this exact native Store
+instance. Equal Group UUIDs from independently opened/copied images do not prove
+ownership. After all typed tables/ranges drop, `ReadTransaction::into_snapshot()`
+returns that same view without another read admission; retaining a table/range
+makes extraction fail explicitly. Reference transactions reject these native-only
+operations. The existing static `read_from_snapshot` factory remains the trusted
+maintenance visitor entry point for a supplied source view.

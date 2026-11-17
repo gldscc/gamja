@@ -798,6 +798,7 @@ dependencies = [
  "model",
  "nfs",
  "nfs-v4",
+ "node",
  "objects",
  "onc-rpc-client",
  "onc-xdr",
@@ -1470,6 +1471,17 @@ dependencies = [
  "onc-rpc-client",
  "onc-xdr",
  "tracing",
+]
+
+[[package]]
+name = "node"
+version = "0.1.0"
+dependencies = [
+ "contracts",
+ "model",
+ "pool",
+ "tempfile",
+ "volume",
 ]
 
 [[package]]

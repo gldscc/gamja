@@ -18,7 +18,7 @@ pub(crate) async fn get(
     {
         return Err(s3s::s3_error!(NotImplemented));
     }
-    let (object, meta) = gateway.head_with_meta(dataset, req.input.key).await?;
+    let (opened, meta) = gateway.open_with_meta(dataset, req.input.key).await?;
     let etag = ETag::Strong(meta.etag);
     if req
         .input
@@ -36,7 +36,7 @@ pub(crate) async fn get(
     {
         return Err(s3s::s3_error!(NotModified));
     }
-    let full = object.size;
+    let full = opened.read.object.size;
     let range = match req.input.range {
         Some(range) => range
             .check(full)
@@ -44,16 +44,15 @@ pub(crate) async fn get(
         None => 0..full,
     };
     let length = range.end - range.start;
-    let body = gateway.stream_object(object, range.start, length).await?;
+    let content_encoding =
+        super::encoding::normalize(req.input.response_content_encoding.as_deref(), false)?
+            .or(meta.content_encoding);
+    let body = gateway.stream_read_body(opened, range.start, length)?;
     let mut response = S3Response::new(GetObjectOutput {
         body: Some(body),
         content_length: Some(length as i64),
         content_type: Some(req.input.response_content_type.unwrap_or(meta.content_type)),
-        content_encoding: super::encoding::normalize(
-            req.input.response_content_encoding.as_deref(),
-            false,
-        )?
-        .or(meta.content_encoding),
+        content_encoding,
         metadata: Some(meta.metadata),
         e_tag: Some(etag),
         last_modified: Some(timestamp(meta.modified)),

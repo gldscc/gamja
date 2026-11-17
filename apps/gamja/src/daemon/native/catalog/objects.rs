@@ -10,6 +10,30 @@ pub(crate) struct Objects {
     pub catalog: Arc<Catalog>,
     pub inner: Arc<dyn ObjectService>,
 }
+struct AdmittedRead {
+    body: Box<dyn contracts::shard::ReadBody>,
+    _lease: Box<dyn Send + Sync>,
+}
+impl contracts::shard::ReadBody for AdmittedRead {
+    fn copy(self: Box<Self>, offset: u64, length: u64, output: &mut dyn Write) -> Result<()> {
+        let Self { body, _lease } = *self;
+        let _lease = _lease;
+        body.copy(offset, length, output)
+    }
+    fn supports_frames(&self) -> bool {
+        self.body.supports_frames()
+    }
+    fn frames(
+        self: Box<Self>,
+        offset: u64,
+        length: u64,
+        sink: &mut dyn contracts::frames::FrameSink,
+    ) -> Result<()> {
+        let Self { body, _lease } = *self;
+        let _lease = _lease;
+        body.frames(offset, length, sink)
+    }
+}
 impl Objects {
     fn route(&self, dataset: DatasetId) -> Result<Arc<dyn ObjectService>> {
         if let Some(c) = self
@@ -36,6 +60,29 @@ impl Objects {
     }
 }
 impl ObjectService for Objects {
+    fn open_read(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+    ) -> Option<Result<contracts::shard::ReadReply>> {
+        Some((|| {
+            let lease = self.catalog.enter(dataset)?;
+            let service = self.route(dataset)?;
+            let mut read = contracts::shard::open_local(
+                &service,
+                contracts::shard::ReadRequest {
+                    dataset,
+                    key,
+                    expected_version: None,
+                },
+            )?;
+            read.body = Box::new(AdmittedRead {
+                body: read.body,
+                _lease: lease,
+            });
+            Ok(read)
+        })())
+    }
     fn verified_frames(
         &self,
         _object: &ObjectInfo,

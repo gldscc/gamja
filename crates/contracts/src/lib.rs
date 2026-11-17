@@ -6,6 +6,7 @@ pub mod containers;
 pub mod frames;
 mod local;
 pub mod registry;
+pub mod shard;
 pub mod state;
 pub mod uploads;
 pub use state::{StateCondition, StateMutation, StatePage, StateStore};
@@ -27,6 +28,13 @@ pub trait OperationAllocator: Send + Sync {
 /// Client-facing storage operations, independent of S3/NFS and concrete service implementations.
 /// Input and output are streamed on bounded blocking workers by network adapters.
 pub trait ObjectService: Send + Sync {
+    fn open_read(&self, _dataset: DatasetId, _key: &str) -> Option<Result<shard::ReadReply>> {
+        None
+    }
+    fn shard(&self) -> Option<&dyn shard::ShardService> {
+        None
+    }
+
     /// Optional owned verified-byte path. Absence is an upfront capability decision only.
     fn verified_frames(&self, _object: &ObjectInfo) -> Option<&dyn frames::VerifiedFrameSource> {
         None
@@ -111,6 +119,12 @@ pub trait NamespacePublication: Send + Sync {
 }
 
 pub trait NamespacePort: MetadataPort {
+    /// Latest namespace object and application attributes. Native backends may fuse the row read.
+    fn describe_object(&self, dataset: DatasetId, key: &str) -> Result<(CommittedObject, Vec<u8>)> {
+        let object = self.head(dataset, key)?;
+        let metadata = self.object_metadata(dataset, object.receipt.operation_id)?;
+        Ok((object, metadata))
+    }
     fn publication_metadata(&self) -> Option<&dyn NamespacePublication> {
         None
     }

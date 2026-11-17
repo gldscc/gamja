@@ -1,6 +1,6 @@
 # 멀티노드 코드베이스와 구현 순서
 
-상태: **예정 경계, 미구현**. [배치·정합성·비용 설계](multinode-architecture.md)가 기준이다. 이 문서의 폴더는 구현 시 만드는 위치이며 빈 crate·daemon·설정 스켈레톤을 지금 추가하지 않는다. `offset` 명명 검토와 실제 실행 파일/환경변수 이름 변경도 분리한다.
+상태: **M1 로컬 owner/read 계약 구현, 나머지 분산 경계 미구현**. [배치·정합성·비용 설계](multinode-architecture.md)가 기준이며 [M1 실제 범위](m1-local-owner.md)를 구분한다. 아래의 나머지 폴더는 구현 시 만드는 위치이고 빈 crate·daemon·설정 스켈레톤은 추가하지 않는다. `offset` 명명 검토와 실제 실행 파일/환경변수 이름 변경도 분리한다.
 
 ## 1. 의존성과 프로세스
 
@@ -118,6 +118,8 @@ encoded frame에는 codec/형식·logical/encoded 길이·content identity·chec
 R1의 `ReadEpoch`는 base와 exact delta를 같은 committed index로 보여 줘야 한다. client read, NFS replay, outbox, GC, node snapshot/backfill이 모두 그 view를 사용한다. checkpoint가 됐다는 이유로 live payload/retained outcome을 log와 함께 지우지 않는다.
 
 NFS state는 단순 `ObjectService`가 아니다. lease·replay·locks·permission과 file mutation을 분리 RPC로 만들지 않는다. filesystem executor와 protocol-state authority를 연결하는 typed command가 필요하다. first-error/seqid/grace/reclaim과 실제 blocking worker 종료를 기존 시험으로 보존한다.
+
+후속 블록스토리지도 `ObjectService`에 억지로 맞추지 않는다. 실제 구현 시 `contracts`의 volume/extent 명령과 `node/execute`의 block executor를 추가하고, 외부 블록 프로토콜 adapter는 그 계약만 호출한다. 논리 Pool 정책·authority routing·replication·stream credit은 공통으로 재사용하며 `pool/volume`에 NFS XDR·블록 wire·CSI 코드를 넣지 않는다. 로컬에는 RPC adapter를 경유시키지 않는다. `Read/Write/Flush/Discard`, attachment generation/fencing, snapshot/clone과 정확한 GC를 함께 설계한 다음 별도 구현 gate를 둔다. M1은 현재 객체 명령/read capability만 구현하며 NFS state 이전이나 블록 API를 구현한 것으로 세지 않는다.
 
 ## 5. 구현 순서와 완료 gate
 

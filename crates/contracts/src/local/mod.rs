@@ -35,6 +35,9 @@ impl<T: MetadataPort + ?Sized> MetadataPort for Arc<T> {
     }
 }
 impl<T: NamespacePort + ?Sized> NamespacePort for Arc<T> {
+    fn describe_object(&self, d: DatasetId, k: &str) -> Result<(CommittedObject, Vec<u8>)> {
+        (**self).describe_object(d, k)
+    }
     fn publication_metadata(&self) -> Option<&dyn NamespacePublication> {
         (**self).publication_metadata()
     }

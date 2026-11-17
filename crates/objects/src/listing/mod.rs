@@ -12,7 +12,9 @@ struct Frame {
     path_len: usize,
 }
 
-impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B> {
+impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'static>
+    FileObjects<M, B>
+{
     pub(crate) fn list(
         &self,
         prefix: &str,

@@ -267,31 +267,73 @@ impl Write for MutatingWriter {
 
 #[test]
 fn a_concurrent_native_write_conflicts_instead_of_silently_mixing_versions() {
+    for owned in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = create(dir.path());
+        let objects = FileObjects::new(fs.clone()).unwrap();
+        let bytes = vec![7u8; 128 * 1024];
+        let object = objects
+            .put_object(
+                DATASET,
+                "file",
+                &mut bytes.as_slice(),
+                ObjectCondition::Any,
+                b"",
+            )
+            .unwrap();
+        let inode = fs.lookup(1, "file").unwrap();
+        let selected = owned.then(|| objects.open_read(DATASET, "file").unwrap().unwrap());
+        let mut output = MutatingWriter {
+            fs,
+            inode,
+            bytes: Vec::new(),
+            mutated: false,
+        };
+        let result = match selected {
+            Some(read) => read.body.copy(0, read.object.size, &mut output),
+            None => objects.get_range(&object, 0, object.size, &mut output),
+        };
+        assert!(matches!(result, Err(Error::Conflict(_))));
+        assert_eq!(output.bytes.len(), 64 * 1024);
+    }
+}
+
+#[test]
+fn owned_file_read_keeps_metadata_once_and_validates_range_before_output() {
     let dir = tempfile::tempdir().unwrap();
     let fs = create(dir.path());
     let objects = FileObjects::new(fs.clone()).unwrap();
-    let bytes = vec![7u8; 128 * 1024];
-    let object = objects
+    let data = vec![13u8; 128 * 1024];
+    let metadata = vec![17u8; 4096];
+    objects
         .put_object(
             DATASET,
             "file",
-            &mut bytes.as_slice(),
-            ObjectCondition::Any,
-            b"",
+            &mut data.as_slice(),
+            ObjectCondition::Missing,
+            &metadata,
         )
         .unwrap();
-    let inode = fs.lookup(1, "file").unwrap();
-    let mut output = MutatingWriter {
-        fs,
-        inode,
-        bytes: Vec::new(),
-        mutated: false,
-    };
+    let read = objects.open_read(DATASET, "file").unwrap().unwrap();
+    assert_eq!(read.object.application_metadata, metadata);
+    assert_eq!(read.object.size, data.len() as u64);
+    assert!(!read.body.supports_frames());
+    drop(objects);
+    let mut output = Vec::new();
+    read.body.copy(0, data.len() as u64, &mut output).unwrap();
+    assert_eq!(output, data);
+    let objects = FileObjects::new(fs).unwrap();
+    let read = objects.open_read(DATASET, "file").unwrap().unwrap();
+    output.clear();
     assert!(matches!(
-        objects.get_range(&object, 0, object.size, &mut output),
-        Err(Error::Conflict(_))
+        read.body.copy(u64::MAX, 1, &mut output),
+        Err(Error::InvalidArgument(_))
     ));
-    assert_eq!(output.bytes.len(), 64 * 1024);
+    assert!(output.is_empty());
+    assert!(matches!(
+        objects.open_read(DatasetId(999), "file").unwrap(),
+        Err(Error::NotFound)
+    ));
 }
 
 #[test]

@@ -17,6 +17,7 @@
 | `crates/contracts/` | 스트리밍 storage/namespace/object/state 계약 |
 | `crates/streaming/` | 동기 저장소 생산자와 HTTP·동기 소비자를 잇는 재사용 payload pool·소유권·예산 수명 |
 | `crates/storage/` | prepare·commit·결정 조회·통지/outbox 조율 |
+| `crates/node/` | M1 로컬 owner의 coarse read/execute와 ObjectService adapter; 네트워크·추가 scheduler 없음 |
 | `crates/metadata/` | Namespace·조건부 공개·작업 결정·publication ledger |
 | `crates/filesystem/` | inode·directory·sparse extent·파일 속성·복구 |
 | `crates/objects/` | S3식 ObjectService ↔ FileSystem 의미 변환 |
@@ -57,6 +58,8 @@
 나중에 게이트웨이 등을 별도 서비스로 옮길 때는 계약에 request identity·인증·버전·bounded stream·결과 불명확 상태를 보존해야 한다. native 내부의 DB transaction이나 AtomicBlockWriter를 RPC로 노출하지 않는다. 원격 구현은 prepare/결정/outbox를 사용한다. 서비스 분리를 위해 모든 로컬 요청에 직렬화·IPC를 강제하지 않는다.
 
 멀티노드 정상 경로는 기존 head/read·Metadata/Blob 메서드를 각각 RPC로 proxy하지 않는다. 같은 authority의 read·조건·본문, mutation·quota·replay를 owner 안에서 실행하는 새 capability를 두고, local adapter에서는 같은 함수를 직접 호출한다. replica apply는 primary가 선택한 논리 IDs를 적용하되 physical Address는 로컬에서 만든다. 현재 Pool의 SYSTEM_DATASET·role/counter는 authority scope로 격리해야 하며 Snapshot·EncodedBlob·동일-root hook을 portable command로 직렬화하지 않는다.
+
+[M1 로컬 구현](design/m1-local-owner.md)은 `contracts/shard`의 ReadReply/consume-once ReadBody·Command와 `node/{owner,objects}`를 연결한다. NativeSmallObjects는 metadata를 decode한 Snapshot을 본문에 이동하고 FileObjects는 기존 version-checked 읽기를 재사용한다. native Routes/Catalog는 capability와 admission을 전달한다. S3/Registry는 read 슬롯을 open 전에 확보하고 metadata 조건/range를 검증한 뒤 본문을 한 번 소비한다. NFS state의 원격 실행·replication·cluster identity는 아직 이 경로에 없다.
 
 ## 수명과 오류
 

@@ -140,7 +140,7 @@ fn run(args: &settings::Args) -> Result<Report> {
     let before_init_rss_bytes = memory::current();
     sampler.observe(before_init_rss_bytes);
     let initial = Instant::now();
-    Backend::initialize(&data, &args.settings)?;
+    memory::without_sampling(|| Backend::initialize(&data, &args.settings))?;
     let initialization_ns = nanos(initial);
     let after_init_rss_bytes = memory::current();
     sampler.observe(after_init_rss_bytes);
@@ -275,10 +275,12 @@ fn run(args: &settings::Args) -> Result<Report> {
     let native_after_workload = storage.native_counters()?;
     let disk = metrics::disk(&data)?;
     let inspection_ns = nanos(inspection);
-    drop(storage);
-    let reopening = Instant::now();
-    let storage = Backend::open(&data, &args.settings)?;
-    let populated_reopen_ns = nanos(reopening);
+    let (storage, populated_reopen_ns) = memory::without_sampling(|| -> Result<_> {
+        drop(storage);
+        let reopening = Instant::now();
+        let storage = Backend::open(&data, &args.settings)?;
+        Ok((storage, nanos(reopening)))
+    })?;
     let reopen_verification_ns = if let Some((iteration, group)) = last_success {
         let key = format!("bench/{iteration:08}");
         let mut verify =
@@ -317,7 +319,7 @@ fn run(args: &settings::Args) -> Result<Report> {
     let native_after_reopen = storage.native_counters()?;
     let after_reopen_rss_bytes = memory::current();
     sampler.observe(after_reopen_rss_bytes);
-    drop(storage);
+    memory::without_sampling(|| drop(storage));
     let after_close_rss_bytes = memory::current();
     sampler.observe(after_close_rss_bytes);
     let sampling = sampler.finish();

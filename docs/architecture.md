@@ -16,6 +16,8 @@
 
 멀티노드 `distributed` 배치는 [별도 아키텍처](design/multinode-architecture.md)와 [코드베이스 설계](design/multinode-codebase.md)로 구체화했다. OSD 역할의 node가 로컬 Pool을 소유하고, gateway는 coarse authority 요청으로 직접 primary에 접근한다. 첫 단계는 dataset/export/registry realm의 정합성 상태와 데이터를 함께 배치한다. quorum·read fence·replication log·membership/GC를 구현하기 전에는 에이전트 설치만으로 멀티노드가 된다고 표시하지 않는다. 이 설계로 현재 실행/저장 형식을 자동 변경하지 않는다.
 
+[M1 owner executor](design/m1-local-owner.md)는 로컬 직접 호출로 구현했다. 최신 metadata와 본문의 소유권을 한 ReadReply로 연결하고 native 읽기는 같은 Snapshot을 소비한다. 파일 읽기는 기존 버전 검사를 유지한다. read permit·Snapshot·frame lease의 수명을 분리해 취소·오류·drain에서 추가 view나 조기 재사용이 생기지 않게 한다. 새 RPC·worker·cache·저장 형식은 추가하지 않았다. [실제 부하 검증](../deploy/verification/2026-11-17-m1.md)은 기능·복구 통과와 일부 p99 회귀를 함께 기록한다. cluster 권한/복제를 구현한 것으로 간주하지 않는다.
+
 ```mermaid
 flowchart TD
   S3[S3 SigV4] --> Objects[ObjectService]

@@ -16,6 +16,7 @@ s3 = { path = "../../crates/s3" }
 nfs = { path = "../../crates/nfs" }
 objects = { path = "../../crates/objects" }
 pool = { path = "../../crates/pool" }
+node = { path = "../../crates/node" }
 volume = { path = "../../crates/volume" }
 auth = { path = "../../crates/auth" }
 registry = { path = "../../crates/registry" }

@@ -1,0 +1,17 @@
+[package]
+name = "node"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+contracts = { path = "../contracts" }
+model = { path = "../model" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dev-dependencies]
+pool = { path = "../pool" }
+volume = { path = "../volume" }
+tempfile = "3"

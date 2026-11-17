@@ -1,6 +1,6 @@
 # 멀티노드 저장 구조와 정상 경로 비용
 
-상태: **설계 채택안, 미구현**. 기준 코드는 `3ddf027`의 불변 Manifest 공유다. 현재 `embedded` 실행·디스크 형식·배포는 변경하지 않는다. 멀티노드를 원할 때 OSD 역할의 저장 데몬을 두는 것은 별도 `distributed` 배치이며, 기존 단일 노드에 외장 에이전트를 강제하지 않는다. `offset`은 제품/데몬 명칭 후보로만 취급하고 이 문서에서 실행 파일·crate를 일괄 변경하지 않는다.
+상태: **분산 구조는 설계 채택안이며 미구현, M1 로컬 경계는 구현·기능/복구 검증 완료이며 성능 회귀 gate는 남음**. 기준은 `3ddf027`의 불변 Manifest 공유와 `08541f1`의 설계다. [M1 실제 범위와 실측](m1-local-owner.md)을 구분하며 디스크 형식·배포는 변경하지 않는다. 멀티노드를 원할 때 OSD 역할의 저장 데몬을 두는 것은 별도 `distributed` 배치이며, 기존 단일 노드에 외장 에이전트를 강제하지 않는다. `offset`은 제품/데몬 명칭 후보로만 취급하고 이 문서에서 실행 파일·crate를 일괄 변경하지 않는다.
 
 목표는 **정상 데이터 요청의 control-plane RPC 0, gateway→primary 전달 최대1단계, 청크별 RPC 0, 같은 불변 구조·검증의 재사용, bounded RAM**이다. 최신 읽기의 quorum 확인과 쓰기의 복제·영속화는 비용에서 제외하지 않는다. 숫자는 비용 모델이며 성능 실측이 아니다. [코드베이스·구현 순서](multinode-codebase.md), [수치 모델](multinode-costs.json)을 함께 본다.
 
@@ -30,6 +30,20 @@ flowchart LR
 ```
 
 Gateway와 primary가 같은 프로세스이면 내부 호출한다. 원격 primary이면 gateway가 직접 연결한다. 중앙 데이터 router, 별도 metadata proxy, per-chunk RPC를 사이에 넣지 않는다. TLS는 목표 구성에서 gateway/node가 직접 종료해 별도 TLS proxy 홉을 없애되 암호화·소켓 버퍼 비용은 유지한다. 기존 Caddy 구성은 호환·검증용으로 남기며 사용한 측정에는 그 홉을 반드시 더한다.
+
+### 공통 Pool 경계와 후속 블록스토리지
+
+사용자에게 보이는 분산 Pool은 배치·복제·failure-domain 정책과 논리 저장 공간의 단위다. 현재 `crates/pool`의 로컬 device/root 소유자와 구별한다. 이름이 같다는 이유로 로컬 Pool handle을 원격 노드에 노출하거나 별도의 Pool router 서비스를 추가하지 않는다. 경로는 `프로토콜 → 논리 Pool/authority 선택 → 해당 owner 실행 → 로컬 Pool`이다. 이미 owner-qualified handle을 받았으면 노드 전체 순회나 요청마다 placement 재계산 없이 cached map으로 owner에 도달한다. 같은 프로세스는 직접 호출하고, 원격 owner만 coarse RPC로 호출한다.
+
+| 프런트엔드 | owner에게 전달할 의미 단위 | owner 안에 함께 둘 상태 |
+| --- | --- | --- |
+| S3 / Registry | 조건부 객체 읽기·게시·upload 명령 | namespace, Manifest, upload/결정/quota |
+| NFS | 검증된 compound 또는 기존 조건을 만족하는 write group | inode/directory, 권한, lease/lock/replay/grace |
+| 블록스토리지(후속) | volume-qualified `Read/Write/Flush/Discard` extent 명령 | 논리 extent map, volume generation, write ordering, flush/fencing 상태 |
+
+세 경로는 placement·복제·bounded streaming·encoded storage·snapshot/GC 수명을 공유할 수 있다. NFS와 블록을 S3 객체 API로 변환하거나 파일 쓰기마다 `HEAD→GET→PUT`을 거치게 하지 않는다. 블록의 작은 덮어쓰기는 bounded extent/delta에 기록하고 snapshot/재작성 때 불변 데이터로 합치는 방향을 검증한다. 매 4KiB 쓰기마다 큰 범위의 CDC·압축·전체 Manifest 재작성을 강제하지 않는다. 이때 extent metadata·조각화·배경 merge의 I/O/공간 비용도 계상한다.
+
+초기 블록 배치도 volume 하나를 한 authority에 둔다. 따라서 hot volume은 한 owner의 한계를 받는다. volume 내부 striping은 snapshot 일관성·cross-shard flush barrier·정확한 discard/GC를 포함한 별도 gate다. Flush/FUA의 durable ordering, attachment generation과 stale writer fencing을 보존하기 전에는 정상 동작이나 HA를 주장하지 않는다. discard는 snapshot/clone이 참조하는 바이트를 즉시 해제한다는 뜻이 아니다. 프로토콜·CSI 및 배포 방식은 아직 선정/구현하지 않았으며 M1에 새 블록 서비스나 원격 Pool 기능을 추가하지 않는다.
 
 ## 2. identity·배치·권한
 

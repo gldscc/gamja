@@ -4,6 +4,19 @@ use contracts::{BlobPort, NamespacePort};
 use std::io::Cursor;
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
+    /// Account a local read-plan owner against the native Store, without another cache/budget.
+    pub fn reserve_read_plan(&self, bytes: usize) -> Result<Option<Box<dyn Send>>> {
+        let Some(store) = self.database.raw_store() else {
+            return Ok(None);
+        };
+        let mut lease = store.reserve_memory(bytes)?;
+        let retained = bytes
+            .checked_add(std::mem::size_of_val(&lease))
+            .and_then(|n| n.checked_add(std::mem::size_of::<Box<dyn Send>>()))
+            .ok_or(Error::Resource)?;
+        lease.resize(retained)?;
+        Ok(Some(Box::new(lease)))
+    }
     pub(crate) fn block(&self, inode: u64, block: u64) -> Result<Option<PreparedReceipt>> {
         let tx = self.database.begin_read().map_err(backend)?;
         let table = tx.open_table(BLOCKS).map_err(backend)?;

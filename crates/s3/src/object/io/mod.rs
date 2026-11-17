@@ -9,47 +9,42 @@ use s3s::{
     dto::{ETag, ETagCondition, StreamingBlob},
 };
 use std::io::Write;
+pub(crate) struct OpenedRead {
+    pub(crate) read: contracts::shard::ReadReply,
+    permit: tokio::sync::OwnedSemaphorePermit,
+}
 impl Gateway {
-    pub(crate) async fn stream_object(
+    pub(crate) async fn open_with_meta(
         &self,
-        object: ObjectInfo,
+        dataset: DatasetId,
+        key: String,
+    ) -> S3Result<(OpenedRead, ObjectMeta)> {
+        let permit = self.acquire_worker(true).await?;
+        let storage = self.state.storage.clone();
+        tokio::task::spawn_blocking(move || {
+            let read = contracts::shard::read(
+                &storage,
+                contracts::shard::ReadRequest {
+                    dataset,
+                    key: &key,
+                    expected_version: None,
+                },
+            )
+            .map_err(storage_error)?;
+            let meta = read_meta(&read.object)?;
+            Ok((OpenedRead { read, permit }, meta))
+        })
+        .await
+        .map_err(|_| s3s::s3_error!(InternalError))?
+    }
+    pub(crate) fn stream_read_body(
+        &self,
+        opened: OpenedRead,
         offset: u64,
         length: u64,
     ) -> S3Result<StreamingBlob> {
-        let permit = self.acquire_worker(true).await?;
-        if self.state.storage.verified_frames(&object).is_some() {
-            let (mut writer, receiver) = streaming::frame_channel(
-                streaming::Config {
-                    buffer_bytes: self.state.config.stream_buffer_bytes,
-                    buffer_count: self.state.config.stream_buffer_count,
-                },
-                length,
-                self.state.config.memory_reserve.as_ref(),
-            )
-            .map_err(storage_error)?;
-            let producer = writer
-                .hold_until_last_frame(Box::new(permit))
-                .map_err(storage_error)?;
-            let storage = self.state.storage.clone();
-            tokio::task::spawn_blocking(move || {
-                let _producer = producer;
-                let mut writer = writer;
-                let result = storage
-                    .verified_frames(&object)
-                    .ok_or(model::Error::InvalidArgument("verified source unavailable"))
-                    .and_then(|source| {
-                        source.get_range_frames(&object, offset, length, &mut writer)
-                    });
-                writer.finish(
-                    result.map_err(|_| std::io::Error::other("verified Storage read failed")),
-                );
-            });
-            let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
-                receiver.recv().await.map(|item| (item, receiver))
-            });
-            return Ok(StreamingBlob::wrap(stream));
-        }
-        let (mut writer, receiver) = streaming::channel(
+        let frames = opened.read.body.supports_frames();
+        let (mut writer, receiver) = streaming::frame_channel(
             streaming::Config {
                 buffer_bytes: self.state.config.stream_buffer_bytes,
                 buffer_count: self.state.config.stream_buffer_count,
@@ -58,12 +53,24 @@ impl Gateway {
             self.state.config.memory_reserve.as_ref(),
         )
         .map_err(storage_error)?;
-        let storage = self.state.storage.clone();
+        let OpenedRead { read, permit } = opened;
+        let body = read.body;
+        let producer = writer
+            .hold_until_last_frame(Box::new(permit))
+            .map_err(storage_error)?;
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let result = storage.get_range(&object, offset, length, &mut writer);
-            writer.finish(result.map_err(|_| std::io::Error::other("Storage read failed")));
-            drop(storage);
+            let _producer = producer;
+            let mut writer = writer;
+            let result = if frames {
+                body.frames(offset, length, &mut writer)
+            } else {
+                body.copy(
+                    offset,
+                    length,
+                    &mut contracts::frames::CopyWriter(&mut writer),
+                )
+            };
+            writer.finish(result.map_err(|_| std::io::Error::other("owned Storage read failed")));
         });
         let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
             receiver.recv().await.map(|item| (item, receiver))
@@ -186,3 +193,6 @@ impl Write for LimitedWriter<'_> {
         self.inner.flush()
     }
 }
+
+#[cfg(test)]
+mod tests;

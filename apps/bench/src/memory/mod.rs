@@ -9,6 +9,16 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "macos")]
+static SAMPLE_PROCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A sampling child must exit before closing/reopening an exclusively locked local image.
+pub fn without_sampling<T>(operation: impl FnOnce() -> T) -> T {
+    #[cfg(target_os = "macos")]
+    let _sampling = SAMPLE_PROCESS.lock().unwrap_or_else(|p| p.into_inner());
+    operation()
+}
+
 #[cfg(target_os = "linux")]
 fn proc_value(field: &str) -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -29,6 +39,7 @@ pub fn current() -> Option<u64> {
     }
     #[cfg(target_os = "macos")]
     {
+        let _sampling = SAMPLE_PROCESS.lock().unwrap_or_else(|p| p.into_inner());
         let output = std::process::Command::new("ps")
             .args(["-o", "rss=", "-p", &std::process::id().to_string()])
             .output()

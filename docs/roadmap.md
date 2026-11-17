@@ -78,6 +78,8 @@ G0에서 작은 값의 header/참조 비용과 clone 절약분·기존 transacti
 
 구현 순서는 owner-local coarse executor → control map/join/identity → 3-replica R0 정합성 기준선 → gateway/NFS state 연결 → R1 Pack/log·exact delta/checkpoint → snapshot/backfill·membership·drain → dataset 내부 분할이다. r=3/q=2의 read fence·durable ACK와 실제 RPC/Ready/commit 통지를 모두 센다. 기존 COW에 WAL을 덧붙이는 R0는 이중 기록 비용이 있어 최종 효율 구조로 간주하지 않는다. R1의 단일 log sync는 새 형식·복구 증명을 통과해야 할 목표다.
 
+[M1 local owner](design/m1-local-owner.md)의 contracts/node executor·fused Native describe/pinned body·S3/Registry read 연결과 실제 native 조립을 구현했다. 기능·snapshot/view/admission/drop·기존 API 통합과 동일 한도의6종 C4/16/32 ABBA147456건·GC·강제 재기동 복구를 검증했다. idle RSS30MB 목표는 충족했지만 일부 p99 회귀가 남아 성능 gate는 통과하지 않았다. [실측 보고서](../deploy/verification/2026-11-17-m1.md)를 기준으로 판단한다. M1의 write는 기존 지속성·조건/ledger 경로에 위임하며 NFS는 기존 native backend를 그대로 사용한다. 원격 ShardService wire·principal/fencing·분산 state를 이미 구현했다고 표시하지 않는다.
+
 메모리·cache·worker를 shard/role 수만큼 복제하지 않는다. RequestId/outcome, 강한 최신 읽기, dataset dedup, 조건부 공개, rename/LIST, NFS locks/replay/grace, quota, shared Manifest/GC를 먼저 보존한다. 한 hot dataset을 모든 노드로 자동 분산한다거나 현재 idle30MB·p99가 멀티노드에서도 보장된다고 표시하지 않는다. prototype·R0·R1·local/remote gateway의 기능/실측 결과를 분리한 뒤 채택한다.
 
 ## 검증 완료 판단
