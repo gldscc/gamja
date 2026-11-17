@@ -1,0 +1,17 @@
+{
+  "adopted": true,
+  "retained_image_ref": "gamja:nfspipe-after",
+  "retained_manifest": "sha256:b831601e8dd468d1de395762fa210610029053ecce53a3ade1a80ed20c23191f",
+  "crash_case": "crash-pair.DATA",
+  "reason": "Removes proven redundant metadata work in existing single-TCP serial path. C32 raw p99 and IOPS improve in both adjacent AB windows; function, quotas and guest-cache-loss durability pass. C4 pooled p99 and C16 pooled p50 regressions are retained; this is not universal performance improvement.",
+  "worker_connection_group_memory_caps_increased": false,
+  "group_limit_unchanged": 4,
+  "new_workers_queues_or_persistent_cache": false,
+  "limitations": [
+    "single TCP and native writer remain serial",
+    "C4 pooled p99 +3.00ms",
+    "C16 pooled p50 +32.67ms and adjacent p99 mixed",
+    "large CPU speed variation by time window; no corrected latency",
+    "not physical host power-cut or all-scale RSS/SLO qualification"
+  ]
+}

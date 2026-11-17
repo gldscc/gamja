@@ -1,0 +1,21 @@
+[package]
+name = "filesystem"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+model = { path = "../model" }
+contracts = { path = "../contracts" }
+kv = { path="../kv" }
+getrandom = "0.4"
+blake3 = "1.8.7"
+
+[dev-dependencies]
+tempfile = "3"
+blob = { path = "../blob" }
+metadata = { path = "../metadata" }
+volume = { path = "../volume" }
+
+[lints.rust]
+unsafe_code = "forbid"

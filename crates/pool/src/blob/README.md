@@ -1,0 +1,61 @@
+# Native Blob engine
+
+`NativeBlob` stores chunks, locators, manifests and operation decisions inside the **same authoritative `volume::Store` root** as Metadata and the filesystem. It creates no data files, Pack directories or redb database. Physical payload is appended through `Transaction::append_bytes`; logical metadata is packed in the native COW B+Tree.
+
+## Ownership and format
+
+The reserved raw-key prefix is `b"\x80pool/blob/v1/"`, disjoint from the length-tagged KV table namespace. `initialize(Arc<Store>)` atomically creates or verifies the Blob schema; `open` only verifies an existing schema. Unknown schemas and records without a schema are rejected, not reformatted. The schema fixes the CDC and codec interpretation.
+
+| Record | Key suffix | Value |
+| --- | --- | --- |
+| Hash index | kind + DatasetId + full BLAKE3 | stable dataset-local u64 handle |
+| Locator | kind + DatasetId + u64 handle | version, codec, logical/stored lengths, digest, Address24 (66 bytes) |
+| Manifest block | kind + DatasetId + OperationId + logical start | up to 16 short handle/length pairs (at most 194 bytes) |
+| Stage | kind + DatasetId + OperationId | kind, epoch, byte/chunk progress, final digest |
+| Counters/schema | reserved bounded keys | monotonic counters and format |
+
+Handles are not reused after commit. Manifest blocks fit inline in a B+Tree leaf and avoid repeating a full digest or an entire Manifest key for every reference. Hash lookup is exact and dataset-scoped. On hash hits, existing decoded bytes are compared with the source before reuse; digest collisions or inconsistent locators cannot silently substitute different bytes.
+
+Raw locators are immutable in this implementation. Future relocation must update the authoritative locator and use the owner-provided root/read-view barrier. They refer to packed byte ranges, not 4 KiB-aligned data allocations. Only metadata/tree pages require page alignment.
+
+## Streaming preparation
+
+The BlobPort interface is unchanged. FastCDC uses 16/64/256 KiB min/target/max chunks and independent Zstd frames with raw fallback. A normal prepare reads, hashes and compresses **outside** the global writer. It commits at most 16 chunks and at most 1 MiB logical data per progress batch. Each batch preflights index state, appends every new encoded payload first, then writes locators/index/Manifest/stage metadata and commits one root.
+
+A concurrent insertion discovered during preflight is checked outside the writer, then the transaction is retried with a bounded verification-round count. Writer acquisition uses the Store's bounded waiter queue and a 2-second deadline. No client input or codec callback runs while the normal streaming writer is held.
+
+PENDING progress is durable. Reopening or retrying the operation verifies the exact committed prefix chunk by chunk and continues from that prefix; changed prefix/input is rejected. An uncommitted input suffix cannot be reconstructed or compared after a crash and is read again from the caller. PREPARED is published only after the entire stream digest and all manifest progress have committed. Prepared bytes are readable before the commit notification. COMMITTED and ABORTED are irreversible terminal decisions; duplicate notifications are idempotent. A transport timeout never expires or deletes pending/prepared data.
+
+All clones of one NativeBlob share four-operation admission and 64 operation stripes. Root epoch checks also prevent two independently opened instances from mixing concurrent progress for the same operation. The embedding owner should construct one instance and clone it. The Store's global memory budget still caps allocations across components; admitted work may receive ResourceExhausted under memory pressure and must retry with its original operation ID/input. Client input is not read if the operation cannot reserve its initial work.
+
+## Atomic filesystem/object writes
+
+`encode_small(dataset, bytes)` accepts at most 1 MiB and performs CDC, codec work and dedup verification before the writer is acquired. Its opaque `EncodedBlob` owns immutable encoded chunks and a Store memory lease. After codec/chunking workspace is freed, that lease is resized to actual retained payload/descriptors, so multiple 64 KiB filesystem patches do not each retain a full codec reservation.
+
+`prepare_encoded_in(&mut Transaction, &EncodedBlob)` creates a complete COMMITTED stage in the caller's **uncommitted** root. It does not start or commit a nested transaction. The receipt becomes externally valid only when the caller publishes its namespace/inode/extents and commits that same transaction. Rollback removes data and metadata together from the authoritative root.
+
+Prefer `prepare_many_encoded_in(tx, &[&EncodedBlob])` when publishing multiple blocks: up to 32 blobs, 2 MiB total logical bytes and 128 chunks. It appends all batch payload before any index COW pages, preventing per-compressed-chunk page padding. The transaction's configured operation/byte/appended-page limits still apply and may reject a large pathological batch. Cross-pool IDs are rejected before mutation. A dedup change since encoding returns Conflict before payload append; re-encode outside the writer and retry the complete atomic operation.
+
+Internal operation IDs use the reserved high-bit counter and check existing stage IDs before allocation. Explicit CLI IDs occupying the same range are skipped with a bounded collision search. A failed/uncommitted transaction may reuse its private tentative ID later; no valid external receipt existed for it.
+
+## Read path and memory
+
+A range seek uses reverse B+Tree lookup of the logical start, then streams Manifest blocks and resolves only overlapping handles. It does not load or scan the whole object. Each affected chunk's bounds, codec, decoded length and digest are checked. Full-object reads additionally verify the final stream hash and Manifest terminal chunk count. Corruption in an unrelated chunk does not force a small range to decode that chunk.
+
+There is no all-hash map, all-handle map, all-Manifest vector, global Bloom filter or segment bitmap in this module. A streaming batch has at most 16 entries; atomic plans have at most 128 chunk entries; Manifest blocks have at most 16 entries; stage result pages have at most 128 records. Node/cache/state size does not increase with total stored chunk count.
+
+Each stream reserves 2 MiB for its chunk/batch/verification buffers. An additional conservative 4 MiB lease is acquired only when the first new chunk actually requires a Zstd context, and stays attached to that context until it is dropped. Slow empty inputs and fully deduplicated uploads do not reserve or construct an unused compression context. Read/decode work reserves 2 MiB. Metadata/tree/cache/result ownership is separately charged by Store. EncodedBlob and StagePage keep their leases attached to private owned buffers; StagePage exposes data only through immutable Deref. Inspection counters track requested memory, not all allocator/OS/native-library memory. The Rust Zstd backend is the same bounded single-pass codec as the reference service. Idle 30 MB RSS and high-load p99 remain whole-process measurement goals, not conclusions from these counters.
+
+## Cleanup and GC hooks
+
+Abort persists ABORTED before cleanup. Cleanup removes at most 16 Manifest blocks per call and can be resumed through `cleanup_aborted`; it never deletes shared chunk payload/locators. Index/stage history and orphan chunks currently remain append-only. `stats` reports indexed chunk/encoded-byte counts and Manifest/stage counts, not physical live space or reclaimed device bytes.
+
+`manifest(receipt)` exposes a bounded ManifestCursor for prepared/committed streams. `stage_manifest(dataset, operation)` additionally exposes a durable PENDING prefix for owner/GC traversal; that is not a user-visible prepared receipt. Native GC must preserve pending prefixes as well as prepared data and authoritative live filesystem/object roots.
+
+`visit_receipt` yields raw Locators. `payload_reference(key, value)` extracts a locator's encoded physical range from a streamed raw metadata export. `relocate_locator_record` rewrites a validated locator after the owner has copied its complete encoded payload. `scan_stages` provides bounded state enumeration with an exclusive cursor.
+
+These hooks do **not** authorize physical reuse. A safe collector still needs an authoritative live-root/read-view barrier, typed index/handle pruning, copying of live payload, rewriting all locator Addresses, atomic checkpoint publication, reader drain, and only then segment reuse or device removal. No physical free-list, unsafe TTL sweep, or pretend reclamation is implemented here.
+
+## Validation
+
+Integration tests use real Group images and Store roots. They cover compressed exact dedup and dataset isolation; short stable handles; indexed range reads; pending-prefix reopen/resume; changed input; irreversible decisions; same-root atomic rollback/commit with namespace data; packed multi-block payload; internal ID collisions; cross-pool rejection; retained memory accounting and backpressure; slow input without writer lock; corruption/tampering; injected data-flush failure/reopen; bounded abort cleanup; and typed relocation/reachability hooks. Real device power-cut behavior and scale p99/RSS still require owner-level tests.

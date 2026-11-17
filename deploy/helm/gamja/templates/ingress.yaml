@@ -1,0 +1,56 @@
+{{- if and .Values.daemon.enabled .Values.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "gamja.fullname" . }}
+  labels:
+    {{- include "gamja.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ .Values.ingress.className | quote }}
+  tls:
+    - secretName: {{ .Values.ingress.tlsSecretName | quote }}
+      hosts:
+        {{- if .Values.registry.enabled }}
+        - {{ .Values.ingress.registryHost | quote }}
+        {{- end }}
+        - {{ .Values.ingress.authHost | quote }}
+        {{- if .Values.s3.enabled }}
+        - {{ .Values.ingress.s3Host | quote }}
+        {{- end }}
+  rules:
+    - host: {{ .Values.ingress.authHost | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "gamja.fullname" . }}
+                port: {name: auth}
+    {{- if .Values.s3.enabled }}
+    - host: {{ .Values.ingress.s3Host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "gamja.fullname" . }}
+                port: {name: s3}
+    {{- end }}
+    {{- if .Values.registry.enabled }}
+    - host: {{ .Values.ingress.registryHost | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "gamja.fullname" . }}
+                port: {name: registry}
+    {{- end }}
+{{- end }}

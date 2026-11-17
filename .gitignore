@@ -1,0 +1,17 @@
+/target/
+/data/
+
+# Local deployment credentials and images
+deploy/compose/.env
+deploy/compose/.env.*
+!deploy/compose/.env.example
+deploy/compose/secrets/
+deploy/compose/.runtime/
+deploy/compose/local-ca.crt
+*.img
+__pycache__/
+*.pyc
+.DS_Store
+
+# Keep raw measurement archives locally; version reports and checksum manifests.
+/deploy/verification/*-raw.tar.gz

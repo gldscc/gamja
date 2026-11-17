@@ -1,0 +1,18 @@
+[package]
+name = "objects"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+contracts = { path = "../contracts" }
+model = { path = "../model" }
+filesystem = { path = "../filesystem" }
+
+[dev-dependencies]
+blob = { path = "../blob" }
+metadata = { path = "../metadata" }
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"

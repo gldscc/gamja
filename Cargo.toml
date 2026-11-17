@@ -1,0 +1,23 @@
+[workspace]
+members = [
+    "apps/gamja",
+    "apps/bench",
+    "crates/model",
+    "crates/contracts",
+    "crates/storage",
+    "crates/metadata",
+    "crates/blob",
+    "crates/s3",
+    "crates/nfs",
+    "crates/filesystem",
+    "crates/transport",
+    "crates/objects",
+    "crates/volume",
+    "crates/pool",
+    "crates/kv",
+    "crates/auth",
+    "crates/webdav",
+    "crates/dashboard",
+]
+default-members = ["apps/gamja"]
+resolver = "3"

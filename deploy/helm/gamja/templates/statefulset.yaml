@@ -1,0 +1,162 @@
+{{- if .Values.daemon.enabled }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "gamja.fullname" . }}
+  labels:
+    {{- include "gamja.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "gamja.fullname" . }}-headless
+  replicas: 1
+  updateStrategy:
+    type: OnDelete
+  selector:
+    matchLabels:
+      {{- include "gamja.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gamja.selector" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- include "gamja.podSecurity" . | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: gamja
+          image: {{ include "gamja.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [/usr/local/bin/gamja]
+          args: [native, serve, /etc/gamja/native.toml]
+          securityContext:
+            {{- include "gamja.containerSecurity" . | nindent 12 }}
+          ports:
+            - {name: auth, containerPort: 9400, protocol: TCP}
+            - {name: health, containerPort: 9090, protocol: TCP}
+            {{- if .Values.s3.enabled }}
+            - {name: s3, containerPort: 9000, protocol: TCP}
+            {{- end }}
+            {{- if .Values.registry.enabled }}
+            - {name: registry, containerPort: 5000, protocol: TCP}
+            {{- end }}
+            {{- if .Values.nfs.enabled }}
+            - {name: nfs, containerPort: 2049, protocol: TCP}
+            {{- end }}
+          {{- with .Values.secrets.envFrom }}
+          envFrom:
+            {{- range . }}
+            - secretRef: {name: {{ . | quote }}}
+            {{- end }}
+          {{- end }}
+          env:
+            - {name: GAMJA_CONFIG__DEVICES, value: {{ include "gamja.devices" . | quote }}}
+            - {name: GAMJA_CONFIG__CONTROL_SOCKET, value: /run/gamja/control/owner.sock}
+            - {name: GAMJA_CONFIG__DRAIN_TIMEOUT_SECONDS, value: {{ .Values.native.drainTimeoutSeconds | toString | quote }}}
+            - {name: GAMJA_CONFIG__HEALTH__BIND, value: "0.0.0.0:9090"}
+            - {name: GAMJA_CONFIG__AUTH__BIND, value: "0.0.0.0:9400"}
+            {{- if .Values.s3.enabled }}
+            - {name: GAMJA_CONFIG__S3__BIND, value: "0.0.0.0:9000"}
+            - {name: GAMJA_CONFIG__S3__WORK_DIRECTORY, value: /var/spool/gamja/s3}
+            {{- end }}
+            {{- if .Values.registry.enabled }}
+            - {name: GAMJA_CONFIG__REGISTRY__BIND, value: "0.0.0.0:5000"}
+            - {name: GAMJA_CONFIG__REGISTRY__WORK_DIRECTORY, value: /var/spool/gamja/registry}
+            {{- end }}
+            {{- if .Values.nfs.enabled }}
+            - {name: GAMJA_CONFIG__NFS__BIND, value: "0.0.0.0:2049"}
+            {{- end }}
+            {{- range .Values.extraEnv }}
+            - name: {{ .name | quote }}
+              value: {{ .value | quote }}
+            {{- end }}
+            {{- range .Values.secrets.environment }}
+            - name: {{ .name | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .secretName | quote }}
+                  key: {{ .key | quote }}
+            {{- end }}
+          lifecycle:
+            preStop:
+              exec:
+                command: [/usr/local/bin/gamja, native, control, /run/gamja/control/owner.sock, drain]
+          startupProbe:
+            httpGet: {path: /readyz, port: health}
+            {{- toYaml .Values.probes.startup | nindent 12 }}
+          readinessProbe:
+            httpGet: {path: /readyz, port: health}
+            {{- toYaml .Values.probes.readiness | nindent 12 }}
+          livenessProbe:
+            httpGet: {path: /livez, port: health}
+            {{- toYaml .Values.probes.liveness | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeDevices:
+            - {name: data, devicePath: /dev/gamja0}
+            {{- range $index, $device := .Values.storage.additionalDevices }}
+            - {name: data-{{ add $index 1 }}, devicePath: {{ $device.devicePath | quote }}}
+            {{- end }}
+          volumeMounts:
+            - {name: configuration, mountPath: /etc/gamja, readOnly: true}
+            - {name: control, mountPath: /run/gamja}
+            - {name: spool, mountPath: /var/spool/gamja}
+            {{- if .Values.auth.mappingConfigMap }}
+            - {name: mappings, mountPath: /etc/gamja-mappings, readOnly: true}
+            {{- end }}
+      volumes:
+        {{- if or .Values.storage.existingClaim (eq .Values.storage.claimMode "standalone") }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "gamja.claim" . }}
+        {{- end }}
+        {{- range $index, $device := .Values.storage.additionalDevices }}
+        - name: data-{{ add $index 1 }}
+          persistentVolumeClaim:
+            claimName: {{ $device.claimName | quote }}
+        {{- end }}
+        - name: configuration
+          configMap: {name: {{ include "gamja.fullname" . }}-config}
+        - name: control
+          emptyDir: {sizeLimit: {{ .Values.control.sizeLimit | quote }}}
+        - name: spool
+          emptyDir: {sizeLimit: {{ .Values.spool.sizeLimit | quote }}}
+        {{- if .Values.auth.mappingConfigMap }}
+        - name: mappings
+          configMap: {name: {{ .Values.auth.mappingConfigMap | quote }}}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if and (empty .Values.storage.existingClaim) (eq .Values.storage.claimMode "template") }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        volumeMode: Block
+        accessModes: [{{ .Values.storage.accessMode }}]
+        {{- if ne .Values.storage.storageClass nil }}
+        storageClassName: {{ .Values.storage.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.storage.capacity | quote }}
+  {{- end }}
+{{- end }}

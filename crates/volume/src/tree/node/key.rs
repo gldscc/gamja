@@ -1,0 +1,177 @@
+use super::INLINE;
+use crate::{
+    Address, Result,
+    page::{PageRead, PageWrite},
+    tree::{
+        MAX_KEY_BYTES,
+        codec::{self, Decoder, corrupt},
+        overflow,
+    },
+};
+use std::cmp::Ordering;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyData<T> {
+    Inline(T),
+    External {
+        length: usize,
+        digest: [u8; 32],
+        first: Address,
+    },
+}
+pub(crate) type Key = KeyData<Vec<u8>>;
+pub(crate) type KeyRef<'a> = KeyData<&'a [u8]>;
+
+impl Key {
+    pub fn create<W: PageWrite + ?Sized>(writer: &mut W, bytes: &[u8]) -> Result<Self> {
+        if bytes.len() <= INLINE {
+            Ok(Self::Inline(bytes.to_vec()))
+        } else {
+            Ok(Self::External {
+                length: bytes.len(),
+                digest: *blake3::hash(bytes).as_bytes(),
+                first: overflow::write(writer, codec::KEY_BLOB, bytes)?,
+            })
+        }
+    }
+    pub fn decode(d: &mut Decoder<'_>) -> Result<Self> {
+        Ok(KeyRef::decode(d)?.owned())
+    }
+}
+impl<'a> KeyRef<'a> {
+    pub fn decode(d: &mut Decoder<'a>) -> Result<Self> {
+        let tag = d.u8()?;
+        let length = d.u16()? as usize;
+        if length > MAX_KEY_BYTES {
+            return Err(corrupt("tree key exceeds limit"));
+        }
+        match tag {
+            0 if length <= INLINE => Ok(Self::Inline(d.take(length)?)),
+            1 if length > INLINE => Ok(Self::External {
+                length,
+                digest: d.take(32)?.try_into().unwrap(),
+                first: d.address()?,
+            }),
+            _ => Err(corrupt("invalid key storage tag or length")),
+        }
+    }
+    pub fn owned(self) -> Key {
+        match self {
+            Self::Inline(bytes) => Key::Inline(bytes.to_vec()),
+            Self::External {
+                length,
+                digest,
+                first,
+            } => Key::External {
+                length,
+                digest,
+                first,
+            },
+        }
+    }
+}
+impl<T: AsRef<[u8]>> KeyData<T> {
+    pub fn size(&self) -> usize {
+        3 + match self {
+            Self::Inline(b) => b.as_ref().len(),
+            Self::External { .. } => 32 + Address::ENCODED_BYTES,
+        }
+    }
+    pub fn read<R: PageRead + ?Sized>(&self, reader: &R) -> Result<Vec<u8>> {
+        match self {
+            Self::Inline(bytes) => {
+                #[cfg(test)]
+                if !bytes.as_ref().is_empty() {
+                    INLINE_READ_COPIES.with(|copies| copies.set(copies.get() + 1));
+                }
+                Ok(bytes.as_ref().to_vec())
+            }
+            Self::External {
+                length,
+                digest,
+                first,
+            } => {
+                let bytes = overflow::read(reader, *first, *length, codec::KEY_BLOB)?;
+                if blake3::hash(&bytes).as_bytes() != digest {
+                    return Err(corrupt("external key digest mismatch"));
+                }
+                Ok(bytes)
+            }
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn inline_read_copies() -> usize {
+        INLINE_READ_COPIES.with(std::cell::Cell::get)
+    }
+    pub fn compare<R: PageRead + ?Sized>(&self, reader: &R, key: &[u8]) -> Result<Ordering> {
+        match self {
+            Self::Inline(bytes) => Ok(bytes.as_ref().cmp(key)),
+            _ => Ok(self.read(reader)?.as_slice().cmp(key)),
+        }
+    }
+    pub fn compare_key<R: PageRead + ?Sized, U: AsRef<[u8]>>(
+        &self,
+        reader: &R,
+        other: &KeyData<U>,
+    ) -> Result<Ordering> {
+        match (self, other) {
+            (Self::Inline(left), KeyData::Inline(right)) => Ok(left.as_ref().cmp(right.as_ref())),
+            (
+                Self::External {
+                    length: l,
+                    digest: d,
+                    first: f,
+                },
+                KeyData::External {
+                    length: r,
+                    digest: e,
+                    first: g,
+                },
+            ) if l == r && d == e && f == g => Ok(Ordering::Equal),
+            _ => Ok(self.read(reader)?.cmp(&other.read(reader)?)),
+        }
+    }
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Inline(bytes) => {
+                out.push(0);
+                out.extend_from_slice(&(bytes.as_ref().len() as u16).to_le_bytes());
+                out.extend_from_slice(bytes.as_ref());
+            }
+            Self::External {
+                length,
+                digest,
+                first,
+            } => {
+                out.push(1);
+                out.extend_from_slice(&(*length as u16).to_le_bytes());
+                out.extend_from_slice(digest);
+                out.extend_from_slice(&first.encode());
+            }
+        }
+    }
+    pub fn visit<R: PageRead + ?Sized>(
+        &self,
+        reader: &R,
+        visitor: &mut impl FnMut(Address) -> Result<()>,
+    ) -> Result<()> {
+        if let Self::External {
+            length,
+            digest,
+            first,
+        } = self
+        {
+            overflow::visit(
+                reader,
+                *first,
+                *length,
+                codec::KEY_BLOB,
+                Some(digest),
+                visitor,
+            )?;
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+std::thread_local! {static INLINE_READ_COPIES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};}

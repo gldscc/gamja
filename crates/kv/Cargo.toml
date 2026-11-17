@@ -1,0 +1,16 @@
+[package]
+name = "kv"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+model = { path = "../model" }
+volume = { path = "../volume" }
+redb = "4.5.0"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"

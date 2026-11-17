@@ -1,0 +1,83 @@
+use model::{ChunkId, DatasetId, Error, OperationId, Result};
+
+pub const PREFIX: &[u8] = b"\x80pool/blob/v1/";
+pub(crate) const INDEX: u8 = b'i';
+pub(crate) const LOCATOR: u8 = b'l';
+pub(crate) const MANIFEST: u8 = b'm';
+pub(crate) const STAGE: u8 = b's';
+const KIND_BYTES: usize = PREFIX.len() + 1;
+const BASE_BYTES: usize = KIND_BYTES + 8;
+fn key<const N: usize>(kind: u8, dataset: DatasetId, suffix: &[u8]) -> [u8; N] {
+    let mut key = [0; N];
+    key[..PREFIX.len()].copy_from_slice(PREFIX);
+    key[PREFIX.len()] = kind;
+    key[KIND_BYTES..BASE_BYTES].copy_from_slice(&dataset.0.to_be_bytes());
+    key[BASE_BYTES..].copy_from_slice(suffix);
+    key
+}
+pub(crate) fn schema() -> [u8; KIND_BYTES] {
+    kind_prefix(b'v')
+}
+pub(crate) fn operation_counter() -> [u8; KIND_BYTES] {
+    kind_prefix(b'o')
+}
+pub(crate) fn handle_counter(dataset: DatasetId) -> [u8; BASE_BYTES] {
+    key(b'h', dataset, &[])
+}
+pub(crate) fn index(dataset: DatasetId, hash: ChunkId) -> [u8; BASE_BYTES + 32] {
+    key(INDEX, dataset, &hash.0)
+}
+pub(crate) fn locator(dataset: DatasetId, handle: u64) -> [u8; BASE_BYTES + 8] {
+    key(LOCATOR, dataset, &handle.to_be_bytes())
+}
+pub(crate) fn stage(dataset: DatasetId, operation: OperationId) -> [u8; BASE_BYTES + 16] {
+    key(STAGE, dataset, &operation.0.to_be_bytes())
+}
+pub(crate) fn manifest_prefix(dataset: DatasetId, operation: OperationId) -> Vec<u8> {
+    key::<{ BASE_BYTES + 16 }>(MANIFEST, dataset, &operation.0.to_be_bytes()).to_vec()
+}
+pub(crate) fn manifest(dataset: DatasetId, operation: OperationId, offset: u64) -> Vec<u8> {
+    let mut suffix = [0; 24];
+    suffix[..16].copy_from_slice(&operation.0.to_be_bytes());
+    suffix[16..].copy_from_slice(&offset.to_be_bytes());
+    key::<{ BASE_BYTES + 24 }>(MANIFEST, dataset, &suffix).to_vec()
+}
+pub(crate) fn kind_prefix(kind: u8) -> [u8; KIND_BYTES] {
+    let mut key = [0; KIND_BYTES];
+    key[..PREFIX.len()].copy_from_slice(PREFIX);
+    key[PREFIX.len()] = kind;
+    key
+}
+pub(crate) fn decode_stage(key: &[u8]) -> Result<(DatasetId, OperationId)> {
+    let prefix = kind_prefix(STAGE);
+    let rest = key
+        .strip_prefix(prefix.as_slice())
+        .filter(|b| b.len() == 24)
+        .ok_or_else(|| Error::Corruption("invalid native stage key".into()))?;
+    Ok((
+        DatasetId(u64::from_be_bytes(rest[..8].try_into().unwrap())),
+        OperationId(u128::from_be_bytes(rest[8..].try_into().unwrap())),
+    ))
+}
+pub(crate) fn decode_locator(key: &[u8]) -> Result<(DatasetId, u64)> {
+    let prefix = kind_prefix(LOCATOR);
+    let rest = key
+        .strip_prefix(prefix.as_slice())
+        .filter(|b| b.len() == 16)
+        .ok_or_else(|| Error::Corruption("invalid native locator key".into()))?;
+    let handle = u64::from_be_bytes(rest[8..].try_into().unwrap());
+    if handle == 0 {
+        return Err(Error::Corruption("zero native chunk handle".into()));
+    }
+    Ok((
+        DatasetId(u64::from_be_bytes(rest[..8].try_into().unwrap())),
+        handle,
+    ))
+}
+pub(crate) fn offset(key: &[u8], prefix: &[u8]) -> Result<u64> {
+    let bytes = key
+        .strip_prefix(prefix)
+        .filter(|b| b.len() == 8)
+        .ok_or_else(|| Error::Corruption("invalid native Manifest offset key".into()))?;
+    Ok(u64::from_be_bytes(bytes.try_into().unwrap()))
+}

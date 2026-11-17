@@ -1,0 +1,717 @@
+use super::*;
+use serde_json::Value;
+use std::ffi::OsString;
+fn pairs(values: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+    values
+        .iter()
+        .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+        .collect()
+}
+fn required() -> Vec<(OsString, OsString)> {
+    pairs(&[
+        ("GAMJA_CONFIG__DEVICES", r#"["/unformatted/gamja.img"]"#),
+        (
+            "GAMJA_CONFIG__CONTROL_SOCKET",
+            "/tmp/gamja-config-test/sock",
+        ),
+        ("GAMJA_CONFIG__AUTH__BIND", "127.0.0.1:0"),
+        (
+            "GAMJA_CONFIG__AUTH__PUBLIC_ORIGIN",
+            "https://storage.example.test",
+        ),
+    ])
+}
+
+#[test]
+fn every_listener_pair_rejects_conflicting_ports_before_device_open() {
+    let s3 = r#"{"bind":"0.0.0.0:9500","buckets":{"files":1},"work_directory":"/tmp/spool"}"#;
+    for bind in ["0.0.0.0:9500", "127.0.0.1:9500", "[::]:9500"] {
+        let mut env = required();
+        env.extend(pairs(&[
+            ("GAMJA_CONFIG__S3", s3),
+            ("GAMJA_CONFIG__HEALTH__BIND", bind),
+        ]));
+        assert!(Settings::check_env_with(env).is_err());
+    }
+    let mut env = required();
+    env.extend(pairs(&[
+        ("GAMJA_CONFIG__S3", s3),
+        ("GAMJA_CONFIG__HEALTH__BIND", "127.0.0.1:9501"),
+    ]));
+    assert!(Settings::check_env_with(env.clone()).is_ok());
+    env.extend(pairs(&[(
+        "GAMJA_CONFIG__NFS",
+        r#"{"bind":"127.0.0.1:9500","dataset":1}"#,
+    )]));
+    assert!(Settings::check_env_with(env).is_err());
+    let mut env = required();
+    env.extend(pairs(&[
+        (
+            "GAMJA_CONFIG__S3",
+            r#"{"bind":"127.0.0.1:0","buckets":{"files":1},"work_directory":"/tmp/spool"}"#,
+        ),
+        ("GAMJA_CONFIG__HEALTH__BIND", "127.0.0.1:0"),
+        ("GAMJA_CONFIG__NFS", r#"{"bind":"127.0.0.1:0","dataset":1}"#),
+    ]));
+    assert!(Settings::check_env_with(env).is_ok());
+}
+#[test]
+fn env_only_typed_overrides_cover_every_current_settings_field() {
+    let mut env = required();
+    env.extend(pairs(&[
+        (
+            "GAMJA_CONFIG__S3",
+            r#"{"bind":"127.0.0.1:0","buckets":{"shared":7},"work_directory":"/tmp/gamja-spool"}"#,
+        ),
+        ("GAMJA_CONFIG__NFS", r#"{"bind":"127.0.0.1:0","dataset":7}"#),
+        ("GAMJA_CONFIG__HEALTH__BIND", "127.0.0.1:9090"),
+        (
+            "GAMJA_CONFIG__AUTH__OIDC",
+            r#"{"issuer":"https://idp.example.test","client_id":"12345"}"#,
+        ),
+        (
+            "GAMJA_CONFIG__AUTH__TRUSTED_PROXY_CIDRS",
+            r#"["10.0.0.0/8"]"#,
+        ),
+    ]));
+    let settings = Settings::check_env_with(env).unwrap();
+    let value = serde_json::to_value(&settings).unwrap();
+    fn leaves(value: &Value, path: Vec<String>, out: &mut Vec<(OsString, OsString)>) {
+        if let Some(object) = value.as_object()
+            && path != ["s3", "buckets"]
+        {
+            for (key, value) in object {
+                let mut path = path.clone();
+                path.push(key.clone());
+                leaves(value, path, out);
+            }
+            return;
+        }
+        assert!(
+            environment::kind(&path).is_some(),
+            "missing env schema for {}",
+            path.join(".")
+        );
+        out.push((
+            format!("GAMJA_CONFIG__{}", path.join("__").to_ascii_uppercase()).into(),
+            value.to_string().into(),
+        ));
+    }
+    let mut all = Vec::new();
+    leaves(&value, Vec::new(), &mut all);
+    assert!(all.len() > 60);
+    let loaded = Settings::check_env_with(all).unwrap();
+    assert_eq!(serde_json::to_value(loaded).unwrap(), value);
+    assert_eq!(settings.auth.max_sessions, 4096);
+    assert_eq!(settings.auth.max_credentials, 4096);
+    assert_eq!(settings.auth.max_flows, 1024);
+    assert!(settings.console.enabled);
+    assert_eq!(settings.console.interval_seconds, 5);
+    assert_eq!(settings.console.history_samples, 120);
+}
+#[test]
+fn file_overrides_resolve_against_file_directory_and_env_only_against_cwd() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("native.toml");
+    std::fs::write(&file,"devices=[\"image\"]\ncontrol_socket=\"c/s\"\n[auth]\nbind=\"127.0.0.1:0\"\npublic_origin=\"https://storage.example.test\"\n").unwrap();
+    let settings = Settings::check_with_env(
+        &file,
+        pairs(&[
+            ("GAMJA_CONFIG__DEVICES", r#"["replacement.img"]"#),
+            ("GAMJA_CONFIG__MAX_BLOCKING_WORKERS", "2"),
+            ("GAMJA_CONFIG__CONSOLE__ENABLED", "false"),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        settings.devices,
+        [directory
+            .path()
+            .join("replacement.img")
+            .canonicalize()
+            .unwrap_or_else(|_| directory
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("replacement.img"))]
+    );
+    assert_eq!(settings.max_blocking_workers, 2);
+    assert!(!settings.console.enabled);
+    assert!(!settings.devices[0].exists());
+    assert!(Settings::read_with_env(&file, Vec::new()).is_err());
+    let mut env = required();
+    env.retain(|(name, _)| name != "GAMJA_CONFIG__DEVICES");
+    env.extend(pairs(&[("GAMJA_CONFIG__DEVICES", r#"["image"]"#)]));
+    let loaded = Settings::check_env_with(env).unwrap();
+    assert_eq!(
+        loaded.devices[0],
+        std::env::current_dir().unwrap().join("image")
+    );
+}
+#[test]
+fn ambiguous_unknown_nonutf8_and_bad_types_fail_without_values() {
+    for extra in [
+        vec![(
+            "GAMJA_CONFIG__AUTH",
+            r#"{"bind":"127.0.0.1:0","public_origin":"https://secret.example"}"#,
+        )],
+        vec![("GAMJA_CONFIG__AUTH__TYPO", "do-not-echo-secret")],
+        vec![("GAMJA_CONFIG__", "do-not-echo-secret")],
+        vec![("GAMJA_CONFIG__MAX_BLOCKING_WORKERS", "do-not-echo-secret")],
+        vec![("GAMJA_CONFIG__DEVICES__0", "do-not-echo-secret")],
+        vec![(
+            "GAMJA_CONFIG__HEALTH",
+            r#"{"bind":"127.0.0.1:0","secret":"do-not-echo-secret"}"#,
+        )],
+        vec![("GAMJA_CONFIG__CONSOLE__HISTORY_SAMPLES", "121")],
+    ] {
+        let mut env = required();
+        env.extend(pairs(&extra));
+        let error = Settings::check_env_with(env).err().unwrap();
+        assert!(!error.to_string().contains("do-not-echo-secret"));
+        assert!(!error.to_string().contains("secret.example"));
+    }
+    let mut duplicate = required();
+    duplicate.push(("GAMJA_CONFIG__auth__bind".into(), "127.0.0.1:0".into()));
+    assert!(Settings::check_env_with(duplicate).is_err());
+    let mut overlapping = required();
+    overlapping.extend(pairs(&[
+        (
+            "GAMJA_CONFIG__AUTH__OIDC",
+            r#"{"issuer":"https://idp.test","client_id":"test"}"#,
+        ),
+        ("GAMJA_CONFIG__AUTH__OIDC__CLIENT_ID", "test"),
+    ]));
+    for env in [overlapping.clone(), overlapping.into_iter().rev().collect()] {
+        assert!(Settings::check_env_with(env).is_err());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        for (name, value) in [
+            (
+                OsString::from_vec(b"GAMJA_CONFIG__AUTH__\xff".to_vec()),
+                "secret".into(),
+            ),
+            (
+                "GAMJA_CONFIG__AUTH__PUBLIC_ORIGIN".into(),
+                OsString::from_vec(vec![255]),
+            ),
+        ] {
+            let mut env = required();
+            env.push((name, value));
+            assert!(Settings::check_env_with(env).is_err());
+        }
+    }
+}
+#[test]
+fn aggregate_limits_are_checked_before_output_or_parsing_values() {
+    let mut env = required();
+    env.extend(pairs(&[(
+        "GAMJA_CONFIG__AUTH__PUBLIC_ORIGIN",
+        &"x".repeat(environment::MAX_BYTES),
+    )]));
+    assert!(Settings::check_env_with(env).is_err());
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("config.toml");
+    std::fs::write(&file,format!("#{}\ndevices=[\"image\"]\ncontrol_socket=\"/tmp/sock\"\n[auth]\nbind=\"127.0.0.1:0\"\npublic_origin=\"https://storage.test\"\n","x".repeat(environment::MAX_BYTES-200))).unwrap();
+    assert!(
+        Settings::check_with_env(
+            &file,
+            pairs(&[(
+                "GAMJA_CONFIG__AUTH__PUBLIC_ORIGIN",
+                &format!("https://{}.test", "a".repeat(300))
+            )])
+        )
+        .is_err()
+    );
+}
+#[test]
+fn numeric_string_leaves_plain_strings_and_null_removal_are_typed() {
+    let mut env = required();
+    env.extend(pairs(&[
+        (
+            "GAMJA_CONFIG__AUTH__OIDC__ISSUER",
+            "https://idp.example.test",
+        ),
+        ("GAMJA_CONFIG__AUTH__OIDC__CLIENT_ID", "12345"),
+        ("GAMJA_CONFIG__HEALTH", "null"),
+        ("GAMJA_CONFIG__AUTH__MAX_SESSIONS", "3"),
+        ("GAMJA_CONFIG__AUTH__MAX_CREDENTIALS", "4"),
+        ("GAMJA_CONFIG__AUTH__MAX_FLOWS", "5"),
+        ("GAMJA_ADMIN_BOOTSTRAP_PASSWORD", "not-a-config-override"),
+        ("GAMJA_OIDC_CLIENT_SECRET", "also-not-config"),
+    ]));
+    let settings = Settings::check_env_with(env).unwrap();
+    assert_eq!(settings.auth.oidc.unwrap().client_id, "12345");
+    assert!(settings.health.is_none());
+    assert_eq!(
+        (
+            settings.auth.max_sessions,
+            settings.auth.max_credentials,
+            settings.auth.max_flows
+        ),
+        (3, 4, 5)
+    );
+}
+#[test]
+fn mounted_secrets_are_exclusive_bounded_utf8_and_remove_only_one_line_ending() {
+    fn load(env: &[(&str, &str)], file: &[u8]) -> Result<zeroize::Zeroizing<String>> {
+        secrets::load(
+            "PASSWORD",
+            |key| {
+                env.iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| OsString::from(value))
+            },
+            |path, limit| {
+                assert_eq!(path, Path::new("/mounted/secret"));
+                assert_eq!(limit, 1027);
+                Ok(file.to_vec())
+            },
+        )
+    }
+    assert_eq!(
+        &*load(&[("PASSWORD", "literal\n")], &[]).unwrap(),
+        "literal\n"
+    );
+    for (file, expected) in [
+        (b"value\n".as_slice(), "value"),
+        (b"value\r\n", "value"),
+        (b"value\n\n", "value\n"),
+        (b"value\r", "value\r"),
+    ] {
+        assert_eq!(
+            &*load(&[("PASSWORD_FILE", "/mounted/secret")], file).unwrap(),
+            expected
+        );
+    }
+    assert!(
+        load(
+            &[("PASSWORD", "secret"), ("PASSWORD_FILE", "/mounted/secret")],
+            b"other"
+        )
+        .is_err()
+    );
+    assert!(load(&[], b"").is_err());
+    assert!(load(&[("PASSWORD_FILE", "/mounted/secret")], &[255]).is_err());
+    assert!(load(&[("PASSWORD_FILE", "/mounted/secret")], &vec![b'x'; 1027]).is_err());
+    assert!(load(&[("PASSWORD_FILE", "/mounted/secret")], &vec![b'x'; 1025]).is_err());
+    let mut max = vec![b'x'; 1024];
+    max.extend(b"\r\n");
+    assert_eq!(
+        load(&[("PASSWORD_FILE", "/mounted/secret")], &max)
+            .unwrap()
+            .len(),
+        1024
+    );
+    let error = secrets::load(
+        "PASSWORD",
+        |name| {
+            if name.ends_with("_FILE") {
+                Some("sensitive-file-name".into())
+            } else {
+                None
+            }
+        },
+        |_, _| Err(std::io::Error::other("secret-material")),
+    )
+    .err()
+    .unwrap();
+    assert!(!error.to_string().contains("secret-material"));
+    assert!(!error.to_string().contains("sensitive-file-name"));
+}
+
+#[test]
+fn deploy_check_rejects_missing_proxy_trust_and_redacts_invalid_cidrs() {
+    let mut env = required();
+    env.iter_mut()
+        .find(|(name, _)| name == "GAMJA_CONFIG__AUTH__BIND")
+        .unwrap()
+        .1 = "0.0.0.0:9400".into();
+    assert!(Settings::check_env_with(env.clone()).is_err());
+    env.extend(pairs(&[(
+        "GAMJA_CONFIG__AUTH__TRUSTED_PROXY_CIDRS",
+        r#"["10.42.0.0/16"]"#,
+    )]));
+    assert!(Settings::check_env_with(env.clone()).is_ok());
+    env.last_mut().unwrap().1 = r#"["private-secret-invalid-cidr"]"#.into();
+    let error = Settings::check_env_with(env).err().unwrap();
+    assert!(!error.to_string().contains("private-secret-invalid-cidr"));
+}
+
+#[test]
+fn unknown_toml_fields_cannot_be_hidden_by_replacing_their_parent() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("native.toml");
+    std::fs::write(&file,"devices=[\"image\"]\ncontrol_socket=\"/tmp/check.sock\"\n[auth]\nbind=\"127.0.0.1:0\"\npublic_origin=\"https://storage.test\"\nunknown_secret=\"do-not-echo-this-value\"\n").unwrap();
+    let error = Settings::check_with_env(
+        &file,
+        pairs(&[(
+            "GAMJA_CONFIG__AUTH",
+            r#"{"bind":"127.0.0.1:0","public_origin":"https://replacement.test"}"#,
+        )]),
+    )
+    .err()
+    .unwrap();
+    assert!(!error.to_string().contains("do-not-echo-this-value"));
+}
+
+#[test]
+fn small_object_threshold_and_worker_budgets_are_validated_env_controls() {
+    let base = required();
+    let defaults = Settings::check_env_with(base.clone()).unwrap();
+    assert_eq!(
+        defaults.storage.small_object_threshold_bytes,
+        pool::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES
+    );
+    for threshold in [0, 65536, pool::blob::MAX_SMALL_BYTES] {
+        let mut env = base.clone();
+        env.push((
+            "GAMJA_CONFIG__STORAGE__SMALL_OBJECT_THRESHOLD_BYTES".into(),
+            threshold.to_string().into(),
+        ));
+        assert_eq!(
+            Settings::check_env_with(env)
+                .unwrap()
+                .storage
+                .small_object_threshold_bytes,
+            threshold
+        );
+    }
+    let mut invalid = base.clone();
+    invalid.push((
+        "GAMJA_CONFIG__STORAGE__SMALL_OBJECT_THRESHOLD_BYTES".into(),
+        (pool::blob::MAX_SMALL_BYTES + 1).to_string().into(),
+    ));
+    assert!(Settings::check_env_with(invalid).is_err());
+    let mut env = base;
+    env.extend(pairs(&[
+        ("GAMJA_CONFIG__S3__BIND", "127.0.0.1:0"),
+        ("GAMJA_CONFIG__S3__BUCKETS", r#"{"files":1}"#),
+        ("GAMJA_CONFIG__S3__WORK_DIRECTORY", "/tmp/spool"),
+        ("GAMJA_CONFIG__S3__STORAGE_WORKERS", "3"),
+        ("GAMJA_CONFIG__S3__READ_WORKERS", "1"),
+    ]));
+    let settings = Settings::check_env_with(env.clone()).unwrap();
+    let s3 = settings.s3.unwrap();
+    assert_eq!((s3.storage_workers, s3.read_workers), (3, 1));
+    for value in ["0", "5"] {
+        let mut invalid = env.clone();
+        invalid
+            .iter_mut()
+            .find(|(key, _)| key == "GAMJA_CONFIG__S3__STORAGE_WORKERS")
+            .unwrap()
+            .1 = value.into();
+        assert!(Settings::check_env_with(invalid).is_err());
+    }
+}
+
+#[test]
+fn registry_environment_is_opt_in_typed_and_default_deny() {
+    let mut env = required();
+    assert!(
+        Settings::check_env_with(env.clone())
+            .unwrap()
+            .registry
+            .is_none()
+    );
+    env.extend(pairs(&[
+        (
+            "GAMJA_CONFIG__AUTH__OIDC",
+            r#"{"issuer":"https://idp.example.test","client_id":"gamja"}"#,
+        ),
+        ("GAMJA_CONFIG__REGISTRY__BIND", "0.0.0.0:5000"),
+        (
+            "GAMJA_CONFIG__REGISTRY__PUBLIC_ORIGIN",
+            "https://registry.example.test",
+        ),
+        ("GAMJA_CONFIG__REGISTRY__WORK_DIRECTORY", "/tmp/registry"),
+        (
+            "GAMJA_CONFIG__REGISTRY__TRUSTED_PROXY_CIDRS",
+            r#"["10.2.1.0/24"]"#,
+        ),
+        ("GAMJA_CONFIG__REGISTRY__STORAGE_WORKERS", "1"),
+    ]));
+    let settings = Settings::check_env_with(env.clone()).unwrap();
+    let registry = settings.registry.unwrap();
+    assert!(registry.roles.is_empty());
+    assert_eq!(registry.storage_workers, 1);
+    let mut bad = env.clone();
+    bad.push((
+        "GAMJA_CONFIG__REGISTRY__ROLES".into(),
+        r#"[{"name":"arn:bad","enabled":true}]"#.into(),
+    ));
+    assert!(Settings::check_env_with(bad).is_err());
+    let mut bad = env.clone();
+    bad.push((
+        "GAMJA_CONFIG__REGISTRY__ALLOW_INSECURE_LOOPBACK".into(),
+        "true".into(),
+    ));
+    bad.retain(|(k, _)| k != "GAMJA_CONFIG__REGISTRY__PUBLIC_ORIGIN");
+    bad.push((
+        "GAMJA_CONFIG__REGISTRY__PUBLIC_ORIGIN".into(),
+        "http://registry.example.test".into(),
+    ));
+    assert!(Settings::check_env_with(bad).is_err());
+    let mut bad = env.clone();
+    bad.retain(|(k, _)| k != "GAMJA_CONFIG__AUTH__OIDC");
+    assert!(Settings::check_env_with(bad).is_err());
+    let mut bad = env;
+    bad.push(("GAMJA_CONFIG__REGISTRY__MAX_CONNECTIONS".into(), "0".into()));
+    assert!(Settings::check_env_with(bad).is_err());
+}
+
+#[test]
+fn registry_and_s3_spools_reject_equal_or_nested_resolved_paths_without_creation() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("owner.toml");
+    for (s3, registry, valid) in [
+        ("spool/s3", "spool/registry", true),
+        ("spool/s3", "spool/s3-extra", true),
+        ("spool/shared", "spool/shared", false),
+        ("spool/shared", "spool/./shared", false),
+        ("spool/shared", "spool/uncreated/../shared", false),
+        ("spool/shared", "spool/shared/registry", false),
+        ("spool/shared/s3", "spool/shared", false),
+    ] {
+        let source = serde_json::json!({
+            "devices":["not-created.img"], "control_socket":"run/owner.sock",
+            "auth":{"bind":"127.0.0.1:0","public_origin":"https://auth.example.test", "oidc":{"issuer":"https://idp.example.test","client_id":"gamja"}},
+            "s3":{"bind":"127.0.0.1:0","buckets":{"files":1},"work_directory":s3},
+            "registry":{"bind":"127.0.0.1:0","public_origin":"https://registry.example.test","work_directory":registry}
+        });
+        let toml: toml::Value = serde_json::from_value(source).unwrap();
+        std::fs::write(&config, toml::to_string(&toml).unwrap()).unwrap();
+        let result = Settings::check_with_env(&config, Vec::<(OsString, OsString)>::new());
+        assert_eq!(result.is_ok(), valid, "s3={s3}, registry={registry}");
+        assert!(!root.path().join("spool").exists());
+        assert!(!root.path().join("not-created.img").exists());
+    }
+}
+
+fn streaming_settings_environment() -> Vec<(OsString, OsString)> {
+    let mut env = required();
+    env.extend(pairs(&[
+        (
+            "GAMJA_CONFIG__AUTH__OIDC",
+            r#"{"issuer":"https://idp.example.test","client_id":"gamja"}"#,
+        ),
+        ("GAMJA_CONFIG__S3__BIND", "127.0.0.1:0"),
+        ("GAMJA_CONFIG__S3__BUCKETS", r#"{"files":1}"#),
+        (
+            "GAMJA_CONFIG__S3__WORK_DIRECTORY",
+            "/tmp/gamja-stream-config/s3",
+        ),
+        ("GAMJA_CONFIG__REGISTRY__BIND", "127.0.0.1:0"),
+        (
+            "GAMJA_CONFIG__REGISTRY__PUBLIC_ORIGIN",
+            "https://registry.example.test",
+        ),
+        (
+            "GAMJA_CONFIG__REGISTRY__WORK_DIRECTORY",
+            "/tmp/gamja-stream-config/registry",
+        ),
+    ]));
+    env
+}
+
+#[test]
+fn payload_stream_buffer_controls_are_typed_bounded_and_default_to_64k_times_two() {
+    let settings = Settings::check_env_with(streaming_settings_environment()).unwrap();
+    let s3 = settings.s3.unwrap();
+    let registry = settings.registry.unwrap();
+    assert_eq!((s3.stream_buffer_bytes, s3.stream_buffer_count), (65536, 2));
+    assert_eq!(
+        (registry.stream_buffer_bytes, registry.stream_buffer_count),
+        (65536, 2)
+    );
+    for protocol in ["S3", "REGISTRY"] {
+        for (bytes, count) in [("4096", "1"), ("262144", "8")] {
+            let mut env = streaming_settings_environment();
+            env.push((
+                format!("GAMJA_CONFIG__{protocol}__STREAM_BUFFER_BYTES").into(),
+                bytes.into(),
+            ));
+            env.push((
+                format!("GAMJA_CONFIG__{protocol}__STREAM_BUFFER_COUNT").into(),
+                count.into(),
+            ));
+            let settings = Settings::check_env_with(env).unwrap();
+            let actual = if protocol == "S3" {
+                let s3 = settings.s3.unwrap();
+                (s3.stream_buffer_bytes, s3.stream_buffer_count)
+            } else {
+                let registry = settings.registry.unwrap();
+                (registry.stream_buffer_bytes, registry.stream_buffer_count)
+            };
+            assert_eq!(actual, (bytes.parse().unwrap(), count.parse().unwrap()));
+        }
+        for (field, value) in [
+            ("BYTES", "0"),
+            ("BYTES", "4095"),
+            ("BYTES", "262145"),
+            ("COUNT", "0"),
+            ("COUNT", "9"),
+            ("COUNT", "[2]"),
+            ("BYTES", "\"65536\""),
+        ] {
+            let mut env = streaming_settings_environment();
+            env.push((
+                format!("GAMJA_CONFIG__{protocol}__STREAM_BUFFER_{field}").into(),
+                value.into(),
+            ));
+            assert!(Settings::check_env_with(env).is_err(), "{protocol} {field}");
+        }
+    }
+}
+
+#[test]
+fn native_payload_reservations_share_raw_budget_and_release_on_drop() {
+    struct Deny;
+    #[async_trait::async_trait]
+    impl s3::CredentialProvider for Deny {
+        async fn lookup(&self, _: &str) -> Result<Option<s3::SigningCredential>> {
+            Ok(None)
+        }
+        async fn authorize(&self, _: &str, _: Option<&str>, _: &str, _: &str) -> Result<bool> {
+            Ok(false)
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let pool = pool::Pool::create_image(
+        root.path().join("image"),
+        128 * 1024 * 1024,
+        volume::Limits {
+            cache_bytes: 0,
+            ..volume::Limits::default()
+        },
+    )
+    .unwrap();
+    let mut env = streaming_settings_environment();
+    env.extend(pairs(&[
+        ("GAMJA_CONFIG__S3__STREAM_BUFFER_BYTES", "32768"),
+        ("GAMJA_CONFIG__S3__STREAM_BUFFER_COUNT", "3"),
+        ("GAMJA_CONFIG__REGISTRY__STREAM_BUFFER_BYTES", "131072"),
+        ("GAMJA_CONFIG__REGISTRY__STREAM_BUFFER_COUNT", "1"),
+    ]));
+    let settings = Settings::check_env_with(env).unwrap();
+    let s3 = settings
+        .s3
+        .unwrap()
+        .build(&pool, std::sync::Arc::new(Deny))
+        .unwrap();
+    let registry = settings.registry.unwrap().build(&pool);
+    assert_eq!((s3.stream_buffer_bytes, s3.stream_buffer_count), (32768, 3));
+    assert_eq!(
+        (registry.stream_buffer_bytes, registry.stream_buffer_count),
+        (131072, 1)
+    );
+    let reserve_s3 = s3
+        .memory_reserve
+        .as_ref()
+        .expect("native S3 must charge the raw owner");
+    let reserve_registry = registry
+        .memory_reserve
+        .as_ref()
+        .expect("native registry must charge the same owner");
+    let store = pool.raw_store();
+    assert_eq!(
+        store.limits().memory_bytes,
+        volume::Limits::default().memory_bytes
+    );
+    let baseline = store.budget_stats().used_bytes;
+    let remaining = store.limits().memory_bytes - baseline;
+    let headroom = 65536;
+    let s3_lease = reserve_s3(remaining - headroom).unwrap();
+    assert_eq!(
+        store.budget_stats().used_bytes,
+        baseline + remaining - headroom
+    );
+    assert!(matches!(
+        reserve_registry(headroom + 1),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert_eq!(
+        store.budget_stats().used_bytes,
+        baseline + remaining - headroom
+    );
+    let registry_lease = reserve_registry(headroom).unwrap();
+    assert_eq!(store.budget_stats().used_bytes, store.limits().memory_bytes);
+    drop(s3_lease);
+    assert_eq!(store.budget_stats().used_bytes, baseline + headroom);
+    drop(registry_lease);
+    assert_eq!(store.budget_stats().used_bytes, baseline);
+}
+
+#[test]
+fn one_public_origin_resolves_services_and_nfs_host_without_trusting_proxies() {
+    let mut env = required();
+    env.extend(pairs(&[
+        (
+            "GAMJA_CONFIG__ENDPOINTS__PUBLIC_ORIGIN",
+            "https://storage.example.test:9443",
+        ),
+        (
+            "GAMJA_CONFIG__S3",
+            r#"{"bind":"127.0.0.1:0","buckets":{"data":1},"work_directory":"/tmp/spool"}"#,
+        ),
+        ("GAMJA_CONFIG__NFS", r#"{"bind":"127.0.0.1:0","dataset":2}"#),
+    ]));
+    let settings = Settings::check_env_with(env.clone()).unwrap();
+    assert_eq!(
+        settings.auth.public_origin,
+        "https://storage.example.test:9443/"
+    );
+    assert_eq!(
+        settings.s3_origin().as_deref(),
+        Some("https://storage.example.test:9443")
+    );
+    assert_eq!(
+        settings.nfs.unwrap().public_host.as_deref(),
+        Some("storage.example.test")
+    );
+    assert!(settings.auth.trusted_proxy_ips.is_empty());
+    env.extend(pairs(&[(
+        "GAMJA_CONFIG__ENDPOINTS__CONSOLE_ORIGIN",
+        "https://console.example.test",
+    )]));
+    assert_eq!(
+        Settings::check_env_with(env.clone())
+            .unwrap()
+            .auth
+            .public_origin,
+        "https://console.example.test/"
+    );
+    env.retain(|(key, _)| key != "GAMJA_CONFIG__ENDPOINTS__PUBLIC_ORIGIN");
+    env.extend(pairs(&[(
+        "GAMJA_CONFIG__ENDPOINTS__PUBLIC_ORIGIN",
+        "https://storage.example.test/s3",
+    )]));
+    assert!(Settings::check_env_with(env).is_err());
+}
+
+#[test]
+fn web_upload_spool_is_separate_and_quota_includes_part_replacement() {
+    let mut env = required();
+    env.extend(pairs(&[(
+        "GAMJA_CONFIG__S3",
+        r#"{"bind":"127.0.0.1:0","work_directory":"/tmp/gamja-web-limits/s3"}"#,
+    )]));
+    let s = Settings::check_env_with(env.clone()).unwrap();
+    assert_eq!(
+        s.upload_work_directory(),
+        PathBuf::from("/tmp/gamja-web-limits/s3-web")
+    );
+    let mut nested = env.clone();
+    nested.extend(pairs(&[(
+        "GAMJA_CONFIG__CONSOLE__UPLOAD_WORK_DIRECTORY",
+        "/tmp/gamja-web-limits/s3/web",
+    )]));
+    assert!(Settings::check_env_with(nested).is_err());
+    env.extend(pairs(&[(
+        "GAMJA_CONFIG__CONSOLE__MAX_PENDING_UPLOAD_BYTES",
+        "1099511627776",
+    )]));
+    assert!(Settings::check_env_with(env).is_err());
+}

@@ -1,0 +1,105 @@
+//! Requested-field encoding and one successful post-commit snapshot per atomic group.
+use super::{Handle, attrs, handle};
+use crate::{
+    filesystem::{Attributes, FileSystem},
+    server::Config,
+    state::State,
+    wire::{Encoder, Result, attributes},
+};
+
+const FSID: u64 = 1 << 8;
+const FILEHANDLE: u64 = 1 << 19;
+
+pub(in crate::server) struct Snapshot {
+    attrs: Attributes,
+    fsid: Option<[u8; 16]>,
+    handle: Option<Vec<u8>>,
+}
+impl Snapshot {
+    fn new(attrs: Attributes) -> Self {
+        Self {
+            attrs,
+            fsid: None,
+            handle: None,
+        }
+    }
+    fn matches(&self, current: Option<Handle>) -> bool {
+        current == Some((self.attrs.inode, self.attrs.generation))
+    }
+    fn encode(
+        &mut self,
+        requested: u64,
+        fs: &dyn FileSystem,
+        state: &State,
+        config: &Config,
+    ) -> Result<Encoder> {
+        // Unrequested fields use placeholders that attributes::encode never reads.
+        let signed = if requested & FILEHANDLE != 0 {
+            self.handle
+                .get_or_insert_with(|| {
+                    handle(
+                        (self.attrs.inode, self.attrs.generation),
+                        state,
+                        fs.export_id(),
+                    )
+                })
+                .as_slice()
+        } else {
+            &[]
+        };
+        let fsid = if requested & FSID != 0 {
+            if self.fsid.is_none() {
+                self.fsid = Some(fs.fsid(self.attrs.inode)?);
+            }
+            self.fsid.unwrap()
+        } else {
+            [0; 16]
+        };
+        attributes::encode(
+            requested,
+            &self.attrs,
+            signed,
+            fsid,
+            state.lease.as_secs() as u32,
+            config.max_io_bytes,
+        )
+    }
+}
+
+pub(in crate::server) fn encode(
+    requested: u64,
+    current: Option<Handle>,
+    fs: &dyn FileSystem,
+    state: &State,
+    config: &Config,
+    cached: Option<&mut Option<Snapshot>>,
+) -> Result<Encoder> {
+    if let Some(cached) = cached {
+        if !cached
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.matches(current))
+        {
+            // A failed read leaves the cache unchanged; the next RPC gets its own attempt.
+            *cached = Some(Snapshot::new(attrs(current, fs)?));
+        }
+        cached
+            .as_mut()
+            .unwrap()
+            .encode(requested, fs, state, config)
+    } else {
+        Snapshot::new(attrs(current, fs)?).encode(requested, fs, state, config)
+    }
+}
+
+pub(super) fn encode_known(
+    requested: u64,
+    attrs: Attributes,
+    fs: &dyn FileSystem,
+    state: &State,
+    config: &Config,
+) -> Result<Encoder> {
+    Snapshot::new(attrs).encode(requested, fs, state, config)
+}
+
+#[cfg(test)]
+mod tests;

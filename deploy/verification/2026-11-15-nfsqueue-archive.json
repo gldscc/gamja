@@ -1,0 +1,8 @@
+{
+  "archive": "2026-11-15-nfsqueue-raw.tar.gz",
+  "bytes": 12894672,
+  "sha256": "63ff76fa1559465503c2696cc6f3c20c21b5f2b17358aa907cb21459cb0c295d",
+  "members": 2472,
+  "actual_fixture_secret_scan": "PASS; credentials/JWT/private key/password excluded",
+  "readback_all_member_SHA256": "PASS"
+}

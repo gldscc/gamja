@@ -1,0 +1,8 @@
+{
+  "archive": "2026-11-16-nfsrpc-raw.tar.gz",
+  "bytes": 20743746,
+  "sha256": "723c4a59c860cc1a105854bf3f2f851848c1a95dd1b3f12fd01571ca618ec5cf",
+  "members": 4851,
+  "actual_fixture_secret_scan": "PASS; credentials/JWT/private key/password excluded",
+  "readback_all_member_SHA256": "PASS"
+}

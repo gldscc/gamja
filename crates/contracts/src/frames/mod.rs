@@ -1,0 +1,56 @@
+//! Local optional immutable byte ownership; generic/RPC implementations retain Write streaming.
+pub use bytes::Bytes;
+use model::{ObjectInfo, PreparedReceipt, Result};
+use std::any::Any;
+
+/// Sink-issued single-use credit. Producers may only return it or drop it.
+pub type FrameCredit = Box<dyn Any + Send>;
+pub trait FrameSink {
+    fn frame_bytes(&self) -> usize;
+    /// Acquire before reading/decoding a new chunk; queued/in-flight frames share this bound.
+    fn reserve_credit(&mut self) -> Result<FrameCredit>;
+    fn push(&mut self, credit: FrameCredit, bytes: Bytes) -> Result<()>;
+    /// Bounded fallback for reference/file implementations; HTTP sinks account/recycle payloads.
+    fn push_copy(&mut self, credit: FrameCredit, bytes: &[u8]) -> Result<()> {
+        self.push(credit, Bytes::copy_from_slice(bytes))
+    }
+}
+pub struct CopyWriter<'a>(pub &'a mut dyn FrameSink);
+impl std::io::Write for CopyWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let frame = self.0.frame_bytes();
+        if frame == 0 && !bytes.is_empty() {
+            return Err(std::io::Error::other("zero frame capacity"));
+        }
+        for bytes in bytes.chunks(frame.max(1)) {
+            let credit = self.0.reserve_credit().map_err(std::io::Error::other)?;
+            self.0
+                .push_copy(credit, bytes)
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+pub trait VerifiedFrameSource: Send + Sync {
+    /// Verify the same chunk/object/length/terminal invariants as get_range. Errors never
+    /// authorize fallback or a second read after any output. Bytes owners retain their leases.
+    fn get_range_frames(
+        &self,
+        object: &ObjectInfo,
+        offset: u64,
+        length: u64,
+        sink: &mut dyn FrameSink,
+    ) -> Result<()>;
+}
+pub trait VerifiedBlobSource: Send + Sync {
+    fn read_range_frames(
+        &self,
+        receipt: &PreparedReceipt,
+        offset: u64,
+        length: u64,
+        sink: &mut dyn FrameSink,
+    ) -> Result<()>;
+}

@@ -1,0 +1,15 @@
+.git
+**/target
+**/node_modules
+**/__pycache__
+**/.DS_Store
+**/.env
+**/.env.*
+!**/.env.example
+**/secrets
+**/.runtime
+**/*.img
+**/*.redb
+**/*.sock
+**/*.key
+**/*.pem

@@ -1,0 +1,263 @@
+//! Offline typed reachability, immutable root rewrite, and sparse payload relocation.
+mod mark;
+mod rewrite;
+mod trace;
+use crate::{Pool, blob::gc as native};
+use model::{Error, Result};
+use volume::{
+    PAGE_BYTES, SEGMENT_BYTES, Snapshot,
+    tree::{BulkEstimate, Tree},
+};
+
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    pub max_mark_pages: u64,
+    pub max_probes: u64,
+    /// Relocate payload extents with less than this percentage of live stored chunk bytes.
+    pub relocate_below_percent: u8,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            max_mark_pages: 262_144,
+            max_probes: 4096,
+            relocate_below_percent: 50,
+        }
+    }
+}
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Stats {
+    pub source_generation: u64,
+    pub published_generation: u64,
+    pub input_rows: u64,
+    pub output_rows: u64,
+    pub marked_operations: u64,
+    pub marked_chunks: u64,
+    pub scratch_pages: u64,
+    pub pruned_manifest_blocks: u64,
+    pub pruned_locators: u64,
+    pub pruned_hash_entries: u64,
+    pub retired_operations: u64,
+    pub copied_chunks: u64,
+    pub copied_bytes: u64,
+    pub physical: volume::device::CollectionStats,
+}
+#[derive(Default)]
+struct Survey {
+    rows: u64,
+    stages: u64,
+    locators: u64,
+    estimate: BulkEstimate,
+}
+fn add(target: &mut u64, value: u64) -> Result<()> {
+    *target = target
+        .checked_add(value)
+        .ok_or(Error::InvalidArgument("GC counter overflow"))?;
+    Ok(())
+}
+fn corrupt(message: &str) -> Error {
+    Error::Corruption(message.into())
+}
+
+/// Requires successful Pool::drain and closed protocol admission. The owner remains drained.
+/// Any failure before root publication rolls back unacknowledged output; ambiguous I/O fences it.
+pub fn collect(pool: &Pool, options: Options) -> Result<Stats> {
+    collect_with_publish_hook(pool, options, |_| Ok(()))
+}
+fn collect_with_publish_hook(
+    pool: &Pool,
+    options: Options,
+    before_publish: impl FnOnce(&mut volume::device::Group) -> Result<()>,
+) -> Result<Stats> {
+    if options.max_mark_pages == 0
+        || options.max_probes == 0
+        || options.relocate_below_percent > 100
+    {
+        return Err(Error::InvalidArgument("invalid GC limits"));
+    }
+    sweep_indexed(pool)?;
+    pool.raw_store().maintenance(|session| {
+        let _memory = session.reserve_memory(6 * 1024 * 1024)?;
+        let source = session.snapshot()?;
+        let survey = survey(&source)?;
+        let maximum = survey
+            .stages
+            .checked_add(
+                survey
+                    .locators
+                    .checked_mul(3)
+                    .ok_or(Error::InvalidArgument("GC mark bound overflow"))?,
+            )
+            .ok_or(Error::InvalidArgument("GC mark bound overflow"))?;
+        let pages = mark::Marks::pages_for(maximum)?;
+        if pages > options.max_mark_pages {
+            return Err(Error::ResourceExhausted(
+                "GC mark scratch limit exceeded".into(),
+            ));
+        }
+        let tree_pages = survey.estimate.pages_upper_bound()?;
+        let per_segment = (SEGMENT_BYTES - PAGE_BYTES as u64) / PAGE_BYTES as u64;
+        let metadata_segments = tree_pages.div_ceil(per_segment);
+        let scratch_segments = pages.div_ceil(per_segment);
+        let available = session
+            .group()
+            .empty_segment_capacity((SEGMENT_BYTES - PAGE_BYTES as u64) as usize)?;
+        if available
+            < metadata_segments
+                .checked_add(scratch_segments)
+                .ok_or(Error::InvalidArgument("GC space bound overflow"))?
+        {
+            return Err(Error::ResourceExhausted(
+                "insufficient empty extents for GC scratch and root rewrite; grow or reclaim first"
+                    .into(),
+            ));
+        }
+        let mut marks = mark::Marks::create(session.group(), pages, options.max_probes)?;
+        let mut stats = Stats {
+            source_generation: source.generation(),
+            input_rows: survey.rows,
+            scratch_pages: pages,
+            ..Default::default()
+        };
+        trace::roots(&source, &mut marks, session.group(), &mut stats)?;
+        let candidate = trace::candidate(&source, &marks, options.relocate_below_percent)?;
+        let copy_bound = trace::copy_bound(&source, &marks, candidate)?;
+        // Scratch gets its own extents. No temporary mark page may share a final tree extent.
+        session.group().seal_metadata_segments()?;
+        if let Some(candidate) = candidate {
+            session.group().retire_data_segment(candidate)?;
+        }
+        let available = session
+            .group()
+            .empty_segment_capacity((SEGMENT_BYTES - PAGE_BYTES as u64) as usize)?;
+        let data_segments = copy_bound
+            .div_ceil(SEGMENT_BYTES - PAGE_BYTES as u64 - ::blob::chunking::MAX_BYTES as u64);
+        if available
+            < metadata_segments
+                .checked_add(data_segments)
+                .ok_or(Error::InvalidArgument("GC space bound overflow"))?
+        {
+            return Err(Error::ResourceExhausted(
+                "insufficient empty extents for GC relocation and root rewrite".into(),
+            ));
+        }
+        let root = rewrite::run(&source, &marks, session.group(), candidate, &mut stats)?;
+        drop(marks);
+        drop(source);
+        before_publish(session.group())?;
+        stats.published_generation = session.group().commit(root.root())?;
+        stats.physical = session.group().collect_segments(|reader, emit| {
+            let mut cursor =
+                Tree::new(reader.root()).cursor(Some(&native::kind_prefix(native::LOCATOR)))?;
+            while let Some((key, value)) = cursor.next(reader)? {
+                if !key.starts_with(&native::kind_prefix(native::LOCATOR)) {
+                    break;
+                }
+                let (dataset, handle) = native::decode_locator(&key)?;
+                let location = native::Locator::decode(dataset, handle, &value)?;
+                emit(location.address, location.stored_bytes as usize)?;
+            }
+            Ok(())
+        })?;
+        Ok(stats)
+    })
+}
+fn survey(source: &Snapshot) -> Result<Survey> {
+    let mut survey = Survey::default();
+    let mut rows = source.try_clone()?.export(None)?;
+    while let Some(row) = rows.next_row()? {
+        add(&mut survey.rows, 1)?;
+        survey.estimate.add(row.key().len(), row.value().len())?;
+        if let Some(kind) = row
+            .key()
+            .strip_prefix(native::PREFIX)
+            .and_then(|key| key.first())
+            .copied()
+        {
+            match kind {
+                native::STAGE => {
+                    let (dataset, operation) = native::decode_stage(row.key())?;
+                    let stage = native::Stage::decode(row.value())?;
+                    add(&mut survey.stages, 1)?;
+                    if stage.kind == native::StageKind::Committed
+                        && native::retired(source, dataset, operation)?.is_none()
+                    {
+                        survey
+                            .estimate
+                            .add(native::retired_key(dataset, operation).len(), 41)?;
+                    }
+                }
+                native::LOCATOR => {
+                    let (dataset, handle) = native::decode_locator(row.key())?;
+                    native::Locator::decode(dataset, handle, row.value())?;
+                    add(&mut survey.locators, 1)?;
+                }
+                native::INDEX => {
+                    native::decode_index_key(row.key())?;
+                    native::handle(row.value())?;
+                }
+                native::MANIFEST => {
+                    native::decode_manifest_key(row.key())?;
+                    native::Block::decode(row.value())?;
+                }
+                b'v' => {
+                    if row.key().len() != native::PREFIX.len() + 1 || row.value() != native::SCHEMA
+                    {
+                        return Err(corrupt("invalid native Blob schema"));
+                    }
+                }
+                b'o' => {
+                    if row.key().len() != native::PREFIX.len() + 1 || row.value().len() != 16 {
+                        return Err(corrupt("invalid native operation counter"));
+                    }
+                }
+                b'h' => {
+                    if row.key().len() != native::PREFIX.len() + 9 {
+                        return Err(corrupt("invalid native handle counter key"));
+                    }
+                    native::handle(row.value())?;
+                }
+                _ => return Err(corrupt("unknown native Blob physical-reference record")),
+            }
+        } else if row.key().starts_with(native::RETIRED) {
+            let (dataset, operation) = native::decode_retired_key(row.key())?;
+            let receipt = native::decode_retired(dataset, operation, row.value())?;
+            let stage = source
+                .get(&native::stage(dataset, operation))?
+                .ok_or_else(|| corrupt("retired body has no immutable stage identity"))?;
+            let stage = native::Stage::decode(&stage)?;
+            if stage.kind != native::StageKind::Committed
+                || stage.receipt(dataset, operation)? != receipt
+            {
+                return Err(corrupt(
+                    "retired body identity differs from committed stage",
+                ));
+            }
+        }
+    }
+    if source.get(trace::CURSOR)?.is_none() {
+        survey
+            .estimate
+            .add(trace::CURSOR.len(), volume::Address::ENCODED_BYTES)?;
+    }
+    Ok(survey)
+}
+
+/// Allocation-free conservative sweep for low-space recovery. Keeps every currently indexed
+/// payload and current raw KV root; it only reclaims obsolete COW/unindexed physical extents.
+pub fn sweep_indexed(pool: &Pool) -> Result<volume::device::CollectionStats> {
+    pool.raw_store().collect_segments(|source, emit| {
+        let mut rows = source.try_clone()?.export(None)?;
+        while let Some(row) = rows.next_row()? {
+            if let Some((address, length)) =
+                crate::blob::NativeBlob::payload_reference(row.key(), row.value())?
+            {
+                emit(address, length)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests;

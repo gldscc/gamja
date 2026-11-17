@@ -1,0 +1,31 @@
+.control-tooltip {
+  position: fixed;
+  inset: auto;
+  left: 8px;
+  top: 8px;
+  margin: 0;
+  padding: 8px 11px;
+  max-width: min(280px, calc(100vw - 16px));
+  border: 1px solid #333;
+  border-radius: 7px;
+  background: #171717;
+  color: #fff;
+  box-shadow: 0 3px 14px #0002;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: left;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 100ms ease;
+}
+.control-tooltip.visible {
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  .control-tooltip {
+    transition: none;
+  }
+}

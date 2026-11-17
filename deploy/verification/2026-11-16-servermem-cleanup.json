@@ -1,0 +1,85 @@
+{
+  "wall_ns": 1794814571224093000,
+  "project": "gamja-load-servermem-20261116",
+  "containers_remaining": 0,
+  "volumes_remaining": 0,
+  "networks_remaining": 0,
+  "nfs_mounts_remaining": 0,
+  "observer_and_load_processes_remaining": 0,
+  "scoped_plan": {
+    "applied": false,
+    "context": "colima-gamja",
+    "projects": [
+      {
+        "project": "gamja-load-servermem-20261116",
+        "containers": [],
+        "volumes": [
+          "gamja-load-servermem-20261116_caddy-config",
+          "gamja-load-servermem-20261116_caddy-data",
+          "gamja-load-servermem-20261116_data",
+          "gamja-load-servermem-20261116_registry-spool",
+          "gamja-load-servermem-20261116_spool"
+        ],
+        "networks": []
+      }
+    ]
+  },
+  "scoped_applied": {
+    "applied": true,
+    "context": "colima-gamja",
+    "projects": [
+      {
+        "project": "gamja-load-servermem-20261116",
+        "containers": [],
+        "volumes": [
+          "gamja-load-servermem-20261116_caddy-config",
+          "gamja-load-servermem-20261116_caddy-data",
+          "gamja-load-servermem-20261116_data",
+          "gamja-load-servermem-20261116_registry-spool",
+          "gamja-load-servermem-20261116_spool"
+        ],
+        "networks": []
+      }
+    ]
+  },
+  "server_stopped": true,
+  "temporary_client_vm_deleted": true,
+  "other_profiles_preserved": true,
+  "preexisting_image_preserved": "sha256:b831601e8dd468d1de395762fa210610029053ecce53a3ade1a80ed20c23191f",
+  "removed_task_image_alias": "gamja:servermem-before",
+  "build_cache_pruned": false,
+  "trim": "/var/lib/docker: 404.2 MiB (423817216 bytes) trimmed",
+  "disk": "Filesystem        1B-blocks       Used    Available Use% Mounted on\n/dev/vdb1      211047026688 3978817536 198032359424   2% /var/lib/docker",
+  "profiles": [
+    {
+      "name": "channel-events",
+      "status": "Running",
+      "arch": "aarch64",
+      "cpus": 2,
+      "memory": 2147483648,
+      "disk": 10737418240,
+      "runtime": "docker"
+    },
+    {
+      "name": "gamja",
+      "status": "Stopped",
+      "arch": "aarch64",
+      "cpus": 4,
+      "memory": 6442450944,
+      "disk": 214748364800,
+      "runtime": "docker"
+    },
+    {
+      "name": "owlet",
+      "status": "Stopped",
+      "arch": "aarch64",
+      "cpus": 4,
+      "memory": 6442450944,
+      "disk": 85899345920,
+      "runtime": "docker"
+    }
+  ],
+  "default_docker_context": "default",
+  "private_runtime_and_credentials_removed": true,
+  "temporary_compose_binary_removed": true
+}

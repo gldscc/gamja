@@ -1,0 +1,4 @@
+metric,concurrency,before_attempts,before_successes,before_errors,before_MiB_per_second,before_p50_ms,before_p95_ms,before_p99_ms,candidate_rejected_attempts,candidate_rejected_successes,candidate_rejected_errors,candidate_rejected_MiB_per_second,candidate_rejected_p50_ms,candidate_rejected_p95_ms,candidate_rejected_p99_ms
+"Registry upload transaction (POST202 + final PUT201), GET excluded",4,4096,4096,0,60.83199657205298,61.072893,102.5182,144.84278,4096,4096,0,50.51814887845868,70.790625,123.372419,155.262443
+"Registry upload transaction (POST202 + final PUT201), GET excluded",16,4096,4096,0,65.07239004959189,229.554114,376.098083,475.493231,4096,4096,0,50.419538190421626,293.384567,433.157018,591.145929
+"Registry upload transaction (POST202 + final PUT201), GET excluded",32,4096,4096,0,65.71595311618849,451.148101,727.995639,915.366887,4096,4096,0,46.09607911850199,711.097564,1051.756659,1218.130275

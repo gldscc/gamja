@@ -1,0 +1,58 @@
+use crate::{
+    Storage, UploadOutcome,
+    validation::{validate_committed, validate_receipt},
+};
+use contracts::{BlobPort, MetadataPort};
+use model::{CommittedObject, Error, OperationDecision, PreparedReceipt, Result, UploadRequest};
+use std::io::Read;
+
+impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
+    /// Publish a stream only after durable Blob preparation and Metadata commit.
+    ///
+    /// A retry always prepares/verifies the supplied content, including when Metadata has
+    /// already committed this operation. An error never implicitly aborts prepared data.
+    pub fn upload(&self, request: &UploadRequest, input: &mut dyn Read) -> Result<UploadOutcome> {
+        self.upload_committing(request, input, |receipt| {
+            self.metadata.commit_upload(request, receipt)
+        })
+    }
+
+    pub(crate) fn upload_committing(
+        &self,
+        request: &UploadRequest,
+        input: &mut dyn Read,
+        commit: impl FnOnce(&PreparedReceipt) -> Result<CommittedObject>,
+    ) -> Result<UploadOutcome> {
+        request.validate()?;
+        if request.expected_generation == u64::MAX {
+            return Err(Error::InvalidArgument("generation cannot be incremented"));
+        }
+        self.metadata.begin_upload(request)?;
+        let receipt = self
+            .blob
+            .prepare(request.dataset_id, request.operation_id, input)?;
+        validate_receipt(request.dataset_id, request.operation_id, &receipt)?;
+
+        let object = match commit(&receipt) {
+            Ok(object) => object,
+            Err(error @ Error::OutcomeUnknown(_)) => {
+                // A lost commit reply does not authorize an abort. Resolve a durable
+                // COMMITTED result if possible; otherwise leave the operation protected.
+                match self
+                    .metadata
+                    .decision(request.dataset_id, request.operation_id)
+                {
+                    Ok(OperationDecision::Committed(object)) => object,
+                    _ => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        validate_committed(request, &receipt, &object)?;
+        let finalization = self.notify(&OperationDecision::Committed(object.clone()));
+        Ok(UploadOutcome {
+            object,
+            finalization,
+        })
+    }
+}

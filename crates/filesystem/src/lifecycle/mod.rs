@@ -1,0 +1,209 @@
+use crate::{FileSystem, format::*, model::*};
+use contracts::{BlobPort, NamespacePort};
+use kv::Durability;
+
+impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
+    pub fn has_active_references(&self) -> Result<bool> {
+        Ok(!self.opened.lock().map_err(|_| Error::Resource)?.is_empty()
+            || self
+                .stages_active
+                .load(std::sync::atomic::Ordering::Acquire)
+                > 0)
+    }
+    pub fn set_inode_limit(&self, limit: u64) -> Result<()> {
+        let tx = self.database.begin_read().map_err(backend)?;
+        let table = tx.open_table(SYSTEM).map_err(backend)?;
+        if table
+            .get("next_inode")
+            .map_err(backend)?
+            .ok_or(Error::Invalid)?
+            .value()
+            > limit
+        {
+            return Err(Error::Resource);
+        }
+        self.inode_limit
+            .fetch_min(limit, std::sync::atomic::Ordering::AcqRel);
+        Ok(())
+    }
+    /// Called only after NFS restart grace has expired. Runtime open references protect orphans.
+    pub fn reap_orphans(&self, after: Option<u64>, limit: usize) -> Result<Option<u64>> {
+        if limit == 0 || limit > 128 {
+            return Err(Error::Invalid);
+        }
+        self.reap_trees(limit.min(32))?;
+        let batch = {
+            let tx = self.database.begin_read().map_err(backend)?;
+            let table = tx.open_table(NODES).map_err(backend)?;
+            let lower = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
+            let mut rows = Vec::with_capacity(limit);
+            for row in table
+                .range((lower, std::ops::Bound::Unbounded))
+                .map_err(backend)?
+                .take(limit)
+            {
+                let (k, v) = row.map_err(backend)?;
+                let node = decode_node(v.value())?;
+                rows.push((k.value(), node.attrs.nlink));
+            }
+            rows
+        };
+        let next = batch.last().map(|(id, _)| *id);
+        for (id, links) in batch {
+            if id != 1 && links == 0 {
+                let _inode = self.locks[id as usize % 64]
+                    .lock()
+                    .map_err(|_| Error::Resource)?;
+                self.reclaim_unlinked(id)?;
+            }
+        }
+        Ok(next)
+    }
+    pub fn open_inode(&self, inode: u64) -> Result<()> {
+        let _inode = self.locks[inode as usize % 64]
+            .lock()
+            .map_err(|_| Error::Resource)?;
+        self.node(inode)?;
+        let mut opened = self.opened.lock().map_err(|_| Error::Resource)?;
+        if opened.len() >= 4096 && !opened.contains_key(&inode) {
+            return Err(Error::Resource);
+        }
+        let count = opened.entry(inode).or_default();
+        *count = count.checked_add(1).ok_or(Error::Resource)?;
+        Ok(())
+    }
+    pub fn close_inode(&self, inode: u64) -> Result<()> {
+        let _inode = self.locks[inode as usize % 64]
+            .lock()
+            .map_err(|_| Error::Resource)?;
+        {
+            let mut opened = self.opened.lock().map_err(|_| Error::Resource)?;
+            let count = opened.get_mut(&inode).ok_or(Error::Stale)?;
+            *count -= 1;
+            if *count == 0 {
+                opened.remove(&inode);
+            }
+        }
+        self.reclaim_unlinked(inode)
+    }
+    pub(crate) fn reclaim_unlinked(&self, inode: u64) -> Result<()> {
+        self.reclaim_unlinked_inner(inode, false)
+    }
+    pub(crate) fn reclaim_unlinked_inner(&self, inode: u64, force: bool) -> Result<()> {
+        if !force
+            && !self
+                .reclaim_allowed
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        if self
+            .opened
+            .lock()
+            .map_err(|_| Error::Resource)?
+            .contains_key(&inode)
+        {
+            return Ok(());
+        }
+        if self.is_stage(inode)? {
+            return Ok(());
+        }
+        let node = match self.raw_node(inode) {
+            Ok(node) => node,
+            Err(Error::Stale) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if node.attrs.kind == Kind::Directory {
+            let tx = self.database.begin_read().map_err(backend)?;
+            if tx
+                .open_table(RETIRED_TREES)
+                .map_err(backend)?
+                .get(inode)
+                .map_err(backend)?
+                .is_some()
+            {
+                return Ok(());
+            }
+        }
+        if node.attrs.nlink != 0 {
+            return Ok(());
+        }
+        loop {
+            let mut tx = self.database.begin_write().map_err(backend)?;
+            tx.set_durability(Durability::Immediate).map_err(backend)?;
+            let keys = {
+                let table = tx.open_table(BLOCKS).map_err(backend)?;
+                let start = block_key(inode, 0);
+                let mut keys = Vec::new();
+                for row in table.range(start.as_slice()..).map_err(backend)?.take(128) {
+                    let (k, _) = row.map_err(backend)?;
+                    if !k.value().starts_with(&inode.to_be_bytes()) {
+                        break;
+                    }
+                    keys.push(k.value().to_vec());
+                }
+                keys
+            };
+            if keys.is_empty() {
+                let owner = tx
+                    .open_table(TREE_OWNERS)
+                    .map_err(backend)?
+                    .remove(inode)
+                    .map_err(backend)?
+                    .map(|v| v.value());
+                if let Some(owner) = owner {
+                    let count = tx
+                        .open_table(TREE_STAGES)
+                        .map_err(backend)?
+                        .get(owner)
+                        .map_err(backend)?
+                        .map(|v| v.value());
+                    if let Some(count) = count
+                        && count & crate::trees::ABORTED != 0
+                    {
+                        let remaining = (count & !crate::trees::ABORTED)
+                            .checked_sub(1)
+                            .ok_or(Error::Resource)?;
+                        if remaining == 0 {
+                            tx.open_table(TREE_STAGES)
+                                .map_err(backend)?
+                                .remove(owner)
+                                .map_err(backend)?;
+                        } else {
+                            tx.open_table(TREE_STAGES)
+                                .map_err(backend)?
+                                .insert(owner, remaining | crate::trees::ABORTED)
+                                .map_err(backend)?;
+                        }
+                    }
+                }
+                tx.open_table(PROPERTIES)
+                    .map_err(backend)?
+                    .remove(inode)
+                    .map_err(backend)?;
+                tx.open_table(OBJECT_META)
+                    .map_err(backend)?
+                    .remove(inode)
+                    .map_err(backend)?;
+                tx.open_table(NODES)
+                    .map_err(backend)?
+                    .remove(inode)
+                    .map_err(backend)?;
+                tx.open_table(TRUNCATES)
+                    .map_err(backend)?
+                    .remove(inode)
+                    .map_err(backend)?;
+            } else {
+                let mut blocks = tx.open_table(BLOCKS).map_err(backend)?;
+                for key in &keys {
+                    blocks.remove(key.as_slice()).map_err(backend)?;
+                }
+            }
+            tx.commit().map_err(uncertain)?;
+            if keys.is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}

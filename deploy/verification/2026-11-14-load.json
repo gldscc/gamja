@@ -1,0 +1,430 @@
+{
+  "date_kst": "2026-11-14",
+  "completed_at": "2026-11-14T17:54:04.602956+09:00",
+  "environment": {
+    "host": "macOS arm64",
+    "vm": "dedicated Colima gamja / Ubuntu24.04.4 aarch64 Linux6.8.0-117",
+    "cpus": 4,
+    "memory_gib": 6,
+    "data_disk_gib_final": 100,
+    "data_disk_gib_initial": 40,
+    "context": "colima-gamja",
+    "main_container_memory_limit_bytes": 268435456,
+    "default_docker_context": "default",
+    "storage_backend": "raw-v2 image / Linux buffered IO; guest vdb counters are not host NVMe measurements"
+  },
+  "images": {
+    "baseline": "sha256:331a2eced286ae18c53cc283e17b1924e754b4500266bb716a028a319bd3f1b1",
+    "optimized": "sha256:348f13ca12e8fcbae5f41e828a636fe40ae4665e2c2a05a37f646bb2f02f39a8"
+  },
+  "runtime_profile": {
+    "glibc_tunables": "glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=1048576:glibc.malloc.trim_threshold=131072",
+    "engine_memory_bytes": 33554432,
+    "cache_bytes": 2097152,
+    "small_object_threshold_bytes": 65536,
+    "active_s3_requests": 4,
+    "s3_storage_workers": 2,
+    "s3_read_workers": 2,
+    "s3_max_connections": 16,
+    "raw_image_capacity_bytes_baseline": 17179869184,
+    "raw_image_capacity_bytes_optimized": 34359738368,
+    "nfs_max_io_bytes": 65536,
+    "nfs_primary_nconnect": 1,
+    "nfs_selected_nconnect": [
+      1,
+      4
+    ],
+    "nfs_io_mode": "O_DIRECT aligned preadv/pwritev + fsync for durable-write cells"
+  },
+  "idle": {
+    "baseline": {
+      "idle-after-nfs": {
+        "samples": 573,
+        "observed_span_seconds": 59.987758019,
+        "sampler_duration_seconds": 60,
+        "rss_max_bytes": 82538496,
+        "rss_end_bytes": 82538496,
+        "anon_end_bytes": 70451200,
+        "file_end_bytes": 12087296,
+        "pass_30_decimal_MB": false,
+        "process_lifetime_rss_hwm_end_bytes": 82538496
+      },
+      "idle-cold": {
+        "samples": 583,
+        "observed_span_seconds": 59.943838532,
+        "sampler_duration_seconds": 60,
+        "rss_max_bytes": 10313728,
+        "rss_end_bytes": 10313728,
+        "anon_end_bytes": 1044480,
+        "file_end_bytes": 9269248,
+        "pass_30_decimal_MB": true,
+        "process_lifetime_rss_hwm_end_bytes": 28311552
+      },
+      "idle-after-s3": {
+        "samples": 583,
+        "observed_span_seconds": 59.930954007,
+        "sampler_duration_seconds": 60,
+        "rss_max_bytes": 46399488,
+        "rss_end_bytes": 46399488,
+        "anon_end_bytes": 34574336,
+        "file_end_bytes": 11825152,
+        "pass_30_decimal_MB": false,
+        "process_lifetime_rss_hwm_end_bytes": 46399488
+      }
+    },
+    "optimized": {
+      "idle-after-nfs": {
+        "samples": 583,
+        "observed_span_seconds": 59.909002962,
+        "sampler_duration_seconds": 60,
+        "rss_max_bytes": 23220224,
+        "rss_end_bytes": 23220224,
+        "anon_end_bytes": 11100160,
+        "file_end_bytes": 12120064,
+        "pass_30_decimal_MB": true,
+        "process_lifetime_rss_hwm_end_bytes": 42790912
+      },
+      "idle-cold": {
+        "samples": 585,
+        "observed_span_seconds": 59.954443923,
+        "sampler_duration_seconds": 60,
+        "rss_max_bytes": 10379264,
+        "rss_end_bytes": 10379264,
+        "anon_end_bytes": 946176,
+        "file_end_bytes": 9433088,
+        "pass_30_decimal_MB": true,
+        "process_lifetime_rss_hwm_end_bytes": 28442624
+      },
+      "idle-after-scaled": {
+        "samples": 584,
+        "observed_span_seconds": 59.992166599,
+        "sampler_duration_seconds": 60,
+        "rss_max_bytes": 23384064,
+        "rss_end_bytes": 23384064,
+        "anon_end_bytes": 11264000,
+        "file_end_bytes": 12120064,
+        "pass_30_decimal_MB": true,
+        "process_lifetime_rss_hwm_end_bytes": 43057152
+      },
+      "idle-after-s3": {
+        "samples": 587,
+        "observed_span_seconds": 59.965050585,
+        "sampler_duration_seconds": 60,
+        "rss_max_bytes": 22757376,
+        "rss_end_bytes": 22757376,
+        "anon_end_bytes": 10960896,
+        "file_end_bytes": 11796480,
+        "pass_30_decimal_MB": true,
+        "process_lifetime_rss_hwm_end_bytes": 30089216
+      }
+    }
+  },
+  "totals": {
+    "baseline": {
+      "s3_128m": {
+        "cells": 27,
+        "attempts": 232795,
+        "successes": 73059,
+        "errors": 159736,
+        "rss_peak_bytes": 46399488,
+        "oom_kills": 0
+      },
+      "s3_1g": {
+        "cells": 6,
+        "attempts": 19644,
+        "successes": 15574,
+        "errors": 4070,
+        "rss_peak_bytes": 83259392,
+        "oom_kills": 0
+      },
+      "nfs_128m": {
+        "cells": 22,
+        "attempts": 49952,
+        "successes": 49952,
+        "errors": 0,
+        "rss_peak_bytes": 63569920,
+        "oom_kills": 0
+      },
+      "nfs_512m": {
+        "cells": 2,
+        "attempts": 7768,
+        "successes": 7768,
+        "errors": 0,
+        "rss_peak_bytes": 87773184,
+        "oom_kills": 0
+      }
+    },
+    "optimized": {
+      "s3_128m": {
+        "cells": 27,
+        "attempts": 97546,
+        "successes": 97546,
+        "errors": 0,
+        "rss_peak_bytes": 25026560,
+        "oom_kills": 0
+      },
+      "s3_1g": {
+        "cells": 6,
+        "attempts": 15120,
+        "successes": 15120,
+        "errors": 0,
+        "rss_peak_bytes": 23252992,
+        "oom_kills": 0
+      },
+      "nfs_128m": {
+        "cells": 22,
+        "attempts": 51123,
+        "successes": 51123,
+        "errors": 0,
+        "rss_peak_bytes": 23314432,
+        "oom_kills": 0
+      },
+      "nfs_512m": {
+        "cells": 4,
+        "attempts": 9793,
+        "successes": 9793,
+        "errors": 0,
+        "rss_peak_bytes": 23379968,
+        "oom_kills": 0
+      }
+    }
+  },
+  "post_128m_engine_snapshot": {
+    "memory": {
+      "accounted_bytes": 2094840,
+      "cache_bytes": 2094840,
+      "budget_bytes": 33554432,
+      "rss_bytes": 23220224,
+      "idle_target_bytes": 30000000
+    },
+    "volume": {
+      "id": "ce5032484b0c4ad115b1906e1ae16dac",
+      "generation": 74068,
+      "capacity_bytes": 34359738368,
+      "committed_bytes": 21185753088,
+      "append_only": false,
+      "buffered_io": true
+    }
+  },
+  "exclusions": [
+    "Baseline first1GiB RANGE matrix: incomplete corpus/404; excluded. Later complete1024-object preflight qualifies separate valid matrix.",
+    "Baseline512MiB NFS durable writes: raw-image capacity pressure; excluded; only2 valid read cells retained.",
+    "First optimized NFS attempt on40GiB VM: physical ENOSPC/fencing; entire partialNFS profile excluded; final profile rerun on fresh32GiB image after VM100GiB resize.",
+    "strace/root-publication diagnostics are overhead-affected and excluded from performance populations."
+  ],
+  "limitations": [
+    "Closed-loop selected short API workload, not open-loop SLO or SNIA SSD qualification.",
+    "Post bundle combines production fixes and allocator tuning; per-fix causal attribution is incomplete.",
+    "More successful post writes leave more COW/history/index data than baseline; read regression is retained, not normalized away.",
+    "Unique physical chunk bytes/dedup ratio/NAND write amplification are unknown. Logical corpus sizes are not physical unique bytes.",
+    "No100-million-chunk, raw PVC/CSI, power-loss or hostphysical-NVMe qualification.",
+    "Engine requested-memory budget is not process RSS/cgroup ceiling. Cgroup memory includes page cache and may reach limit while process RSS remains small."
+  ],
+  "csv": "2026-11-14-load.csv",
+  "post_scaled_engine_snapshot": {
+    "memory": {
+      "accounted_bytes": 2094840,
+      "cache_bytes": 2094840,
+      "budget_bytes": 33554432,
+      "rss_bytes": 23384064,
+      "idle_target_bytes": 30000000
+    },
+    "volume": {
+      "id": "ce5032484b0c4ad115b1906e1ae16dac",
+      "generation": 92646,
+      "capacity_bytes": 34359738368,
+      "committed_bytes": 28142063616,
+      "append_only": false,
+      "buffered_io": true
+    }
+  },
+  "post_small_put_diagnostic": {
+    "pid": 7867,
+    "object_bytes": 65536,
+    "concurrency": 1,
+    "write_generation": 1794645732110161000,
+    "trace_exit": 1,
+    "strace_timeout_exit_expected": true,
+    "successful_puts": 97,
+    "attempted_puts": 97,
+    "http_errors": {},
+    "setup_errors": [],
+    "root_publications": 97,
+    "syscalls": {
+      "pread64": {
+        "calls": 39812,
+        "errors": 0
+      },
+      "pwrite64": {
+        "calls": 11086,
+        "errors": 0
+      },
+      "fsync": {
+        "calls": 485,
+        "errors": 0
+      }
+    },
+    "latencies_excluded_from_performance_comparison": true,
+    "setup_outside_trace": true,
+    "per_successful_put": {
+      "root_publications": 1.0,
+      "pread64": 410.4329896907216,
+      "pwrite64": 114.28865979381443,
+      "fsync": 5.0
+    },
+    "interpretation": {
+      "confirmed": "one acknowledged native root plus four raw flush barriers and one S3 spool fsync per successful64KiB PUT",
+      "baseline": {
+        "successful_puts": 187,
+        "root_publications": 1497,
+        "fsync_calls": 6175,
+        "known_setup_extra_roots": 1,
+        "normalized_data_roots_per_put": 8,
+        "normalized_fsync_per_put_excluding_setup": 33
+      },
+      "raw_pread_pwrite_comparability": "Target process syscall totals, not host NVMe IOPS. Metadata size/cache history differs from the old baseline; do not attribute their per-op differences solely to this change.",
+      "timing": "All trace-run latencies are excluded from performance comparisons."
+    }
+  },
+  "raw_archive": {
+    "file": "2026-11-14-load-raw.tar.gz",
+    "sha256": "203f7cf2f204e64243df34e80279017be02c2172d550ec9b39ba0834ba015859",
+    "files": 182,
+    "compressed_bytes": 16256258,
+    "excludes": "credentials, JWTs, cookies, fixture keys, private env/overlays, repeated VM tarballs and settings with private fixture paths",
+    "readback_all_member_sha256_verified": true
+  },
+  "optimized_binary_sha256": "3ce896f7cec9065f5044bc19791d88948fc44b0fdb4cac684a42745e7839ad36",
+  "cleanup": {
+    "context": "colima-gamja",
+    "old_project_cleanup": {
+      "applied": true,
+      "context": "colima-gamja",
+      "projects": [
+        {
+          "project": "gamja-runtime-20261114-053845",
+          "containers": [],
+          "volumes": [
+            "gamja-runtime-20261114-053845_caddy-config",
+            "gamja-runtime-20261114-053845_caddy-data",
+            "gamja-runtime-20261114-053845_data",
+            "gamja-runtime-20261114-053845_spool"
+          ],
+          "networks": []
+        },
+        {
+          "project": "gamja-nfs-runtime-20261114-054534",
+          "containers": [],
+          "volumes": [
+            "gamja-nfs-runtime-20261114-054534_caddy-config",
+            "gamja-nfs-runtime-20261114-054534_caddy-data",
+            "gamja-nfs-runtime-20261114-054534_data",
+            "gamja-nfs-runtime-20261114-054534_spool"
+          ],
+          "networks": []
+        },
+        {
+          "project": "gamja-load-20261114-063414",
+          "containers": [],
+          "volumes": [
+            "gamja-load-20261114-063414_caddy-config",
+            "gamja-load-20261114-063414_caddy-data",
+            "gamja-load-20261114-063414_data",
+            "gamja-load-20261114-063414_spool"
+          ],
+          "networks": []
+        },
+        {
+          "project": "gamja-load-opt-20261114-073054",
+          "containers": [],
+          "volumes": [
+            "gamja-load-opt-20261114-073054_caddy-config",
+            "gamja-load-opt-20261114-073054_caddy-data",
+            "gamja-load-opt-20261114-073054_data",
+            "gamja-load-opt-20261114-073054_spool"
+          ],
+          "networks": []
+        }
+      ]
+    },
+    "final_project_cleanup": {
+      "applied": true,
+      "context": "colima-gamja",
+      "projects": [
+        {
+          "project": "gamja-load-final-20261114-081308",
+          "containers": [],
+          "volumes": [
+            "gamja-load-final-20261114-081308_caddy-config",
+            "gamja-load-final-20261114-081308_caddy-data",
+            "gamja-load-final-20261114-081308_data",
+            "gamja-load-final-20261114-081308_spool"
+          ],
+          "networks": []
+        }
+      ]
+    },
+    "total_removed_test_volumes": 20,
+    "final_volumes": [],
+    "final_containers": [],
+    "final_networks": [
+      "bridge",
+      "host",
+      "none"
+    ],
+    "nfs_mounts": [],
+    "owner_drain": {
+      "ok": true,
+      "phase": "drained",
+      "generation": 92648,
+      "exit_code": 0,
+      "oom_killed": false
+    },
+    "default_docker_context": "default",
+    "retained_image": "gamja:load-final",
+    "deleted_intermediate_image_tags": [
+      "gamja:runtime-check",
+      "gamja:load-optimized"
+    ],
+    "private_fixtures_removed": true,
+    "removed_build_cache_ids": [
+      "j3u1hcfofvvjcodczzt1x6zh7",
+      "ug9f2rym9cp17ieker1h2osxj",
+      "q00dnkcer71gh32vyf007tkgn",
+      "mzwo77oo3dpyfcuouclrkxje1",
+      "03qr2ihit21vod8p4nfl7hwrr"
+    ],
+    "build_cache_selection": "Explicit inspected Gamja cargo-build cache records only; no unfiltered prune",
+    "private_runtime_directories_removed": 5,
+    "vm_report_directories_removed": 6,
+    "empty_nfs_mountpoint_removed": true,
+    "archive_ephemeral_credential_value_scan_passed": true,
+    "benchmark_vm_state": "Stopped",
+    "other_profiles": {
+      "channel-events": "Running (unchanged)",
+      "owlet": "Stopped (unchanged)"
+    },
+    "guest_data_filesystem_used_bytes_after_cleanup": 2574155776,
+    "retained_build_cache": "Base toolchain and reusable Docker layers; only explicit Gamja compile-cache IDs pruned"
+  },
+  "validation": {
+    "cargo_test_workspace_locked": {
+      "passed": 342,
+      "default_ignored_subprocess_workers": 2,
+      "ignored_note": "Crash workers invoked explicitly by their parent crash tests"
+    },
+    "cargo_clippy_workspace_all_targets_locked_deny_warnings": "passed",
+    "benchmark_python_tests": {
+      "cleanup": 3,
+      "s3": 6,
+      "nfs": 8
+    },
+    "helm_checks": {
+      "representative_configurations": 9,
+      "rejection_cases": 35,
+      "result": "passed"
+    },
+    "sanitized_archive_readback_sha256_files": 182,
+    "runtime_measurements": "Pinned Linux arm64 image IDs; subsequent source changes require a new measured image"
+  }
+}

@@ -1,0 +1,111 @@
+{
+  "project": "gamja-load-tail-20261117",
+  "containers_remaining": 0,
+  "volumes_remaining": 0,
+  "networks_remaining": 0,
+  "nfs_mounts_remaining": 0,
+  "load_observer_processes_remaining": 0,
+  "temporary_client_VM_deleted": true,
+  "server_VM_stopped": true,
+  "other_profiles_preserved": true,
+  "protected_profile_status": {
+    "channel-events": "Running",
+    "owlet": "Stopped"
+  },
+  "default_docker_context": "default",
+  "scoped_plan": {
+    "applied": false,
+    "context": "colima-gamja",
+    "projects": [
+      {
+        "project": "gamja-load-tail-20261117",
+        "containers": [],
+        "volumes": [
+          "gamja-load-tail-20261117_caddy-config",
+          "gamja-load-tail-20261117_caddy-data",
+          "gamja-load-tail-20261117_data",
+          "gamja-load-tail-20261117_registry-spool",
+          "gamja-load-tail-20261117_spool"
+        ],
+        "networks": []
+      }
+    ]
+  },
+  "scoped_applied": {
+    "applied": true,
+    "context": "colima-gamja",
+    "projects": [
+      {
+        "project": "gamja-load-tail-20261117",
+        "containers": [],
+        "volumes": [
+          "gamja-load-tail-20261117_caddy-config",
+          "gamja-load-tail-20261117_caddy-data",
+          "gamja-load-tail-20261117_data",
+          "gamja-load-tail-20261117_registry-spool",
+          "gamja-load-tail-20261117_spool"
+        ],
+        "networks": []
+      }
+    ]
+  },
+  "retained_image": "gamja:tail-after",
+  "retained_manifest": "sha256:11a6af368de7dd1d6c320a6d2148f972e518ec2f2d05848d4aaba9196ef1ad73",
+  "preexisting_pipeline_image_preserved": "sha256:2a28ea969a82ec9f4ab0b006f103077aa94729ad65675c406f193fdacbe50c6d",
+  "removed_alias": "gamja:tail-before",
+  "task_cache_ids_targeted": [
+    "39w33bl93xlwntc4zofxz2gph",
+    "nzqzsmb8i531zzvo89voydcjq",
+    "ozq55jjwftk91gwn3m2tik6db",
+    "mo0qb1mqudxwclt2syygxjb3v",
+    "2qsol0n9f8yuiae4sug17i1t6",
+    "ee7v3b3d17gx6cpgx3ebm0b6r",
+    "lrjf43ucnranlir5uizbc5u8p",
+    "9m5r8akg5aee0azv316xq9cbl",
+    "j4ngt91euq2nktlt53up7jb69",
+    "pls5uwc1ngqf5gnpc80fl9dxw",
+    "m6nuf5civsl3sikzu26fiqayt",
+    "ym9z7k8epq6q4hu10sjfca8xk",
+    "5l4ce84aveekncn3sn7yme49a"
+  ],
+  "protected_new_shared_cache_ids": [
+    "5k7mus290p5er86f91eglhtmb"
+  ],
+  "preexisting_cache_records_targeted": 0,
+  "preexisting_cache_present_preserved": true,
+  "temporary_power_assertion_released": true,
+  "private_runtime_credentials_and_task_targets_removed": true,
+  "shared_repository_target_preserved": true,
+  "temporary_compose_binary_removed": true,
+  "trim": "/var/lib/docker: 196.4 MiB (205926400 bytes) trimmed",
+  "disk": "Filesystem        1B-blocks       Used    Available Use% Mounted on\n/dev/vdb1      211047026688 4200357888 197810819072   3% /var/lib/docker",
+  "profiles": {
+    "channel-events": {
+      "name": "channel-events",
+      "status": "Running",
+      "arch": "aarch64",
+      "cpus": 2,
+      "memory": 2147483648,
+      "disk": 10737418240,
+      "runtime": "docker"
+    },
+    "gamja": {
+      "name": "gamja",
+      "status": "Stopped",
+      "arch": "aarch64",
+      "cpus": 4,
+      "memory": 6442450944,
+      "disk": 214748364800,
+      "runtime": "docker"
+    },
+    "owlet": {
+      "name": "owlet",
+      "status": "Stopped",
+      "arch": "aarch64",
+      "cpus": 4,
+      "memory": 6442450944,
+      "disk": 85899345920,
+      "runtime": "docker"
+    }
+  }
+}

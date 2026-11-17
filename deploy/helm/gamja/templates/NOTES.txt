@@ -1,0 +1,17 @@
+Gamja is a single embedded owner. The chart never initializes a device automatically.
+
+{{- if .Values.daemon.enabled }}
+StatefulSet: {{ include "gamja.fullname" . }} (replicas=1, OnDelete)
+Before an explicit Pod replacement, drain it:
+  kubectl -n {{ .Release.Namespace }} exec {{ include "gamja.fullname" . }}-0 -- /usr/local/bin/gamja native control /run/gamja/control/owner.sock drain
+Then delete that Pod explicitly. Keep the PVC and allow the owner to exit before starting a formatter.
+{{- else }}
+Daemon is disabled. Keep it stopped while the manual format Job owns the PVC.
+{{- end }}
+{{- if .Values.formatJob.enabled }}
+The explicitly requested format Job includes --require-blank-control-area and backoffLimit=0.
+Turn formatJob.enabled=false before deploying the daemon. No periodic hooks are installed.
+{{- end }}
+Configure your real HTTPS public origin, OIDC provider, claim/resource mappings, Secrets,
+and narrowly scoped trusted TLS proxy addresses before using remote authentication.
+See the chart README for format, upgrade, storage retention, and network policy workflows.

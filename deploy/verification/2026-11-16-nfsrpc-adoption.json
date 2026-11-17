@@ -1,0 +1,13 @@
+{
+  "adopted": true,
+  "retained_image_ref": "gamja:nfsrpc-after",
+  "retained_manifest": "sha256:82a0c50bed1ff170e9faf97fe9aeeb1923437a1ca5015959814a7f333ac67841",
+  "crash_case": "crash-pair.DATA",
+  "reason": "Same-condition four-run ABBA: C4/C16/C32 raw p99, throughput, RPC queue and WAF improve; both adjacent comparisons agree. Actual group commits amortize existing four barriers; memory stays within observed idle30MB target. All functional/fault/reopen/guest-cache-loss checks pass.",
+  "configured_server_limits_increased": false,
+  "internal_service_quantum_records_before": 2,
+  "internal_service_quantum_records_after": 4,
+  "native_memory_budget_bytes_unchanged": 33554432,
+  "per_RPC_io_bytes_unchanged": 65536,
+  "scope": "Measured VM and closed-loop workload only; no universal p99 or RSS ceiling, no physical host power-cut qualification"
+}

@@ -1,0 +1,14 @@
+{
+  "client": "Windows WebClient",
+  "status": "not_run",
+  "reason": "No Windows host or VM available; Windows connection details requested",
+  "native_mount_verified": false,
+  "script": "deploy/compose/tests/webdav/windows.ps1",
+  "syntax_check": {
+    "passed": true,
+    "engine": "PowerShell 7.7.0",
+    "platform": "macOS arm64",
+    "proves_windows_runtime_compatibility": false
+  },
+  "checked_at": "2026-11-15T10:22:58.530Z"
+}

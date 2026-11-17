@@ -1,0 +1,114 @@
+use std::collections::BTreeSet;
+
+use contracts::{BlobPort, MAX_OBJECT_BATCH, NamespacePort, ObjectService};
+use filesystem::model::Kind;
+use model::{Error, ObjectPage, Result};
+
+use crate::{FileObjects, map_error};
+
+struct Frame {
+    inode: u64,
+    cookie: u64,
+    path_len: usize,
+}
+
+impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B> {
+    pub(crate) fn list(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ObjectPage> {
+        if limit == 0
+            || limit > MAX_OBJECT_BATCH
+            || prefix.len() > 4096
+            || prefix.contains('\0')
+            || after.is_some_and(|after| after.len() > 4096)
+        {
+            return Err(Error::InvalidArgument("invalid shared object list bounds"));
+        }
+        // Baseline: stream the tree and keep only the smallest requested candidates.
+        // A plain directory DFS is not key-sorted: `a-` must precede directory `a/x`.
+        let mut candidates: BTreeSet<String> = BTreeSet::new();
+        let mut path = String::new();
+        let mut stack = vec![Frame {
+            inode: self.filesystem.root(),
+            cookie: 0,
+            path_len: 0,
+        }];
+        while let Some(frame) = stack.last_mut() {
+            path.truncate(frame.path_len);
+            let page = self
+                .filesystem
+                .readdir(frame.inode, frame.cookie, 1)
+                .map_err(map_error)?;
+            let Some(entry) = page.entries.into_iter().next() else {
+                stack.pop();
+                continue;
+            };
+            if entry.cookie <= frame.cookie {
+                return Err(Error::Corruption(
+                    "non-progressing filesystem directory cookie".to_owned(),
+                ));
+            }
+            frame.cookie = entry.cookie;
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(&entry.name);
+            if path.len() > 4096 {
+                continue;
+            }
+            let attributes = match self.filesystem.getattr(entry.inode) {
+                Ok(attributes) => attributes,
+                Err(filesystem::model::Error::NotFound | filesystem::model::Error::Stale) => {
+                    continue;
+                }
+                Err(error) => return Err(map_error(error)),
+            };
+            if attributes.kind == Kind::Directory {
+                let directory_prefix = format!("{path}/");
+                if prefix.starts_with(&directory_prefix) || directory_prefix.starts_with(prefix) {
+                    stack.push(Frame {
+                        inode: entry.inode,
+                        cookie: 0,
+                        path_len: path.len(),
+                    });
+                }
+            } else if attributes.kind == Kind::File
+                && path.starts_with(prefix)
+                && after.is_none_or(|after| path.as_str() > after)
+            {
+                candidates.insert(path.clone());
+                if candidates.len() > limit + 1 {
+                    candidates.pop_last();
+                }
+            }
+        }
+        let more = candidates.len() > limit;
+        if more {
+            candidates.pop_last();
+        }
+        let mut objects = Vec::with_capacity(limit);
+        for key in candidates {
+            match self.head_object(self.dataset, &key) {
+                Ok(object) => objects.push(object),
+                Err(Error::NotFound | Error::Conflict(_)) => {
+                    return Err(Error::Conflict(
+                        "namespace changed while listing objects".to_owned(),
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let next_cursor = if more {
+            objects.last().map(|object| object.key.clone())
+        } else {
+            None
+        };
+        Ok(ObjectPage {
+            objects,
+            next_cursor,
+        })
+    }
+}

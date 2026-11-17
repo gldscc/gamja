@@ -1,0 +1,202 @@
+{
+  "date_kst": "2026-11-14",
+  "completed_at": "2026-11-14T15:18:07.849551+09:00",
+  "environment": {
+    "host": "macOS arm64",
+    "context": "colima-gamja",
+    "profile": "gamja",
+    "vm_cpus": 4,
+    "vm_memory_gib": 6,
+    "vm_disk_gib": 40,
+    "docker_server": "29.5.2",
+    "default_docker_context_changed": false
+  },
+  "image": {
+    "tag": "gamja:runtime-check",
+    "id": "sha256:331a2eced286ae18c53cc283e17b1924e754b4500266bb716a028a319bd3f1b1",
+    "os": "linux",
+    "architecture": "arm64",
+    "user": "10001:10001",
+    "source_sha256": "7b6c95b2299d4e37a0329fe5802ef7cfe2827af64fe31981c26b841755791794",
+    "build": "DOCKER_CONTEXT=colima-gamja docker-buildx build --load --tag gamja:runtime-check --file deploy/container/Dockerfile .",
+    "source_hash_scope": "Cargo manifests/lock, Dockerfile/native defaults, Rust sources and selected HTML/CSS/JS/SVG assets; no private runtime fixtures"
+  },
+  "s3_project": "gamja-runtime-20261114-053845",
+  "s3_https": {
+    "gzip_bytes_preserved": true,
+    "gzip_with_accept_encoding": true,
+    "gzip_without_accept_encoding": true,
+    "ok": true,
+    "phase": "basic",
+    "sigv4_operations": [
+      "PUT",
+      "HEAD",
+      "GET",
+      "range",
+      "list",
+      "DELETE"
+    ],
+    "strict_secure_cookie": true,
+    "verified_external_jwt_to_sts": true,
+    "verified_https_admin_login": true
+  },
+  "post_drain_restart": {
+    "inflight_object_verified": true,
+    "ok": true,
+    "persisted_credentials_valid": true,
+    "persistent_and_gzip_objects_verified": true,
+    "phase": "verify"
+  },
+  "drain_with_accepted_upload": {
+    "acceptance_wait_seconds": 0.073,
+    "accepted_body_bytes_min": 65536,
+    "after_upload_drain_seconds": 0.007,
+    "backend_acceptance_barrier": true,
+    "drain_waited_for_upload": true,
+    "durable_drain_ack": true,
+    "elapsed_seconds": 0.721,
+    "generation": 138,
+    "idle_upstream_prewarmed": true,
+    "inflight_put_status": 200,
+    "ok": true,
+    "owner_exit_zero": true,
+    "phase": "drain",
+    "readiness_dropped_before_completion": true,
+    "test_post_upload_bound_seconds": 8,
+    "upload_started_before_drain": true
+  },
+  "sigterm": {
+    "ok": true,
+    "owner_exit_zero": true,
+    "phase": "stopped",
+    "elapsed_seconds": 0.215
+  },
+  "offline_reopen": {
+    "owner_reopened_after_sigterm": true,
+    "fenced": false,
+    "inflight_data_bytes": 1048576,
+    "inflight_data_sha256": "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83"
+  },
+  "container": {
+    "image": "sha256:331a2eced286ae18c53cc283e17b1924e754b4500266bb716a028a319bd3f1b1",
+    "uid_gid": "10001:10001",
+    "read_only_root": true,
+    "cap_drop_all": true,
+    "container_memory_limit_bytes": 268435456,
+    "oom_killed": false,
+    "health": "healthy",
+    "group": "de82cdb0ca16f26d0ae5c2e753d52f40",
+    "generation": 138,
+    "process_sample": {
+      "VmHWM": "11708 kB",
+      "VmRSS": "11708 kB",
+      "Threads": "3"
+    }
+  },
+  "existing_image_refused": true,
+  "concurrent_owner_refused": true,
+  "nfs": {
+    "project": "gamja-nfs-runtime-20261114-054534",
+    "kernel": "6.8.0-117-generic aarch64",
+    "distribution": "Ubuntu24.04.4",
+    "nfs_utils": "2.6.4",
+    "mount_version": "4.0",
+    "uid": 501,
+    "gid": 1000,
+    "root_squash": true,
+    "root_squash_result": {
+      "root_squash_denied": true,
+      "errno": 13
+    },
+    "prepare": {
+      "phase": "prepare",
+      "uid": 501,
+      "gid": 1000,
+      "root_uid": 501,
+      "root_gid": 1000,
+      "inode": 5,
+      "file_uid": 501,
+      "file_gid": 1000,
+      "mode": "0o640",
+      "bytes": 220123,
+      "sha256": "606179f639242c1912589f96595d6aa26caa173ea369ae19551c8d0939659a35",
+      "fsync": true,
+      "path": "/mnt/gamja-nfs-runtime-20261114-054534/kernel-runtime-fixed/renamed.bin"
+    },
+    "after_restart": {
+      "phase": "after-restart",
+      "uid": 501,
+      "gid": 1000,
+      "root_uid": 501,
+      "root_gid": 1000,
+      "inode": 5,
+      "file_uid": 501,
+      "file_gid": 1000,
+      "mode": "0o640",
+      "bytes": 220146,
+      "sha256": "4068178f8d9f54dfd6f67833c797a5fef4d917a35265e8ca037d8a9ea65f8114",
+      "fsync": true,
+      "path": "/mnt/gamja-nfs-runtime-20261114-054534/kernel-runtime-fixed/after-restart.bin"
+    },
+    "after_drain": {
+      "phase": "after-drain",
+      "uid": 501,
+      "gid": 1000,
+      "root_uid": 501,
+      "root_gid": 1000,
+      "inode": 5,
+      "file_uid": 501,
+      "file_gid": 1000,
+      "mode": "0o640",
+      "bytes": 220146,
+      "sha256": "4068178f8d9f54dfd6f67833c797a5fef4d917a35265e8ca037d8a9ea65f8114",
+      "path": "/mnt/gamja-nfs-runtime-20261114-054534/kernel-runtime-fixed/after-restart.bin",
+      "read_only_verification": true
+    },
+    "drain_seconds": 0.04447716614231467,
+    "drained_process_exit_code": 0,
+    "offline_owner_open_succeeded": true,
+    "clean_unmount": true,
+    "final_image_id": "sha256:331a2eced286ae18c53cc283e17b1924e754b4500266bb716a028a319bd3f1b1",
+    "final_image_read": {
+      "phase": "after-drain",
+      "mount": "/mnt/gamja-nfs-runtime-20261114-054534",
+      "case": "fixed",
+      "uid": 501,
+      "gid": 1000,
+      "root_uid": 501,
+      "root_gid": 1000,
+      "inode": 5,
+      "file_uid": 501,
+      "file_gid": 1000,
+      "mode": "0o640",
+      "bytes": 220146,
+      "sha256": "4068178f8d9f54dfd6f67833c797a5fef4d917a35265e8ca037d8a9ea65f8114",
+      "file_fsync_performed": false,
+      "directory_fsync_performed": false
+    },
+    "final_image_drain_seconds": 0.04750950005836785,
+    "final_image_clean_unmount": true,
+    "final_image_cleanup_success": true
+  },
+  "fixes": [
+    "Preserve bounded S3 Content-Encoding metadata without changing stored bytes",
+    "Gracefully close idle HTTP keep-alives while completing active requests",
+    "Separate NFS machine clientid from per-UID owner/state/lock/replay permissions; handoff version02",
+    "Correct unauthorized RENEW status to ACCESS"
+  ],
+  "cleanup": {
+    "test_containers_removed": true,
+    "test_networks_removed": true,
+    "nfs_mounts_removed": true,
+    "named_volumes_preserved": true,
+    "docker_daemon_running": true,
+    "other_profiles_unchanged": true
+  },
+  "not_verified": [
+    "Real raw block/PVC/CSI attach or fencing",
+    "Hardware power-loss durability",
+    "Large-capacity/high-load p99 or memory bounds",
+    "Other kernel/client combinations"
+  ]
+}

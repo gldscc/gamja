@@ -1,0 +1,20 @@
+{
+  "archive": "2026-11-17-registry-put-raw.tar.gz",
+  "bytes": 72154209,
+  "sha256": "a8c9d1d26ca3e79448f873fea74fedfc5b3f868b11d23f0227b9153e6e27689d",
+  "members": 2452,
+  "actual_fixture_secret_scan": "PASS; source files and recursively expanded gzip/tar stdout/stderr scanned against actual fixture secrets",
+  "excluded": [
+    "e2e",
+    "secrets",
+    "credentials.private.json",
+    "rendered-compose.private.json",
+    "runtime.env",
+    "runtime.json",
+    "JWT",
+    "PEM/private keys",
+    "device images",
+    "previous-harness non-Python data"
+  ],
+  "readback_all_member_SHA256": "PASS"
+}

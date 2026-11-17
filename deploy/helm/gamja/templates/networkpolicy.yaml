@@ -1,0 +1,55 @@
+{{- if and .Values.daemon.enabled .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "gamja.fullname" . }}
+  labels:
+    {{- include "gamja.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "gamja.selector" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    {{- if or .Values.networkPolicy.httpCIDRs (ne .Values.networkPolicy.httpNamespaceSelector nil) (ne .Values.networkPolicy.httpPodSelector nil) }}
+    - from:
+        {{- range .Values.networkPolicy.httpCIDRs }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+        {{- if or (ne .Values.networkPolicy.httpNamespaceSelector nil) (ne .Values.networkPolicy.httpPodSelector nil) }}
+        - {{- if ne .Values.networkPolicy.httpNamespaceSelector nil }}
+          namespaceSelector:
+            {{- toYaml .Values.networkPolicy.httpNamespaceSelector | nindent 12 }}
+          {{- end }}
+          {{- if ne .Values.networkPolicy.httpPodSelector nil }}
+          podSelector:
+            {{- toYaml .Values.networkPolicy.httpPodSelector | nindent 12 }}
+          {{- end }}
+        {{- end }}
+      ports:
+        - {port: 9400, protocol: TCP}
+        {{- if .Values.registry.enabled }}
+        - {port: 5000, protocol: TCP}
+        {{- end }}
+        {{- if .Values.s3.enabled }}
+        - {port: 9000, protocol: TCP}
+        {{- end }}
+    {{- end }}
+    {{- if and .Values.nfs.enabled .Values.networkPolicy.nfsCIDRs }}
+    - from:
+        {{- range .Values.networkPolicy.nfsCIDRs }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+      ports: [{port: 2049, protocol: TCP}]
+    {{- end }}
+    {{- with .Values.networkPolicy.healthCIDRs }}
+    - from:
+        {{- range . }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+      ports: [{port: 9090, protocol: TCP}]
+    {{- end }}
+    {{- if not (or .Values.networkPolicy.httpCIDRs (ne .Values.networkPolicy.httpNamespaceSelector nil) (ne .Values.networkPolicy.httpPodSelector nil) (and .Values.nfs.enabled .Values.networkPolicy.nfsCIDRs) .Values.networkPolicy.healthCIDRs) }}
+    []
+    {{- end }}
+{{- end }}

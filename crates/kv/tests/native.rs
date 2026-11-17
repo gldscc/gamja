@@ -1,0 +1,242 @@
+use kv::{Database, Error, TableDefinition};
+use std::sync::Arc;
+use volume::{
+    Limits, Store,
+    device::{FaultAction, FaultInjection, Group},
+};
+
+const TABLE: TableDefinition<&str, u64> = TableDefinition::new("table");
+fn raw(path: &std::path::Path) -> (Database, Arc<Store>) {
+    let group = Group::create_image(path, 64 * 1024 * 1024).unwrap();
+    let store = Arc::new(Store::new(group, Limits::default()).unwrap());
+    (Database::raw(store.clone(), b"native").unwrap(), store)
+}
+
+#[test]
+fn native_hook_and_typed_rows_publish_in_exactly_the_same_root() {
+    let root = tempfile::tempdir().unwrap();
+    let (db, store) = raw(&root.path().join("volume.img"));
+    assert!(db.is_native());
+    assert!(db.raw_store().is_some());
+    let initial = store.generation().unwrap();
+    let tx = db.begin_write().unwrap();
+    {
+        let mut table = tx.open_table(TABLE).unwrap();
+        table.insert("key", 1).unwrap();
+        let old = table.get("key").unwrap().unwrap();
+        tx.with_native(|raw| {
+            raw.put(b"\x80pool/blob/v1/example", b"native payload")?;
+            assert_eq!(
+                raw.get(b"\x80pool/blob/v1/example")?.unwrap().as_slice(),
+                b"native payload"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(old.value(), 1);
+    }
+    tx.commit().unwrap();
+    assert_eq!(store.generation().unwrap(), initial + 1);
+    assert_eq!(
+        store
+            .get(b"\x80pool/blob/v1/example")
+            .unwrap()
+            .unwrap()
+            .as_slice(),
+        b"native payload"
+    );
+    assert_eq!(
+        db.begin_read()
+            .unwrap()
+            .open_table(TABLE)
+            .unwrap()
+            .get("key")
+            .unwrap()
+            .unwrap()
+            .value(),
+        1
+    );
+}
+
+#[test]
+fn native_hook_error_poisons_the_facade_and_rolls_back_all_participants() {
+    let root = tempfile::tempdir().unwrap();
+    let (db, store) = raw(&root.path().join("volume.img"));
+    let tx = db.begin_write().unwrap();
+    tx.open_table(TABLE).unwrap().insert("key", 1).unwrap();
+    tx.commit().unwrap();
+    let generation = store.generation().unwrap();
+    let tx = db.begin_write().unwrap();
+    tx.open_table(TABLE).unwrap().insert("key", 2).unwrap();
+    let failed: kv::Result<()> = tx.with_native(|raw| {
+        raw.put(b"\x80pool/blob/v1/unpublished", b"not committed")?;
+        Err(Error::Conflict("injected participant failure".into()))
+    });
+    assert!(failed.is_err());
+    assert!(tx.commit().is_err());
+    assert_eq!(store.generation().unwrap(), generation);
+    assert!(
+        store
+            .get(b"\x80pool/blob/v1/unpublished")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        db.begin_read()
+            .unwrap()
+            .open_table(TABLE)
+            .unwrap()
+            .get("key")
+            .unwrap()
+            .unwrap()
+            .value(),
+        1
+    );
+}
+
+#[test]
+fn nested_native_borrow_is_rejected_without_panicking() {
+    let root = tempfile::tempdir().unwrap();
+    let (db, _store) = raw(&root.path().join("volume.img"));
+    let tx = db.begin_write().unwrap();
+    tx.with_native(|_| {
+        assert!(matches!(
+            tx.with_native(|_| Ok(())),
+            Err(Error::ResourceExhausted(_))
+        ));
+        Ok(())
+    })
+    .unwrap();
+    tx.open_table(TABLE).unwrap().insert("key", 1).unwrap();
+    tx.commit().unwrap();
+    let file = Database::create(root.path().join("reference.redb")).unwrap();
+    assert!(!file.is_native());
+    assert!(file.raw_store().is_none());
+    assert!(matches!(
+        file.begin_write().unwrap().with_native(|_| Ok(())),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn ambiguous_native_publication_error_is_preserved_and_reopen_resolves_it() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("volume.img");
+    let (db, store) = raw(&path);
+    let tx = db.begin_write().unwrap();
+    tx.open_table(TABLE).unwrap().insert("key", 1).unwrap();
+    tx.commit().unwrap();
+    let tx = db.begin_write().unwrap();
+    tx.open_table(TABLE).unwrap().insert("key", 2).unwrap();
+    tx.with_native(|native| {
+        native.inject_fault(Some(FaultInjection {
+            event: 3,
+            action: FaultAction::FailAfter,
+        }))
+    })
+    .unwrap();
+    assert!(matches!(tx.commit(), Err(Error::OutcomeUnknown(_))));
+    assert!(store.is_fenced());
+    drop(db);
+    drop(store);
+    let store = Arc::new(
+        Store::new(
+            Group::open(std::slice::from_ref(&path)).unwrap(),
+            Limits::default(),
+        )
+        .unwrap(),
+    );
+    let db = Database::raw(store, b"native").unwrap();
+    assert_eq!(
+        db.begin_read()
+            .unwrap()
+            .open_table(TABLE)
+            .unwrap()
+            .get("key")
+            .unwrap()
+            .unwrap()
+            .value(),
+        2
+    );
+}
+
+#[test]
+fn u128_keys_sort_numerically_on_both_backends() {
+    for native in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let db = if native {
+            raw(&root.path().join("volume.img")).0
+        } else {
+            Database::create(root.path().join("reference.redb")).unwrap()
+        };
+        const LARGE: TableDefinition<u128, u64> = TableDefinition::new("large");
+        let keys = [0, 1, 1u128 << 63, 1u128 << 64, 1u128 << 127, u128::MAX];
+        let tx = db.begin_write().unwrap();
+        {
+            let mut table = tx.open_table(LARGE).unwrap();
+            for key in keys.into_iter().rev() {
+                table.insert(key, 1).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        let read = db.begin_read().unwrap();
+        let table = read.open_table(LARGE).unwrap();
+        let actual: Vec<_> = table
+            .iter()
+            .unwrap()
+            .map(|row| row.unwrap().0.value())
+            .collect();
+        assert_eq!(actual, keys);
+    }
+}
+
+#[test]
+fn caught_native_callback_panic_cannot_publish_partial_writes() {
+    let root = tempfile::tempdir().unwrap();
+    let (db, store) = raw(&root.path().join("volume.img"));
+    let generation = store.generation().unwrap();
+    let tx = db.begin_write().unwrap();
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _: kv::Result<()> = tx.with_native(|native| {
+            native.put(b"\x80pool/blob/v1/panicked", b"partial")?;
+            panic!("injected participant panic")
+        });
+    }));
+    assert!(panic.is_err());
+    assert!(tx.commit().is_err());
+    assert_eq!(store.generation().unwrap(), generation);
+    assert!(store.get(b"\x80pool/blob/v1/panicked").unwrap().is_none());
+}
+
+#[test]
+fn supplied_snapshot_factory_keeps_old_rows_after_ordinary_admission_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, store) = raw(&dir.path().join("volume.img"));
+    {
+        let tx = db.begin_write().unwrap();
+        tx.open_table(TABLE).unwrap().insert("key", 1).unwrap();
+        tx.commit().unwrap();
+    }
+    let source = store.snapshot().unwrap();
+    {
+        let tx = db.begin_write().unwrap();
+        tx.open_table(TABLE).unwrap().insert("key", 2).unwrap();
+        tx.commit().unwrap();
+    }
+    assert!(store.drain(std::time::Duration::from_millis(1)).is_err());
+    assert!(db.begin_read().is_err());
+    let tx = Database::read_from_snapshot(source, b"native").unwrap();
+    assert_eq!(
+        tx.open_table(TABLE)
+            .unwrap()
+            .get("key")
+            .unwrap()
+            .unwrap()
+            .value(),
+        1
+    );
+    assert!(
+        tx.open_table(TableDefinition::<&str, &[u8]>::new("table"))
+            .is_err()
+    );
+}

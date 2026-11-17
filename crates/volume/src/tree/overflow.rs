@@ -1,0 +1,162 @@
+use super::{
+    MAX_VALUE_BYTES,
+    codec::{self, Decoder, Header, corrupt},
+};
+use crate::{
+    Address, Result,
+    page::{PageRead, PageWrite},
+};
+
+const PREFIX: usize = 4 + 2 + 1 + Address::ENCODED_BYTES;
+pub(super) const DATA: usize = codec::BODY_BYTES - PREFIX;
+pub(super) const MAX_PAGES: usize = MAX_VALUE_BYTES.div_ceil(DATA);
+
+pub(super) fn write<W: PageWrite + ?Sized>(
+    writer: &mut W,
+    kind: u8,
+    bytes: &[u8],
+) -> Result<Address> {
+    if bytes.is_empty() || bytes.len() > MAX_VALUE_BYTES {
+        return Err(corrupt("empty overflow payload"));
+    }
+    let mut next = None;
+    let mut remaining = 0usize;
+    for chunk in bytes.rchunks(DATA) {
+        remaining += chunk.len();
+        let mut payload = Vec::with_capacity(PREFIX + chunk.len());
+        payload.extend_from_slice(&(remaining as u32).to_le_bytes());
+        payload.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        payload.push(u8::from(next.is_some()));
+        payload.extend_from_slice(
+            &next
+                .map(Address::encode)
+                .unwrap_or([0; Address::ENCODED_BYTES]),
+        );
+        payload.extend_from_slice(chunk);
+        let page = codec::encode(
+            Header {
+                kind,
+                level: 0,
+                count: 0,
+                used: payload.len(),
+            },
+            &payload,
+        )?;
+        let address = writer.append_page(&page)?;
+        codec::address(address)?;
+        next = Some(address);
+    }
+    next.ok_or_else(|| corrupt("missing overflow root"))
+}
+pub(super) fn read<R: PageRead + ?Sized>(
+    reader: &R,
+    first: Address,
+    length: usize,
+    kind: u8,
+) -> Result<Vec<u8>> {
+    if length == 0 || length > MAX_VALUE_BYTES {
+        return Err(corrupt("invalid overflow allocation length"));
+    }
+    let mut bytes = Vec::with_capacity(length);
+    walk(reader, first, length, kind, |_, data| {
+        bytes.extend_from_slice(data);
+        Ok(())
+    })?;
+    Ok(bytes)
+}
+pub(super) fn visit<R: PageRead + ?Sized>(
+    reader: &R,
+    first: Address,
+    length: usize,
+    kind: u8,
+    digest: Option<&[u8; 32]>,
+    visitor: &mut impl FnMut(Address) -> Result<()>,
+) -> Result<()> {
+    let Some(digest) = digest else {
+        return walk(reader, first, length, kind, |address, _| visitor(address));
+    };
+    let mut hash = blake3::Hasher::new();
+    let mut addresses = [first; MAX_PAGES];
+    let mut count = 0;
+    walk(reader, first, length, kind, |address, bytes| {
+        hash.update(bytes);
+        addresses[count] = address;
+        count += 1;
+        Ok(())
+    })?;
+    if hash.finalize().as_bytes() != digest {
+        return Err(corrupt("external key digest mismatch"));
+    }
+    // Preserve validation-before-callback semantics without reading the payload again.
+    for address in &addresses[..count] {
+        visitor(*address)?;
+    }
+    Ok(())
+}
+
+fn walk<R: PageRead + ?Sized>(
+    reader: &R,
+    first: Address,
+    length: usize,
+    kind: u8,
+    mut consume: impl FnMut(Address, &[u8]) -> Result<()>,
+) -> Result<()> {
+    if length == 0 || length > MAX_VALUE_BYTES {
+        return Err(corrupt("invalid overflow length"));
+    }
+    let mut current = first;
+    let mut remaining = length;
+    let mut visited = [first; MAX_PAGES];
+    let mut seen = 0;
+    while remaining != 0 {
+        codec::address(current)?;
+        if seen == MAX_PAGES || visited[..seen].contains(&current) {
+            return Err(corrupt("overflow depth limit or cycle"));
+        }
+        visited[seen] = current;
+        seen += 1;
+        let page = reader.read_verified_page(current)?;
+        let header = page.header();
+        if header.kind != kind || header.level != 0 || header.count != 0 {
+            return Err(corrupt("unexpected overflow page type"));
+        }
+        let mut d =
+            Decoder::new(&page.bytes()[codec::HEADER_BYTES..codec::HEADER_BYTES + header.used]);
+        let stored = d.u32()? as usize;
+        let length = d.u16()? as usize;
+        let has_next = d.u8()?;
+        let pointer = d.take(Address::ENCODED_BYTES)?;
+        let expected = if remaining.is_multiple_of(DATA) {
+            DATA
+        } else {
+            remaining % DATA
+        };
+        if stored != remaining || length != expected || length == 0 {
+            return Err(corrupt("overflow remaining length or chunk size mismatch"));
+        }
+        let next = match has_next {
+            0 => {
+                if pointer.iter().any(|b| *b != 0) {
+                    return Err(corrupt("nonzero absent overflow pointer"));
+                }
+                None
+            }
+            1 => {
+                let address = Address::decode(pointer)?;
+                codec::address(address)?;
+                Some(address)
+            }
+            _ => return Err(corrupt("invalid overflow next tag")),
+        };
+        let bytes = d.take(length)?;
+        d.finish()?;
+        consume(current, bytes)?;
+        remaining -= length;
+        match (next, remaining) {
+            (None, 0) => break,
+            (Some(address), n) if n > 0 => current = address,
+            _ => return Err(corrupt("overflow chain termination mismatch")),
+        }
+    }
+    Ok(())
+}

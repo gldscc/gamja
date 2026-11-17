@@ -1,0 +1,122 @@
+use crate::{
+    server::State,
+    wire::{Error, Result},
+};
+use contracts::{StateCondition, StateMutation};
+use model::ChunkId;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::time::{SystemTime, UNIX_EPOCH};
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Counters {
+    pub version: u8,
+    pub uploads: u64,
+    pub bytes: u64,
+}
+impl Default for Counters {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            uploads: 0,
+            bytes: 0,
+        }
+    }
+}
+pub(crate) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+pub(crate) fn encoded(value: &impl Serialize) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|_| Error::new(500, "UNKNOWN", "registry state encoding failed"))?;
+    if bytes.len() > 60 * 1024 {
+        return Err(Error::new(
+            413,
+            "SIZE_INVALID",
+            "registry metadata record too large",
+        ));
+    }
+    Ok(bytes)
+}
+pub(crate) fn load<T: DeserializeOwned>(state: &State, key: &str) -> Result<Option<(T, Vec<u8>)>> {
+    let Some(raw) = state.records.load(key)? else {
+        return Ok(None);
+    };
+    if raw.len() > 60 * 1024 {
+        return Err(Error::new(
+            500,
+            "UNKNOWN",
+            "oversized registry state record",
+        ));
+    }
+    let value = serde_json::from_slice(&raw)
+        .map_err(|_| Error::new(500, "UNKNOWN", "invalid registry state record"))?;
+    Ok(Some((value, raw)))
+}
+pub(crate) fn change(key: String, old: Option<&[u8]>, value: Option<Vec<u8>>) -> StateMutation {
+    StateMutation {
+        key,
+        condition: old.map_or(StateCondition::Missing, |old| {
+            StateCondition::Revision(ChunkId::from_bytes(old))
+        }),
+        value,
+    }
+}
+pub(crate) fn any(key: String, value: Option<Vec<u8>>) -> StateMutation {
+    StateMutation {
+        key,
+        condition: StateCondition::Any,
+        value,
+    }
+}
+pub(crate) fn counters(state: &State) -> Result<(Counters, Vec<u8>)> {
+    load(state, "control")?
+        .ok_or_else(|| Error::new(500, "UNKNOWN", "registry control record missing"))
+}
+pub(crate) fn mark_repo(repo: &str) -> StateMutation {
+    any(
+        format!("repo/{}", hex::encode(repo)),
+        Some(repo.as_bytes().to_vec()),
+    )
+}
+pub(crate) fn repo_exists(state: &State, repo: &str) -> Result<bool> {
+    Ok(state
+        .records
+        .load(&format!("repo/{}", hex::encode(repo)))?
+        .is_some())
+}
+
+pub(crate) fn preflight(changes: &[StateMutation]) -> Result<()> {
+    let mut bytes = 0usize;
+    if changes.is_empty() || changes.len() > contracts::state::MAX_STATE_MUTATIONS {
+        return Err(Error::new(
+            413,
+            "SIZE_INVALID",
+            "registry atomic metadata batch too large",
+        ));
+    }
+    for (index, change) in changes.iter().enumerate() {
+        if change.key.len() > contracts::state::MAX_STATE_KEY_BYTES
+            || changes[..index].iter().any(|old| old.key == change.key)
+        {
+            return Err(Error::new(
+                413,
+                "SIZE_INVALID",
+                "invalid registry metadata batch",
+            ));
+        }
+        bytes = bytes
+            .checked_add(change.key.len())
+            .and_then(|n| n.checked_add(change.value.as_ref().map_or(0, Vec::len)))
+            .filter(|n| *n <= contracts::state::MAX_ATOMIC_STATE_BYTES)
+            .ok_or_else(|| {
+                Error::new(
+                    413,
+                    "SIZE_INVALID",
+                    "registry atomic metadata bytes exceed bound",
+                )
+            })?;
+    }
+    Ok(())
+}

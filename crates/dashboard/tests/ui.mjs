@@ -1,0 +1,836 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile, readdir } from 'node:fs/promises';
+import { bytes, number, percent, escapeHtml } from '../ui/app/format.mjs';
+import { ioChart } from '../ui/app/charts.mjs';
+import { overview } from '../ui/app/views/overview.mjs';
+import { volumes, deviceDetails } from '../ui/app/views/volumes.mjs';
+import { activity } from '../ui/app/views/activity.mjs';
+import { access } from '../ui/app/views/access.mjs';
+import { routeName, stateView } from '../ui/app/views/states.mjs';
+import { management, operationFields, analysis } from '../ui/app/views/management.mjs';
+const snapshot = JSON.parse(
+  await readFile(new URL('../examples/fixtures/overview.json', import.meta.url), 'utf8'),
+);
+test('missing measurements remain distinct from measured zero', () => {
+  assert.equal(number(null), '—');
+  assert.equal(number(0), '0');
+  assert.equal(bytes(null).value, '—');
+  assert.equal(bytes(1024).unit, 'KiB');
+  assert.equal(bytes(1000000, true).unit, 'MB');
+  assert.equal(percent(10, 0), 0);
+  assert.equal(percent(120, 100), 100);
+});
+test('device values are escaped rather than injected into markup', () => {
+  const s = structuredClone(snapshot);
+  s.devices[0].uuid = '<img src=x onerror=alert(1)>';
+  const html = deviceDetails(s.devices[0]);
+  assert(!html.includes('<img'));
+  assert(html.includes('&lt;img'));
+  assert.equal(escapeHtml('"&<>'), '&quot;&amp;&lt;&gt;');
+});
+test('absent IOPS do not generate fabricated chart lines', () => {
+  const history = snapshot.history.map((p) => ({ ...p, read_iops: null, write_iops: null }));
+  assert(!ioChart(history).includes('<path'));
+  assert(ioChart(history).includes('No operation measurements yet'));
+});
+test('all views render without performing I/O or assuming unavailable metrics', () => {
+  for (const render of [overview, volumes, activity, access])
+    assert(
+      render(snapshot, { authStatus: { oidc_configured: true, local_admin_initialized: true } })
+        .length > 100,
+    );
+  const s = structuredClone(snapshot);
+  for (const key of Object.keys(s.performance)) s.performance[key] = null;
+  s.memory.rss_bytes = null;
+  s.devices = [];
+  s.jobs = [];
+  s.services = [];
+  s.history = [];
+  assert(overview(s).includes('Not instrumented'));
+  assert(activity(s).includes('No operations in this process'));
+  assert(volumes(s).includes('No matching devices'));
+});
+
+test('product UI is English-only and has no marketing taglines', async () => {
+  async function inspect(directory) {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const path = new URL(entry.name + (entry.isDirectory() ? '/' : ''), directory);
+      if (entry.isDirectory()) await inspect(path);
+      else {
+        const source = await readFile(path, 'utf8');
+        assert(!/[\uac00-\ud7af]/.test(source), `${path.pathname}: unexpected Korean UI text`);
+        assert(
+          !/BUILT FOR WHAT MATTERS|EMBEDDED BY DESIGN|YOUR STORAGE, AT A GLANCE|STORAGE, WITH CLARITY/i.test(
+            source,
+          ),
+          `${path.pathname}: marketing copy`,
+        );
+        if (/\.(html|mjs)$/.test(entry.name))
+          assert(
+            !/Storage Console|STORAGE CONSOLE|System access|CONSOLE \/|GAMJA \/|Gamja Console/.test(
+              source,
+            ),
+            `${path.pathname}: decorative UI copy`,
+          );
+      }
+    }
+  }
+  await inspect(new URL('../ui/', import.meta.url));
+});
+
+test('system states distinguish startup, telemetry failure and unknown routes', () => {
+  assert.equal(routeName(''), 'overview');
+  assert.equal(routeName('#/volumes?search=1'), 'volumes');
+  assert.equal(routeName('#/missing'), 'missing');
+  const loading = stateView('connecting', { session: true, full: true });
+  assert(loading.includes('Checking your session.'));
+  assert(loading.includes('role="status"'));
+  assert(!loading.includes('data-retry'));
+  assert(stateView('connecting').includes('Waiting for telemetry.'));
+  const offline = stateView('offline', { session: true, full: true });
+  assert(offline.includes('Connection unavailable'));
+  assert(offline.includes('data-retry="session"'));
+  assert(!offline.includes('is-connecting'));
+  assert(stateView('offline').includes('data-retry="telemetry"'));
+  const missing = stateView('not-found');
+  assert(missing.includes('Page not found'));
+  assert(missing.includes('href="/console/#/overview"'));
+  assert(!missing.includes('data-retry'));
+});
+
+test('management reflects capabilities and never injects configured paths', () => {
+  const s = structuredClone(snapshot);
+  s.management = [];
+  assert.equal(management(s), '');
+  s.management = ['join', 'grow'];
+  s.jobs = [];
+  s.candidates = ['<script>alert(1)</script>'];
+  assert(management(s).includes('Add device'));
+  assert(!operationFields(s, 'join').includes('<script>'));
+  assert(operationFields(s, 'join').includes('&lt;script&gt;'));
+  s.devices[0].path = s.candidates[0];
+  assert.match(management(s), /data-manage="join" disabled/);
+  assert(!operationFields(s, 'join').includes('<option'));
+  assert.equal(analysis(s), '');
+  s.management.push('analyze');
+  assert(analysis(s).includes('Run Analyze capacity'));
+  assert(access(s, { authStatus: null }).includes('Unknown'));
+});
+
+test('a short history never stretches to fill a six-hour axis', () => {
+  const points = [0, 60000].map((at_ms) => ({ at_ms, read_iops: 1, write_iops: 0 }));
+  const chart = ioChart(points, 360, 21600000);
+  assert(chart.includes('L44.0,'));
+  assert(!chart.includes('L748.0,'));
+});
+
+test('same-address navigation defaults to buckets and gates every admin route', async () => {
+  const { navigation } = await import('../ui/app/user/navigation.mjs');
+  assert.deepEqual(navigation('', true), { mode: 'user', page: 'buckets', denied: false });
+  assert.equal(navigation('#/account', true).mode, 'user');
+  assert.equal(navigation('#/admin/volumes', true).mode, 'admin');
+  assert.equal(navigation('#/admin/volumes', false).mode, 'user');
+  assert.equal(navigation('#/admin/volumes', 'true').denied, true);
+  assert.equal(navigation('#/overview', false).denied, true);
+});
+test('user views escape object names and identify displayed-page totals', async () => {
+  const user = await import('../ui/app/user/views.mjs');
+  const html = user.objects(
+    { objects: [{ key: '<img src=x onerror=alert(1)>', size: 4, modified_unix_seconds: null }] },
+    '<script>',
+  );
+  assert(!html.includes('<img'));
+  assert(!html.includes('<script>'));
+  assert(html.includes('Objects'));
+  assert(html.includes('1 shown'));
+  assert(html.includes('4 B'));
+  assert(
+    !user
+      .account({ principal: '<img>', is_admin: false, role: 'reader', expires_at: 1700000000 })
+      .includes('<img>'),
+  );
+});
+test('Admin console button requires the current server-reported boolean permission', async () => {
+  const { createPortal } = await import('../ui/app/user/main.mjs');
+  const original = globalThis.document;
+  const elements = new Map();
+  globalThis.document = {
+    addEventListener() {},
+    getElementById(id) {
+      if (!elements.has(id))
+        elements.set(id, {
+          addEventListener() {},
+          setAttribute() {},
+          close() {},
+          reset() {},
+          insertAdjacentHTML(_where, html) {
+            this.innerHTML += html;
+          },
+          replaceChildren() {},
+          textContent: '',
+          innerHTML: '',
+          value: '',
+          hidden: false,
+        });
+      return elements.get(id);
+    },
+  };
+  try {
+    const portal = createPortal({ onSession() {}, onExpired() {}, onLogout() {} });
+    portal.setSession({ principal: 'reader', is_admin: false });
+    assert.equal(elements.get('user-admin').hidden, true);
+    portal.setSession({ principal: 'admin', is_admin: true });
+    assert.equal(elements.get('user-admin').hidden, false);
+    portal.setSession({ principal: 'reader', is_admin: 'true' });
+    assert.equal(elements.get('user-admin').hidden, true);
+  } finally {
+    globalThis.document = original;
+  }
+});
+
+test('bucket navigation opens an explicit bucket and preserves encoded prefixes', async () => {
+  const { navigation, catalogRoute, bucketPath } = await import('../ui/app/user/navigation.mjs');
+  assert.equal(navigation('#/files', false).page, 'files');
+  assert.deepEqual(catalogRoute('buckets'), { kind: 'buckets' });
+  assert.deepEqual(catalogRoute('buckets/data?prefix=team%2Fa%26b%2F'), {
+    kind: 'objects',
+    bucket: 'data',
+    prefix: 'team/a&b/',
+  });
+  assert.equal(bucketPath('data', 'team/a&b/'), '#/buckets/data?prefix=team%2Fa%26b%2F');
+  assert.equal(catalogRoute('buckets/%3Cscript%3E').kind, 'missing');
+  assert.equal(catalogRoute('buckets/%invalid').kind, 'missing');
+  const { buckets, breadcrumbs } = await import('../ui/app/user/views.mjs');
+  const list = buckets(['data', 'archive'], 'data');
+  assert(list.includes('href="#/buckets/data"'));
+  assert(!list.includes('#/buckets/archive'));
+  assert(!buckets(['<img>']).includes('<img>'));
+  assert(breadcrumbs('data').includes('href="#/buckets"'));
+  assert(!list.includes('Region') && !list.includes('Created'));
+});
+
+test('bucket landing never loads objects until a bucket is selected and denied links keep the session', async () => {
+  const { createPortal } = await import('../ui/app/user/main.mjs');
+  const originalDocument = globalThis.document,
+    originalFetch = globalThis.fetch;
+  const elements = new Map(),
+    requests = [];
+  const session = {
+    principal: 'reader',
+    is_admin: false,
+    csrf_token: 'same-session',
+    role: 'viewer',
+    expires_at: 2000000000,
+  };
+  let expired = 0;
+  globalThis.document = {
+    hidden: false,
+    addEventListener() {},
+    getElementById(id) {
+      if (!elements.has(id))
+        elements.set(id, {
+          addEventListener() {},
+          setAttribute() {},
+          close() {},
+          reset() {},
+          insertAdjacentHTML(_where, html) {
+            this.innerHTML += html;
+          },
+          replaceChildren() {
+            this.innerHTML = '';
+          },
+          textContent: '',
+          innerHTML: '',
+          value: '',
+          hidden: false,
+        });
+      return elements.get(id);
+    },
+  };
+  globalThis.fetch = async (url, options) => {
+    if (url === '/console/api/user/containers') return new Response('{}', { status: 404 });
+    requests.push({ url, method: options.method || 'GET' });
+    if (url === '/auth/session') return new Response(JSON.stringify(session));
+    if (url === '/console/api/user/catalog' && options.method !== 'POST')
+      return new Response(JSON.stringify({ buckets: ['data'] }));
+    if (url === '/console/api/user/catalog')
+      return new Response(
+        JSON.stringify({
+          objects: [{ key: 'docs/readme.txt', size: 27, modified_unix_seconds: null }],
+          next_cursor: null,
+        }),
+      );
+    throw Error(`unexpected request ${url}`);
+  };
+  let portal;
+  try {
+    portal = createPortal({
+      onSession() {},
+      onExpired() {
+        expired++;
+      },
+      onLogout() {},
+    });
+    await portal.show('buckets', session);
+    assert.equal(elements.get('user-title').textContent, 'Buckets');
+    assert(elements.get('user-content').innerHTML.includes('#/buckets/data'));
+    assert(!requests.some((r) => r.method === 'POST'));
+    await portal.show('buckets/data', session);
+    assert.equal(elements.get('user-title').textContent, 'data');
+    assert(elements.get('user-content').innerHTML.includes('docs/readme.txt'));
+    assert.equal(requests.filter((r) => r.method === 'POST').length, 1);
+    await portal.show('buckets/private', session);
+    assert(elements.get('user-content').innerHTML.includes('Access denied'));
+    assert(!elements.get('user-content').innerHTML.includes('docs/readme.txt'));
+    assert.equal(requests.filter((r) => r.method === 'POST').length, 1);
+    assert.equal(expired, 0);
+  } finally {
+    portal?.stop(true);
+    globalThis.document = originalDocument;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('list pages are bounded, clamp after filtering and preserve every row exactly once', async () => {
+  const { pageWindow, pagination } = await import('../ui/app/controls/pagination.mjs');
+  assert.deepEqual(pageWindow(41, 3), { page: 3, pages: 3, start: 40, end: 41, total: 41 });
+  assert.equal(pageWindow(2, 99).page, 1);
+  assert.equal(pageWindow(100, -1).page, 1);
+  assert.equal(pageWindow(100, NaN).page, 1);
+  assert.equal(pagination('Buckets', pageWindow(20, 1)), '');
+  const { buckets, objects } = await import('../ui/app/user/views.mjs');
+  const names = Array.from({ length: 41 }, (_, i) => `bucket-${String(i).padStart(2, '0')}`);
+  const seen = [];
+  for (let page = 1; page <= 3; page++) {
+    const html = buckets(names, '', page);
+    seen.push(...[...html.matchAll(/href="#\/buckets\/(bucket-\d+)"/g)].map((m) => m[1]));
+    assert(html.includes(`Page ${page} of 3`));
+    assert(html.includes('class="navigation-cell"><a class="listing-link"'));
+  }
+  assert.deepEqual(seen, names);
+  assert(!buckets(names, 'bucket-40', 99).includes('pagination-position'));
+  const folders = objects(
+    { objects: [], prefixes: ['docs/team/'], next_cursor: null },
+    'docs/',
+    'data',
+  );
+  assert(folders.includes('colspan="4" class="navigation-cell"><a class="listing-link"'));
+  assert(folders.includes('href="#/buckets/data?prefix=docs%2Fteam%2F"'));
+  assert(folders.includes('team/'));
+  const devices = structuredClone(snapshot);
+  devices.devices = Array.from({ length: 21 }, (_, id) => ({ ...snapshot.devices[0], id }));
+  const page2 = volumes(devices, { devicePage: 2 });
+  assert(page2.includes('data-device="10"'));
+  assert(!page2.includes('data-device="0"'));
+  devices.jobs = Array.from({ length: 11 }, (_, id) => ({
+    id,
+    name: `job-${id}`,
+    detail: '',
+    state: 'complete',
+    progress: null,
+  }));
+  const jobs2 = activity(devices, { operationPage: 2 });
+  assert(jobs2.includes('job-5'));
+  assert(!jobs2.includes('job-0'));
+  assert(jobs2.includes('Page 2 of 3'));
+});
+
+test('file shares use their own backend and expose actual directory actions', async () => {
+  const { createPortal } = await import('../ui/app/user/main.mjs');
+  const originalDocument = globalThis.document,
+    originalFetch = globalThis.fetch;
+  const elements = new Map(),
+    requests = [];
+  const session = { principal: 'user', csrf_token: 'csrf', is_admin: false, role: 'files' };
+  globalThis.document = {
+    hidden: false,
+    addEventListener() {},
+    getElementById(id) {
+      if (!elements.has(id))
+        elements.set(id, {
+          listeners: {},
+          addEventListener(name, fn) {
+            this.listeners[name] = fn;
+          },
+          setAttribute() {},
+          close() {},
+          reset() {},
+          insertAdjacentHTML(_where, html) {
+            this.innerHTML += html;
+          },
+          replaceChildren() {
+            this.innerHTML = '';
+          },
+          focus() {},
+          close() {
+            this.open = false;
+          },
+          reset() {},
+          insertAdjacentHTML(_where, html) {
+            this.innerHTML += html;
+          },
+          showModal() {
+            this.open = true;
+          },
+          textContent: '',
+          innerHTML: '',
+          value: '',
+          hidden: false,
+        });
+      return elements.get(id);
+    },
+  };
+  globalThis.fetch = async (url, options) => {
+    if (url === '/console/api/user/containers') return new Response('{}', { status: 404 });
+    requests.push({ url, options });
+    if (url === '/auth/session') return new Response(JSON.stringify(session));
+    if (url === '/console/api/user/files/shares')
+      return new Response(
+        JSON.stringify({
+          shares: [
+            {
+              id: 'dataset-7',
+              name: 'Team files',
+              host: 'nfs.example',
+              port: 2049,
+              read_only: false,
+            },
+          ],
+          max_upload_bytes: 1000000,
+        }),
+      );
+    if (url === '/console/api/user/files/list')
+      return new Response(
+        JSON.stringify({
+          entries: [
+            {
+              name: 'empty',
+              kind: 'directory',
+              version: '1',
+              size: 0,
+              can_delete: true,
+              can_move: true,
+            },
+          ],
+          next_cursor: null,
+          can_upload: true,
+          can_mkdir: true,
+          read_only: false,
+        }),
+      );
+    if (url === '/console/api/user/files/mkdir') return new Response('{}');
+    throw Error(`unexpected backend ${url}`);
+  };
+  let portal;
+  try {
+    portal = createPortal({
+      onSession() {},
+      onExpired() {
+        throw Error('unexpected logout');
+      },
+      onLogout() {},
+    });
+    await portal.show('files', session);
+    assert.equal(elements.get('user-title').textContent, 'File shares');
+    assert(elements.get('user-content').innerHTML.includes('#/files/dataset-7'));
+    assert(!requests.some((r) => r.url.includes('catalog')));
+    await portal.show('files/dataset-7?path=docs', session);
+    assert(elements.get('user-content').innerHTML.includes('Connect via NFS'));
+    assert(elements.get('user-content').innerHTML.includes('docs%2Fempty'));
+    assert.equal(elements.get('user-upload').hidden, false);
+    assert.equal(elements.get('user-new-folder').hidden, false);
+    elements.get('user-new-folder').listeners.click();
+    elements.get('file-name').value = 'created';
+    await elements.get('file-form').listeners.submit({ preventDefault() {} });
+    const mkdir = requests.find((r) => r.url.endsWith('/mkdir'));
+    assert.deepEqual(JSON.parse(mkdir.options.body), { share: 'dataset-7', path: 'docs/created' });
+    assert.equal(mkdir.options.headers['X-CSRF-Token'], 'csrf');
+    assert.equal(elements.get('file-dialog').open, false);
+    const lists = requests.filter((r) => r.url.endsWith('/list')).length;
+    await portal.show('files/private', session);
+    assert(elements.get('user-content').innerHTML.includes('Access denied'));
+    assert.equal(requests.filter((r) => r.url.endsWith('/list')).length, lists);
+  } finally {
+    portal?.stop(true);
+    globalThis.document = originalDocument;
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('file actions escape names and uploads select the correct storage domain', async () => {
+  const { directory, connection } = await import('../ui/app/user/files/views.mjs');
+  const html = directory(
+    {
+      entries: [{ name: '<img>', kind: 'directory', version: '1', can_delete: true }],
+      read_only: false,
+    },
+    { id: 'dataset-7' },
+    'docs',
+  );
+  assert(!html.includes('<img>'));
+  assert(html.includes('data-item-op="delete"'));
+  assert(connection({ id: 'dataset-7', host: 'nfs.example', port: 32049 }).includes('port=32049'));
+  const api = await import('../ui/app/api.mjs');
+  const previous = globalThis.XMLHttpRequest;
+  let request,
+    sends = 0;
+  globalThis.XMLHttpRequest = class {
+    constructor() {
+      request = this;
+      this.upload = {};
+      this.headers = {};
+      this.status = 201;
+      this.response = { version: 'new' };
+    }
+    open(method, url) {
+      this.method = method;
+      this.url = url;
+    }
+    setRequestHeader(name, value) {
+      this.headers[name] = value;
+    }
+    send(file) {
+      sends++;
+      this.upload.onprogress({ lengthComputable: true, loaded: file.size, total: file.size });
+      this.onload();
+    }
+    abort() {
+      this.onabort();
+    }
+  };
+  try {
+    let progress = 0;
+    await api.uploadFile('data', 'docs/a', { size: 5, type: 'text/plain' }, 'csrf', {
+      kind: 'objects',
+      onProgress: (p) => (progress = p),
+    });
+    assert(request.url.startsWith('/console/api/user/objects/upload?'));
+    assert(request.url.includes('path=docs%2Fa'));
+    assert.equal(request.headers['X-CSRF-Token'], 'csrf');
+    assert.equal(request.headers['Content-Type'], 'text/plain');
+    assert.equal(progress, 1);
+    const cancel = new AbortController();
+    cancel.abort();
+    await assert.rejects(
+      api.uploadFile('dataset-7', 'a', { size: 5 }, 'csrf', { signal: cancel.signal }),
+      { name: 'AbortError' },
+    );
+    assert.equal(sends, 1);
+  } finally {
+    globalThis.XMLHttpRequest = previous;
+  }
+});
+
+test('registry views escape publisher data and keep Docker credentials external', async () => {
+  const { catalogRoute, registryPath } = await import('../ui/app/user/navigation.mjs');
+  assert.deepEqual(catalogRoute('registry/team%2Fapp?reference=latest'), {
+    kind: 'registry',
+    repository: 'team/app',
+    reference: 'latest',
+    prefix: '',
+    manifests: false,
+  });
+  assert.equal(
+    registryPath('team/app', 'sha256:abc'),
+    '#/registry/team%2Fapp?reference=sha256%3Aabc',
+  );
+  const views = await import('../ui/app/user/registry/views.mjs');
+  const root = views.repositories({
+    configured: true,
+    can_catalog: true,
+    items: ['<script>'],
+    next_cursor: null,
+  });
+  assert(!root.includes('<script>'));
+  const image = {
+    reference: 'latest',
+    digest: 'sha256:' + 'a'.repeat(64),
+    revision: 'b'.repeat(64),
+    media_type: 'application/vnd.oci.image.manifest.v1+json',
+    manifest_bytes: 200,
+  };
+  assert(
+    !views
+      .images({ items: [image], can_pull: true, can_delete: false }, 'team/app')
+      .includes('data-registry-delete'),
+  );
+  assert(
+    views
+      .images({ items: [image], can_pull: true, can_delete: true }, 'team/app')
+      .includes('data-registry-delete'),
+  );
+  const detail = views.detail({
+    manifest: {
+      image,
+      image_bytes: null,
+      created: null,
+      artifact_type: null,
+      subject: null,
+      platforms: [],
+      layers: [],
+      annotations: { '<img>': '<script>' },
+      manifest_preview: '{"name":"<script>"}',
+      manifest_truncated: false,
+    },
+  });
+  assert(!detail.includes('<img>') && !detail.includes('<script>'));
+  assert(detail.includes('Manifest size'));
+  const cli = views.commands(
+    {
+      endpoint: 'https://registry.example',
+      can_pull: true,
+      can_push: true,
+      pull_aliases: ['reader'],
+      push_aliases: ['writer'],
+    },
+    'team/app',
+    'latest',
+  );
+  assert(cli.includes('$OIDC_ID_TOKEN'));
+  assert(cli.includes('$LOCAL_IMAGE'));
+  assert(cli.includes('reader') && cli.includes('writer'));
+  assert(!cli.includes('csrf'));
+});
+
+test('registry routing uses the registry API and paginates without S3 or NFS requests', async () => {
+  const { createPortal } = await import('../ui/app/user/main.mjs');
+  const oldDocument = globalThis.document,
+    oldFetch = globalThis.fetch;
+  const elements = new Map(),
+    requests = [];
+  const session = {
+    principal: 'registry-user',
+    is_admin: false,
+    role: 'Registry',
+    csrf_token: 'csrf',
+  };
+  globalThis.document = {
+    hidden: false,
+    addEventListener() {},
+    getElementById(id) {
+      if (!elements.has(id))
+        elements.set(id, {
+          listeners: {},
+          addEventListener(event, fn) {
+            this.listeners[event] = fn;
+          },
+          setAttribute() {},
+          close() {},
+          reset() {},
+          insertAdjacentHTML(_where, html) {
+            this.innerHTML += html;
+          },
+          replaceChildren() {
+            this.innerHTML = '';
+          },
+          close() {
+            this.open = false;
+          },
+          reset() {},
+          insertAdjacentHTML(_where, html) {
+            this.innerHTML += html;
+          },
+          showModal() {
+            this.open = true;
+          },
+          focus() {},
+          hidden: false,
+          innerHTML: '',
+          textContent: '',
+          value: '',
+        });
+      return elements.get(id);
+    },
+  };
+  globalThis.fetch = async (url, options) => {
+    if (url === '/console/api/user/containers') return new Response('{}', { status: 404 });
+    requests.push({ url, options });
+    if (url === '/auth/session') return new Response(JSON.stringify(session));
+    if (url === '/console/api/user/registry/query') {
+      const q = JSON.parse(options.body);
+      return new Response(
+        JSON.stringify({
+          configured: true,
+          items: q.repository ? [] : [q.after ? 'team/next' : 'team/app'],
+          next_cursor: q.after ? null : 'opaque',
+          can_catalog: true,
+          can_create: false,
+          can_pull: true,
+          can_push: false,
+          can_delete: false,
+          endpoint: 'https://registry.example',
+        }),
+      );
+    }
+    throw Error(`unexpected backend ${url}`);
+  };
+  let portal;
+  try {
+    portal = createPortal({
+      onSession() {},
+      onExpired() {
+        throw Error('unexpected logout');
+      },
+      onLogout() {},
+    });
+    await portal.show('registry', session);
+    assert.equal(elements.get('user-title').textContent, 'Registry');
+    assert(elements.get('user-content').innerHTML.includes('team/app'));
+    assert.equal(elements.get('user-new-repository').hidden, true);
+    assert.equal(elements.get('user-admin').hidden, true);
+    elements.get('user-next').listeners.click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert(elements.get('user-content').innerHTML.includes('team/next'));
+    assert.equal(elements.get('user-page-number').textContent, 'Page 2');
+    await portal.show('registry/team%2Fapp', session);
+    assert.equal(elements.get('user-title').textContent, 'team/app');
+    assert(elements.get('user-content').innerHTML.includes('No images'));
+    assert(!elements.get('user-content').innerHTML.includes('data-registry-delete'));
+    assert(!requests.some((r) => r.url.includes('/files/') || r.url.includes('/catalog')));
+  } finally {
+    portal?.stop(true);
+    globalThis.document = oldDocument;
+    globalThis.fetch = oldFetch;
+  }
+});
+
+test('canceling a replacement never turns the next ordinary upload into an overwrite', async () => {
+  const { createFileActions } = await import('../ui/app/user/files/actions.mjs');
+  const oldDoc = globalThis.document,
+    oldXHR = globalThis.XMLHttpRequest;
+  const elements = new Map(),
+    sent = [];
+  globalThis.document = {
+    addEventListener() {},
+    getElementById(id) {
+      if (!elements.has(id))
+        elements.set(id, {
+          listeners: {},
+          addEventListener(name, fn) {
+            this.listeners[name] = fn;
+          },
+          setAttribute() {},
+          click() {},
+          reset() {},
+          insertAdjacentHTML(_where, html) {
+            this.innerHTML += html;
+          },
+          showModal() {
+            this.open = true;
+          },
+          close() {
+            this.open = false;
+          },
+          focus() {},
+          value: '',
+          hidden: false,
+          files: [],
+        });
+      return elements.get(id);
+    },
+  };
+  globalThis.XMLHttpRequest = class {
+    constructor() {
+      this.headers = {};
+      this.upload = {};
+      this.status = 201;
+      this.response = {};
+    }
+    open(method, url) {
+      this.url = url;
+    }
+    setRequestHeader(k, v) {
+      this.headers[k] = v;
+    }
+    send() {
+      sent.push({ url: this.url, headers: this.headers });
+      this.onload();
+    }
+    abort() {
+      this.onabort();
+    }
+  };
+  let actions;
+  try {
+    actions = createFileActions({
+      context: () => ({
+        kind: 'objects',
+        share: 'data',
+        path: 'docs/',
+        csrf: 'csrf',
+        can_upload: true,
+        max_upload_bytes: 1000,
+      }),
+      onComplete() {},
+    });
+    const replace = {
+      dataset: {
+        itemOp: 'replace',
+        item: encodeURIComponent(
+          JSON.stringify({ path: 'docs/original', version: 'old-version', kind: 'file' }),
+        ),
+      },
+    };
+    const select = () =>
+      elements.get('user-content').listeners.click({
+        target: {
+          closest(selector) {
+            return selector === '[data-item-op]' ? replace : null;
+          },
+        },
+      });
+    select();
+    elements.get('file-input').listeners.cancel();
+    elements.get('user-upload').listeners.click();
+    elements.get('file-input').files = [{ name: 'new', size: 3, type: 'text/plain' }];
+    await elements.get('file-input').listeners.change();
+    assert(!('If-Match' in sent[0].headers));
+    assert(sent[0].url.includes('path=docs%2Fnew'));
+    select();
+    elements.get('file-input').files = [{ name: 'replacement', size: 3, type: 'text/plain' }];
+    await elements.get('file-input').listeners.change();
+    assert.equal(sent[1].headers['If-Match'], '"old-version"');
+    assert(sent[1].url.includes('path=docs%2Foriginal'));
+  } finally {
+    actions?.stop(true);
+    globalThis.document = oldDoc;
+    globalThis.XMLHttpRequest = oldXHR;
+  }
+});
+
+test('tooltips distinguish clipboard commands from data copies', async () => {
+  const { description } = await import('../ui/app/controls/tooltip.mjs');
+  const control = (attributes = {}, matches = false) => ({
+    disabled: false,
+    textContent: 'Copy',
+    matches: (selector) => matches && selector.includes('data-registry-copy'),
+    getAttribute: (key) => attributes[key] ?? null,
+  });
+  assert.equal(description(control({}, true)), 'Copy this command to the clipboard.');
+  assert.equal(
+    description(control({ 'data-item-op': 'copy' })),
+    'Copy without overwriting the destination.',
+  );
+  assert.equal(
+    description(control({ title: 'New share' })),
+    'Create an independent NFS filesystem.',
+  );
+  assert.equal(
+    description({ ...control({ 'data-disabled-reason': 'Read-only share' }), disabled: true }),
+    'Read-only share',
+  );
+});
+
+test('WebDAV connection instructions use the public origin and current directory', async () => {
+  const { davConnection } = await import('../ui/app/user/files/views.mjs');
+  const html = davConnection(
+    { id: 'team-data' },
+    'https://storage.example.test/dav/',
+    'docs/a & b',
+  );
+  assert(html.includes('https://storage.example.test/dav/team-data/docs/a%20%26%20b/'));
+  assert(html.includes('OIDC'));
+  assert(html.includes('data-copy-dav'));
+  assert.equal(davConnection({ id: 'team' }, null), '');
+});

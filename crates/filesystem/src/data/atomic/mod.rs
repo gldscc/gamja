@@ -1,0 +1,190 @@
+mod batch;
+mod pair;
+mod prepare;
+use crate::{
+    FileSystem,
+    directory::{node_in, save_node},
+    format::*,
+    model::*,
+};
+use contracts::{BlobPort, NamespacePort};
+use model::PreparedReceipt;
+pub use prepare::PreparedBatch;
+use std::{borrow::Cow, sync::Arc};
+
+enum WriteBlock<'a> {
+    Input(&'a [u8]),
+    Partial(Box<[u8; BLOCK_BYTES]>),
+}
+impl AsRef<[u8]> for WriteBlock<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Input(bytes) => bytes,
+            Self::Partial(bytes) => &bytes[..],
+        }
+    }
+}
+
+/// Internal embedded-owner plan. Encoding is complete before the shared volume writer is acquired.
+pub trait AtomicBlockPlan: Send {
+    /// Read-only refresh before the authoritative writer; never a publication retry.
+    fn refresh(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn publish(&self, transaction: &kv::WriteTransaction<'_>) -> Result<Vec<PreparedReceipt>>;
+}
+pub trait AtomicBlockWriter: Send + Sync {
+    /// Return an owned, GC-pinned plan or None before effects for unsupported backends.
+    fn prepare_encode(
+        &self,
+        _dataset: model::DatasetId,
+        _blocks: &[&[u8]],
+    ) -> Result<Option<Box<dyn AtomicBlockPlan>>> {
+        Ok(None)
+    }
+    fn max_batch_blocks(&self) -> usize {
+        2
+    }
+    fn encode(
+        &self,
+        dataset: model::DatasetId,
+        blocks: &[&[u8]],
+    ) -> Result<Box<dyn AtomicBlockPlan>>;
+    fn prepare_stream(
+        &self,
+        dataset: model::DatasetId,
+        operation: model::OperationId,
+        input: &mut dyn std::io::Read,
+    ) -> Result<PreparedReceipt>;
+}
+
+impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
+    pub fn with_atomic_writer(mut self, writer: Arc<dyn AtomicBlockWriter>) -> Result<Self> {
+        if !self.database.is_native() {
+            return Err(Error::Invalid);
+        }
+        self.atomic_writer = Some(writer);
+        Ok(self)
+    }
+    pub(crate) fn write_atomic(
+        &self,
+        inode: u64,
+        offset: u64,
+        input: &[u8],
+        stage: bool,
+    ) -> Result<usize> {
+        let writer = self.atomic_writer.as_ref().ok_or(Error::Invalid)?;
+        if input.len() > MAX_IO {
+            return Err(Error::Invalid);
+        }
+        let end = offset
+            .checked_add(input.len() as u64)
+            .ok_or(Error::Invalid)?;
+        let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
+        let _inode = self.locks[inode as usize % 64]
+            .lock()
+            .map_err(|_| Error::Resource)?;
+        self.finish_truncate(inode)?;
+        let node = if stage {
+            self.raw_node(inode)?
+        } else {
+            self.node(inode)?
+        };
+        if node.attrs.kind != Kind::File {
+            return Err(if node.attrs.kind == Kind::Directory {
+                Error::IsDirectory
+            } else {
+                Error::Invalid
+            });
+        }
+        if input.is_empty() {
+            return Ok(0);
+        }
+        let single_number = [offset / BLOCK_BYTES as u64];
+        let single_hash;
+        let (numbers, hashes, plan) =
+            if input.len() == BLOCK_BYTES && offset.is_multiple_of(BLOCK_BYTES as u64) {
+                // Normal NFS WRITE: borrow one full block and keep its independently computed
+                // expected receipt identity on the stack, without four one-element Vecs.
+                single_hash = [model::ChunkId::from_bytes(input)];
+                (
+                    Cow::Borrowed(single_number.as_slice()),
+                    Cow::Borrowed(single_hash.as_slice()),
+                    writer.encode(self.dataset, &[input])?,
+                )
+            } else {
+                let count =
+                    ((offset % BLOCK_BYTES as u64) as usize + input.len()).div_ceil(BLOCK_BYTES);
+                let store = self.database.raw_store().ok_or(Error::Invalid)?;
+                let partial = (usize::from(!offset.is_multiple_of(BLOCK_BYTES as u64))
+                    + usize::from(!end.is_multiple_of(BLOCK_BYTES as u64)))
+                .min(count);
+                let _memory = if partial == 0 {
+                    None
+                } else {
+                    Some(store.reserve_memory(partial * BLOCK_BYTES)?)
+                };
+                let mut blocks = Vec::with_capacity(count);
+                let mut numbers = Vec::with_capacity(count);
+                let mut hashes = Vec::with_capacity(count);
+                let mut consumed = 0;
+                while consumed < input.len() {
+                    let position = offset + consumed as u64;
+                    let number = position / BLOCK_BYTES as u64;
+                    let within = (position % BLOCK_BYTES as u64) as usize;
+                    let n = (BLOCK_BYTES - within).min(input.len() - consumed);
+                    let block = if within == 0 && n == BLOCK_BYTES {
+                        WriteBlock::Input(&input[consumed..consumed + n])
+                    } else {
+                        let mut block = Box::new([0u8; BLOCK_BYTES]);
+                        self.load_block(inode, number, &mut block)?;
+                        block[within..within + n].copy_from_slice(&input[consumed..consumed + n]);
+                        WriteBlock::Partial(block)
+                    };
+                    hashes.push(model::ChunkId::from_bytes(block.as_ref()));
+                    numbers.push(number);
+                    blocks.push(block);
+                    consumed += n;
+                }
+                let views: Vec<&[u8]> = blocks.iter().map(AsRef::as_ref).collect();
+                let plan = writer.encode(self.dataset, &views)?;
+                drop(views);
+                drop(blocks);
+                drop(_memory);
+                (Cow::Owned(numbers), Cow::Owned(hashes), plan)
+            };
+        let transaction = self.database.begin_write().map_err(backend)?;
+        let receipts = plan.publish(&transaction)?;
+        if receipts.len() != numbers.len() {
+            return Err(corrupt("atomic writer returned an incomplete block plan"));
+        }
+        for (index, receipt) in receipts.iter().enumerate() {
+            if receipt.dataset_id != self.dataset
+                || receipt.logical_bytes != BLOCK_BYTES as u64
+                || receipt.content_hash != hashes[index]
+                || receipts[..index]
+                    .iter()
+                    .any(|old| old.operation_id == receipt.operation_id)
+            {
+                return Err(corrupt("atomic writer returned mismatched blocks"));
+            }
+        }
+        {
+            let mut table = transaction.open_table(BLOCKS).map_err(backend)?;
+            for (number, receipt) in numbers.iter().zip(&receipts) {
+                table
+                    .insert(
+                        block_key(inode, *number).as_slice(),
+                        encode_receipt(receipt).as_slice(),
+                    )
+                    .map_err(backend)?;
+            }
+        }
+        let mut node = node_in(&transaction, inode)?;
+        node.attrs.size = node.attrs.size.max(end);
+        node.touch(true)?;
+        save_node(&transaction, &node)?;
+        transaction.commit().map_err(uncertain)?;
+        Ok(input.len())
+    }
+}

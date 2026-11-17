@@ -1,0 +1,17 @@
+{
+  "applied": true,
+  "context": "colima-gamja",
+  "projects": [
+    {
+      "project": "gamja-load-index-20261114",
+      "containers": [],
+      "volumes": [
+        "gamja-load-index-20261114-after",
+        "gamja-load-index-20261114-before"
+      ],
+      "networks": [
+        "5a1021af2f9c"
+      ]
+    }
+  ]
+}

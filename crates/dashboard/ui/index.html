@@ -1,0 +1,440 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>Gamja</title>
+    <link rel="icon" href="/console/assets/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/console/assets/styles/main.css" />
+    <link rel="stylesheet" href="/console/assets/styles/tooltip.css" />
+    <script type="module" src="/console/assets/app/main.mjs"></script>
+  </head>
+  <body>
+    <svg class="icon-definitions" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+      <symbol id="i-grid" viewBox="0 0 24 24">
+        <rect x="3" y="3" width="7" height="7" rx="1.5" />
+        <rect x="14" y="3" width="7" height="7" rx="1.5" />
+        <rect x="3" y="14" width="7" height="7" rx="1.5" />
+        <rect x="14" y="14" width="7" height="7" rx="1.5" />
+      </symbol>
+      <symbol id="i-package" viewBox="0 0 24 24">
+        <path d="m12 2 9 5v10l-9 5-9-5V7Zm0 10L3 7m9 5 9-5m-9 5v10M7 4.8l10 5.5" />
+      </symbol>
+      <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7V5h7l2 3h9v12H3Z" /></symbol>
+      <symbol id="i-bucket" viewBox="0 0 24 24">
+        <ellipse cx="12" cy="5" rx="8" ry="3" />
+        <path d="m4 5 2 14c1.5 3 10.5 3 12 0l2-14M7 11c3 2 7 2 10 0" />
+      </symbol>
+      <symbol id="i-disk" viewBox="0 0 24 24">
+        <path d="m5 4-3 10v5a1 1 0 0 0 1 1h18a1 1 0 0 0 1-1v-5L19 4Z" />
+        <path d="M2 14h20" />
+        <path d="M16 17h.01M19 17h.01" />
+      </symbol>
+      <symbol id="i-activity" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5" /></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24">
+        <path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6Z" />
+        <path d="m8 12 3 3 5-6" />
+      </symbol>
+      <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 20V4m-6 6 6-6 6 6" /></symbol>
+      <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 4v16m-6-6 6 6 6-6" /></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24">
+        <path d="M20 7v5h-5M4 17v-5h5" />
+        <path d="M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3a7 7 0 0 0 11.6-1" />
+      </symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7" /></symbol>
+      <symbol id="i-download" viewBox="0 0 24 24">
+        <path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5" />
+      </symbol>
+      <symbol id="i-search" viewBox="0 0 24 24">
+        <circle cx="10.5" cy="10.5" r="6.5" />
+        <path d="m16 16 5 5" />
+      </symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6" /></symbol>
+      <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16" /></symbol>
+      <symbol id="i-external" viewBox="0 0 24 24">
+        <path d="M14 3h7v7m0-7L10 14M10 4H4v16h16v-6" />
+      </symbol>
+      <symbol id="i-lock" viewBox="0 0 24 24">
+        <rect x="5" y="10" width="14" height="11" rx="2" />
+        <path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3" />
+      </symbol>
+      <symbol id="i-info" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 11v6m0-10v.01" />
+      </symbol>
+      <symbol id="i-log-out" viewBox="0 0 24 24">
+        <path d="M9 4H4v16h5m6-13 5 5-5 5m-7-5h12" />
+      </symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24">
+        <path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7" />
+      </symbol>
+      <symbol id="i-move" viewBox="0 0 24 24">
+        <path d="M12 2v20M2 12h20M8 6l4-4 4 4M8 18l4 4 4-4M6 8l-4 4 4 4M18 8l4 4-4 4" />
+      </symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24">
+        <rect x="8" y="8" width="13" height="13" rx="2" />
+        <path d="M16 8V3H3v13h5" />
+      </symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6" /></symbol>
+    </svg>
+
+    <div id="boot-screen" class="state-screen">
+      <header class="state-header">
+        <a href="/console/" aria-label="Gamja console"
+          ><img src="/console/assets/brand/logo.svg" alt="Gamja"
+        /></a>
+      </header>
+      <main id="boot-content" class="state-body" aria-live="polite">
+        <section class="system-state state-full is-connecting" role="status">
+          <div class="state-art" aria-hidden="true">
+            <div class="state-orbit">
+              <span class="orbit-track"></span><span class="orbit-track inner"></span
+              ><img src="/console/assets/brand/mark.svg" alt="" />
+            </div>
+            <span class="state-cross first"></span><span class="state-cross last"></span>
+          </div>
+          <div class="state-copy">
+            <h1>Connecting</h1>
+            <p>Checking your session.</p>
+          </div>
+          <div class="state-progress" aria-hidden="true"><span></span></div>
+        </section>
+      </main>
+    </div>
+
+    <section id="login-screen" class="login-screen" hidden>
+      <div class="login-brand">
+        <a class="wordmark" href="/console/"
+          ><img class="brand-lockup" src="/console/assets/brand/logo-inverse.svg" alt="Gamja"
+        /></a>
+      </div>
+      <div class="login-content">
+        <div class="login-card">
+          <img
+            class="mobile-login-logo"
+            src="/console/assets/brand/logo.svg"
+            width="120"
+            height="37"
+            alt="Gamja"
+          />
+          <h2>Sign in</h2>
+
+          <a id="oidc-login" class="button primary wide" href="/auth/oidc/start" hidden
+            >Sign in with SSO<svg class="icon"><use href="#i-external" /></svg
+          ></a>
+          <div id="login-divider" class="login-divider" hidden>
+            <span>Local admin</span>
+          </div>
+          <form id="login-form" hidden>
+            <label for="login-username">Account</label
+            ><input
+              id="login-username"
+              name="username"
+              value="admin"
+              readonly
+              autocomplete="username"
+            /><label for="login-password">Password</label
+            ><input
+              id="login-password"
+              name="password"
+              type="password"
+              required
+              autocomplete="current-password"
+              placeholder="Password"
+            /><button id="login-submit" class="button primary wide" type="submit">
+              Sign in<svg class="icon"><use href="#i-chevron" /></svg>
+            </button>
+          </form>
+          <p id="login-error" class="form-error" role="alert" hidden></p>
+          <p id="login-unavailable" class="login-note" hidden>
+            No authentication method configured.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section id="user-shell" class="user-shell" hidden>
+      <header class="user-header">
+        <nav class="user-navigation">
+          <a href="#/buckets" aria-label="Gamja"
+            ><img src="/console/assets/brand/logo.svg" alt="Gamja" /></a
+          ><a id="user-buckets-nav" href="#/buckets">Buckets</a
+          ><a id="user-files-nav" href="#/files">File shares</a
+          ><a id="user-registry-nav" href="#/registry">Registry</a>
+        </nav>
+        <div class="user-header-actions">
+          <a
+            id="user-identity"
+            class="account-link"
+            href="#/account"
+            title="Account"
+            aria-label="Account"
+          ></a
+          ><a
+            id="user-admin"
+            class="icon-button mode-switch"
+            href="#/admin/overview"
+            title="Admin console"
+            aria-label="Admin console"
+            hidden
+            ><svg class="icon" aria-hidden="true"><use href="#i-shield" /></svg></a
+          ><button id="user-signout" class="icon-button" aria-label="Sign out">
+            <svg class="icon"><use href="#i-log-out" /></svg>
+          </button>
+        </div>
+      </header>
+      <main class="user-main">
+        <nav id="user-breadcrumb" class="user-breadcrumb" aria-label="Breadcrumb" hidden></nav>
+        <div class="user-heading">
+          <h1 id="user-title">Buckets</h1>
+          <div class="file-toolbar">
+            <button id="user-new-container" class="button primary" hidden>New bucket</button>
+            <button id="user-new-repository" class="button primary" hidden>New repository</button>
+            <button id="user-new-folder" class="button secondary" hidden>New folder</button
+            ><button id="user-upload" class="button primary" hidden>Upload</button
+            ><input id="file-input" type="file" hidden /><button
+              id="user-refresh"
+              class="button secondary"
+            >
+              Refresh
+            </button>
+          </div>
+        </div>
+        <div id="user-tools" class="user-tools">
+          <form id="user-search">
+            <input
+              id="user-prefix"
+              aria-label="Key prefix"
+              placeholder="Filter by key prefix"
+              maxlength="4096"
+            /><button id="user-search-submit" class="button secondary" type="submit">Search</button>
+          </form>
+        </div>
+        <div id="user-error" class="connection-error" role="alert" hidden></div>
+        <div id="user-content"></div>
+        <footer class="user-footer">
+          <span id="user-updated"></span>
+          <nav id="user-paging" aria-label="Objects pagination" hidden>
+            <button id="user-first" class="button secondary">First</button
+            ><button id="user-previous" class="button secondary">Previous</button
+            ><span id="user-page-number" class="pagination-position" aria-live="polite">Page 1</span
+            ><button id="user-next" class="button secondary">Next</button>
+          </nav>
+        </footer>
+      </main>
+    </section>
+
+    <div id="app-shell" class="app-shell" hidden>
+      <a class="skip-link" href="#main-content">Skip to content</a>
+      <button id="sidebar-overlay" class="sidebar-overlay" aria-label="Close menu" hidden></button>
+      <aside class="sidebar" aria-label="Navigation">
+        <a class="wordmark" href="#/admin/overview"
+          ><img class="brand-lockup" src="/console/assets/brand/logo-inverse.svg" alt="Gamja"
+        /></a>
+        <nav>
+          <a data-nav="overview" href="#/admin/overview"
+            ><svg class="icon"><use href="#i-grid" /></svg><span>Overview</span></a
+          ><a data-nav="volumes" href="#/admin/volumes"
+            ><svg class="icon"><use href="#i-disk" /></svg><span>Volumes</span
+            ><span id="nav-device-count" class="nav-count">—</span></a
+          ><a data-nav="activity" href="#/admin/activity"
+            ><svg class="icon"><use href="#i-activity" /></svg><span>Activity</span></a
+          ><a data-nav="access" href="#/admin/access"
+            ><svg class="icon"><use href="#i-shield" /></svg><span>Access</span></a
+          >
+        </nav>
+        <div class="sidebar-bottom">
+          <div class="node-status">
+            <span class="status-dot"></span>
+            <div>
+              <strong id="sidebar-health">Connecting</strong><span id="sidebar-version">Gamja</span>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <div class="workspace">
+        <header class="topbar">
+          <div class="breadcrumbs">
+            <button
+              id="mobile-menu"
+              class="icon-button mobile-menu"
+              aria-label="Open menu"
+              aria-expanded="false"
+            >
+              <svg class="icon"><use href="#i-menu" /></svg></button
+            ><strong id="breadcrumb-page">Overview</strong>
+          </div>
+          <div class="topbar-actions">
+            <a
+              class="icon-button mode-switch"
+              href="#/buckets"
+              title="User dashboard"
+              aria-label="User dashboard"
+              ><svg class="icon" aria-hidden="true"><use href="#i-bucket" /></svg></a
+            ><a
+              id="admin-identity"
+              class="account-link"
+              href="#/account"
+              title="Account"
+              aria-label="Account"
+            ></a
+            ><button id="logout" class="icon-button" aria-label="Sign out" title="Sign out">
+              <svg class="icon"><use href="#i-log-out" /></svg>
+            </button>
+          </div>
+        </header>
+        <main id="main-content" tabindex="-1">
+          <div id="preview-banner" class="preview-banner" hidden>
+            <strong>PREVIEW</strong><span>Sample data</span>
+          </div>
+          <div class="page-heading">
+            <div>
+              <h1 id="page-title">Overview</h1>
+              <p id="page-subtitle" hidden></p>
+            </div>
+            <div class="page-actions">
+              <button id="export" class="button secondary" aria-label="Export snapshot">
+                <svg class="icon"><use href="#i-download" /></svg
+                ><span>Export snapshot</span></button
+              ><button id="refresh" class="button primary" aria-label="Refresh">
+                <svg class="icon"><use href="#i-refresh" /></svg><span>Refresh</span>
+              </button>
+            </div>
+          </div>
+          <div id="connection-error" class="connection-error" role="alert" hidden></div>
+          <div id="global-notices" aria-live="polite"></div>
+          <div id="view"></div>
+          <footer class="page-footer">
+            <span
+              ><span id="last-updated">Connecting</span><span class="footer-dot">·</span
+              ><button id="auto-refresh" class="text-button" aria-pressed="true">
+                Auto-refresh on
+              </button></span
+            ><span id="footer-version">—</span>
+          </footer>
+        </main>
+      </div>
+    </div>
+    <dialog id="registry-dialog" class="device-dialog" aria-labelledby="registry-dialog-title">
+      <div class="dialog-heading">
+        <h2 id="registry-dialog-title">Registry</h2>
+        <button id="registry-close" class="icon-button" aria-label="Close registry operation">
+          ×
+        </button>
+      </div>
+      <form id="registry-form">
+        <div id="registry-name-row">
+          <label for="registry-name">Repository name</label
+          ><input id="registry-name" required maxlength="255" autocomplete="off" />
+        </div>
+        <p id="registry-dialog-description"></p>
+        <label id="registry-confirm-row" class="delete-confirm" hidden
+          ><input id="registry-confirm" type="checkbox" />Confirm deletion.</label
+        >
+        <p id="registry-error" class="form-error" role="alert" hidden></p>
+        <button id="registry-submit" class="button primary" type="submit">Create</button>
+      </form>
+    </dialog>
+    <dialog id="container-dialog" class="device-dialog" aria-labelledby="container-title">
+      <form id="container-form">
+        <h2 id="container-title">New bucket</h2>
+        <div id="container-create">
+          <label for="container-name">Name</label
+          ><input
+            id="container-name"
+            maxlength="63"
+            minlength="3"
+            pattern="[a-z0-9][a-z0-9-]{1,61}[a-z0-9]"
+            autocomplete="off"
+            placeholder="project-data"
+          />
+        </div>
+        <fieldset id="container-posix" hidden>
+          <legend>Filesystem</legend>
+          <label for="container-uid">Owner UID</label
+          ><input id="container-uid" type="number" min="0" max="4294967295" value="1000" />
+          <label for="container-gid">Owner GID</label
+          ><input id="container-gid" type="number" min="0" max="4294967295" value="1000" />
+          <label for="container-mode">Root permissions (octal)</label
+          ><input id="container-mode" pattern="0?[0-7]{3}" value="0775" />
+          <label><input id="container-read-only" type="checkbox" /> Read-only</label>
+        </fieldset>
+        <div id="container-delete" hidden>
+          <p id="container-delete-name" class="mono"></p>
+          <label><input id="container-confirm" type="checkbox" /> Delete this empty resource</label>
+        </div>
+        <p id="container-error" class="form-error" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <button id="container-cancel" type="button" class="button secondary">Cancel</button
+          ><button id="container-submit" type="submit" class="button primary">Create</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="dav-credential-dialog" class="device-dialog" aria-labelledby="dav-credential-title">
+      <div class="dialog-heading">
+        <h2 id="dav-credential-title">WebDAV credentials</h2>
+        <button id="dav-credential-close" class="icon-button" aria-label="Close credentials">
+          ×
+        </button>
+      </div>
+      <label for="dav-credential-user">Username</label
+      ><input id="dav-credential-user" readonly value="oidc" autocomplete="off" />
+      <label for="dav-credential-password">Password</label
+      ><input id="dav-credential-password" readonly type="password" autocomplete="off" />
+      <p id="dav-credential-expires" class="muted"></p>
+      <button id="dav-credential-copy" class="button secondary">Copy password</button>
+    </dialog>
+    <dialog id="file-dialog" class="device-dialog" aria-labelledby="file-dialog-title">
+      <div class="dialog-heading">
+        <h2 id="file-dialog-title">Files</h2>
+        <button id="file-close" class="icon-button" aria-label="Close file operation">×</button>
+      </div>
+      <form id="file-form">
+        <label id="file-name-label" for="file-name">Name</label
+        ><input id="file-name" maxlength="4096" required autocomplete="off" />
+        <div id="file-destination" hidden>
+          <label for="file-target-share">Destination bucket</label
+          ><input id="file-target-share" maxlength="63" autocomplete="off" />
+        </div>
+        <label id="file-confirm-row" class="delete-confirm" hidden
+          ><input id="file-delete-confirm" type="checkbox" /><span id="file-confirm-copy"
+            >Permanently delete this item.</span
+          ></label
+        >
+        <p id="file-status" role="status"></p>
+        <progress id="file-progress" class="progress" max="1" value="0" hidden></progress>
+        <p id="file-error" class="form-error" role="alert" hidden></p>
+        <button id="file-submit" class="button primary" type="submit">Create folder</button>
+      </form>
+    </dialog>
+    <dialog id="device-dialog" class="device-dialog" aria-labelledby="device-dialog-title">
+      <div class="dialog-heading">
+        <div>
+          <h2 id="device-dialog-title">Device details</h2>
+        </div>
+        <button id="close-device" class="icon-button" aria-label="Close device details">
+          <svg class="icon"><use href="#i-close" /></svg>
+        </button>
+      </div>
+      <div id="device-details"></div>
+    </dialog>
+    <dialog id="operation-dialog" class="device-dialog" aria-labelledby="operation-title">
+      <div class="dialog-heading">
+        <h2 id="operation-title">Operation</h2>
+        <button id="operation-close" class="icon-button" aria-label="Close operation">×</button>
+      </div>
+      <form id="operation-form">
+        <div id="operation-fields"></div>
+        <label id="operation-confirm-label" for="operation-confirmation"
+          >Type the volume ID to confirm.<span id="operation-volume" class="mono"></span
+        ></label>
+        <input id="operation-confirmation" name="confirmation" autocomplete="off" required />
+        <p id="operation-error" class="form-error" role="alert" hidden></p>
+        <button id="operation-submit" class="button primary" type="submit">Confirm</button>
+      </form>
+    </dialog>
+    <div id="toast" class="toast" role="status" hidden></div>
+  </body>
+</html>

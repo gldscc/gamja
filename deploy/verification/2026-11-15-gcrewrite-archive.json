@@ -1,0 +1,8 @@
+{
+  "archive": "2026-11-15-gcrewrite-raw.tar.gz",
+  "bytes": 6777879,
+  "sha256": "eda591ee025b347eaf556670157f21e6b4341dcdc0f00ea22484ea6c5fb60852",
+  "members": 2249,
+  "actual_fixture_secret_scan": "PASS; credentials/JWT/private key/password excluded",
+  "readback_all_member_SHA256": "PASS"
+}

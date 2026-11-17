@@ -1,0 +1,138 @@
+//! Opportunistic two-WRITE publication. No timer, additional worker or unbounded queue.
+pub(super) mod receive;
+pub(super) mod reply;
+pub(super) mod shape;
+use super::{Shared, operations, remember};
+use crate::{state::State, wire::*};
+use std::{
+    net::IpAddr,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PairStats {
+    pub received_pairs: u64,
+    pub eligible_pairs: u64,
+    pub committed_pairs: u64,
+    pub unsupported_pairs: u64,
+    pub failed_pairs: u64,
+}
+#[derive(Default)]
+pub(super) struct Counters {
+    received: AtomicU64,
+    eligible: AtomicU64,
+    committed: AtomicU64,
+    unsupported: AtomicU64,
+    failed: AtomicU64,
+}
+impl Counters {
+    pub(super) fn received(&self) {
+        self.received.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(super) fn snapshot(&self) -> PairStats {
+        PairStats {
+            received_pairs: self.received.load(Ordering::Relaxed),
+            eligible_pairs: self.eligible.load(Ordering::Relaxed),
+            committed_pairs: self.committed.load(Ordering::Relaxed),
+            unsupported_pairs: self.unsupported.load(Ordering::Relaxed),
+            failed_pairs: self.failed.load(Ordering::Relaxed),
+        }
+    }
+}
+pub(super) fn eligible(bytes: &[u8], config: &super::Config) -> bool {
+    shape::parse(bytes, config).is_some()
+}
+pub(super) fn validate(
+    write: &shape::Write<'_>,
+    shared: &Shared,
+    state: &mut State,
+) -> Result<operations::Handle> {
+    let handle = operations::decode_handle(write.handle, state, shared.fs.export_id())?;
+    let attrs = operations::attrs(Some(handle), shared.fs.as_ref())?;
+    operations::writable(&shared.config)?;
+    operations::regular(&attrs)?;
+    operations::check_io(state, &attrs, write.stateid, &write.principal, true)?;
+    operations::access(&attrs, &write.principal, 2)?;
+    Ok(handle)
+}
+pub(super) enum Attempt {
+    Pair([Vec<u8>; 2]),
+    First(Vec<u8>),
+}
+pub(super) fn dispatch(
+    first: &[u8],
+    second: &[u8],
+    peer: IpAddr,
+    shared: &Shared,
+) -> Option<Attempt> {
+    let first_write = shape::parse(first, &shared.config)?;
+    let second_write = shape::parse(second, &shared.config)?;
+    let a = &first_write;
+    let b = &second_write;
+    if a.xid == b.xid
+        || a.handle != b.handle
+        || a.principal.uid != b.principal.uid
+        || a.principal.gid != b.principal.gid
+        || a.principal.groups != b.principal.groups
+        || !(a.offset + a.data.len() as u64 <= b.offset
+            || b.offset + b.data.len() as u64 <= a.offset)
+    {
+        return None;
+    }
+    let digests = [
+        *blake3::hash(first).as_bytes(),
+        *blake3::hash(second).as_bytes(),
+    ];
+    let mut replays = shared.replays.lock().ok()?;
+    if replays
+        .iter()
+        .any(|r| r.peer == peer && digests.contains(&r.digest))
+    {
+        return None;
+    }
+    let mut state = shared.state.lock().ok()?;
+    if let Err(error) = state
+        .ensure_serving()
+        .and_then(|_| state.expire_if_due(shared.fs.as_ref()))
+    {
+        let response =
+            crate::rpc::accepted(a.xid, 0, &super::compound::response(error.0, a.tag, 0, &[]));
+        remember(&mut replays, shared, peer, digests[0], &response);
+        return Some(Attempt::First(response));
+    }
+    let handle = validate(a, shared, &mut state).ok()?;
+    if validate(b, shared, &mut state).ok()? != handle {
+        return None;
+    }
+    shared.pairs.eligible.fetch_add(1, Ordering::Relaxed);
+    let Some(result) = shared
+        .fs
+        .write_pair(handle.0, a.offset, a.data, b.offset, b.data)
+    else {
+        shared.pairs.unsupported.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    let result = result.and_then(|counts| {
+        if counts == [a.data.len(), b.data.len()] {
+            Ok(counts)
+        } else {
+            Err(NfsError(SERVERFAULT))
+        }
+    });
+    if result.is_ok() {
+        shared.pairs.committed.fetch_add(1, Ordering::Relaxed);
+    } else {
+        shared.pairs.failed.fetch_add(1, Ordering::Relaxed);
+    }
+    let responses = [
+        reply::encode(a, handle, result.map(|n| n[0]), shared, &mut state),
+        reply::encode(b, handle, result.map(|n| n[1]), shared, &mut state),
+    ];
+    for (digest, response) in digests.into_iter().zip(&responses) {
+        remember(&mut replays, shared, peer, digest, response);
+    }
+    Some(Attempt::Pair(responses))
+}
+
+#[cfg(test)]
+pub(super) mod tests;

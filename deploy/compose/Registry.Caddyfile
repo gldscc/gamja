@@ -1,0 +1,14 @@
+import /etc/caddy/base.Caddyfile
+
+https://localhost:8445 {
+	tls internal
+	# Registry digests cover the exact opaque layer bytes; preserve bodies and URLs.
+	reverse_proxy gamja:5000 {
+		transport http {
+			compression off
+			expect_continue_timeout {$GAMJA_EXPECT_CONTINUE_TIMEOUT:1s}
+		}
+		header_up Host {http.request.hostport}
+		header_up X-Forwarded-Proto https
+	}
+}

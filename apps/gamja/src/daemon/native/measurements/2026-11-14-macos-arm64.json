@@ -1,0 +1,16 @@
+{
+  "timestamp_utc": "2026-11-13T16:51:03.680680+00:00",
+  "os": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+  "architecture": "arm64",
+  "binary": "/Users/sigee/Dev/gamja/target/release/gamja",
+  "build": "cargo build --release -p gamja (optimized)",
+  "features": "native image512MiB; S3+NFS+auth initialized localadmin; OIDC unconfigured; Tokio current-thread max_blocking4; default Store memory32MiB/cache2MiB; NFS grace2s; quiescent identity+filesystem maintenance every1s",
+  "samples": [
+    {"seconds_after_ready": 0, "rss_kib": 26240, "rss_mib": 25.625},
+    {"seconds_after_ready": 4, "rss_kib": 6880, "rss_mib": 6.719},
+    {"seconds_after_ready": 10, "rss_kib": 6928, "rss_mib": 6.766}
+  ],
+  "drain_ok": true,
+  "exit_code": 0,
+  "measurement": "ps current point RSS in KiB; neither peak RSS nor Linux cgroup/pagecache"
+}

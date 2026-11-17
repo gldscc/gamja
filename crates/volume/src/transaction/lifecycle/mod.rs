@@ -1,0 +1,223 @@
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    path::Path,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
+
+use super::{Kind, Permit, Store, fenced, lock_error, reserve_working};
+use crate::{Error, Result};
+
+impl Store {
+    /// Trusted typed collector only. Admission remains closed; all existing views must be gone.
+    pub fn collect_segments(
+        &self,
+        visit: impl FnOnce(
+            &super::Snapshot,
+            &mut dyn FnMut(crate::Address, usize) -> Result<()>,
+        ) -> Result<()>,
+    ) -> Result<crate::device::CollectionStats> {
+        let mut admission = self.inner.admission.lock().map_err(|_| lock_error())?;
+        if !admission.draining
+            || admission.writers != 0
+            || admission.views != 0
+            || admission.waiters != 0
+        {
+            return Err(Error::ResourceExhausted(
+                "collection requires fully drained Store".into(),
+            ));
+        }
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        admission.writers = 1;
+        drop(admission);
+        let _permit = Permit {
+            inner: self.inner.clone(),
+            kind: Kind::Writer,
+        };
+        let _working = reserve_working(&self.inner)?;
+        self.inner.cache.clear();
+        let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            group.collect_segments(|reader, mark| {
+                let source = super::Snapshot::from_reader(self.inner.clone(), reader.clone())?;
+                visit(&source, mark)
+            })
+        }));
+        self.inner.cache.clear();
+        if group.is_fenced() {
+            self.inner.fenced.store(true, Ordering::Release);
+        }
+        match result {
+            Ok(result) => result,
+            Err(payload) => {
+                self.inner.fenced.store(true, Ordering::Release);
+                drop(group);
+                resume_unwind(payload)
+            }
+        }
+    }
+    /// Trusted geometry maintenance only, after a successful drain. Never reclaims/reuses pages.
+    /// The owner ID and application root must remain unchanged; admission stays closed afterward.
+    pub fn drained_maintenance<T>(
+        &self,
+        operation: impl FnOnce(&mut crate::device::Group) -> Result<T>,
+    ) -> Result<T> {
+        let mut admission = self
+            .inner
+            .admission
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !admission.draining
+            || admission.writers != 0
+            || admission.views != 0
+            || admission.waiters != 0
+        {
+            return Err(Error::ResourceExhausted(
+                "device maintenance requires a fully drained Store".to_owned(),
+            ));
+        }
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        admission.writers = 1;
+        drop(admission);
+        let _permit = Permit {
+            inner: self.inner.clone(),
+            kind: Kind::Writer,
+        };
+        let _working = reserve_working(&self.inner)?;
+        let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
+        let root = group.root();
+        let id = group.id();
+        let before = group.stats();
+        let before_allocation: Vec<_> = before
+            .devices
+            .iter()
+            .map(|d| (d.id, group.allocation_signature(d.id, true)))
+            .collect();
+        let outcome = catch_unwind(AssertUnwindSafe(|| operation(&mut group)));
+        let result = match outcome {
+            Ok(result) => result,
+            Err(payload) => {
+                self.inner.fenced.store(true, Ordering::Release);
+                drop(group);
+                resume_unwind(payload)
+            }
+        };
+        if group.is_fenced() || group.id() != id || group.root() != root {
+            self.inner.fenced.store(true, Ordering::Release);
+            return Err(fenced());
+        }
+        let after = group.stats();
+        let allocator_changed = before_allocation
+            .iter()
+            .any(|(id, signature)| *signature != group.allocation_signature(*id, true));
+        let payload_changed = allocator_changed
+            || before.devices.iter().any(|old| {
+                after
+                    .devices
+                    .iter()
+                    .find(|new| new.id == old.id)
+                    .is_none_or(|new| {
+                        new.uuid != old.uuid
+                            || new.committed_tail != old.committed_tail
+                            || new.capacity < old.capacity
+                    })
+            })
+            || after.devices.iter().any(|new| {
+                !before.devices.iter().any(|old| old.id == new.id)
+                    && new.committed_tail != crate::format::DATA_START
+            });
+        if payload_changed {
+            self.inner.fenced.store(true, Ordering::Release);
+            return Err(Error::OutcomeUnknown(
+                "geometry maintenance changed acknowledged payload identity/bounds".to_owned(),
+            ));
+        }
+        let discarded = group.stats().devices.iter().any(|device| {
+            group.allocation_signature(device.id, false)
+                != group.allocation_signature(device.id, true)
+        });
+        if group.rollback_uncommitted().is_err() {
+            self.inner.fenced.store(true, Ordering::Release);
+            return Err(fenced());
+        }
+        self.inner.cache.clear();
+        if discarded && result.is_ok() {
+            return Err(Error::Conflict(
+                "geometry maintenance cannot acknowledge uncommitted payloads".to_owned(),
+            ));
+        }
+        result
+    }
+
+    pub fn join_image(&self, path: impl AsRef<Path>, capacity: u64) -> Result<u32> {
+        self.drained_maintenance(|group| group.join_image(path, capacity))
+    }
+    pub fn join_device(&self, path: impl AsRef<Path>) -> Result<u32> {
+        self.drained_maintenance(|group| group.join_device(path))
+    }
+    pub fn grow_image(&self, id: u32, capacity: u64) -> Result<u64> {
+        self.drained_maintenance(|group| group.grow_image(id, capacity))
+    }
+    pub fn grow_device(&self, id: u32) -> Result<u64> {
+        self.drained_maintenance(|group| group.grow_device(id))
+    }
+    /// Publish/flush the same root. This never reclaims pages or authorizes device changes.
+    pub fn checkpoint(&self) -> Result<u64> {
+        let _permit = self.admit(Kind::Writer)?;
+        let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
+        let root = group.root();
+        match group.commit(root) {
+            Ok(generation) => Ok(generation),
+            Err(error) => {
+                self.inner.fenced.store(true, Ordering::Release);
+                Err(error)
+            }
+        }
+    }
+
+    /// Permanently stop new admission; a timeout leaves the Store draining for a later retry.
+    pub fn drain(&self, timeout: Duration) -> Result<u64> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(Error::InvalidArgument("drain timeout overflow"))?;
+        let mut admission = self
+            .inner
+            .admission
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        admission.draining = true;
+        self.inner.changed.notify_all();
+        while admission.writers != 0 || admission.views != 0 || admission.waiters != 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::ResourceExhausted(
+                    "drain timed out waiting for transactions/read views; admission remains closed"
+                        .to_owned(),
+                ));
+            }
+            let waited = self
+                .inner
+                .changed
+                .wait_timeout(admission, remaining)
+                .map_err(|_| lock_error())?;
+            admission = waited.0;
+        }
+        drop(admission);
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
+        let root = group.root();
+        match group.commit(root) {
+            Ok(generation) => Ok(generation),
+            Err(error) => {
+                self.inner.fenced.store(true, Ordering::Release);
+                Err(error)
+            }
+        }
+    }
+}

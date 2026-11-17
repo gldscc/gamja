@@ -1,0 +1,12 @@
+//! Embedded raw volume pool. One owner publishes all logical tables through one COW root.
+pub mod blob;
+pub mod evacuation;
+mod filesystem;
+pub mod gc;
+mod objects;
+mod owner;
+mod protocol;
+pub mod roots;
+pub use objects::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES;
+pub use owner::{Files, Objects, Pool};
+pub use protocol::SYSTEM_DATASET;

@@ -1,0 +1,205 @@
+use super::{
+    NativeBlob,
+    format::{self, Block, Locator, Stage, StageKind},
+    keys,
+};
+use model::{DatasetId, Error, OperationCursor, OperationId, PreparedReceipt, Result};
+use std::{mem::size_of, ops::Deref};
+use volume::budget::MemoryLease;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeBlobStats {
+    pub space: volume::device::SpaceStats,
+    pub generation: u64,
+    pub referenced_logical_bytes: u64,
+    pub metadata_record_bytes: u64,
+    /// Allocated Locator records, including deferred garbage in mixed noncandidate GC segments.
+    /// This is not a live reachable-chunk count.
+    pub unique_chunks: u64,
+    pub logical_chunk_bytes: u64,
+    pub stored_chunk_bytes: u64,
+    pub manifest_blocks: u64,
+    pub manifest_references: u64,
+    pub pending_operations: u64,
+    pub prepared_operations: u64,
+    pub committed_operations: u64,
+    pub aborted_operations: u64,
+}
+#[derive(Clone, Debug)]
+pub struct StageInfo {
+    pub dataset_id: DatasetId,
+    pub operation_id: OperationId,
+    pub kind: StageKind,
+    pub logical_bytes: u64,
+    pub chunks: u64,
+    pub receipt: Option<PreparedReceipt>,
+}
+pub struct StagePage {
+    data: StagePageData,
+    _memory: MemoryLease,
+}
+pub struct StagePageData {
+    pub stages: Vec<StageInfo>,
+    pub next_cursor: Option<OperationCursor>,
+}
+impl Deref for StagePage {
+    type Target = StagePageData;
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl NativeBlob {
+    /// Point-in-time metadata counts, not physical device allocation or a reclamation claim.
+    pub fn stats(&self) -> Result<NativeBlobStats> {
+        self.stats_with_check(|| Ok(()))
+    }
+    /// Manual bounded-memory analysis; the caller controls cancellation and I/O pacing.
+    pub fn stats_with_check(
+        &self,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<NativeBlobStats> {
+        let _active = self.enter()?;
+        let _memory = self.inner.store.reserve_memory(4096)?;
+        let mut export = self.inner.store.export(Some(keys::PREFIX))?;
+        let mut stats = NativeBlobStats {
+            generation: export.generation(),
+            ..NativeBlobStats::default()
+        };
+        let mut rows = 0u64;
+        while let Some(row) = export.next_row()? {
+            let Some(rest) = row.key().strip_prefix(keys::PREFIX) else {
+                break;
+            };
+            let Some(kind) = rest.first() else {
+                return Err(format::corrupt("empty native Blob key"));
+            };
+            if rows.is_multiple_of(256) {
+                check()?;
+            }
+            rows += 1;
+            stats.metadata_record_bytes = stats
+                .metadata_record_bytes
+                .checked_add((row.key().len() + row.value().len()) as u64)
+                .ok_or_else(|| format::corrupt("metadata size overflow"))?;
+            match *kind {
+                keys::LOCATOR => {
+                    let (dataset, handle) = keys::decode_locator(row.key())?;
+                    let locator = Locator::decode(dataset, handle, row.value())?;
+                    stats.unique_chunks = stats
+                        .unique_chunks
+                        .checked_add(1)
+                        .ok_or_else(|| format::corrupt("native chunk count overflow"))?;
+                    stats.logical_chunk_bytes = stats
+                        .logical_chunk_bytes
+                        .checked_add(u64::from(locator.logical_bytes))
+                        .ok_or_else(|| format::corrupt("native logical byte count overflow"))?;
+                    stats.stored_chunk_bytes = stats
+                        .stored_chunk_bytes
+                        .checked_add(u64::from(locator.stored_bytes))
+                        .ok_or_else(|| format::corrupt("native stored byte count overflow"))?;
+                }
+                keys::STAGE => {
+                    keys::decode_stage(row.key())?;
+                    match Stage::decode(row.value())?.kind {
+                        StageKind::Pending => stats.pending_operations += 1,
+                        StageKind::Prepared => stats.prepared_operations += 1,
+                        StageKind::Committed => stats.committed_operations += 1,
+                        StageKind::Aborted => stats.aborted_operations += 1,
+                    }
+                }
+                keys::MANIFEST => {
+                    stats.manifest_blocks += 1;
+                    let block = Block::decode(row.value())?;
+                    stats.manifest_references += block.count as u64;
+                    for entry in &block.entries[..block.count] {
+                        stats.referenced_logical_bytes = stats
+                            .referenced_logical_bytes
+                            .checked_add(entry.length as u64)
+                            .ok_or_else(|| format::corrupt("reference size overflow"))?;
+                    }
+                }
+                keys::INDEX => {
+                    format::handle(row.value())?;
+                }
+                b'h' => {
+                    format::handle(row.value())?;
+                }
+                b'o' => {
+                    if row.value().len() != 16 {
+                        return Err(format::corrupt("invalid native operation counter"));
+                    }
+                }
+                b'v' => {
+                    if row.key() != keys::schema() || row.value() != format::SCHEMA {
+                        return Err(format::corrupt("native Blob schema changed"));
+                    }
+                }
+                _ => return Err(format::corrupt("unknown native Blob record kind")),
+            }
+        }
+        stats.space = export.snapshot().space_stats()?;
+        Ok(stats)
+    }
+    pub fn scan_stages(&self, after: Option<OperationCursor>, limit: usize) -> Result<StagePage> {
+        if limit == 0 || limit > 128 {
+            return Err(Error::InvalidArgument(
+                "native stage scan limit must contain 1..=128 entries",
+            ));
+        }
+        let _active = self.enter()?;
+        let mut memory = self
+            .inner
+            .store
+            .reserve_memory(limit * size_of::<StageInfo>() + 1024)?;
+        let prefix = keys::kind_prefix(keys::STAGE);
+        let after = after.map(|(dataset, operation)| keys::stage(dataset, operation));
+        let bound = after
+            .as_ref()
+            .map_or(prefix.as_slice(), |key| key.as_slice());
+        let mut export = self.inner.store.export(Some(bound))?;
+        let mut stages = Vec::with_capacity(limit);
+        while stages.len() < limit {
+            let Some(row) = export
+                .next_row()?
+                .filter(|row| row.key().starts_with(&prefix))
+            else {
+                break;
+            };
+            let (dataset_id, operation_id) = keys::decode_stage(row.key())?;
+            let stage = Stage::decode(row.value())?;
+            let receipt = if matches!(stage.kind, StageKind::Prepared | StageKind::Committed) {
+                Some(stage.receipt(dataset_id, operation_id)?)
+            } else {
+                None
+            };
+            stages.push(StageInfo {
+                dataset_id,
+                operation_id,
+                kind: stage.kind,
+                logical_bytes: stage.logical,
+                chunks: stage.chunks,
+                receipt,
+            });
+        }
+        let more = stages.len() == limit
+            && export
+                .next_row()?
+                .is_some_and(|row| row.key().starts_with(&prefix));
+        let next_cursor = if more {
+            stages
+                .last()
+                .map(|stage| (stage.dataset_id, stage.operation_id))
+        } else {
+            None
+        };
+        memory.resize(stages.capacity() * size_of::<StageInfo>() + 1024)?;
+        Ok(StagePage {
+            data: StagePageData {
+                stages,
+                next_cursor,
+            },
+            _memory: memory,
+        })
+    }
+}

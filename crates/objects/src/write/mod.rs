@@ -1,0 +1,88 @@
+use std::io::Read;
+
+use contracts::{BlobPort, NamespacePort};
+use filesystem::model::{EntryCondition, Kind};
+use model::{Error, ObjectCondition, ObjectInfo, Result};
+
+use crate::{FileObjects, map_error};
+
+impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B> {
+    pub(crate) fn entry_condition(
+        &self,
+        key: &str,
+        condition: ObjectCondition,
+    ) -> Result<EntryCondition> {
+        Ok(match condition {
+            ObjectCondition::Any => EntryCondition::Any,
+            ObjectCondition::Missing => EntryCondition::Missing,
+            ObjectCondition::Version(version) => {
+                let attributes = self.file_attributes(key).map_err(|error| match error {
+                    Error::NotFound => {
+                        Error::Conflict("conditional object no longer exists".to_owned())
+                    }
+                    other => other,
+                })?;
+                if self.describe(key, &attributes, None, vec![])?.version != version {
+                    return Err(Error::Conflict("shared object version changed".to_owned()));
+                }
+                EntryCondition::Version {
+                    inode: attributes.inode,
+                    generation: attributes.generation,
+                    change: attributes.change,
+                }
+            }
+        })
+    }
+
+    pub(crate) fn replace(
+        &self,
+        key: &str,
+        input: &mut dyn Read,
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        model::validate_application_metadata(metadata)?;
+        let (parent, name) = self.resolve_parent(key, true)?;
+        let condition = self.entry_condition(key, condition)?;
+        let (attributes, hash) = self
+            .filesystem
+            .replace_object(parent, name, input, condition, metadata)
+            .map_err(map_error)?;
+        self.describe(key, &attributes, Some(hash), metadata.to_vec())
+    }
+
+    pub(crate) fn delete(&self, key: &str, condition: ObjectCondition) -> Result<()> {
+        let (parent, name) = self.resolve_parent(key, false)?;
+        let inode = match self.filesystem.lookup(parent, name) {
+            Ok(inode) => inode,
+            Err(filesystem::model::Error::NotFound)
+                if !matches!(condition, ObjectCondition::Version(_)) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(map_error(error)),
+        };
+        let attributes = self.filesystem.getattr(inode).map_err(map_error)?;
+        if attributes.kind != Kind::File {
+            return Err(Error::NotFound);
+        }
+        let expected = match condition {
+            ObjectCondition::Missing => {
+                return Err(Error::Conflict("object already exists".to_owned()));
+            }
+            ObjectCondition::Version(version)
+                if self.describe(key, &attributes, None, vec![])?.version != version =>
+            {
+                return Err(Error::Conflict("shared object version changed".to_owned()));
+            }
+            _ => EntryCondition::Version {
+                inode: attributes.inode,
+                generation: attributes.generation,
+                change: attributes.change,
+            },
+        };
+        self.filesystem
+            .remove_object(parent, name, expected)
+            .map_err(map_error)
+    }
+}

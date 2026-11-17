@@ -1,0 +1,17 @@
+[package]
+name = "streaming"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+bytes = "1"
+model = { path = "../model" }
+contracts = { path = "../contracts" }
+tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["sync", "rt", "macros"] }
+
+[lints.rust]
+unsafe_code = "forbid"

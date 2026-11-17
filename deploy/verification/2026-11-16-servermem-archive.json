@@ -1,0 +1,8 @@
+{
+  "archive": "2026-11-16-servermem-raw.tar.gz",
+  "bytes": 33470728,
+  "sha256": "9d9ed1447df0bbd5c316d109a9fee554bc9f0e58907008c8d758d05af00d2599",
+  "members": 1115,
+  "actual_fixture_secret_scan": "PASS; credentials/JWT/private key/password excluded",
+  "readback_all_member_SHA256": "PASS"
+}

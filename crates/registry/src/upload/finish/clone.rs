@@ -1,0 +1,62 @@
+use super::super::*;
+use sha2::Digest;
+struct Verify {
+    hash: sha2::Sha256,
+    bytes: u64,
+    expected: u64,
+}
+impl Write for Verify {
+    fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self
+            .bytes
+            .checked_add(input.len() as u64)
+            .filter(|bytes| *bytes <= self.expected)
+            .ok_or_else(|| std::io::Error::other("clone source exceeded expected length"))?;
+        self.hash.update(input);
+        Ok(input.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+pub(super) fn verified_source(
+    state: &State,
+    value: &Upload,
+    digest: &str,
+) -> Result<Option<model::ObjectInfo>> {
+    let Some(capability) = state.objects.cloning() else {
+        return Ok(None);
+    };
+    if value.parts != 1 || value.bytes > capability.max_bytes() {
+        return Ok(None);
+    }
+    let (part, _) = storage::load::<Part>(state, &part_key(&value.id, 0))?
+        .ok_or_else(|| Error::new(500, "UNKNOWN", "clone part metadata missing"))?;
+    let source = state.objects.head_object(state.config.dataset, &part.key)?;
+    if source.size != part.bytes || source.size != value.bytes {
+        return Err(Error::new(500, "UNKNOWN", "clone part length differs"));
+    }
+    let mut verify = Verify {
+        hash: sha2::Sha256::new(),
+        bytes: 0,
+        expected: source.size,
+    };
+    // Keep a faulty producer panic outside the caller's upload mutex unwind scope.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state
+            .objects
+            .get_range(&source, 0, source.size, &mut verify)
+    }))
+    .map_err(|_| Error::new(500, "UNKNOWN", "clone source reader panicked"))??;
+    if verify.bytes != source.size {
+        return Err(Error::new(500, "UNKNOWN", "clone source was truncated"));
+    }
+    if format!("sha256:{}", hex::encode(verify.hash.finalize())) != digest {
+        return Err(Error::new(
+            400,
+            "DIGEST_INVALID",
+            "uploaded bytes do not match digest",
+        ));
+    }
+    Ok(Some(source))
+}

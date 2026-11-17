@@ -1,0 +1,184 @@
+# Build and push your own image. This is a local development tag, not a published registry.
+image:
+  repository: gamja
+  tag: local
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+replicaCount: 1 # A Pool has one embedded owner; scaling is rejected.
+daemon:
+  enabled: true
+
+storage:
+  existingClaim: ""
+  # Already joined offline into this same Group; no automatic join/format/hot-add.
+  additionalDevices: [] # [{claimName: gamja-member-1, devicePath: /dev/gamja1}]
+  # standalone creates a retained PVC even with daemon disabled. template uses StatefulSet VCT.
+  claimMode: standalone
+  capacity: 100Gi
+  accessMode: ReadWriteOncePod
+  storageClass: null # null: cluster default; "": no dynamic provisioner
+
+native:
+  maxBlockingWorkers: 4
+  drainTimeoutSeconds: 60
+  limits:
+    memory_bytes: 33554432
+    cache_bytes: 2097152
+    max_read_views: 16
+    max_write_waiters: 16
+    max_write_operations: 512
+    max_write_bytes: 4194304
+    max_result_bytes: 16777216
+    max_transfer_bytes: 1048576
+terminationGracePeriodSeconds: 120 # Must be >= drainTimeoutSeconds + 35.
+
+auth:
+  publicOrigin: https://gamja.example.invalid
+  trustedProxyIPs: ["127.0.0.1", "::1"]
+  trustedProxyCIDRs: [] # Only actual TLS proxy addresses; never trust all Pod/client networks.
+  bootstrapAdminPasswordEnv: "" # Optional singleton console admin; no S3/NFS authority.
+  sessionTTLSeconds: 3600
+  credentialMaxTTLSeconds: 3600
+  oidc:
+    enabled: true
+    issuer: https://idp.example.invalid
+    clientId: gamja
+    clientSecretEnv: "" # Environment VARIABLE NAME only; source its value from a Secret below.
+    clientSecretPost: false
+    allowedAlgorithms: [RS256]
+    scopes: [openid, groups]
+    approvedEndpointOrigins: []
+    cacheTTLSeconds: 300
+    refreshCooldownSeconds: 30
+  mappingConfigMap: ""
+  mappingFiles: [] # JSON filenames in the existing ConfigMap; policies are default-deny.
+
+s3:
+  enabled: true
+  buckets:
+    objects: 1
+  maxConnections: 16
+  maxActiveRequests: 4
+  streamBufferBytes: 65536
+  streamBufferCount: 2
+  requestTimeoutSeconds: 15
+  maxObjectBytes: 5368709120
+  maxSpoolBytes: 17179869184
+  maxMultipartUploads: 1024
+  multipartTTLSeconds: 86400
+registry:
+  enabled: false
+  publicOrigin: https://registry.example.invalid
+  trustedProxyIPs: []
+  trustedProxyCIDRs: [] # Actual TLS proxy peers only; required when enabled.
+  roles: [] # Native snake_case role records; explicit independent pull/push/delete grants.
+  maxConnections: 16
+  maxActiveRequests: 4
+  streamBufferBytes: 65536
+  streamBufferCount: 2
+  storageWorkers: 2
+  requestTimeoutSeconds: 15
+  maxBlobBytes: 5368709120
+  maxManifestBytes: 4194304
+  manifestMemoryBytes: 33554432
+  maxPatchBytes: 67108864
+  maxUploads: 1024
+  maxSpoolBytes: 17179869184
+  uploadTTLSeconds: 86400
+nfs:
+  enabled: false
+  dataset: 1
+  create: true # Logical filesystem only; never formats the raw device.
+  allowedPeers: [] # Explicit client IPs required when enabled; AUTH_SYS remains trusted-network only.
+  rootSquash: true
+  readOnly: false
+  rootUid: 1000
+  rootGid: 1000
+  rootMode: 493 # 0755
+  maxConnections: 16
+  maxClients: 128
+  maxStates: 1024
+  maxIOBytes: 65536
+  maxReplayBytes: 4194304
+  leaseSeconds: 90
+
+service:
+  type: ClusterIP
+  annotations: {}
+  registryPort: 5000
+  s3Port: 9000
+  authPort: 9400
+  nfsPort: 2049
+  externalTrafficPolicy: ""
+
+# Only references are accepted. No Secret resource or plaintext secret value is rendered.
+secrets:
+  environment: [] # [{name: GAMJA_OIDC_CLIENT_SECRET, secretName: gamja-oidc, key: client-secret}]
+  envFrom: [] # Existing Secret names; do not include parent/child overlapping GAMJA_CONFIG__ keys.
+# Nonsecret leaf overrides; e.g. [{name: GAMJA_CONFIG__S3__MAX_CONNECTIONS, value: "8"}].
+# Required owner paths/binds/drain fields are fixed explicitly and cannot be overridden here.
+# Optional measured libc profile may also be supplied as GLIBC_TUNABLES; no allocator override by default.
+extraEnv: []
+
+securityContext:
+  runAsUser: 0 # Raw CSI block devices commonly require root. Nonroot needs CSI device permissions.
+  runAsGroup: 0
+  fsGroup: null
+control:
+  sizeLimit: 16Mi
+spool:
+  sizeLimit: 20Gi # Disk-backed emptyDir, not tmpfs. Must accommodate configured transient spool quota.
+resources:
+  requests:
+    cpu: 100m
+    memory: 64Mi
+    ephemeral-storage: 1Gi
+  limits:
+    cpu: "2"
+    memory: 256Mi
+    ephemeral-storage: 24Gi
+probes:
+  startup:
+    periodSeconds: 5
+    timeoutSeconds: 2
+    failureThreshold: 120
+  readiness:
+    periodSeconds: 5
+    timeoutSeconds: 2
+    failureThreshold: 1
+  liveness:
+    periodSeconds: 10
+    timeoutSeconds: 2
+    failureThreshold: 3
+nodeSelector: {}
+affinity: {}
+tolerations: []
+podAnnotations: {}
+
+networkPolicy:
+  enabled: false
+  httpCIDRs: [] # S3/auth source CIDRs. Empty selectors/CIDRs produce no allow rule.
+  httpNamespaceSelector: null
+  httpPodSelector: null # Combined with namespace selector to scope the actual ingress proxy.
+  nfsCIDRs: [] # Separate explicit NFS clients; not inherited from HTTP ingress.
+  healthCIDRs: [] # Optional kubelet/probe source exceptions if required by the CNI.
+
+# Render/create this Job manually; keep disabled in the normal Helm release. No hooks.
+formatJob:
+  enabled: false
+  acknowledgeDataDestruction: false
+  operationId: "" # Explicit unique DNS-label suffix; never generated automatically.
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 300
+
+# Standard HTTP Ingress only; NFS stays on its separate TCP Service port.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {} # Configure controller-specific HTTPS redirect; no Host/path rewrites.
+  authHost: gamja.example.invalid
+  registryHost: registry.example.invalid
+  s3Host: s3.gamja.example.invalid
+  tlsSecretName: "" # Existing TLS Secret covering all enabled hosts.

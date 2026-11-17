@@ -1,0 +1,141 @@
+//! Transport-independent identifiers, operation decisions, and errors.
+mod object;
+mod publication;
+pub use object::*;
+pub use publication::*;
+
+use std::{error::Error as StdError, fmt, io};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DatasetId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OperationId(pub u128);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChunkId(pub [u8; 32]);
+
+impl ChunkId {
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self(*blake3::hash(bytes).as_bytes())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadRequest {
+    pub dataset_id: DatasetId,
+    pub operation_id: OperationId,
+    pub key: String,
+    /// Zero requires a missing key; otherwise the current generation must match.
+    pub expected_generation: u64,
+}
+
+impl UploadRequest {
+    pub fn validate(&self) -> Result<()> {
+        if self.key.is_empty() || self.key.len() > 4096 {
+            return Err(Error::InvalidArgument(
+                "key must contain 1..=4096 UTF-8 bytes",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Identifies a durable, immutable prepared stream, readable before finalization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedReceipt {
+    pub dataset_id: DatasetId,
+    pub operation_id: OperationId,
+    pub content_hash: ChunkId,
+    pub logical_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedObject {
+    pub dataset_id: DatasetId,
+    pub key: String,
+    pub generation: u64,
+    pub receipt: PreparedReceipt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OperationDecision {
+    Pending(UploadRequest),
+    Committed(CommittedObject),
+    Aborted(UploadRequest),
+}
+
+pub type OperationCursor = (DatasetId, OperationId);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespacePage {
+    pub objects: Vec<CommittedObject>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Unauthorized,
+    InvalidArgument(&'static str),
+    NotFound,
+    Conflict(String),
+    Corruption(String),
+    ResourceExhausted(String),
+    OutcomeUnknown(String),
+    Io(io::Error),
+    Backend(Box<dyn StdError + Send + Sync>),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unauthorized => f.write_str("unauthorized"),
+            Self::InvalidArgument(message) => write!(f, "invalid argument: {message}"),
+            Self::NotFound => f.write_str("not found"),
+            Self::Conflict(message) => write!(f, "conflict: {message}"),
+            Self::Corruption(message) => write!(f, "corruption: {message}"),
+            Self::ResourceExhausted(message) => write!(f, "resource exhausted: {message}"),
+            Self::OutcomeUnknown(message) => write!(f, "operation outcome unknown: {message}"),
+            Self::Io(error) => error.fmt(f),
+            Self::Backend(error) => error.fmt(f),
+        }
+    }
+}
+
+impl StdError for Error {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Backend(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_key_limit_is_in_bytes() {
+        let mut request = UploadRequest {
+            dataset_id: DatasetId(1),
+            operation_id: OperationId(1),
+            key: "감".repeat(1365),
+            expected_generation: 0,
+        };
+        assert!(request.validate().is_ok());
+        request.key.push('자');
+        assert!(request.validate().is_err());
+        request.key.clear();
+        assert!(request.validate().is_err());
+    }
+}

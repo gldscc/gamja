@@ -1,0 +1,14 @@
+# Opt-in OCI Distribution on the shared public HTTPS origin.
+services:
+  gamja:
+    environment:
+      GAMJA_CONFIG__REGISTRY__BIND: 0.0.0.0:5000
+      GAMJA_CONFIG__REGISTRY__WORK_DIRECTORY: /var/lib/gamja/registry-spool
+      GAMJA_CONFIG__REGISTRY__TRUSTED_PROXY_IPS: '["${GAMJA_PROXY_IP:-172.30.94.2}"]'
+      GAMJA_CONFIG__REGISTRY__ALLOW_INSECURE_LOOPBACK: 'false'
+      GAMJA_CONFIG__REGISTRY__ROLES: '${GAMJA_REGISTRY_ROLES:-[]}'
+    expose: ["5000"]
+    volumes:
+      - registry-spool:/var/lib/gamja/registry-spool
+volumes:
+  registry-spool:

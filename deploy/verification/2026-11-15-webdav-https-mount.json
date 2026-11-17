@@ -1,0 +1,34 @@
+{
+  "client": "Linux davfs2",
+  "client_version": "davfs2 1.6.1  <http://savannah.nongnu.org/projects/davfs2>",
+  "kernel": "6.18.22-0-virt",
+  "transport": "https",
+  "proxy": "Caddy",
+  "authentication": "OIDC-derived expiring credential",
+  "backend": "native raw-block image",
+  "tls_verification": "isolated client CA file; no TLS bypass; host trust unchanged",
+  "checks": {
+    "untrusted_ca_rejected": true,
+    "certificate_chain_verified": true,
+    "wrong_hostname_rejected": true,
+    "hostname_validation_with_correct_sni": true,
+    "mounted_webdav": true,
+    "write_read_rename_server_sha256": true,
+    "custom_property": true,
+    "nonempty_collection_overwrite": true,
+    "remount_after_owner_restart_sha256": true,
+    "property_after_owner_restart": true,
+    "delete": true,
+    "unmounted": true
+  },
+  "file_bytes": 196645,
+  "file_sha256": "c8d1997d2cb8021b2d8bc8ead5a836c4e7da067bc28ebb026433165550a6ca8a",
+  "completed_at": "2026-11-15T10:21:26.232Z",
+  "cleanup": {
+    "mount_absent": true,
+    "fixture_owners_drained": true,
+    "test_vm_deleted": true,
+    "private_fixtures_removed": true,
+    "host_trust_unchanged": true
+  }
+}

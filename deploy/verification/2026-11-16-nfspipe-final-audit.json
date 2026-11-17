@@ -1,0 +1,41 @@
+{
+  "compiled_source_and_manifests_matching_archive": 499,
+  "controlled_paths": 8,
+  "archive_SHA256": "127b7c14ac8fca033d9f0c5c27d26ed6b161ac38707a98d92969ffd5c57a448b",
+  "verified_archive_members": 2132,
+  "archive_intact_after_cleanup": true,
+  "own_test_resources_remaining": 0,
+  "private_runtime_absent": true,
+  "global_Docker_context": "default",
+  "profiles_verified": [
+    {
+      "name": "channel-events",
+      "status": "Running",
+      "arch": "aarch64",
+      "cpus": 2,
+      "memory": 2147483648,
+      "disk": 10737418240,
+      "runtime": "docker"
+    },
+    {
+      "name": "gamja",
+      "status": "Stopped",
+      "arch": "aarch64",
+      "cpus": 4,
+      "memory": 6442450944,
+      "disk": 214748364800,
+      "runtime": "docker"
+    },
+    {
+      "name": "owlet",
+      "status": "Stopped",
+      "arch": "aarch64",
+      "cpus": 4,
+      "memory": 6442450944,
+      "disk": 85899345920,
+      "runtime": "docker"
+    }
+  ],
+  "retained_image": "gamja:nfspipe-after",
+  "retained_manifest": "sha256:b831601e8dd468d1de395762fa210610029053ecce53a3ade1a80ed20c23191f"
+}

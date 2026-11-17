@@ -1,0 +1,158 @@
+use crate::{
+    server::Gateway,
+    wire::{self, Error, Reply, Result},
+};
+use http_body_util::{BodyExt, StreamBody};
+use hyper::body::Frame;
+pub(crate) fn channel(
+    state: &crate::server::State,
+    length: u64,
+) -> Result<(streaming::Writer, streaming::Receiver)> {
+    streaming::channel(
+        streaming::Config {
+            buffer_bytes: state.config.stream_buffer_bytes,
+            buffer_count: state.config.stream_buffer_count,
+        },
+        length,
+        state.config.memory_reserve.as_ref(),
+    )
+    .map_err(Into::into)
+}
+impl Gateway {
+    pub(crate) async fn object_reply(
+        &self,
+        object: model::ObjectInfo,
+        media: String,
+        digest: String,
+        head: bool,
+        range: Option<(u64, u64)>,
+    ) -> Result<Reply> {
+        let (offset, length) = range.unwrap_or((0, object.size));
+        let total = object.size;
+        let mut response = wire::empty(if range.is_some() { 206 } else { 200 });
+        wire::header(&mut response, "content-type", &media);
+        wire::header(&mut response, "docker-content-digest", &digest);
+        wire::header(&mut response, "content-length", &length.to_string());
+        wire::header(&mut response, "accept-ranges", "bytes");
+        if range.is_some() {
+            wire::header(
+                &mut response,
+                "content-range",
+                &format!("bytes {}-{}/{}", offset, offset + length - 1, total),
+            );
+        }
+        if !head && length > 0 {
+            let permit = self
+                .state
+                .workers
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| Error::busy())?;
+            if self.state.objects.verified_frames(&object).is_some() {
+                let (mut writer, rx) = streaming::frame_channel(
+                    streaming::Config {
+                        buffer_bytes: self.state.config.stream_buffer_bytes,
+                        buffer_count: self.state.config.stream_buffer_count,
+                    },
+                    length,
+                    self.state.config.memory_reserve.as_ref(),
+                )?;
+                let producer = writer.hold_until_last_frame(Box::new(permit))?;
+                let objects = self.state.objects.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _producer = producer;
+                    let mut writer = writer;
+                    let result = objects
+                        .verified_frames(&object)
+                        .ok_or(model::Error::InvalidArgument("verified source unavailable"))
+                        .and_then(|source| {
+                            source.get_range_frames(&object, offset, length, &mut writer)
+                        });
+                    writer.finish(result.map_err(|_| {
+                        std::io::Error::other("registry verified content read failed")
+                    }));
+                });
+                let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                    rx.recv().await.map(|value| (value.map(Frame::data), rx))
+                });
+                *response.body_mut() = StreamBody::new(stream).boxed_unsync();
+                return Ok(response);
+            }
+            let (mut writer, rx) = channel(&self.state, length)?;
+            let objects = self.state.objects.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let objects = objects;
+                let result = objects.get_range(&object, offset, length, &mut writer);
+                writer.finish(
+                    result.map_err(|_| std::io::Error::other("registry content read failed")),
+                );
+            });
+            let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|value| (value.map(Frame::data), rx))
+            });
+            *response.body_mut() = StreamBody::new(stream).boxed_unsync();
+        }
+        Ok(response)
+    }
+    pub(crate) async fn blob(
+        &self,
+        repo: String,
+        digest: String,
+        method: http::Method,
+        headers: http::HeaderMap,
+    ) -> Result<Reply> {
+        let key = wire::blob_key(&repo, &digest);
+        let object = self
+            .work(move |state| {
+                state
+                    .objects
+                    .head_object(state.config.dataset, &key)
+                    .map_err(|error| {
+                        if matches!(error, model::Error::NotFound) {
+                            Error::missing_blob()
+                        } else {
+                            error.into()
+                        }
+                    })
+            })
+            .await?;
+        if method == http::Method::DELETE {
+            let key = wire::blob_key(&repo, &digest);
+            self.work(move |state| {
+                let _repo = state.repositories[super::server::shard(&repo)]
+                    .lock()
+                    .map_err(|_| Error::busy())?;
+                state.objects.delete_object(
+                    state.config.dataset,
+                    &key,
+                    model::ObjectCondition::Version(object.version),
+                )?;
+                Ok(())
+            })
+            .await?;
+            return Ok(wire::empty(202));
+        }
+        let range = wire::range(
+            if method == http::Method::HEAD {
+                None
+            } else {
+                headers.get("range")
+            },
+            object.size,
+        )
+        .map_err(|mut error| {
+            error.range = Some(format!("bytes */{}", object.size));
+            error
+        })?;
+        self.object_reply(
+            object,
+            "application/octet-stream".into(),
+            digest,
+            method == http::Method::HEAD,
+            range,
+        )
+        .await
+    }
+}

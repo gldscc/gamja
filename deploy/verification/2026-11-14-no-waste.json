@@ -1,0 +1,551 @@
+{
+  "date_kst": "2026-11-14",
+  "completed_at": "2026-11-14T22:02:01.019061+09:00",
+  "intent": "Remove duplicated/rejected/empty/background-blocking work without changing buffers,workers,memorylimits or durability.",
+  "profile": {
+    "cpus": 4,
+    "vm_memory_gib": 6,
+    "data_disk_gib": 100,
+    "native_image_bytes": 4294967296,
+    "native_memory_budget_bytes": 33554432,
+    "native_cache_bytes": 2097152,
+    "main_container_memory_limit_bytes": 268435456,
+    "S3_registry_workers": 2,
+    "S3_read_workers": 2,
+    "stream_buffer_bytes": 65536,
+    "stream_buffer_count": 2,
+    "glibc_tunables": "glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=1048576:glibc.malloc.trim_threshold=131072"
+  },
+  "cases": {
+    "baseline": {
+      "container": {
+        "id": "108bf7fd0aca457b615cbdee351a3b786d08b877b86e2670c81ac41dd8170ad3",
+        "pid": 5724,
+        "image": "sha256:ff1f04078376298bc6acd787b213527dbdf5ead6f4f7d2dd0706f3d75f291421"
+      },
+      "client": {
+        "ok": true,
+        "settings": {
+          "bytes": 67108864,
+          "concurrency": 2,
+          "seed": 17,
+          "client_buffer_bytes": 65536,
+          "pause_seconds": 3,
+          "timeout_seconds": 120,
+          "generator": "shake256-gamja-transfer-v1-fixed64KiB-blocks-distinct-seed-per-worker",
+          "hashing": "upload hash and range reference computed before API timing; download verification included in wall time"
+        },
+        "fixtures": [
+          {
+            "name": "payload-0.bin",
+            "bytes": 67108864,
+            "sha256": "f96cb0a6183f8304777926d0af9b5c8ecac36a163f2481dda072f80f590bd2c4"
+          },
+          {
+            "name": "payload-1.bin",
+            "bytes": 67108864,
+            "sha256": "2e7c487b4a259b88062671de6ad9f0a8e026399f154cf11e5e759cfffd573bec"
+          }
+        ],
+        "windows": [
+          {
+            "name": "s3-put",
+            "start_unix_ns": 1794660356039797443,
+            "end_unix_ns": 1794660359689923281
+          },
+          {
+            "name": "s3-get",
+            "start_unix_ns": 1794660359689934114,
+            "end_unix_ns": 1794660359926198934
+          },
+          {
+            "name": "registry-put",
+            "start_unix_ns": 1794660359926213643,
+            "end_unix_ns": 1794660364221059048
+          },
+          {
+            "name": "registry-get",
+            "start_unix_ns": 1794660364221067007,
+            "end_unix_ns": 1794660364417963491
+          }
+        ],
+        "attempts": 10,
+        "failed_attempts": 0,
+        "scope": "closed-loop functional transfer/cancellation probe; too few samples for p99/SLO claims",
+        "server_memory_and_block_io": "external observer required; client output is not server RSS"
+      },
+      "fsync_diagnostic": {
+        "successful_puts": 30,
+        "fsync_calls": 150,
+        "fsync_per_success": 5.0,
+        "payload_bytes": 65536,
+        "latencies_excluded": true,
+        "strace_timeout_exit_expected": true
+      },
+      "phase_seconds": {
+        "s3-put": 3.650125838,
+        "s3-get": 0.23626482,
+        "registry-put": 4.294845405,
+        "registry-get": 0.196896484
+      },
+      "rss_observed_peak_bytes": 20148224,
+      "cgroup_observed_peak_current_bytes": 268435456,
+      "OOM_kills_delta": 0
+    },
+    "after": {
+      "container": {
+        "id": "5edd67962183de4fb547a25a7b8eba0641a4d8b40aa78f95480a45111da9e867",
+        "pid": 15824,
+        "image": "sha256:425928062bc64d49552f1fa79ffea64ff261cc31a0253c492d8768c11bd9afb8"
+      },
+      "client": {
+        "ok": true,
+        "settings": {
+          "bytes": 67108864,
+          "concurrency": 2,
+          "seed": 17,
+          "client_buffer_bytes": 65536,
+          "pause_seconds": 3,
+          "timeout_seconds": 120,
+          "generator": "shake256-gamja-transfer-v1-fixed64KiB-blocks-distinct-seed-per-worker",
+          "hashing": "upload hash and range reference computed before API timing; download verification included in wall time"
+        },
+        "fixtures": [
+          {
+            "name": "payload-0.bin",
+            "bytes": 67108864,
+            "sha256": "f96cb0a6183f8304777926d0af9b5c8ecac36a163f2481dda072f80f590bd2c4"
+          },
+          {
+            "name": "payload-1.bin",
+            "bytes": 67108864,
+            "sha256": "2e7c487b4a259b88062671de6ad9f0a8e026399f154cf11e5e759cfffd573bec"
+          }
+        ],
+        "windows": [
+          {
+            "name": "s3-put",
+            "start_unix_ns": 1794660923601595097,
+            "end_unix_ns": 1794660925010770618
+          },
+          {
+            "name": "s3-get",
+            "start_unix_ns": 1794660925010783118,
+            "end_unix_ns": 1794660925292757296
+          },
+          {
+            "name": "registry-put",
+            "start_unix_ns": 1794660925292825256,
+            "end_unix_ns": 1794660927404597165
+          },
+          {
+            "name": "registry-get",
+            "start_unix_ns": 1794660927404606790,
+            "end_unix_ns": 1794660927678750902
+          },
+          {
+            "name": "s3-ranges",
+            "start_unix_ns": 1794660927678769402,
+            "end_unix_ns": 1794660927685958790
+          },
+          {
+            "name": "s3-slow-cancel",
+            "start_unix_ns": 1794660927685965456,
+            "end_unix_ns": 1794660930698781320
+          },
+          {
+            "name": "registry-ranges",
+            "start_unix_ns": 1794660930698788153,
+            "end_unix_ns": 1794660930703477090
+          },
+          {
+            "name": "registry-slow-cancel",
+            "start_unix_ns": 1794660930703483632,
+            "end_unix_ns": 1794660933711822872
+          },
+          {
+            "name": "empty-objects",
+            "start_unix_ns": 1794660933711953540,
+            "end_unix_ns": 1794660933751884862
+          },
+          {
+            "name": "partial-upload-cancel",
+            "start_unix_ns": 1794660933751901612,
+            "end_unix_ns": 1794660934050493745
+          }
+        ],
+        "attempts": 33,
+        "failed_attempts": 0,
+        "scope": "closed-loop functional transfer/cancellation probe; too few samples for p99/SLO claims",
+        "server_memory_and_block_io": "external observer required; client output is not server RSS"
+      },
+      "fsync_diagnostic": {
+        "successful_puts": 30,
+        "fsync_calls": 120,
+        "fsync_per_success": 4.0,
+        "payload_bytes": 65536,
+        "latencies_excluded": true,
+        "strace_timeout_exit_expected": true
+      },
+      "phase_seconds": {
+        "s3-put": 1.409175521,
+        "s3-get": 0.281974178,
+        "registry-put": 2.111771909,
+        "registry-get": 0.274144112,
+        "s3-ranges": 0.007189388,
+        "s3-slow-cancel": 3.012815864,
+        "registry-ranges": 0.004688937,
+        "registry-slow-cancel": 3.00833924,
+        "empty-objects": 0.039931322,
+        "partial-upload-cancel": 0.298592133
+      },
+      "rss_observed_peak_bytes": 22110208,
+      "cgroup_observed_peak_current_bytes": 268435456,
+      "OOM_kills_delta": 0
+    }
+  },
+  "fixture_SHA256s_equal": true,
+  "header_only_proxy_probe": {
+    "before": {
+      "phase": "before",
+      "first_response_status": 100,
+      "client_body_bytes_sent": 0,
+      "declared_body_bytes": 67108864,
+      "expected_offset": 0,
+      "submitted_offset": 1
+    },
+    "after_native_fix_with_original_proxy": {
+      "phase": "after-proxy-original",
+      "first_response_status": 100,
+      "client_body_bytes_sent": 0,
+      "declared_body_bytes": 67108864,
+      "expected_offset": 0,
+      "submitted_offset": 1
+    },
+    "after_proxy_fix": {
+      "phase": "after-fixed",
+      "first_response_status": 416,
+      "client_body_bytes_sent": 0,
+      "declared_body_bytes": 67108864,
+      "expected_offset": 0,
+      "submitted_offset": 1
+    }
+  },
+  "structural_read_counter": {
+    "old_direct_part_bytes": "2N",
+    "new_direct_part_bytes": "N",
+    "all_single_and_multipart": true,
+    "after_raw_reopen": true,
+    "proof": "Native backendwrapper test crates/registry/tests/finish_reads.rs; underlying native dedup/chunkIO remains separately required, not claimedzero."
+  },
+  "official_suite": {
+    "release": "OCI Distributionv1.1.1",
+    "commit": "a139cc423184af6078077b9b7ee336eddbd03f8f",
+    "passed_specs": 75,
+    "failed_specs": 0,
+    "conditional_skips": 4,
+    "upstream_client_skips_TLS_verification": true
+  },
+  "CAverified_Python_and_real_Docker": {
+    "ok": true,
+    "endpoint": "https://registry-gamja-20261114.test:8445",
+    "repository": "test/waste-client",
+    "fixture": {
+      "manifest_digest": "sha256:76a85c22b7df28029897b2ea93a5b7c52b0870df3546e968e93ede42451dee0b",
+      "manifest_bytes": 401,
+      "config_digest": "sha256:0448e4a32da74682fba63e6f8e6e2675d35827d50d9dda039564d94f30910d18",
+      "layer_digest": "sha256:92b148eab057b7c7b5cb086001694819b38d1952e892aa1bda8571df0b920703",
+      "diff_id": "sha256:180e717037a11392d373f5a2b92bacf13f5b4b7c041adec6ad166b23e1fcdb15",
+      "architecture": "arm64",
+      "local_tag": "gamja-registry-fixture:1794661173820993364",
+      "marker": "Gamja OCI registry fixture 1794661173820993364\n",
+      "runnable": false
+    },
+    "protocol_calls": [
+      {
+        "method": "GET",
+        "path": "/v2/",
+        "status": 200
+      },
+      {
+        "method": "POST",
+        "path": "/v2/test/waste-client/blobs/uploads/",
+        "status": 202
+      },
+      {
+        "method": "PATCH",
+        "path": "/v2/test/waste-client/blobs/uploads/35b4e4b9-ec3b-495b-8282-9f2e97f15a03",
+        "status": 202
+      },
+      {
+        "method": "PUT",
+        "path": "/v2/test/waste-client/blobs/uploads/35b4e4b9-ec3b-495b-8282-9f2e97f15a03",
+        "status": 201
+      },
+      {
+        "method": "GET",
+        "path": "/v2/test/waste-client/blobs/sha256:0448e4a32da74682fba63e6f8e6e2675d35827d50d9dda039564d94f30910d18",
+        "status": 200
+      },
+      {
+        "method": "POST",
+        "path": "/v2/test/waste-client/blobs/uploads/",
+        "status": 202
+      },
+      {
+        "method": "PATCH",
+        "path": "/v2/test/waste-client/blobs/uploads/d650ea8c-5c03-4688-9ef7-e8845a29c0de",
+        "status": 202
+      },
+      {
+        "method": "PUT",
+        "path": "/v2/test/waste-client/blobs/uploads/d650ea8c-5c03-4688-9ef7-e8845a29c0de",
+        "status": 201
+      },
+      {
+        "method": "GET",
+        "path": "/v2/test/waste-client/blobs/sha256:92b148eab057b7c7b5cb086001694819b38d1952e892aa1bda8571df0b920703",
+        "status": 200
+      },
+      {
+        "method": "PUT",
+        "path": "/v2/test/waste-client/manifests/smoke",
+        "status": 201
+      },
+      {
+        "method": "GET",
+        "path": "/v2/test/waste-client/manifests/smoke",
+        "status": 200
+      },
+      {
+        "method": "HEAD",
+        "path": "/v2/test/waste-client/manifests/sha256:76a85c22b7df28029897b2ea93a5b7c52b0870df3546e968e93ede42451dee0b",
+        "status": 200
+      },
+      {
+        "method": "POST",
+        "path": "/v2/test/waste-client/blobs/uploads/",
+        "status": 202
+      },
+      {
+        "method": "PATCH",
+        "path": "/v2/test/waste-client/blobs/uploads/0f32edd5-1a96-4567-b141-7f89b8593463",
+        "status": 202
+      },
+      {
+        "method": "PUT",
+        "path": "/v2/test/waste-client/blobs/uploads/0f32edd5-1a96-4567-b141-7f89b8593463",
+        "status": 201
+      },
+      {
+        "method": "GET",
+        "path": "/v2/test/waste-client/blobs/sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+        "status": 200
+      },
+      {
+        "method": "PUT",
+        "path": "/v2/test/waste-client/manifests/fixture-artifact",
+        "status": 201
+      },
+      {
+        "method": "GET",
+        "path": "/v2/test/waste-client/referrers/sha256:76a85c22b7df28029897b2ea93a5b7c52b0870df3546e968e93ede42451dee0b",
+        "status": 200
+      }
+    ],
+    "scope": "targeted push/pull/referrers plus optional real Docker client; not official OCI certification",
+    "docker": {
+      "pulled": "registry-gamja-20261114.test:8445/test/waste-client:smoke",
+      "pushed": "registry-gamja-20261114.test:8445/test/waste-docker:smoke",
+      "rootfs_diff_ids": [
+        "sha256:180e717037a11392d373f5a2b92bacf13f5b4b7c041adec6ad166b23e1fcdb15"
+      ],
+      "images_left_for_explicit_operator_cleanup": true
+    }
+  },
+  "validation": {
+    "workspace_Rust_passed": 432,
+    "workspace_Clippy_alltargets_deny_warnings": "passed",
+    "S3_scope_passed": 36,
+    "registry_storage_scope_passed": 34,
+    "Compose_offline_passed": 4
+  },
+  "limits": [
+    "Two full transfers perprotocol perprofile only; walltimes includeTLS/clienthash/IO and are notp99/longrunhardwarethroughput.",
+    "No buffer/cache/worker/memorycap reduction. Native rawcommitbarriers unchanged; transientstaging fsync moved onlytoactual durablefilepersist.",
+    "Clients/proxy/kernelcanbufferalreadysentbytes;100Continuebenefit requiresclientExpect andbackendresponsewithinproxywait.",
+    "Unknowncommit/unknowncleanup neverforcedaborted; explicitresumableoperationPending remains intact.",
+    "No physicalNVMe powerloss,rawPVC/CSI,HA,100millionchunk orlongrunmixedp99 qualification."
+  ],
+  "archive": {
+    "file": "2026-11-14-no-waste-raw.tar.gz",
+    "sha256": "24d5adf5dc44ab4f0773a1a9dd77d2ed5a61d4dc8045aa2e02ec83bbb7a92504",
+    "members": [
+      {
+        "path": "baseline/container.json",
+        "bytes": 171,
+        "sha256": "80a715b044a527ab86127b8b5489ba03006ff71fa8856003e87de2684b72417e"
+      },
+      {
+        "path": "baseline/report.json",
+        "bytes": 1477,
+        "sha256": "adf89c426373c64256b06b255dacf39609c46431d5ea33216e1145fd3f0664d4"
+      },
+      {
+        "path": "baseline/raw.jsonl",
+        "bytes": 2518,
+        "sha256": "8d69a34cc29d3e3d5099ad8ff7c327873162320454caa809736469e6b01d2967"
+      },
+      {
+        "path": "baseline/observer.jsonl",
+        "bytes": 170858,
+        "sha256": "a03e75c9c4858e8606eabc2bc35f7f87e87b208db527a7303f661e6ccc40a405"
+      },
+      {
+        "path": "baseline/small-put.json",
+        "bytes": 48,
+        "sha256": "6ea593666d93c15a4958359ebe8ff39b0d28a3f8f97cc09f387cdb2891924813"
+      },
+      {
+        "path": "baseline/strace.txt",
+        "bytes": 571,
+        "sha256": "d085a810e79df3257d121564de499a065c859e9beb832c74ddcac662368a029d"
+      },
+      {
+        "path": "after/container.json",
+        "bytes": 172,
+        "sha256": "a7b1a29d6572350c9a4afecc85ab01d8d192bf8f6b755f3a668e163bda68d706"
+      },
+      {
+        "path": "after/report.json",
+        "bytes": 2265,
+        "sha256": "862688db5b70b6d578f4f3bda878beb1652a38a88b6a599f4ac0e960a292aad3"
+      },
+      {
+        "path": "after/raw.jsonl",
+        "bytes": 8642,
+        "sha256": "73b4fe169b622e550008a4b99be4039d530f438057b5f322058d15c22c0b1c87"
+      },
+      {
+        "path": "after/observer.jsonl",
+        "bytes": 214896,
+        "sha256": "fa5f7e77f10c7a28d32ea7c7dee7797a321c4b845871fa4fa8afc1e0214f0ee7"
+      },
+      {
+        "path": "after/small-put.json",
+        "bytes": 48,
+        "sha256": "6ea593666d93c15a4958359ebe8ff39b0d28a3f8f97cc09f387cdb2891924813"
+      },
+      {
+        "path": "after/strace.txt",
+        "bytes": 546,
+        "sha256": "e1fd9e50f8fd884f6aef7368fe7e4a8547bf530f00f4205a7efdec1bc2d83e8e"
+      },
+      {
+        "path": "before-early.json",
+        "bytes": 156,
+        "sha256": "95e4111656f468eee805c63af67477a63d04e041f4b6265168fdc2d6f6303b7f"
+      },
+      {
+        "path": "after-proxy-original-early.json",
+        "bytes": 170,
+        "sha256": "ca390e79964dded12a701b1118951cff2337abc315367ce0c69c4b88031f5490"
+      },
+      {
+        "path": "after-fixed-early.json",
+        "bytes": 161,
+        "sha256": "8dbf8963af5e00c31faa189095af9db6903234f3c1f2e673638d29339742baf2"
+      },
+      {
+        "path": "official/exit.json",
+        "bytes": 121,
+        "sha256": "e792415d8ec53ebf65829f4170b4ca11276dc3be0983316ccbc1df2238994a41"
+      },
+      {
+        "path": "official/suite.log",
+        "bytes": 1959,
+        "sha256": "12e7514d7f9ef8c711d86f922a9f59ac12dad5aacba61fada6c5f22464dfa5c3"
+      },
+      {
+        "path": "official/report.html",
+        "bytes": 402582,
+        "sha256": "dacdbe08d85315fc2114cb6e4b9f62abba043e23064d9dff8b2b9438ac886dd9"
+      },
+      {
+        "path": "official/junit.xml",
+        "bytes": 72623,
+        "sha256": "5d1f1062abe9066e0fd396440de2849c6d3b4bf01de5396375ac501970997fa6"
+      }
+    ],
+    "readback_verified": true,
+    "ephemeral_credential_value_scan_passed": true
+  },
+  "cleanup": {
+    "project": {
+      "applied": true,
+      "context": "colima-gamja",
+      "projects": [
+        {
+          "project": "gamja-load-no-waste-20261114",
+          "containers": [],
+          "volumes": [
+            "gamja-load-no-waste-20261114_caddy-config",
+            "gamja-load-no-waste-20261114_caddy-data",
+            "gamja-load-no-waste-20261114_data",
+            "gamja-load-no-waste-20261114_registry-spool",
+            "gamja-load-no-waste-20261114_spool"
+          ],
+          "networks": []
+        }
+      ]
+    },
+    "baseline_project": {
+      "applied": true,
+      "context": "colima-gamja",
+      "projects": [
+        {
+          "project": "gamja-load-no-waste-20261114",
+          "containers": [],
+          "volumes": [
+            "gamja-load-no-waste-20261114_caddy-config",
+            "gamja-load-no-waste-20261114_caddy-data",
+            "gamja-load-no-waste-20261114_data",
+            "gamja-load-no-waste-20261114_registry-spool",
+            "gamja-load-no-waste-20261114_spool"
+          ],
+          "networks": []
+        }
+      ]
+    },
+    "drain": {
+      "ok": true,
+      "phase": "drained",
+      "group": "bea8050be391f081ea871dccba74708f",
+      "generation": 1345
+    },
+    "owner_exit_code": 0,
+    "removed_images": [
+      "gamja-registry-fixture:1794661173820993364",
+      "registry-gamja-20261114.test:8445/test/waste-client:smoke",
+      "registry-gamja-20261114.test:8445/test/waste-docker:smoke",
+      "gamja:streaming-check"
+    ],
+    "removed_explicit_build_cache_ids": [
+      "ilgdfuml94tt8qvf2972azax5",
+      "vt67j90itxjecs0m41m8xkbv7"
+    ],
+    "temporary_CA_removed": true,
+    "private_runtime_removed": true,
+    "private_credentials_and_keys_removed": true,
+    "VM_test_DNS_removed": true,
+    "VM_test_payloads_removed": true,
+    "remaining_test_containers": [],
+    "remaining_test_volumes": [],
+    "remaining_test_networks": [],
+    "retained_image": "gamja:waste-check",
+    "retained_image_sha256": "425928062bc64d49552f1fa79ffea64ff261cc31a0253c492d8768c11bd9afb8",
+    "default_Docker_context": "default",
+    "gamja_VM_status": "Stopped"
+  },
+  "binary_sha256": "a29010ac033150773ea1efb970620f262a80f0907ace06186f3760411c8b46c9"
+}

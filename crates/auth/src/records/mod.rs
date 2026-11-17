@@ -1,0 +1,244 @@
+use crate::Authority;
+use contracts::{StateCondition, StateMutation, StateStore};
+use model::{ChunkId, Error, Result};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::sync::Arc;
+
+pub(crate) const PREFIX: &str = "auth/v1/";
+pub(crate) const MASTER: &str = "auth/v1/master";
+const COUNTERS: &str = "auth/v1/counters";
+pub(crate) const MAX_RECORD: usize = 60 * 1024;
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Counters {
+    sessions: u64,
+    credentials: u64,
+    #[serde(default)]
+    dav_credentials: u64,
+    flows: u64,
+    mappings: u64,
+}
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    Session,
+    Credential,
+    DavCredential,
+    Flow,
+    Mapping,
+}
+impl Counters {
+    fn value(&mut self, kind: Kind) -> &mut u64 {
+        match kind {
+            Kind::Session => &mut self.sessions,
+            Kind::Credential => &mut self.credentials,
+            Kind::DavCredential => &mut self.dav_credentials,
+            Kind::Flow => &mut self.flows,
+            Kind::Mapping => &mut self.mappings,
+        }
+    }
+}
+
+pub(crate) async fn initialize(store: Arc<dyn StateStore>) -> Result<[u8; 32]> {
+    tokio::task::spawn_blocking(move || {
+        if store.load(MASTER)?.is_none() {
+            if !store.list(PREFIX, None, 1)?.keys.is_empty() && store.load(MASTER)?.is_none() {
+                return Err(Error::Corruption(
+                    "authority master key missing from existing state".into(),
+                ));
+            }
+            let mut key = [0; 32];
+            getrandom::fill(&mut key).map_err(|e| Error::Backend(Box::new(e)))?;
+            let mut record = b"AUTHK001".to_vec();
+            record.extend_from_slice(&key);
+            let changes = [
+                StateMutation {
+                    key: MASTER.into(),
+                    condition: StateCondition::Missing,
+                    value: Some(record),
+                },
+                StateMutation {
+                    key: COUNTERS.into(),
+                    condition: StateCondition::Missing,
+                    value: Some(
+                        serde_json::to_vec(&Counters::default())
+                            .map_err(|e| Error::Backend(Box::new(e)))?,
+                    ),
+                },
+            ];
+            if let Err(error) = store.apply(&changes)
+                && !matches!(error, Error::Conflict(_))
+            {
+                return Err(error);
+            }
+        }
+        let record = store
+            .load(MASTER)?
+            .ok_or_else(|| Error::Corruption("authority master key unavailable".into()))?;
+        if record.len() != 40 || &record[..8] != b"AUTHK001" {
+            return Err(Error::Corruption("unknown authority key format".into()));
+        }
+        let counts = store
+            .load(COUNTERS)?
+            .ok_or_else(|| Error::Corruption("authority counters missing".into()))?;
+        decode::<Counters>(&counts)?;
+        Ok(record[8..].try_into().unwrap())
+    })
+    .await
+    .map_err(|_| Error::ResourceExhausted("authority initialization worker failed".into()))?
+}
+pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(value).map_err(|e| Error::Backend(Box::new(e)))?;
+    if bytes.len() > MAX_RECORD {
+        return Err(Error::InvalidArgument("authority record exceeds60KiB"));
+    }
+    Ok(bytes)
+}
+pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    if bytes.len() > MAX_RECORD {
+        return Err(Error::Corruption("oversized authority record".into()));
+    }
+    serde_json::from_slice(bytes).map_err(|_| Error::Corruption("invalid authority record".into()))
+}
+
+impl Authority {
+    pub(crate) async fn json<T: DeserializeOwned>(
+        &self,
+        key: String,
+    ) -> Result<Option<(T, Vec<u8>)>> {
+        self.load(key, MAX_RECORD)
+            .await?
+            .map(|raw| decode(&raw).map(|value| (value, raw)))
+            .transpose()
+    }
+    pub(crate) async fn apply(&self, changes: Vec<StateMutation>) -> Result<()> {
+        let permit = self
+            .state_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::ResourceExhausted("authority state workers busy".into()))?;
+        let store = self.records.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let records = store;
+            records.apply(&changes)
+        })
+        .await
+        .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))?
+    }
+    pub(crate) async fn create_counted<T: Serialize>(
+        &self,
+        kind: Kind,
+        key: String,
+        value: &T,
+        limit: u64,
+    ) -> Result<()> {
+        let bytes = encode(value)?;
+        for _ in 0..4 {
+            let (mut counts, raw) = self
+                .json::<Counters>(COUNTERS.into())
+                .await?
+                .ok_or_else(|| Error::Corruption("authority counters missing".into()))?;
+            let count = counts.value(kind);
+            if *count >= limit {
+                return Err(Error::ResourceExhausted(
+                    "authority record limit reached".into(),
+                ));
+            }
+            *count = count
+                .checked_add(1)
+                .ok_or_else(|| Error::Corruption("authority count overflow".into()))?;
+            let changes = vec![
+                StateMutation {
+                    key: COUNTERS.into(),
+                    condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
+                    value: Some(encode(&counts)?),
+                },
+                StateMutation {
+                    key: key.clone(),
+                    condition: StateCondition::Missing,
+                    value: Some(bytes.clone()),
+                },
+            ];
+            match self.apply(changes).await {
+                Ok(()) => return Ok(()),
+                Err(Error::Conflict(_)) => {
+                    if self.load(key.clone(), MAX_RECORD).await?.is_some() {
+                        return Err(Error::Conflict("authority record already exists".into()));
+                    }
+                }
+                Err(error @ Error::OutcomeUnknown(_)) => {
+                    if self.load(key.clone(), MAX_RECORD).await?.as_deref()
+                        == Some(bytes.as_slice())
+                    {
+                        return Ok(());
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::ResourceExhausted(
+            "authority counter contention".into(),
+        ))
+    }
+    pub(crate) async fn delete_counted(&self, kind: Kind, key: &str, raw: &[u8]) -> Result<()> {
+        for _ in 0..4 {
+            let (mut counts, counter) = self
+                .json::<Counters>(COUNTERS.into())
+                .await?
+                .ok_or_else(|| Error::Corruption("authority counters missing".into()))?;
+            let count = counts.value(kind);
+            *count = count
+                .checked_sub(1)
+                .ok_or_else(|| Error::Corruption("authority count underflow".into()))?;
+            match self
+                .apply(vec![
+                    StateMutation {
+                        key: COUNTERS.into(),
+                        condition: StateCondition::Revision(ChunkId::from_bytes(&counter)),
+                        value: Some(encode(&counts)?),
+                    },
+                    StateMutation {
+                        key: key.into(),
+                        condition: StateCondition::Revision(ChunkId::from_bytes(raw)),
+                        value: None,
+                    },
+                ])
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(Error::Conflict(_)) => {
+                    if self.load(key.into(), MAX_RECORD).await?.is_none() {
+                        return Err(Error::Conflict("authority record already consumed".into()));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::ResourceExhausted(
+            "authority delete contention".into(),
+        ))
+    }
+    pub(crate) async fn list(
+        &self,
+        prefix: &str,
+        after: Option<String>,
+        limit: usize,
+    ) -> Result<contracts::StatePage> {
+        let permit = self
+            .state_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::ResourceExhausted("authority state workers busy".into()))?;
+        let store = self.records.clone();
+        let prefix = prefix.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let records = store;
+            records.list(&prefix, after.as_deref(), limit)
+        })
+        .await
+        .map_err(|_| Error::ResourceExhausted("authority list worker failed".into()))?
+    }
+}

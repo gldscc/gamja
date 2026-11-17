@@ -1,0 +1,139 @@
+use crate::{Address, Error, PAGE_BYTES, Result, SEGMENT_BYTES};
+
+pub(super) const HEADER_BYTES: usize = 64;
+pub(super) const BODY_BYTES: usize = PAGE_BYTES - HEADER_BYTES;
+pub(super) const LEAF: u8 = 1;
+pub(super) const BRANCH: u8 = 2;
+pub(super) const KEY_BLOB: u8 = 3;
+pub(super) const VALUE_BLOB: u8 = 4;
+
+pub(super) fn corrupt(message: &str) -> Error {
+    Error::Corruption(message.into())
+}
+pub(super) fn address(address: Address) -> Result<()> {
+    Address::decode(&address.encode())?;
+    if !address.offset.is_multiple_of(PAGE_BYTES as u32)
+        || u64::from(address.offset) + PAGE_BYTES as u64 > SEGMENT_BYTES
+    {
+        return Err(corrupt("unaligned/out-of-segment tree page address"));
+    }
+    Ok(())
+}
+#[derive(Clone, Copy)]
+pub(crate) struct Header {
+    pub kind: u8,
+    pub level: u8,
+    pub count: usize,
+    pub used: usize,
+}
+pub(super) fn encode(header: Header, payload: &[u8]) -> Result<[u8; PAGE_BYTES]> {
+    if payload.len() > BODY_BYTES || header.count > u16::MAX as usize {
+        return Err(corrupt("tree page encoding exceeds bounds"));
+    }
+    let mut page = [0; PAGE_BYTES];
+    page[..8].copy_from_slice(b"GAMJAT01");
+    page[8..10].copy_from_slice(&1u16.to_le_bytes());
+    page[10] = header.kind;
+    page[11] = header.level;
+    page[12..14].copy_from_slice(&(header.count as u16).to_le_bytes());
+    page[14..16].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+    page[HEADER_BYTES..HEADER_BYTES + payload.len()].copy_from_slice(payload);
+    let mut hash = blake3::Hasher::new();
+    hash.update(&page[..16]);
+    hash.update(&page[48..]);
+    page[16..48].copy_from_slice(hash.finalize().as_bytes());
+    Ok(page)
+}
+pub(crate) fn decode(page: &[u8; PAGE_BYTES]) -> Result<Header> {
+    if &page[..8] != b"GAMJAT01" || page[8..10] != 1u16.to_le_bytes() {
+        return Err(corrupt("unsupported tree page format"));
+    }
+    #[cfg(test)]
+    CHECKSUMS.with(|count| count.set(count.get() + 1));
+    let mut hash = blake3::Hasher::new();
+    hash.update(&page[..16]);
+    hash.update(&page[48..]);
+    if hash.finalize().as_bytes() != &page[16..48] {
+        return Err(corrupt("tree page checksum mismatch"));
+    }
+    let header = Header {
+        kind: page[10],
+        level: page[11],
+        count: u16::from_le_bytes(page[12..14].try_into().unwrap()) as usize,
+        used: u16::from_le_bytes(page[14..16].try_into().unwrap()) as usize,
+    };
+    if header.used > BODY_BYTES
+        || page[48..HEADER_BYTES].iter().any(|b| *b != 0)
+        || page[HEADER_BYTES + header.used..].iter().any(|b| *b != 0)
+    {
+        return Err(corrupt("invalid tree page bounds/padding"));
+    }
+    let valid_shape = match header.kind {
+        LEAF => header.level == 0 && header.count > 0 && header.count <= BODY_BYTES / 8,
+        BRANCH => {
+            header.level > 0
+                && usize::from(header.level) < super::MAX_DEPTH
+                && header.count > 0
+                && header.count <= BODY_BYTES / (3 + Address::ENCODED_BYTES)
+        }
+        KEY_BLOB | VALUE_BLOB => header.level == 0 && header.count == 0,
+        _ => false,
+    };
+    if !valid_shape {
+        return Err(corrupt("invalid tree page kind/level/count"));
+    }
+    Ok(header)
+}
+
+#[cfg(test)]
+std::thread_local! { static CHECKSUMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+pub(crate) fn checksum_checks() -> usize {
+    CHECKSUMS.with(std::cell::Cell::get)
+}
+
+pub(super) struct Decoder<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+impl<'a> Decoder<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, position: 0 }
+    }
+    pub fn position(&self) -> usize {
+        self.position
+    }
+    pub fn take(&mut self, count: usize) -> Result<&'a [u8]> {
+        let end = self
+            .position
+            .checked_add(count)
+            .ok_or_else(|| corrupt("tree field overflow"))?;
+        let bytes = self
+            .bytes
+            .get(self.position..end)
+            .ok_or_else(|| corrupt("truncated tree field"))?;
+        self.position = end;
+        Ok(bytes)
+    }
+    pub fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    pub fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    pub fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    pub fn address(&mut self) -> Result<Address> {
+        let value = Address::decode(self.take(Address::ENCODED_BYTES)?)?;
+        address(value)?;
+        Ok(value)
+    }
+    pub fn finish(self) -> Result<()> {
+        if self.position != self.bytes.len() {
+            Err(corrupt("trailing tree page fields"))
+        } else {
+            Ok(())
+        }
+    }
+}

@@ -1,0 +1,310 @@
+//! External OIDC identities, explicit resource mappings and one recovery-only local admin.
+pub mod cache;
+pub mod http;
+pub mod identity;
+pub mod local;
+pub mod oidc;
+pub mod policy;
+pub mod rbac;
+mod records;
+pub mod session;
+pub mod sts;
+pub mod user;
+pub mod webdav;
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use contracts::StateStore;
+use hmac::{Hmac, Mac};
+use model::{Error, Result};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    net::IpAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::Semaphore;
+use zeroize::Zeroizing;
+
+pub use oidc::OidcConfig;
+pub use policy::Mapping;
+pub use session::{ConsoleSession, LoginStart};
+pub use sts::{SigningCredential, TemporaryCredentials};
+pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send>> + Send + Sync;
+
+pub struct Config {
+    pub rbac: Option<Arc<rbac::Policy>>,
+    pub console_group: Option<String>,
+    pub user_registry: Option<Arc<dyn user::registry::Registry>>,
+    pub user_objects: Option<Arc<dyn user::storage::Storage>>,
+    pub user_files: Option<Arc<dyn user::storage::Storage>>,
+    pub user_catalog: Option<Arc<dyn user::Catalog>>,
+    /// Optional static console and read-only telemetry, served by the same authenticated listener.
+    pub console: Option<Arc<dyn http::console::ConsoleUi>>,
+    pub public_origin: url::Url,
+    pub s3_endpoint: Option<String>,
+    pub uploads: Option<Arc<dyn user::uploads::Uploads>>,
+    pub webdav: Option<Arc<dyn webdav::Service>>,
+    pub containers: Option<Arc<dyn contracts::containers::Directory>>,
+    pub oidc: Option<OidcConfig>,
+    pub bootstrap_admin_password: Option<Zeroizing<String>>,
+    pub allow_insecure_loopback: bool,
+    pub trusted_proxy_ips: Vec<IpAddr>,
+    /// Explicit proxy networks for dynamic ingress Pod addresses; pair with network policy.
+    pub trusted_proxy_cidrs: Vec<ipnet::IpNet>,
+    pub memory_reserve: Option<Arc<MemoryReserve>>,
+    pub session_ttl: Duration,
+    pub credential_max_ttl: Duration,
+    pub initial_mappings: Vec<Mapping>,
+    pub max_sessions: u64,
+    pub max_credentials: u64,
+    pub max_flows: u64,
+}
+impl Config {
+    pub fn new(public_origin: &str) -> Result<Self> {
+        let origin = url::Url::parse(public_origin)
+            .map_err(|_| Error::InvalidArgument("invalid public origin"))?;
+        Ok(Self {
+            console: None,
+            rbac: None,
+            console_group: None,
+            user_catalog: None,
+            user_files: None,
+            user_objects: None,
+            user_registry: None,
+            public_origin: origin,
+            s3_endpoint: None,
+            uploads: None,
+            containers: None,
+            webdav: None,
+            oidc: None,
+            bootstrap_admin_password: None,
+            allow_insecure_loopback: false,
+            trusted_proxy_ips: Vec::new(),
+            trusted_proxy_cidrs: Vec::new(),
+            memory_reserve: None,
+            session_ttl: Duration::from_secs(3600),
+            credential_max_ttl: Duration::from_secs(3600),
+            initial_mappings: Vec::new(),
+            max_sessions: 4096,
+            max_credentials: 4096,
+            max_flows: 1024,
+        })
+    }
+    pub fn validate(&self) -> Result<()> {
+        let url = &self.public_origin;
+        if url.username() != ""
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.path() != "/"
+            || !secure_url(url, self.allow_insecure_loopback)
+            || self.trusted_proxy_ips.len() > 16
+            || self.trusted_proxy_cidrs.len() > 16
+            || self.session_ttl < Duration::from_secs(1)
+            || self.session_ttl > Duration::from_secs(86400)
+            || self.credential_max_ttl < Duration::from_secs(900)
+            || self.credential_max_ttl > Duration::from_secs(3600)
+            || self.initial_mappings.len() > 64
+            || self.max_sessions == 0
+            || self.max_sessions > 65536
+            || self.max_credentials == 0
+            || self.max_credentials > 65536
+            || self.max_flows == 0
+            || self.max_flows > 8192
+        {
+            return Err(Error::InvalidArgument(
+                "invalid authority configuration or TLS origin",
+            ));
+        }
+        if let Some(oidc) = &self.oidc {
+            oidc.validate(self.allow_insecure_loopback)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn trusts_proxy(&self, peer: IpAddr) -> bool {
+        self.trusted_proxy_ips.contains(&peer)
+            || self
+                .trusted_proxy_cidrs
+                .iter()
+                .any(|network| network.contains(&peer))
+    }
+    pub(crate) fn accepts_transport(&self, peer: IpAddr, forwarded_proto: Option<&str>) -> bool {
+        if self.trusts_proxy(peer) {
+            forwarded_proto == Some("https")
+        } else {
+            peer.is_loopback()
+        }
+    }
+}
+pub struct Authority {
+    pub(crate) records: Arc<dyn StateStore>,
+    pub(crate) config: Config,
+    pub(crate) master: Zeroizing<[u8; 32]>,
+    pub(crate) requests: Arc<Semaphore>,
+    pub(crate) argon: Arc<Semaphore>,
+    pub(crate) attempts: Mutex<cache::Attempts>,
+    pub(crate) oidc_client: oidc::Client,
+    pub(crate) http_slots: Arc<Semaphore>,
+    pub(crate) state_slots: Arc<Semaphore>,
+    pub(crate) file_slots: Arc<Semaphore>,
+    pub(crate) catalog_slots: Arc<Semaphore>,
+    pub(crate) jwt_slots: Arc<Semaphore>,
+    closing: AtomicBool,
+}
+
+impl Authority {
+    pub async fn new(records: Arc<dyn StateStore>, mut config: Config) -> Result<Arc<Self>> {
+        config.validate()?;
+        let master = records::initialize(records.clone()).await?;
+        let password = config.bootstrap_admin_password.take();
+        let initial = std::mem::take(&mut config.initial_mappings);
+        let oidc_client = oidc::Client::new()?;
+        let this = Arc::new(Self {
+            records,
+            config,
+            master: Zeroizing::new(master),
+            requests: Arc::new(Semaphore::new(8)),
+            argon: Arc::new(Semaphore::new(1)),
+            attempts: Mutex::new(cache::Attempts::new()),
+            oidc_client,
+            http_slots: Arc::new(Semaphore::new(8)),
+            state_slots: Arc::new(Semaphore::new(8)),
+            catalog_slots: Arc::new(Semaphore::new(2)),
+            file_slots: Arc::new(Semaphore::new(2)),
+            jwt_slots: Arc::new(Semaphore::new(8)),
+            closing: AtomicBool::new(false),
+        });
+        if let Some(password) = password {
+            this.bootstrap_admin(password).await?;
+        }
+        for mapping in initial {
+            this.save_mapping_inner(mapping, true).await?;
+        }
+        Ok(this)
+    }
+    pub(crate) fn enter(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(Error::ResourceExhausted("authority is draining".into()));
+        }
+        let permit = self
+            .requests
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::ResourceExhausted("authority request limit reached".into()))?;
+        if self.closing.load(Ordering::Acquire) {
+            return Err(Error::ResourceExhausted("authority is draining".into()));
+        }
+        Ok(permit)
+    }
+    /// Permanently close API admission and wait for real blocking work, including canceled HTTP jobs.
+    /// Stop the HTTP listener and maintenance callers before invoking this method.
+    pub async fn quiesce(&self, timeout: Duration) -> Result<()> {
+        self.closing.store(true, Ordering::Release);
+        tokio::time::timeout(timeout, async {
+            if let Some(dav) = &self.config.webdav {
+                dav.quiesce(timeout).await?;
+            }
+            if let Some(console) = &self.config.console {
+                console.quiesce(timeout).await?;
+            }
+            let _requests = self.requests.clone().acquire_many_owned(8).await;
+            let _catalog = self.catalog_slots.clone().acquire_many_owned(2).await;
+            let _files = self.file_slots.clone().acquire_many_owned(2).await;
+            let _state = self.state_slots.clone().acquire_many_owned(8).await;
+            let _jwt = self.jwt_slots.clone().acquire_many_owned(8).await;
+            let _argon = self.argon.clone().acquire_owned().await;
+            Ok::<(), Error>(())
+        })
+        .await
+        .map_err(|_| {
+            Error::ResourceExhausted("authority workers did not drain before deadline".into())
+        })?
+    }
+    pub(crate) fn signature(&self, domain: &str, message: &[u8]) -> [u8; 32] {
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.master.as_ref())
+            .expect("HMAC accepts any key length");
+        mac.update(domain.as_bytes());
+        mac.update(&[0]);
+        mac.update(message);
+        mac.finalize().into_bytes().into()
+    }
+    pub(crate) fn verify_signature(&self, domain: &str, message: &[u8], tag: &[u8]) -> bool {
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.master.as_ref())
+            .expect("HMAC accepts any key length");
+        mac.update(domain.as_bytes());
+        mac.update(&[0]);
+        mac.update(message);
+        mac.verify_slice(tag).is_ok()
+    }
+    pub(crate) async fn load(&self, key: String, max: usize) -> Result<Option<Vec<u8>>> {
+        let permit = self
+            .state_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::ResourceExhausted("authority state workers busy".into()))?;
+        let store = self.records.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            // Local declaration order drops the backend Arc before releasing actual-work admission.
+            let records = store;
+            let bytes = records.load(&key)?;
+            if bytes.as_ref().is_some_and(|b| b.len() > max) {
+                return Err(Error::Corruption(
+                    "authority record exceeds type bound".into(),
+                ));
+            }
+            Ok(bytes)
+        })
+        .await
+        .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))?
+    }
+    pub async fn status(&self) -> Result<Status> {
+        let _permit = self.enter()?;
+        let admin = self.admin_record().await?;
+        Ok(Status {
+            oidc_configured: self.config.oidc.is_some(),
+            rbac_configured: self.config.rbac.is_some(),
+            rbac_scopes: self
+                .config
+                .rbac
+                .as_ref()
+                .map_or_else(Vec::new, |p| p.scopes().to_vec()),
+            local_admin_initialized: admin.is_some(),
+            local_admin_disabled: admin.is_some_and(|a| a.disabled),
+        })
+    }
+}
+#[derive(Serialize)]
+pub struct Status {
+    pub rbac_configured: bool,
+    pub rbac_scopes: Vec<String>,
+    pub oidc_configured: bool,
+    pub local_admin_initialized: bool,
+    pub local_admin_disabled: bool,
+}
+pub(crate) fn now() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| Error::Unauthorized)
+}
+pub(crate) fn random(bytes: usize) -> Result<String> {
+    let mut value = vec![0; bytes];
+    getrandom::fill(&mut value).map_err(|e| Error::Backend(Box::new(e)))?;
+    Ok(URL_SAFE_NO_PAD.encode(value))
+}
+pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+pub(crate) fn secure_url(url: &url::Url, allow_loopback: bool) -> bool {
+    url.scheme() == "https"
+        || (allow_loopback
+            && url.scheme() == "http"
+            && url.host_str().is_some_and(|host| {
+                host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+            }))
+}

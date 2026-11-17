@@ -1,0 +1,8 @@
+{
+  "archive": "2026-11-15-nfspair-raw.tar.gz",
+  "bytes": 9660118,
+  "sha256": "214e9908d6fdb3a0b6ef4b731818643a80aa837476b75a43c358881f9d3656d4",
+  "members": 2163,
+  "actual_fixture_secret_scan": "PASS; credentials/JWT/private key/password excluded",
+  "readback_all_member_SHA256": "PASS"
+}

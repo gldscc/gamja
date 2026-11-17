@@ -1,0 +1,240 @@
+use super::*;
+mod preflight;
+pub(super) struct Input {
+    pub method: http::Method,
+    pub headers: http::HeaderMap,
+    pub fields: BTreeMap<String, String>,
+    pub body: Incoming,
+}
+fn upload_reply(gateway: &Gateway, value: &crate::upload::Upload, status: u16) -> Reply {
+    let mut response = wire::empty(status);
+    let path = format!("/v2/{}/blobs/uploads/{}", value.repo, value.id);
+    wire::header(&mut response, "location", &gateway.location(&path));
+    wire::header(&mut response, "docker-upload-uuid", &value.id);
+    wire::header(
+        &mut response,
+        "range",
+        &format!("0-{}", value.bytes.saturating_sub(1)),
+    );
+    response
+}
+pub(super) async fn handle(
+    gateway: &Gateway,
+    repo: String,
+    id: String,
+    principal: String,
+    input: Input,
+    peer: IpAddr,
+) -> Result<Reply> {
+    let Input {
+        method,
+        headers,
+        fields,
+        body,
+    } = input;
+    if id.is_empty() && method == http::Method::POST {
+        preflight::Plan::new(&gateway.state.config, &headers, &fields, &body, true)?
+            .check_start(&gateway.state.config)?;
+        let destination = repo.clone();
+        let owner = principal.clone();
+        if let (Some(mount), Some(from)) = (fields.get("mount"), fields.get("from")) {
+            wire::digest(mount)?;
+            wire::repository(from)?;
+            if gateway
+                .state
+                .auth
+                .authorize(peer, &headers, Some(from), Action::Pull)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+                && let Ok(response) =
+                    mount_blob(gateway, from.clone(), repo.clone(), mount.clone()).await
+            {
+                return Ok(response);
+            }
+        }
+        let value = gateway
+            .work(move |state| crate::upload::create(&state, &destination, &owner))
+            .await?;
+        let id = value.id;
+        return append_or_finish(
+            gateway,
+            repo,
+            id,
+            principal,
+            Input {
+                method,
+                headers,
+                fields,
+                body,
+            },
+            true,
+        )
+        .await;
+    }
+    if !id.is_empty() && matches!(method, http::Method::PATCH | http::Method::PUT) {
+        let finish = method == http::Method::PUT;
+        if finish && !fields.contains_key("digest") {
+            return Err(Error::new(
+                400,
+                "DIGEST_INVALID",
+                "closing upload requires digest",
+            ));
+        }
+        let mut fields = fields;
+        if !finish {
+            fields.remove("digest");
+        }
+        return append_or_finish(
+            gateway,
+            repo,
+            id,
+            principal,
+            Input {
+                method,
+                headers,
+                fields,
+                body,
+            },
+            finish,
+        )
+        .await;
+    }
+    if !id.is_empty() && method == http::Method::GET {
+        let value = gateway
+            .work(move |state| {
+                let (value, _) = crate::upload::get(&state, &repo, &id, &principal)?;
+                if !matches!(value.phase.as_str(), "active" | "finalizing") {
+                    return Err(Error::unknown());
+                }
+                Ok(value)
+            })
+            .await?;
+        return Ok(upload_reply(gateway, &value, 204));
+    }
+    if !id.is_empty() && method == http::Method::DELETE {
+        gateway
+            .work(move |state| {
+                let _guard = state.uploads[shard(&id)]
+                    .lock()
+                    .map_err(|_| Error::busy())?;
+                crate::upload::cancel(&state, &repo, &id, &principal)
+            })
+            .await?;
+        return Ok(wire::empty(204));
+    }
+    Err(Error::new(405, "UNSUPPORTED", "invalid upload operation"))
+}
+async fn append_or_finish(
+    gateway: &Gateway,
+    repo: String,
+    id: String,
+    owner: String,
+    input: Input,
+    closing: bool,
+) -> Result<Reply> {
+    let Input {
+        headers,
+        fields,
+        body,
+        ..
+    } = input;
+    let plan = preflight::Plan::new(&gateway.state.config, &headers, &fields, &body, closing)?;
+    let check = plan.clone();
+    let lookup = (repo.clone(), id.clone(), owner.clone());
+    let limit = gateway
+        .work(move |state| check.check(&state, &lookup.0, &lookup.1, &lookup.2))
+        .await?;
+    let mut spool = spool::Spool::receive(gateway.state.clone(), body, limit).await?;
+    let value = gateway
+        .work(move |state| {
+            let _guard = state.uploads[shard(&id)]
+                .lock()
+                .map_err(|_| Error::busy())?;
+            let (current, _) = crate::upload::get(&state, &repo, &id, &owner)?;
+            plan.check_value(&state, &current, Some(spool.bytes))?;
+            let current = if current.phase == "active" {
+                crate::upload::append(
+                    &state,
+                    &repo,
+                    &id,
+                    &owner,
+                    &mut spool,
+                    plan.range.as_deref(),
+                    plan.digest.is_some(),
+                )?
+            } else {
+                current
+            };
+            if let Some(digest) = plan.digest {
+                crate::upload::finish(&state, &repo, &id, &owner, &digest)
+            } else {
+                Ok(current)
+            }
+        })
+        .await?;
+    if value.phase == "complete" {
+        let digest = value.digest.as_ref().unwrap();
+        let mut response = upload_reply(gateway, &value, 201);
+        wire::header(
+            &mut response,
+            "location",
+            &gateway.location(&format!("/v2/{}/blobs/{digest}", value.repo)),
+        );
+        wire::header(&mut response, "docker-content-digest", digest);
+        Ok(response)
+    } else {
+        Ok(upload_reply(gateway, &value, 202))
+    }
+}
+async fn mount_blob(
+    gateway: &Gateway,
+    from: String,
+    repo: String,
+    digest: String,
+) -> Result<Reply> {
+    let digest_out = digest.clone();
+    let repo_out = repo.clone();
+    gateway
+        .work(move |state| {
+            let object = state
+                .objects
+                .head_object(state.config.dataset, &wire::blob_key(&from, &digest))?;
+            let expected_length = object.size;
+            let (mut writer, receiver) = crate::blob::channel(&state, expected_length)?;
+            let producer_state = state.clone();
+            let producer = std::thread::spawn(move || {
+                let result = producer_state
+                    .objects
+                    .get_range(&object, 0, object.size, &mut writer);
+                writer.finish(
+                    result.map_err(|_| std::io::Error::other("registry mount read failed")),
+                );
+            });
+            let mut reader = receiver.into_reader();
+            let result = state.objects.put_object(
+                state.config.dataset,
+                &wire::blob_key(&repo, &digest),
+                &mut reader,
+                model::ObjectCondition::Any,
+                digest.as_bytes(),
+            );
+            drop(reader);
+            if producer.join().is_err() {
+                return Err(Error::new(500, "UNKNOWN", "registry mount producer failed"));
+            }
+            result?;
+            state.records.apply(&[storage::mark_repo(&repo)])?;
+            Ok(())
+        })
+        .await?;
+    let mut response = wire::empty(201);
+    wire::header(
+        &mut response,
+        "location",
+        &gateway.location(&format!("/v2/{repo_out}/blobs/{digest_out}")),
+    );
+    wire::header(&mut response, "docker-content-digest", &digest_out);
+    Ok(response)
+}

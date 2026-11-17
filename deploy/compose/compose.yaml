@@ -1,0 +1,104 @@
+name: gamja-local
+x-image: &image
+  image: ${GAMJA_IMAGE:-gamja:local}
+  build:
+    context: ../..
+    dockerfile: deploy/container/Dockerfile
+x-owner-security: &owner-security
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: ${GAMJA_CONTAINER_MEMORY:-256m}
+  pids_limit: ${GAMJA_PIDS_LIMIT:-64}
+services:
+  init:
+    <<: [*image, *owner-security]
+    profiles: [init]
+    command: [native, create-image, /var/lib/gamja/data/pool.img, "${GAMJA_IMAGE_CAPACITY_BYTES:-1073741824}"]
+    volumes:
+      - data:/var/lib/gamja/data
+    restart: "no"
+    network_mode: none
+
+  gamja:
+    <<: [*image, *owner-security]
+    env_file:
+      - .env.example
+      - path: .env
+        required: false
+    environment:
+      GAMJA_CONFIG__DEVICES: '["/var/lib/gamja/data/pool.img"]'
+      GAMJA_CONFIG__CONTROL_SOCKET: /run/gamja/control/native.sock
+      GAMJA_CONFIG__AUTH__BIND: 0.0.0.0:9400
+      GAMJA_CONFIG__ENDPOINTS__PUBLIC_ORIGIN: https://localhost:${GAMJA_HTTPS_PORT:-9443}
+      GAMJA_CONFIG__ENDPOINTS__TRUSTED_PROXY_IPS: '["${GAMJA_PROXY_IP:-172.30.94.2}"]'
+      GAMJA_CONFIG__AUTH__ALLOW_INSECURE_LOOPBACK: 'false'
+      GAMJA_CONFIG__AUTH__BOOTSTRAP_ADMIN_PASSWORD_ENV: GAMJA_ADMIN_BOOTSTRAP_PASSWORD
+      GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE: /run/secrets/bootstrap_admin
+      GAMJA_CONFIG__S3__BIND: 0.0.0.0:9000
+      GAMJA_CONFIG__S3__WORK_DIRECTORY: /var/lib/gamja/data/spool
+      GAMJA_CONFIG__HEALTH__BIND: 0.0.0.0:9090
+    secrets:
+      - source: bootstrap_admin
+        target: bootstrap_admin
+    volumes:
+      - data:/var/lib/gamja/data
+      - spool:/var/lib/gamja/data/spool
+    tmpfs:
+      - /run/gamja:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    expose: ["9400", "9000", "9090"]
+    networks:
+      private:
+        ipv4_address: ${GAMJA_OWNER_IP:-172.30.94.3}
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja, native, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 30s
+    stop_grace_period: ${GAMJA_STOP_GRACE_PERIOD:-120s}
+    restart: unless-stopped
+
+  proxy:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: ${GAMJA_PROXY_MEMORY:-128m}
+    pids_limit: ${GAMJA_PROXY_PIDS_LIMIT:-128}
+    environment:
+      GAMJA_EXPECT_CONTINUE_TIMEOUT: ${GAMJA_EXPECT_CONTINUE_TIMEOUT:-1s}
+    depends_on:
+      gamja:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${GAMJA_HTTPS_PORT:-9443}:8443"
+      - "127.0.0.1:${GAMJA_S3_HTTPS_PORT:-9444}:8444"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=0700
+    networks:
+      private:
+        ipv4_address: ${GAMJA_PROXY_IP:-172.30.94.2}
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+networks:
+  private:
+    ipam:
+      config:
+        - subnet: ${GAMJA_NETWORK_SUBNET:-172.30.94.0/24}
+          gateway: ${GAMJA_NETWORK_GATEWAY:-172.30.94.1}
+volumes:
+  data:
+  spool:
+  caddy-data:
+  caddy-config:
+secrets:
+  bootstrap_admin:
+    file: ${GAMJA_BOOTSTRAP_PASSWORD_FILE:-./secrets/admin-password}

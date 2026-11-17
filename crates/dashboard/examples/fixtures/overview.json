@@ -1,0 +1,609 @@
+{
+  "source": "preview",
+  "captured_at_ms": 1794582000000,
+  "runtime": {
+    "name": "Gamja",
+    "version": "0.1.0",
+    "uptime_seconds": 187261,
+    "state": "ready",
+    "transactions": 1,
+    "read_views": 4,
+    "write_waiters": 0
+  },
+  "volume": {
+    "id": "98d1e4b7c9f04e2683167a45eac02f61",
+    "generation": 8032145,
+    "capacity_bytes": 4398046511104,
+    "committed_bytes": 2594847441551,
+    "append_only": true,
+    "buffered_io": true
+  },
+  "memory": {
+    "accounted_bytes": 8388608,
+    "cache_bytes": 1572864,
+    "budget_bytes": 33554432,
+    "rss_bytes": 24800000,
+    "idle_target_bytes": 30000000
+  },
+  "performance": {
+    "read_iops": 18421.0,
+    "write_iops": 6804.0,
+    "read_bytes_per_second": 213456789.0,
+    "write_bytes_per_second": 78456123.0,
+    "p50_ms": 0.62,
+    "p95_ms": 1.24,
+    "p99_ms": 3.82,
+    "errors_per_second": 0.0,
+    "compression_ratio": 2.6,
+    "dedup_ratio": 3.4
+  },
+  "devices": [
+    {
+      "id": 0,
+      "uuid": "a3f47d2184a04eba8f8c4b2d29e81904",
+      "kind": "block",
+      "state": "ready",
+      "capacity_bytes": 1099511627776,
+      "observed_capacity_bytes": 1099511627776,
+      "committed_bytes": 791648371998,
+      "pending_bytes": 0,
+      "logical_sector_bytes": 4096,
+      "physical_sector_bytes": 4096
+    },
+    {
+      "id": 1,
+      "uuid": "bf915e40823d4aa3a5b90d0810d7ff82",
+      "kind": "block",
+      "state": "ready",
+      "capacity_bytes": 1099511627776,
+      "observed_capacity_bytes": 1099511627776,
+      "committed_bytes": 670702092943,
+      "pending_bytes": 0,
+      "logical_sector_bytes": 4096,
+      "physical_sector_bytes": 4096
+    },
+    {
+      "id": 2,
+      "uuid": "d48c29a54c964f429895203fe2b61837",
+      "kind": "block",
+      "state": "ready",
+      "capacity_bytes": 2199023255552,
+      "observed_capacity_bytes": 2199023255552,
+      "committed_bytes": 1132496976609,
+      "pending_bytes": 0,
+      "logical_sector_bytes": 4096,
+      "physical_sector_bytes": 4096
+    }
+  ],
+  "services": [
+    {
+      "name": "S3 Gateway",
+      "state": "ready",
+      "endpoint": "127.0.0.1:9000",
+      "detail": "SigV4"
+    },
+    {
+      "name": "NFSv4.0",
+      "state": "ready",
+      "endpoint": "127.0.0.1:2049",
+      "detail": "Embedded filesystem"
+    },
+    {
+      "name": "Volume owner",
+      "state": "ready",
+      "endpoint": null,
+      "detail": "Single writer / Native COW"
+    }
+  ],
+  "jobs": [
+    {
+      "name": "Checkpoint",
+      "state": "running",
+      "progress": 0.64,
+      "detail": "Generation 8032145"
+    },
+    {
+      "name": "Garbage collection",
+      "state": "not_supported",
+      "progress": null,
+      "detail": "Physical reclamation unavailable."
+    }
+  ],
+  "notices": [
+    {
+      "level": "info",
+      "title": "Append-only",
+      "detail": "Physical reclamation unavailable."
+    }
+  ],
+  "history": [
+    {
+      "at_ms": 1794581100000,
+      "read_iops": 17400,
+      "write_iops": 6950,
+      "p99_ms": 3.2,
+      "rss_bytes": 24300000,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581115000,
+      "read_iops": 19047,
+      "write_iops": 7300,
+      "p99_ms": 3.38,
+      "rss_bytes": 24344831,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581130000,
+      "read_iops": 18548,
+      "write_iops": 6956,
+      "p99_ms": 3.54,
+      "rss_bytes": 24388656,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581145000,
+      "read_iops": 18328,
+      "write_iops": 6212,
+      "p99_ms": 3.67,
+      "rss_bytes": 24430489,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581160000,
+      "read_iops": 19684,
+      "write_iops": 5840,
+      "p99_ms": 3.76,
+      "rss_bytes": 24469392,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581175000,
+      "read_iops": 19716,
+      "write_iops": 5997,
+      "p99_ms": 3.8,
+      "rss_bytes": 24504491,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581190000,
+      "read_iops": 17847,
+      "write_iops": 6047,
+      "p99_ms": 3.78,
+      "rss_bytes": 24534998,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581205000,
+      "read_iops": 17214,
+      "write_iops": 5543,
+      "p99_ms": 3.72,
+      "rss_bytes": 24560226,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581220000,
+      "read_iops": 17772,
+      "write_iops": 4931,
+      "p99_ms": 3.61,
+      "rss_bytes": 24579611,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581235000,
+      "read_iops": 16655,
+      "write_iops": 4934,
+      "p99_ms": 3.46,
+      "rss_bytes": 24592717,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581250000,
+      "read_iops": 14922,
+      "write_iops": 5514,
+      "p99_ms": 3.28,
+      "rss_bytes": 24599248,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581265000,
+      "read_iops": 15424,
+      "write_iops": 5934,
+      "p99_ms": 3.11,
+      "rss_bytes": 24599059,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581280000,
+      "read_iops": 16548,
+      "write_iops": 5820,
+      "p99_ms": 2.93,
+      "rss_bytes": 24592154,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581295000,
+      "read_iops": 15946,
+      "write_iops": 5682,
+      "p99_ms": 2.79,
+      "rss_bytes": 24578687,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581310000,
+      "read_iops": 15800,
+      "write_iops": 6119,
+      "p99_ms": 2.68,
+      "rss_bytes": 24558962,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581325000,
+      "read_iops": 17754,
+      "write_iops": 6894,
+      "p99_ms": 2.61,
+      "rss_bytes": 24533421,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581340000,
+      "read_iops": 18974,
+      "write_iops": 7226,
+      "p99_ms": 2.6,
+      "rss_bytes": 24502638,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581355000,
+      "read_iops": 18271,
+      "write_iops": 6893,
+      "p99_ms": 2.64,
+      "rss_bytes": 24467305,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581370000,
+      "read_iops": 18515,
+      "write_iops": 6519,
+      "p99_ms": 2.74,
+      "rss_bytes": 24428213,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581385000,
+      "read_iops": 19931,
+      "write_iops": 6645,
+      "p99_ms": 2.87,
+      "rss_bytes": 24386243,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581400000,
+      "read_iops": 19457,
+      "write_iops": 6937,
+      "p99_ms": 3.03,
+      "rss_bytes": 24342336,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581415000,
+      "read_iops": 17633,
+      "write_iops": 6694,
+      "p99_ms": 3.21,
+      "rss_bytes": 24297477,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581430000,
+      "read_iops": 17475,
+      "write_iops": 5910,
+      "p99_ms": 3.39,
+      "rss_bytes": 24252676,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581445000,
+      "read_iops": 17856,
+      "write_iops": 5329,
+      "p99_ms": 3.55,
+      "rss_bytes": 24208937,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581460000,
+      "read_iops": 16309,
+      "write_iops": 5409,
+      "p99_ms": 3.68,
+      "rss_bytes": 24167243,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581475000,
+      "read_iops": 14876,
+      "write_iops": 5697,
+      "p99_ms": 3.76,
+      "rss_bytes": 24128531,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581490000,
+      "read_iops": 15750,
+      "write_iops": 5540,
+      "p99_ms": 3.8,
+      "rss_bytes": 24093670,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581505000,
+      "read_iops": 16505,
+      "write_iops": 5070,
+      "p99_ms": 3.78,
+      "rss_bytes": 24063442,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581520000,
+      "read_iops": 15652,
+      "write_iops": 5021,
+      "p99_ms": 3.71,
+      "rss_bytes": 24038527,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581535000,
+      "read_iops": 15964,
+      "write_iops": 5652,
+      "p99_ms": 3.6,
+      "rss_bytes": 24019484,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581550000,
+      "read_iops": 18074,
+      "write_iops": 6340,
+      "p99_ms": 3.45,
+      "rss_bytes": 24006740,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581565000,
+      "read_iops": 18834,
+      "write_iops": 6455,
+      "p99_ms": 3.27,
+      "rss_bytes": 24000583,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581580000,
+      "read_iops": 18195,
+      "write_iops": 6236,
+      "p99_ms": 3.1,
+      "rss_bytes": 24001150,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581595000,
+      "read_iops": 19144,
+      "write_iops": 6387,
+      "p99_ms": 2.93,
+      "rss_bytes": 24008429,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581610000,
+      "read_iops": 20858,
+      "write_iops": 6996,
+      "p99_ms": 2.78,
+      "rss_bytes": 24022255,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581625000,
+      "read_iops": 20481,
+      "write_iops": 7369,
+      "p99_ms": 2.67,
+      "rss_bytes": 24042319,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581640000,
+      "read_iops": 19407,
+      "write_iops": 7019,
+      "p99_ms": 2.61,
+      "rss_bytes": 24068170,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581655000,
+      "read_iops": 19871,
+      "write_iops": 6372,
+      "p99_ms": 2.6,
+      "rss_bytes": 24099228,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581670000,
+      "read_iops": 19700,
+      "write_iops": 6155,
+      "p99_ms": 2.65,
+      "rss_bytes": 24134794,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581685000,
+      "read_iops": 17306,
+      "write_iops": 6359,
+      "p99_ms": 2.74,
+      "rss_bytes": 24174070,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581700000,
+      "read_iops": 15722,
+      "write_iops": 6294,
+      "p99_ms": 2.88,
+      "rss_bytes": 24216175,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581715000,
+      "read_iops": 16405,
+      "write_iops": 5649,
+      "p99_ms": 3.04,
+      "rss_bytes": 24260162,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581730000,
+      "read_iops": 16480,
+      "write_iops": 5002,
+      "p99_ms": 3.22,
+      "rss_bytes": 24305044,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581745000,
+      "read_iops": 15453,
+      "write_iops": 5018,
+      "p99_ms": 3.4,
+      "rss_bytes": 24349812,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581760000,
+      "read_iops": 16234,
+      "write_iops": 5512,
+      "p99_ms": 3.56,
+      "rss_bytes": 24393462,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581775000,
+      "read_iops": 18298,
+      "write_iops": 5741,
+      "p99_ms": 3.68,
+      "rss_bytes": 24435013,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581790000,
+      "read_iops": 18539,
+      "write_iops": 5494,
+      "p99_ms": 3.77,
+      "rss_bytes": 24473531,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581805000,
+      "read_iops": 17958,
+      "write_iops": 5387,
+      "p99_ms": 3.8,
+      "rss_bytes": 24508153,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581820000,
+      "read_iops": 19114,
+      "write_iops": 5925,
+      "p99_ms": 3.78,
+      "rss_bytes": 24538100,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581835000,
+      "read_iops": 20125,
+      "write_iops": 6721,
+      "p99_ms": 3.71,
+      "rss_bytes": 24562700,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581850000,
+      "read_iops": 18789,
+      "write_iops": 7009,
+      "p99_ms": 3.59,
+      "rss_bytes": 24581399,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581865000,
+      "read_iops": 17542,
+      "write_iops": 6715,
+      "p99_ms": 3.44,
+      "rss_bytes": 24593780,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581880000,
+      "read_iops": 18058,
+      "write_iops": 6524,
+      "p99_ms": 3.26,
+      "rss_bytes": 24599563,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581895000,
+      "read_iops": 17669,
+      "write_iops": 6838,
+      "p99_ms": 3.09,
+      "rss_bytes": 24598618,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581910000,
+      "read_iops": 15649,
+      "write_iops": 7177,
+      "p99_ms": 2.92,
+      "rss_bytes": 24590966,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581925000,
+      "read_iops": 15132,
+      "write_iops": 6882,
+      "p99_ms": 2.77,
+      "rss_bytes": 24576781,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581940000,
+      "read_iops": 16285,
+      "write_iops": 6102,
+      "p99_ms": 2.67,
+      "rss_bytes": 24556379,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581955000,
+      "read_iops": 16104,
+      "write_iops": 5611,
+      "p99_ms": 2.61,
+      "rss_bytes": 24530220,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581970000,
+      "read_iops": 15266,
+      "write_iops": 5724,
+      "p99_ms": 2.6,
+      "rss_bytes": 24498890,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794581985000,
+      "read_iops": 16555,
+      "write_iops": 5884,
+      "p99_ms": 2.65,
+      "rss_bytes": 24463094,
+      "accounted_bytes": 8388608
+    },
+    {
+      "at_ms": 1794582000000,
+      "read_iops": 18420,
+      "write_iops": 5530,
+      "p99_ms": 2.75,
+      "rss_bytes": 24423635,
+      "accounted_bytes": 8388608
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "archive": "2026-11-15-nfstail-checkpoint-raw.tar.gz",
+  "bytes": 24416583,
+  "sha256": "2c7b58dbbd8ad4334ed3648a96ab9d26aebeb08654c5ff43e23a7d37909ea785",
+  "members": 3619,
+  "actual_fixture_secret_scan": "PASS; credentials/JWT/private key/password excluded",
+  "readback_all_member_SHA256": "PASS"
+}

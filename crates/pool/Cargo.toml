@@ -1,0 +1,24 @@
+[package]
+name = "pool"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+model = { path = "../model" }
+contracts = { path = "../contracts" }
+volume = { path = "../volume" }
+blob = { path = "../blob" }
+kv = { path = "../kv" }
+metadata = { path = "../metadata" }
+filesystem = { path = "../filesystem" }
+storage = { path = "../storage" }
+objects = { path = "../objects" }
+blake3 = "1.8.7"
+bytes = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -1,0 +1,19 @@
+{{- if and (empty .Values.storage.existingClaim) (eq .Values.storage.claimMode "standalone") }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "gamja.claim" . }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    {{- include "gamja.labels" . | nindent 4 }}
+spec:
+  volumeMode: Block
+  accessModes: [{{ .Values.storage.accessMode }}]
+  {{- if ne .Values.storage.storageClass nil }}
+  storageClassName: {{ .Values.storage.storageClass | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.storage.capacity | quote }}
+{{- end }}

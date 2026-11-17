@@ -1,0 +1,211 @@
+//! Synchronous local ports; adapters must run blocking implementations off async executors.
+//! Implementations never share DB transactions or filesystem paths across these ports.
+
+use std::io::{Read, Write};
+pub mod containers;
+pub mod frames;
+mod local;
+pub mod registry;
+pub mod state;
+pub mod uploads;
+pub use state::{StateCondition, StateMutation, StatePage, StateStore};
+
+use model::{
+    CommittedObject, DatasetId, NamespacePage, ObjectCondition, ObjectInfo, ObjectPage,
+    OperationCursor, OperationDecision, OperationId, PreparedReceipt, Result, UploadRequest,
+};
+
+pub const MAX_DECISION_BATCH: usize = 128;
+
+pub const MAX_OBJECT_BATCH: usize = 128;
+
+/// Shared embedded operation identity allocator; independent logical namespaces must not collide.
+pub trait OperationAllocator: Send + Sync {
+    fn allocate_operation(&self, dataset: DatasetId) -> Result<OperationId>;
+}
+
+/// Client-facing storage operations, independent of S3/NFS and concrete service implementations.
+/// Input and output are streamed on bounded blocking workers by network adapters.
+pub trait ObjectService: Send + Sync {
+    /// Optional owned verified-byte path. Absence is an upfront capability decision only.
+    fn verified_frames(&self, _object: &ObjectInfo) -> Option<&dyn frames::VerifiedFrameSource> {
+        None
+    }
+    fn cloning(&self) -> Option<&dyn ObjectCloning> {
+        None
+    }
+    fn publication(&self) -> Option<&dyn ObjectPublication> {
+        None
+    }
+
+    fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo>;
+    fn put_object(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        input: &mut dyn Read,
+        condition: ObjectCondition,
+        application_metadata: &[u8],
+    ) -> Result<ObjectInfo>;
+    fn get_range(
+        &self,
+        object: &ObjectInfo,
+        offset: u64,
+        length: u64,
+        output: &mut dyn Write,
+    ) -> Result<()>;
+    fn delete_object(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        condition: ObjectCondition,
+    ) -> Result<()>;
+    fn list_objects(
+        &self,
+        dataset: DatasetId,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ObjectPage>;
+    fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()>;
+}
+
+/// Optional non-destructive reference publication within one storage domain.
+/// The receiver rechecks the exact source version and target condition atomically.
+/// Payload is not reread: callers requiring an external digest must verify actual
+/// source bytes first. No database transaction crosses this service boundary.
+pub trait ObjectCloning: Send + Sync {
+    fn domain_id(&self) -> [u8; 16];
+    fn max_bytes(&self) -> u64;
+    fn clone_object(
+        &self,
+        domain: [u8; 16],
+        source: &ObjectInfo,
+        target: &str,
+        condition: ObjectCondition,
+        application_metadata: &[u8],
+    ) -> Result<ObjectInfo>;
+}
+
+/// Optional durable publication receiver. Results survive namespace overwrite/delete; bodies are not pinned.
+pub trait ObjectPublication: Send + Sync {
+    fn lookup_publication(&self, request: &model::PublicationRequest)
+    -> Result<Option<ObjectInfo>>;
+    fn put_object_once(
+        &self,
+        request: &model::PublicationRequest,
+        input: &mut dyn Read,
+    ) -> Result<ObjectInfo>;
+}
+
+pub trait NamespacePublication: Send + Sync {
+    fn lookup_publication(&self, request: &model::PublicationRequest)
+    -> Result<Option<ObjectInfo>>;
+    fn reserve_publication(&self, request: &model::PublicationRequest) -> Result<UploadRequest>;
+    fn commit_publication(
+        &self,
+        request: &model::PublicationRequest,
+        upload: &UploadRequest,
+        receipt: &PreparedReceipt,
+    ) -> Result<CommittedObject>;
+}
+
+pub trait NamespacePort: MetadataPort {
+    fn publication_metadata(&self) -> Option<&dyn NamespacePublication> {
+        None
+    }
+
+    fn commit_object(
+        &self,
+        request: &UploadRequest,
+        receipt: &PreparedReceipt,
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<CommittedObject>;
+    fn object_metadata(&self, dataset: DatasetId, operation: OperationId) -> Result<Vec<u8>>;
+    fn allocate_operation(&self, dataset: DatasetId) -> Result<OperationId>;
+    fn delete_object(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        condition: ObjectCondition,
+    ) -> Result<()>;
+    fn list_objects(
+        &self,
+        dataset: DatasetId,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<NamespacePage>;
+    fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()>;
+}
+
+pub const MAX_DECISION_OUTBOX: usize = 4096;
+
+/// Durable bounded terminal-decision delivery queue, independent of retained operation history.
+pub trait DecisionOutbox {
+    fn scan_outbox(
+        &self,
+        after: Option<OperationCursor>,
+        limit: usize,
+    ) -> Result<Vec<OperationDecision>>;
+    fn acknowledge(&self, decision: &OperationDecision) -> Result<()>;
+}
+
+pub trait MetadataPort {
+    fn decision_outbox(&self) -> Option<&dyn DecisionOutbox> {
+        None
+    }
+
+    /// Persist PENDING; the same operation ID with a different request must conflict.
+    fn begin_upload(&self, request: &UploadRequest) -> Result<()>;
+    /// Atomically publish the object and COMMITTED decision with durable persistence.
+    fn commit_upload(
+        &self,
+        request: &UploadRequest,
+        receipt: &PreparedReceipt,
+    ) -> Result<CommittedObject>;
+    /// COMMITTED is irreversible; return its existing decision rather than abort it.
+    fn abort_upload(&self, dataset: DatasetId, operation: OperationId)
+    -> Result<OperationDecision>;
+    fn decision(&self, dataset: DatasetId, operation: OperationId) -> Result<OperationDecision>;
+    fn head(&self, dataset: DatasetId, key: &str) -> Result<CommittedObject>;
+    /// Strictly ordered by (dataset, operation), exclusive cursor, at most 128 entries.
+    fn scan_decisions(
+        &self,
+        after: Option<OperationCursor>,
+        limit: usize,
+    ) -> Result<Vec<OperationDecision>>;
+}
+
+pub trait BlobPort {
+    fn verified_frames(&self) -> Option<&dyn frames::VerifiedBlobSource> {
+        None
+    }
+    /// Stream without whole-object buffering. Returning a receipt means durable and readable.
+    /// Same ID and different content must conflict, including after restarting the service.
+    fn prepare(
+        &self,
+        dataset: DatasetId,
+        operation: OperationId,
+        input: &mut dyn Read,
+    ) -> Result<PreparedReceipt>;
+    /// Validate the range with checked arithmetic; never return truncated/corrupt success.
+    fn read_range(
+        &self,
+        receipt: &PreparedReceipt,
+        offset: u64,
+        length: u64,
+        output: &mut dyn Write,
+    ) -> Result<()>;
+    /// Only authenticated coordinator decisions may reach this internal port.
+    /// Repeated decisions are idempotent; PENDING never authorizes reclamation.
+    fn apply_decision(&self, decision: &OperationDecision) -> Result<()>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileProperty {
+    pub namespace: String,
+    pub name: String,
+    pub value: Vec<u8>,
+}

@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Join explicit protocol case windows with Linux process/cgroup samples; never infer SSD IOPS."""
+import argparse,bisect,json,pathlib,statistics
+
+def join(rows,samples,device):
+    samples=sorted((s for s in samples if 'process' in s),key=lambda s:s['wall_ns']);times=[s['wall_ns'] for s in samples]
+    merged=[]
+    for row in rows:
+        row=dict(row)
+        if 'started_unix_ns' not in row:
+            row['started_unix_ns']=row['begin_time_ns'];row['ended_unix_ns']=row['end_time_ns']
+        start,end=row['started_unix_ns'],row['ended_unix_ns']
+        lo=max(0,bisect.bisect_right(times,start)-1);hi=min(len(samples)-1,bisect.bisect_left(times,end))
+        window=samples[lo:hi+1]
+        if len(window)<2:raise ValueError('insufficient observer samples for case')
+        before,after=window[0],window[-1];elapsed=(after['wall_ns']-before['wall_ns'])/1e9
+        def delta(a,b):return {k:b[k]-a.get(k,0) for k in b if isinstance(b[k],int)}
+        io=delta(before['block_io'].get(device,{}),after['block_io'].get(device,{}))
+        guest=delta(before.get('guest_data_disk',{}),after.get('guest_data_disk',{}))
+        cpu=delta(before.get('cpu_stat',{}),after.get('cpu_stat',{}))
+        result=dict(row);result['server']={'observer_samples':len(window),'window_seconds':elapsed,'rss_peak_bytes':max(s['process']['VmRSS'] for s in window),'rss_mean_bytes':statistics.mean(s['process']['VmRSS'] for s in window),'rss_end_bytes':after['process']['VmRSS'],'cgroup_memory_peak_current_bytes':max(s.get('memory_current',0) for s in window),'cgroup_anon_peak_bytes':max(s.get('memory_stat',{}).get('anon',0) for s in window),'cgroup_file_peak_bytes':max(s.get('memory_stat',{}).get('file',0) for s in window),'cpu_one_core_percent':cpu.get('usage_usec',0)/elapsed/10000,'cgroup_io_device':device,'cgroup_io_delta':io,'cgroup_block_iops':(io.get('rios',0)+io.get('wios',0))/elapsed,'guest_data_disk_delta':guest,'guest_data_disk_iops':(guest.get('read_ops',0)+guest.get('write_ops',0))/elapsed,'guest_flush_ops_per_second':guest.get('flush_ops',0)/elapsed,'cgroup_oom_kill_delta':after.get('memory_events',{}).get('oom_kill',0)-before.get('memory_events',{}).get('oom_kill',0),'process_io_delta':delta(before.get('process_io',{}),after.get('process_io',{}))}
+        merged.append(result)
+    return merged
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('--results',type=pathlib.Path,required=True);p.add_argument('--samples',type=pathlib.Path,required=True);p.add_argument('--output',type=pathlib.Path,required=True);p.add_argument('--device',default='253:16');a=p.parse_args()
+    report=json.loads(a.results.read_text());report['rows']=join(report.get('rows',report.get('cells',[])),[json.loads(l) for l in a.samples.read_text().splitlines()],a.device)
+    report['server_observer_note']='RSS is process bytes; cgroup includes kernel/pagecache; guest vdb data-disk IOPS include VM filesystem/journal/proxy, not physical host NVMe. Window endpoints sampled approximately100ms around client boundaries.'
+    with a.output.open('x') as f:json.dump(report,f,indent=2);f.write('\n')
+if __name__=='__main__':main()

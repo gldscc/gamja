@@ -1,0 +1,15 @@
+# Explicit opt-in: combine `-f compose.yaml -f nfs.yaml`. AUTH_SYS needs trusted peers.
+services:
+  gamja:
+    environment:
+      GAMJA_CONFIG__NFS__BIND: 0.0.0.0:2049
+      GAMJA_CONFIG__NFS__DATASET: '1'
+      GAMJA_CONFIG__NFS__CREATE: 'true'
+      GAMJA_CONFIG__NFS__ROOT_SQUASH: 'true'
+      GAMJA_CONFIG__NFS__READ_ONLY: 'false'
+      GAMJA_CONFIG__NFS__ROOT_UID: '${GAMJA_NFS_ROOT_UID:-1000}'
+      GAMJA_CONFIG__NFS__ROOT_GID: '${GAMJA_NFS_ROOT_GID:-1000}'
+      GAMJA_CONFIG__NFS__ROOT_MODE: '493'
+      GAMJA_CONFIG__NFS__ALLOWED_PEERS: '${GAMJA_NFS_ALLOWED_PEERS:-["172.30.94.1"]}'
+    ports:
+      - "127.0.0.1:2049:2049"

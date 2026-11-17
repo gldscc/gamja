@@ -1,0 +1,57 @@
+{
+	admin off
+	auto_https disable_redirects
+	skip_install_trust
+}
+
+(s3) {
+	reverse_proxy gamja:9000 {
+		transport http {
+			compression off
+			expect_continue_timeout {$GAMJA_EXPECT_CONTINUE_TIMEOUT:1s}
+		}
+		header_up Host {http.request.hostport}
+		header_up X-Forwarded-Proto https
+	}
+}
+
+https://localhost:8443 {
+	tls internal
+	# Literal ordering matters: signed S3 bucket names may overlap console/auth paths.
+	route {
+		@signed header_regexp s3_auth Authorization "Credential=[^ ,]+/s3/aws4_request[, ]"
+		handle @signed {
+			import s3
+		}
+		@presigned query X-Amz-Algorithm=AWS4-HMAC-SHA256
+		handle @presigned {
+			import s3
+		}
+		@registry path /v2 /v2/*
+		handle @registry {
+			reverse_proxy gamja:5000 {
+				header_up Host {http.request.hostport}
+				header_up X-Forwarded-Proto https
+			}
+		}
+		@console path /console /console/* /auth/* /sts /dav /dav/*
+		handle @console {
+			reverse_proxy gamja:9400 {
+				header_up Host {http.request.hostport}
+				header_up X-Forwarded-Proto https
+				header_up X-Forwarded-Host {http.request.hostport}
+			}
+		}
+		@root path /
+		redir @root /console/ 302
+		handle {
+			import s3
+		}
+	}
+}
+
+# Optional legacy S3 port. The shared origin above is the default advertised address.
+https://localhost:8444 {
+	tls internal
+	import s3
+}

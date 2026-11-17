@@ -1,0 +1,72 @@
+{
+  "Docker_test_containers_remaining": 0,
+  "Docker_test_volumes_remaining": 0,
+  "Docker_test_networks_remaining": 0,
+  "NFS_mounts_remaining": 0,
+  "retained_image": "gamja:nfstail-after",
+  "retained_manifest": "sha256:4bdbee4fb755b5de0fd1d9076e533a0f043927a09f9b0a90bb62b5331b697003",
+  "observer_tracer_load_processes_remaining": 0,
+  "scoped_cleanup_plan": {
+    "applied": false,
+    "context": "colima-gamja",
+    "projects": [
+      {
+        "project": "gamja-load-nfstail-20261115",
+        "containers": [],
+        "volumes": [
+          "gamja-load-nfstail-20261115_caddy-config",
+          "gamja-load-nfstail-20261115_caddy-data",
+          "gamja-load-nfstail-20261115_data",
+          "gamja-load-nfstail-20261115_registry-spool",
+          "gamja-load-nfstail-20261115_spool"
+        ],
+        "networks": []
+      }
+    ]
+  },
+  "scoped_cleanup_applied": {
+    "applied": true,
+    "context": "colima-gamja",
+    "projects": [
+      {
+        "project": "gamja-load-nfstail-20261115",
+        "containers": [],
+        "volumes": [
+          "gamja-load-nfstail-20261115_caddy-config",
+          "gamja-load-nfstail-20261115_caddy-data",
+          "gamja-load-nfstail-20261115_data",
+          "gamja-load-nfstail-20261115_registry-spool",
+          "gamja-load-nfstail-20261115_spool"
+        ],
+        "networks": []
+      }
+    ]
+  },
+  "removed_image_refs": [
+    "gamja:nfstail-before",
+    "gamja:nfstail-initial-before",
+    "gamja:nfstail-round1-after",
+    "gamja:nfstail-round2-after",
+    "gamja:nfstail-sync-control",
+    "gamja:nfstail-sync-check",
+    "gamja:nfstail-syncdata",
+    "gamja:gcrewrite-current"
+  ],
+  "removed_explicit_build_cache_ids": [
+    "ya0acgw6psx6y9eewzqizkst7",
+    "nhawtd50bu0azuvtu2v5bo9et",
+    "qbhi4t0dfyaj7xqpl14cv9zg9",
+    "thr1qd6ozn0zbrslsm9e859zw",
+    "30czt395mcm916uuoy0pvcmqp"
+  ],
+  "VM_report_trace_directories_removed": true,
+  "trim_output": "/var/lib/docker: 60.5 GiB (64912510976 bytes) trimmed",
+  "VM_filesystem_after_cleanup": "Filesystem        1B-blocks       Used    Available Use% Mounted on\n/dev/vdb1      211047026688 3485511680 198525665280   2% /var/lib/docker",
+  "default_Docker_context": "default",
+  "VM_stopped": true,
+  "colima_profiles_after": "{\"name\":\"channel-events\",\"status\":\"Running\",\"arch\":\"aarch64\",\"cpus\":2,\"memory\":2147483648,\"disk\":10737418240,\"runtime\":\"docker\"}\n{\"name\":\"gamja\",\"status\":\"Stopped\",\"arch\":\"aarch64\",\"cpus\":4,\"memory\":6442450944,\"disk\":214748364800,\"runtime\":\"docker\"}\n{\"name\":\"owlet\",\"status\":\"Stopped\",\"arch\":\"aarch64\",\"cpus\":4,\"memory\":6442450944,\"disk\":85899345920,\"runtime\":\"docker\"}",
+  "private_runtime_removed": true,
+  "temporary_credentials_keys_JWT_password_removed": true,
+  "frozen_source_and_check_target_removed": true,
+  "temporary_Compose_binary_removed": true
+}

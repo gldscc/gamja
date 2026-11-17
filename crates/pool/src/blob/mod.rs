@@ -1,0 +1,115 @@
+//! Native compressed chunks and short-handle manifests in the Volume's authoritative COW root.
+mod atomic;
+mod batch;
+mod clone;
+mod encoded;
+mod format;
+pub(crate) mod gc;
+mod identity;
+mod keys;
+mod read;
+mod stage;
+mod stats;
+
+pub use atomic::EncodedBlob;
+pub use format::{Locator, StageKind};
+pub use keys::PREFIX;
+use model::{DatasetId, Error, OperationId, Result};
+pub use read::{ManifestChunk, ManifestCursor, NativeFrameStats};
+pub use stage::Cleanup;
+pub use stats::{NativeBlobStats, StageInfo, StagePage, StagePageData};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use volume::Store;
+
+pub const MAX_SMALL_BYTES: usize = 1024 * 1024;
+pub const MAX_ATOMIC_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_ATOMIC_BLOBS: usize = 32;
+pub(crate) const BASE_WORK_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const CODEC_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const READ_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const WRITER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Clone)]
+pub struct NativeBlob {
+    pub(crate) inner: Arc<Inner>,
+}
+pub(crate) struct Inner {
+    frame_reads: Arc<read::FrameCounters>,
+    pub store: Arc<Store>,
+    active: AtomicUsize,
+    stripes: [Mutex<()>; 64],
+}
+pub(crate) struct Active {
+    inner: Arc<Inner>,
+}
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.inner.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+impl NativeBlob {
+    pub fn initialize(store: Arc<Store>) -> Result<Self> {
+        let mut tx = store.begin_write_wait(WRITER_WAIT)?;
+        if let Some(value) = tx.get(&keys::schema())? {
+            if value.as_ref() != format::SCHEMA {
+                return Err(format::corrupt("unsupported native Blob schema"));
+            }
+        } else {
+            let prefix = keys::PREFIX;
+            let scan = tx.scan(Some(prefix), 1)?;
+            if scan
+                .entries
+                .first()
+                .is_some_and(|row| row.0.starts_with(prefix))
+            {
+                return Err(format::corrupt("native Blob records exist without schema"));
+            }
+            drop(scan);
+            tx.put(&keys::schema(), format::SCHEMA)?;
+        }
+        tx.commit()?;
+        Self::open(store)
+    }
+    pub fn open(store: Arc<Store>) -> Result<Self> {
+        let schema = store.get(&keys::schema())?.ok_or(Error::NotFound)?;
+        if schema.as_ref() != format::SCHEMA {
+            return Err(format::corrupt("unsupported native Blob schema"));
+        }
+        drop(schema);
+        Ok(Self {
+            inner: Arc::new(Inner {
+                frame_reads: Arc::new(read::FrameCounters::default()),
+                store,
+                active: AtomicUsize::new(0),
+                stripes: std::array::from_fn(|_| Mutex::new(())),
+            }),
+        })
+    }
+    pub fn store(&self) -> &Arc<Store> {
+        &self.inner.store
+    }
+    pub(crate) fn enter(&self) -> Result<Active> {
+        self.inner
+            .active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                if n < 4 { Some(n + 1) } else { None }
+            })
+            .map_err(|_| Error::ResourceExhausted("native Blob operation limit reached".into()))?;
+        Ok(Active {
+            inner: self.inner.clone(),
+        })
+    }
+    pub(crate) fn stripe(
+        &self,
+        dataset: DatasetId,
+        operation: OperationId,
+    ) -> Result<std::sync::MutexGuard<'_, ()>> {
+        let index = ((dataset.0 as usize) ^ (operation.0 as usize)) % self.inner.stripes.len();
+        self.inner.stripes[index]
+            .try_lock()
+            .map_err(|_| Error::ResourceExhausted("native Blob operation stripe is busy".into()))
+    }
+}

@@ -1,0 +1,39 @@
+.pagination {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 10px;
+}
+.pagination > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pagination-position {
+  padding: 0 5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.pagination-range {
+  white-space: nowrap;
+}
+.pagination .button {
+  min-height: 34px;
+}
+@media (max-width: 600px) {
+  .pagination {
+    flex-wrap: wrap;
+    padding: 12px;
+  }
+  .pagination > div {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .pagination-position {
+    font-size: 9px;
+  }
+}
