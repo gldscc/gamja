@@ -108,6 +108,12 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
     }
     fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
         self.check_dataset(dataset)?;
+        crate::path::validate_key(key)?;
+        if let Some((attributes, hash, metadata)) =
+            self.filesystem.head_native_object(key).map_err(map_error)?
+        {
+            return self.describe(key, &attributes, hash, metadata);
+        }
         let attributes = self.file_attributes(key)?;
         let (hash, metadata) = self
             .filesystem

@@ -9,8 +9,15 @@ mod properties;
 mod store;
 mod trees;
 
-pub use data::atomic::{AtomicBlockPlan, AtomicBlockWriter, PreparedBatch};
-pub use store::FileSystem;
+pub use data::atomic::{
+    ApprovedBatch, ApprovedBlockEdit, ApprovedPayload, ApprovedView, AtomicBlockPlan,
+    AtomicBlockWriter, JournalAccess, JournalApproval, JournalBlockEdit, JournalEditKind,
+    JournalGroupApproval, MAX_JOURNAL_OVERWRITES, PreparedBatch, PreparedGroupError,
+    journal_edit_survives,
+};
+pub use format::BLOCK_BYTES;
+pub use object::{NativeListing, NativeListingNode, PinnedFile, PinnedObject};
+pub use store::{FileSystem, read_export_identity};
 
 #[cfg(test)]
 mod tests;

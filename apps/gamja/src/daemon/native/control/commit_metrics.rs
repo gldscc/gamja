@@ -41,6 +41,43 @@ pub struct PhaseSummary {
     pub max_ns: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ObjectStoreMetrics {
+    pub memory_limit_bytes: usize,
+    pub memory_peak_bytes: usize,
+    pub commits: u64,
+    pub flush_calls: u64,
+}
+
+impl ObjectStoreMetrics {
+    pub(crate) fn snapshot(store: &volume::Store) -> Self {
+        let commit = store.telemetry().commit;
+        Self {
+            memory_limit_bytes: store.limits().memory_bytes,
+            memory_peak_bytes: store.budget_stats().peak_bytes,
+            commits: commit.device_commit.count,
+            flush_calls: commit.io.flush_calls,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct S3JournalLaneStatus {
+    pub durable_proof_sequence: u64,
+    pub checkpointed_proof_sequence: u64,
+    pub pending_objects: usize,
+}
+
+impl From<pool::S3JournalLaneProgress> for S3JournalLaneStatus {
+    fn from(progress: pool::S3JournalLaneProgress) -> Self {
+        Self {
+            durable_proof_sequence: progress.durable_proof_sequence,
+            checkpointed_proof_sequence: progress.checkpointed_proof_sequence,
+            pending_objects: progress.pending_objects,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CommitMetricsStatus {
     pub phases: Vec<PhaseSummary>,
     pub histogram_phase: CommitMetricPhase,
@@ -53,6 +90,24 @@ pub struct CommitMetricsStatus {
     pub flush_errors: u64,
     pub data_flush_calls: u64,
     pub all_flush_calls: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_store: Option<Box<CommitMetricsStatus>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nfs_store: Option<Box<CommitMetricsStatus>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_reused_approvals: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_reused_groups: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_inline_reuse_objects: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_inline_reuse_proofs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_journal_lanes: Option<[Option<S3JournalLaneStatus>; 2]>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub object_stores: std::collections::BTreeMap<u32, ObjectStoreMetrics>,
 }
 impl CommitMetricsStatus {
     pub fn snapshot(c: volume::telemetry::CommitCounters, phase: CommitMetricPhase) -> Self {
@@ -102,7 +157,99 @@ impl CommitMetricsStatus {
             flush_errors: c.io.flush_errors,
             data_flush_calls: c.io.data_flush_calls,
             all_flush_calls: c.io.all_flush_calls,
+            coordination: None,
+            block_store: None,
+            nfs_store: None,
+            files_reused_approvals: None,
+            files_reused_groups: None,
+            s3_inline_reuse_objects: None,
+            s3_inline_reuse_proofs: None,
+            s3_journal_lanes: None,
+            object_stores: Default::default(),
         }
+    }
+
+    pub(crate) fn record_coordination(
+        &mut self,
+        store: &volume::Store,
+        credits: Option<&contracts::admission::Credits>,
+        block_owner: Option<&pool::block::NativeBlockShard>,
+    ) -> model::Result<()> {
+        use model::io::Class;
+        use serde_json::json;
+        use volume::device::{DeviceIoCounters, IoDomain, IoOp};
+
+        let memory = store.budget_stats();
+        let limits = store.limits();
+        let queue = |sample: volume::transaction::CommitQueueStats| {
+            let classes = Class::ALL
+                .iter()
+                .zip(sample.classes)
+                .map(|(class, sample)| {
+                    json!({"class":class.name(), "queued":sample.queued, "started":sample.started,
+                "denied":sample.denied, "wait_ns":sample.wait_ns, "max_wait_ns":sample.max_wait_ns,
+                "waiting":sample.waiting, "peak_waiting":sample.peak_waiting})
+                })
+                .collect::<Vec<_>>();
+            json!({"enabled":sample.enabled,"waiting":sample.waiting,
+                "peak_waiting":sample.peak_waiting,"classes":classes})
+        };
+        let counters = |sample: DeviceIoCounters| {
+            json!({"operations":sample.operations,"failures":sample.failures,
+                "requested_bytes":sample.requested_bytes,"completed_bytes":sample.completed_bytes,
+                "waited":sample.waited,"wait_ns":sample.wait_ns,"max_wait_ns":sample.max_wait_ns,
+                "service_ns":sample.service_ns,"wakeups":sample.wakeups,
+                "reparks":sample.reparks,"blocked_by_durable":sample.blocked_by_durable})
+        };
+        let devices = store.device_io_stats()?.into_iter().map(|d| {
+            let domain = match d.domain {
+                IoDomain::LinuxBlock { major, minor } => format!("{major}:{minor}"),
+                IoDomain::Unknown => "unknown".into(),
+            };
+            let durable = Class::ALL.map(|class| {
+                [IoOp::Flush, IoOp::DurableWrite].map(|op| {
+                    let sample = d.lane(class, op);
+                    [sample.operations, sample.service_ns, sample.wait_ns]
+                })
+            });
+            json!({"domain":domain,"max_inflight":d.max_inflight,"max_transfer_bytes":d.max_transfer_bytes,
+                "max_inflight_bytes":d.max_inflight_bytes,"inflight":d.inflight,
+                "inflight_bytes":d.inflight_bytes,"waiters":d.waiters,"peak_waiters":d.peak_waiters,
+                "durable_busy_ns":d.durable_busy_ns,
+                "peak_inflight":d.peak_inflight,"peak_inflight_bytes":d.peak_inflight_bytes,
+                "by_class":d.by_class.map(counters),"by_op":d.by_op.map(counters),
+                "durable_by_class":durable})
+        }).collect::<Vec<_>>();
+        let reuse = block_owner.and_then(pool::block::NativeBlockShard::pipeline_reuse_status);
+        self.coordination = Some(json!({
+            "class_order": Class::ALL.map(Class::name),
+            "device_op_order": IoOp::ALL.map(IoOp::name),
+            "device_durable_op_order": [IoOp::Flush.name(), IoOp::DurableWrite.name()],
+            "device_durable_fields": ["operations", "service_ns", "wait_ns"],
+            "node": credits.map(contracts::admission::Credits::stats),
+            "commit":queue(store.commit_queue_stats()),
+            "journal":queue(store.journal_queue_stats()),
+            "block_shared_checkpoints":block_owner.map(pool::block::NativeBlockShard::shared_checkpoint_count),
+            "block_ordered_checkpoint_preparations":block_owner.map(pool::block::NativeBlockShard::ordered_checkpoint_preparations),
+            "block_pipeline_transitions":block_owner.map(pool::block::NativeBlockShard::pipeline_transitions),
+            "block_pipeline_reuses":reuse.map(|status| status.cycles),
+            "block_pipeline_reuse":reuse.map(|status| json!({
+                "retired_through":status.retired_through,
+                "grants_since_open":status.grants,
+                "last_start_unix_ns":status.last_start_unix_ns,
+                "last_elapsed_ns":status.last_elapsed_ns,
+                "last_moved_pages":status.last_moved_pages,
+            })),
+            "block_shared_checkpoint_budget_skips":block_owner.map(pool::block::NativeBlockShard::shared_checkpoint_budget_skips),
+            "device":devices,
+            "pool_id":super::hex(&store.id()),
+            "memory":{"limit_bytes":limits.memory_bytes,
+                "reserved_bytes":memory.used_bytes,"peak_bytes":memory.peak_bytes,
+                "cache_bytes":memory.cache_bytes,"cache_limit_bytes":limits.cache_bytes,
+                "max_read_views":limits.max_read_views,"max_write_waiters":limits.max_write_waiters,
+                "max_result_bytes":limits.max_result_bytes},
+        }));
+        Ok(())
     }
 }
 
@@ -128,6 +275,13 @@ mod tests {
         status.flush_errors = u64::MAX;
         status.data_flush_calls = u64::MAX;
         status.all_flush_calls = u64::MAX;
+        status.s3_journal_lanes = Some(std::array::from_fn(|_| {
+            Some(S3JournalLaneStatus {
+                durable_proof_sequence: u64::MAX,
+                checkpointed_proof_sequence: u64::MAX,
+                pending_objects: usize::MAX,
+            })
+        }));
         let reply = super::super::ControlReply {
             ok: true,
             phase: "serving".into(),

@@ -1,0 +1,2927 @@
+{
+  "operational_preflight": {
+    "seconds": 2,
+    "excluded_from_measured_comparison": true,
+    "path_checks": [
+      {
+        "variant": "A",
+        "verified_body_GETs": 318,
+        "owner_framed_GETs": 0,
+        "owner_recovery_RPC_count": 4
+      },
+      {
+        "variant": "B",
+        "verified_body_GETs": 338,
+        "owner_framed_GETs": 338,
+        "owner_recovery_RPC_count": 4
+      }
+    ]
+  },
+  "scope": "Remote single-RPC 1 MiB full GET signed against native gateway, fixed-copy vs Native framed at the remote owner.",
+  "condition_A": "Remote owner forces generic fixed-copy path for whole GET.",
+  "condition_B": "Remote owner may use native owned frames.",
+  "common_gateway_flag": "GAMJA_CONFIG__S3__REMOTE_WHOLE_READS=true",
+  "gateway_digest_in_all_cells": "sha256:255d6b3b009244a4f507f39b4f0e5cecdf0d97c28f13627adcd67af9b3de12aa",
+  "owner_images": {
+    "A": {
+      "image_digest": "sha256:3a09bf2910dd1acf96fa33a29d89c3c598ca85462ff01d863404f9a249799c68",
+      "binary_sha256": "abba9e0dcf2f1dd88d4643e8f82980c67543aaf2c651b0ebf32a46745f45eada"
+    },
+    "B": {
+      "image_digest": "sha256:255d6b3b009244a4f507f39b4f0e5cecdf0d97c28f13627adcd67af9b3de12aa",
+      "binary_sha256": "fcf5eee44b392dc683907d5e1ef1719c7c5352651cf48ff9561fdb13a8083971"
+    }
+  },
+  "source_diff_file": "2026-11-21-linux-remote-owner-frame-ab.diff",
+  "source_diff_sha256": "dd218dfcb3af19c3a1ee400016af0a52c2ddf4b40eed0aa63037e8440a8aae86",
+  "source_git_head": "b8035616ceabbf3faf22777d94bb210eef8f3f12",
+  "source_changed_only": "crates/transport/src/server/work/whole.rs",
+  "topology": {
+    "guest_vcpus": {
+      "client": 3,
+      "gateway": 4,
+      "owner": 2
+    },
+    "physical_host_count": 1,
+    "separately_verified_three_guest_boot_ids": true,
+    "public_transport": "HTTP + real OIDC STS SigV4 authentication inside the test network",
+    "gateway_owner_transport": "mutual TLS plus owner epoch and shared RPC token",
+    "store_budget_bytes_per_role": 33554432,
+    "gateway_cgroup_bytes": 268435456,
+    "owner_cgroup_bytes": 268435456
+  },
+  "body_bytes": 1048576,
+  "s3_workers": 4,
+  "duration_seconds": 24,
+  "trace_enabled_during_timing": false,
+  "scripts_sha256": {
+    "remote.py": "4324f0bc91186d76bf7341592aec25b22f6aa5538f2eb99ada6554f586d78590",
+    "recover.py": "2cacf5b1ddf0fd34b9e182d4071eb96ea792f898f18a1aa4665763dd4bfbd8ca",
+    "tls.py": "4e9bde9640d0d2a7e84031341f937b80eab5829e2ea55d36860bb2a987d485c4",
+    "measure.zsh": "eb4a4073c916cf7832a5840e98df2c6c48e4c1cb904b767fe34ca035bd175350"
+  },
+  "fixture_program_source": {
+    "remote.py": [
+      "\"\"\"Disposable two-node S3 owner fixture using the existing signed load driver.\"\"\"",
+      "import json",
+      "import os",
+      "from pathlib import Path",
+      "import subprocess",
+      "import sys",
+      "import time",
+      "",
+      "sys.path.insert(0, str(Path.cwd() / \"deploy/benchmarks/mixed\"))",
+      "import lab",
+      "from lab import DATA, OBSERVE, PORTS, SOCKET, aggregate_sampling, command, write_json",
+      "",
+      "BUILD = Path(__file__).resolve().parent",
+      "OWNER_CONTEXT = \"colima-gamja-owner-frame-owner\"",
+      "OWNER_PROFILE = \"gamja-owner-frame-owner\"",
+      "OWNER_IMAGES = {arm:f\"gamja:owner-frame-{arm.lower()}-20261121\" for arm in \"AB\"}",
+      "OWNER_PORT = 19491",
+      "MEM = 32 * 1024**2",
+      "",
+      "",
+      "class RemoteLab(lab.Lab):",
+      "    def __init__(self, args):",
+      "        super().__init__(args)",
+      "        self.owner_ip = os.environ[\"GAMJA_TEST_REMOTE_OWNER_IP\"]",
+      "        assert len({self.guest_address,self.client_address,self.owner_ip})==3",
+      "        self.remote = self.tag+\"-remote\"",
+      "        self.remote_secret = \"/var/tmp/\"+self.tag+\"-owner-secret\"",
+      "        self.remote_created = False",
+      "",
+      "    def remote_docker(self, *args, **kw):",
+      "        return command((\"docker\", \"--context\", OWNER_CONTEXT, *args), **kw).stdout.strip()",
+      "",
+      "    def remote_guest(self, *args, **kw):",
+      "        return command((\"colima\", \"--profile\", OWNER_PROFILE, \"ssh\", \"--\", *args), **kw).stdout.strip()",
+      "",
+      "    def fixture(self):",
+      "        super().fixture()",
+      "        if (self.remote_docker(\"ps\",\"-aq\",\"--filter\",f\"name=^/{self.remote}$\")",
+      "                or self.remote_docker(\"ps\",\"-aq\",\"--filter\",f\"label={self.label}\")",
+      "                or self.remote_docker(\"volume\",\"ls\",\"-q\",\"--filter\",f\"label={self.label}\")):",
+      "            raise RuntimeError(\"remote fixture names are in use\")",
+      "        self.remote_guest(\"sudo\",\"mkdir\",\"--mode=0711\",self.remote_secret)",
+      "        self.remote_created = True",
+      "        for role,execute,location in ((\"owner\",self.remote_guest,self.remote_secret),",
+      "                                      (\"gateway\",self.guest,self.secret)):",
+      "            for cert in (\"ca.pem\",\"cert.pem\",\"key.pem\"):",
+      "                execute(\"sudo\",\"install\",\"-o\",10001,\"-g\",10001,\"-m\",\"0400\",",
+      "                        BUILD/\"tls-material\"/role/cert,location+\"/\"+cert)",
+      "        self.remote_guest(\"sudo\",\"install\",\"-o\",10001,\"-g\",10001,\"-m\",\"0400\",",
+      "                          self.token,self.remote_secret+\"/block\")",
+      "        self.owner_image_ids={arm:self.remote_docker(\"image\",\"inspect\",image,\"--format\",\"{{.Id}}\")",
+      "                              for arm,image in OWNER_IMAGES.items()}",
+      "        boot=[]",
+      "        for execute in (self.guest,self.remote_guest,lambda *args:self.guest(*args,client=True)):",
+      "            boot.append(execute(\"cat\",\"/proc/sys/kernel/random/boot_id\"))",
+      "        assert len(set(boot))==3",
+      "        self.three_guest_boot_ids=boot",
+      "",
+      "    def configs(self, trial):",
+      "        base=f\"\"\"devices = [\"{DATA}/pool.img\"]",
+      "control_socket = \"{SOCKET}\"",
+      "max_blocking_workers = 4",
+      "drain_timeout_seconds = 60",
+      "[limits]",
+      "memory_bytes = {MEM}",
+      "cache_bytes = 2097152",
+      "max_read_views = 16",
+      "max_write_waiters = 16",
+      "max_write_operations = 512",
+      "max_write_bytes = 4194304",
+      "max_result_bytes = 16777216",
+      "max_transfer_bytes = 1048576",
+      "[storage]",
+      "journaled_puts = false",
+      "coordinated_io = true",
+      "[auth]",
+      "bind = \"127.0.0.1:{PORTS['auth']}\"",
+      "public_origin = \"http://127.0.0.1:{PORTS['auth']}\"",
+      "allow_insecure_loopback = true",
+      "__IDP__",
+      "[health]",
+      "bind = \"127.0.0.1:{PORTS['health']}\"",
+      "[console]",
+      "enabled = false",
+      "[object_routing]",
+      "epoch = 1",
+      "\"\"\"",
+      "        tls=\"\"\"ca_file = \"/test-secrets/ca.pem\"",
+      "certificate_file = \"/test-secrets/cert.pem\"",
+      "key_file = \"/test-secrets/key.pem\"",
+      "\"\"\"",
+      "        gateway=base.replace(\"__IDP__\",f\"\"\"mapping_files = [\"/test-fixtures/mapping.json\"]",
+      "[auth.oidc]",
+      "issuer = \"http://127.0.0.1:{PORTS['oidc']}\"",
+      "client_id = \"gamja-compose-e2e\"",
+      "allowed_algorithms = [\"EdDSA\"]\"\"\")+f\"\"\"",
+      "[[object_routing.datasets]]",
+      "dataset = 2",
+      "[[object_routing.datasets.ranges]]",
+      "start = \"\"",
+      "shard = 1",
+      "address = \"{self.owner_ip}:{OWNER_PORT}\"",
+      "token_file = \"/test-secrets/block\"",
+      "[object_routing.datasets.ranges.tls]",
+      "{tls}",
+      "[s3]",
+      "bind = \"{self.guest_address}:{PORTS['s3']}\"",
+      "buckets = {{ objects = 2 }}",
+      "work_directory = \"{DATA}/spool\"",
+      "max_connections = 16",
+      "max_active_requests = 4",
+      "storage_workers = 2",
+      "read_workers = 2",
+      "request_timeout_seconds = 15",
+      "stream_buffer_bytes = 65536",
+      "stream_buffer_count = 2",
+      "\"\"\"",
+      "        owner=base.replace(\"__IDP__\",\"\")+f\"\"\"",
+      "[object_routing.owner]",
+      "bind = \"{self.owner_ip}:{OWNER_PORT}\"",
+      "token_file = \"/test-secrets/block\"",
+      "dataset = 2",
+      "start = \"\"",
+      "max_stream_bytes = 1048576",
+      "[object_routing.owner.tls]",
+      "{tls}",
+      "\"\"\"",
+      "        owner_path=trial/\"owner.toml\"",
+      "        self.container_config.write_text(gateway)",
+      "        owner_path.write_text(owner)",
+      "        return owner_path",
+      "",
+      "    def init_pool(self, execute, guest, image, volume):",
+      "        execute(\"volume\",\"create\",\"--label\",self.label,volume)",
+      "        root=execute(\"volume\",\"inspect\",volume,\"--format\",\"{{.Mountpoint}}\")",
+      "        guest(\"sudo\",\"chown\",\"10001:10001\",root)",
+      "        guest(\"sudo\",\"install\",\"-d\",\"-o\",10001,\"-g\",10001,root+\"/spool\")",
+      "        execute(\"run\",\"--rm\",\"--network\",\"none\",\"--label\",self.label,\"-v\",f\"{volume}:{DATA}\",",
+      "                image,\"native\",\"create-image\",f\"{DATA}/pool.img\",1<<30)",
+      "",
+      "    def serve(self, execute, image, name, volume, config, secret, cpus, traced=False, gateway=False):",
+      "        extras=(\"-e\",\"GAMJA_IO_REQUEST_TRACE=1\") if traced else ()",
+      "        if gateway:",
+      "            extras+=(\"--mount\",f\"type=bind,source={self.oidc_fixture}/public,target=/test-fixtures,readonly\",",
+      "                     \"-e\",\"GAMJA_CONFIG__S3__REMOTE_WHOLE_READS=true\")",
+      "        execute(\"run\",\"-d\",\"--name\",name,\"--label\",self.label,\"--network\",\"host\",",
+      "                \"--cpus\",cpus,\"--memory\",\"256m\",\"--memory-swap\",\"256m\",\"--pids-limit\",64,",
+      "                \"--read-only\",\"--cap-drop\",\"ALL\",\"--security-opt\",\"no-new-privileges:true\",",
+      "                \"-v\",f\"{volume}:{DATA}\",*extras,",
+      "                \"--mount\",f\"type=bind,source={config},target=/etc/gamja/mixed.toml,readonly\",",
+      "                \"--mount\",f\"type=bind,source={secret},target=/test-secrets,readonly\",",
+      "                \"--tmpfs\",\"/run/gamja:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700\",",
+      "                \"--tmpfs\",\"/tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700\",",
+      "                image,\"native\",\"serve\",\"/etc/gamja/mixed.toml\")",
+      "        deadline=time.monotonic()+30",
+      "        while time.monotonic()<deadline:",
+      "            if execute(\"inspect\",\"--format\",\"{{.State.Running}}\",name)!=\"true\":",
+      "                raise RuntimeError(f\"{name} stopped: {execute('logs',name)}\")",
+      "            url=f\"http://127.0.0.1:{PORTS['health']}/readyz\"",
+      "            try:",
+      "                execute(\"exec\",name,\"gamja\",\"native\",\"probe\",url)",
+      "                return",
+      "            except RuntimeError:",
+      "                time.sleep(.2)",
+      "        raise TimeoutError(f\"{name} failed readiness\")",
+      "",
+      "    def ready_control(self, execute, name):",
+      "        return json.loads(execute(\"exec\",name,\"gamja\",\"native\",\"control\",SOCKET,\"status\"))",
+      "",
+      "    def remote_sample(self, trial, idle=False):",
+      "        pid=int(self.remote_docker(\"inspect\",\"--format\",\"{{.State.Pid}}\",self.remote))",
+      "        return (\"colima\",\"--profile\",OWNER_PROFILE,\"ssh\",\"--\",\"sudo\",\"python3\",str(OBSERVE),",
+      "                \"--pid\",str(pid),\"--interval\",\".1\",\"--duration\",",
+      "                \"1.5\" if idle else str(self.args.seconds+12),",
+      "                \"--stop-file\",str(trial/\"stop-owner-observer\"))",
+      "",
+      "    def trial(self, number, variant, coordinated):",
+      "        assert coordinated",
+      "        trial=self.directory/f\"{number}-{variant}\"",
+      "        trial.mkdir()",
+      "        self.gateway_volume=self.tag+f\"-gw-{number}\"",
+      "        self.owner_volume=self.tag+f\"-owner-{number}\"",
+      "        config=self.configs(trial)",
+      "        image=OWNER_IMAGES[variant]",
+      "        self.init_pool(self.remote_docker,self.remote_guest,image,self.owner_volume)",
+      "        self.init_pool(self.docker,self.guest,self.args.image,self.gateway_volume)",
+      "",
+      "        def start(trace=False):",
+      "            self.serve(self.remote_docker,image,self.remote,self.owner_volume,config,self.remote_secret,2,trace)",
+      "            self.serve(self.docker,self.args.image,self.server,self.gateway_volume,self.container_config,self.secret,4,gateway=True)",
+      "            self.refresh_credentials()",
+      "",
+      "        start()",
+      "        status=[self.ready_control(self.docker,self.server),self.ready_control(self.remote_docker,self.remote)]",
+      "        original=[s[\"group\"] for s in status]",
+      "        assert all(s[\"ok\"] for s in status) and original[0]!=original[1]",
+      "        for fn,name,spec in ((self.observe_args,\"gateway-idle\",False),(self.remote_sample,\"owner-idle\",True)):",
+      "            with (trial/(name+\".jsonl\")).open(\"w\") as out:",
+      "                args=fn(trial,1.5) if not spec else fn(trial,True)",
+      "                subprocess.run([str(arg) for arg in args],stdout=out,stderr=subprocess.STDOUT,check=True,timeout=9)",
+      "        def frames():",
+      "            return json.loads(self.remote_docker(\"exec\",self.remote,\"gamja\",\"native\",\"control\",SOCKET,",
+      "                                                 \"frame-reads\"))[\"frame_reads\"]",
+      "        frames_before=frames()",
+      "        with (trial/\"owner-loaded.jsonl\").open(\"w\") as out:",
+      "            child=subprocess.Popen(self.remote_sample(trial),stdout=out,stderr=subprocess.STDOUT)",
+      "            try:",
+      "                cell=self.cell(trial,\"s3-gets\",(\"s3-get\",))",
+      "            finally:",
+      "                (trial/\"stop-owner-observer\").touch()",
+      "                if child.wait(timeout=10):",
+      "                    raise RuntimeError(\"remote owner observer stopped with an error\")",
+      "        frames_after=frames()",
+      "        worker=cell[\"roles\"][\"files\"]",
+      "        frame_delta={key:frames_after[key]-frames_before[key] for key in (\"ranges\",\"chunks\",\"logical_bytes\")}",
+      "        acknowledgements=worker[\"metrics\"][\"s3_get\"][\"ok\"]",
+      "        assert frame_delta[\"ranges\"]==(acknowledgements if variant==\"B\" else 0),frame_delta",
+      "        assert frame_delta[\"logical_bytes\"]==frame_delta[\"ranges\"]*1048576",
+      "        begin=worker[\"start_wall_ns\"]",
+      "        end=begin+int(worker[\"seconds\"]*1e9)",
+      "        owner=aggregate_sampling(trial/\"owner-loaded.jsonl\",begin,end)",
+      "        assert all(m[\"ok\"]>0 for m in worker[\"metrics\"].values())",
+      "        assert owner[\"cgroup_oom_kills\"]==cell[\"server\"][\"cgroup_oom_kills\"]==0",
+      "        for execute,name in ((self.docker,self.server),(self.remote_docker,self.remote)):",
+      "            execute(\"kill\",\"--signal\",\"KILL\",name)",
+      "            assert execute(\"wait\",name)==\"137\"",
+      "            execute(\"rm\",name)",
+      "        start(trace=True)",
+      "        reopened=[self.ready_control(self.docker,self.server),self.ready_control(self.remote_docker,self.remote)]",
+      "        assert [row[\"group\"] for row in reopened]==original",
+      "        recovered=json.loads(command(self.guest_args(\"env\",\"PYTHONDONTWRITEBYTECODE=1\",\"python3\",",
+      "                                       BUILD/\"recover.py\",self.config,client=True)).stdout)",
+      "        expected=self.args.s3_workers",
+      "        deadline=time.monotonic()+3",
+      "        while True:",
+      "            log=command((\"docker\",\"--context\",OWNER_CONTEXT,\"logs\",self.remote))",
+      "            traces=[line for line in (log.stdout+\"\\n\"+log.stderr).splitlines() if line.startswith(\"io_request \") and \"class=s3 \" in line]",
+      "            if len(traces)>=expected or time.monotonic()>deadline:",
+      "                break",
+      "            time.sleep(.02)",
+      "        assert len(traces)==expected,(len(traces),expected)",
+      "        for execute,name in ((self.docker,self.server),(self.remote_docker,self.remote)):",
+      "            execute(\"exec\",name,\"gamja\",\"native\",\"control\",SOCKET,\"drain\",timeout=65)",
+      "            assert execute(\"wait\",name,timeout=65)==\"0\"",
+      "            execute(\"rm\",name)",
+      "        for execute,volume in ((self.docker,self.gateway_volume),(self.remote_docker,self.owner_volume)):",
+      "            execute(\"volume\",\"rm\",volume)",
+      "        result=dict(variant=variant,coordinate=True,gate_group_and_owner_group=original,",
+      "            three_guest_boot_ids=self.three_guest_boot_ids,owner_image_digest=self.owner_image_ids[variant],",
+      "            gateway_image_digest=self.args.image,owner_frame_reads_before_after=[frames_before,frames_after],",
+      "            owner_frame_reads_delta=frame_delta,",
+      "            gateway_idle=aggregate_sampling(trial/\"gateway-idle.jsonl\"),",
+      "            owner_idle=aggregate_sampling(trial/\"owner-idle.jsonl\"),",
+      "            gateway_cell=cell,remote_owner_loaded=owner,owner_sample_alignment=\"nominal client/owner guest wall clocks\",",
+      "            gateway_and_owner_sigkill_exit=137,gateway_and_owner_drain_exit=0,",
+      "            exact_recovery=recovered,owner_RPCS_in_separate_recovery_probe=len(traces),",
+      "            diagnostic_GET_count=self.args.s3_workers)",
+      "        write_json(trial/\"summary.json\",result)",
+      "        print(trial.name,\"s3-gets complete\",worker[\"metrics\"][\"s3_get\"][\"ok\"],len(traces),frame_delta[\"ranges\"],flush=True)",
+      "        return result",
+      "",
+      "    def clean_docker(self):",
+      "        if self.remote_created:",
+      "            for c in self.remote_docker(\"ps\",\"-aq\",\"--filter\",f\"label={self.label}\").splitlines():",
+      "                self.remote_docker(\"rm\",\"-f\",c)",
+      "            for v in self.remote_docker(\"volume\",\"ls\",\"-q\",\"--filter\",f\"label={self.label}\").splitlines():",
+      "                self.remote_docker(\"volume\",\"rm\",v)",
+      "            self.remote_guest(\"sudo\",\"rm\",\"-f\",*(self.remote_secret+\"/\"+name for name in (\"block\",\"ca.pem\",\"cert.pem\",\"key.pem\")))",
+      "            self.remote_guest(\"sudo\",\"rmdir\",self.remote_secret)",
+      "        super().clean_docker()",
+      "",
+      "    def remove_secrets(self):",
+      "        if self.secret_created:",
+      "            self.guest(\"sudo\",\"rm\",\"-f\",*(self.secret+\"/\"+name for name in (\"ca.pem\",\"cert.pem\",\"key.pem\")))",
+      "        super().remove_secrets()",
+      "",
+      "",
+      "lab.Lab=RemoteLab",
+      "lab.main()"
+    ],
+    "recover.py": [
+      "\"\"\"Read exact GET corpus bytes through public S3 after restarting both processes.\"\"\"",
+      "import hashlib",
+      "import json",
+      "from pathlib import Path",
+      "import sys",
+      "",
+      "sys.path.insert(0,str(Path.cwd()/\"deploy/benchmarks/mixed\"))",
+      "from run import TestHttpClient, payload, request_http, s3",
+      "",
+      "config=json.loads(Path(sys.argv[1]).read_text())",
+      "creds=json.loads(Path(config[\"s3_credentials_file\"]).read_text())",
+      "client=TestHttpClient(config[\"s3_url\"])",
+      "stream=s3.Persistent(client,10)",
+      "objects=[]",
+      "try:",
+      "    for worker in range(config[\"s3_workers\"]):",
+      "        key=f\"read-source/{worker}\"",
+      "        expected=payload(\"s3-get\",worker,0,config[\"s3_bytes\"])",
+      "        status,data,headers=request_http(stream,client,creds,\"GET\",key,size=len(expected))",
+      "        assert status==200 and data==expected and int(headers[\"content-length\"])==len(expected)",
+      "        etag=headers[\"etag\"]",
+      "        assert etag and len(etag)<128",
+      "        objects.append(dict(key=key,bytes=len(data),sha256=hashlib.sha256(data).hexdigest(),etag=etag))",
+      "finally:",
+      "    stream.close()",
+      "print(json.dumps(objects))"
+    ],
+    "tls.py": [
+      "#!/usr/bin/env python3",
+      "\"\"\"Generate role-separated mTLS fixtures for one disposable benchmark.\"\"\"",
+      "",
+      "import argparse",
+      "from ipaddress import IPv4Address",
+      "import os",
+      "from pathlib import Path",
+      "import shutil",
+      "import subprocess",
+      "from tempfile import TemporaryDirectory",
+      "",
+      "",
+      "def openssl(*args):",
+      "    subprocess.run([\"openssl\", *map(str, args)], check=True)",
+      "",
+      "",
+      "def key(path):",
+      "    openssl(\"genpkey\", \"-algorithm\", \"EC\", \"-pkeyopt\", \"ec_paramgen_curve:prime256v1\",",
+      "            \"-out\", path)",
+      "",
+      "",
+      "def create(output, owner_ip):",
+      "    os.umask(0o077)",
+      "    output.mkdir(mode=0o700)",
+      "    with TemporaryDirectory(prefix=\"authority-\", dir=output) as temporary:",
+      "        work = Path(temporary)",
+      "        ca_config = work / \"ca.cnf\"",
+      "        ca_config.write_text(",
+      "            \"[req]\\nprompt = no\\ndistinguished_name = name\\n\"",
+      "            \"[name]\\nCN = Gamja temporary benchmark CA\\n\"",
+      "            \"[ca]\\nbasicConstraints = critical,CA:TRUE,pathlen:0\\n\"",
+      "            \"keyUsage = critical,keyCertSign,cRLSign\\n\"",
+      "            \"subjectKeyIdentifier = hash\\n\"",
+      "        )",
+      "        ca_key = work / \"ca.key\"",
+      "        ca_cert = work / \"ca.pem\"",
+      "        key(ca_key)",
+      "        openssl(\"req\", \"-new\", \"-x509\", \"-sha256\", \"-days\", 2, \"-key\", ca_key,",
+      "                \"-config\", ca_config, \"-extensions\", \"ca\", \"-out\", ca_cert)",
+      "",
+      "        roles = work / \"roles.cnf\"",
+      "        leaf = (\"basicConstraints = critical,CA:FALSE\\n\"",
+      "                \"keyUsage = critical,digitalSignature\\n\")",
+      "        roles.write_text(",
+      "            f\"[owner]\\n{leaf}extendedKeyUsage = serverAuth\\n\"",
+      "            f\"subjectAltName = IP:{owner_ip}\\n\"",
+      "            f\"[gateway]\\n{leaf}extendedKeyUsage = clientAuth\\n\"",
+      "        )",
+      "        for serial, name in enumerate((\"owner\", \"gateway\"), 1):",
+      "            target = output / name",
+      "            target.mkdir(mode=0o700)",
+      "            shutil.copyfile(ca_cert, target / \"ca.pem\")",
+      "            secret = target / \"key.pem\"",
+      "            certificate = target / \"cert.pem\"",
+      "            request = work / f\"{name}.csr\"",
+      "            key(secret)",
+      "            openssl(\"req\", \"-new\", \"-sha256\", \"-key\", secret,",
+      "                    \"-subj\", f\"/CN=gamja-benchmark-{name}\", \"-out\", request)",
+      "            openssl(\"x509\", \"-req\", \"-sha256\", \"-days\", 2, \"-in\", request,",
+      "                    \"-CA\", ca_cert, \"-CAkey\", ca_key, \"-set_serial\", serial,",
+      "                    \"-extfile\", roles, \"-extensions\", name, \"-out\", certificate)",
+      "        openssl(\"verify\", \"-CAfile\", ca_cert, \"-purpose\", \"sslserver\",",
+      "                \"-verify_ip\", owner_ip, output / \"owner/cert.pem\")",
+      "        openssl(\"verify\", \"-CAfile\", ca_cert, \"-purpose\", \"sslclient\",",
+      "                output / \"gateway/cert.pem\")",
+      "",
+      "",
+      "def main():",
+      "    parser = argparse.ArgumentParser(description=__doc__)",
+      "    parser.add_argument(\"output\", type=Path)",
+      "    parser.add_argument(\"owner_ip\", type=IPv4Address)",
+      "    args = parser.parse_args()",
+      "    create(args.output, args.owner_ip)",
+      "",
+      "",
+      "if __name__ == \"__main__\":",
+      "    main()"
+    ],
+    "measure.zsh": [
+      "set -e",
+      "d=.runtime/gamja-owner-frame-ab-20261121-build",
+      "case \"$1\" in",
+      " preflight|preflight2) order=AB; seconds=2 ;;",
+      " abba) order=ABBA; seconds=24 ;;",
+      " *) exit 2 ;;",
+      "esac",
+      "owner=$(colima --profile gamja-owner-frame-owner ssh -- ip -o -4 addr show eth0 | awk '{split($4,a,\"/\"); print a[1]}')",
+      "client=$(colima --profile gamja-owner-frame-load ssh -- ip -o -4 addr show eth0 | awk '{split($4,a,\"/\"); print a[1]}')",
+      "test -n \"$owner\"",
+      "test -n \"$client\"",
+      "PYTHONDONTWRITEBYTECODE=1 GAMJA_TEST_REMOTE_OWNER_IP=\"$owner\" /usr/bin/python3 \"$d/remote.py\" \\",
+      " --directory \".runtime/gamja-owner-frame-ab-20261121-$1\" --name \"gamja-mixed-owner-frame-$1\" \\",
+      " --context colima-gamja --server-profile gamja --client-profile gamja-owner-frame-load \\",
+      " --server-ip 192.168.5.3 --client-ip \"$client\" \\",
+      " --image gamja:owner-frame-b-20261121 --candidate-image gamja:owner-frame-b-20261121 \\",
+      " --order \"$order\" --seconds \"$seconds\""
+    ]
+  },
+  "harness_sha256": {
+    "lab.py": "8f6eaa4f2b7f1d006a7583801bee387ce37f5d5498f1f8a497201b50095f61ef",
+    "run.py": "7003dd0c265a5b802275e7d0e712c960f91c0bd856f56177480f48eb3f41a651"
+  },
+  "considerations": [
+    "Each timed GET verifies all body bytes using a deterministic worker corpus.",
+    "Cold owner frame counter snapshots identify the measured A/B stream paths. RPC traces are enabled only on the owner during the separate recovery readback.",
+    "Daemon cgroup CPU includes user and system time. Guest device IOPS and TCP counters describe guest activity, and observations use nominal guest wall synchronization.",
+    "The frozen build accounts owner transport scratch in its Store. Both arms use the same settings and same gateway binary."
+  ],
+  "host_pressure_before_after": [
+    {
+      "wall_ns": 1795218402462795000,
+      "monotonic_ns": 3450141866264000,
+      "logical_cpus": 10,
+      "load_average_1_5_15m": [
+        3.90087890625,
+        4.255859375,
+        4.00244140625
+      ],
+      "process_groups": {
+        "com.apple.Virtualization.VirtualMachine": {
+          "count": 4,
+          "cpu_percent": 0.30000000000000004
+        }
+      }
+    },
+    {
+      "wall_ns": 1795218529880529000,
+      "monotonic_ns": 3450269283998000,
+      "logical_cpus": 10,
+      "load_average_1_5_15m": [
+        6.6513671875,
+        5.10107421875,
+        4.365234375
+      ],
+      "process_groups": {
+        "com.apple.Virtualization.VirtualMachine": {
+          "count": 4,
+          "cpu_percent": 7.9
+        }
+      }
+    }
+  ],
+  "cleanup": {
+    "label": "task=gamja-mixed-owner-frame-abba",
+    "failures": [],
+    "task_containers_remaining": 0,
+    "task_volumes_remaining": 0
+  },
+  "comparison": {
+    "A": {
+      "complete_verified_GETs": 9368,
+      "mean_cell_GETs_s": 195.0595327511079,
+      "mean_cell_p99_ms": 23.626658,
+      "mean_daemon_cgroup_cpu_ns_per_GET": {
+        "gateway": {
+          "total_ns": 3201308.180012705,
+          "user_ns": 1230002.901825891,
+          "system_ns": 1971305.2781868135
+        },
+        "owner": {
+          "total_ns": 2509795.1020945627,
+          "user_ns": 1573837.3645903082,
+          "system_ns": 935957.7375042542
+        }
+      },
+      "mean_client_cpu_ns_per_GET": 1558112.611092568
+    },
+    "B": {
+      "complete_verified_GETs": 9250,
+      "mean_cell_GETs_s": 192.58959020019526,
+      "mean_cell_p99_ms": 23.607868,
+      "mean_daemon_cgroup_cpu_ns_per_GET": {
+        "gateway": {
+          "total_ns": 3227292.994501847,
+          "user_ns": 1264469.7568392183,
+          "system_ns": 1962823.237054881
+        },
+        "owner": {
+          "total_ns": 2680870.8510935903,
+          "user_ns": 1689878.5706578672,
+          "system_ns": 990992.3888485593
+        }
+      },
+      "mean_client_cpu_ns_per_GET": 1556277.6380657337
+    }
+  },
+  "trials": [
+    {
+      "trial": "1-A",
+      "variant": "A",
+      "verified_public_GET": {
+        "attempts": 4691,
+        "ok": 4691,
+        "outcomes": {
+          "ok": 4691
+        },
+        "details": {},
+        "attempt_ops_s": 195.35166648847687,
+        "success_ops_s": 195.35166648847687,
+        "goodput_mib_s": 195.35166648847687,
+        "success_bytes": 4918870016,
+        "latency": {
+          "count": 4691,
+          "min_ns": 10811534,
+          "p50_ns": 20368840,
+          "p95_ns": 21923928,
+          "p99_ns": 23769800,
+          "max_ns": 44151509
+        },
+        "success_latency": {
+          "count": 4691,
+          "min_ns": 10811534,
+          "p50_ns": 20368840,
+          "p95_ns": 21923928,
+          "p99_ns": 23769800,
+          "max_ns": 44151509
+        },
+        "write_latency": {
+          "count": 0,
+          "min_ns": null,
+          "p50_ns": null,
+          "p95_ns": null,
+          "p99_ns": null,
+          "max_ns": null
+        },
+        "flush_latency": {
+          "count": 0,
+          "min_ns": null,
+          "p50_ns": null,
+          "p95_ns": null,
+          "p99_ns": null,
+          "max_ns": null
+        },
+        "retries": 0
+      },
+      "owner_RPC_per_GET_in_recovery_probe": 1,
+      "recovered_exact_objects": [
+        {
+          "key": "read-source/0",
+          "bytes": 1048576,
+          "sha256": "974b8153660f18814db93033ea9f955a947cacb470e224db449eb0d876e4aeac",
+          "etag": "\"b2d4c385da18e8982f0918bc54d14669\""
+        },
+        {
+          "key": "read-source/1",
+          "bytes": 1048576,
+          "sha256": "a591860b9541d4e1dcbfd0a655ce60a20dc740e9021d4fc6f8c7b9051bd9561d",
+          "etag": "\"86f2472228885e5345f5b12a4b2cb3c7\""
+        },
+        {
+          "key": "read-source/2",
+          "bytes": 1048576,
+          "sha256": "033027d470e9b62f69c7e51571598691891364db68edf2809c1692b14b487379",
+          "etag": "\"eafd6c73b0deff23df979633f2290a36\""
+        },
+        {
+          "key": "read-source/3",
+          "bytes": 1048576,
+          "sha256": "b75a1a95f4da79546b300e96c66ec7a19485aaba676a686a7f9155e70af54c63",
+          "etag": "\"388417a4cf5d01653ded00a0fa0b31c8\""
+        }
+      ],
+      "owner_frame_reads_before_after": [
+        {
+          "ranges": 0,
+          "chunks": 0,
+          "logical_bytes": 0,
+          "live_chunk_loans": 0,
+          "peak_chunk_loans": 0
+        },
+        {
+          "ranges": 0,
+          "chunks": 0,
+          "logical_bytes": 0,
+          "live_chunk_loans": 0,
+          "peak_chunk_loans": 0
+        }
+      ],
+      "owner_frame_reads_delta": {
+        "ranges": 0,
+        "chunks": 0,
+        "logical_bytes": 0
+      },
+      "owner_frame_ranges_per_GET": 0.0,
+      "owner_frame_source_chunks_per_GET": 0.0,
+      "gateway_idle": {
+        "samples": 14,
+        "seconds": 1.415498575,
+        "selection_clock": "wall_ns",
+        "rss_peak_bytes": 15314944,
+        "cgroup_current_peak_bytes": 2039808,
+        "cgroup_stat_peaks_bytes": {
+          "anon": 1388544,
+          "file": 49152,
+          "kernel": 348160,
+          "sock": 0,
+          "file_dirty": 0,
+          "file_writeback": 0
+        },
+        "cgroup_oom_kills": 0,
+        "guest_data_disk_delta": {
+          "read_ops": 0,
+          "read_bytes": 0,
+          "write_ops": 0,
+          "write_bytes": 0,
+          "io_ms": 0,
+          "weighted_io_ms": 0,
+          "flush_ops": 0,
+          "flush_ms": 0
+        },
+        "pressure_delta_us": {
+          "cgroup": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 0,
+              "full": 0
+            }
+          },
+          "guest": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 361,
+              "full": 0
+            }
+          }
+        },
+        "cpu_delta": {
+          "usage_usec": 1085,
+          "user_usec": 101,
+          "system_usec": 984,
+          "core_sched.force_idle_usec": 0,
+          "nr_periods": 0,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "guest_data_disk_iops": 0.0,
+        "guest_data_disk_mib_s": 0.0
+      },
+      "owner_idle": {
+        "samples": 15,
+        "seconds": 1.489243278,
+        "selection_clock": "wall_ns",
+        "rss_peak_bytes": 14065664,
+        "cgroup_current_peak_bytes": 1757184,
+        "cgroup_stat_peaks_bytes": {
+          "anon": 1335296,
+          "file": 28672,
+          "kernel": 393216,
+          "sock": 0,
+          "file_dirty": 0,
+          "file_writeback": 0
+        },
+        "cgroup_oom_kills": 0,
+        "guest_data_disk_delta": {
+          "read_ops": 0,
+          "read_bytes": 0,
+          "write_ops": 0,
+          "write_bytes": 0,
+          "io_ms": 0,
+          "weighted_io_ms": 0,
+          "flush_ops": 0,
+          "flush_ms": 0
+        },
+        "pressure_delta_us": {
+          "cgroup": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 0,
+              "full": 0
+            }
+          },
+          "guest": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 2334,
+              "full": 0
+            }
+          }
+        },
+        "cpu_delta": {
+          "usage_usec": 663,
+          "user_usec": 664,
+          "system_usec": 0,
+          "core_sched.force_idle_usec": 0,
+          "nr_periods": 0,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "guest_data_disk_iops": 0.0,
+        "guest_data_disk_mib_s": 0.0
+      },
+      "gateway_loaded": {
+        "samples": 238,
+        "seconds": 23.918579803,
+        "selection_clock": "wall_ns",
+        "rss_peak_bytes": 21082112,
+        "cgroup_current_peak_bytes": 6557696,
+        "cgroup_stat_peaks_bytes": {
+          "anon": 4141056,
+          "file": 49152,
+          "kernel": 520192,
+          "sock": 1355776,
+          "file_dirty": 0,
+          "file_writeback": 0
+        },
+        "cgroup_oom_kills": 0,
+        "guest_data_disk_delta": {
+          "read_ops": 0,
+          "read_bytes": 0,
+          "write_ops": 33,
+          "write_bytes": 204800,
+          "io_ms": 3,
+          "weighted_io_ms": 8,
+          "flush_ops": 2,
+          "flush_ms": 0
+        },
+        "pressure_delta_us": {
+          "cgroup": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 479460,
+              "full": 472879
+            }
+          },
+          "guest": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 2831,
+              "full": 2732
+            },
+            "cpu": {
+              "some": 666900,
+              "full": 0
+            }
+          }
+        },
+        "cpu_delta": {
+          "usage_usec": 14925852,
+          "user_usec": 5761170,
+          "system_usec": 9164682,
+          "core_sched.force_idle_usec": 0,
+          "nr_periods": 239,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "guest_data_disk_iops": 1.3796805776846732,
+        "guest_data_disk_mib_s": 0.008165723116031448
+      },
+      "owner_loaded": {
+        "samples": 238,
+        "seconds": 23.951088075,
+        "selection_clock": "wall_ns",
+        "rss_peak_bytes": 17735680,
+        "cgroup_current_peak_bytes": 10522624,
+        "cgroup_stat_peaks_bytes": {
+          "anon": 3432448,
+          "file": 4329472,
+          "kernel": 667648,
+          "sock": 1892352,
+          "file_dirty": 0,
+          "file_writeback": 0
+        },
+        "cgroup_oom_kills": 0,
+        "guest_data_disk_delta": {
+          "read_ops": 0,
+          "read_bytes": 0,
+          "write_ops": 23,
+          "write_bytes": 151552,
+          "io_ms": 2,
+          "weighted_io_ms": 6,
+          "flush_ops": 4,
+          "flush_ms": 1
+        },
+        "pressure_delta_us": {
+          "cgroup": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 208458,
+              "full": 176511
+            }
+          },
+          "guest": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 3567,
+              "full": 2172
+            },
+            "cpu": {
+              "some": 477446,
+              "full": 0
+            }
+          }
+        },
+        "cpu_delta": {
+          "usage_usec": 11614787,
+          "user_usec": 7263106,
+          "system_usec": 4351681,
+          "core_sched.force_idle_usec": 0,
+          "nr_periods": 240,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "guest_data_disk_iops": 0.9602904021720524,
+        "guest_data_disk_mib_s": 0.006034433573431715
+      },
+      "gateway_store_before_after": [
+        {
+          "cache_bytes": 46560,
+          "cache_limit_bytes": 2097152,
+          "limit_bytes": 33554432,
+          "max_read_views": 16,
+          "max_result_bytes": 16777216,
+          "max_write_waiters": 16,
+          "peak_bytes": 4249592,
+          "reserved_bytes": 55288
+        },
+        {
+          "cache_bytes": 46560,
+          "cache_limit_bytes": 2097152,
+          "limit_bytes": 33554432,
+          "max_read_views": 16,
+          "max_result_bytes": 16777216,
+          "max_write_waiters": 16,
+          "peak_bytes": 4249592,
+          "reserved_bytes": 55288
+        }
+      ],
+      "gateway_device_stage_deltas": {
+        "253:16": {
+          "by_op": {
+            "read": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "failures": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            },
+            "write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "failures": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            },
+            "flush": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "failures": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "failures": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          },
+          "snapshot_window_ns": [
+            24341922583,
+            24442421625
+          ],
+          "durable_service_ratio": [
+            0.0,
+            0.0
+          ],
+          "durable_busy_ratio": [
+            0.0,
+            0.0
+          ],
+          "durable_busy_ns": 0,
+          "durable_by_class": {
+            "block": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "s3": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "nfs": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "background": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "control": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "other": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            }
+          }
+        }
+      },
+      "client_cpu_ns_per_GET": 1592332.560008527,
+      "daemon_cgroup_cpu_ns_per_GET": {
+        "gateway": {
+          "total_ns": 3181806.011511405,
+          "user_ns": 1228132.5943295672,
+          "system_ns": 1953673.4171818376
+        },
+        "owner": {
+          "total_ns": 2475972.5005329354,
+          "user_ns": 1548306.544446813,
+          "system_ns": 927665.9560861223
+        }
+      },
+      "window_wall_ns": [
+        1795218411430844865,
+        1795218435443949459
+      ],
+      "observer_gaps": {
+        "gateway": {
+          "samples": 238,
+          "max_gap_ns": 102016246
+        },
+        "owner": {
+          "samples": 238,
+          "max_gap_ns": 103493787
+        }
+      },
+      "guest_tcp_counter_deltas": {
+        "gateway": {
+          "Tcp": {
+            "RetransSegs": 1
+          },
+          "TcpExt": {
+            "PruneCalled": 0,
+            "RcvPruned": 0,
+            "OfoPruned": 0,
+            "TCPFastRetrans": 0,
+            "TCPTimeouts": 0,
+            "TCPLossProbes": 1,
+            "TCPLossProbeRecovery": 1,
+            "TCPMemoryPressures": 0,
+            "TCPMemoryPressuresChrono": 0,
+            "TCPBacklogDrop": 0,
+            "TCPSynRetrans": 0,
+            "TCPRcvQDrop": 0
+          }
+        },
+        "owner": {
+          "Tcp": {
+            "RetransSegs": 0
+          },
+          "TcpExt": {
+            "PruneCalled": 0,
+            "RcvPruned": 0,
+            "OfoPruned": 0,
+            "TCPFastRetrans": 0,
+            "TCPTimeouts": 0,
+            "TCPLossProbes": 0,
+            "TCPLossProbeRecovery": 0,
+            "TCPMemoryPressures": 0,
+            "TCPMemoryPressuresChrono": 0,
+            "TCPBacklogDrop": 0,
+            "TCPSynRetrans": 0,
+            "TCPRcvQDrop": 0
+          }
+        }
+      },
+      "sigkill_exit_both": 137,
+      "drain_exit_both": 0,
+      "power_events_near_measurement": []
+    },
+    {
+      "trial": "2-B",
+      "variant": "B",
+      "verified_public_GET": {
+        "attempts": 4638,
+        "ok": 4638,
+        "outcomes": {
+          "ok": 4638
+        },
+        "details": {},
+        "attempt_ops_s": 193.13724066064293,
+        "success_ops_s": 193.13724066064293,
+        "goodput_mib_s": 193.13724066064293,
+        "success_bytes": 4863295488,
+        "latency": {
+          "count": 4638,
+          "min_ns": 15841347,
+          "p50_ns": 20592166,
+          "p95_ns": 21970113,
+          "p99_ns": 23441037,
+          "max_ns": 46458111
+        },
+        "success_latency": {
+          "count": 4638,
+          "min_ns": 15841347,
+          "p50_ns": 20592166,
+          "p95_ns": 21970113,
+          "p99_ns": 23441037,
+          "max_ns": 46458111
+        },
+        "write_latency": {
+          "count": 0,
+          "min_ns": null,
+          "p50_ns": null,
+          "p95_ns": null,
+          "p99_ns": null,
+          "max_ns": null
+        },
+        "flush_latency": {
+          "count": 0,
+          "min_ns": null,
+          "p50_ns": null,
+          "p95_ns": null,
+          "p99_ns": null,
+          "max_ns": null
+        },
+        "retries": 0
+      },
+      "owner_RPC_per_GET_in_recovery_probe": 1,
+      "recovered_exact_objects": [
+        {
+          "key": "read-source/0",
+          "bytes": 1048576,
+          "sha256": "974b8153660f18814db93033ea9f955a947cacb470e224db449eb0d876e4aeac",
+          "etag": "\"b2d4c385da18e8982f0918bc54d14669\""
+        },
+        {
+          "key": "read-source/1",
+          "bytes": 1048576,
+          "sha256": "a591860b9541d4e1dcbfd0a655ce60a20dc740e9021d4fc6f8c7b9051bd9561d",
+          "etag": "\"86f2472228885e5345f5b12a4b2cb3c7\""
+        },
+        {
+          "key": "read-source/2",
+          "bytes": 1048576,
+          "sha256": "033027d470e9b62f69c7e51571598691891364db68edf2809c1692b14b487379",
+          "etag": "\"eafd6c73b0deff23df979633f2290a36\""
+        },
+        {
+          "key": "read-source/3",
+          "bytes": 1048576,
+          "sha256": "b75a1a95f4da79546b300e96c66ec7a19485aaba676a686a7f9155e70af54c63",
+          "etag": "\"388417a4cf5d01653ded00a0fa0b31c8\""
+        }
+      ],
+      "owner_frame_reads_before_after": [
+        {
+          "ranges": 0,
+          "chunks": 0,
+          "logical_bytes": 0,
+          "live_chunk_loans": 0,
+          "peak_chunk_loans": 0
+        },
+        {
+          "ranges": 4638,
+          "chunks": 61453,
+          "logical_bytes": 4863295488,
+          "live_chunk_loans": 0,
+          "peak_chunk_loans": 4
+        }
+      ],
+      "owner_frame_reads_delta": {
+        "ranges": 4638,
+        "chunks": 61453,
+        "logical_bytes": 4863295488
+      },
+      "owner_frame_ranges_per_GET": 1.0,
+      "owner_frame_source_chunks_per_GET": 13.2498921949116,
+      "gateway_idle": {
+        "samples": 14,
+        "seconds": 1.420246659,
+        "selection_clock": "wall_ns",
+        "rss_peak_bytes": 15314944,
+        "cgroup_current_peak_bytes": 2035712,
+        "cgroup_stat_peaks_bytes": {
+          "anon": 1388544,
+          "file": 49152,
+          "kernel": 344064,
+          "sock": 0,
+          "file_dirty": 0,
+          "file_writeback": 0
+        },
+        "cgroup_oom_kills": 0,
+        "guest_data_disk_delta": {
+          "read_ops": 0,
+          "read_bytes": 0,
+          "write_ops": 0,
+          "write_bytes": 0,
+          "io_ms": 0,
+          "weighted_io_ms": 0,
+          "flush_ops": 0,
+          "flush_ms": 0
+        },
+        "pressure_delta_us": {
+          "cgroup": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 0,
+              "full": 0
+            }
+          },
+          "guest": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 545,
+              "full": 0
+            }
+          }
+        },
+        "cpu_delta": {
+          "usage_usec": 1013,
+          "user_usec": 12,
+          "system_usec": 1002,
+          "core_sched.force_idle_usec": 0,
+          "nr_periods": 2,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "guest_data_disk_iops": 0.0,
+        "guest_data_disk_mib_s": 0.0
+      },
+      "owner_idle": {
+        "samples": 14,
+        "seconds": 1.403760514,
+        "selection_clock": "wall_ns",
+        "rss_peak_bytes": 14077952,
+        "cgroup_current_peak_bytes": 1773568,
+        "cgroup_stat_peaks_bytes": {
+          "anon": 1339392,
+          "file": 28672,
+          "kernel": 405504,
+          "sock": 0,
+          "file_dirty": 0,
+          "file_writeback": 0
+        },
+        "cgroup_oom_kills": 0,
+        "guest_data_disk_delta": {
+          "read_ops": 0,
+          "read_bytes": 0,
+          "write_ops": 0,
+          "write_bytes": 0,
+          "io_ms": 0,
+          "weighted_io_ms": 0,
+          "flush_ops": 0,
+          "flush_ms": 0
+        },
+        "pressure_delta_us": {
+          "cgroup": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 0,
+              "full": 0
+            }
+          },
+          "guest": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 2438,
+              "full": 0
+            }
+          }
+        },
+        "cpu_delta": {
+          "usage_usec": 684,
+          "user_usec": 654,
+          "system_usec": 31,
+          "core_sched.force_idle_usec": 0,
+          "nr_periods": 2,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "guest_data_disk_iops": 0.0,
+        "guest_data_disk_mib_s": 0.0
+      },
+      "gateway_loaded": {
+        "samples": 238,
+        "seconds": 23.923485895,
+        "selection_clock": "wall_ns",
+        "rss_peak_bytes": 20918272,
+        "cgroup_current_peak_bytes": 6451200,
+        "cgroup_stat_peaks_bytes": {
+          "anon": 3977216,
+          "file": 49152,
+          "kernel": 528384,
+          "sock": 1515520,
+          "file_dirty": 0,
+          "file_writeback": 0
+        },
+        "cgroup_oom_kills": 0,
+        "guest_data_disk_delta": {
+          "read_ops": 0,
+          "read_bytes": 0,
+          "write_ops": 3,
+          "write_bytes": 40960,
+          "io_ms": 2,
+          "weighted_io_ms": 3,
+          "flush_ops": 2,
+          "flush_ms": 0
+        },
+        "pressure_delta_us": {
+          "cgroup": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 470534,
+              "full": 464298
+            }
+          },
+          "guest": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 2105,
+              "full": 2054
+            },
+            "cpu": {
+              "some": 672733,
+              "full": 0
+            }
+          }
+        },
+        "cpu_delta": {
+          "usage_usec": 14940143,
+          "user_usec": 5846014,
+          "system_usec": 9094130,
+          "core_sched.force_idle_usec": 0,
+          "nr_periods": 239,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "guest_data_disk_iops": 0.12539978551482747,
+        "guest_data_disk_mib_s": 0.0016328097072243158
+      },
+      "owner_loaded": {
+        "samples": 238,
+        "seconds": 23.899465101,
+        "selection_clock": "wall_ns",
+        "rss_peak_bytes": 17420288,
+        "cgroup_current_peak_bytes": 9809920,
+        "cgroup_stat_peaks_bytes": {
+          "anon": 3108864,
+          "file": 4329472,
+          "kernel": 671744,
+          "sock": 1683456,
+          "file_dirty": 0,
+          "file_writeback": 0
+        },
+        "cgroup_oom_kills": 0,
+        "guest_data_disk_delta": {
+          "read_ops": 0,
+          "read_bytes": 0,
+          "write_ops": 2,
+          "write_bytes": 12288,
+          "io_ms": 0,
+          "weighted_io_ms": 1,
+          "flush_ops": 2,
+          "flush_ms": 1
+        },
+        "pressure_delta_us": {
+          "cgroup": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 347073,
+              "full": 317291
+            }
+          },
+          "guest": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 2662,
+              "full": 1820
+            },
+            "cpu": {
+              "some": 672369,
+              "full": 0
+            }
+          }
+        },
+        "cpu_delta": {
+          "usage_usec": 12268450,
+          "user_usec": 7901558,
+          "system_usec": 4366892,
+          "core_sched.force_idle_usec": 0,
+          "nr_periods": 239,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "guest_data_disk_iops": 0.08368388127298783,
+        "guest_data_disk_mib_s": 0.0004903352418339131
+      },
+      "gateway_store_before_after": [
+        {
+          "cache_bytes": 46560,
+          "cache_limit_bytes": 2097152,
+          "limit_bytes": 33554432,
+          "max_read_views": 16,
+          "max_result_bytes": 16777216,
+          "max_write_waiters": 16,
+          "peak_bytes": 4249592,
+          "reserved_bytes": 55288
+        },
+        {
+          "cache_bytes": 46560,
+          "cache_limit_bytes": 2097152,
+          "limit_bytes": 33554432,
+          "max_read_views": 16,
+          "max_result_bytes": 16777216,
+          "max_write_waiters": 16,
+          "peak_bytes": 4249592,
+          "reserved_bytes": 55288
+        }
+      ],
+      "gateway_device_stage_deltas": {
+        "253:16": {
+          "by_op": {
+            "read": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "failures": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            },
+            "write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "failures": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            },
+            "flush": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "failures": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "failures": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          },
+          "snapshot_window_ns": [
+            24318086667,
+            24424456875
+          ],
+          "durable_service_ratio": [
+            0.0,
+            0.0
+          ],
+          "durable_busy_ratio": [
+            0.0,
+            0.0
+          ],
+          "durable_busy_ns": 0,
+          "durable_by_class": {
+            "block": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "s3": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "nfs": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "background": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "control": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "other": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            }
+          }
+        }
+      },
+      "client_cpu_ns_per_GET": 1549272.3262181976,
+      "daemon_cgroup_cpu_ns_per_GET": {
+        "gateway": {
+          "total_ns": 3221246.8736524363,
+          "user_ns": 1260460.112117292,
+          "system_ns": 1960786.9771453212
+        },
+        "owner": {
+          "total_ns": 2645202.6735661924,
+          "user_ns": 1703656.3173781803,
+          "system_ns": 941546.356188012
+        }
+      },
+      "window_wall_ns": [
+        1795218442143296690,
+        1795218466157308613
+      ],
+      "observer_gaps": {
+        "gateway": {
+          "samples": 238,
+          "max_gap_ns": 102201751
+        },
+        "owner": {
+          "samples": 238,
+          "max_gap_ns": 101771181
+        }
+      },
+      "guest_tcp_counter_deltas": {
+        "gateway": {
+          "Tcp": {
+            "RetransSegs": 1
+          },
+          "TcpExt": {
+            "PruneCalled": 0,
+            "RcvPruned": 0,
+            "OfoPruned": 0,
+            "TCPFastRetrans": 0,
+            "TCPTimeouts": 0,
+            "TCPLossProbes": 1,
+            "TCPLossProbeRecovery": 1,
+            "TCPMemoryPressures": 0,
+            "TCPMemoryPressuresChrono": 0,
+            "TCPBacklogDrop": 0,
+            "TCPSynRetrans": 0,
+            "TCPRcvQDrop": 0
+          }
+        },
+        "owner": {
+          "Tcp": {
+            "RetransSegs": 0
+          },
+          "TcpExt": {
+            "PruneCalled": 0,
+            "RcvPruned": 0,
+            "OfoPruned": 0,
+            "TCPFastRetrans": 0,
+            "TCPTimeouts": 0,
+            "TCPLossProbes": 0,
+            "TCPLossProbeRecovery": 0,
+            "TCPMemoryPressures": 0,
+            "TCPMemoryPressuresChrono": 0,
+            "TCPBacklogDrop": 0,
+            "TCPSynRetrans": 0,
+            "TCPRcvQDrop": 0
+          }
+        }
+      },
+      "sigkill_exit_both": 137,
+      "drain_exit_both": 0,
+      "power_events_near_measurement": []
+    },
+    {
+      "trial": "3-B",
+      "variant": "B",
+      "verified_public_GET": {
+        "attempts": 4612,
+        "ok": 4612,
+        "outcomes": {
+          "ok": 4612
+        },
+        "details": {},
+        "attempt_ops_s": 192.0419397397476,
+        "success_ops_s": 192.0419397397476,
+        "goodput_mib_s": 192.0419397397476,
+        "success_bytes": 4836032512,
+        "latency": {
+          "count": 4612,
+          "min_ns": 15324767,
+          "p50_ns": 20701820,
+          "p95_ns": 22271749,
+          "p99_ns": 23774699,
+          "max_ns": 41025415
+        },
+        "success_latency": {
+          "count": 4612,
+          "min_ns": 15324767,
+          "p50_ns": 20701820,
+          "p95_ns": 22271749,
+          "p99_ns": 23774699,
+          "max_ns": 41025415
+        },
+        "write_latency": {
+          "count": 0,
+          "min_ns": null,
+          "p50_ns": null,
+          "p95_ns": null,
+          "p99_ns": null,
+          "max_ns": null
+        },
+        "flush_latency": {
+          "count": 0,
+          "min_ns": null,
+          "p50_ns": null,
+          "p95_ns": null,
+          "p99_ns": null,
+          "max_ns": null
+        },
+        "retries": 0
+      },
+      "owner_RPC_per_GET_in_recovery_probe": 1,
+      "recovered_exact_objects": [
+        {
+          "key": "read-source/0",
+          "bytes": 1048576,
+          "sha256": "974b8153660f18814db93033ea9f955a947cacb470e224db449eb0d876e4aeac",
+          "etag": "\"b2d4c385da18e8982f0918bc54d14669\""
+        },
+        {
+          "key": "read-source/1",
+          "bytes": 1048576,
+          "sha256": "a591860b9541d4e1dcbfd0a655ce60a20dc740e9021d4fc6f8c7b9051bd9561d",
+          "etag": "\"86f2472228885e5345f5b12a4b2cb3c7\""
+        },
+        {
+          "key": "read-source/2",
+          "bytes": 1048576,
+          "sha256": "033027d470e9b62f69c7e51571598691891364db68edf2809c1692b14b487379",
+          "etag": "\"eafd6c73b0deff23df979633f2290a36\""
+        },
+        {
+          "key": "read-source/3",
+          "bytes": 1048576,
+          "sha256": "b75a1a95f4da79546b300e96c66ec7a19485aaba676a686a7f9155e70af54c63",
+          "etag": "\"388417a4cf5d01653ded00a0fa0b31c8\""
+        }
+      ],
+      "owner_frame_reads_before_after": [
+        {
+          "ranges": 0,
+          "chunks": 0,
+          "logical_bytes": 0,
+          "live_chunk_loans": 0,
+          "peak_chunk_loans": 0
+        },
+        {
+          "ranges": 4612,
+          "chunks": 61110,
+          "logical_bytes": 4836032512,
+          "live_chunk_loans": 0,
+          "peak_chunk_loans": 4
+        }
+      ],
+      "owner_frame_reads_delta": {
+        "ranges": 4612,
+        "chunks": 61110,
+        "logical_bytes": 4836032512
+      },
+      "owner_frame_ranges_per_GET": 1.0,
+      "owner_frame_source_chunks_per_GET": 13.25021682567216,
+      "gateway_idle": {
+        "samples": 14,
+        "seconds": 1.427722187,
+        "selection_clock": "wall_ns",
+        "rss_peak_bytes": 15314944,
+        "cgroup_current_peak_bytes": 1777664,
+        "cgroup_stat_peaks_bytes": {
+          "anon": 1388544,
+          "file": 49152,
+          "kernel": 339968,
+          "sock": 0,
+          "file_dirty": 0,
+          "file_writeback": 0
+        },
+        "cgroup_oom_kills": 0,
+        "guest_data_disk_delta": {
+          "read_ops": 0,
+          "read_bytes": 0,
+          "write_ops": 0,
+          "write_bytes": 0,
+          "io_ms": 0,
+          "weighted_io_ms": 0,
+          "flush_ops": 0,
+          "flush_ms": 0
+        },
+        "pressure_delta_us": {
+          "cgroup": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 0,
+              "full": 0
+            }
+          },
+          "guest": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 558,
+              "full": 0
+            }
+          }
+        },
+        "cpu_delta": {
+          "usage_usec": 642,
+          "user_usec": 338,
+          "system_usec": 304,
+          "core_sched.force_idle_usec": 0,
+          "nr_periods": 0,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "guest_data_disk_iops": 0.0,
+        "guest_data_disk_mib_s": 0.0
+      },
+      "owner_idle": {
+        "samples": 14,
+        "seconds": 1.395986414,
+        "selection_clock": "wall_ns",
+        "rss_peak_bytes": 14090240,
+        "cgroup_current_peak_bytes": 1777664,
+        "cgroup_stat_peaks_bytes": {
+          "anon": 1343488,
+          "file": 28672,
+          "kernel": 405504,
+          "sock": 0,
+          "file_dirty": 0,
+          "file_writeback": 0
+        },
+        "cgroup_oom_kills": 0,
+        "guest_data_disk_delta": {
+          "read_ops": 0,
+          "read_bytes": 0,
+          "write_ops": 0,
+          "write_bytes": 0,
+          "io_ms": 0,
+          "weighted_io_ms": 0,
+          "flush_ops": 0,
+          "flush_ms": 0
+        },
+        "pressure_delta_us": {
+          "cgroup": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 0,
+              "full": 0
+            }
+          },
+          "guest": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 576,
+              "full": 0
+            }
+          }
+        },
+        "cpu_delta": {
+          "usage_usec": 739,
+          "user_usec": 94,
+          "system_usec": 644,
+          "core_sched.force_idle_usec": 0,
+          "nr_periods": 0,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "guest_data_disk_iops": 0.0,
+        "guest_data_disk_mib_s": 0.0
+      },
+      "gateway_loaded": {
+        "samples": 239,
+        "seconds": 24.026665024,
+        "selection_clock": "wall_ns",
+        "rss_peak_bytes": 20770816,
+        "cgroup_current_peak_bytes": 6164480,
+        "cgroup_stat_peaks_bytes": {
+          "anon": 3829760,
+          "file": 49152,
+          "kernel": 524288,
+          "sock": 1380352,
+          "file_dirty": 0,
+          "file_writeback": 0
+        },
+        "cgroup_oom_kills": 0,
+        "guest_data_disk_delta": {
+          "read_ops": 0,
+          "read_bytes": 0,
+          "write_ops": 3,
+          "write_bytes": 40960,
+          "io_ms": 2,
+          "weighted_io_ms": 3,
+          "flush_ops": 2,
+          "flush_ms": 0
+        },
+        "pressure_delta_us": {
+          "cgroup": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 485288,
+              "full": 479768
+            }
+          },
+          "guest": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 1518,
+              "full": 1471
+            },
+            "cpu": {
+              "some": 691795,
+              "full": 0
+            }
+          }
+        },
+        "cpu_delta": {
+          "usage_usec": 14912160,
+          "user_usec": 5850227,
+          "system_usec": 9061932,
+          "core_sched.force_idle_usec": 0,
+          "nr_periods": 240,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "guest_data_disk_iops": 0.12486127379739674,
+        "guest_data_disk_mib_s": 0.0016257978359036035
+      },
+      "owner_loaded": {
+        "samples": 238,
+        "seconds": 23.906500989,
+        "selection_clock": "wall_ns",
+        "rss_peak_bytes": 18268160,
+        "cgroup_current_peak_bytes": 10600448,
+        "cgroup_stat_peaks_bytes": {
+          "anon": 3948544,
+          "file": 4329472,
+          "kernel": 696320,
+          "sock": 1724416,
+          "file_dirty": 0,
+          "file_writeback": 0
+        },
+        "cgroup_oom_kills": 0,
+        "guest_data_disk_delta": {
+          "read_ops": 0,
+          "read_bytes": 0,
+          "write_ops": 2,
+          "write_bytes": 12288,
+          "io_ms": 0,
+          "weighted_io_ms": 1,
+          "flush_ops": 2,
+          "flush_ms": 1
+        },
+        "pressure_delta_us": {
+          "cgroup": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 374980,
+              "full": 349664
+            }
+          },
+          "guest": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 240,
+              "full": 154
+            },
+            "cpu": {
+              "some": 855104,
+              "full": 0
+            }
+          }
+        },
+        "cpu_delta": {
+          "usage_usec": 12528678,
+          "user_usec": 7730177,
+          "system_usec": 4798502,
+          "core_sched.force_idle_usec": 0,
+          "nr_periods": 239,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "guest_data_disk_iops": 0.0836592523899776,
+        "guest_data_disk_mib_s": 0.0004901909319725249
+      },
+      "gateway_store_before_after": [
+        {
+          "cache_bytes": 46560,
+          "cache_limit_bytes": 2097152,
+          "limit_bytes": 33554432,
+          "max_read_views": 16,
+          "max_result_bytes": 16777216,
+          "max_write_waiters": 16,
+          "peak_bytes": 4249592,
+          "reserved_bytes": 55288
+        },
+        {
+          "cache_bytes": 46560,
+          "cache_limit_bytes": 2097152,
+          "limit_bytes": 33554432,
+          "max_read_views": 16,
+          "max_result_bytes": 16777216,
+          "max_write_waiters": 16,
+          "peak_bytes": 4249592,
+          "reserved_bytes": 55288
+        }
+      ],
+      "gateway_device_stage_deltas": {
+        "253:16": {
+          "by_op": {
+            "read": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "failures": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            },
+            "write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "failures": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            },
+            "flush": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "failures": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "failures": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          },
+          "snapshot_window_ns": [
+            24366111958,
+            24454345916
+          ],
+          "durable_service_ratio": [
+            0.0,
+            0.0
+          ],
+          "durable_busy_ratio": [
+            0.0,
+            0.0
+          ],
+          "durable_busy_ns": 0,
+          "durable_by_class": {
+            "block": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "s3": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "nfs": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "background": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "control": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "other": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            }
+          }
+        }
+      },
+      "client_cpu_ns_per_GET": 1563282.9499132698,
+      "daemon_cgroup_cpu_ns_per_GET": {
+        "gateway": {
+          "total_ns": 3233339.1153512574,
+          "user_ns": 1268479.4015611447,
+          "system_ns": 1964859.4969644407
+        },
+        "owner": {
+          "total_ns": 2716539.0286209886,
+          "user_ns": 1676100.8239375541,
+          "system_ns": 1040438.4215091066
+        }
+      },
+      "window_wall_ns": [
+        1795218472830866940,
+        1795218496846454401
+      ],
+      "observer_gaps": {
+        "gateway": {
+          "samples": 237,
+          "max_gap_ns": 101897369
+        },
+        "owner": {
+          "samples": 238,
+          "max_gap_ns": 101627201
+        }
+      },
+      "guest_tcp_counter_deltas": {
+        "gateway": {
+          "Tcp": {
+            "RetransSegs": 0
+          },
+          "TcpExt": {
+            "PruneCalled": 0,
+            "RcvPruned": 0,
+            "OfoPruned": 0,
+            "TCPFastRetrans": 0,
+            "TCPTimeouts": 0,
+            "TCPLossProbes": 0,
+            "TCPLossProbeRecovery": 0,
+            "TCPMemoryPressures": 0,
+            "TCPMemoryPressuresChrono": 0,
+            "TCPBacklogDrop": 0,
+            "TCPSynRetrans": 0,
+            "TCPRcvQDrop": 0
+          }
+        },
+        "owner": {
+          "Tcp": {
+            "RetransSegs": 0
+          },
+          "TcpExt": {
+            "PruneCalled": 0,
+            "RcvPruned": 0,
+            "OfoPruned": 0,
+            "TCPFastRetrans": 0,
+            "TCPTimeouts": 0,
+            "TCPLossProbes": 0,
+            "TCPLossProbeRecovery": 0,
+            "TCPMemoryPressures": 0,
+            "TCPMemoryPressuresChrono": 0,
+            "TCPBacklogDrop": 0,
+            "TCPSynRetrans": 0,
+            "TCPRcvQDrop": 0
+          }
+        }
+      },
+      "sigkill_exit_both": 137,
+      "drain_exit_both": 0,
+      "power_events_near_measurement": []
+    },
+    {
+      "trial": "4-A",
+      "variant": "A",
+      "verified_public_GET": {
+        "attempts": 4677,
+        "ok": 4677,
+        "outcomes": {
+          "ok": 4677
+        },
+        "details": {},
+        "attempt_ops_s": 194.7673990137389,
+        "success_ops_s": 194.7673990137389,
+        "goodput_mib_s": 194.7673990137389,
+        "success_bytes": 4904189952,
+        "latency": {
+          "count": 4677,
+          "min_ns": 14560495,
+          "p50_ns": 20420120,
+          "p95_ns": 21776464,
+          "p99_ns": 23483516,
+          "max_ns": 42002935
+        },
+        "success_latency": {
+          "count": 4677,
+          "min_ns": 14560495,
+          "p50_ns": 20420120,
+          "p95_ns": 21776464,
+          "p99_ns": 23483516,
+          "max_ns": 42002935
+        },
+        "write_latency": {
+          "count": 0,
+          "min_ns": null,
+          "p50_ns": null,
+          "p95_ns": null,
+          "p99_ns": null,
+          "max_ns": null
+        },
+        "flush_latency": {
+          "count": 0,
+          "min_ns": null,
+          "p50_ns": null,
+          "p95_ns": null,
+          "p99_ns": null,
+          "max_ns": null
+        },
+        "retries": 0
+      },
+      "owner_RPC_per_GET_in_recovery_probe": 1,
+      "recovered_exact_objects": [
+        {
+          "key": "read-source/0",
+          "bytes": 1048576,
+          "sha256": "974b8153660f18814db93033ea9f955a947cacb470e224db449eb0d876e4aeac",
+          "etag": "\"b2d4c385da18e8982f0918bc54d14669\""
+        },
+        {
+          "key": "read-source/1",
+          "bytes": 1048576,
+          "sha256": "a591860b9541d4e1dcbfd0a655ce60a20dc740e9021d4fc6f8c7b9051bd9561d",
+          "etag": "\"86f2472228885e5345f5b12a4b2cb3c7\""
+        },
+        {
+          "key": "read-source/2",
+          "bytes": 1048576,
+          "sha256": "033027d470e9b62f69c7e51571598691891364db68edf2809c1692b14b487379",
+          "etag": "\"eafd6c73b0deff23df979633f2290a36\""
+        },
+        {
+          "key": "read-source/3",
+          "bytes": 1048576,
+          "sha256": "b75a1a95f4da79546b300e96c66ec7a19485aaba676a686a7f9155e70af54c63",
+          "etag": "\"388417a4cf5d01653ded00a0fa0b31c8\""
+        }
+      ],
+      "owner_frame_reads_before_after": [
+        {
+          "ranges": 0,
+          "chunks": 0,
+          "logical_bytes": 0,
+          "live_chunk_loans": 0,
+          "peak_chunk_loans": 0
+        },
+        {
+          "ranges": 0,
+          "chunks": 0,
+          "logical_bytes": 0,
+          "live_chunk_loans": 0,
+          "peak_chunk_loans": 0
+        }
+      ],
+      "owner_frame_reads_delta": {
+        "ranges": 0,
+        "chunks": 0,
+        "logical_bytes": 0
+      },
+      "owner_frame_ranges_per_GET": 0.0,
+      "owner_frame_source_chunks_per_GET": 0.0,
+      "gateway_idle": {
+        "samples": 14,
+        "seconds": 1.397833753,
+        "selection_clock": "wall_ns",
+        "rss_peak_bytes": 15306752,
+        "cgroup_current_peak_bytes": 2031616,
+        "cgroup_stat_peaks_bytes": {
+          "anon": 1388544,
+          "file": 49152,
+          "kernel": 339968,
+          "sock": 0,
+          "file_dirty": 0,
+          "file_writeback": 0
+        },
+        "cgroup_oom_kills": 0,
+        "guest_data_disk_delta": {
+          "read_ops": 0,
+          "read_bytes": 0,
+          "write_ops": 0,
+          "write_bytes": 0,
+          "io_ms": 0,
+          "weighted_io_ms": 0,
+          "flush_ops": 0,
+          "flush_ms": 0
+        },
+        "pressure_delta_us": {
+          "cgroup": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 0,
+              "full": 0
+            }
+          },
+          "guest": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 645,
+              "full": 0
+            }
+          }
+        },
+        "cpu_delta": {
+          "usage_usec": 904,
+          "user_usec": 497,
+          "system_usec": 406,
+          "core_sched.force_idle_usec": 0,
+          "nr_periods": 2,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "guest_data_disk_iops": 0.0,
+        "guest_data_disk_mib_s": 0.0
+      },
+      "owner_idle": {
+        "samples": 14,
+        "seconds": 1.411767082,
+        "selection_clock": "wall_ns",
+        "rss_peak_bytes": 14086144,
+        "cgroup_current_peak_bytes": 1761280,
+        "cgroup_stat_peaks_bytes": {
+          "anon": 1339392,
+          "file": 28672,
+          "kernel": 393216,
+          "sock": 0,
+          "file_dirty": 0,
+          "file_writeback": 0
+        },
+        "cgroup_oom_kills": 0,
+        "guest_data_disk_delta": {
+          "read_ops": 0,
+          "read_bytes": 0,
+          "write_ops": 0,
+          "write_bytes": 0,
+          "io_ms": 0,
+          "weighted_io_ms": 0,
+          "flush_ops": 0,
+          "flush_ms": 0
+        },
+        "pressure_delta_us": {
+          "cgroup": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 0,
+              "full": 0
+            }
+          },
+          "guest": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 777,
+              "full": 0
+            }
+          }
+        },
+        "cpu_delta": {
+          "usage_usec": 770,
+          "user_usec": 167,
+          "system_usec": 603,
+          "core_sched.force_idle_usec": 0,
+          "nr_periods": 2,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "guest_data_disk_iops": 0.0,
+        "guest_data_disk_mib_s": 0.0
+      },
+      "gateway_loaded": {
+        "samples": 238,
+        "seconds": 23.923266124,
+        "selection_clock": "wall_ns",
+        "rss_peak_bytes": 20807680,
+        "cgroup_current_peak_bytes": 6250496,
+        "cgroup_stat_peaks_bytes": {
+          "anon": 3874816,
+          "file": 49152,
+          "kernel": 520192,
+          "sock": 1503232,
+          "file_dirty": 0,
+          "file_writeback": 0
+        },
+        "cgroup_oom_kills": 0,
+        "guest_data_disk_delta": {
+          "read_ops": 0,
+          "read_bytes": 0,
+          "write_ops": 5,
+          "write_bytes": 49152,
+          "io_ms": 5,
+          "weighted_io_ms": 6,
+          "flush_ops": 4,
+          "flush_ms": 0
+        },
+        "pressure_delta_us": {
+          "cgroup": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 464451,
+              "full": 458628
+            }
+          },
+          "guest": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 1821,
+              "full": 1524
+            },
+            "cpu": {
+              "some": 658358,
+              "full": 0
+            }
+          }
+        },
+        "cpu_delta": {
+          "usage_usec": 15063730,
+          "user_usec": 5761471,
+          "system_usec": 9302259,
+          "core_sched.force_idle_usec": 0,
+          "nr_periods": 239,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "guest_data_disk_iops": 0.20900156249919247,
+        "guest_data_disk_mib_s": 0.0019593896484299293
+      },
+      "owner_loaded": {
+        "samples": 238,
+        "seconds": 23.938619161,
+        "selection_clock": "wall_ns",
+        "rss_peak_bytes": 17190912,
+        "cgroup_current_peak_bytes": 9584640,
+        "cgroup_stat_peaks_bytes": {
+          "anon": 2871296,
+          "file": 4296704,
+          "kernel": 626688,
+          "sock": 2072576,
+          "file_dirty": 0,
+          "file_writeback": 0
+        },
+        "cgroup_oom_kills": 0,
+        "guest_data_disk_delta": {
+          "read_ops": 0,
+          "read_bytes": 0,
+          "write_ops": 2,
+          "write_bytes": 12288,
+          "io_ms": 0,
+          "weighted_io_ms": 1,
+          "flush_ops": 2,
+          "flush_ms": 0
+        },
+        "pressure_delta_us": {
+          "cgroup": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 0,
+              "full": 0
+            },
+            "cpu": {
+              "some": 228551,
+              "full": 215059
+            }
+          },
+          "guest": {
+            "memory": {
+              "some": 0,
+              "full": 0
+            },
+            "io": {
+              "some": 303,
+              "full": 300
+            },
+            "cpu": {
+              "some": 619299,
+              "full": 0
+            }
+          }
+        },
+        "cpu_delta": {
+          "usage_usec": 11896500,
+          "user_usec": 7480245,
+          "system_usec": 4416255,
+          "core_sched.force_idle_usec": 0,
+          "nr_periods": 240,
+          "nr_throttled": 0,
+          "throttled_usec": 0,
+          "nr_bursts": 0,
+          "burst_usec": 0
+        },
+        "guest_data_disk_iops": 0.0835470077262574,
+        "guest_data_disk_mib_s": 0.0004895332483960394
+      },
+      "gateway_store_before_after": [
+        {
+          "cache_bytes": 46560,
+          "cache_limit_bytes": 2097152,
+          "limit_bytes": 33554432,
+          "max_read_views": 16,
+          "max_result_bytes": 16777216,
+          "max_write_waiters": 16,
+          "peak_bytes": 4249592,
+          "reserved_bytes": 55288
+        },
+        {
+          "cache_bytes": 46560,
+          "cache_limit_bytes": 2097152,
+          "limit_bytes": 33554432,
+          "max_read_views": 16,
+          "max_result_bytes": 16777216,
+          "max_write_waiters": 16,
+          "peak_bytes": 4249592,
+          "reserved_bytes": 55288
+        }
+      ],
+      "gateway_device_stage_deltas": {
+        "253:16": {
+          "by_op": {
+            "read": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "failures": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            },
+            "write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "failures": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            },
+            "flush": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "failures": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "failures": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          },
+          "snapshot_window_ns": [
+            24314584958,
+            24420066042
+          ],
+          "durable_service_ratio": [
+            0.0,
+            0.0
+          ],
+          "durable_busy_ratio": [
+            0.0,
+            0.0
+          ],
+          "durable_busy_ns": 0,
+          "durable_by_class": {
+            "block": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "s3": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "nfs": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "background": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "control": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            },
+            "other": {
+              "flush": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              },
+              "durable_write": {
+                "operations": 0,
+                "service_ns": 0,
+                "wait_ns": 0
+              }
+            }
+          }
+        }
+      },
+      "client_cpu_ns_per_GET": 1523892.662176609,
+      "daemon_cgroup_cpu_ns_per_GET": {
+        "gateway": {
+          "total_ns": 3220810.3485140046,
+          "user_ns": 1231873.209322215,
+          "system_ns": 1988937.1391917896
+        },
+        "owner": {
+          "total_ns": 2543617.70365619,
+          "user_ns": 1599368.1847338036,
+          "system_ns": 944249.5189223861
+        }
+      },
+      "window_wall_ns": [
+        1795218503561161383,
+        1795218527574420397
+      ],
+      "observer_gaps": {
+        "gateway": {
+          "samples": 238,
+          "max_gap_ns": 102465133
+        },
+        "owner": {
+          "samples": 238,
+          "max_gap_ns": 102516190
+        }
+      },
+      "guest_tcp_counter_deltas": {
+        "gateway": {
+          "Tcp": {
+            "RetransSegs": 1
+          },
+          "TcpExt": {
+            "PruneCalled": 0,
+            "RcvPruned": 0,
+            "OfoPruned": 0,
+            "TCPFastRetrans": 0,
+            "TCPTimeouts": 0,
+            "TCPLossProbes": 1,
+            "TCPLossProbeRecovery": 1,
+            "TCPMemoryPressures": 0,
+            "TCPMemoryPressuresChrono": 0,
+            "TCPBacklogDrop": 0,
+            "TCPSynRetrans": 0,
+            "TCPRcvQDrop": 0
+          }
+        },
+        "owner": {
+          "Tcp": {
+            "RetransSegs": 0
+          },
+          "TcpExt": {
+            "PruneCalled": 0,
+            "RcvPruned": 0,
+            "OfoPruned": 0,
+            "TCPFastRetrans": 0,
+            "TCPTimeouts": 0,
+            "TCPLossProbes": 0,
+            "TCPLossProbeRecovery": 0,
+            "TCPMemoryPressures": 0,
+            "TCPMemoryPressuresChrono": 0,
+            "TCPBacklogDrop": 0,
+            "TCPSynRetrans": 0,
+            "TCPRcvQDrop": 0
+          }
+        }
+      },
+      "sigkill_exit_both": 137,
+      "drain_exit_both": 0,
+      "power_events_near_measurement": []
+    }
+  ],
+  "power_log_scope": "Local read-only host pmset, one-second resolution, one-second matching margin and nominal guest wall synchronization.",
+  "power_events_near_outer_window": [],
+  "tcp_counter_scope": "Gateway and owner run with host network inside their respective Linux guests. The ambient counters cover each guest namespace, including other traffic.",
+  "power_assertion": "Scoped caffeinate -i -s on AC during measured run. No permanent power settings.",
+  "post_run_cleanup": {
+    "test_images_containers_volumes_removed": true,
+    "private_fixture_credentials_and_tls_removed": true,
+    "temporary_owner_and_client_profiles_contexts_instances_and_disks_removed": true,
+    "temporary_raw_and_build_sources_removed": true,
+    "scoped_caffeinate_ended": true,
+    "gamja_original_server_restored": "Stopped",
+    "channel_events_observed": "Running"
+  }
+}

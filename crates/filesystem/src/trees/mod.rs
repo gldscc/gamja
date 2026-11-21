@@ -52,7 +52,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 return Ok(());
             }
         }
-        let mut tx = self.database.begin_write().map_err(backend)?;
+        let mut tx = self.begin_write()?;
         tx.set_durability(Durability::Immediate).map_err(backend)?;
         tx.open_table(TREE_OWNERS).map_err(backend)?;
         tx.open_table(TREE_STAGES).map_err(backend)?;

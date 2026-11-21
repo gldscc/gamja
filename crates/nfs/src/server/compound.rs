@@ -40,6 +40,18 @@ pub fn run(
                 break;
             }
         };
+        let trace = if matches!(opcode, 5 | 25 | 38) && super::request_trace::enabled() {
+            super::request_trace::current()
+        } else {
+            None
+        };
+        if let Some(trace) = &trace {
+            trace.set_operation(match opcode {
+                5 => super::Operation::Flush,
+                25 => super::Operation::Read,
+                _ => super::Operation::Write,
+            });
+        }
         let reserve = if opcode == 25 || opcode == 26 {
             config.max_io_bytes as usize + 32
         } else {
@@ -65,6 +77,7 @@ pub fn run(
                 state: &mut *state,
                 fs,
                 config,
+                trace: trace.as_deref(),
             },
         );
         let (opstatus, mut body) = match result {
@@ -101,6 +114,11 @@ pub fn run(
     }
     if status == OK && d.finish().is_err() {
         status = BADXDR;
+    }
+    if super::request_trace::enabled()
+        && let Some(trace) = super::request_trace::current()
+    {
+        trace.set_status(status);
     }
     response(status, tag, completed, &results.bytes)
 }

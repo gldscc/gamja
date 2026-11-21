@@ -1,6 +1,7 @@
 mod batch;
 mod pair;
 mod prepare;
+mod replay;
 use crate::{
     FileSystem,
     directory::{node_in, save_node},
@@ -9,7 +10,12 @@ use crate::{
 };
 use contracts::{BlobPort, NamespacePort};
 use model::PreparedReceipt;
-pub use prepare::PreparedBatch;
+pub use prepare::{PreparedBatch, PreparedGroupError};
+pub use replay::{
+    ApprovedBatch, ApprovedBlockEdit, ApprovedPayload, ApprovedView, JournalAccess,
+    JournalApproval, JournalBlockEdit, JournalEditKind, JournalGroupApproval,
+    MAX_JOURNAL_OVERWRITES, journal_edit_survives,
+};
 use std::{borrow::Cow, sync::Arc};
 
 enum WriteBlock<'a> {
@@ -81,8 +87,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             .checked_add(input.len() as u64)
             .ok_or(Error::Invalid)?;
         let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
+        let _admission = self.admit_cow()?;
         let _inode = self.locks[inode as usize % 64]
-            .lock()
+            .write()
             .map_err(|_| Error::Resource)?;
         self.finish_truncate(inode)?;
         let node = if stage {
@@ -153,7 +160,15 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 drop(_memory);
                 (Cow::Owned(numbers), Cow::Owned(hashes), plan)
             };
-        let transaction = self.database.begin_write().map_err(backend)?;
+        use model::io::{self as io_class, Class, trace};
+        let ready = (trace::joint_cow_probe_enabled()
+            && io_class::current() == Class::Nfs
+            && !stage
+            && input.len() == BLOCK_BYTES
+            && offset.is_multiple_of(BLOCK_BYTES as u64))
+        .then(trace::monotonic_ns);
+        let transaction = self.begin_write()?;
+        let writer_ns = ready.map(|_| trace::monotonic_ns());
         let receipts = plan.publish(&transaction)?;
         if receipts.len() != numbers.len() {
             return Err(corrupt("atomic writer returned an incomplete block plan"));
@@ -184,7 +199,29 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         node.attrs.size = node.attrs.size.max(end);
         node.touch(true)?;
         save_node(&transaction, &node)?;
-        transaction.commit().map_err(uncertain)?;
+        let budget = ready.and_then(|_| transaction.native_commit_budget().ok());
+        let commit_ns = ready.map(|_| trace::monotonic_ns());
+        let result = transaction.commit();
+        if let (Some(ready), Some(writer), Some(commit), Some((cost, limit))) =
+            (ready, writer_ns, commit_ns, budget)
+        {
+            let done = trace::monotonic_ns();
+            let trace_id = if trace::enabled() {
+                trace::current().map_or(0, |trace| trace.id())
+            } else {
+                0
+            };
+            eprintln!(
+                "nfs_cow_probe pid={} ready_ns={ready} writer_ns={writer} commit_ns={commit} done_ns={done} operations={} bytes={} max_operations={} max_bytes={} ok={} trace_id={trace_id}",
+                std::process::id(),
+                cost.operations,
+                cost.bytes,
+                limit.operations,
+                limit.bytes,
+                u8::from(result.is_ok())
+            );
+        }
+        result.map_err(uncertain)?;
         Ok(input.len())
     }
 }

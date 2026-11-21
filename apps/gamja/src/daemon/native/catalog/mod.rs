@@ -16,13 +16,19 @@ use std::{
     sync::{Arc, Mutex, RwLock},
 };
 const MAX_ACTIVE: usize = 128;
-pub(super) const INODE_BITS: u32 = 40;
-pub(super) const INODE_MAX: u64 = (1 << INODE_BITS) - 1;
+const INODE_MAX: u64 = nfs::filesystem::routing::LOCAL_INODE_MAX;
 struct AdmittedRoute {
     // Release service ownership before reopening admission on an unconsumed route.
     route: Option<Arc<dyn ObjectService>>,
     lease: admission::Lease,
+    explicit_range: bool,
 }
+
+pub(super) struct SlotLease {
+    pub(super) dataset: DatasetId,
+    _lease: admission::Lease,
+}
+
 pub(super) struct Catalog {
     pool: Arc<pool::Pool>,
     records: Arc<dyn StateStore>,
@@ -38,6 +44,22 @@ pub(super) struct Catalog {
     shares_enabled: bool,
 }
 impl Catalog {
+    pub(super) fn validate_root_dataset(pool: &pool::Pool, dataset: DatasetId) -> Result<()> {
+        if let Some(control) = pool.protocol_records("containers")?.load("control")? {
+            Self::check_root_dataset(decode::<Control>(&control)?.root_dataset, dataset.0)?;
+        }
+        Ok(())
+    }
+
+    fn check_root_dataset(root: Option<u64>, wanted: u64) -> Result<()> {
+        if root.is_some_and(|id| id != wanted) {
+            return Err(Error::InvalidArgument(
+                "NFS root dataset cannot change after catalog initialization",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn open(
         pool: Arc<pool::Pool>,
         settings: &super::Settings,
@@ -58,11 +80,7 @@ impl Catalog {
         }
         let mut control: Control = decode(&records.load("control")?.ok_or(Error::NotFound)?)?;
         if let Some(nfs) = &settings.nfs {
-            if control.root_dataset.is_some_and(|id| id != nfs.dataset) {
-                return Err(Error::InvalidArgument(
-                    "NFS root dataset cannot change after catalog initialization",
-                ));
-            }
+            Self::check_root_dataset(control.root_dataset, nfs.dataset)?;
             if control.root_dataset.is_none() {
                 control.root_dataset = Some(nfs.dataset);
                 records.save("control", &encode(&control)?)?;
@@ -272,13 +290,226 @@ impl Catalog {
             .map(|entry| Some(entry.objects.clone()))
             .ok_or_else(|| Error::Corruption("active share filesystem route missing".into()))
     }
+    pub(super) fn install_object_ranges(
+        &self,
+        ranges: BTreeMap<DatasetId, Arc<node::RangeObjects>>,
+    ) {
+        self.active.write().unwrap().object_ranges = ranges
+            .into_iter()
+            .map(|(id, service)| (id, Some(service)))
+            .collect();
+    }
+
+    pub(super) fn enroll_object_bucket(
+        &self,
+        enrollment: &super::config::object_routing::gateway::enrollment::Enrollment,
+        service: Option<Arc<node::RangeObjects>>,
+    ) -> Result<()> {
+        let _mutation = self.mutation.lock().unwrap();
+        let dataset = enrollment.dataset();
+        let name = &enrollment.bucket;
+        lifecycle::validate(&contracts::containers::Create {
+            kind: Kind::Bucket,
+            name: name.clone(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+        })?;
+        let primary = key(Kind::Bucket, name);
+        let encoded = enrollment.encode()?;
+        if let Some(existing) = self.records.load(&enrollment.key())? {
+            let active = self.active.read().unwrap();
+            if existing.as_ref() == encoded
+                && active
+                    .get(Kind::Bucket, name)
+                    .is_some_and(|bucket| bucket.dataset == dataset.0)
+            {
+                return Ok(());
+            }
+            return Err(Error::Conflict(
+                "object enrollment already belongs to a different or retired bucket".into(),
+            ));
+        }
+        let service = service.ok_or_else(|| {
+            Error::Conflict("object enrollment must use an unassigned dataset".into())
+        })?;
+        if self
+            .records
+            .list(
+                super::config::object_routing::gateway::enrollment::PREFIX,
+                None,
+                MAX_ACTIVE,
+            )?
+            .keys
+            .len()
+            >= MAX_ACTIVE
+        {
+            return Err(Error::ResourceExhausted(
+                "durable object enrollment limit reached".into(),
+            ));
+        }
+        if !self.buckets_enabled
+            || self.records.load(&primary)?.is_some()
+            || self.pool.contains_filesystem(dataset)?
+        {
+            return Err(Error::Conflict(
+                "object enrollment bucket or dataset is already reserved".into(),
+            ));
+        }
+        let container = Container {
+            kind: Kind::Bucket,
+            name: name.clone(),
+            id: name.clone(),
+            dataset: dataset.0,
+            revision: 1,
+            slot: 0,
+            read_only: false,
+        };
+        {
+            let active = self.active.read().unwrap();
+            active.validate_insert(&container)?;
+            if active.count(Kind::Bucket) >= MAX_ACTIVE
+                || active.datasets.contains_key(&dataset.0)
+                || active.object_ranges.contains_key(&dataset)
+            {
+                return Err(Error::Conflict(
+                    "object enrollment dataset or catalog capacity is unavailable".into(),
+                ));
+            }
+        }
+        if !self
+            .objects
+            .list_objects(dataset, "", None, 1)?
+            .objects
+            .is_empty()
+        {
+            return Err(Error::Conflict(
+                "gateway dataset contains local objects".into(),
+            ));
+        }
+        let control = self.records.load("control")?.ok_or(Error::NotFound)?;
+        let mut next: Control = decode(&control)?;
+        next.epoch = next
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceExhausted("catalog revisions exhausted".into()))?;
+        self.records.apply(&[
+            StateMutation {
+                key: enrollment.key(),
+                condition: StateCondition::Missing,
+                value: Some(encoded),
+            },
+            StateMutation {
+                key: primary.clone(),
+                condition: StateCondition::Missing,
+                value: Some(encode(&Record {
+                    container: container.clone(),
+                    phase: "active".into(),
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o755,
+                })?),
+            },
+            StateMutation {
+                key: format!("active/{primary}"),
+                condition: StateCondition::Missing,
+                value: Some(primary.into_bytes()),
+            },
+            StateMutation {
+                key: "control".into(),
+                condition: StateCondition::Revision(model::ChunkId::from_bytes(&control)),
+                value: Some(encode(&next)?),
+            },
+        ])?;
+        let mut active = self.active.write().unwrap();
+        active.insert(container, None)?;
+        active.object_ranges.insert(dataset, Some(service));
+        self.epoch
+            .store(next.epoch, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+    pub(super) fn publish_object_range(
+        &self,
+        dataset: DatasetId,
+        next: Arc<node::RangeObjects>,
+        persist: impl FnOnce() -> Result<bool>,
+    ) -> Result<()> {
+        let _mutation = self.mutation.lock().unwrap();
+        {
+            let active = self.active.read().unwrap();
+            self.explicit_object_range(&active, dataset)?
+                .ok_or(Error::NotFound)?;
+        }
+        let route = match persist() {
+            Ok(true) => Some(next),
+            Ok(false) => return Ok(()),
+            Err(error) => {
+                if matches!(error, Error::OutcomeUnknown(_)) || self.pool.raw_store().is_fenced() {
+                    self.active
+                        .write()
+                        .unwrap()
+                        .object_ranges
+                        .insert(dataset, None);
+                }
+                return Err(error);
+            }
+        };
+        self.active
+            .write()
+            .unwrap()
+            .object_ranges
+            .insert(dataset, route);
+        Ok(())
+    }
+    pub(super) fn object_range_snapshot(
+        &self,
+        dataset: DatasetId,
+    ) -> Result<Arc<node::RangeObjects>> {
+        let active = self.active.read().unwrap();
+        self.explicit_object_range(&active, dataset)?
+            .cloned()
+            .ok_or(Error::NotFound)
+    }
+    fn explicit_object_range<'a>(
+        &self,
+        active: &'a Active,
+        dataset: DatasetId,
+    ) -> Result<Option<&'a Arc<node::RangeObjects>>> {
+        // The legacy shared export continues through the caller's shared adapter.
+        if self.legacy == Some(dataset.0) {
+            return Ok(None);
+        }
+        active
+            .object_ranges
+            .get(&dataset)
+            .map(|route| {
+                route.as_ref().ok_or_else(|| {
+                    Error::OutcomeUnknown(
+                        "object range publication requires gateway restart".into(),
+                    )
+                })
+            })
+            .transpose()
+    }
     fn enter_route(&self, dataset: DatasetId) -> Result<AdmittedRoute> {
         let lease = self.gates[dataset.0 as usize % 64].enter()?;
         let active = self.active.read().unwrap();
         let entry = active.datasets.get(&dataset.0).ok_or(Error::NotFound)?;
+        let (route, explicit_range) = match &entry.route {
+            Some(route) => (Some(route.clone()), false),
+            None => {
+                let route = self.explicit_object_range(&active, dataset)?;
+                (
+                    route.cloned().map(|route| route as Arc<dyn ObjectService>),
+                    route.is_some(),
+                )
+            }
+        };
         Ok(AdmittedRoute {
             lease,
-            route: entry.route.clone(),
+            route,
+            explicit_range,
         })
     }
     pub fn container(&self, kind: Kind, name: &str) -> Result<Arc<Container>> {
@@ -305,6 +536,35 @@ impl Catalog {
             .cloned()
             .ok_or(Error::NotFound)
     }
+
+    pub(super) fn slot_for_dataset(&self, slot: u32, dataset: DatasetId) -> Result<Arc<Container>> {
+        let current = self.slot(slot)?;
+        if current.dataset != dataset.0 {
+            return Err(Error::NotFound);
+        }
+        Ok(current)
+    }
+
+    /// A slot identifies its admission gate before acquisition. Verify the binding under that gate.
+    pub(super) fn enter_slot(&self, slot: u32) -> Result<(Arc<Container>, SlotLease)> {
+        let dataset = self
+            .active
+            .read()
+            .unwrap()
+            .slot(slot)
+            .map(|container| DatasetId(container.dataset))
+            .ok_or(Error::NotFound)?;
+        let lease = self.gates[dataset.0 as usize % 64].enter()?;
+        let container = self.slot_for_dataset(slot, dataset)?;
+        Ok((
+            container,
+            SlotLease {
+                dataset,
+                _lease: lease,
+            },
+        ))
+    }
+
     pub fn retire_step(&self) -> Result<()> {
         let page = self.records.list("retire/", None, 1)?;
         let Some(key) = page.keys.first() else {

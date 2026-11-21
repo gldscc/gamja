@@ -167,30 +167,33 @@ fn paired_blocks_publish_one_root_two_changes_and_survive_reopen_and_gc() {
 #[test]
 fn four_block_root_failures_fence_and_reopen_all_blocks_together() {
     use volume::device::{FaultAction, FaultInjection};
-    fn fixture(path: &std::path::Path) -> (Pool, std::sync::Arc<pool::Files>, u64) {
+    fn fixture(path: &std::path::Path) -> (Pool, std::sync::Arc<pool::Files>, [u64; 2]) {
         let pool = Pool::create_image(path, 256 * 1024 * 1024, volume::Limits::default()).unwrap();
         let fs = pool.filesystem(DatasetId(7), true).unwrap();
-        let inode = fs
-            .create_node(1, "fault-pair", Kind::File, &SetAttributes::default(), None)
-            .unwrap();
-        fs.write(inode, 0, &vec![7; 4 * BLOCK]).unwrap();
+        let inodes = ["first", "second"].map(|name| {
+            let inode = fs
+                .create_node(1, name, Kind::File, &SetAttributes::default(), None)
+                .unwrap();
+            fs.write(inode, 0, &vec![7; 2 * BLOCK]).unwrap();
+            inode
+        });
         {
             let store = pool.raw_store();
             let mut tx = store.begin_write().unwrap();
             tx.inject_fault(None).unwrap();
             tx.abort().unwrap();
         }
-        (pool, fs, inode)
+        (pool, fs, inodes)
     }
     let dir = tempfile::tempdir().unwrap();
-    let (pool, fs, inode) = fixture(&dir.path().join("measure.img"));
+    let (pool, fs, inodes) = fixture(&dir.path().join("measure.img"));
     let buffers: Vec<_> = (8..12).map(|b| vec![b; BLOCK]).collect();
     let writes: Vec<_> = buffers
         .iter()
         .enumerate()
-        .map(|(i, b)| ((i * BLOCK) as u64, b.as_slice()))
+        .map(|(i, b)| (inodes[i / 2], ((i % 2) * BLOCK) as u64, b.as_slice()))
         .collect();
-    let prepared = fs.prepare_batch(inode, &writes).unwrap().unwrap();
+    let prepared = fs.prepare_write_group(&writes).unwrap().unwrap();
     fs.publish_prepared(prepared).unwrap();
     drop(fs);
     pool.drain(std::time::Duration::from_secs(1)).unwrap();
@@ -200,14 +203,16 @@ fn four_block_root_failures_fence_and_reopen_all_blocks_together() {
         .unwrap()
         - 7;
     drop(pool);
-    for (event, action) in [
-        (events - 6, FaultAction::FailBefore),
-        (events - 5, FaultAction::FailAfter),
-        (events, FaultAction::FailAfter),
+    for (event, action, witness_started) in [
+        (events - 5, FaultAction::FailBefore, false),
+        (events - 4, FaultAction::FailAfter, false),
+        (events - 3, FaultAction::FailAfter, true),
+        (events, FaultAction::FailAfter, true),
     ] {
         let path = dir.path().join(format!("fault-{event}.img"));
-        let (pool, fs, inode) = fixture(&path);
-        let before = fs.getattr(inode).unwrap();
+        let (pool, fs, reopened_inodes) = fixture(&path);
+        assert_eq!(reopened_inodes, inodes);
+        let before = inodes.map(|inode| fs.getattr(inode).unwrap());
         {
             let store = pool.raw_store();
             let mut tx = store.begin_write().unwrap();
@@ -215,10 +220,10 @@ fn four_block_root_failures_fence_and_reopen_all_blocks_together() {
                 .unwrap();
             tx.abort().unwrap();
         }
-        let prepared = fs.prepare_batch(inode, &writes).unwrap().unwrap();
+        let prepared = fs.prepare_write_group(&writes).unwrap().unwrap();
         let result = fs.publish_prepared(prepared);
         assert!(result.is_err());
-        if event != events - 6 {
+        if witness_started {
             assert!(matches!(
                 result,
                 Err(filesystem::model::Error::Storage(Error::OutcomeUnknown(_)))
@@ -229,7 +234,13 @@ fn four_block_root_failures_fence_and_reopen_all_blocks_together() {
         drop(pool);
         let pool = Pool::open(&[path], volume::Limits::default()).unwrap();
         let fs = pool.filesystem(DatasetId(7), false).unwrap();
-        let bytes = read(&fs, inode);
+        let bytes: Vec<_> = inodes
+            .into_iter()
+            .flat_map(|inode| read(&fs, inode))
+            .collect();
+        if !witness_started {
+            assert_eq!(bytes, vec![7; 4 * BLOCK]);
+        }
         let mut new = vec![8; BLOCK];
         new.extend(vec![9; BLOCK]);
         new.extend(vec![10; BLOCK]);
@@ -238,10 +249,12 @@ fn four_block_root_failures_fence_and_reopen_all_blocks_together() {
             bytes == vec![7; 4 * BLOCK] || bytes == new,
             "never expose only one block"
         );
-        assert_eq!(
-            fs.getattr(inode).unwrap().change,
-            before.change + if bytes == new { 4 } else { 0 }
-        );
+        for (inode, previous) in inodes.into_iter().zip(before) {
+            assert_eq!(
+                fs.getattr(inode).unwrap().change,
+                previous.change + if bytes == new { 2 } else { 0 }
+            );
+        }
     }
 }
 
@@ -323,6 +336,66 @@ fn four_novel_four_chunk_blocks_fit_existing_limits_and_survive_gc_reopen() {
         read(&pool.filesystem(DatasetId(77), false).unwrap(), inode),
         expected
     );
+}
+
+#[test]
+fn prepared_write_group_checks_each_inode_and_shares_one_durable_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("write-group.img");
+    let limits = volume::Limits::default();
+    let pool = Pool::create_image(&path, 256 << 20, limits.clone()).unwrap();
+    let fs = pool.filesystem(DatasetId(7), true).unwrap();
+    let inodes = ["first", "second"].map(|name| {
+        fs.create_node(1, name, Kind::File, &SetAttributes::default(), None)
+            .unwrap()
+    });
+    let initial = [vec![1; BLOCK], vec![2; BLOCK]];
+    let update = [vec![3; BLOCK], vec![4; BLOCK]];
+    let writes = [
+        (inodes[1], 0, update[1].as_slice()),
+        (inodes[0], 0, update[0].as_slice()),
+    ];
+    let store = pool.raw_store();
+    let before = store.telemetry().commit.io.flush_calls;
+    for (inode, bytes) in inodes.iter().zip(&initial) {
+        fs.write(*inode, 0, bytes).unwrap();
+    }
+    let separate = store.telemetry().commit.io.flush_calls - before;
+    let prepared = fs.prepare_write_group(&writes).unwrap().unwrap();
+    let before_denial = store.generation().unwrap();
+    let refused = fs.publish_prepared_group_checked(prepared, |inode, _| {
+        if inode == inodes[0] {
+            Err(filesystem::model::Error::Permission)
+        } else {
+            Ok(())
+        }
+    });
+    assert!(
+        matches!(refused, Err(filesystem::PreparedGroupError::Rejected {
+        inode, error: filesystem::model::Error::Permission
+    }) if inode == inodes[0])
+    );
+    assert_eq!(store.generation().unwrap(), before_denial);
+    assert_eq!(inodes.map(|inode| read(&fs, inode)), initial);
+
+    let prepared = fs.prepare_write_group(&writes).unwrap().unwrap();
+    fs.rename(1, "first", 1, "renamed").unwrap();
+    let before = store.telemetry().commit.io.flush_calls;
+    let generation = store.generation().unwrap();
+    assert_eq!(fs.publish_prepared(prepared).unwrap(), vec![BLOCK; 2]);
+    assert_eq!(store.generation().unwrap(), generation + 1);
+    let grouped = store.telemetry().commit.io.flush_calls - before;
+    assert_eq!((separate, grouped), (6, 3));
+    assert_eq!(fs.lookup(1, "renamed").unwrap(), inodes[0]);
+    assert_eq!(inodes.map(|inode| read(&fs, inode)), update);
+    drop(fs);
+    drop(store);
+    pool.drain(std::time::Duration::from_secs(1)).unwrap();
+    pool::gc::collect(&pool, pool::gc::Options::default()).unwrap();
+    drop(pool);
+    let pool = Pool::open(&[path], limits).unwrap();
+    let fs = pool.filesystem(DatasetId(7), false).unwrap();
+    assert_eq!(inodes.map(|inode| read(&fs, inode)), update);
 }
 
 #[test]

@@ -69,7 +69,7 @@ fn small_point_results_do_not_reserve_the_maximum_value_size() {
 }
 
 #[test]
-fn commits_one_root_and_old_snapshots_do_not_hold_writer_mutex() {
+fn commits_one_root_and_snapshot_admission_does_not_wait_for_writer() {
     let dir = tempfile::tempdir().unwrap();
     let store = create(&dir.path().join("image"), Limits::default());
     store
@@ -85,11 +85,26 @@ fn commits_one_root_and_old_snapshots_do_not_hold_writer_mutex() {
     tx.put(b"other", b"after").unwrap();
     assert_eq!(old.get(b"key").unwrap().unwrap().as_slice(), b"old");
     assert_eq!(tx.get(b"key").unwrap().unwrap().as_slice(), b"new");
+
+    let (send, receive) = mpsc::channel();
+    let reader = store.clone();
+    let worker = thread::spawn(move || send.send(reader.snapshot()).unwrap());
+    let read_during_write = receive.recv_timeout(Duration::from_secs(2));
     assert_eq!(tx.commit().unwrap(), generation + 1);
+    worker.join().unwrap();
+    let during = read_during_write
+        .expect("snapshot blocked on writer")
+        .unwrap();
+    assert_eq!(during.generation(), generation);
+    assert_eq!(during.get(b"key").unwrap().unwrap().as_slice(), b"old");
+    assert_eq!(during.get(b"other").unwrap().unwrap().as_slice(), b"before");
     assert_eq!(bytes(&store, b"key").unwrap(), b"new");
     assert_eq!(bytes(&store, b"other").unwrap(), b"after");
     assert_eq!(old.get(b"key").unwrap().unwrap().as_slice(), b"old");
     assert_eq!(old.get(b"other").unwrap().unwrap().as_slice(), b"before");
+    let checkpoint = store.checkpoint().unwrap();
+    assert_eq!(store.snapshot().unwrap().generation(), checkpoint);
+    assert_eq!(during.generation(), generation);
 }
 
 #[test]
@@ -242,11 +257,15 @@ fn forward_reverse_scans_and_export_are_paged_and_budgeted() {
     store
         .transaction(|tx| {
             for index in 0..150u16 {
-                tx.put(&index.to_be_bytes(), &[index as u8; 1000])?;
+                let value = [index as u8; 1000];
+                let length = if index % 2 == 0 { 16 } else { value.len() };
+                tx.put(&index.to_be_bytes(), &value[..length])?;
             }
             Ok(())
         })
         .unwrap();
+    let available = store.limits().memory_bytes - store.budget_stats().used_bytes;
+    let _pressure = store.reserve_memory(available - 800 * 1024).unwrap();
     let mut seen = Vec::new();
     let mut cursor = None;
     loop {
@@ -272,11 +291,15 @@ fn forward_reverse_scans_and_export_are_paged_and_budgeted() {
         vec![79, 78, 77, 76, 75]
     );
     drop(page);
-    let mut export = store.export(None).unwrap();
+    let snapshot = store.snapshot().unwrap();
+    let before_cursor = store.budget_stats().used_bytes;
+    let mut export = snapshot.export(None).unwrap();
+    assert!(store.budget_stats().used_bytes - before_cursor <= 512 * 1024);
     let mut count = 0;
     while let Some(row) = export.next_row().unwrap() {
         assert_eq!(row.key(), &(count as u16).to_be_bytes());
-        assert_eq!(row.value().len(), 1000);
+        let length = if count % 2 == 0 { 16 } else { 1000 };
+        assert_eq!(row.value(), &[count as u8; 1000][..length]);
         count += 1;
     }
     assert_eq!(count, 150);
@@ -350,13 +373,14 @@ fn ambiguous_commit_fences_new_operations_but_old_snapshot_remains_valid() {
     tx.put(b"a", b"new").unwrap();
     tx.put(b"b", b"new").unwrap();
     tx.inject_fault(Some(FaultInjection {
-        event: 3, // One deferred COW page, then data flush, then root-slot publication.
+        event: 4, // Deferred COW page, candidate root, combined flush, then witness A.
         action: FaultAction::FailAfter,
     }))
     .unwrap();
     assert!(matches!(tx.commit(), Err(Error::OutcomeUnknown(_))));
     assert!(store.is_fenced());
     assert!(matches!(store.begin_write(), Err(Error::OutcomeUnknown(_))));
+    assert!(matches!(store.snapshot(), Err(Error::OutcomeUnknown(_))));
     assert_eq!(snapshot.get(b"a").unwrap().unwrap().as_slice(), b"old");
     drop(snapshot);
     drop(store);

@@ -1,0 +1,6 @@
+# Portable profile for ordinary CSI filesystem volumes. Apply the same profile to initializers.
+storage:
+  volumeMode: Filesystem
+  accessMode: ReadWriteOnce
+  capacity: 20Gi
+  imageCapacityBytes: 17179869184

@@ -32,7 +32,7 @@ root 슬롯을 퇴역시키고 직접 reader까지 종료한 뒤 free inventory�
 
 S3 SigV4·주요 object/multipart/checksum API, NFSv4.0 stateful 프로토콜·lease/grace·locks/replay, OIDC→권한 매핑→STS S3 자격 증명을 구현했다. 로컬 admin은 복구용 하나이며 NFS 신원은 별도다. native multipart/NFS/identity의 영속 상태는 같은 raw Pool에 둔다.
 
-실제 Linux Docker 이미지의 HTTPS S3·JWT/STS·admin 로그인과 Linux 커널 NFSv4.0 파일 I/O·root squash·종료/재시작·drain을 검증했다. 실행에서 드러난 Content-Encoding 보존, keep-alive 종료 지연, NFS 머신 clientid/UID 소유권 문제도 수정했다. [실행 보고서](../deploy/verification/2026-11-14-compose.md)를 따른다. 전체 S3 API·IAM 호환성, NFSv4.1·RPCSEC_GSS·kernel client 다종 검증은 남아 있다.
+실제 Linux Docker 이미지의 HTTPS S3·JWT/STS·admin 로그인과 Linux 커널 NFSv4.0 파일 I/O·root squash·종료/재시작·drain을 검증했다. 실행에서 드러난 Content-Encoding 보존, keep-alive 종료 지연, NFS 머신 clientid/UID 소유권 문제도 수정했다. [실행 보고서](../dev/verification/2026-11-14-compose.md)를 따른다. 전체 S3 API·IAM 호환성, NFSv4.1·RPCSEC_GSS·kernel client 다종 검증은 남아 있다.
 
 ## M5. drain·계획적 교체 — 로컬 통합 구현
 
@@ -42,7 +42,7 @@ S3 SigV4·주요 object/multipart/checksum API, NFSv4.0 stateful 프로토콜·l
 
 ## M6. 메모리·IOPS·p99 — 로컬 프로필 검증·규모 검증 남음
 
-Linux VM의 S3/NFS 부하와 root 발행 축소, 조회 페이지의 borrowed decode를 검증했다. 별도 동일 코퍼스에서 NFS64 KiB READ 동시16의 p99는26.01→21.10 ms였다. 모든 p99가 개선된 것은 아니며 durable write 회귀도 보존한다. 최종 S3/OCI 프로필은64 MiB 동시2 업로드·전체 GET·관리자 로그인 후60초 idle RSS20.50 MB였지만 cgroup 사용량194.82 MB 중182.16 MB는 file cache였다. [부하 결과](../deploy/verification/2026-11-14-load.md), [조회 비교](../deploy/verification/2026-11-14-point-lookup.md), [OCI 결과](../deploy/verification/2026-11-14-registry.md)를 따른다. 요청 메모리 예약량을 RSS·노드 전체 메모리 보증으로 바꾸지 않는다.
+Linux VM의 S3/NFS 부하와 root 발행 축소, 조회 페이지의 borrowed decode를 검증했다. 별도 동일 코퍼스에서 NFS64 KiB READ 동시16의 p99는26.01→21.10 ms였다. 모든 p99가 개선된 것은 아니며 durable write 회귀도 보존한다. 최종 S3/OCI 프로필은64 MiB 동시2 업로드·전체 GET·관리자 로그인 후60초 idle RSS20.50 MB였지만 cgroup 사용량194.82 MB 중182.16 MB는 file cache였다. [부하 결과](../dev/verification/2026-11-14-load.md), [조회 비교](../dev/verification/2026-11-14-point-lookup.md), [OCI 결과](../dev/verification/2026-11-14-registry.md)를 따른다. 요청 메모리 예약량을 RSS·노드 전체 메모리 보증으로 바꾸지 않는다.
 
 전체 index·전역 filter·device segment 목록을 RAM에 전부 보관하지 않는 구조, 명시적 예약·bounded 작업/캐시/세션은 구현했다. macOS 빈 이미지·전체 daemon의 release 반복 측정은 RSS 25.58–25.78 MiB, Darwin physical footprint 약 21.58 MiB로 이 조건의 idle 목표 아래였다. 다른 실행의 늦은 RSS 6.8 MiB는 재현되지 않아 기준으로 일반화하지 않는다. debug 시작 표본은 34,352 KiB였다. 그러나 대용량·고부하·Linux의 전체 RSS 30 MB 상한을 증명한 것은 아니다. ps RSS는 압축 메모리·cgroup·peak 전체를 뜻하지 않는다.
 
@@ -54,11 +54,11 @@ Linux VM의 S3/NFS 부하와 root 발행 축소, 조회 페이지의 borrowed de
 
 ## M8. 현재 기준에서 추가 10배 — 일부 구현, 단계별 검증
 
-최근 기준은 [2026-11-16 처리량 검증](../deploy/verification/2026-11-16-throughput.md)의 after다. S3 동시32 GET의 기존10.26배 개선을 다음 목표에 다시 포함하지 않는다. [추가10배 설계](design/throughput-10x.md)와 [수치 모델](design/throughput-10x-model.json)을 따른다.
+최근 기준은 [2026-11-16 처리량 검증](../dev/verification/2026-11-16-throughput.md)의 after다. S3 동시32 GET의 기존10.26배 개선을 다음 목표에 다시 포함하지 않는다. [추가10배 설계](design/throughput-10x.md)와 [수치 모델](design/throughput-10x-model.json)을 따른다.
 
 우선 hardware·TLS·client·codec ceiling과 비용을 분리 계측한다. 다음으로 기존 예산의 prepare/publish pipeline, verified-frame 전달, checksum/spool job 융합, 같은 Store의 ready publication을 각각 검증한다. durable log·exact delta index·지연 checkpoint는 새v3 형식과 failure proof·migration·장기 backlog/WAF gate를 통과한 뒤 채택한다. worker·buffer·active 한도 상향이나 조기 ACK를 성능 개선으로 취급하지 않는다.
 
-v2 준비·게시 경계와 native verified-frame 경로를 구현해 [상한 및 전후 검증](../deploy/verification/2026-11-16-pipeline.md)을 진행했다. FS Snapshot pin·권한 race·same-generation refresh 생략·clone/terminal/read-view1 fallback을 검증한다. NFS는 아직 동기 dispatcher이므로 G2 전체 overlap이 완료된 것은 아니다. v3 journal/delta/checkpoint와 TLS 교체는 미구현이다.
+v2 준비·게시 경계와 native verified-frame 경로를 구현해 [상한 및 전후 검증](../dev/verification/2026-11-16-pipeline.md)을 진행했다. FS Snapshot pin·권한 race·same-generation refresh 생략·clone/terminal/read-view1 fallback을 검증한다. NFS는 아직 동기 dispatcher이므로 G2 전체 overlap이 완료된 것은 아니다. v3 journal/delta/checkpoint와 TLS 교체는 미구현이다.
 
 현재 NFS 단일TCP p99 회귀와 Registry 동시32 PUT tail은 남아 있다. 추가10배의 모든 경로 달성을 검증한 것은 아니다. 위 설계는 실구현·실측 성능과 구분한다.
 
@@ -66,11 +66,11 @@ v2 준비·게시 경계와 native verified-frame 경로를 구현해 [상한 �
 
 [불변 Manifest 설계](design/shared-manifest.md)를 따른다. 우선순위는 locator DB 교체보다 독립적인 Manifest identity와 공유다. 현재 clone의 metadata 재생성을 없애고, 다음 단계에서 실제 읽기·snapshot pin에 묶인 검증 proof로 같은 Manifest/Locator 재순회를 없앤다. 두 단계를 혼동해 공유만으로 O(1) 검증이 구현됐다고 표시하지 않는다.
 
-G1은 large clone의 독립 header·16-byte canonical 참조, 작은 direct clone 유지, 단일 멤버 v1 이미지의 원본 보존 변환, 정확한 shared-body GC와 읽기/cleanup을 구현했다. 원본 제거·clone의 clone·마지막 참조·손상·commit fault/reopen과 명시적 migration을 검증했다. [동일 조건 부하와 격리 진단](../deploy/verification/2026-11-17-shared-manifest.md)에서는 키 배치·트랜잭션 내부 재조회 작업을 줄였어도 전체 처리량 개선을 입증하지 못했고 C32 tail 회귀가 남았다. 원자료와 feature branch를 보존하고 main 기준은 유지한다. G2 proof와 locator/증분 GC는 구현하지 않았다. 원본 GC 후 단일 alias의 추가104B 비용과 작은 값 threshold의 범위를 설계 문서에 구분한다.
+G1은 large clone의 독립 header·16-byte canonical 참조, 작은 direct clone 유지, 단일 멤버 v1 이미지의 원본 보존 변환, 정확한 shared-body GC와 읽기/cleanup을 구현했다. 원본 제거·clone의 clone·마지막 참조·손상·commit fault/reopen과 명시적 migration을 검증했다. [동일 조건 부하와 격리 진단](../dev/verification/2026-11-17-shared-manifest.md)에서는 키 배치·트랜잭션 내부 재조회 작업을 줄였어도 전체 처리량 개선을 입증하지 못했고 C32 tail 회귀가 남았다. 원자료와 feature branch를 보존하고 main 기준은 유지한다. G2 proof와 locator/증분 GC는 구현하지 않았다. 원본 GC 후 단일 alias의 추가104B 비용과 작은 값 threshold의 범위를 설계 문서에 구분한다.
 
 G0에서 작은 값의 header/참조 비용과 clone 절약분·기존 transaction 예산을 계산한다. G1에서 read/write/resume/cleanup/stats/roots/오프라인 exact GC를 함께 바꾸고 원본 삭제·clone의 clone·마지막 참조·손상·commit fault/reopen을 검증한다. G2에서 proof 수명·stale source·GC 이동·drain·결과 불명확을 검사한다. G3에서 명시적 Blob schema 전환·원본 보존 마이그레이션과 같은 한도의 1-MiB·동시4/16/32 전후 검증을 통과해야 제품에 채택한다. 한도 상향·조기 ACK·무결성 검사 축소는 하지 않는다.
 
-첫 공유 구현에 foreground refcount/journal이나 온라인 GC를 묶지 않는다. 정확한 disk mark에 Manifest identity를 추가해 공유 body를 한 번 trace한다. locator 산술 슬롯과 증분 GC는 snapshot/COW·세대·삭제 hole·추가 쓰기와 복구 비용을 포함한 별도 비교 후 진행한다. [2026-11-17 Registry 후보](../deploy/verification/2026-11-17-registry-put.md)는 거부·기준 복원했으며 기존 p99 회귀는 미해결이다.
+첫 공유 구현에 foreground refcount/journal이나 온라인 GC를 묶지 않는다. 정확한 disk mark에 Manifest identity를 추가해 공유 body를 한 번 trace한다. locator 산술 슬롯과 증분 GC는 snapshot/COW·세대·삭제 hole·추가 쓰기와 복구 비용을 포함한 별도 비교 후 진행한다. [2026-11-17 Registry 후보](../dev/verification/2026-11-17-registry-put.md)는 거부·기준 복원했으며 기존 p99 회귀는 미해결이다.
 
 ## M10. 멀티노드 authority·OSD 배치 — 설계 구체화·미구현
 
@@ -78,7 +78,7 @@ G0에서 작은 값의 header/참조 비용과 clone 절약분·기존 transacti
 
 구현 순서는 owner-local coarse executor → control map/join/identity → 3-replica R0 정합성 기준선 → gateway/NFS state 연결 → R1 Pack/log·exact delta/checkpoint → snapshot/backfill·membership·drain → dataset 내부 분할이다. r=3/q=2의 read fence·durable ACK와 실제 RPC/Ready/commit 통지를 모두 센다. 기존 COW에 WAL을 덧붙이는 R0는 이중 기록 비용이 있어 최종 효율 구조로 간주하지 않는다. R1의 단일 log sync는 새 형식·복구 증명을 통과해야 할 목표다.
 
-[M1 local owner](design/m1-local-owner.md)의 contracts/node executor·fused Native describe/pinned body·S3/Registry read 연결과 실제 native 조립을 구현했다. 기능·snapshot/view/admission/drop·기존 API 통합과 동일 한도의6종 C4/16/32 ABBA147456건·GC·강제 재기동 복구를 검증했다. idle RSS30MB 목표는 충족했지만 일부 p99 회귀가 남아 성능 gate는 통과하지 않았다. [실측 보고서](../deploy/verification/2026-11-17-m1.md)를 기준으로 판단한다. M1의 write는 기존 지속성·조건/ledger 경로에 위임하며 NFS는 기존 native backend를 그대로 사용한다. 원격 ShardService wire·principal/fencing·분산 state를 이미 구현했다고 표시하지 않는다.
+[M1 local owner](design/m1-local-owner.md)의 contracts/node executor·fused Native describe/pinned body·S3/Registry read 연결과 실제 native 조립을 구현했다. 기능·snapshot/view/admission/drop·기존 API 통합과 동일 한도의6종 C4/16/32 ABBA147456건·GC·강제 재기동 복구를 검증했다. idle RSS30MB 목표는 충족했지만 일부 p99 회귀가 남아 성능 gate는 통과하지 않았다. [실측 보고서](../dev/verification/2026-11-17-m1.md)를 기준으로 판단한다. M1의 write는 기존 지속성·조건/ledger 경로에 위임하며 NFS는 기존 native backend를 그대로 사용한다. 원격 ShardService wire·principal/fencing·분산 state를 이미 구현했다고 표시하지 않는다.
 
 원격화 전의 [내부 아키텍처 정리](design/internal-architecture-review.md)는 직접 routing → 반환 결과의 예약 소유권 → 기능별 typed owner port → catalog/protocol use case 이동 → NFS authority/file port → 논리 ID·결정적 apply·공통 node 예산 순서다. 각 단계를 독립 변경으로 검증하고 기존 native/reference 의미·내구성·메모리 한도를 유지한다. 이는 검토와 계획이며 전체 리팩토링을 완료한 상태가 아니다.
 

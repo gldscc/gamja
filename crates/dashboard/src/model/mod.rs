@@ -25,6 +25,25 @@ pub struct Snapshot {
     pub management: Vec<String>,
     #[serde(default)]
     pub candidates: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_states: Vec<CandidateState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unapproved_devices: Vec<String>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateState {
+    NewImagePath,
+    ActiveMember,
+    MatchingMember,
+    InactiveMember,
+    ForeignPool,
+    PendingTransfer,
+    Retired,
+    Nonblank,
+    UnverifiedDevice,
+    UnverifiedImage,
+    Unavailable,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapacityAnalysis {
@@ -147,7 +166,11 @@ impl Snapshot {
             || self.management.len() > 8
             || self.management.iter().any(|s| s.len() > 64)
             || self.candidates.len() > 32
+            || (!self.candidate_states.is_empty()
+                && self.candidate_states.len() != self.candidates.len())
             || self.candidates.iter().any(|s| s.len() > 2048)
+            || self.unapproved_devices.len() > 32
+            || self.unapproved_devices.iter().any(|s| s.len() > 255)
         {
             return Err(Error::ResourceExhausted(
                 "dashboard telemetry count bound exceeded".into(),

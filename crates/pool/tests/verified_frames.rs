@@ -56,6 +56,9 @@ fn native_protocol_scopes_and_shared_files_use_owned_frames_and_overlay_falls_ba
         other.head_object(dataset, "blob"),
         Err(model::Error::NotFound)
     ));
+    let model::ObjectReference::Blob(receipt) = object.reference else {
+        panic!("expected a native Blob receipt");
+    };
     let files = pool.filesystem(dataset, true).unwrap();
     let shared = objects::FileObjects::new(files.clone()).unwrap();
     let object = shared
@@ -77,8 +80,25 @@ fn native_protocol_scopes_and_shared_files_use_owned_frames_and_overlay_falls_ba
     assert_eq!(sink.data, data);
     assert_eq!(sink.copied, 0);
     assert!(pool.blob().frame_read_stats().chunks > before.chunks);
+    let blob = pool.blob();
+    let busy: Vec<_> = (0..4).map(|_| blob.manifest(&receipt).unwrap()).collect();
+    assert!(matches!(
+        blob.manifest(&receipt),
+        Err(model::Error::ResourceExhausted(_))
+    ));
+    let opened = shared.open_read(dataset, "shared").unwrap().unwrap();
+    drop(busy);
+    drop(blob);
+    assert!(opened.body.supports_frames());
     let inode = files.lookup(files.root(), "shared").unwrap();
     files.write(inode, 100, b"patched").unwrap();
+    let mut selected = Sink::default();
+    opened
+        .body
+        .frames(0, opened.object.size, &mut selected)
+        .unwrap();
+    assert_eq!(selected.data, data);
+    assert_eq!(selected.copied, 0);
     assert!(
         shared
             .verified_frames(&object)

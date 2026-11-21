@@ -1,0 +1,40 @@
+{
+  "fixtures": {
+    "full": {
+      "label": "task=gamja-mixed-embedded-full",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    "fresh-mixed": {
+      "label": "task=gamja-mixed-embedded-fresh-mixed",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    "failed-partition": {
+      "label": "task=gamja-mixed-embedded-full",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    "failed-fresh": {
+      "label": "task=gamja-mixed-embedded-fresh-mixed",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    }
+  },
+  "removed_exact_test_images": [
+    "gamja:native-split-owner",
+    "905a29d9bc9c",
+    "0c04d4b22432"
+  ],
+  "build_volume_removed": true,
+  "preserved_preexisting_image_references": 17,
+  "guest_free_block_trim": "/var/lib/docker: 21.5 GiB (23074402304 bytes) trimmed",
+  "client_vm_deleted": true,
+  "server_vm_restored_to_stopped": true,
+  "temporary_workspace_verified_removed_after_report": true,
+  "profiles": "PROFILE           STATUS     ARCH       CPUS    MEMORY    DISK      RUNTIME    ADDRESS\nchannel-events    Running    aarch64    2       2GiB      10GiB     docker     \ngamja             Stopped    aarch64    4       6GiB      200GiB    docker     \nowlet             Stopped    aarch64    4       6GiB      80GiB     docker"
+}

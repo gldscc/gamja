@@ -1,11 +1,8 @@
 //! Unacknowledged mutable scratch pages, addressed by a bounded run directory.
 use crate::{Address, Error, PAGE_BYTES, Result, SEGMENT_BYTES, format};
-use std::{
-    fs::File,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 pub const MAX_SCRATCH_RUNS: usize = 128;
@@ -38,7 +35,7 @@ impl Run {
 }
 pub(crate) struct ScratchDevice {
     pub id: u32,
-    pub file: Arc<File>,
+    pub file: Arc<crate::device::IoFile>,
     pub header: format::DeviceHeader,
 }
 pub(crate) struct Inner {

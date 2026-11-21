@@ -123,7 +123,18 @@ impl Pool {
 impl Buffer {
     pub fn copy(mut self, input: &[u8]) -> Bytes {
         self.data.as_mut().unwrap()[..input.len()].copy_from_slice(input);
-        self.length = input.len();
+        self.seal(input.len())
+    }
+    pub fn fill(
+        mut self,
+        length: usize,
+        fill: &mut dyn FnMut(&mut [u8]) -> Result<()>,
+    ) -> Result<Bytes> {
+        fill(&mut self.data.as_mut().unwrap()[..length])?;
+        Ok(self.seal(length))
+    }
+    fn seal(mut self, length: usize) -> Bytes {
+        self.length = length;
         Bytes::from_owner(self)
     }
 }

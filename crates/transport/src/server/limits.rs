@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use model::{Error, Result};
 use std::time::Duration;
 
@@ -8,7 +8,17 @@ pub(crate) const HEADER_BYTES: usize = 16 * 1024;
 pub(crate) const HEADER_COUNT: usize = 16;
 pub(crate) async fn body(mut body: Incoming, limit: usize, timeout: Duration) -> Result<Vec<u8>> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut bytes = Vec::with_capacity(limit.min(4096));
+    let declared = body
+        .size_hint()
+        .upper()
+        .and_then(|n| usize::try_from(n).ok());
+    if declared.is_some_and(|bytes| bytes > limit) {
+        return Err(Error::ResourceExhausted(
+            "RPC request body exceeds limit".into(),
+        ));
+    }
+    let limit = declared.unwrap_or(limit);
+    let mut bytes = Vec::with_capacity(declared.unwrap_or(limit.min(4096)));
     while let Some(frame) = tokio::time::timeout_at(deadline, body.frame())
         .await
         .map_err(|_| Error::OutcomeUnknown("RPC request body timed out".into()))?
@@ -19,6 +29,13 @@ pub(crate) async fn body(mut body: Incoming, limit: usize, timeout: Duration) ->
                 return Err(Error::ResourceExhausted(
                     "RPC request body exceeds limit".into(),
                 ));
+            }
+            let total = bytes.len() + data.len();
+            if total > bytes.capacity() {
+                let capacity = bytes.capacity().saturating_mul(2).clamp(total, limit);
+                bytes
+                    .try_reserve_exact(capacity - bytes.len())
+                    .map_err(|_| Error::ResourceExhausted("RPC body allocation failed".into()))?;
             }
             bytes.extend_from_slice(&data);
         } else {

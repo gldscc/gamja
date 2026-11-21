@@ -1,0 +1,1864 @@
+{
+  "name": "2026-11-18-nfs-cache-refill-reuse-raw.tar.gz",
+  "bytes": 32879415,
+  "sha256": "96ce31a404f84b7a4f6e5ec3649b3eff4cb22587670281ba0ca1dafedfeeda36",
+  "verified_members": 464,
+  "members": {
+    "archive-slot.py": {
+      "bytes": 2727,
+      "sha256": "a6de0a8f5617d587a99777a5140aac96157e78d1c7373e32b25a189f0b64848a"
+    },
+    "attribution-base.log": {
+      "bytes": 3444,
+      "sha256": "f352c083dbdf4d0f803cfda2929bb152a2bac203ec365d56ffb34aa62affdac8"
+    },
+    "attribution-compare.log": {
+      "bytes": 10855,
+      "sha256": "60c7f52a6f13f347562c54b3a79ed0e03d51eaab46b89f036ed6a4db2399f966"
+    },
+    "attribution-final.log": {
+      "bytes": 15729,
+      "sha256": "13b7ea09f1836b1f24fa36675c4e620c636dd24556a3157fb03c72ae777cd113"
+    },
+    "build-base.log": {
+      "bytes": 25249,
+      "sha256": "4e4dae789e50cebec7b8155dea1c44c3655f535a1fe1306d21bc9036a79d988b"
+    },
+    "build-guard.log": {
+      "bytes": 25399,
+      "sha256": "9b7ac248a24a0e88fb0915c1deb5b69a69786a3ec788691d50c6a697f384980a"
+    },
+    "build-reuse-all.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "build-reuse-trace.log": {
+      "bytes": 25264,
+      "sha256": "c44b1355fa9e67426332c8d9be11921e5adad682350f6c256939b1eb3b1c5c05"
+    },
+    "build-reuse.log": {
+      "bytes": 25505,
+      "sha256": "4c1ae172162875fa61842d79439223acab2d0a9da886d3f356fceca0a5570cf3"
+    },
+    "build-reuse.sh": {
+      "bytes": 936,
+      "sha256": "df0dbbae38180ccf2bd43e10f56f4f97d5312e4356c703e1000c49ad07010bd4"
+    },
+    "build-trace.log": {
+      "bytes": 25336,
+      "sha256": "be61038884bcfdb9c5ec431cf6fd505d06890a944ea76be32160a726b00677ca"
+    },
+    "cache.after.rs": {
+      "bytes": 11949,
+      "sha256": "949c8314fb93ad9e7579e72ed91a182e49e2c89ca209402411e5adaf9d67708e"
+    },
+    "cache.before.rs": {
+      "bytes": 10401,
+      "sha256": "125af731e3ae81bfa8bbbe9be1d70c7348242c200758381112cb72c848e10cca"
+    },
+    "cache.reuse.rs": {
+      "bytes": 13724,
+      "sha256": "0acc08373da5276d622a655a260e629813f43722ca520d1669ca05373ac2c5f6"
+    },
+    "cleanup-slot.py": {
+      "bytes": 3983,
+      "sha256": "c1b4764950be1749ac6bae0fcfae5e129150cbc17b2ba8ea902a37a3268f63c3"
+    },
+    "clippy.log": {
+      "bytes": 1762,
+      "sha256": "18d0758212f903a47f7fb27b58e3bc358c1f859d09be8562f821dbf5741be828"
+    },
+    "clock-client.jsonl": {
+      "bytes": 844714,
+      "sha256": "930209125db21d27adb5ec848522a8225e6516d871332f9d38bdf65666a86c73"
+    },
+    "clock-errors.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "clock-server.jsonl": {
+      "bytes": 846198,
+      "sha256": "e7abe797d16efbf121d631a96cba8e15db5e45cd681d7364aa42aca9b9ba6deb"
+    },
+    "clock_echo.py": {
+      "bytes": 106,
+      "sha256": "fa8437aeb7ed93fd8590318319ff5837feb154ff86b95d5465e35a82d8a0aa10"
+    },
+    "clock_for_run.py": {
+      "bytes": 1073,
+      "sha256": "8e236725dca724c9b7f774ed7e060fd36d8af52d7939893fd2d61050385447d1"
+    },
+    "cold-join.py": {
+      "bytes": 13600,
+      "sha256": "8ac3e7adf9ab92a52db7a998d9f5a345563ecd5736b34dcf2e1f0a276e7b57cb"
+    },
+    "cold-summary.json": {
+      "bytes": 21102,
+      "sha256": "5a71c6acc2129947120950f4308ef4d0e6806d77750c7dba1bcd5c8708008ce0"
+    },
+    "diagnose.log": {
+      "bytes": 1025,
+      "sha256": "abc41a8795d9ef2d1f413a163877ac557be3b17dacdc80fd2151043b962072d7"
+    },
+    "diagnose.sh": {
+      "bytes": 736,
+      "sha256": "2e54ccee281059eee30a041069e1a712284db402913ed12ae56e227c76832936"
+    },
+    "dual-clock.py": {
+      "bytes": 790,
+      "sha256": "51934a42105c435c5c9e60105dd9d0a8c4ac769c684495f9dccd1d1727403daa"
+    },
+    "env": {
+      "bytes": 2286,
+      "sha256": "901ad61c9fcdce33db0f0de6f75d85a5ac51617b717c280db223e955e6eca565"
+    },
+    "evict-fixture.py": {
+      "bytes": 722,
+      "sha256": "eac102194fb298b9c190b09ba058827ae373c2ca16adb341af61f3cef41ca9f7"
+    },
+    "final-runs.log": {
+      "bytes": 2512,
+      "sha256": "9718152602d032f83f8751d236f753bd6c1b8f3db641fc8b3e0a57a4e30e4b21"
+    },
+    "final-runs.sh": {
+      "bytes": 844,
+      "sha256": "b35f0c156eee3e6a3ae3ba0cf8016834eea562c3386362744cac08566288570b"
+    },
+    "harness/deploy/benchmarks/nfs/corpus.py": {
+      "bytes": 5004,
+      "sha256": "a44f277bd54d6cc7f76bb08ccac10fef2505374189d3829360fb06d414163293"
+    },
+    "harness/deploy/benchmarks/nfs/metrics.py": {
+      "bytes": 2274,
+      "sha256": "f25c693ec5bbe1a803bd66a6ddcde85502d060ad63cf89b04e014eb7d19312e2"
+    },
+    "harness/deploy/benchmarks/nfs/run.py": {
+      "bytes": 24327,
+      "sha256": "9c1b7b2711116a4ab585158d78d7fa7ad5b10d566ba7bcb4631cb8f5599ec597"
+    },
+    "host-proof.tsv": {
+      "bytes": 937,
+      "sha256": "a5123d5fb2f07f04446fcc739c4ba7142b28ead5475c219b05020644434207b3"
+    },
+    "host-vcpu.c": {
+      "bytes": 1635,
+      "sha256": "d53c89f40edc7ca362f7d55270baa310060770047991ab817799de1e2dcf67de"
+    },
+    "ingress.py": {
+      "bytes": 1472,
+      "sha256": "43e14911ba1d5e4d585dc6ec69d2f3aab539efccd4a1587b04aedb12e7f03b90"
+    },
+    "instrument-cold.py": {
+      "bytes": 6939,
+      "sha256": "4ed3276482b2e2ecadc52b91220274f16c16ee9a95cc7d494285e942078fdbf4"
+    },
+    "instrument-disk.py": {
+      "bytes": 1432,
+      "sha256": "16d89a94e7cc199614d04d1128e1d912a4f7fbe39bf9c391b2b3d3e5f7cf4126"
+    },
+    "instrument-final.py": {
+      "bytes": 5739,
+      "sha256": "33623d8942cde7ca9b708ae8f8262a9ebd56cd5c323e227ec5804320ea77fc8b"
+    },
+    "instrument-refill.py": {
+      "bytes": 4001,
+      "sha256": "3bf7b155ebf924e6cb7e824bbdadfa1d00fbb94d0a154cbede74e8f74fe2a767"
+    },
+    "instrument-reuse.py": {
+      "bytes": 817,
+      "sha256": "b622320cf756de5e893f6cbc8a47d3a59ae97bbf7be4c9fed71ebdeb88a33a07"
+    },
+    "instrument-wake.py": {
+      "bytes": 4162,
+      "sha256": "608096b22825f616f239aacae605901ae97eecffec42371a1f50b7830dbd6b33"
+    },
+    "io_reference.py": {
+      "bytes": 1080,
+      "sha256": "fc048c8f6f691567c30e872ab204b72ef64bd5b5ea257c4ed16ab85396d56040"
+    },
+    "join-base.log": {
+      "bytes": 8112,
+      "sha256": "66c7b1eba8b8d00c2193187f1871936fff5ce0dec19de67e0db515b15cb4b199"
+    },
+    "join-guard.log": {
+      "bytes": 8079,
+      "sha256": "4f65386df07123860d8dd8ea044e5a2b98234c5b3d5c81f1ae81a43e13ff900e"
+    },
+    "join-reuse.log": {
+      "bytes": 8053,
+      "sha256": "2d6c671ea44b76eb17e8a8c955ba2ae79f272f83fa241f244f03150a9031780f"
+    },
+    "join-spans.py": {
+      "bytes": 11196,
+      "sha256": "c90b32cad0103e31e37b452573d27d5a0cfd6f363007db63ce626717175d7253"
+    },
+    "matrix.py": {
+      "bytes": 7601,
+      "sha256": "fe536be3ab7de601ace79689799c55359398adb5b3c5eb9a5bc42858176f5fcc"
+    },
+    "nfs-slot-plain-base/activate-read-worker.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/activate-read-worker.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/client-memory.jsonl": {
+      "bytes": 496944,
+      "sha256": "0bc2f44c2bdee42671b8ffbee382e6ed9849f329800852f420879e268613e05a"
+    },
+    "nfs-slot-plain-base/client-reports.tar.gz": {
+      "bytes": 203916,
+      "sha256": "e3cb96d1142e334a89f7babc2065c0771ff4d186052381483537a0ad82264993"
+    },
+    "nfs-slot-plain-base/client-vm.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/client-vm.stdout": {
+      "bytes": 148,
+      "sha256": "b2d9491a6128e5a60cf74ee14c22428db4f63ca226a1383a2016717cba925ea9"
+    },
+    "nfs-slot-plain-base/clock-end.json": {
+      "bytes": 6383,
+      "sha256": "a7f65f496ce2d4f3bd03ede08231903700cf4673d383e4576c140b9073b7ea54"
+    },
+    "nfs-slot-plain-base/clock-start.json": {
+      "bytes": 6382,
+      "sha256": "788b6be41d815afd6781d1b74a2965d909f5637a4a20474169b1b9e0567c98bb"
+    },
+    "nfs-slot-plain-base/drain.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/drain.stdout": {
+      "bytes": 92,
+      "sha256": "8c9fd532ab8a2e9388ed456a190059b48f867bbd1692d87d985081d0c507a831"
+    },
+    "nfs-slot-plain-base/fixture-source.json": {
+      "bytes": 38,
+      "sha256": "d2324d978079f398fae0455e6ee836cf03e62e8d0891e35a3efa81605dd1e5f3"
+    },
+    "nfs-slot-plain-base/frozen-corpus-proof.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/frozen-corpus-proof.stdout": {
+      "bytes": 127,
+      "sha256": "c913dfb0a014ec64e7742a147659d7df7857df2eabb650856c9082ffe8f2a7b9"
+    },
+    "nfs-slot-plain-base/gamja.log.stderr": {
+      "bytes": 177,
+      "sha256": "d3c5c2b886c2adfdb3aa13efef60ca7eebe42cd0ee32504b98666cb57d460e3e"
+    },
+    "nfs-slot-plain-base/gamja.log.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/image.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/image.stdout": {
+      "bytes": 72,
+      "sha256": "f278772450132ef7c021643d5a1fbc10b3ed17e9cb9262eaee030cd315b8c55d"
+    },
+    "nfs-slot-plain-base/info.json": {
+      "bytes": 175,
+      "sha256": "1424be7b4d01b1116d58febaaca0a2b4c66b14a9b50ad104e8752f5f2b5c9c98"
+    },
+    "nfs-slot-plain-base/mount.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/mount.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r0-evict-owned-file.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r0-evict-owned-file.stdout": {
+      "bytes": 142,
+      "sha256": "f55d9d0ef8d720545ef868b674de24893c3324284d12ede61d376de97e275fba"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r0-io-reference-after.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r0-io-reference-after.stdout": {
+      "bytes": 659,
+      "sha256": "ba4cc53632ad2afe401a1fa4ffa7982575daf16a7f9b8b577317bbb010b73d24"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r0.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r0.stdout": {
+      "bytes": 10511,
+      "sha256": "547f93081b99c75ea5919999bd9cad6514de08b08827daaaa06975f1cb59f309"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r1-evict-owned-file.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r1-evict-owned-file.stdout": {
+      "bytes": 140,
+      "sha256": "711bfbbccdbcd11ebbecb484b425efaf865eb1de5fc4a9bdfba96c3c02672f43"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r1-io-reference-after.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r1-io-reference-after.stdout": {
+      "bytes": 660,
+      "sha256": "261440d9a0f2bccfe20f64225f3bbb388d6b5d592484564cd7a2f4a7b52ce8de"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r1.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r1.stdout": {
+      "bytes": 10549,
+      "sha256": "88623d11870a9be52cd59a87d8ce21bf33b0bb611ded50817958454bddd628bc"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r2-evict-owned-file.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r2-evict-owned-file.stdout": {
+      "bytes": 140,
+      "sha256": "01aa7d07452f9eb8eb08d4e3e452508b4203636067501572d926c0abb61f93c8"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r2-io-reference-after.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r2-io-reference-after.stdout": {
+      "bytes": 662,
+      "sha256": "f58396ef87764d40a30e0864a67658016e8a97c45f2def35e5efff53ae4f66ee"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r2.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r2.stdout": {
+      "bytes": 10548,
+      "sha256": "a9d8eb48c4c804839139316c51be258db17583265cef41730b977847b40229c9"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r3-evict-owned-file.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r3-evict-owned-file.stdout": {
+      "bytes": 140,
+      "sha256": "682badfacfb2615e65e46823e2254810e779c729418c19bf7689d5697c720001"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r3-io-reference-after.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r3-io-reference-after.stdout": {
+      "bytes": 663,
+      "sha256": "539c082a463f9e02c60606401e2859de9416f0043b6b9dfbd2d2658558c63d01"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r3.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/nfs-read-c32-r3.stdout": {
+      "bytes": 10561,
+      "sha256": "d2d8835378a7adcb20b09fbf3840f48951d939070bd06815f072dd5b4fd51003"
+    },
+    "nfs-slot-plain-base/owner-exit.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/owner-exit.stdout": {
+      "bytes": 2,
+      "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    "nfs-slot-plain-base/remove.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/remove.stdout": {
+      "bytes": 15,
+      "sha256": "c04b3f776aff4f6270aa1324e588cbb56ef3a1bbbae37238bf87f9bd38518f86"
+    },
+    "nfs-slot-plain-base/server-memory.jsonl": {
+      "bytes": 1020439,
+      "sha256": "80ee7e458b45b9fab5e4ab3c0868f48e19f79b2a4148676ab6bd525f875a9bd8"
+    },
+    "nfs-slot-plain-base/server-vm.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/server-vm.stdout": {
+      "bytes": 132,
+      "sha256": "4ddab1d72ceacc90f925575963fd81f6f73ab07931937c56fa2cea792551cad1"
+    },
+    "nfs-slot-plain-base/start.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/start.stdout": {
+      "bytes": 65,
+      "sha256": "5c8b2fab2a46d6ba8d62b60319930739c3592ddd450b2c960cb4517f022fe0d6"
+    },
+    "nfs-slot-plain-base/unmount.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/unmount.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/verify.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-base/verify.stdout": {
+      "bytes": 127,
+      "sha256": "c913dfb0a014ec64e7742a147659d7df7857df2eabb650856c9082ffe8f2a7b9"
+    },
+    "nfs-slot-plain-base/windows.json": {
+      "bytes": 994,
+      "sha256": "c25b5be3ed99f894656cd4654e41f5b83a036219b0963047037f9fc52422cf51"
+    },
+    "nfs-slot-plain-guard/activate-read-worker.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/activate-read-worker.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/client-memory.jsonl": {
+      "bytes": 503065,
+      "sha256": "d7925e9bc5d561d2e24584d51cf4d5ea67d58935dab61db6514de0fff212949c"
+    },
+    "nfs-slot-plain-guard/client-reports.tar.gz": {
+      "bytes": 204913,
+      "sha256": "26ddef61aac637551b27146c98321112d6fd6a30245ece821147bc1ca1bc5aa8"
+    },
+    "nfs-slot-plain-guard/client-vm.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/client-vm.stdout": {
+      "bytes": 148,
+      "sha256": "b2d9491a6128e5a60cf74ee14c22428db4f63ca226a1383a2016717cba925ea9"
+    },
+    "nfs-slot-plain-guard/clock-end.json": {
+      "bytes": 6383,
+      "sha256": "a45bc96c48ed00cb8481be8802dbe6226127cd6b6eb58aa1f7ee6ecebfafef97"
+    },
+    "nfs-slot-plain-guard/clock-start.json": {
+      "bytes": 6409,
+      "sha256": "2194c1a2b48c0aa2e6f590f505ea717af5f87d1b6c7012de89138941b9fbf1a4"
+    },
+    "nfs-slot-plain-guard/drain.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/drain.stdout": {
+      "bytes": 92,
+      "sha256": "8c9fd532ab8a2e9388ed456a190059b48f867bbd1692d87d985081d0c507a831"
+    },
+    "nfs-slot-plain-guard/fixture-source.json": {
+      "bytes": 38,
+      "sha256": "d2324d978079f398fae0455e6ee836cf03e62e8d0891e35a3efa81605dd1e5f3"
+    },
+    "nfs-slot-plain-guard/frozen-corpus-proof.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/frozen-corpus-proof.stdout": {
+      "bytes": 127,
+      "sha256": "c913dfb0a014ec64e7742a147659d7df7857df2eabb650856c9082ffe8f2a7b9"
+    },
+    "nfs-slot-plain-guard/gamja.log.stderr": {
+      "bytes": 177,
+      "sha256": "d3c5c2b886c2adfdb3aa13efef60ca7eebe42cd0ee32504b98666cb57d460e3e"
+    },
+    "nfs-slot-plain-guard/gamja.log.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/image.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/image.stdout": {
+      "bytes": 72,
+      "sha256": "753650c3800b35eb421255312ecddf7e486b06757836d6e2ac6fc5a5994dc2cf"
+    },
+    "nfs-slot-plain-guard/info.json": {
+      "bytes": 176,
+      "sha256": "d0c2860bfd6347f72047118fab986b16577144237f6505a193fe08522dbf7432"
+    },
+    "nfs-slot-plain-guard/mount.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/mount.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r0-evict-owned-file.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r0-evict-owned-file.stdout": {
+      "bytes": 143,
+      "sha256": "a8198e101e65833899d0f23436e846c0cd67d680ff45c31328515c21557666e1"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r0-io-reference-after.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r0-io-reference-after.stdout": {
+      "bytes": 661,
+      "sha256": "644ac0c66378a52ffbbe497b0fda0d5fdb789a0622822a3e249070d49feab140"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r0.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r0.stdout": {
+      "bytes": 10506,
+      "sha256": "1f5ad862277aaccc66ead17f204532bda030c1d8c2b524e8222a9d811dd8cb72"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r1-evict-owned-file.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r1-evict-owned-file.stdout": {
+      "bytes": 141,
+      "sha256": "c6630ab432c39b21f19a9622be147f72193be65b9def32c745e00891cb4f8d35"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r1-io-reference-after.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r1-io-reference-after.stdout": {
+      "bytes": 659,
+      "sha256": "59422a12500710f3e9efb74f35450e5fb41ba07abb6c8b39d44c9d36e6964b1c"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r1.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r1.stdout": {
+      "bytes": 10546,
+      "sha256": "5651ffcde3cdffd4abaa8741e9b6bb00a2268d1d2a1b759952ab34e6ff7b1818"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r2-evict-owned-file.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r2-evict-owned-file.stdout": {
+      "bytes": 141,
+      "sha256": "761ac67f5c4ae9254957fe525bf9f4f3de2a683d6b04210ac82304e195c31dda"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r2-io-reference-after.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r2-io-reference-after.stdout": {
+      "bytes": 661,
+      "sha256": "c8ff0bb3e10bf2302398aaad5fbc916e0a2e0b5c860595ea1a28debf43fe2d13"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r2.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r2.stdout": {
+      "bytes": 10555,
+      "sha256": "fbf65ec9053db83dd96ba24a7ac1bf806223402dfe29632d1a45793bb56fbf5c"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r3-evict-owned-file.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r3-evict-owned-file.stdout": {
+      "bytes": 141,
+      "sha256": "7a8fc78a366bcb0049dba1647b97396eb0b8b12df2fbbf9a6eff222863821be5"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r3-io-reference-after.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r3-io-reference-after.stdout": {
+      "bytes": 658,
+      "sha256": "63e3ee7ad6792bbdd88e54c32d2e4abfa75d3c6e4d8fa3fb7e895e64e675d5e7"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r3.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/nfs-read-c32-r3.stdout": {
+      "bytes": 10576,
+      "sha256": "0a860a88d00a5dfec8871c994f2d230a807726ef19bb173c18846d722c413a8f"
+    },
+    "nfs-slot-plain-guard/owner-exit.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/owner-exit.stdout": {
+      "bytes": 2,
+      "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    "nfs-slot-plain-guard/remove.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/remove.stdout": {
+      "bytes": 15,
+      "sha256": "c04b3f776aff4f6270aa1324e588cbb56ef3a1bbbae37238bf87f9bd38518f86"
+    },
+    "nfs-slot-plain-guard/server-memory.jsonl": {
+      "bytes": 1033993,
+      "sha256": "74b4ccbb4868b2da9e39b9f5dca437f6c0c05c3305c1087d1796ff2845cf5ff7"
+    },
+    "nfs-slot-plain-guard/server-vm.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/server-vm.stdout": {
+      "bytes": 132,
+      "sha256": "4ddab1d72ceacc90f925575963fd81f6f73ab07931937c56fa2cea792551cad1"
+    },
+    "nfs-slot-plain-guard/start.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/start.stdout": {
+      "bytes": 65,
+      "sha256": "f31599477a0760905e6db9925d2af62f5fb4bc6aa18385414ecf08b1e04ac6c2"
+    },
+    "nfs-slot-plain-guard/unmount.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/unmount.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/verify.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-guard/verify.stdout": {
+      "bytes": 127,
+      "sha256": "c913dfb0a014ec64e7742a147659d7df7857df2eabb650856c9082ffe8f2a7b9"
+    },
+    "nfs-slot-plain-guard/windows.json": {
+      "bytes": 994,
+      "sha256": "d7201ff893408988c6966ec27ddd050d34d6eb31b3867e89370d97a190415247"
+    },
+    "nfs-slot-plain-reuse/activate-read-worker.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/activate-read-worker.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/client-memory.jsonl": {
+      "bytes": 549840,
+      "sha256": "cc368097873eb40e28388798de37f9872637fece3359be2927ea986dad5bee32"
+    },
+    "nfs-slot-plain-reuse/client-reports.tar.gz": {
+      "bytes": 270254,
+      "sha256": "86714fa7ebf3516e8a9907ea3437853827c93f40e7786f1b615a762fa1b0ebac"
+    },
+    "nfs-slot-plain-reuse/client-vm.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/client-vm.stdout": {
+      "bytes": 148,
+      "sha256": "b2d9491a6128e5a60cf74ee14c22428db4f63ca226a1383a2016717cba925ea9"
+    },
+    "nfs-slot-plain-reuse/clock-end.json": {
+      "bytes": 6383,
+      "sha256": "b753333d809793b8db093722007de8b8625724bce10b6adb7928dfed2a098911"
+    },
+    "nfs-slot-plain-reuse/clock-start.json": {
+      "bytes": 6384,
+      "sha256": "6b683e7bc24d8800ec7b181899d89a4c55e0a6643dd1dca33c307f5296396794"
+    },
+    "nfs-slot-plain-reuse/drain.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/drain.stdout": {
+      "bytes": 92,
+      "sha256": "7e28a4293cd123d9d76bc99882cac596e9d069dd3d51decb9d46ce417e6a4582"
+    },
+    "nfs-slot-plain-reuse/durable-write-after-read.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/durable-write-after-read.stdout": {
+      "bytes": 10935,
+      "sha256": "232e8c5ba15c6b5cce76ba46cf910add85728b075d72f979611342d23e2f3efa"
+    },
+    "nfs-slot-plain-reuse/fixture-source.json": {
+      "bytes": 38,
+      "sha256": "d2324d978079f398fae0455e6ee836cf03e62e8d0891e35a3efa81605dd1e5f3"
+    },
+    "nfs-slot-plain-reuse/frozen-corpus-proof.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/frozen-corpus-proof.stdout": {
+      "bytes": 127,
+      "sha256": "c913dfb0a014ec64e7742a147659d7df7857df2eabb650856c9082ffe8f2a7b9"
+    },
+    "nfs-slot-plain-reuse/gamja.log.stderr": {
+      "bytes": 177,
+      "sha256": "d3c5c2b886c2adfdb3aa13efef60ca7eebe42cd0ee32504b98666cb57d460e3e"
+    },
+    "nfs-slot-plain-reuse/gamja.log.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/image.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/image.stdout": {
+      "bytes": 72,
+      "sha256": "3c44254ffea5a7d66098855f7276c9c1f3481ffd825129e629c7acca39c71680"
+    },
+    "nfs-slot-plain-reuse/info.json": {
+      "bytes": 176,
+      "sha256": "da3227772bfdf044298b5c9f7d6e269bf25267de0fc81153e8f45afbdff30a50"
+    },
+    "nfs-slot-plain-reuse/mount.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/mount.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r0-evict-owned-file.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r0-evict-owned-file.stdout": {
+      "bytes": 142,
+      "sha256": "4d8fe44a7fe487cac8ba1f7c36fe7ad35453c8f2e051d1f507a4c31857e674a2"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r0-io-reference-after.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r0-io-reference-after.stdout": {
+      "bytes": 659,
+      "sha256": "13d43a1a041e38ede895b4c6fb00a73d39e3c256751671caea95e48c87b9d0df"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r0.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r0.stdout": {
+      "bytes": 10503,
+      "sha256": "7283434f2a4ae2a0348acb32282eebe698f7fca69374f4f9aa80eb74db674526"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r1-evict-owned-file.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r1-evict-owned-file.stdout": {
+      "bytes": 141,
+      "sha256": "e783f3a033a909fe2a59113cc9816325fa1ca1b8c27ab9922a6bdcb4f487fd64"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r1-io-reference-after.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r1-io-reference-after.stdout": {
+      "bytes": 662,
+      "sha256": "429bdd796896b0069896ed0c6a535091a2438041f55f56f730f4e2bbdc31d6f2"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r1.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r1.stdout": {
+      "bytes": 10558,
+      "sha256": "743a9efdd31bf59bf15c6a1145564729ac40c94a025e03b9a0f0fb96823013a7"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r2-evict-owned-file.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r2-evict-owned-file.stdout": {
+      "bytes": 141,
+      "sha256": "e7172f91b0b3f0ee74401dc983402d331aa088b233633a8f96d9f904a88461a6"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r2-io-reference-after.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r2-io-reference-after.stdout": {
+      "bytes": 662,
+      "sha256": "7bf083cfa3f33086a7152a788b9ffe78fbf140b1c18a8b485c812b5d2a7173fa"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r2.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r2.stdout": {
+      "bytes": 10551,
+      "sha256": "23bc2efb4cab8f02f16fa753aebe18cdc37d3e09f791497dac66f12ddf294367"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r3-evict-owned-file.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r3-evict-owned-file.stdout": {
+      "bytes": 141,
+      "sha256": "b1d576910b4b1176fa0418a8060d28f86374491c1114d5394500f54c790ad8b6"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r3-io-reference-after.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r3-io-reference-after.stdout": {
+      "bytes": 661,
+      "sha256": "22963933084aa7d60bc133df59cd12b6b3833242d259ec0175b7031d8106f946"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r3.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/nfs-read-c32-r3.stdout": {
+      "bytes": 10558,
+      "sha256": "fcbe06419f82eb129529e3df8e15f4115d5cb6a1804118b9c3e8b08d2cd6324f"
+    },
+    "nfs-slot-plain-reuse/owner-exit.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/owner-exit.stdout": {
+      "bytes": 2,
+      "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    "nfs-slot-plain-reuse/remove.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/remove.stdout": {
+      "bytes": 15,
+      "sha256": "c04b3f776aff4f6270aa1324e588cbb56ef3a1bbbae37238bf87f9bd38518f86"
+    },
+    "nfs-slot-plain-reuse/server-memory.jsonl": {
+      "bytes": 1127803,
+      "sha256": "893d59d9b855fb5c00988066aadbab979edd35757e8f725b7653f1ce68787903"
+    },
+    "nfs-slot-plain-reuse/server-vm.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/server-vm.stdout": {
+      "bytes": 132,
+      "sha256": "4ddab1d72ceacc90f925575963fd81f6f73ab07931937c56fa2cea792551cad1"
+    },
+    "nfs-slot-plain-reuse/start.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/start.stdout": {
+      "bytes": 65,
+      "sha256": "342eb38200c0dd2cdc6a0e5d259c2f825cafb1c265d2807ca4f1e11cc310147b"
+    },
+    "nfs-slot-plain-reuse/unmount.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/unmount.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/verify.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-plain-reuse/verify.stdout": {
+      "bytes": 127,
+      "sha256": "40e44838ce3d14186418cabd78f04e55d44cbe99cd819010bc20e386a0c838eb"
+    },
+    "nfs-slot-plain-reuse/windows.json": {
+      "bytes": 994,
+      "sha256": "4c6f082bfa8e570967810181c37765f3041318b2e3c735abfd358d2e762b9aa6"
+    },
+    "nfs-slot-trace-base/activate-read-worker.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/activate-read-worker.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/client-memory.jsonl": {
+      "bytes": 488016,
+      "sha256": "a1c4c81df0b535826d5595387273461e9239f56aa6263a20e3dd1bdb78a2fdbd"
+    },
+    "nfs-slot-trace-base/client-reports.tar.gz": {
+      "bytes": 104593,
+      "sha256": "8d20cef3515a1239f5ffc69da324b281ec1f5a811f809976b1d08e8655eff28f"
+    },
+    "nfs-slot-trace-base/client-vm.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/client-vm.stdout": {
+      "bytes": 148,
+      "sha256": "b2d9491a6128e5a60cf74ee14c22428db4f63ca226a1383a2016717cba925ea9"
+    },
+    "nfs-slot-trace-base/clock-end.json": {
+      "bytes": 6408,
+      "sha256": "f4b4158b6404f350047112bcd8b039df48acb7c428d1b0ef63d96a4870c880b6"
+    },
+    "nfs-slot-trace-base/clock-start.json": {
+      "bytes": 6409,
+      "sha256": "e0d927b5687db7260a76cac53d577ae01bb7900d9bb85eb6bd6c69e10462e2ef"
+    },
+    "nfs-slot-trace-base/drain.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/drain.stdout": {
+      "bytes": 92,
+      "sha256": "8c9fd532ab8a2e9388ed456a190059b48f867bbd1692d87d985081d0c507a831"
+    },
+    "nfs-slot-trace-base/fixture-source.json": {
+      "bytes": 38,
+      "sha256": "d2324d978079f398fae0455e6ee836cf03e62e8d0891e35a3efa81605dd1e5f3"
+    },
+    "nfs-slot-trace-base/gamja.log.stderr": {
+      "bytes": 177,
+      "sha256": "d3c5c2b886c2adfdb3aa13efef60ca7eebe42cd0ee32504b98666cb57d460e3e"
+    },
+    "nfs-slot-trace-base/gamja.log.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/image.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/image.stdout": {
+      "bytes": 72,
+      "sha256": "30d478ecd6227dfddc0d2b417e9859a975daac82a4cb25328de61edc29620239"
+    },
+    "nfs-slot-trace-base/info.json": {
+      "bytes": 175,
+      "sha256": "570c24a03b7f2a1e0a0efb574ee1e1fec2239a8865aa195c50b6e3e24aaad66b"
+    },
+    "nfs-slot-trace-base/mount.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/mount.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0-clear-trace.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0-clear-trace.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0-evict-owned-file.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0-evict-owned-file.stdout": {
+      "bytes": 142,
+      "sha256": "aacec7ae63786640cd8120f42d4224b510037d40f36fa27f54a80d7a99fdcdf4"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0-host-vcpu-client.tsv": {
+      "bytes": 1333989,
+      "sha256": "ffab77479adffbd015ddf9716c0f50a385e25997e59fa76a3797a21fa3f67d50"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0-host-vcpu-server.tsv": {
+      "bytes": 1393593,
+      "sha256": "d79d9266207bb37f7c215bc1d0447ef86bcca0f40d9e8f0a286aa2be440073db"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0-io-reference-after.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0-io-reference-after.stdout": {
+      "bytes": 661,
+      "sha256": "8849cfe500808c1311e21d13314db5e2dd5fe6567e955415910a0377b7e9b809"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0-kernel-start-client.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0-kernel-start-client.stdout": {
+      "bytes": 81,
+      "sha256": "290e1f57e81b4c2ae90612d3ecb06dec652f870032b2e20e415e3a1cd7453e0c"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0-kernel-start-server-nfs.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0-kernel-start-server-nfs.stdout": {
+      "bytes": 81,
+      "sha256": "6d4ed2739a3a6f8f46bf0c596c8404f42ef0c3bd972fc57d70abd9377e19e47c"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0-kernel-stop-client.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0-kernel-stop-client.stdout": {
+      "bytes": 10191620,
+      "sha256": "8b41a60a171118741f0a0c531bd01a5863ff4afda486552d0a0bb2500fc55af2"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0-kernel-stop-server-nfs.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0-kernel-stop-server-nfs.stdout": {
+      "bytes": 19252791,
+      "sha256": "4e0d88d8d098f6e6fe6ab4dcd5f8b8bd6a65da3fdd583194804d477b361bfe19"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0-server-spans.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0-server-spans.stdout": {
+      "bytes": 9914002,
+      "sha256": "3db77d3e96d0dbea2ab942bd79a054f4a3f299e027c54a6507e50a5569731a86"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r0.stdout": {
+      "bytes": 10498,
+      "sha256": "590c2028b1b6308ed7e7506cc296352ae68042d333c3f94f3c933a190fb52d34"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1-clear-trace.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1-clear-trace.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1-evict-owned-file.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1-evict-owned-file.stdout": {
+      "bytes": 140,
+      "sha256": "51a0f6456dadea5ff643cd2bf1b6ec40f69e9cbb674b5721eb4060ecc1029fd2"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1-host-vcpu-client.tsv": {
+      "bytes": 1304258,
+      "sha256": "7cfdbd2aa354d1781384814ebe209d7bc267a04c9be7a0bd40d5a9b55e018959"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1-host-vcpu-server.tsv": {
+      "bytes": 1359411,
+      "sha256": "880c14c27f31d360494444fd0ef15d1015a831d8eecf4aab99df9d47c5020fde"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1-io-reference-after.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1-io-reference-after.stdout": {
+      "bytes": 660,
+      "sha256": "b7dd3e0e45e5e0d16bf4b23b2ac7faa575346d1c12f5732fc7365b53061bf898"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1-kernel-start-client.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1-kernel-start-client.stdout": {
+      "bytes": 81,
+      "sha256": "8ba948db8213a0b552c7d30f52a7034a91477a2966f5ed2ccf48310a2e165508"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1-kernel-start-server-nfs.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1-kernel-start-server-nfs.stdout": {
+      "bytes": 81,
+      "sha256": "09e16871405cc336d9e986bf34ea1f87aeb60f2d9eb63cbb8a186fc0166f1508"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1-kernel-stop-client.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1-kernel-stop-client.stdout": {
+      "bytes": 10181638,
+      "sha256": "e9424d7825a445612a92892d4a7484d4321ffdd87d3819b900679d7c34edb329"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1-kernel-stop-server-nfs.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1-kernel-stop-server-nfs.stdout": {
+      "bytes": 18906731,
+      "sha256": "99d617ed16ba72c4c3cd876c918f5a65b5384069f38596e6bb72ccdd368b6592"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1-server-spans.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1-server-spans.stdout": {
+      "bytes": 9911833,
+      "sha256": "d467fba1cb9f18880ed84fa848ce09de633e5271fdefe30317ccc0de57030fda"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/nfs-read-c32-r1.stdout": {
+      "bytes": 10539,
+      "sha256": "c51560e1901f3a0df0539e1b3eb6ab3817a912f2ecc41952121997ebb74d1efb"
+    },
+    "nfs-slot-trace-base/owner-exit.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/owner-exit.stdout": {
+      "bytes": 2,
+      "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    "nfs-slot-trace-base/remove.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/remove.stdout": {
+      "bytes": 15,
+      "sha256": "c04b3f776aff4f6270aa1324e588cbb56ef3a1bbbae37238bf87f9bd38518f86"
+    },
+    "nfs-slot-trace-base/server-memory.jsonl": {
+      "bytes": 1001741,
+      "sha256": "1f528f6e6a07bb3cce8a92a552e942fc2078b24c0b60e78cac9e3c080e17f8a6"
+    },
+    "nfs-slot-trace-base/server-vm.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/server-vm.stdout": {
+      "bytes": 132,
+      "sha256": "4ddab1d72ceacc90f925575963fd81f6f73ab07931937c56fa2cea792551cad1"
+    },
+    "nfs-slot-trace-base/start.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/start.stdout": {
+      "bytes": 65,
+      "sha256": "96ea9a5914593143ccf8984057a26f669930d37fca4ecf64b284fb4cc2f3f39b"
+    },
+    "nfs-slot-trace-base/unmount.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/unmount.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/verify.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-base/verify.stdout": {
+      "bytes": 127,
+      "sha256": "c913dfb0a014ec64e7742a147659d7df7857df2eabb650856c9082ffe8f2a7b9"
+    },
+    "nfs-slot-trace-base/windows.json": {
+      "bytes": 496,
+      "sha256": "c17790a99adf115069e2c9e017cc1762b58d187fced934d8ea2e5135c583adc9"
+    },
+    "nfs-slot-trace-guard/activate-read-worker.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/activate-read-worker.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/client-memory.jsonl": {
+      "bytes": 492920,
+      "sha256": "7c97cee1261825cc7eca03301f932bac4b3da0fc5749a60f69c4604bb3860e97"
+    },
+    "nfs-slot-trace-guard/client-reports.tar.gz": {
+      "bytes": 105361,
+      "sha256": "8ad24df8f910a54201802e9d01a8ebf99d55d1585f533e4d482adfacb50cc7b8"
+    },
+    "nfs-slot-trace-guard/client-vm.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/client-vm.stdout": {
+      "bytes": 148,
+      "sha256": "b2d9491a6128e5a60cf74ee14c22428db4f63ca226a1383a2016717cba925ea9"
+    },
+    "nfs-slot-trace-guard/clock-end.json": {
+      "bytes": 6409,
+      "sha256": "1ad2d404fab155b62b47c657e86e919f23603817870f65b65897e51a7dd5d949"
+    },
+    "nfs-slot-trace-guard/clock-start.json": {
+      "bytes": 6408,
+      "sha256": "8c6258678f898008210f26ed399a071f3148327f44b15c3b7acfd189a404d58a"
+    },
+    "nfs-slot-trace-guard/drain.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/drain.stdout": {
+      "bytes": 92,
+      "sha256": "8c9fd532ab8a2e9388ed456a190059b48f867bbd1692d87d985081d0c507a831"
+    },
+    "nfs-slot-trace-guard/fixture-source.json": {
+      "bytes": 38,
+      "sha256": "d2324d978079f398fae0455e6ee836cf03e62e8d0891e35a3efa81605dd1e5f3"
+    },
+    "nfs-slot-trace-guard/gamja.log.stderr": {
+      "bytes": 177,
+      "sha256": "d3c5c2b886c2adfdb3aa13efef60ca7eebe42cd0ee32504b98666cb57d460e3e"
+    },
+    "nfs-slot-trace-guard/gamja.log.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/image.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/image.stdout": {
+      "bytes": 72,
+      "sha256": "30d478ecd6227dfddc0d2b417e9859a975daac82a4cb25328de61edc29620239"
+    },
+    "nfs-slot-trace-guard/info.json": {
+      "bytes": 175,
+      "sha256": "60fd0d77b9edab89daf96bc0cf7caaa51702a0280d21c6fb5a4289614d0f0f08"
+    },
+    "nfs-slot-trace-guard/mount.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/mount.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0-clear-trace.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0-clear-trace.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0-evict-owned-file.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0-evict-owned-file.stdout": {
+      "bytes": 143,
+      "sha256": "232efa5e72bfa3113cdf9708f570cdeed1e5d0f3ba13b738096b188f918ae7cb"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0-host-vcpu-client.tsv": {
+      "bytes": 1309473,
+      "sha256": "23cf0905f3488a066741dfcc90c32e0811f13c045f493ec8a3663123f7334f8e"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0-host-vcpu-server.tsv": {
+      "bytes": 1368855,
+      "sha256": "2f1bd9ba1200a0b9c3db76972314c65c162b716344e2aa6d570184478411f7c9"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0-io-reference-after.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0-io-reference-after.stdout": {
+      "bytes": 661,
+      "sha256": "474fbcb3e6d5acb254792b95a2ef54066bec57c35b66d835e57ef8c4d19a2dad"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0-kernel-start-client.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0-kernel-start-client.stdout": {
+      "bytes": 81,
+      "sha256": "0bafff338b4336145acdc3fbd2aaba74d9faba5390ec167f085d9be110e6cb47"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0-kernel-start-server-nfs.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0-kernel-start-server-nfs.stdout": {
+      "bytes": 81,
+      "sha256": "20ed83ecbc6cceac75bef070e8a1522fd600b5a1e60e59072e72e981b22045b4"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0-kernel-stop-client.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0-kernel-stop-client.stdout": {
+      "bytes": 10190444,
+      "sha256": "455937e4e40a92500b38184f8f527dbee6a48e736070e84fcaf8248ce515983f"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0-kernel-stop-server-nfs.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0-kernel-stop-server-nfs.stdout": {
+      "bytes": 17777265,
+      "sha256": "f1f42bd382244acd2388680426392b20f63be493b3420500e36c5c503242dbf7"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0-server-spans.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0-server-spans.stdout": {
+      "bytes": 9905932,
+      "sha256": "7c7e42ab9e4c094fab7c5780cbc2ebf0ee9aceaa370e74f81119172921d7dbbf"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r0.stdout": {
+      "bytes": 10500,
+      "sha256": "0dab40b00c472be57d53ff355040a466e136ef209e45da0a09d0a5f845cfe5ee"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1-clear-trace.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1-clear-trace.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1-evict-owned-file.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1-evict-owned-file.stdout": {
+      "bytes": 141,
+      "sha256": "408850488a5e0797d78d9e22e7bd67022a97c76d4b7d3a1c9bdbbc92178d8816"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1-host-vcpu-client.tsv": {
+      "bytes": 1462938,
+      "sha256": "0ed88895924c23125965d7e9a2a318625131bad515050f142b804e45bc341d0d"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1-host-vcpu-server.tsv": {
+      "bytes": 1515993,
+      "sha256": "e73948973c7716ee4cb1f2dfc221e0642be34429ffc3bd44de88cb4150b0c191"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1-io-reference-after.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1-io-reference-after.stdout": {
+      "bytes": 665,
+      "sha256": "73348ee072aa29ed3975af1a408a58059a54c8980683166fd2e49515743376f7"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1-kernel-start-client.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1-kernel-start-client.stdout": {
+      "bytes": 81,
+      "sha256": "771bb5cb891ffb0850617f6cbd4e132a4cc2899083882e80e336380a9e029aea"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1-kernel-start-server-nfs.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1-kernel-start-server-nfs.stdout": {
+      "bytes": 81,
+      "sha256": "5394e0845d96e17873072413f78fd383ded4b6efa345ace246da471fdd867d8c"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1-kernel-stop-client.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1-kernel-stop-client.stdout": {
+      "bytes": 10177666,
+      "sha256": "2bd48d10a0146cbcd4b2df20080a526310a5fd45448055636723f11f34fe4c5f"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1-kernel-stop-server-nfs.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1-kernel-stop-server-nfs.stdout": {
+      "bytes": 17348166,
+      "sha256": "48c6ca5dc763f1c8d570ad64ddd798b06c0e529053b4e8bb420844253d28a4ee"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1-server-spans.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1-server-spans.stdout": {
+      "bytes": 9926513,
+      "sha256": "bde66a96a09d837040a2acc631a77650d834938528c5fd98c518e7e141eddf68"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/nfs-read-c32-r1.stdout": {
+      "bytes": 10543,
+      "sha256": "e6c314c2470fc561d2491b8183e8a5c1563da3375626de82607baa5ea5ee1849"
+    },
+    "nfs-slot-trace-guard/owner-exit.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/owner-exit.stdout": {
+      "bytes": 2,
+      "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    "nfs-slot-trace-guard/remove.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/remove.stdout": {
+      "bytes": 15,
+      "sha256": "c04b3f776aff4f6270aa1324e588cbb56ef3a1bbbae37238bf87f9bd38518f86"
+    },
+    "nfs-slot-trace-guard/server-memory.jsonl": {
+      "bytes": 1007289,
+      "sha256": "24c9e1535d200d2ff922ec225f15fb73e5ede13f939f8c6563c58a52d3a549b5"
+    },
+    "nfs-slot-trace-guard/server-vm.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/server-vm.stdout": {
+      "bytes": 132,
+      "sha256": "4ddab1d72ceacc90f925575963fd81f6f73ab07931937c56fa2cea792551cad1"
+    },
+    "nfs-slot-trace-guard/start.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/start.stdout": {
+      "bytes": 65,
+      "sha256": "d188a8602afd5f21a33efcfdd9f5a668395ae5fd752f89223092c509bba317b9"
+    },
+    "nfs-slot-trace-guard/unmount.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/unmount.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/verify.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-guard/verify.stdout": {
+      "bytes": 127,
+      "sha256": "c913dfb0a014ec64e7742a147659d7df7857df2eabb650856c9082ffe8f2a7b9"
+    },
+    "nfs-slot-trace-guard/windows.json": {
+      "bytes": 496,
+      "sha256": "11a01f25bfd6e38dbbbac2936c01dd7368ea135b6225f7d469b0ea5e0dd028f3"
+    },
+    "nfs-slot-trace-reuse/activate-read-worker.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/activate-read-worker.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/client-memory.jsonl": {
+      "bytes": 487539,
+      "sha256": "19feadabeae8cb676225572f33943b2909dc0b60cee9959608834faa6a140aaa"
+    },
+    "nfs-slot-trace-reuse/client-reports.tar.gz": {
+      "bytes": 102857,
+      "sha256": "027865ca0ac8a1a4ca1f49040cfbe8a4ae3bf6e8f4f1a035e8605a2ac2b161a5"
+    },
+    "nfs-slot-trace-reuse/client-vm.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/client-vm.stdout": {
+      "bytes": 148,
+      "sha256": "b2d9491a6128e5a60cf74ee14c22428db4f63ca226a1383a2016717cba925ea9"
+    },
+    "nfs-slot-trace-reuse/clock-end.json": {
+      "bytes": 6409,
+      "sha256": "2e11350f859095984563335aca9c8a8c86f67dafe7332d8e854108e83ec9699f"
+    },
+    "nfs-slot-trace-reuse/clock-start.json": {
+      "bytes": 6409,
+      "sha256": "83e76727fbfcde0707d42e15ee7b85cfb5b2ba7696b9873dcff75ec619e40281"
+    },
+    "nfs-slot-trace-reuse/drain.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/drain.stdout": {
+      "bytes": 92,
+      "sha256": "8c9fd532ab8a2e9388ed456a190059b48f867bbd1692d87d985081d0c507a831"
+    },
+    "nfs-slot-trace-reuse/fixture-source.json": {
+      "bytes": 38,
+      "sha256": "d2324d978079f398fae0455e6ee836cf03e62e8d0891e35a3efa81605dd1e5f3"
+    },
+    "nfs-slot-trace-reuse/frozen-corpus-proof.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/frozen-corpus-proof.stdout": {
+      "bytes": 127,
+      "sha256": "c913dfb0a014ec64e7742a147659d7df7857df2eabb650856c9082ffe8f2a7b9"
+    },
+    "nfs-slot-trace-reuse/gamja.log.stderr": {
+      "bytes": 177,
+      "sha256": "d3c5c2b886c2adfdb3aa13efef60ca7eebe42cd0ee32504b98666cb57d460e3e"
+    },
+    "nfs-slot-trace-reuse/gamja.log.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/image.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/image.stdout": {
+      "bytes": 72,
+      "sha256": "d6a27a05455a5cdcc8c13204006a77055fd4faec697608f4a346aebe0d544ccb"
+    },
+    "nfs-slot-trace-reuse/info.json": {
+      "bytes": 181,
+      "sha256": "f3553c80a5bb8882d083a3c6b9b88100eb7f41cffb78ee82650e1d7867918a92"
+    },
+    "nfs-slot-trace-reuse/mount.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/mount.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0-clear-trace.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0-clear-trace.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0-evict-owned-file.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0-evict-owned-file.stdout": {
+      "bytes": 143,
+      "sha256": "9acbb06e89225df45c9b1b670b3bfceb28292be1918ce4977859fb07f2d1336f"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0-host-vcpu-client.tsv": {
+      "bytes": 1309719,
+      "sha256": "1e873d5735b9a31b4dc3057a3049d399508cbbb11a99d101f1f2448cc890ac6a"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0-host-vcpu-server.tsv": {
+      "bytes": 1342312,
+      "sha256": "cea58a583a3c1297326aeed4dd743aa8a246a72dae499b5298491544ddb8a00b"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0-io-reference-after.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0-io-reference-after.stdout": {
+      "bytes": 661,
+      "sha256": "615f4ea67bd3d585055a0a6ed57e48e198bda03a7955f82b65726f503846402a"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0-kernel-start-client.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0-kernel-start-client.stdout": {
+      "bytes": 81,
+      "sha256": "b5ad2d8d163b9889bd0e079f4e975607ad5bc1120cab7b660d092527bc810fdf"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0-kernel-start-server-nfs.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0-kernel-start-server-nfs.stdout": {
+      "bytes": 81,
+      "sha256": "3cbb5e30d5bd03136f52d2d570b1c7d42298b18f6163b9306dc99725c456d4c7"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0-kernel-stop-client.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0-kernel-stop-client.stdout": {
+      "bytes": 10205311,
+      "sha256": "51018ea968edf81d4f3b740db3208a864bf742d7db478f0aceeeb07e95f4dbb7"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0-kernel-stop-server-nfs.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0-kernel-stop-server-nfs.stdout": {
+      "bytes": 17907893,
+      "sha256": "ea0863980263f8f48faa48e8c7bf894d9bae979c90d92bb04640f156af7ada69"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0-server-spans.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0-server-spans.stdout": {
+      "bytes": 9849005,
+      "sha256": "f31abd9f35d7aa730e951d4654ad09afa1499bb9fcdcd091ce8aefc5c522c301"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r0.stdout": {
+      "bytes": 10504,
+      "sha256": "36c0ae9d24a47acf5db4550f5da3206d2d37c29cb57c24f90203f7a3a5ace689"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1-clear-trace.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1-clear-trace.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1-evict-owned-file.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1-evict-owned-file.stdout": {
+      "bytes": 141,
+      "sha256": "66634cffb87912178d1282083ddd237687281803618f11010a2adacb4fffa478"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1-host-vcpu-client.tsv": {
+      "bytes": 1247185,
+      "sha256": "033532e3c7a95c19dba7ee27128fee5ae5d8da1de25a5da744bbeb52ba16f872"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1-host-vcpu-server.tsv": {
+      "bytes": 1278259,
+      "sha256": "c6535d4df30b29692d9ed9896c03a5f01a77d8962690ea17ed899d4d335b9239"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1-io-reference-after.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1-io-reference-after.stdout": {
+      "bytes": 658,
+      "sha256": "87c0edc6ed0bdeb2015df9fe950e815e089c6194afa416e4aad85d55feb7e564"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1-kernel-start-client.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1-kernel-start-client.stdout": {
+      "bytes": 81,
+      "sha256": "22c228552b3d4d8adc8fe6ac836adc35141e7f6b0d8a710a9fc1d6f8a8f17f24"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1-kernel-start-server-nfs.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1-kernel-start-server-nfs.stdout": {
+      "bytes": 81,
+      "sha256": "25ece43b6c732dd9d60098f72b11701f83592045abf8a91599d38a5ae68840ac"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1-kernel-stop-client.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1-kernel-stop-client.stdout": {
+      "bytes": 10185213,
+      "sha256": "35c04dce97a778cc8eb8dc5068ad04a2812c0890393326d9e0f33376858edb6c"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1-kernel-stop-server-nfs.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1-kernel-stop-server-nfs.stdout": {
+      "bytes": 17860344,
+      "sha256": "769a11615c6ee656384ac39e84176ee51c3fccfd70955dee4aaa22cbb18d69c7"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1-server-spans.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1-server-spans.stdout": {
+      "bytes": 9843463,
+      "sha256": "72561cd7cbd1133c1687f57dc7c739038ee4a7021238cbd7e368dc41523e1786"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/nfs-read-c32-r1.stdout": {
+      "bytes": 10543,
+      "sha256": "c0027b36fa005d0c7e1f9788fb14a0430f73761df212fd480fdb76279eda103e"
+    },
+    "nfs-slot-trace-reuse/owner-exit.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/owner-exit.stdout": {
+      "bytes": 2,
+      "sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    "nfs-slot-trace-reuse/remove.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/remove.stdout": {
+      "bytes": 15,
+      "sha256": "c04b3f776aff4f6270aa1324e588cbb56ef3a1bbbae37238bf87f9bd38518f86"
+    },
+    "nfs-slot-trace-reuse/server-memory.jsonl": {
+      "bytes": 1000689,
+      "sha256": "5068cfc52152009b0c5f12d38344310d26cd12b16359615aeacc5522cd8f9336"
+    },
+    "nfs-slot-trace-reuse/server-vm.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/server-vm.stdout": {
+      "bytes": 132,
+      "sha256": "4ddab1d72ceacc90f925575963fd81f6f73ab07931937c56fa2cea792551cad1"
+    },
+    "nfs-slot-trace-reuse/start.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/start.stdout": {
+      "bytes": 65,
+      "sha256": "d23e7d559cfe43608f97dcc6556c53f0f2b0c94f2abe69d1be5a01cedc3983a5"
+    },
+    "nfs-slot-trace-reuse/unmount.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/unmount.stdout": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/verify.stderr": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "nfs-slot-trace-reuse/verify.stdout": {
+      "bytes": 127,
+      "sha256": "c913dfb0a014ec64e7742a147659d7df7857df2eabb650856c9082ffe8f2a7b9"
+    },
+    "nfs-slot-trace-reuse/windows.json": {
+      "bytes": 496,
+      "sha256": "0af08de267f6366ae5608bee3e074178febd20c9799e77307ecc5329d341d836"
+    },
+    "plain-metrics.py": {
+      "bytes": 3444,
+      "sha256": "59eb7167bad0b341f6db4e832a2b43cefdbfc903c5b03e24fd7b2487701f804a"
+    },
+    "reads.before.rs": {
+      "bytes": 8499,
+      "sha256": "fb8916aaa7f291fa916c91213096eed2f3a172eb309d8f63364b48d7cbb44527"
+    },
+    "refill-base.log": {
+      "bytes": 3211,
+      "sha256": "df1d76731ec8267e70586be059fd7cb096f607d86854627865d19afc57a80cb5"
+    },
+    "refill-compare.log": {
+      "bytes": 6425,
+      "sha256": "86e5971418d95a467f27ece3eef85beb076518e796d612e3d80a4235c5de41b0"
+    },
+    "refill-final.log": {
+      "bytes": 9622,
+      "sha256": "c50b976737662e07e8fe6330c7a583867f94935c9eba014c5b3d610a65ef3502"
+    },
+    "refill-fix.diff": {
+      "bytes": 4474,
+      "sha256": "3ba1a8da6b9a90acff106ab166cafcd58df1b1920206610562412ed74efab263"
+    },
+    "refill-report.py": {
+      "bytes": 2339,
+      "sha256": "5f0d08d49a572d93df1b2e62d39a840ce15ff9e8e09994fe54288c150bae52cd"
+    },
+    "refill-summary.json": {
+      "bytes": 14431,
+      "sha256": "1eae8602b0b8352f62e454075ffeedf22ebba87f670423ea3adbe3a67b8f3433"
+    },
+    "report-slot.py": {
+      "bytes": 8143,
+      "sha256": "ffeba1766be90410ff82c05f544203ff29eb7e0cf75d18e0c49dcd6f47f72912"
+    },
+    "restart-verified.json": {
+      "bytes": 127,
+      "sha256": "40e44838ce3d14186418cabd78f04e55d44cbe99cd819010bc20e386a0c838eb"
+    },
+    "restart.sh": {
+      "bytes": 750,
+      "sha256": "2d5b2c354d1999efeb5db94296c015a4e3707efe58432894ce48fd65fa0a3862"
+    },
+    "sample.py": {
+      "bytes": 1758,
+      "sha256": "aba9ddf9cc95080cb6cd02190ec6283b8a80b178ed0eaa228677791a5be3f568"
+    },
+    "seed-new.log": {
+      "bytes": 33630,
+      "sha256": "bc96f0c98e4dbdcebba2e5256f7049696a9a8b95824db75df9547e6664769650"
+    },
+    "seed-proof.json": {
+      "bytes": 127,
+      "sha256": "c913dfb0a014ec64e7742a147659d7df7857df2eabb650856c9082ffe8f2a7b9"
+    },
+    "seed.sh": {
+      "bytes": 1469,
+      "sha256": "1162cb6c0ad7d0bfbcc4ef7dc2ca2c4490c5c47ea9e52bf9194c953b6b0870e1"
+    },
+    "source/crates/model/src/read_trace.rs": {
+      "bytes": 2288,
+      "sha256": "4a53419d872bde32fa152036c54fd161c2bf1238c14f5a5ffe7b4fe665ed35d2"
+    },
+    "start.sh": {
+      "bytes": 956,
+      "sha256": "49408dbf6d3b086454e1d27090f796a454fad9c0822e0ab151fcfb97d62c6cf9"
+    },
+    "tests.log": {
+      "bytes": 28450,
+      "sha256": "1d49a23fbc6a2ddf800f4d8dfe3f1d2d20de9a05e2053bb490577f818ea00549"
+    },
+    "trace-ctl.py": {
+      "bytes": 4967,
+      "sha256": "2995f3cb829f643106cd3fe943c41bbd944309cf72ef6c3a534f95785cce4b0d"
+    },
+    "verify_nfs.py": {
+      "bytes": 772,
+      "sha256": "78fe6a7953c512cd0b01d206d3989c64a151c9315813d384a2ac5356548be7f0"
+    },
+    "wake-join.py": {
+      "bytes": 9403,
+      "sha256": "0c3e940a8dff0fb19c0e611aba591f2f82c8e3c98c6f9ba7616a21907b5decca"
+    },
+    "with-host.sh": {
+      "bytes": 864,
+      "sha256": "1cc06f43777140c5a4c558adc794abb12016d49b75278297c0c9cc2a1f63b0a9"
+    }
+  }
+}

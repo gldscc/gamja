@@ -1,12 +1,14 @@
 //! Bounded TCP workers and export policy. AUTH_SYS is for explicitly trusted peers.
 mod batch;
 mod compound;
+mod stable_write;
 mod state_io;
 pub use batch::BatchStats;
 #[cfg(test)]
 pub(crate) use compound::run as test_compound;
 mod operations;
 mod pair;
+mod reads;
 mod replay;
 pub use pair::PairStats;
 
@@ -28,10 +30,14 @@ use std::{
 pub struct Config {
     pub state_directory: PathBuf,
     pub state_store: Option<Arc<dyn contracts::StateStore>>,
+    pub node_credits: Option<Arc<contracts::admission::Credits>>,
     /// AUTH_SYS has no cryptographic authentication; only these exact peer IPs are exported.
     pub allowed_peers: Vec<IpAddr>,
     pub root_squash: bool,
     pub read_only: bool,
+    /// Enable the singleton WRITE advisory wait for an online Files journal.
+    pub journaled_file_writes: bool,
+    pub cross_inode_write_groups: bool,
     pub max_connections: usize,
     pub max_record_bytes: usize,
     pub max_reply_bytes: usize,
@@ -53,6 +59,8 @@ impl std::fmt::Debug for Config {
             .field("allowed_peers", &self.allowed_peers)
             .field("root_squash", &self.root_squash)
             .field("read_only", &self.read_only)
+            .field("journaled_file_writes", &self.journaled_file_writes)
+            .field("cross_inode_write_groups", &self.cross_inode_write_groups)
             .field("max_connections", &self.max_connections)
             .field("max_record_bytes", &self.max_record_bytes)
             .field("max_reply_bytes", &self.max_reply_bytes)
@@ -70,12 +78,15 @@ impl Config {
         Self {
             state_directory: state_directory.into(),
             state_store: None,
+            node_credits: None,
             allowed_peers: vec![
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
             ],
             root_squash: true,
             read_only: false,
+            journaled_file_writes: false,
+            cross_inode_write_groups: false,
             max_connections: 16,
             max_record_bytes: 1024 * 1024,
             max_reply_bytes: 1024 * 1024,
@@ -91,6 +102,9 @@ impl Config {
         let mut config = Self::new(PathBuf::new());
         config.state_store = Some(store);
         config
+    }
+    fn journal_admission_wait(&self) -> Duration {
+        self.connection_timeout.min(Duration::from_millis(20))
     }
     pub(crate) fn policy_digest(&self) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
@@ -165,12 +179,14 @@ struct Shared {
     active: AtomicUsize,
     next_connection: AtomicU64,
     connections: Mutex<BTreeMap<u64, TcpStream>>,
-    replays: Mutex<VecDeque<Replay>>,
+    replays: replay::Cache,
+    stable_writes: stable_write::Inodes,
     admission: Mutex<Admission>,
     quiescent: Condvar,
     administration: Mutex<()>,
     pairs: pair::Counters,
     batches: batch::Counters,
+    reader: Mutex<Option<reads::Lane>>,
 }
 struct Request<'a>(&'a Shared);
 impl Shared {
@@ -282,6 +298,7 @@ impl Server {
             .map_err(io::Error::other)?;
             (state, VecDeque::new())
         };
+        let replays = replay::Cache::new(replays, config.max_replay_bytes);
         Ok(Self {
             listener,
             shared: Arc::new(Shared {
@@ -292,12 +309,14 @@ impl Server {
                 active: AtomicUsize::new(0),
                 next_connection: AtomicU64::new(1),
                 connections: Mutex::new(BTreeMap::new()),
-                replays: Mutex::new(replays),
+                replays,
+                stable_writes: stable_write::Inodes::default(),
                 admission: Mutex::new(Admission::default()),
                 quiescent: Condvar::new(),
                 administration: Mutex::new(()),
                 pairs: pair::Counters::default(),
                 batches: batch::Counters::default(),
+                reader: Mutex::new(None),
             }),
         })
     }
@@ -356,7 +375,9 @@ impl Server {
                         .name("nfs-client".into())
                         .stack_size(512 * 1024)
                         .spawn(move || {
-                            let _ = connection(stream, peer, &shared);
+                            let _ = model::io::with_class(model::io::Class::Nfs, || {
+                                connection(stream, peer, &shared)
+                            });
                             if let Ok(mut connections) = shared.connections.lock() {
                                 connections.remove(&id);
                             }
@@ -437,19 +458,16 @@ impl RunningServer {
             }
         }
         drop(gate);
-        let replays = self
-            .shared
-            .replays
-            .lock()
-            .map_err(|_| io::Error::other("NFS replay cache poisoned"))?;
         let mut state = self
             .shared
             .state
             .lock()
             .map_err(|_| io::Error::other("NFS state poisoned"))?;
-        state
-            .freeze_snapshot(&replays, &self.shared.config)
-            .map_err(io::Error::other)
+        self.shared.replays.snapshot(|replays| {
+            state
+                .freeze_snapshot(replays, &self.shared.config)
+                .map_err(io::Error::other)
+        })
     }
     pub fn export_handoff(&self, token: &crate::HandoffToken) -> io::Result<contracts::StateValue> {
         let state = self
@@ -513,118 +531,289 @@ impl Drop for RunningServer {
     }
 }
 
+use model::io::trace::{self as request_trace, Operation, Stage, Trace};
+
 fn connection(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) -> io::Result<()> {
     while !shared.stop.load(Ordering::Acquire) {
-        let Some(bytes) = rpc::read_record(&mut stream, shared.config.max_record_bytes)? else {
+        let mut credit = None::<contracts::admission::Credit>;
+        let mut trace = None;
+        let bytes = if shared.config.node_credits.is_some() || request_trace::enabled() {
+            rpc::read_record_reserved(
+                &mut stream,
+                shared.config.max_record_bytes,
+                Some(&mut |received| {
+                    if trace.is_none() {
+                        trace = Trace::begin(model::io::Class::Nfs, Operation::Other);
+                    }
+                    let Some(node) = &shared.config.node_credits else {
+                        return Ok(());
+                    };
+                    let bytes = received.saturating_add(shared.config.max_reply_bytes);
+                    let result = match &mut credit {
+                        Some(credit) => credit.extend_bytes(bytes),
+                        None => {
+                            let _waiting = trace.as_ref().map(|trace| trace.span(Stage::SlotWait));
+                            node.acquire_until(
+                                model::io::Class::Nfs,
+                                bytes,
+                                std::time::Instant::now() + shared.config.connection_timeout,
+                            )
+                            .map(|lease| {
+                                if let Some(trace) = &trace {
+                                    trace.mark(Stage::Admitted);
+                                }
+                                credit = Some(lease.observe(trace.as_ref()));
+                            })
+                        }
+                    };
+                    result.map_err(|_| {
+                        io::Error::new(io::ErrorKind::WouldBlock, "NFS record credits unavailable")
+                    })
+                }),
+            )?
+        } else {
+            rpc::read_record(&mut stream, shared.config.max_record_bytes)?
+        };
+        let Some(bytes) = bytes else {
             break;
         };
-        let Some(request) = shared.enter()? else {
-            let response = dispatch(&bytes, shared, false);
-            rpc::write_record(&mut stream, &response)?;
-            continue;
-        };
-        if let Some(completed) =
-            batch::dispatch(&mut stream, &bytes, bytes.capacity(), peer.ip(), shared)?
-        {
-            let replies = completed.finish(bytes, request)?;
-            for reply in replies {
-                rpc::write_record(&mut stream, &reply)?;
-            }
-            continue;
+        if let Some(trace) = &trace {
+            mark_record_ready(trace, &bytes);
+            trace.mark(Stage::WorkerStart);
         }
-        let second = if pair::eligible(&bytes, &shared.config) {
-            pair::receive::available(&mut stream, bytes.capacity(), &shared.config)?
-        } else {
-            None
-        };
-        let second_request = if second.is_some() {
-            shared.pairs.received();
-            shared.enter()?
-        } else {
-            None
-        };
-        let attempt = if let Some(second) = second.as_deref()
-            && second_request.is_some()
-        {
-            pair::dispatch(&bytes, &second[4..], peer.ip(), shared)
-        } else {
-            None
-        };
-        let response = match attempt {
-            Some(pair::Attempt::Pair(responses)) => {
-                drop(request);
-                drop(second_request);
-                rpc::write_pair(&mut stream, &responses[0], &responses[1])?;
-                continue;
-            }
-            Some(pair::Attempt::First(response)) => response,
-            None => process(&bytes, peer.ip(), shared)?,
-        };
-        drop(request);
-        rpc::write_record(&mut stream, &response)?;
-        if let Some(second) = second {
-            let response = if second_request.is_some() {
-                process(&second[4..], peer.ip(), shared)?
-            } else {
-                dispatch(&second[4..], shared, false)
-            };
-            drop(second_request);
-            rpc::write_record(&mut stream, &response)?;
-        }
+        request_trace::with_trace(trace.clone(), || {
+            serve_record(&mut stream, peer.ip(), shared, bytes, trace.as_ref())
+        })?;
     }
     Ok(())
 }
 
-fn remember(
-    replays: &mut VecDeque<Replay>,
-    shared: &Shared,
+fn serve_record(
+    stream: &mut TcpStream,
     peer: IpAddr,
-    digest: [u8; 32],
-    response: &[u8],
-) {
-    while !replays.is_empty()
-        && (replays.len() >= 128
-            || replays.iter().map(|r| r.response.len()).sum::<usize>() + response.len()
-                > shared.config.max_replay_bytes)
-    {
-        replays.pop_front();
+    shared: &Shared,
+    bytes: Vec<u8>,
+    trace: Option<&Arc<Trace>>,
+) -> io::Result<()> {
+    let Some(request) = shared.enter()? else {
+        let response = dispatch(&bytes, shared, false);
+        send_record(stream, &response, trace)?;
+        return Ok(());
+    };
+    if let Ok(read) = replay::Read::decode(&bytes) {
+        if let Some(trace) = trace {
+            trace.set_operation(Operation::Read);
+        }
+        reads::serve(read, stream, shared, request, trace, true)?;
+        return Ok(());
     }
-    if response.len() <= shared.config.max_replay_bytes {
-        replays.push_back(Replay {
-            peer,
-            digest,
-            response: response.to_vec(),
-        });
+    let digest = *blake3::hash(&bytes).as_bytes();
+    if let Some(response) = shared.replays.lookup(peer, digest)? {
+        if let Some(trace) = trace
+            && pair::shape::parse(&bytes, &shared.config).is_some()
+        {
+            trace.set_operation(Operation::Write);
+        }
+        drop(request);
+        return send_record(stream, &response, trace);
+    }
+    reads::before_independent_write(stream, &bytes, shared)?;
+    if let Some(completed) =
+        batch::dispatch(stream, &bytes, digest, bytes.capacity(), peer, shared)?
+    {
+        if let Some(trace) = trace {
+            trace.set_operation(Operation::Write);
+        }
+        mark_reply(trace);
+        let _send = trace.map(|trace| trace.span(Stage::Send));
+        completed.send(bytes, request, stream)?;
+        mark_sent(trace);
+        return Ok(());
+    }
+    let write_inode = pair::shape::parse(&bytes, &shared.config)
+        .map(|write| u64::from_be_bytes(write.handle[..8].try_into().unwrap()));
+    if write_inode.is_some()
+        && let Some(trace) = trace
+    {
+        trace.set_operation(Operation::Write);
+    }
+    let mut extra = write_inode
+        .is_some()
+        .then(|| shared.extra_record_credits(1))
+        .flatten();
+    let second = if extra.is_some() {
+        pair::receive::available(stream, bytes.capacity(), &shared.config)?
+    } else {
+        None
+    };
+    if second.is_none() {
+        drop(extra.take());
+    }
+    let second_request = if second.is_some() {
+        shared.pairs.received();
+        shared.enter()?
+    } else {
+        None
+    };
+    let attempt = if let Some(second) = second.as_deref()
+        && second_request.is_some()
+    {
+        pair::dispatch(&bytes, &second[4..], digest, peer, shared)?
+    } else {
+        None
+    };
+    let second_trace = if trace.is_some() && !matches!(&attempt, Some(pair::Attempt::Pair(_))) {
+        second.as_deref().and_then(|frame| {
+            let trace = Trace::begin(model::io::Class::Nfs, Operation::Other)?;
+            mark_record_ready(&trace, &frame[4..]);
+            Some(trace)
+        })
+    } else {
+        None
+    };
+    let response = match attempt {
+        Some(pair::Attempt::Pair(responses)) => {
+            drop(request);
+            drop(second_request);
+            send_pair(stream, &responses[0], &responses[1], trace)?;
+            return Ok(());
+        }
+        Some(pair::Attempt::First(response)) => response,
+        None => {
+            if shared.config.journaled_file_writes
+                && shared.config.node_credits.is_some()
+                && !shared.config.read_only
+                && shared.config.max_io_bytes as usize == batch::WRITE_BYTES
+                && let Some(inode) = write_inode
+            {
+                // The connection still holds the received frame and reply byte credit.
+                // Its handle is only a routing hint until the ordinary COMPOUND validates it.
+                shared
+                    .fs
+                    .wait_for_single_write_capacity(inode, shared.config.journal_admission_wait());
+            }
+            process_miss(&bytes, peer, digest, shared, trace.map(Arc::as_ref))?
+        }
+    };
+    drop(request);
+    send_record(stream, &response, trace)?;
+    if let Some(second) = second {
+        request_trace::with_trace(second_trace.clone(), || {
+            if let Some(trace) = &second_trace {
+                trace.mark(Stage::WorkerStart);
+            }
+            let response = if second_request.is_some() {
+                process(&second[4..], peer, shared, second_trace.as_deref())?
+            } else {
+                dispatch(&second[4..], shared, false)
+            };
+            drop(second_request);
+            send_record(stream, &response, second_trace.as_ref())
+        })?;
+    }
+    Ok(())
+}
+
+fn mark_record_ready(trace: &Trace, bytes: &[u8]) {
+    if let Some(xid) = bytes.get(..4) {
+        trace.set_xid(u32::from_be_bytes(xid.try_into().unwrap()));
+    }
+    trace.mark(Stage::BodyReady);
+    trace.mark_nfs_received();
+}
+
+fn mark_reply(trace: Option<&Arc<Trace>>) {
+    if let Some(trace) = trace {
+        trace.mark(Stage::WorkerDone);
+        trace.mark(Stage::ReplyReady);
     }
 }
 
-fn process(bytes: &[u8], peer: IpAddr, shared: &Shared) -> io::Result<Vec<u8>> {
-    let response = if replay::uncached_read(bytes) {
+fn mark_sent(trace: Option<&Arc<Trace>>) {
+    if let Some(trace) = trace {
+        trace.mark(Stage::ReplySent);
+    }
+}
+
+fn send_record(stream: &mut TcpStream, bytes: &[u8], trace: Option<&Arc<Trace>>) -> io::Result<()> {
+    mark_reply(trace);
+    let _send = trace.map(|trace| trace.span(Stage::Send));
+    rpc::write_record(stream, bytes)?;
+    mark_sent(trace);
+    Ok(())
+}
+
+fn send_pair(
+    stream: &mut TcpStream,
+    first: &[u8],
+    second: &[u8],
+    trace: Option<&Arc<Trace>>,
+) -> io::Result<()> {
+    mark_reply(trace);
+    let _send = trace.map(|trace| trace.span(Stage::Send));
+    rpc::write_pair(stream, first, second)?;
+    mark_sent(trace);
+    Ok(())
+}
+
+impl Shared {
+    fn extra_record_credits(&self, count: usize) -> Option<Option<contracts::admission::Credit>> {
+        let (available, credit) = self.reserve_record_window(count);
+        (available == count).then_some(credit)
+    }
+
+    fn reserve_record_window(&self, count: usize) -> (usize, Option<contracts::admission::Credit>) {
+        match &self.config.node_credits {
+            Some(node) => node
+                .reserve_available(
+                    model::io::Class::Nfs,
+                    count,
+                    self.config.max_record_bytes + self.config.max_reply_bytes + 4,
+                )
+                .map_or((0, None), |(count, credit)| (count, Some(credit))),
+            None => (count, None),
+        }
+    }
+}
+
+fn process(
+    bytes: &[u8],
+    peer: IpAddr,
+    shared: &Shared,
+    trace: Option<&Trace>,
+) -> io::Result<Vec<u8>> {
+    if replay::uncached_read(bytes) {
         // READ is idempotent. Re-dispatch checks current state, UID and permissions each time,
         // without retaining file data or holding the replay-cache lock across filesystem I/O.
-        dispatch(bytes, shared, true)
-    } else {
-        let digest = *blake3::hash(bytes).as_bytes();
-        // Serialize duplicate detection with execution: two connections may retransmit
-        // the same mutating COMPOUND before its first reply is written.
-        let mut replays = shared
-            .replays
-            .lock()
-            .map_err(|_| io::Error::other("NFS cache poisoned"))?;
-        let cached = replays
-            .iter()
-            .find(|r| r.peer == peer && r.digest == digest)
-            .map(|r| r.response.clone());
-        let response = if let Some(cached) = cached {
-            cached
-        } else {
-            let response = dispatch(bytes, shared, true);
-            remember(&mut replays, shared, peer, digest, &response);
-            response
-        };
-        drop(replays);
-        response
-    };
+        return Ok(dispatch(bytes, shared, true));
+    }
+    let digest = *blake3::hash(bytes).as_bytes();
+    if let Some(response) = shared.replays.lookup(peer, digest)? {
+        return Ok(response);
+    }
+    process_miss(bytes, peer, digest, shared, trace)
+}
+
+fn process_miss(
+    bytes: &[u8],
+    peer: IpAddr,
+    digest: [u8; 32],
+    shared: &Shared,
+    trace: Option<&Trace>,
+) -> io::Result<Vec<u8>> {
+    if let Some(response) = stable_write::try_execute(bytes, peer, digest, shared, trace)? {
+        return Ok(response);
+    }
+    let execute = shared.replays.exclusive()?;
+    // A concurrent retransmission might have published while this request waited.
+    if let Some(response) = execute.lookup(peer, digest)? {
+        return Ok(response);
+    }
+    if let Some(trace) = trace {
+        trace.mark_nfs_replay_claim();
+    }
+    let response = dispatch(bytes, shared, true);
+    execute.remember(peer, [(digest, response.as_slice())])?;
     Ok(response)
 }
 
@@ -674,10 +863,14 @@ fn dispatch(bytes: &[u8], shared: &Shared, allow_state: bool) -> Vec<u8> {
     if !allow_state {
         return rpc::accepted(call.xid, 0, &compound::paused(call.body));
     }
+    let trace = request_trace::current();
+    let state_wait = trace.as_ref().map(|trace| trace.span(Stage::NfsStateWait));
     let mut state = match shared.state.lock() {
         Ok(state) => state,
         Err(_) => return rpc::accepted(call.xid, 5, &[]),
     };
+    drop(state_wait);
+    let _state_held = trace.as_ref().map(|trace| trace.span(Stage::NfsStateHeld));
     let reply = compound::run(
         call.body,
         &call.principal,

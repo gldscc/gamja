@@ -12,5 +12,5 @@ pub use filesystem::{
     Time,
 };
 pub use server::{BatchStats, Config, PairStats, RunningServer, Server};
-pub use state::{HandoffToken, frozen_handoff, pending_handoff};
+pub use state::{HandoffToken, copy_cold_identity, frozen_handoff, pending_handoff};
 pub use wire::{NfsError, Result};

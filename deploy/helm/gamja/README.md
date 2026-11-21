@@ -1,12 +1,104 @@
 # Gamja Helm chart
 
-One StatefulSet Pod owns one embedded raw Pool. Kubernetes 1.29+ and a CSI driver
-supporting raw Block PVCs and `ReadWriteOncePod` are the default requirements.
-The chart does not install a CSI/Ingress controller, create credentials, format
-on startup, join devices, enable autoscaling, or create Kubernetes RBAC.
+One StatefulSet Pod owns one Pool. The default uses a raw Block PVC and
+`ReadWriteOncePod`. Use [the Filesystem profile](profiles/filesystem.yaml) for
+an ordinary filesystem StorageClass. Both modes retain the standalone claim
+on Helm uninstall. Keep `replicaCount: 1` for each Pool.
+
+The chart keeps initialization, inspection, and serving as separate modes.
+Supply an existing CSI provisioner, optional Ingress controller, and your own
+authentication configuration.
 The default `gamja:local` image is a local tag, not a published registry. Build
 [the container image](../../container/Dockerfile), push it to your registry, and
 configure its repository/tag and optional imagePullSecrets.
+
+## Install with a Filesystem PVC
+
+Choose the volume mode before creating the claim. The Filesystem profile uses
+`ReadWriteOnce` and a Pool image on the mounted claim. Its provisioned claim
+is larger than the image so the filesystem has headroom. Set `image.tag` to
+your own image tag in the site values. The example assumes
+`fullnameOverride: gamja` and namespace `storage`.
+
+```sh
+helm upgrade --install gamja ./deploy/helm/gamja -n storage --create-namespace \
+  -f deploy/helm/gamja/profiles/filesystem.yaml -f site.yaml \
+  --set daemon.enabled=false --set formatJob.enabled=true \
+  --set formatJob.operationId=init --set formatJob.acknowledgeDataDestruction=true
+kubectl -n storage wait --for=condition=complete job/gamja-fmt-init --timeout=120s
+```
+
+Filesystem initialization uses `create-image`, which creates a new file
+exclusively. Raw initialization opens the device exclusively and scans its full
+contents for zeroes before writing. Use the separate [raw PVC workflow](#fresh-raw-pvc-preparation)
+when using raw Block storage.
+
+Before starting the owner, inspect the retained claim and record its Pool UUID:
+
+```sh
+helm upgrade gamja ./deploy/helm/gamja -n storage --reset-values \
+  -f deploy/helm/gamja/profiles/filesystem.yaml -f site.yaml \
+  --set daemon.enabled=false --set inspectionJob.enabled=true --set inspectionJob.operationId=check
+kubectl -n storage wait --for=condition=complete job/gamja-ins-check --timeout=120s
+kubectl -n storage logs job/gamja-ins-check
+```
+
+Check that `selection_error` is null and the listed members match. Save
+`pool_id` as `storage.expectedPoolId` in `site.yaml`. Then upgrade with the
+same profile and site values, with the one-off Jobs disabled.
+
+```sh
+helm upgrade gamja ./deploy/helm/gamja -n storage --reset-values \
+  -f deploy/helm/gamja/profiles/filesystem.yaml -f site.yaml
+kubectl -n storage wait --for=condition=Ready pod/gamja-0 --timeout=120s
+```
+
+Keep the release name and namespace on reinstall, or point
+`storage.existingClaim` at the retained PVC. Use the pinned UUID and omit
+initialization. Kubernetes runs the drain hook during Pod replacement. For
+an `OnDelete` upgrade, replace the Pod and wait for the replacement to become
+Ready.
+
+### Prepare an approved spare PVC
+
+Mount an existing raw Block PVC under `storage.candidateDevices` without
+adding it to the startup member list. After the updated Pod starts, Volumes
+shows its classification, and Operations offers the eligible add and replace
+actions. Use the same claim and device path under `storage.additionalDevices`
+for a confirmed active member. After a successful removal, remove the retired
+claim's attachment from the values before replacing the Pod.
+
+```yaml
+storage:
+  candidateDevices:
+    - claimName: gamja-spare
+      devicePath: /dev/gamja-spare
+```
+
+Operations also includes reconnect settings and the placement preview. Upload
+an inventory JSON file to review proposed S3, NFS and Block assignments. The
+preview accepts up to 64 KiB and can export the plan. Apply approved moves
+through the [placement workflow](../../../docs/design/multinode-architecture.md).
+
+### Local administrator access
+
+Use [the local console profile](profiles/local-console.yaml) for setup or
+administration through Pod port forwarding. Create the referenced Secret and
+include this profile when enabling the daemon. The password file should contain
+the password bytes without a trailing newline.
+
+```sh
+kubectl -n storage create secret generic gamja-console-admin --from-file=password=/secure/admin-password
+helm upgrade gamja ./deploy/helm/gamja -n storage --reset-values \
+  -f deploy/helm/gamja/profiles/filesystem.yaml -f site.yaml \
+  -f deploy/helm/gamja/profiles/local-console.yaml
+kubectl -n storage port-forward pod/gamja-0 9400:9400
+```
+
+Open `http://127.0.0.1:9400/console/` and sign in as `admin`. The chart binds
+the console to Pod loopback and omits its port from the Service. Use a
+matching `auth.publicOrigin` if you change the local port. For shared access,
+use the HTTPS and OIDC configuration below.
 
 ## Configuration and exposure
 
@@ -146,14 +238,12 @@ helm upgrade gamja ./deploy/helm/gamja -n storage -f production.yaml \
 
 The Job has parallelism/completions 1, backoffLimit 0, a deadline and a TTL. It
 mounts exactly the same primary PVC as the daemon and passes both
-`--destroy-existing-data` and `--require-blank-control-area`. The latter locks the
-raw device and rejects nonzero bytes in its first 512 KiB before writing. It
-prevents a repeated Job from overwriting an existing Gamja pool; it does not prove
-the rest of an arbitrary device is empty. Explicit destruction acknowledgement
-is still required. The daemon-disabled guard must reflect the actual cluster:
+`--destroy-existing-data` and `--require-blank-device`. The latter locks the
+raw device and checks all bytes before writing. Explicit initialization
+acknowledgement is still required. The daemon-disabled guard must reflect the actual cluster:
 wait for old owner Pods to terminate, including their drain hooks, before running
 a formatter. RWOP and the runtime exclusive owner lock add independent fencing.
-Never disable the blank-control guard to retry an interrupted format blindly.
+Use inspection to classify an interrupted initialization before retrying.
 
 There is no initContainer, automatic init hook or periodic format hook. Do not
 leave formatJob enabled in the normal release: TTL deletes only the Job/Pod,
@@ -163,6 +253,22 @@ erasure workflow. Reusing a retained PVC after uninstall is explicit via
 storage.existingClaim. Claim templates cannot be formatted while their
 StatefulSet is disabled unless the resulting claim is supplied as existingClaim;
 standalone mode is the simpler initial workflow.
+
+## Independent Block Pool
+
+Enable `block.enabled` and set `block.existingClaim` to a separate Filesystem
+PVC. Set `block.writer` to the nonzero 32-digit hex writer ID and reference the
+existing token Secret with `block.tokenSecretName` and `block.tokenSecretKey`.
+The chart mounts the PVC at `/var/lib/gamja/block` for both `pool.img` and
+`journal`. `block.memoryBytes` is a share of `native.limits.memory_bytes`.
+The Block endpoint listens on `127.0.0.1:19080` inside the owner Pod.
+
+Before enabling the owner, prepare the new image on the Block PVC with
+`gamja native create-image`. Mount the chart's `block-owner.toml` and the PVC
+at the same path in the offline maintenance Pod. Use `gamja native block
+create-volume` and `attach` with that configuration before starting the owner.
+Wait for the owner Pod to drain and terminate before any future offline access.
+Device-level isolation depends on the PVC's actual backing device placement.
 
 ## Drain, replacement and additional members
 
@@ -225,28 +331,23 @@ separate NetworkPolicy CIDRs. AUTH_SYS clients must be on a trusted network.
 Affinity, node selectors and tolerations apply to owner and format Job so a local
 CSI volume can use its topology constraints.
 
-## Offline validation and references
+## Kubernetes references
 
 ```sh
 helm lint --strict deploy/helm/gamja
-python3 deploy/helm/tests/check.py
-# Optional: after building the current CLI, validate rendered TOML/env without device access:
-GAMJA_BIN="$PWD/target/debug/gamja" python3 deploy/helm/tests/check.py
 ```
-
-Validation was run with Helm 4.3.1. Tests use Helm render/lint, Ruby's standard YAML parser and Python 3.11+ tomllib;
-no package installation or cluster is required. They cover representative
-standalone/existing/template/member claims, Secret refs, nonroot CSI settings,
-NFS/NetworkPolicy/Ingress, a manual format Job and rejection guards. Live CSI,
-Ingress, Kubernetes API admission, actual NFS clients and disruption behavior
-remain deployment validation tasks.
 
 Official references: [raw Block PVCs and access modes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#raw-block-volume-support),
 [ReadWriteOncePod CSI/version requirements](https://kubernetes.io/docs/tasks/administer-cluster/change-pv-access-mode-readwriteoncepod/),
 [OnDelete StatefulSet updates](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#update-strategies),
 [preStop and the termination budget](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/#hook-handler-execution).
 
-`extraEnv` also accepts optional nonsecret `GLIBC_TUNABLES`, applied by libc before process startup. For the measured candidate profile, set `glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=1048576:glibc.malloc.trim_threshold=131072`; it is not enabled by chart defaults and is not a protocol standard. Native small-object/worker defaults remain65,536 bytes and2/2 and can be overridden with `GAMJA_CONFIG__STORAGE__SMALL_OBJECT_THRESHOLD_BYTES`, `GAMJA_CONFIG__S3__STORAGE_WORKERS`, and `GAMJA_CONFIG__S3__READ_WORKERS`. See [numeric policy](../../benchmarks/numeric-policy.md).
+`extraEnv` also accepts optional nonsecret `GLIBC_TUNABLES`, applied by libc before process startup. For the measured candidate profile, set `glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=1048576:glibc.malloc.trim_threshold=131072`; it is not enabled by chart defaults and is not a protocol standard. Native small-object/worker defaults are 1 MiB and 2/2 and can be overridden with `GAMJA_CONFIG__STORAGE__SMALL_OBJECT_THRESHOLD_BYTES`, `GAMJA_CONFIG__S3__STORAGE_WORKERS`, and `GAMJA_CONFIG__S3__READ_WORKERS`. See [numeric policy](../../../dev/benchmarks/numeric-policy.md).
+
+For an image-backed Pool, `extraEnv` can set `GAMJA_CONFIG__STORAGE__JOURNALED_PUTS: "true"`.
+Keep the journal directory next to the original control image on durable storage. The Pool
+stores its absolute path and opens it on every restart. The startup switch first enables the
+format. It does not detach an already bound journal.
 
 ## Optional OCI registry
 

@@ -1,7 +1,9 @@
 //! Native-owner configuration. Reading or serving never formats a device.
 use model::{DatasetId, Error, Result};
+mod block;
 mod endpoints;
 mod environment;
+pub(super) mod object_routing;
 mod registry;
 #[cfg(test)]
 pub use registry::RepositoryGrant;
@@ -25,6 +27,8 @@ pub struct Settings {
     #[serde(default)]
     pub endpoints: endpoints::Endpoints,
     pub devices: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_pool_id: Option<String>,
     pub control_socket: PathBuf,
     #[serde(default)]
     pub limits: Memory,
@@ -36,12 +40,72 @@ pub struct Settings {
     pub drain_timeout_seconds: u64,
     pub auth: Identity,
     pub s3: Option<S3>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_routing: Option<object_routing::Settings>,
     pub registry: Option<Registry>,
     pub nfs: Option<Nfs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block: Option<block::Block>,
     pub health: Option<Health>,
     #[serde(default)]
     pub console: Console,
 }
+
+pub(super) struct PoolPlan<'a> {
+    pub files: volume::Limits,
+    pub nfs: Option<OwnerPoolPlan<'a>>,
+    pub block: Option<OwnerPoolPlan<'a>>,
+    pub objects: Vec<(contracts::routing::ShardId, OwnerPoolPlan<'a>)>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolPlacement {
+    pub devices: Vec<PathBuf>,
+    pub memory_bytes: usize,
+}
+
+pub(super) struct OwnerPoolPlan<'a> {
+    pub devices: &'a [PathBuf],
+    pub limits: volume::Limits,
+}
+
+impl<'a> PoolPlan<'a> {
+    fn carve(
+        &mut self,
+        total: &volume::Limits,
+        used: &mut BTreeSet<&'a PathBuf>,
+        devices: &'a [PathBuf],
+        memory_bytes: usize,
+    ) -> Result<OwnerPoolPlan<'a>> {
+        if !(1..self.files.memory_bytes).contains(&memory_bytes)
+            || devices.is_empty()
+            || devices.len() > 32
+            || devices.iter().any(|device| !used.insert(device))
+        {
+            return Err(Error::InvalidArgument(
+                "embedded owner Pools require distinct devices and shares of node memory",
+            ));
+        }
+        let share =
+            |n: usize| (n as u128 * memory_bytes as u128 / total.memory_bytes as u128) as usize;
+        let mut limits = total.clone();
+        limits.memory_bytes = memory_bytes;
+        limits.cache_bytes = share(total.cache_bytes);
+        limits.max_read_views = share(total.max_read_views);
+        limits.max_write_waiters = share(total.max_write_waiters);
+        limits.max_result_bytes = share(total.max_result_bytes);
+        self.files.memory_bytes -= limits.memory_bytes;
+        self.files.cache_bytes -= limits.cache_bytes;
+        self.files.max_read_views -= limits.max_read_views;
+        self.files.max_write_waiters -= limits.max_write_waiters;
+        self.files.max_result_bytes -= limits.max_result_bytes;
+        self.files.validate()?;
+        limits.validate()?;
+        Ok(OwnerPoolPlan { devices, limits })
+    }
+}
+
 fn small_threshold() -> usize {
     pool::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES
 }
@@ -59,11 +123,35 @@ fn s3_workers() -> usize {
 pub struct Storage {
     #[serde(default = "small_threshold")]
     pub small_object_threshold_bytes: usize,
+    #[serde(default)]
+    pub journaled_puts: bool,
+    #[serde(default)]
+    pub inline_s3_reuse_descriptors: bool,
+    #[serde(default)]
+    pub inline_s3_late_join: bool,
+    #[serde(default)]
+    pub journaled_file_writes: bool,
+    #[serde(default)]
+    pub reuse_files_overwrite_payload: bool,
+    #[serde(default)]
+    pub coordinated_io: bool,
+    #[serde(default)]
+    pub journal_wait_ms: u64,
+    #[serde(default)]
+    pub background_commit_foreground_grants: u16,
 }
 impl Default for Storage {
     fn default() -> Self {
         Self {
             small_object_threshold_bytes: small_threshold(),
+            journaled_puts: false,
+            inline_s3_reuse_descriptors: false,
+            inline_s3_late_join: false,
+            journaled_file_writes: false,
+            reuse_files_overwrite_payload: false,
+            coordinated_io: false,
+            journal_wait_ms: 0,
+            background_commit_foreground_grants: 0,
         }
     }
 }
@@ -239,6 +327,10 @@ pub struct S3 {
     pub max_connections: usize,
     #[serde(default = "active")]
     pub max_active_requests: usize,
+    #[serde(default)]
+    pub staged_credits: bool,
+    #[serde(default)]
+    pub remote_whole_reads: bool,
     #[serde(default = "s3_workers")]
     pub storage_workers: usize,
     #[serde(default = "s3_workers")]
@@ -271,6 +363,8 @@ pub struct Nfs {
     pub root_squash: bool,
     #[serde(default)]
     pub read_only: bool,
+    #[serde(default)]
+    pub cross_inode_write_groups: bool,
     #[serde(default = "connections")]
     pub max_connections: usize,
     #[serde(default = "peers")]
@@ -288,6 +382,8 @@ pub struct Nfs {
     pub root_mode: Option<u32>,
     pub root_uid: Option<u32>,
     pub root_gid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool: Option<PoolPlacement>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -337,6 +433,27 @@ pub struct Oidc {
     pub refresh_cooldown_seconds: u64,
 }
 impl Settings {
+    pub(super) fn expected_group(&self) -> Result<Option<[u8; 16]>> {
+        let Some(raw) = &self.expected_pool_id else {
+            return Ok(None);
+        };
+        if raw.len() != 32 || !raw.bytes().all(|value| value.is_ascii_hexdigit()) {
+            return Err(Error::InvalidArgument(
+                "expected_pool_id must contain 32 hexadecimal digits",
+            ));
+        }
+        let mut id = [0; 16];
+        for (index, part) in id.iter_mut().enumerate() {
+            *part = u8::from_str_radix(&raw[index * 2..index * 2 + 2], 16)
+                .expect("validated hexadecimal");
+        }
+        if id == [0; 16] {
+            return Err(Error::InvalidArgument(
+                "expected_pool_id must identify a formatted Pool",
+            ));
+        }
+        Ok(Some(id))
+    }
     pub fn devices(&self) -> &[PathBuf] {
         &self.devices
     }
@@ -367,8 +484,52 @@ impl Settings {
     pub fn limits(&self) -> Result<volume::Limits> {
         self.limits.build()
     }
+    pub(super) fn pool_plan(&self, total: &volume::Limits) -> Result<PoolPlan<'_>> {
+        let mut plan = PoolPlan {
+            files: total.clone(),
+            nfs: None,
+            block: None,
+            objects: Vec::new(),
+        };
+        let mut used = self.devices.iter().collect::<BTreeSet<_>>();
+        if let Some(placement) = self.nfs.as_ref().and_then(|nfs| nfs.pool.as_ref()) {
+            if !self.storage.coordinated_io {
+                return Err(Error::InvalidArgument(
+                    "independent NFS Pool requires coordinated I/O",
+                ));
+            }
+            plan.nfs =
+                Some(plan.carve(total, &mut used, &placement.devices, placement.memory_bytes)?);
+        }
+        if let Some(block) = &self.block
+            && let Some(placement) = &block.pool
+        {
+            if !self.storage.coordinated_io || block.checkpoint_with_s3 {
+                return Err(Error::InvalidArgument(
+                    "independent Block Pool requires coordinated I/O and an independent checkpoint",
+                ));
+            }
+            plan.block =
+                Some(plan.carve(total, &mut used, &placement.devices, placement.memory_bytes)?);
+        }
+        if let Some(routes) = &self.object_routing {
+            for owner in &routes.pools {
+                if !self.storage.coordinated_io {
+                    return Err(Error::InvalidArgument(
+                        "embedded S3 owners require coordinated I/O",
+                    ));
+                }
+                let allocation =
+                    plan.carve(total, &mut used, &owner.devices, owner.memory_bytes)?;
+                plan.objects
+                    .push((contracts::routing::ShardId(owner.shard), allocation));
+            }
+        }
+        Ok(plan)
+    }
     fn validate(&self) -> Result<()> {
-        self.limits()?;
+        self.expected_group()?;
+        self.pool_plan(&self.limits()?)?;
         let identity = self.auth.base_config()?;
         identity.validate()?;
         if !self.auth.bind.ip().is_loopback()
@@ -380,12 +541,18 @@ impl Settings {
                 "nonloopback authority listener requires HTTPS origin and trusted proxy networks",
             ));
         }
+        if self.storage.background_commit_foreground_grants != 0 && !self.storage.coordinated_io {
+            return Err(Error::InvalidArgument(
+                "background commit foreground grants require coordinated I/O",
+            ));
+        }
         if self.devices.is_empty()
             || self.devices.len() > 32
             || self.devices.iter().collect::<BTreeSet<_>>().len() != self.devices.len()
             || self.max_blocking_workers == 0
             || self.max_blocking_workers > 16
             || self.storage.small_object_threshold_bytes > pool::blob::MAX_SMALL_BYTES
+            || self.storage.journal_wait_ms > 2000
             || !(5..=600).contains(&self.drain_timeout_seconds)
             || self.auth.mapping_files.len() > 64
             || !(1..=60).contains(&self.console.interval_seconds)
@@ -445,6 +612,11 @@ impl Settings {
         {
             return Err(Error::InvalidArgument("invalid native S3 limits"));
         }
+        if self.s3.as_ref().is_some_and(|s3| s3.staged_credits) && !self.storage.coordinated_io {
+            return Err(Error::InvalidArgument(
+                "S3 staged credits require coordinated I/O",
+            ));
+        }
         if let Some(nfs) = &self.nfs
             && (nfs.public_port == Some(0)
                 || nfs.public_host.as_ref().is_some_and(|s| {
@@ -477,8 +649,19 @@ impl Settings {
         {
             return Err(Error::InvalidArgument("invalid native NFS limits"));
         }
+        if let Some(block) = &self.block {
+            block.validate()?;
+            if block.share_ready_execution && !self.storage.coordinated_io {
+                return Err(Error::InvalidArgument(
+                    "share_ready_execution requires coordinated I/O",
+                ));
+            }
+        }
         if let Some(registry) = &self.registry {
             registry.validate(self)?;
+        }
+        if let Some(routing) = &self.object_routing {
+            routing.validate(self)?;
         }
         if self.console.enabled && (self.s3.is_some() || self.nfs.is_some()) {
             let web = registry::normalized_directory(&self.upload_work_directory());
@@ -497,13 +680,17 @@ impl Settings {
                 }
             }
         }
-        let mut listeners = Vec::<SocketAddr>::with_capacity(5);
+        let mut listeners = Vec::<SocketAddr>::with_capacity(7);
         for address in [
             Some(self.auth.bind),
             self.s3.as_ref().map(|s| s.bind),
             self.registry.as_ref().map(|s| s.bind),
             self.nfs.as_ref().map(|s| s.bind),
             self.health.as_ref().map(|s| s.bind),
+            self.block.as_ref().map(|s| s.bind),
+            self.object_routing
+                .as_ref()
+                .and_then(|routing| routing.bind()),
         ]
         .into_iter()
         .flatten()
@@ -637,14 +824,18 @@ impl S3 {
         });
         config.max_connections = self.max_connections;
         config.max_active_requests = self.max_active_requests;
+        config.staged_credits = self.staged_credits;
+        config.remote_whole_reads = self.remote_whole_reads;
         config.storage_workers = self.storage_workers;
         config.read_workers = self.read_workers;
         config.stream_buffer_bytes = self.stream_buffer_bytes;
         config.stream_buffer_count = self.stream_buffer_count;
         let store = pool.raw_store();
-        config.memory_reserve = Some(Arc::new(move |bytes| {
-            Ok(Box::new(store.reserve_memory(bytes)?) as Box<dyn Send>)
-        }));
+        let reserve = Arc::new(move |bytes| -> Result<Box<dyn std::any::Any + Send>> {
+            Ok(Box::new(store.reserve_memory(bytes)?))
+        });
+        config.put_memory_reserve = Some(reserve.clone());
+        config.memory_reserve = Some(Arc::new(move |bytes| Ok(reserve(bytes)? as Box<dyn Send>)));
         config.max_object_bytes = self.max_object_bytes;
         config.max_spool_bytes = self.max_spool_bytes;
         config.max_multipart_uploads = self.max_multipart_uploads;

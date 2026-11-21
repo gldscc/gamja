@@ -44,6 +44,35 @@ The main/init containers default to a configurable 256 MiB cgroup memory ceiling
 and 64 processes; the proxy defaults to 128 MiB and 128 processes. These limits
 are deployment bounds, separate from the requested-memory Store budget.
 
+## Independent Block Pool
+
+Use `block.yaml` to place Block data and its sector journal in their own named
+volume. The embedded Block endpoint listens on `127.0.0.1:19080` inside the
+owner container. The overlay enables shared device admission and takes its
+Block memory share from the existing node budget. Two Docker named volumes
+on the same backing device still share a device queue.
+
+Add `GAMJA_BLOCK_WRITER` with a nonzero 32-digit hex writer ID to `.env`.
+Provision `secrets/block-token` with the same permissions as the bootstrap
+password file. `GAMJA_BLOCK_TOKEN_FILE` can select a different host file.
+Initialize the primary image with the base procedure on a fresh deployment.
+With the daemon drained and stopped, initialize the Block image and attach a
+volume. Use a new 32-digit hex volume ID and the writer configured in `.env`.
+
+```sh
+compose_block() { docker compose --env-file .env -f compose.yaml -f block.yaml "$@"; }
+compose_block --profile init run --rm block-init
+compose_block --profile init run --rm block-admin native block create-volume /etc/gamja/block-owner.toml "$VOLUME_ID" 1 16777216
+compose_block --profile init run --rm block-admin native block attach /etc/gamja/block-owner.toml "$VOLUME_ID" 1 1 "$WRITER_ID"
+compose_block up -d
+```
+
+`GAMJA_BLOCK_IMAGE_CAPACITY_BYTES` sets the initial image capacity and
+`GAMJA_BLOCK_POOL_MEMORY_BYTES` sets the Block share. Use `compose_block stop gamja`
+to trigger SIGTERM drain and suppress automatic restart before using `block-admin`
+again. `compose_block down` retains both data
+volumes. The overlay assumes a new Block image and adds a separate Pool.
+
 ## HTTPS and login
 
 ```sh
@@ -54,7 +83,7 @@ curl --cacert ./local-ca.crt https://localhost:9443/console/
 Use **localhost** as the hostname. Caddy creates a local CA and stores it in its
 own named volume. For browser login, explicitly trust `local-ca.crt` using your
 OS/browser certificate settings. The example does not modify host trust stores.
-The console is `https://localhost:9443`; S3 is `https://localhost:9444`. Login as
+The console and S3 share `https://localhost:9443`. Login as
 `admin` using the generated secret file. Bootstrap only creates a missing admin;
 replacing this file does not reset an existing password. That recovery account
 does not create S3 keys or NFS identities. Configure an external OIDC provider and resource
@@ -86,8 +115,12 @@ operator configuration.
 The service loads `.env.example` followed by the optional `.env`; copy the example
 and edit `.env` to override worker counts, engine budgets, auth/session limits,
 buckets, S3 limits and console settings directly with `GAMJA_CONFIG__` leaves.
+Settings omitted from the example use the native defaults.
 `--env-file .env` also supplies Compose's image/network/port/secret-path interpolation.
-The YAML fixes only bind addresses, mounted paths, trusted proxy/TLS origin and
+Compose uses `GAMJA_CONFIG__S3__MAX_CONNECTIONS` from that environment for both
+Gamja's S3 listener and Caddy's connection pool to Gamja. This lets Caddy reuse
+available connections before sending requests that would wait on the server's accept queue.
+The YAML also fixes bind addresses, mounted paths, trusted proxy/TLS origin and
 secret variable names so they agree with the declared mounts/network. Change those
 with a deliberate Compose override, and keep ports, origin and proxy IP consistent. JSON arrays/objects are required for device
 paths, trusted peers and bucket maps. Strings may be JSON-quoted or plain, and
@@ -135,16 +168,6 @@ space is insufficient. These are offline operations; the volume lock rejects a
 second owner. Device growth/membership changes likewise require drain and an
 explicit command, followed by updating the configured device list and reopening.
 
-The image and Compose deployment were exercised on a real Linux/arm64 Docker daemon
-on 2026-11-14. Verified HTTPS admin/JWT→STS/SigV4, gzip byte preservation, restart,
-accepted in-flight upload drain, SIGTERM, ownership exclusion and Linux kernel
-NFSv4.0 all passed after the runtime fixes described in the
-[combined report](../verification/2026-11-14-compose.md). The
-[test harness](tests/README.md) keeps signing material private and makes backend
-acceptance explicit before asking for drain. The base/NFS render and `.env`
-override checks remain available without a daemon. This is not raw PVC/CSI,
-power-loss, load, p99 or all-client qualification.
-
 The optional [`registry.yaml`](registry.yaml) overlay adds the TLS container
 registry endpoint. See [registry configuration and OIDC Docker login](REGISTRY.md)
 for independent repository grants, client certificate trust, and transient spool
@@ -153,7 +176,7 @@ limits. It is disabled in the base Compose configuration.
 S3 streaming payload controls default to
 `GAMJA_CONFIG__S3__STREAM_BUFFER_BYTES=65536` and
 `GAMJA_CONFIG__S3__STREAM_BUFFER_COUNT=2`. The registry overlay uses the same
-`GAMJA_CONFIG__REGISTRY__...` leaves (examples are commented until enabled).
+`GAMJA_CONFIG__REGISTRY__...` leaves.
 Validated ranges are4KiB..256KiB and1..8 slots. Slots include queued and in-flight
 frames; known short reads allocate less. Both protocols reserve against the same
 existing32MiB native owner budget before buffer allocation, without increasing
@@ -168,8 +191,7 @@ The TLS proxy waits for backend acceptance of `Expect:100-continue` before reque
 
 The default public address is https://localhost:9443 for the console, path-style
 S3 and (with registry.yaml) OCI /v2. Signed S3 requests take precedence over
-reserved web paths; Host, path, query and request bytes are preserved. The second
-S3 port remains an optional compatibility listener. Endpoint overrides belong in
+reserved web paths; Host, path, query and request bytes are preserved. Endpoint overrides belong in
 [endpoints] or GAMJA_CONFIG__ENDPOINTS__*; explicitly configure trusted proxy
 networks and expose native NFS through its TCP port, not an HTTPS path.
 
@@ -177,12 +199,6 @@ Bucket/share maps bootstrap the persistent catalog once. Provisioning through th
 web does not alter TOML or .env files. See the native configuration guide for web
 upload quotas and a dedicated temporary spool mount; avoid a small RAM-backed
 spool for large parts.
-
-Routing can be checked without Docker:
-
-```sh
-CADDY_BIN=/path/to/caddy node --test deploy/compose/tests/proxy.mjs
-```
 
 WebDAV uses `/dav/SHARE/` on the same public origin and forwards to the auth listener.
 It requires configured NFS bindings; it does not open another public port. Keep

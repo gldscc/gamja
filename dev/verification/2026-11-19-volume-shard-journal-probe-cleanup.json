@@ -1,0 +1,41 @@
+{
+  "volumes": [
+    "gamja-journal-probe-a",
+    "gamja-journal-probe-b",
+    "gamja-journal-probe-c",
+    "gamja-journal-probe-d",
+    "gamja-journal-probe-e",
+    "gamja-journal-probe-f",
+    "gamja-journal-probe-g",
+    "gamja-journal-probe-h"
+  ],
+  "image": "gamja:journal-probe",
+  "kept_image": "sha256:40abeb951c69f6a25a5f2f1bd97c19fbaea61dfc7aa1b5ac0a6a635a5dd4ef45",
+  "profiles": [
+    [
+      "channel-events",
+      "Running"
+    ],
+    [
+      "gamja",
+      "Stopped"
+    ],
+    [
+      "owlet",
+      "Stopped"
+    ]
+  ],
+  "context": "default",
+  "build_cache_remaining": [],
+  "build_cache_removed": [
+    "03ay8k7gcnczuapu8pk2dcmqw",
+    "s6xjw69xaf6p69rk542odg2fy",
+    "ud6ezai7jc5g4w8a6qaof6q03",
+    "unecs1j1ssst8sle4w2qs84i8",
+    "uwvyn2v56s6pa9iottu1v9mtc",
+    "wciuy6ijurrieg9zx3ugpdgx2",
+    "ziujwzmsxidc5i3jykwwrpj4o"
+  ],
+  "temp_removed": true,
+  "completed_utc": "2026-11-18T16:04:31.142376+00:00"
+}

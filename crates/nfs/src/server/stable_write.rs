@@ -1,0 +1,110 @@
+//! Execute one fully validated WRITE while unrelated inodes can publish independently.
+use super::{Shared, operations, pair, state_io::Pin};
+use crate::{filesystem::routing::INODE_BITS, state::State};
+use model::io::trace::{Stage, Trace};
+use std::{
+    io,
+    net::IpAddr,
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+const INODE_LOCKS: usize = 64;
+
+pub(super) struct Inodes([Mutex<()>; INODE_LOCKS]);
+
+impl Default for Inodes {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| Mutex::new(())))
+    }
+}
+
+impl Inodes {
+    fn enter(&self, inode: u64) -> io::Result<MutexGuard<'_, ()>> {
+        // Include the shard bits as well as the local inode in routed handles.
+        let index = (inode ^ (inode >> 16) ^ (inode >> INODE_BITS)) as usize & (INODE_LOCKS - 1);
+        self.0[index]
+            .lock()
+            .map_err(|_| io::Error::other("NFS WRITE lock poisoned"))
+    }
+}
+
+fn state<'a>(shared: &'a Shared, trace: Option<&Arc<Trace>>) -> io::Result<MutexGuard<'a, State>> {
+    let _wait = trace.map(|trace| trace.span(Stage::NfsStateWait));
+    shared
+        .state
+        .lock()
+        .map_err(|_| io::Error::other("NFS state poisoned"))
+}
+
+pub(super) fn try_execute(
+    bytes: &[u8],
+    peer: IpAddr,
+    digest: [u8; 32],
+    shared: &Shared,
+    trace: Option<&Trace>,
+) -> io::Result<Option<Vec<u8>>> {
+    let Some(write) = pair::shape::parse(bytes, &shared.config) else {
+        return Ok(None);
+    };
+    // Preserve the original compound's reservation before WRITE and optional GETATTR.
+    if write.stateid.anonymous() || write.tag.len() + 2048 + 32 + 64 > shared.config.max_reply_bytes
+    {
+        return Ok(None);
+    }
+
+    // Do not join the shared execution domain while waiting behind another write to this inode.
+    // The unverified inode is only a lock selection hint. Validate the entire handle before I/O.
+    let inode = u64::from_be_bytes(write.handle[..8].try_into().unwrap());
+    let _inode = shared.stable_writes.enter(inode)?;
+    let execute = shared.replays.shared()?;
+    if let Some(response) = execute.lookup(peer, digest)? {
+        return Ok(Some(response));
+    }
+    let stage_trace = super::request_trace::current();
+    let stage_trace = stage_trace.as_ref();
+    let handle = {
+        let state = state(shared, stage_trace)?;
+        let _held = stage_trace.map(|trace| trace.span(Stage::NfsStateHeld));
+        let Ok(handle) = operations::decode_handle(write.handle, &state, shared.fs.export_id())
+        else {
+            return Ok(None);
+        };
+        handle
+    };
+    let Ok(attrs) = operations::attrs(Some(handle), shared.fs.as_ref()) else {
+        return Ok(None);
+    };
+    let mut pin = {
+        let mut state = state(shared, stage_trace)?;
+        let _held = stage_trace.map(|trace| trace.span(Stage::NfsStateHeld));
+        if state
+            .ensure_serving()
+            .and_then(|_| state.expire_if_due(shared.fs.as_ref()))
+            .and_then(|_| operations::writable(&shared.config))
+            .and_then(|_| {
+                operations::authorize_write(&mut state, &attrs, write.stateid, &write.principal)
+            })
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let Some(pin) = Pin::begin(shared, &mut state, std::iter::once(write.stateid)) else {
+            return Ok(None);
+        };
+        pin
+    };
+    if let Some(trace) = trace {
+        trace.mark_nfs_replay_claim();
+        trace.mark_nfs_write_authorized();
+    }
+    let result = operations::write_file_sync(shared.fs.as_ref(), &attrs, write.offset, write.data);
+    let response = {
+        let mut state = state(shared, stage_trace)?;
+        let _held = stage_trace.map(|trace| trace.span(Stage::NfsStateHeld));
+        pin.finish(&mut state);
+        let result = result.and_then(|written| state.ensure_serving().map(|_| written));
+        pair::reply::encode(&write, handle, result, shared, &mut state)
+    };
+    execute.remember(peer, [(digest, response.as_slice())])?;
+    Ok(Some(response))
+}

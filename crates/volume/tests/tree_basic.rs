@@ -6,6 +6,56 @@ use volume::{
 };
 
 #[test]
+fn packed_full_page_is_reachable_through_gc_and_checked_on_read() -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    use volume::{PAGE_BYTES, SEGMENT_BYTES, device::Group, format::DATA_START};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("packed");
+    let mut group = Group::create_image_with_packed_tree_pages(&path, 64 << 20)?;
+    let value = [9; PAGE_BYTES];
+    let tree = Tree::empty().insert(&mut group, b"key", &value)?;
+    group.commit(tree.root())?;
+    let mut marked = Vec::new();
+    tree.visit_pages(&group, |at| {
+        marked.push(at);
+        Ok(())
+    })?;
+    assert_eq!(marked.len(), 2);
+    let payload = marked
+        .into_iter()
+        .find(|at| Some(*at) != tree.root())
+        .unwrap();
+    group.collect_segments(|_, _| Ok(()))?;
+    drop(group);
+
+    let group = Group::open(std::slice::from_ref(&path))?;
+    let tree = Tree::new(group.root());
+    assert_eq!(tree.get(&group, b"key")?, Some(value.to_vec()));
+    assert_eq!(
+        tree.scan(&group, None, 1)?.entries,
+        [(b"key".to_vec(), value.to_vec())]
+    );
+    drop(group);
+    let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+    file.write_all_at(
+        &[1],
+        DATA_START + payload.segment * SEGMENT_BYTES + u64::from(payload.offset),
+    )?;
+    file.sync_all()?;
+    let group = Group::open(&[path])?;
+    assert!(matches!(
+        tree.get(&group, b"key"),
+        Err(Error::Corruption(_))
+    ));
+    assert!(matches!(
+        tree.visit_pages(&group, |_| Ok(())),
+        Err(Error::Corruption(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn immutable_roots_upsert_delete_and_empty_values() -> Result<()> {
     let mut pages = Pages::default();
     let empty = Tree::empty();

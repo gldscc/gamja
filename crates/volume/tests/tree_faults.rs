@@ -56,6 +56,12 @@ fn point_lookup_validates_unselected_fields_before_returning_a_value_or_miss() -
             Err(Error::Corruption(_))
         ));
     }
+    assert!(matches!(
+        Tree::new(Some(root)).visit_inline_sorted(&pages, &[b"a", b"zz"], |_, _| {
+            panic!("a damaged leaf cannot publish either hit or miss")
+        }),
+        Err(Error::Corruption(_))
+    ));
     Ok(())
 }
 

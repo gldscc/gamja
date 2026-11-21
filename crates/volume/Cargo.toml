@@ -4,6 +4,13 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+journal-pipeline-experiment = []
+
+[[example]]
+name = "pipeline_index"
+required-features = ["journal-pipeline-experiment"]
+
 [dependencies]
 model = { path = "../model" }
 blake3 = "1.8.7"

@@ -74,6 +74,13 @@ Publication identity carries dataset/key/request-id/signature, opaque condition 
 
 Blob prepare sends a 35-byte request prefix followed by the raw HTTP streaming body. A successful reply means the backend returned its durable receipt, not merely that the transport consumed bytes. Blob read sends a bounded receipt/range command and returns a versioned stream: DATA frames, followed by exactly one terminal success or typed error frame. Receiving the requested number of bytes alone is **not** success. The client requires the terminal frame and rejects early EOF, oversized frames, wrong length, unsupported versions, and trailing bytes. Backend failure after partial output remains an error.
 
+An unconditional whole-object GET can select and stream the object in one
+owner request on `/v1/objects/read`. The owner sends a bounded,
+length-prefixed object descriptor before the existing data stream, and both
+come from the selected read view. Selection errors use the ordinary RPC error
+response before data starts. Explicit version and range reads use the
+existing range command.
+
 Every model error variant has a wire tag, including Unauthorized, Conflict, Corruption, ResourceExhausted and OutcomeUnknown. Backend implementation errors and OS I/O detail are sanitized; remote InvalidArgument keeps its variant with a fixed local message rather than allocating leaked `'static` strings. No automatic mutation retry is hidden inside the client.
 
 Operation IDs and durable decisions preserve retry semantics. A dropped prepare reply may leave durable prepared data; a dropped commit reply may hide a completed mutation. Retrying with the same ID/input is allowed by the backend contract, and temporary stripe/worker pressure can require backoff. A transport timeout never authorizes deleting prepared data or reversing COMMITTED.

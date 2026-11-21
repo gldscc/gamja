@@ -17,7 +17,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         attributes: Option<&SetAttributes>,
         truncate: Option<u64>,
     ) -> Result<()> {
-        let mut tx = self.database.begin_write().map_err(backend)?;
+        let mut tx = self.begin_write()?;
         tx.set_durability(Durability::Immediate).map_err(backend)?;
         let mut node = node_in(&tx, inode)?;
         let old_size = node.attrs.size;
@@ -101,8 +101,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             .checked_add(input.len() as u64)
             .ok_or(Error::Invalid)?;
         let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
+        let _admission = self.admit_cow()?;
         let _inode = self.locks[inode as usize % 64]
-            .lock()
+            .write()
             .map_err(|_| Error::Resource)?;
         self.finish_truncate(inode)?;
         let node = if stage {

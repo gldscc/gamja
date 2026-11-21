@@ -17,6 +17,12 @@ pub(crate) enum Outcome {
 }
 
 impl OperationRecord {
+    const HEADER_BYTES: usize = 1 + 1 + 8 + 16 + 8 + 2 + 4;
+    const COMMITTED_BYTES: usize = 8 + 32 + 8;
+
+    pub(crate) fn committed_len(key_bytes: usize, metadata_bytes: usize) -> usize {
+        Self::HEADER_BYTES + Self::COMMITTED_BYTES + key_bytes + metadata_bytes
+    }
     pub(crate) fn pending(request: UploadRequest) -> Self {
         Self {
             request,
@@ -58,7 +64,14 @@ impl OperationRecord {
 
     // All callers validate the bounded request before storing it.
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(MAX_RECORD_BYTES.min(84 + self.request.key.len()));
+        let key_bytes = self.request.key.len();
+        let metadata_bytes = self.application_metadata.len();
+        let length = if matches!(self.outcome, Outcome::Committed { .. }) {
+            Self::committed_len(key_bytes, metadata_bytes)
+        } else {
+            Self::HEADER_BYTES + key_bytes + metadata_bytes
+        };
+        let mut bytes = Vec::with_capacity(length);
         bytes.push(RECORD_VERSION);
         bytes.push(match self.outcome {
             Outcome::Pending => 0,

@@ -237,6 +237,18 @@ fn native_export_identity_is_loaded_once_and_reopen_rejects_missing_or_malformed
     let mut expected = [0; 16];
     expected[..8].copy_from_slice(&11u64.to_be_bytes());
     expected[8..].copy_from_slice(&22u64.to_be_bytes());
+    let writes = store.telemetry().writes;
+    let generation = store.generation().unwrap();
+    assert_eq!(
+        crate::read_export_identity(&database(), DatasetId(2)).unwrap(),
+        expected
+    );
+    assert!(matches!(
+        crate::read_export_identity(&database(), DatasetId(3)),
+        Err(Error::Storage(::model::Error::Corruption(_)))
+    ));
+    assert_eq!(store.telemetry().writes, writes);
+    assert_eq!(store.generation().unwrap(), generation);
     for fs in [
         fs,
         Fs::open_database(database(), DatasetId(2), metadata.clone(), blob.clone()).unwrap(),
@@ -265,6 +277,10 @@ fn native_export_identity_is_loaded_once_and_reopen_rejects_missing_or_malformed
         tx.commit().unwrap();
         let generation = store.generation().unwrap();
         assert!(matches!(
+            crate::read_export_identity(&database(), DatasetId(2)),
+            Err(Error::Storage(::model::Error::Corruption(_)))
+        ));
+        assert!(matches!(
             Fs::open_database(database(), DatasetId(2), metadata.clone(), blob.clone()),
             Err(Error::Storage(::model::Error::Corruption(_)))
         ));
@@ -291,6 +307,46 @@ fn native_export_identity_is_loaded_once_and_reopen_rejects_missing_or_malformed
         Err(Error::Storage(::model::Error::Corruption(_)))
     ));
     assert_eq!(store.generation().unwrap(), generation);
+}
+
+#[test]
+fn receipt_scan_checks_the_owner_after_each_inode_run() {
+    use crate::format::{BLOCK_BYTES, BLOCKS, block_key};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fs = setup(dir.path());
+    let inode = fs
+        .create_node(1, "file", Kind::File, &SetAttributes::default(), None)
+        .unwrap();
+    fs.write(inode, 0, b"first").unwrap();
+    fs.write(inode, BLOCK_BYTES as u64, b"second").unwrap();
+
+    let tx = fs.database.begin_write().unwrap();
+    {
+        let mut blocks = tx.open_table(BLOCKS).unwrap();
+        let receipt = blocks
+            .get(block_key(inode, 0).as_slice())
+            .unwrap()
+            .unwrap()
+            .value()
+            .to_vec();
+        blocks
+            .insert(block_key(inode + 1, 0).as_slice(), receipt.as_slice())
+            .unwrap();
+    }
+    tx.commit().unwrap();
+
+    let tx = fs.database.begin_read().unwrap();
+    let mut emitted = Vec::new();
+    let result = crate::roots::visit_snapshot_receipts(&tx, DatasetId(2), &mut |root| {
+        emitted.push(root.receipt.content_hash);
+        Ok(())
+    });
+    assert!(
+        matches!(result, Err(::model::Error::Corruption(message)) if message == "dirty block points to missing inode")
+    );
+    assert_eq!(emitted.len(), 2);
+    assert_ne!(emitted[0], emitted[1]);
 }
 
 mod properties_trees;

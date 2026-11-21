@@ -1,4 +1,6 @@
 //! Embedded-owner commands. Opening an active volume fails its exclusive ownership lock.
+mod block;
+mod drain_plan;
 mod objects;
 mod probe;
 mod volume;
@@ -8,9 +10,25 @@ use model::{Error, Result};
 use std::{ffi::OsString, path::Path};
 
 const USAGE: &str = "Usage:
-  gamja native create-image <NEW-image> <capacity-bytes>
+  gamja native create-image <NEW-image> <capacity-bytes> [--banked-witnesses|--packed-tree-pages]
   gamja native migrate-manifest-image <INACTIVE-v1-image> <NEW-v2-image>
-  gamja native format-device <Linux-block-device> --destroy-existing-data [--require-blank-control-area]
+  gamja native provision-file-journal <config.toml> <existing-dataset>
+  gamja native approve-file-overwrite <config.toml> <inode> <offset> <64KiB-file>
+  gamja native freeze-object-owner <config.toml> <expected-epoch>
+  gamja native prepare-object-owner-copy <config.toml> <expected-epoch> <NEW-directory>
+  gamja native transfer-object-owner <frozen-source.toml> <prepared-destination.toml>
+  gamja native authorize-object-owner-transfer <frozen-source.toml> <prepared.json> <next-epoch> <signing-key.pem>
+  gamja native activate-object-owner-transfer <prepared-destination.toml> <authorization.json>
+  gamja native verify-object-owner-transfer <candidate-gateway.toml> <dataset> <shard> <authorization.json> <source-public.pem>
+  gamja native publish-object-owner-transfer <gateway-socket> <candidate-gateway.toml> <dataset> <shard> <authorization.json> <source-public.pem>
+  gamja native rebase-object-owner-copy <prepared-destination.toml>
+  gamja native format-device <Linux-block-device> --destroy-existing-data [--require-blank-device]
+  gamja native inspect-devices <config.toml>
+  gamja native plan-placement <inventory.json>
+  gamja native execute-cold-moves <inventory.json> <approval.json>
+  gamja native execute-placement <inventory.json> <approval.json>
+  gamja native retire-s3-endpoint <gateway-socket> <ip:port>
+  gamja native move-files-pool <current.toml> <candidate.toml>
   gamja native serve [config.toml] [handoff-token-128hex]
   gamja native check-config [config.toml]
   gamja native probe <http://127.0.0.1:9090/readyz>
@@ -21,7 +39,7 @@ const USAGE: &str = "Usage:
   gamja native operation-status <socket>
   gamja native info <config.toml>
   gamja native gc <config.toml> [max-mark-pages] [relocate-below-percent]
-  gamja native gc-physical <config.toml>
+  gamja native gc-physical <config.toml> [--repack-index]
   gamja native put <config.toml> <dataset> <key> <source-file>
   gamja native get <config.toml> <dataset> <key> [offset length]
   gamja native head <config.toml> <dataset> <key>
@@ -32,6 +50,7 @@ const USAGE: &str = "Usage:
   gamja native join-device <config.toml> <Linux-block-device> --destroy-existing-data
   gamja native grow-image <config.toml> <device-id> <capacity-bytes>
   gamja native grow-device <config.toml> <device-id>
+  gamja native block help
 
 Serve opens existing volumes only. Control drain stops the owner before offline operations.
 After join, add the returned local path to devices in the configuration before reopening.
@@ -42,6 +61,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
     match args {
         [] => println!("{USAGE}"),
         [command] if command == "help" || command == "--help" => println!("{USAGE}"),
+        [command, rest @ ..] if command == "block" => block::run(rest)?,
         [command] if command == "serve" => native::run_env(None)?,
         [command] if command == "check-config" => {
             native::Settings::check_env()?;
@@ -51,7 +71,117 @@ pub fn run(args: &[OsString]) -> Result<()> {
             native::Settings::check(Path::new(configuration))?;
             println!("Native configuration is valid; no device was opened or formatted.");
         }
+        [command, inventory] if command == "plan-placement" => {
+            println!("{}", native::plan_placement(Path::new(inventory))?);
+        }
+        [command, inventory, approval]
+            if command == "execute-cold-moves" || command == "execute-placement" =>
+        {
+            drain_plan::execute(
+                Path::new(inventory),
+                Path::new(approval),
+                command == "execute-placement",
+            )?;
+        }
+        [command, socket, address] if command == "retire-s3-endpoint" => {
+            let address = text(address)?
+                .parse()
+                .map_err(|_| Error::InvalidArgument("invalid object endpoint"))?;
+            let reply = native::control(
+                Path::new(socket),
+                &native::ControlRequest::RetireObjectEndpoint { address },
+            )?;
+            if !reply.ok {
+                return Err(Error::Conflict(reply.error.unwrap_or_default()));
+            }
+        }
+        [command, current, candidate] if command == "move-files-pool" => {
+            native::move_files_pool(Path::new(current), Path::new(candidate))?;
+        }
         [command, url] if command == "probe" => probe::run(text(url)?)?,
+        [command, configuration, epoch] if command == "freeze-object-owner" => {
+            println!(
+                "{}",
+                native::freeze_object_owner(Path::new(configuration), number(epoch)?)?
+            );
+        }
+        [command, configuration, epoch, destination] if command == "prepare-object-owner-copy" => {
+            println!(
+                "{}",
+                native::prepare_object_owner_copy(
+                    Path::new(configuration),
+                    number(epoch)?,
+                    Path::new(destination),
+                )?
+            );
+        }
+        [command, source, destination] if command == "transfer-object-owner" => {
+            println!(
+                "{}",
+                native::transfer_object_owner(Path::new(source), Path::new(destination))?
+            );
+        }
+        [command, config, prepared, epoch, key] if command == "authorize-object-owner-transfer" => {
+            println!(
+                "{}",
+                native::authorize_object_owner_transfer(
+                    Path::new(config),
+                    Path::new(prepared),
+                    number(epoch)?,
+                    Path::new(key)
+                )?
+            );
+        }
+        [command, config, authorization] if command == "activate-object-owner-transfer" => {
+            println!(
+                "{}",
+                native::activate_object_owner_transfer(
+                    Path::new(config),
+                    Path::new(authorization)
+                )?
+            );
+        }
+        [command, config, dataset, shard, authorization, public_key]
+            if command == "verify-object-owner-transfer" =>
+        {
+            println!(
+                "{}",
+                native::verify_object_owner_transfer(
+                    Path::new(config),
+                    number(dataset)?,
+                    number(shard)?,
+                    Path::new(authorization),
+                    Path::new(public_key)
+                )?
+            );
+        }
+        [
+            command,
+            socket,
+            config,
+            dataset,
+            shard,
+            authorization,
+            public_key,
+        ] if command == "publish-object-owner-transfer" => {
+            let reply = native::control(
+                Path::new(socket),
+                &native::ControlRequest::PublishObjectOwner(native::ObjectRouteChange {
+                    candidate: std::path::absolute(config)?,
+                    dataset: number(dataset)?,
+                    shard: number(shard)?,
+                    authorization: std::path::absolute(authorization)?,
+                    source_public_key: std::path::absolute(public_key)?,
+                    expected: None,
+                }),
+            )?;
+            if !reply.ok {
+                return Err(Error::Conflict(reply.error.unwrap_or_default()));
+            }
+        }
+        [command, config] if command == "rebase-object-owner-copy" => {
+            native::rebase_object_owner_copy(Path::new(config))?;
+        }
         [command, configuration, rest @ ..] if command == "serve" && rest.len() <= 1 => {
             let token = rest
                 .first()

@@ -1,0 +1,83 @@
+{
+  "initial_profiles": [
+    [
+      "channel-events",
+      "Running"
+    ],
+    [
+      "gamja",
+      "Stopped"
+    ],
+    [
+      "owlet",
+      "Stopped"
+    ]
+  ],
+  "volume_removed": "gamja-nfs-rpc-data",
+  "images_removed": [
+    "gamja:nfs-rpc-sampled",
+    "gamja:nfs-rpc-sparse",
+    "gamja:nfs-rpc-ring",
+    "gamja:nfs-rpc-base",
+    "gamja:nfs-rpc-after"
+  ],
+  "cache_remaining": [],
+  "cache_removed": [
+    "40xm30dc09nkwdyugeac7aoxw",
+    "4cta2n6igt2iyhppyj114osjh",
+    "5cnou69zn6xh6bz6lxfszccy1",
+    "5tmq9yhslfz6hwpbveqgye2sq",
+    "8yrmdo761s9e2fgi5bzs6y5tn",
+    "ac5hc6d0chjzghg910vvxazpw",
+    "avn61v9qu31wyjq8uy34uj0v8",
+    "cspcnm24i6ohqpjdxs012e7qi",
+    "ddajtwacr42zidy8493risqnn",
+    "fnhrj1gsgcts7cecs317kwcir",
+    "fxh9v82ku2dmiyqxaszs9cq5i",
+    "gar1mrorfl5c033gq4ultji5e",
+    "j14bfvrcx44exfmloe112o589",
+    "j7yfndn2t1r8rj71x3d1btute",
+    "jgo9xnvlm55ypab5lv6oyv4bv",
+    "jj6f2v1eqssctob28sa43jt0u",
+    "jmo5xwi2bgqfg9q1c9k6nsv6k",
+    "kqqx5uv4yyqps18l5y96vs1f1",
+    "l6mjkzz403xhdv2428az0k219",
+    "m3mjnndkwo9ba9iu4b6kerxli",
+    "my9mo8a735o1u4qy6fl31e363",
+    "n3a0s19kweojscb45bv2qiite",
+    "o6ungnqmaf1rgw56vq9ir2us5",
+    "og0hailsl4zk56694y26ck8zk",
+    "og4834rcettc5mnf3ushfqmai",
+    "pu358p3evccw9p8xdpirwc3rz",
+    "rzvyrtgwjuqcpaxaew0srvru8",
+    "sp8zcftzdf41o3kz7izzlgnpp",
+    "t5xbio70s3viaj4a3y82c6q8n",
+    "taeg2hznbnu7oz7knyhqsjkqm",
+    "uijfat0xvvz7zlyq54egkuzmf",
+    "urdg6568qm7knuuez7xtlz2nr",
+    "uxbt8krlmuxmgq4z4x3xks0mn",
+    "xgo4axdxrkpwlws40vrcdco9h",
+    "yxu6q4lwctrpgfxwcedtfvemc"
+  ],
+  "server_trace": "clear",
+  "client_trace": "clear",
+  "baseline_image_preserved": "sha256:40abeb951c69f6a25a5f2f1bd97c19fbaea61dfc7aa1b5ac0a6a635a5dd4ef45",
+  "final_profiles": [
+    [
+      "channel-events",
+      "Running"
+    ],
+    [
+      "gamja",
+      "Stopped"
+    ],
+    [
+      "owlet",
+      "Stopped"
+    ]
+  ],
+  "docker_context": "default",
+  "target_removed": true,
+  "temp_removed": true,
+  "finish_utc": "2026-11-18T14:20:10.351834+00:00"
+}

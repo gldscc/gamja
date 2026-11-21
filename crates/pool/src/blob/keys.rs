@@ -9,6 +9,7 @@ pub(crate) const STAGE: u8 = b's';
 pub(crate) const SHARED_MANIFEST: u8 = b'n';
 const KIND_BYTES: usize = PREFIX.len() + 1;
 const BASE_BYTES: usize = KIND_BYTES + 8;
+pub(crate) const MANIFEST_KEY_BYTES: usize = BASE_BYTES + 24;
 fn key<const N: usize>(kind: u8, dataset: DatasetId, suffix: &[u8]) -> [u8; N] {
     let mut key = [0; N];
     key[..PREFIX.len()].copy_from_slice(PREFIX);
@@ -58,11 +59,18 @@ pub(crate) fn manifest(
     operation: impl Into<ManifestId>,
     offset: u64,
 ) -> Vec<u8> {
+    manifest_key(dataset, operation, offset).to_vec()
+}
+pub(crate) fn manifest_key(
+    dataset: DatasetId,
+    operation: impl Into<ManifestId>,
+    offset: u64,
+) -> [u8; MANIFEST_KEY_BYTES] {
     let operation = operation.into();
     let mut suffix = [0; 24];
     suffix[..16].copy_from_slice(&operation.0.to_be_bytes());
     suffix[16..].copy_from_slice(&offset.to_be_bytes());
-    key::<{ BASE_BYTES + 24 }>(MANIFEST, dataset, &suffix).to_vec()
+    key(MANIFEST, dataset, &suffix)
 }
 pub(crate) fn kind_prefix(kind: u8) -> [u8; KIND_BYTES] {
     let mut key = [0; KIND_BYTES];

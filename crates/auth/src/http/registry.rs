@@ -30,6 +30,7 @@ impl Access {
         self.identity.as_ref().map_or_else(
             || Grants {
                 any_access: true,
+                any_pull: true,
                 any_push: true,
                 catalog: true,
                 pull: true,
@@ -141,6 +142,10 @@ impl Authority {
             None
         };
         let can_catalog = access.allows("catalog", "*", grants.catalog);
+        let can_connect = access.policy.rbac.as_ref().is_none_or(|rbac| {
+            (grants.any_pull && rbac.can_attempt("registry", "pull"))
+                || (grants.any_push && rbac.can_attempt("registry", "push"))
+        }) && (grants.any_pull || grants.any_push);
         let repository_scope = q.repository.as_deref().unwrap_or("*").to_owned();
         let repo = repository_scope.as_str();
         let can_pull = access.allows("pull", repo, grants.pull);
@@ -215,7 +220,7 @@ impl Authority {
         }
         if !can_catalog {
             return json(
-                &serde_json::json!({"configured":true,"items":[],"next_cursor":null,"endpoint":endpoint,"can_catalog":false,"can_create":can_create}),
+                &serde_json::json!({"configured":true,"items":[],"next_cursor":null,"endpoint":endpoint,"can_catalog":false,"can_create":can_create,"can_connect":can_connect}),
             );
         }
         let mut page = self
@@ -235,7 +240,7 @@ impl Authority {
             .map(|c| self.seal_cursor(cookie, scope, &cursor_scope, &revision, &c))
             .transpose()?;
         catalog_json(
-            &serde_json::json!({"configured":true,"items":page.items,"next_cursor":page.next_cursor,"endpoint":endpoint,"can_catalog":can_catalog,"can_create":can_create}),
+            &serde_json::json!({"configured":true,"items":page.items,"next_cursor":page.next_cursor,"endpoint":endpoint,"can_catalog":can_catalog,"can_create":can_create,"can_connect":can_connect}),
         )
     }
 }

@@ -52,7 +52,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         for (id, links) in batch {
             if id != 1 && links == 0 {
                 let _inode = self.locks[id as usize % 64]
-                    .lock()
+                    .write()
                     .map_err(|_| Error::Resource)?;
                 self.reclaim_unlinked(id)?;
             }
@@ -61,7 +61,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
     pub fn open_inode(&self, inode: u64) -> Result<()> {
         let _inode = self.locks[inode as usize % 64]
-            .lock()
+            .write()
             .map_err(|_| Error::Resource)?;
         self.node(inode)?;
         let mut opened = self.opened.lock().map_err(|_| Error::Resource)?;
@@ -73,8 +73,13 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         Ok(())
     }
     pub fn close_inode(&self, inode: u64) -> Result<()> {
+        let admission = match self.admit_cow() {
+            Ok(admission) => Some(admission),
+            Err(Error::Storage(::model::Error::ResourceExhausted(_))) => None,
+            Err(error) => return Err(error),
+        };
         let _inode = self.locks[inode as usize % 64]
-            .lock()
+            .write()
             .map_err(|_| Error::Resource)?;
         {
             let mut opened = self.opened.lock().map_err(|_| Error::Resource)?;
@@ -84,7 +89,10 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 opened.remove(&inode);
             }
         }
-        self.reclaim_unlinked(inode)
+        match admission {
+            Some(_admission) => self.reclaim_unlinked(inode),
+            None => Ok(()),
+        }
     }
     pub(crate) fn reclaim_unlinked(&self, inode: u64) -> Result<()> {
         self.reclaim_unlinked_inner(inode, false)
@@ -129,7 +137,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return Ok(());
         }
         loop {
-            let mut tx = self.database.begin_write().map_err(backend)?;
+            let mut tx = self.begin_write()?;
             tx.set_durability(Durability::Immediate).map_err(backend)?;
             let keys = {
                 let table = tx.open_table(BLOCKS).map_err(backend)?;

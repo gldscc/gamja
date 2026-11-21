@@ -119,6 +119,14 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn canceled_requests_keep_worker_lease_until_real_work_finishes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct BytesLease(Arc<AtomicBool>);
+        impl Drop for BytesLease {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::Config::new(dir.path().to_owned());
         config.buckets.insert("test-bucket".into(), DatasetId(1));
@@ -137,23 +145,37 @@ mod tests {
         let worker = gateway.clone();
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();
+        let reserved = Arc::new(AtomicBool::new(true));
+        let plan = contracts::puts::BufferedPut::new(
+            Arc::new(Empty),
+            DatasetId(1),
+            "prepared".into(),
+            3,
+            Box::new(BytesLease(reserved.clone())),
+        );
         let request = tokio::spawn(async move {
             worker
                 .blocking(move || {
                     let _ = started.send(());
                     blocked.recv().unwrap();
+                    assert!(matches!(
+                        plan.publish(b"put".to_vec(), ObjectCondition::Any, &[]),
+                        Err(Error::NotFound)
+                    ));
                     Ok(())
                 })
                 .await
         });
         ready.await.unwrap();
         request.abort();
+        assert!(reserved.load(Ordering::Acquire));
         assert!(matches!(
             gateway.quiesce(Duration::from_millis(10)).await,
             Err(Error::ResourceExhausted(_))
         ));
         release.send(()).unwrap();
         gateway.quiesce(Duration::from_secs(2)).await.unwrap();
+        assert!(!reserved.load(Ordering::Acquire));
         assert!(gateway.blocking(|| Ok(())).await.is_err());
         assert!(gateway.acquire_worker(true).await.is_err());
     }

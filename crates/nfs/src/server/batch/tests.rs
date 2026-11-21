@@ -58,6 +58,7 @@ struct Incoming {
     frames: VecDeque<Vec<u8>>,
     previews: usize,
     consumed: usize,
+    fail_preview: bool,
     fail_consume: bool,
     pause: bool,
 }
@@ -71,9 +72,19 @@ impl Incoming {
 }
 impl receive::Input for Incoming {
     fn preview(&mut self, inode: u64, shared: &Shared) -> io::Result<receive::Available> {
+        if self.previews == 0 {
+            assert!(shared.replays.execution_idle());
+            assert!(shared.state.try_lock().is_ok());
+        }
         self.previews += 1;
+        if self.fail_preview {
+            return Err(io::ErrorKind::ConnectionReset.into());
+        }
         let Some(bytes) = self.frames.front() else {
-            return Ok(receive::Available::Missing);
+            return Ok(receive::Available::MarkerMissing);
+        };
+        let Some(credit) = shared.extra_record_credits(1) else {
+            return Ok(receive::Available::CreditRefused);
         };
         let Some(Ok(lease)) = shared
             .fs
@@ -87,6 +98,7 @@ impl receive::Input for Incoming {
         Ok(receive::Available::Frame(receive::Frame {
             bytes: bytes.clone(),
             _lease: lease,
+            credit,
         }))
     }
     fn consume(&mut self, value: &mut receive::Frame) -> io::Result<()> {
@@ -110,6 +122,7 @@ fn run(fixture: &Fixture, bytes: Vec<u8>, input: &mut Incoming) -> Vec<Vec<u8>> 
     let completed = coordinate(
         input,
         &bytes,
+        *blake3::hash(&bytes).as_bytes(),
         bytes.capacity(),
         "127.0.0.1".parse().unwrap(),
         shared,
@@ -140,6 +153,8 @@ fn four_complete_records_publish_once_stop_at_cap_and_release_raw_before_sender(
     assert_eq!(fixture.fs.write_calls.load(Ordering::Relaxed), 0);
     assert_eq!(fixture.fs.pair_calls.load(Ordering::Relaxed), 0);
     let stats = fixture.server.shared.batches.snapshot();
+    assert_eq!(stats.preflight_ready, 1);
+    assert_eq!(stats.lock_timing_samples, u64::from(timing_enabled()));
     assert_eq!(
         (
             stats.groups_committed,
@@ -187,6 +202,103 @@ fn four_complete_records_publish_once_stop_at_cap_and_release_raw_before_sender(
                 .iter()
                 .all(|byte| *byte == 10 + index as u8)
         );
+    }
+}
+
+#[test]
+fn journal_group_error_never_reenters_the_cow_or_single_write_path() {
+    let fixture = fixture();
+    fixture.fs.prepare_enabled.store(true, Ordering::Relaxed);
+    *fixture.fs.journal_group_outcome.lock().unwrap() = Some(Err(NfsError(IO)));
+    let bytes = first(&call(&fixture, 0), &fixture);
+    let mut incoming = Incoming::new([call(&fixture, 1)]);
+    let replies = run(&fixture, bytes, &mut incoming);
+
+    assert_eq!(incoming.consumed, 1);
+    assert_eq!(replies.len(), 2);
+    assert!(replies.iter().all(|reply| decode(reply).status == IO));
+    assert!(fixture.fs.journal_group_outcome.lock().unwrap().is_none());
+    assert_eq!(fixture.fs.prepare_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(fixture.fs.batch_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(fixture.fs.write_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn cross_inode_group_returns_member_results_and_never_splits_an_uncertain_commit() {
+    for (reject, lost, expected) in [
+        (false, false, [OK, OK]),
+        (true, false, [DELAY, ACCESS]),
+        (false, true, [IO, IO]),
+    ] {
+        let mut fixture = fixture();
+        Arc::get_mut(&mut fixture.server.shared)
+            .unwrap()
+            .config
+            .cross_inode_write_groups = true;
+        fixture.fs.prepare_enabled.store(true, Ordering::Relaxed);
+        let other = fixture
+            .fs
+            .create(1, "other", crate::Kind::File, &Default::default(), None)
+            .unwrap();
+        let other_handle = server::operations::handle(
+            (other, 1),
+            &fixture.server.shared.state.lock().unwrap(),
+            fixture.fs.export_id(),
+        );
+        fixture
+            .fs
+            .late_group_denial
+            .store(if reject { other as usize } else { 0 }, Ordering::Relaxed);
+        fixture.fs.batch_lost_result.store(lost, Ordering::Relaxed);
+        let a = call(&fixture, 0);
+        let mut b = fixture.request(11, 0, 1000, [0; 16], Some(1 << 4));
+        let handle_at = b
+            .windows(fixture.handle.len())
+            .position(|bytes| bytes == fixture.handle)
+            .unwrap();
+        b[handle_at..handle_at + other_handle.len()].copy_from_slice(&other_handle);
+        let mut incoming = Incoming::new([b.clone()]);
+        let replies = run(&fixture, first(&a, &fixture), &mut incoming);
+        assert_eq!(incoming.consumed, 1);
+        assert_eq!(
+            replies
+                .iter()
+                .map(|bytes| decode(bytes).status)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(fixture.fs.write_calls.load(Ordering::Relaxed), 0);
+        for (index, bytes) in [a, b].into_iter().enumerate() {
+            assert_eq!(
+                server::process(
+                    &bytes,
+                    "127.0.0.1".parse().unwrap(),
+                    &fixture.server.shared,
+                    None
+                )
+                .unwrap(),
+                replies[index]
+            );
+        }
+        let groups = fixture.server.shared.batches.snapshot();
+        assert_eq!(
+            groups.cross_inode_groups_committed,
+            u64::from(!reject && !lost)
+        );
+        assert_eq!(
+            fixture.fs.prepared_publications.load(Ordering::Relaxed),
+            usize::from(!reject)
+        );
+        for (inode, value) in [(fixture.inode, 10), (other, 11)] {
+            let mut output = [0];
+            assert_eq!(
+                fixture.fs.read(inode, 0, &mut output).unwrap(),
+                usize::from(!reject)
+            );
+            if !reject {
+                assert_eq!(output, [value]);
+            }
+        }
     }
 }
 
@@ -275,6 +387,8 @@ fn reservation_denial_stops_before_consumption_and_commits_only_the_prefix() {
         ),
         (2, 4, 2, 1)
     );
+    assert_eq!(stats.preview_buffer_refusals, 1);
+    assert_eq!(stats.preview_marker_missing, 1);
 }
 
 #[test]
@@ -290,6 +404,7 @@ fn unsupported_or_first_reservation_denial_does_not_enter_the_collector() {
             coordinate(
                 &mut incoming,
                 &raw,
+                *blake3::hash(&raw).as_bytes(),
                 raw.capacity(),
                 "127.0.0.1".parse().unwrap(),
                 &fixture.server.shared
@@ -300,8 +415,80 @@ fn unsupported_or_first_reservation_denial_does_not_enter_the_collector() {
         assert_eq!((incoming.previews, incoming.consumed), (0, 0));
         assert_eq!(fixture.fs.buffers.used.load(Ordering::Acquire), 0);
         assert_eq!(fixture.fs.batch_calls.load(Ordering::Relaxed), 0);
+        let stats = fixture.server.shared.batches.snapshot();
+        assert_eq!(stats.batch_limit_unavailable, u64::from(limit == 0));
+        assert_eq!(stats.batch_limit_pair_only, u64::from(limit == 2));
+        assert_eq!(stats.preview_buffer_refusals, 0);
         drop(request);
     }
+}
+
+#[test]
+fn follower_credit_denial_is_counted_before_consumption() {
+    use contracts::admission::Credits;
+    use model::io::Class;
+
+    let mut fixture = fixture();
+    let credits = Credits::new(1, 16 << 20, WRITE_BYTES, [false, false, true]).unwrap();
+    Arc::get_mut(&mut fixture.server.shared)
+        .unwrap()
+        .config
+        .node_credits = Some(credits.clone());
+    let _first_credit = credits.acquire(Class::Nfs, 1, WRITE_BYTES).unwrap();
+    let follower = call(&fixture, 1);
+    let mut incoming = Incoming::new([follower.clone()]);
+    let first = first(&call(&fixture, 0), &fixture);
+    let first_charge = first.capacity() + receive::RECORD_OVERHEAD;
+    let replies = run(&fixture, first, &mut incoming);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(incoming.consumed, 0);
+    assert_eq!(incoming.frames.front(), Some(&frame(&follower)));
+    let stats = fixture.server.shared.batches.snapshot();
+    assert_eq!(stats.follower_credit_refusals, 1);
+    assert_eq!(
+        fixture.fs.buffers.peak.load(Ordering::Relaxed),
+        first_charge
+    );
+    assert_eq!(
+        stats.follower_shape_rejections + stats.follower_state_rejections,
+        0
+    );
+}
+
+#[test]
+fn admitted_follower_keeps_its_credit_until_the_reply_is_sent() {
+    use contracts::admission::Credits;
+    use model::io::Class;
+
+    let mut fixture = fixture();
+    let credits = Credits::new(2, 16 << 20, WRITE_BYTES, [false, false, true]).unwrap();
+    Arc::get_mut(&mut fixture.server.shared)
+        .unwrap()
+        .config
+        .node_credits = Some(credits.clone());
+    let _first_credit = credits.acquire(Class::Nfs, 1, WRITE_BYTES).unwrap();
+    let first = first(&call(&fixture, 0), &fixture);
+    let mut incoming = Incoming::new([call(&fixture, 1)]);
+    let shared = &fixture.server.shared;
+    let request = shared.enter().unwrap().unwrap();
+    let completed = coordinate(
+        &mut incoming,
+        &first,
+        *blake3::hash(&first).as_bytes(),
+        first.capacity(),
+        "127.0.0.1".parse().unwrap(),
+        shared,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(incoming.consumed, 1);
+    assert_eq!(credits.stats().classes[Class::Nfs as usize].requests, 2);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut socket = listener.accept().unwrap().0;
+    completed.send(first, request, &mut socket).unwrap();
+    assert_eq!(credits.stats().classes[Class::Nfs as usize].requests, 1);
 }
 
 #[test]
@@ -334,6 +521,12 @@ fn incompatible_duplicate_malformed_or_paused_next_record_is_never_consumed() {
         assert_eq!(incoming.frames.front().unwrap(), &frame(&bad));
         assert_eq!(fixture.fs.write_calls.load(Ordering::Relaxed), 1);
         assert_eq!(fixture.fs.batch_calls.load(Ordering::Relaxed), 0);
+        let stats = fixture.server.shared.batches.snapshot();
+        assert_eq!(
+            stats.follower_shape_rejections,
+            u64::from(matches!(mode, 0 | 1 | 2 | 4))
+        );
+        assert_eq!(stats.follower_state_rejections, u64::from(mode == 3));
         fixture.server.shared.admission.lock().unwrap().paused = false;
     }
 }
@@ -356,8 +549,13 @@ fn some_error_and_invalid_counts_never_retry_or_split_and_all_errors_replay() {
         for (call, reply) in calls.iter().zip(&replies) {
             assert_eq!(decode(reply).status, if invalid { SERVERFAULT } else { IO });
             assert_eq!(
-                server::process(call, "127.0.0.1".parse().unwrap(), &fixture.server.shared)
-                    .unwrap(),
+                server::process(
+                    call,
+                    "127.0.0.1".parse().unwrap(),
+                    &fixture.server.shared,
+                    None
+                )
+                .unwrap(),
                 *reply
             );
         }
@@ -376,7 +574,7 @@ fn cached_next_record_is_left_for_its_exact_original_reply() {
     let fixture = fixture();
     let next = call(&fixture, 1);
     let peer = "127.0.0.1".parse().unwrap();
-    let cached = server::process(&next, peer, &fixture.server.shared).unwrap();
+    let cached = server::process(&next, peer, &fixture.server.shared, None).unwrap();
     assert_eq!(fixture.fs.write_calls.load(Ordering::Relaxed), 1);
     let mut incoming = Incoming::new([next.clone(), call(&fixture, 2)]);
     let replies = run(&fixture, first(&call(&fixture, 0), &fixture), &mut incoming);
@@ -386,7 +584,7 @@ fn cached_next_record_is_left_for_its_exact_original_reply() {
         (1, 0, 2)
     );
     assert_eq!(
-        server::process(&next, peer, &fixture.server.shared).unwrap(),
+        server::process(&next, peer, &fixture.server.shared, None).unwrap(),
         cached
     );
     assert_eq!(fixture.fs.write_calls.load(Ordering::Relaxed), 2);
@@ -420,6 +618,7 @@ fn consume_failure_keeps_first_charge_until_its_allocation_and_guard_are_release
     let completed = coordinate(
         &mut incoming,
         &raw,
+        *blake3::hash(&raw).as_bytes(),
         raw.capacity(),
         "127.0.0.1".parse().unwrap(),
         &fixture.server.shared,
@@ -441,7 +640,7 @@ fn consume_failure_keeps_first_charge_until_its_allocation_and_guard_are_release
 }
 
 #[test]
-fn first_expiry_failure_closes_once_and_is_replayed_without_collecting_more() {
+fn first_expiry_failure_closes_once_and_replays_before_handling_preview_error() {
     let fixture = fixture();
     fixture.fs.fail_close.store(true, Ordering::Relaxed);
     {
@@ -480,13 +679,15 @@ fn first_expiry_failure_closes_once_and_is_replayed_without_collecting_more() {
     }
     let first_call = call(&fixture, 0);
     let mut incoming = Incoming::new([call(&fixture, 1)]);
-    for _ in 0..2 {
+    for attempt in 0..2 {
+        incoming.fail_preview = attempt == 1;
         let replies = run(&fixture, first(&first_call, &fixture), &mut incoming);
         let reply = decode(&replies[0]);
         assert_eq!(reply.status, IO);
         assert!(reply.results.is_empty());
         assert_eq!(fixture.fs.close_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(incoming.previews, 0);
+        assert_eq!(incoming.previews, attempt + 1);
+        assert_eq!(incoming.consumed, 0);
     }
 }
 
@@ -505,6 +706,7 @@ fn freeze_waits_for_four_replays_and_first_raw_lease_before_sender() {
         let completed = coordinate(
             &mut incoming,
             &raw,
+            *blake3::hash(&raw).as_bytes(),
             raw.capacity(),
             "127.0.0.1".parse().unwrap(),
             &shared,
@@ -542,44 +744,162 @@ fn freeze_waits_for_four_replays_and_first_raw_lease_before_sender() {
         assert_eq!(replies.len(), 4);
         assert_eq!(fixture.fs.buffers.used.load(Ordering::Acquire), 0);
         let _token = frozen.join().unwrap().unwrap();
-        assert_eq!(fixture.server.shared.replays.lock().unwrap().len(), 4);
+        assert_eq!(
+            fixture
+                .server
+                .shared
+                .replays
+                .snapshot(|current| Ok(current.len()))
+                .unwrap(),
+            4
+        );
         running.resume().unwrap();
     });
 }
 
 #[test]
-fn socket_preview_partial_and_denied_buffers_leave_all_bytes_unconsumed() {
-    use receive::Input;
-    for denied in [false, true] {
-        let fixture = fixture();
-        if denied {
-            fixture.fs.buffers.limit.store(0, Ordering::Relaxed);
+fn socket_preview_short_or_refused_leaves_follower_unconsumed() {
+    use contracts::admission::Credits;
+    use model::io::Class;
+
+    enum Stop {
+        Partial,
+        Buffer,
+        Credit,
+    }
+
+    for stop in [Stop::Partial, Stop::Buffer, Stop::Credit] {
+        let mut fixture = fixture();
+        let first = first(&call(&fixture, 0), &fixture);
+        let first_charge = first.capacity() + receive::RECORD_OVERHEAD;
+        if matches!(stop, Stop::Buffer) {
+            fixture
+                .fs
+                .buffers
+                .limit
+                .store(first_charge, Ordering::Relaxed);
         }
+        let _first_credit = if matches!(stop, Stop::Credit) {
+            let credits = Credits::new(1, 16 << 20, WRITE_BYTES, [false, false, true]).unwrap();
+            Arc::get_mut(&mut fixture.server.shared)
+                .unwrap()
+                .config
+                .node_credits = Some(credits.clone());
+            Some(credits.acquire(Class::Nfs, 1, WRITE_BYTES).unwrap())
+        } else {
+            None
+        };
         let wire = frame(&call(&fixture, 1));
-        let partial = &wire[..12];
+        let offered = if matches!(stop, Stop::Partial) {
+            &wire[..12]
+        } else {
+            &wire
+        };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let mut socket = listener.accept().unwrap().0;
         socket
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
-        client.write_all(partial).unwrap();
-        let mut seen = [0; 12];
-        while socket.peek(&mut seen).unwrap() < 12 {
+        client.write_all(offered).unwrap();
+        let mut seen = vec![0; offered.len()];
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while socket.peek(&mut seen).unwrap() < offered.len() {
+            assert!(Instant::now() < deadline);
             thread::yield_now();
         }
         let start = Instant::now();
-        let result = receive::Socket(&mut socket)
-            .preview(fixture.inode, &fixture.server.shared)
-            .unwrap();
-        assert!(matches!(
-            (denied, result),
-            (true, receive::Available::Refused) | (false, receive::Available::Missing)
-        ));
+        let shared = &fixture.server.shared;
+        let completed = dispatch(
+            &mut socket,
+            &first,
+            *blake3::hash(&first).as_bytes(),
+            first.capacity(),
+            "127.0.0.1".parse().unwrap(),
+            shared,
+        )
+        .unwrap()
+        .unwrap();
+        let request = shared.enter().unwrap().unwrap();
+        assert_eq!(completed.finish(first, request).unwrap().len(), 1);
+        let stats = shared.batches.snapshot();
+        assert_eq!(
+            stats.preview_body_short,
+            u64::from(matches!(stop, Stop::Partial))
+        );
+        assert_eq!(
+            stats.preview_buffer_refusals,
+            u64::from(matches!(stop, Stop::Buffer))
+        );
+        assert_eq!(
+            stats.follower_credit_refusals,
+            u64::from(matches!(stop, Stop::Credit))
+        );
+        if cfg!(any(target_os = "linux", target_os = "macos")) || !matches!(stop, Stop::Partial) {
+            assert_eq!(
+                fixture.fs.buffers.peak.load(Ordering::Relaxed),
+                first_charge
+            );
+        }
         assert!(start.elapsed() < Duration::from_millis(500));
         assert_eq!(fixture.fs.buffers.used.load(Ordering::Acquire), 0);
         socket.read_exact(&mut seen).unwrap();
-        assert_eq!(&seen, partial);
+        assert_eq!(seen, offered);
+    }
+}
+
+#[test]
+fn socket_lookahead_counts_missing_and_rejected_markers_without_consuming() {
+    for (marker, expected) in [
+        (None, (1, 0, 0)),
+        (Some(0x8000_0001u32), (0, 1, 0)),
+        (Some(0x8000_0000 | (2 * WRITE_BYTES) as u32), (0, 0, 1)),
+    ] {
+        let fixture = fixture();
+        let shared = &fixture.server.shared;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut socket = listener.accept().unwrap().0;
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        if let Some(marker) = marker {
+            client.write_all(&marker.to_be_bytes()).unwrap();
+            let mut bytes = [0; 4];
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while socket.peek(&mut bytes).unwrap() < 4 {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+        }
+        let raw = first(&call(&fixture, 0), &fixture);
+        if let Some(completed) = dispatch(
+            &mut socket,
+            &raw,
+            *blake3::hash(&raw).as_bytes(),
+            raw.capacity(),
+            "127.0.0.1".parse().unwrap(),
+            shared,
+        )
+        .unwrap()
+        {
+            let request = shared.enter().unwrap().unwrap();
+            assert_eq!(completed.finish(raw, request).unwrap().len(), 1);
+        }
+        let stats = shared.batches.snapshot();
+        assert_eq!(
+            (
+                stats.lookahead_marker_missing,
+                stats.lookahead_marker_invalid,
+                stats.preview_marker_invalid
+            ),
+            expected
+        );
+        if let Some(marker) = marker {
+            let mut bytes = [0; 4];
+            socket.read_exact(&mut bytes).unwrap();
+            assert_eq!(bytes, marker.to_be_bytes());
+        }
     }
 }
 

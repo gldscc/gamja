@@ -36,6 +36,9 @@ impl PageWrite for Writer<'_> {
         count_append(self.appended, PAGE_BYTES, self.limit)?;
         self.group.append_page(page)
     }
+    fn packed_tree_pages(&self) -> bool {
+        self.group.packed_tree_pages()
+    }
 }
 pub(super) fn count_append(current: &mut usize, bytes: usize, limit: usize) -> Result<()> {
     let next = current

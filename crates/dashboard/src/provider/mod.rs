@@ -9,6 +9,9 @@ use std::{
 
 pub trait Provider: Send + Sync + 'static {
     fn snapshot(&self) -> Result<Snapshot>;
+    fn preview_placement(&self, _bytes: &[u8]) -> Result<Vec<u8>> {
+        Err(::model::Error::NotFound)
+    }
     fn execute(
         &self,
         _command: crate::management::Command,
@@ -77,6 +80,15 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 impl Provider for NativeProvider {
+    fn preview_placement(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let manager = self
+            .manager
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or(::model::Error::NotFound)?;
+        manager.preview_placement(bytes)
+    }
     fn execute(
         &self,
         command: crate::management::Command,
@@ -219,6 +231,12 @@ impl Provider for NativeProvider {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let candidate_states = manager
+            .as_ref()
+            .map_or_else(Vec::new, |m| m.candidate_states(stats.id, &devices));
+        let unapproved_devices = manager
+            .as_ref()
+            .map_or_else(Vec::new, |m| m.unapproved_devices(&devices));
         let snapshot = Snapshot {
             source: "native".into(),
             captured_at_ms: now_ms(),
@@ -268,6 +286,8 @@ impl Provider for NativeProvider {
                 .clone(),
             management: manager.as_ref().map_or_else(Vec::new, |m| m.capabilities()),
             candidates: manager.as_ref().map_or_else(Vec::new, |m| m.candidates()),
+            candidate_states,
+            unapproved_devices,
         };
         snapshot.validate()?;
         Ok(snapshot)

@@ -1,0 +1,57 @@
+{{- include "gamja-block.validate" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "gamja-block.name" . }}
+data:
+  controller.toml: |
+    socket = "/socket/csi.sock"
+    state = "/state/controller.redb"
+    cluster = {{ .Values.controller.clusterId | quote }}
+    {{- if .Values.failover.enabled }}
+    failover_config = "/etc/gamja-csi/failover.toml"
+    {{- end }}
+    [credentials]
+    ca = "/credentials/ca.crt"
+    certificate = "/credentials/tls.crt"
+    key = "/credentials/tls.key"
+    token = "/credentials/token"
+    {{- range .Values.controller.owners }}
+    [[owners]]
+    capacity_bytes = {{ .capacityBytes | int64 }}
+    [owners.route]
+    pool = {{ .pool | lower | quote }}
+    shard = {{ .shard | int }}
+    address = {{ .address | quote }}
+    epoch = {{ .epoch | int64 }}
+    {{- end }}
+  {{- if .Values.failover.enabled }}
+  failover.toml: |
+    api_origin = "https://kubernetes.default.svc"
+    api_ca = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+    api_token = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    redfish_ca = "/power/ca.crt"
+    poll_seconds = {{ .Values.failover.pollSeconds | int }}
+    {{- if ne .Values.failover.powerConfirmMillis nil }}
+    power_confirm_millis = {{ .Values.failover.powerConfirmMillis | int }}
+    {{- end }}
+    fast_pod_recovery_namespaces = {{ .Values.failover.fastPodRecoveryNamespaces | toJson }}
+    {{- range .Values.failover.nodes }}
+    [[nodes]]
+    name = {{ .name | quote }}
+    node_uid = {{ .nodeUid | quote }}
+    system_uuid = {{ .systemUuid | quote }}
+    redfish_url = {{ .redfishUrl | quote }}
+    username_file = {{ printf "/power/%s" .usernameKey | quote }}
+    password_file = {{ printf "/power/%s" .passwordKey | quote }}
+    {{- end }}
+  {{- end }}
+  node.toml: |
+    socket = "/plugin/csi.sock"
+    state_directory = "/state"
+    kubelet_root = {{ .Values.node.kubeletRoot | quote }}
+    [credentials]
+    ca = "/credentials/ca.crt"
+    certificate = "/credentials/tls.crt"
+    key = "/credentials/tls.key"
+    token = "/credentials/token"

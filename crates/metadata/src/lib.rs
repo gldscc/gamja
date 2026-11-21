@@ -4,7 +4,7 @@ mod error;
 mod format;
 mod namespace;
 mod native;
-pub use native::NativeCommit;
+pub use native::{NativeCheckpointObservation, NativeCommit, NativeObjectTarget};
 mod operation;
 mod outbox;
 #[cfg(test)]

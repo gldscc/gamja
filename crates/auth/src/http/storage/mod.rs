@@ -49,8 +49,17 @@ impl Authority {
                 ));
             }
             shares.retain(|s| access.resource("shares", "get", &s.id));
+            let webdav_shares: Vec<_> = if self.config.webdav.is_some() {
+                shares
+                    .iter()
+                    .filter(|s| access.resource("files", "list", &format!("{}/", s.id)))
+                    .map(|s| &s.id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             return json(
-                &serde_json::json!({"shares":shares,"max_upload_bytes":self.config.uploads.as_ref().map_or(MAX_UPLOAD,|p|p.max_bytes()),"resumable":self.config.uploads.is_some(),"webdav_endpoint":self.config.webdav.as_ref().map(|_|format!("{}/dav/",self.config.public_origin.origin().ascii_serialization()))}),
+                &serde_json::json!({"shares":shares,"max_upload_bytes":self.config.uploads.as_ref().map_or(MAX_UPLOAD,|p|p.max_bytes()),"resumable":self.config.uploads.is_some(),"webdav_endpoint":self.config.webdav.as_ref().map(|_|format!("{}/dav/",self.config.public_origin.origin().ascii_serialization())),"webdav_shares":webdav_shares}),
             );
         }
         if request.method() != http::Method::POST {

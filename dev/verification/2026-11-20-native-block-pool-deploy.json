@@ -1,0 +1,59 @@
+{
+  "baseline_revision": "b803561",
+  "build": {
+    "source": "working tree with Native Block refactors",
+    "target": "Linux arm64, default features, locked release",
+    "image_base": "gamja:route-state-final-after",
+    "test_image_id": "sha256:87cba66b01f450d7de18721169673575a0b4710dd1376245277f5fed4d69823a",
+    "binary_sha256": "ecb94428476fec3cab1dacc0e232a3784c9c8129a27ed72e3a29f05a5ba33540"
+  },
+  "compose": {
+    "compose_version": "Docker Compose version v5.1.4",
+    "first_write": {
+      "verified_generation": 1,
+      "verified_bytes": 4096
+    },
+    "device_domain_shared": true,
+    "node_request_credits": 4,
+    "node_memory_bytes": 33554432,
+    "split_store_telemetry": true,
+    "exit_after_sigkill": 137,
+    "after_sigkill": {
+      "verified_generation": 1,
+      "verified_bytes": 4096
+    },
+    "stale_fenced": {
+      "rejected_generation": 1,
+      "rpc_error_tag": 9
+    },
+    "after_reattach": {
+      "verified_generation": 2,
+      "verified_bytes": 4096
+    },
+    "control_drain_exit": 0,
+    "compose_stop_exit": 0,
+    "compose_resources_cleaned": true
+  },
+  "helm": {
+    "version": "v4.3.1+gc0d08d0",
+    "render_and_native_config_check": "passed",
+    "rejection_cases_passed": 52,
+    "applied_to_cluster": false
+  },
+  "procedure": [
+    "Render base plus block.yaml. Initialize both Pool images. Provision a 16 MiB volume with the offline owner and attach generation 1.",
+    "Start a single embedded owner on the default 32 MiB node memory and 4 shared request credits with an 8 MiB Block Pool share.",
+    "Use deploy/benchmarks/mixed/block.py over loopback to write and FLUSH 4096 bytes, then verify the value through Block READ.",
+    "SIGKILL the Compose owner. Recover on the same volumes and verify the acknowledged bytes again.",
+    "Control drain to exit. Detach generation 1 and attach generation 2 offline before restarting.",
+    "Reject a stale generation 1 write and verify the original bytes with generation 2. Stop via Compose and verify clean exit."
+  ],
+  "scope": "Single-node functional smoke with named volumes on one device domain. Process termination, not host power loss. No live CSI or performance measurement.",
+  "cleanup": {
+    "compose_containers_volumes_and_network_removed": true,
+    "test_build_volume_and_images_removed": true,
+    "all_preexisting_image_references_preserved": true,
+    "colima_gamja_restored_to_stopped": true,
+    "scratch_and_ephemeral_secrets_removed": true
+  }
+}

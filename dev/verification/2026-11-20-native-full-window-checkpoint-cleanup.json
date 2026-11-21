@@ -1,0 +1,71 @@
+{
+  "fixtures": {
+    "background": {
+      "label": "task=gamja-mixed-window-background",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    "final-run": {
+      "label": "task=gamja-mixed-window-final",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    "final-mixed": {
+      "label": "task=gamja-mixed-window-clean",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    "final-solo": {
+      "label": "task=gamja-mixed-window-solo",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    "coverage": {
+      "label": "task=gamja-mixed-window-coverage",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    "primary": {
+      "label": "task=gamja-mixed-window-primary",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    }
+  },
+  "removed_exact_test_images": [
+    "gamja:window-cut-after",
+    "gamja:window-cut-final",
+    "gamja:window-cut-before",
+    "gamja:window-cut-buildbase",
+    "65d5baa2349e",
+    "883f15859deb",
+    "10a5066bd250",
+    "f483e2cb0eeb",
+    "c1a1f18a0a25",
+    "83e59b82d80a",
+    "77e61f560695",
+    "5df15bf83dbf",
+    "e718556e6db8",
+    "01042313e1d0",
+    "3f461e324df6",
+    "2c7d9764e73c",
+    "b553c6db0226",
+    "3c7e94a77078",
+    "6712ec71a46a",
+    "6d903c63c914",
+    "d402806a8084",
+    "181e34202a0e",
+    "e3e0bc128ad2"
+  ],
+  "preexisting_images_preserved": 14,
+  "guest_free_block_trim": "/var/lib/docker: 43 GiB (46122704896 bytes) trimmed",
+  "client_vm_deleted": true,
+  "server_vm_restored_to_stopped": true,
+  "profiles": "PROFILE           STATUS     ARCH       CPUS    MEMORY    DISK      RUNTIME    ADDRESS\nchannel-events    Running    aarch64    2       2GiB      10GiB     docker     \ngamja             Stopped    aarch64    4       6GiB      200GiB    docker     \nowlet             Stopped    aarch64    4       6GiB      80GiB     docker",
+  "temporary_workspace_verified_removed_after_report": true
+}

@@ -90,7 +90,7 @@ AUTH_SYS is an asserted UID/GID, not cryptographic user authentication. This imp
 `cargo test -p nfs` exercises actual TCP using the independent NFSWolf `nfs-v4` request/response codecs and its published `Nfs4Client`/`DirectTransport`. Tests cover stateful I/O, rename-preserved filehandles, directory/link/attribute operations, open-unlink lifetime, locks and replays, restart/grace/reclaim, read-only/squash/peer limits and malformed RPC framing. Native handoff tests use an atomic in-memory StateStore, including reconnect with existing IDs/locks/verifier, cached mutation replay, successor CAS/token reuse rejection, corruption/length bombs, failed restore cleanup, drain timeout, ambiguous frozen-marker replies and lease expiry. The test filesystem is an in-memory fixture; the application supplies the persistent storage adapter.
 
 A Linux6.8 arm64 kernel NFSv4.0 mount and file I/O were verified through an isolated
-Docker/Colima image-backed deployment; see [the runtime record](../../deploy/compose/NFS-VERIFICATION.md).
+Docker/Colima image-backed deployment; see [the runtime record](../../dev/compose/NFS-VERIFICATION.md).
 No macOS kernel mount was tested. No general NFSv4 interoperability, power-loss, throughput, p99 or 30 MB RSS result is claimed. The implementation serializes COMPOUND execution for correctness; workload performance and broader client compatibility require validation. `nfs-v4`, ONC client libraries and Tokio are dev-only independent test clients, not runtime gateway dependencies.
 
 Source responsibilities: `wire/` validates XDR and attributes, `rpc/` handles RPC records and AUTH_SYS, `state/` owns bounded protocol/recovery state, `filesystem/` defines the persistence contract, `server/` owns serving and operation execution.

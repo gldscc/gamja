@@ -1,0 +1,86 @@
+{
+  "project": "gamja-read-trace",
+  "tracefs_instances_remaining": 0,
+  "capture_paths_remaining": 0,
+  "temporary_client_deleted": true,
+  "containers_remaining": 0,
+  "volumes_remaining": 0,
+  "networks_remaining": 0,
+  "docker_context": "default",
+  "profiles": {
+    "channel-events": "Running",
+    "gamja": "Stopped",
+    "owlet": "Stopped"
+  },
+  "removed_owned_volumes": [
+    "gamja-read-trace_caddy-config",
+    "gamja-read-trace_caddy-data",
+    "gamja-read-trace_data",
+    "gamja-read-trace_registry-spool",
+    "gamja-read-trace_spool"
+  ],
+  "removed_guest_paths": [
+    [
+      "gamja-read-trace-s3-0",
+      "gamja-read-trace-nfs-0",
+      "gamja-read-trace-s3-5",
+      "gamja-read-trace-nfs-1",
+      "gamja-read-trace-nfs-6",
+      "gamja-read-trace-s3-1",
+      "gamja-read-trace-s3-4",
+      "gamja-read-trace-s3-3",
+      "gamja-read-trace-nfs-2",
+      "gamja-read-trace-s3-6",
+      "gamja-read-trace-s3-2",
+      "gamja-read-trace-nfs-5"
+    ],
+    [
+      "gamja-read-trace-s3-0",
+      "gamja-read-trace-nfs-0",
+      "gamja-read-trace-s3-5",
+      "gamja-read-trace-nfs-1",
+      "gamja-read-trace-nfs-6",
+      "gamja-read-trace-s3-1",
+      "gamja-read-trace-seed-write",
+      "gamja-read-trace-s3-4",
+      "gamja-read-trace-s3-3",
+      "gamja-read-trace-nfs-2",
+      "gamja-read-trace-s3-6",
+      "gamja-read-trace-seed-write-prepare",
+      "gamja-read-trace-s3-2",
+      "gamja-read-trace-nfs-5"
+    ]
+  ],
+  "removed_owned_images": {
+    "gamja:read-trace-baseline": "sha256:db11136504aa5dbf43a48f9f4b11764820f0489d4e19c9b3b8e2df63dbc16031",
+    "gamja:read-trace-after": "sha256:a0d8fd6a185ddd0fca7996f63fc7039644f76c7646bbb784c46a57156935b1eb",
+    "gamja:read-trace-after-off": "sha256:219bb2d5949e1d8670b116f1ff60aaae51160b359fc52930f01a09681a26c743"
+  },
+  "preexisting_images_intact": true,
+  "preexisting_cache_ids_targeted": 0,
+  "owned_cache_ids_targeted": [
+    "qby1acxvlgqoipwve2fdmk0li",
+    "sip23df6km7sjmkn8b7rz1t6l",
+    "4kngzsob6gst9b3xndr41hdyh",
+    "nr8poqsknom1nyetfcjr7lduq",
+    "m6r8adlxn9m4ctrhntz0on68n",
+    "yujb3o1bbb94kavgibs133ltu",
+    "rj8v8qqj6qerhfft5trh4um6d",
+    "o0z24hxz50dnkb1fj9pdw2h3n",
+    "8tyup3o8ltvyjexerhd2hpemc",
+    "eje9d4zmg6g9lnr3z7dm4h480",
+    "knnabucqr8irqf9lh3x3n91cy",
+    "v3d5ehai401z9plhjq34q8tvp",
+    "6ybw6vvc1f2kfea82n1mq20qb",
+    "itedjq8wjarsuetpj32r9b4px",
+    "ft668179w63ycepkn9yb5makz",
+    "yrye1417rtv3qieq66kzgue33",
+    "yr69na3gnlwnkrz01yezt7h1m",
+    "0gxi6r1epzai8xrbobvod090j",
+    "hn8uv0jct8xsxq4szsomzv3a8",
+    "imbqh3jyxni4jf1iuhatrztot",
+    "11k2moi8bc7ems58jpe70hhhf"
+  ],
+  "temporary_cargo_removed": true,
+  "temporary_fixture_removed": true
+}

@@ -1,19 +1,34 @@
 use super::{
     MAX_SCAN, ScanPage, Tree,
     codec::corrupt,
-    node::{Entry, Node},
+    node::{self, Child, Entry, Key, Node, Value},
     path::{self, Bounds, Frame, Seek},
     validate_key,
 };
 use crate::{Address, Result, page::PageRead};
+
+// At most MAX_DEPTH retained frames, each with a verified page and two inline
+// boundary keys. Advance can hold two decoded nodes. Their inline data fits
+// in the encoded page, and the smallest entry bounds the Vec capacity.
+const LEAF_SLOTS_BYTES: usize = node::LEAF_MAX_ENTRIES * size_of::<Entry>();
+const BRANCH_SLOTS_BYTES: usize = node::BRANCH_MAX_CHILDREN * size_of::<Child>();
+const DECODED_NODE_BYTES: usize = super::codec::BODY_BYTES
+    + if LEAF_SLOTS_BYTES > BRANCH_SLOTS_BYTES {
+        LEAF_SLOTS_BYTES
+    } else {
+        BRANCH_SLOTS_BYTES
+    };
+pub(crate) const CURSOR_WORKING_BYTES: usize = super::MAX_DEPTH * (size_of::<Frame>() + size_of::<crate::page::VerifiedPage>() + 2 * node::INLINE)
+        + 2 * DECODED_NODE_BYTES
+        // The seek key and two temporary external keys during comparison.
+        + 3 * super::MAX_KEY_BYTES;
 
 pub struct Cursor {
     root: Option<Address>,
     after: Option<Vec<u8>>,
     reverse: bool,
     frames: Vec<Frame>,
-    leaf: Option<Vec<Entry>>,
-    position: usize,
+    leaf: std::vec::IntoIter<Entry>,
     initialized: bool,
     finished: bool,
 }
@@ -27,8 +42,7 @@ impl Cursor {
             after: after.map(<[u8]>::to_vec),
             reverse,
             frames: Vec::new(),
-            leaf: None,
-            position: 0,
+            leaf: Vec::new().into_iter(),
             initialized: false,
             finished: false,
         })
@@ -43,9 +57,16 @@ impl Cursor {
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let result = (|| {
             while let Some(entry) = self.next_entry(reader)? {
-                let key = entry.key.read(reader)?;
+                let key = match entry.key {
+                    Key::Inline(bytes) => bytes,
+                    external => external.read(reader)?,
+                };
                 if include(&key) {
-                    return Ok(Some((key, entry.value.read(reader)?)));
+                    let value = match entry.value {
+                        Value::Inline(bytes) => bytes,
+                        external => external.read(reader)?,
+                    };
+                    return Ok(Some((key, value)));
                 }
             }
             Ok(None)
@@ -54,6 +75,36 @@ impl Cursor {
             self.finished = true;
         }
         result
+    }
+    /// Visit matching leaf entries without loading their overflow values.
+    #[cfg(feature = "journal-pipeline-experiment")]
+    pub(crate) fn visit_prefix_value_headers<R: PageRead + ?Sized>(
+        &mut self,
+        reader: &R,
+        prefix: &[u8],
+        mut visit: impl FnMut(&[u8], usize, Option<&[u8]>) -> Result<bool>,
+    ) -> Result<bool> {
+        for _ in 0..MAX_SCAN {
+            let Some(entry) = self.next_entry(reader)? else {
+                return Ok(true);
+            };
+            let key = match entry.key {
+                Key::Inline(bytes) => bytes,
+                external => external.read(reader)?,
+            };
+            if !key.starts_with(prefix) {
+                return Ok(true);
+            }
+            let more = match entry.value {
+                Value::Inline(bytes) => visit(&key, bytes.len(), Some(&bytes))?,
+                Value::External { length, .. } => visit(&key, length, None)?,
+                Value::Packed { .. } => visit(&key, crate::PAGE_BYTES, None)?,
+            };
+            if !more {
+                return Ok(false);
+            }
+        }
+        Ok(false)
     }
     fn initialize<R: PageRead + ?Sized>(&mut self, reader: &R) -> Result<()> {
         self.initialized = true;
@@ -67,14 +118,21 @@ impl Cursor {
             None => Seek::First,
         };
         let (mut frames, leaf, entries) = path::seek(reader, root, target)?;
-        self.position = match self.after.as_deref() {
+        let position = match self.after.as_deref() {
             Some(key) => path::position(reader, &entries, key, !self.reverse)?,
             None if self.reverse => entries.len(),
             None => 0,
         };
         frames.push(leaf);
         self.frames = frames;
-        self.leaf = Some(entries);
+        self.leaf = entries.into_iter();
+        if self.reverse {
+            if let Some(skip) = (self.leaf.len() - position).checked_sub(1) {
+                self.leaf.nth_back(skip);
+            }
+        } else if let Some(skip) = position.checked_sub(1) {
+            self.leaf.nth(skip);
+        }
         Ok(())
     }
     pub(super) fn next_entry<R: PageRead + ?Sized>(&mut self, reader: &R) -> Result<Option<Entry>> {
@@ -85,19 +143,15 @@ impl Cursor {
             self.initialize(reader)?;
         }
         loop {
-            if let Some(entries) = &self.leaf {
-                if self.reverse {
-                    if self.position > 0 {
-                        self.position -= 1;
-                        return Ok(Some(entries[self.position].clone()));
-                    }
-                } else if self.position < entries.len() {
-                    let entry = entries[self.position].clone();
-                    self.position += 1;
-                    return Ok(Some(entry));
-                }
+            let entry = if self.reverse {
+                self.leaf.next_back()
+            } else {
+                self.leaf.next()
+            };
+            if entry.is_some() {
+                return Ok(entry);
             }
-            self.leaf = None;
+            self.leaf = Vec::new().into_iter();
             if !self.advance(reader)? {
                 self.finished = true;
                 return Ok(None);
@@ -151,8 +205,7 @@ impl Cursor {
             )?;
             match node {
                 Node::Leaf(entries) => {
-                    self.position = if self.reverse { entries.len() } else { 0 };
-                    self.leaf = Some(entries);
+                    self.leaf = entries.into_iter();
                     self.frames.push(frame);
                     return Ok(());
                 }
@@ -294,6 +347,74 @@ impl Tree {
                 }
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "journal-pipeline-experiment"))]
+mod projection_tests {
+    use super::*;
+    use crate::{PAGE_BYTES, device::Group};
+    use std::cell::Cell;
+
+    #[test]
+    fn prefix_projection_resumes_without_reading_overflow_bodies() -> Result<()> {
+        struct ReadCounter<'a>(&'a Group, Cell<usize>);
+        impl PageRead for ReadCounter<'_> {
+            fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
+                let page = self.0.read_page(address)?;
+                if super::super::codec::decode(&page)?.kind == super::super::codec::VALUE_BLOB {
+                    self.1.set(self.1.get() + 1);
+                }
+                Ok(page)
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let mut disk = Group::create_image(dir.path().join("tree"), 32 << 20)?;
+        let mut tree = Tree::empty();
+        for number in 0..=MAX_SCAN {
+            let key = [b'p', number as u8];
+            let value = &[number as u8; PAGE_BYTES];
+            tree = tree.insert(&mut disk, &key, value)?;
+        }
+        tree = tree.insert(&mut disk, b"p\xff", b"extent")?;
+        tree = tree.insert(&mut disk, b"q", b"outside")?;
+        let reader = ReadCounter(&disk, Cell::new(0));
+        let mut after = [b'p', 0];
+        assert!(!tree.cursor(Some(b"p"))?.visit_prefix_value_headers(
+            &reader,
+            b"p",
+            |key, length, inline| {
+                assert_eq!((length, inline), (PAGE_BYTES, None));
+                after.copy_from_slice(key);
+                Ok(true)
+            }
+        )?);
+        assert_eq!(after[1] as usize, MAX_SCAN - 1);
+        let mut seen = 0;
+        assert!(tree.cursor(Some(&after))?.visit_prefix_value_headers(
+            &reader,
+            b"p",
+            |key, length, inline| {
+                if seen == 0 {
+                    assert_eq!(
+                        (key, length, inline),
+                        (&[b'p', MAX_SCAN as u8][..], PAGE_BYTES, None)
+                    );
+                } else {
+                    assert_eq!(
+                        (key, length, inline),
+                        (&b"p\xff"[..], 6, Some(&b"extent"[..]))
+                    );
+                }
+                seen += 1;
+                Ok(true)
+            }
+        )?);
+        assert_eq!(seen, 2);
+        assert_eq!(reader.1.get(), 0);
+        assert_eq!(tree.get(&reader, b"p\0")?.unwrap().len(), PAGE_BYTES);
+        assert_eq!(reader.1.get(), 2);
         Ok(())
     }
 }

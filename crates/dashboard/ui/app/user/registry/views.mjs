@@ -40,13 +40,13 @@ export function detail(page, { layerPage = 1, platformPage = 1 } = {}) {
       .join('') || '<div class="empty-state">No annotations</div>'
   }</div></details><details class="panel registry-section"><summary>Manifest${m.manifest_truncated ? ' preview' : ''}</summary><pre class="registry-manifest">${e(preview)}</pre>${m.manifest_truncated ? '<p class="muted registry-note">Preview limited to 64 KiB.</p>' : ''}</details>`;
 }
-export function commands(page, repo, reference) {
-  if (!page.endpoint || (!page.can_pull && !page.can_push)) return '';
+export function registryConnectCommands(page, repo, reference) {
+  if (!page.endpoint || (!page.can_pull && !page.can_push)) return [];
   let host;
   try {
     host = new URL(page.endpoint).host;
   } catch {
-    return '';
+    return [];
   }
   const ref = reference
     ? quote(`${host}/${repo}${reference.startsWith('sha256:') ? '@' : ':'}${reference}`)
@@ -54,7 +54,16 @@ export function commands(page, repo, reference) {
   const target = `${quote(`${host}/${repo}`)}:"$IMAGE_TAG"`;
   const login = (aliases) =>
     `printf '%s' "$OIDC_ID_TOKEN" | docker login ${quote(host)} --username ${aliases?.length ? quote(aliases[0]) : '"$REGISTRY_ROLE"'} --password-stdin`;
-  const block = (title, id, value) =>
+  return [
+    ...(page.can_pull ? [{ title: 'Pull', id: 'registry-pull', value: `${login(page.pull_aliases)}\ndocker pull ${ref}` }] : []),
+    ...(page.can_push ? [{ title: 'Push', id: 'registry-push', value: `${login(page.push_aliases)}\ndocker tag "$LOCAL_IMAGE" ${target}\ndocker push ${target}` }] : []),
+  ];
+}
+
+export function commands(page, repo, reference) {
+  const rows = registryConnectCommands(page, repo, reference);
+  if (!rows.length) return '';
+  const block = ({ title, id, value }) =>
     `<div class="mount-heading"><strong>${title}</strong><button class="text-button" data-registry-copy="${id}">Copy</button></div><pre id="${id}">${e(value)}</pre>`;
-  return `<details class="panel registry-section registry-commands"><summary>Push / pull</summary><div class="panel-body"><p class="muted">CLI authentication uses an external OIDC ID token.</p>${page.can_pull ? block('Pull', 'registry-pull', `${login(page.pull_aliases)}\ndocker pull ${ref}`) : ''}${page.can_push ? block('Push', 'registry-push', `${login(page.push_aliases)}\ndocker tag "$LOCAL_IMAGE" ${target}\ndocker push ${target}`) : ''}</div></details>`;
+  return `<details class="panel registry-section registry-commands"><summary>Push / pull</summary><div class="panel-body"><p class="muted">CLI authentication uses an external OIDC ID token.</p>${rows.map(block).join('')}</div></details>`;
 }

@@ -1,0 +1,238 @@
+use super::{ResponseBody, ServerState, limits, reply_error, response, work};
+use crate::wire::{self, Decoder, Encoder};
+use contracts::{ObjectService, shard::ReadRequest};
+use hyper::{
+    HeaderMap, Request, Response,
+    body::{Body, Incoming},
+};
+use model::{Error, ObjectVersion, Result};
+use std::{num::NonZeroU64, sync::Arc};
+
+pub(super) fn check_epoch(headers: &HeaderMap, expected: NonZeroU64) -> Result<()> {
+    let mut epochs = headers.get_all(wire::OBJECT_OWNER_EPOCH_HEADER).iter();
+    let value = epochs
+        .next()
+        .ok_or(Error::InvalidArgument("missing object owner epoch"))?;
+    if epochs.next().is_some() || !value.as_bytes().iter().all(u8::is_ascii_digit) {
+        return Err(Error::InvalidArgument("invalid object owner epoch"));
+    }
+    let epoch = value
+        .to_str()
+        .ok()
+        .and_then(|text| text.parse::<NonZeroU64>().ok())
+        .ok_or(Error::InvalidArgument("invalid object owner epoch"))?;
+    if epoch != expected {
+        return Err(Error::Conflict("object owner epoch differs".into()));
+    }
+    Ok(())
+}
+
+pub(super) fn activation(body: &Incoming, digest: Option<[u8; 32]>) -> Response<ResponseBody> {
+    if !body.is_end_stream() {
+        return reply_error(Error::InvalidArgument(
+            "object activation probe requires an empty body",
+        ));
+    }
+    let mut reply = Encoder::response();
+    reply.u8(u8::from(digest.is_some()));
+    if let Some(digest) = digest {
+        reply.fixed(&digest);
+    }
+    response(200, reply.finish().expect("bounded activation reply"))
+}
+
+pub(super) async fn call(
+    request: Request<Incoming>,
+    service: Arc<dyn ObjectService>,
+    state: Arc<ServerState>,
+) -> Response<ResponseBody> {
+    work::message(request.into_body(), &state, move |bytes| {
+        dispatch(service.as_ref(), bytes)
+    })
+    .await
+}
+
+fn dispatch(service: &dyn ObjectService, bytes: &[u8]) -> Result<Vec<u8>> {
+    let (command, mut d) = Decoder::request(bytes)?;
+    let mut result = Encoder::response();
+    match command {
+        wire::HEAD => {
+            let (dataset, key) = (d.dataset()?, d.string()?);
+            d.finish()?;
+            result.publication_result(&service.head_object(dataset, &key)?)?;
+        }
+        wire::DELETE => {
+            let (dataset, key, condition) = (d.dataset()?, d.string()?, d.condition()?);
+            d.finish()?;
+            service.delete_object(dataset, &key, condition)?;
+        }
+        wire::RENAME => {
+            let (dataset, source, target) = (d.dataset()?, d.string()?, d.string()?);
+            d.finish()?;
+            service.rename_object(dataset, &source, &target)?;
+        }
+        wire::LIST => {
+            let (dataset, prefix, after, limit) = (
+                d.dataset()?,
+                d.string()?,
+                d.optional_string()?,
+                usize::from(d.u16()?),
+            );
+            d.finish()?;
+            if !(1..=contracts::MAX_OBJECT_BATCH).contains(&limit) {
+                return Err(Error::InvalidArgument("invalid object list limit"));
+            }
+            let maximum = limit.min(wire::MAX_WIRE_OBJECT_BATCH);
+            let page = service.list_objects(dataset, &prefix, after.as_deref(), maximum)?;
+            if page.objects.len() > maximum {
+                return Err(Error::Corruption(
+                    "backend object batch exceeds contract".into(),
+                ));
+            }
+            result.u16(page.objects.len() as u16);
+            for object in page.objects {
+                result.publication_result(&object)?;
+            }
+            result.optional_string(page.next_cursor.as_deref())?;
+        }
+        wire::LOOKUP_PUBLICATION => {
+            let request = d.publication_request()?;
+            d.finish()?;
+            let object = service
+                .publication()
+                .ok_or(Error::InvalidArgument(
+                    "owner has no durable publication capability",
+                ))?
+                .lookup_publication(&request)?;
+            result.u8(u8::from(object.is_some()));
+            if let Some(object) = object {
+                result.publication_result(&object)?;
+            }
+        }
+        _ => return Err(Error::InvalidArgument("unknown object command")),
+    }
+    result.finish()
+}
+
+pub(super) async fn write(
+    request: Request<Incoming>,
+    service: Arc<dyn ObjectService>,
+    state: Arc<ServerState>,
+) -> Response<ResponseBody> {
+    let max_stream_bytes = state.config.max_stream_bytes;
+    work::upload(
+        request.into_body(),
+        &state,
+        4 + wire::MAX_OBJECT_WRITE_HEADER,
+        move |input| {
+            let mut header = [0; 4];
+            input.read_exact(&mut header)?;
+            let length = u32::from_le_bytes(header) as usize;
+            if length > wire::MAX_OBJECT_WRITE_HEADER {
+                return Err(Error::InvalidArgument("oversized object RPC header"));
+            }
+            let mut header = vec![0; length];
+            input.read_exact(&mut header)?;
+            let (command, mut d) = Decoder::request(&header)?;
+            let mut input = wire::input::BoundedInput::new(input, max_stream_bytes);
+            let object = match command {
+                wire::WRITE_OBJECT => {
+                    let (dataset, key, condition, metadata) =
+                        (d.dataset()?, d.string()?, d.condition()?, d.metadata()?);
+                    d.finish()?;
+                    service.put_object(dataset, &key, &mut input, condition, &metadata)?
+                }
+                wire::WRITE_OBJECT_ONCE => {
+                    let request = d.publication_request()?;
+                    d.finish()?;
+                    service
+                        .publication()
+                        .ok_or(Error::InvalidArgument(
+                            "owner has no durable publication capability",
+                        ))?
+                        .put_object_once(&request, &mut input)?
+                }
+                _ => return Err(Error::InvalidArgument("unknown object write command")),
+            };
+            let mut result = Encoder::response();
+            result.publication_result(&object)?;
+            result.finish()
+        },
+    )
+    .await
+}
+
+pub(super) async fn read(
+    request: Request<Incoming>,
+    service: Arc<dyn ObjectService>,
+    state: Arc<ServerState>,
+) -> Response<ResponseBody> {
+    let permit = match work::admit(&state, wire::MAX_MESSAGE).await {
+        Ok(permit) => permit,
+        Err(e) => return reply_error(e),
+    };
+    let bytes = match limits::body(
+        request.into_body(),
+        wire::MAX_MESSAGE,
+        state.config.request_timeout,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(e) => return reply_error(e),
+    };
+    let parsed = (|| {
+        let (command, mut d) = Decoder::request(&bytes)?;
+        let (dataset, key) = (d.dataset()?, d.string()?);
+        let range = match command {
+            wire::RANGE => {
+                let version = ObjectVersion(d.take(32)?.try_into().unwrap());
+                let (offset, length) = (d.u64()?, d.u64()?);
+                if length > state.config.max_stream_bytes || offset.checked_add(length).is_none() {
+                    return Err(Error::InvalidArgument("invalid object range"));
+                }
+                Some((version, offset, length))
+            }
+            wire::READ_WHOLE_OBJECT => None,
+            _ => return Err(Error::InvalidArgument("invalid object range command")),
+        };
+        d.finish()?;
+        Ok((dataset, key, range))
+    })();
+    let (dataset, key, range) = match parsed {
+        Ok(range) => range,
+        Err(e) => return reply_error(e),
+    };
+    let Some((version, offset, length)) = range else {
+        let maximum = state.config.max_stream_bytes;
+        return work::open_stream(permit, move || {
+            let reply = contracts::shard::read(
+                &service,
+                ReadRequest {
+                    dataset,
+                    key: &key,
+                    expected_version: None,
+                },
+            )?;
+            if reply.object.size > maximum {
+                return Err(Error::InvalidArgument("object exceeds RPC stream limit"));
+            }
+            Ok((wire::stream::object_prefix(&reply.object)?, reply))
+        })
+        .await;
+    };
+    work::stream(permit, length, move |output| {
+        let reply = contracts::shard::read(
+            &service,
+            ReadRequest {
+                dataset,
+                key: &key,
+                expected_version: Some(version),
+            },
+        )?;
+        if offset + length > reply.object.size {
+            return Err(Error::InvalidArgument("object range exceeds its version"));
+        }
+        reply.body.copy(offset, length, output)
+    })
+}

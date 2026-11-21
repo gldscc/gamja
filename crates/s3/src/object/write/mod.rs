@@ -19,6 +19,7 @@ pub(crate) async fn put(
     if req.input.write_offset_bytes.is_some() {
         return Err(s3s::s3_error!(NotImplemented));
     }
+    let wire_digest = signed_body_digest(gateway, &req);
     let metadata = req.input.metadata.unwrap_or_default();
     validate_metadata(&metadata)?;
     let expected = gateway
@@ -29,7 +30,17 @@ pub(crate) async fn put(
             req.input.if_none_match.as_ref(),
         )
         .await?;
-    let spool = gateway.spool_body(req.input.body, &req.headers).await?;
+    let receiving = super::put_trace().then(std::time::Instant::now);
+    let trace = crate::server::request_trace();
+    let spool = gateway
+        .receive_put(
+            req.input.body,
+            &req.headers,
+            req.input.content_length,
+            (dataset, &req.input.key),
+            wire_digest,
+        )
+        .await?;
     if req
         .input
         .content_length
@@ -38,6 +49,16 @@ pub(crate) async fn put(
         return Err(s3s::s3_error!(IncompleteBody));
     }
     validate_body(&spool, &req.headers, req.trailing_headers)?;
+    if let Some(trace) = &trace {
+        trace.mark(model::io::trace::Stage::BodyReady);
+    }
+    if let Some(receiving) = receiving {
+        eprintln!(
+            "s3_wire receive bytes={} verify_us={}",
+            spool.bytes,
+            receiving.elapsed().as_micros()
+        );
+    }
     let etag = hex::encode(spool.md5);
     let mut checksums = HashMap::from([
         (
@@ -91,6 +112,34 @@ pub(crate) async fn put(
         ..Default::default()
     }))
 }
+// s3s 0.17.0 wraps authenticated SigV4 header PUTs carrying a single-chunk
+// digest in an UploadStream. Only its successful EOF permits using the digest.
+fn signed_body_digest(gateway: &Gateway, req: &S3Request<PutObjectInput>) -> Option<[u8; 32]> {
+    if gateway.state.internal
+        || req.input.body.is_none()
+        || req.input.content_length.is_none_or(|length| length <= 0)
+        || req.credentials.is_none()
+        || req.region.is_none()
+        || req.service.as_deref() != Some("s3")
+        || req.trailing_headers.is_some()
+        || !req
+            .headers
+            .get(http::header::AUTHORIZATION)?
+            .as_bytes()
+            .starts_with(b"AWS4-HMAC-SHA256 ")
+    {
+        return None;
+    }
+    let mut values = req.headers.get_all("x-amz-content-sha256").iter();
+    let value = values.next()?.as_bytes();
+    if value.len() != 64 || values.next().is_some() {
+        return None;
+    }
+    let mut digest = [0; 32];
+    hex::decode_to_slice(value, &mut digest).ok()?;
+    Some(digest)
+}
+
 pub(crate) async fn delete(
     gateway: &Gateway,
     req: S3Request<DeleteObjectInput>,

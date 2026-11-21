@@ -1,0 +1,49 @@
+{
+  "fixtures": [
+    {
+      "label": "task=gamja-mixed-bound-checkpoint-long",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-bound-checkpoint",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-bound-checkpoint-size",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    }
+  ],
+  "removed_test_image_ids": [
+    "c4cc0cf1fa9c",
+    "83a80fbce908",
+    "9f28108d3ac6",
+    "f4e49c1a3c8f",
+    "1b156e1214e3",
+    "e7527805eba2",
+    "024e8ff2b14d",
+    "deda20990285",
+    "9b570a203aac",
+    "f989bf8cb7e5",
+    "967cb9eb5320",
+    "19cffdf93dfa",
+    "a5b34e4c94cc",
+    "3d4eadf42b9d",
+    "0ee33c749e94",
+    "cbfc9698fb9e",
+    "d85b8b504908"
+  ],
+  "profiles": {
+    "channel-events": "Running",
+    "gamja": "Stopped",
+    "owlet": "Stopped"
+  },
+  "removed_load_vm": "gamja-bounded-load",
+  "fixture_directory_removed": true,
+  "measurement_sha256": "8beb82b341845dedff533dcccdaa4e9a428e533ba74758db9d04fd1f3a2c5f6c"
+}

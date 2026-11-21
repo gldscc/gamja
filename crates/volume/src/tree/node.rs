@@ -11,16 +11,16 @@ mod value;
 pub(super) use key::{Key, KeyData, KeyRef};
 pub(super) use value::{Value, ValueRef};
 pub(super) const INLINE: usize = 256;
+pub(super) const LEAF_MAX_ENTRIES: usize = codec::BODY_BYTES / 8;
+pub(super) const BRANCH_MAX_CHILDREN: usize = codec::BODY_BYTES / (3 + Address::ENCODED_BYTES);
 pub(super) fn header(page: &crate::page::VerifiedPage) -> Result<Header> {
     let header = page.header();
     if header.level as usize >= MAX_DEPTH || header.count == 0 {
         return Err(corrupt("empty node or excessive tree level"));
     }
     match header.kind {
-        codec::LEAF if header.level == 0 && header.count <= codec::BODY_BYTES / 8 => {}
-        codec::BRANCH
-            if header.level > 0
-                && header.count <= codec::BODY_BYTES / (3 + Address::ENCODED_BYTES) => {}
+        codec::LEAF if header.level == 0 && header.count <= LEAF_MAX_ENTRIES => {}
+        codec::BRANCH if header.level > 0 && header.count <= BRANCH_MAX_CHILDREN => {}
         _ => return Err(corrupt("invalid tree node kind/level/count")),
     }
     Ok(header)
@@ -132,7 +132,7 @@ impl Node {
         let mut d =
             Decoder::new(&page.bytes()[codec::HEADER_BYTES..codec::HEADER_BYTES + header.used]);
         let node = match header.kind {
-            codec::LEAF if header.level == 0 && header.count <= codec::BODY_BYTES / 8 => {
+            codec::LEAF => {
                 let mut entries = Vec::with_capacity(header.count);
                 for _ in 0..header.count {
                     entries.push(Entry {
@@ -142,10 +142,7 @@ impl Node {
                 }
                 Self::Leaf(entries)
             }
-            codec::BRANCH
-                if header.level > 0
-                    && header.count <= codec::BODY_BYTES / (3 + Address::ENCODED_BYTES) =>
-            {
+            codec::BRANCH => {
                 let mut children = Vec::with_capacity(header.count);
                 for _ in 0..header.count {
                     children.push(Child {

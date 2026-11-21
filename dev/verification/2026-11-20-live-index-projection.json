@@ -1,0 +1,232 @@
+{
+  "head": "b8035616ceabbf3faf22777d94bb210eef8f3f12",
+  "guest_backing": "/dev/vdb1[/docker] ext4",
+  "container_vcpu": 4,
+  "container_memory_bytes": 268435456,
+  "store_memory_bytes": 33554432,
+  "pending_approvals": 64,
+  "lookup_image": "sha256:3eebdc4804661bc2309ea4658505b3221d982868fb8d366fe5194c26e8eafbf5",
+  "write_image": "sha256:f3ebb842d4e289edf00a4c9da0e2b384031f38b7028ec967aaa092047dc2a28e",
+  "lookup": {
+    "a": [
+      {
+        "mode": "walk",
+        "key": "oldest",
+        "samples": 2048,
+        "p99_ns": 572724,
+        "device_reads": 264194,
+        "projection_bytes": 0,
+        "peak_store_bytes": 2161460
+      },
+      {
+        "mode": "walk",
+        "key": "newest",
+        "samples": 2048,
+        "p99_ns": 14084,
+        "device_reads": 6144,
+        "projection_bytes": 0,
+        "peak_store_bytes": 2161460
+      },
+      {
+        "mode": "walk",
+        "key": "base",
+        "samples": 2048,
+        "p99_ns": 545180,
+        "device_reads": 264192,
+        "projection_bytes": 0,
+        "peak_store_bytes": 2161460
+      },
+      {
+        "mode": "walk",
+        "key": "missing",
+        "samples": 2048,
+        "p99_ns": 1125402,
+        "device_reads": 262144,
+        "projection_bytes": 0,
+        "peak_store_bytes": 2161460
+      }
+    ],
+    "b": [
+      {
+        "mode": "live",
+        "key": "oldest",
+        "samples": 2048,
+        "p99_ns": 2417,
+        "device_reads": 2048,
+        "projection_bytes": 19536,
+        "peak_store_bytes": 2180996
+      },
+      {
+        "mode": "live",
+        "key": "newest",
+        "samples": 2048,
+        "p99_ns": 2417,
+        "device_reads": 2048,
+        "projection_bytes": 19536,
+        "peak_store_bytes": 2180996
+      },
+      {
+        "mode": "live",
+        "key": "base",
+        "samples": 2048,
+        "p99_ns": 3000,
+        "device_reads": 2050,
+        "projection_bytes": 19536,
+        "peak_store_bytes": 2180996
+      },
+      {
+        "mode": "live",
+        "key": "missing",
+        "samples": 2048,
+        "p99_ns": 792,
+        "device_reads": 0,
+        "projection_bytes": 19536,
+        "peak_store_bytes": 2180996
+      }
+    ],
+    "c": [
+      {
+        "mode": "live",
+        "key": "oldest",
+        "samples": 2048,
+        "p99_ns": 2459,
+        "device_reads": 2048,
+        "projection_bytes": 19536,
+        "peak_store_bytes": 2180996
+      },
+      {
+        "mode": "live",
+        "key": "newest",
+        "samples": 2048,
+        "p99_ns": 2292,
+        "device_reads": 2048,
+        "projection_bytes": 19536,
+        "peak_store_bytes": 2180996
+      },
+      {
+        "mode": "live",
+        "key": "base",
+        "samples": 2048,
+        "p99_ns": 3250,
+        "device_reads": 2050,
+        "projection_bytes": 19536,
+        "peak_store_bytes": 2180996
+      },
+      {
+        "mode": "live",
+        "key": "missing",
+        "samples": 2048,
+        "p99_ns": 792,
+        "device_reads": 0,
+        "projection_bytes": 19536,
+        "peak_store_bytes": 2180996
+      }
+    ],
+    "d": [
+      {
+        "mode": "walk",
+        "key": "oldest",
+        "samples": 2048,
+        "p99_ns": 796143,
+        "device_reads": 264194,
+        "projection_bytes": 0,
+        "peak_store_bytes": 2161460
+      },
+      {
+        "mode": "walk",
+        "key": "newest",
+        "samples": 2048,
+        "p99_ns": 14125,
+        "device_reads": 6144,
+        "projection_bytes": 0,
+        "peak_store_bytes": 2161460
+      },
+      {
+        "mode": "walk",
+        "key": "base",
+        "samples": 2048,
+        "p99_ns": 549553,
+        "device_reads": 264192,
+        "projection_bytes": 0,
+        "peak_store_bytes": 2161460
+      },
+      {
+        "mode": "walk",
+        "key": "missing",
+        "samples": 2048,
+        "p99_ns": 548887,
+        "device_reads": 262144,
+        "projection_bytes": 0,
+        "peak_store_bytes": 2161460
+      }
+    ]
+  },
+  "writes": {
+    "e": {
+      "mode": "pair",
+      "writes": 8192,
+      "checkpoints": 256,
+      "seconds": 1.300090298,
+      "ops_s": 6301.100787077791,
+      "p99_ns": 371547,
+      "flush_calls": 4864,
+      "durable_writes": 4096,
+      "completed_write_bytes": 98725888,
+      "payload_file_bytes": 33558528,
+      "peak_store_bytes": 4363316,
+      "verified_keys": 2048
+    },
+    "f": {
+      "mode": "pair-live",
+      "writes": 8192,
+      "checkpoints": 256,
+      "seconds": 1.2196177559999999,
+      "ops_s": 6716.858589257863,
+      "p99_ns": 368134,
+      "flush_calls": 4864,
+      "durable_writes": 4096,
+      "completed_write_bytes": 98725888,
+      "payload_file_bytes": 33558528,
+      "peak_store_bytes": 4382852,
+      "verified_keys": 2048
+    },
+    "g": {
+      "mode": "pair-live",
+      "writes": 8192,
+      "checkpoints": 256,
+      "seconds": 1.229665042,
+      "ops_s": 6661.976814983735,
+      "p99_ns": 363431,
+      "flush_calls": 4864,
+      "durable_writes": 4096,
+      "completed_write_bytes": 98725888,
+      "payload_file_bytes": 33558528,
+      "peak_store_bytes": 4382852,
+      "verified_keys": 2048
+    },
+    "h": {
+      "mode": "pair",
+      "writes": 8192,
+      "checkpoints": 256,
+      "seconds": 1.222662514,
+      "ops_s": 6700.131807590528,
+      "p99_ns": 365724,
+      "flush_calls": 4864,
+      "durable_writes": 4096,
+      "completed_write_bytes": 98725888,
+      "payload_file_bytes": 33558528,
+      "peak_store_bytes": 4363316,
+      "verified_keys": 2048
+    }
+  },
+  "fixture_dockerfile": "ARG RUST_IMAGE=rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c\nARG RUNTIME_IMAGE=debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc\nFROM ${RUST_IMAGE} AS build\nWORKDIR /source\nCOPY Cargo.toml Cargo.lock ./\nCOPY apps ./apps\nCOPY crates ./crates\nRUN cargo build --locked --release -p volume --example live_index\nFROM ${RUNTIME_IMAGE}\nCOPY --from=build /source/target/release/examples/live_index /usr/local/bin/live_index\nENTRYPOINT [\"/usr/local/bin/live_index\"]\n",
+  "write_dockerfile": "FROM 3db078ec2c5a AS build\nCOPY paired_index.rs /source/crates/volume/examples/paired_index.rs\nRUN cargo build --locked --release -p volume --example paired_index\nFROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc\nCOPY --from=build /source/target/release/examples/paired_index /usr/local/bin/paired_index\nENTRYPOINT [\"/usr/local/bin/paired_index\"]\n",
+  "built_source_sha256": {
+    "context/Cargo.lock": "ac7ff1f17f071e1783d0a6131e09d3a42c1bb0102d18190f737bb97c2b2b8b16",
+    "context/crates/volume/examples/live_index.rs": "84169ff82d52ab44ae23c510eff23d41718bae25fc43b977988ac62057077223",
+    "context/crates/volume/src/journal/mod.rs": "6f8d1862a2ca3c42b614a7cc49b6231b8d8a5d51b192e52f50d63a9a40691b0c",
+    "context/crates/volume/src/journal/index.rs": "f534a6a5f42b0aaf366f0cbe8202bc921bb7b7f7262bb9e2d8b26e7caf71ba7c",
+    "context/crates/volume/src/journal/index/live.rs": "b46036eb1c8ef14b45dda1766b398e9c83f7b7f8cdf726562c6b2b256c27d6e2",
+    "writes/paired_index.rs": "0646aaad555389f995c083daaa0080cf68cba2cda5c301a1eaf3076c64cb206b"
+  }
+}

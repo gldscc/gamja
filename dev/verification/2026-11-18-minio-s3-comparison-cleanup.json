@@ -1,0 +1,35 @@
+{
+  "volumes": [
+    "gamja-minio-compare-smoke",
+    "gamja-minio-compare-miniosmoke",
+    "gamja-minio-compare-gamja-a",
+    "gamja-minio-compare-minio-b",
+    "gamja-minio-compare-minio-c",
+    "gamja-minio-compare-gamja-d"
+  ],
+  "images": [
+    "gamja:minio-compare",
+    "gamja:minio-ce-compare"
+  ],
+  "temporary_client_removed": true,
+  "fixtures_removed": true,
+  "profiles": [
+    [
+      "channel-events",
+      "Running"
+    ],
+    [
+      "gamja",
+      "Stopped"
+    ],
+    [
+      "owlet",
+      "Stopped"
+    ]
+  ],
+  "context": "default",
+  "cache_remaining": [],
+  "protected_image": "sha256:40abeb951c69f6a25a5f2f1bd97c19fbaea61dfc7aa1b5ac0a6a635a5dd4ef45",
+  "cleanup_recovery": "After an SSH timeout in Colima delete, forced only the benchmark client to stop through Lima, then deleted its profile and disk with Colima. Removed the owned read-only OIDC fixture after restoring its directory write bit.",
+  "completed_utc": "2026-11-18T14:38:51.149307+00:00"
+}

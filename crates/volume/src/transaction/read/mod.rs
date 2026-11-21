@@ -1,15 +1,23 @@
 use std::{fmt, mem::size_of, ops::Deref, sync::Arc};
 
-use super::{Inner, Kind, Permit, Store, lock_error, reserve_working};
+use super::{Inner, Kind, Permit, Store, fenced, lock_error};
 use crate::{
     Address, Error, PAGE_BYTES, Result,
     budget::{Class, Lease, VIEW_BYTES},
-    device::SnapshotReader,
+    device::{Group, SnapshotReader},
     page::PageRead,
     tree::{self, Tree},
 };
+mod cached;
 
 pub(super) const ALLOCATION_OVERHEAD: usize = 128;
+
+pub(super) fn reserve_cursor(inner: &Inner) -> Result<Lease> {
+    inner.reserve(
+        tree::CURSOR_WORKING_BYTES + crate::budget::BACKEND_WORKING_BYTES,
+        Class::General,
+    )
+}
 
 /// One immutable root and its committed device bounds. It never holds the writer mutex.
 pub struct Snapshot {
@@ -24,17 +32,87 @@ impl Store {
     pub fn snapshot(&self) -> Result<Snapshot> {
         let permit = self.admit(Kind::View)?;
         let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
-        let group = self.inner.group.lock().map_err(|_| lock_error())?;
-        let reader = group.snapshot_reader()?;
+        let reader = self.inner.published_reader()?;
+        Ok(self.snapshot_from_reader(permit, memory, reader))
+    }
+
+    /// Return no new value when the caller cached this key at the exact published generation.
+    /// Both paths require ordinary read admission. A miss reads from the captured root.
+    pub fn get_if_published_generation_changed(
+        &self,
+        key: &[u8],
+        generation: u64,
+    ) -> Result<Option<(u64, Option<Value>)>> {
+        let permit = self.admit(Kind::View)?;
+        let Some(reader) = self.inner.with_published_reader(|reader| {
+            (reader.generation() != generation).then(|| reader.clone())
+        })?
+        else {
+            return Ok(None);
+        };
+        let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
+        let view = self.snapshot_from_reader(permit, memory, reader);
+        Ok(Some((view.generation(), view.get(key)?)))
+    }
+
+    fn snapshot_from_reader(
+        &self,
+        permit: Permit,
+        memory: Lease,
+        reader: SnapshotReader,
+    ) -> Snapshot {
         let tree = Tree::new(reader.root());
-        drop(group);
-        Ok(Snapshot {
+        Snapshot {
             reader,
             tree,
             inner: self.inner.clone(),
             _view_memory: memory,
             _permit: permit,
-        })
+        }
+    }
+}
+
+impl Inner {
+    pub(super) fn published_reader(&self) -> Result<SnapshotReader> {
+        self.with_published_reader(SnapshotReader::clone)
+    }
+
+    fn with_published_reader<T>(&self, read: impl FnOnce(&SnapshotReader) -> T) -> Result<T> {
+        let view = self.published.lock().map_err(|_| lock_error())?;
+        if self.fenced.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(fenced());
+        }
+        let reader = view
+            .as_ref()
+            .ok_or_else(|| Error::ResourceExhausted("raw store is draining".into()))?;
+        Ok(read(reader))
+    }
+
+    // The caller holds the writer mutex. Construct the reader before taking the publication lock.
+    pub(super) fn finish_online_commit<T>(&self, group: &Group, commit: Result<T>) -> Result<T> {
+        let result = commit.and_then(|value| {
+            let publish = || {
+                let view = group.snapshot_reader()?;
+                *self.published.lock().map_err(|_| lock_error())? = Some(view);
+                Ok::<_, Error>(value)
+            };
+            publish().map_err(|error| {
+                Error::OutcomeUnknown(format!(
+                    "durable root could not be published to readers: {error}"
+                ))
+            })
+        });
+        if result.is_err() {
+            self.fenced
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        result
+    }
+
+    // Only after admission has closed permanently and all online users have left.
+    pub(super) fn retire_published_reader(&self) -> Result<()> {
+        self.published.lock().map_err(|_| lock_error())?.take();
+        Ok(())
     }
 }
 
@@ -60,10 +138,7 @@ impl Snapshot {
             tree: Tree::new(reader.root()),
             reader,
             _view_memory: memory,
-            _permit: Permit {
-                inner: inner.clone(),
-                kind: Kind::View,
-            },
+            _permit: Permit::new(inner.clone(), Kind::View),
             inner,
         })
     }
@@ -87,14 +162,15 @@ impl Snapshot {
             tree: self.tree,
             inner: self.inner.clone(),
             _view_memory: memory,
-            _permit: Permit {
-                inner: self.inner.clone(),
-                kind: Kind::View,
-            },
+            _permit: Permit::new(self.inner.clone(), Kind::View),
         })
     }
     pub fn retain_bytes(&self, bytes: &[u8]) -> Result<Value> {
         retain_value(&self.inner, bytes)
+    }
+    /// Reserve scratch for this admitted root from its Store budget, including during drain.
+    pub fn reserve_memory(&self, bytes: usize) -> Result<crate::budget::MemoryLease> {
+        self.inner.reserve(bytes, Class::General)
     }
     pub fn generation(&self) -> u64 {
         self.reader.generation()
@@ -126,40 +202,121 @@ impl Snapshot {
         )?;
         get_value(&self.tree, self, &self.inner, key)
     }
+    /// Read a bounded batch from this root. Values are borrowed for each callback.
+    pub fn visit_inline_sorted(
+        &self,
+        keys: &[&[u8]],
+        mut visit: impl FnMut(usize, Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        let started = std::time::Instant::now();
+        let _working = self.inner.reserve(
+            Tree::inline_batch_working_bytes(keys.len())? + crate::budget::BACKEND_WORKING_BYTES,
+            Class::General,
+        )?;
+        let mut returned = 0;
+        let result = self.tree.visit_inline_sorted(self, keys, |i, value| {
+            returned += value.map_or(0, |bytes| bytes.len() as u64);
+            visit(i, value)
+        });
+        self.inner
+            .metrics
+            .observe(false, returned, started.elapsed(), result.is_err());
+        result
+    }
+
+    #[cfg(feature = "journal-pipeline-experiment")]
+    pub(crate) fn matches_sorted<const N: usize>(
+        &self,
+        keys: &[&[u8]],
+        expected: impl Fn(usize) -> [u8; N],
+        matches: &mut [bool],
+    ) -> Result<()> {
+        let working =
+            Tree::inline_batch_working_bytes(keys.len())? + crate::budget::BACKEND_WORKING_BYTES;
+        if matches.len() != keys.len() {
+            return Err(Error::InvalidArgument("point lookup output length differs"));
+        }
+        // The bitmap is bounded by MAX_INLINE_LOOKUPS, including repeated keys.
+        const _: () = assert!(tree::MAX_INLINE_LOOKUPS <= u64::BITS as usize);
+        let mut scalar = u64::MAX;
+        match self.inner.reserve(working, Class::General) {
+            Ok(_working) => {
+                scalar = 0;
+                self.tree.visit_sorted(self, keys, |i, value| {
+                    matches[i] = match value {
+                        tree::SortedValue::Missing => false,
+                        tree::SortedValue::Inline(bytes) => {
+                            // Match the owned point-read size cap without allocating a Value.
+                            value_charge(bytes.len(), self.inner.budget.limits().max_result_bytes)?;
+                            bytes == expected(i).as_slice()
+                        }
+                        tree::SortedValue::Overflow => {
+                            scalar |= 1 << i;
+                            false
+                        }
+                    };
+                    Ok(())
+                })?;
+            }
+            Err(Error::ResourceExhausted(_)) => {}
+            Err(error) => return Err(error),
+        }
+        // Keep full legacy/packed validation and release sorted traversal scratch first.
+        for (i, key) in keys.iter().enumerate() {
+            if scalar & (1 << i) != 0 {
+                matches[i] = self.get(key)?.as_deref() == Some(expected(i).as_slice());
+            }
+        }
+        Ok(())
+    }
+
     pub fn scan(&self, after: Option<&[u8]>, limit: usize) -> Result<Scan> {
-        let _working = reserve_working(&self.inner)?;
+        let _working = reserve_cursor(&self.inner)?;
         collect_scan(&self.tree, self, &self.inner, after, limit, false)
     }
     pub fn scan_reverse(&self, before: Option<&[u8]>, limit: usize) -> Result<Scan> {
-        let _working = reserve_working(&self.inner)?;
+        let _working = reserve_cursor(&self.inner)?;
         collect_scan(&self.tree, self, &self.inner, before, limit, true)
     }
-    pub fn read_bytes(&self, address: Address, output: &mut [u8]) -> Result<()> {
-        let started = std::time::Instant::now();
-        let result = self.read_measured(address, output);
-        self.inner.metrics.observe(
-            false,
-            if result.is_ok() {
-                output.len() as u64
-            } else {
-                0
-            },
-            started.elapsed(),
-            result.is_err(),
-        );
-        result
+    pub fn journal_segment_bytes(&self, address: Address) -> Result<u64> {
+        self.inner.journal_segment_bytes(address)
     }
-    fn read_measured(&self, address: Address, output: &mut [u8]) -> Result<()> {
-        if output.len() > self.inner.budget.limits().max_transfer_bytes {
+
+    pub fn read_bytes(&self, address: Address, output: &mut [u8]) -> Result<()> {
+        read_payload(&self.inner, &self.reader, address, output)
+    }
+}
+
+pub(super) fn read_payload(
+    inner: &Inner,
+    reader: &SnapshotReader,
+    address: Address,
+    output: &mut [u8],
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    let result = (|| {
+        if output.len() > inner.budget.limits().max_transfer_bytes {
             return Err(Error::InvalidArgument(
                 "raw read transfer exceeds configured bound",
             ));
         }
-        let _working = self
-            .inner
-            .reserve(PAGE_BYTES + ALLOCATION_OVERHEAD, Class::General)?;
-        self.reader.read_at(address, output)
-    }
+        let _working = inner.reserve(PAGE_BYTES + ALLOCATION_OVERHEAD, Class::General)?;
+        if crate::journal::is_segment_address(address) {
+            return inner.read_journal_segment(address, output);
+        }
+        reader.read_at(address, output)
+    })();
+    inner.metrics.observe(
+        false,
+        if result.is_ok() {
+            output.len() as u64
+        } else {
+            0
+        },
+        started.elapsed(),
+        result.is_err(),
+    );
+    result
 }
 impl PageRead for Snapshot {
     fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
@@ -242,12 +399,7 @@ pub(super) fn get_value(
     let budget = &inner.budget;
     let mut reserved = None;
     let bytes = tree.get_reserved(reader, key, |length| {
-        let charged = length
-            .checked_add(ALLOCATION_OVERHEAD)
-            .ok_or_else(crate::budget::exhausted)?;
-        if charged > budget.limits().max_result_bytes {
-            return Err(crate::budget::exhausted());
-        }
+        let charged = value_charge(length, budget.limits().max_result_bytes)?;
         reserved = Some(inner.reserve(charged, Class::General)?);
         Ok(())
     })?;
@@ -256,19 +408,101 @@ pub(super) fn get_value(
         Some(bytes) => {
             let mut lease = reserved
                 .ok_or_else(|| Error::Corruption("missing tree value reservation".into()))?;
-            let charged = bytes
-                .capacity()
-                .checked_add(ALLOCATION_OVERHEAD)
-                .ok_or_else(crate::budget::exhausted)?;
-            if charged > budget.limits().max_result_bytes {
-                return Err(crate::budget::exhausted());
-            }
+            let charged = value_charge(bytes.capacity(), budget.limits().max_result_bytes)?;
             lease.resize(charged)?;
             Ok(Some(Value {
                 bytes,
                 _lease: lease,
             }))
         }
+    }
+}
+
+fn value_charge(length: usize, limit: usize) -> Result<usize> {
+    length
+        .checked_add(ALLOCATION_OVERHEAD)
+        .filter(|&charged| charged <= limit)
+        .ok_or_else(crate::budget::exhausted)
+}
+
+#[cfg(all(test, feature = "journal-pipeline-experiment"))]
+mod sorted_match_tests {
+    use super::*;
+    use crate::{Limits, device::Group};
+    use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn sorted_matches_verify_packed_and_external_values_after_inline_comparisons() -> Result<()> {
+        for packed in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("pool");
+            let group = if packed {
+                Group::create_image_with_packed_tree_pages(&path, 16 << 20)?
+            } else {
+                Group::create_image(&path, 16 << 20)?
+            };
+            let store = Store::new(
+                group,
+                Limits {
+                    max_read_views: 1,
+                    cache_bytes: 0,
+                    ..Limits::default()
+                },
+            )?;
+            store.transaction(|tx| {
+                tx.put(b"inline", &[9; 64])?;
+                tx.put(b"large", &[7; crate::PAGE_BYTES])
+            })?;
+            let snapshot = store.snapshot()?;
+            let keys = [b"inline".as_slice(), b"inline", b"large", b"missing"];
+            let expected = |index| if index == 0 { [9; 64] } else { [8; 64] };
+            let mut matched = [true; 4];
+            snapshot.matches_sorted(&keys, expected, &mut matched)?;
+            assert_eq!(matched, [true, false, false, false]);
+            assert_eq!(store.activity().read_views, 1);
+
+            let root = snapshot.root().unwrap();
+            let mut body = None;
+            Tree::new(Some(root)).visit_pages(&snapshot, |address| {
+                if address != root && body.is_none() {
+                    body = Some(address);
+                }
+                Ok(())
+            })?;
+            let file = std::fs::OpenOptions::new().write(true).open(path)?;
+            file.write_all_at(&[0xff], crate::format::physical(body.unwrap())?)?;
+            file.sync_all()?;
+            assert!(matches!(
+                snapshot.matches_sorted(&keys, expected, &mut matched),
+                Err(Error::Corruption(_))
+            ));
+            drop(snapshot);
+            assert_eq!(store.activity().read_views, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sorted_inline_match_respects_the_ordinary_point_result_cap() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(
+            Group::create_image(dir.path().join("pool"), 16 << 20)?,
+            Limits {
+                max_result_bytes: ALLOCATION_OVERHEAD + 63,
+                ..Limits::default()
+            },
+        )?;
+        store.transaction(|tx| tx.put(b"inline", &[9; 64]))?;
+        let snapshot = store.snapshot()?;
+        assert!(matches!(
+            snapshot.get(b"inline"),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(matches!(
+            snapshot.matches_sorted(&[b"inline"], |_| [9; 64], &mut [false]),
+            Err(Error::ResourceExhausted(_))
+        ));
+        Ok(())
     }
 }
 

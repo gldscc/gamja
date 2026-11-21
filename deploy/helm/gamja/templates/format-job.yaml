@@ -32,13 +32,22 @@ spec:
           image: {{ include "gamja.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: [/usr/local/bin/gamja]
-          args: [native, format-device, /dev/gamja0, --destroy-existing-data, --require-blank-control-area]
+          {{- if eq .Values.storage.volumeMode "Block" }}
+          args: [native, format-device, /dev/gamja0, --destroy-existing-data, --require-blank-device]
+          {{- else }}
+          args: [native, create-image, {{ include "gamja.primaryPath" . | quote }}, {{ .Values.storage.imageCapacityBytes | int64 | toString | quote }}]
+          {{- end }}
           securityContext:
             {{- include "gamja.containerSecurity" . | nindent 12 }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+          {{- if eq .Values.storage.volumeMode "Block" }}
           volumeDevices:
             - {name: data, devicePath: /dev/gamja0}
+          {{- else }}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/gamja/data}
+          {{- end }}
       volumes:
         - name: data
           persistentVolumeClaim:

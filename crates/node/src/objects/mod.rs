@@ -1,3 +1,6 @@
+mod ranges;
+pub use ranges::{ObjectRange, RangeObjects};
+
 use crate::Owner;
 use contracts::{
     ObjectCloning, ObjectPublication, ObjectService,
@@ -29,6 +32,16 @@ impl ObjectService for LocalObjects {
             expected_version: None,
         }))
     }
+    fn open_whole_read(&self, dataset: DatasetId, key: &str) -> Option<Result<ReadReply>> {
+        Some(contracts::shard::read_whole(
+            &self.owner.objects,
+            ReadRequest {
+                dataset,
+                key,
+                expected_version: None,
+            },
+        ))
+    }
     fn cloning(&self) -> Option<&dyn ObjectCloning> {
         self.owner.objects.cloning()
     }
@@ -59,6 +72,52 @@ impl ObjectService for LocalObjects {
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
         match self.owner.execute(Command::Put {
+            dataset,
+            key,
+            input,
+            condition,
+            metadata,
+        })? {
+            Reply::Object(object) => Ok(object),
+            _ => Err(Error::Corruption("owner returned wrong put reply".into())),
+        }
+    }
+    fn prepare_put(
+        self: Arc<Self>,
+        dataset: DatasetId,
+        key: &str,
+        bytes: usize,
+    ) -> Result<Option<contracts::puts::PutPreparation>> {
+        self.owner.objects.clone().prepare_put(dataset, key, bytes)
+    }
+    fn put_object_bytes(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        input: &[u8],
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        match self.owner.execute(Command::PutBytes {
+            dataset,
+            key,
+            input,
+            condition,
+            metadata,
+        })? {
+            Reply::Object(object) => Ok(object),
+            _ => Err(Error::Corruption("owner returned wrong put reply".into())),
+        }
+    }
+    fn put_verified_buffered(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        input: contracts::puts::VerifiedBufferedPut,
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        match self.owner.execute(Command::PutVerifiedBuffered {
             dataset,
             key,
             input,

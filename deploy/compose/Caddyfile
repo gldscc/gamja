@@ -1,13 +1,14 @@
 {
 	admin off
+	persist_config off
 	auto_https disable_redirects
 	skip_install_trust
 }
-
 (s3) {
 	reverse_proxy gamja:9000 {
 		transport http {
 			compression off
+			max_conns_per_host {$GAMJA_S3_UPSTREAM_MAX_CONNECTIONS:16}
 			expect_continue_timeout {$GAMJA_EXPECT_CONTINUE_TIMEOUT:1s}
 		}
 		header_up Host {http.request.hostport}
@@ -48,10 +49,4 @@ https://localhost:8443 {
 			import s3
 		}
 	}
-}
-
-# Optional legacy S3 port. The shared origin above is the default advertised address.
-https://localhost:8444 {
-	tls internal
-	import s3
 }

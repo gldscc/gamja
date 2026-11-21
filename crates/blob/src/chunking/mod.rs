@@ -1,3 +1,6 @@
+mod scan;
+pub use scan::Scanner;
+
 use std::io::{self, Read};
 
 use model::{Error, Result};
@@ -12,6 +15,13 @@ pub fn slice(source: &[u8], mut consume: impl FnMut(&[u8]) -> Result<()>) -> Res
         consume(&source[chunk.offset..chunk.offset + chunk.length])?;
     }
     Ok(())
+}
+
+pub fn first(source: &[u8]) -> Result<usize> {
+    fastcdc::v2020::FastCDC::new(source, MIN_BYTES, TARGET_BYTES, MAX_BYTES)
+        .next()
+        .map(|chunk| chunk.length)
+        .ok_or_else(|| Error::Corruption("FastCDC did not produce a chunk".into()))
 }
 
 /// FastCDC with one reusable maximum-size buffer and no per-chunk allocation.
@@ -31,13 +41,10 @@ pub fn stream(input: &mut dyn Read, mut consume: impl FnMut(&[u8]) -> Result<()>
         if length == 0 {
             break;
         }
-        let chunk =
-            fastcdc::v2020::FastCDC::new(&buffer[..length], MIN_BYTES, TARGET_BYTES, MAX_BYTES)
-                .next()
-                .ok_or_else(|| Error::Corruption("FastCDC did not produce a chunk".into()))?;
-        consume(&buffer[..chunk.length])?;
-        buffer.copy_within(chunk.length..length, 0);
-        length -= chunk.length;
+        let cut = first(&buffer[..length])?;
+        consume(&buffer[..cut])?;
+        buffer.copy_within(cut..length, 0);
+        length -= cut;
     }
     Ok(())
 }

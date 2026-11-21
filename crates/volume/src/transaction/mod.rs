@@ -2,24 +2,28 @@
 //! Writer guards are for trusted bounded metadata operations, never client streams.
 mod cache;
 mod export;
+mod journal_admission;
 mod lifecycle;
 mod maintenance;
 pub use maintenance::Maintenance;
+mod queue;
+pub use queue::{CommitClassStats, CommitQueueStats};
 mod read;
 mod write;
 
 use std::sync::{
-    Arc, Condvar, Mutex,
+    Arc, Condvar, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
 use crate::{
     Address, Error, Result,
     budget::{Budget, Class, Limits, Stats},
-    device::Group,
+    device::{Group, SnapshotReader},
 };
 
 pub use export::{Export, Row};
+pub use journal_admission::NodeJournalAdmission;
 pub use read::{Scan, Snapshot, Value};
 pub use write::Transaction;
 
@@ -30,14 +34,19 @@ pub struct Store {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Activity {
     pub transactions: usize,
+    pub journal_appends: usize,
+    pub journal_waiters: usize,
     pub read_views: usize,
     pub write_waiters: usize,
     pub draining: bool,
 }
 
 pub(crate) struct Inner {
+    pub journal_segments: [OnceLock<Arc<crate::journal::Segments>>; crate::journal::DEVICES],
+    node_journal_admission: OnceLock<Arc<NodeJournalAdmission>>,
     pub metrics: crate::telemetry::Metrics,
     pub group: Mutex<Group>,
+    published: Mutex<Option<SnapshotReader>>,
     pub budget: Budget,
     pub cache: cache::Cache,
     pub admission: Mutex<Admission>,
@@ -62,19 +71,50 @@ impl Inner {
 pub(crate) struct Admission {
     pub draining: bool,
     pub writers: usize,
+    pub journal_appends: usize,
+    pub journal_intakes: usize,
+    journal_slots: Option<(usize, usize)>,
     pub views: usize,
     pub waiters: usize,
+    queue: Option<Box<queue::CommitQueue>>,
+    journal_waiters: usize,
+}
+impl Admission {
+    fn is_idle(&self) -> bool {
+        self.writers == 0
+            && self.journal_appends == 0
+            && self.journal_intakes == 0
+            && self.views == 0
+            && self.waiters == 0
+            && self.journal_waiters == 0
+    }
 }
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
     Writer,
+    Journal,
+    Intake,
     View,
 }
 pub(crate) struct Permit {
+    // Return the local slot before waking the next user of the node slot.
+    _local: AdmissionLease,
+    shared: Option<journal_admission::NodeJournalPermit>,
+}
+impl Permit {
+    fn new(inner: Arc<Inner>, kind: Kind) -> Self {
+        Self {
+            _local: AdmissionLease { inner, kind },
+            shared: None,
+        }
+    }
+}
+
+struct AdmissionLease {
     inner: Arc<Inner>,
     kind: Kind,
 }
-impl Drop for Permit {
+impl Drop for AdmissionLease {
     fn drop(&mut self) {
         let mut admission = self
             .inner
@@ -83,6 +123,8 @@ impl Drop for Permit {
             .unwrap_or_else(|error| error.into_inner());
         match self.kind {
             Kind::Writer => admission.writers -= 1,
+            Kind::Journal => admission.journal_appends -= 1,
+            Kind::Intake => admission.journal_intakes -= 1,
             Kind::View => admission.views -= 1,
         };
         // Writers do not wait for views. Drain does, and registers under this same mutex.
@@ -104,6 +146,8 @@ impl Store {
             .unwrap_or_else(|error| error.into_inner());
         Activity {
             transactions: state.writers,
+            journal_appends: state.journal_appends,
+            journal_waiters: state.journal_waiters,
             read_views: state.views,
             write_waiters: state.waiters,
             draining: state.draining,
@@ -113,6 +157,9 @@ impl Store {
     pub fn reserve_memory(&self, bytes: usize) -> Result<crate::budget::MemoryLease> {
         self.memory_admission()?;
         self.inner.reserve(bytes, Class::General)
+    }
+    pub fn owns_memory_lease(&self, lease: &crate::budget::MemoryLease) -> bool {
+        self.inner.budget.owns(lease)
     }
     pub fn retain_bytes(&self, bytes: &[u8]) -> Result<Value> {
         self.memory_admission()?;
@@ -160,10 +207,14 @@ impl Store {
         };
         let commit_metrics = Arc::new(crate::telemetry::CommitMetrics::default());
         group.commit_metrics = Some(commit_metrics.clone());
+        let published = group.snapshot_reader()?;
         let store = Self {
             inner: Arc::new(Inner {
+                journal_segments: std::array::from_fn(|_| OnceLock::new()),
+                node_journal_admission: OnceLock::new(),
                 metrics: crate::telemetry::Metrics::with_commit(commit_metrics),
                 group: Mutex::new(group),
+                published: Mutex::new(Some(published)),
                 budget,
                 cache,
                 admission: Mutex::new(Admission::default()),
@@ -231,6 +282,9 @@ impl Store {
     }
 
     pub(crate) fn admit(&self, kind: Kind) -> Result<Permit> {
+        if matches!(kind, Kind::Journal | Kind::Intake) {
+            return self.admit_journal(kind);
+        }
         if self.is_fenced() {
             return Err(fenced());
         }
@@ -244,11 +298,23 @@ impl Store {
         }
         match kind {
             Kind::Writer => {
-                if admission.writers != 0 {
+                // A nonblocking writer must not take a released slot ahead of queued writers.
+                let blocked =
+                    admission.writers != 0 || (admission.queue.is_some() && admission.waiters != 0);
+                if let Some(queue) = &mut admission.queue {
+                    let class = model::io::current();
+                    if blocked {
+                        queue.deny(class);
+                    } else {
+                        queue.start(class);
+                    }
+                }
+                if blocked {
                     return Err(Error::ResourceExhausted("raw writer is busy".to_owned()));
                 }
                 admission.writers = 1;
             }
+            Kind::Journal | Kind::Intake => unreachable!("journal has separate admission"),
             Kind::View => {
                 if admission.views >= self.limits().max_read_views {
                     return Err(Error::ResourceExhausted(
@@ -258,10 +324,7 @@ impl Store {
                 admission.views += 1;
             }
         }
-        Ok(Permit {
-            inner: self.inner.clone(),
-            kind,
-        })
+        Ok(Permit::new(self.inner.clone(), kind))
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Value>> {

@@ -11,6 +11,7 @@ use base64::{
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 #[derive(Serialize)]
 pub struct TemporaryCredentials {
     pub access_key_id: String,
@@ -24,6 +25,25 @@ pub struct SigningCredential {
     pub session_token: Option<String>,
     pub expires_at: Option<u64>,
     pub principal: String,
+}
+/// A signing identity and policy evaluated against one published authority view.
+pub struct SigningSession {
+    pub credential: SigningCredential,
+    policy: Policy,
+    issued: Issued,
+    rbac: Option<Arc<crate::rbac::Policy>>,
+}
+impl SigningSession {
+    pub fn allows(&self, action: &str, resource: &str) -> Result<bool> {
+        Ok(action.len() <= 128
+            && resource.len() <= 4096
+            && self.issued.expires > crate::now()?
+            && self.policy.allows(action, resource)
+            && self
+                .rbac
+                .as_ref()
+                .is_none_or(|p| p.bind(&self.issued.identity).s3(action, resource, true)))
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -142,6 +162,74 @@ impl Authority {
         }
         Ok(Some(issued))
     }
+    pub async fn signing_session(&self, access: &str) -> Result<Option<SigningSession>> {
+        let _request = self.enter()?;
+        let key = match key(access) {
+            Ok(key) => key,
+            Err(Error::Unauthorized) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let permit = self
+            .state_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::ResourceExhausted("authority state workers busy".into()))?;
+        let store = self.records.clone();
+        let (issued, policy) = match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut session = None;
+            store.read_inline(&mut |lookup| {
+                let Some(raw) = lookup(&key)? else {
+                    return Ok(());
+                };
+                let issued: Issued = records::decode(&raw)?;
+                drop(raw);
+                issued
+                    .identity
+                    .validate()
+                    .map_err(|_| Error::Corruption("invalid stored STS identity".into()))?;
+                if issued.revoked || issued.expires <= crate::now()? {
+                    return Ok(());
+                }
+                if !crate::policy::valid_role(&issued.role_arn) {
+                    return Err(Error::Unauthorized);
+                }
+                let Some(raw) = lookup(&crate::session::mapping_key(&issued.role_arn))? else {
+                    return Ok(());
+                };
+                let mapping: crate::policy::Mapping = records::decode(&raw)?;
+                let policy = mapping
+                    .validated_policy()
+                    .map_err(|_| Error::Corruption("invalid stored permission mapping".into()))?;
+                if mapping.role_arn != issued.role_arn {
+                    return Err(Error::Corruption("permission mapping key mismatch".into()));
+                }
+                if mapping.matches(&issued.identity) {
+                    session = Some((issued, policy));
+                }
+                Ok(())
+            })?;
+            Ok::<_, Error>(session)
+        })
+        .await
+        .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))??
+        {
+            Some(session) => session,
+            None => return Ok(None),
+        };
+        Ok(Some(SigningSession {
+            credential: SigningCredential {
+                secret_key: self.secret(access),
+                session_token: Some(self.token(access)),
+                expires_at: Some(issued.expires),
+                principal: issued.identity.principal(&issued.role_arn),
+            },
+            issued,
+            policy,
+            rbac: self.config.rbac.clone(),
+        }))
+    }
+
     pub async fn lookup(&self, access: &str) -> Result<Option<SigningCredential>> {
         let _permit = self.enter()?;
         Ok(self.issued(access).await?.map(|issued| SigningCredential {

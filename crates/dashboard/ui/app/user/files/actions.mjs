@@ -90,6 +90,7 @@ export function createFileActions({ context, onComplete }) {
       if (resume) {
         resuming = { ...session, share: c.share, kind: c.kind };
         replacement = null;
+        $('file-input').multiple = false;
         $('file-input').click();
         return;
       }
@@ -117,6 +118,8 @@ export function createFileActions({ context, onComplete }) {
     if (operation === 'replace') {
       const c = context();
       replacement = { ...item, share: c.share, kind: c.kind };
+      resuming = null;
+      $('file-input').multiple = false;
       $('file-input').click();
       return;
     }
@@ -220,14 +223,17 @@ export function createFileActions({ context, onComplete }) {
   $('user-upload').addEventListener('click', () => {
     replacement = null;
     resuming = null;
-    if (context()?.can_upload) $('file-input').click();
+    if (context()?.can_upload) {
+      $('file-input').multiple = true;
+      $('file-input').click();
+    }
   });
   $('file-input').addEventListener('cancel', () => {
     replacement = null;
     resuming = null;
   });
   $('file-input').addEventListener('change', async () => {
-    const file = $('file-input').files[0],
+    const files = Array.from($('file-input').files),
       c = context();
     $('file-input').value = '';
     const expected = replacement;
@@ -235,8 +241,9 @@ export function createFileActions({ context, onComplete }) {
     resuming = null;
     replacement = null;
     if (
-      !file ||
+      !files.length ||
       !c ||
+      ((expected || session) && files.length !== 1) ||
       (expected
         ? expected.share !== c.share || expected.kind !== c.kind
         : session
@@ -244,57 +251,72 @@ export function createFileActions({ context, onComplete }) {
           : !c.can_upload)
     )
       return;
-    prepare(session ? 'Resume upload' : expected ? 'Replace contents' : 'Upload');
+    const batch = files.length > 1;
+    prepare(session ? 'Resume upload' : expected ? 'Replace contents' : batch ? 'Upload files' : 'Upload');
     $('file-name-label').hidden = true;
     $('file-name').hidden = true;
     $('file-name').disabled = true;
     $('file-submit').hidden = true;
     $('file-progress').hidden = false;
     $('file-progress').value = 0;
-    $('file-status').textContent =
-      `${expected ? expected.path + ' ← ' : ''}${file.name} · ${byteText(file.size)}`;
+    $('file-status').textContent = batch ? `${files.length} files selected` : files[0].name;
     $('file-dialog').showModal();
-    if (file.size > c.max_upload_bytes) {
-      $('file-error').textContent = `Maximum file size: ${byteText(c.max_upload_bytes)}.`;
+    const oversized = files.find((file) => file.size > c.max_upload_bytes);
+    if (oversized) {
+      $('file-error').textContent = `${oversized.name} exceeds the ${byteText(c.max_upload_bytes)} file limit.`;
       $('file-error').hidden = false;
       return;
     }
     const current = ++epoch;
     active = new AbortController();
+    const { signal } = active;
+    let completed = 0;
     try {
-      if (c.resumable && (file.size > 8 * 1024 * 1024 || session)) {
-        $('file-close').setAttribute(
-          'data-tooltip',
-          'Pause transfers and keep saved parts. Accepted publication continues on the server.',
-        );
+      for (const file of files) {
+        if (current !== epoch) return;
         const path = session?.path || expected?.path || join(c, file.name);
-        await transfer({ ...c, path }, file, {
-          session,
-          expectedVersion: expected?.version,
-          signal: active.signal,
-          onProgress: (ratio, label) => {
-            $('file-progress').value = ratio;
-            $('file-status').textContent = `${path} · ${label}`;
-          },
-        });
-      } else
-        await api.uploadFile(c.share, expected?.path || join(c, file.name), file, c.csrf, {
-          kind: c.kind,
-          expectedVersion: expected?.version,
-          signal: active.signal,
-          onProgress: (ratio) => {
-            $('file-progress').value = ratio;
-          },
-        });
+        const label = `${batch ? `${completed + 1} of ${files.length} · ` : ''}${path}`;
+        $('file-status').textContent = `${label} · ${byteText(file.size)}`;
+        const onProgress = (ratio, phase) => {
+          if (current !== epoch) return;
+          $('file-progress').value = (completed + ratio) / files.length;
+          if (phase) $('file-status').textContent = `${label} · ${phase}`;
+        };
+        if (c.resumable && (file.size > 8 * 1024 * 1024 || session)) {
+          $('file-close').setAttribute(
+            'data-tooltip',
+            'Pause transfers and keep saved parts. Accepted publication continues on the server.',
+          );
+          await transfer({ ...c, path }, file, {
+            session,
+            expectedVersion: expected?.version,
+            signal,
+            onProgress,
+          });
+        } else {
+          await api.uploadFile(c.share, path, file, c.csrf, {
+            kind: c.kind,
+            expectedVersion: expected?.version,
+            signal,
+            onProgress,
+          });
+        }
+        completed++;
+        if (current === epoch) $('file-progress').value = completed / files.length;
+      }
       if (current !== epoch) return;
-      $('file-progress').value = 1;
-      $('file-status').textContent = `${expected?.path || file.name} · Upload complete`;
+      $('file-status').textContent = batch
+        ? `${completed} files uploaded`
+        : `${expected?.path || files[0].name} · Upload complete`;
       await onComplete();
     } catch (error) {
       if (current !== epoch) return;
       $('file-error').textContent =
         error instanceof SourceMismatch ? error.message : errorMessage(error);
+      if (batch && completed < files.length)
+        $('file-error').textContent = `${completed} of ${files.length} uploads confirmed. ${files[completed].name}: ${$('file-error').textContent}`;
       $('file-error').hidden = false;
+      if (completed > 0 && completed < files.length) await onComplete();
     } finally {
       if (current === epoch) {
         active = null;

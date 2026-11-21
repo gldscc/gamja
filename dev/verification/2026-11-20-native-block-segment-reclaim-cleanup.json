@@ -1,0 +1,35 @@
+{
+  "legacy_images_removed": [
+    "811e4da9af63",
+    "83bac07de219",
+    "6a687092c50d",
+    "b6be89396643",
+    "7385859d77e1",
+    "3fa0a78fefba",
+    "2747a133a357",
+    "dc76ce70a41c",
+    "a13a240fbea7",
+    "e6e7197a1a0a",
+    "d6b4938e0a5e",
+    "dc8fec8bdeb1",
+    "dbc52c5453e0",
+    "d18a63db9d99",
+    "222625f2d791",
+    "d96b9a3526e0",
+    "b0844468c70e",
+    "c5356a82de79",
+    "11e49e9b6dd9",
+    "83372eb518ea",
+    "6aa38f20a905"
+  ],
+  "task_volumes_remaining": 0,
+  "task_containers_remaining": 0,
+  "task_images_remaining": 0,
+  "host_fixture_removed": true,
+  "client_profile_removed": true,
+  "server_restored": "Stopped",
+  "archives_sha256": {
+    "2026-11-20-native-block-segment-reclaim.json": "de0d599f7f56e8f71975d5496df1d45b8f07f56ec36a2421e812213935465a31",
+    "2026-11-20-native-block-segment-reclaim-raw.tar.gz": "ae1b30d8ea481424b4028dbfc7108e1617f820440e003fc627eb57746bf2aa0d"
+  }
+}

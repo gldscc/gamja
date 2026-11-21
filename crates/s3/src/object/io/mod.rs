@@ -1,8 +1,11 @@
-use super::{ObjectMeta, condition_matches, publish_object, read_meta, storage_error};
+use super::{
+    ObjectMeta, condition_matches, encode_meta, now, publish_object, read_meta, storage_error,
+};
 use crate::{
     Gateway,
     server::{Spool, spool::internal},
 };
+use model::io::trace::read_failure;
 use model::{DatasetId, ObjectCondition, ObjectInfo};
 use s3s::{
     S3Result,
@@ -18,18 +21,22 @@ impl Gateway {
         &self,
         dataset: DatasetId,
         key: String,
+        whole: bool,
     ) -> S3Result<(OpenedRead, ObjectMeta)> {
         let permit = self.acquire_worker(true).await?;
         let storage = self.state.storage.clone();
-        tokio::task::spawn_blocking(move || {
-            let read = contracts::shard::read(
-                &storage,
-                contracts::shard::ReadRequest {
-                    dataset,
-                    key: &key,
-                    expected_version: None,
-                },
-            )
+        crate::server::storage_task(move || {
+            let request = contracts::shard::ReadRequest {
+                dataset,
+                key: &key,
+                expected_version: None,
+            };
+            let read = if whole {
+                contracts::shard::read_whole(&storage, request)
+            } else {
+                contracts::shard::read(&storage, request)
+            }
+            .inspect_err(|error| read_failure("s3_read_select", 0, 0, error))
             .map_err(storage_error)?;
             let meta = read_meta(&read.object)?;
             Ok((OpenedRead { read, permit }, meta))
@@ -52,13 +59,14 @@ impl Gateway {
             length,
             self.state.config.memory_reserve.as_ref(),
         )
+        .inspect_err(|error| read_failure("s3_output_reservation", length, 0, error))
         .map_err(storage_error)?;
         let OpenedRead { read, permit } = opened;
         let body = read.body;
         let producer = writer
             .hold_until_last_frame(Box::new(permit))
             .map_err(storage_error)?;
-        tokio::task::spawn_blocking(move || {
+        crate::server::storage_task(move || {
             let _producer = producer;
             let mut writer = writer;
             let result = if frames {
@@ -70,6 +78,14 @@ impl Gateway {
                     &mut contracts::frames::CopyWriter(&mut writer),
                 )
             };
+            if let Err(error) = &result {
+                read_failure(
+                    "s3_read_body",
+                    length,
+                    length.saturating_sub(writer.remaining_bytes()),
+                    error,
+                );
+            }
             writer.finish(result.map_err(|_| std::io::Error::other("owned Storage read failed")));
         });
         let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
@@ -98,12 +114,41 @@ impl Gateway {
         &self,
         dataset: DatasetId,
         key: String,
-        spool: Spool,
+        mut spool: Spool,
         mut metadata: ObjectMeta,
         expected: ObjectCondition,
     ) -> S3Result<ObjectInfo> {
+        if let Some(session) = spool.prepared.take() {
+            metadata.modified = now();
+            let input = contracts::puts::VerifiedPut {
+                condition: expected,
+                metadata: encode_meta(&metadata)?,
+                hold: Box::new((spool, crate::server::hold_request())),
+            };
+            return session.publish(input, self).await.map_err(storage_error);
+        }
         let state = self.state.clone();
+        let waiting = super::put_trace().then(std::time::Instant::now);
         self.blocking(move || {
+            if let Some(waiting) = waiting {
+                eprintln!(
+                    "s3_wire worker bytes={} wait_us={}",
+                    spool.bytes,
+                    waiting.elapsed().as_micros()
+                );
+            }
+            if let Some(bytes) = spool.take_buffered() {
+                metadata.modified = now();
+                return bytes
+                    .publish(
+                        state.storage.as_ref(),
+                        dataset,
+                        &key,
+                        expected,
+                        &encode_meta(&metadata)?,
+                    )
+                    .map_err(storage_error);
+            }
             let mut reader = spool.reader()?;
             publish_object(&state, dataset, &key, &mut reader, &mut metadata, expected)
         })

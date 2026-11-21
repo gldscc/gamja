@@ -12,6 +12,12 @@ pub struct ConsoleAsset {
 }
 
 pub trait ConsoleUi: Send + Sync {
+    fn preview_placement(
+        &self,
+        _bytes: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
+        Box::pin(async { Err(Error::NotFound) })
+    }
     fn command(
         &self,
         _bytes: Vec<u8>,
@@ -94,6 +100,13 @@ impl Authority {
                     .is_some_and(|names| names.iter().any(|n| n == "join" || n == "replace"))
                 {
                     value["candidates"] = serde_json::json!([]);
+                    value["candidate_states"] = serde_json::json!([]);
+                    if !crate::rbac::operation("join", &group, None).is_some_and(
+                        |(resource, action, object)| access.resource(resource, action, &object),
+                    ) {
+                        value["unapproved_devices"] = serde_json::json!([]);
+                    }
+                    value["candidate_states"] = serde_json::json!([]);
                 }
                 bytes = serde_json::to_vec(&value).map_err(|e| Error::Backend(Box::new(e)))?;
             }

@@ -89,7 +89,13 @@ fn every_commit_write_and_flush_boundary_recovers_only_an_intact_root() {
         group.commit(Some(old)).unwrap();
         let new = group.append_page(&[2; PAGE_BYTES]).unwrap();
         group.inject_fault(Some(fault)).unwrap();
-        assert!(group.commit(Some(new)).is_err(), "{fault:?}");
+        let error = group.commit(Some(new)).unwrap_err();
+        assert_eq!(
+            matches!(error, Error::OutcomeUnknown(_)),
+            fault.event >= 2,
+            "{fault:?}"
+        );
+        assert_eq!(group.io_events(), fault.event);
         assert!(group.is_fenced());
         assert!(group.rollback_uncommitted().is_err());
         assert!(group.snapshot_reader().is_err());

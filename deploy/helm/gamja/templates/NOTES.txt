@@ -1,17 +1,18 @@
-Gamja is a single embedded owner. The chart never initializes a device automatically.
+Pool claim: {{ include "gamja.claim" . }} ({{ .Values.storage.volumeMode }})
 
 {{- if .Values.daemon.enabled }}
-StatefulSet: {{ include "gamja.fullname" . }} (replicas=1, OnDelete)
-Before an explicit Pod replacement, drain it:
-  kubectl -n {{ .Release.Namespace }} exec {{ include "gamja.fullname" . }}-0 -- /usr/local/bin/gamja native control /run/gamja/control/owner.sock drain
-Then delete that Pod explicitly. Keep the PVC and allow the owner to exit before starting a formatter.
-{{- else }}
-Daemon is disabled. Keep it stopped while the manual format Job owns the PVC.
+Once the Pod exists, check owner readiness:
+  kubectl -n {{ .Release.Namespace }} wait --for=condition=Ready pod/{{ include "gamja.fullname" . }}-0 --timeout=120s
+For an OnDelete upgrade, delete the old Pod. Its preStop hook drains the owner.
+Use Operations in the administrator console to copy the Pool UUID for your reinstall values.
 {{- end }}
 {{- if .Values.formatJob.enabled }}
-The explicitly requested format Job includes --require-blank-control-area and backoffLimit=0.
-Turn formatJob.enabled=false before deploying the daemon. No periodic hooks are installed.
+Check the explicit initialization Job:
+  kubectl -n {{ .Release.Namespace }} logs job/{{ include "gamja.fullname" . }}-fmt-{{ .Values.formatJob.operationId }}
+Disable the Job before enabling the daemon.
 {{- end }}
-Configure your real HTTPS public origin, OIDC provider, claim/resource mappings, Secrets,
-and narrowly scoped trusted TLS proxy addresses before using remote authentication.
-See the chart README for format, upgrade, storage retention, and network policy workflows.
+{{- if .Values.inspectionJob.enabled }}
+Read the device classification and selection error, if any:
+  kubectl -n {{ .Release.Namespace }} logs job/{{ include "gamja.fullname" . }}-ins-{{ .Values.inspectionJob.operationId }}
+{{- end }}
+See the chart README for initialization, retained claims and access configuration.

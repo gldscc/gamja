@@ -1,0 +1,24 @@
+--- a/crates/pool/src/block/scope.rs
++++ b/crates/pool/src/block/scope.rs
+@@ -65,11 +65,7 @@
+     }
+ 
+     fn check_scopes<const N: usize>(&self, requests: [(Access, &Scope); N]) -> Result<[u64; N]> {
+-        let cached = if N == 1 {
+-            *self.scope_cache.root.lock().map_err(|_| poisoned())?
+-        } else {
+-            CachedRoot::default()
+-        };
++        let cached = *self.scope_cache.root.lock().map_err(|_| poisoned())?;
+         let view = if requests
+             .iter()
+             .all(|(access, _)| cached.get(access.volume).is_some())
+@@ -104,7 +100,7 @@
+             capacity[i] = state.bytes;
+         }
+         drop(view);
+-        if N == 1 && loaded.iter().any(Option::is_some) {
++        if loaded.iter().any(Option::is_some) {
+             let mut cache = self.scope_cache.root.lock().map_err(|_| poisoned())?;
+             // An older immutable root can finish after a newer reader has filled the cache.
+             if cache.generation <= generation {

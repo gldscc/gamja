@@ -97,7 +97,12 @@ fn store_collection_requires_drain_and_marks_tree_overflow_pages() {
     tx.put(b"large", &vec![9; 20000]).unwrap();
     tx.commit().unwrap();
     assert!(store.collect_segments(|_, _| Ok(())).is_err());
-    store.drain(Duration::from_secs(1)).unwrap();
+    let pinned = store.snapshot().unwrap();
+    assert!(store.drain(Duration::ZERO).is_err());
+    assert!(store.collect_segments(|_, _| Ok(())).is_err());
+    drop(pinned);
+    // Admission stays closed after a timed-out drain. The collector releases the
+    // published anchor once the last admitted reader has gone.
     store
         .collect_segments(|source, _| {
             assert_eq!(&source.get(b"large")?.unwrap()[..], &vec![9; 20000]);

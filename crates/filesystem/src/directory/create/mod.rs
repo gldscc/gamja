@@ -27,7 +27,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return Err(Error::Invalid);
         }
         let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
-        let mut tx = self.database.begin_write().map_err(backend)?;
+        let mut tx = self.begin_write()?;
         tx.set_durability(Durability::Immediate).map_err(backend)?;
         let mut parent_node = directory(&tx, parent)?;
         if let Some((inode, _)) = entry(&tx, parent, name)? {

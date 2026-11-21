@@ -1,0 +1,41 @@
+{
+  "runs": [
+    {
+      "label": "task=gamja-mixed-journal-queue",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-journal-queue-long",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    }
+  ],
+  "owned_legacy_images_removed": [
+    "880c55366d36",
+    "6bd583a2f5ea",
+    "1b28dbab5e87",
+    "b9ccd077c7a8",
+    "60e69bea7c5b",
+    "7cf82486a8e2",
+    "786b232c3d0a",
+    "c41005ce273c",
+    "2b36ed7e2ae7",
+    "d5556843c39d",
+    "1fabc7a2e2d8",
+    "33806b35a828",
+    "5ae67624f23e",
+    "32649090fbad",
+    "0c3ad4f71b9a"
+  ],
+  "task_images_remaining": 0,
+  "host_fixture_removed": true,
+  "client_profile_removed": true,
+  "server_restored": "Stopped",
+  "archives_sha256": {
+    "2026-11-20-native-journal-admission.json": "0bc75e34ef85416811342ada09045c292cbd5d92ab1b1590423004c70b7f1cb2",
+    "2026-11-20-native-journal-admission-raw.tar.gz": "cd7061e730d2aae849f7e8fe1375b5357a758beb62b5da1e46c44d3e456ecc46"
+  }
+}

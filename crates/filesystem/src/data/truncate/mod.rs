@@ -11,8 +11,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return Err(Error::Invalid);
         }
         let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
+        let _admission = self.admit_cow()?;
         let _inode = self.locks[inode as usize % 64]
-            .lock()
+            .write()
             .map_err(|_| Error::Resource)?;
         self.finish_truncate(inode)?;
         let node = self.node(inode)?;
@@ -58,7 +59,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             }
         }
         loop {
-            let mut tx = self.database.begin_write().map_err(backend)?;
+            let mut tx = self.begin_write()?;
             tx.set_durability(Durability::Immediate).map_err(backend)?;
             let boundary = {
                 let table = tx.open_table(TRUNCATES).map_err(backend)?;

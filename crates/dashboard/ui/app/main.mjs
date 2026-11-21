@@ -8,10 +8,11 @@ import { activity } from './views/activity.mjs';
 import { access } from './views/access.mjs';
 import { stateView } from './views/states.mjs';
 import { notices } from './views/shared.mjs';
-import { operationFields } from './views/management.mjs';
+import { operationFields, operations } from './views/management.mjs';
 import { createPortal } from './user/main.mjs';
 import { navigation } from './user/navigation.mjs';
 import { enhanceSelects } from './controls/select.mjs';
+import { installQuickOpen } from './controls/quick-open.mjs';
 
 const $ = (id) => document.getElementById(id);
 const pages = {
@@ -26,6 +27,12 @@ const pages = {
     title: 'Volumes',
     subtitle: '',
     render: volumes,
+  },
+  operations: {
+    label: 'Operations',
+    title: 'Operations',
+    subtitle: '',
+    render: operations,
   },
   activity: {
     label: 'Activity',
@@ -50,12 +57,18 @@ const state = {
   query: '',
   devicePage: 1,
   operationPage: 1,
+  operationQuery: '',
+  operationState: '',
   auto: true,
   loading: false,
   offline: false,
   denied: false,
   booting: false,
   operation: null,
+  placement: null,
+  placementJSON: '',
+  placementBusy: false,
+  placementError: '',
   reconnecting: false,
   reconnectTimer: null,
   lastMarkup: '',
@@ -65,6 +78,33 @@ const portal = createPortal({
   onSession: updateSession,
   onExpired: () => showLogin('Session expired or access denied.'),
   onLogout: () => logout(),
+});
+const closeQuickOpen = installQuickOpen({
+  available: () => !!state.session && (!$('app-shell').hidden || !$('user-shell').hidden),
+  toast,
+  commands: () => {
+    const admin = adminRoute();
+    const adminPages = state.session?.is_admin
+      ? Object.entries(pages).map(([key, { label }]) => ({
+          label, group: 'Administrator', href: `#/admin/${key}`,
+        }))
+      : [];
+    const userPages = [
+      ['buckets', 'Buckets'], ['files', 'File shares'], ['registry', 'Registry'], ['account', 'Account'],
+    ].map(([key, label]) => ({ label, group: 'User', href: `#/${key}` }));
+    const current = admin && Object.hasOwn(pages, page()) ? `#/admin/${page()}` : portal.currentLink();
+    const actions = [{ label: 'Refresh current page', group: 'Action', run: refresh }];
+    if (current) actions.push({
+      label: 'Copy page link', group: 'Action', run: async () => {
+        const url = new URL('/console/', location.origin);
+        url.hash = current;
+        await navigator.clipboard.writeText(url.href);
+        toast('Page link copied.');
+      },
+    });
+    return [...(admin ? [...adminPages, ...userPages] : [...userPages, ...adminPages]),
+      ...actions, ...portal.quickDestinations()];
+  },
 });
 function updateSession(session) {
   if (
@@ -76,12 +116,16 @@ function updateSession(session) {
     state.session.is_admin !== (session.is_admin === true)
   ) {
     state.authEpoch++;
+    resetPlacement();
     state.refreshController?.abort();
     state.loading = false;
     state.snapshot = null;
     state.denied = false;
     state.devicePage = 1;
     state.operationPage = 1;
+    state.operationQuery = '';
+    state.operationState = '';
+    closeQuickOpen();
     state.lastMarkup = '';
     $('view').replaceChildren();
   }
@@ -96,10 +140,17 @@ function updateSession(session) {
   $('admin-identity').textContent = session.principal || 'Account';
   portal.setSession(state.session);
 }
+function resetPlacement() {
+  state.placement = null;
+  state.placementJSON = '';
+  state.placementBusy = false;
+  state.placementError = '';
+}
 function adminRoute() {
   return navigation(location.hash, state.session?.is_admin).mode === 'admin';
 }
 async function activateRoute() {
+  closeQuickOpen();
   if (!state.session) return;
   const route = navigation(location.hash, state.session.is_admin);
   if (route.denied) {
@@ -153,7 +204,8 @@ function render() {
     s = state.snapshot;
   const focused = document.activeElement?.id;
   let selection;
-  if (focused === 'device-search') selection = [$(focused).selectionStart, $(focused).selectionEnd];
+  if (['device-search', 'operation-search'].includes(focused))
+    selection = [$(focused).selectionStart, $(focused).selectionEnd];
   $('page-title').textContent = definition?.title || 'Page not found';
   document.querySelector('.page-heading').hidden = !definition;
   document.title = `${definition?.title || 'Page not found'} · Gamja`;
@@ -208,7 +260,7 @@ function render() {
   $('last-updated').textContent =
     `${state.offline ? 'Last sample · ' : ''}${age(s.captured_at_ms)}`;
   $('preview-banner').hidden = s.source !== 'preview';
-  if (focused === 'device-search' && $(focused)) {
+  if (['device-search', 'operation-search', 'operation-state'].includes(focused) && $(focused)) {
     $(focused).focus({ preventScroll: true });
     if (selection) $(focused).setSelectionRange(...selection);
   }
@@ -219,7 +271,9 @@ function schedule() {
     state.timer = setTimeout(refresh, 5000);
 }
 async function showLogin(message = '') {
+  closeQuickOpen();
   state.authEpoch++;
+  resetPlacement();
   state.refreshController?.abort();
   state.loading = false;
   state.session = null;
@@ -402,16 +456,57 @@ async function logout() {
   }
 }
 $('logout').addEventListener('click', logout);
-$('export').addEventListener('click', () => {
-  if (!state.snapshot) return;
-  const blob = new Blob([JSON.stringify(state.snapshot, null, 2)], { type: 'application/json' }),
-    url = URL.createObjectURL(blob),
-    anchor = document.createElement('a');
+function downloadJSON(json, filename) {
+  const blob = new Blob([json], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
   anchor.href = url;
-  anchor.download = `gamja-snapshot-${new Date(state.snapshot.captured_at_ms).toISOString().replace(/[:.]/g, '-')}.json`;
+  anchor.download = filename;
   anchor.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+$('export').addEventListener('click', () => {
+  if (!state.snapshot) return;
+  downloadJSON(
+    JSON.stringify(state.snapshot, null, 2),
+    `gamja-snapshot-${new Date(state.snapshot.captured_at_ms).toISOString().replace(/[:.]/g, '-')}.json`,
+  );
   toast('Snapshot exported.');
+});
+$('view').addEventListener('submit', async (event) => {
+  if (event.target.id !== 'placement-form') return;
+  event.preventDefault();
+  if (!state.session || state.placementBusy || !state.snapshot?.management?.includes('plan_placement')) return;
+  const file = $('placement-file').files[0];
+  resetPlacement();
+  if (!file || !file.size || file.size > 64 * 1024) {
+    state.placementError = 'Choose an inventory JSON file no larger than 64 KiB.';
+    render();
+    return;
+  }
+  const auth = state.authEpoch;
+  state.placementBusy = true;
+  render();
+  try {
+    const json = await api.previewPlacement(file, state.session.csrf_token);
+    if (auth !== state.authEpoch) return;
+    state.placement = JSON.parse(json);
+    state.placementJSON = json;
+  } catch (error) {
+    if (auth !== state.authEpoch) return;
+    state.placementError = ({
+      400: 'Check the inventory JSON, Pool IDs and revision.',
+      401: 'Sign in again to preview placement.',
+      403: 'This session does not have permission to preview placement.',
+      409: 'A management operation is active. Wait for it to finish, then try again.',
+      429: 'No placement fits the capacity in this inventory.',
+    })[error.status] || 'Placement preview could not be completed.';
+  } finally {
+    if (auth === state.authEpoch) {
+      state.placementBusy = false;
+      render();
+    }
+  }
 });
 $('mobile-menu').addEventListener('click', () => {
   const open = document.body.classList.toggle('sidebar-open');
@@ -423,6 +518,16 @@ $('sidebar-overlay').addEventListener('click', closeMenu);
 $('close-device').addEventListener('click', () => $('device-dialog').close());
 $('operation-close').addEventListener('click', () => $('operation-dialog').close());
 function imageCapacity() {
+  const field = $('operation-capacity');
+  if (!field) return;
+  if (['join', 'replace'].includes(state.operation)) {
+    const index = Number($('operation-candidate').value);
+    const status = state.snapshot.candidate_states?.[index];
+    field.required = ['new_image_path', 'unverified_image'].includes(status);
+    field.disabled = status === 'unverified_device';
+    if (field.disabled) field.value = '';
+    return;
+  }
   if (state.operation !== 'grow') return;
   const device = state.snapshot.devices.find((d) => String(d.id) === $('operation-device').value);
   const image = device?.kind === 'image';
@@ -465,7 +570,7 @@ async function reconnect(previous) {
   state.reconnectTimer = setTimeout(() => reconnect(previous), 2000);
 }
 $('operation-fields').addEventListener('change', (event) => {
-  if (event.target.id === 'operation-device') imageCapacity();
+  if (['operation-device', 'operation-candidate'].includes(event.target.id)) imageCapacity();
 });
 $('operation-form').addEventListener('submit', async (event) => {
   event.preventDefault();
@@ -529,8 +634,55 @@ $('view').addEventListener('input', (event) => {
     state.devicePage = 1;
     render();
   }
+  if (event.target.id === 'operation-search' && !event.isComposing) {
+    state.operationQuery = event.target.value;
+    state.operationPage = 1;
+    render();
+  }
+});
+$('view').addEventListener('change', (event) => {
+  if (event.target.id !== 'operation-state') return;
+  state.operationState = event.target.value;
+  state.operationPage = 1;
+  render();
 });
 $('view').addEventListener('click', (event) => {
+  if (event.target.closest('[data-download-placement]')) {
+    if (state.placementJSON && state.snapshot?.management?.includes('plan_placement'))
+      downloadJSON(state.placementJSON, 'gamja-placement-plan.json');
+    return;
+  }
+  if (event.target.closest('[data-placement-example]')) {
+    if (state.snapshot?.management?.includes('plan_placement')) {
+      downloadJSON(JSON.stringify({
+        revision: 1,
+        pools: [{
+          pool: '01000000000000000000000000000000',
+          node: 'example-node',
+          capacity_bytes: 107374182400,
+          unavailable_bytes: 10737418240,
+          protocols: ['s3'],
+        }],
+        units: [{ id: { protocol: 's3', resource: 'example-bucket', shard: 0 }, bytes: 1073741824 }],
+        drain_nodes: [],
+      }, null, 2), 'gamja-inventory-example.json');
+    }
+    return;
+  }
+  const copyPool = event.target.closest('[data-copy-pool]');
+  if (copyPool) {
+    const id = state.snapshot?.volume.id;
+    if (/^[0-9a-f]{32}$/i.test(id || '') && navigator.clipboard) {
+      const value = copyPool.dataset.copyPool === 'helm'
+        ? `storage:\n  expectedPoolId: "${id}"`
+        : `expected_pool_id = "${id}"`;
+      navigator.clipboard.writeText(value).then(
+        () => toast('Reconnect setting copied.'),
+        () => toast('Could not copy the reconnect setting.'),
+      );
+    } else toast('Could not copy the reconnect setting.');
+    return;
+  }
   const paging = event.target.closest('[data-page-scope]');
   if (paging && !paging.disabled) {
     const key = { Devices: 'devicePage', Operations: 'operationPage' }[paging.dataset.pageScope];

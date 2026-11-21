@@ -16,12 +16,14 @@ mod read;
 
 use crate::{Address, Error, Result};
 pub use batch::Mutation;
+pub(crate) use read::CURSOR_WORKING_BYTES;
 pub use read::Cursor;
 
 pub const MAX_DEPTH: usize = 64;
 pub const MAX_KEY_BYTES: usize = 8192;
 pub const MAX_VALUE_BYTES: usize = 65536;
 pub const MAX_SCAN: usize = 128;
+pub const MAX_INLINE_LOOKUPS: usize = 64;
 /// Conservative requested-heap work allowance; excludes caller input, returned values, backend buffers,
 /// allocator overhead, and a backend-owned cache. It is not a whole-process RSS claim.
 pub const WORKING_BYTES: usize = 2 * 1024 * 1024;
@@ -32,7 +34,64 @@ pub const POINT_WORKING_BYTES: usize = 32 * 1024;
 pub struct Tree {
     root: Option<Address>,
 }
+
+pub(crate) enum SortedValue<'a> {
+    Missing,
+    Inline(&'a [u8]),
+    Overflow,
+}
+
 impl Tree {
+    pub(crate) fn inline_batch_working_bytes(queries: usize) -> Result<usize> {
+        if queries > MAX_INLINE_LOOKUPS {
+            return Err(Error::InvalidArgument("too many inline point lookups"));
+        }
+        Ok(point::batch_working_bytes(queries))
+    }
+
+    /// Visit inline values in key order, validating shared pages once.
+    pub fn visit_inline_sorted<R: crate::page::PageRead + ?Sized>(
+        &self,
+        reader: &R,
+        keys: &[&[u8]],
+        mut visit: impl FnMut(usize, Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_sorted(reader, keys, |index, value| match value {
+            SortedValue::Missing => visit(index, None),
+            SortedValue::Inline(bytes) => visit(index, Some(bytes)),
+            SortedValue::Overflow => {
+                Err(codec::corrupt("inline point query found an overflow value"))
+            }
+        })
+    }
+
+    pub(crate) fn visit_sorted<R: crate::page::PageRead + ?Sized>(
+        &self,
+        reader: &R,
+        keys: &[&[u8]],
+        mut visit: impl FnMut(usize, SortedValue<'_>) -> Result<()>,
+    ) -> Result<()> {
+        Self::inline_batch_working_bytes(keys.len())?;
+        for key in keys {
+            validate_key(key)?;
+        }
+        if keys.windows(2).any(|pair| pair[0] > pair[1]) {
+            return Err(Error::InvalidArgument("inline lookup keys must be sorted"));
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        match self.root {
+            Some(root) => point::visit_sorted(reader, root, keys, visit),
+            None => {
+                for index in 0..keys.len() {
+                    visit(index, SortedValue::Missing)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub const fn new(root: Option<Address>) -> Self {
         Self { root }
     }

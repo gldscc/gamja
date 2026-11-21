@@ -164,6 +164,13 @@
           ><a id="user-registry-nav" href="#/registry">Registry</a>
         </nav>
         <div class="user-header-actions">
+          <button type="button" class="icon-button quick-trigger" data-open-quick aria-label="Quick open" title="Quick open (Ctrl or Command + K)">
+            <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
+          </button>
+          <button id="user-guide-open" type="button" class="button secondary user-guide-button" aria-label="User guide" aria-haspopup="dialog" aria-controls="user-guide" title="User guide">
+            <svg class="icon" aria-hidden="true"><use href="#i-info" /></svg>
+            <span class="user-guide-label">User guide</span>
+          </button>
           <a
             id="user-identity"
             class="account-link"
@@ -238,6 +245,8 @@
           ><a data-nav="volumes" href="#/admin/volumes"
             ><svg class="icon"><use href="#i-disk" /></svg><span>Volumes</span
             ><span id="nav-device-count" class="nav-count">—</span></a
+          ><a data-nav="operations" href="#/admin/operations"
+            ><svg class="icon"><use href="#i-move" /></svg><span>Operations</span></a
           ><a data-nav="activity" href="#/admin/activity"
             ><svg class="icon"><use href="#i-activity" /></svg><span>Activity</span></a
           ><a data-nav="access" href="#/admin/access"
@@ -267,6 +276,9 @@
             ><strong id="breadcrumb-page">Overview</strong>
           </div>
           <div class="topbar-actions">
+            <button type="button" class="icon-button quick-trigger" data-open-quick aria-label="Quick open" title="Quick open (Ctrl or Command + K)">
+            <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
+          </button>
             <a
               class="icon-button mode-switch"
               href="#/buckets"
@@ -372,6 +384,18 @@
         </div>
       </form>
     </dialog>
+    <dialog id="user-guide" class="device-dialog user-guide" aria-labelledby="user-guide-title">
+      <div class="dialog-heading">
+        <h2 id="user-guide-title">User guide</h2>
+        <form method="dialog">
+          <button class="icon-button" aria-label="Close user guide" autofocus>
+            <svg class="icon" aria-hidden="true"><use href="#i-close" /></svg>
+          </button>
+        </form>
+      </div>
+      <p id="user-guide-status" role="status"></p>
+      <div id="user-guide-connections"></div>
+    </dialog>
     <dialog id="dav-credential-dialog" class="device-dialog" aria-labelledby="dav-credential-title">
       <div class="dialog-heading">
         <h2 id="dav-credential-title">WebDAV credentials</h2>
@@ -435,6 +459,16 @@
         <button id="operation-submit" class="button primary" type="submit">Confirm</button>
       </form>
     </dialog>
+    <dialog id="quick-open" class="device-dialog quick-dialog" aria-labelledby="quick-title">
+      <header class="dialog-heading">
+        <h2 id="quick-title">Quick open</h2>
+        <form method="dialog"><button type="submit" class="icon-button" aria-label="Close quick open"><svg class="icon" aria-hidden="true"><use href="#i-close" /></svg></button></form>
+      </header>
+      <input id="quick-query" type="search" aria-label="Search destinations and actions" placeholder="Search destinations and actions" autocomplete="off" />
+      <div id="quick-results" class="quick-results" role="group" aria-label="Results"></div>
+      <p id="quick-status" role="status" class="sr-only"></p>
+    </dialog>
+
     <div id="toast" class="toast" role="status" hidden></div>
   </body>
 </html>

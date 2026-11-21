@@ -1,6 +1,6 @@
 //! Drain-only physical replacement. Copy, fence source, activate target; never activate two owners.
 use super::*;
-use crate::format::transition::{INTENT_OFFSET, Record, TARGET_OFFSET};
+use crate::format::transition::{INTENT_OFFSET, Phase, Record, TARGET_OFFSET};
 pub const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct ReplacementStats {
@@ -47,9 +47,10 @@ impl Group {
                 "replacement source path must be bounded UTF8",
             ))?
             .to_owned();
-        let record = Record {
+        let mut record = Record {
             source: source_name,
-            phase: 1,
+            original_path_hash: self.replacement_anchor(index)?,
+            phase: Phase::PendingTarget,
             header: self.devices[index].header.clone(),
             nonce: uuid()?,
             generation: self.generation(),
@@ -57,41 +58,66 @@ impl Group {
             tail: self.committed.members[index].tail,
             root_digest: *blake3::hash(&self.committed.encode()?).as_bytes(),
         };
-        let target = if let Some(capacity) = image_capacity {
+        let (target, fresh) = if let Some(capacity) = image_capacity {
             if path.as_ref().exists() {
-                Physical::open(path.as_ref())?
+                (Physical::open(path.as_ref())?, false)
             } else {
-                Physical::create_image(path.as_ref(), capacity)?
+                (Physical::create_image(path.as_ref(), capacity)?, true)
             }
         } else {
-            Physical::open(path.as_ref())?
+            (Physical::open(path.as_ref())?, false)
         };
         if target.capacity < record.capacity || target.image != image_capacity.is_some() {
             return Err(Error::InvalidArgument(
                 "replacement target type/capacity mismatch",
             ));
         }
-        let mut prior = [0; PAGE_BYTES];
-        io::read(&target.file, TARGET_OFFSET, &mut prior)?;
-        let retry = Record::decode(&prior).is_ok_and(|r| {
-            r.phase == 1
-                && r.header.group == record.header.group
-                && r.header.uuid == record.header.uuid
-                && r.header.id == id
-        });
-        if !retry {
-            let mut p = [0; PAGE_BYTES];
-            for at in (0..format::DATA_START).step_by(PAGE_BYTES) {
-                io::read(&target.file, at, &mut p)?;
-                if p.iter().any(|b| *b != 0) {
+        self.configure_new_io_file(&target.file)?;
+        if !fresh {
+            let mut prior = [0; PAGE_BYTES];
+            let mut header = [0; PAGE_BYTES];
+            io::read(&target.file, TARGET_OFFSET, &mut prior)?;
+            io::read(&target.file, 0, &mut header)?;
+            if DeviceHeader::decode(&header).is_ok() {
+                return Err(Error::Conflict(
+                    "replacement target is an active device".into(),
+                ));
+            }
+            if let Ok(pending) = Record::decode(&prior) {
+                record.nonce = pending.nonce;
+                // A durable retry attempt can advance the source root while the
+                // source still owns every byte. Recopy from that current root.
+                let source_advanced = pending.generation < record.generation
+                    && pending.source == record.source
+                    && pending.original_path_hash == record.original_path_hash
+                    && pending.header == record.header
+                    && pending.capacity == record.capacity;
+                if pending.phase != Phase::PendingTarget
+                    || !(pending.same_transfer(&record) || source_advanced)
+                {
                     return Err(Error::Conflict(
-                        "replacement target control area is not blank".into(),
+                        "replacement target does not match the pending transfer".into(),
                     ));
                 }
+                if header != prior {
+                    // The first intent write can persist before the header mirror. No
+                    // payload writes precede the mirror, so everything else must be zero.
+                    target.require_blank_except(Some(TARGET_OFFSET))?;
+                }
+            } else {
+                target.require_blank()?;
             }
         }
-        self.external_write(&target.file, TARGET_OFFSET, &record.encode())?;
-        self.external_write(&target.file, 0, &record.encode())?;
+        if !target.same(path.as_ref())? {
+            return Err(Error::Conflict(
+                "replacement destination changed after verification".into(),
+            ));
+        }
+        {
+            let pending = record.encode();
+            self.external_write(&target.file, TARGET_OFFSET, &pending)?;
+            self.external_write(&target.file, 0, &pending)?;
+        }
         self.external_sync(&target.file)?;
         let source = self.devices[index].physical.file.clone();
         let member = self.committed.members[index].clone();
@@ -102,25 +128,27 @@ impl Group {
             io::parent_sync(&target.path)?;
         }
         // No callback/cancellation point is allowed between durable source fencing and activation.
-        let mut retired = record.clone();
-        retired.phase = 2;
-        self.write_page(index, INTENT_OFFSET, &retired.encode())?;
-        self.flush(index)?;
-        self.write_page(index, 0, &retired.encode())?;
-        self.flush(index)?;
-        self.external_write(&target.file, 0, &record.target_header().encode())?;
+        {
+            record.phase = Phase::RetiredSource;
+            let retired = record.encode();
+            self.write_page(index, INTENT_OFFSET, &retired)?;
+            self.flush(index)?;
+            self.write_page(index, 0, &retired)?;
+            self.flush(index)?;
+        }
+        let target_header = record.target_header();
+        self.external_write(&target.file, 0, &target_header.encode())?;
         self.external_sync(&target.file)?;
         let old = std::mem::replace(&mut self.devices[index].physical, target);
-        self.devices[index].header = record.target_header();
+        self.devices[index].header = target_header;
         self.devices[index].cache = Mutex::new(HeaderEntries::default());
         let inventory = Arc::new(crate::space::BankCache::default());
         for device in &mut self.devices {
             device.inventory = inventory.clone();
         }
         let generation = self.commit(self.root())?;
-        let mut ready = record;
-        ready.phase = 3;
-        self.write_page(index, TARGET_OFFSET, &ready.encode())?;
+        record.phase = Phase::ActivatedTarget;
+        self.write_page(index, TARGET_OFFSET, &record.encode())?;
         self.flush(index)?;
         Ok(ReplacementStats {
             copied_bytes: copied,
@@ -129,7 +157,30 @@ impl Group {
             target: self.devices[index].physical.path.clone(),
         })
     }
-    pub(super) fn external_write(&mut self, file: &File, offset: u64, bytes: &[u8]) -> Result<()> {
+
+    fn replacement_anchor(&self, index: usize) -> Result<Option<[u8; 32]>> {
+        let source = &self.devices[index];
+        if !source.header.replacement {
+            return Ok(None);
+        }
+        let mut page = [0; PAGE_BYTES];
+        io::read(&source.physical.file, TARGET_OFFSET, &mut page)?;
+        let proof = Record::decode(&page)?;
+        if proof.phase != Phase::ActivatedTarget
+            || !proof.matches_target(&source.header, self.generation())
+        {
+            return Err(Error::Corruption(
+                "replacement source lacks its activated proof".into(),
+            ));
+        }
+        Ok(Some(proof.original_path_hash()))
+    }
+    pub(super) fn external_write(
+        &mut self,
+        file: &IoFile,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<()> {
         let action = self.event();
         let result = if matches!(action, Some(FaultAction::FailBefore)) {
             Err(io_error())
@@ -149,7 +200,7 @@ impl Group {
         }
         result
     }
-    pub(super) fn external_sync(&mut self, file: &File) -> Result<()> {
+    pub(super) fn external_sync(&mut self, file: &IoFile) -> Result<()> {
         let action = self.event();
         let result = if matches!(
             action,
@@ -172,8 +223,8 @@ impl Group {
     }
     fn copy_replacement(
         &mut self,
-        source: &File,
-        target: &File,
+        source: &IoFile,
+        target: &IoFile,
         record: &Record,
         member: &Member,
         progress: &mut dyn FnMut(u64, u64) -> Result<()>,
@@ -185,30 +236,9 @@ impl Group {
                 .ok_or(Error::InvalidArgument("copy size overflow"))?;
             Ok(())
         })?;
-        let mut buffer = vec![0; COPY_BUFFER_BYTES];
-        let mut verify = vec![0; COPY_BUFFER_BYTES];
-        let mut copied = 0;
-        progress(0, total)?;
-        ranges(source, record, member, |mut at, length| {
-            let end = at + length;
-            while at < end {
-                let n = (end - at).min(buffer.len() as u64) as usize;
-                io::read(source, at, &mut buffer[..n])?;
-                self.external_write(target, at, &buffer[..n])?;
-                io::read(target, at, &mut verify[..n])?;
-                if buffer[..n] != verify[..n] {
-                    self.poisoned = true;
-                    return Err(Error::Corruption(
-                        "replacement copy verification failed".into(),
-                    ));
-                }
-                at += n as u64;
-                copied += n as u64;
-                progress(copied, total)?;
-            }
-            Ok(())
-        })?;
-        Ok(copied)
+        copy_verified_ranges(source, target, record, member, Some(self), |copied| {
+            progress(copied, total)
+        })
     }
     /// Resume only a fenced source with matching durable intent and unchanged authoritative root.
     pub fn recover_replacement(
@@ -226,7 +256,7 @@ impl Group {
         let mut page = [0; PAGE_BYTES];
         io::read(&target.file, TARGET_OFFSET, &mut page)?;
         let pending = Record::decode(&page)?;
-        if pending.phase != 1 || target.capacity < pending.capacity {
+        if pending.phase != Phase::PendingTarget || target.capacity < pending.capacity {
             return Err(Error::Conflict(
                 "target is not an incomplete replacement".into(),
             ));
@@ -237,8 +267,7 @@ impl Group {
         }
         io::read(&source.file, INTENT_OFFSET, &mut page)?;
         let retired = Record::decode(&page)?;
-        if retired.phase != 2
-            || !pending.same_transfer(&retired)
+        if !pending.matches_retired_source(&retired)
             || root.generation != pending.generation
             || blake3::hash(&root.encode()?).as_bytes() != &pending.root_digest
         {
@@ -246,27 +275,12 @@ impl Group {
                 "replacement recovery identity/root mismatch".into(),
             ));
         }
-        let mut buffer = vec![0; COPY_BUFFER_BYTES];
-        let mut verify = vec![0; COPY_BUFFER_BYTES];
         let member = root
             .members
             .iter()
             .find(|m| m.id == pending.header.id)
             .ok_or(Error::Corruption("replacement member missing".into()))?;
-        ranges(&source.file, &pending, member, |mut at, length| {
-            let end = at + length;
-            while at < end {
-                let n = (end - at).min(buffer.len() as u64) as usize;
-                io::read(&source.file, at, &mut buffer[..n])?;
-                io::write(&target.file, at, &buffer[..n])?;
-                io::read(&target.file, at, &mut verify[..n])?;
-                if buffer[..n] != verify[..n] {
-                    return Err(Error::Corruption(
-                        "recovered copy verification failed".into(),
-                    ));
-                }
-                at += n as u64;
-            }
+        copy_verified_ranges(&source.file, &target.file, &pending, member, None, |_| {
             Ok(())
         })?;
         target.file.sync_all()?;
@@ -275,16 +289,58 @@ impl Group {
         io::write(&target.file, 0, &pending.target_header().encode())?;
         target.file.sync_all()?;
         let mut ready = pending;
-        ready.phase = 3;
+        ready.phase = Phase::ActivatedTarget;
         io::write(&target.file, TARGET_OFFSET, &ready.encode())?;
         target.file.sync_all()?;
         Ok(true)
     }
 }
+
+fn copy_verified_ranges(
+    source: &IoFile,
+    target: &IoFile,
+    record: &Record,
+    member: &Member,
+    mut group: Option<&mut Group>,
+    mut progress: impl FnMut(u64) -> Result<()>,
+) -> Result<u64> {
+    let mut buffer = vec![0; COPY_BUFFER_BYTES];
+    let mut verify = vec![0; COPY_BUFFER_BYTES];
+    let mut copied = 0;
+    progress(0)?;
+    ranges(source, record, member, |mut at, length| {
+        let end = at + length;
+        while at < end {
+            let n = (end - at).min(buffer.len() as u64) as usize;
+            io::read(source, at, &mut buffer[..n])?;
+            if let Some(group) = group.as_deref_mut() {
+                group.external_write(target, at, &buffer[..n])?;
+            } else {
+                io::write(target, at, &buffer[..n])?;
+            }
+            io::read(target, at, &mut verify[..n])?;
+            if buffer[..n] != verify[..n] {
+                let message = if let Some(group) = group.as_deref_mut() {
+                    group.poisoned = true;
+                    "replacement copy verification failed"
+                } else {
+                    "recovered copy verification failed"
+                };
+                return Err(Error::Corruption(message.into()));
+            }
+            at += n as u64;
+            copied += n as u64;
+            progress(copied)?;
+        }
+        Ok(())
+    })?;
+    Ok(copied)
+}
+
 // Stream allocation inventory, with one decoded page. Free extents and active cursor slack
 // contain no readable acknowledged range and must not be materialized in a sparse target image.
 fn ranges(
-    source: &File,
+    source: &IoFile,
     record: &Record,
     member: &Member,
     mut visit: impl FnMut(u64, u64) -> Result<()>,

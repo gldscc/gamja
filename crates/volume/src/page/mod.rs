@@ -63,4 +63,8 @@ pub trait PageRead {
 pub trait PageWrite: PageRead {
     /// Append a new immutable page; never overwrite a page reachable by a committed root.
     fn append_page(&mut self, page: &[u8; PAGE_BYTES]) -> Result<Address>;
+
+    fn packed_tree_pages(&self) -> bool {
+        false
+    }
 }

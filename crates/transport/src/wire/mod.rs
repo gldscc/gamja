@@ -1,5 +1,7 @@
+pub(crate) mod block;
 mod codec;
 mod error;
+pub(crate) mod input;
 pub(crate) mod stream;
 
 pub(crate) use codec::{Decoder, Encoder};
@@ -13,6 +15,16 @@ pub(crate) const REQUEST_MAGIC: &[u8; 8] = b"GAMJAR01";
 pub(crate) const RESPONSE_MAGIC: &[u8; 8] = b"GAMJAS01";
 pub(crate) const STREAM_MAGIC: &[u8; 8] = b"GAMJAB01";
 pub(crate) const VERSION: u16 = 1;
+pub(crate) const OBJECT_OWNER_EPOCH_HEADER: &str = "x-gamja-owner-epoch";
+pub(crate) const OBJECT_ACTIVATION_PATH: &str = "/v1/objects/activation";
+const RESPONSE_PREFIX_BYTES: usize = RESPONSE_MAGIC.len() + 2 + 1;
+pub(crate) const MAX_OBJECT_ACTIVATION_REPLY: usize = RESPONSE_PREFIX_BYTES + 1 + 32;
+pub(crate) const MAX_ERROR_REPLY: usize = RESPONSE_PREFIX_BYTES + 1 + 4 + MAX_ERROR;
+
+pub(crate) fn object_owner_epoch(epoch: u64) -> model::Result<std::num::NonZeroU64> {
+    std::num::NonZeroU64::new(epoch)
+        .ok_or(model::Error::InvalidArgument("invalid object owner epoch"))
+}
 
 pub(crate) const BEGIN: u8 = 1;
 pub(crate) const COMMIT: u8 = 2;
@@ -37,6 +49,12 @@ pub(crate) const CAP_PUBLICATION: u8 = 2;
 pub(crate) const PREPARE: u8 = 20;
 pub(crate) const RANGE: u8 = 21;
 pub(crate) const APPLY: u8 = 22;
+pub(crate) const WRITE_OBJECT: u8 = 23;
+pub(crate) const WRITE_OBJECT_ONCE: u8 = 24;
+pub(crate) const READ_WHOLE_OBJECT: u8 = 25;
+pub(crate) const MAX_OBJECT_WRITE_HEADER: usize = MAX_STRING + MAX_METADATA + 256;
+pub(crate) const MAX_WIRE_OBJECT_BATCH: usize =
+    (MAX_MESSAGE - MAX_STRING - 64) / (model::MAX_PUBLICATION_RESULT_BYTES + 4);
 
 /// Validate terminal identities before invoking an acknowledgement receiver.
 pub(crate) fn terminal_cursor(

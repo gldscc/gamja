@@ -108,7 +108,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 return Ok(());
             }
         }
-        let mut tx = self.database.begin_write().map_err(backend)?;
+        let mut tx = self.begin_write()?;
         tx.set_durability(Durability::Immediate).map_err(backend)?;
         tx.open_table(PROPERTIES).map_err(backend)?;
         tx.open_table(SYSTEM)
@@ -148,7 +148,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return Err(Error::Resource);
         }
         let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
-        let mut tx = self.database.begin_write().map_err(backend)?;
+        let mut tx = self.begin_write()?;
         tx.set_durability(Durability::Immediate).map_err(backend)?;
         let inode = if parent == self.root() && name == "." {
             parent
@@ -213,7 +213,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             ..
         } = edit;
         let _ns = self.namespace.lock().map_err(|_| Error::Resource)?;
-        let mut tx = self.database.begin_write().map_err(backend)?;
+        let mut tx = self.begin_write()?;
         tx.set_durability(Durability::Immediate).map_err(backend)?;
         if crate::trees::epoch_in(&tx)? != epoch {
             return Err(Error::Conflict);

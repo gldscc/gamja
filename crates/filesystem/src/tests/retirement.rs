@@ -64,18 +64,14 @@ fn native_empty_retirement_does_not_enter_writer_admission_or_publish_a_root() {
         let files = files.clone();
         thread::spawn(move || send.send(files.reap_trees(32)).unwrap())
     };
-    // Snapshot acquisition still needs the Group mutex. It must not fail writer admission.
-    let initial = receive.recv_timeout(Duration::from_millis(50));
+    // The published view remains readable while an unrelated writer holds the Group mutex.
+    let result = receive.recv_timeout(Duration::from_secs(1));
     let activity = store.activity();
     drop(writer);
     worker.join().unwrap();
-    assert!(matches!(initial, Err(mpsc::RecvTimeoutError::Timeout)));
+    result.unwrap().unwrap();
     assert_eq!(activity.transactions, 1);
     assert_eq!(activity.write_waiters, 0);
-    receive
-        .recv_timeout(Duration::from_secs(1))
-        .unwrap()
-        .unwrap();
     assert_eq!(store.generation().unwrap(), generation);
     assert_eq!(store.telemetry().writes, writes);
     assert_eq!(store.activity().transactions, 0);

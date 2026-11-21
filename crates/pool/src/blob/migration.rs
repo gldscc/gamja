@@ -175,8 +175,20 @@ mod tests {
             .unwrap();
         pool.drain(Duration::from_secs(5)).unwrap();
         drop(pool);
-        let before = hash(&source);
         assert!(crate::Pool::open(std::slice::from_ref(&source), limits.clone()).is_err());
+        // The copied target can repair a missing witness. Inspecting the source must not.
+        {
+            use std::os::unix::fs::FileExt;
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&source)
+                .unwrap();
+            file.write_all_at(&[0; volume::PAGE_BYTES], volume::format::WITNESS_OFFSETS[0])
+                .unwrap();
+            file.sync_all().unwrap();
+        }
+        let before = hash(&source);
+        assert!(volume::device::Group::open_without_repair(std::slice::from_ref(&source)).is_err());
         crate::migration::manifest_image(&source, &target, limits.clone()).unwrap();
         assert_eq!(hash(&source), before);
         let migrated = crate::Pool::open(std::slice::from_ref(&target), limits.clone()).unwrap();

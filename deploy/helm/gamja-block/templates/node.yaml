@@ -1,0 +1,75 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "gamja-block.name" . }}-node
+spec:
+  selector:
+    matchLabels:
+      {{- include "gamja-block.selector" . | nindent 6 }}
+      app.kubernetes.io/component: node
+  updateStrategy: {type: OnDelete}
+  template:
+    metadata:
+      labels:
+        {{- include "gamja-block.selector" . | nindent 8 }}
+        app.kubernetes.io/component: node
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      nodeSelector:
+        kubernetes.io/os: linux
+        {{- with .Values.node.selector }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.node.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: csi
+          image: {{ include "gamja-block.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [node, /etc/gamja-csi/node.toml]
+          env:
+            - name: GAMJA_CSI_NODE_NAME
+              valueFrom:
+                fieldRef: {fieldPath: spec.nodeName}
+          securityContext: {runAsUser: 0, privileged: true, readOnlyRootFilesystem: true}
+          volumeMounts:
+            - {name: config, mountPath: /etc/gamja-csi, readOnly: true}
+            - {name: credentials, mountPath: /credentials, readOnly: true}
+            - {name: plugin, mountPath: /plugin}
+            - {name: state, mountPath: /state}
+            - {name: ublk-runtime, mountPath: /run/ublksrvd}
+            - {name: devices, mountPath: /dev}
+            - name: kubelet
+              mountPath: {{ .Values.node.kubeletRoot | quote }}
+              mountPropagation: Bidirectional
+        - name: registrar
+          image: {{ .Values.sidecars.registrar | quote }}
+          args:
+            - --csi-address=/plugin/csi.sock
+            - {{ printf "--kubelet-registration-path=%s/plugins/block.gamja.io/csi.sock" .Values.node.kubeletRoot | quote }}
+          volumeMounts:
+            - {name: plugin, mountPath: /plugin}
+            - {name: registration, mountPath: /registration}
+      volumes:
+        - name: config
+          configMap: {name: {{ include "gamja-block.name" . }}}
+        - name: credentials
+          hostPath: {path: {{ .Values.node.credentialsDirectory | quote }}, type: Directory}
+        - name: plugin
+          hostPath: {path: {{ printf "%s/plugins/block.gamja.io" .Values.node.kubeletRoot | quote }}, type: DirectoryOrCreate}
+        - name: state
+          hostPath: {path: {{ printf "%s/plugins/block.gamja.io/state" .Values.node.kubeletRoot | quote }}, type: DirectoryOrCreate}
+        - name: registration
+          hostPath: {path: {{ printf "%s/plugins_registry" .Values.node.kubeletRoot | quote }}, type: DirectoryOrCreate}
+        - name: kubelet
+          hostPath: {path: {{ .Values.node.kubeletRoot | quote }}, type: Directory}
+        - name: ublk-runtime
+          emptyDir: {sizeLimit: 4Mi}
+        - name: devices
+          hostPath: {path: /dev, type: Directory}

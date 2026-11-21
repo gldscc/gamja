@@ -10,6 +10,9 @@ getrandom = "0.4"
 contracts = { path = "../contracts" }
 model = { path = "../model" }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = "1"
+
 [dev-dependencies]
 tempfile = "3"
 nfs-v4 = "1.3.1"

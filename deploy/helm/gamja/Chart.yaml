@@ -1,7 +1,7 @@
 apiVersion: v2
 name: gamja
-description: Single-owner Gamja raw-block storage with explicit drain and formatting
+description: Gamja storage on retained raw Block or Filesystem PVCs with explicit maintenance
 type: application
-version: 0.1.0
+version: 0.2.0
 appVersion: "0.1.0"
 kubeVersion: ">=1.29.0-0"

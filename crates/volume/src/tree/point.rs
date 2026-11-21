@@ -1,6 +1,6 @@
 //! Borrow inline fields from one validated page. Point reads never retain ancestor pages.
 use super::{
-    MAX_DEPTH,
+    MAX_DEPTH, SortedValue,
     codec::{self, Decoder, Header, corrupt},
     node::{self, KeyRef, ValueRef},
     path::Bounds,
@@ -70,6 +70,22 @@ impl<'a> Page<'a> {
     fn key(&self, index: usize) -> Result<KeyRef<'a>> {
         KeyRef::decode(&mut self.at(index))
     }
+    fn value<R: PageRead + ?Sized>(
+        &self,
+        reader: &R,
+        target: &[u8],
+    ) -> Result<Option<ValueRef<'a>>> {
+        let index = self.position(reader, target)?;
+        if index == self.header.count {
+            return Ok(None);
+        }
+        let mut decoder = self.at(index);
+        if KeyRef::decode(&mut decoder)?.compare(reader, target)? != Ordering::Equal {
+            return Ok(None);
+        }
+        Ok(Some(ValueRef::decode(&mut decoder)?))
+    }
+
     // First key >= target for leaves; first key > target for branch child selection.
     fn position<R: PageRead + ?Sized>(&self, reader: &R, target: &[u8]) -> Result<usize> {
         let (mut low, mut high) = (0, self.header.count);
@@ -109,23 +125,19 @@ pub(super) fn get<R: PageRead + ?Sized>(
         if expected.is_some_and(|level| level != page.header.level) {
             return Err(corrupt("child level does not follow parent"));
         }
-        let index = page.position(reader, target)?;
         if page.header.kind == codec::LEAF {
-            if index == page.header.count {
+            let Some(value) = page.value(reader, target)? else {
                 return Ok(None);
-            }
-            let mut decoder = page.at(index);
-            if KeyRef::decode(&mut decoder)?.compare(reader, target)? != Ordering::Equal {
-                return Ok(None);
-            }
-            let value = ValueRef::decode(&mut decoder)?;
+            };
             let length = match value {
                 ValueRef::Inline(bytes) => bytes.len(),
                 ValueRef::External { length, .. } => length,
+                ValueRef::Packed { .. } => crate::PAGE_BYTES,
             };
             reserve_value(length)?;
             return Ok(Some(value.read(reader)?));
         }
+        let index = page.position(reader, target)?;
         let index = index.saturating_sub(1);
         let mut decoder = page.at(index);
         let minimum = KeyRef::decode(&mut decoder)?.owned();
@@ -142,4 +154,96 @@ pub(super) fn get<R: PageRead + ?Sized>(
         expected = Some(page.header.level - 1);
     }
     Err(corrupt("tree depth limit or child-pointer cycle"))
+}
+
+struct Lookup {
+    address: Address,
+    bounds: Bounds,
+    level: Option<u8>,
+    keys: std::ops::Range<usize>,
+}
+
+pub(super) fn batch_working_bytes(queries: usize) -> usize {
+    // The disjoint frontier has at most one job per query. Each job owns up to two inline keys.
+    super::POINT_WORKING_BYTES + queries * (std::mem::size_of::<Lookup>() + 2 * node::INLINE + 128)
+}
+
+pub(super) fn visit_sorted<R: PageRead + ?Sized>(
+    reader: &R,
+    root: Address,
+    keys: &[&[u8]],
+    mut visit: impl FnMut(usize, SortedValue<'_>) -> Result<()>,
+) -> Result<()> {
+    let mut pending = Vec::with_capacity(keys.len());
+    pending.push(Lookup {
+        address: root,
+        bounds: Bounds::default(),
+        level: None,
+        keys: 0..keys.len(),
+    });
+    while let Some(job) = pending.pop() {
+        codec::address(job.address)?;
+        let bytes = reader.read_verified_page(job.address)?;
+        let page = Page::checked(reader, &bytes, &job.bounds)?;
+        // Valid children decrease a bounded level, which also rules out cycles.
+        if job.level.is_some_and(|level| level != page.header.level) {
+            return Err(corrupt("child level does not follow parent"));
+        }
+        if page.header.kind == codec::LEAF {
+            for (i, key) in keys
+                .iter()
+                .enumerate()
+                .take(job.keys.end)
+                .skip(job.keys.start)
+            {
+                let value = match page.value(reader, key)? {
+                    Some(ValueRef::Inline(bytes)) => SortedValue::Inline(bytes),
+                    None => SortedValue::Missing,
+                    Some(ValueRef::External { .. } | ValueRef::Packed { .. }) => {
+                        SortedValue::Overflow
+                    }
+                };
+                visit(i, value)?;
+            }
+            continue;
+        }
+
+        let frontier = pending.len();
+        let limit = job.keys.end;
+        let mut start = job.keys.start;
+        while start < limit {
+            let child = page.position(reader, keys[start])?.saturating_sub(1);
+            let mut decoder = page.at(child);
+            let minimum = KeyRef::decode(&mut decoder)?.owned();
+            let address = decoder.address()?;
+            let (end, upper) = if child + 1 < page.header.count {
+                let boundary = page.key(child + 1)?;
+                let mut low = start + 1;
+                let mut high = limit;
+                while low < high {
+                    let middle = low + (high - low) / 2;
+                    if boundary.compare(reader, keys[middle])? == Ordering::Greater {
+                        low = middle + 1;
+                    } else {
+                        high = middle;
+                    }
+                }
+                (low, Some(boundary.owned()))
+            } else {
+                (limit, job.bounds.upper.clone())
+            };
+            pending.push(Lookup {
+                address,
+                bounds: Bounds {
+                    minimum: Some(minimum),
+                    upper,
+                },
+                level: Some(page.header.level - 1),
+                keys: start..end,
+            });
+            start = end;
+        }
+        pending[frontier..].reverse();
+    }
+    Ok(())
 }

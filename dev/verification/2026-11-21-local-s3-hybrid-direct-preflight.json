@@ -1,0 +1,280 @@
+{
+  "scope": "Successful local-only functional preflight of two hybrid S3 owners with a shared static range map. This is not a throughput or latency measurement.",
+  "provenance": {
+    "result": "Sanitized transcript of the successful one-off local launcher run. No replay or re-execution was performed to create this archive.",
+    "binary": "Existing target/debug/gamja on the host; no rebuild or VM activation.",
+    "binary_sha256_at_execution": null,
+    "binary_source_revision_at_execution": null,
+    "source_note": "The executable was a cached debug build. Its correspondence to a particular source revision was not verified at execution. The saved launcher is not evidence of release-build behavior.",
+    "environment": "The launcher removed inherited GAMJA_* variables and set GAMJA_IO_REQUEST_TRACE=1. Other inherited environment values and ephemeral port numbers were not recorded."
+  },
+  "topology": {
+    "physical_hosts": 1,
+    "native_owner_processes": 2,
+    "pool_images": 2,
+    "image_capacity_bytes_each": 134217728,
+    "public_transport": "Plaintext loopback HTTP with SigV4 and per-endpoint STS credentials",
+    "internal_transport": "Plaintext loopback HTTP with distinct role tokens and exact owner epoch; no mTLS was exercised",
+    "identity": "One temporary Ed25519 OIDC issuer on loopback, separate real STS issuance on the two public endpoints",
+    "bucket": "objects",
+    "dataset": 2,
+    "map_epoch": 1,
+    "remote_whole_reads": true,
+    "journaled_puts": false,
+    "ranges": [
+      {
+        "role": "left",
+        "shard": 0,
+        "start": "",
+        "end_exclusive": "m",
+        "owner_epoch": 1
+      },
+      {
+        "role": "right",
+        "shard": 1,
+        "start": "m",
+        "end_exclusive": null,
+        "owner_epoch": 1
+      }
+    ],
+    "each_endpoint_has_full_range_map": true
+  },
+  "assertions": {
+    "payload_bytes": 1048576,
+    "compared_unique_keys": 2,
+    "full_and_paginated_list_endpoints": 2,
+    "verified": "Same payload bytes, content length, ETag and last PUT mode metadata. Full LIST and max-keys=1 continuation LIST agreed on both public endpoints.",
+    "internal_rpc_unit": "Count of class=s3/op=other request traces in the isolated per-request window. Exactly one public GET/PUT trace was also required.",
+    "phases": [
+      {
+        "method": "PUT",
+        "mode": "direct",
+        "endpoint_role": "left",
+        "owner_role": "left",
+        "owner_rpc_counts": {
+          "left": 0,
+          "right": 0
+        }
+      },
+      {
+        "method": "GET",
+        "mode": "direct",
+        "endpoint_role": "left",
+        "owner_role": "left",
+        "owner_rpc_counts": {
+          "left": 0,
+          "right": 0
+        }
+      },
+      {
+        "method": "PUT",
+        "mode": "gateway",
+        "endpoint_role": "right",
+        "owner_role": "left",
+        "owner_rpc_counts": {
+          "left": 1,
+          "right": 0
+        }
+      },
+      {
+        "method": "GET",
+        "mode": "gateway",
+        "endpoint_role": "right",
+        "owner_role": "left",
+        "owner_rpc_counts": {
+          "left": 1,
+          "right": 0
+        }
+      },
+      {
+        "method": "PUT",
+        "mode": "direct",
+        "endpoint_role": "right",
+        "owner_role": "right",
+        "owner_rpc_counts": {
+          "left": 0,
+          "right": 0
+        }
+      },
+      {
+        "method": "GET",
+        "mode": "direct",
+        "endpoint_role": "right",
+        "owner_role": "right",
+        "owner_rpc_counts": {
+          "left": 0,
+          "right": 0
+        }
+      },
+      {
+        "method": "PUT",
+        "mode": "gateway",
+        "endpoint_role": "left",
+        "owner_role": "right",
+        "owner_rpc_counts": {
+          "left": 0,
+          "right": 1
+        }
+      },
+      {
+        "method": "GET",
+        "mode": "gateway",
+        "endpoint_role": "left",
+        "owner_role": "right",
+        "owner_rpc_counts": {
+          "left": 0,
+          "right": 1
+        }
+      }
+    ]
+  },
+  "cleanup": {
+    "native_drained": {
+      "left": true,
+      "right": true
+    },
+    "native_process_exit": {
+      "left": 0,
+      "right": 0
+    },
+    "owned_oidc_process_stopped": true,
+    "scratch_removed": true,
+    "scratch_contents": "Pool images, token files, IdP keys and claims, role configs and request logs",
+    "raw_logs_retained": false,
+    "launcher_exit": 0
+  },
+  "reproduction": {
+    "cwd": "repository root",
+    "prerequisites": "Existing host target/debug/gamja, Python 3, OpenSSL with Ed25519 support, available loopback port 19090 for the existing IdP fixture. No checkout changes, containers or VM services are started.",
+    "extract": "jq -r '.fixture_sources[\"local_hybrid.py\"][]' deploy/verification/2026-11-21-local-s3-hybrid-direct-preflight.json > /tmp/gamja-local-hybrid.py",
+    "run": "/usr/bin/python3 -B /tmp/gamja-local-hybrid.py",
+    "client": "deploy/benchmarks/mixed/s3_direct_preflight.py"
+  },
+  "fixture_sources": {
+    "local_hybrid.py": [
+      "import json",
+      "import os",
+      "from pathlib import Path",
+      "import secrets",
+      "import socket",
+      "import subprocess",
+      "import sys",
+      "import tempfile",
+      "import time",
+      "",
+      "repo = Path.cwd()",
+      "gamja = repo / \"target/debug/gamja\"",
+      "compose = repo / \"deploy/compose/tests\"",
+      "preflight = repo / \"deploy/benchmarks/mixed/s3_direct_preflight.py\"",
+      "python = sys.executable",
+      "env = {key: value for key, value in os.environ.items() if not key.startswith(\"GAMJA_\")}",
+      "env[\"GAMJA_IO_REQUEST_TRACE\"] = \"1\"",
+      "def run(argv, *, timeout=12):",
+      "    return subprocess.run(list(map(str, argv)), env=env, capture_output=True, text=True, timeout=timeout)",
+      "def check(result, label):",
+      "    if result.returncode:",
+      "        print(label, result.returncode, result.stderr.strip()[:600], file=sys.stderr)",
+      "        raise SystemExit(1)",
+      "    return result",
+      "with tempfile.TemporaryDirectory(prefix=\"gamja-hybrid-\", dir=\"/tmp\") as temporary:",
+      "    scratch = Path(temporary)",
+      "    roles = (\"left\", \"right\")",
+      "    fields = (\"auth\", \"s3\", \"peer\")",
+      "    reservations = [socket.socket() for _ in range(6)]",
+      "    try:",
+      "        for held in reservations:",
+      "            held.bind((\"127.0.0.1\", 0))",
+      "        ports = {(role, field): reservations[index].getsockname()[1]",
+      "                 for index, (role, field) in enumerate((r, f) for r in roles for f in fields)}",
+      "    finally:",
+      "        for held in reservations:",
+      "            held.close()",
+      "    def address(role, field):",
+      "        return f\"127.0.0.1:{ports[role, field]}\"",
+      "    def url(role, field):",
+      "        return \"http://\" + address(role, field)",
+      "    fixture = scratch / \"oidc\"",
+      "    daemon = {}",
+      "    opened = []",
+      "    oidc = None",
+      "    try:",
+      "        check(run([python, \"-B\", compose / \"e2e.py\", \"prepare\", \"--fixtures-dir\", fixture], timeout=10), \"OIDC fixture generation\")",
+      "        oidc = subprocess.Popen([python, \"-B\", str(compose / \"oidc_fixture.py\"), \"--directory\", str(fixture / \"public\")],",
+      "                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)",
+      "        for role in roles:",
+      "            (scratch / role).mkdir(mode=0o700)",
+      "            token = scratch / role / \"owner.token\"",
+      "            token.write_text(secrets.token_hex(32))",
+      "            token.chmod(0o600)",
+      "        for role in roles:",
+      "            here = scratch / role",
+      "            config = here / \"serve.toml\"",
+      "            other = \"right\" if role == \"left\" else \"left\"",
+      "            lines = [",
+      "                'devices = [\"pool.img\"]',",
+      "                'control_socket = \"run/owner.sock\"',",
+      "                'max_blocking_workers = 4',",
+      "                '[storage]', 'coordinated_io = true', 'journaled_puts = false',",
+      "                '[auth]', f'bind = \"{address(role, \"auth\")}\"', f'public_origin = \"{url(role, \"auth\")}\"',",
+      "                'allow_insecure_loopback = true', f'mapping_files = [\"{fixture / \"public/mapping.json\"}\"]',",
+      "                '[auth.oidc]', 'issuer = \"http://127.0.0.1:19090\"',",
+      "                'client_id = \"gamja-compose-e2e\"', 'allowed_algorithms = [\"EdDSA\"]',",
+      "                '[console]', 'enabled = false',",
+      "                '[s3]', f'bind = \"{address(role, \"s3\")}\"', 'buckets = { objects = 2 }',",
+      "                'work_directory = \"spool\"', 'remote_whole_reads = true',",
+      "                'max_connections = 8', 'max_active_requests = 4', 'storage_workers = 2', 'read_workers = 2',",
+      "                '[object_routing]', 'epoch = 1',",
+      "                '[object_routing.owner]', f'bind = \"{address(role, \"peer\")}\"',",
+      "                'token_file = \"owner.token\"', 'dataset = 2', 'max_stream_bytes = 1048576',",
+      "                'start = \"\"' if role == \"left\" else 'start = \"m\"',",
+      "            ]",
+      "            if role == \"left\":",
+      "                lines.append('end = \"m\"')",
+      "            lines.extend(['[[object_routing.datasets]]', 'dataset = 2'])",
+      "            for shard, owner in enumerate(roles):",
+      "                lines.extend(['[[object_routing.datasets.ranges]]', f'start = \"{\"\" if shard == 0 else \"m\"}\"', f'shard = {shard}'])",
+      "                if owner != role:",
+      "                    lines.extend([f'address = \"{address(other, \"peer\")}\"', 'owner_epoch = 1', f'token_file = \"{scratch / other / \"owner.token\"}\"'])",
+      "            config.write_text(\"\\n\".join(lines) + \"\\n\")",
+      "            check(run([gamja, \"native\", \"create-image\", here / \"pool.img\", \"134217728\"]), f\"{role} create\")",
+      "            output = (here / \"trace.log\").open(\"w\")",
+      "            opened.append(output)",
+      "            daemon[role] = subprocess.Popen([str(gamja), \"native\", \"serve\", str(config)],",
+      "                                            stdout=subprocess.DEVNULL, stderr=output, env=env)",
+      "        deadline = time.monotonic() + 10",
+      "        for role, process in daemon.items():",
+      "            while time.monotonic() < deadline and process.poll() is None:",
+      "                ok = run([gamja, \"native\", \"control\", scratch / role / \"run/owner.sock\", \"status\"], timeout=3)",
+      "                if ok.returncode == 0 and json.loads(ok.stdout)[\"ok\"]:",
+      "                    break",
+      "                time.sleep(.04)",
+      "            else:",
+      "                print(role, \"could not reach native readiness\", (scratch / role / \"trace.log\").read_text()[-1200:], file=sys.stderr)",
+      "                raise SystemExit(1)",
+      "        args = [python, \"-B\", preflight]",
+      "        for role in roles:",
+      "            args.extend([f\"--{role}-s3\", url(role, \"s3\"), f\"--{role}-auth\", url(role, \"auth\"),",
+      "                         f\"--{role}-identity-directory\", fixture, f\"--{role}-trace\", scratch / role / \"trace.log\"])",
+      "        proof = check(run(args, timeout=21), \"signed hybrid preflight\")",
+      "        print(proof.stdout, end=\"\", flush=True)",
+      "        for role, process in daemon.items():",
+      "            check(run([gamja, \"native\", \"control\", scratch / role / \"run/owner.sock\", \"drain\"], timeout=8), f\"{role} drain\")",
+      "            if process.wait(timeout=8) != 0:",
+      "                raise SystemExit(\"hybrid process did not drain cleanly\")",
+      "        print(\"both_fixed_scope_owners_drained=true\", flush=True)",
+      "    finally:",
+      "        for process in [*daemon.values(), *([oidc] if oidc is not None else [])]:",
+      "            if process.poll() is None:",
+      "                process.terminate()",
+      "                try:",
+      "                    process.wait(timeout=3)",
+      "                except subprocess.TimeoutExpired:",
+      "                    process.kill()",
+      "                    process.wait(timeout=3)",
+      "        for output in opened:",
+      "            output.close()",
+      "        if (fixture / \"public\").exists():",
+      "            (fixture / \"public\").chmod(0o700)"
+    ]
+  }
+}

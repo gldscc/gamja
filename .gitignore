@@ -1,5 +1,6 @@
 /target/
 /data/
+/.runtime/
 
 # Local deployment credentials and images
 deploy/compose/.env
@@ -14,4 +15,4 @@ __pycache__/
 .DS_Store
 
 # Keep raw measurement archives locally; version reports and checksum manifests.
-/deploy/verification/*-raw.tar.gz
+/dev/verification/*-raw.tar.gz

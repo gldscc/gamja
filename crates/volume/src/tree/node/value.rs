@@ -1,6 +1,6 @@
 use super::INLINE;
 use crate::{
-    Address, Result,
+    Address, PAGE_BYTES, Result,
     page::{PageRead, PageWrite},
     tree::{
         MAX_VALUE_BYTES,
@@ -13,6 +13,7 @@ use crate::{
 pub(crate) enum ValueData<T> {
     Inline(T),
     External { length: usize, first: Address },
+    Packed { page: Address, digest: [u8; 32] },
 }
 pub(crate) type Value = ValueData<Vec<u8>>;
 pub(crate) type ValueRef<'a> = ValueData<&'a [u8]>;
@@ -20,6 +21,11 @@ impl Value {
     pub fn create<W: PageWrite + ?Sized>(writer: &mut W, bytes: &[u8]) -> Result<Self> {
         if bytes.len() <= INLINE {
             Ok(Self::Inline(bytes.to_vec()))
+        } else if bytes.len() == PAGE_BYTES && writer.packed_tree_pages() {
+            Ok(Self::Packed {
+                page: writer.append_page(bytes.try_into().unwrap())?,
+                digest: *blake3::hash(bytes).as_bytes(),
+            })
         } else {
             Ok(Self::External {
                 length: bytes.len(),
@@ -31,6 +37,7 @@ impl Value {
         Ok(match ValueRef::decode(d)? {
             ValueRef::Inline(bytes) => Self::Inline(bytes.to_vec()),
             ValueRef::External { length, first } => Self::External { length, first },
+            ValueRef::Packed { page, digest } => Self::Packed { page, digest },
         })
     }
 }
@@ -47,6 +54,10 @@ impl<'a> ValueRef<'a> {
                 length,
                 first: d.address()?,
             }),
+            2 if length == PAGE_BYTES => Ok(Self::Packed {
+                page: d.address()?,
+                digest: d.take(32)?.try_into().unwrap(),
+            }),
             _ => Err(corrupt("invalid value storage tag or length")),
         }
     }
@@ -56,6 +67,7 @@ impl<T: AsRef<[u8]>> ValueData<T> {
         5 + match self {
             Self::Inline(bytes) => bytes.as_ref().len(),
             Self::External { .. } => Address::ENCODED_BYTES,
+            Self::Packed { .. } => Address::ENCODED_BYTES + 32,
         }
     }
     pub fn encode(&self, out: &mut Vec<u8>) {
@@ -69,6 +81,12 @@ impl<T: AsRef<[u8]>> ValueData<T> {
                 out.push(1);
                 out.extend_from_slice(&(*length as u32).to_le_bytes());
                 out.extend_from_slice(&first.encode());
+            }
+            Self::Packed { page, digest } => {
+                out.push(2);
+                out.extend_from_slice(&(PAGE_BYTES as u32).to_le_bytes());
+                out.extend_from_slice(&page.encode());
+                out.extend_from_slice(digest);
             }
         }
     }
@@ -84,11 +102,17 @@ impl<T: AsRef<[u8]>> ValueData<T> {
             Self::External { length, first } => {
                 overflow::read(reader, *first, *length, codec::VALUE_BLOB)
             }
+            Self::Packed { page, digest } => {
+                read_packed(reader, *page, digest).map(|data| data.to_vec())
+            }
         }
     }
     pub fn equals<R: PageRead + ?Sized>(&self, reader: &R, bytes: &[u8]) -> Result<bool> {
         match self {
             Self::Inline(stored) => Ok(stored.as_ref() == bytes),
+            Self::Packed { page, digest } => {
+                Ok(read_packed(reader, *page, digest)?.as_slice() == bytes)
+            }
             // Preserve validation of the existing overflow chain even for different lengths.
             _ => Ok(self.read(reader)?.as_slice() == bytes),
         }
@@ -102,11 +126,31 @@ impl<T: AsRef<[u8]>> ValueData<T> {
         reader: &R,
         visitor: &mut impl FnMut(Address) -> Result<()>,
     ) -> Result<()> {
-        if let Self::External { length, first } = self {
-            overflow::visit(reader, *first, *length, codec::VALUE_BLOB, None, visitor)?;
+        match self {
+            Self::External { length, first } => {
+                overflow::visit(reader, *first, *length, codec::VALUE_BLOB, None, visitor)?;
+            }
+            Self::Packed { page, digest } => {
+                read_packed(reader, *page, digest)?;
+                visitor(*page)?;
+            }
+            Self::Inline(_) => {}
         }
         Ok(())
     }
+}
+
+fn read_packed<R: PageRead + ?Sized>(
+    reader: &R,
+    page: Address,
+    digest: &[u8; 32],
+) -> Result<[u8; PAGE_BYTES]> {
+    codec::address(page)?;
+    let bytes = reader.read_page(page)?;
+    if blake3::hash(&bytes).as_bytes() != digest {
+        return Err(corrupt("packed tree value checksum mismatch"));
+    }
+    Ok(bytes)
 }
 #[cfg(test)]
 std::thread_local! {static INLINE_READ_COPIES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};}

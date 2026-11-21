@@ -142,7 +142,10 @@ fn next_kept(
                 let selected = candidate
                     .is_some_and(|candidate| trace::same_segment(location.address, candidate));
                 if marks.get(&mark::chunk(dataset, handle))?.is_none() {
-                    if selected || marks.get(&mark::segment(location.address))?.is_none() {
+                    if selected
+                        || volume::journal::is_segment_address(location.address)
+                        || marks.get(&mark::segment(location.address))?.is_none()
+                    {
                         add(&mut stats.pruned_locators, 1)?;
                         continue;
                     }

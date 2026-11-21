@@ -3,15 +3,31 @@ use metadata::MetadataStore;
 use model::{DatasetId, Error, Result};
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
 use volume::{Limits, Store, device::Group};
 
+mod files_journal;
+mod files_move;
+mod files_write;
+pub(crate) mod format;
+mod object_copy;
+use format::{FORMAT_KEY, PoolFormat};
+
 pub type Files = filesystem::FileSystem<MetadataStore, NativeBlob>;
 pub type Objects = storage::Storage<Arc<MetadataStore>, Arc<NativeBlob>>;
-const FORMAT_KEY: &[u8] = b"\x80pool/format";
+const JOURNAL_PATH: &[u8] = b"\x80pool/s3-journal-path";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    Serve,
+    LogicalMaintenance,
+    PhysicalMaintenance,
+}
 
 /// One embedded owner. Every service role uses namespaces in this exact same raw COW root.
 pub struct Pool {
@@ -20,6 +36,8 @@ pub struct Pool {
     pub(crate) system_metadata: Arc<MetadataStore>,
     pub(crate) blob: Arc<NativeBlob>,
     pub(crate) objects: Arc<Objects>,
+    journal: OnceLock<Arc<crate::objects::journal::Journal>>,
+    files_journal: Option<Arc<files_journal::FilesJournal>>,
     files: Mutex<BTreeMap<DatasetId, Weak<Files>>>,
     records: Mutex<BTreeMap<String, Weak<crate::protocol::Records>>>,
 }
@@ -27,6 +45,26 @@ pub struct Pool {
 impl Pool {
     pub fn create_image(path: impl AsRef<Path>, capacity: u64, limits: Limits) -> Result<Self> {
         Self::initialize(Group::create_image(path, capacity)?, limits)
+    }
+    pub fn create_image_with_banked_witnesses(
+        path: impl AsRef<Path>,
+        capacity: u64,
+        limits: Limits,
+    ) -> Result<Self> {
+        Self::initialize(
+            Group::create_image_with_banked_witnesses(path, capacity)?,
+            limits,
+        )
+    }
+    pub fn create_image_with_packed_tree_pages(
+        path: impl AsRef<Path>,
+        capacity: u64,
+        limits: Limits,
+    ) -> Result<Self> {
+        Self::initialize(
+            Group::create_image_with_packed_tree_pages(path, capacity)?,
+            limits,
+        )
     }
     /// Destructive raw-device formatting is explicit; callers must obtain operator authorization.
     pub fn format_device(path: impl AsRef<Path>, limits: Limits) -> Result<Self> {
@@ -51,7 +89,7 @@ impl Pool {
             MetadataStore::initialize(kv::Database::raw(store.clone(), b"system_metadata")?)?
                 .with_operation_allocator(blob.clone()),
         );
-        store.transaction(|tx| tx.put(FORMAT_KEY, b"gamja-native-pool/v1"))?;
+        store.transaction(|tx| tx.put(FORMAT_KEY, PoolFormat::Base.encoded()))?;
         let objects = Arc::new(storage::Storage::new(metadata.clone(), blob.clone()));
         Ok(Self {
             store,
@@ -59,48 +97,99 @@ impl Pool {
             system_metadata,
             blob,
             objects,
+            journal: OnceLock::new(),
+            files_journal: None,
             files: Mutex::new(BTreeMap::new()),
             records: Mutex::new(BTreeMap::new()),
         })
     }
     pub fn open(paths: &[PathBuf], limits: Limits) -> Result<Self> {
-        Self::open_roles(paths, limits, true)
+        Self::open_roles(paths, limits, OpenMode::Serve)
     }
-    /// Emergency offline path: replay may need COW space that a full device cannot supply.
-    /// Returns a permanently drained owner; only GC/geometry maintenance may use it.
+
+    /// Read committed Pool metadata before an offline operation without applying recovery.
+    pub fn open_for_inspection(paths: &[PathBuf], limits: Limits) -> Result<Self> {
+        let (store, _) = Self::open_store(Group::open_without_repair(paths)?, limits)?;
+        Self::from_open_store(store)
+    }
+
+    /// Logical GC requires the sealed objects and their deduplication roots to be projected.
     pub fn open_for_maintenance(paths: &[PathBuf], limits: Limits) -> Result<Self> {
-        let pool = Self::open_roles(paths, limits, false)?;
+        let pool = Self::open_roles(paths, limits, OpenMode::LogicalMaintenance)?;
         pool.drain(Duration::from_secs(60))?;
         Ok(pool)
     }
-    fn open_roles(paths: &[PathBuf], limits: Limits, replay: bool) -> Result<Self> {
-        let store = Arc::new(Store::new(Group::open(paths)?, limits)?);
-        if store.get(FORMAT_KEY)?.as_deref() != Some(b"gamja-native-pool/v1".as_slice()) {
-            return Err(Error::Corruption(
-                "unsupported or incomplete native pool".into(),
-            ));
-        }
+
+    /// A full pool may need growth or an index-preserving sweep before journal replay can run.
+    /// This owner is permanently drained and logical GC rejects outstanding publication records.
+    pub fn open_for_physical_maintenance(paths: &[PathBuf], limits: Limits) -> Result<Self> {
+        let pool = Self::open_roles(paths, limits, OpenMode::PhysicalMaintenance)?;
+        pool.store.drain(Duration::from_secs(60))?;
+        Ok(pool)
+    }
+
+    /// Materialize the mandatory pages of an existing, unused Block pipeline journal.
+    #[cfg(feature = "journal-pipeline-experiment")]
+    pub fn preallocate_block_pipeline(
+        paths: &[PathBuf],
+        limits: Limits,
+        shard: contracts::routing::ShardId,
+        directory: &Path,
+    ) -> Result<u64> {
+        let (store, _) = Self::open_store(Group::open_without_repair(paths)?, limits)?;
+        crate::block::preallocate_existing_pipeline(store, shard, directory)
+    }
+
+    fn open_store(group: Group, limits: Limits) -> Result<(Arc<Store>, PoolFormat)> {
+        let store = Arc::new(Store::new(group, limits)?);
+        let format = PoolFormat::read(store.get(FORMAT_KEY)?.as_deref())?;
+        Ok((store, format))
+    }
+
+    fn from_open_store(store: Arc<Store>) -> Result<Self> {
+        Self::from_store_with_metadata(store, MetadataStore::open_database)
+    }
+
+    fn from_store_with_metadata(
+        store: Arc<Store>,
+        open_metadata: impl Fn(kv::Database) -> Result<MetadataStore>,
+    ) -> Result<Self> {
         let blob = Arc::new(NativeBlob::open(store.clone())?);
         let metadata = Arc::new(
-            MetadataStore::open_database(kv::Database::raw(store.clone(), b"metadata")?)?
+            open_metadata(kv::Database::raw(store.clone(), b"metadata")?)?
                 .with_operation_allocator(blob.clone()),
         );
         let system_metadata = Arc::new(
-            MetadataStore::open_database(kv::Database::raw(store.clone(), b"system_metadata")?)?
+            open_metadata(kv::Database::raw(store.clone(), b"system_metadata")?)?
                 .with_operation_allocator(blob.clone()),
         );
         let objects = Arc::new(storage::Storage::new(metadata.clone(), blob.clone()));
-        let pool = Self {
+        Ok(Self {
             store,
             metadata,
             system_metadata,
             blob,
             objects,
+            journal: OnceLock::new(),
+            files_journal: None,
             files: Mutex::new(BTreeMap::new()),
             records: Mutex::new(BTreeMap::new()),
-        };
+        })
+    }
+
+    fn open_roles(paths: &[PathBuf], limits: Limits, mode: OpenMode) -> Result<Self> {
+        let (store, format) = Self::open_store(Group::open(paths)?, limits)?;
+        let mut pool = Self::from_open_store(store)?;
+        pool.files_journal = files_journal::open_bound(&pool, format)?;
+        pool.load_object_journal(format)?;
+        if mode != OpenMode::PhysicalMaintenance {
+            pool.replay_files_journal()?;
+            if let Some(journal) = pool.journal.get() {
+                journal.barrier(|| Ok(()))?;
+            }
+        }
         let system = storage::Storage::new(pool.system_metadata.clone(), pool.blob.clone());
-        if replay {
+        if mode == OpenMode::Serve {
             for role in [pool.objects.as_ref(), &system] {
                 let mut recovered = 0usize;
                 loop {
@@ -121,6 +210,254 @@ impl Pool {
         }
         Ok(pool)
     }
+
+    fn load_object_journal(&self, format: PoolFormat) -> Result<()> {
+        if let Some(direct) = format.s3_journal() {
+            let path = self.saved_journal_path()?;
+            self.install_journal(self.open_journal(&path, false, direct)?)?;
+        }
+        Ok(())
+    }
+    /// Must be called before publishing any object service handles.
+    pub fn enable_object_journal(&mut self) -> Result<()> {
+        let format = PoolFormat::direct_s3(
+            self.files_journal
+                .as_ref()
+                .map(|files| files.replay_enabled),
+        );
+        let journal = if let Some(journal) = self.journal.get() {
+            if journal.is_direct() {
+                return Ok(());
+            }
+            // The old format remains authoritative until its backlog is projected and
+            // both new shard bindings have reached disk.
+            journal.barrier(|| journal.recycle())?;
+            let path = self.saved_journal_path()?.join("direct");
+            let journal = self.open_journal(&path, true, true)?;
+            self.store
+                .transaction(|tx| Self::bind_object_journal(tx, &path, format))?;
+            journal
+        } else {
+            let previous = PoolFormat::read(self.store.get(FORMAT_KEY)?.as_deref())?;
+            if previous.s3_journal().is_some() || self.store.get(JOURNAL_PATH)?.is_some() {
+                return Err(Error::Conflict(
+                    "Pool already has a saved S3 journal".into(),
+                ));
+            }
+            let anchor = self.control_image_sidecar_path(
+                ".s3-journal",
+                "Native S3 journal requires a regular control image",
+            )?;
+            Arc::new(crate::objects::journal::Journal::create_direct(
+                &anchor,
+                self.store.clone(),
+                self.metadata.clone(),
+                self.blob.clone(),
+                self.objects.clone(),
+                |tx, path| {
+                    if PoolFormat::read(tx.get(FORMAT_KEY)?.as_deref())? != previous
+                        || tx.get(JOURNAL_PATH)?.is_some()
+                    {
+                        return Err(Error::Conflict("Pool S3 journal binding changed".into()));
+                    }
+                    Self::bind_object_journal(tx, path, format)
+                },
+            )?)
+        };
+        self.journal.take();
+        self.install_journal(journal)
+    }
+
+    fn bind_object_journal(
+        tx: &mut volume::Transaction<'_>,
+        path: &Path,
+        format: PoolFormat,
+    ) -> Result<()> {
+        tx.put(JOURNAL_PATH, path.as_os_str().as_bytes())?;
+        tx.put(FORMAT_KEY, format.encoded())
+    }
+
+    pub fn enable_object_inline_reuse(&self, late_join: bool) -> Result<()> {
+        self.journal
+            .get()
+            .ok_or(Error::InvalidArgument(
+                "Native S3 journal is not provisioned",
+            ))?
+            .enable_inline_reuse(late_join)
+    }
+
+    pub fn s3_inline_reuse_metrics(&self) -> Option<(u64, u64)> {
+        self.journal
+            .get()
+            .map(|journal| journal.inline_reuse_metrics())
+    }
+
+    /// Sample primary S3 journal lanes independently without waiting for their publishers.
+    pub fn s3_journal_progress(&self) -> Option<[Option<crate::S3JournalLaneProgress>; 2]> {
+        self.journal.get().map(|journal| journal.lane_progress())
+    }
+
+    pub(crate) fn saved_journal_path(&self) -> Result<PathBuf> {
+        let value = self
+            .store
+            .get(JOURNAL_PATH)?
+            .ok_or_else(|| Error::Corruption("missing durable Native S3 journal path".into()))?;
+        let path = Path::new(OsStr::from_bytes(&value));
+        if !path.is_absolute() {
+            return Err(Error::Corruption(
+                "Native S3 journal path is not absolute".into(),
+            ));
+        }
+        Ok(path.to_owned())
+    }
+
+    fn control_image_sidecar_path(
+        &self,
+        suffix: &str,
+        raw_device_error: &'static str,
+    ) -> Result<PathBuf> {
+        let control = self
+            .stats()?
+            .devices
+            .into_iter()
+            .find(|device| device.id == 0)
+            .ok_or_else(|| Error::Corruption("missing native Pool control member".into()))?;
+        if !control.image {
+            return Err(Error::InvalidArgument(raw_device_error));
+        }
+        let mut directory = control.path.canonicalize()?.into_os_string();
+        directory.push(suffix);
+        Ok(PathBuf::from(directory))
+    }
+
+    fn open_journal(
+        &self,
+        directory: &Path,
+        create: bool,
+        direct: bool,
+    ) -> Result<Arc<crate::objects::journal::Journal>> {
+        let journal = crate::objects::journal::Journal::open(
+            directory,
+            create,
+            direct,
+            self.store.clone(),
+            self.metadata.clone(),
+            self.blob.clone(),
+            self.objects.clone(),
+        )?;
+        Ok(Arc::new(journal))
+    }
+
+    fn install_journal(&self, journal: Arc<crate::objects::journal::Journal>) -> Result<()> {
+        self.journal
+            .set(journal)
+            .map_err(|_| Error::Conflict("Native S3 journal already open".into()))
+    }
+
+    pub fn has_object_journal(&self) -> bool {
+        self.journal.get().is_some()
+    }
+
+    /// Prevent further object approvals on this Pool until recovery reopens it.
+    pub fn fence_object_journal(&self) {
+        if let Some(journal) = self.journal.get() {
+            journal.fence();
+        }
+    }
+
+    pub(crate) fn reclaim_journal_segments(
+        &self,
+        maintenance: &volume::Maintenance<'_>,
+        keep: &mut dyn FnMut(volume::Address) -> Result<bool>,
+    ) -> Result<u64> {
+        let object = self
+            .journal
+            .get()
+            .map_or(Ok(0), |journal| journal.reclaim_segments(maintenance, keep))?;
+        let files = self.files_journal.as_ref().map_or(Ok(0), |journal| {
+            journal.shard.reclaim_segments(maintenance, keep)
+        })?;
+        Ok(object + files)
+    }
+
+    pub(crate) fn has_pending_object_journal(&self) -> Result<bool> {
+        self.journal
+            .get()
+            .map_or(Ok(false), |journal| journal.has_pending())
+    }
+
+    pub(crate) fn has_pending_files_journal(&self) -> Result<bool> {
+        self.files_journal
+            .as_ref()
+            .map_or(Ok(false), |journal| journal.shard.has_pending())
+    }
+
+    fn replay_files_journal(&self) -> Result<()> {
+        self.files_journal
+            .as_ref()
+            .map_or(Ok(()), |journal| journal.replay(self))
+    }
+
+    pub fn set_files_journal_waker(&self, wake: impl Fn() + Send + Sync + 'static) -> Result<()> {
+        self.files_journal
+            .as_ref()
+            .ok_or(Error::InvalidArgument("Files journal is not provisioned"))?
+            .set_waker(wake)
+    }
+
+    pub fn files_checkpoint_ready(&self) -> Result<bool> {
+        self.files_journal
+            .as_ref()
+            .map_or(Ok(false), |journal| journal.checkpoint_ready())
+    }
+
+    pub fn files_checkpoint_due(&self) -> Result<bool> {
+        self.files_journal
+            .as_ref()
+            .map_or(Ok(false), |journal| journal.checkpoint_due())
+    }
+
+    pub fn checkpoint_files_journal(&self) -> Result<()> {
+        self.replay_files_journal()
+    }
+
+    pub fn checkpoint_files_journal_with_objects(&self) -> Result<()> {
+        self.files_journal
+            .as_ref()
+            .map_or(Ok(()), |journal| journal.replay_with_objects(self))
+    }
+
+    pub fn set_object_journal_waker(&self, wake: impl Fn() + Send + Sync + 'static) -> Result<()> {
+        self.journal
+            .get()
+            .ok_or(Error::InvalidArgument("Native S3 journal is disabled"))?
+            .set_waker(wake)
+    }
+
+    pub fn checkpoint_object_journal(&self) -> Result<usize> {
+        self.journal
+            .get()
+            .map_or(Ok(0), |journal| journal.checkpoint_step())
+    }
+
+    pub fn checkpoint_object_journal_with_block(
+        &self,
+        block: Option<&crate::block::NativeBlockShard>,
+        dispatch_ns: Option<u64>,
+    ) -> Result<usize> {
+        self.journal.get().map_or(Ok(0), |journal| {
+            journal.checkpoint_step_with_block(block, dispatch_ns)
+        })
+    }
+
+    pub fn object_journal_checkpoint_readiness(&self) -> Result<crate::CheckpointReadiness> {
+        self.journal
+            .get()
+            .map_or(Ok(crate::CheckpointReadiness::Empty), |journal| {
+                journal.checkpoint_readiness()
+            })
+    }
+
     pub fn id(&self) -> [u8; 16] {
         self.store.id()
     }
@@ -130,7 +467,7 @@ impl Pool {
     pub fn objects(&self) -> Arc<Objects> {
         self.objects.clone()
     }
-    /// Ordinary user PUTs up to 64 KiB use one native root by default.
+    /// Ordinary user PUTs up to 1 MiB are eligible for atomic publication by default.
     pub fn user_objects(&self) -> Arc<dyn contracts::ObjectService> {
         self.user_service(crate::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES)
     }
@@ -155,7 +492,12 @@ impl Pool {
                 self.metadata.clone(),
                 self.blob.clone(),
                 threshold,
+                true,
             ))
+        };
+        let service = match self.journal.get() {
+            Some(journal) => journal.clone().service(service, threshold),
+            None => service,
         };
         Arc::new(crate::protocol::UserObjects(service))
     }
@@ -183,7 +525,8 @@ impl Pool {
             inner,
             self.system_metadata.clone(),
             self.blob.clone(),
-            crate::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES,
+            64 * 1024,
+            false,
         ))
     }
     pub fn protocol_records(&self, scope: &str) -> Result<Arc<dyn contracts::StateStore>> {
@@ -215,10 +558,38 @@ impl Pool {
         self.blob.clone()
     }
     pub fn checkpoint(&self) -> Result<u64> {
-        self.store.checkpoint()
+        self.replay_files_journal()?;
+        match self.journal.get() {
+            Some(journal) => journal.barrier(|| self.store.checkpoint()),
+            None => self.store.checkpoint(),
+        }
     }
     pub fn drain(&self, timeout: Duration) -> Result<u64> {
-        self.store.drain(timeout)
+        let started = std::time::Instant::now();
+        if let Some(journal) = &self.files_journal {
+            journal.close_admission(timeout)?;
+        }
+        loop {
+            match self.replay_files_journal() {
+                Ok(()) => break,
+                Err(Error::ResourceExhausted(_)) if started.elapsed() < timeout => {
+                    std::thread::sleep(
+                        timeout
+                            .saturating_sub(started.elapsed())
+                            .min(Duration::from_millis(1)),
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let timeout = timeout.saturating_sub(started.elapsed());
+        match self.journal.get() {
+            Some(journal) => journal.barrier(|| {
+                journal.recycle()?;
+                self.store.drain(timeout)
+            }),
+            None => self.store.drain(timeout),
+        }
     }
     pub fn join_image(&self, path: impl AsRef<Path>, capacity: u64) -> Result<u32> {
         self.store.join_image(path, capacity)
@@ -236,12 +607,50 @@ impl Pool {
         self.store.stats()
     }
 
+    pub fn validate_device_replacement(&self, device: u32) -> Result<()> {
+        if device == 0 && self.files_journal.is_some() {
+            return Err(Error::Conflict(
+                "Files journal sidecar must be relocated with the control member".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Replace a member after the Pool has drained. Path-bound roles still own their devices.
+    pub fn replace_device(
+        &self,
+        device: u32,
+        target: impl AsRef<Path>,
+        image_capacity: Option<u64>,
+        progress: impl FnMut(u64, u64) -> Result<()>,
+    ) -> Result<volume::device::ReplacementStats> {
+        self.validate_device_replacement(device)?;
+        self.store.maintenance(|maintenance| {
+            let _memory = maintenance.reserve_memory(3 * 1024 * 1024)?;
+            maintenance
+                .group()
+                .replace_device(device, target, image_capacity, progress)
+        })
+    }
+
+    /// Read the registration without opening or initializing a Files dataset.
+    pub fn contains_filesystem(&self, dataset: DatasetId) -> Result<bool> {
+        if dataset == crate::SYSTEM_DATASET {
+            return Err(Error::InvalidArgument(
+                "dataset is reserved for protocol state",
+            ));
+        }
+        let key = crate::filesystem::catalogue_key(dataset);
+        crate::filesystem::read_registration(self.store.get(&key)?.as_deref())
+    }
+
     pub fn filesystem(&self, dataset: DatasetId, create: bool) -> Result<Arc<Files>> {
         if dataset == crate::SYSTEM_DATASET {
             return Err(Error::InvalidArgument(
                 "dataset is reserved for protocol state",
             ));
         }
+        self.check_files_move(dataset)?;
         let mut files = self
             .files
             .lock()
@@ -255,11 +664,9 @@ impl Pool {
                 "configured filesystem limit reached".into(),
             ));
         }
-        let mut namespace = b"filesystem/".to_vec();
-        namespace.extend(dataset.0.to_be_bytes());
-        let mut key = b"\x80pool/filesystem/".to_vec();
-        key.extend(dataset.0.to_be_bytes());
-        let exists = self.store.get(&key)?.is_some();
+        let namespace = crate::filesystem::namespace(dataset);
+        let key = crate::filesystem::catalogue_key(dataset);
+        let exists = self.contains_filesystem(dataset)?;
         if !exists && !create {
             return Err(Error::NotFound);
         }
@@ -273,7 +680,7 @@ impl Pool {
                 self.metadata.clone(),
                 self.blob.clone(),
                 |tx| {
-                    tx.with_native(|raw| raw.put(&key, b"v1"))
+                    tx.with_native(|raw| raw.put(&key, crate::filesystem::REGISTRATION))
                         .map_err(filesystem::model::Error::from)
                 },
             )
@@ -281,7 +688,23 @@ impl Pool {
         .map_err(|e| Error::Backend(Box::new(e)))?;
         let filesystem = filesystem
             .with_atomic_writer(Arc::new(crate::filesystem::Blocks(self.blob.clone())))
-            .map_err(|e| Error::Backend(Box::new(e)))?;
+            .map_err(|e| Error::Backend(Box::new(e)))?
+            .with_native_reads(
+                NativeBlob::read_range_at,
+                |blob, snapshot, receipt| {
+                    let head = blob
+                        .store()
+                        .reserve_memory(size_of::<filesystem::model::Attributes>())?;
+                    blob.pinned_body(snapshot, receipt, head, false)
+                },
+                NativeBlob::read_frames_at,
+            );
+        let filesystem = match &self.files_journal {
+            Some(journal) if journal.replay_enabled && journal.dataset() == dataset => {
+                filesystem.with_journal(journal.clone())
+            }
+            _ => filesystem,
+        };
         let filesystem = Arc::new(filesystem);
         files.insert(dataset, Arc::downgrade(&filesystem));
         Ok(filesystem)

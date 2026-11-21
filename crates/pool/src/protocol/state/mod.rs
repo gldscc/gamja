@@ -173,6 +173,19 @@ impl StateStore for Records {
             .map(|row| self.load_row(row))
             .transpose()
     }
+    fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()> {
+        let snapshot = self.store.snapshot()?;
+        visit(&|key| {
+            let Some(row) = snapshot.get(&self.key(key, false)?)? else {
+                return Ok(None);
+            };
+            if Self::root_receipt(&row)?.is_some() {
+                return Err(Error::Corruption("oversized inline protocol record".into()));
+            }
+            self.load_row(row).map(Some)
+        })
+    }
+
     fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
         if bytes.len() > MAX_STATE_BYTES {
             return Err(Error::InvalidArgument(

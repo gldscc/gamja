@@ -2,7 +2,7 @@ import { lifecycleButton } from '../containers/main.mjs';
 import { itemActions } from './actions.mjs';
 import { escapeHtml as e, byteText, icon } from '../../format.mjs';
 import { pageWindow, pagination } from '../../controls/pagination.mjs';
-import { filePath } from '../navigation.mjs';
+import { filePath, pathSegments } from '../navigation.mjs';
 export function shares(items, query = '', page = 1, records = []) {
   const filtered = items.filter((s) =>
     `${s.name} ${s.host}`.toLowerCase().includes(query.toLowerCase()),
@@ -34,19 +34,36 @@ export function directory(page, share, path = '') {
   }</tbody></table></div></section>`;
 }
 export function fileBreadcrumbs(share, path = '') {
-  return `<a href="#/files">File shares</a><span aria-hidden="true">/</span>${path ? `<a href="${e(filePath(share.id))}">${e(share.name)}</a><span aria-hidden="true">/</span><span aria-current="page">${e(path)}</span>` : `<span aria-current="page">${e(share.name)}</span>`}`;
+  const crumbs = pathSegments(path);
+  const root = path ? `<a href="${e(filePath(share.id))}">${e(share.name)}</a>` : `<span aria-current="page">${e(share.name)}</span>`;
+  return ['<a href="#/files">File shares</a>', root, ...crumbs.map(({ path, label }, i) =>
+    i === crumbs.length - 1 ? `<span aria-current="page">${e(label)}</span>` : `<a href="${e(filePath(share.id, path))}">${e(label)}</a>`,
+  )].join('<span aria-hidden="true">/</span>');
 }
 const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
+export function nfsMountCommand(share) {
+  const host =
+    share.host.includes(':') && !share.host.startsWith('[') ? `[${share.host}]` : share.host;
+  return `sudo mkdir -p ${quote(`/mnt/${share.id}`)}\nsudo mount -t nfs -o vers=4.0,proto=tcp,sec=sys,port=${share.port}${share.read_only ? ',ro' : ''} ${quote(`${host}:${share.export_path || '/'}`)} ${quote(`/mnt/${share.id}`)}`;
+}
 export function connection(share) {
   const host =
     share.host.includes(':') && !share.host.startsWith('[') ? `[${share.host}]` : share.host;
-  const mount = `sudo mkdir -p ${quote(`/mnt/${share.id}`)}\nsudo mount -t nfs -o vers=4.0,proto=tcp,sec=sys,port=${share.port}${share.read_only ? ',ro' : ''} ${quote(`${host}:${share.export_path || '/'}`)} ${quote(`/mnt/${share.id}`)}`;
+  const mount = nfsMountCommand(share);
   return `<details class="panel share-connection"><summary>Connect via NFS</summary><div class="panel-body"><div class="key-values"><div><span>Endpoint</span><strong class="mono">${e(host)}:${share.port}</strong></div><div><span>Protocol</span><strong>NFSv4.0 · AUTH_SYS</strong></div></div><div class="mount-heading"><span>Linux</span><button type="button" class="text-button" data-copy-mount>Copy command</button></div><pre id="user-mount-command">${e(mount)}</pre><p class="muted">The host must be allowed by the export. NFS uses POSIX UID/GID permissions.</p></div></details>`;
 }
 
 export function davConnection(share, endpoint, path = '') {
   if (!endpoint) return '';
-  const suffix = path ? path.split('/').map(encodeURIComponent).join('/') + '/' : '';
-  const address = `${endpoint}${encodeURIComponent(share.id)}/${suffix}`;
+  const address = webdavAddress(share, endpoint, path);
   return `<details class="panel share-connection"><summary>Connect via WebDAV</summary><div class="panel-body"><div class="key-values"><div><span>Protocol</span><strong>WebDAV</strong></div><div><span>Authentication</span><strong>OIDC · RBAC</strong></div></div><div class="mount-heading"><span>URL</span><button class="text-button" type="button" data-copy-dav>Copy URL</button></div><pre id="user-dav-url">${e(address)}</pre><button class="button secondary" type="button" data-dav-credentials>Create credentials</button><p class="muted">Create a short-lived credential for native clients. Use <span class="mono">oidc</span> as the username. Bearer OIDC tokens are also accepted.</p></div></details>`;
+}
+
+export function webdavAddress(share, endpoint, path = '') {
+  const suffix = path ? path.split('/').map(encodeURIComponent).join('/') + '/' : '';
+  return `${endpoint}${encodeURIComponent(share.id)}/${suffix}`;
+}
+
+export function webdavConnectCommand(address) {
+  return `curl --user oidc --request PROPFIND --header 'Depth: 0' ${quote(address)}`;
 }

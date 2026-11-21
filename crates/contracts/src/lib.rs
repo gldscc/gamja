@@ -1,11 +1,18 @@
 //! Synchronous local ports; adapters must run blocking implementations off async executors.
 //! Implementations never share DB transactions or filesystem paths across these ports.
 
-use std::io::{Read, Write};
+use std::{
+    io::{Read, Write},
+    sync::Arc,
+};
+pub mod admission;
+pub mod block;
 pub mod containers;
 pub mod frames;
 mod local;
+pub mod puts;
 pub mod registry;
+pub mod routing;
 pub mod shard;
 pub mod state;
 pub mod uploads;
@@ -19,6 +26,7 @@ use model::{
 pub const MAX_DECISION_BATCH: usize = 128;
 
 pub const MAX_OBJECT_BATCH: usize = 128;
+pub const MAX_BUFFERED_PUT_BYTES: usize = 1024 * 1024;
 
 /// Shared embedded operation identity allocator; independent logical namespaces must not collide.
 pub trait OperationAllocator: Send + Sync {
@@ -29,6 +37,10 @@ pub trait OperationAllocator: Send + Sync {
 /// Input and output are streamed on bounded blocking workers by network adapters.
 pub trait ObjectService: Send + Sync {
     fn open_read(&self, _dataset: DatasetId, _key: &str) -> Option<Result<shard::ReadReply>> {
+        None
+    }
+    /// The caller intends to consume the entire selected object without conditions.
+    fn open_whole_read(&self, _dataset: DatasetId, _key: &str) -> Option<Result<shard::ReadReply>> {
         None
     }
     fn shard(&self) -> Option<&dyn shard::ShardService> {
@@ -46,6 +58,16 @@ pub trait ObjectService: Send + Sync {
         None
     }
 
+    /// A backend may reserve preparation before any body bytes are consumed.
+    fn prepare_put(
+        self: Arc<Self>,
+        _dataset: DatasetId,
+        _key: &str,
+        _bytes: usize,
+    ) -> Result<Option<puts::PutPreparation>> {
+        Ok(None)
+    }
+
     fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo>;
     fn put_object(
         &self,
@@ -55,6 +77,33 @@ pub trait ObjectService: Send + Sync {
         condition: ObjectCondition,
         application_metadata: &[u8],
     ) -> Result<ObjectInfo>;
+    /// Publish complete verified bytes already held under the caller's byte budget.
+    fn put_object_bytes(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        mut input: &[u8],
+        condition: ObjectCondition,
+        application_metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        self.put_object(dataset, key, &mut input, condition, application_metadata)
+    }
+    fn put_verified_buffered(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        input: puts::VerifiedBufferedPut,
+        condition: ObjectCondition,
+        application_metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        self.put_object_bytes(
+            dataset,
+            key,
+            input.as_slice(),
+            condition,
+            application_metadata,
+        )
+    }
     fn get_range(
         &self,
         object: &ObjectInfo,
@@ -195,6 +244,10 @@ pub trait MetadataPort {
 pub trait BlobPort {
     fn verified_frames(&self) -> Option<&dyn frames::VerifiedBlobSource> {
         None
+    }
+    /// Can combine adjacent file blocks into one streaming range without a remote request cap.
+    fn supports_coalesced_reads(&self) -> bool {
+        false
     }
     /// Stream without whole-object buffering. Returning a receipt means durable and readable.
     /// Same ID and different content must conflict, including after restarting the service.

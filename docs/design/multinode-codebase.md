@@ -2,7 +2,7 @@
 
 상태: **M1 로컬 owner/read 계약 구현, 나머지 분산 경계 미구현**. [배치·정합성·비용 설계](multinode-architecture.md)가 기준이며 [M1 실제 범위](m1-local-owner.md)를 구분한다. 아래의 나머지 폴더는 구현 시 만드는 위치이고 빈 crate·daemon·설정 스켈레톤은 추가하지 않는다. `offset` 명명 검토와 실제 실행 파일/환경변수 이름 변경도 분리한다.
 
-[내부 구조 검토](internal-architecture-review.md)는 `1876022`의 실제 호출·수명·의존성을 추적한 후속 설계다. 로컬 routing/반환 예산부터 정리하고 capability 전체의 owner 경계·protocol use case·NFS state·결정적 apply를 이식하는 순서와 완료 조건을 추가한다. 아래 목표 wire/schema를 현재 M1의 빌린 ReadRequest/ReadBody와 혼동하지 않는다.
+[내부 구조 검토](internal-architecture-review.md)는 `1876022`의 실제 호출·수명·의존성을 추적한 후속 설계다. 첫 분산 출시의 기능 및 권한 경계는 [S3·NFS 분산](distributed-s3-nfs.md)과 [분산 블록·CSI](distributed-block-csi.md)에 따른다. M1의 실제 API는 빌린 ReadRequest/ReadBody를 사용하는 로컬 계약이다.
 
 ## 1. 의존성과 프로세스
 
@@ -91,6 +91,33 @@ apps/gamja/src/daemon/roles/
 
 `cluster`의 control state machine과 data authority는 같은 consensus engine을 사용할 수 있지만 합의 그룹·로그·권한은 별도다. `node`에 codec·COW·protocol wire를 복제하지 않는다. `contracts`에 TCP 주소·파일 경로·DB transaction을 넣지 않는다. 새로운 crate는 실제 구현 단계에서만 workspace에 추가한다.
 
+### 노드당 고정 예산과 writer 범위
+
+`cluster/map`은 epoch manifest와 페이지 갱신을 관리한다. `cluster/placement`는
+배치 변경 때 failure domain을 반영해 route page를 만든다. `cluster/catalog`는
+warm 요청에 필요한 home·정책 revision을 버전이 있는 읽기 뷰로 공급한다.
+dataset 생성·정책 revocation의 영속화 비용을 각각 집계한다. namespace와
+일반 요청 결과를 control quorum에 기록하지 않는다.
+
+`node/owner`는 shard와 로컬 append domain을 연결하고, `replication/group`은
+그 domain의 term·commit 상태를 소유한다. 동일 노드의 독립 shard가 checkpoint
+cursor나 root publish lock을 하나씩 공유하는 구조는 R0에서 비용을 계측하는
+기준선으로만 둔다. R1에서는 append·apply·checkpoint를 권한 범위별로 분리한다.
+공용 장치의 scheduler는 FIFO 하나로 전체 처리를 막는 대신, 읽기·유효 쓰기·
+recovery/GC의 bounded queue를 유지한다. worker, 열린 파일, cache, route
+page, peer connection과 streaming credit은 프로세스에서 공유하고 예산이 없으면
+대기 또는 backpressure를 반환한다. control quorum, raft group, Pod replica
+수가 늘었다고 worker·TLS 컨텍스트 수를 곱하지 않는다.
+
+블록·S3·NFS는 같은 노드 예산 아래 프로토콜 접수, 실제 장치 제출과 커밋 범위를 구분한다. [공유 자원과 p99 격리](shared-resource-isolation.md)에 최소 시작 몫, 초과분과 백그라운드 정책, 구현 책임 및 검증 조건을 둔다.
+
+`transport/peer`는 동일 peer 연결의 여러 authority frame을 multiplex하고,
+보내는 데이터의 byte credit과 control frame을 관리한다. 대형 backfill stream이
+작은 foreground 메시지를 무기한 대기시키지 않도록 bounded frame과 공정한
+stream scheduling을 검증한다. live connection 자체의 상한·재연결 p99·커널
+버퍼는 계측에 포함한다. heartbeat 묶음은 frame과 연결을 줄이며 각 group의
+term·index 상태는 수신자가 개별 검증한다.
+
 ## 4. 이식 과정에서 반드시 고칠 경계
 
 계약의 논리 입력/출력은 다음 형태로 동결한다. 이는 예정 schema이며 현재 Rust API가 아니다.
@@ -121,7 +148,7 @@ R1의 `ReadEpoch`는 base와 exact delta를 같은 committed index로 보여 줘
 
 NFS state는 단순 `ObjectService`가 아니다. lease·replay·locks·permission과 file mutation을 분리 RPC로 만들지 않는다. filesystem executor와 protocol-state authority를 연결하는 typed command가 필요하다. first-error/seqid/grace/reclaim과 실제 blocking worker 종료를 기존 시험으로 보존한다.
 
-후속 블록스토리지도 `ObjectService`에 억지로 맞추지 않는다. 실제 구현 시 `contracts`의 volume/extent 명령과 `node/execute`의 block executor를 추가하고, 외부 블록 프로토콜 adapter는 그 계약만 호출한다. 논리 Pool 정책·authority routing·replication·stream credit은 공통으로 재사용하며 `pool/volume`에 NFS XDR·블록 wire·CSI 코드를 넣지 않는다. 로컬에는 RPC adapter를 경유시키지 않는다. `Read/Write/Flush/Discard`, attachment generation/fencing, snapshot/clone과 정확한 GC를 함께 설계한 다음 별도 구현 gate를 둔다. M1은 현재 객체 명령/read capability만 구현하며 NFS state 이전이나 블록 API를 구현한 것으로 세지 않는다.
+블록 v1은 `contracts/block`의 volume·extent 명령과 `node/execute/block`의 owner 실행을 사용한다. 워커의 ublk 프런트엔드가 오프셋으로 샤드를 계산하고 원격 owner에 직접 호출한다. 공통 Pool 배치·authority·byte credit과 로컬 Volume 내구성을 재사용한다. Kubernetes CSI와 ublk는 앱 경계에서 조립한다. 블록 데이터 정책은 단일 복사본이며 제어 상태만 합의로 영속화한다. 자세한 책임과 구현 순서는 [분산 블록과 CSI 설계](distributed-block-csi.md)에 있다. 객체·파일 M1의 검증 범위는 기존 읽기·객체 실행 계약이다.
 
 ## 5. 구현 순서와 완료 gate
 
@@ -129,12 +156,12 @@ NFS state는 단순 `ObjectService`가 아니다. lease·replay·locks·permissi
 | --- | --- | --- |
 | M0 | authority/ID·RPC·frame·sync 비용 계약, immutable model/costs | 강한 최신 읽기·dedup·rename·quota의 scope와 숫자가 모순 없음 |
 | M1 | owner executor + local ShardService, fused describe/read, bounded protocol command | embedded의 기존 기능/내구성·C4/16/32 회귀 검증, 불필요 IPC0 |
-| M2 | control map/catalog·join/mTLS·persistent NodeId·role composition | stale epoch·foreign device·unauthorized join 거부, map cache 경계 검증 |
-| M3 | 3-replica R0 storage/transport adapter와 read-index·RequestId 결과 | 단절/old primary/재구성/응답 유실/전체 재부팅에도 ACK 손실·중복 mutation0 |
-| M4 | gateway coarse RPC·직접 TLS·NFS authoritative state·all API 연결 | 실제 RPC/Ready/replication 계측이 모델과 일치, 기존 protocol suite·GC·reopen 통과 |
-| M5 | R1 통합 Pack/log·exact disk delta·checkpoint·명시적 새 형식 | checksum/tail/flush/tear·backlog·log truncation/payload GC 증명, bounded RAM/space |
+| M2 | control map/catalog·join/mTLS·persistent NodeId·role composition | stale epoch·foreign device·unauthorized join 거부, 큰 맵에서 바이트 제한·warm route와 cold miss 검증 |
+| M3 | durable owner·직접 transport·RequestId 결과와 epoch fencing. 3복제 R0는 선택 프로필 | 단절·stale owner·응답 유실·재부팅 뒤 확인 가능한 ACK와 중복 방지. 단일 복사본 손실 동작 확인 |
+| M4 | 단일 bucket의 키 범위 및 단일 export의 inode 분산, 공유 namespace, 블록 CSI | 최소 두 노드가 같은 bucket·export·PVC의 데이터를 처리하고 LIST·rename·fencing·FLUSH 복구 통과 |
+| M5 | R1 authority별 append·게시와 exact disk delta·checkpoint·명시적 새 형식 | 서로 다른 shard의 공용 writer 제거, checksum/tail/flush/tear·backlog·log truncation/payload GC 증명, bounded RAM/space |
 | M6 | learner snapshot/backfill→membership commit→ready, drain/leader transfer | 복구 중 SLO/IO budget·snapshot roots·last-ref 회수·CSI/fencing 실증 |
-| M7 | 한 dataset 내부 namespace/data 분할 | exact global dedup·remote refs/GC·ordered LIST·cross-shard atomicity와 추가 비용을 구현한 뒤에만 활성화 |
+| M7 | 한 inode 본문의 다중 노드 분산, 전역 dedup 및 remote refs/GC | 대형 단일 파일과 단계별 3→6→12 확장 gate 통과 |
 
 M3의 R0는 correct baseline이지 고효율 제품 완료가 아니다. 별도 WAL에 bulk를 쓰고 현재 Pack/COW에 다시 쓰는 증폭을 기록한다. M5에서 줄이기 전 R0의 낮은 위험을 이유로 비용 증가를 숨기지 않는다. consensus 알고리즘 자체는 직접 개발하지 않고 검증된 구현의 protocol/storage adapter를 선택·검증한다.
 
@@ -147,5 +174,25 @@ M5는 기존 volume journal 연구와 통합하되 shared Manifest의 Blob featu
 replica3/quorum2는1-node 장애 모델에서 유도한다. topology·batch·timer 숫자는 기존 한도와 measured broadcast/fsync·memory/space 모델로 결정한다. Raft timer를 임의의 매우 작은 값으로 잡아 failover만 빠르게 보이지 않게 한다. frame64KiB×2·engine32MiB/cache2MiB 등 기존 프로필은 동일하게 유지한 실측 기준이다. 새 peer/role buffer를 예산 밖에 덧붙이지 않는다.
 
 3-node Compose부터 정상/지연/단절/재기동과 all-protocol 부하를 검증하고 Helm으로 옮긴다. metrics에는 RequestId·authority/map/term/index, critical RTT와 background 통지, logical/store/virtual-device/physical IO를 구분한다. macro throughput·all-attempt p99, syscall/sync/byte counts, RSS/VmHWM 및 kernel/cache/TLS를 함께 보존한다. 실험 후 소유 container/network/volume/VM·credential·임시 빌드 자원을 정리한다.
+
+### 배포 계약
+
+- **Embedded**는 지금처럼 한 이미지와 한 프로세스로 시작한다. 설정을
+  주입하는 Compose와 Helm의 단일 인스턴스는 control quorum이나 별도
+  스토리지 에이전트 없이 로컬 owner를 연결한다.
+- **Distributed**도 같은 이미지다. 배치에서 control·storage·gateway 역할을
+  조합하며 독립 확장이 필요할 때 같은 이미지를 역할별로 실행한다. Compose는
+  로컬 다중 노드 검증에 쓰고, Helm은 고정 PVC와 stable identity를 가진
+  storage, failure domain을 분리한 control voter, 독립적으로 확장하는
+  무상태 gateway를 렌더링한다. readiness는 프로세스 시작과 shard serving
+  readiness를 구분한다.
+- node 증설의 입력은 seed 주소, join 자격, 영속 저장소, advertised address와
+  failure domain이다. 해당 노드가 learner로 따라잡은 shard만 활성화한다.
+  drain은 신규 요청을 닫고 leader·replica를 넘긴 뒤 남은 쓰기·읽기 pin을
+  확인한다. PVC 삭제·기존 장치 포맷은 별도의 명시적 작업이다.
+- 일반 설정은 `GAMJA_CONFIG__` 계층으로 주입한다. peer 인증 키와 join 자격은
+  Compose/Helm에서 읽기 전용 파일로 연결한다. idle/loaded 프로세스 RSS와
+  kernel/TLS 포함 서버 cgroup 전체를 각각 계측한다. 차트 템플릿은 대응하는
+  role·join·drain 구현이 검증된 단계에서만 배포 가능 상태로 올린다.
 
 현재 문서 변경으로 실행된 새 daemon·생성된 배포 리소스·변경된 저장 형식은 없다. 멀티노드 성능·30MB RSS·원자적 최신 읽기·장애복구는 위 gate를 통과하기 전에는 달성했다고 표시하지 않는다.

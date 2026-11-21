@@ -1,7 +1,7 @@
 use super::{Inner, Permit, Value};
 use crate::{
     Address, Error, Result,
-    budget::Lease,
+    budget::{Lease, WriteCost},
     device::{FaultInjection, Group},
     tree::Tree,
 };
@@ -31,6 +31,10 @@ pub struct Transaction<'a> {
     _permit: Permit,
 }
 impl Transaction<'_> {
+    pub fn belongs_to(&self, store: &crate::Store) -> bool {
+        std::ptr::eq(self.inner, store.inner.as_ref())
+    }
+
     pub fn id(&self) -> [u8; 16] {
         self.inner.id
     }
@@ -50,16 +54,20 @@ impl Transaction<'_> {
                 "raw transaction is already failed".to_owned(),
             ));
         }
-        if self.operations >= self.inner.budget.limits().max_write_operations
-            || self
-                .logical_bytes
-                .checked_add(bytes)
-                .is_none_or(|bytes| bytes > self.inner.budget.limits().max_write_bytes)
+        let limit = self.limits().write_limit();
+        let used = self.write_cost();
+        let remaining = WriteCost {
+            operations: limit.operations - used.operations,
+            bytes: limit.bytes - used.bytes,
+        };
+        if let Err(error) = (WriteCost {
+            operations: 1,
+            bytes,
+        })
+        .check(remaining)
         {
             self.failed = true;
-            return Err(Error::ResourceExhausted(
-                "raw write batch exceeds operation/byte limits".to_owned(),
-            ));
+            return Err(error);
         }
         self.operations += 1;
         self.logical_bytes += bytes;
@@ -79,6 +87,12 @@ impl Transaction<'_> {
     }
     pub fn operations(&self) -> usize {
         self.operations
+    }
+    pub fn write_cost(&self) -> WriteCost {
+        WriteCost {
+            operations: self.operations,
+            bytes: self.logical_bytes,
+        }
     }
     pub fn appended_bytes(&self) -> usize {
         self.appended_bytes

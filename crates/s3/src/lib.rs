@@ -7,5 +7,5 @@ pub mod object;
 pub mod server;
 
 pub use authentication::policy::Policy;
-pub use authentication::provider::{CredentialProvider, SigningCredential};
+pub use authentication::provider::{CredentialProvider, RequestCredential, SigningCredential};
 pub use server::{Config, Credential, Gateway, MemoryReserve, PersistentState};

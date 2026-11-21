@@ -1,0 +1,56 @@
+{
+  "fixtures": {
+    "mixed": {
+      "label": "task=gamja-mixed-nativepipe-mixed",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    "preinit": {
+      "label": "task=gamja-mixed-nativepipe-init",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    "solo": {
+      "label": "task=gamja-mixed-nativepipe-solo",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    "coverage": {
+      "label": "task=gamja-mixed-nativepipe-coverage",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    }
+  },
+  "removed_exact_test_images": [
+    "gamja:native-pipeline-final",
+    "gamja:native-pipeline",
+    "gamja:native-pipe-buildbase",
+    "1eb559d59df8",
+    "b41c8e32f8d5",
+    "3bb68d2b8ee8",
+    "b74c4bb26646",
+    "de768e0aaccc",
+    "343c86924c0c",
+    "e858f5bc317f",
+    "5ba206112abc",
+    "4f67196795ac",
+    "e2e18809b1b7",
+    "552091e1ca09",
+    "4df2f513cb5f",
+    "6cdd14264cf4",
+    "c894afe024e2",
+    "0f5274b36ea7",
+    "3aba20a2a649",
+    "f5d63fca0943"
+  ],
+  "preexisting_images_preserved": 14,
+  "guest_free_block_trim": "/var/lib/docker: 24 GiB (25789005824 bytes) trimmed",
+  "client_vm_deleted": true,
+  "server_vm_restored_to_stopped": true,
+  "profiles": "PROFILE           STATUS     ARCH       CPUS    MEMORY    DISK      RUNTIME    ADDRESS\nchannel-events    Running    aarch64    2       2GiB      10GiB     docker     \ngamja             Stopped    aarch64    4       6GiB      200GiB    docker     \nowlet             Stopped    aarch64    4       6GiB      80GiB     docker",
+  "temporary_workspace_verified_removed_after_report": true
+}

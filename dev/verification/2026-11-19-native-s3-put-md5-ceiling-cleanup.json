@@ -1,0 +1,76 @@
+{
+  "containers": [],
+  "volumes": [
+    "gamja-minio-compare-gamjapathbase-log",
+    "gamja-minio-compare-gamjapathbase-log-second",
+    "gamja-minio-compare-gamjapathbase-random",
+    "gamja-minio-compare-gamjapathbase-random-second",
+    "gamja-minio-compare-gamjapathbasetrace-log",
+    "gamja-minio-compare-gamjapathbasetrace-log-crash",
+    "gamja-minio-compare-gamjapathbasetrace-random",
+    "gamja-minio-compare-gamjapathbasetrace-random-crash",
+    "gamja-minio-compare-gamjapathmd5-log",
+    "gamja-minio-compare-gamjapathmd5-log-second",
+    "gamja-minio-compare-gamjapathmd5-random",
+    "gamja-minio-compare-gamjapathmd5-random-second",
+    "gamja-minio-compare-gamjapathmd5trace-log",
+    "gamja-minio-compare-gamjapathmd5trace-random",
+    "gamja-minio-compare-gamjareplay-path",
+    "gamja-minio-compare-miniocompressedpath-log",
+    "gamja-minio-compare-miniocompressedpath-log-second",
+    "gamja-minio-compare-miniopath-random",
+    "gamja-minio-compare-miniopath-random-second"
+  ],
+  "images": [
+    "gamja:s3-put-path-base",
+    "gamja:s3-put-path-md5",
+    "gamja:minio-ce-compare"
+  ],
+  "protected_image": "sha256:40abeb951c69f6a25a5f2f1bd97c19fbaea61dfc7aa1b5ac0a6a635a5dd4ef45",
+  "cache_remaining": [],
+  "cache_removed": [
+    "07sf369el5djxuqdbyka33psa",
+    "0hshbxwk5uu0kexsrmqd8h0f6",
+    "1be2hpi1ijfqcvsa8timl9ojs",
+    "4myiyx27slvpk72wnrh9j279u",
+    "6gkxxl330mjt6wty1u2srdqc7",
+    "76go8mif640kp03zos0wzm6ak",
+    "7nixgs6sidz2qkstfezmh07ib",
+    "evc9in1v0dopipfg78likhvpd",
+    "i4lfhsmzajlt8cx5acm4pnabi",
+    "i74feswm54kni7qeicg04cu5l",
+    "ic49ls4q1zo6oxtqiu4w7aef0",
+    "j0rf84iwi1i4my6vfnysq8xnj",
+    "ln3odssuc8b5hqgq0zmt6nxbl",
+    "m54bs3bw91t2m0qjbj7ukfbuh",
+    "m8x3jc9yi52ervfsjmpkalqy6",
+    "oxssqmrq496yhv7ek7nobeiqs",
+    "pfnvkpnvkmntqkjzpbhn316e2",
+    "pwneoh410fdqgit18fs2ged02",
+    "t01assqp49zojdhqpbkj2vl4t",
+    "w9y4j4tsmyy4hg79mvzoq9axh"
+  ],
+  "profiles": [
+    [
+      "channel-events",
+      "Running"
+    ],
+    [
+      "gamja",
+      "Stopped"
+    ],
+    [
+      "owlet",
+      "Stopped"
+    ]
+  ],
+  "context": "default",
+  "temporary_client_removed": true,
+  "fixtures_removed": true,
+  "server_fixture_secret_removed": true,
+  "completed_utc": "2026-11-19T14:48:49.145765+00:00",
+  "source_snapshots_removed": [
+    "put-path-base",
+    "put-path-md5"
+  ]
+}

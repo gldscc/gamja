@@ -1,0 +1,3388 @@
+{
+  "previous_fixture": "2026-11-21-linux-s3-hybrid-direct-abba.json",
+  "frozen_git_head": "b8035616ceabbf3faf22777d94bb210eef8f3f12",
+  "topology": {
+    "independent_linux_guests_on_one_Mac": 3,
+    "gateway_owner_load_vcpus": [
+      4,
+      2,
+      3
+    ],
+    "fixed_cgroup_memory_per_server_bytes": 268435456,
+    "fixed_store_memory_per_server_bytes": 33554432,
+    "fixed_active_public_S3": 4,
+    "sigv4_public_HTTP": true,
+    "internal_peer_mTLS": true,
+    "owner_ranges": {
+      "dataset": 2,
+      "left": [
+        "",
+        "m"
+      ],
+      "right": [
+        "m",
+        null
+      ],
+      "epoch": 1
+    },
+    "route_all_data_to_same_right_owner": true,
+    "ordinary_COW": true,
+    "operation_bytes": 1048576,
+    "signed_endpoint_STS_credentials_minted_separately": true
+  },
+  "scripts_sha256": {
+    "remote.py": "c7aa205f9057af7d4a0b57bb2c888ffef0a1e2284db5c143771aca36d69815a6",
+    "hybrid_worker.py": "d1f1482b8904a72b95b48ed9def65581a0eb61912d1e47267ccfb66a8e8ed559",
+    "tls.py": "0d2683602d4c490b44c1c53e6ff2b26203967c9086cbdfae5ad5c35f8dfde1fe",
+    "measure.zsh": "926b4041a9ea2761eade0ca2e69a89766d73c5bf44e0b9e6566876d5e4967259"
+  },
+  "archived_fixture_source": {
+    "remote.py": [
+      "\"\"\"Disposable two-node S3 owner fixture using the existing signed load driver.\"\"\"",
+      "import json",
+      "import os",
+      "from pathlib import Path",
+      "import secrets",
+      "import subprocess",
+      "import sys",
+      "import time",
+      "",
+      "sys.path.insert(0, str(Path.cwd() / \"deploy/benchmarks/mixed\"))",
+      "import lab",
+      "import stalls",
+      "from lab import DATA, OBSERVE, PORTS, SOCKET, aggregate_sampling, command, write_json",
+      "",
+      "BUILD = Path(__file__).resolve().parent",
+      "OWNER_CONTEXT = \"colima-gamja-s3-fault-owner\"",
+      "OWNER_PROFILE = \"gamja-s3-fault-owner\"",
+      "OWNER_IMAGES = {a: f\"gamja:s3-fault-{a.lower()}-20261121\" for a in \"AB\"}",
+      "DIAGNOSTIC_IMAGE = \"gamja:s3-fault-observe-20261121\"",
+      "OWNER_PORT = 19491",
+      "MEM = 32 * 1024**2",
+      "",
+      "",
+      "class RemoteLab(lab.Lab):",
+      "    def __init__(self, args):",
+      "        super().__init__(args)",
+      "        self.owner_ip = os.environ[\"GAMJA_TEST_REMOTE_OWNER_IP\"]",
+      "        assert len({self.guest_address,self.client_address,self.owner_ip})==3",
+      "        self.remote = self.tag+\"-remote\"",
+      "        self.remote_secret = \"/var/tmp/\"+self.tag+\"-owner-secret\"",
+      "        self.remote_created = False",
+      "        self.remote_oidc = self.tag + \"-owner-oidc\"",
+      "        self.workload = os.environ[\"GAMJA_TEST_HYBRID_WORKLOAD\"]",
+      "        assert self.workload in (\"get\", \"put\")",
+      "        self.failure_probe = os.environ.get(\"GAMJA_TEST_HYBRID_FAILURE_PROBE\")",
+      "        self.failure_prefixes = tuple(os.environ.get(\"GAMJA_TEST_HYBRID_PROBE_PREFIXES\", \"\").split(\",\"))",
+      "        self.diagnostics = self.workload == \"get\" and self.failure_probe is not None",
+      "        self.load_mode = \"forced_gateway\" if self.workload == \"get\" else \"owner_direct\"",
+      "        self.owner_images = {\"B\":DIAGNOSTIC_IMAGE} if self.workload == \"get\" else OWNER_IMAGES",
+      "        self.gateway_image = self.owner_images[\"B\"]",
+      "        self.owner_credentials = self.directory / \"owner.credentials.private.json\"",
+      "        self.owner_cfg = self.directory / \"owner.client.json\"",
+      "",
+      "    def remote_docker(self, *args, **kw):",
+      "        return command((\"docker\", \"--context\", OWNER_CONTEXT, *args), **kw).stdout.strip()",
+      "",
+      "    def remote_guest(self, *args, **kw):",
+      "        return command((\"colima\", \"--profile\", OWNER_PROFILE, \"ssh\", \"--\", *args), **kw).stdout.strip()",
+      "",
+      "    def fixture(self):",
+      "        super().fixture()",
+      "        if (self.remote_docker(\"ps\",\"-aq\",\"--filter\",f\"name=^/{self.remote}$\")",
+      "                or self.remote_docker(\"ps\",\"-aq\",\"--filter\",f\"label={self.label}\")",
+      "                or self.remote_docker(\"volume\",\"ls\",\"-q\",\"--filter\",f\"label={self.label}\")):",
+      "            raise RuntimeError(\"remote fixture names are in use\")",
+      "        self.remote_guest(\"sudo\",\"mkdir\",\"--mode=0711\",self.remote_secret)",
+      "        self.remote_created = True",
+      "        for role,execute,location in ((\"owner\",self.remote_guest,self.remote_secret),",
+      "                                      (\"gateway\",self.guest,self.secret)):",
+      "            for cert in (\"ca.pem\",\"cert.pem\",\"key.pem\"):",
+      "                execute(\"sudo\",\"install\",\"-o\",10001,\"-g\",10001,\"-m\",\"0400\",",
+      "                        BUILD/\"tls-material\"/role/cert,location+\"/\"+cert)",
+      "        token = self.directory / \"second.token\"",
+      "        with os.fdopen(os.open(token, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), \"w\") as f:",
+      "            f.write(secrets.token_urlsafe(36) + \"\\n\")",
+      "        try:",
+      "            for execute, prefix in ((self.guest, self.secret), (self.remote_guest, self.remote_secret)):",
+      "                for src, name in ((self.token, \"left.token\"), (token, \"right.token\")):",
+      "                    execute(\"sudo\", \"install\", \"-o\", 10001, \"-g\", 10001, \"-m\", \"0400\", src, prefix + \"/\" + name)",
+      "        finally:",
+      "            token.unlink()",
+      "        self.remote_docker(\"run\", \"-d\", \"--name\", self.remote_oidc, \"--label\", self.label, \"--network\", \"host\",",
+      "                           \"--read-only\", \"--cap-drop\", \"ALL\", \"--pids-limit\", 16, \"--memory\", \"48m\",",
+      "                           \"--env\", \"PYTHONDONTWRITEBYTECODE=1\", \"--mount\",",
+      "                           f\"type=bind,source={self.oidc_fixture}/public,target=/fixtures,readonly\",",
+      "                           self.args.oidc_image, \"python\", \"/fixtures/oidc_fixture.py\", \"--directory\", \"/fixtures\")",
+      "        self.owner_image_ids = {a:self.remote_docker(\"image\", \"inspect\", image, \"--format\", \"{{.Id}}\")",
+      "                                for a,image in self.owner_images.items()}",
+      "        self.gateway_image_id = self.docker(\"image\", \"inspect\", self.gateway_image, \"--format\", \"{{.Id}}\")",
+      "        assert self.owner_image_ids[\"B\"] == self.gateway_image_id",
+      "        if self.workload == \"put\":",
+      "            assert self.owner_image_ids[\"A\"] != self.owner_image_ids[\"B\"]",
+      "        owner_config = json.loads(self.config.read_text())",
+      "        owner_config.update(s3_url=f\"http://{self.owner_ip}:{PORTS['s3']}\",",
+      "                            s3_credentials_file=str(self.owner_credentials))",
+      "        write_json(self.owner_cfg, owner_config)",
+      "        boot=[]",
+      "        for execute in (self.guest,self.remote_guest,lambda *args:self.guest(*args,client=True)):",
+      "            boot.append(execute(\"cat\",\"/proc/sys/kernel/random/boot_id\"))",
+      "        assert len(set(boot))==3",
+      "        self.three_guest_boot_ids=boot",
+      "",
+      "    def configs(self, trial):",
+      "        base = f\"\"\"devices = [\"{DATA}/pool.img\"]",
+      "control_socket = \"{SOCKET}\"",
+      "max_blocking_workers = 4",
+      "drain_timeout_seconds = 60",
+      "[limits]",
+      "memory_bytes = {MEM}",
+      "cache_bytes = 2097152",
+      "max_read_views = 16",
+      "max_write_waiters = 16",
+      "max_write_operations = 512",
+      "max_write_bytes = 4194304",
+      "max_result_bytes = 16777216",
+      "max_transfer_bytes = 1048576",
+      "[storage]",
+      "journaled_puts = false",
+      "coordinated_io = true",
+      "[auth]",
+      "bind = \"127.0.0.1:{PORTS['auth']}\"",
+      "public_origin = \"http://127.0.0.1:{PORTS['auth']}\"",
+      "allow_insecure_loopback = true",
+      "mapping_files = [\"/test-fixtures/mapping.json\"]",
+      "[auth.oidc]",
+      "issuer = \"http://127.0.0.1:{PORTS['oidc']}\"",
+      "client_id = \"gamja-compose-e2e\"",
+      "allowed_algorithms = [\"EdDSA\"]",
+      "[health]",
+      "bind = \"127.0.0.1:{PORTS['health']}\"",
+      "[console]",
+      "enabled = false",
+      "[object_routing]",
+      "epoch = 1",
+      "\"\"\"",
+      "        tls = \"\"\"ca_file = \"/test-secrets/ca.pem\"",
+      "certificate_file = \"/test-secrets/cert.pem\"",
+      "key_file = \"/test-secrets/key.pem\"",
+      "\"\"\"",
+      "        owner_path = trial / \"owner.toml\"",
+      "        roles = (\"left\", \"right\")",
+      "        scopes = {\"left\": \"\", \"right\": \"m\"}",
+      "        addresses = dict(left=self.guest_address, right=self.owner_ip)",
+      "        for role, config in ((\"left\", self.container_config), (\"right\", owner_path)):",
+      "            addr = addresses[role]",
+      "            end = 'end = \"m\"' if role == \"left\" else \"\"",
+      "            value = base + f\"\"\"",
+      "[object_routing.owner]",
+      "bind = \"{addr}:{OWNER_PORT}\"",
+      "token_file = \"/test-secrets/{role}.token\"",
+      "dataset = 2",
+      "start = \"{scopes[role]}\"",
+      "{end}",
+      "max_stream_bytes = 1048576",
+      "[object_routing.owner.tls]",
+      "{tls}",
+      "[[object_routing.datasets]]",
+      "dataset = 2",
+      "\"\"\"",
+      "            for shard, peer in enumerate(roles):",
+      "                value += f'''",
+      "[[object_routing.datasets.ranges]]",
+      "start = \"{scopes[peer]}\"",
+      "shard = {shard}",
+      "'''",
+      "                if peer != role:",
+      "                    value += f'''address = \"{addresses[peer]}:{OWNER_PORT}\"",
+      "owner_epoch = 1",
+      "token_file = \"/test-secrets/{peer}.token\"",
+      "[object_routing.datasets.ranges.tls]",
+      "{tls}",
+      "'''",
+      "            value += f'''",
+      "[s3]",
+      "bind = \"{addr}:{PORTS['s3']}\"",
+      "buckets = {{ objects = 2 }}",
+      "work_directory = \"{DATA}/spool\"",
+      "remote_whole_reads = true",
+      "max_connections = 16",
+      "max_active_requests = 4",
+      "storage_workers = 2",
+      "read_workers = 2",
+      "request_timeout_seconds = 15",
+      "stream_buffer_bytes = 65536",
+      "stream_buffer_count = 2",
+      "'''",
+      "            config.write_text(value)",
+      "        return owner_path",
+      "",
+      "    def init_pool(self, execute, guest, image, volume):",
+      "        execute(\"volume\",\"create\",\"--label\",self.label,volume)",
+      "        root=execute(\"volume\",\"inspect\",volume,\"--format\",\"{{.Mountpoint}}\")",
+      "        guest(\"sudo\",\"chown\",\"10001:10001\",root)",
+      "        guest(\"sudo\",\"install\",\"-d\",\"-o\",10001,\"-g\",10001,root+\"/spool\")",
+      "        execute(\"run\",\"--rm\",\"--network\",\"none\",\"--label\",self.label,\"-v\",f\"{volume}:{DATA}\",",
+      "                image,\"native\",\"create-image\",f\"{DATA}/pool.img\",16<<30)",
+      "",
+      "    def serve(self, execute, image, name, volume, config, secret, cpus, traced=False):",
+      "        extras=(\"-e\",\"GAMJA_IO_REQUEST_TRACE=1\") if traced else ()",
+      "        if self.diagnostics and not traced:",
+      "            extras += (\"-e\", self.failure_probe)",
+      "        extras += (\"--mount\", f\"type=bind,source={self.oidc_fixture}/public,target=/test-fixtures,readonly\")",
+      "        execute(\"run\",\"-d\",\"--name\",name,\"--label\",self.label,\"--network\",\"host\",",
+      "                \"--cpus\",cpus,\"--memory\",\"256m\",\"--memory-swap\",\"256m\",\"--pids-limit\",64,",
+      "                \"--read-only\",\"--cap-drop\",\"ALL\",\"--security-opt\",\"no-new-privileges:true\",",
+      "                \"-v\",f\"{volume}:{DATA}\",*extras,",
+      "                \"--mount\",f\"type=bind,source={config},target=/etc/gamja/mixed.toml,readonly\",",
+      "                \"--mount\",f\"type=bind,source={secret},target=/test-secrets,readonly\",",
+      "                \"--tmpfs\",\"/run/gamja:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700\",",
+      "                \"--tmpfs\",\"/tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700\",",
+      "                image,\"native\",\"serve\",\"/etc/gamja/mixed.toml\")",
+      "        deadline=time.monotonic()+30",
+      "        while time.monotonic()<deadline:",
+      "            if execute(\"inspect\",\"--format\",\"{{.State.Running}}\",name)!=\"true\":",
+      "                raise RuntimeError(f\"{name} stopped: {execute('logs',name)}\")",
+      "            url=f\"http://127.0.0.1:{PORTS['health']}/readyz\"",
+      "            try:",
+      "                execute(\"exec\",name,\"gamja\",\"native\",\"probe\",url)",
+      "                return",
+      "            except RuntimeError:",
+      "                time.sleep(.2)",
+      "        raise TimeoutError(f\"{name} failed readiness\")",
+      "",
+      "    def ready_control(self, execute, name):",
+      "        return json.loads(execute(\"exec\",name,\"gamja\",\"native\",\"control\",SOCKET,\"status\"))",
+      "",
+      "    def remote_sample(self, trial, idle=False):",
+      "        pid=int(self.remote_docker(\"inspect\",\"--format\",\"{{.State.Pid}}\",self.remote))",
+      "        return (\"colima\",\"--profile\",OWNER_PROFILE,\"ssh\",\"--\",\"sudo\",\"python3\",str(OBSERVE),",
+      "                \"--pid\",str(pid),\"--interval\",\".1\",\"--duration\",",
+      "                \"1.5\" if idle else str(self.args.seconds+12),",
+      "                \"--stop-file\",str(trial/\"stop-owner-observer\"))",
+      "",
+      "    def driver_args(self, mode, role, *args):",
+      "        if mode == \"cell\" and role == \"files\":",
+      "            return self.worker_args(mode, \"--role\", role, *args)",
+      "        return super().driver_args(mode, role, *args)",
+      "",
+      "    def worker_args(self, mode, *args):",
+      "        return self.guest_args(\"env\", \"PYTHONDONTWRITEBYTECODE=1\", \"python3\", BUILD/\"hybrid_worker.py\",",
+      "                               mode, \"--config\", self.config, *args, client=True)",
+      "",
+      "    def sampling_clocks(self):",
+      "        script = Path.cwd() / \"deploy/benchmarks/mixed/stalls.py\"",
+      "        roles = {\"gateway\": self.guest_args(\"python3\", script, \"clock\"),",
+      "                 \"load\": self.guest_args(\"python3\", script, \"clock\", client=True),",
+      "                 \"owner\": (\"colima\", \"--profile\", OWNER_PROFILE, \"ssh\", \"--\",",
+      "                           \"python3\", script, \"clock\")}",
+      "        return {role: stalls.measure_clock(command) for role,command in roles.items()}",
+      "",
+      "    def frames(self):",
+      "        return json.loads(self.remote_docker(\"exec\", self.remote, \"gamja\", \"native\", \"control\", SOCKET,",
+      "                                            \"frame-reads\"))[\"frame_reads\"]",
+      "",
+      "    def signed_credentials(self, direct):",
+      "        shared = (\"env\", \"PYTHONDONTWRITEBYTECODE=1\", \"python3\", lab.DRIVER, \"credentials\")",
+      "        self.remote_guest(*shared, \"--config\", self.owner_cfg, \"--oidc-fixture\", self.oidc_fixture)",
+      "        # Gateway credentials are always minted by its own auth/STS in both arms.",
+      "        config = json.loads(self.config.read_text())",
+      "        left_cfg = self.directory / \"left.client.json\"",
+      "        value = dict(config, s3_url=f\"http://{self.guest_address}:{PORTS['s3']}\",",
+      "                     s3_credentials_file=str(self.credentials))",
+      "        write_json(left_cfg, value)",
+      "        self.guest(*shared, \"--config\", left_cfg, \"--oidc-fixture\", self.oidc_fixture)",
+      "        direct_config = json.loads(self.owner_cfg.read_text())",
+      "        active = direct_config if direct else value",
+      "        write_json(self.config, dict(active, seed_s3_url=direct_config[\"s3_url\"],",
+      "                                    seed_s3_credentials_file=direct_config[\"s3_credentials_file\"]))",
+      "",
+      "    def request_counts(self):",
+      "        result = {}",
+      "        for execute,name in ((self.docker,self.server),(self.remote_docker,self.remote)):",
+      "            log = command((\"docker\", \"--context\",",
+      "                           OWNER_CONTEXT if name == self.remote else self.args.context, \"logs\", name),",
+      "                          timeout=80)",
+      "            scoped = (line for line in (log.stdout+\"\\n\"+log.stderr).splitlines()",
+      "                      if line.startswith(\"io_request \") and \"class=s3 \" in line)",
+      "            counts = {}",
+      "            for row in scoped:",
+      "                parsed = dict(part.split(\"=\", 1) for part in row.split()[1:])",
+      "                op = parsed[\"op\"]",
+      "                counts[op] = counts.get(op, 0)+1",
+      "            result[\"owner\" if name == self.remote else \"gateway\"] = counts",
+      "        return result",
+      "",
+      "    def trial(self, number, variant, coordinated):",
+      "        assert coordinated",
+      "        trial = self.directory / f\"{number}-{variant}\"",
+      "        trial.mkdir()",
+      "        self.gateway_volume = self.tag + f\"-gw-{number}\"",
+      "        self.owner_volume = self.tag + f\"-owner-{number}\"",
+      "        config = self.configs(trial)",
+      "        direct = self.workload == \"put\"",
+      "        selected = self.owner_images[variant]",
+      "        self.init_pool(self.remote_docker, self.remote_guest, selected, self.owner_volume)",
+      "        self.init_pool(self.docker, self.guest, self.gateway_image, self.gateway_volume)",
+      "",
+      "        def start(trace=False):",
+      "            self.serve(self.remote_docker, selected, self.remote, self.owner_volume, config,",
+      "                       self.remote_secret, 2, trace)",
+      "            self.serve(self.docker, self.gateway_image, self.server, self.gateway_volume, self.container_config,",
+      "                       self.secret, 4, trace)",
+      "            self.signed_credentials(direct)",
+      "",
+      "        start()",
+      "        status = [self.ready_control(self.docker, self.server), self.ready_control(self.remote_docker, self.remote)]",
+      "        groups = [s[\"group\"] for s in status]",
+      "        assert all(s[\"ok\"] for s in status) and groups[0]!=groups[1]",
+      "        for fn, name, owner in ((self.observe_args,\"gateway-idle\",False),(self.remote_sample,\"owner-idle\",True)):",
+      "            with (trial/(name+\".jsonl\")).open(\"w\") as out:",
+      "                args=fn(trial, True) if owner else fn(trial, 1.5)",
+      "                subprocess.run([str(arg) for arg in args], stdout=out, stderr=subprocess.STDOUT,",
+      "                               check=True, timeout=9)",
+      "        clocks_before = self.sampling_clocks() if self.diagnostics else None",
+      "        frame_before = self.frames()",
+      "        cell_name = f\"s3-{self.workload}s\"",
+      "        protocol = (\"s3-get\",) if self.workload == \"get\" else (\"s3\",)",
+      "        with (trial/\"owner-loaded.jsonl\").open(\"w\") as out:",
+      "            child = subprocess.Popen(self.remote_sample(trial), stdout=out, stderr=subprocess.STDOUT)",
+      "            try:",
+      "                cell = self.cell(trial, cell_name, protocol)",
+      "            finally:",
+      "                (trial/\"stop-owner-observer\").touch()",
+      "                if child.wait(timeout=10):",
+      "                    raise RuntimeError(\"owner process observer stopped with an error\")",
+      "        if self.diagnostics:",
+      "            clocks_after = self.sampling_clocks()",
+      "            client_failures = []",
+      "            with (trial/cell_name/\"files.jsonl\").open() as raw:",
+      "                for line in raw:",
+      "                    row = json.loads(line)",
+      "                    if row[\"result\"] != \"ok\":",
+      "                        client_failures.append({k:row[k] for k in (\"kind\", \"result\", \"detail\", \"ns\", \"now_ns\",",
+      "                            \"worker\", \"sequence\", \"status\", \"received_bytes\", \"advertised_bytes\", \"short_body_matches_prefix\") if k in row})",
+      "            log_rows = {}",
+      "            for role,name,context in ((\"gateway\",self.server,self.args.context),(\"owner\",self.remote,OWNER_CONTEXT)):",
+      "                q = command((\"docker\",\"--context\",context,\"logs\",\"--timestamps\",name),timeout=50)",
+      "                log_rows[role] = []",
+      "                for line in (q.stdout+\"\\n\"+q.stderr).splitlines():",
+      "                    stamp,blank,body = line.partition(\" \")",
+      "                    if blank and any(body.startswith(prefix + \" \") for prefix in self.failure_prefixes if prefix):",
+      "                        log_rows[role].append({\"guest_wall_time\":stamp,\"probe\":body})",
+      "            failure_evidence = dict(client_failures=client_failures,server_probe_rows=log_rows,",
+      "                                    diagnostic_enabled=self.failure_probe,",
+      "                                    guest_clock_offset_bounds_before_after=[clocks_before,clocks_after],",
+      "                                    wall_envelopes_from_controller_ns={role:stalls.clock_envelope(clocks_before[role],clocks_after[role])[\"wall_ns\"]",
+      "                                                                       for role in clocks_before})",
+      "            write_json(trial/\"failure-evidence.json\", failure_evidence)",
+      "        else:",
+      "            failure_evidence = None",
+      "        frame_after = self.frames()",
+      "        frame_delta = {key:frame_after[key]-frame_before[key] for key in (\"ranges\",\"chunks\",\"logical_bytes\")}",
+      "        client = cell[\"roles\"][\"files\"]",
+      "        metric = client[\"metrics\"][f\"s3_{self.workload}\"]",
+      "        assert metric[\"ok\"] > 0",
+      "        if self.workload == \"get\":",
+      "            complete = metric[\"ok\"] + self.args.s3_workers",
+      "            assert complete <= frame_delta[\"ranges\"] <= metric[\"attempts\"] + self.args.s3_workers, frame_delta",
+      "            assert complete*1048576 <= frame_delta[\"logical_bytes\"] <= frame_delta[\"ranges\"]*1048576",
+      "            assert not metric[\"details\"].get(\"full GET body differs\",0), metric[\"details\"]",
+      "            assert not metric[\"details\"].get(\"GET Content-Length differs\",0), metric[\"details\"]",
+      "            assert not metric[\"details\"].get(\"short GET body contents differ\",0), metric[\"details\"]",
+      "        else:",
+      "            assert frame_delta[\"ranges\"] == 0, frame_delta",
+      "        begin = client[\"start_wall_ns\"]",
+      "        end = begin + int(client[\"seconds\"]*1e9)",
+      "        owner = aggregate_sampling(trial/\"owner-loaded.jsonl\", begin, end)",
+      "        assert owner[\"cgroup_oom_kills\"] == cell[\"server\"][\"cgroup_oom_kills\"] == 0",
+      "        for execute, name in ((self.docker,self.server),(self.remote_docker,self.remote)):",
+      "            execute(\"kill\", \"--signal\", \"KILL\", name)",
+      "            assert execute(\"wait\", name) == \"137\"",
+      "            execute(\"rm\",name)",
+      "        start(trace=True)",
+      "        reopened = [self.ready_control(self.docker,self.server), self.ready_control(self.remote_docker,self.remote)]",
+      "        assert [row[\"group\"] for row in reopened] == groups",
+      "        recovery_path = trial/cell_name",
+      "        sample = json.loads(command(self.worker_args(\"verify\", \"--directory\", recovery_path,",
+      "                            \"--verb\", self.workload, \"--sample-per-worker\"), timeout=90).stdout)",
+      "        assert sample[\"verified_objects\"] == self.args.s3_workers and sample[\"successful_attempts\"] == metric[\"ok\"]",
+      "        read_counts = self.request_counts()",
+      "        target = \"owner\" if direct else \"gateway\"",
+      "        expected = self.args.s3_workers",
+      "        assert read_counts[target].get(\"get\",0) == expected, read_counts",
+      "        read_rpcs = read_counts[\"owner\"].get(\"other\",0)",
+      "        assert read_rpcs == (0 if direct else expected), read_counts",
+      "        write_rpcs = None",
+      "        if self.workload==\"put\":",
+      "            proof = json.loads(command(self.worker_args(\"probe-write\"), timeout=25).stdout)",
+      "            assert proof[\"acknowledged\"] and proof[\"payload_bytes\"] == 1048576",
+      "            counts = self.request_counts()",
+      "            assert counts[target].get(\"put\",0) == 1, counts",
+      "            write_rpcs = counts[\"owner\"].get(\"other\",0)-read_rpcs",
+      "            assert write_rpcs == (0 if direct else 1), counts",
+      "            recovery = json.loads(command(self.worker_args(\"verify\", \"--directory\", recovery_path,",
+      "                                          \"--verb\", \"put\"), timeout=230).stdout)",
+      "            assert recovery[\"verified_objects\"] == recovery[\"successful_attempts\"] == metric[\"ok\"]",
+      "        else:",
+      "            recovery = sample",
+      "        for execute, name in ((self.docker,self.server),(self.remote_docker,self.remote)):",
+      "            execute(\"exec\", name, \"gamja\", \"native\", \"control\", SOCKET, \"drain\", timeout=65)",
+      "            assert execute(\"wait\", name, timeout=65) == \"0\"",
+      "            execute(\"rm\", name)",
+      "        for execute, volume in ((self.docker,self.gateway_volume),(self.remote_docker,self.owner_volume)):",
+      "            execute(\"volume\", \"rm\", volume)",
+      "        result = dict(variant=variant, workload=self.workload, endpoint=target,",
+      "            gateway_group_and_owner_group=groups, three_distinct_guest_boot_ids=len(set(self.three_guest_boot_ids))==3,",
+      "            selected_owner_image_digest=self.owner_image_ids[variant], gateway_image_digest=self.gateway_image_id,",
+      "            owner_frame_reads_before_after=[frame_before,frame_after],",
+      "            owner_frame_reads_delta_including_warm_gets=frame_delta,",
+      "            gateway_idle=aggregate_sampling(trial/\"gateway-idle.jsonl\"),",
+      "            owner_idle=aggregate_sampling(trial/\"owner-idle.jsonl\"),",
+      "            gateway_cell=cell, owner_loaded=owner, owner_sample_alignment=\"nominal Linux guest wall clocks\",",
+      "            owner_get_rpcs_in_separate_recovery_probe=read_rpcs, owner_put_rpcs_in_separate_probe=write_rpcs,",
+      "            diagnostic_get_count=expected, diagnostic_put_count=int(self.workload==\"put\"),",
+      "            both_sigkill_exit=137, both_drain_exit=0, exact_recovery=recovery)",
+      "        if failure_evidence is not None:",
+      "            result[\"failure_evidence\"]=failure_evidence",
+      "        write_json(trial/\"summary.json\", result)",
+      "        print(trial.name,self.workload,metric[\"ok\"],\"GET-RPC\",read_rpcs,\"PUT-RPC\",write_rpcs,flush=True)",
+      "        return result",
+      "",
+      "    def clean_docker(self):",
+      "        if self.remote_created:",
+      "            for c in self.remote_docker(\"ps\",\"-aq\",\"--filter\",f\"label={self.label}\").splitlines():",
+      "                self.remote_docker(\"rm\",\"-f\",c)",
+      "            for v in self.remote_docker(\"volume\",\"ls\",\"-q\",\"--filter\",f\"label={self.label}\").splitlines():",
+      "                self.remote_docker(\"volume\",\"rm\",v)",
+      "            self.remote_guest(\"sudo\",\"rm\",\"-f\",*(self.remote_secret+\"/\"+name for name in (\"left.token\",\"right.token\",\"ca.pem\",\"cert.pem\",\"key.pem\")))",
+      "            self.remote_guest(\"sudo\",\"rmdir\",self.remote_secret)",
+      "        super().clean_docker()",
+      "",
+      "    def remove_secrets(self):",
+      "        self.owner_credentials.unlink(missing_ok=True)",
+      "        if self.secret_created:",
+      "            self.guest(\"sudo\",\"rm\",\"-f\",*(self.secret+\"/\"+name for name in (\"left.token\",\"right.token\",\"ca.pem\",\"cert.pem\",\"key.pem\")))",
+      "        super().remove_secrets()",
+      "",
+      "",
+      "lab.Lab=RemoteLab",
+      "lab.main()"
+    ],
+    "hybrid_worker.py": [
+      "#!/usr/bin/env python3",
+      "\"\"\"Disposable signed S3 hybrid workload and exact post-reopen readback.\"\"\"",
+      "",
+      "import argparse",
+      "from concurrent.futures import ThreadPoolExecutor",
+      "from contextlib import contextmanager",
+      "import hashlib",
+      "import http.client",
+      "import json",
+      "from pathlib import Path",
+      "import sys",
+      "import time",
+      "",
+      "sys.path.insert(0, str(Path(__file__).resolve().parents[2] / \"deploy/benchmarks/mixed\"))",
+      "import run",
+      "from s3_direct_preflight import PublicClient",
+      "",
+      "",
+      "SIZE = 1024 * 1024",
+      "",
+      "",
+      "@contextmanager",
+      "def endpoint(config, prefix=\"\"):",
+      "    origin = config[prefix + \"s3_url\"]",
+      "    ca = config.get(prefix + \"s3_ca_file\", config.get(\"s3_ca_file\"))",
+      "    client = PublicClient(origin, origin, ca)",
+      "    credentials = run.s3.helper.read_json(Path(config[prefix + \"s3_credentials_file\"]))",
+      "    connection = run.s3.Persistent(client, 10)",
+      "    try:",
+      "        yield connection, client, credentials",
+      "    finally:",
+      "        connection.close()",
+      "",
+      "",
+      "def verified_get(peers, key, expected):",
+      "    status, data, fields = run.request_http(*peers, \"GET\", key, size=SIZE)",
+      "    run.s3.setup_status(status, 200, \"GET\", data, \"hybrid GET verification\")",
+      "    run.s3.require(data == expected and fields.get(\"content-length\") == str(SIZE),",
+      "                   \"hybrid GET bytes or content length differs\")",
+      "",
+      "",
+      "def signed_put(peers, key, body):",
+      "    status, data, fields = run.request_http(*peers, \"PUT\", key, body)",
+      "    run.s3.setup_status(status, 200, \"PUT\", data, \"hybrid PUT\")",
+      "    run.s3.require(fields.get(\"etag\") == '\"' + hashlib.md5(body, usedforsecurity=False).hexdigest() + '\"',",
+      "                   \"hybrid PUT acknowledgement ETag differs\")",
+      "",
+      "",
+      "def case_object(read, worker, sequence):",
+      "    if read:",
+      "        return f\"read-source/{worker}\", run.payload(\"s3-get\", worker, 0, SIZE)",
+      "    return f\"z/s3-puts/{worker}/{sequence}\", run.payload(\"s3-puts\", worker, sequence, SIZE)",
+      "",
+      "",
+      "def worker(config, name, index, read=False):",
+      "    kind = \"s3_get\" if read else \"s3_put\"",
+      "    run.s3.require(config[\"s3_bytes\"] == SIZE and name == (\"s3-gets\" if read else \"s3-puts\"),",
+      "                   \"hybrid cell requires the matching deterministic 1 MiB workload\")",
+      "    trace = config.get(\"stall_trace\", False)",
+      "    with endpoint(config) as peers:",
+      "        connection, client, credentials = peers",
+      "        connection.connect()",
+      "        if read:",
+      "            key, expected = case_object(True, index, 0)",
+      "            with endpoint(config, \"seed_\") as seed:",
+      "                signed_put(seed, key, expected)",
+      "            verified_get(peers, key, expected)",
+      "        sequence = yield kind, None",
+      "        while True:",
+      "            if read:",
+      "                verb, body, bound = \"GET\", b\"\", SIZE",
+      "            else:",
+      "                key, body = case_object(False, index, sequence)",
+      "                verb, bound = \"PUT\", 16384",
+      "            path = \"/objects/\" + key",
+      "            headers = run.s3.signed(client, credentials, verb, path, body)",
+      "            row = dict(kind=kind, now_ns=time.time_ns(), bytes=SIZE, result=\"ok\")",
+      "            started = time.monotonic_ns()",
+      "            status = received = advertised = None",
+      "            prefix_ok = None",
+      "            try:",
+      "                connection.connect()",
+      "                status, data, fields = connection.call(verb, path, body, headers, bound)",
+      "                received = len(data)",
+      "                length = fields.get(\"content-length\")",
+      "                advertised = int(length) if length and length.isascii() and length.isdecimal() else None",
+      "                if status != 200:",
+      "                    code = run.xml_error(data)",
+      "                    row.update(result=\"backpressure\" if status == 429 or code == \"SlowDown\" else \"error\",",
+      "                               detail=f\"{status}/{code}\")",
+      "                elif read:",
+      "                    if fields.get(\"content-length\") != str(SIZE):",
+      "                        row.update(result=\"error\", detail=\"GET Content-Length differs\")",
+      "                    elif len(data) != SIZE:",
+      "                        prefix_ok = data == memoryview(expected)[:len(data)]",
+      "                        row.update(result=\"error\", detail=\"short GET body\" if prefix_ok else \"short GET body contents differ\")",
+      "                        connection.close()",
+      "                    elif data != expected:",
+      "                        row.update(result=\"error\", detail=\"full GET body differs\")",
+      "            except (OSError, http.client.HTTPException, run.s3.Failure) as error:",
+      "                row.update(result=\"unknown\", detail=type(error).__name__)",
+      "                connection.close()",
+      "            run.finish_attempt(row, started, trace)",
+      "            if row[\"result\"] != \"ok\":",
+      "                row.update(worker=index, sequence=sequence, status=status, received_bytes=received,",
+      "                           advertised_bytes=advertised, short_body_matches_prefix=prefix_ok)",
+      "            if row[\"result\"] == \"ok\":",
+      "                row.update(hybrid_s3_key=key, hybrid_s3_worker=index, hybrid_s3_sequence=sequence)",
+      "                if not read:",
+      "                    row[\"hybrid_s3_sha256\"] = headers[\"x-amz-content-sha256\"]",
+      "            sequence = yield kind, row",
+      "",
+      "",
+      "def verify(config, directory, read, sample):",
+      "    kind = \"s3_get\" if read else \"s3_put\"",
+      "    workers = config[\"s3_workers\"]",
+      "    run.s3.require(1 <= workers <= 4, \"unsupported hybrid worker count\")",
+      "    acknowledged = [[] for _ in range(workers)]",
+      "    seen = set()",
+      "    with (directory / \"files.jsonl\").open() as manifest:",
+      "        for line in manifest:",
+      "            row = json.loads(line)",
+      "            if row.get(\"kind\") != kind or row.get(\"result\") != \"ok\":",
+      "                continue",
+      "            index = row[\"hybrid_s3_worker\"]",
+      "            sequence = row[\"hybrid_s3_sequence\"]",
+      "            run.s3.require(0 <= index < workers and 0 <= sequence < run.MAX_PER_THREAD",
+      "                           and (index, sequence) not in seen, \"invalid or duplicate S3 acknowledgement\")",
+      "            seen.add((index, sequence))",
+      "            acknowledged[index].append(row)",
+      "    run.s3.require(all(acknowledged), \"missing acknowledged S3 worker\")",
+      "",
+      "    def readback(index, rows):",
+      "        checked = hashlib.sha256()",
+      "        rows.sort(key=lambda row: row[\"hybrid_s3_sequence\"])",
+      "        if read or sample:",
+      "            rows = rows[-1:]",
+      "        with endpoint(config) as peers:",
+      "            for row in rows:",
+      "                key, expected = case_object(read, index, row[\"hybrid_s3_sequence\"])",
+      "                digest = hashlib.sha256(expected).hexdigest()",
+      "                run.s3.require(row[\"hybrid_s3_key\"] == key",
+      "                               and (read or row[\"hybrid_s3_sha256\"] == digest),",
+      "                               \"hybrid ACK manifest differs from the deterministic corpus\")",
+      "                verified_get(peers, key, expected)",
+      "                checked.update(key.encode() + b\"\\0\" + bytes.fromhex(digest))",
+      "        return len(rows), checked.digest()",
+      "",
+      "    with ThreadPoolExecutor(max_workers=workers) as executor:",
+      "        results = list(executor.map(readback, range(workers), acknowledged))",
+      "    print(json.dumps(dict(verified_objects=sum(count for count, _ in results),",
+      "                          successful_attempts=len(seen), workers=workers,",
+      "                          sampled=sample, manifest_sha256=hashlib.sha256(",
+      "                              b\"\".join(digest for _, digest in results)).hexdigest())))",
+      "",
+      "",
+      "def main():",
+      "    if len(sys.argv) > 1 and sys.argv[1] == \"cell\":",
+      "        run.s3_worker = worker",
+      "        run.main()",
+      "        return",
+      "    parser = argparse.ArgumentParser(description=__doc__)",
+      "    commands = parser.add_subparsers(dest=\"mode\", required=True)",
+      "    for command in (\"verify\", \"probe-write\"):",
+      "        args = commands.add_parser(command)",
+      "        args.add_argument(\"--config\", required=True, type=Path)",
+      "        if command == \"verify\":",
+      "            args.add_argument(\"--directory\", required=True, type=Path)",
+      "            args.add_argument(\"--verb\", required=True, choices=(\"get\", \"put\"))",
+      "            args.add_argument(\"--sample-per-worker\", action=\"store_true\")",
+      "    args = parser.parse_args()",
+      "    config = run.s3.helper.read_json(args.config)",
+      "    if args.mode == \"verify\":",
+      "        verify(config, args.directory, args.verb == \"get\", args.sample_per_worker)",
+      "    else:",
+      "        with endpoint(config) as peers:",
+      "            signed_put(peers, \"z/rpc-probe\", run.payload(\"hybrid-rpc-probe\", 0, 0, SIZE))",
+      "        print(json.dumps(dict(acknowledged=True, payload_bytes=SIZE)))",
+      "",
+      "",
+      "if __name__ == \"__main__\":",
+      "    main()"
+    ],
+    "tls.py": [
+      "#!/usr/bin/env python3",
+      "\"\"\"Generate role-separated mTLS fixtures for one disposable benchmark.\"\"\"",
+      "",
+      "import argparse",
+      "from ipaddress import IPv4Address",
+      "import os",
+      "from pathlib import Path",
+      "import shutil",
+      "import subprocess",
+      "from tempfile import TemporaryDirectory",
+      "",
+      "",
+      "def openssl(*args):",
+      "    subprocess.run([\"openssl\", *map(str, args)], check=True)",
+      "",
+      "",
+      "def key(path):",
+      "    openssl(\"genpkey\", \"-algorithm\", \"EC\", \"-pkeyopt\", \"ec_paramgen_curve:prime256v1\",",
+      "            \"-out\", path)",
+      "",
+      "",
+      "def create(output, owner_ip, gateway_ip):",
+      "    os.umask(0o077)",
+      "    output.mkdir(mode=0o700)",
+      "    with TemporaryDirectory(prefix=\"authority-\", dir=output) as temporary:",
+      "        work = Path(temporary)",
+      "        ca_config = work / \"ca.cnf\"",
+      "        ca_config.write_text(",
+      "            \"[req]\\nprompt = no\\ndistinguished_name = name\\n\"",
+      "            \"[name]\\nCN = Gamja temporary benchmark CA\\n\"",
+      "            \"[ca]\\nbasicConstraints = critical,CA:TRUE,pathlen:0\\n\"",
+      "            \"keyUsage = critical,keyCertSign,cRLSign\\n\"",
+      "            \"subjectKeyIdentifier = hash\\n\"",
+      "        )",
+      "        ca_key = work / \"ca.key\"",
+      "        ca_cert = work / \"ca.pem\"",
+      "        key(ca_key)",
+      "        openssl(\"req\", \"-new\", \"-x509\", \"-sha256\", \"-days\", 2, \"-key\", ca_key,",
+      "                \"-config\", ca_config, \"-extensions\", \"ca\", \"-out\", ca_cert)",
+      "",
+      "        roles = work / \"roles.cnf\"",
+      "        leaf = (\"basicConstraints = critical,CA:FALSE\\n\"",
+      "                \"keyUsage = critical,digitalSignature\\n\")",
+      "        roles.write_text(",
+      "            f\"[owner]\\n{leaf}extendedKeyUsage = serverAuth, clientAuth\\n\"",
+      "            f\"subjectAltName = IP:{owner_ip}\\n\"",
+      "            f\"[gateway]\\n{leaf}extendedKeyUsage = serverAuth, clientAuth\\n\"",
+      "            f\"subjectAltName = IP:{gateway_ip}\\n\"",
+      "        )",
+      "        for serial, name in enumerate((\"owner\", \"gateway\"), 1):",
+      "            target = output / name",
+      "            target.mkdir(mode=0o700)",
+      "            shutil.copyfile(ca_cert, target / \"ca.pem\")",
+      "            secret = target / \"key.pem\"",
+      "            certificate = target / \"cert.pem\"",
+      "            request = work / f\"{name}.csr\"",
+      "            key(secret)",
+      "            openssl(\"req\", \"-new\", \"-sha256\", \"-key\", secret,",
+      "                    \"-subj\", f\"/CN=gamja-benchmark-{name}\", \"-out\", request)",
+      "            openssl(\"x509\", \"-req\", \"-sha256\", \"-days\", 2, \"-in\", request,",
+      "                    \"-CA\", ca_cert, \"-CAkey\", ca_key, \"-set_serial\", serial,",
+      "                    \"-extfile\", roles, \"-extensions\", name, \"-out\", certificate)",
+      "        for role, address in ((\"owner\", owner_ip), (\"gateway\", gateway_ip)):",
+      "            certificate = output / role / \"cert.pem\"",
+      "            openssl(\"verify\", \"-CAfile\", ca_cert, \"-purpose\", \"sslserver\",",
+      "                    \"-verify_ip\", address, certificate)",
+      "            openssl(\"verify\", \"-CAfile\", ca_cert, \"-purpose\", \"sslclient\", certificate)",
+      "",
+      "",
+      "",
+      "def main():",
+      "    parser = argparse.ArgumentParser(description=__doc__)",
+      "    parser.add_argument(\"output\", type=Path)",
+      "    parser.add_argument(\"owner_ip\", type=IPv4Address)",
+      "    parser.add_argument(\"gateway_ip\", type=IPv4Address)",
+      "    args = parser.parse_args()",
+      "    create(args.output, args.owner_ip, args.gateway_ip)",
+      "",
+      "",
+      "if __name__ == \"__main__\":",
+      "    main()"
+    ],
+    "measure.zsh": [
+      "set -e",
+      "d=.runtime/gamja-s3-fault-20261121-build",
+      "case \"$1\" in",
+      " get-preflight) order=B; seconds=2; verb=get; digest_tag=observe ;;",
+      " get-probe-1|get-probe-2) order=B; seconds=24; verb=get; digest_tag=observe ;;",
+      " put-preflight) order=AB; seconds=2; verb=put; digest_tag=b ;;",
+      " put-abba) order=ABBA; seconds=8; verb=put; digest_tag=b ;;",
+      " *) exit 2 ;;",
+      "esac",
+      "owner=$(colima --profile gamja-s3-fault-owner ssh -- ip -o -4 addr show eth0 | awk '{split($4,a,\"/\"); print a[1]}')",
+      "client=$(colima --profile gamja-s3-fault-load ssh -- ip -o -4 addr show eth0 | awk '{split($4,a,\"/\"); print a[1]}')",
+      "test -n \"$owner\"",
+      "test -n \"$client\"",
+      "PYTHONDONTWRITEBYTECODE=1 GAMJA_TEST_REMOTE_OWNER_IP=\"$owner\" GAMJA_TEST_HYBRID_WORKLOAD=\"$verb\" /usr/bin/python3 \"$d/remote.py\" \\",
+      " --directory \".runtime/gamja-s3-fault-20261121-$1\" --name \"gamja-mixed-s3-fault-$1\" \\",
+      " --context colima-gamja --server-profile gamja --client-profile gamja-s3-fault-load \\",
+      " --server-ip 192.168.5.3 --client-ip \"$client\" \\",
+      " --image \"gamja:s3-fault-$digest_tag-20261121\" --candidate-image \"gamja:s3-fault-$digest_tag-20261121\" \\",
+      " --order \"$order\" --seconds \"$seconds\" --s3-workers 4"
+    ]
+  },
+  "scope": "Owner-direct COW, same origin and request limits. Timed A always takes existing borrowed-copy fallback after exact ownership eligibility logic; B takes matching native Store-backed verified buffer when eligible.",
+  "shared_gateway": "B, traffic forced nowhere",
+  "trace_off": true,
+  "suites": {
+    "timed": {
+      "rows": [
+        {
+          "trial": "1-A",
+          "variant": "A",
+          "owner_image": "sha256:7f368adc47d3e3c97919b23eb022d1d30bc73bceefeac3785cd89b83d28039d8",
+          "gateway_image": "sha256:78c3a15012cc551c1dfbad1bf3c4e73fac6b418021793077a048618613630c60",
+          "metrics": {
+            "attempts": 2019,
+            "ok": 2019,
+            "outcomes": {
+              "ok": 2019
+            },
+            "details": {},
+            "attempt_ops_s": 252.15793753029416,
+            "success_ops_s": 252.15793753029416,
+            "goodput_mib_s": 252.15793753029416,
+            "success_bytes": 2117074944,
+            "latency": {
+              "count": 2019,
+              "min_ns": 6336522,
+              "p50_ns": 14053410,
+              "p95_ns": 19014108,
+              "p99_ns": 23411844,
+              "max_ns": 34136865
+            },
+            "success_latency": {
+              "count": 2019,
+              "min_ns": 6336522,
+              "p50_ns": 14053410,
+              "p95_ns": 19014108,
+              "p99_ns": 23411844,
+              "max_ns": 34136865
+            },
+            "write_latency": {
+              "count": 0,
+              "min_ns": null,
+              "p50_ns": null,
+              "p95_ns": null,
+              "p99_ns": null,
+              "max_ns": null
+            },
+            "flush_latency": {
+              "count": 0,
+              "min_ns": null,
+              "p50_ns": null,
+              "p95_ns": null,
+              "p99_ns": null,
+              "max_ns": null
+            },
+            "retries": 0
+          },
+          "client_cpu_us_per_ACK": 1536.1952040614165,
+          "per_role_cpu_us_per_ACK": {
+            "owner": 5188.521050024765,
+            "gateway": 1.4888558692421991
+          },
+          "combined_server_cpu_us_per_ACK": 5190.009905894007,
+          "server_loaded": {
+            "owner": {
+              "samples": 79,
+              "seconds": 7.887590541,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 31145984,
+              "cgroup_current_peak_bytes": 269000704,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 13746176,
+                "file": 249434112,
+                "kernel": 12673024,
+                "sock": 3366912,
+                "file_dirty": 2338816,
+                "file_writeback": 2097152
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 99,
+                "read_bytes": 405504,
+                "write_ops": 14792,
+                "write_bytes": 2412642304,
+                "io_ms": 1309,
+                "weighted_io_ms": 2763,
+                "flush_ops": 6335,
+                "flush_ms": 822
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 102966,
+                    "full": 91175
+                  },
+                  "io": {
+                    "some": 270179,
+                    "full": 223115
+                  },
+                  "cpu": {
+                    "some": 1652545,
+                    "full": 121217
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 100458,
+                    "full": 88098
+                  },
+                  "io": {
+                    "some": 712883,
+                    "full": 568218
+                  },
+                  "cpu": {
+                    "some": 2168207,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 10475624,
+                "user_usec": 7342300,
+                "system_usec": 3133324,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 79,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 1887.9022589466338,
+              "guest_data_disk_mib_s": 291.75724916093867
+            },
+            "gateway": {
+              "samples": 77,
+              "seconds": 7.972231277,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 16199680,
+              "cgroup_current_peak_bytes": 2203648,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 1486848,
+                "file": 53248,
+                "kernel": 405504,
+                "sock": 0,
+                "file_dirty": 0,
+                "file_writeback": 0
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 3,
+                "write_bytes": 16384,
+                "io_ms": 3,
+                "weighted_io_ms": 3,
+                "flush_ops": 2,
+                "flush_ms": 0
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 2126,
+                    "full": 2073
+                  },
+                  "cpu": {
+                    "some": 1781,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 3006,
+                "user_usec": 2727,
+                "system_usec": 278,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 6,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 0.3763061928038945,
+              "guest_data_disk_mib_s": 0.001959928087520284,
+              "observed_guest_write_bytes_per_ack_byte": 7.738979692917285e-06
+            }
+          },
+          "server_idle": {
+            "owner": {
+              "samples": 14,
+              "seconds": 1.412630906,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 16244736,
+              "cgroup_current_peak_bytes": 1925120,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 1466368,
+                "file": 53248,
+                "kernel": 405504,
+                "sock": 0,
+                "file_dirty": 0,
+                "file_writeback": 0
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 0,
+                "write_bytes": 0,
+                "io_ms": 0,
+                "weighted_io_ms": 0,
+                "flush_ops": 0,
+                "flush_ms": 0
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 3063,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 816,
+                "user_usec": 815,
+                "system_usec": 0,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 0,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 0.0,
+              "guest_data_disk_mib_s": 0.0
+            },
+            "gateway": {
+              "samples": 14,
+              "seconds": 1.413843249,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 16166912,
+              "cgroup_current_peak_bytes": 2162688,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 1449984,
+                "file": 53248,
+                "kernel": 405504,
+                "sock": 0,
+                "file_dirty": 0,
+                "file_writeback": 0
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 0,
+                "write_bytes": 0,
+                "io_ms": 0,
+                "weighted_io_ms": 0,
+                "flush_ops": 0,
+                "flush_ms": 0
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 810,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 1367,
+                "user_usec": 652,
+                "system_usec": 715,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 0,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 0.0,
+              "guest_data_disk_mib_s": 0.0
+            }
+          },
+          "commit_stage_deltas": {
+            "writer_admission": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "group_mutex_wait": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "overlay_apply": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "pending_write": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "payload_flush": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "root_publish": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "witness_a": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "witness_b": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "device_commit": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "transaction_commit": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            }
+          },
+          "routed_peer_rpcs_during_separate_probe": {
+            "gets": 0,
+            "put": 0
+          },
+          "owner_frame_reads_including_4_warm_GETs": {
+            "ranges": 0,
+            "chunks": 0,
+            "logical_bytes": 0
+          },
+          "exact_SIGKILL_recovery": {
+            "verified_objects": 2019,
+            "successful_attempts": 2019,
+            "workers": 4,
+            "sampled": false,
+            "manifest_sha256": "1b4e57f6cab23a40882341f6dfc9dd333c7498136db6f0795f58dded9dc8b42e"
+          },
+          "both_drained": true,
+          "measured_window_wall_ns": [
+            1795227234796348848,
+            1795227242803235404
+          ],
+          "host_power_near_window": [],
+          "owner_guest_data_disk_write_bytes_per_ACK_payload_byte": 1.1396111936602278
+        },
+        {
+          "trial": "2-B",
+          "variant": "B",
+          "owner_image": "sha256:78c3a15012cc551c1dfbad1bf3c4e73fac6b418021793077a048618613630c60",
+          "gateway_image": "sha256:78c3a15012cc551c1dfbad1bf3c4e73fac6b418021793077a048618613630c60",
+          "metrics": {
+            "attempts": 2007,
+            "ok": 2007,
+            "outcomes": {
+              "ok": 2007
+            },
+            "details": {},
+            "attempt_ops_s": 250.41776502004976,
+            "success_ops_s": 250.41776502004976,
+            "goodput_mib_s": 250.41776502004976,
+            "success_bytes": 2104492032,
+            "latency": {
+              "count": 2007,
+              "min_ns": 6291293,
+              "p50_ns": 14133935,
+              "p95_ns": 19364793,
+              "p99_ns": 23412105,
+              "max_ns": 33664523
+            },
+            "success_latency": {
+              "count": 2007,
+              "min_ns": 6291293,
+              "p50_ns": 14133935,
+              "p95_ns": 19364793,
+              "p99_ns": 23412105,
+              "max_ns": 33664523
+            },
+            "write_latency": {
+              "count": 0,
+              "min_ns": null,
+              "p50_ns": null,
+              "p95_ns": null,
+              "p99_ns": null,
+              "max_ns": null
+            },
+            "flush_latency": {
+              "count": 0,
+              "min_ns": null,
+              "p50_ns": null,
+              "p95_ns": null,
+              "p99_ns": null,
+              "max_ns": null
+            },
+            "retries": 0
+          },
+          "client_cpu_us_per_ACK": 1526.5377349277528,
+          "per_role_cpu_us_per_ACK": {
+            "owner": 5218.767812655705,
+            "gateway": 1.3497757847533631
+          },
+          "combined_server_cpu_us_per_ACK": 5220.117588440458,
+          "server_loaded": {
+            "owner": {
+              "samples": 80,
+              "seconds": 7.993688872,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 26935296,
+              "cgroup_current_peak_bytes": 269172736,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 9601024,
+                "file": 252764160,
+                "kernel": 12718080,
+                "sock": 1941504,
+                "file_dirty": 2097152,
+                "file_writeback": 1216512
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 76,
+                "read_bytes": 311296,
+                "write_ops": 14620,
+                "write_bytes": 2415640576,
+                "io_ms": 1425,
+                "weighted_io_ms": 2955,
+                "flush_ops": 6237,
+                "flush_ms": 799
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 112974,
+                    "full": 101199
+                  },
+                  "io": {
+                    "some": 281349,
+                    "full": 243344
+                  },
+                  "cpu": {
+                    "some": 1624956,
+                    "full": 120357
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 109621,
+                    "full": 96579
+                  },
+                  "io": {
+                    "some": 806182,
+                    "full": 677141
+                  },
+                  "cpu": {
+                    "some": 2153636,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 10474067,
+                "user_usec": 7163888,
+                "system_usec": 3310178,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 80,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 1838.450336924747,
+              "guest_data_disk_mib_s": 288.231289320063
+            },
+            "gateway": {
+              "samples": 77,
+              "seconds": 7.95778809,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 16183296,
+              "cgroup_current_peak_bytes": 1937408,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 1478656,
+                "file": 53248,
+                "kernel": 405504,
+                "sock": 0,
+                "file_dirty": 0,
+                "file_writeback": 0
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 3,
+                "write_bytes": 40960,
+                "io_ms": 1,
+                "weighted_io_ms": 1,
+                "flush_ops": 2,
+                "flush_ms": 0
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 3682,
+                    "full": 3579
+                  },
+                  "cpu": {
+                    "some": 2083,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 2709,
+                "user_usec": 1468,
+                "system_usec": 1242,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 4,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 0.37698917916272384,
+              "guest_data_disk_mib_s": 0.0049087132703479665,
+              "observed_guest_write_bytes_per_ack_byte": 1.9463129048330842e-05
+            }
+          },
+          "server_idle": {
+            "owner": {
+              "samples": 14,
+              "seconds": 1.412114927,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 16179200,
+              "cgroup_current_peak_bytes": 1929216,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 1466368,
+                "file": 53248,
+                "kernel": 409600,
+                "sock": 0,
+                "file_dirty": 0,
+                "file_writeback": 0
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 0,
+                "write_bytes": 0,
+                "io_ms": 0,
+                "weighted_io_ms": 0,
+                "flush_ops": 0,
+                "flush_ms": 0
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 658,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 979,
+                "user_usec": 686,
+                "system_usec": 294,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 2,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 0.0,
+              "guest_data_disk_mib_s": 0.0
+            },
+            "gateway": {
+              "samples": 15,
+              "seconds": 1.492344433,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 16154624,
+              "cgroup_current_peak_bytes": 2166784,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 1449984,
+                "file": 53248,
+                "kernel": 405504,
+                "sock": 0,
+                "file_dirty": 0,
+                "file_writeback": 0
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 0,
+                "write_bytes": 0,
+                "io_ms": 0,
+                "weighted_io_ms": 0,
+                "flush_ops": 0,
+                "flush_ms": 0
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 613,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 1999,
+                "user_usec": 1044,
+                "system_usec": 955,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 1,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 0.0,
+              "guest_data_disk_mib_s": 0.0
+            }
+          },
+          "commit_stage_deltas": {
+            "writer_admission": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "group_mutex_wait": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "overlay_apply": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "pending_write": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "payload_flush": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "root_publish": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "witness_a": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "witness_b": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "device_commit": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "transaction_commit": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            }
+          },
+          "routed_peer_rpcs_during_separate_probe": {
+            "gets": 0,
+            "put": 0
+          },
+          "owner_frame_reads_including_4_warm_GETs": {
+            "ranges": 0,
+            "chunks": 0,
+            "logical_bytes": 0
+          },
+          "exact_SIGKILL_recovery": {
+            "verified_objects": 2007,
+            "successful_attempts": 2007,
+            "workers": 4,
+            "sampled": false,
+            "manifest_sha256": "f1d1f86a1f6db802a3ce5125f759c3c2c7646f372c8787c745d567e81e7670b6"
+          },
+          "both_drained": true,
+          "measured_window_wall_ns": [
+            1795227254552034646,
+            1795227262566641756
+          ],
+          "host_power_near_window": [],
+          "owner_guest_data_disk_write_bytes_per_ACK_payload_byte": 1.1478497135027403
+        },
+        {
+          "trial": "3-B",
+          "variant": "B",
+          "owner_image": "sha256:78c3a15012cc551c1dfbad1bf3c4e73fac6b418021793077a048618613630c60",
+          "gateway_image": "sha256:78c3a15012cc551c1dfbad1bf3c4e73fac6b418021793077a048618613630c60",
+          "metrics": {
+            "attempts": 2024,
+            "ok": 2024,
+            "outcomes": {
+              "ok": 2024
+            },
+            "details": {},
+            "attempt_ops_s": 252.66584105564792,
+            "success_ops_s": 252.66584105564792,
+            "goodput_mib_s": 252.66584105564792,
+            "success_bytes": 2122317824,
+            "latency": {
+              "count": 2024,
+              "min_ns": 6596953,
+              "p50_ns": 14120156,
+              "p95_ns": 18805453,
+              "p99_ns": 22406705,
+              "max_ns": 33605852
+            },
+            "success_latency": {
+              "count": 2024,
+              "min_ns": 6596953,
+              "p50_ns": 14120156,
+              "p95_ns": 18805453,
+              "p99_ns": 22406705,
+              "max_ns": 33605852
+            },
+            "write_latency": {
+              "count": 0,
+              "min_ns": null,
+              "p50_ns": null,
+              "p95_ns": null,
+              "p99_ns": null,
+              "max_ns": null
+            },
+            "flush_latency": {
+              "count": 0,
+              "min_ns": null,
+              "p50_ns": null,
+              "p95_ns": null,
+              "p99_ns": null,
+              "max_ns": null
+            },
+            "retries": 0
+          },
+          "client_cpu_us_per_ACK": 1527.3313463438735,
+          "per_role_cpu_us_per_ACK": {
+            "owner": 5126.895750988142,
+            "gateway": 1.7490118577075098
+          },
+          "combined_server_cpu_us_per_ACK": 5128.64476284585,
+          "server_loaded": {
+            "owner": {
+              "samples": 79,
+              "seconds": 7.883448391,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 26525696,
+              "cgroup_current_peak_bytes": 268836864,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 9191424,
+                "file": 252968960,
+                "kernel": 12771328,
+                "sock": 2932736,
+                "file_dirty": 2293760,
+                "file_writeback": 1716224
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 84,
+                "read_bytes": 344064,
+                "write_ops": 14978,
+                "write_bytes": 2421514240,
+                "io_ms": 1504,
+                "weighted_io_ms": 2927,
+                "flush_ops": 6411,
+                "flush_ms": 760
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 113726,
+                    "full": 98966
+                  },
+                  "io": {
+                    "some": 297548,
+                    "full": 251081
+                  },
+                  "cpu": {
+                    "some": 1646274,
+                    "full": 123184
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 110511,
+                    "full": 94017
+                  },
+                  "io": {
+                    "some": 848000,
+                    "full": 686459
+                  },
+                  "cpu": {
+                    "some": 2207439,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 10376837,
+                "user_usec": 7295634,
+                "system_usec": 3081203,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 79,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 1910.585222730102,
+              "guest_data_disk_mib_s": 292.97636617204057
+            },
+            "gateway": {
+              "samples": 77,
+              "seconds": 7.929779625,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 16343040,
+              "cgroup_current_peak_bytes": 2482176,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 1564672,
+                "file": 53248,
+                "kernel": 446464,
+                "sock": 0,
+                "file_dirty": 0,
+                "file_writeback": 0
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 2,
+                "write_bytes": 12288,
+                "io_ms": 1,
+                "weighted_io_ms": 3,
+                "flush_ops": 2,
+                "flush_ms": 2
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 1527,
+                    "full": 1520
+                  },
+                  "cpu": {
+                    "some": 2314,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 3540,
+                "user_usec": 1986,
+                "system_usec": 1554,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 6,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 0.2522138186154196,
+              "guest_data_disk_mib_s": 0.0014778153434497241,
+              "observed_guest_write_bytes_per_ack_byte": 5.789896245059288e-06
+            }
+          },
+          "server_idle": {
+            "owner": {
+              "samples": 14,
+              "seconds": 1.397749155,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 16166912,
+              "cgroup_current_peak_bytes": 1908736,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 1454080,
+                "file": 53248,
+                "kernel": 401408,
+                "sock": 0,
+                "file_dirty": 0,
+                "file_writeback": 0
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 0,
+                "write_bytes": 0,
+                "io_ms": 0,
+                "weighted_io_ms": 0,
+                "flush_ops": 0,
+                "flush_ms": 0
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 683,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 841,
+                "user_usec": 0,
+                "system_usec": 841,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 2,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 0.0,
+              "guest_data_disk_mib_s": 0.0
+            },
+            "gateway": {
+              "samples": 14,
+              "seconds": 1.41842028,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 16175104,
+              "cgroup_current_peak_bytes": 2183168,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 1462272,
+                "file": 53248,
+                "kernel": 409600,
+                "sock": 0,
+                "file_dirty": 0,
+                "file_writeback": 0
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 0,
+                "write_bytes": 0,
+                "io_ms": 0,
+                "weighted_io_ms": 0,
+                "flush_ops": 0,
+                "flush_ms": 0
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 491,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 1879,
+                "user_usec": 1817,
+                "system_usec": 63,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 2,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 0.0,
+              "guest_data_disk_mib_s": 0.0
+            }
+          },
+          "commit_stage_deltas": {
+            "writer_admission": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "group_mutex_wait": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "overlay_apply": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "pending_write": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "payload_flush": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "root_publish": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "witness_a": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "witness_b": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "device_commit": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "transaction_commit": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            }
+          },
+          "routed_peer_rpcs_during_separate_probe": {
+            "gets": 0,
+            "put": 0
+          },
+          "owner_frame_reads_including_4_warm_GETs": {
+            "ranges": 0,
+            "chunks": 0,
+            "logical_bytes": 0
+          },
+          "exact_SIGKILL_recovery": {
+            "verified_objects": 2024,
+            "successful_attempts": 2024,
+            "workers": 4,
+            "sampled": false,
+            "manifest_sha256": "c4c84589777f4d10d75e9043c5e7c043ad1efd7ee6f62c368ab327e7401edc44"
+          },
+          "both_drained": true,
+          "measured_window_wall_ns": [
+            1795227274342430870,
+            1795227282353011135
+          ],
+          "host_power_near_window": [],
+          "owner_guest_data_disk_write_bytes_per_ACK_payload_byte": 1.1409762537055337
+        },
+        {
+          "trial": "4-A",
+          "variant": "A",
+          "owner_image": "sha256:7f368adc47d3e3c97919b23eb022d1d30bc73bceefeac3785cd89b83d28039d8",
+          "gateway_image": "sha256:78c3a15012cc551c1dfbad1bf3c4e73fac6b418021793077a048618613630c60",
+          "metrics": {
+            "attempts": 1938,
+            "ok": 1938,
+            "outcomes": {
+              "ok": 1938
+            },
+            "details": {},
+            "attempt_ops_s": 241.87923586682507,
+            "success_ops_s": 241.87923586682507,
+            "goodput_mib_s": 241.87923586682507,
+            "success_bytes": 2032140288,
+            "latency": {
+              "count": 1938,
+              "min_ns": 7755815,
+              "p50_ns": 14611200,
+              "p95_ns": 19756392,
+              "p99_ns": 24040334,
+              "max_ns": 34826528
+            },
+            "success_latency": {
+              "count": 1938,
+              "min_ns": 7755815,
+              "p50_ns": 14611200,
+              "p95_ns": 19756392,
+              "p99_ns": 24040334,
+              "max_ns": 34826528
+            },
+            "write_latency": {
+              "count": 0,
+              "min_ns": null,
+              "p50_ns": null,
+              "p95_ns": null,
+              "p99_ns": null,
+              "max_ns": null
+            },
+            "flush_latency": {
+              "count": 0,
+              "min_ns": null,
+              "p50_ns": null,
+              "p95_ns": null,
+              "p99_ns": null,
+              "max_ns": null
+            },
+            "retries": 0
+          },
+          "client_cpu_us_per_ACK": 1585.9292389060888,
+          "per_role_cpu_us_per_ACK": {
+            "owner": 5407.957688338493,
+            "gateway": 1.6191950464396285
+          },
+          "combined_server_cpu_us_per_ACK": 5409.576883384933,
+          "server_loaded": {
+            "owner": {
+              "samples": 80,
+              "seconds": 7.987906849,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 30175232,
+              "cgroup_current_peak_bytes": 269193216,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 12775424,
+                "file": 250679296,
+                "kernel": 12488704,
+                "sock": 2580480,
+                "file_dirty": 2338816,
+                "file_writeback": 2342912
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 76,
+                "read_bytes": 311296,
+                "write_ops": 14650,
+                "write_bytes": 2336251904,
+                "io_ms": 1889,
+                "weighted_io_ms": 3483,
+                "flush_ops": 6293,
+                "flush_ms": 822
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 112739,
+                    "full": 102260
+                  },
+                  "io": {
+                    "some": 311801,
+                    "full": 258549
+                  },
+                  "cpu": {
+                    "some": 1600106,
+                    "full": 130944
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 109176,
+                    "full": 97195
+                  },
+                  "io": {
+                    "some": 1030144,
+                    "full": 825948
+                  },
+                  "cpu": {
+                    "some": 2133111,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 10480622,
+                "user_usec": 7126206,
+                "system_usec": 3354417,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 80,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 1843.5367710683227,
+              "guest_data_disk_mib_s": 278.9617298527914
+            },
+            "gateway": {
+              "samples": 77,
+              "seconds": 7.940038751,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 16183296,
+              "cgroup_current_peak_bytes": 2203648,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 1486848,
+                "file": 53248,
+                "kernel": 405504,
+                "sock": 0,
+                "file_dirty": 0,
+                "file_writeback": 0
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 5,
+                "write_bytes": 24576,
+                "io_ms": 1,
+                "weighted_io_ms": 1,
+                "flush_ops": 2,
+                "flush_ms": 0
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 1581,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 3138,
+                "user_usec": 1731,
+                "system_usec": 1407,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 6,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 0.6297198485801193,
+              "guest_data_disk_mib_s": 0.002951811790219309,
+              "observed_guest_write_bytes_per_ack_byte": 1.2093653250773995e-05
+            }
+          },
+          "server_idle": {
+            "owner": {
+              "samples": 14,
+              "seconds": 1.395142898,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 16248832,
+              "cgroup_current_peak_bytes": 1933312,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 1470464,
+                "file": 53248,
+                "kernel": 409600,
+                "sock": 0,
+                "file_dirty": 0,
+                "file_writeback": 0
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 0,
+                "write_bytes": 0,
+                "io_ms": 0,
+                "weighted_io_ms": 0,
+                "flush_ops": 0,
+                "flush_ms": 0
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 2467,
+                    "full": 2448
+                  },
+                  "cpu": {
+                    "some": 1356,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 1786,
+                "user_usec": 570,
+                "system_usec": 1217,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 2,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 0.0,
+              "guest_data_disk_mib_s": 0.0
+            },
+            "gateway": {
+              "samples": 14,
+              "seconds": 1.421693163,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 16150528,
+              "cgroup_current_peak_bytes": 2166784,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 1454080,
+                "file": 53248,
+                "kernel": 409600,
+                "sock": 0,
+                "file_dirty": 0,
+                "file_writeback": 0
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 0,
+                "write_bytes": 0,
+                "io_ms": 0,
+                "weighted_io_ms": 0,
+                "flush_ops": 0,
+                "flush_ms": 0
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 2430,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 1510,
+                "user_usec": 1331,
+                "system_usec": 180,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 3,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 0.0,
+              "guest_data_disk_mib_s": 0.0
+            }
+          },
+          "commit_stage_deltas": {
+            "writer_admission": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "group_mutex_wait": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "overlay_apply": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "pending_write": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "payload_flush": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "root_publish": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "witness_a": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "witness_b": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "device_commit": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "transaction_commit": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            }
+          },
+          "routed_peer_rpcs_during_separate_probe": {
+            "gets": 0,
+            "put": 0
+          },
+          "owner_frame_reads_including_4_warm_GETs": {
+            "ranges": 0,
+            "chunks": 0,
+            "logical_bytes": 0
+          },
+          "exact_SIGKILL_recovery": {
+            "verified_objects": 1938,
+            "successful_attempts": 1938,
+            "workers": 4,
+            "sampled": false,
+            "manifest_sha256": "0b26bd43f0b511b4b2e1cbf1fed18c05f422249ba5bbf16ea0823bbd2f93e37d"
+          },
+          "both_drained": true,
+          "measured_window_wall_ns": [
+            1795227294093349856,
+            1795227302105612641
+          ],
+          "host_power_near_window": [],
+          "owner_guest_data_disk_write_bytes_per_ACK_payload_byte": 1.1496508965428276
+        }
+      ],
+      "seconds_per_cell": 8,
+      "order": "ABBA",
+      "cleanup": {
+        "label": "task=gamja-mixed-s3-fault-put-abba",
+        "failures": [],
+        "task_containers_remaining": 0,
+        "task_volumes_remaining": 0
+      }
+    },
+    "preflight": {
+      "rows": [
+        {
+          "trial": "1-A",
+          "variant": "A",
+          "owner_image": "sha256:7f368adc47d3e3c97919b23eb022d1d30bc73bceefeac3785cd89b83d28039d8",
+          "gateway_image": "sha256:78c3a15012cc551c1dfbad1bf3c4e73fac6b418021793077a048618613630c60",
+          "metrics": {
+            "attempts": 413,
+            "ok": 413,
+            "outcomes": {
+              "ok": 413
+            },
+            "details": {},
+            "attempt_ops_s": 205.4097855093115,
+            "success_ops_s": 205.4097855093115,
+            "goodput_mib_s": 205.4097855093115,
+            "success_bytes": 433061888,
+            "latency": {
+              "count": 413,
+              "min_ns": 9337440,
+              "p50_ns": 16818574,
+              "p95_ns": 24922248,
+              "p99_ns": 37199403,
+              "max_ns": 40938752
+            },
+            "success_latency": {
+              "count": 413,
+              "min_ns": 9337440,
+              "p50_ns": 16818574,
+              "p95_ns": 24922248,
+              "p99_ns": 37199403,
+              "max_ns": 40938752
+            },
+            "write_latency": {
+              "count": 0,
+              "min_ns": null,
+              "p50_ns": null,
+              "p95_ns": null,
+              "p99_ns": null,
+              "max_ns": null
+            },
+            "flush_latency": {
+              "count": 0,
+              "min_ns": null,
+              "p50_ns": null,
+              "p95_ns": null,
+              "p99_ns": null,
+              "max_ns": null
+            },
+            "retries": 0
+          },
+          "client_cpu_us_per_ACK": 2116.7633123486685,
+          "per_role_cpu_us_per_ACK": {
+            "owner": 6305.375302663439,
+            "gateway": 2.610169491525424
+          },
+          "combined_server_cpu_us_per_ACK": 6307.985472154964,
+          "server_loaded": {
+            "owner": {
+              "samples": 20,
+              "seconds": 1.932226949,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 29655040,
+              "cgroup_current_peak_bytes": 268476416,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 12259328,
+                "file": 250003456,
+                "kernel": 8404992,
+                "sock": 2260992,
+                "file_dirty": 1126400,
+                "file_writeback": 1171456
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 3171,
+                "write_bytes": 472231936,
+                "io_ms": 415,
+                "weighted_io_ms": 843,
+                "flush_ops": 1377,
+                "flush_ms": 250
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 12518,
+                    "full": 11865
+                  },
+                  "io": {
+                    "some": 90757,
+                    "full": 71058
+                  },
+                  "cpu": {
+                    "some": 379854,
+                    "full": 33190
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 12292,
+                    "full": 11177
+                  },
+                  "io": {
+                    "some": 229667,
+                    "full": 172371
+                  },
+                  "cpu": {
+                    "some": 521931,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 2604120,
+                "user_usec": 1763672,
+                "system_usec": 840448,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 19,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 1641.1115690323602,
+              "guest_data_disk_mib_s": 233.07586563942496
+            },
+            "gateway": {
+              "samples": 20,
+              "seconds": 1.972147495,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 16195584,
+              "cgroup_current_peak_bytes": 2211840,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 1486848,
+                "file": 57344,
+                "kernel": 409600,
+                "sock": 0,
+                "file_dirty": 4096,
+                "file_writeback": 0
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 2,
+                "write_bytes": 12288,
+                "io_ms": 1,
+                "weighted_io_ms": 1,
+                "flush_ops": 2,
+                "flush_ms": 0
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 981,
+                    "full": 975
+                  },
+                  "cpu": {
+                    "some": 703,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 1078,
+                "user_usec": 718,
+                "system_usec": 361,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 2,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 1.0141229320173135,
+              "guest_data_disk_mib_s": 0.005942126554788946,
+              "observed_guest_write_bytes_per_ack_byte": 2.8374697336561745e-05
+            }
+          },
+          "server_idle": {
+            "owner": {
+              "samples": 15,
+              "seconds": 1.469349897,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 16240640,
+              "cgroup_current_peak_bytes": 1929216,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 1462272,
+                "file": 57344,
+                "kernel": 409600,
+                "sock": 0,
+                "file_dirty": 4096,
+                "file_writeback": 0
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 0,
+                "write_bytes": 0,
+                "io_ms": 0,
+                "weighted_io_ms": 0,
+                "flush_ops": 0,
+                "flush_ms": 0
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 467,
+                "user_usec": 255,
+                "system_usec": 212,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 0,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 0.0,
+              "guest_data_disk_mib_s": 0.0
+            },
+            "gateway": {
+              "samples": 15,
+              "seconds": 1.463752286,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 16162816,
+              "cgroup_current_peak_bytes": 1925120,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 1454080,
+                "file": 57344,
+                "kernel": 413696,
+                "sock": 0,
+                "file_dirty": 4096,
+                "file_writeback": 0
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 0,
+                "write_bytes": 0,
+                "io_ms": 0,
+                "weighted_io_ms": 0,
+                "flush_ops": 0,
+                "flush_ms": 0
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 501,
+                "user_usec": 327,
+                "system_usec": 174,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 2,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 0.0,
+              "guest_data_disk_mib_s": 0.0
+            }
+          },
+          "commit_stage_deltas": {
+            "writer_admission": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "group_mutex_wait": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "overlay_apply": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "pending_write": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "payload_flush": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "root_publish": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "witness_a": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "witness_b": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "device_commit": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "transaction_commit": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            }
+          },
+          "routed_peer_rpcs_during_separate_probe": {
+            "gets": 0,
+            "put": 0
+          },
+          "owner_frame_reads_including_4_warm_GETs": {
+            "ranges": 0,
+            "chunks": 0,
+            "logical_bytes": 0
+          },
+          "exact_SIGKILL_recovery": {
+            "verified_objects": 413,
+            "successful_attempts": 413,
+            "workers": 4,
+            "sampled": false,
+            "manifest_sha256": "b9554ff85f08a86038546a86abe69e5fb50ec001a67c5ced2c474fdaf176b89f"
+          },
+          "both_drained": true,
+          "measured_window_wall_ns": [
+            1795227165022904678,
+            1795227167033519698
+          ]
+        },
+        {
+          "trial": "2-B",
+          "variant": "B",
+          "owner_image": "sha256:78c3a15012cc551c1dfbad1bf3c4e73fac6b418021793077a048618613630c60",
+          "gateway_image": "sha256:78c3a15012cc551c1dfbad1bf3c4e73fac6b418021793077a048618613630c60",
+          "metrics": {
+            "attempts": 482,
+            "ok": 482,
+            "outcomes": {
+              "ok": 482
+            },
+            "details": {},
+            "attempt_ops_s": 239.79586971623937,
+            "success_ops_s": 239.79586971623937,
+            "goodput_mib_s": 239.79586971623937,
+            "success_bytes": 505413632,
+            "latency": {
+              "count": 482,
+              "min_ns": 6648372,
+              "p50_ns": 14252380,
+              "p95_ns": 19573780,
+              "p99_ns": 22613473,
+              "max_ns": 27870139
+            },
+            "success_latency": {
+              "count": 482,
+              "min_ns": 6648372,
+              "p50_ns": 14252380,
+              "p95_ns": 19573780,
+              "p99_ns": 22613473,
+              "max_ns": 27870139
+            },
+            "write_latency": {
+              "count": 0,
+              "min_ns": null,
+              "p50_ns": null,
+              "p95_ns": null,
+              "p99_ns": null,
+              "max_ns": null
+            },
+            "flush_latency": {
+              "count": 0,
+              "min_ns": null,
+              "p50_ns": null,
+              "p95_ns": null,
+              "p99_ns": null,
+              "max_ns": null
+            },
+            "retries": 0
+          },
+          "client_cpu_us_per_ACK": 1945.8745145228218,
+          "per_role_cpu_us_per_ACK": {
+            "owner": 5397.248962655602,
+            "gateway": 1.5933609958506223
+          },
+          "combined_server_cpu_us_per_ACK": 5398.842323651453,
+          "server_loaded": {
+            "owner": {
+              "samples": 20,
+              "seconds": 1.928441311,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 26570752,
+              "cgroup_current_peak_bytes": 268795904,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 9236480,
+                "file": 252272640,
+                "kernel": 8609792,
+                "sock": 1445888,
+                "file_dirty": 1114112,
+                "file_writeback": 1150976
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 3437,
+                "write_bytes": 546861056,
+                "io_ms": 365,
+                "weighted_io_ms": 781,
+                "flush_ops": 1475,
+                "flush_ms": 237
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 14248,
+                    "full": 13147
+                  },
+                  "io": {
+                    "some": 76715,
+                    "full": 66295
+                  },
+                  "cpu": {
+                    "some": 367738,
+                    "full": 28883
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 13900,
+                    "full": 12500
+                  },
+                  "io": {
+                    "some": 204801,
+                    "full": 169436
+                  },
+                  "cpu": {
+                    "some": 499214,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 2601474,
+                "user_usec": 1802697,
+                "system_usec": 798778,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 20,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 1782.268394892314,
+              "guest_data_disk_mib_s": 270.43983178288175
+            },
+            "gateway": {
+              "samples": 20,
+              "seconds": 1.97818058,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 16195584,
+              "cgroup_current_peak_bytes": 2199552,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 1482752,
+                "file": 53248,
+                "kernel": 405504,
+                "sock": 0,
+                "file_dirty": 0,
+                "file_writeback": 0
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 2,
+                "write_bytes": 12288,
+                "io_ms": 1,
+                "weighted_io_ms": 1,
+                "flush_ops": 2,
+                "flush_ms": 0
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 341,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 768,
+                "user_usec": 484,
+                "system_usec": 285,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 2,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 1.0110300445877394,
+              "guest_data_disk_mib_s": 0.005924004167506285,
+              "observed_guest_write_bytes_per_ack_byte": 2.4312759336099583e-05
+            }
+          },
+          "server_idle": {
+            "owner": {
+              "samples": 15,
+              "seconds": 1.491700745,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 16240640,
+              "cgroup_current_peak_bytes": 1937408,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 1462272,
+                "file": 69632,
+                "kernel": 405504,
+                "sock": 0,
+                "file_dirty": 16384,
+                "file_writeback": 0
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 0,
+                "write_bytes": 0,
+                "io_ms": 0,
+                "weighted_io_ms": 0,
+                "flush_ops": 0,
+                "flush_ms": 0
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 1542,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 867,
+                "user_usec": 744,
+                "system_usec": 123,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 0,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 0.0,
+              "guest_data_disk_mib_s": 0.0
+            },
+            "gateway": {
+              "samples": 15,
+              "seconds": 1.490068134,
+              "selection_clock": "wall_ns",
+              "rss_peak_bytes": 16162816,
+              "cgroup_current_peak_bytes": 2170880,
+              "cgroup_stat_peaks_bytes": {
+                "anon": 1449984,
+                "file": 53248,
+                "kernel": 409600,
+                "sock": 0,
+                "file_dirty": 0,
+                "file_writeback": 0
+              },
+              "cgroup_oom_kills": 0,
+              "guest_data_disk_delta": {
+                "read_ops": 0,
+                "read_bytes": 0,
+                "write_ops": 0,
+                "write_bytes": 0,
+                "io_ms": 0,
+                "weighted_io_ms": 0,
+                "flush_ops": 0,
+                "flush_ms": 0
+              },
+              "pressure_delta_us": {
+                "cgroup": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 0,
+                    "full": 0
+                  }
+                },
+                "guest": {
+                  "memory": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "io": {
+                    "some": 0,
+                    "full": 0
+                  },
+                  "cpu": {
+                    "some": 15,
+                    "full": 0
+                  }
+                }
+              },
+              "cpu_delta": {
+                "usage_usec": 574,
+                "user_usec": 328,
+                "system_usec": 246,
+                "core_sched.force_idle_usec": 0,
+                "nr_periods": 2,
+                "nr_throttled": 0,
+                "throttled_usec": 0,
+                "nr_bursts": 0,
+                "burst_usec": 0
+              },
+              "guest_data_disk_iops": 0.0,
+              "guest_data_disk_mib_s": 0.0
+            }
+          },
+          "commit_stage_deltas": {
+            "writer_admission": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "group_mutex_wait": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "overlay_apply": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "pending_write": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "payload_flush": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "root_publish": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "witness_a": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "witness_b": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "device_commit": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            },
+            "transaction_commit": {
+              "count": 0,
+              "errors": 0,
+              "total_ns": 0
+            }
+          },
+          "routed_peer_rpcs_during_separate_probe": {
+            "gets": 0,
+            "put": 0
+          },
+          "owner_frame_reads_including_4_warm_GETs": {
+            "ranges": 0,
+            "chunks": 0,
+            "logical_bytes": 0
+          },
+          "exact_SIGKILL_recovery": {
+            "verified_objects": 482,
+            "successful_attempts": 482,
+            "workers": 4,
+            "sampled": false,
+            "manifest_sha256": "1df0ddf1a8b97b6c3edff9f0f288b3447c52bf2967c773f86c6665aa39c00432"
+          },
+          "both_drained": true,
+          "measured_window_wall_ns": [
+            1795227176030413949,
+            1795227178040456910
+          ]
+        }
+      ],
+      "seconds_per_cell": 2,
+      "order": "AB",
+      "cleanup": {
+        "label": "task=gamja-mixed-s3-fault-put-preflight",
+        "failures": [],
+        "task_containers_remaining": 0,
+        "task_volumes_remaining": 0
+      }
+    }
+  },
+  "comparison": {
+    "A": {
+      "ack": 3957,
+      "outcomes": {
+        "ok": 3957
+      },
+      "goodput_MiB_s": 247.0185866985596,
+      "p99_ms": 23.726089,
+      "aggregate_server_CPU_us_per_ACK": 5299.79339463947,
+      "client_CPU_us_per_ACK": 1561.0622214837526,
+      "role_max_process_rss_bytes": {
+        "gateway": 16199680,
+        "owner": 31145984
+      },
+      "role_max_cgroup_bytes": {
+        "gateway": 2203648,
+        "owner": 269193216
+      },
+      "role_mean_guest_IOPS": {
+        "gateway": 0.5030130206920069,
+        "owner": 1865.719515007478
+      },
+      "mean_owner_guest_disk_write_bytes_per_ACK_payload_byte": 1.1446310451015278
+    },
+    "B": {
+      "ack": 4031,
+      "outcomes": {
+        "ok": 4031
+      },
+      "goodput_MiB_s": 251.54180303784884,
+      "p99_ms": 22.909405,
+      "aggregate_server_CPU_us_per_ACK": 5174.381175643154,
+      "client_CPU_us_per_ACK": 1526.9345406358132,
+      "role_max_process_rss_bytes": {
+        "gateway": 16343040,
+        "owner": 26935296
+      },
+      "role_max_cgroup_bytes": {
+        "gateway": 2482176,
+        "owner": 269172736
+      },
+      "role_mean_guest_IOPS": {
+        "gateway": 0.31460149888907174,
+        "owner": 1874.5177798274244
+      },
+      "mean_owner_guest_disk_write_bytes_per_ACK_payload_byte": 1.144412983604137
+    }
+  },
+  "images": {
+    "A": {
+      "digest": "sha256:7f368adc47d3e3c97919b23eb022d1d30bc73bceefeac3785cd89b83d28039d8",
+      "binary_sha256": "9f4b3e8dd54a4bd9f3a94f36fa54585caf99bf1049561652ce57538c787aaaa8"
+    },
+    "B": {
+      "digest": "sha256:78c3a15012cc551c1dfbad1bf3c4e73fac6b418021793077a048618613630c60",
+      "binary_sha256": "05e144809cd85d2c525acbc7850d6a644c27af5eec5e43a90923b3236385126a"
+    }
+  },
+  "exact_AB_gate_source": "crates/pool/src/objects/mod.rs",
+  "gate_patch_sha256": "12f5fb28d78fe546281e472c004ebfe097c05149b16817b2004a7c9cb523a067",
+  "gate_patch_artifact": "2026-11-21-linux-s3-owner-put-buffer-ab.diff",
+  "source_provenance": {
+    "files": 742,
+    "same_overlay": {
+      "apps/gamja/src/daemon/native/backend/mod.rs": "38b0004f60a8f4c04bc0be35168fc853063809066fd654d622ed0046ea7df826",
+      "apps/gamja/src/daemon/native/catalog/objects.rs": "cda39d5e47832bb1c6674436ab08e92ec500634ec59ff7af44a60842aa35d5e1",
+      "apps/gamja/src/daemon/native/config/mod.rs": "4b52cf00c003dff42c5d44dc45ba71763937db6a07285f72c48a26283851863c",
+      "crates/contracts/src/lib.rs": "2243b262ef0d3f0dad4b6b52652f2d2db866220c63af41b94a80ac97dcd01908",
+      "crates/contracts/src/puts.rs": "491da7fe19611acfeae7b74ef70db87ca4ec20b2883502227653464d8d9abe41",
+      "crates/contracts/src/shard/mod.rs": "7a1e1b11c934c4f97da528df9692b58806e41f8bb8d8650566b773da32ae632e",
+      "crates/node/src/objects/mod.rs": "342537ffd1ff1a0c6cff5a4417a6bc86838df1ce71df0fcc51deae3c58de2a99",
+      "crates/node/src/objects/ranges.rs": "192f38a81bebbca47e7bbf2d88d7dd9d1fa2687446c1b34a857b460583ee8581",
+      "crates/node/src/owner/mod.rs": "b53985ffcb2ec56c5ac7b2564b6014e2f9b501013ec76e5ca22ae989c8c1adbc",
+      "crates/pool/src/blob/atomic.rs": "3abdd98693854ee99047e33c99baf6f7a1e3737642a1c0db35a7732e69616702",
+      "crates/pool/src/objects/mod.rs": "8add280362acc141b15aa5207299b3ce796a7bf492b632dbfcd6a7b49a4c2b40",
+      "crates/pool/src/protocol/objects.rs": "fa597114dec38c317902f14760ae17e4d89fa7b2396e70bd809ca23edc00f55e",
+      "crates/s3/src/object/io/mod.rs": "8eb0abc7a3e4cd6e1ca4e35a8caa9db83339718287dd70ee8d22c74c50b113bd",
+      "crates/s3/src/server/mod.rs": "1fc2add5a355c32ac5023a356ab39836a019779b736e4b54eaaed0cf16ba2971",
+      "crates/s3/src/server/spool.rs": "136bb3d9b715cd6fdb3f198c58b38da3b2a77c84af3b072ff1a2a7bb0f9afc36",
+      "crates/volume/src/budget/mod.rs": "bdfeb996d2f0600c4da7753edadffe82f6a6f34a58e63686d2ad10b96c4094d8",
+      "crates/volume/src/transaction/mod.rs": "59b498b17575b64a38dc8dbc52d20b883d7b57b4f5310b9493d7dd3bf2638491"
+    },
+    "whole_tree_sha256": {
+      "A": "99d8694af9eb339d46e33b88fefae9b1d8c944a0661bdd9333aa5d4b9b83fa5d",
+      "B": "de2eaae52c38d1d2af5d609bb0719b2398632a497ac6b166dec8ba188655e484"
+    }
+  },
+  "host_power_events": [
+    {
+      "wall": "2026-11-21T11:15:09+09:00",
+      "event": "Sleep",
+      "unix_ns": 1795227309000000000
+    }
+  ],
+  "typed_path_qualification": {
+    "native_S3_and_same_right_primary_Store": true,
+    "fixed_verified_body_bytes": 1048576,
+    "max_buffered_put_and_small_object_bytes": 1048576,
+    "journaled_puts": false,
+    "identical_COW_processing_after_choice": true,
+    "scope": "No success instrumentation or promotion-hit counter in timed images; under budget fallback remains possible."
+  },
+  "focused_verification": {
+    "pointer_and_budget_lifetime": 1,
+    "small_objects_COW_suite": 10,
+    "signed_HTTP_direct_and_typed_callbacks": true,
+    "reject_bad_MD5_before_publication": true,
+    "quota_exhaustion_spool_fallback": true
+  },
+  "interpretation": [
+    "Native same-Store loan B consistently lowers the owner process RSS peak between the two repeated cells, with no configured memory or concurrency change.",
+    "Throughput, tail latency, and aggregate server CPU per ACK differ by only a few percent between arm averages within this four-cell experiment. The peak RSS reduction is the clear replicated effect.",
+    "Guest disk write bytes per acknowledged payload byte covers that role\u2019s virtual data device in the measured guest sampling window. It does not report physical SSD write amplification."
+  ],
+  "post_run_cleanup": {
+    "test_label_containers_volumes_zero_both_contexts": true,
+    "test_release_images_and_dependency_cache_removed": true,
+    "copied_oidc_runtime_removed": true,
+    "scoped_caffeinate_released": true,
+    "temporary_owner_and_load_profiles_contexts_instances_and_disks_removed": true,
+    "certificates_credentials_raw_fixtures_and_snapshots_removed": true,
+    "Gamja_original_server_restored": "Stopped",
+    "channel_events": "Running"
+  }
+}

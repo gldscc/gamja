@@ -1,0 +1,216 @@
+{
+  "scope": "Raw TCP request/reply with persistent connections on server guest loopback and the separate cross-guest VM path. No TLS, application protocol, hashing or storage.",
+  "request_bytes": 4096,
+  "reply_bytes": 11,
+  "duration_seconds": 4,
+  "guest_vcpus": {
+    "server": 4,
+    "client": 3
+  },
+  "script_path": "deploy/benchmarks/common/tcp_roundtrip.py",
+  "script_sha256": "fc73376da3b07df37f33d9e4598780e3e221af24919c716bde4266b34d13a01f",
+  "host_assertion": "Scoped caffeinate -i -s on AC",
+  "unused_port_before_and_after": true,
+  "comparisons": {
+    "previous_block_targets": {
+      "section_12_standalone": {
+        "ops_s": 11791,
+        "two_worker_mean_latency_budget_us": 169.6208972945467
+      },
+      "section_13_random_standalone": {
+        "ops_s": 16011,
+        "two_worker_mean_latency_budget_us": 124.91412154144027
+      }
+    },
+    "measured_two_worker_mean_by_path": {
+      "loopback": {
+        "mean_ops_s": 66668.13222718987,
+        "mean_latency_us": 29.796095950562076
+      },
+      "cross_guest": {
+        "mean_ops_s": 19897.86284248253,
+        "mean_latency_us": 100.20532837161292
+      }
+    }
+  },
+  "interpretation": [
+    "The Block fixture compares with server-guest loopback. Cross-guest TCP contributes an independent scale-out path measurement.",
+    "This raw Python socket probe describes this harness and network route. It does not determine a physical NIC or storage service upper limit.",
+    "Process CPU covers the named probe process, excluding other guest and host work."
+  ],
+  "replicates": [
+    {
+      "path": "loopback",
+      "workers": 2,
+      "client": {
+        "duration_ns": 4000024771,
+        "process_cpu_ns": 2475993446,
+        "request_bytes": 4096,
+        "reply_bytes": 11,
+        "completed": [
+          132809,
+          132820
+        ],
+        "ops_s": 66406.83875904928,
+        "mean_us": 29.91261586272583,
+        "p50_us": 28.636,
+        "p99_us": 50.186,
+        "process_cpu_ns_per_confirmed_reply": 9321.246723814042
+      },
+      "server": {
+        "received": [
+          132820,
+          132809
+        ],
+        "process_cpu_ns": 3846705169,
+        "process_cpu_ns_per_confirmed_reply": 14481.495503126542
+      }
+    },
+    {
+      "path": "cross_guest",
+      "workers": 2,
+      "client": {
+        "duration_ns": 4000040569,
+        "process_cpu_ns": 906072665,
+        "request_bytes": 4096,
+        "reply_bytes": 11,
+        "completed": [
+          39106,
+          40693
+        ],
+        "ops_s": 19949.54766670018,
+        "mean_us": 99.9510027318638,
+        "p50_us": 97.882,
+        "p99_us": 145.567,
+        "process_cpu_ns_per_confirmed_reply": 11354.436333788644
+      },
+      "server": {
+        "received": [
+          39106,
+          40693
+        ],
+        "process_cpu_ns": 1404898071,
+        "process_cpu_ns_per_confirmed_reply": 17605.45960475695
+      }
+    },
+    {
+      "path": "cross_guest",
+      "workers": 2,
+      "client": {
+        "duration_ns": 4000115283,
+        "process_cpu_ns": 906258659,
+        "request_bytes": 4096,
+        "reply_bytes": 11,
+        "completed": [
+          40148,
+          39239
+        ],
+        "ops_s": 19846.17801826488,
+        "mean_us": 100.45965401136206,
+        "p50_us": 98.219,
+        "p99_us": 143.664,
+        "process_cpu_ns_per_confirmed_reply": 11415.706085379219
+      },
+      "server": {
+        "received": [
+          39239,
+          40148
+        ],
+        "process_cpu_ns": 1377064131,
+        "process_cpu_ns_per_confirmed_reply": 17346.21702545757
+      }
+    },
+    {
+      "path": "loopback",
+      "workers": 2,
+      "client": {
+        "duration_ns": 4000034323,
+        "process_cpu_ns": 2466838759,
+        "request_bytes": 4096,
+        "reply_bytes": 11,
+        "completed": [
+          133868,
+          133852
+        ],
+        "ops_s": 66929.42569533046,
+        "mean_us": 29.679576038398324,
+        "p50_us": 28.329,
+        "p99_us": 48.623,
+        "process_cpu_ns_per_confirmed_reply": 9214.24906245331
+      },
+      "server": {
+        "received": [
+          133868,
+          133852
+        ],
+        "process_cpu_ns": 3856252061,
+        "process_cpu_ns_per_confirmed_reply": 14404.049234274615
+      }
+    }
+  ],
+  "host_pressure_before_after": [
+    {
+      "wall_ns": 1795214902395017000,
+      "monotonic_ns": 3446641798485000,
+      "cpu_count": 10,
+      "load_average_1_5_15m": [
+        2.93212890625,
+        3.66162109375,
+        4.0791015625
+      ],
+      "process_groups": {
+        "com.apple.Virtualization.VirtualMachine": {
+          "count": 3,
+          "cpu_percent": 3.9000000000000004
+        }
+      }
+    },
+    {
+      "wall_ns": 1795214924995848000,
+      "monotonic_ns": 3446664399320000,
+      "cpu_count": 10,
+      "load_average_1_5_15m": [
+        3.3818359375,
+        3.71484375,
+        4.087890625
+      ],
+      "process_groups": {
+        "com.apple.Virtualization.VirtualMachine": {
+          "count": 3,
+          "cpu_percent": 2.2
+        }
+      }
+    }
+  ],
+  "probe_order": [
+    "loopback",
+    "cross_guest",
+    "cross_guest",
+    "loopback"
+  ],
+  "power_log_scope": "Local pmset, one-second timestamps, separate guest wall windows with one-second matching margin.",
+  "outer_power_events": [],
+  "paths": {
+    "loopback": {
+      "client": "server guest",
+      "server": "server guest",
+      "address": "127.0.0.1"
+    },
+    "cross_guest": {
+      "client": "temporary client guest",
+      "server": "server guest",
+      "address_scope": "owned fixed lease"
+    }
+  },
+  "post_run_cleanup": {
+    "benchmark_containers_remaining": 0,
+    "benchmark_volumes_remaining": 0,
+    "test_image_builder_package_and_raw_measurements_removed": true,
+    "temporary_client_profile_context_instance_and_disk_removed": true,
+    "raw_listener_absent": true,
+    "scoped_caffeinate_ended": true,
+    "persistent_power_settings_changed": false,
+    "gamja_server_restored": "Stopped",
+    "channel_events_observed": "Running"
+  }
+}

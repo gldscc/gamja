@@ -1,4 +1,11 @@
-use super::*;
+use super::{batch::MAX_BATCH_BLOCKS, *};
+
+#[derive(Clone, Copy, Default)]
+struct Target {
+    inode: u64,
+    generation: u64,
+    offset: u64,
+}
 
 /// Memory-only one-shot preparation. Its native participant owns a Snapshot pin and payload
 /// leases. Drop publishes nothing; retaining it may block drain, exactly like retaining a Snapshot.
@@ -6,38 +13,84 @@ pub struct PreparedBatch {
     dataset: model::DatasetId,
     export: [u8; 16],
     store: [u8; 16],
-    inode: u64,
-    generation: u64,
-    offsets: [u64; 4],
-    hashes: [model::ChunkId; 4],
+    targets: [Target; MAX_BATCH_BLOCKS],
+    hashes: [model::ChunkId; MAX_BATCH_BLOCKS],
     counts: Vec<usize>,
-    end: u64,
     plan: Box<dyn AtomicBlockPlan>,
 }
+
+/// An inode-specific rejection is issued before the block plan can publish.
+#[derive(Debug)]
+pub enum PreparedGroupError {
+    Rejected { inode: u64, error: Error },
+    Failed(Error),
+}
+
+impl From<Error> for PreparedGroupError {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
+}
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
-    /// Full-block preparation takes no inode/recovery/writer guard across encoding.
-    /// None is capability/shape refusal only. No operation ID or namespace decision is published.
     pub fn prepare_batch(
         &self,
         inode: u64,
         writes: &[(u64, &[u8])],
     ) -> Result<Option<PreparedBatch>> {
-        let Some(end) = self.atomic_batch_end(writes) else {
+        let mut group = [(0, 0, &[][..]); MAX_BATCH_BLOCKS];
+        let Some(entries) = group.get_mut(..writes.len()) else {
             return Ok(None);
         };
-        let node = self.node(inode)?;
-        if node.attrs.kind != Kind::File {
-            return Err(if node.attrs.kind == Kind::Directory {
-                Error::IsDirectory
-            } else {
-                Error::Invalid
-            });
+        for (entry, &(offset, bytes)) in entries.iter_mut().zip(writes) {
+            *entry = (inode, offset, bytes);
         }
-        let mut offsets = [0; 4];
-        let mut hashes = [model::ChunkId([0; 32]); 4];
-        let mut views = [&[][..]; 4];
-        for (index, &(offset, bytes)) in writes.iter().enumerate() {
-            offsets[index] = offset;
+        self.prepare_write_group(entries)
+    }
+
+    /// Prepare full, nonoverlapping blocks under this filesystem's single Dataset authority.
+    /// No inode, recovery, or writer guard crosses encoding.
+    pub fn prepare_write_group(
+        &self,
+        writes: &[(u64, u64, &[u8])],
+    ) -> Result<Option<PreparedBatch>> {
+        if writes.len() < 2
+            || !self
+                .max_atomic_write_blocks()
+                .is_some_and(|n| writes.len() <= n)
+        {
+            return Ok(None);
+        }
+        for (index, &(inode, offset, bytes)) in writes.iter().enumerate() {
+            if bytes.len() != BLOCK_BYTES
+                || !offset.is_multiple_of(BLOCK_BYTES as u64)
+                || offset.checked_add(BLOCK_BYTES as u64).is_none()
+                || writes[..index]
+                    .iter()
+                    .any(|old| old.0 == inode && old.1 == offset)
+            {
+                return Ok(None);
+            }
+        }
+        let mut targets = [Target::default(); MAX_BATCH_BLOCKS];
+        let mut hashes = [model::ChunkId([0; 32]); MAX_BATCH_BLOCKS];
+        let mut views = [&[][..]; MAX_BATCH_BLOCKS];
+        for (index, &(inode, offset, bytes)) in writes.iter().enumerate() {
+            let generation = match targets[..index].iter().find(|target| target.inode == inode) {
+                Some(target) => target.generation,
+                None => {
+                    let node = self.node(inode)?;
+                    match node.attrs.kind {
+                        Kind::File => node.attrs.generation,
+                        Kind::Directory => return Err(Error::IsDirectory),
+                        _ => return Err(Error::Invalid),
+                    }
+                }
+            };
+            targets[index] = Target {
+                inode,
+                generation,
+                offset,
+            };
             views[index] = bytes;
         }
         let mut counts = Vec::new();
@@ -53,64 +106,117 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         else {
             return Ok(None);
         };
-        for (index, &(_, bytes)) in writes.iter().enumerate() {
+        for (index, &(_, _, bytes)) in writes.iter().enumerate() {
             hashes[index] = model::ChunkId::from_bytes(bytes);
         }
         Ok(Some(PreparedBatch {
             dataset: self.dataset,
             export: self.export_id()?,
             store: self.database.raw_store().ok_or(Error::Invalid)?.id(),
-            inode,
-            generation: node.attrs.generation,
-            offsets,
+            targets,
             hashes,
             counts,
-            end,
             plan,
         }))
     }
-    /// Publication is the linearization point. Concurrent truncate/rename may precede it;
-    /// preserve the latest base_visible/attributes and overwrite only the explicit full blocks.
+
     pub fn publish_prepared(&self, prepared: PreparedBatch) -> Result<Vec<usize>> {
         self.publish_prepared_checked(prepared, |_| Ok(()))
     }
-    /// The callback runs on authoritative attributes in the WriteTransaction before payload
-    /// publication. It must be pure: never acquire protocol/state locks or perform I/O.
+
     pub fn publish_prepared_checked(
         &self,
-        mut prepared: PreparedBatch,
+        prepared: PreparedBatch,
         mut check: impl FnMut(&Attributes) -> Result<()>,
     ) -> Result<Vec<usize>> {
+        self.publish_prepared_group_checked(prepared, |_, attrs| check(attrs))
+            .map_err(|failure| match failure {
+                PreparedGroupError::Rejected { error, .. } | PreparedGroupError::Failed(error) => {
+                    error
+                }
+            })
+    }
+
+    /// The callback runs for each distinct inode before publishing any payload. It must be
+    /// pure: never acquire protocol/state locks or perform I/O.
+    pub fn publish_prepared_group_checked(
+        &self,
+        mut prepared: PreparedBatch,
+        mut check: impl FnMut(u64, &Attributes) -> Result<()>,
+    ) -> std::result::Result<Vec<usize>, PreparedGroupError> {
         if prepared.dataset != self.dataset
             || prepared.export != self.export_id()?
             || self.database.raw_store().map(|store| store.id()) != Some(prepared.store)
         {
-            return Err(Error::Invalid);
+            return Err(Error::Invalid.into());
         }
         prepared.plan.refresh()?;
         let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
-        let _inode = self.locks[prepared.inode as usize % 64]
-            .lock()
-            .map_err(|_| Error::Resource)?;
-        self.finish_truncate(prepared.inode)?;
         let count = prepared.counts.len();
-        let mut authorize = |node: &Node| {
-            if node.attrs.generation != prepared.generation {
-                return Err(Error::Stale);
+        let targets = &prepared.targets[..count];
+        let mut stripes = targets
+            .iter()
+            .fold(0u64, |mask, t| mask | 1 << (t.inode % 64));
+        let mut guards = [const { None }; MAX_BATCH_BLOCKS];
+        for guard in &mut guards {
+            if stripes == 0 {
+                break;
             }
-            if node.attrs.kind != Kind::File {
-                return Err(Error::Invalid);
-            }
-            check(&node.attrs)
+            *guard = Some(
+                self.locks[stripes.trailing_zeros() as usize]
+                    .write()
+                    .map_err(|_| Error::Resource)?,
+            );
+            stripes &= stripes - 1;
+        }
+        let first_targets = || {
+            targets.iter().enumerate().filter_map(|(i, t)| {
+                (!targets[..i].iter().any(|old| old.inode == t.inode)).then_some(t)
+            })
         };
-        self.commit_atomic_plan_checked(
-            prepared.inode,
-            prepared.end,
-            &prepared.offsets[..count],
-            &prepared.hashes[..count],
+        for t in first_targets() {
+            self.finish_truncate(t.inode)?;
+        }
+        let transaction = self.begin_write()?;
+        {
+            let stages = transaction.open_table(STAGES).map_err(backend)?;
+            for t in first_targets() {
+                let reject = |error| PreparedGroupError::Rejected {
+                    inode: t.inode,
+                    error,
+                };
+                let node = node_in(&transaction, t.inode).map_err(|error| match error {
+                    Error::NotFound | Error::Stale => reject(Error::Stale),
+                    error => error.into(),
+                })?;
+                if node.attrs.generation != t.generation
+                    || stages.get(t.inode).map_err(backend)?.is_some()
+                    || crate::trees::private_in(&transaction, &node)?
+                {
+                    return Err(reject(Error::Stale));
+                }
+                if node.attrs.kind != Kind::File {
+                    return Err(reject(Error::Invalid));
+                }
+                check(t.inode, &node.attrs).map_err(reject)?;
+            }
+        }
+        self.install_atomic_blocks(
+            &transaction,
             prepared.plan.as_ref(),
-            Some(&mut authorize),
+            targets.iter().map(|target| (target.inode, target.offset)),
+            &prepared.hashes[..count],
         )?;
+        for t in first_targets() {
+            // Rebase on authoritative attributes and change only the explicit full blocks.
+            let mut node = node_in(&transaction, t.inode)?;
+            for write in targets.iter().filter(|write| write.inode == t.inode) {
+                node.attrs.size = node.attrs.size.max(write.offset + BLOCK_BYTES as u64);
+                node.touch(true)?;
+            }
+            save_node(&transaction, &node)?;
+        }
+        transaction.commit().map_err(uncertain)?;
         Ok(prepared.counts)
     }
 }

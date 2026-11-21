@@ -1,21 +1,27 @@
-//! Ordinary small user-object PUTs share one native root; service-port publication is unchanged.
+//! Bounded embedded publication for ordinary small objects.
 mod clone;
-use crate::{Objects, blob::NativeBlob};
+pub(crate) mod journal;
+mod publication;
+use crate::{
+    Objects,
+    blob::{EncodedBlob, NativeBlob},
+};
 use contracts::{ObjectPublication, ObjectService, OperationAllocator};
-use metadata::{MetadataStore, NativeCommit};
+use metadata::{MetadataStore, NativeCommit, NativeObjectTarget};
 use model::*;
+use publication::{Publication, Publications};
 use std::{
     io::{Cursor, Read, Write},
     sync::Arc,
 };
-pub const DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES: usize = 64 * 1024;
-const _: () = assert!(DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES <= crate::blob::MAX_SMALL_BYTES);
+pub const DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES: usize = crate::blob::MAX_SMALL_BYTES;
 const RETRIES: usize = 8;
 pub(crate) struct SmallObjects {
     inner: Arc<Objects>,
     metadata: Arc<MetadataStore>,
     blob: Arc<NativeBlob>,
     threshold: usize,
+    publications: Option<Publications>,
 }
 impl SmallObjects {
     pub(crate) fn new(
@@ -23,12 +29,14 @@ impl SmallObjects {
         metadata: Arc<MetadataStore>,
         blob: Arc<NativeBlob>,
         threshold: usize,
+        share_publications: bool,
     ) -> Self {
         Self {
             inner,
             metadata,
             blob,
             threshold,
+            publications: share_publications.then(Publications::default),
         }
     }
     fn conditional(&self, dataset: DatasetId, key: &str, condition: ObjectCondition) -> Result<()> {
@@ -54,16 +62,65 @@ impl SmallObjects {
             _ => Ok(()),
         }
     }
+
+    fn check_put(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<()> {
+        validate_application_metadata(metadata)?;
+        if key.is_empty() || key.len() > 4096 {
+            return Err(Error::InvalidArgument(
+                "key must contain 1..=4096 UTF-8 bytes",
+            ));
+        }
+        self.conditional(dataset, key, condition)
+    }
+    fn put_small_bytes(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        condition: ObjectCondition,
+        metadata: &[u8],
+        encode: impl Fn() -> Result<EncodedBlob>,
+    ) -> Result<ObjectInfo> {
+        let _active = self
+            .publications
+            .as_ref()
+            .filter(|_| condition == ObjectCondition::Any)
+            .map(Publications::enter);
+        self.small_put(dataset, key, condition, metadata, encode)
+    }
+
     fn small_put(
         &self,
         dataset: DatasetId,
         key: &str,
-        bytes: &[u8],
         condition: ObjectCondition,
         metadata: &[u8],
+        encode: impl Fn() -> Result<EncodedBlob>,
     ) -> Result<ObjectInfo> {
-        for _ in 0..RETRIES {
-            let encoded = self.blob.encode_small(dataset, bytes)?;
+        for attempt in 0..RETRIES {
+            let encoded = encode()?;
+            let encoded = if attempt == 0
+                && condition == ObjectCondition::Any
+                && let Some(publications) = &self.publications
+            {
+                let target = NativeObjectTarget {
+                    dataset,
+                    key,
+                    condition,
+                    metadata,
+                };
+                match publications.publish(self, target, encoded) {
+                    Publication::Done(result) => return result,
+                    Publication::Single(encoded) => encoded,
+                }
+            } else {
+                encoded
+            };
             let mut prepared = false;
             let result = self.metadata.commit_native_object(
                 self.blob.store().id(),
@@ -75,14 +132,7 @@ impl SmallObjects {
                     prepared = true;
                     let receipt =
                         tx.with_native(|raw| self.blob.prepare_encoded_in(raw, &encoded))?;
-                    if receipt.dataset_id != dataset
-                        || receipt.content_hash != encoded.content_hash()
-                        || receipt.logical_bytes != encoded.logical_bytes()
-                    {
-                        return Err(Error::Corruption(
-                            "atomic Blob returned mismatched content".into(),
-                        ));
-                    }
+                    verify_receipt(&encoded, &receipt)?;
                     Ok(receipt)
                 },
             );
@@ -103,6 +153,48 @@ impl SmallObjects {
         ))
     }
 }
+
+fn read_bounded_prefix(
+    input: &mut dyn Read,
+    threshold: usize,
+    store: &volume::Store,
+) -> Result<(Vec<u8>, volume::budget::MemoryLease)> {
+    let bound = threshold + 1;
+    let mut memory = store.reserve_memory(0)?;
+    let mut prefix = Vec::new();
+    let mut used = 0;
+    'read: while used < bound {
+        let next = (prefix.len() * 2).max(64 * 1024 + 1).min(bound);
+        memory.resize(next)?;
+        prefix
+            .try_reserve_exact(next - prefix.len())
+            .map_err(|_| Error::ResourceExhausted("object input allocation failed".into()))?;
+        prefix.resize(next, 0);
+        while used < prefix.len() {
+            match input.read(&mut prefix[used..]) {
+                Ok(0) => break 'read,
+                Ok(count) => used += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    prefix.truncate(used);
+    Ok((prefix, memory))
+}
+
+fn verify_receipt(encoded: &crate::blob::EncodedBlob, receipt: &PreparedReceipt) -> Result<()> {
+    if receipt.dataset_id != encoded.dataset()
+        || receipt.content_hash != encoded.content_hash()
+        || receipt.logical_bytes != encoded.logical_bytes()
+    {
+        return Err(Error::Corruption(
+            "atomic Blob returned mismatched content".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl ObjectService for SmallObjects {
     fn open_read(
         &self,
@@ -128,7 +220,9 @@ impl ObjectService for SmallObjects {
                     "native namespace is not Blob data".into(),
                 ));
             };
-            let body = self.blob.pinned_body(snapshot, receipt.clone(), memory)?;
+            let body = self
+                .blob
+                .pinned_body(snapshot, receipt.clone(), memory, true)?;
             Ok(contracts::shard::ReadReply { object, body })
         })())
     }
@@ -147,6 +241,30 @@ impl ObjectService for SmallObjects {
     fn head_object(&self, d: DatasetId, k: &str) -> Result<ObjectInfo> {
         self.inner.head_object(d, k)
     }
+    fn prepare_put(
+        self: Arc<Self>,
+        dataset: DatasetId,
+        key: &str,
+        bytes: usize,
+    ) -> Result<Option<contracts::puts::PutPreparation>> {
+        if bytes == 0 || bytes > self.threshold {
+            return Ok(None);
+        }
+        let memory = match self.blob.store().reserve_memory(bytes) {
+            Ok(memory) => memory,
+            Err(Error::ResourceExhausted(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(Some(contracts::puts::PutPreparation::Buffered(
+            contracts::puts::BufferedPut::new(
+                self,
+                dataset,
+                key.to_owned(),
+                bytes,
+                Box::new(memory),
+            ),
+        )))
+    }
     fn put_object(
         &self,
         d: DatasetId,
@@ -155,28 +273,19 @@ impl ObjectService for SmallObjects {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
-        validate_application_metadata(metadata)?;
-        if k.is_empty() || k.len() > 4096 {
-            return Err(Error::InvalidArgument(
-                "key must contain 1..=4096 UTF-8 bytes",
-            ));
-        }
-        self.conditional(d, k, condition)?;
-        let _memory = self.blob.store().reserve_memory(self.threshold + 1)?;
-        let mut prefix = vec![0; self.threshold + 1];
-        let mut used = 0;
-        while used < prefix.len() {
-            match input.read(&mut prefix[used..]) {
-                Ok(0) => break,
-                Ok(count) => used += count,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-        prefix.truncate(used);
-        if used <= self.threshold {
-            self.small_put(d, k, &prefix, condition, metadata)
+        self.check_put(d, k, condition, metadata)?;
+        let active = self
+            .publications
+            .as_ref()
+            .filter(|_| condition == ObjectCondition::Any)
+            .map(Publications::enter);
+        let (prefix, _memory) = read_bounded_prefix(input, self.threshold, self.blob.store())?;
+        if prefix.len() <= self.threshold {
+            self.small_put(d, k, condition, metadata, || {
+                self.blob.encode_small(d, &prefix)
+            })
         } else {
+            drop(active);
             self.inner.put_object(
                 d,
                 k,
@@ -185,6 +294,46 @@ impl ObjectService for SmallObjects {
                 metadata,
             )
         }
+    }
+    fn put_object_bytes(
+        &self,
+        d: DatasetId,
+        k: &str,
+        mut bytes: &[u8],
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        self.check_put(d, k, condition, metadata)?;
+        if bytes.len() > self.threshold {
+            return self.inner.put_object(d, k, &mut bytes, condition, metadata);
+        }
+        self.put_small_bytes(d, k, condition, metadata, || {
+            self.blob.encode_small(d, bytes)
+        })
+    }
+    fn put_verified_buffered(
+        &self,
+        d: DatasetId,
+        k: &str,
+        input: contracts::puts::VerifiedBufferedPut,
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        let source = input.as_slice();
+        let owned = source.len() <= self.threshold
+            && input
+                .reservation::<volume::budget::MemoryLease>()
+                .is_some_and(|lease| {
+                    lease.bytes() >= source.len() && self.blob.store().owns_memory_lease(lease)
+                });
+        if !owned {
+            return self.put_object_bytes(d, k, source, condition, metadata);
+        }
+        self.check_put(d, k, condition, metadata)?;
+        let bytes = input.into_bytes();
+        self.put_small_bytes(d, k, condition, metadata, || {
+            self.blob.encode_frozen_small(d, &bytes)
+        })
     }
     fn get_range(&self, o: &ObjectInfo, p: u64, n: u64, w: &mut dyn Write) -> Result<()> {
         self.inner.get_range(o, p, n, w)

@@ -1,0 +1,468 @@
+{
+  "scope": "Two 5-second diagnostic cells on the same image with request tracing enabled.",
+  "image_digest": "sha256:22e6c1721a39351a20c2a9f41cc4a5e43fc80478410c2a02b8f8e065bbec5156",
+  "host_pressure_before_after": [
+    {
+      "unix_ns": 1795209754365732000,
+      "logical_cpus": 10,
+      "load_average_1_5_15m": [
+        2.71044921875,
+        4.107421875,
+        4.771484375
+      ],
+      "process_groups": {
+        "com.apple.Virtualization.VirtualMachine": {
+          "count": 3,
+          "recent_cpu_percent_sum": 0.5
+        }
+      }
+    },
+    {
+      "unix_ns": 1795209819126243000,
+      "logical_cpus": 10,
+      "load_average_1_5_15m": [
+        2.06982421875,
+        3.646484375,
+        4.54736328125
+      ],
+      "process_groups": {
+        "com.apple.Virtualization.VirtualMachine": {
+          "count": 3,
+          "recent_cpu_percent_sum": 11.6
+        }
+      }
+    }
+  ],
+  "duration_seconds": 5,
+  "repeats": true,
+  "nfs_wire": true,
+  "request_trace_env": [
+    "GAMJA_IO_REQUEST_TRACE=1",
+    "GAMJA_NFS_SPLIT_TRACE=1"
+  ],
+  "arms": [
+    {
+      "variant": "A",
+      "matched_server_put_traces": 1420,
+      "status_counts": {
+        "200": 1420
+      },
+      "client_successful_puts": 1420,
+      "success_traces": 1420,
+      "with_slot_hold": 1420,
+      "without_slot_hold": 0,
+      "total_observed_slot_hold_us": 8877863,
+      "observed_slot_hold_us_per_success_trace": 6252.0161971830985,
+      "stages_us": {
+        "slot_hold": {
+          "count": 1420,
+          "mean_us": 6252.0161971830985,
+          "p50_us": 6095,
+          "p95_us": 8339,
+          "p99_us": 10028,
+          "max_us": 14969
+        },
+        "slot_wait": {
+          "count": 1420,
+          "mean_us": 0.0,
+          "p50_us": 0,
+          "p95_us": 0,
+          "p99_us": 0,
+          "max_us": 0
+        },
+        "storage_queue": {
+          "count": 1420,
+          "mean_us": 32.5443661971831,
+          "p50_us": 15,
+          "p95_us": 115,
+          "p99_us": 329,
+          "max_us": 1383
+        },
+        "storage": {
+          "count": 1420,
+          "mean_us": 2073.73661971831,
+          "p50_us": 1967,
+          "p95_us": 4090,
+          "p99_us": 5628,
+          "max_us": 8291
+        },
+        "receive": {
+          "count": 1420,
+          "mean_us": 706.730985915493,
+          "p50_us": 579,
+          "p95_us": 1295,
+          "p99_us": 1680,
+          "max_us": 9456
+        },
+        "send": {
+          "count": 1420,
+          "mean_us": 0.0,
+          "p50_us": 0,
+          "p95_us": 0,
+          "p99_us": 0,
+          "max_us": 0
+        },
+        "commit_queue": {
+          "count": 1420,
+          "mean_us": 0.0,
+          "p50_us": 0,
+          "p95_us": 0,
+          "p99_us": 0,
+          "max_us": 0
+        },
+        "device_queue": {
+          "count": 1420,
+          "mean_us": 609.3570422535212,
+          "p50_us": 384,
+          "p95_us": 2182,
+          "p99_us": 3501,
+          "max_us": 6416
+        },
+        "device": {
+          "count": 1420,
+          "mean_us": 334.4577464788732,
+          "p50_us": 303,
+          "p95_us": 692,
+          "p99_us": 1205,
+          "max_us": 2756
+        },
+        "total": {
+          "count": 1420,
+          "mean_us": 12981.85352112676,
+          "p50_us": 11639,
+          "p95_us": 25116,
+          "p99_us": 33422,
+          "max_us": 43871
+        },
+        "byte_hold": {
+          "count": 1420,
+          "mean_us": 6252.742957746479,
+          "p50_us": 6096,
+          "p95_us": 8339,
+          "p99_us": 10029,
+          "max_us": 14969
+        },
+        "byte_admission_to_body_ready": {
+          "count": 1420,
+          "mean_us": 3823.6584507042253,
+          "p50_us": 3754,
+          "p95_us": 5137,
+          "p99_us": 6338,
+          "max_us": 13151
+        },
+        "body_ready_to_worker": {
+          "count": 1276,
+          "mean_us": 89.71238244514106,
+          "p50_us": 27,
+          "p95_us": 377,
+          "p99_us": 1143,
+          "max_us": 3942
+        },
+        "worker": {
+          "count": 1276,
+          "mean_us": 2308.4004702194356,
+          "p50_us": 2089,
+          "p95_us": 4206,
+          "p99_us": 5804,
+          "max_us": 8291
+        }
+      },
+      "nfs_trace_statuses": {
+        "write:0": 1536,
+        "read:0": 1598,
+        "other:0": 3
+      },
+      "nfs_backend_delay_reasons": {},
+      "nfs_wire_statuses": {
+        "WRITE:0": 1526,
+        "OTHER:0": 30,
+        "READ:0": 1578
+      },
+      "nfs_wire_delay_xids": 0,
+      "nfs_wire_delay_xids_with_backend_reason": 0,
+      "nfs_wire_delay_matched_reasons": {},
+      "nfs_wire_retry_interval_us": null,
+      "nfs_rpc_delta": {
+        "READ": {
+          "requests": 1600,
+          "transmissions": 1600,
+          "timeouts": 0,
+          "sent_bytes": 300800,
+          "received_bytes": 104953600,
+          "queue_ms": 41,
+          "rtt_ms": 9512,
+          "execution_ms": 9583
+        },
+        "WRITE": {
+          "requests": 1547,
+          "transmissions": 1547,
+          "timeouts": 0,
+          "sent_bytes": 101681216,
+          "received_bytes": 105196,
+          "queue_ms": 42,
+          "rtt_ms": 9711,
+          "execution_ms": 9769
+        },
+        "COMMIT": {
+          "requests": 0,
+          "transmissions": 0,
+          "timeouts": 0,
+          "sent_bytes": 0,
+          "received_bytes": 0,
+          "queue_ms": 0,
+          "rtt_ms": 0,
+          "execution_ms": 0
+        },
+        "RENAME": {
+          "requests": 0,
+          "transmissions": 0,
+          "timeouts": 0,
+          "sent_bytes": 0,
+          "received_bytes": 0,
+          "queue_ms": 0,
+          "rtt_ms": 0,
+          "execution_ms": 0
+        }
+      },
+      "nfs_batch_deltas": {
+        "groups_committed": 4,
+        "write_requests_committed": 8,
+        "groups_failed": 0,
+        "cross_inode_groups_committed": 4
+      },
+      "sigkill_exit": 137,
+      "drain_exit": 0,
+      "recovered_repeat_keys": 4
+    },
+    {
+      "variant": "B",
+      "matched_server_put_traces": 1547,
+      "status_counts": {
+        "200": 1546,
+        "503": 1
+      },
+      "client_successful_puts": 1546,
+      "success_traces": 1546,
+      "with_slot_hold": 1362,
+      "without_slot_hold": 184,
+      "total_observed_slot_hold_us": 3062925,
+      "observed_slot_hold_us_per_success_trace": 1981.1934023285899,
+      "stages_us": {
+        "slot_hold": {
+          "count": 1362,
+          "mean_us": 2248.843612334802,
+          "p50_us": 2083,
+          "p95_us": 3833,
+          "p99_us": 4875,
+          "max_us": 27998
+        },
+        "slot_wait": {
+          "count": 1362,
+          "mean_us": 96.14904552129222,
+          "p50_us": 0,
+          "p95_us": 716,
+          "p99_us": 1304,
+          "max_us": 3118
+        },
+        "storage_queue": {
+          "count": 1546,
+          "mean_us": 41.309184993531694,
+          "p50_us": 16,
+          "p95_us": 179,
+          "p99_us": 432,
+          "max_us": 1398
+        },
+        "storage": {
+          "count": 1546,
+          "mean_us": 1939.836998706339,
+          "p50_us": 1890,
+          "p95_us": 3724,
+          "p99_us": 4760,
+          "max_us": 27982
+        },
+        "receive": {
+          "count": 1546,
+          "mean_us": 730.6093143596378,
+          "p50_us": 619,
+          "p95_us": 1381,
+          "p99_us": 1853,
+          "max_us": 10009
+        },
+        "send": {
+          "count": 1546,
+          "mean_us": 0.0,
+          "p50_us": 0,
+          "p95_us": 0,
+          "p99_us": 0,
+          "max_us": 0
+        },
+        "commit_queue": {
+          "count": 1546,
+          "mean_us": 0.0,
+          "p50_us": 0,
+          "p95_us": 0,
+          "p99_us": 0,
+          "max_us": 0
+        },
+        "device_queue": {
+          "count": 1546,
+          "mean_us": 576.6235446313066,
+          "p50_us": 341,
+          "p95_us": 1799,
+          "p99_us": 2851,
+          "max_us": 27006
+        },
+        "device": {
+          "count": 1546,
+          "mean_us": 319.8447606727037,
+          "p50_us": 292,
+          "p95_us": 773,
+          "p99_us": 1189,
+          "max_us": 1707
+        },
+        "total": {
+          "count": 1546,
+          "mean_us": 11774.464424320828,
+          "p50_us": 11535,
+          "p95_us": 14625,
+          "p99_us": 18223,
+          "max_us": 37798
+        },
+        "byte_hold": {
+          "count": 1546,
+          "mean_us": 6389.5937904269085,
+          "p50_us": 6199,
+          "p95_us": 8455,
+          "p99_us": 10226,
+          "max_us": 32222
+        },
+        "byte_admission_to_body_ready": {
+          "count": 1546,
+          "mean_us": 3942.481888745149,
+          "p50_us": 3885,
+          "p95_us": 5144,
+          "p99_us": 5878,
+          "max_us": 12322
+        },
+        "body_ready_to_worker": {
+          "count": 1362,
+          "mean_us": 219.22907488986783,
+          "p50_us": 44,
+          "p95_us": 876,
+          "p99_us": 1452,
+          "max_us": 26863
+        },
+        "worker": {
+          "count": 1362,
+          "mean_us": 2202.541116005874,
+          "p50_us": 2037,
+          "p95_us": 3799,
+          "p99_us": 4840,
+          "max_us": 27982
+        }
+      },
+      "nfs_trace_statuses": {
+        "read:0": 2561,
+        "write:0": 1252,
+        "write:10008": 1,
+        "other:0": 3
+      },
+      "nfs_backend_delay_reasons": {
+        "write_journal:files_projection": 25
+      },
+      "nfs_wire_statuses": {
+        "WRITE:0": 1369,
+        "OTHER:0": 41,
+        "READ:0": 2545,
+        "WRITE:10008": 24
+      },
+      "nfs_wire_delay_xids": 24,
+      "nfs_wire_delay_xids_with_backend_reason": 24,
+      "nfs_wire_delay_matched_reasons": {
+        "write_journal:files_projection": 24
+      },
+      "nfs_wire_retry_interval_us": {
+        "count": 24,
+        "mean_us": 144914.625,
+        "p50_us": 105106.0,
+        "p95_us": 487509.0,
+        "p99_us": 688691.0,
+        "max_us": 688691.0
+      },
+      "nfs_rpc_delta": {
+        "READ": {
+          "requests": 2703,
+          "transmissions": 2703,
+          "timeouts": 0,
+          "sent_bytes": 508164,
+          "received_bytes": 177305988,
+          "queue_ms": 68,
+          "rtt_ms": 9167,
+          "execution_ms": 9286
+        },
+        "WRITE": {
+          "requests": 1427,
+          "transmissions": 1427,
+          "timeouts": 0,
+          "sent_bytes": 93793856,
+          "received_bytes": 96636,
+          "queue_ms": 2658,
+          "rtt_ms": 7119,
+          "execution_ms": 9793
+        },
+        "COMMIT": {
+          "requests": 0,
+          "transmissions": 0,
+          "timeouts": 0,
+          "sent_bytes": 0,
+          "received_bytes": 0,
+          "queue_ms": 0,
+          "rtt_ms": 0,
+          "execution_ms": 0
+        },
+        "RENAME": {
+          "requests": 0,
+          "transmissions": 0,
+          "timeouts": 0,
+          "sent_bytes": 0,
+          "received_bytes": 0,
+          "queue_ms": 0,
+          "rtt_ms": 0,
+          "execution_ms": 0
+        }
+      },
+      "nfs_batch_deltas": {
+        "groups_committed": 63,
+        "write_requests_committed": 126,
+        "groups_failed": 0,
+        "cross_inode_groups_committed": 63
+      },
+      "sigkill_exit": 137,
+      "drain_exit": 0,
+      "recovered_repeat_keys": 4
+    }
+  ],
+  "interpretation": [
+    "Stage distributions are from response traces with status 200. Sample counts may differ from client ACK totals near window boundaries.",
+    "A staged follower can hold a byte lease without owning a request slot. Slot-hold percentiles cover requests with measured slot ownership.",
+    "Missing slot ownership is included as zero only for observed total slot-residence normalization.",
+    "Instrumentation changes runtime cost. Use the separate trace-off matrix for end-to-end throughput and p99.",
+    "The captured B WRITE DELAYs all matched write_journal:files_projection by XID. No GETATTR failure reason appeared for these matches. Wire and server capture windows differ around the cell boundaries."
+  ],
+  "cleanup": {
+    "label": "task=gamja-mixed-s3-staged-trace",
+    "failures": [],
+    "task_containers_remaining": 0,
+    "task_volumes_remaining": 0
+  },
+  "post_run_cleanup": {
+    "benchmark_containers_remaining": 0,
+    "benchmark_volumes_remaining": 0,
+    "temporary_builder_package_image_and_raw_fixtures_removed": true,
+    "private_wire_captures_removed": true,
+    "raw_tcp_listener_remaining": false,
+    "temporary_client_profile_context_instance_and_disk_removed": true,
+    "gamja_server_original_state_restored": "Stopped",
+    "channel_events_observed": "Running"
+  }
+}

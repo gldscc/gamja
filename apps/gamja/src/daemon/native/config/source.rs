@@ -105,6 +105,28 @@ impl Settings {
         if let Some(s3) = &mut settings.s3 {
             s3.work_directory = resolve(base, &s3.work_directory);
         }
+        if let Some(block) = &mut settings.block {
+            block.token_file = resolve(base, &block.token_file);
+            if let Some(directory) = &mut block.journal_directory {
+                *directory = resolve(base, directory);
+            }
+        }
+        let block_pool = settings
+            .block
+            .as_mut()
+            .and_then(|block| block.pool.as_mut());
+        let nfs_pool = settings.nfs.as_mut().and_then(|nfs| nfs.pool.as_mut());
+        for placement in block_pool.into_iter().chain(nfs_pool) {
+            for path in &mut placement.devices {
+                *path = resolve(base, path);
+                if require_devices {
+                    *path = path.canonicalize()?;
+                }
+            }
+        }
+        if let Some(routing) = &mut settings.object_routing {
+            routing.resolve_paths(base);
+        }
         if let Some(registry) = &mut settings.registry {
             registry.work_directory = resolve(base, &registry.work_directory);
         }

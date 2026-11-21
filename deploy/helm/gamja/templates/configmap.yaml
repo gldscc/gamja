@@ -1,4 +1,4 @@
-{{- if .Values.daemon.enabled }}
+{{- if or .Values.daemon.enabled .Values.inspectionJob.enabled }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,9 +8,17 @@ metadata:
 data:
   native.toml: |
     devices = {{ include "gamja.devices" . }}
+    {{- if .Values.storage.expectedPoolId }}
+    expected_pool_id = {{ .Values.storage.expectedPoolId | lower | toJson }}
+    {{- end }}
     control_socket = "/run/gamja/control/owner.sock"
     max_blocking_workers = {{ .Values.native.maxBlockingWorkers | int64 }}
     drain_timeout_seconds = {{ .Values.native.drainTimeoutSeconds | int64 }}
+    {{- if .Values.storage.candidateDevices }}
+
+    [console]
+    join_candidates = {{ include "gamja.candidatePaths" . }}
+    {{- end }}
 
     [health]
     bind = "0.0.0.0:9090"
@@ -19,10 +27,18 @@ data:
     {{- range $key, $value := .Values.native.limits }}
     {{ $key }} = {{ $value | int64 }}
     {{- end }}
+    {{- if .Values.block.enabled }}
+
+    [storage]
+    coordinated_io = true
+    {{- end }}
 
     [auth]
-    bind = "0.0.0.0:9400"
+    bind = {{ include "gamja.authBind" . | quote }}
     public_origin = {{ .Values.auth.publicOrigin | toJson }}
+    {{- if .Values.auth.loopbackOnly }}
+    allow_insecure_loopback = true
+    {{- end }}
     trusted_proxy_ips = {{ .Values.auth.trustedProxyIPs | toJson }}
     {{- if .Values.auth.trustedProxyCIDRs }}
     trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
@@ -116,5 +132,22 @@ data:
     max_io_bytes = {{ .Values.nfs.maxIOBytes | int64 }}
     max_replay_bytes = {{ .Values.nfs.maxReplayBytes | int64 }}
     lease_seconds = {{ .Values.nfs.leaseSeconds | int64 }}
+    {{- end }}
+    {{- if .Values.block.enabled }}
+
+    [block]
+    bind = "127.0.0.1:19080"
+    shard = 0
+    writer = {{ .Values.block.writer | toJson }}
+    token_file = "/etc/gamja-block-token/token"
+    journal_directory = "/var/lib/gamja/block/journal"
+
+    [block.pool]
+    devices = ["/var/lib/gamja/block/pool.img"]
+    memory_bytes = {{ .Values.block.memoryBytes | int64 }}
+  block-owner.toml: |
+    devices = ["/var/lib/gamja/block/pool.img"]
+    shard = 0
+    journal_directory = "/var/lib/gamja/block/journal"
     {{- end }}
 {{- end }}

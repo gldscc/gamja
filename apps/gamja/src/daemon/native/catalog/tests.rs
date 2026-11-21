@@ -231,6 +231,300 @@ fn dataset_alias_indexes_survive_individual_delete_and_reopen() {
 }
 
 #[test]
+fn uncertain_gateway_publication_fences_only_the_selected_dataset() {
+    let directory = tempfile::tempdir().unwrap();
+    let image = directory.path().join("gateway");
+    let mut settings = settings(&image);
+    settings
+        .s3
+        .as_mut()
+        .unwrap()
+        .buckets
+        .insert("ordinary".into(), 3);
+    let pool =
+        Arc::new(pool::Pool::create_image(&image, 64 << 20, volume::Limits::default()).unwrap());
+    let catalog = Catalog::open(pool.clone(), &settings, None).unwrap();
+    let old = test_range(DatasetId(1), 1, pool.user_objects());
+    let next = test_range(DatasetId(1), 2, pool.user_objects());
+    catalog.install_object_ranges(BTreeMap::from([(DatasetId(1), old.clone())]));
+    let pinned = catalog.enter_route(DatasetId(1)).unwrap();
+    assert!(matches!(
+        catalog.publish_object_range(DatasetId(1), next.clone(), || Err(Error::Conflict(
+            "CAS lost".into()
+        ))),
+        Err(Error::Conflict(_))
+    ));
+    assert!(Arc::ptr_eq(
+        &catalog.object_range_snapshot(DatasetId(1)).unwrap(),
+        &old
+    ));
+    catalog
+        .publish_object_range(DatasetId(1), next.clone(), || Ok(true))
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &catalog.object_range_snapshot(DatasetId(1)).unwrap(),
+        &next
+    ));
+    let old_service: Arc<dyn ObjectService> = old.clone();
+    assert!(Arc::ptr_eq(pinned.route.as_ref().unwrap(), &old_service));
+    assert!(matches!(
+        catalog.publish_object_range(DatasetId(1), old, || Err(Error::OutcomeUnknown(
+            "ambiguous cut".into()
+        ))),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        catalog.enter_route(DatasetId(1)),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        catalog.object_range_snapshot(DatasetId(1)),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(catalog.enter_route(DatasetId(3)).unwrap().route.is_none());
+}
+
+#[test]
+fn buffered_local_put_reserves_only_its_owner_and_respects_catalog_poison() -> Result<()> {
+    use contracts::puts::PutPreparation;
+    use model::ObjectCondition;
+
+    let directory = tempfile::tempdir()?;
+    let image = directory.path().join("primary");
+    let owner_image = directory.path().join("object-owner");
+    let settings = settings(&image);
+    let limits = volume::Limits {
+        cache_bytes: 0,
+        ..Default::default()
+    };
+    let primary = Arc::new(pool::Pool::create_image(&image, 64 << 20, limits.clone())?);
+    let owner = pool::Pool::create_image(&owner_image, 64 << 20, limits.clone())?;
+    let owner_store = owner.raw_store();
+    let catalog = Catalog::open(primary.clone(), &settings, None)?;
+    let dataset = DatasetId(1);
+    let route = test_range(dataset, 1, owner.user_objects());
+    catalog.install_object_ranges(BTreeMap::from([(dataset, route.clone())]));
+    let service = Arc::new(objects::Objects {
+        catalog: catalog.clone(),
+        inner: primary.user_objects(),
+    });
+    let primary_before = primary.raw_store().budget_stats().used_bytes;
+    let owner_before = owner_store.budget_stats().used_bytes;
+    let bytes = vec![73; contracts::MAX_BUFFERED_PUT_BYTES];
+    let prepare = |key| {
+        let Some(PutPreparation::Buffered(plan)) = service
+            .clone()
+            .prepare_put(dataset, key, bytes.len())
+            .unwrap()
+        else {
+            panic!("expected local buffered owner");
+        };
+        plan
+    };
+    let canceled = prepare("canceled");
+    assert_eq!(
+        primary.raw_store().budget_stats().used_bytes,
+        primary_before
+    );
+    assert_eq!(
+        owner_store.budget_stats().used_bytes,
+        owner_before + bytes.len()
+    );
+    assert!(catalog.gates[dataset.0 as usize].close().is_err());
+    drop(canceled);
+    assert_eq!(owner_store.budget_stats().used_bytes, owner_before);
+    drop(catalog.gates[dataset.0 as usize].close()?);
+
+    let full = owner_store.reserve_memory(limits.memory_bytes - owner_before)?;
+    assert!(
+        service
+            .clone()
+            .prepare_put(dataset, "fallback", bytes.len())?
+            .is_none()
+    );
+    drop(full);
+    let committed =
+        prepare("committed").publish(bytes.clone(), ObjectCondition::Missing, b"scoped")?;
+    assert_eq!(owner_store.budget_stats().used_bytes, owner_before);
+    let poison = prepare("never-published");
+    assert!(matches!(
+        catalog.publish_object_range(dataset, route.clone(), || {
+            Err(Error::OutcomeUnknown("route persistence ambiguous".into()))
+        }),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        poison.publish(bytes.clone(), ObjectCondition::Missing, &[]),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert_eq!(owner_store.budget_stats().used_bytes, owner_before);
+    assert!(matches!(
+        primary.user_objects().head_object(dataset, "committed"),
+        Err(Error::NotFound)
+    ));
+    drop((service, catalog, route, owner_store, owner));
+    let reopened = pool::Pool::open(&[owner_image], limits)?;
+    let objects = reopened.user_objects();
+    assert!(matches!(
+        objects.head_object(dataset, "never-published"),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(objects.head_object(dataset, "committed")?, committed);
+    let mut read = Vec::new();
+    objects.get_range(&committed, 0, committed.size, &mut read)?;
+    assert_eq!(read, bytes);
+    Ok(())
+}
+
+#[test]
+fn admitted_object_range_view_preserves_files_routes_and_container_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ranges");
+    let mut settings = settings(&path);
+    settings
+        .s3
+        .as_mut()
+        .unwrap()
+        .buckets
+        .insert("ordinary".into(), 3);
+    let pool =
+        Arc::new(pool::Pool::create_image(&path, 64 << 20, volume::Limits::default()).unwrap());
+    let legacy = pool.filesystem(DatasetId(2), true).unwrap();
+    let catalog = Catalog::open(pool.clone(), &settings, Some(legacy)).unwrap();
+    let share = catalog.create(create(Kind::Share, "share-range")).unwrap();
+    let managed = catalog
+        .enter_route(DatasetId(share.dataset))
+        .unwrap()
+        .route
+        .unwrap();
+    let range = test_range(DatasetId(1), 1, pool.user_objects());
+    catalog.install_object_ranges(BTreeMap::from([
+        (DatasetId(1), range.clone()),
+        (
+            DatasetId(2),
+            test_range(DatasetId(2), 1, pool.user_objects()),
+        ),
+        (
+            DatasetId(share.dataset),
+            test_range(DatasetId(share.dataset), 1, pool.user_objects()),
+        ),
+    ]));
+
+    let AdmittedRoute {
+        lease,
+        route,
+        explicit_range,
+    } = catalog.enter_route(DatasetId(1)).unwrap();
+    assert!(explicit_range);
+    let range_service: Arc<dyn ObjectService> = range.clone();
+    assert!(Arc::ptr_eq(route.as_ref().unwrap(), &range_service));
+    assert!(catalog.enter_route(DatasetId(2)).unwrap().route.is_none());
+    assert!(catalog.enter_route(DatasetId(3)).unwrap().route.is_none());
+    assert!(Arc::ptr_eq(
+        &catalog
+            .enter_route(DatasetId(share.dataset))
+            .unwrap()
+            .route
+            .unwrap(),
+        &managed,
+    ));
+
+    let seed = catalog.container(Kind::Bucket, "seed").unwrap();
+    assert!(matches!(
+        catalog.delete(seed.kind, &seed.name, seed.revision),
+        Err(Error::Conflict(_))
+    ));
+    drop(lease);
+    catalog
+        .delete(seed.kind, &seed.name, seed.revision)
+        .unwrap();
+    assert!(matches!(
+        catalog.enter_route(DatasetId(1)),
+        Err(Error::NotFound)
+    ));
+    assert!(Arc::ptr_eq(
+        &catalog.object_range_snapshot(DatasetId(1)).unwrap(),
+        &range
+    ));
+}
+
+fn test_range(
+    dataset: DatasetId,
+    epoch: u64,
+    service: Arc<dyn ObjectService>,
+) -> Arc<node::RangeObjects> {
+    Arc::new(
+        node::RangeObjects::scoped_owner(epoch, dataset, String::new(), None, service).unwrap(),
+    )
+}
+
+#[test]
+fn bucket_deletion_checks_routed_objects_and_propagates_unavailable_owner() {
+    use model::ObjectCondition;
+    use transport::{ClientConfig, ObjectClient, ServerConfig, start_objects};
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+    let dir = tempfile::tempdir().unwrap();
+    let primary_path = dir.path().join("primary.img");
+    let primary = Arc::new(
+        pool::Pool::create_image(&primary_path, 64 << 20, volume::Limits::default()).unwrap(),
+    );
+    let owner = pool::Pool::create_image(
+        dir.path().join("remote.img"),
+        64 << 20,
+        volume::Limits::default(),
+    )
+    .unwrap();
+    let catalog = Catalog::open(primary.clone(), &settings(&primary_path), None).unwrap();
+    let bucket = catalog.container(Kind::Bucket, "seed").unwrap();
+    let dataset = DatasetId(bucket.dataset);
+    let service = owner.user_objects();
+    let object = service
+        .put_object_bytes(dataset, "remote", b"data", ObjectCondition::Missing, &[])
+        .unwrap();
+    assert!(
+        primary
+            .user_objects()
+            .list_objects(dataset, "", None, 1)
+            .unwrap()
+            .objects
+            .is_empty()
+    );
+    let install = |address| {
+        let mut config = ClientConfig::new(address, TOKEN);
+        config.timeout = std::time::Duration::from_secs(1);
+        let client: Arc<dyn ObjectService> =
+            Arc::new(ObjectClient::with_config(config, 1).unwrap());
+        let ranges = test_range(dataset, 1, client);
+        catalog.install_object_ranges(BTreeMap::from([(dataset, ranges)]));
+    };
+    let close_bucket = || catalog.delete(bucket.kind, &bucket.name, bucket.revision);
+    let remote = start_objects(ServerConfig::loopback(0, TOKEN), service.clone(), 1).unwrap();
+    install(remote.address());
+    assert!(
+        matches!(close_bucket(), Err(Error::Conflict(message)) if message == "bucket is not empty")
+    );
+    service
+        .delete_object(dataset, "remote", ObjectCondition::Version(object.version))
+        .unwrap();
+    remote.shutdown().unwrap();
+    assert!(matches!(close_bucket(), Err(Error::OutcomeUnknown(_))));
+    assert_eq!(
+        catalog.container(Kind::Bucket, "seed").unwrap().revision,
+        bucket.revision
+    );
+
+    let remote = start_objects(ServerConfig::loopback(0, TOKEN), service, 1).unwrap();
+    install(remote.address());
+    close_bucket().unwrap();
+    assert!(matches!(
+        catalog.container(Kind::Bucket, "seed"),
+        Err(Error::NotFound)
+    ));
+    remote.shutdown().unwrap();
+}
+
+#[test]
 fn dynamic_route_reuses_cached_arc_and_admission_serializes_retire() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("reuse");
@@ -240,12 +534,13 @@ fn dynamic_route_reuses_cached_arc_and_admission_serializes_retire() {
     let legacy = pool.filesystem(DatasetId(2), true).unwrap();
     let catalog = Catalog::open(pool, &settings, Some(legacy)).unwrap();
     let share = catalog.create(create(Kind::Share, "route-cache")).unwrap();
-    let AdmittedRoute { lease, route } = catalog.enter_route(DatasetId(share.dataset)).unwrap();
+    let AdmittedRoute { lease, route, .. } = catalog.enter_route(DatasetId(share.dataset)).unwrap();
     let route = route.unwrap();
     for _ in 0..64 {
         let AdmittedRoute {
             lease: _lease,
             route: again,
+            ..
         } = catalog.enter_route(DatasetId(share.dataset)).unwrap();
         assert!(Arc::ptr_eq(&route, &again.unwrap()));
     }
@@ -272,10 +567,59 @@ fn dynamic_route_reuses_cached_arc_and_admission_serializes_retire() {
     let AdmittedRoute {
         lease: _lease,
         route: newroute,
+        ..
     } = catalog.enter_route(DatasetId(newer.dataset)).unwrap();
     assert_ne!(newer.dataset, share.dataset);
     assert_ne!(newer.slot, share.slot);
     assert!(!Arc::ptr_eq(&route, &newroute.unwrap()));
+}
+
+#[test]
+fn nfs_slot_lease_keeps_close_stale_and_read_only_ordering() {
+    use nfs::wire::{DELAY, ROFS, STALE};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pool");
+    let settings = settings(&path);
+    let pool =
+        Arc::new(pool::Pool::create_image(&path, 64 << 20, volume::Limits::default()).unwrap());
+    let legacy = pool.filesystem(DatasetId(2), true).unwrap();
+    let catalog = Catalog::open(pool, &settings, Some(legacy.clone())).unwrap();
+    let mut request = create(Kind::Share, "readonly");
+    request.read_only = true;
+    let share = catalog.create(request).unwrap();
+    let exports = super::super::nfs_exports::Exports::new(catalog.clone(), legacy).unwrap();
+    let inode = exports.lookup(exports.root(), &share.name).unwrap();
+    let mutate = || exports.create(inode, "new", nfs::Kind::File, &Default::default(), None);
+    let gate = &catalog.gates[share.dataset as usize % 64];
+
+    {
+        let _closed = gate.close().unwrap();
+        assert_eq!(exports.getattr(inode).unwrap_err().0, DELAY);
+        assert_eq!(mutate().unwrap_err().0, DELAY);
+    }
+    assert!(exports.getattr(inode).is_ok());
+    assert_eq!(mutate().unwrap_err().0, ROFS);
+
+    let (current, lease) = catalog.enter_slot(share.slot).unwrap();
+    assert_eq!(current.dataset, share.dataset);
+    assert_eq!(lease.dataset, DatasetId(share.dataset));
+    assert!(matches!(
+        catalog.slot_for_dataset(share.slot, DatasetId(2)),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        catalog.delete(Kind::Share, &share.name, share.revision),
+        Err(Error::Conflict(_))
+    ));
+    drop(lease);
+    catalog
+        .delete(Kind::Share, &share.name, share.revision)
+        .unwrap();
+
+    let _closed = gate.close().unwrap();
+    assert_eq!(exports.getattr(inode).unwrap_err().0, STALE);
+    assert_eq!(mutate().unwrap_err().0, STALE);
 }
 
 #[test]

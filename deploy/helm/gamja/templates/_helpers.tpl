@@ -20,11 +20,43 @@ app.kubernetes.io/component: owner
 {{- else -}}{{- printf "%s-data" (include "gamja.fullname" .) -}}{{- end -}}
 {{- end -}}
 {{- define "gamja.devices" -}}
-{{- $devices := list "/dev/gamja0" -}}
+{{- $devices := list (include "gamja.primaryPath" .) -}}
 {{- range .Values.storage.additionalDevices }}{{- $devices = append $devices .devicePath }}{{ end -}}
 {{- $devices | toJson -}}
 {{- end -}}
+{{- define "gamja.primaryPath" -}}
+{{- if eq .Values.storage.volumeMode "Filesystem" -}}/var/lib/gamja/data/pool.img{{- else -}}/dev/gamja0{{- end -}}
+{{- end -}}
+{{- define "gamja.candidatePaths" -}}
+{{- $paths := list -}}
+{{- range .Values.storage.candidateDevices }}{{- $paths = append $paths .devicePath }}{{ end -}}
+{{- $paths | toJson -}}
+{{- end -}}
+{{- define "gamja.rawDevices" -}}
+{{- if eq .Values.storage.volumeMode "Block" }}
+- {name: data, devicePath: /dev/gamja0}
+{{- end }}
+{{- range $i, $device := .Values.storage.additionalDevices }}
+- {name: data-{{ add $i 1 }}, devicePath: {{ $device.devicePath | quote }}}
+{{- end }}
+{{- range $i, $device := .Values.storage.candidateDevices }}
+- {name: candidate-{{ add $i 1 }}, devicePath: {{ $device.devicePath | quote }}}
+{{- end }}
+{{- end -}}
+{{- define "gamja.memberClaims" -}}
+{{- range $i, $device := .Values.storage.additionalDevices }}
+- name: data-{{ add $i 1 }}
+  persistentVolumeClaim:
+    claimName: {{ $device.claimName | quote }}
+{{- end }}
+{{- range $i, $device := .Values.storage.candidateDevices }}
+- name: candidate-{{ add $i 1 }}
+  persistentVolumeClaim:
+    claimName: {{ $device.claimName | quote }}
+{{- end }}
+{{- end -}}
 {{- define "gamja.image" -}}{{- printf "%s:%s" .Values.image.repository .Values.image.tag -}}{{- end -}}
+{{- define "gamja.authBind" -}}{{- if .Values.auth.loopbackOnly -}}127.0.0.1:9400{{- else -}}0.0.0.0:9400{{- end -}}{{- end -}}
 {{- define "gamja.podSecurity" -}}
 runAsUser: {{ .Values.securityContext.runAsUser }}
 runAsGroup: {{ .Values.securityContext.runAsGroup }}
@@ -49,11 +81,21 @@ capabilities:
 {{- if and (not (empty .Values.auth.mappingFiles)) (empty .Values.auth.mappingConfigMap) }}{{ fail "auth.mappingFiles requires auth.mappingConfigMap" }}{{ end -}}
 {{- $paths := dict "/dev/gamja0" true -}}
 {{- $claims := dict (include "gamja.claim" .) true -}}
-{{- range .Values.storage.additionalDevices -}}
-{{- if or (hasKey $paths .devicePath) (hasKey $claims .claimName) }}{{ fail "additionalDevices must use distinct PVC names and device paths, including the primary member" }}{{ end -}}
+{{- if gt (add (len .Values.storage.additionalDevices) (len .Values.storage.candidateDevices)) 31 }}{{ fail "total members and candidates cannot exceed 32 devices including the primary" }}{{ end -}}
+{{- range concat .Values.storage.additionalDevices .Values.storage.candidateDevices -}}
+{{- if or (hasKey $paths .devicePath) (hasKey $claims .claimName) }}{{ fail "additionalDevices and candidateDevices must use distinct PVC names and device paths, including the primary member" }}{{ end -}}
 {{- $_ := set $paths .devicePath true -}}{{- $_ := set $claims .claimName true -}}
 {{- end -}}
-{{- if and (empty .Values.auth.trustedProxyIPs) (empty .Values.auth.trustedProxyCIDRs) }}{{ fail "non-loopback auth binding requires explicit trustedProxyIPs or trustedProxyCIDRs" }}{{ end -}}
+{{- if .Values.auth.loopbackOnly -}}
+{{- if or .Values.ingress.enabled .Values.auth.oidc.enabled .Values.auth.trustedProxyIPs .Values.auth.trustedProxyCIDRs (empty .Values.auth.bootstrapAdminPasswordEnv) (not (regexMatch "^http://127[.]0[.]0[.]1(:[0-9]+)?/?$" .Values.auth.publicOrigin)) }}{{ fail "loopback console requires a local bootstrap admin, HTTP 127.0.0.1 origin, and no Ingress, OIDC or trusted proxies" }}{{ end -}}
+{{- else -}}
+{{- if or (not (hasPrefix "https://" .Values.auth.publicOrigin)) (and (empty .Values.auth.trustedProxyIPs) (empty .Values.auth.trustedProxyCIDRs)) }}{{ fail "non-loopback auth requires HTTPS publicOrigin and explicit trustedProxyIPs or trustedProxyCIDRs" }}{{ end -}}
+{{- end -}}
+{{- if .Values.block.enabled -}}
+{{- if or (empty .Values.block.existingClaim) (hasKey $claims .Values.block.existingClaim) }}{{ fail "block.existingClaim must name a distinct existing filesystem PVC" }}{{ end -}}
+{{- if or (empty .Values.block.tokenSecretName) (empty .Values.block.writer) (eq .Values.block.writer "00000000000000000000000000000000") }}{{ fail "Block requires a token Secret and a nonzero writer identity" }}{{ end -}}
+{{- if ge (int64 .Values.block.memoryBytes) (int64 .Values.native.limits.memory_bytes) }}{{ fail "block.memoryBytes must leave a memory share for the main Pool" }}{{ end -}}
+{{- end -}}
 {{- if .Values.registry.enabled -}}
 {{- if not .Values.auth.oidc.enabled }}{{ fail "registry requires external OIDC" }}{{ end -}}
 {{- if and (empty .Values.registry.trustedProxyIPs) (empty .Values.registry.trustedProxyCIDRs) }}{{ fail "registry requires explicit actual TLS proxy peers" }}{{ end -}}
@@ -69,12 +111,22 @@ capabilities:
 {{- end -}}
 {{- end -}}
 {{- if .Values.formatJob.enabled -}}
-{{- if .Values.storage.additionalDevices }}{{ fail "fresh format Job accepts only a primary PVC; it never formats or rejoins additional members" }}{{ end -}}
+{{- if or .Values.storage.additionalDevices .Values.storage.candidateDevices .Values.storage.expectedPoolId }}{{ fail "initialization accepts only a primary PVC with no expected Pool UUID" }}{{ end -}}
 {{- if .Values.daemon.enabled }}{{ fail "formatJob requires daemon.enabled=false; never format while the daemon owns the PVC" }}{{ end -}}
 {{- if not .Values.formatJob.acknowledgeDataDestruction }}{{ fail "formatJob requires explicit acknowledgeDataDestruction=true" }}{{ end -}}
 {{- if empty .Values.formatJob.operationId }}{{ fail "formatJob requires an explicit unique operationId" }}{{ end -}}
 {{- if and (empty .Values.storage.existingClaim) (eq .Values.storage.claimMode "template") }}{{ fail "formatJob requires an existingClaim or standalone PVC; a disabled StatefulSet cannot create its claim template" }}{{ end -}}
+{{- if eq .Values.storage.volumeMode "Filesystem" -}}
+{{- $bytes := int64 .Values.storage.imageCapacityBytes -}}
+{{- if or (lt $bytes 1048576) (ne (mod $bytes 4096) 0) }}{{ fail "Filesystem initialization requires a page-aligned storage.imageCapacityBytes of at least 1 MiB" }}{{ end -}}
 {{- end -}}
+{{- end -}}
+{{- if .Values.inspectionJob.enabled -}}
+{{- if or .Values.daemon.enabled .Values.formatJob.enabled }}{{ fail "inspectionJob requires daemon.enabled=false and formatJob.enabled=false" }}{{ end -}}
+{{- if empty .Values.inspectionJob.operationId }}{{ fail "inspectionJob requires an explicit unique operationId" }}{{ end -}}
+{{- if and (empty .Values.storage.existingClaim) (eq .Values.storage.claimMode "template") }}{{ fail "inspectionJob requires an existingClaim or standalone PVC" }}{{ end -}}
+{{- end -}}
+{{- if eq (.Values.storage.expectedPoolId | lower) "00000000000000000000000000000000" }}{{ fail "storage.expectedPoolId must be a nonzero Pool UUID" }}{{ end -}}
 {{- if hasKey .Values.podAnnotations "checksum/config" }}{{ fail "podAnnotations cannot override checksum/config" }}{{ end -}}
 {{- if .Values.ingress.enabled -}}
 {{- if not .Values.daemon.enabled }}{{ fail "Ingress requires daemon.enabled=true" }}{{ end -}}
@@ -90,9 +142,15 @@ capabilities:
 {{- end -}}
 {{- end -}}
 {{- $required := list "GAMJA_CONFIG__DEVICES" "GAMJA_CONFIG__CONTROL_SOCKET" "GAMJA_CONFIG__DRAIN_TIMEOUT_SECONDS" "GAMJA_CONFIG__HEALTH__BIND" "GAMJA_CONFIG__AUTH__BIND" -}}
+{{- if .Values.auth.loopbackOnly -}}
+{{- $required = concat $required (list "GAMJA_CONFIG__AUTH__ALLOW_INSECURE_LOOPBACK" "GAMJA_CONFIG__AUTH__PUBLIC_ORIGIN" "GAMJA_CONFIG__AUTH__TRUSTED_PROXY_IPS" "GAMJA_CONFIG__AUTH__TRUSTED_PROXY_CIDRS" "GAMJA_CONFIG__AUTH__OIDC") -}}
+{{- end -}}
+{{- if .Values.storage.expectedPoolId }}{{- $required = append $required "GAMJA_CONFIG__EXPECTED_POOL_ID" -}}{{ end -}}
+{{- if .Values.storage.candidateDevices }}{{- $required = append $required "GAMJA_CONFIG__CONSOLE__JOIN_CANDIDATES" -}}{{ end -}}
 {{- if .Values.s3.enabled }}{{- $required = append (append $required "GAMJA_CONFIG__S3__BIND") "GAMJA_CONFIG__S3__WORK_DIRECTORY" -}}{{ end -}}
 {{- if .Values.registry.enabled }}{{- $required = append (append $required "GAMJA_CONFIG__REGISTRY__BIND") "GAMJA_CONFIG__REGISTRY__WORK_DIRECTORY" -}}{{ end -}}
 {{- if .Values.nfs.enabled }}{{- $required = append $required "GAMJA_CONFIG__NFS__BIND" -}}{{ end -}}
+{{- if .Values.block.enabled }}{{- $required = append (append $required "GAMJA_CONFIG__BLOCK") "GAMJA_CONFIG__STORAGE__COORDINATED_IO" -}}{{ end -}}
 {{- $seen := dict -}}
 {{- range .Values.extraEnv -}}
 {{- $name := upper .name -}}

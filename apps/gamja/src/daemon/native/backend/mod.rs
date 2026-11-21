@@ -7,19 +7,19 @@ use std::{
     io::{Read, Write},
     sync::Arc,
 };
-/// The default raw object namespace plus exactly one shared NFS inode namespace.
+/// The ordinary object namespace and its legacy shared export.
 pub(crate) struct Routes {
     pub ordinary: Arc<dyn ObjectService>,
     pub shared: Option<(DatasetId, Arc<dyn ObjectService>)>,
 }
 impl Routes {
-    fn route(&self, dataset: DatasetId) -> &dyn ObjectService {
+    fn route(&self, dataset: DatasetId) -> &Arc<dyn ObjectService> {
         if let Some((id, service)) = &self.shared
             && *id == dataset
         {
-            return service.as_ref();
+            return service;
         }
-        self.ordinary.as_ref()
+        &self.ordinary
     }
 }
 pub(crate) fn local_owner(objects: Arc<dyn ObjectService>) -> Arc<dyn ObjectService> {
@@ -55,6 +55,36 @@ impl ObjectService for Routes {
     ) -> Result<ObjectInfo> {
         self.route(dataset)
             .put_object(dataset, key, input, condition, metadata)
+    }
+    fn prepare_put(
+        self: Arc<Self>,
+        dataset: DatasetId,
+        key: &str,
+        bytes: usize,
+    ) -> Result<Option<contracts::puts::PutPreparation>> {
+        self.route(dataset).clone().prepare_put(dataset, key, bytes)
+    }
+    fn put_object_bytes(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        input: &[u8],
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        self.route(dataset)
+            .put_object_bytes(dataset, key, input, condition, metadata)
+    }
+    fn put_verified_buffered(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        input: contracts::puts::VerifiedBufferedPut,
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        self.route(dataset)
+            .put_verified_buffered(dataset, key, input, condition, metadata)
     }
     fn get_range(
         &self,
@@ -114,6 +144,24 @@ impl ObjectPublication for Routes {
 pub(crate) struct Credentials(pub Arc<auth::Authority>);
 #[async_trait::async_trait]
 impl s3::CredentialProvider for Credentials {
+    async fn request_credential(&self, access: &str) -> Result<Option<s3::RequestCredential>> {
+        let mut session = self
+            .0
+            .signing_session(access)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let credential = &mut session.credential;
+        Ok(Some(s3::RequestCredential {
+            credential: s3::SigningCredential {
+                secret_key: std::mem::take(&mut credential.secret_key),
+                session_token: credential.session_token.take(),
+                expires_at: credential.expires_at,
+                principal: std::mem::take(&mut credential.principal),
+            },
+            policy: Box::new(move |action, resource| session.allows(action, resource)),
+        }))
+    }
+
     async fn lookup(&self, access: &str) -> Result<Option<s3::SigningCredential>> {
         Ok(self
             .0

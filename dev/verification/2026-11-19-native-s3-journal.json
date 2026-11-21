@@ -1,0 +1,707 @@
+{
+  "workload": {
+    "queries_per_run": 512,
+    "bytes_per_object": 1048576,
+    "concurrency": 16,
+    "cores_server": 4,
+    "cores_client": 4,
+    "cgroup_limit": 268435456,
+    "store_memory": 33554432,
+    "http_active": 4,
+    "storage_workers": 2,
+    "read_workers": 2,
+    "blocking_workers": 4,
+    "protocol": "direct HTTP/1.1 S3 SigV4 with STS",
+    "old_minio_reused": true
+  },
+  "image_id": "sha256:a537132c5e74473288b36b34cb5561526e6f49df5c60345eb0c0749d02874694",
+  "test_count": 376,
+  "summary": {
+    "gamjajournal:log": {
+      "runs": [
+        "gamjajournal-log",
+        "gamjajournal-log-second"
+      ],
+      "mib_s": 196.0609578676614,
+      "p99_ms": 103.748458,
+      "idle_rss_mb": 13.664256,
+      "rss_mb": 23.556096,
+      "cgroup_mb": 193.052672,
+      "guest_write_iops": 2498.347867099199,
+      "guest_read_iops": 0.0,
+      "guest_write_amplification_to_sample_end": 0.4005699157714844,
+      "allocated_volume_mib_after_drain": 103.9140625
+    },
+    "gamjajournal:random": {
+      "runs": [
+        "gamjajournal-random",
+        "gamjajournal-random-second"
+      ],
+      "mib_s": 60.921198154257276,
+      "p99_ms": 814.504451,
+      "idle_rss_mb": 13.533184,
+      "rss_mb": 30.605312,
+      "cgroup_mb": 269.725696,
+      "guest_write_iops": 626.4389502459045,
+      "guest_read_iops": 18.59968087891748,
+      "guest_write_amplification_to_sample_end": 2.147541046142578,
+      "allocated_volume_mib_after_drain": 556.474609375
+    },
+    "gamjaoff:log": {
+      "runs": [
+        "gamjaoff-log",
+        "gamjaoff-log-second"
+      ],
+      "mib_s": 210.53364165900174,
+      "p99_ms": 104.906122,
+      "idle_rss_mb": 13.53728,
+      "rss_mb": 23.474176,
+      "cgroup_mb": 126.140416,
+      "guest_write_iops": 1712.3653192157888,
+      "guest_read_iops": 0.0,
+      "guest_write_amplification_to_sample_end": 0.23349761962890625,
+      "allocated_volume_mib_after_drain": 102.865234375
+    },
+    "gamjaoff:random": {
+      "runs": [
+        "gamjaoff-random",
+        "gamjaoff-random-second"
+      ],
+      "mib_s": 166.43418560460788,
+      "p99_ms": 200.77457,
+      "idle_rss_mb": 13.426688,
+      "rss_mb": 26.353664,
+      "cgroup_mb": 269.787136,
+      "guest_write_iops": 1368.7415457755517,
+      "guest_read_iops": 123.90754324506585,
+      "guest_write_amplification_to_sample_end": 1.1319770812988281,
+      "allocated_volume_mib_after_drain": 562.658203125
+    },
+    "minio:random": {
+      "mib_s": 370.71632333137006,
+      "p99_ms": 103.088887,
+      "rss_mb": 160.264192,
+      "cgroup_mb": 269.090816,
+      "disk_mib": 520.029296875,
+      "per_run_p99": [
+        109.704257,
+        66.728041
+      ],
+      "per_run_mib_s": [
+        344.7202613796137,
+        400.953012372081
+      ],
+      "historical_measurement": "2026-11-19-s3-shared-put-comparison"
+    },
+    "minio:log": {
+      "mib_s": 365.3813765636174,
+      "p99_ms": 81.574832,
+      "rss_mb": 158.539776,
+      "cgroup_mb": 246.64064,
+      "disk_mib": 138.02734375,
+      "per_run_p99": [
+        76.46653,
+        85.69853
+      ],
+      "per_run_mib_s": [
+        366.87503350914386,
+        363.8998325426078
+      ],
+      "historical_measurement": "2026-11-19-s3-shared-put-comparison"
+    }
+  },
+  "runs": {
+    "gamjadiag-log-crash": {
+      "mode": "gamjadiag",
+      "pattern": "log",
+      "requests": 512,
+      "elapsed_s": 2.765017297,
+      "mib_s": 185.1706318638628,
+      "p99_ms": 111.334044,
+      "idle_rss_mb": 13.541376,
+      "rss_mb": 23.412736,
+      "cgroup_mb": 188.55936,
+      "guest_write_iops": 2338.2595608755264,
+      "guest_read_iops": 0.0,
+      "guest_write_amplification_to_sample_end": 0.405731201171875,
+      "allocated_volume_mib_after_drain": 103.89453125,
+      "verified_after-gc": 512,
+      "verified_after_sigkill": 512,
+      "gc_log": "Stats { source_generation: 445, published_generation: 446, input_rows: 10401, output_rows: 10401, marked_operations: 512, marked_shared_manifests: 0, marked_chunks: 4160, scratch_pages: 207, pruned_manifest_blocks: 0, pruned_shared_manifests: 0, pruned_locators: 0, pruned_hash_entries: 0, retired_operations: 0, copied_chunks: 0, copied_bytes: 0, physical: CollectionStats { free_segments: 1, retained_segments: 2, generation: 449 } }"
+    },
+    "gamjadiag-log-encoded": {
+      "mode": "gamjadiag",
+      "pattern": "log",
+      "requests": 512,
+      "elapsed_s": 3.746210331,
+      "mib_s": 136.67145054915497,
+      "p99_ms": 205.57121,
+      "idle_rss_mb": 13.524992,
+      "rss_mb": 23.400448,
+      "cgroup_mb": 193.613824,
+      "guest_write_iops": 1716.070213032416,
+      "guest_read_iops": 0.0,
+      "guest_write_amplification_to_sample_end": 0.39962005615234375,
+      "allocated_volume_mib_after_drain": 103.94921875
+    },
+    "gamjadiag-log-initial": {
+      "mode": "gamjadiag",
+      "pattern": "log",
+      "requests": 512,
+      "elapsed_s": 2.554787358,
+      "mib_s": 200.40806856067118,
+      "p99_ms": 102.616855,
+      "idle_rss_mb": 13.398016,
+      "rss_mb": 24.936448,
+      "cgroup_mb": 269.754368,
+      "guest_write_iops": 1886.352386366287,
+      "guest_read_iops": 3.596096478986779,
+      "guest_write_amplification_to_sample_end": 1.2517242431640625,
+      "allocated_volume_mib_after_drain": 96.28125
+    },
+    "gamjadiag-random-crash": {
+      "mode": "gamjadiag",
+      "pattern": "random",
+      "requests": 512,
+      "elapsed_s": 2.975497131,
+      "mib_s": 172.07208659882926,
+      "p99_ms": 115.793958,
+      "idle_rss_mb": 13.53728,
+      "rss_mb": 29.016064,
+      "cgroup_mb": 269.131776,
+      "guest_write_iops": 2063.4892162163555,
+      "guest_read_iops": 2484.512766318561,
+      "guest_write_amplification_to_sample_end": 2.1613540649414062,
+      "allocated_volume_mib_after_drain": 558.66796875,
+      "verified_after-gc": 512,
+      "verified_after_sigkill": 512,
+      "gc_log": "Stats { source_generation: 339, published_generation: 340, input_rows: 16230, output_rows: 16230, marked_operations: 512, marked_shared_manifests: 0, marked_chunks: 7058, scratch_pages: 345, pruned_manifest_blocks: 0, pruned_shared_manifests: 0, pruned_locators: 0, pruned_hash_entries: 0, retired_operations: 0, copied_chunks: 0, copied_bytes: 0, physical: CollectionStats { free_segments: 1, retained_segments: 10, generation: 343 } }"
+    },
+    "gamjadiag-random-encoded": {
+      "mode": "gamjadiag",
+      "pattern": "random",
+      "requests": 512,
+      "elapsed_s": 8.191267273,
+      "mib_s": 62.505590763428145,
+      "p99_ms": 837.616697,
+      "idle_rss_mb": 13.541376,
+      "rss_mb": 31.363072,
+      "cgroup_mb": 269.668352,
+      "guest_write_iops": 652.5325333445107,
+      "guest_read_iops": 3.1962784225616576,
+      "guest_write_amplification_to_sample_end": 2.1509857177734375,
+      "allocated_volume_mib_after_drain": 556.78515625
+    },
+    "gamjadiag-random-initial": {
+      "mode": "gamjadiag",
+      "pattern": "random",
+      "requests": 512,
+      "elapsed_s": 3.693700133,
+      "mib_s": 138.61439249649018,
+      "p99_ms": 154.65403,
+      "idle_rss_mb": 13.381632,
+      "rss_mb": 27.983872,
+      "cgroup_mb": 269.57824,
+      "guest_write_iops": 1430.089291000309,
+      "guest_read_iops": 9.001134198552393,
+      "guest_write_amplification_to_sample_end": 2.035308837890625,
+      "allocated_volume_mib_after_drain": 555.9140625
+    },
+    "gamjajournal-log": {
+      "mode": "gamjajournal",
+      "pattern": "log",
+      "requests": 512,
+      "elapsed_s": 2.580420654,
+      "mib_s": 198.417261622182,
+      "p99_ms": 105.237103,
+      "idle_rss_mb": 13.53728,
+      "rss_mb": 23.556096,
+      "cgroup_mb": 191.586304,
+      "guest_write_iops": 2531.042390387213,
+      "guest_read_iops": 0.0,
+      "guest_write_amplification_to_sample_end": 0.40227508544921875,
+      "allocated_volume_mib_after_drain": 103.96484375
+    },
+    "gamjajournal-log-second": {
+      "mode": "gamjajournal",
+      "pattern": "log",
+      "requests": 512,
+      "elapsed_s": 2.642444781,
+      "mib_s": 193.75996186616246,
+      "p99_ms": 103.224623,
+      "idle_rss_mb": 13.664256,
+      "rss_mb": 23.515136,
+      "cgroup_mb": 193.052672,
+      "guest_write_iops": 2465.653343811185,
+      "guest_read_iops": 0.0,
+      "guest_write_amplification_to_sample_end": 0.39886474609375,
+      "allocated_volume_mib_after_drain": 103.86328125,
+      "verified_restart": 512
+    },
+    "gamjajournal-random": {
+      "mode": "gamjajournal",
+      "pattern": "random",
+      "requests": 512,
+      "elapsed_s": 7.933436823,
+      "mib_s": 64.5369732466577,
+      "p99_ms": 938.142524,
+      "idle_rss_mb": 13.520896,
+      "rss_mb": 30.28992,
+      "cgroup_mb": 269.725696,
+      "guest_write_iops": 672.3381904934784,
+      "guest_read_iops": 28.9463142739249,
+      "guest_write_amplification_to_sample_end": 2.1512527465820312,
+      "allocated_volume_mib_after_drain": 556.76171875
+    },
+    "gamjajournal-random-second": {
+      "mode": "gamjajournal",
+      "pattern": "random",
+      "requests": 512,
+      "elapsed_s": 8.875162335,
+      "mib_s": 57.68908563856708,
+      "p99_ms": 549.306762,
+      "idle_rss_mb": 13.533184,
+      "rss_mb": 30.605312,
+      "cgroup_mb": 269.647872,
+      "guest_write_iops": 580.5397099983306,
+      "guest_read_iops": 8.253047483910056,
+      "guest_write_amplification_to_sample_end": 2.143829345703125,
+      "allocated_volume_mib_after_drain": 556.1875,
+      "verified_restart": 512
+    },
+    "gamjaoff-log": {
+      "mode": "gamjaoff",
+      "pattern": "log",
+      "requests": 512,
+      "elapsed_s": 2.327108673,
+      "mib_s": 220.01550934875485,
+      "p99_ms": 93.394087,
+      "idle_rss_mb": 13.430784,
+      "rss_mb": 23.056384,
+      "cgroup_mb": 126.140416,
+      "guest_write_iops": 1784.454637062152,
+      "guest_read_iops": 0.0,
+      "guest_write_amplification_to_sample_end": 0.23329925537109375,
+      "allocated_volume_mib_after_drain": 102.5234375
+    },
+    "gamjaoff-log-second": {
+      "mode": "gamjaoff",
+      "pattern": "log",
+      "requests": 512,
+      "elapsed_s": 2.536722076,
+      "mib_s": 201.83527586409508,
+      "p99_ms": 106.848687,
+      "idle_rss_mb": 13.53728,
+      "rss_mb": 23.474176,
+      "cgroup_mb": 125.09184,
+      "guest_write_iops": 1640.2760013694256,
+      "guest_read_iops": 0.0,
+      "guest_write_amplification_to_sample_end": 0.23369598388671875,
+      "allocated_volume_mib_after_drain": 103.20703125
+    },
+    "gamjaoff-random": {
+      "mode": "gamjaoff",
+      "pattern": "random",
+      "requests": 512,
+      "elapsed_s": 3.49402981,
+      "mib_s": 146.53567022658,
+      "p99_ms": 221.733079,
+      "idle_rss_mb": 13.426688,
+      "rss_mb": 26.165248,
+      "cgroup_mb": 269.787136,
+      "guest_write_iops": 1167.85066887511,
+      "guest_read_iops": 247.8150864901317,
+      "guest_write_amplification_to_sample_end": 1.13037109375,
+      "allocated_volume_mib_after_drain": 562.4140625
+    },
+    "gamjaoff-random-second": {
+      "mode": "gamjaoff",
+      "pattern": "random",
+      "requests": 512,
+      "elapsed_s": 2.658552343,
+      "mib_s": 192.58601447065809,
+      "p99_ms": 107.420282,
+      "idle_rss_mb": 13.418496,
+      "rss_mb": 26.353664,
+      "cgroup_mb": 268.652544,
+      "guest_write_iops": 1569.6324226759934,
+      "guest_read_iops": 0.0,
+      "guest_write_amplification_to_sample_end": 1.1335830688476562,
+      "allocated_volume_mib_after_drain": 562.90234375
+    }
+  },
+  "profile": {
+    "gamjadiag-log-encoded": {
+      "s3_wire receive/verify_us": {
+        "n": 512,
+        "mean": 9232.208984375,
+        "p50": 7336,
+        "p99": 26820,
+        "max": 83008
+      },
+      "s3_wire worker/wait_us": {
+        "n": 512,
+        "mean": 157.337890625,
+        "p50": 38,
+        "p99": 4801,
+        "max": 7004
+      },
+      "s3_journal put/encode_us": {
+        "n": 512,
+        "mean": 3781.8125,
+        "p50": 3418,
+        "p99": 8002,
+        "max": 31584
+      },
+      "s3_journal put/shard_wait_us": {
+        "n": 512,
+        "mean": 135.21875,
+        "p50": 0,
+        "p99": 3381,
+        "max": 7823
+      },
+      "s3_journal put/pressure_us": {
+        "n": 512,
+        "mean": 0.015625,
+        "p50": 0,
+        "p99": 0,
+        "max": 8
+      },
+      "s3_journal put/descriptor_us": {
+        "n": 512,
+        "mean": 671.978515625,
+        "p50": 160,
+        "p99": 4355,
+        "max": 23051
+      },
+      "s3_journal put/append_us": {
+        "n": 512,
+        "mean": 187.021484375,
+        "p50": 166,
+        "p99": 591,
+        "max": 3522
+      },
+      "s3_journal put/data_flush_us": {
+        "n": 512,
+        "mean": 1261.240234375,
+        "p50": 855,
+        "p99": 4908,
+        "max": 25299
+      },
+      "s3_journal put/journal_flush_us": {
+        "n": 512,
+        "mean": 379.4375,
+        "p50": 207,
+        "p99": 2457,
+        "max": 3932
+      },
+      "s3_journal checkpoint/count": {
+        "n": 417,
+        "mean": 1.2278177458033572,
+        "p50": 1,
+        "p99": 2,
+        "max": 2
+      },
+      "s3_journal checkpoint/backlog": {
+        "n": 417,
+        "mean": 0.3069544364508393,
+        "p50": 0,
+        "p99": 2,
+        "max": 3
+      },
+      "s3_journal checkpoint/load_us": {
+        "n": 417,
+        "mean": 330.64028776978415,
+        "p50": 264,
+        "p99": 1248,
+        "max": 2742
+      },
+      "s3_journal checkpoint/cow_us": {
+        "n": 417,
+        "mean": 2850.6690647482014,
+        "p50": 2543,
+        "p99": 6161,
+        "max": 28245
+      }
+    },
+    "gamjadiag-log-initial": {
+      "s3_wire receive/verify_us": {
+        "n": 512,
+        "mean": 7503.435546875,
+        "p50": 5776,
+        "p99": 24275,
+        "max": 45917
+      },
+      "s3_wire worker/wait_us": {
+        "n": 512,
+        "mean": 341.365234375,
+        "p50": 23,
+        "p99": 5853,
+        "max": 10620
+      },
+      "s3_journal put/hash_us": {
+        "n": 512,
+        "mean": 594.9140625,
+        "p50": 523,
+        "p99": 1240,
+        "max": 3513
+      },
+      "s3_journal put/shard_wait_us": {
+        "n": 512,
+        "mean": 335.724609375,
+        "p50": 0,
+        "p99": 3871,
+        "max": 9319
+      },
+      "s3_journal put/pressure_us": {
+        "n": 512,
+        "mean": 210.0703125,
+        "p50": 0,
+        "p99": 8863,
+        "max": 17510
+      },
+      "s3_journal put/descriptor_us": {
+        "n": 512,
+        "mean": 241.45703125,
+        "p50": 21,
+        "p99": 2576,
+        "max": 3976
+      },
+      "s3_journal put/append_us": {
+        "n": 512,
+        "mean": 854.501953125,
+        "p50": 731,
+        "p99": 2389,
+        "max": 3554
+      },
+      "s3_journal put/data_flush_us": {
+        "n": 512,
+        "mean": 1659.634765625,
+        "p50": 1264,
+        "p99": 5106,
+        "max": 6087
+      },
+      "s3_journal put/journal_flush_us": {
+        "n": 512,
+        "mean": 416.095703125,
+        "p50": 185,
+        "p99": 2254,
+        "max": 3133
+      },
+      "s3_journal checkpoint/count": {
+        "n": 258,
+        "mean": 1.9844961240310077,
+        "p50": 2,
+        "p99": 2,
+        "max": 2
+      },
+      "s3_journal checkpoint/backlog": {
+        "n": 258,
+        "mean": 20.03875968992248,
+        "p50": 11,
+        "p99": 62,
+        "max": 62
+      },
+      "s3_journal checkpoint/encode_us": {
+        "n": 258,
+        "mean": 6191.627906976744,
+        "p50": 5778,
+        "p99": 11535,
+        "max": 13003
+      },
+      "s3_journal checkpoint/cow_us": {
+        "n": 258,
+        "mean": 2855.4573643410854,
+        "p50": 2251,
+        "p99": 8717,
+        "max": 9101
+      }
+    },
+    "gamjadiag-random-encoded": {
+      "s3_wire receive/verify_us": {
+        "n": 512,
+        "mean": 6268.37109375,
+        "p50": 4980,
+        "p99": 20079,
+        "max": 32078
+      },
+      "s3_wire worker/wait_us": {
+        "n": 512,
+        "mean": 14933.4140625,
+        "p50": 8981,
+        "p99": 108562,
+        "max": 182352
+      },
+      "s3_journal put/encode_us": {
+        "n": 512,
+        "mean": 6128.693359375,
+        "p50": 2754,
+        "p99": 32021,
+        "max": 81662
+      },
+      "s3_journal put/shard_wait_us": {
+        "n": 512,
+        "mean": 4306.517578125,
+        "p50": 0,
+        "p99": 43042,
+        "max": 95003
+      },
+      "s3_journal put/pressure_us": {
+        "n": 512,
+        "mean": 0.00390625,
+        "p50": 0,
+        "p99": 0,
+        "max": 2
+      },
+      "s3_journal put/descriptor_us": {
+        "n": 512,
+        "mean": 4741.65234375,
+        "p50": 38,
+        "p99": 37378,
+        "max": 152194
+      },
+      "s3_journal put/append_us": {
+        "n": 512,
+        "mean": 1094.97265625,
+        "p50": 998,
+        "p99": 2531,
+        "max": 10434
+      },
+      "s3_journal put/data_flush_us": {
+        "n": 512,
+        "mean": 10769.779296875,
+        "p50": 8542,
+        "p99": 69042,
+        "max": 109363
+      },
+      "s3_journal put/journal_flush_us": {
+        "n": 512,
+        "mean": 3006.06640625,
+        "p50": 1021,
+        "p99": 20683,
+        "max": 26243
+      },
+      "s3_journal checkpoint/count": {
+        "n": 276,
+        "mean": 1.855072463768116,
+        "p50": 2,
+        "p99": 2,
+        "max": 2
+      },
+      "s3_journal checkpoint/backlog": {
+        "n": 276,
+        "mean": 6.423913043478261,
+        "p50": 5,
+        "p99": 20,
+        "max": 21
+      },
+      "s3_journal checkpoint/load_us": {
+        "n": 276,
+        "mean": 2035.8985507246377,
+        "p50": 1942,
+        "p99": 4158,
+        "max": 8893
+      },
+      "s3_journal checkpoint/cow_us": {
+        "n": 276,
+        "mean": 18110.931159420288,
+        "p50": 14247,
+        "p99": 112573,
+        "max": 152194
+      }
+    },
+    "gamjadiag-random-initial": {
+      "s3_wire receive/verify_us": {
+        "n": 512,
+        "mean": 9596.048828125,
+        "p50": 7611,
+        "p99": 30880,
+        "max": 46328
+      },
+      "s3_wire worker/wait_us": {
+        "n": 512,
+        "mean": 433.908203125,
+        "p50": 44,
+        "p99": 6905,
+        "max": 12726
+      },
+      "s3_journal put/hash_us": {
+        "n": 512,
+        "mean": 806.650390625,
+        "p50": 786,
+        "p99": 1648,
+        "max": 2629
+      },
+      "s3_journal put/shard_wait_us": {
+        "n": 512,
+        "mean": 451.3515625,
+        "p50": 0,
+        "p99": 5610,
+        "max": 6906
+      },
+      "s3_journal put/pressure_us": {
+        "n": 512,
+        "mean": 154.373046875,
+        "p50": 0,
+        "p99": 7211,
+        "max": 17492
+      },
+      "s3_journal put/descriptor_us": {
+        "n": 512,
+        "mean": 897.326171875,
+        "p50": 32,
+        "p99": 5652,
+        "max": 10943
+      },
+      "s3_journal put/append_us": {
+        "n": 512,
+        "mean": 1342.37109375,
+        "p50": 1250,
+        "p99": 3201,
+        "max": 3877
+      },
+      "s3_journal put/data_flush_us": {
+        "n": 512,
+        "mean": 2073.412109375,
+        "p50": 1683,
+        "p99": 6159,
+        "max": 10972
+      },
+      "s3_journal put/journal_flush_us": {
+        "n": 512,
+        "mean": 566.123046875,
+        "p50": 281,
+        "p99": 2808,
+        "max": 3765
+      },
+      "s3_journal checkpoint/count": {
+        "n": 257,
+        "mean": 1.9922178988326849,
+        "p50": 2,
+        "p99": 2,
+        "max": 2
+      },
+      "s3_journal checkpoint/backlog": {
+        "n": 257,
+        "mean": 24.428015564202333,
+        "p50": 24,
+        "p99": 62,
+        "max": 62
+      },
+      "s3_journal checkpoint/encode_us": {
+        "n": 257,
+        "mean": 7730.385214007782,
+        "p50": 7998,
+        "p99": 15473,
+        "max": 16391
+      },
+      "s3_journal checkpoint/cow_us": {
+        "n": 257,
+        "mean": 5663.443579766537,
+        "p50": 4770,
+        "p99": 14180,
+        "max": 21968
+      }
+    }
+  }
+}

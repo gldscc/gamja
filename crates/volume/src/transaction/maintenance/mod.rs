@@ -11,6 +11,10 @@ pub struct Maintenance<'a> {
     inner: Arc<Inner>,
 }
 impl Maintenance<'_> {
+    pub(crate) fn belongs_to(&self, store: &Store) -> bool {
+        Arc::ptr_eq(&self.inner, &store.inner)
+    }
+
     pub fn snapshot(&self) -> Result<super::Snapshot> {
         super::Snapshot::from_reader(self.inner.clone(), self.group.snapshot_reader()?)
     }
@@ -28,11 +32,7 @@ impl Store {
         operation: impl FnOnce(&mut Maintenance<'_>) -> Result<T>,
     ) -> Result<T> {
         let mut admission = self.inner.admission.lock().map_err(|_| lock_error())?;
-        if !admission.draining
-            || admission.writers != 0
-            || admission.views != 0
-            || admission.waiters != 0
-        {
+        if !admission.draining || !admission.is_idle() {
             return Err(Error::ResourceExhausted(
                 "maintenance requires fully drained Store".into(),
             ));
@@ -42,13 +42,13 @@ impl Store {
         }
         admission.writers = 1;
         drop(admission);
-        let _permit = Permit {
-            inner: self.inner.clone(),
-            kind: Kind::Writer,
-        };
+        let _permit = Permit::new(self.inner.clone(), Kind::Writer);
         let _working = reserve_working(&self.inner)?;
         self.inner.cache.clear();
         let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
+        #[cfg(test)]
+        group.require_certified()?;
+        self.inner.retire_published_reader()?;
         let id = group.id();
         group.maintenance_mode(true);
         let result = catch_unwind(AssertUnwindSafe(|| {

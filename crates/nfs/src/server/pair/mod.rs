@@ -2,9 +2,10 @@
 pub(super) mod receive;
 pub(super) mod reply;
 pub(super) mod shape;
-use super::{Shared, operations, remember};
+use super::{Shared, operations};
 use crate::{state::State, wire::*};
 use std::{
+    io,
     net::IpAddr,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -39,9 +40,6 @@ impl Counters {
         }
     }
 }
-pub(super) fn eligible(bytes: &[u8], config: &super::Config) -> bool {
-    shape::parse(bytes, config).is_some()
-}
 pub(super) fn validate(
     write: &shape::Write<'_>,
     shared: &Shared,
@@ -62,11 +60,16 @@ pub(super) enum Attempt {
 pub(super) fn dispatch(
     first: &[u8],
     second: &[u8],
+    first_digest: [u8; 32],
     peer: IpAddr,
     shared: &Shared,
-) -> Option<Attempt> {
-    let first_write = shape::parse(first, &shared.config)?;
-    let second_write = shape::parse(second, &shared.config)?;
+) -> io::Result<Option<Attempt>> {
+    let Some(first_write) = shape::parse(first, &shared.config) else {
+        return Ok(None);
+    };
+    let Some(second_write) = shape::parse(second, &shared.config) else {
+        return Ok(None);
+    };
     let a = &first_write;
     let b = &second_write;
     if a.xid == b.xid
@@ -77,32 +80,31 @@ pub(super) fn dispatch(
         || !(a.offset + a.data.len() as u64 <= b.offset
             || b.offset + b.data.len() as u64 <= a.offset)
     {
-        return None;
+        return Ok(None);
     }
-    let digests = [
-        *blake3::hash(first).as_bytes(),
-        *blake3::hash(second).as_bytes(),
-    ];
-    let mut replays = shared.replays.lock().ok()?;
-    if replays
-        .iter()
-        .any(|r| r.peer == peer && digests.contains(&r.digest))
-    {
-        return None;
+    let digests = [first_digest, *blake3::hash(second).as_bytes()];
+    let execute = shared.replays.exclusive()?;
+    if execute.contains(peer, &digests)? {
+        return Ok(None);
     }
-    let mut state = shared.state.lock().ok()?;
+    let mut state = shared
+        .state
+        .lock()
+        .map_err(|_| io::Error::other("NFS state poisoned"))?;
     if let Err(error) = state
         .ensure_serving()
         .and_then(|_| state.expire_if_due(shared.fs.as_ref()))
     {
         let response =
             crate::rpc::accepted(a.xid, 0, &super::compound::response(error.0, a.tag, 0, &[]));
-        remember(&mut replays, shared, peer, digests[0], &response);
-        return Some(Attempt::First(response));
+        execute.remember(peer, [(digests[0], response.as_slice())])?;
+        return Ok(Some(Attempt::First(response)));
     }
-    let handle = validate(a, shared, &mut state).ok()?;
-    if validate(b, shared, &mut state).ok()? != handle {
-        return None;
+    let Ok(handle) = validate(a, shared, &mut state) else {
+        return Ok(None);
+    };
+    if validate(b, shared, &mut state) != Ok(handle) {
+        return Ok(None);
     }
     shared.pairs.eligible.fetch_add(1, Ordering::Relaxed);
     let Some(result) = shared
@@ -110,7 +112,7 @@ pub(super) fn dispatch(
         .write_pair(handle.0, a.offset, a.data, b.offset, b.data)
     else {
         shared.pairs.unsupported.fetch_add(1, Ordering::Relaxed);
-        return None;
+        return Ok(None);
     };
     let result = result.and_then(|counts| {
         if counts == [a.data.len(), b.data.len()] {
@@ -128,10 +130,11 @@ pub(super) fn dispatch(
         reply::encode(a, handle, result.map(|n| n[0]), shared, &mut state),
         reply::encode(b, handle, result.map(|n| n[1]), shared, &mut state),
     ];
-    for (digest, response) in digests.into_iter().zip(&responses) {
-        remember(&mut replays, shared, peer, digest, response);
-    }
-    Some(Attempt::Pair(responses))
+    execute.remember(
+        peer,
+        digests.into_iter().zip(responses.iter().map(Vec::as_slice)),
+    )?;
+    Ok(Some(Attempt::Pair(responses)))
 }
 
 #[cfg(test)]

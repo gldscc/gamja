@@ -15,7 +15,7 @@ pub(super) struct Scope {
     buffers: Mutex<Buffers>,
     available: Condvar,
     _memory: MemoryLease,
-    _snapshot: Snapshot,
+    snapshot: Snapshot,
     counters: Arc<FrameCounters>,
 }
 impl Scope {
@@ -28,9 +28,12 @@ impl Scope {
             }),
             available: Condvar::new(),
             _memory: memory,
-            _snapshot: snapshot,
+            snapshot,
             counters,
         })
+    }
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
     }
     pub fn acquire(self: &Arc<Self>) -> Loan {
         let mut state = self.buffers.lock().unwrap_or_else(|e| e.into_inner());

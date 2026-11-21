@@ -12,8 +12,12 @@ daemon:
 
 storage:
   existingClaim: ""
+  volumeMode: Block
+  imageCapacityBytes: 0 # Required for explicit Filesystem initialization. Leave free space on the PVC.
+  expectedPoolId: "" # Pin the existing 32-hex Pool identity for reinstall and path changes.
   # Already joined offline into this same Group; no automatic join/format/hot-add.
   additionalDevices: [] # [{claimName: gamja-member-1, devicePath: /dev/gamja1}]
+  candidateDevices: [] # Approved raw PVCs to inspect or explicitly join/replace in the console.
   # standalone creates a retained PVC even with daemon disabled. template uses StatefulSet VCT.
   claimMode: standalone
   capacity: 100Gi
@@ -35,6 +39,7 @@ native:
 terminationGracePeriodSeconds: 120 # Must be >= drainTimeoutSeconds + 35.
 
 auth:
+  loopbackOnly: false # Local console through Pod port-forward. No auth port on the Service.
   publicOrigin: https://gamja.example.invalid
   trustedProxyIPs: ["127.0.0.1", "::1"]
   trustedProxyCIDRs: [] # Only actual TLS proxy addresses; never trust all Pod/client networks.
@@ -104,6 +109,14 @@ nfs:
   maxReplayBytes: 4194304
   leaseSeconds: 90
 
+block:
+  enabled: false
+  existingClaim: "" # Existing filesystem PVC for the independent Pool image and journal.
+  memoryBytes: 8388608 # Share of native.limits.memory_bytes.
+  writer: ""
+  tokenSecretName: ""
+  tokenSecretKey: token
+
 service:
   type: ClusterIP
   annotations: {}
@@ -172,6 +185,10 @@ formatJob:
   operationId: "" # Explicit unique DNS-label suffix; never generated automatically.
   activeDeadlineSeconds: 600
   ttlSecondsAfterFinished: 300
+
+inspectionJob:
+  enabled: false
+  operationId: "" # Explicit unique DNS-label suffix.
 
 # Standard HTTP Ingress only; NFS stays on its separate TCP Service port.
 ingress:

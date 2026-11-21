@@ -212,6 +212,10 @@ impl NativeBlob {
 }
 
 impl BlobPort for NativeBlob {
+    fn supports_coalesced_reads(&self) -> bool {
+        true
+    }
+
     fn verified_frames(&self) -> Option<&dyn contracts::frames::VerifiedBlobSource> {
         // The owned path pins a second bounded view through the final transport clone.
         // A one-view profile retains the original Write path before any output.
@@ -338,30 +342,18 @@ impl BlobPort for NativeBlob {
         };
         let _stripe = self.stripe(dataset, operation)?;
         let mut tx = self.inner.store.begin_write_wait(WRITER_WAIT)?;
-        let existing = transaction_stage(&mut tx, dataset, operation)?;
         match decision {
             OperationDecision::Committed(object) => {
                 if object.dataset_id != dataset || object.generation == 0 {
                     return Err(Error::InvalidArgument("invalid native commit identity"));
                 }
-                let mut stage = existing.ok_or(Error::NotFound)?;
-                if matches!(stage.kind, StageKind::Pending | StageKind::Aborted) {
-                    return Err(Error::Conflict(
-                        "cannot commit an unprepared or aborted native operation".into(),
-                    ));
-                }
-                if stage.receipt(dataset, operation)? != object.receipt {
-                    return Err(Error::Conflict("native committed receipt differs".into()));
-                }
-                if stage.kind != StageKind::Committed {
-                    stage.kind = StageKind::Committed;
-                    tx.put(&keys::stage(dataset, operation), &stage.encode())?;
-                }
+                Self::commit_receipt_in(&mut tx, &object.receipt)?;
                 tx.commit()?;
                 Ok(())
             }
             OperationDecision::Aborted(_) => {
-                let mut stage = existing.unwrap_or_else(|| Stage::pending(1));
+                let mut stage = transaction_stage(&mut tx, dataset, operation)?
+                    .unwrap_or_else(|| Stage::pending(1));
                 if stage.kind == StageKind::Committed {
                     return Err(Error::Conflict(
                         "cannot abort committed native operation".into(),
@@ -377,6 +369,30 @@ impl BlobPort for NativeBlob {
             }
             OperationDecision::Pending(_) => Ok(()),
         }
+    }
+}
+
+impl NativeBlob {
+    pub(crate) fn commit_receipt_in(
+        tx: &mut Transaction<'_>,
+        receipt: &PreparedReceipt,
+    ) -> Result<()> {
+        let dataset = receipt.dataset_id;
+        let operation = receipt.operation_id;
+        let mut stage = transaction_stage(tx, dataset, operation)?.ok_or(Error::NotFound)?;
+        if matches!(stage.kind, StageKind::Pending | StageKind::Aborted) {
+            return Err(Error::Conflict(
+                "cannot commit an unprepared or aborted native operation".into(),
+            ));
+        }
+        if stage.receipt(dataset, operation)? != *receipt {
+            return Err(Error::Conflict("native committed receipt differs".into()));
+        }
+        if stage.kind != StageKind::Committed {
+            stage.kind = StageKind::Committed;
+            tx.put(&keys::stage(dataset, operation), &stage.encode())?;
+        }
+        Ok(())
     }
 }
 

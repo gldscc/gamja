@@ -1,0 +1,15 @@
+--- a/crates/transport/src/server/block/ready.rs
++++ b/crates/transport/src/server/block/ready.rs
+@@ -87,8 +87,10 @@
+         let mut slot = self.offered.lock().unwrap_or_else(|e| e.into_inner());
+         if let Some(batch) = slot.as_mut() {
+             if batch.second.is_none()
+-                && batch.first.access == job.access
+-                && batch.first.offset != job.offset
++                && ((batch.first.access == job.access && batch.first.offset != job.offset)
++                    || (owner.accepts_cross_volume_ready_pairs()
++                        && batch.first.access.shard == job.access.shard
++                        && batch.first.access.volume != job.access.volume))
+             {
+                 job.mark_ready(false);
+                 batch.second = Some(job);

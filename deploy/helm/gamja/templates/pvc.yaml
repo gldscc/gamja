@@ -8,7 +8,7 @@ metadata:
   labels:
     {{- include "gamja.labels" . | nindent 4 }}
 spec:
-  volumeMode: Block
+  volumeMode: {{ .Values.storage.volumeMode }}
   accessModes: [{{ .Values.storage.accessMode }}]
   {{- if ne .Values.storage.storageClass nil }}
   storageClassName: {{ .Values.storage.storageClass | quote }}

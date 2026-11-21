@@ -136,6 +136,33 @@ impl Dashboard {
     }
 }
 impl ConsoleUi for Dashboard {
+    fn preview_placement(
+        &self,
+        bytes: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
+        Box::pin(async move {
+            let mut slot = self
+                .operation
+                .try_lock()
+                .map_err(|_| Error::Conflict("management worker is busy".into()))?;
+            if self.closing.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(Error::ResourceExhausted("console is draining".into()));
+            }
+            if slot.as_ref().is_some_and(|task| !task.is_finished()) {
+                return Err(Error::Conflict("management worker is busy".into()));
+            }
+            let provider = self.provider.clone();
+            let (send, receive) = tokio::sync::oneshot::channel();
+            *slot = Some(tokio::task::spawn_blocking(move || {
+                let _ = send.send(provider.preview_placement(&bytes));
+            }));
+            drop(slot);
+            receive
+                .await
+                .map_err(|_| Error::ResourceExhausted("placement preview stopped".into()))?
+        })
+    }
+
     fn command(
         &self,
         bytes: Vec<u8>,

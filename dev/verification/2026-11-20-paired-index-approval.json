@@ -1,0 +1,79 @@
+{
+  "head": "b8035616ceabbf3faf22777d94bb210eef8f3f12",
+  "image": "sha256:6e96037d37ba7f6e741e4d0d6afd729c6c9b6870df44c2058e99cb57d1b10011",
+  "guest_backing": "/dev/vdb1[/docker] ext4",
+  "benchmark_sha256": "e450f46691d87958479f34bf3276e3f807a997331e900f2cb1dfaed58c362c66",
+  "fixture_dockerfile": "ARG RUST_IMAGE=rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c\nARG RUNTIME_IMAGE=debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc\nFROM ${RUST_IMAGE} AS build\nWORKDIR /source\nCOPY Cargo.toml Cargo.lock ./\nCOPY apps ./apps\nCOPY crates ./crates\nRUN cargo build --locked --release -p volume --example paired_index\nFROM ${RUNTIME_IMAGE}\nCOPY --from=build /source/target/release/examples/paired_index /usr/local/bin/paired_index\nENTRYPOINT [\"/usr/local/bin/paired_index\"]\n",
+  "container_vcpu": 4,
+  "container_memory_bytes": 268435456,
+  "store_memory_bytes": 33554432,
+  "runs": [
+    {
+      "run": "a",
+      "mode": "single",
+      "writes": 8192,
+      "checkpoints": 256,
+      "seconds": 3.400071459,
+      "ops_s": 2409.361126312728,
+      "p99_ns": 1569699,
+      "flush_calls": 8960,
+      "durable_writes": 8192,
+      "completed_write_bytes": 132280320,
+      "payload_file_bytes": 33558528,
+      "peak_store_bytes": 4363316,
+      "verified_keys": 2048
+    },
+    {
+      "run": "b",
+      "mode": "pair",
+      "writes": 8192,
+      "checkpoints": 256,
+      "seconds": 1.250232353,
+      "ops_s": 6552.382027503011,
+      "p99_ns": 366909,
+      "flush_calls": 4864,
+      "durable_writes": 4096,
+      "completed_write_bytes": 98725888,
+      "payload_file_bytes": 33558528,
+      "peak_store_bytes": 4363316,
+      "verified_keys": 2048
+    },
+    {
+      "run": "c",
+      "mode": "pair",
+      "writes": 8192,
+      "checkpoints": 256,
+      "seconds": 1.223651945,
+      "ops_s": 6694.714157464114,
+      "p99_ns": 368778,
+      "flush_calls": 4864,
+      "durable_writes": 4096,
+      "completed_write_bytes": 98725888,
+      "payload_file_bytes": 33558528,
+      "peak_store_bytes": 4363316,
+      "verified_keys": 2048
+    },
+    {
+      "run": "d",
+      "mode": "single",
+      "writes": 8192,
+      "checkpoints": 256,
+      "seconds": 2.200815756,
+      "ops_s": 3722.2561578207824,
+      "p99_ns": 342125,
+      "flush_calls": 8960,
+      "durable_writes": 8192,
+      "completed_write_bytes": 132280320,
+      "payload_file_bytes": 33558528,
+      "peak_store_bytes": 4363316,
+      "verified_keys": 2048
+    }
+  ],
+  "built_source_sha256": {
+    "Cargo.lock": "ac7ff1f17f071e1783d0a6131e09d3a42c1bb0102d18190f737bb97c2b2b8b16",
+    "crates/volume/src/journal/index.rs": "c115677634bfa1771cb46d9c0ac51f9c0e1d64d24feae3ca5a1a848bc7294afd",
+    "crates/volume/src/journal/index/mutation.rs": "28922257593ea228647249408b4f39bcc13eac8ac6608c819222a0c0ddd2097f",
+    "crates/volume/src/journal/mod.rs": "6b8bfbf47d4499193bcba9fd162107f17a219ee03662ac5cab11506880a8ae10",
+    "crates/volume/src/journal/frames.rs": "42e6240fb51b88dd2b080eae744a32d23a66deb11dc1cedf5047535cd48b189c"
+  }
+}

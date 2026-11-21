@@ -193,6 +193,35 @@ fn read_object(pool: &Pool, object: &model::ObjectInfo) -> Vec<u8> {
 }
 
 #[test]
+fn raw_index_repack_preserves_external_payload_and_opaque_rows() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("image");
+    let data = input(192 * 1024, 2);
+    let dataset = DatasetId(4);
+    let pool = Pool::create_image(&image, 256 << 20, volume::Limits::default())?;
+    let object = pool.user_objects().put_object(
+        dataset,
+        "live",
+        &mut Cursor::new(&data),
+        ObjectCondition::Missing,
+        &[],
+    )?;
+    pool.raw_store()
+        .transaction(|tx| tx.put(b"opaque proof", b"keep"))?;
+    pool.drain(Duration::from_secs(2))?;
+    let before = pool.raw_store().generation()?;
+    assert!(repack_indexed(&pool)?.generation > before);
+    drop(pool);
+    let pool = Pool::open(&[image], volume::Limits::default())?;
+    assert_eq!(
+        pool.raw_store().get(b"opaque proof")?.unwrap().as_ref(),
+        b"keep"
+    );
+    assert_eq!(read_object(&pool, &object), data);
+    Ok(())
+}
+
+#[test]
 fn shared_body_survives_original_retirement_and_missing_stage_until_last_alias_is_deleted() {
     let directory = tempfile::tempdir().unwrap();
     let image = directory.path().join("shared.img");
@@ -482,4 +511,46 @@ fn prepared_shared_stage_pins_body_without_namespace_and_aborted_alias_does_not(
         assert_eq!(stats.marked_shared_manifests, 0);
         assert_eq!(stats.pruned_shared_manifests, 1);
     }
+}
+
+#[test]
+fn sparse_direct_segment_remains_until_gc_publishes_a_replacement_root() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("sparse");
+    let limits = volume::Limits::default();
+    let mut pool = Pool::create_image(&path, 512 << 20, limits.clone())?;
+    pool.enable_object_journal()?;
+    let objects = pool.user_objects();
+    let dataset = model::DatasetId(3);
+    let mut old = vec![0; 1 << 20];
+    blake3::Hasher::new()
+        .update(b"obsolete journal segment")
+        .finalize_xof()
+        .fill(&mut old);
+    objects.put_object_bytes(dataset, "key", &old, model::ObjectCondition::Missing, &[])?;
+    let latest =
+        objects.put_object_bytes(dataset, "key", b"live", model::ObjectCondition::Any, &[])?;
+    drop(objects);
+    pool.drain(std::time::Duration::from_secs(5))?;
+    let failed = collect_with_publish_hook(&pool, Default::default(), |_| {
+        Err(Error::InvalidArgument("injected before root publication"))
+    });
+    assert!(matches!(
+        failed,
+        Err(Error::InvalidArgument("injected before root publication"))
+    ));
+    drop(pool);
+    let pool = Pool::open_for_maintenance(std::slice::from_ref(&path), limits.clone())?;
+    let stats = collect(&pool, Default::default())?;
+    assert_eq!(stats.copied_chunks, 1);
+    assert_eq!(stats.copied_bytes, 4);
+    assert_eq!(stats.reclaimed_journal_segments, 1);
+    drop(pool);
+    let reopened = Pool::open(&[path], limits)?;
+    let objects = reopened.user_objects();
+    assert_eq!(objects.head_object(dataset, "key")?, latest);
+    let mut actual = Vec::new();
+    objects.get_range(&latest, 0, latest.size, &mut actual)?;
+    assert_eq!(actual, b"live");
+    Ok(())
 }

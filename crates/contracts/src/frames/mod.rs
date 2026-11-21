@@ -1,4 +1,4 @@
-//! Local optional immutable byte ownership; generic/RPC implementations retain Write streaming.
+//! Optional immutable byte ownership alongside generic Write streaming.
 pub use bytes::Bytes;
 use model::{ObjectInfo, PreparedReceipt, Result};
 use std::any::Any;
@@ -13,6 +13,15 @@ pub trait FrameSink {
     /// Bounded fallback for reference/file implementations; HTTP sinks account/recycle payloads.
     fn push_copy(&mut self, credit: FrameCredit, bytes: &[u8]) -> Result<()> {
         self.push(credit, Bytes::copy_from_slice(bytes))
+    }
+    /// Fill one leased frame directly. None declines before consuming any input.
+    /// Failed fills return their credit without publishing the frame.
+    fn try_fill_frame(
+        &mut self,
+        _length: usize,
+        _fill: &mut dyn FnMut(&mut [u8]) -> Result<()>,
+    ) -> Option<Result<()>> {
+        None
     }
 }
 pub struct CopyWriter<'a>(pub &'a mut dyn FrameSink);

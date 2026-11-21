@@ -4,6 +4,7 @@ import { createContainers } from './containers/main.mjs';
 import { createRegistry } from './registry/main.mjs';
 import { shares, directory, fileBreadcrumbs, connection, davConnection } from './files/views.mjs';
 import { createFileActions } from './files/actions.mjs';
+import { createGuide } from './guide.mjs';
 import { pageWindow, restorePageFocus } from '../controls/pagination.mjs';
 import * as api from '../api.mjs';
 import { buckets, objects, breadcrumbs, account, objectConnection } from './views.mjs';
@@ -11,6 +12,7 @@ import { bucketPath, filePath, catalogRoute } from './navigation.mjs';
 import { stateView } from '../views/states.mjs';
 const $ = (id) => document.getElementById(id);
 export function createPortal({ onSession, onExpired, onLogout }) {
+  const guide = createGuide();
   const state = {
     active: false,
     session: null,
@@ -81,10 +83,12 @@ export function createPortal({ onSession, onExpired, onLogout }) {
   function setSession(session) {
     if (
       state.session &&
-      (state.session.csrf_token !== session.csrf_token ||
+      (state.session.principal !== session.principal ||
+        state.session.csrf_token !== session.csrf_token ||
         state.session.role !== session.role ||
         state.session.permissions_revision !== session.permissions_revision)
     ) {
+      guide.stop();
       state.after = null;
       state.objectPage = 1;
       state.previous = [];
@@ -101,6 +105,7 @@ export function createPortal({ onSession, onExpired, onLogout }) {
   }
   function stop(clear = false) {
     state.active = false;
+    guide.stop();
     fileActions.stop(clear);
     containers.stop();
     registry.stop(clear);
@@ -457,6 +462,9 @@ export function createPortal({ onSession, onExpired, onLogout }) {
   }
   $('user-refresh').addEventListener('click', refresh);
   $('user-signout').addEventListener('click', onLogout);
+  $('user-guide-open').addEventListener('click', () => {
+    if (state.active && state.session) guide.open(state.session, state.route);
+  });
   document.addEventListener('visibilitychange', () => {
     if (state.active && !document.hidden) refresh();
   });
@@ -467,9 +475,7 @@ export function createPortal({ onSession, onExpired, onLogout }) {
       return;
     }
     if (['buckets', 'shares'].includes(state.route.kind)) {
-      state.query = $('user-prefix').value;
-      state.bucketPage = 1;
-      render();
+      filterContainers();
     } else if (state.route.kind === 'directory') {
       location.hash = filePath(state.route.share, $('user-prefix').value);
     } else if (state.route.kind === 'objects') {
@@ -478,6 +484,14 @@ export function createPortal({ onSession, onExpired, onLogout }) {
       else location.hash = next;
     }
   });
+  function filterContainers() {
+    if (!['buckets', 'shares'].includes(state.route.kind)) return;
+    state.query = $('user-prefix').value;
+    state.bucketPage = 1;
+    state.sharePage = 1;
+    render();
+  }
+  $('user-prefix').addEventListener('input', filterContainers);
   $('user-content').addEventListener('click', (event) => {
     if (event.target.closest('[data-upload-page]') || event.target.closest('[data-upload-first]')) {
       const after = event.target.closest('[data-upload-page]') ? state.uploads?.next_cursor : null;
@@ -535,5 +549,20 @@ export function createPortal({ onSession, onExpired, onLogout }) {
     state.page = null;
     refresh();
   });
-  return { show, stop, refresh, setSession };
+  function quickDestinations() {
+    return [
+      ...state.buckets.map((name) => ({ label: name, group: 'Bucket', href: bucketPath(name) })),
+      ...state.shares.map(({ name, id }) => ({ label: name, group: 'File share', href: filePath(id) })),
+    ];
+  }
+  function currentLink() {
+    if (!state.active || state.denied) return null;
+    const { kind, bucket, prefix, share, path } = state.route;
+    if (state.page && kind === 'objects') return bucketPath(bucket, prefix);
+    if (state.page && kind === 'directory') return filePath(share, path);
+    return ['buckets', 'shares', 'account'].includes(kind)
+      ? `#/${kind === 'shares' ? 'files' : kind}`
+      : null;
+  }
+  return { show, stop, refresh, setSession, quickDestinations, currentLink };
 }

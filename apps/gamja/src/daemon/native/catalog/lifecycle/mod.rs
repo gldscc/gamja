@@ -1,4 +1,5 @@
 //! Lifecycle transitions and empty-only retirement under admission.
+use super::super::config::object_routing::gateway::enrollment;
 use super::*;
 use contracts::containers::Create;
 impl Directory for Catalog {
@@ -240,9 +241,22 @@ impl Directory for Catalog {
                 ));
             }
         } else {
-            if !self
-                .objects
-                .list_objects(DatasetId(c.dataset), "", None, 1)?
+            let dataset = DatasetId(c.dataset);
+            let explicit = {
+                let active = self.active.read().unwrap();
+                let entry = active.datasets.get(&c.dataset).ok_or(Error::NotFound)?;
+                if entry.route.is_some() {
+                    None
+                } else {
+                    self.explicit_object_range(&active, dataset)?
+                        .cloned()
+                        .map(|route| route as Arc<dyn ObjectService>)
+                }
+            };
+            if !explicit
+                .as_ref()
+                .unwrap_or(&self.objects)
+                .list_objects(dataset, "", None, 1)?
                 .objects
                 .is_empty()
             {
@@ -280,6 +294,24 @@ impl Directory for Catalog {
                 value: None,
             },
         ];
+        let detach = kind == Kind::Bucket
+            && self
+                .active
+                .read()
+                .unwrap()
+                .datasets
+                .get(&c.dataset)
+                .is_some_and(|dataset| dataset.buckets == 1)
+            && self
+                .records
+                .load(&enrollment::enrollment_key(c.dataset))?
+                .is_some();
+        if detach {
+            changes.push(put(
+                enrollment::detached_key(c.dataset),
+                enrollment::DETACHED.to_vec(),
+            ));
+        }
         if kind == Kind::Share && c.slot != 0 {
             changes.push(put(
                 format!("retire/{}", c.dataset),
@@ -292,6 +324,9 @@ impl Directory for Catalog {
         self.records.apply(&changes)?;
         let mut active = self.active.write().unwrap();
         active.remove(kind, name);
+        if detach {
+            active.object_ranges.remove(&DatasetId(c.dataset));
+        }
         self.epoch
             .store(control.epoch, std::sync::atomic::Ordering::Release);
         if kind == Kind::Share
@@ -306,7 +341,7 @@ impl Directory for Catalog {
         Ok(())
     }
 }
-fn validate(r: &Create) -> Result<()> {
+pub(super) fn validate(r: &Create) -> Result<()> {
     let name = &r.name;
     if !(3..=63).contains(&name.len())
         || !name

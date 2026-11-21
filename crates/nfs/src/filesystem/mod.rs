@@ -1,4 +1,6 @@
 //! Persistent inode contract. Names are directory entries, never file handles.
+pub mod routing;
+
 use crate::wire::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +69,32 @@ pub struct DirectoryPage {
 pub trait PreparedWriteBatch: Send {
     /// Authoritative attributes must be checked before append; check is pure and takes no state/I/O locks.
     fn publish(self: Box<Self>, check: &dyn Fn(&Attributes) -> Result<()>) -> Result<Vec<usize>>;
+
+    fn publish_group(
+        self: Box<Self>,
+        check: &dyn Fn(&Attributes) -> Result<()>,
+    ) -> WriteGroupResult {
+        self.publish(check).map_err(WriteGroupError::Failed)
+    }
+}
+
+pub type WriteGroupResult = std::result::Result<Vec<usize>, WriteGroupError>;
+
+#[derive(Debug)]
+pub enum WriteGroupError {
+    /// The named inode failed validation. The group has published no writes.
+    Rejected {
+        inode: u64,
+        error: crate::wire::NfsError,
+    },
+    /// Publication may have reached stable storage. Never fall back to single writes.
+    Failed(crate::wire::NfsError),
+}
+
+/// Attributes and optional immutable data from the same lookup.
+pub struct ReadPreparation {
+    pub attributes: Attributes,
+    pub body: Option<Box<dyn contracts::shard::ReadBody>>,
 }
 
 pub trait FileSystem: Send + Sync + 'static {
@@ -97,8 +125,24 @@ pub trait FileSystem: Send + Sync + 'static {
         target: &str,
     ) -> Result<()>;
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> Result<usize>;
+    /// A returned body must retain the same inode version through unlink and CLOSE.
+    fn prepare_read(&self, _inode: u64) -> Option<Result<ReadPreparation>> {
+        None
+    }
     /// FILE_SYNC4 semantics: data and all modified filesystem metadata are stable on success.
     fn write(&self, inode: u64, offset: u64, input: &[u8]) -> Result<usize>;
+    /// Supply the inode version authorized by the WRITE operation. A backend that approves a
+    /// journal write must verify this version under its publication guard before any effects.
+    fn write_checked(
+        &self,
+        inode: u64,
+        _generation: u64,
+        _change: u64,
+        offset: u64,
+        input: &[u8],
+    ) -> Result<usize> {
+        self.write(inode, offset, input)
+    }
     /// Optional atomic FILE_SYNC4 pair. None has no effects. Some(Err) must never be
     /// retried as individual writes: publication may have reached stable storage.
     /// On success both returned counts must equal their complete input lengths.
@@ -122,15 +166,58 @@ pub trait FileSystem: Send + Sync + 'static {
     fn reserve_write_buffer(&self, _inode: u64, _bytes: usize) -> Option<Result<Box<dyn Send>>> {
         None
     }
+    /// Advisory wait before replay lookup and authorization, while the connection owns its credit.
+    /// `inode` is only a routing hint. The ordinary WRITE still validates the handle and state.
+    fn wait_for_single_write_capacity(&self, _inode: u64, _wait: std::time::Duration) {}
+    /// Reserve the first frame before any advisory group wait. Called before the
+    /// protocol state and replay locks, with the request's existing credit held.
+    fn reserve_group_write_buffer(
+        &self,
+        inode: u64,
+        bytes: usize,
+        _wait: std::time::Duration,
+    ) -> Option<Result<Box<dyn Send>>> {
+        self.reserve_write_buffer(inode, bytes)
+    }
     /// Optional atomic FILE_SYNC4 publication. None has no effects. A returned error or
     /// invalid success counts must never trigger a retry as smaller batches or single writes.
     fn write_batch(&self, _inode: u64, _writes: &[(u64, &[u8])]) -> Option<Result<Vec<usize>>> {
+        None
+    }
+    /// Optional stable journal publication for one inode. Run `check` on authoritative
+    /// attributes before any effects. Only None permits fallback to the ordinary batch.
+    fn write_journal_group_checked(
+        &self,
+        _inode: u64,
+        _writes: &[(u64, &[u8])],
+        _check: &dyn Fn(&Attributes) -> Result<()>,
+    ) -> Option<Result<Vec<usize>>> {
+        None
+    }
+    /// Stable publication for a same-owner group across inodes. Only None permits fallback.
+    fn write_journal_group_across_inodes_checked(
+        &self,
+        _writes: &[(u64, u64, &[u8])],
+        _check: &dyn Fn(&Attributes) -> Result<()>,
+    ) -> Option<WriteGroupResult> {
         None
     }
     fn prepare_write_batch(
         &self,
         _inode: u64,
         _writes: &[(u64, &[u8])],
+    ) -> Option<Result<Box<dyn PreparedWriteBatch>>> {
+        None
+    }
+    /// Pure owner check before consuming a peeked record, charged to the first owner's budget.
+    fn can_group_writes(&self, _first: u64, _second: u64) -> bool {
+        false
+    }
+    /// Memory-only preparation. A refusal or error may be re-dispatched independently.
+    /// No data or metadata may be published before `publish_group`.
+    fn prepare_write_group(
+        &self,
+        _writes: &[(u64, u64, &[u8])],
     ) -> Option<Result<Box<dyn PreparedWriteBatch>>> {
         None
     }

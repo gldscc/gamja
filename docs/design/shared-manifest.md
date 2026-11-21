@@ -1,10 +1,10 @@
 # 불변 Manifest 공유와 반복 작업 제거
 
-상태: **G1 공유·명시적 이미지 변환 구현·로컬 기능/복구 검증 완료, 성능 채택 보류**. [실측 보고서](../../deploy/verification/2026-11-17-shared-manifest.md)에 초기 구현·공학적 최적화·동일 형식/파일 진단을 구분했다. 전체 처리량 개선은 입증하지 못했고 C32 p99 회귀가 남아 있다. G2 검증 proof, locator 인덱스 교체, 증분 GC, journal/commit 형식 변경은 미구현이며 각각 후속 단계다. 한 메인·내장 Pool·drain, 기존 메모리·worker·transaction 한도를 유지한다.
+상태: **G1 공유·명시적 이미지 변환 구현·로컬 기능/복구 검증 완료, 성능 채택 보류**. [실측 보고서](../../dev/verification/2026-11-17-shared-manifest.md)에 초기 구현·공학적 최적화·동일 형식/파일 진단을 구분했다. 전체 처리량 개선은 입증하지 못했고 C32 p99 회귀가 남아 있다. G2 검증 proof, locator 인덱스 교체, 증분 GC, journal/commit 형식 변경은 미구현이며 각각 후속 단계다. 한 메인·내장 Pool·drain, 기존 메모리·worker·transaction 한도를 유지한다.
 
 ## 근거와 우선순위
 
-[2026-11-17 Registry 검증](../../deploy/verification/2026-11-17-registry-put.md)에서는 잠금 안의 upload 조회를 3회에서 1회로 줄여도 성능이 악화돼 후보를 전부 복원했다. 비용 항목 감소와 p99 개선은 별개다. 측정 단위는 POST + final PUT 한 업로드이며, 1 MiB 입력은 요청마다 고유하다. 128 MiB 읽기 corpus를 PUT 작업집합으로 해석하지 않는다.
+[2026-11-17 Registry 검증](../../dev/verification/2026-11-17-registry-put.md)에서는 잠금 안의 upload 조회를 3회에서 1회로 줄여도 성능이 악화돼 후보를 전부 복원했다. 비용 항목 감소와 p99 개선은 별개다. 측정 단위는 POST + final PUT 한 업로드이며, 1 MiB 입력은 요청마다 고유하다. 128 MiB 읽기 corpus를 PUT 작업집합으로 해석하지 않는다.
 
 현재 `pool/blob/clone.rs`는 payload를 복사하지 않지만 source Manifest를 순회하고 각 Locator를 읽은 뒤 `prepare_encoded_in`으로 새 operation의 Manifest를 다시 쓴다. Registry는 그 전에 실제 source bytes를 읽어 SHA-256도 검증한다. 공유가 제거할 대상은 **Manifest 재생성과, 유효한 검증 증거가 있을 때의 중복 순회**다. 업로드 수신·해싱·무결성 검증을 O(1)로 바꾼다는 뜻은 아니다.
 

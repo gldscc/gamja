@@ -67,6 +67,20 @@ impl Cache {
         self.read_with(reader, budget, address, MemoizedPage::verified)
     }
 
+    pub(super) fn peek_verified(&self, address: Address) -> Option<VerifiedPage> {
+        let page = {
+            let slots = self.slots.try_lock().ok()?;
+            if slots.is_empty() {
+                return None;
+            }
+            slots[index(address, slots.len())]
+                .as_ref()
+                .filter(|entry| entry.address == address)?
+                .clone()
+        };
+        page.page.verified().ok()
+    }
+
     fn read_with<T>(
         &self,
         reader: &SnapshotReader,
@@ -113,7 +127,21 @@ impl Cache {
                 return Ok(result);
             }
             let index = index(address, slots.len());
-            slots[index].take()
+            let slot = &mut slots[index];
+            // A concurrent miss may have published this immutable page during our read.
+            if slot
+                .as_ref()
+                .is_some_and(|cached| cached.address == address)
+            {
+                return Ok(result);
+            }
+            // Refill an unpinned slot using its existing allocation and budget lease.
+            if let Some(cached) = slot.as_mut().and_then(Arc::get_mut) {
+                cached.address = address;
+                cached.page = page;
+                return Ok(result);
+            }
+            slot.take()
         };
         drop(evicted);
         // An evicted page still pinned by another reader remains charged. Skip caching if full.
@@ -125,7 +153,10 @@ impl Cache {
             });
             let mut slots = self.slots.lock().map_err(|_| super::lock_error())?;
             let index = index(address, slots.len());
-            slots[index] = Some(page);
+            let slot = &mut slots[index];
+            if slot.as_ref().is_none_or(|cached| cached.address != address) {
+                *slot = Some(page);
+            }
         }
         Ok(result)
     }
@@ -205,6 +236,61 @@ mod tests {
             cache.read(&current, &budget, reused).unwrap(),
             [9; PAGE_BYTES]
         );
+    }
+
+    #[test]
+    fn concurrent_fill_keeps_the_already_published_page() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut group = Group::create_image(directory.path().join("cache-race"), 32 << 20).unwrap();
+        let address = group.append_page(&[7; PAGE_BYTES]).unwrap();
+        group.commit(None).unwrap();
+        let reader = group.snapshot_reader().unwrap();
+        let budget = Budget::new(Limits::default()).unwrap();
+        let cache = Cache::new(&budget).unwrap();
+        let published = cache
+            .read_with(&reader, &budget, address, |_| {
+                // The nested read fills the slot while the outer miss owns its result.
+                assert_eq!(cache.read(&reader, &budget, address)?, [7; PAGE_BYTES]);
+                let slots = cache.slots.lock().unwrap();
+                Ok(slots[index(address, slots.len())].as_ref().unwrap().clone())
+            })
+            .unwrap();
+        let slots = cache.slots.lock().unwrap();
+        assert!(Arc::ptr_eq(
+            slots[index(address, slots.len())].as_ref().unwrap(),
+            &published
+        ));
+    }
+
+    #[test]
+    fn refill_reuses_an_unpinned_slot_and_preserves_pinned_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut group =
+            Group::create_image(directory.path().join("cache-refill"), 32 << 20).unwrap();
+        let a = group.append_page(&[7; PAGE_BYTES]).unwrap();
+        let b = group.append_page(&[8; PAGE_BYTES]).unwrap();
+        let c = group.append_page(&[9; PAGE_BYTES]).unwrap();
+        group.commit(None).unwrap();
+        let reader = group.snapshot_reader().unwrap();
+        let budget = Budget::new(Limits {
+            cache_bytes: ENTRY_BYTES + size_of::<Option<Arc<CachedPage>>>(),
+            ..Limits::default()
+        })
+        .unwrap();
+        let cache = Cache::new(&budget).unwrap();
+
+        assert_eq!(cache.read(&reader, &budget, a).unwrap(), [7; PAGE_BYTES]);
+        let allocation = Arc::as_ptr(cache.slots.lock().unwrap()[0].as_ref().unwrap());
+        let charged = budget.stats().cache_bytes;
+        assert_eq!(cache.read(&reader, &budget, b).unwrap(), [8; PAGE_BYTES]);
+        let pinned = cache.slots.lock().unwrap()[0].as_ref().unwrap().clone();
+        assert_eq!(Arc::as_ptr(&pinned), allocation);
+        assert_eq!(budget.stats().cache_bytes, charged);
+
+        assert_eq!(cache.read(&reader, &budget, c).unwrap(), [9; PAGE_BYTES]);
+        assert_eq!(pinned.address, b);
+        assert_eq!(pinned.page.bytes(), &[8; PAGE_BYTES]);
+        assert_eq!(budget.stats().cache_bytes, charged);
     }
 
     #[test]

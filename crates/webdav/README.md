@@ -136,6 +136,6 @@ NFS-write CAS, range reads, conditional writes, copy/move, denied paths, truncat
 uploads, lock persistence/ownership and policy reload. macOS mount_webdav27 was mounted read/write against an isolated loopback raw-image
 fixture, including file hashes, rename/delete, properties, nonempty collection
 replacement and remount after owner restart. Reproduce with the scripts under
-`deploy/compose/tests/webdav`; the sanitized report records that this mount used
+`dev/compose/tests/webdav`; the sanitized report records that this mount used
 loopback HTTP. Production HTTPS trust, Windows mounts, real block devices, multi-TiB
 duration, RSS and p99 require separate measurements.

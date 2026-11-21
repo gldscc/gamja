@@ -1,0 +1,79 @@
+{
+  "fixtures": [
+    {
+      "label": "task=gamja-mixed-cursor-matrix",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-cursor-split-a",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-cursor-split-b",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-cursor-split-c",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-cursor-split-d",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-cursor-split-e",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-cursor-split-f",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-cursor-trace",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    }
+  ],
+  "removed_test_image_ids": [
+    "cc0ba136821a",
+    "2de6f138af8a",
+    "c33f30df2bb3",
+    "3b2bba54beae",
+    "1dfbfc28eab8",
+    "13eeb0f6a94e",
+    "019391c57d78",
+    "35745f28ee8a",
+    "7227a674ed83",
+    "a18fded7112c",
+    "f32419754ac3",
+    "1fa2a296e7a0",
+    "727b601f6010",
+    "38fc379ff58e",
+    "933b61b2482a",
+    "3fcc9189d0e6",
+    "f461c1950467"
+  ],
+  "profiles": {
+    "channel-events": "Running",
+    "gamja": "Stopped",
+    "owlet": "Stopped"
+  },
+  "removed_load_vm": "gamja-cursor-load",
+  "fixture_directory_removed": true,
+  "measurement_sha256": "4b67a0ae01219780407660a7549470ed4e20bd56dbfbf728bdcb7cef20788a8a"
+}

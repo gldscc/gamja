@@ -35,6 +35,13 @@ impl Default for Limits {
 }
 
 impl Limits {
+    pub fn write_limit(&self) -> WriteCost {
+        WriteCost {
+            operations: self.max_write_operations,
+            bytes: self.max_write_bytes,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.memory_bytes
             < crate::tree::WORKING_BYTES
@@ -57,6 +64,44 @@ impl Limits {
             ));
         }
         Ok(())
+    }
+}
+
+/// Logical operations and bytes charged by a raw write transaction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WriteCost {
+    pub operations: usize,
+    pub bytes: usize,
+}
+
+impl WriteCost {
+    pub fn fits(self, limit: Self) -> bool {
+        self.operations <= limit.operations && self.bytes <= limit.bytes
+    }
+
+    pub(crate) fn check(self, limit: Self) -> Result<()> {
+        if self.operations > limit.operations {
+            return Err(Error::ResourceExhausted(
+                "raw write batch exceeds operation limit".into(),
+            ));
+        }
+        if self.bytes > limit.bytes {
+            return Err(Error::ResourceExhausted(
+                "raw write batch exceeds byte limit".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl std::ops::Add for WriteCost {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            operations: self.operations.saturating_add(other.operations),
+            bytes: self.bytes.saturating_add(other.bytes),
+        }
     }
 }
 
@@ -83,6 +128,10 @@ struct State {
 }
 
 impl Budget {
+    pub(crate) fn owns(&self, lease: &MemoryLease) -> bool {
+        Arc::ptr_eq(&self.state, &lease.state)
+    }
+
     pub fn new(limits: Limits) -> Result<Self> {
         limits.validate()?;
         Ok(Self {
@@ -115,6 +164,14 @@ impl Budget {
             usage.cache_bytes
         };
         if total > self.state.limits.memory_bytes || cache > self.state.limits.cache_bytes {
+            let available = self.state.limits.memory_bytes - usage.used_bytes;
+            drop(usage);
+            if class == Class::General
+                && model::io::trace::enabled()
+                && let Some(trace) = model::io::trace::current()
+            {
+                trace.record_memory_denial(bytes, available);
+            }
             return Err(exhausted());
         }
         usage.used_bytes = total;

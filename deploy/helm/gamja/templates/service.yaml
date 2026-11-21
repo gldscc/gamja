@@ -1,4 +1,5 @@
 {{- if .Values.daemon.enabled }}
+{{- if or (not .Values.auth.loopbackOnly) .Values.s3.enabled .Values.registry.enabled .Values.nfs.enabled }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -17,7 +18,9 @@ spec:
   selector:
     {{- include "gamja.selector" . | nindent 4 }}
   ports:
+    {{- if not .Values.auth.loopbackOnly }}
     - {name: auth, port: {{ .Values.service.authPort }}, targetPort: auth, protocol: TCP}
+    {{- end }}
     {{- if .Values.s3.enabled }}
     - {name: s3, port: {{ .Values.service.s3Port }}, targetPort: s3, protocol: TCP}
     {{- end }}
@@ -28,6 +31,7 @@ spec:
     - {name: nfs, port: {{ .Values.service.nfsPort }}, targetPort: nfs, protocol: TCP}
     {{- end }}
 ---
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -39,5 +43,9 @@ spec:
   selector:
     {{- include "gamja.selector" . | nindent 4 }}
   ports:
+    {{- if .Values.auth.loopbackOnly }}
+    - {name: health, port: 9090, targetPort: health, protocol: TCP}
+    {{- else }}
     - {name: auth, port: 9400, targetPort: auth, protocol: TCP}
+    {{- end }}
 {{- end }}

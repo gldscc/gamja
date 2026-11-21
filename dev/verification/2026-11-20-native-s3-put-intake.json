@@ -1,0 +1,3820 @@
+{
+  "workload": "1 MiB \u00d7 512, 16 clients, 4 vCPU and 256 MiB Linux cgroup, 4 HTTP slots, 2 storage workers, 4 blocking workers, 32 MiB Store",
+  "target_mib_s": 450,
+  "records": {
+    "gamjapathbase-log": {
+      "mode": "gamjapathbase",
+      "pattern": "log",
+      "image": "sha256:1bd434cfcf35b1ca090358133ed76a5235afd56439f1ec50e97f328112625d22",
+      "elapsed_s": 1.26293546,
+      "mib_s": 405.404722740147,
+      "p99_ms": 58.199165,
+      "requests": 512,
+      "max_observer_interval_ms": 52.116129,
+      "pressure_us": {
+        "cgroup.memory.full": 0,
+        "cgroup.memory.some": 0,
+        "cgroup.io.full": 43406,
+        "cgroup.io.some": 46378,
+        "cgroup.cpu.full": 13047,
+        "cgroup.cpu.some": 39849,
+        "guest.memory.full": 0,
+        "guest.memory.some": 0,
+        "guest.io.full": 128057,
+        "guest.io.some": 141345,
+        "guest.cpu.full": 0,
+        "guest.cpu.some": 70990
+      },
+      "client_cpu_s": 0.411624656,
+      "cpu_throttled_us": 0,
+      "server_cpu_usage_usec": 2465162,
+      "guest_write_iops": 2254.2741145590603,
+      "guest_read_iops": 0.0,
+      "cgroup_memory_mb": 108.15488,
+      "rss_mb": 25.792512,
+      "idle_rss_mb": 14.09024,
+      "guest_flush_ms": 198,
+      "guest_write_amplification": 0.20008087158203125,
+      "allocated_delta_bytes": 87044096,
+      "cpu_window_us": 2644685,
+      "thread_cpu_ms": [
+        {
+          "name": "gamja",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1070.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1070.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 120.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 130.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 110.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 100.0
+        }
+      ],
+      "cow_commits": 66,
+      "cow_flush_calls": 198
+    },
+    "gamjapathbase-log-second": {
+      "mode": "gamjapathbase",
+      "pattern": "log",
+      "image": "sha256:1bd434cfcf35b1ca090358133ed76a5235afd56439f1ec50e97f328112625d22",
+      "elapsed_s": 1.232456762,
+      "mib_s": 415.43039543970633,
+      "p99_ms": 61.323703,
+      "requests": 512,
+      "max_observer_interval_ms": 51.73173,
+      "pressure_us": {
+        "cgroup.memory.full": 0,
+        "cgroup.memory.some": 0,
+        "cgroup.io.full": 37874,
+        "cgroup.io.some": 39961,
+        "cgroup.cpu.full": 12106,
+        "cgroup.cpu.some": 31829,
+        "guest.memory.full": 0,
+        "guest.memory.some": 0,
+        "guest.io.full": 110461,
+        "guest.io.some": 120713,
+        "guest.cpu.full": 0,
+        "guest.cpu.some": 61328
+      },
+      "client_cpu_s": 0.41395872199999995,
+      "cpu_throttled_us": 0,
+      "server_cpu_usage_usec": 2597871,
+      "guest_write_iops": 2386.3306894076213,
+      "guest_read_iops": 0.0,
+      "cgroup_memory_mb": 107.585536,
+      "rss_mb": 26.001408,
+      "idle_rss_mb": 14.077952,
+      "guest_flush_ms": 169,
+      "guest_write_amplification": 0.19983673095703125,
+      "allocated_delta_bytes": 86970368,
+      "cpu_window_us": 2697287,
+      "thread_cpu_ms": [
+        {
+          "name": "gamja",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1110.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1110.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 110.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 100.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 110.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 100.0
+        }
+      ],
+      "cow_commits": 66,
+      "cow_flush_calls": 198
+    },
+    "gamjapathbase-random": {
+      "mode": "gamjapathbase",
+      "pattern": "random",
+      "image": "sha256:1bd434cfcf35b1ca090358133ed76a5235afd56439f1ec50e97f328112625d22",
+      "elapsed_s": 1.32233036,
+      "mib_s": 387.1952240437102,
+      "p99_ms": 63.944719,
+      "requests": 512,
+      "max_observer_interval_ms": 52.27889,
+      "pressure_us": {
+        "cgroup.memory.full": 8712,
+        "cgroup.memory.some": 8716,
+        "cgroup.io.full": 83372,
+        "cgroup.io.some": 89363,
+        "cgroup.cpu.full": 16611,
+        "cgroup.cpu.some": 48482,
+        "guest.memory.full": 8414,
+        "guest.memory.some": 8499,
+        "guest.io.full": 202798,
+        "guest.io.some": 230022,
+        "guest.cpu.full": 0,
+        "guest.cpu.some": 100597
+      },
+      "client_cpu_s": 0.45714008100000003,
+      "cpu_throttled_us": 0,
+      "server_cpu_usage_usec": 2684221,
+      "guest_write_iops": 2388.0315800745057,
+      "guest_read_iops": 1.5648961861562947,
+      "cgroup_memory_mb": 268.607488,
+      "rss_mb": 25.694208,
+      "idle_rss_mb": 14.073856,
+      "guest_flush_ms": 272,
+      "guest_write_amplification": 1.0999298095703125,
+      "allocated_delta_bytes": 567463936,
+      "cpu_window_us": 2751236,
+      "thread_cpu_ms": [
+        {
+          "name": "gamja",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1070.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1090.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 150.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 130.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 130.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 120.0
+        }
+      ],
+      "cow_commits": 75,
+      "cow_flush_calls": 225
+    },
+    "gamjapathbase-random-second": {
+      "mode": "gamjapathbase",
+      "pattern": "random",
+      "image": "sha256:1bd434cfcf35b1ca090358133ed76a5235afd56439f1ec50e97f328112625d22",
+      "elapsed_s": 1.302914396,
+      "mib_s": 392.96518756094855,
+      "p99_ms": 59.288831,
+      "requests": 512,
+      "max_observer_interval_ms": 52.361435,
+      "pressure_us": {
+        "cgroup.memory.full": 9762,
+        "cgroup.memory.some": 9765,
+        "cgroup.io.full": 64326,
+        "cgroup.io.some": 69516,
+        "cgroup.cpu.full": 22285,
+        "cgroup.cpu.some": 52878,
+        "guest.memory.full": 17311,
+        "guest.memory.some": 17466,
+        "guest.io.full": 137735,
+        "guest.io.some": 156753,
+        "guest.cpu.full": 0,
+        "guest.cpu.some": 101875
+      },
+      "client_cpu_s": 0.44206273700000004,
+      "cpu_throttled_us": 0,
+      "server_cpu_usage_usec": 2769005,
+      "guest_write_iops": 2483.449883239841,
+      "guest_read_iops": 636.701796836923,
+      "cgroup_memory_mb": 269.258752,
+      "rss_mb": 25.489408,
+      "idle_rss_mb": 14.15168,
+      "guest_flush_ms": 302,
+      "guest_write_amplification": 1.0986862182617188,
+      "allocated_delta_bytes": 567730176,
+      "cpu_window_us": 2797666,
+      "thread_cpu_ms": [
+        {
+          "name": "gamja",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1110.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1090.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 130.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 150.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 130.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 140.0
+        }
+      ],
+      "cow_commits": 75,
+      "cow_flush_calls": 225
+    },
+    "gamjapathbasetrace-log": {
+      "mode": "gamjapathbasetrace",
+      "pattern": "log",
+      "image": "sha256:1bd434cfcf35b1ca090358133ed76a5235afd56439f1ec50e97f328112625d22",
+      "elapsed_s": 1.272291604,
+      "mib_s": 402.42346832306845,
+      "p99_ms": 66.102254,
+      "requests": 512,
+      "max_observer_interval_ms": 51.732952,
+      "pressure_us": {
+        "cgroup.memory.full": 0,
+        "cgroup.memory.some": 0,
+        "cgroup.io.full": 41495,
+        "cgroup.io.some": 45762,
+        "cgroup.cpu.full": 20329,
+        "cgroup.cpu.some": 67441,
+        "guest.memory.full": 638,
+        "guest.memory.some": 640,
+        "guest.io.full": 115207,
+        "guest.io.some": 135770,
+        "guest.cpu.full": 0,
+        "guest.cpu.some": 168107
+      },
+      "client_cpu_s": 0.41062086600000003,
+      "cpu_throttled_us": 0,
+      "server_cpu_usage_usec": 2572674,
+      "guest_write_iops": 2208.325067931814,
+      "guest_read_iops": 0.0,
+      "cgroup_memory_mb": 109.133824,
+      "rss_mb": 25.931776,
+      "idle_rss_mb": 14.061568,
+      "guest_flush_ms": 181,
+      "guest_write_amplification": 0.19806671142578125,
+      "allocated_delta_bytes": 87134208,
+      "cpu_window_us": 2652731,
+      "thread_cpu_ms": [
+        {
+          "name": "gamja",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1090.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1090.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 130.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 100.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 110.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 90.0
+        }
+      ],
+      "cow_commits": 66,
+      "cow_flush_calls": 198,
+      "parallel_preparations": 512,
+      "md5_parallel_bytes": 321650688,
+      "late_pairs": 49,
+      "same_shard_pairs": 78,
+      "checkpoint_batches": [
+        7,
+        5,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        7,
+        8,
+        8,
+        8,
+        8,
+        8,
+        7,
+        8,
+        7,
+        8,
+        8,
+        8,
+        7,
+        8,
+        8,
+        8,
+        8,
+        8,
+        7,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        7,
+        8,
+        8,
+        7,
+        7,
+        8,
+        8,
+        8,
+        7,
+        8,
+        8,
+        8,
+        8,
+        8,
+        5
+      ],
+      "checkpoint_plans": [],
+      "checkpoint_retries": {},
+      "mean_slot_ms": 9.808531249999996,
+      "intake": {
+        "early_writes": 0,
+        "early_bytes": 0,
+        "sealed": 0,
+        "published": 0
+      },
+      "worker": {
+        "calls": 434,
+        "admission_us": 29366,
+        "work_us": 1012694
+      },
+      "compression_counts": {
+        "zstd_calls": 4160,
+        "skipped": 0,
+        "reused": 0
+      }
+    },
+    "gamjapathbasetrace-random": {
+      "mode": "gamjapathbasetrace",
+      "pattern": "random",
+      "image": "sha256:1bd434cfcf35b1ca090358133ed76a5235afd56439f1ec50e97f328112625d22",
+      "elapsed_s": 1.546738365,
+      "mib_s": 331.01913781003293,
+      "p99_ms": 66.174674,
+      "requests": 512,
+      "max_observer_interval_ms": 55.582831,
+      "pressure_us": {
+        "cgroup.memory.full": 11531,
+        "cgroup.memory.some": 12018,
+        "cgroup.io.full": 93844,
+        "cgroup.io.some": 104719,
+        "cgroup.cpu.full": 33486,
+        "cgroup.cpu.some": 94710,
+        "guest.memory.full": 11218,
+        "guest.memory.some": 11821,
+        "guest.io.full": 212635,
+        "guest.io.some": 253411,
+        "guest.cpu.full": 0,
+        "guest.cpu.some": 223046
+      },
+      "client_cpu_s": 0.624944321,
+      "cpu_throttled_us": 0,
+      "server_cpu_usage_usec": 3050663,
+      "guest_write_iops": 2037.1582307318388,
+      "guest_read_iops": 352.1344822099728,
+      "cgroup_memory_mb": 269.316096,
+      "rss_mb": 25.956352,
+      "idle_rss_mb": 14.147584,
+      "guest_flush_ms": 310,
+      "guest_write_amplification": 1.0987548828125,
+      "allocated_delta_bytes": 567427072,
+      "cpu_window_us": 3183928,
+      "thread_cpu_ms": [
+        {
+          "name": "gamja",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1230.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1240.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 200.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 160.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 160.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 150.0
+        }
+      ],
+      "cow_commits": 76,
+      "cow_flush_calls": 228,
+      "parallel_preparations": 512,
+      "md5_parallel_bytes": 305135616,
+      "late_pairs": 51,
+      "same_shard_pairs": 80,
+      "checkpoint_batches": [
+        4,
+        6,
+        6,
+        6,
+        7,
+        6,
+        7,
+        7,
+        8,
+        7,
+        7,
+        7,
+        7,
+        6,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        8,
+        7,
+        7,
+        7,
+        6,
+        7,
+        7,
+        7,
+        7,
+        7,
+        6,
+        7,
+        7,
+        7,
+        6,
+        7,
+        6,
+        7,
+        6,
+        7,
+        7,
+        7,
+        6,
+        8,
+        6,
+        7,
+        7,
+        6,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        8,
+        7,
+        7,
+        7,
+        7,
+        6,
+        6,
+        8,
+        7,
+        6,
+        7,
+        7,
+        1
+      ],
+      "checkpoint_plans": [
+        {
+          "proposed": 7,
+          "selected": 6,
+          "operations": 452,
+          "bytes": 32427
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 478,
+          "bytes": 34718
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 418,
+          "bytes": 30265
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 501,
+          "bytes": 36217
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 469,
+          "bytes": 34153
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 489,
+          "bytes": 35443
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 461,
+          "bytes": 33637
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 510,
+          "bytes": 36782
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 453,
+          "bytes": 33121
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 406,
+          "bytes": 29491
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 481,
+          "bytes": 34927
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 465,
+          "bytes": 33895
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 461,
+          "bytes": 33637
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 457,
+          "bytes": 33379
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 473,
+          "bytes": 34411
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 465,
+          "bytes": 33895
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 482,
+          "bytes": 34976
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 477,
+          "bytes": 34669
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 473,
+          "bytes": 34411
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 473,
+          "bytes": 34411
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 415,
+          "bytes": 30056
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 486,
+          "bytes": 35234
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 473,
+          "bytes": 34411
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 485,
+          "bytes": 35185
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 469,
+          "bytes": 34153
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 398,
+          "bytes": 28975
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 493,
+          "bytes": 35701
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 509,
+          "bytes": 36733
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 462,
+          "bytes": 33686
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 444,
+          "bytes": 31911
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 474,
+          "bytes": 34460
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 410,
+          "bytes": 29749
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 478,
+          "bytes": 34718
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 406,
+          "bytes": 29491
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 457,
+          "bytes": 33379
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 457,
+          "bytes": 33379
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 461,
+          "bytes": 33637
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 431,
+          "bytes": 31088
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 427,
+          "bytes": 30830
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 489,
+          "bytes": 35443
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 453,
+          "bytes": 33121
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 435,
+          "bytes": 31346
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 494,
+          "bytes": 35750
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 482,
+          "bytes": 34976
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 474,
+          "bytes": 34460
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 495,
+          "bytes": 35799
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 453,
+          "bytes": 33121
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 457,
+          "bytes": 33379
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 482,
+          "bytes": 34976
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 507,
+          "bytes": 36573
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 499,
+          "bytes": 36057
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 494,
+          "bytes": 35750
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 465,
+          "bytes": 33895
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 402,
+          "bytes": 29233
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 398,
+          "bytes": 28975
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 477,
+          "bytes": 34669
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 418,
+          "bytes": 30265
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 449,
+          "bytes": 32863
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 482,
+          "bytes": 34976
+        }
+      ],
+      "checkpoint_retries": {},
+      "mean_slot_ms": 11.962490234374991,
+      "intake": {
+        "early_writes": 0,
+        "early_bytes": 0,
+        "sealed": 0,
+        "published": 0
+      },
+      "worker": {
+        "calls": 432,
+        "admission_us": 33308,
+        "work_us": 1739615
+      },
+      "compression_counts": {
+        "zstd_calls": 1220,
+        "skipped": 5838,
+        "reused": 0
+      }
+    },
+    "gamjapathintake-log": {
+      "mode": "gamjapathintake",
+      "pattern": "log",
+      "image": "sha256:0f05e73db8550f15b6a22724bc9c9b5a6aca0b8ba64e0f4d6c46b661d1ef407a",
+      "elapsed_s": 1.433388808,
+      "mib_s": 357.1954776976325,
+      "p99_ms": 61.549351,
+      "requests": 512,
+      "max_observer_interval_ms": 53.143606,
+      "pressure_us": {
+        "cgroup.memory.full": 0,
+        "cgroup.memory.some": 0,
+        "cgroup.io.full": 44330,
+        "cgroup.io.some": 47007,
+        "cgroup.cpu.full": 16308,
+        "cgroup.cpu.some": 40878,
+        "guest.memory.full": 0,
+        "guest.memory.some": 0,
+        "guest.io.full": 133438,
+        "guest.io.some": 146354,
+        "guest.cpu.full": 0,
+        "guest.cpu.some": 71166
+      },
+      "client_cpu_s": 0.527516583,
+      "cpu_throttled_us": 0,
+      "server_cpu_usage_usec": 2998188,
+      "guest_write_iops": 2105.7038972220353,
+      "guest_read_iops": 0.0,
+      "cgroup_memory_mb": 108.593152,
+      "rss_mb": 26.39872,
+      "idle_rss_mb": 14.270464,
+      "guest_flush_ms": 215,
+      "guest_write_amplification": 0.20200347900390625,
+      "allocated_delta_bytes": 87293952,
+      "cpu_window_us": 3167968,
+      "thread_cpu_ms": [
+        {
+          "name": "gamja",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1280.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1280.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 160.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 120.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 150.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 130.0
+        }
+      ],
+      "cow_commits": 66,
+      "cow_flush_calls": 198
+    },
+    "gamjapathintake-log-second": {
+      "mode": "gamjapathintake",
+      "pattern": "log",
+      "image": "sha256:0f05e73db8550f15b6a22724bc9c9b5a6aca0b8ba64e0f4d6c46b661d1ef407a",
+      "elapsed_s": 1.294235233,
+      "mib_s": 395.60041864507025,
+      "p99_ms": 71.83707,
+      "requests": 512,
+      "max_observer_interval_ms": 52.361879,
+      "pressure_us": {
+        "cgroup.memory.full": 0,
+        "cgroup.memory.some": 0,
+        "cgroup.io.full": 68866,
+        "cgroup.io.some": 73638,
+        "cgroup.cpu.full": 12332,
+        "cgroup.cpu.some": 35027,
+        "guest.memory.full": 0,
+        "guest.memory.some": 0,
+        "guest.io.full": 152233,
+        "guest.io.some": 170244,
+        "guest.cpu.full": 0,
+        "guest.cpu.some": 69326
+      },
+      "client_cpu_s": 0.414762136,
+      "cpu_throttled_us": 0,
+      "server_cpu_usage_usec": 2544901,
+      "guest_write_iops": 2340.6221220434504,
+      "guest_read_iops": 0.0,
+      "cgroup_memory_mb": 106.164224,
+      "rss_mb": 25.145344,
+      "idle_rss_mb": 14.286848,
+      "guest_flush_ms": 226,
+      "guest_write_amplification": 0.20136260986328125,
+      "allocated_delta_bytes": 86999040,
+      "cpu_window_us": 2655919,
+      "thread_cpu_ms": [
+        {
+          "name": "gamja",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1080.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1080.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 110.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 110.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 120.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 110.0
+        }
+      ],
+      "cow_commits": 67,
+      "cow_flush_calls": 201
+    },
+    "gamjapathintake-random": {
+      "mode": "gamjapathintake",
+      "pattern": "random",
+      "image": "sha256:0f05e73db8550f15b6a22724bc9c9b5a6aca0b8ba64e0f4d6c46b661d1ef407a",
+      "elapsed_s": 1.397215861,
+      "mib_s": 366.4430202170457,
+      "p99_ms": 60.759653,
+      "requests": 512,
+      "max_observer_interval_ms": 54.310299,
+      "pressure_us": {
+        "cgroup.memory.full": 10274,
+        "cgroup.memory.some": 10274,
+        "cgroup.io.full": 89754,
+        "cgroup.io.some": 97316,
+        "cgroup.cpu.full": 20516,
+        "cgroup.cpu.some": 51193,
+        "guest.memory.full": 9756,
+        "guest.memory.some": 10092,
+        "guest.io.full": 215366,
+        "guest.io.some": 246267,
+        "guest.cpu.full": 0,
+        "guest.cpu.some": 114262
+      },
+      "client_cpu_s": 0.46922550499999993,
+      "cpu_throttled_us": 0,
+      "server_cpu_usage_usec": 2750326,
+      "guest_write_iops": 2503.869459784245,
+      "guest_read_iops": 2.9968515377429625,
+      "cgroup_memory_mb": 268.75904,
+      "rss_mb": 25.837568,
+      "idle_rss_mb": 14.270464,
+      "guest_flush_ms": 308,
+      "guest_write_amplification": 1.102386474609375,
+      "allocated_delta_bytes": 567111680,
+      "cpu_window_us": 2854792,
+      "thread_cpu_ms": [
+        {
+          "name": "gamja",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1090.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1110.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 160.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 140.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 140.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 160.0
+        }
+      ],
+      "cow_commits": 74,
+      "cow_flush_calls": 222
+    },
+    "gamjapathintake-random-second": {
+      "mode": "gamjapathintake",
+      "pattern": "random",
+      "image": "sha256:0f05e73db8550f15b6a22724bc9c9b5a6aca0b8ba64e0f4d6c46b661d1ef407a",
+      "elapsed_s": 1.368921908,
+      "mib_s": 374.01695232420815,
+      "p99_ms": 70.818816,
+      "requests": 512,
+      "max_observer_interval_ms": 53.436365,
+      "pressure_us": {
+        "cgroup.memory.full": 9680,
+        "cgroup.memory.some": 9687,
+        "cgroup.io.full": 50308,
+        "cgroup.io.some": 54652,
+        "cgroup.cpu.full": 20875,
+        "cgroup.cpu.some": 57601,
+        "guest.memory.full": 9420,
+        "guest.memory.some": 9714,
+        "guest.io.full": 121839,
+        "guest.io.some": 139740,
+        "guest.cpu.full": 0,
+        "guest.cpu.some": 108366
+      },
+      "client_cpu_s": 0.505183108,
+      "cpu_throttled_us": 0,
+      "server_cpu_usage_usec": 2855356,
+      "guest_write_iops": 2429.7769394745824,
+      "guest_read_iops": 4.678646224918965,
+      "cgroup_memory_mb": 268.906496,
+      "rss_mb": 25.23136,
+      "idle_rss_mb": 14.336,
+      "guest_flush_ms": 288,
+      "guest_write_amplification": 1.1036911010742188,
+      "allocated_delta_bytes": 567345152,
+      "cpu_window_us": 3026600,
+      "thread_cpu_ms": [
+        {
+          "name": "gamja",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1170.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1170.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 170.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 150.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 170.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 140.0
+        }
+      ],
+      "cow_commits": 74,
+      "cow_flush_calls": 222
+    },
+    "gamjapathintaketrace-duplicate": {
+      "mode": "gamjapathintaketrace",
+      "pattern": "duplicate",
+      "image": "sha256:0f05e73db8550f15b6a22724bc9c9b5a6aca0b8ba64e0f4d6c46b661d1ef407a",
+      "elapsed_s": 1.322784595,
+      "mib_s": 387.06226390548494,
+      "p99_ms": 59.635167,
+      "requests": 512,
+      "max_observer_interval_ms": 53.653801,
+      "pressure_us": {
+        "cgroup.memory.full": 0,
+        "cgroup.memory.some": 0,
+        "cgroup.io.full": 27838,
+        "cgroup.io.some": 30191,
+        "cgroup.cpu.full": 25964,
+        "cgroup.cpu.some": 87236,
+        "guest.memory.full": 1056,
+        "guest.memory.some": 1309,
+        "guest.io.full": 79144,
+        "guest.io.some": 91504,
+        "guest.cpu.full": 0,
+        "guest.cpu.some": 199990
+      },
+      "client_cpu_s": 0.6230684659999999,
+      "cpu_throttled_us": 0,
+      "server_cpu_usage_usec": 2815157,
+      "guest_write_iops": 2080.0202918715886,
+      "guest_read_iops": 0.0,
+      "cgroup_memory_mb": 32.620544,
+      "rss_mb": 23.732224,
+      "idle_rss_mb": 16.551936,
+      "guest_flush_ms": 187,
+      "guest_write_amplification": 0.05413055419921875,
+      "allocated_delta_bytes": 11272192,
+      "cpu_window_us": 2897524,
+      "thread_cpu_ms": [
+        {
+          "name": "gamja",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1100.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1100.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 180.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 150.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 170.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 150.0
+        }
+      ],
+      "cow_commits": 67,
+      "cow_flush_calls": 201,
+      "parallel_preparations": 513,
+      "md5_parallel_bytes": 329580544,
+      "late_pairs": 68,
+      "same_shard_pairs": 88,
+      "checkpoint_batches": [
+        1,
+        7,
+        6,
+        6,
+        8,
+        7,
+        8,
+        8,
+        8,
+        7,
+        7,
+        8,
+        8,
+        8,
+        8,
+        7,
+        8,
+        7,
+        8,
+        8,
+        8,
+        8,
+        7,
+        8,
+        8,
+        7,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        7,
+        8,
+        8,
+        8,
+        8,
+        8,
+        7,
+        7,
+        7,
+        8,
+        8,
+        7,
+        8,
+        5,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        7,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        7,
+        8,
+        8,
+        8,
+        6
+      ],
+      "checkpoint_plans": [],
+      "checkpoint_retries": {},
+      "mean_slot_ms": 10.199415204678356,
+      "intake": {
+        "early_writes": 1,
+        "early_bytes": 40313,
+        "sealed": 1,
+        "published": 1
+      },
+      "worker": {
+        "calls": 426,
+        "admission_us": 34013,
+        "work_us": 1149014
+      },
+      "compression_counts": {
+        "zstd_calls": 0,
+        "skipped": 0,
+        "reused": 4096
+      }
+    },
+    "gamjapathintaketrace-log": {
+      "mode": "gamjapathintaketrace",
+      "pattern": "log",
+      "image": "sha256:0f05e73db8550f15b6a22724bc9c9b5a6aca0b8ba64e0f4d6c46b661d1ef407a",
+      "elapsed_s": 1.405588054,
+      "mib_s": 364.26035248589267,
+      "p99_ms": 114.498582,
+      "requests": 512,
+      "max_observer_interval_ms": 53.211658,
+      "pressure_us": {
+        "cgroup.memory.full": 0,
+        "cgroup.memory.some": 0,
+        "cgroup.io.full": 56130,
+        "cgroup.io.some": 63950,
+        "cgroup.cpu.full": 22546,
+        "cgroup.cpu.some": 81201,
+        "guest.memory.full": 792,
+        "guest.memory.some": 794,
+        "guest.io.full": 126469,
+        "guest.io.some": 148571,
+        "guest.cpu.full": 0,
+        "guest.cpu.some": 185628
+      },
+      "client_cpu_s": 0.498316126,
+      "cpu_throttled_us": 0,
+      "server_cpu_usage_usec": 2735545,
+      "guest_write_iops": 2170.8832977037237,
+      "guest_read_iops": 0.0,
+      "cgroup_memory_mb": 104.988672,
+      "rss_mb": 26.546176,
+      "idle_rss_mb": 14.278656,
+      "guest_flush_ms": 285,
+      "guest_write_amplification": 0.20688629150390625,
+      "allocated_delta_bytes": 87404544,
+      "cpu_window_us": 2887224,
+      "thread_cpu_ms": [
+        {
+          "name": "gamja",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1160.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1180.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 130.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 110.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 120.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 130.0
+        }
+      ],
+      "cow_commits": 67,
+      "cow_flush_calls": 201,
+      "parallel_preparations": 512,
+      "md5_parallel_bytes": 338100224,
+      "late_pairs": 22,
+      "same_shard_pairs": 31,
+      "checkpoint_batches": [
+        4,
+        8,
+        7,
+        8,
+        8,
+        1,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        5,
+        4,
+        7,
+        7,
+        8,
+        8,
+        8,
+        7,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        6
+      ],
+      "checkpoint_plans": [],
+      "checkpoint_retries": {},
+      "mean_slot_ms": 10.872683593750002,
+      "intake": {
+        "early_writes": 145,
+        "early_bytes": 5032825,
+        "sealed": 145,
+        "published": 145
+      },
+      "worker": {
+        "calls": 612,
+        "admission_us": 96882,
+        "work_us": 1172934
+      },
+      "compression_counts": {
+        "zstd_calls": 4160,
+        "skipped": 0,
+        "reused": 0
+      }
+    },
+    "gamjapathintaketrace-log-crash": {
+      "mode": "gamjapathintaketrace",
+      "pattern": "log",
+      "image": "sha256:0f05e73db8550f15b6a22724bc9c9b5a6aca0b8ba64e0f4d6c46b661d1ef407a",
+      "elapsed_s": 1.357939613,
+      "mib_s": 377.0418029627065,
+      "p99_ms": 66.736357,
+      "requests": 512,
+      "max_observer_interval_ms": 52.237795,
+      "pressure_us": {
+        "cgroup.memory.full": 0,
+        "cgroup.memory.some": 0,
+        "cgroup.io.full": 36890,
+        "cgroup.io.some": 40449,
+        "cgroup.cpu.full": 20298,
+        "cgroup.cpu.some": 59743,
+        "guest.memory.full": 972,
+        "guest.memory.some": 974,
+        "guest.io.full": 96737,
+        "guest.io.some": 116047,
+        "guest.cpu.full": 0,
+        "guest.cpu.some": 157297
+      },
+      "client_cpu_s": 0.473567152,
+      "cpu_throttled_us": 0,
+      "server_cpu_usage_usec": 2641184,
+      "guest_write_iops": 2242.0296881836935,
+      "guest_read_iops": 0.7828315950362058,
+      "cgroup_memory_mb": 106.442752,
+      "rss_mb": 26.292224,
+      "idle_rss_mb": 14.25408,
+      "guest_flush_ms": 196,
+      "guest_write_amplification": 0.20291900634765625,
+      "allocated_delta_bytes": 87285760,
+      "cpu_window_us": 2776532,
+      "thread_cpu_ms": [
+        {
+          "name": "gamja",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1140.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1140.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 120.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 120.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 100.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 100.0
+        }
+      ],
+      "parallel_preparations": 512,
+      "md5_parallel_bytes": 334233600,
+      "late_pairs": 27,
+      "same_shard_pairs": 41,
+      "checkpoint_batches": [
+        6,
+        5,
+        5,
+        8,
+        7,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        7,
+        8,
+        7,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        6,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        7,
+        8,
+        8,
+        8,
+        8,
+        8,
+        5,
+        8,
+        8,
+        8,
+        8,
+        7,
+        8,
+        8,
+        7,
+        8,
+        7,
+        7,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        5
+      ],
+      "checkpoint_plans": [],
+      "checkpoint_retries": {},
+      "mean_slot_ms": 10.539435546875003,
+      "intake": {
+        "early_writes": 148,
+        "early_bytes": 5173052,
+        "sealed": 148,
+        "published": 148
+      },
+      "worker": {
+        "calls": 602,
+        "admission_us": 51145,
+        "work_us": 929043
+      },
+      "verified_after_kill_and_gc": 512
+    },
+    "gamjapathintaketrace-random": {
+      "mode": "gamjapathintaketrace",
+      "pattern": "random",
+      "image": "sha256:0f05e73db8550f15b6a22724bc9c9b5a6aca0b8ba64e0f4d6c46b661d1ef407a",
+      "elapsed_s": 1.456673368,
+      "mib_s": 351.4857971921129,
+      "p99_ms": 60.851412,
+      "requests": 512,
+      "max_observer_interval_ms": 53.829057,
+      "pressure_us": {
+        "cgroup.memory.full": 11204,
+        "cgroup.memory.some": 11271,
+        "cgroup.io.full": 69145,
+        "cgroup.io.some": 80784,
+        "cgroup.cpu.full": 38230,
+        "cgroup.cpu.some": 108699,
+        "guest.memory.full": 13879,
+        "guest.memory.some": 14242,
+        "guest.io.full": 142715,
+        "guest.io.some": 183135,
+        "guest.cpu.full": 0,
+        "guest.cpu.some": 248307
+      },
+      "client_cpu_s": 0.5874455420000001,
+      "cpu_throttled_us": 0,
+      "server_cpu_usage_usec": 3148855,
+      "guest_write_iops": 2269.7662027877773,
+      "guest_read_iops": 10.405407408868173,
+      "cgroup_memory_mb": 268.53376,
+      "rss_mb": 25.55904,
+      "idle_rss_mb": 14.27456,
+      "guest_flush_ms": 338,
+      "guest_write_amplification": 1.10284423828125,
+      "allocated_delta_bytes": 567320576,
+      "cpu_window_us": 3213117,
+      "thread_cpu_ms": [
+        {
+          "name": "gamja",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1240.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1230.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 180.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 180.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 160.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 150.0
+        }
+      ],
+      "cow_commits": 73,
+      "cow_flush_calls": 219,
+      "parallel_preparations": 512,
+      "md5_parallel_bytes": 333250560,
+      "late_pairs": 9,
+      "same_shard_pairs": 12,
+      "checkpoint_batches": [
+        5,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        6,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        8,
+        7,
+        7,
+        7,
+        8,
+        8,
+        7,
+        7,
+        8,
+        7,
+        6,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        6,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        8,
+        7,
+        7,
+        7,
+        7,
+        8,
+        7,
+        7,
+        7,
+        6,
+        7,
+        7,
+        8,
+        6,
+        7,
+        7,
+        7,
+        8,
+        7,
+        7,
+        7,
+        7,
+        7
+      ],
+      "checkpoint_plans": [
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 477,
+          "bytes": 34669
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 461,
+          "bytes": 33637
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 469,
+          "bytes": 34153
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 495,
+          "bytes": 35799
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 489,
+          "bytes": 35443
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 489,
+          "bytes": 35443
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 473,
+          "bytes": 34411
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 477,
+          "bytes": 34669
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 510,
+          "bytes": 36782
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 461,
+          "bytes": 33637
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 473,
+          "bytes": 34411
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 469,
+          "bytes": 34153
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 449,
+          "bytes": 32863
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 481,
+          "bytes": 34927
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 469,
+          "bytes": 34153
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 490,
+          "bytes": 35492
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 497,
+          "bytes": 35959
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 490,
+          "bytes": 35492
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 497,
+          "bytes": 35959
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 482,
+          "bytes": 34976
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 439,
+          "bytes": 31604
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 503,
+          "bytes": 36315
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 506,
+          "bytes": 36524
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 473,
+          "bytes": 34411
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 469,
+          "bytes": 34153
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 465,
+          "bytes": 33895
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 457,
+          "bytes": 33379
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 489,
+          "bytes": 35443
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 494,
+          "bytes": 35750
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 477,
+          "bytes": 34669
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 498,
+          "bytes": 36008
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 503,
+          "bytes": 36315
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 482,
+          "bytes": 34976
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 453,
+          "bytes": 33121
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 398,
+          "bytes": 28975
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 473,
+          "bytes": 34411
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 457,
+          "bytes": 33379
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 478,
+          "bytes": 34718
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 469,
+          "bytes": 34153
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 477,
+          "bytes": 34669
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 478,
+          "bytes": 34718
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 461,
+          "bytes": 33637
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 489,
+          "bytes": 35443
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 498,
+          "bytes": 36008
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 502,
+          "bytes": 36266
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 486,
+          "bytes": 35234
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 494,
+          "bytes": 35750
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 465,
+          "bytes": 33895
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 490,
+          "bytes": 35492
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 486,
+          "bytes": 35234
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 474,
+          "bytes": 34460
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 449,
+          "bytes": 32218
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 461,
+          "bytes": 33637
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 486,
+          "bytes": 35234
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 448,
+          "bytes": 32169
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 465,
+          "bytes": 33895
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 482,
+          "bytes": 34976
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 465,
+          "bytes": 33895
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 461,
+          "bytes": 33637
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 485,
+          "bytes": 35185
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 461,
+          "bytes": 33637
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 457,
+          "bytes": 33379
+        }
+      ],
+      "checkpoint_retries": {},
+      "mean_slot_ms": 11.243531249999993,
+      "intake": {
+        "early_writes": 232,
+        "early_bytes": 74838307,
+        "sealed": 232,
+        "published": 232
+      },
+      "worker": {
+        "calls": 688,
+        "admission_us": 113146,
+        "work_us": 1451228
+      },
+      "compression_counts": {
+        "zstd_calls": 1220,
+        "skipped": 5838,
+        "reused": 0
+      }
+    },
+    "gamjapathintaketrace-random-crash": {
+      "mode": "gamjapathintaketrace",
+      "pattern": "random",
+      "image": "sha256:0f05e73db8550f15b6a22724bc9c9b5a6aca0b8ba64e0f4d6c46b661d1ef407a",
+      "elapsed_s": 1.617644389,
+      "mib_s": 316.50961328806613,
+      "p99_ms": 63.759653,
+      "requests": 512,
+      "max_observer_interval_ms": 53.247315,
+      "pressure_us": {
+        "cgroup.memory.full": 13790,
+        "cgroup.memory.some": 14161,
+        "cgroup.io.full": 108700,
+        "cgroup.io.some": 127459,
+        "cgroup.cpu.full": 46493,
+        "cgroup.cpu.some": 125030,
+        "guest.memory.full": 17233,
+        "guest.memory.some": 18383,
+        "guest.io.full": 185805,
+        "guest.io.some": 236041,
+        "guest.cpu.full": 0,
+        "guest.cpu.some": 267387
+      },
+      "client_cpu_s": 0.5785516470000001,
+      "cpu_throttled_us": 0,
+      "server_cpu_usage_usec": 3287909,
+      "guest_write_iops": 2083.177039709153,
+      "guest_read_iops": 1722.9137631684723,
+      "cgroup_memory_mb": 268.996608,
+      "rss_mb": 26.099712,
+      "idle_rss_mb": 14.278656,
+      "guest_flush_ms": 364,
+      "guest_write_amplification": 1.1032180786132812,
+      "allocated_delta_bytes": 567402496,
+      "cpu_window_us": 3416319,
+      "thread_cpu_ms": [
+        {
+          "name": "gamja",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1280.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 1300.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 210.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 190.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 190.0
+        },
+        {
+          "name": "tokio-rt-worker",
+          "milliseconds": 190.0
+        }
+      ],
+      "parallel_preparations": 512,
+      "md5_parallel_bytes": 307888128,
+      "late_pairs": 9,
+      "same_shard_pairs": 18,
+      "checkpoint_batches": [
+        3,
+        5,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        6,
+        7,
+        7,
+        8,
+        7,
+        6,
+        8,
+        7,
+        7,
+        7,
+        7,
+        7,
+        8,
+        7,
+        7,
+        7,
+        7,
+        7,
+        5,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        6,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        6,
+        7,
+        8,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        6,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        6,
+        7,
+        4
+      ],
+      "checkpoint_plans": [
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 490,
+          "bytes": 35492
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 469,
+          "bytes": 34153
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 469,
+          "bytes": 34153
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 497,
+          "bytes": 35959
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 390,
+          "bytes": 28459
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 485,
+          "bytes": 35185
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 486,
+          "bytes": 35234
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 497,
+          "bytes": 35959
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 426,
+          "bytes": 30781
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 477,
+          "bytes": 34669
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 445,
+          "bytes": 32605
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 482,
+          "bytes": 34976
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 477,
+          "bytes": 34669
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 477,
+          "bytes": 34669
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 465,
+          "bytes": 33895
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 485,
+          "bytes": 35185
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 485,
+          "bytes": 35185
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 470,
+          "bytes": 34202
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 507,
+          "bytes": 36573
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 506,
+          "bytes": 36524
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 465,
+          "bytes": 33895
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 481,
+          "bytes": 34927
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 469,
+          "bytes": 34153
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 453,
+          "bytes": 33121
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 465,
+          "bytes": 33895
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 494,
+          "bytes": 35750
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 489,
+          "bytes": 35443
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 506,
+          "bytes": 36524
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 462,
+          "bytes": 33686
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 490,
+          "bytes": 35492
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 478,
+          "bytes": 34718
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 410,
+          "bytes": 29749
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 494,
+          "bytes": 35750
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 469,
+          "bytes": 34153
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 469,
+          "bytes": 34153
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 493,
+          "bytes": 35701
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 438,
+          "bytes": 32138
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 469,
+          "bytes": 34153
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 486,
+          "bytes": 35234
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 503,
+          "bytes": 36315
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 489,
+          "bytes": 35443
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 473,
+          "bytes": 34411
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 422,
+          "bytes": 30523
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 482,
+          "bytes": 34976
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 498,
+          "bytes": 36008
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 474,
+          "bytes": 34460
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 414,
+          "bytes": 30007
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 479,
+          "bytes": 34767
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 491,
+          "bytes": 35541
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 461,
+          "bytes": 33637
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 453,
+          "bytes": 33121
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 477,
+          "bytes": 34669
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 477,
+          "bytes": 34669
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 473,
+          "bytes": 34411
+        },
+        {
+          "proposed": 8,
+          "selected": 6,
+          "operations": 390,
+          "bytes": 28459
+        },
+        {
+          "proposed": 8,
+          "selected": 7,
+          "operations": 466,
+          "bytes": 33944
+        }
+      ],
+      "checkpoint_retries": {},
+      "mean_slot_ms": 12.547173828124993,
+      "intake": {
+        "early_writes": 228,
+        "early_bytes": 78336078,
+        "sealed": 228,
+        "published": 228
+      },
+      "worker": {
+        "calls": 677,
+        "admission_us": 163922,
+        "work_us": 1702781
+      },
+      "verified_after_kill_and_gc": 512
+    },
+    "miniocompressedintake-log": {
+      "mode": "miniocompressedintake",
+      "pattern": "log",
+      "image": "sha256:81d5b63ce030c2029821d7bca6408fdefa50e9c0c3934ac1a72fd6f8812054a9",
+      "elapsed_s": 1.361176961,
+      "mib_s": 376.1450675919867,
+      "p99_ms": 85.692541,
+      "requests": 512,
+      "max_observer_interval_ms": 54.270021,
+      "pressure_us": {
+        "cgroup.memory.full": 0,
+        "cgroup.memory.some": 0,
+        "cgroup.io.full": 68812,
+        "cgroup.io.some": 118529,
+        "cgroup.cpu.full": 27217,
+        "cgroup.cpu.some": 279639,
+        "guest.memory.full": 0,
+        "guest.memory.some": 0,
+        "guest.io.full": 131860,
+        "guest.io.some": 244225,
+        "guest.cpu.full": 0,
+        "guest.cpu.some": 359564
+      },
+      "client_cpu_s": 0.526542737,
+      "cpu_throttled_us": 0,
+      "server_cpu_usage_usec": 3857006,
+      "guest_write_iops": 1765.317214990867,
+      "guest_read_iops": 8.464903820793172,
+      "cgroup_memory_mb": 244.6336,
+      "rss_mb": 164.921344,
+      "idle_rss_mb": 114.95424,
+      "guest_flush_ms": 253,
+      "guest_write_amplification": 0.34693145751953125,
+      "allocated_delta_bytes": 144732160,
+      "cpu_window_us": 4058226,
+      "thread_cpu_ms": [
+        {
+          "name": "minio",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 30.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 100.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 60.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 360.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 360.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 260.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 120.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 370.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 200.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 290.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 320.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 280.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 250.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 280.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 270.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 220.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 150.0
+        }
+      ]
+    },
+    "miniocompressedintake-log-second": {
+      "mode": "miniocompressedintake",
+      "pattern": "log",
+      "image": "sha256:81d5b63ce030c2029821d7bca6408fdefa50e9c0c3934ac1a72fd6f8812054a9",
+      "elapsed_s": 1.276723381,
+      "mib_s": 401.0265713149025,
+      "p99_ms": 79.102471,
+      "requests": 512,
+      "max_observer_interval_ms": 53.527864,
+      "pressure_us": {
+        "cgroup.memory.full": 0,
+        "cgroup.memory.some": 0,
+        "cgroup.io.full": 53850,
+        "cgroup.io.some": 100660,
+        "cgroup.cpu.full": 28065,
+        "cgroup.cpu.some": 352553,
+        "guest.memory.full": 0,
+        "guest.memory.some": 0,
+        "guest.io.full": 98096,
+        "guest.io.some": 207301,
+        "guest.cpu.full": 0,
+        "guest.cpu.some": 412365
+      },
+      "client_cpu_s": 0.480448087,
+      "cpu_throttled_us": 0,
+      "server_cpu_usage_usec": 3627654,
+      "guest_write_iops": 1906.546598889085,
+      "guest_read_iops": 4.162765499757827,
+      "cgroup_memory_mb": 254.160896,
+      "rss_mb": 160.784384,
+      "idle_rss_mb": 112.877568,
+      "guest_flush_ms": 210,
+      "guest_write_amplification": 0.35167694091796875,
+      "allocated_delta_bytes": 144732160,
+      "cpu_window_us": 3892480,
+      "thread_cpu_ms": [
+        {
+          "name": "minio",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 50.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 300.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 140.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 160.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 140.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 390.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 140.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 220.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 260.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 80.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 250.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 80.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 290.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 210.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 300.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 330.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 320.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 130.0
+        }
+      ]
+    },
+    "miniointake-random": {
+      "mode": "miniointake",
+      "pattern": "random",
+      "image": "sha256:81d5b63ce030c2029821d7bca6408fdefa50e9c0c3934ac1a72fd6f8812054a9",
+      "elapsed_s": 1.259067455,
+      "mib_s": 406.65017427521383,
+      "p99_ms": 80.03452,
+      "requests": 512,
+      "max_observer_interval_ms": 53.491273,
+      "pressure_us": {
+        "cgroup.memory.full": 8754,
+        "cgroup.memory.some": 10650,
+        "cgroup.io.full": 89949,
+        "cgroup.io.some": 151805,
+        "cgroup.cpu.full": 29888,
+        "cgroup.cpu.some": 251968,
+        "guest.memory.full": 8596,
+        "guest.memory.some": 10580,
+        "guest.io.full": 167096,
+        "guest.io.some": 294020,
+        "guest.cpu.full": 0,
+        "guest.cpu.some": 325679
+      },
+      "client_cpu_s": 0.46871044599999995,
+      "cpu_throttled_us": 0,
+      "server_cpu_usage_usec": 3231735,
+      "guest_write_iops": 1934.5829458440892,
+      "guest_read_iops": 5.062144646779125,
+      "cgroup_memory_mb": 268.67712,
+      "rss_mb": 164.110336,
+      "idle_rss_mb": 113.795072,
+      "guest_flush_ms": 294,
+      "guest_write_amplification": 1.100341796875,
+      "allocated_delta_bytes": 545288192,
+      "cpu_window_us": 3488913,
+      "thread_cpu_ms": [
+        {
+          "name": "minio",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 40.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 330.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 110.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 30.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 290.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 50.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 120.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 350.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 290.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 210.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 120.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 190.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 120.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 330.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 400.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 360.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 40.0
+        }
+      ]
+    },
+    "miniointake-random-second": {
+      "mode": "miniointake",
+      "pattern": "random",
+      "image": "sha256:81d5b63ce030c2029821d7bca6408fdefa50e9c0c3934ac1a72fd6f8812054a9",
+      "elapsed_s": 1.405975638,
+      "mib_s": 364.15993717239644,
+      "p99_ms": 117.314182,
+      "requests": 512,
+      "max_observer_interval_ms": 53.984164,
+      "pressure_us": {
+        "cgroup.memory.full": 9467,
+        "cgroup.memory.some": 10818,
+        "cgroup.io.full": 61676,
+        "cgroup.io.some": 108923,
+        "cgroup.cpu.full": 42042,
+        "cgroup.cpu.some": 342265,
+        "guest.memory.full": 9394,
+        "guest.memory.some": 10903,
+        "guest.io.full": 108273,
+        "guest.io.some": 230984,
+        "guest.cpu.full": 0,
+        "guest.cpu.some": 416848
+      },
+      "client_cpu_s": 0.524103372,
+      "cpu_throttled_us": 0,
+      "server_cpu_usage_usec": 3942968,
+      "guest_write_iops": 1720.1338601488394,
+      "guest_read_iops": 2.969588019247025,
+      "cgroup_memory_mb": 268.435456,
+      "rss_mb": 163.672064,
+      "idle_rss_mb": 112.90624,
+      "guest_flush_ms": 363,
+      "guest_write_amplification": 1.0977325439453125,
+      "allocated_delta_bytes": 545288192,
+      "cpu_window_us": 4131053,
+      "thread_cpu_ms": [
+        {
+          "name": "minio",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 50.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 130.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 100.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 300.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 270.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 400.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 310.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 300.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 280.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 360.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 340.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 110.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 50.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 170.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 270.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 200.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 40.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 0.0
+        },
+        {
+          "name": "minio",
+          "milliseconds": 310.0
+        }
+      ]
+    }
+  },
+  "summary": {
+    "gamjapathbase:log": {
+      "runs": [
+        "gamjapathbase-log",
+        "gamjapathbase-log-second"
+      ],
+      "mib_s": 410.3563323521492,
+      "p99_ms": 60.815404,
+      "rss_mb": 26.001408,
+      "idle_rss_mb": 14.09024
+    },
+    "gamjapathbase:random": {
+      "runs": [
+        "gamjapathbase-random",
+        "gamjapathbase-random-second"
+      ],
+      "mib_s": 390.05886885771196,
+      "p99_ms": 62.470676,
+      "rss_mb": 25.694208,
+      "idle_rss_mb": 14.15168
+    },
+    "gamjapathintake:log": {
+      "runs": [
+        "gamjapathintake-log",
+        "gamjapathintake-log-second"
+      ],
+      "mib_s": 375.4183071449179,
+      "p99_ms": 69.381196,
+      "rss_mb": 26.39872,
+      "idle_rss_mb": 14.286848
+    },
+    "gamjapathintake:random": {
+      "runs": [
+        "gamjapathintake-random",
+        "gamjapathintake-random-second"
+      ],
+      "mib_s": 370.191250586261,
+      "p99_ms": 69.527115,
+      "rss_mb": 25.837568,
+      "idle_rss_mb": 14.336
+    },
+    "miniocompressedintake:log": {
+      "runs": [
+        "miniocompressedintake-log",
+        "miniocompressedintake-log-second"
+      ],
+      "mib_s": 388.1875231206138,
+      "p99_ms": 81.088495,
+      "rss_mb": 164.921344,
+      "idle_rss_mb": 114.95424
+    },
+    "miniointake:random": {
+      "runs": [
+        "miniointake-random",
+        "miniointake-random-second"
+      ],
+      "mib_s": 384.2339370382556,
+      "p99_ms": 113.104609,
+      "rss_mb": 164.110336,
+      "idle_rss_mb": 113.795072
+    }
+  },
+  "transport_reference": 484.1747382772175,
+  "previous_minio": {
+    "random": {
+      "mib_s": 370.71632333137006,
+      "p99_ms": 103.088887,
+      "rss_mb": 160.264192,
+      "cgroup_mb": 269.090816,
+      "disk_mib": 520.029296875,
+      "per_run_p99": [
+        109.704257,
+        66.728041
+      ],
+      "per_run_mib_s": [
+        344.7202613796137,
+        400.953012372081
+      ]
+    },
+    "log": {
+      "mib_s": 365.3813765636174,
+      "p99_ms": 81.574832,
+      "rss_mb": 158.539776,
+      "cgroup_mb": 246.64064,
+      "disk_mib": 138.02734375,
+      "per_run_p99": [
+        76.46653,
+        85.69853
+      ],
+      "per_run_mib_s": [
+        366.87503350914386,
+        363.8998325426078
+      ]
+    }
+  },
+  "checks": {
+    "reject/verify.json": [
+      {
+        "bad_digest": "400 then 404",
+        "truncated_body": "404"
+      },
+      {
+        "signed_payload_digest": "400 then 404"
+      },
+      {
+        "content_md5": "wire digest and ETag match; invalid value returns 400 then 404"
+      },
+      {
+        "conditional_put": "412 and original SHA-256 preserved"
+      }
+    ],
+    "reclaim/verify.json": [
+      {
+        "phase": "verify",
+        "deleted": 448,
+        "remaining": 64
+      }
+    ]
+  },
+  "diagnostic_phases": {
+    "gamjapathbasetrace-log": {
+      "socket_us": {
+        "mean_ms": 3.07080078125,
+        "p99_ms": 17.567,
+        "samples": 512
+      },
+      "prepare_us": {
+        "mean_ms": 2.131158203125,
+        "p99_ms": 3.415,
+        "samples": 512
+      },
+      "hash_us": {
+        "mean_ms": 2.837822265625,
+        "p99_ms": 5.258,
+        "samples": 512
+      },
+      "prepare_queue_us": {
+        "mean_ms": 0.583064453125,
+        "p99_ms": 3.161,
+        "samples": 512
+      },
+      "encode_us": {
+        "mean_ms": 7.4074074074074075e-06,
+        "p99_ms": 0.0,
+        "samples": 405
+      },
+      "shard_wait_us": {
+        "mean_ms": 0.0,
+        "p99_ms": 0.0,
+        "samples": 405
+      },
+      "pressure_us": {
+        "mean_ms": 0.0,
+        "p99_ms": 0.0,
+        "samples": 405
+      },
+      "descriptor_us": {
+        "mean_ms": 0.10541481481481482,
+        "p99_ms": 0.319,
+        "samples": 405
+      },
+      "append_us": {
+        "mean_ms": 0.12628395061728395,
+        "p99_ms": 1.039,
+        "samples": 405
+      },
+      "data_flush_us": {
+        "mean_ms": 1.1524370370370371,
+        "p99_ms": 3.416,
+        "samples": 405
+      },
+      "journal_flush_us": {
+        "mean_ms": 0.4540320987654321,
+        "p99_ms": 2.64,
+        "samples": 405
+      }
+    },
+    "gamjapathbasetrace-random": {
+      "socket_us": {
+        "mean_ms": 2.6860390625,
+        "p99_ms": 19.59,
+        "samples": 512
+      },
+      "prepare_us": {
+        "mean_ms": 2.172896484375,
+        "p99_ms": 3.707,
+        "samples": 512
+      },
+      "hash_us": {
+        "mean_ms": 3.090666015625,
+        "p99_ms": 6.052,
+        "samples": 512
+      },
+      "prepare_queue_us": {
+        "mean_ms": 0.639388671875,
+        "p99_ms": 3.832,
+        "samples": 512
+      },
+      "encode_us": {
+        "mean_ms": 0.00016129032258064516,
+        "p99_ms": 0.002,
+        "samples": 403
+      },
+      "shard_wait_us": {
+        "mean_ms": 7.444168734491315e-06,
+        "p99_ms": 0.0,
+        "samples": 403
+      },
+      "pressure_us": {
+        "mean_ms": 0.0,
+        "p99_ms": 0.0,
+        "samples": 403
+      },
+      "descriptor_us": {
+        "mean_ms": 0.03564267990074442,
+        "p99_ms": 0.213,
+        "samples": 403
+      },
+      "append_us": {
+        "mean_ms": 0.5812382133995037,
+        "p99_ms": 2.713,
+        "samples": 403
+      },
+      "data_flush_us": {
+        "mean_ms": 2.1335508684863527,
+        "p99_ms": 4.669,
+        "samples": 403
+      },
+      "journal_flush_us": {
+        "mean_ms": 0.7458511166253101,
+        "p99_ms": 3.09,
+        "samples": 403
+      }
+    },
+    "gamjapathintaketrace-duplicate": {
+      "socket_us": {
+        "mean_ms": 3.034766081871345,
+        "p99_ms": 16.22,
+        "samples": 513
+      },
+      "prepare_us": {
+        "mean_ms": 1.99340350877193,
+        "p99_ms": 3.452,
+        "samples": 513
+      },
+      "hash_us": {
+        "mean_ms": 2.9695555555555555,
+        "p99_ms": 5.692,
+        "samples": 513
+      },
+      "prepare_queue_us": {
+        "mean_ms": 0.498719298245614,
+        "p99_ms": 3.765,
+        "samples": 513
+      },
+      "encode_us": {
+        "mean_ms": 2.4752475247524754e-05,
+        "p99_ms": 0.0,
+        "samples": 404
+      },
+      "shard_wait_us": {
+        "mean_ms": 1.2376237623762377e-05,
+        "p99_ms": 0.0,
+        "samples": 404
+      },
+      "pressure_us": {
+        "mean_ms": 0.0,
+        "p99_ms": 0.0,
+        "samples": 404
+      },
+      "descriptor_us": {
+        "mean_ms": 0.021799504950495048,
+        "p99_ms": 0.113,
+        "samples": 404
+      },
+      "append_us": {
+        "mean_ms": 0.21059653465346534,
+        "p99_ms": 1.81,
+        "samples": 404
+      },
+      "data_flush_us": {
+        "mean_ms": 0.804641089108911,
+        "p99_ms": 2.876,
+        "samples": 404
+      },
+      "journal_flush_us": {
+        "mean_ms": 0.40910396039603963,
+        "p99_ms": 2.934,
+        "samples": 404
+      }
+    },
+    "gamjapathintaketrace-log": {
+      "socket_us": {
+        "mean_ms": 3.2056640625,
+        "p99_ms": 16.32,
+        "samples": 512
+      },
+      "prepare_us": {
+        "mean_ms": 2.36271875,
+        "p99_ms": 4.624,
+        "samples": 512
+      },
+      "hash_us": {
+        "mean_ms": 3.102912109375,
+        "p99_ms": 6.396,
+        "samples": 512
+      },
+      "prepare_queue_us": {
+        "mean_ms": 0.658251953125,
+        "p99_ms": 3.499,
+        "samples": 512
+      },
+      "encode_us": {
+        "mean_ms": 0.00012538226299694188,
+        "p99_ms": 0.001,
+        "samples": 327
+      },
+      "shard_wait_us": {
+        "mean_ms": 2.7522935779816515e-05,
+        "p99_ms": 0.0,
+        "samples": 327
+      },
+      "pressure_us": {
+        "mean_ms": 0.0,
+        "p99_ms": 0.0,
+        "samples": 327
+      },
+      "descriptor_us": {
+        "mean_ms": 0.12045871559633028,
+        "p99_ms": 0.539,
+        "samples": 327
+      },
+      "append_us": {
+        "mean_ms": 0.09949847094801223,
+        "p99_ms": 1.342,
+        "samples": 327
+      },
+      "data_flush_us": {
+        "mean_ms": 1.2796360856269113,
+        "p99_ms": 11.581,
+        "samples": 327
+      },
+      "journal_flush_us": {
+        "mean_ms": 0.4133761467889908,
+        "p99_ms": 4.123,
+        "samples": 327
+      }
+    },
+    "gamjapathintaketrace-log-crash": {},
+    "gamjapathintaketrace-random": {
+      "socket_us": {
+        "mean_ms": 2.772236328125,
+        "p99_ms": 15.002,
+        "samples": 512
+      },
+      "prepare_us": {
+        "mean_ms": 2.2670078125,
+        "p99_ms": 4.042,
+        "samples": 512
+      },
+      "hash_us": {
+        "mean_ms": 3.214533203125,
+        "p99_ms": 5.932,
+        "samples": 512
+      },
+      "prepare_queue_us": {
+        "mean_ms": 0.625046875,
+        "p99_ms": 4.502,
+        "samples": 512
+      },
+      "encode_us": {
+        "mean_ms": 2.264150943396226e-05,
+        "p99_ms": 0.0,
+        "samples": 265
+      },
+      "shard_wait_us": {
+        "mean_ms": 5.283018867924528e-05,
+        "p99_ms": 0.003,
+        "samples": 265
+      },
+      "pressure_us": {
+        "mean_ms": 3.7735849056603773e-06,
+        "p99_ms": 0.0,
+        "samples": 265
+      },
+      "descriptor_us": {
+        "mean_ms": 0.033301886792452835,
+        "p99_ms": 0.158,
+        "samples": 265
+      },
+      "append_us": {
+        "mean_ms": 0.5210754716981132,
+        "p99_ms": 2.953,
+        "samples": 265
+      },
+      "data_flush_us": {
+        "mean_ms": 1.5906,
+        "p99_ms": 4.27,
+        "samples": 265
+      },
+      "journal_flush_us": {
+        "mean_ms": 0.4305056603773585,
+        "p99_ms": 1.834,
+        "samples": 265
+      }
+    },
+    "gamjapathintaketrace-random-crash": {}
+  },
+  "candidates": [
+    "receive into a bounded independent extent, seal the data before acquiring publication order"
+  ],
+  "target_applies_to": "gamjapathbase",
+  "completed_450_mib_s": false,
+  "previous_gamja": {
+    "gamjabasebudget:log": {
+      "runs": [
+        "gamjabasebudget-log",
+        "gamjabasebudget-log-second"
+      ],
+      "mib_s": 371.2065425106716,
+      "p99_ms": 58.05,
+      "rss_mb": 24.76032,
+      "idle_rss_mb": 14.266368
+    },
+    "gamjabasebudget:random": {
+      "runs": [
+        "gamjabasebudget-random",
+        "gamjabasebudget-random-second"
+      ],
+      "mib_s": 370.413914637481,
+      "p99_ms": 58.850076,
+      "rss_mb": 30.49472,
+      "idle_rss_mb": 14.135296
+    },
+    "gamjabaseprojection:log": {
+      "runs": [
+        "gamjabaseprojection-log",
+        "gamjabaseprojection-log-second"
+      ],
+      "mib_s": 390.57965134598464,
+      "p99_ms": 147.992085,
+      "rss_mb": 25.501696,
+      "idle_rss_mb": 14.282752
+    },
+    "gamjabaseprojection:random": {
+      "runs": [
+        "gamjabaseprojection-random",
+        "gamjabaseprojection-random-second"
+      ],
+      "mib_s": 324.41482695057647,
+      "p99_ms": 86.853307,
+      "rss_mb": 28.991488,
+      "idle_rss_mb": 14.286848
+    },
+    "gamjabudget:duplicate": {
+      "runs": [
+        "gamjabudget-duplicate"
+      ],
+      "mib_s": 395.06109099325516,
+      "p99_ms": 68.073772,
+      "rss_mb": 28.721152,
+      "idle_rss_mb": 14.082048
+    },
+    "gamjabudget:log": {
+      "runs": [
+        "gamjabudget-log",
+        "gamjabudget-log-second"
+      ],
+      "mib_s": 372.24715819739737,
+      "p99_ms": 81.623847,
+      "rss_mb": 24.449024,
+      "idle_rss_mb": 14.21312
+    },
+    "gamjabudget:random": {
+      "runs": [
+        "gamjabudget-random",
+        "gamjabudget-random-second"
+      ],
+      "mib_s": 348.19286650963386,
+      "p99_ms": 79.458325,
+      "rss_mb": 29.179904,
+      "idle_rss_mb": 14.065664
+    },
+    "gamjaprojection:log": {
+      "runs": [
+        "gamjaprojection-log",
+        "gamjaprojection-log-second"
+      ],
+      "mib_s": 383.3586319518968,
+      "p99_ms": 59.527995,
+      "rss_mb": 25.636864,
+      "idle_rss_mb": 14.21312
+    },
+    "gamjaprojection:random": {
+      "runs": [
+        "gamjaprojection-random",
+        "gamjaprojection-random-second"
+      ],
+      "mib_s": 370.2017745799935,
+      "p99_ms": 65.838394,
+      "rss_mb": 29.192192,
+      "idle_rss_mb": 14.19264
+    },
+    "minio:random": {
+      "runs": [
+        "minio-random",
+        "minio-random-second"
+      ],
+      "mib_s": 409.64834325642505,
+      "p99_ms": 73.52957,
+      "rss_mb": 165.138432,
+      "idle_rss_mb": 113.225728
+    },
+    "miniobudget:random": {
+      "runs": [
+        "miniobudget-random",
+        "miniobudget-random-second"
+      ],
+      "mib_s": 348.1732046428727,
+      "p99_ms": 136.476152,
+      "rss_mb": 168.300544,
+      "idle_rss_mb": 113.262592
+    },
+    "miniocompressed:log": {
+      "runs": [
+        "miniocompressed-log",
+        "miniocompressed-log-second"
+      ],
+      "mib_s": 406.01299552677284,
+      "p99_ms": 77.700248,
+      "rss_mb": 167.641088,
+      "idle_rss_mb": 113.401856
+    },
+    "miniocompressedbudget:log": {
+      "runs": [
+        "miniocompressedbudget-log",
+        "miniocompressedbudget-log-second"
+      ],
+      "mib_s": 354.49018625871923,
+      "p99_ms": 129.180921,
+      "rss_mb": 166.641664,
+      "idle_rss_mb": 112.676864
+    }
+  },
+  "selected": "base",
+  "verification": {
+    "rust_tests_passed": 148,
+    "verified_after_kill_and_gc": 1024,
+    "reclaimed_segments": 5,
+    "replayed_cut": "gamjareplay-intake",
+    "cut_used_intake": true,
+    "duplicate_chunks_reused": 4096,
+    "rejected_put": {
+      "bad_digest": "400 then 404",
+      "truncated_body": "404",
+      "signed_payload_digest": "400 then 404",
+      "content_md5": "wire digest and ETag match; invalid value returns 400 then 404",
+      "conditional_put": "412 and original SHA-256 preserved"
+    },
+    "trace_activated": {
+      "random": {
+        "early_writes": 232,
+        "early_bytes": 74838307,
+        "sealed": 232,
+        "published": 232
+      },
+      "log": {
+        "early_writes": 145,
+        "early_bytes": 5032825,
+        "sealed": 145,
+        "published": 145
+      }
+    }
+  }
+}

@@ -19,7 +19,48 @@ pub struct Call<'a> {
     pub body: &'a [u8],
 }
 
+pub(crate) struct BorrowedCall<'a> {
+    pub xid: u32,
+    pub procedure: u32,
+    pub body: &'a [u8],
+    uid: u32,
+    gid: u32,
+    groups: &'a [u8],
+}
+
+impl BorrowedCall<'_> {
+    pub fn principal(&self, root_squash: bool) -> Principal {
+        if root_squash && self.uid == 0 {
+            return Principal {
+                uid: 65534,
+                gid: 65534,
+                groups: Vec::new(),
+            };
+        }
+        Principal {
+            uid: self.uid,
+            gid: self.gid,
+            groups: self
+                .groups
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_be_bytes)
+                .collect(),
+        }
+    }
+}
+
 pub fn read_record(input: &mut impl Read, max: usize) -> io::Result<Option<Vec<u8>>> {
+    read_record_reserved(input, max, None)
+}
+
+pub(crate) fn read_record_reserved(
+    input: &mut impl Read,
+    max: usize,
+    mut reserve: Option<&mut dyn FnMut(usize) -> io::Result<()>>,
+) -> io::Result<Option<Vec<u8>>> {
     let mut result = Vec::new();
     let mut fragments = 0;
     loop {
@@ -51,6 +92,17 @@ pub fn read_record(input: &mut impl Read, max: usize) -> io::Result<Option<Vec<u
                 io::Error::new(io::ErrorKind::InvalidData, "RPC record exceeds limit")
             })?;
         let start = result.len();
+        if (fragments == 1 || end > result.capacity())
+            && let Some(reserve) = &mut reserve
+        {
+            reserve(end)?;
+            result
+                .try_reserve_exact(end - start)
+                .map_err(io::Error::other)?;
+            if result.capacity() > end {
+                reserve(result.capacity())?;
+            }
+        }
         result.resize(end, 0);
         input.read_exact(&mut result[start..])?;
         if marker >> 31 != 0 {
@@ -97,6 +149,16 @@ fn write_buffers(output: &mut impl Write, mut remaining: &mut [IoSlice<'_>]) -> 
 }
 
 pub fn decode(bytes: &[u8], root_squash: bool) -> Result<Call<'_>> {
+    let call = decode_borrowed(bytes)?;
+    Ok(Call {
+        xid: call.xid,
+        procedure: call.procedure,
+        principal: call.principal(root_squash),
+        body: call.body,
+    })
+}
+
+pub(crate) fn decode_borrowed(bytes: &[u8]) -> Result<BorrowedCall<'_>> {
     let mut d = Decoder::new(bytes);
     let xid = d.u32()?;
     if d.u32() != Ok(0) || d.u32() != Ok(2) || d.u32() != Ok(100003) || d.u32() != Ok(4) {
@@ -110,7 +172,7 @@ pub fn decode(bytes: &[u8], root_squash: bool) -> Result<Call<'_>> {
     if verifier_flavor != 0 || !verifier.is_empty() {
         return Err(NfsError(WRONGSEC));
     }
-    let mut principal = if flavor == 1 {
+    let (uid, gid, groups) = if flavor == 1 {
         let mut auth = Decoder::new(credential);
         auth.u32()?;
         auth.opaque(255)?;
@@ -120,31 +182,21 @@ pub fn decode(bytes: &[u8], root_squash: bool) -> Result<Call<'_>> {
         if n > 16 {
             return Err(NfsError(BADXDR));
         }
-        let mut groups = Vec::with_capacity(n);
-        for _ in 0..n {
-            groups.push(auth.u32()?);
-        }
+        let groups = auth.fixed(n * 4)?;
         auth.finish()?;
-        Principal { uid, gid, groups }
+        (uid, gid, groups)
     } else if flavor == 0 && procedure == 0 && credential.is_empty() {
-        Principal {
-            uid: 65534,
-            gid: 65534,
-            groups: Vec::new(),
-        }
+        (65534, 65534, &[][..])
     } else {
         return Err(NfsError(WRONGSEC));
     };
-    if root_squash && principal.uid == 0 {
-        principal.uid = 65534;
-        principal.gid = 65534;
-        principal.groups.clear();
-    }
-    Ok(Call {
+    Ok(BorrowedCall {
         xid,
         procedure,
-        principal,
         body: &bytes[d.position()..],
+        uid,
+        gid,
+        groups,
     })
 }
 pub fn accepted(xid: u32, status: u32, body: &[u8]) -> Vec<u8> {

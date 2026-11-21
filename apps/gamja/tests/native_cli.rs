@@ -25,6 +25,249 @@ fn string(path: &Path) -> &str {
 }
 
 #[test]
+fn cluster_plan_keeps_live_routes_and_reserves_drain_destinations() {
+    use serde_json::{Value, json};
+
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("inventory.json");
+    let west = "01000000000000000000000000000000";
+    let east = "02000000000000000000000000000000";
+    let south = "03000000000000000000000000000000";
+    let mut inventory = json!({
+        "revision": 7,
+        "pools": [
+            {"pool": west, "node": "west", "capacity_bytes": 200, "unavailable_bytes": 0,
+             "protocols": ["s3", "nfs", "block"]},
+            {"pool": east, "node": "east", "capacity_bytes": 200, "unavailable_bytes": 0,
+             "protocols": ["s3", "block"]},
+            {"pool": south, "node": "south", "capacity_bytes": 200, "unavailable_bytes": 0,
+             "protocols": ["nfs"]}
+        ],
+        "units": [
+            {"id": {"protocol": "s3", "resource": "photos", "shard": 4}, "bytes": 100,
+             "current": {"pool": west, "epoch": 9}},
+            {"id": {"protocol": "nfs", "resource": "team", "shard": 0}, "bytes": 80,
+             "current": {"pool": west, "epoch": 4}},
+            {"id": {"protocol": "block", "resource": "pvc-one", "shard": 1}, "bytes": 60}
+        ]
+    });
+    let write = |value: &Value| fs::write(&input, serde_json::to_vec(value).unwrap()).unwrap();
+    let plan = || {
+        serde_json::from_slice::<Value>(&success(&["plan-placement", string(&input)]).stdout)
+            .unwrap()
+    };
+    write(&inventory);
+    let growth = plan();
+    assert_eq!(growth["revision"], 7);
+    assert_eq!(growth["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        growth["changes"][0]["target"],
+        json!({"pool": east, "epoch": 1})
+    );
+
+    inventory["drain_nodes"] = json!(["west"]);
+    write(&inventory);
+    let drain = plan();
+    let changes = drain["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 3);
+    assert_eq!(changes[0]["source"], json!({"pool": west, "epoch": 9}));
+    assert_eq!(changes[0]["target"], json!({"pool": east, "epoch": 10}));
+    assert_eq!(changes[1]["target"], json!({"pool": south, "epoch": 5}));
+    assert_eq!(changes[2]["target"], json!({"pool": east, "epoch": 1}));
+
+    inventory["pools"].as_array_mut().unwrap().reverse();
+    inventory["units"].as_array_mut().unwrap().reverse();
+    write(&inventory);
+    assert_eq!(plan(), drain);
+
+    inventory["pools"][1]["capacity_bytes"] = json!(150);
+    write(&inventory);
+    let rejected = command(&["plan-placement", string(&input)]);
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("no eligible Pool"));
+}
+
+#[test]
+fn block_cli_moves_a_flushed_shard_between_two_pools() -> model::Result<()> {
+    block_cli_moves_shard(false)
+}
+
+#[test]
+fn block_cli_moves_a_sector_journal_shard() -> model::Result<()> {
+    block_cli_moves_shard(true)
+}
+
+fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
+    use contracts::{
+        block::{Access, Attachment, BlockOwner, SECTOR_BYTES, VolumeId},
+        routing::{OwnerEpoch, ShardId},
+    };
+    use pool::block::{JournalChoice, NativeBlockShard};
+
+    let directory = tempfile::tempdir()?;
+    let source = directory.path().join("source.img");
+    let target = directory.path().join("target.img");
+    let source_config = directory.path().join("source.toml");
+    let target_config = directory.path().join("target.toml");
+    let source_journal = directory.path().join("source-journal");
+    let target_journal = directory.path().join("target-journal");
+    let capacity = 16 << 20;
+    let limits = volume::Limits::default();
+    let source_pool = pool::Pool::create_image(&source, capacity, limits.clone())?;
+    let target_pool = pool::Pool::create_image(&target, capacity, limits.clone())?;
+    let [from, to] =
+        [source_pool.id(), target_pool.id()].map(|id| format!("{:032x}", u128::from_be_bytes(id)));
+    drop(target_pool);
+    for (config, path, journal) in [
+        (&source_config, &source, &source_journal),
+        (&target_config, &target, &target_journal),
+    ] {
+        let mut settings = format!("shard = 4\ndevices = [{:?}]\n", string(path));
+        if journaled {
+            settings.push_str(&format!("journal_directory = {:?}\n", string(journal)));
+        }
+        fs::write(config, settings)?;
+    }
+    let mode = |path| {
+        if journaled {
+            JournalChoice::Sector(path)
+        } else {
+            JournalChoice::Direct
+        }
+    };
+    let shard = ShardId(4);
+    let volume = VolumeId([0x11; 16]);
+    let owner_epoch = OwnerEpoch(1);
+    let attachment = Attachment {
+        generation: 1,
+        writer: [1; 16],
+    };
+    let access = Access {
+        volume,
+        shard,
+        owner_epoch,
+        attachment,
+    };
+    let owner = NativeBlockShard::open(source_pool.raw_store(), shard, mode(&source_journal))?;
+    owner.create_volume(volume, owner_epoch, capacity)?;
+    owner.attach(volume, owner_epoch, attachment)?;
+    let data = [0x3a; SECTOR_BYTES];
+    owner.write_and_flush(access, SECTOR_BYTES as u64, &data)?;
+    owner.detach(volume, owner_epoch, attachment)?;
+    drop((owner, source_pool));
+    let args = [
+        "block",
+        if journaled {
+            "move-volume"
+        } else {
+            "move-cow-volume"
+        },
+        string(&source_config),
+        string(&target_config),
+        "11111111111111111111111111111111",
+        "1",
+    ];
+    if journaled {
+        let inventory = directory.path().join("inventory.json");
+        let approval = directory.path().join("approval.json");
+        let id = serde_json::json!({"protocol":"block", "resource":args[4], "shard":4});
+        fs::write(&inventory, serde_json::json!({
+            "revision":1,
+            "pools":[
+                {"pool":from,"node":"old","capacity_bytes":capacity,"unavailable_bytes":0,"protocols":["block"]},
+                {"pool":to,"node":"new","capacity_bytes":capacity,"unavailable_bytes":0,"protocols":["block"]}
+            ],
+            "units":[{"id":id, "bytes":capacity, "current":{"pool":from,"epoch":1}}],
+            "drain_nodes":["old"]
+        }).to_string())?;
+        fs::write(
+            &approval,
+            serde_json::json!({
+                "revision":1,
+                "moves":[{"id":id,"source_config":"source.toml","target_config":"target.toml"}]
+            })
+            .to_string(),
+        )?;
+        let outcome: serde_json::Value = serde_json::from_slice(
+            &success(&["execute-cold-moves", string(&inventory), string(&approval)]).stdout,
+        )
+        .unwrap();
+        assert_eq!(outcome["block_successor_epoch"], 2);
+        assert_eq!(outcome["destination_pool"], to);
+    } else {
+        assert_eq!(success(&args).stdout, b"2\n");
+    }
+    assert_eq!(success(&args).stdout, b"2\n");
+    let target_pool = pool::Pool::open(&[target], limits)?;
+    let owner = NativeBlockShard::open(target_pool.raw_store(), shard, mode(&target_journal))?;
+    let owner_epoch = OwnerEpoch(2);
+    let attachment = Attachment {
+        generation: 2,
+        writer: [2; 16],
+    };
+    owner.attach(volume, owner_epoch, attachment)?;
+    let mut read = [0; SECTOR_BYTES];
+    owner.read(
+        Access {
+            owner_epoch,
+            attachment,
+            ..access
+        },
+        SECTOR_BYTES as u64,
+        &mut read,
+    )?;
+    assert_eq!(read, data);
+    Ok(())
+}
+
+#[test]
+fn placement_provisions_the_selected_block_owner() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("data.img");
+    let pool = pool::Pool::create_image(&image, 16 << 20, volume::Limits::default())?;
+    let id = format!("{:032x}", u128::from_be_bytes(pool.id()));
+    drop(pool);
+    let config = dir.path().join("block.toml");
+    fs::write(
+        &config,
+        format!("shard=4\ndevices=[{:?}]\n", string(&image)),
+    )?;
+    let inventory = dir.path().join("inventory.json");
+    let approval = dir.path().join("approval.json");
+    let volume = "01010101010101010101010101010101";
+    let unit = serde_json::json!({"protocol":"block","resource":volume,"shard":4});
+    fs::write(&inventory, serde_json::json!({
+        "revision":2,
+        "pools":[{"pool":id,"node":"new","capacity_bytes":1048576,"unavailable_bytes":0,"protocols":["block"]}],
+        "units":[{"id":unit,"bytes":1048576}]
+    }).to_string())?;
+    fs::write(
+        &approval,
+        serde_json::json!({
+            "revision":2,
+            "moves":[{"id":unit,"target_config":"block.toml"}]
+        })
+        .to_string(),
+    )?;
+    let apply = || success(&["execute-placement", string(&inventory), string(&approval)]);
+    let provisioned: serde_json::Value = serde_json::from_slice(&apply().stdout).unwrap();
+    assert_eq!(provisioned["destination_pool"], id);
+    assert_eq!(provisioned["block_successor_epoch"], 1);
+    success(&[
+        "block",
+        "attach",
+        string(&config),
+        volume,
+        "1",
+        "1",
+        "12121212121212121212121212121212",
+    ]);
+    apply();
+    Ok(())
+}
+
+#[test]
 fn explicit_images_offline_objects_and_drained_expansion() {
     let directory = tempfile::tempdir().unwrap();
     let image = directory.path().join("pool.img");

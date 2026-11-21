@@ -59,7 +59,7 @@ impl State {
         replays: &VecDeque<Replay>,
         config: &Config,
     ) -> Result<HandoffToken> {
-        if self.io_clients != [0; 4] {
+        if self.io_clients.iter().any(|client| *client != 0) {
             return Err(NfsError(DELAY));
         }
         self.next_expiry = None;
@@ -752,7 +752,7 @@ fn decode(
         confirmed,
         grace_until,
         next_expiry: None,
-        io_clients: [0; 4],
+        io_clients: [0; super::WRITE_PIN_SLOTS],
         #[cfg(test)]
         expiry_scans: 0,
         next_client,

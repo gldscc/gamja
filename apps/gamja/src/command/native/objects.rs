@@ -7,6 +7,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
         [command, configuration, dataset, key, source] if command == "put" => {
             let settings = native::Settings::read(Path::new(configuration))?;
             let pool = pool::Pool::open(&settings.member_devices()?, settings.limits()?)?;
+            native::reject_offline_object_mutation(&pool)?;
             let object = pool
                 .user_objects_with_threshold(settings.storage.small_object_threshold_bytes)?
                 .put_object(
@@ -56,14 +57,18 @@ pub fn run(args: &[OsString]) -> Result<()> {
             }
         }
         [command, configuration, dataset, key] if command == "delete" => {
-            open(configuration)?.user_objects().delete_object(
+            let pool = open(configuration)?;
+            native::reject_offline_object_mutation(&pool)?;
+            pool.user_objects().delete_object(
                 DatasetId(number(dataset)?),
                 text(key)?,
                 ObjectCondition::Any,
             )?;
         }
         [command, configuration, dataset, source, target] if command == "rename" => {
-            open(configuration)?.user_objects().rename_object(
+            let pool = open(configuration)?;
+            native::reject_offline_object_mutation(&pool)?;
+            pool.user_objects().rename_object(
                 DatasetId(number(dataset)?),
                 text(source)?,
                 text(target)?,

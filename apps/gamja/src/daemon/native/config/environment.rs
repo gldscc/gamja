@@ -23,11 +23,46 @@ pub(super) fn kind(path: &[String]) -> Option<Kind> {
             "endpoints",
             "public_origin" | "console_origin" | "s3_origin" | "registry_origin",
         ] => String,
-        ["control_socket"] => String,
+        ["control_socket" | "expected_pool_id"] => String,
         ["max_blocking_workers" | "drain_timeout_seconds"] => Number,
         ["limits" | "storage" | "auth" | "s3" | "registry" | "nfs" | "health" | "console"] => {
             Object
         }
+        ["block" | "object_routing"] => Object,
+        ["block" | "nfs", "pool"] => Object,
+        ["block" | "nfs", "pool", "devices"] => Array,
+        ["block" | "nfs", "pool", "memory_bytes"] => Number,
+        [
+            "block",
+            "bind" | "token_file" | "writer" | "journal_directory",
+        ] => String,
+        ["block", "shard"] => Number,
+        [
+            "block",
+            "coalesce_writes"
+            | "sector_dsync"
+            | "projected_checkpoint"
+            | "background_checkpoint"
+            | "checkpoint_with_s3"
+            | "pipeline_journal"
+            | "share_ready_execution",
+        ] => Bool,
+        ["object_routing", "epoch"] => Number,
+        ["object_routing", "datasets" | "pools"] => Array,
+        ["object_routing", "owner"] => Object,
+        [
+            "object_routing",
+            "owner",
+            "bind" | "token_file" | "transfer_public_key_file" | "start" | "end",
+        ] => String,
+        ["object_routing", "owner", "dataset" | "max_stream_bytes"] => Number,
+        ["object_routing", "owner", "tls"] => Object,
+        [
+            "object_routing",
+            "owner",
+            "tls",
+            "certificate_file" | "key_file" | "ca_file",
+        ] => String,
         [
             "limits",
             "memory_bytes"
@@ -39,7 +74,21 @@ pub(super) fn kind(path: &[String]) -> Option<Kind> {
             | "max_result_bytes"
             | "max_transfer_bytes",
         ] => Number,
-        ["storage", "small_object_threshold_bytes"] => Number,
+        [
+            "storage",
+            "small_object_threshold_bytes"
+            | "journal_wait_ms"
+            | "background_commit_foreground_grants",
+        ] => Number,
+        [
+            "storage",
+            "journaled_puts"
+            | "inline_s3_reuse_descriptors"
+            | "inline_s3_late_join"
+            | "journaled_file_writes"
+            | "reuse_files_overwrite_payload"
+            | "coordinated_io",
+        ] => Bool,
         ["registry", "bind" | "public_origin" | "work_directory"] => String,
         ["registry", "allow_insecure_loopback"] => Bool,
         [
@@ -64,6 +113,7 @@ pub(super) fn kind(path: &[String]) -> Option<Kind> {
         ] => Number,
         ["s3", "bind" | "work_directory"] => String,
         ["s3", "buckets"] => Object,
+        ["s3", "staged_credits" | "remote_whole_reads"] => Bool,
         [
             "s3",
             "max_connections"
@@ -81,7 +131,10 @@ pub(super) fn kind(path: &[String]) -> Option<Kind> {
         ["nfs", "bind" | "public_host"] => String,
         ["nfs", "public_port"] => Number,
         ["nfs", "allowed_peers"] => Array,
-        ["nfs", "create" | "root_squash" | "read_only"] => Bool,
+        [
+            "nfs",
+            "create" | "root_squash" | "read_only" | "cross_inode_write_groups",
+        ] => Bool,
         [
             "nfs",
             "dataset" | "max_connections" | "lease_seconds" | "max_clients" | "max_states"

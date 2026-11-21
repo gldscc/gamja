@@ -1,6 +1,6 @@
 # M1 로컬 owner executor와 coarse read
 
-상태: **로컬 구현·기능/복구 검증 완료, 성능 회귀 gate 남음**. 기준 코드는 `08541f1`, 기준 이미지는 shared Manifest feature2의 `435b303…`, 후보는 `34a5c882…`다. 디스크 형식·기존 동시성/메모리 한도를 변경하지 않는다. M2 cluster map·원격 통신·합의·M4 NFS state 이전은 구현하지 않았다. [실측 보고서](../../deploy/verification/2026-11-17-m1.md)를 함께 본다.
+상태: **로컬 구현·기능/복구 검증 완료, 성능 회귀 gate 남음**. 기준 코드는 `08541f1`, 기준 이미지는 shared Manifest feature2의 `435b303…`, 후보는 `34a5c882…`다. 디스크 형식·기존 동시성/메모리 한도를 변경하지 않는다. M2 cluster map·원격 통신·합의·M4 NFS state 이전은 구현하지 않았다. [실측 보고서](../../dev/verification/2026-11-17-m1.md)를 함께 본다.
 
 ## 책임과 실제 호출
 

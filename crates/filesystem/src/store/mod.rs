@@ -5,9 +5,10 @@ use kv::{Database, Durability, backends::FileBackend};
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
+    ops::{Deref, DerefMut},
     path::Path,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, RwLock, RwLockReadGuard,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -18,7 +19,7 @@ pub struct FileSystem<M, B> {
     pub(crate) blob: Arc<B>,
     pub(crate) dataset: DatasetId,
     export_identity: [u8; 16],
-    pub(crate) locks: [Mutex<()>; 64],
+    pub(crate) locks: [RwLock<()>; 64],
     pub(crate) opened: Mutex<HashMap<u64, u32>>,
     pub(crate) namespace: Mutex<()>,
     pub(crate) recovery: RwLock<()>,
@@ -26,11 +27,69 @@ pub struct FileSystem<M, B> {
     pub(crate) stages_active: AtomicUsize,
     pub(crate) inode_limit: std::sync::atomic::AtomicU64,
     pub(crate) atomic_writer: Option<Arc<dyn crate::AtomicBlockWriter>>,
+    pub(crate) native_reads: Option<crate::object::NativeReads<B>>,
+    pub(crate) journal: Option<Arc<dyn crate::JournalAccess>>,
 }
 
-fn read_export_identity(database: &Database) -> Result<[u8; 16]> {
+pub(crate) struct FilesWrite<'a> {
+    tx: kv::WriteTransaction<'a>,
+    _admission: Option<RwLockReadGuard<'a, ()>>,
+}
+
+impl<'a> Deref for FilesWrite<'a> {
+    type Target = kv::WriteTransaction<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tx
+    }
+}
+
+impl DerefMut for FilesWrite<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.tx
+    }
+}
+
+impl FilesWrite<'_> {
+    pub(crate) fn commit(self) -> kv::Result<()> {
+        self.tx.commit()
+    }
+}
+
+impl<M, B> FileSystem<M, B> {
+    pub(crate) fn admit_cow(&self) -> Result<Option<RwLockReadGuard<'_, ()>>> {
+        self.journal
+            .as_ref()
+            .map(|journal| journal.admit_cow().map_err(Error::from))
+            .transpose()
+    }
+
+    pub(crate) fn begin_write(&self) -> Result<FilesWrite<'_>> {
+        let admission = self.admit_cow()?;
+        let tx = self.database.begin_write().map_err(backend)?;
+        Ok(FilesWrite {
+            tx,
+            _admission: admission,
+        })
+    }
+}
+
+/// Read an existing filesystem's export identity without opening its recovery paths.
+pub fn read_export_identity(database: &Database, dataset: DatasetId) -> Result<[u8; 16]> {
     let tx = database.begin_read().map_err(backend)?;
-    let table = tx.open_table(SYSTEM).map_err(backend)?;
+    let system = tx.open_table(SYSTEM).map_err(backend)?;
+    export_identity_in(&system, dataset)
+}
+
+pub(crate) fn export_identity_in(
+    table: &kv::ReadOnlyTable<&str, u64>,
+    dataset: DatasetId,
+) -> Result<[u8; 16]> {
+    if table.get("schema").map_err(backend)?.map(|v| v.value()) != Some(2)
+        || table.get("dataset").map_err(backend)?.map(|v| v.value()) != Some(dataset.0)
+    {
+        return Err(corrupt("unsupported filesystem schema or dataset"));
+    }
     let mut id = [0; 16];
     id[..8].copy_from_slice(
         &table
@@ -174,14 +233,14 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         }
         publish(&tx)?;
         tx.commit().map_err(uncertain)?;
-        let export_identity = read_export_identity(&database)?;
+        let export_identity = read_export_identity(&database, dataset)?;
         let fs = Self {
             database,
             allocator,
             blob,
             dataset,
             export_identity,
-            locks: std::array::from_fn(|_| Mutex::new(())),
+            locks: std::array::from_fn(|_| RwLock::new(())),
             opened: Mutex::new(HashMap::new()),
             namespace: Mutex::new(()),
             recovery: RwLock::new(()),
@@ -189,6 +248,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             stages_active: AtomicUsize::new(0),
             inode_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
             atomic_writer: None,
+            native_reads: None,
+            journal: None,
         };
         fs.ensure_properties()?;
         fs.ensure_trees()?;
@@ -219,14 +280,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         allocator: Arc<M>,
         blob: Arc<B>,
     ) -> Result<Self> {
-        {
+        let export_identity = {
             let tx = database.begin_read().map_err(backend)?;
-            let system = tx.open_table(SYSTEM).map_err(backend)?;
-            if system.get("schema").map_err(backend)?.map(|v| v.value()) != Some(2)
-                || system.get("dataset").map_err(backend)?.map(|v| v.value()) != Some(dataset.0)
-            {
-                return Err(corrupt("unsupported filesystem schema or dataset"));
-            }
+            let id = export_identity_in(&tx.open_table(SYSTEM).map_err(backend)?, dataset)?;
             tx.open_table(NODES).map_err(backend)?;
             tx.open_table(ENTRIES).map_err(backend)?;
             tx.open_table(COOKIES).map_err(backend)?;
@@ -236,15 +292,15 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             tx.open_table(OBJECT_META).map_err(backend)?;
             tx.open_table(PREPARING).map_err(backend)?;
             tx.open_table(TRUNCATES).map_err(backend)?;
-        }
-        let export_identity = read_export_identity(&database)?;
+            id
+        };
         let fs = Self {
             database,
             allocator,
             blob,
             dataset,
             export_identity,
-            locks: std::array::from_fn(|_| Mutex::new(())),
+            locks: std::array::from_fn(|_| RwLock::new(())),
             opened: Mutex::new(HashMap::new()),
             namespace: Mutex::new(()),
             recovery: RwLock::new(()),
@@ -252,6 +308,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             stages_active: AtomicUsize::new(0),
             inode_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
             atomic_writer: None,
+            native_reads: None,
+            journal: None,
         };
         fs.ensure_properties()?;
         fs.ensure_trees()?;
@@ -293,6 +351,10 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
     pub(crate) fn node(&self, inode: u64) -> Result<Node> {
         let tx = self.database.begin_read().map_err(backend)?;
+        self.node_at(&tx, inode)
+    }
+
+    pub(crate) fn node_at(&self, tx: &kv::ReadTransaction, inode: u64) -> Result<Node> {
         if tx
             .open_table(STAGES)
             .map_err(backend)?
@@ -313,7 +375,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if node.attrs.inode != inode {
             return Err(corrupt("inode identity mismatch"));
         }
-        if self.hidden_tree_node(&tx, &node)? {
+        if self.hidden_tree_node(tx, &node)? {
             return Err(Error::Stale);
         }
         Ok(node)
@@ -322,7 +384,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         self.dataset
     }
     pub fn getattr(&self, inode: u64) -> Result<Attributes> {
-        Ok(self.node(inode)?.attrs)
+        let (tx, pending) = self.capture_file_read()?;
+        let (node, _) = self.projected_node_at(&tx, inode, pending)?;
+        Ok(node.attrs)
     }
     pub fn parent(&self, inode: u64) -> Result<u64> {
         let node = self.node(inode)?;
@@ -348,7 +412,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         };
         self.blob
             .apply_decision(&OperationDecision::Committed(object))?;
-        let mut tx = self.database.begin_write().map_err(backend)?;
+        let mut tx = self.begin_write()?;
         tx.set_durability(Durability::Immediate).map_err(backend)?;
         tx.open_table(DECISIONS)
             .map_err(backend)?
@@ -359,6 +423,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 
     pub fn reconcile(&self) -> Result<usize> {
         let _recovery = self.recovery.try_write().map_err(|_| Error::Resource)?;
+        let _admission = self.admit_cow()?;
         self.recover_intents()?;
         self.recover_truncates()?;
         self.recover_stages()?;

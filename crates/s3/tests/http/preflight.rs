@@ -391,3 +391,95 @@ async fn transient_flush_preserves_native_put_part_and_copy_after_raw_reopen() {
     }
     server.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leased_put_publishes_only_after_checksums_and_can_fall_back_before_reading() {
+    check_leased_put(false).await;
+    check_leased_put(true).await;
+}
+
+async fn check_leased_put(native: bool) {
+    struct Lease(Arc<AtomicU64>, u64);
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.0.fetch_sub(self.1, Ordering::Relaxed);
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let used = Arc::new(AtomicU64::new(0));
+    let mut config = Config::new(directory.path().to_owned());
+    config.buckets.insert("test-bucket".into(), DatasetId(1));
+    config.credentials.push(Credential {
+        access_key: ACCESS.into(),
+        secret_key: SECRET.into(),
+        buckets: vec!["test-bucket".into()],
+        read: true,
+        write: true,
+    });
+    let reserve = Arc::new({
+        let used = used.clone();
+        move |bytes| {
+            if bytes == b"fallback".len() {
+                return Err(Error::ResourceExhausted(
+                    "test byte credits exhausted".into(),
+                ));
+            }
+            let bytes = bytes as u64;
+            used.fetch_add(bytes, Ordering::Relaxed);
+            Ok(Box::new(Lease(used.clone(), bytes)) as Box<dyn std::any::Any + Send>)
+        }
+    });
+    if native {
+        config.put_memory_reserve = Some(reserve);
+    } else {
+        config.memory_reserve = Some(Arc::new(move |bytes| Ok(reserve(bytes)? as Box<dyn Send>)));
+    }
+    let server = Running::serve_config(store.clone(), config).await;
+    let bytes = vec![81; contracts::MAX_BUFFERED_PUT_BYTES];
+    let path = "/test-bucket/buffered";
+    let bad = request(
+        server.address,
+        "PUT",
+        path,
+        bytes.clone(),
+        &[("content-md5", "AAAAAAAAAAAAAAAAAAAAAA==")],
+        Some(SECRET),
+    )
+    .await;
+    assert_eq!(bad.status, 400, "{}", bad.text());
+    assert_eq!(used.load(Ordering::Relaxed), 0);
+    assert_eq!(store.buffered_puts.load(Ordering::Relaxed), 0);
+    assert!(store.objects.lock().unwrap().is_empty());
+
+    let good = request(
+        server.address,
+        "PUT",
+        path,
+        bytes.clone(),
+        &[],
+        Some(SECRET),
+    )
+    .await;
+    assert_eq!(good.status, 200, "{}", good.text());
+    assert_eq!(store.buffered_puts.load(Ordering::Relaxed), 1);
+    assert_eq!(used.load(Ordering::Relaxed), 0);
+    let read = request(server.address, "GET", path, vec![], &[], Some(SECRET)).await;
+    assert_eq!(read.status, 200);
+    assert_eq!(Sha256::digest(&read.body), Sha256::digest(&bytes));
+
+    let fallback = request(
+        server.address,
+        "PUT",
+        path,
+        b"fallback".to_vec(),
+        &[],
+        Some(SECRET),
+    )
+    .await;
+    assert_eq!(fallback.status, 200, "{}", fallback.text());
+    assert_eq!(store.buffered_puts.load(Ordering::Relaxed), 1);
+    assert_no_spools(directory.path());
+    server.stop().await;
+}

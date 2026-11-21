@@ -8,7 +8,7 @@ import { volumes, deviceDetails } from '../ui/app/views/volumes.mjs';
 import { activity } from '../ui/app/views/activity.mjs';
 import { access } from '../ui/app/views/access.mjs';
 import { routeName, stateView } from '../ui/app/views/states.mjs';
-import { management, operationFields, analysis } from '../ui/app/views/management.mjs';
+import { management, operationFields, analysis, inventory, operations } from '../ui/app/views/management.mjs';
 const snapshot = JSON.parse(
   await readFile(new URL('../examples/fixtures/overview.json', import.meta.url), 'utf8'),
 );
@@ -20,6 +20,70 @@ test('missing measurements remain distinct from measured zero', () => {
   assert.equal(bytes(1000000, true).unit, 'MB');
   assert.equal(percent(10, 0), 0);
   assert.equal(percent(120, 100), 100);
+});
+test('quick open searches across names and groups with a bounded result list', async () => {
+  const { matchingCommands } = await import('../ui/app/controls/quick-open.mjs');
+  const commands = [
+    { label: 'Archive', group: 'Bucket' },
+    { label: 'Archive', group: 'File share' },
+    ...Array.from({ length: 20 }, (_, i) => ({ label: `Bucket ${i}`, group: 'Bucket' })),
+  ];
+  assert.deepEqual(matchingCommands(commands, ' SHARE archive '), [commands[1]]);
+  assert.deepEqual(matchingCommands(commands, 'missing'), []);
+  assert.equal(matchingCommands(commands, '').length, 12);
+});
+test('ancestor links preserve S3 prefix delimiters and escaped file paths', async () => {
+  const { breadcrumbs } = await import('../ui/app/user/views.mjs');
+  const { fileBreadcrumbs } = await import('../ui/app/user/files/views.mjs');
+  const html = breadcrumbs('archive', 'photos//raw/<new>/');
+  assert(html.includes('?prefix=photos%2F%2Fraw%2F'));
+  assert(html.includes('aria-current="page">&lt;new&gt;'));
+  const files = fileBreadcrumbs({ id: 'work', name: 'Shared work' }, 'Team docs/2026/November');
+  assert(files.includes('#/files/work?path=Team%20docs%2F2026'));
+  assert(files.includes('aria-current="page">November'));
+});
+test('operation search and status filter apply before pagination', () => {
+  const data = structuredClone(snapshot);
+  data.jobs = [
+    { id: 1, name: 'Drain', state: 'complete', detail: 'Device 2', progress: null },
+    { id: 2, name: 'Replace', state: 'failed', detail: 'Device 2', progress: null },
+    { id: 3, name: 'Restart', state: 'failed', detail: 'Device 3', progress: null },
+  ];
+  const result = activity(data, { operationPage: 7, operationQuery: 'DEVICE 2', operationState: 'failed' });
+  assert(result.includes('#2 · Replace'));
+  assert(!result.includes('#1 · Drain'));
+  assert(!result.includes('#3 · Restart'));
+  assert(activity(data, { operationState: 'running' }).includes('No matching operations'));
+});
+test('the guide exposes only scoped protocol commands and has a labeled dialog', async () => {
+  const { guideResources } = await import('../ui/app/user/guide.mjs');
+  const { s3ConnectCommand } = await import('../ui/app/user/views.mjs');
+  const { nfsMountCommand, webdavAddress, webdavConnectCommand } = await import('../ui/app/user/files/views.mjs');
+  const { registryConnectCommands } = await import('../ui/app/user/registry/views.mjs');
+  const html = await readFile(new URL('../ui/index.html', import.meta.url), 'utf8');
+  const header = html.match(/<header class="user-header">[\s\S]*?<\/header>/)?.[0];
+  assert.match(header, /id="user-guide-open"[^>]*aria-haspopup="dialog"[^>]*aria-controls="user-guide"/);
+  const guide = html.match(/<dialog id="user-guide"[\s\S]*?<\/dialog>/)?.[0];
+  assert.match(guide, /aria-labelledby="user-guide-title"/);
+  assert.match(guide, /<form method="dialog">/);
+  assert.match(guide, /id="user-guide-status" role="status"/);
+  const share = { id: 'team & docs', host: '2001:db8::20', port: 32049, export_path: '/team', read_only: true };
+  const files = { shares: [share], webdav_endpoint: 'https://files.example.com/dav/', webdav_shares: [] };
+  const catalog = { buckets: ['team-backup'], endpoint: 'https://s3.example.com' };
+  const denied = guideResources(catalog, files, { configured: true, items: [], can_connect: false });
+  assert.equal(denied.s3[0].id, 'team-backup');
+  assert.deepEqual(denied.nfs, [share]);
+  assert.deepEqual(denied.webdav, []);
+  assert.equal(denied.registry, false);
+  files.webdav_shares = [share.id];
+  assert.deepEqual(guideResources(catalog, files, null).webdav, [share]);
+  assert.match(s3ConnectCommand(catalog.endpoint, 'team-backup'), /'https:\/\/s3.example.com' s3 ls 's3:\/\/team-backup\/'/);
+  assert.match(nfsMountCommand(share), /port=32049,ro '\[2001:db8::20\]:\/team'/);
+  assert.match(webdavConnectCommand(webdavAddress(share, files.webdav_endpoint)), /--user oidc.*team%20%26%20docs\//);
+  const registry = { endpoint: 'https://registry.example.com:5443', can_pull: false, can_push: true, push_aliases: ['writer'] };
+  const commands = registryConnectCommands(registry, 'team/app');
+  assert.deepEqual(commands.map(({ title }) => title), ['Push']);
+  assert.match(commands[0].value, /docker login 'registry.example.com:5443' --username 'writer'/);
 });
 test('device values are escaped rather than injected into markup', () => {
   const s = structuredClone(snapshot);
@@ -116,6 +180,38 @@ test('management reflects capabilities and never injects configured paths', () =
   s.management.push('analyze');
   assert(analysis(s).includes('Run Analyze capacity'));
   assert(access(s, { authStatus: null }).includes('Unknown'));
+});
+
+test('discovery keeps unapproved and occupied devices out of operation targets', () => {
+  const s = structuredClone(snapshot);
+  s.candidates = ['/dev/foreign', '/dev/occupied', '/dev/approved', '/dev/pending'];
+  s.candidate_states = ['foreign_pool', 'nonblank', 'unverified_device', 'pending_transfer'];
+  s.unapproved_devices = ['/dev/<unapproved>'];
+  const html = inventory(s);
+  assert(html.includes('Belongs to another Pool'));
+  assert(html.includes('/dev/&lt;unapproved&gt;'));
+  assert.match(operationFields(s, 'join'), /<option value="2">\/dev\/approved<\/option>/);
+  assert.doesNotMatch(operationFields(s, 'join'), /foreign|occupied|pending|unapproved/);
+  assert.match(operationFields(s, 'replace'), /<option value="3">\/dev\/pending<\/option>/);
+});
+
+test('operations presents only allowed actions and escapes the placement report', () => {
+  const s = structuredClone(snapshot);
+  s.management = ['drain', 'plan_placement'];
+  const rendered = operations(s, {
+    placement: { changes: [
+      { id: { protocol: 's3', resource: '<unsafe>', shard: 2 }, bytes: 4096,
+        source: null, target: { pool: 'destination' }, target_node: 'node-b' },
+    ] },
+  });
+  assert(rendered.includes('data-manage="drain"'));
+  assert(!rendered.includes('data-manage="join"'));
+  assert(rendered.includes('data-copy-pool="helm"'));
+  assert(rendered.includes('data-download-placement'));
+  assert(rendered.includes('&lt;unsafe&gt;'));
+  assert(!rendered.includes('<unsafe>'));
+  s.management = [];
+  assert(!operations(s).includes('placement-form'));
 });
 
 test('a short history never stretches to fill a six-hour axis', () => {
@@ -695,7 +791,7 @@ test('registry routing uses the registry API and paginates without S3 or NFS req
   }
 });
 
-test('canceling a replacement never turns the next ordinary upload into an overwrite', async () => {
+test('ordinary batch upload stays create-only, stops on conflict, and keeps replacement single-file', async () => {
   const { createFileActions } = await import('../ui/app/user/files/actions.mjs');
   const oldDoc = globalThis.document,
     oldXHR = globalThis.XMLHttpRequest;
@@ -745,6 +841,7 @@ test('canceling a replacement never turns the next ordinary upload into an overw
     }
     send() {
       sent.push({ url: this.url, headers: this.headers });
+      if (this.url.includes('path=docs%2Fexists')) this.status = 409;
       this.onload();
     }
     abort() {
@@ -792,6 +889,17 @@ test('canceling a replacement never turns the next ordinary upload into an overw
     await elements.get('file-input').listeners.change();
     assert.equal(sent[1].headers['If-Match'], '"old-version"');
     assert(sent[1].url.includes('path=docs%2Foriginal'));
+    assert.equal(elements.get('file-input').multiple, false);
+    actions.stop();
+    elements.get('user-upload').listeners.click();
+    assert.equal(elements.get('file-input').multiple, true);
+    elements.get('file-input').files = ['first', 'exists', 'untouched'].map((name) => ({ name, size: 3 }));
+    await elements.get('file-input').listeners.change();
+    assert.equal(sent.length, 4);
+    assert(sent[2].url.includes('path=docs%2Ffirst'));
+    assert(sent[3].url.includes('path=docs%2Fexists'));
+    assert(sent.slice(2).every(({ headers }) => !('If-Match' in headers)));
+    assert.match(elements.get('file-error').textContent, /1 of 3 uploads confirmed\. exists:/);
   } finally {
     actions?.stop(true);
     globalThis.document = oldDoc;

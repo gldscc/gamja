@@ -9,10 +9,18 @@ mod membership;
 pub(super) mod uploads;
 mod user;
 pub(super) fn recover_members(settings: &super::config::Settings) -> Result<()> {
-    membership::recover(settings.devices(), &settings.console.join_candidates)
+    membership::recover_with_identity(
+        settings.devices(),
+        &settings.console.join_candidates,
+        settings.expected_group()?,
+    )
 }
 pub(super) fn members(settings: &super::config::Settings) -> Result<Vec<std::path::PathBuf>> {
-    let selected = membership::resolve(settings.devices(), &settings.console.join_candidates)?;
+    let selected = membership::resolve_with_identity(
+        settings.devices(),
+        &settings.console.join_candidates,
+        settings.expected_group()?,
+    )?;
     if let Some(record) = super::operation::read(&settings.control_socket)
         .ok()
         .flatten()
@@ -24,6 +32,42 @@ pub(super) fn members(settings: &super::config::Settings) -> Result<Vec<std::pat
     }
     Ok(selected)
 }
+pub(super) fn inspect_members(settings: &super::Settings) -> Result<String> {
+    let expected = settings.expected_group()?;
+    let selection = membership::resolve_with_identity(
+        settings.devices(),
+        &settings.console.join_candidates,
+        expected,
+    );
+    let selected = selection.as_ref().ok();
+    let group =
+        expected.or_else(|| selected.and_then(|paths| membership::identity(&paths[0]).ok()));
+    let mut paths = settings.devices().to_vec();
+    for candidate in &settings.console.join_candidates {
+        if !paths.contains(candidate) {
+            paths.push(candidate.clone());
+        }
+    }
+    let candidates: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            let state = if selected.is_some_and(|members| members.contains(path)) {
+                dashboard::model::CandidateState::MatchingMember
+            } else {
+                membership::inventory::classify(path, group, |_, _| false)
+            };
+            serde_json::json!({"path": path.to_string_lossy(), "state": state})
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "pool_id": group.map(|id| super::control::hex(&id)),
+        "resolved_members": selected,
+        "selection_error": selection.as_ref().err().map(|error| error.to_string()),
+        "candidates": candidates,
+        "unapproved_devices": membership::inventory::discover(paths.iter().map(std::path::PathBuf::as_path)),
+    }))
+    .map_err(|error| ::model::Error::Backend(Box::new(error)))
+}
 use model::Result;
 use std::{
     net::SocketAddr,
@@ -33,9 +77,8 @@ use std::{
 pub struct Observer(Weak<NativeProvider>);
 pub async fn attach(
     config: &mut auth::Config,
-    store: Arc<volume::Store>,
+    pool: &Arc<pool::Pool>,
     settings: &super::config::Console,
-    blob: std::sync::Weak<pool::blob::NativeBlob>,
     commands: tokio::sync::mpsc::Sender<super::control::Command>,
     handoff: bool,
     socket: std::path::PathBuf,
@@ -43,12 +86,14 @@ pub async fn attach(
     if !settings.enabled {
         return Ok(Observer(Weak::new()));
     }
+    let store = pool.raw_store();
     config.console_group = Some(super::control::hex(&store.id()));
     let weak_store = Arc::downgrade(&store);
     let provider = Arc::new(NativeProvider::new(store, Vec::new())?);
     provider.set_manager(Arc::new(management::Native {
         store: weak_store,
-        blob,
+        blob: Arc::downgrade(&pool.blob()),
+        pool: Arc::downgrade(pool),
         commands,
         candidates: settings.join_candidates.clone(),
         handoff,

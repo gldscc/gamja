@@ -1,4 +1,5 @@
 mod backend;
+mod block_rpc;
 mod command;
 mod daemon;
 mod maintenance;

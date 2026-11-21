@@ -4,6 +4,7 @@ use serde::Serialize;
 #[derive(Default, Serialize)]
 pub struct Grants {
     pub any_access: bool,
+    pub any_pull: bool,
     pub any_push: bool,
     pub catalog: bool,
     pub pull: bool,

@@ -6,6 +6,8 @@ use model::{Error, ObjectPage, Result};
 
 use crate::{FileObjects, map_error};
 
+mod native;
+
 struct Frame {
     inode: u64,
     cookie: u64,
@@ -29,8 +31,12 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
         {
             return Err(Error::InvalidArgument("invalid shared object list bounds"));
         }
+        if let Some(page) = self.list_native(prefix, after, limit)? {
+            return Ok(page);
+        }
         // Baseline: stream the tree and keep only the smallest requested candidates.
         // A plain directory DFS is not key-sorted: `a-` must precede directory `a/x`.
+        let candidate_limit = limit + 1;
         let mut candidates: BTreeSet<String> = BTreeSet::new();
         let mut path = String::new();
         let mut stack = vec![Frame {
@@ -69,8 +75,11 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
                 Err(error) => return Err(map_error(error)),
             };
             if attributes.kind == Kind::Directory {
-                let directory_prefix = format!("{path}/");
-                if prefix.starts_with(&directory_prefix) || directory_prefix.starts_with(prefix) {
+                if path.starts_with(prefix)
+                    || prefix
+                        .strip_prefix(path.as_str())
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+                {
                     stack.push(Frame {
                         inode: entry.inode,
                         cookie: 0,
@@ -80,9 +89,13 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
             } else if attributes.kind == Kind::File
                 && path.starts_with(prefix)
                 && after.is_none_or(|after| path.as_str() > after)
+                && (candidates.len() < candidate_limit
+                    || candidates
+                        .last()
+                        .is_some_and(|last| path.as_str() < last.as_str()))
             {
                 candidates.insert(path.clone());
-                if candidates.len() > limit + 1 {
+                if candidates.len() > candidate_limit {
                     candidates.pop_last();
                 }
             }

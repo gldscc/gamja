@@ -1,0 +1,12 @@
+--- a/crates/transport/src/server/work/whole.rs
++++ b/crates/transport/src/server/work/whole.rs
+@@ -103,8 +103,7 @@
+         let terminal = match ready!(self.receiver.poll_recv(cx)) {
+             Some(Ok(bytes)) => {
+                 let header = wire::stream::data_header(bytes.len());
+-                self.stream_prefix = Some(bytes);
+-                return Poll::Ready(Some(Bytes::copy_from_slice(&header).into()));
++                return Poll::Ready(Some(ResponseChunk::with_header(header, bytes)));
+             }
+             Some(Err(error)) => Err(source_error(error)),
+             None => Ok(()),

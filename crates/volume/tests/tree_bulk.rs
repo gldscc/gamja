@@ -86,3 +86,41 @@ fn duplicate_or_unsorted_bulk_input_is_rejected_without_publishing_a_root() -> R
     ));
     Ok(())
 }
+
+#[test]
+fn sorted_inline_lookups_share_pages_and_preserve_hits_misses_and_duplicates() -> Result<()> {
+    let mut pages = Pages::default();
+    let tree = Tree::bulk_load(
+        &mut pages,
+        (0u32..4096).map(|n| Ok(((n * 2).to_be_bytes().to_vec(), vec![n as u8; 128]))),
+    )?;
+    let mut queries = Vec::new();
+    for n in [0u32, 120, 500, 996, 2048, 2254, 3099, 5558, 8190, 9000] {
+        for delta in [0, 0, 1, 2] {
+            queries.push((n + delta).to_be_bytes());
+        }
+    }
+    let keys: Vec<_> = queries.iter().map(|key| key.as_slice()).collect();
+    pages.reads.set(0);
+    let expected = keys
+        .iter()
+        .map(|key| tree.get(&pages, key))
+        .collect::<Result<Vec<_>>>()?;
+    let scalar_reads = pages.reads.get();
+    pages.reads.set(0);
+    let mut actual = Vec::new();
+    tree.visit_inline_sorted(&pages, &keys, |index, value| {
+        assert_eq!(index, actual.len());
+        actual.push(value.map(<[u8]>::to_vec));
+        Ok(())
+    })?;
+    assert_eq!(actual, expected);
+    let batch_reads = pages.reads.get();
+    println!("inline lookup page reads: scalar={scalar_reads} batch={batch_reads}");
+    assert!(2 * batch_reads < scalar_reads);
+    assert!(matches!(
+        tree.visit_inline_sorted(&pages, &[b"b", b"a"], |_, _| Ok(())),
+        Err(Error::InvalidArgument(_))
+    ));
+    Ok(())
+}

@@ -3,6 +3,7 @@ use bytes::Bytes;
 use std::{
     io::{self, Read},
     sync::Arc,
+    task::{Context, Poll, ready},
 };
 
 pub struct Receiver {
@@ -54,11 +55,14 @@ impl Receiver {
         }
     }
     pub async fn recv(&mut self) -> Option<io::Result<Bytes>> {
+        std::future::poll_fn(|cx| self.poll_recv(cx)).await
+    }
+    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
         if self.terminal {
-            return None;
+            return Poll::Ready(None);
         }
-        let item = self.receiver.recv().await;
-        self.received(item)
+        let item = ready!(self.receiver.poll_recv(cx));
+        Poll::Ready(self.received(item))
     }
     pub fn blocking_recv(&mut self) -> Option<io::Result<Bytes>> {
         if self.terminal {

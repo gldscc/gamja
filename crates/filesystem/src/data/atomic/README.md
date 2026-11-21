@@ -65,3 +65,25 @@ prepare+publish with authoritative permission checks. A None capability refusal
 may use the old sync path; Some(Err) never retries. This first integration remains
 synchronous in the connection worker: it does not add the proposed two-job
 receiver/prepare/commit pipeline or promise single-TCP throughput gains.
+
+## Groups across inodes
+
+`prepare_write_group` accepts full, nonoverlapping blocks from multiple inodes
+in one filesystem. It uses the existing two-to-four block bound and the same
+snapshot, encoding and receipt validation as the single-inode preparation.
+Publication locks distinct inode stripes in ascending order, checks each target's
+generation and permissions within the writer, and commits all mappings and inode
+attributes together. A group uses one COW root. On a standard single-member
+Pool the integration test counts six sync calls for two separate writes and
+three for the same two writes in a group. It also verifies that a refusal on
+the second inode publishes neither write and that a torn or uncertain commit
+reopens both old versions or both new versions.
+
+The native NFS dispatcher can use this path with
+`GAMJA_CONFIG__NFS__CROSS_INODE_WRITE_GROUPS=true`. It accepts only complete
+adjacent records already queued on one TCP stream, with the same principal
+and namespace owner. It retains the NFS state lock for a cross-inode group.
+An inode-specific rejection occurs before any member publishes. The rejected
+inode receives its own error and the other members receive `NFS4ERR_DELAY`.
+Publication errors are returned and replayed without an independent-write
+retry. Each successful reply describes the inode named by that RPC.

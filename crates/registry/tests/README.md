@@ -23,7 +23,7 @@ client-compatibility features (for example legacy digest headers and ranges), no
 universal MUSTs. The implementation's4096-descriptor cap is an operating bound,
 not an OCI numeric requirement.
 
-The separate [real-client helpers](../../../deploy/registry/tests/README.md) produce
+The separate [real-client helpers](../../../dev/registry/tests/README.md) produce
 a deterministic tiny OCI/Docker image and exercise verified HTTPS plus optional
-Docker pull/load/push. [Pinned official-suite instructions](../../../deploy/registry/tests/official-conformance.md)
+Docker pull/load/push. [Pinned official-suite instructions](../../../dev/registry/tests/official-conformance.md)
 identify the exact upstream source and its TLS-verification limitation.

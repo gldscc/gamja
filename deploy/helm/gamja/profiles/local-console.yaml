@@ -1,0 +1,14 @@
+# Local admin access through kubectl port-forward to the owner Pod.
+auth:
+  loopbackOnly: true
+  publicOrigin: http://127.0.0.1:9400
+  trustedProxyIPs: []
+  trustedProxyCIDRs: []
+  oidc:
+    enabled: false
+  bootstrapAdminPasswordEnv: GAMJA_ADMIN_BOOTSTRAP_PASSWORD
+secrets:
+  environment:
+    - name: GAMJA_ADMIN_BOOTSTRAP_PASSWORD
+      secretName: gamja-console-admin
+      key: password

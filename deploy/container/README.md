@@ -44,8 +44,3 @@ The [Compose example](../compose/README.md) provides explicit initialization,
 HTTPS termination, file-backed secrets, named-volume permissions and offline GC.
 The image alone does not terminate TLS. Linux raw block permissions and device
 attachment belong to the deployment; this local example never formats `/dev`.
-
-The source-built Linux/arm64 image was actually built and run in the dedicated
-`colima-gamja` Docker context on 2026-11-14. HTTPS S3, authentication, kernel NFSv4.0,
-in-flight drain and SIGTERM tests passed; see the [runtime report](../verification/2026-11-14-compose.md).
-Real raw devices, CSI and other architectures remain separate checks.

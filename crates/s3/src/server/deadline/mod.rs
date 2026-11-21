@@ -1,5 +1,6 @@
 //! Per-request watchdogs include body/backpressure and transport flush, never connection age.
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
+use model::io::trace::{Stage, Trace};
 use s3s::Body;
 use std::{
     collections::VecDeque,
@@ -35,7 +36,15 @@ struct Pending {
 pub(super) struct Token {
     ended: AtomicBool,
     pub(super) at: Instant,
-    permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    permit: Mutex<Option<(tokio::sync::OwnedSemaphorePermit, Option<SlotTiming>)>>,
+    io: Mutex<Option<Arc<super::request::RequestIo>>>,
+    trace: Option<Arc<Trace>>,
+}
+pub(super) struct SlotTiming {
+    pub admitted: Instant,
+    pub queued: Duration,
+    pub handler: Duration,
+    pub status: u16,
 }
 pub(super) struct ConnectionGuard(Deadlines);
 impl Drop for ConnectionGuard {
@@ -52,7 +61,7 @@ impl Deadlines {
             timeout,
         }
     }
-    pub(super) fn begin(&self) -> Arc<Token> {
+    pub(super) fn begin(&self, trace: Option<Arc<Trace>>) -> Arc<Token> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         state.served = true;
@@ -63,6 +72,8 @@ impl Deadlines {
             ended: AtomicBool::new(false),
             at: if full { now } else { now + self.timeout },
             permit: Mutex::new(None),
+            io: Mutex::new(None),
+            trace,
         });
         if full {
             state.overflow = Some(now);
@@ -84,7 +95,7 @@ impl Deadlines {
             .is_some_and(|token| token.ended.load(Ordering::Acquire))
         {
             if let Some(token) = state.tokens.pop_front() {
-                token.release();
+                token.release(true);
             }
         }
         self.changed.send_replace(
@@ -136,7 +147,7 @@ impl Deadlines {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
         for token in state.tokens.drain(..) {
-            token.release();
+            token.release(false);
         }
         state.overflow = None;
         self.changed.send_replace(None);
@@ -154,8 +165,29 @@ impl Deadlines {
     }
 }
 impl Token {
-    fn release(&self) {
-        self.permit.lock().unwrap_or_else(|e| e.into_inner()).take();
+    pub(super) fn hold_io(&self, io: Arc<super::request::RequestIo>) {
+        *self.io.lock().unwrap_or_else(|e| e.into_inner()) = Some(io);
+    }
+
+    fn release(&self, flushed: bool) {
+        if flushed && let Some(trace) = &self.trace {
+            trace.mark(Stage::ReplySent);
+        }
+        self.io.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((permit, timing)) = self.permit.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            drop(permit);
+            if let Some(timing) = timing {
+                eprintln!(
+                    "s3_slot status={} flushed={} slot_us={} admission_us={} handler_us={}",
+                    timing.status,
+                    u8::from(flushed),
+                    timing.admitted.elapsed().as_micros(),
+                    timing.queued.as_micros(),
+                    timing.handler.as_micros(),
+                );
+            }
+        }
     }
 }
 pub(super) struct Io {
@@ -211,12 +243,27 @@ pub(super) struct ResponseBody {
     token: Arc<Token>,
 }
 impl ResponseBody {
+    pub(super) fn wrap(
+        response: http::Response<Body>,
+        token: Arc<Token>,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        timing: Option<SlotTiming>,
+    ) -> http::Response<Self> {
+        if let Some(trace) = &token.trace {
+            trace.set_status(u32::from(response.status().as_u16()));
+            trace.mark(Stage::ReplyReady);
+        }
+        response.map(|inner| Self::new(inner, token, permit, timing))
+    }
+
     pub(super) fn new(
         inner: Body,
         token: Arc<Token>,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        timing: Option<SlotTiming>,
     ) -> Self {
-        *token.permit.lock().unwrap_or_else(|e| e.into_inner()) = permit;
+        *token.permit.lock().unwrap_or_else(|e| e.into_inner()) =
+            permit.map(|permit| (permit, timing));
         Self {
             inner: Box::pin(inner),
             token,
@@ -262,14 +309,14 @@ mod tests {
     #[tokio::test]
     async fn pipelined_headers_never_replace_an_earlier_response_watchdog() {
         let deadlines = Deadlines::new(Duration::from_secs(1));
-        let first = deadlines.begin();
-        let second = deadlines.begin();
+        let first = deadlines.begin(None);
+        let second = deadlines.begin(None);
         assert_eq!(*deadlines.changed.borrow(), Some(first.at));
         first.ended.store(true, Ordering::Release);
         deadlines.flushed();
         assert_eq!(*deadlines.changed.borrow(), Some(second.at));
-        let _third = deadlines.begin();
-        let _excess = deadlines.begin();
+        let _third = deadlines.begin(None);
+        let _excess = deadlines.begin(None);
         assert_eq!(deadlines.state.lock().unwrap().tokens.len(), 2);
         tokio::time::timeout(Duration::from_millis(50), deadlines.expired())
             .await
@@ -281,22 +328,24 @@ mod tests {
         let deadlines = Deadlines::new(Duration::from_secs(1));
         let guard = deadlines.connection_guard();
         let slots = Arc::new(tokio::sync::Semaphore::new(1));
-        let token = deadlines.begin();
+        let token = deadlines.begin(None);
         let body = ResponseBody::new(
             Body::empty(),
             token,
             Some(slots.clone().acquire_owned().await.unwrap()),
+            None,
         );
         assert!(body.is_end_stream());
         drop(body);
         assert_eq!(slots.available_permits(), 0);
         deadlines.flushed();
         assert_eq!(slots.available_permits(), 1);
-        let token = deadlines.begin();
+        let token = deadlines.begin(None);
         let body = ResponseBody::new(
             Body::from("pending".to_owned()),
             token,
             Some(slots.clone().acquire_owned().await.unwrap()),
+            None,
         );
         drop(guard);
         assert_eq!(slots.available_permits(), 1);
@@ -312,7 +361,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let token = deadlines.begin();
+        let token = deadlines.begin(None);
         deadlines.flushed();
         assert!(
             tokio::time::timeout(Duration::from_millis(5), deadlines.retired())

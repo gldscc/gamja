@@ -2,8 +2,6 @@
 # Compose overrides listener/proxy settings through GAMJA_CONFIG__ nested fields.
 devices = ["/var/lib/gamja/data/pool.img"]
 control_socket = "/run/gamja/control/native.sock"
-max_blocking_workers = 4
-drain_timeout_seconds = 60
 
 [auth]
 bind = "127.0.0.1:9400"

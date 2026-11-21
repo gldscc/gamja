@@ -17,11 +17,17 @@ pub(super) fn roots(
         }
         let (dataset, handle) = native::decode_locator(row.key())?;
         let location = native::Locator::decode(dataset, handle, row.value())?;
-        let total = marks.add(
-            group,
-            &mark::segment_total(location.address),
-            u64::from(location.stored_bytes),
-        )?;
+        let key = mark::segment_total(location.address);
+        let total = if volume::journal::is_segment_address(location.address) {
+            if let Some(total) = marks.get(&key)? {
+                total
+            } else {
+                let size = source.journal_segment_bytes(location.address)?;
+                marks.add(group, &key, size)?
+            }
+        } else {
+            marks.add(group, &key, u64::from(location.stored_bytes))?
+        };
         if total > SEGMENT_BYTES - PAGE_BYTES as u64 {
             return Err(corrupt("indexed payload bytes exceed segment capacity"));
         }
@@ -42,6 +48,9 @@ pub(super) fn roots(
             stage.kind,
             native::StageKind::Pending | native::StageKind::Prepared
         ) {
+            if native::retired(source, dataset, id)?.is_some() {
+                return Err(corrupt("pending/prepared operation is retired"));
+            }
             mark_operation(source, marks, group, dataset, id, &stage, stats)?;
         }
     }
@@ -103,9 +112,6 @@ fn mark_operation(
     stage: &native::Stage,
     stats: &mut Stats,
 ) -> Result<()> {
-    if native::retired(source, dataset, id)?.is_some() {
-        return Err(corrupt("pending/prepared operation is retired"));
-    }
     if !marks.insert(group, &mark::operation(dataset, id), 1)? {
         return Ok(());
     }

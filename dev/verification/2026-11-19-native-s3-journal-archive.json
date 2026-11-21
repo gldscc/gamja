@@ -1,0 +1,734 @@
+{
+  "name": "2026-11-19-native-s3-journal-raw.tar.gz",
+  "sha256": "b5a2b8f326a9b75db0035c4b87b1f7c85105dbc4b2e39baa97c30aa354848422",
+  "members": {
+    "owner.sh": {
+      "bytes": 3645,
+      "sha256": "c8692db42fb729dbda9cacdc21dac35e498541fd1f37cd2fea61b34af5dcb736"
+    },
+    "credentials.py": {
+      "bytes": 3454,
+      "sha256": "3ef0529ed0c7e17c47be3c7b7e60151b72c4d89626172d00c5d8ad8f6515668c"
+    },
+    "gamja.env": {
+      "bytes": 1521,
+      "sha256": "7a77b4b9196a2c9d82e560f99c790b9ad9fc12c565c4a4bbe51e8bc3c88b2798"
+    },
+    "corpus.py": {
+      "bytes": 1156,
+      "sha256": "5ddcdaa822de399ccaf28fea8390e297fa461030e15801ee39334c8e01039d75"
+    },
+    "put.py": {
+      "bytes": 3590,
+      "sha256": "6ae343675f0cdb0cc0d3067ddde087f4ea1797e9b285c561024295be6c98093c"
+    },
+    "list.py": {
+      "bytes": 1325,
+      "sha256": "fa0543591acdf270369d6de32c8c64c0e15fbf72e3ca867577ff187f87f9ee86"
+    },
+    "matrix.py": {
+      "bytes": 6173,
+      "sha256": "34e4c3a3341827df18d20b9705cc790d4340294716ed275153b3b23e2591febb"
+    },
+    "observe.py": {
+      "bytes": 6359,
+      "sha256": "c737bdf9aa2a1c0c07e78568a2d2101258076fa33784fc7fc38cf2d4702dd593"
+    },
+    "run-journal.sh": {
+      "bytes": 721,
+      "sha256": "405b745a31111403064de5b8d6ebcee371f1ca93267acfcf441a6f8824f68023"
+    },
+    "summarize-journal.py": {
+      "bytes": 5212,
+      "sha256": "efd8aeca4b7690a73e69d191bded5da6bce06aeaace653388963fc3eb874000c"
+    },
+    "cleanup-journal.py": {
+      "bytes": 4356,
+      "sha256": "c0be9ffbf040073c8a6670cc57d9d16c5bddc1a4bcac577f99f4968f78569fb6"
+    },
+    "tests-journal-final.log": {
+      "bytes": 44829,
+      "sha256": "c46b766cbe3c8c76d4827cc2ab1c02104f63fc042bf9800c1a90fc14706abcd3"
+    },
+    "clippy-journal-final.log": {
+      "bytes": 134,
+      "sha256": "bce955a10a66eb470aef3213db5149be0a028b7345fe543fda51872b77af51b5"
+    },
+    "build-journal-verified.log": {
+      "bytes": 25373,
+      "sha256": "79335f633ef66bb91e624991dffe7b191a936e33c0d08d577e1c22ffc82e372a"
+    },
+    "image-id.txt": {
+      "bytes": 72,
+      "sha256": "f4a23c2c6c9e6f6329079f35f0cb3046ede0662ae9161087a091c4847a50e513"
+    },
+    "final-matrix.log": {
+      "bytes": 966,
+      "sha256": "403ff1adc52fbe69c6721ce8e48794bf3915e5bbc8cd41264aa051277b432a64"
+    },
+    "gamjadiag-log-crash/put.json": {
+      "bytes": 35001,
+      "sha256": "538b6cc711ec79c025fa45c34033bf2c844d9d1956820c99578c1ad97f554088"
+    },
+    "gamjadiag-log-crash/verify.json": {
+      "bytes": 34968,
+      "sha256": "ff2ebc1c0ff800e4c21cc0dbb2243c774d7f2dd89e301fdf5886e17363a5b45e"
+    },
+    "gamjadiag-log-crash/verify-after-gc.json": {
+      "bytes": 34950,
+      "sha256": "17b05baae3eb24319194f3b2466f6aa08395e24f339e6360b02a0937f6f57416"
+    },
+    "gamjadiag-log-crash/before-commit.json": {
+      "bytes": 1335,
+      "sha256": "dfded518b34e0f5b0f26b5387c7e3dca25f5e09f5965888356cc500338f80b76"
+    },
+    "gamjadiag-log-crash/before-disk.stdout": {
+      "bytes": 77,
+      "sha256": "dd093789a5764f0ba7004e5c09a04c6cf4cd077357385f522d13b174f061f8da"
+    },
+    "gamjadiag-log-crash/after-disk.stdout": {
+      "bytes": 80,
+      "sha256": "275eb84d3adeb224cc7c7f44b521ed985444bdf18b25f777cb02a7fac9057775"
+    },
+    "gamjadiag-log-crash/metrics.jsonl": {
+      "bytes": 262904,
+      "sha256": "a3cb2ffef7bd5a68b9c9bd0fb57465f4bff6e4f46123f97239df96a580b4d551"
+    },
+    "gamjadiag-log-crash/scope.json": {
+      "bytes": 195,
+      "sha256": "10ec0e3a00c51025b19571108d3decccc7c71804c1e6e9c41fcadead3301dbd0"
+    },
+    "gamjadiag-log-crash/window.json": {
+      "bytes": 71,
+      "sha256": "8043afaaa421baaaf2de143a2fd0236b88560b58fbebe0279455dca8a1fe50cd"
+    },
+    "gamjadiag-log-crash/stop.log": {
+      "bytes": 117,
+      "sha256": "fc07ea1522a885fe31ddd362d0b2366693233eaacbeda4053ac8d88091154fd4"
+    },
+    "gamjadiag-log-crash/crash.log": {
+      "bytes": 27,
+      "sha256": "f4de4a032e376943b2c73c6df1d1277e641488daa973527f4aff8421b5401113"
+    },
+    "gamjadiag-log-crash/stop-after-gc.log": {
+      "bytes": 117,
+      "sha256": "b4d969d40d7a1a246ee04643502325bf5fb73d2c3fa0f19b989f369dc6d1183e"
+    },
+    "gamjadiag-log-crash/gc.log": {
+      "bytes": 436,
+      "sha256": "bba97a58d1362243adff1e325588d44f168f72cfe7196b7dee9e6bc3ef5e55ef"
+    },
+    "gamjadiag-log-crash/prekill-profile.stdout": {
+      "bytes": 144440,
+      "sha256": "dbd22c657f0ab490d5c1f7a640abefcc079fa4d0429e1661bb7aae0ffdee11c2"
+    },
+    "gamjadiag-log-encoded/put.json": {
+      "bytes": 35375,
+      "sha256": "a8f617dbb7ebb8178d73e8debdbc73906b96e203651dce0ea30ae3c438e55c78"
+    },
+    "gamjadiag-log-encoded/verify.json": {
+      "bytes": 34962,
+      "sha256": "c9f13f34e0489185fcde97f924cf9c4570a0db8512d6aeddb5e1d7ae1ec7f4e2"
+    },
+    "gamjadiag-log-encoded/after-list.json": {
+      "bytes": 66,
+      "sha256": "ad9bee19940595c50439b1585874637e595b45e3f204d31cb24846ad84a8fec2"
+    },
+    "gamjadiag-log-encoded/after-commit.json": {
+      "bytes": 1396,
+      "sha256": "01029b25352bc9d659104929a229270b18b931af9151a9d6a7663897a42d369c"
+    },
+    "gamjadiag-log-encoded/before-commit.json": {
+      "bytes": 1345,
+      "sha256": "f5657197e7ff38a29de427caea16f20db772bc4f064288999652177822d77355"
+    },
+    "gamjadiag-log-encoded/before-disk.stdout": {
+      "bytes": 79,
+      "sha256": "59a9fe941c5d08e02ded14bf4aba9ea53c9bd3d6acf28b52e92bb4cbb6cbd7e2"
+    },
+    "gamjadiag-log-encoded/after-disk.stdout": {
+      "bytes": 82,
+      "sha256": "4b660d2e5e10a5ed8eafdc8e9eb0f2ea4d02dac87243a0e639f05460b226472c"
+    },
+    "gamjadiag-log-encoded/metrics.jsonl": {
+      "bytes": 369709,
+      "sha256": "13b3b4f0860069297c16feeae69de9a889f990e0f784fd6584b2e9ba0d72f872"
+    },
+    "gamjadiag-log-encoded/scope.json": {
+      "bytes": 199,
+      "sha256": "27d7cec271131ebb8613ccaaee08bd8ed0a2ffba1b59022ff46b5af297a5eca2"
+    },
+    "gamjadiag-log-encoded/window.json": {
+      "bytes": 71,
+      "sha256": "749f92f2eaf34b9edeb4c69aa8f61973de8da904cee0d4bce29978d194c3dc95"
+    },
+    "gamjadiag-log-encoded/stop.log": {
+      "bytes": 117,
+      "sha256": "8fad4c7781f1b726ecad220c32992c3402be6a23996170fb12beab48bc276083"
+    },
+    "gamjadiag-log-encoded/profile.stdout": {
+      "bytes": 144926,
+      "sha256": "99353ef2897d584c2e52bee24b49afef27c56b1e8013059f174162995704e3be"
+    },
+    "gamjadiag-log-initial/put.json": {
+      "bytes": 34977,
+      "sha256": "eba165b919b762cc3a4736182bda016fc2c7b2fe8714c7fa398551ade0213cc2"
+    },
+    "gamjadiag-log-initial/verify.json": {
+      "bytes": 34952,
+      "sha256": "2e2eecffeede6f97d9e4bab5459e1eb5642e984221f65db2e8ab36e5d6018ff7"
+    },
+    "gamjadiag-log-initial/after-commit.json": {
+      "bytes": 1379,
+      "sha256": "6abfc73553bd21866aa18cecb25b4df110ae0a6fbcca1dd5d5fd5d4993dee625"
+    },
+    "gamjadiag-log-initial/before-commit.json": {
+      "bytes": 1335,
+      "sha256": "90a2bd7b9c91296314b787dc78b4df41030a723b09faea17221ffe09d0b98fb6"
+    },
+    "gamjadiag-log-initial/before-disk.stdout": {
+      "bytes": 79,
+      "sha256": "4029cd73c59e9eef7efa8898e3f83bb356fb6105fdedbb23670bc14c49ac1178"
+    },
+    "gamjadiag-log-initial/after-disk.stdout": {
+      "bytes": 82,
+      "sha256": "c78aac1b34dd95fd636217a9fd25154c20ae65dcd6ae6ee06f10fdc24e45983f"
+    },
+    "gamjadiag-log-initial/metrics.jsonl": {
+      "bytes": 264940,
+      "sha256": "2f3ed6bcf81146b9efd2e6b037a22e7d4c06984314972f5676a7fa7d7703e2fe"
+    },
+    "gamjadiag-log-initial/scope.json": {
+      "bytes": 195,
+      "sha256": "3cd203d74d7d9d870e11bdeb4e24f57431a985797a8dbefbc16c2969589a7bf5"
+    },
+    "gamjadiag-log-initial/window.json": {
+      "bytes": 71,
+      "sha256": "e519fd6be4bb839d6e251be060dacdce3b715db9c2efd3fd685e74f3cc0ff1cf"
+    },
+    "gamjadiag-log-initial/stop.log": {
+      "bytes": 117,
+      "sha256": "fe692e8aed839cac3dfa386fd4a3ae66a038a8537cb996a2e152bbb79f548b8a"
+    },
+    "gamjadiag-log-initial/profile.stdout": {
+      "bytes": 134129,
+      "sha256": "8c7749fe92db20d360799b55492671e8b5b0bb16180b56807c88ff9bb285a41b"
+    },
+    "gamjadiag-random-crash/put.json": {
+      "bytes": 35069,
+      "sha256": "071b5f7b384340faab61a2c57ce918e4a10c204f08bf5c01da0f6ccea6178367"
+    },
+    "gamjadiag-random-crash/verify.json": {
+      "bytes": 34961,
+      "sha256": "27b7c9a8a8cca77045d9a1bcb5ea39ec63f6aeb42ec227a483ef671429aec194"
+    },
+    "gamjadiag-random-crash/verify-after-gc.json": {
+      "bytes": 34947,
+      "sha256": "c397c09dc3dc007f42a0ee00594b0bc68557b19867d96295e5424f2c763e859d"
+    },
+    "gamjadiag-random-crash/before-commit.json": {
+      "bytes": 1335,
+      "sha256": "9aa5fdf79b552b0611eb0db212fad144d7e1f7697eb923d524b86b46c4f3d920"
+    },
+    "gamjadiag-random-crash/before-disk.stdout": {
+      "bytes": 80,
+      "sha256": "a8e3685c746c40957debe72d829f99e7c55b38ebc592a2a50dbe02984d593476"
+    },
+    "gamjadiag-random-crash/after-disk.stdout": {
+      "bytes": 83,
+      "sha256": "7ecab38a484b4edb3226150824a26b8df4cccb333067879ed02abb72b2b25c8d"
+    },
+    "gamjadiag-random-crash/metrics.jsonl": {
+      "bytes": 277897,
+      "sha256": "847cd402e04271d2967a33f9d4e64b137e1368b6486c1df9a94f9823e888beab"
+    },
+    "gamjadiag-random-crash/scope.json": {
+      "bytes": 198,
+      "sha256": "9b882e3374224b0d9e9cc2737634a3232423ec61843492e3715ffec6713b7693"
+    },
+    "gamjadiag-random-crash/window.json": {
+      "bytes": 71,
+      "sha256": "c3a687d1099988c030f61f32ae620a3727c3ca9f51bc87ab669e2b50b6bc5cdd"
+    },
+    "gamjadiag-random-crash/stop.log": {
+      "bytes": 117,
+      "sha256": "5517e633467ea0bc1e91639531838ed523e1f87615ae17b31e664f6f4eba40dc"
+    },
+    "gamjadiag-random-crash/crash.log": {
+      "bytes": 27,
+      "sha256": "f4de4a032e376943b2c73c6df1d1277e641488daa973527f4aff8421b5401113"
+    },
+    "gamjadiag-random-crash/stop-after-gc.log": {
+      "bytes": 117,
+      "sha256": "5f217d539e4db004658a6c643b292e13965dd4432b456c72b06d6dde57739f94"
+    },
+    "gamjadiag-random-crash/gc.log": {
+      "bytes": 437,
+      "sha256": "6a175ce96e315b9655d50b1b5c55381548df79b9b052270a82523902dc7fa50f"
+    },
+    "gamjadiag-random-crash/prekill-profile.stdout": {
+      "bytes": 138801,
+      "sha256": "892473c50a04c750d048fba752ea3eccb1c9da3fdf9f8304c1957dc8cc3f76b4"
+    },
+    "gamjadiag-random-encoded/put.json": {
+      "bytes": 35442,
+      "sha256": "28d31358d06b738d73c53deafbadee9682aa4bda92c500d49eddfefd416ca0a8"
+    },
+    "gamjadiag-random-encoded/verify.json": {
+      "bytes": 34971,
+      "sha256": "30236e7afa890a1fc0b5c35e63e9482473094cfa3a35294e466e74f4291c93fb"
+    },
+    "gamjadiag-random-encoded/after-list.json": {
+      "bytes": 66,
+      "sha256": "ad9bee19940595c50439b1585874637e595b45e3f204d31cb24846ad84a8fec2"
+    },
+    "gamjadiag-random-encoded/after-commit.json": {
+      "bytes": 1403,
+      "sha256": "af839c997250b3e65f9e838226e7f472a895f82d4638ce94a9fbd78837f8ffca"
+    },
+    "gamjadiag-random-encoded/before-commit.json": {
+      "bytes": 1346,
+      "sha256": "02789e780a037f2e852b6c2a7805e0fb400671d9c3430a29416de0020ff299e8"
+    },
+    "gamjadiag-random-encoded/before-disk.stdout": {
+      "bytes": 82,
+      "sha256": "34e743d3ccb04541e0b9d14df3136c2c168a0f67b4c28234d98f118a357f7b2a"
+    },
+    "gamjadiag-random-encoded/after-disk.stdout": {
+      "bytes": 85,
+      "sha256": "9c88734be569db32c9788d540a9f005aa89268d3deabe455367890a7443b177b"
+    },
+    "gamjadiag-random-encoded/metrics.jsonl": {
+      "bytes": 616267,
+      "sha256": "3c79c099b908ad3f47d8aadb0fc1eee3bd8abf9414c3686c102b2771abe0ab4d"
+    },
+    "gamjadiag-random-encoded/scope.json": {
+      "bytes": 200,
+      "sha256": "8c5fc792fcb0c2bdc217a9f8d85769dd28722baf294d678553a7c8db2a8f42e6"
+    },
+    "gamjadiag-random-encoded/window.json": {
+      "bytes": 71,
+      "sha256": "f4e99a96d7acc58f9bbc85ebf4159fbf2b7cb7396c31905c58cab46688eb1e54"
+    },
+    "gamjadiag-random-encoded/stop.log": {
+      "bytes": 117,
+      "sha256": "4aa3cc5f896cbc7ec0ab1d413f0ceb4b7c8223974d577c15745de87eec49448a"
+    },
+    "gamjadiag-random-encoded/profile.stdout": {
+      "bytes": 138824,
+      "sha256": "9161837e43aa4b24585e662f24fd5b75db8396070f5e9c42e626731883325799"
+    },
+    "gamjadiag-random-initial/put.json": {
+      "bytes": 35332,
+      "sha256": "57a089ac0be023aa97f815ecd89f92eaf843a8b0e62311aceb5c49b3b46c94ad"
+    },
+    "gamjadiag-random-initial/verify.json": {
+      "bytes": 34965,
+      "sha256": "f53dae3bcc03ed0d4ec484273b0deb55db92022c9fc7a0bdf695f9e60b24282e"
+    },
+    "gamjadiag-random-initial/after-commit.json": {
+      "bytes": 1390,
+      "sha256": "3fdcf9e3f61d2aa01dee8a014d302c847dee03f89d24d91597a32501458a1041"
+    },
+    "gamjadiag-random-initial/before-commit.json": {
+      "bytes": 1344,
+      "sha256": "826449b24d900313102ca8beb99e81088129e775568e615c561b5174ef6d1754"
+    },
+    "gamjadiag-random-initial/before-disk.stdout": {
+      "bytes": 82,
+      "sha256": "49717d6d5b6e735fe0313ccbb2e74e64528f78ecc3f77be7721d27f72c6982d4"
+    },
+    "gamjadiag-random-initial/after-disk.stdout": {
+      "bytes": 85,
+      "sha256": "8c6d74e4c429f761104164eb0ea2875fcc9b6daa2a97ce42a0a9aaee8815ae6b"
+    },
+    "gamjadiag-random-initial/metrics.jsonl": {
+      "bytes": 332216,
+      "sha256": "4e57d40ea45eb3d4721f76da04d4537dc103b2edb72638cc484932182e50b0a6"
+    },
+    "gamjadiag-random-initial/scope.json": {
+      "bytes": 202,
+      "sha256": "296e243e1fad6b2da1ecff42f1cd7240c6b051b7a283e797241c8969b0d027ba"
+    },
+    "gamjadiag-random-initial/window.json": {
+      "bytes": 71,
+      "sha256": "215b6950900f007188e291dfdae0f7da414a424e252c1bb4248ad5dd44ad0ef0"
+    },
+    "gamjadiag-random-initial/stop.log": {
+      "bytes": 117,
+      "sha256": "52a669ebf4db5f577ec7e1a7c91daf878b1e9c4394580a39f6f8f68bb8391cc9"
+    },
+    "gamjadiag-random-initial/profile.stdout": {
+      "bytes": 135051,
+      "sha256": "fb818bac3e07fcde37822dd01e9eaa5df011cb0845266366719b5b15c0bdd1ed"
+    },
+    "gamjajournal-log/put.json": {
+      "bytes": 34982,
+      "sha256": "85a0221cd32894a1b39e4382afd12fe863f2f0495ed5478a9fb24fb8b55e10d1"
+    },
+    "gamjajournal-log/verify.json": {
+      "bytes": 34953,
+      "sha256": "ec320f2447741f91556f583bbf3ed1e728610462830252da2054f276478ffb3e"
+    },
+    "gamjajournal-log/after-list.json": {
+      "bytes": 66,
+      "sha256": "ad9bee19940595c50439b1585874637e595b45e3f204d31cb24846ad84a8fec2"
+    },
+    "gamjajournal-log/after-commit.json": {
+      "bytes": 1387,
+      "sha256": "611cd24dac8f010bfbd393cbd2f9686fb29cc7c8f3c8f85f48b09b1c132f302b"
+    },
+    "gamjajournal-log/before-commit.json": {
+      "bytes": 1331,
+      "sha256": "e0d5c3663dff54041d140143164bf4b3bbae2563924ea96fbb2c23e7287e1f89"
+    },
+    "gamjajournal-log/before-disk.stdout": {
+      "bytes": 74,
+      "sha256": "0cd2151d8c9b52cebf44a7d6376dbf48dddc2adb524e338e0e6cc8915330f033"
+    },
+    "gamjajournal-log/after-disk.stdout": {
+      "bytes": 77,
+      "sha256": "ec610743b644a13dd8130d9efea3533b60d51eb53c4dfe4338cad30a9ad3b41a"
+    },
+    "gamjajournal-log/metrics.jsonl": {
+      "bytes": 285465,
+      "sha256": "25be8068c32cf75d7a191edc08b5f9c994eac3141fcf5bfe5f46d6f1e9ccd0e6"
+    },
+    "gamjajournal-log/scope.json": {
+      "bytes": 198,
+      "sha256": "9fe67db46cf8c17bd202283744230bab5ca77188ed7ed16cbbb6edf462945ae2"
+    },
+    "gamjajournal-log/window.json": {
+      "bytes": 71,
+      "sha256": "06903c87bae1f52c082bb00e409e237dc4684990d8eb98ea703a413e3c6402bf"
+    },
+    "gamjajournal-log/stop.log": {
+      "bytes": 117,
+      "sha256": "7111a64fc0959812af5fa68ec3053ddc5bf994eab09fc6f56fbb9f64290c48e0"
+    },
+    "gamjajournal-log-second/put.json": {
+      "bytes": 34983,
+      "sha256": "89c8bcb14e197467e35be78fc2b6b7d3b403953619a54cf7fb70fcf7fe0fcbbd"
+    },
+    "gamjajournal-log-second/verify.json": {
+      "bytes": 34964,
+      "sha256": "e9efe56d4135ef06d7ab1818385a132242e2c21511ecd65beb706b2934209fb8"
+    },
+    "gamjajournal-log-second/verify-restart.json": {
+      "bytes": 34954,
+      "sha256": "f4464a5877e33d176a77295d9e47ceada68315ee8a9e21fc404aa0f34f11c71f"
+    },
+    "gamjajournal-log-second/after-list.json": {
+      "bytes": 66,
+      "sha256": "ad9bee19940595c50439b1585874637e595b45e3f204d31cb24846ad84a8fec2"
+    },
+    "gamjajournal-log-second/after-commit.json": {
+      "bytes": 1386,
+      "sha256": "bebd1ea4a406fd6ce6567b65f59e7d2024e2237326b879af95fcfe34466d5946"
+    },
+    "gamjajournal-log-second/before-commit.json": {
+      "bytes": 1334,
+      "sha256": "cbc47d884d18fe33525f3f1ec3d85ae677562457a5e4e07b0d4885e91b47f2c8"
+    },
+    "gamjajournal-log-second/before-disk.stdout": {
+      "bytes": 81,
+      "sha256": "dc81719020e4a0c55d4385e348b6e19c4139fdb3a7e38a1d731dc54957c611e1"
+    },
+    "gamjajournal-log-second/after-disk.stdout": {
+      "bytes": 84,
+      "sha256": "23ab22411c07a36d601e9c7174e1308211e5f70072df4ef7b5a532186013746c"
+    },
+    "gamjajournal-log-second/metrics.jsonl": {
+      "bytes": 285605,
+      "sha256": "831d851be391d09eebf1a7dc73e5b473a017eaf9721049307503106655490937"
+    },
+    "gamjajournal-log-second/scope.json": {
+      "bytes": 198,
+      "sha256": "ace68e6e06b232b4c6d910b6c1656527cadadee941287fc8bdb86fa672ca3bce"
+    },
+    "gamjajournal-log-second/window.json": {
+      "bytes": 71,
+      "sha256": "e0089178c9b9b0592c4e43ad9d93f07ca86286f1606d3968b3a1711f01c2547c"
+    },
+    "gamjajournal-log-second/stop.log": {
+      "bytes": 117,
+      "sha256": "c94b1b994aa167e21450746864c87dfce481e936f91124dac617d2562e47c625"
+    },
+    "gamjajournal-log-second/restart-stop.log": {
+      "bytes": 117,
+      "sha256": "bde1c51e0127f6c00c1549fff55d64d9b8fcaf6c869b90b7a1001cea98c49d4d"
+    },
+    "gamjajournal-random/put.json": {
+      "bytes": 35476,
+      "sha256": "195baee2a01716b8e99d34265c9a0160fb046b91adcdfd91daf71960b07367ae"
+    },
+    "gamjajournal-random/verify.json": {
+      "bytes": 34960,
+      "sha256": "a4235e9deb9c3b34a34b20dc3a0fffdc76bea22d953ef0e87758b833dc62e478"
+    },
+    "gamjajournal-random/after-list.json": {
+      "bytes": 66,
+      "sha256": "ad9bee19940595c50439b1585874637e595b45e3f204d31cb24846ad84a8fec2"
+    },
+    "gamjajournal-random/after-commit.json": {
+      "bytes": 1396,
+      "sha256": "ba4c4b6791a7d6168ee2f52994282ef3a4f3cc4e869945c0570f235a27cd7543"
+    },
+    "gamjajournal-random/before-commit.json": {
+      "bytes": 1348,
+      "sha256": "997aaddce0f6d9c8a79365201a19685b76c63f131845a57a1d4a8cd757692f02"
+    },
+    "gamjajournal-random/before-disk.stdout": {
+      "bytes": 77,
+      "sha256": "2feb5b0fd4bb2b958d562f86d1fbc732fda7c891ea70a45ead25efde60ef98a1"
+    },
+    "gamjajournal-random/after-disk.stdout": {
+      "bytes": 80,
+      "sha256": "9dc45799a1b395a6c7113fb643a96d066fec1d3a4f89d42edcdcd8c231918152"
+    },
+    "gamjajournal-random/metrics.jsonl": {
+      "bytes": 593263,
+      "sha256": "0a271b858200c5352a1c9eec5a68fef7fd1f08b55e00c67ae2d19171ba089221"
+    },
+    "gamjajournal-random/scope.json": {
+      "bytes": 205,
+      "sha256": "af6329360a634621260603b65cd5b790dd4b445e43f72f63448216bb1c8e7602"
+    },
+    "gamjajournal-random/window.json": {
+      "bytes": 71,
+      "sha256": "b99e7f92ac5e386f977f6d3a039c93c97bb51f77257521453846ced7949abf96"
+    },
+    "gamjajournal-random/stop.log": {
+      "bytes": 117,
+      "sha256": "005d52c2dec69b69fe07f49f9d765b4c4ec5006c96b7cc4de901f382bf5a7dc7"
+    },
+    "gamjajournal-random-second/put.json": {
+      "bytes": 35477,
+      "sha256": "895492ca72b1fe70f7005f8836039f2337b291b7e87961de416eddf1bee69305"
+    },
+    "gamjajournal-random-second/verify.json": {
+      "bytes": 34961,
+      "sha256": "f43c7a5903acc63ac2327139771ceccfb94528a8859ea97ec9faab22937bbb97"
+    },
+    "gamjajournal-random-second/verify-restart.json": {
+      "bytes": 34967,
+      "sha256": "2d9b2b5a2c659daa505a9165a0cce4b9013e9b68f96977024f2f0b7d67e4ee3e"
+    },
+    "gamjajournal-random-second/after-list.json": {
+      "bytes": 66,
+      "sha256": "ad9bee19940595c50439b1585874637e595b45e3f204d31cb24846ad84a8fec2"
+    },
+    "gamjajournal-random-second/after-commit.json": {
+      "bytes": 1398,
+      "sha256": "759379f8fa93367a1eef2423e032a5468c33f2a4f583ddf13971a3922bfe6489"
+    },
+    "gamjajournal-random-second/before-commit.json": {
+      "bytes": 1346,
+      "sha256": "75b955c76a4a73d79926ed67fffdfeb7323b3057e5438b788469fe57c7424822"
+    },
+    "gamjajournal-random-second/before-disk.stdout": {
+      "bytes": 84,
+      "sha256": "8ff0650629e3668e3739820cca84a508a11f5401bd9c6f42b7b7d642c96f05ef"
+    },
+    "gamjajournal-random-second/after-disk.stdout": {
+      "bytes": 87,
+      "sha256": "3d07548a718b0f443602f2450ddc02244ea3b7bf75d57c8b5e1f3dc9a4a8f417"
+    },
+    "gamjajournal-random-second/metrics.jsonl": {
+      "bytes": 641043,
+      "sha256": "763a31d4e2a8cca941642ded701465ca81f9030a5da2805f672a8810a2500a41"
+    },
+    "gamjajournal-random-second/scope.json": {
+      "bytes": 202,
+      "sha256": "1b3d3f1251c95fd7273fc9528e8fe89a19e62145ca41de2d7993ecb7a9e3ac1f"
+    },
+    "gamjajournal-random-second/window.json": {
+      "bytes": 71,
+      "sha256": "c7d648ab3818af95ab13fa7c495d8790c43ba13e2cdd1aa50dd92bd2a368a0c0"
+    },
+    "gamjajournal-random-second/stop.log": {
+      "bytes": 117,
+      "sha256": "2830e7f75918739f690942ef37c7cdf20f8c284eaf42f69217fca076139cb2c6"
+    },
+    "gamjajournal-random-second/restart-stop.log": {
+      "bytes": 117,
+      "sha256": "3e9e8d2881f75339286142f17482e6d0f026fa4eaaf33be806194e3f2394f4e0"
+    },
+    "gamjaoff-log/put.json": {
+      "bytes": 34979,
+      "sha256": "c713b33e7ae68ee21ffbbb09c66a76405fc334889bffd4001cfabd19accc6fbf"
+    },
+    "gamjaoff-log/verify.json": {
+      "bytes": 34944,
+      "sha256": "c91136a1f1593b8a016a1cba77f3342fb87622f6ad2d300ef80bd6179694b9a1"
+    },
+    "gamjaoff-log/after-list.json": {
+      "bytes": 66,
+      "sha256": "ad9bee19940595c50439b1585874637e595b45e3f204d31cb24846ad84a8fec2"
+    },
+    "gamjaoff-log/after-commit.json": {
+      "bytes": 1389,
+      "sha256": "e042e25af9722a16b147ca6508ac1920c204780524fe95428c50fc95f92db670"
+    },
+    "gamjaoff-log/before-commit.json": {
+      "bytes": 1325,
+      "sha256": "30990f7865fc2c26e87758962e30796a6e29e41a91549016f6c8188f70d9ccb7"
+    },
+    "gamjaoff-log/before-disk.stdout": {
+      "bytes": 70,
+      "sha256": "12c0f0e9c4b2315767387aaf290bc07cda139b7ec43aa777995dbf244983061d"
+    },
+    "gamjaoff-log/after-disk.stdout": {
+      "bytes": 73,
+      "sha256": "5ff53fb4adb96e2db2b672a5734ea3096037b45f52afd2d08ec63431f3a6a1d7"
+    },
+    "gamjaoff-log/metrics.jsonl": {
+      "bytes": 270512,
+      "sha256": "c4fe93ba863d76aa488ba96c4ca3aaba461bc07646ac1844687d3a3cb8123d21"
+    },
+    "gamjaoff-log/scope.json": {
+      "bytes": 194,
+      "sha256": "bd946f67109d176a3c0c9ed620e222f64a987e30234ec293bc7d32b33abbf425"
+    },
+    "gamjaoff-log/window.json": {
+      "bytes": 71,
+      "sha256": "0c9cbc5c78d7d62c5684b53588995243214a1571ffd4cd5d0c208823dbb4ab67"
+    },
+    "gamjaoff-log/stop.log": {
+      "bytes": 117,
+      "sha256": "8912c54d43bf3fbf6710eb5aa94f37148787aaf0c2fe1b8aefd01fdf789d118c"
+    },
+    "gamjaoff-log-second/put.json": {
+      "bytes": 34996,
+      "sha256": "5f677855b3c84877469c4f2d3f91dd9a59d82121c7ce7bd1b591403e4408f30f"
+    },
+    "gamjaoff-log-second/verify.json": {
+      "bytes": 34958,
+      "sha256": "19d83e6dea7a211d52aaeebc3416361390b14b596b74a787e1344c299cde8577"
+    },
+    "gamjaoff-log-second/after-list.json": {
+      "bytes": 66,
+      "sha256": "ad9bee19940595c50439b1585874637e595b45e3f204d31cb24846ad84a8fec2"
+    },
+    "gamjaoff-log-second/after-commit.json": {
+      "bytes": 1392,
+      "sha256": "678dcba8846ed8be6335239bc71eb8a560a286ac09d8a4ef12808810fa0c78b0"
+    },
+    "gamjaoff-log-second/before-commit.json": {
+      "bytes": 1321,
+      "sha256": "4e27d7b43fe0a81bccd776cd60398ebb6cb5bca54179d06c52a53f926f8159d7"
+    },
+    "gamjaoff-log-second/before-disk.stdout": {
+      "bytes": 77,
+      "sha256": "1e2d909df0046ccfdbdf34950ed8c605b57eb5264eb6e6b25c53e2f08ba191d2"
+    },
+    "gamjaoff-log-second/after-disk.stdout": {
+      "bytes": 80,
+      "sha256": "7cb7e06fb1e7fab57f6a6c958f8ae366cace5d2ea42953c9ee06921a7a9dcff0"
+    },
+    "gamjaoff-log-second/metrics.jsonl": {
+      "bytes": 279399,
+      "sha256": "14f9a780e121e4a535488f2bccf56eaf10205c76818c6843a7c0bca6c6ba60e8"
+    },
+    "gamjaoff-log-second/scope.json": {
+      "bytes": 194,
+      "sha256": "80a6f59de1d70e532a25e310aaeaf2a3e3b4f19a947bfb14082271675bf74b16"
+    },
+    "gamjaoff-log-second/window.json": {
+      "bytes": 71,
+      "sha256": "488796432238156c627407d4061d1c03814a9eecf96f5800c887b5ee3f4dc238"
+    },
+    "gamjaoff-log-second/stop.log": {
+      "bytes": 117,
+      "sha256": "5ba32b6914d780d2553b9c477d32436f660994eeb11bffb53c0d59b7d179e043"
+    },
+    "gamjaoff-random/put.json": {
+      "bytes": 35271,
+      "sha256": "4d1ff85c3ea03df382d47c14d60e2e7ea68400d684cbc91850f21ff525c3a507"
+    },
+    "gamjaoff-random/verify.json": {
+      "bytes": 34965,
+      "sha256": "80b820b15e93b128280fca19ae054785c4990163afd2e4d68adeb5db5139d33b"
+    },
+    "gamjaoff-random/after-list.json": {
+      "bytes": 66,
+      "sha256": "ad9bee19940595c50439b1585874637e595b45e3f204d31cb24846ad84a8fec2"
+    },
+    "gamjaoff-random/after-commit.json": {
+      "bytes": 1405,
+      "sha256": "52ee4df1cc707b4e7a433fe06e920ea3a92ce7775c30275cadec5bfb4b27aaf0"
+    },
+    "gamjaoff-random/before-commit.json": {
+      "bytes": 1339,
+      "sha256": "e2c2037daa6838cc1ad647c690cba54f79cfb4e381dca8d13ff52517cebd97a2"
+    },
+    "gamjaoff-random/before-disk.stdout": {
+      "bytes": 73,
+      "sha256": "36ea480ad4a3c206dbbedda809390f6d842bffad750fd9739e1836fef00e2356"
+    },
+    "gamjaoff-random/after-disk.stdout": {
+      "bytes": 76,
+      "sha256": "ae6e6b9eacc690359ffe90b67fb0b3032fb71e4f380f3c4e843b8dcb23a6c2a1"
+    },
+    "gamjaoff-random/metrics.jsonl": {
+      "bytes": 350165,
+      "sha256": "0d0dc10926dcdf8a4d17cfb44cb685f47c994e3fa7aa111b1177845c645d22bd"
+    },
+    "gamjaoff-random/scope.json": {
+      "bytes": 199,
+      "sha256": "f404dee87338bbe05674481a99c0ed9c6919668deae878724e9a9188fd5ce141"
+    },
+    "gamjaoff-random/window.json": {
+      "bytes": 71,
+      "sha256": "de55d88360b02af21c289600dc6bc16b5234848ad340c2c8f97562f3dde7cf1a"
+    },
+    "gamjaoff-random/stop.log": {
+      "bytes": 117,
+      "sha256": "8355998ce114bfc91786ef2b038a9ef82631912d07adfeba94630a3cf2753685"
+    },
+    "gamjaoff-random-second/put.json": {
+      "bytes": 34995,
+      "sha256": "244c233d3b681e5dcd11fa523dbc2b802e7fef17b532c111e12056bae0513d9e"
+    },
+    "gamjaoff-random-second/verify.json": {
+      "bytes": 34968,
+      "sha256": "cbeaacfd53c89fb1933e1035d2cf4dd489c364439c42102a7c73a2cf881676ff"
+    },
+    "gamjaoff-random-second/after-list.json": {
+      "bytes": 66,
+      "sha256": "ad9bee19940595c50439b1585874637e595b45e3f204d31cb24846ad84a8fec2"
+    },
+    "gamjaoff-random-second/after-commit.json": {
+      "bytes": 1394,
+      "sha256": "8db7cbdca8d1620561edcc473a7e410c79ca3f82042c033e869e24010c01b97b"
+    },
+    "gamjaoff-random-second/before-commit.json": {
+      "bytes": 1329,
+      "sha256": "8b10cbce4099b9b482ef6a3404eed4d5a18ffef89368102214aa9247a2cf1faa"
+    },
+    "gamjaoff-random-second/before-disk.stdout": {
+      "bytes": 80,
+      "sha256": "a86741ff157acdac778b80f4925e6266f7670c6fbd1cf88cec066f02aa64f787"
+    },
+    "gamjaoff-random-second/after-disk.stdout": {
+      "bytes": 83,
+      "sha256": "1cece26ee19cacb5b6a1f3ff4ce0f2219904ee8ccb91f81a0130427f4748f3a0"
+    },
+    "gamjaoff-random-second/metrics.jsonl": {
+      "bytes": 292347,
+      "sha256": "43dea57fce4f914a85a607c79b5dd02046ca202f3285edee91b72d1fe25f60a8"
+    },
+    "gamjaoff-random-second/scope.json": {
+      "bytes": 197,
+      "sha256": "93810ff145ad6fec797a8b0d54b4c592d2c60095a5e832bac624773c8e49f899"
+    },
+    "gamjaoff-random-second/window.json": {
+      "bytes": 71,
+      "sha256": "42891a0bca5bd03e8ebd28f72af206ccfbda3b6f807b780e2df692853966d8ed"
+    },
+    "gamjaoff-random-second/stop.log": {
+      "bytes": 117,
+      "sha256": "dfe8349a4f3e0b5a340b00fd45fe7495b19c52a2c4953465ecdca712f9cc427b"
+    }
+  }
+}

@@ -18,11 +18,7 @@ impl Store {
         ) -> Result<()>,
     ) -> Result<crate::device::CollectionStats> {
         let mut admission = self.inner.admission.lock().map_err(|_| lock_error())?;
-        if !admission.draining
-            || admission.writers != 0
-            || admission.views != 0
-            || admission.waiters != 0
-        {
+        if !admission.draining || !admission.is_idle() {
             return Err(Error::ResourceExhausted(
                 "collection requires fully drained Store".into(),
             ));
@@ -32,13 +28,13 @@ impl Store {
         }
         admission.writers = 1;
         drop(admission);
-        let _permit = Permit {
-            inner: self.inner.clone(),
-            kind: Kind::Writer,
-        };
+        let _permit = Permit::new(self.inner.clone(), Kind::Writer);
         let _working = reserve_working(&self.inner)?;
         self.inner.cache.clear();
         let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
+        #[cfg(test)]
+        group.require_certified()?;
+        self.inner.retire_published_reader()?;
         let result = catch_unwind(AssertUnwindSafe(|| {
             group.collect_segments(|reader, mark| {
                 let source = super::Snapshot::from_reader(self.inner.clone(), reader.clone())?;
@@ -69,11 +65,7 @@ impl Store {
             .admission
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if !admission.draining
-            || admission.writers != 0
-            || admission.views != 0
-            || admission.waiters != 0
-        {
+        if !admission.draining || !admission.is_idle() {
             return Err(Error::ResourceExhausted(
                 "device maintenance requires a fully drained Store".to_owned(),
             ));
@@ -83,12 +75,12 @@ impl Store {
         }
         admission.writers = 1;
         drop(admission);
-        let _permit = Permit {
-            inner: self.inner.clone(),
-            kind: Kind::Writer,
-        };
+        let _permit = Permit::new(self.inner.clone(), Kind::Writer);
         let _working = reserve_working(&self.inner)?;
         let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
+        #[cfg(test)]
+        group.require_certified()?;
+        self.inner.retire_published_reader()?;
         let root = group.root();
         let id = group.id();
         let before = group.stats();
@@ -169,14 +161,13 @@ impl Store {
     pub fn checkpoint(&self) -> Result<u64> {
         let _permit = self.admit(Kind::Writer)?;
         let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
-        let root = group.root();
-        match group.commit(root) {
-            Ok(generation) => Ok(generation),
-            Err(error) => {
-                self.inner.fenced.store(true, Ordering::Release);
-                Err(error)
-            }
+        #[cfg(test)]
+        if let Some(result) = group.promote_derived_root() {
+            return self.inner.finish_online_commit(&group, result);
         }
+        let root = group.root();
+        let result = group.commit(root);
+        self.inner.finish_online_commit(&group, result)
     }
 
     /// Permanently stop new admission; a timeout leaves the Store draining for a later retry.
@@ -191,11 +182,21 @@ impl Store {
             .unwrap_or_else(|error| error.into_inner());
         admission.draining = true;
         self.inner.changed.notify_all();
-        while admission.writers != 0 || admission.views != 0 || admission.waiters != 0 {
+        if let Some(node) = self.inner.node_journal_admission.get() {
+            // Node waiters check their own owner's state while holding the node queue lock.
+            drop(admission);
+            node.notify_waiters();
+            admission = self
+                .inner
+                .admission
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        while !admission.is_idle() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(Error::ResourceExhausted(
-                    "drain timed out waiting for transactions/read views; admission remains closed"
+                    "drain timed out waiting for Store activity; admission remains closed"
                         .to_owned(),
                 ));
             }
@@ -211,6 +212,11 @@ impl Store {
             return Err(fenced());
         }
         let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
+        self.inner.retire_published_reader()?;
+        #[cfg(test)]
+        if let Some(result) = group.promote_derived_root() {
+            return result.inspect_err(|_| self.inner.fenced.store(true, Ordering::Release));
+        }
         let root = group.root();
         match group.commit(root) {
             Ok(generation) => Ok(generation),

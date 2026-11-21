@@ -1,5 +1,7 @@
 mod deadline;
 mod lifecycle;
+mod md5_batch;
+mod request;
 mod router;
 pub(crate) mod spool;
 
@@ -9,17 +11,47 @@ use std::{
 };
 
 use contracts::{ObjectService, StateStore};
-use model::{DatasetId, Error, Result};
+use model::{
+    DatasetId, Error, Result,
+    io::{
+        Class,
+        trace::{Operation, Stage, Trace, with_trace},
+    },
+};
 use s3s::{Body, S3Result, service::S3ServiceBuilder};
 use tokio::{
     net::TcpListener,
     sync::{Mutex, Semaphore},
 };
 
+pub(crate) use request::{hold as hold_request, trace as request_trace};
 pub(crate) use spool::{Quota, Spool};
 
 /// Shared owner charge retained until the final stream frame is dropped.
 pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send>> + Send + Sync;
+pub type PutMemoryReserve = dyn Fn(usize) -> Result<Box<dyn std::any::Any + Send>> + Send + Sync;
+
+pub(crate) fn storage_task<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let request = hold_request();
+    let trace = request.as_ref().and_then(|io| io.trace.clone());
+    let queue = trace.as_ref().map(|trace| trace.span(Stage::StorageQueue));
+    tokio::task::spawn_blocking(move || {
+        drop(queue);
+        let _request = request;
+        if let Some(trace) = &trace {
+            trace.mark(Stage::WorkerStart);
+        }
+        let storage = trace.as_ref().map(|trace| trace.span(Stage::Storage));
+        let result = with_trace(trace.clone(), || model::io::with_class(Class::S3, work));
+        drop(storage);
+        if let Some(trace) = &trace {
+            trace.mark(Stage::WorkerDone);
+        }
+        result
+    })
+}
 
 /// A grant is explicitly scoped to named configured buckets. Empty grants allow nothing.
 #[derive(Clone)]
@@ -56,6 +88,13 @@ pub struct Config {
     pub stream_buffer_bytes: usize,
     pub stream_buffer_count: usize,
     pub memory_reserve: Option<Arc<MemoryReserve>>,
+    /// Preserve the native reservation's identity when publishing a verified buffered PUT.
+    pub put_memory_reserve: Option<Arc<PutMemoryReserve>>,
+    pub node_credits: Option<Arc<contracts::admission::Credits>>,
+    /// Allow the remote owner to stream metadata and a whole object in one RPC.
+    pub remote_whole_reads: bool,
+    /// Reserve bytes on ingress and acquire a node request slot for storage work.
+    pub staged_credits: bool,
     pub max_object_bytes: u64,
     pub max_spool_bytes: u64,
     pub max_multipart_uploads: usize,
@@ -80,6 +119,10 @@ impl Config {
             stream_buffer_bytes: 64 * 1024,
             stream_buffer_count: 2,
             memory_reserve: None,
+            put_memory_reserve: None,
+            node_credits: None,
+            remote_whole_reads: false,
+            staged_credits: false,
             max_object_bytes: 5 * 1024 * 1024 * 1024,
             max_spool_bytes: 16 * 1024 * 1024 * 1024,
             max_multipart_uploads: 1024,
@@ -98,6 +141,7 @@ pub(crate) struct State {
     pub quota: Arc<Quota>,
     pub workers: Arc<Semaphore>,
     pub read_workers: Arc<Semaphore>,
+    md5_queue: md5_batch::Queue,
     pub closing: std::sync::atomic::AtomicBool,
     pub upload_locks: Vec<Arc<Mutex<()>>>,
     pub create_lock: Arc<Mutex<()>>,
@@ -109,6 +153,28 @@ pub(crate) struct State {
 pub struct Gateway {
     pub(crate) background: bool,
     pub(crate) state: Arc<State>,
+}
+
+impl contracts::puts::PutWorker for Gateway {
+    fn run(&self, work: contracts::puts::PutWork) -> contracts::puts::PutFuture<'_, ()> {
+        Box::pin(async move {
+            let queued = crate::object::put_trace().then(std::time::Instant::now);
+            self.blocking(move || {
+                let started = queued.map(|_| std::time::Instant::now());
+                work();
+                if let Some((queued, started)) = queued.zip(started) {
+                    eprintln!(
+                        "s3_put_worker delay_us={} work_us={}",
+                        (started - queued).as_micros(),
+                        started.elapsed().as_micros(),
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|error| model::Error::OutcomeUnknown(error.to_string()))
+        })
+    }
 }
 
 impl Gateway {
@@ -224,6 +290,7 @@ impl Gateway {
                 quota,
                 workers,
                 read_workers,
+                md5_queue: md5_batch::Queue::default(),
                 closing: std::sync::atomic::AtomicBool::new(false),
                 upload_locks: (0..64).map(|_| Arc::new(Mutex::new(()))).collect(),
                 create_lock: Arc::new(Mutex::new(())),
@@ -241,9 +308,14 @@ impl Gateway {
         &self,
         work: impl FnOnce() -> S3Result<T> + Send + 'static,
     ) -> S3Result<T> {
+        let trace = request_trace();
+        let queue = trace.as_ref().map(|trace| trace.span(Stage::StorageQueue));
         let permit = self.acquire_worker(false).await?;
-        tokio::task::spawn_blocking(move || {
+        drop(queue);
+        let slot = request::storage_slot().await?;
+        storage_task(move || {
             let _permit = permit;
+            let _slot = slot;
             work()
         })
         .await
@@ -291,6 +363,19 @@ impl Gateway {
         let service = builder.build();
         let connections = Arc::new(Semaphore::new(self.state.config.max_connections));
         let requests = Arc::new(Semaphore::new(self.state.config.max_active_requests));
+        let ingress = self
+            .state
+            .config
+            .node_credits
+            .as_ref()
+            .filter(|credits| self.state.config.staged_credits || credits.staged())
+            .map(|credits| {
+                Arc::new(Semaphore::new(
+                    credits
+                        .class_launch_capacity(Class::S3)
+                        .min(self.state.config.max_active_requests),
+                ))
+            });
         let mut tasks = tokio::task::JoinSet::new();
         // Idle peers may reuse this many sockets; the existing active-request capacity remains
         // available for fresh clients. Never evict an idle socket after its response was sent.
@@ -324,7 +409,7 @@ impl Gateway {
                         let state = self.state.clone();
                         maintenance = Some(tokio::task::spawn_blocking(move || {
                             let _permit = permit;
-                            crate::multipart::cleanup_state(&state)
+                            model::io::with_class(Class::Background, || crate::multipart::cleanup_state(&state))
                         }));
                     }
                 }
@@ -338,6 +423,9 @@ impl Gateway {
                     let timeout = self.state.config.request_timeout;
                     let reuse=reusable.clone().try_acquire_owned().ok();
                     let mut stopping = stopping.subscribe();
+                    let credits = self.state.config.node_credits.clone();
+                    let ingress = ingress.clone();
+                    let window = self.state.config.stream_buffer_bytes * self.state.config.stream_buffer_count;
                     tasks.spawn(async move {
                         let _connection = connection;
                         let rotating=reuse.is_none();
@@ -349,21 +437,60 @@ impl Gateway {
                         let handler = hyper::service::service_fn(move |request: http::Request<hyper::body::Incoming>| {
                             let service = service.clone();
                             let requests = requests.clone();
-                            let token=request_deadlines.begin();
+                            let operation = match *request.method() {
+                                http::Method::PUT => Operation::Put,
+                                http::Method::GET | http::Method::HEAD => Operation::Get,
+                                _ => Operation::Other,
+                            };
+                            let trace = Trace::begin(Class::S3, operation);
+                            let token=request_deadlines.begin(trace.clone());
                             let request_deadlines=request_deadlines.clone();
+                            let credits = credits.clone();
+                            let ingress = ingress.clone();
                             async move {
+                                let single_put = request.method() == http::Method::PUT && request.uri().query().is_none();
+                                let queued = (single_put && crate::object::put_trace()).then(tokio::time::Instant::now);
                                 let permit=match tokio::time::timeout_at(token.at,requests.acquire_owned()).await {
                                     Ok(Ok(permit)) if tokio::time::Instant::now()<token.at=>permit,
-                                    Ok(Err(_))=>return Ok::<_,s3s::HttpError>(overload().map(|body|deadline::ResponseBody::new(body,token,None))),
-                                    _=>return Ok::<_,s3s::HttpError>(timeout_response().map(|body|deadline::ResponseBody::new(body,token,None))),
+                                    Ok(Err(_))=>return Ok::<_,s3s::HttpError>(deadline::ResponseBody::wrap(overload(),token,None,None)),
+                                    _=>return Ok::<_,s3s::HttpError>(deadline::ResponseBody::wrap(timeout_response(),token,None,None)),
                                 };
-                                let response=match tokio::time::timeout_at(token.at, service.call(request.map(Body::from))).await {
+                                let body = credits.as_ref().filter(|_| single_put)
+                                    .and_then(|_| request.headers().get(http::header::CONTENT_LENGTH))
+                                    .and_then(|value| value.to_str().ok()).and_then(|size| size.parse::<usize>().ok())
+                                    .filter(|&size| size <= contracts::MAX_BUFFERED_PUT_BYTES);
+                                let request_io = match request::admit(credits, ingress, body, window, token.at, trace).await {
+                                    Ok(io) => io,
+                                    Err(_) => return Ok::<_,s3s::HttpError>(deadline::ResponseBody::wrap(overload(),token,None,None)),
+                                };
+                                if let Some(io) = &request_io {
+                                    token.hold_io(io.clone());
+                                }
+                                let timing = queued.map(|queued| {
+                                    let admitted = tokio::time::Instant::now();
+                                    (admitted, admitted - queued)
+                                });
+                                let call = service.call(request.map(Body::from));
+                                let work = async {
+                                    if single_put {
+                                        crate::authentication::provider::PUT_SIGNING
+                                            .scope(std::cell::RefCell::new(None), call).await
+                                    } else {
+                                        call.await
+                                    }
+                                };
+                                let response=match tokio::time::timeout_at(token.at, async {
+                                    if let Some(io) = request_io { request::IO.scope(io, work).await } else { work.await }
+                                }).await {
                                     Ok(response) => response,
                                     Err(_) => Ok(timeout_response()),
                                 };
                                 response.map(|mut response|{
+                                    let timing = timing.map(|(admitted, queued)| deadline::SlotTiming {
+                                        admitted, queued, handler: admitted.elapsed(), status: response.status().as_u16(),
+                                    });
                                     if request_deadlines.is_retiring(){response.headers_mut().insert(http::header::CONNECTION,http::HeaderValue::from_static("close"));}
-                                    response.map(|body|deadline::ResponseBody::new(body,token,Some(permit)))
+                                    deadline::ResponseBody::wrap(response,token,Some(permit),timing)
                                 })
                             }
                         });

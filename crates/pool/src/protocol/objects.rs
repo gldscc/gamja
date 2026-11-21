@@ -53,6 +53,37 @@ impl ObjectService for UserObjects {
         user(d)?;
         self.0.put_object(d, k, r, c, m)
     }
+    fn prepare_put(
+        self: Arc<Self>,
+        dataset: DatasetId,
+        key: &str,
+        bytes: usize,
+    ) -> Result<Option<contracts::puts::PutPreparation>> {
+        user(dataset)?;
+        self.0.clone().prepare_put(dataset, key, bytes)
+    }
+    fn put_object_bytes(
+        &self,
+        d: DatasetId,
+        k: &str,
+        bytes: &[u8],
+        c: ObjectCondition,
+        m: &[u8],
+    ) -> Result<ObjectInfo> {
+        user(d)?;
+        self.0.put_object_bytes(d, k, bytes, c, m)
+    }
+    fn put_verified_buffered(
+        &self,
+        d: DatasetId,
+        k: &str,
+        input: contracts::puts::VerifiedBufferedPut,
+        c: ObjectCondition,
+        m: &[u8],
+    ) -> Result<ObjectInfo> {
+        user(d)?;
+        self.0.put_verified_buffered(d, k, input, c, m)
+    }
     fn get_range(&self, o: &ObjectInfo, p: u64, n: u64, w: &mut dyn Write) -> Result<()> {
         user(o.dataset_id)?;
         self.0.get_range(o, p, n, w)

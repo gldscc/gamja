@@ -1,28 +1,38 @@
 use super::super::*;
 
 impl Group {
-    /// Console-safe admission: initialize only a raw member with a blank reserved control area.
+    /// Join only a verified blank device, holding the same exclusive handle through publication.
     pub fn join_blank_device(&mut self, path: impl AsRef<Path>) -> Result<u32> {
         self.healthy()?;
+        if let Some(id) = self.member_at(path.as_ref())? {
+            return Ok(id);
+        }
+        self.join_verified_device(Self::verify_blank_device(path.as_ref())?)
+    }
+    pub(crate) fn member_at(&self, path: &Path) -> Result<Option<u32>> {
         for d in &self.devices {
-            if d.physical.same(path.as_ref())? {
-                return Ok(d.header.id);
+            if d.physical.same(path)? {
+                return Ok(Some(d.header.id));
             }
         }
-        let physical = Physical::open(path.as_ref())?;
+        Ok(None)
+    }
+    pub(crate) fn verify_blank_device(path: &Path) -> Result<BlankDevice> {
+        let physical = Physical::open(path)?;
         if physical.image {
             return Err(Error::InvalidArgument("expected a raw block device"));
         }
-        let mut page = [0; PAGE_BYTES];
-        for offset in (0..format::DATA_START).step_by(PAGE_BYTES) {
-            io::read(&physical.file, offset, &mut page)?;
-            if page.iter().any(|b| *b != 0) {
-                return Err(Error::Conflict(
-                    "candidate control area is not blank".into(),
-                ));
-            }
+        physical.require_blank()?;
+        Ok(BlankDevice(physical))
+    }
+    pub(crate) fn join_verified_device(&mut self, device: BlankDevice) -> Result<u32> {
+        self.healthy()?;
+        if !device.0.same(&device.0.path)? {
+            return Err(Error::Conflict(
+                "candidate path changed after verification".into(),
+            ));
         }
-        self.join(physical, false)
+        self.join(device.0, self.next_member_id()?, false)
     }
     /// Explicit local membership transition; caller drains requests before invoking it.
     pub fn join_image(&mut self, path: impl AsRef<Path>, capacity: u64) -> Result<u32> {
@@ -38,50 +48,56 @@ impl Group {
                 return Ok(d.header.id);
             }
         }
-        if self.devices.len() >= format::MAX_DEVICES {
-            return Err(Error::ResourceExhausted(
-                "at most 32 local member devices".into(),
-            ));
-        }
+        let id = self.next_member_id()?;
         let physical = if path.exists() {
-            Physical::open(path)?
+            let image = Physical::open(path)?;
+            if !image.image || image.capacity != capacity {
+                return Err(Error::InvalidArgument("image capacity mismatch"));
+            }
+            let mut page = [0; PAGE_BYTES];
+            io::read(&image.file, 0, &mut page)?;
+            if DeviceHeader::decode(&page).is_err() {
+                image.require_blank()?;
+            }
+            image
         } else {
             Physical::create_image(path, capacity)?
         };
         if !physical.image || physical.capacity != capacity {
             return Err(Error::InvalidArgument("image capacity mismatch"));
         }
-        self.join(physical, false)
+        self.join(physical, id, false)
     }
-    /// Explicitly format a new raw member and join after an owner drain. Never called by open.
+    /// Explicit destructive command. Callers must require a separate data-destruction confirmation.
     pub fn join_device(&mut self, path: impl AsRef<Path>) -> Result<u32> {
         self.healthy()?;
-        let path = path.as_ref();
-        for d in &self.devices {
-            if d.physical.same(path)? {
-                return Ok(d.header.id);
-            }
+        if let Some(id) = self.member_at(path.as_ref())? {
+            return Ok(id);
         }
-        if self.devices.len() >= format::MAX_DEVICES {
-            return Err(Error::ResourceExhausted(
-                "at most 32 local member devices".into(),
-            ));
-        }
-        let physical = Physical::open(path)?;
+        let physical = Physical::open(path.as_ref())?;
         if physical.image {
             return Err(Error::InvalidArgument(
                 "join_device requires a raw Linux block device",
             ));
         }
-        self.join(physical, true)
+        self.join(physical, self.next_member_id()?, true)
     }
-    fn join(&mut self, physical: Physical, allow_raw_format: bool) -> Result<u32> {
+    fn next_member_id(&self) -> Result<u32> {
         if self.devices.len() >= format::MAX_DEVICES {
             return Err(Error::ResourceExhausted(
                 "at most 32 local member devices".into(),
             ));
         }
         let id = self.committed.next_device;
+        if id >= format::FIRST_JOURNAL_DEVICE {
+            return Err(Error::ResourceExhausted(
+                "physical device IDs exhausted".into(),
+            ));
+        }
+        Ok(id)
+    }
+    fn join(&mut self, physical: Physical, id: u32, allow_raw_format: bool) -> Result<u32> {
+        self.configure_new_io_file(&physical.file)?;
         let mut page = [0; PAGE_BYTES];
         io::read(&physical.file, 0, &mut page)?;
         let header = if page.iter().all(|b| *b == 0)
@@ -93,6 +109,8 @@ impl Group {
                 id,
                 control: false,
                 replacement: false,
+                banked_witnesses: false,
+                packed_tree_pages: false,
                 initial_capacity: physical.capacity,
             }
         } else {
@@ -278,7 +296,8 @@ impl Group {
         let generation = self.commit(root)?;
         let record = format::transition::Record {
             source: source_name,
-            phase: 2,
+            original_path_hash: None,
+            phase: format::transition::Phase::RetiredSource,
             header: old.header,
             nonce: uuid()?,
             generation,
@@ -286,14 +305,92 @@ impl Group {
             tail: old.tail,
             root_digest: *blake3::hash(&self.committed.encode()?).as_bytes(),
         };
+        let retired = record.encode();
         self.external_write(
             &old.physical.file,
             format::transition::INTENT_OFFSET,
-            &record.encode(),
+            &retired,
         )?;
         self.external_sync(&old.physical.file)?;
-        self.external_write(&old.physical.file, 0, &record.encode())?;
+        self.external_write(&old.physical.file, 0, &retired)?;
         self.external_sync(&old.physical.file)?;
         Ok(generation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn removal_writes_the_same_retirement_proof_to_intent_and_header() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let control = dir.path().join("control");
+        let member = dir.path().join("member");
+        let capacity = 64 << 20;
+        let mut group = Group::create_image(&control, capacity)?;
+        let member_id = group.join_image(&member, capacity)?;
+        group.maintenance = true;
+        group.remove_device(member_id)?;
+        drop(group);
+
+        let file = std::fs::File::open(member)?;
+        let mut intent = [0; PAGE_BYTES];
+        let mut header = [0; PAGE_BYTES];
+        file.read_exact_at(&mut intent, format::transition::INTENT_OFFSET)?;
+        file.read_exact_at(&mut header, 0)?;
+        assert_eq!(intent, header);
+
+        let retired = format::transition::Record::decode(&intent)?;
+        let group = Group::open(&[control])?;
+        assert_eq!(retired.phase, format::transition::Phase::RetiredSource);
+        assert_eq!(retired.header.id, member_id);
+        assert_eq!(retired.generation, group.generation());
+        assert_eq!(
+            retired.root_digest,
+            *blake3::hash(&group.committed.encode()?).as_bytes()
+        );
+        assert_eq!(group.committed.members.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn physical_members_stop_before_journal_device_ids() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("pool");
+        let last = dir.path().join("member");
+        let rejected = dir.path().join("rejected");
+        let capacity = 64 << 20;
+        let mut group = Group::create_image(&image, capacity)?;
+        let first_journal = format::FIRST_JOURNAL_DEVICE;
+        group.committed.next_device = first_journal - 1;
+        assert_eq!(group.join_image(&last, capacity)?, first_journal - 1);
+        assert!(matches!(
+            group.join_image(&rejected, capacity),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(!rejected.exists());
+
+        let mut header = group.devices[1].header.clone();
+        header.id = first_journal;
+        assert!(matches!(
+            DeviceHeader::decode(&header.encode()),
+            Err(Error::Corruption(_))
+        ));
+        let mut root = group.committed.clone();
+        root.next_device = first_journal + 1;
+        root.members[1].id = first_journal;
+        assert!(matches!(root.validate(), Err(Error::Corruption(_))));
+        drop(group);
+
+        let mut group = Group::open(&[image, last.clone()])?;
+        assert_eq!(group.join_image(last, capacity)?, first_journal - 1);
+        assert!(matches!(
+            group.join_image(&rejected, capacity),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(!rejected.exists());
+        Ok(())
     }
 }

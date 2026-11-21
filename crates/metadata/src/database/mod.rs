@@ -54,7 +54,7 @@ impl MetadataStore {
             outbox_enabled: true,
             allocator: None,
         };
-        store.ensure_publication_schema()?;
+        store.ensure_publication_schema(true)?;
         Ok(store)
     }
 
@@ -69,6 +69,14 @@ impl MetadataStore {
     }
 
     pub fn open_database(database: Database) -> Result<Self> {
+        Self::open_database_mode(database, true)
+    }
+
+    pub fn open_database_without_repair(database: Database) -> Result<Self> {
+        Self::open_database_mode(database, false)
+    }
+
+    fn open_database_mode(database: Database, repair: bool) -> Result<Self> {
         let mut store = Self {
             database,
             outbox_enabled: false,
@@ -83,7 +91,7 @@ impl MetadataStore {
             transaction.open_table(OBJECTS).map_err(backend)?;
         }
         store.outbox_enabled = crate::outbox::feature_enabled(&store.database)?;
-        store.ensure_publication_schema()?;
+        store.ensure_publication_schema(repair)?;
         Ok(store)
     }
 

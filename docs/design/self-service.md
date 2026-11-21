@@ -87,4 +87,4 @@ publication. Failed private trees and replaced directories use persistent bounde
 retirement; opened old file data stays protected by the existing open/grace rules.
 Native macOS password truncation is handled with expiring OIDC-derived DAV
 credentials, without creating a second account directory. The actual mount
-verification record is `deploy/verification/2026-11-15-webdav-mount.json`.
+verification record is `dev/verification/2026-11-15-webdav-mount.json`.

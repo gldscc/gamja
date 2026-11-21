@@ -29,6 +29,9 @@ pub struct StatePage {
     pub next_cursor: Option<String>,
 }
 
+pub type RecordLookup<'a> = dyn Fn(&str) -> Result<Option<StateValue>> + 'a;
+pub type RecordVisit<'a> = dyn FnMut(&RecordLookup<'_>) -> Result<()> + 'a;
+
 /// Protocol records owned by the same storage authority as user data.
 /// A successful save is durable; no filesystem namespace is part of this contract.
 pub trait StateStore: Send + Sync {
@@ -37,6 +40,10 @@ pub trait StateStore: Send + Sync {
     /// Verified empty results may use a static empty value. Domain decoding and explicit copies
     /// allocate separately; this contract does not account for those objects or promise RSS.
     fn load(&self, key: &str) -> Result<Option<StateValue>>;
+    /// Visit bounded inline records in one read view where the backend supports snapshots.
+    fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()> {
+        visit(&|key| self.load(key))
+    }
     fn save(&self, key: &str, bytes: &[u8]) -> Result<()>;
     fn remove(&self, key: &str) -> Result<()>;
     fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage>;

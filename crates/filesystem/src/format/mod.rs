@@ -18,6 +18,8 @@ pub(crate) const TRUNCATES: TableDefinition<u64, u64> = TableDefinition::new("tr
 pub(crate) const DECISIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("decisions");
 pub const BLOCK_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_IO: usize = 1024 * 1024;
+pub(crate) const MAX_NODE_BYTES: usize = 4300;
+pub(crate) const RECEIPT_BYTES: usize = 64;
 
 pub(crate) fn backend(e: impl std::error::Error + Send + Sync + 'static) -> Error {
     let e: Box<dyn std::error::Error + Send + Sync> = Box::new(e);
@@ -63,8 +65,8 @@ pub(crate) fn operation_key(dataset: DatasetId, operation: OperationId) -> [u8; 
     key[8..].copy_from_slice(&operation.0.to_be_bytes());
     key
 }
-pub(crate) fn encode_receipt(r: &PreparedReceipt) -> [u8; 64] {
-    let mut b = [0; 64];
+pub(crate) fn encode_receipt(r: &PreparedReceipt) -> [u8; RECEIPT_BYTES] {
+    let mut b = [0; RECEIPT_BYTES];
     b[..8].copy_from_slice(&r.dataset_id.0.to_be_bytes());
     b[8..24].copy_from_slice(&r.operation_id.0.to_be_bytes());
     b[24..56].copy_from_slice(&r.content_hash.0);
@@ -72,7 +74,7 @@ pub(crate) fn encode_receipt(r: &PreparedReceipt) -> [u8; 64] {
     b
 }
 pub(crate) fn decode_receipt(b: &[u8]) -> Result<PreparedReceipt> {
-    if b.len() != 64 {
+    if b.len() != RECEIPT_BYTES {
         return Err(corrupt("invalid block receipt"));
     }
     Ok(PreparedReceipt {
@@ -81,6 +83,22 @@ pub(crate) fn decode_receipt(b: &[u8]) -> Result<PreparedReceipt> {
         content_hash: ChunkId(b[24..56].try_into().unwrap()),
         logical_bytes: u64::from_be_bytes(b[56..].try_into().unwrap()),
     })
+}
+
+pub(crate) fn overlay_length(receipt: &PreparedReceipt, dataset: DatasetId) -> Result<usize> {
+    if receipt.dataset_id != dataset || receipt.logical_bytes > BLOCK_BYTES as u64 {
+        return Err(corrupt("invalid filesystem block"));
+    }
+    Ok(receipt.logical_bytes as usize)
+}
+
+pub(crate) fn validate_base_receipt(receipt: &PreparedReceipt, dataset: DatasetId) -> Result<()> {
+    if receipt.dataset_id != dataset {
+        return Err(corrupt(
+            "filesystem base receipt belongs to another dataset",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn encode_node(n: &Node) -> Vec<u8> {
@@ -116,7 +134,7 @@ pub(crate) fn encode_node(n: &Node) -> Vec<u8> {
 }
 
 pub(crate) fn decode_node(mut b: &[u8]) -> Result<Node> {
-    if b.len() > 4300 {
+    if b.len() > MAX_NODE_BYTES {
         return Err(corrupt("oversized inode"));
     }
     fn take<const N: usize>(b: &mut &[u8]) -> Result<[u8; N]> {

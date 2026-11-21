@@ -1,10 +1,20 @@
 # Native device lifecycle
 
-The embedded owner exposes expansion, replacement, member removal and restart through the console and native control path. Targets must be explicitly present in `console.join_candidates`; browser requests contain a candidate index rather than an arbitrary local path. Raw targets require a blank reserved control area. Images are created exclusively, never truncated over existing files. Only operator-approved local paths are opened.
+The embedded owner exposes expansion, replacement, member removal and restart through the console and native control path. Targets must be explicitly present in `console.join_candidates`. Browser requests identify them by index.
+
+## Discovery and reinstallation
+
+The console and `gamja native inspect-devices <config.toml>` report matching and foreign Pool members, transition records, missing paths and unverified media. Approved paths are probed read-only. Linux discovery lists unapproved hardware-backed devices from sysfs without opening them. A zero header leaves a device unverified.
+
+An explicit add or replace operation checks an existing target from beginning to end under exclusive ownership before initializing it. A new image is created exclusively. Nonzero data or an unknown identity blocks initialization. Replacement recovery can resume a matching recorded transfer to its original target. A full scan can take time on large blank disks.
+
+For reinstallation, retain the Pool UUID as the top-level `expected_pool_id` (32 hexadecimal digits, available from the console) or set `GAMJA_CONFIG__EXPECTED_POOL_ID`. List known member paths and any changed approved paths in `devices` and `console.join_candidates`. The owner reconnects only the authoritative member set after checking UUID, membership and witnesses. A reused path pointing to another Pool does not become the new authority. Service removal leaves the Pool data on disk.
 
 ## Expansion
 
-`grow` adopts observed raw-device growth or explicitly expands an image. `join` adds a new member and publishes geometry/membership in the witnessed COW root. Existing payload is not moved, and pinned read views retain their original bounds. Rebalancing is independent. Keep approved candidate paths in configuration so restart can discover the authoritative member set.
+`grow` adopts observed raw-device growth or explicitly expands an image. `join` adds a new member and publishes geometry and membership in the witnessed COW root. As foreground writes need new payload segments, allocation prefers the eligible member with the lowest initialized fraction of capacity. Existing payload and pinned read bounds stay in place. This policy applies within a single Pool. Keep approved candidate paths in configuration so restart can discover the authoritative member set.
+
+Adding a node does not change the placement of existing owners. Dedicated S3 ranges have a separate certified owner transfer workflow documented in the [native configuration guide](../../apps/gamja/src/daemon/native/config/README.md). Cross-Pool placement and moves require their own durable route publication and source fencing. The console device removal operates on members of the local Pool.
 
 ## Restart
 
@@ -19,7 +29,7 @@ The embedded owner exposes expansion, replacement, member removal and restart th
 5. Replace and sync the source header with a retired marker before activating the target. The logical device UUID and ID stay stable.
 6. Publish the new witnessed root and durable ready marker, release ownership and restart automatically.
 
-A prepared target cannot mount as a device. Recovery requires matching source/target intent, group/device identity and the original root digest. It completes an interrupted transition before normal open. A completed/ready target never revives a stale source. Restart can discover a ready target after the retired source is unplugged, using approved paths and its recorded identity. All normal witness, activation, allocation-bank and exact-membership checks still apply.
+A prepared target cannot mount as a device. Before source retirement, retry checks the recorded source identity and copies from its current authoritative root. After retirement, recovery requires matching source and target intent, device identity and the original root digest. It completes an interrupted transition before normal open. A completed/ready target never revives a stale source. Restart can discover a ready target after the retired source is unplugged, using approved paths and its recorded identity. All normal witness, activation, allocation-bank and exact-membership checks still apply.
 
 ## Member removal
 

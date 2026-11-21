@@ -5,7 +5,7 @@ export class ApiError extends Error {
   }
 }
 export async function request(path, options = {}) {
-  const { timeoutMs = 12000, ...fetchOptions } = options;
+  const { timeoutMs = 12000, responseType = 'json', ...fetchOptions } = options;
   const controller = new AbortController(),
     timer = setTimeout(() => controller.abort(), timeoutMs);
   const abort = () => controller.abort();
@@ -20,7 +20,7 @@ export async function request(path, options = {}) {
     });
     if (!response.ok) throw new ApiError(response.status);
     if (response.status === 204) return null;
-    return await response.json();
+    return responseType === 'text' ? await response.text() : await response.json();
   } finally {
     clearTimeout(timer);
     options.signal?.removeEventListener('abort', abort);
@@ -34,6 +34,13 @@ export const operate = (command, confirmation, csrf) =>
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
     body: JSON.stringify({ command, confirmation }),
+  });
+export const previewPlacement = (file, csrf) =>
+  request('/console/api/placement/preview', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: file,
+    responseType: 'text',
   });
 export const login = (password) =>
   request('/auth/local/login', {

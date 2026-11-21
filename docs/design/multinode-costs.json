@@ -46,6 +46,41 @@
     "All counts are symbolic/planning values, not p99 or throughput predictions",
     "Backend payload-write formulas exclude temporary ingress spool, stored-source digest rereads, and recovery; count those separately if present"
   ],
+  "scale_out": {
+    "status": "design targets; no multinode measurements",
+    "nodes": [
+      3,
+      6,
+      12
+    ],
+    "replicas": 3,
+    "quorum": 2,
+    "warm_route": {
+      "central_rpc": 0,
+      "node_scan": 0,
+      "replica_set_slot_reads": 1
+    },
+    "throughput_upper_bound": "min over node or shared resource of capacity / average resource consumption per successful logical request",
+    "scale_efficiency": "T(N) / ((N / 3) * T(3)) at fixed p99/error budget",
+    "scale_efficiency_min": 0.8,
+    "p99_ratio_max_at_equal_per_node_offered_load": 1.1,
+    "balanced_growth_payload_to_new_nodes": "r * D_live * k / (N + k); equal blank new nodes, uniform valid placement, D_live is actual encoded live data mass of a single replica",
+    "additional_replica_payload_per_write": "(r - 1) * U; excludes metadata, TLS, missing chunks and repair",
+    "embedded_process_idle_rss_max_decimal_mb": 30,
+    "distributed_memory_accounting": [
+      "process RSS",
+      "engine/app budget and active leases",
+      "cached route pages and peer state",
+      "TLS, socket buffers, kernel page cache and cgroup total"
+    ],
+    "required_workloads": [
+      "many independent datasets",
+      "one dataset with independent key/inode ranges",
+      "skew and single hot key",
+      "join/rebalance with foreground traffic",
+      "one node lost and recovered"
+    ]
+  },
   "scenarios": [
     {
       "name": "latest_get_remote",
@@ -336,7 +371,7 @@
   "evidence": {
     "local_engine": "crates/volume/src/device/commit.rs",
     "current_limits": "crates/volume/src/budget/mod.rs",
-    "local_measurement": "deploy/verification/2026-11-17-shared-manifest.md",
+    "local_measurement": "dev/verification/2026-11-17-shared-manifest.md",
     "raft": "https://raft.github.io/raft.pdf",
     "placement": "https://docs.ceph.com/en/latest/architecture/dynamic-cluster-management/"
   },

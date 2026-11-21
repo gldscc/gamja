@@ -35,6 +35,10 @@ fn native_hook_and_typed_rows_publish_in_exactly_the_same_root() {
         .unwrap();
         assert_eq!(old.value(), 1);
     }
+    let staged = tx.with_native(|raw| Ok(raw.write_cost())).unwrap();
+    let (commit, limit) = tx.native_commit_budget().unwrap();
+    assert_eq!(commit.operations, staged.operations + 1);
+    assert!(commit.bytes > staged.bytes && commit.fits(limit));
     tx.commit().unwrap();
     assert_eq!(store.generation().unwrap(), initial + 1);
     assert_eq!(
@@ -56,6 +60,60 @@ fn native_hook_and_typed_rows_publish_in_exactly_the_same_root() {
             .value(),
         1
     );
+}
+
+#[test]
+fn staged_native_writer_preserves_both_namespace_registries_in_one_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("volume.img");
+    let (left, store) = raw(&path);
+    let right = Database::raw(store.clone(), b"another-namespace").unwrap();
+    let generation = store.generation().unwrap();
+
+    let tx = left.begin_write().unwrap();
+    {
+        let mut table = tx.open_table(TABLE).unwrap();
+        table.insert("shared", 11).unwrap();
+        table.insert("left-only", 13).unwrap();
+    }
+    let tx = right
+        .adopt_native_write(tx.into_staged_native().unwrap())
+        .unwrap();
+    tx.open_table(TABLE).unwrap().insert("shared", 22).unwrap();
+    let tx = left
+        .adopt_native_write(tx.into_staged_native().unwrap())
+        .unwrap();
+    assert_eq!(tx.open_table(TABLE).unwrap().len().unwrap(), 2);
+    for db in [&left, &right] {
+        assert!(db.begin_read().unwrap().open_table(TABLE).is_err());
+    }
+    tx.into_staged_native().unwrap().commit().unwrap();
+    assert_eq!(store.generation().unwrap(), generation + 1);
+
+    let read_left = left.begin_read().unwrap();
+    let read_right = right.begin_read().unwrap();
+    let table_left = read_left.open_table(TABLE).unwrap();
+    let table_right = read_right.open_table(TABLE).unwrap();
+    assert_eq!(table_left.len().unwrap(), 2);
+    assert_eq!(table_right.len().unwrap(), 1);
+    assert_eq!(table_left.get("shared").unwrap().unwrap().value(), 11);
+    assert_eq!(table_left.get("left-only").unwrap().unwrap().value(), 13);
+    assert_eq!(table_right.get("shared").unwrap().unwrap().value(), 22);
+    assert!(table_right.get("left-only").unwrap().is_none());
+
+    let clone = dir.path().join("same-uuid.img");
+    std::fs::copy(&path, &clone).unwrap();
+    let other = Store::new(Group::open(&[clone]).unwrap(), Limits::default()).unwrap();
+    assert_eq!(other.id(), store.id());
+    let mut foreign = other.begin_write().unwrap();
+    foreign.put(b"unpublished", b"foreign").unwrap();
+    assert!(matches!(
+        left.adopt_native_write(foreign),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(other.generation().unwrap(), generation + 1);
+    assert_eq!(other.activity().transactions, 0);
+    assert!(other.get(b"unpublished").unwrap().is_none());
 }
 
 #[test]
@@ -130,7 +188,8 @@ fn ambiguous_native_publication_error_is_preserved_and_reopen_resolves_it() {
     tx.open_table(TABLE).unwrap().insert("key", 2).unwrap();
     tx.with_native(|native| {
         native.inject_fault(Some(FaultInjection {
-            event: 3,
+            // Leaf write, candidate root write, payload flush, witness write, witness flush.
+            event: 5,
             action: FaultAction::FailAfter,
         }))
     })

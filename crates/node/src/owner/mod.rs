@@ -29,6 +29,26 @@ impl ShardService for Owner {
                 .objects
                 .put_object(dataset, key, input, condition, metadata)
                 .map(Reply::Object),
+            Command::PutBytes {
+                dataset,
+                key,
+                input,
+                condition,
+                metadata,
+            } => self
+                .objects
+                .put_object_bytes(dataset, key, input, condition, metadata)
+                .map(Reply::Object),
+            Command::PutVerifiedBuffered {
+                dataset,
+                key,
+                input,
+                condition,
+                metadata,
+            } => self
+                .objects
+                .put_verified_buffered(dataset, key, input, condition, metadata)
+                .map(Reply::Object),
             Command::Delete {
                 dataset,
                 key,

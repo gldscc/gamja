@@ -22,7 +22,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
 
     fn begin_stage(&self) -> Result<u64> {
-        let mut tx = self.database.begin_write().map_err(backend)?;
+        let mut tx = self.begin_write()?;
         tx.set_durability(Durability::Immediate).map_err(backend)?;
         Self::admit_intent(&tx)?;
         if tx
@@ -82,9 +82,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
     fn abandon_stage(&self, inode: u64) -> Result<()> {
         let _inode = self.locks[inode as usize % 64]
-            .lock()
+            .write()
             .map_err(|_| Error::Resource)?;
-        let mut tx = self.database.begin_write().map_err(backend)?;
+        let mut tx = self.begin_write()?;
         tx.set_durability(Durability::Immediate).map_err(backend)?;
         let removed = tx
             .open_table(STAGES)
@@ -209,7 +209,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             let prepared = (|| {
                 let operation = self.allocator.allocate_operation(self.dataset)?;
                 let intent = operation_key(self.dataset, operation);
-                let mut tx = self.database.begin_write().map_err(backend)?;
+                let mut tx = self.begin_write()?;
                 tx.set_durability(Durability::Immediate).map_err(backend)?;
                 Self::admit_intent(&tx)?;
                 tx.open_table(PREPARING)
@@ -239,7 +239,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 let _ = self.abandon_stage(inode);
                 return Err(corrupt("Blob returned a mismatched base extent"));
             }
-            let tx = self.database.begin_write().map_err(backend)?;
+            let tx = self.begin_write()?;
             let mut node = crate::directory::common::node_in(&tx, inode)?;
             node.attrs.size = receipt.logical_bytes;
             node.base_visible = receipt.logical_bytes;

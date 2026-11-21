@@ -140,8 +140,11 @@ impl Registry {
         }
         Ok(())
     }
+    pub fn encoded_len(&self) -> usize {
+        20 + self.key_name.len() + self.value_name.len()
+    }
     pub fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(20 + self.key_name.len() + self.value_name.len());
+        let mut bytes = Vec::with_capacity(self.encoded_len());
         bytes.extend_from_slice(b"KVT1");
         bytes.push(self.key as u8);
         bytes.push(self.value as u8);

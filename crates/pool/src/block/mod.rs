@@ -1,0 +1,629 @@
+//! A durable Volume-backed block owner. Bind independent shards to independent stores.
+
+mod admin;
+mod format;
+mod journal;
+mod migration;
+mod pair;
+#[cfg(feature = "journal-pipeline-experiment")]
+mod pipeline;
+mod scope;
+mod selection;
+
+#[cfg(feature = "journal-pipeline-experiment")]
+pub(crate) use pipeline::preallocate_existing_pipeline;
+pub use selection::JournalChoice;
+
+use contracts::{
+    block::{
+        Access, Attachment, BlockOwner, MAX_BLOCK_IO_BYTES, ReadySectorWrite, SECTOR_BYTES,
+        VolumeId, checked_end,
+    },
+    routing::{OwnerEpoch, ShardId},
+};
+use format::{SCOPE_BYTES, SECTOR_KEY_BYTES, Scope, State, Status, load};
+use model::{Error, Result, io::PairApproval};
+use std::{
+    path::Path,
+    sync::{Arc, RwLockWriteGuard},
+    time::Duration,
+};
+use volume::{Store, Transaction, Value};
+
+const WRITE_WAIT: Duration = Duration::from_secs(2);
+
+pub(crate) fn has_owner_records(store: &Store) -> Result<bool> {
+    let page = store.scan(Some(format::PREFIX), 1)?;
+    if page
+        .entries
+        .first()
+        .is_some_and(|(key, _)| key.starts_with(format::PREFIX))
+    {
+        return Ok(true);
+    }
+    Ok(
+        volume::journal::Shard::has_binding(store, journal::LINEAR_BINDING)?
+            || volume::journal::Shard::has_binding(store, journal::SEGMENTED_BINDING)?,
+    )
+}
+
+/// Provisioning and attachment methods are for the trusted control plane.
+/// The Store's local lock does not establish ownership across different devices.
+pub struct NativeBlockShard {
+    store: Arc<Store>,
+    shard: ShardId,
+    scope_cache: scope::ScopeCache,
+    pairs: Option<pair::Lane>,
+    journal: Option<journal::Journal>,
+    #[cfg(feature = "journal-pipeline-experiment")]
+    pipeline: Option<pipeline::Journal>,
+}
+
+impl NativeBlockShard {
+    pub fn new(store: Arc<Store>, shard: ShardId) -> Self {
+        Self {
+            store,
+            shard,
+            scope_cache: scope::ScopeCache::default(),
+            pairs: None,
+            journal: None,
+            #[cfg(feature = "journal-pipeline-experiment")]
+            pipeline: None,
+        }
+    }
+
+    /// Open the owner against the same durable backend for provisioning and serving.
+    pub fn open(store: Arc<Store>, shard: ShardId, journal: JournalChoice<'_>) -> Result<Self> {
+        let owner = Self::new(store, shard);
+        match journal {
+            JournalChoice::Direct => Ok(owner),
+            JournalChoice::Sector(path) => owner.with_sector_journal(path),
+            #[cfg(feature = "journal-pipeline-experiment")]
+            JournalChoice::Pipeline(path) => owner.with_pipeline_journal(path),
+        }
+    }
+
+    pub fn with_coalesced_writes(mut self) -> Self {
+        #[cfg(feature = "journal-pipeline-experiment")]
+        if self.pipeline.is_some() {
+            return self;
+        }
+        let cost = volume::budget::WriteCost {
+            operations: 3,
+            bytes: SCOPE_BYTES + 2 * (SECTOR_KEY_BYTES + SECTOR_BYTES),
+        };
+        if self.journal.as_ref().map_or_else(
+            || cost.fits(self.store.limits().write_limit()),
+            journal::Journal::supports_pair,
+        ) && self.max_io_bytes() >= SECTOR_BYTES
+        {
+            self.pairs = Some(pair::Lane::default());
+        }
+        self
+    }
+
+    pub fn with_sector_journal(mut self, path: &Path) -> Result<Self> {
+        if self.uses_journal() {
+            return Err(Error::InvalidArgument(
+                "block journal is already configured",
+            ));
+        }
+        self.journal = Some(journal::Journal::open(
+            self.store.clone(),
+            self.shard,
+            path,
+        )?);
+        self.pairs = None;
+        Ok(self)
+    }
+
+    pub fn with_pipeline_journal(self, path: &Path) -> Result<Self> {
+        #[cfg(feature = "journal-pipeline-experiment")]
+        {
+            let mut owner = self;
+            if owner.uses_journal() {
+                return Err(Error::InvalidArgument(
+                    "block journal is already configured",
+                ));
+            }
+            owner.pipeline = Some(pipeline::Journal::open(
+                owner.store.clone(),
+                owner.shard,
+                path,
+            )?);
+            owner.pairs = None;
+            Ok(owner)
+        }
+        #[cfg(not(feature = "journal-pipeline-experiment"))]
+        {
+            let _ = path;
+            Err(Error::InvalidArgument(selection::PIPELINE_FEATURE_REQUIRED))
+        }
+    }
+
+    fn uses_journal(&self) -> bool {
+        #[cfg(feature = "journal-pipeline-experiment")]
+        if self.pipeline.is_some() {
+            return true;
+        }
+        self.journal.is_some()
+    }
+
+    pub fn with_sector_dsync(mut self) -> Self {
+        if let Some(journal) = &mut self.journal {
+            journal.sector_dsync = true;
+        }
+        self
+    }
+
+    pub fn with_projected_checkpoint(mut self) -> Self {
+        if let Some(journal) = &mut self.journal {
+            journal.projected_checkpoint = true;
+        }
+        self
+    }
+
+    pub fn with_background_checkpoint(mut self) -> Self {
+        if let Some(journal) = &mut self.journal {
+            journal.projected_checkpoint = true;
+            journal.background_checkpoint = true;
+        }
+        #[cfg(feature = "journal-pipeline-experiment")]
+        if let Some(journal) = &mut self.pipeline {
+            journal.background_checkpoint = journal.uses_grouped_approvals();
+        }
+        self
+    }
+
+    pub fn with_checkpoint_with_s3(mut self) -> Self {
+        self = self.with_background_checkpoint();
+        if let Some(journal) = &mut self.journal {
+            journal.checkpoint_with_s3 = true;
+        }
+        self
+    }
+
+    pub fn shared_checkpoint_count(&self) -> u64 {
+        self.journal
+            .as_ref()
+            .map_or(0, journal::Journal::shared_checkpoint_count)
+    }
+
+    pub fn ordered_checkpoint_preparations(&self) -> u64 {
+        self.journal
+            .as_ref()
+            .map_or(0, |journal| journal.index.ordered_checkpoint_preparations())
+    }
+
+    pub fn pipeline_transitions(&self) -> u64 {
+        #[cfg(feature = "journal-pipeline-experiment")]
+        if let Some(journal) = &self.pipeline {
+            return journal.transitions();
+        }
+        0
+    }
+
+    pub fn pipeline_reuse_status(&self) -> Option<volume::journal::PipelineReuseStatus> {
+        #[cfg(feature = "journal-pipeline-experiment")]
+        if let Some(journal) = &self.pipeline {
+            return journal.reuse_status();
+        }
+        None
+    }
+
+    pub fn shared_checkpoint_budget_skips(&self) -> u64 {
+        self.journal
+            .as_ref()
+            .map_or(0, journal::Journal::shared_checkpoint_budget_skips)
+    }
+
+    pub(crate) fn shared_checkpoint_cost(&self) -> volume::budget::WriteCost {
+        self.journal
+            .as_ref()
+            .map(journal::Journal::shared_checkpoint_cost)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn checkpoint_with_object(
+        &self,
+        materialize: impl Fn(&dyn Fn(&mut Transaction<'_>) -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(journal) = &self.journal
+            && journal.checkpoint_with_s3
+        {
+            return journal.checkpoint_with_object(materialize);
+        }
+        materialize(&|_| Ok(()))
+    }
+
+    fn admin_gate(&self) -> Result<Option<RwLockWriteGuard<'_, ()>>> {
+        #[cfg(feature = "journal-pipeline-experiment")]
+        if let Some(journal) = &self.pipeline {
+            return journal.write_gate().map(Some);
+        }
+        self.journal
+            .as_ref()
+            .map(journal::Journal::write_gate)
+            .transpose()
+    }
+
+    pub fn reclaim_sector_segments(&self) -> Result<u64> {
+        #[cfg(feature = "journal-pipeline-experiment")]
+        if self.pipeline.is_some() {
+            return Err(Error::InvalidArgument(
+                "pipeline journal reuses the file at the cycle boundary",
+            ));
+        }
+        self.journal
+            .as_ref()
+            .ok_or(Error::InvalidArgument("block journal is disabled"))?
+            .reclaim()
+    }
+
+    fn load_state(&self, value: Option<Value>) -> Result<State> {
+        let state = load(value)?;
+        if state.journal != self.uses_journal() {
+            return Err(Error::Conflict(
+                "block volume requires its original storage mode".into(),
+            ));
+        }
+        Ok(state)
+    }
+
+    /// Register logical capacity on this owner. Physical reservation belongs to the caller.
+    pub fn create_volume(
+        &self,
+        volume: VolumeId,
+        owner_epoch: OwnerEpoch,
+        bytes: u64,
+    ) -> Result<()> {
+        if owner_epoch.0 == 0 || bytes == 0 || !bytes.is_multiple_of(SECTOR_BYTES as u64) {
+            return Err(Error::InvalidArgument(
+                "invalid block shard size or owner epoch",
+            ));
+        }
+        let scope = Scope::new(self.shard, volume)?;
+        let _gate = self.admin_gate()?;
+        self.store.transaction_wait(WRITE_WAIT, |tx| {
+            if let Some(value) = tx.get(scope.key())? {
+                let state = self.load_state(Some(value))?;
+                state.check_owner(owner_epoch)?;
+                return if state.bytes == bytes {
+                    Ok(())
+                } else {
+                    Err(Error::Conflict(
+                        "block shard capacity already registered".into(),
+                    ))
+                };
+            }
+            tx.put(
+                scope.key(),
+                &State::new(owner_epoch, bytes, self.uses_journal()).encode(),
+            )
+        })
+    }
+
+    /// Idempotent grant for this shard. Every relevant previous grant must be fenced first.
+    pub fn attach(
+        &self,
+        volume: VolumeId,
+        owner_epoch: OwnerEpoch,
+        attachment: Attachment,
+    ) -> Result<()> {
+        attachment.validate()?;
+        self.change_state(volume, owner_epoch, |state| {
+            if state.status == Status::Attached && state.attachment == attachment {
+                return Ok(false);
+            }
+            if state.status == Status::Attached
+                || attachment.generation <= state.attachment.generation
+            {
+                return Err(Error::Conflict("block attachment is live or stale".into()));
+            }
+            state.status = Status::Attached;
+            state.attachment = attachment;
+            Ok(true)
+        })
+    }
+
+    /// The fence and all writes share the same durable writer boundary.
+    pub fn detach(
+        &self,
+        volume: VolumeId,
+        owner_epoch: OwnerEpoch,
+        attachment: Attachment,
+    ) -> Result<()> {
+        attachment.validate()?;
+        self.change_state(volume, owner_epoch, |state| {
+            if state.attachment != attachment {
+                return Err(Error::Unauthorized);
+            }
+            if state.status == Status::Detached {
+                return Ok(false);
+            }
+            state.status = Status::Detached;
+            Ok(true)
+        })
+    }
+
+    /// Permanently revoke this local owner after detaching its writer.
+    pub fn retire_volume(&self, volume: VolumeId, owner_epoch: OwnerEpoch) -> Result<()> {
+        let scope = Scope::new(self.shard, volume)?;
+        let _gate = self.admin_gate()?;
+        self.store.transaction_wait(WRITE_WAIT, |tx| {
+            let mut state = self.load_state(tx.get(scope.key())?)?;
+            if state.owner_epoch != owner_epoch
+                || !matches!(state.status, Status::Detached | Status::Retired)
+            {
+                return Err(Error::Conflict(
+                    "block owner epoch is stale or attached".into(),
+                ));
+            }
+            if state.status == Status::Retired {
+                return Ok(());
+            }
+            state.status = Status::Retired;
+            tx.put(scope.key(), &state.encode())
+        })
+    }
+
+    fn change_state(
+        &self,
+        volume: VolumeId,
+        owner_epoch: OwnerEpoch,
+        update: impl FnOnce(&mut State) -> Result<bool>,
+    ) -> Result<()> {
+        let scope = Scope::new(self.shard, volume)?;
+        let _gate = self.admin_gate()?;
+        self.store.transaction_wait(WRITE_WAIT, |tx| {
+            let mut state = self.load_state(tx.get(scope.key())?)?;
+            state.check_owner(owner_epoch)?;
+            if update(&mut state)? {
+                tx.put(scope.key(), &state.encode())?;
+            }
+            Ok(())
+        })
+    }
+
+    fn access_scope(&self, access: Access) -> Result<Scope> {
+        if access.shard != self.shard {
+            return Err(Error::Conflict(
+                "block request reached a different shard".into(),
+            ));
+        }
+        access.attachment.validate()?;
+        Scope::new(self.shard, access.volume)
+    }
+
+    fn check_transfer(&self, bytes: usize) -> Result<()> {
+        if bytes > self.max_io_bytes() {
+            return Err(Error::InvalidArgument("block transfer exceeds owner limit"));
+        }
+        Ok(())
+    }
+
+    fn mutate(
+        &self,
+        access: Access,
+        offset: u64,
+        bytes: usize,
+        apply: impl FnOnce(&Scope, &mut Transaction<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let scope = self.access_scope(access)?;
+        self.check_transfer(bytes)?;
+        self.store.transaction_wait(WRITE_WAIT, |tx| {
+            let state = self.load_state(tx.get(scope.key())?)?;
+            state.check_access(access)?;
+            checked_end(state.bytes, offset, bytes)?;
+            apply(&scope, tx)
+        })
+    }
+}
+
+impl BlockOwner for NativeBlockShard {
+    fn has_background_checkpoint(&self) -> bool {
+        #[cfg(feature = "journal-pipeline-experiment")]
+        if let Some(journal) = &self.pipeline {
+            return journal.background_checkpoint;
+        }
+        self.journal
+            .as_ref()
+            .is_some_and(|journal| journal.background_checkpoint)
+    }
+
+    fn checkpoint_background(&self) -> Result<()> {
+        #[cfg(feature = "journal-pipeline-experiment")]
+        if let Some(journal) = &self.pipeline {
+            return if journal.background_checkpoint {
+                journal.checkpoint_background()
+            } else {
+                Ok(())
+            };
+        }
+        if let Some(journal) = &self.journal
+            && journal.background_checkpoint
+        {
+            journal.checkpoint_background()?;
+        }
+        Ok(())
+    }
+
+    fn background_checkpoint_due(&self) -> bool {
+        #[cfg(feature = "journal-pipeline-experiment")]
+        if let Some(journal) = &self.pipeline {
+            return journal.background_checkpoint && journal.background_checkpoint_due();
+        }
+        self.journal.as_ref().is_some_and(|journal| {
+            journal.background_checkpoint && journal.background_checkpoint_due()
+        })
+    }
+
+    fn coalesces_sector_writes(&self) -> bool {
+        self.pairs.is_some()
+    }
+
+    fn accepts_ready_sector_pairs(&self) -> bool {
+        #[cfg(feature = "journal-pipeline-experiment")]
+        if self.pipeline.is_some() {
+            return true;
+        }
+        false
+    }
+
+    fn accepts_cross_volume_ready_pairs(&self) -> bool {
+        #[cfg(feature = "journal-pipeline-experiment")]
+        if let Some(journal) = &self.pipeline {
+            return journal.uses_grouped_approvals();
+        }
+        false
+    }
+
+    fn try_write_ready_pair(
+        &self,
+        pair: [ReadySectorWrite<'_>; 2],
+        first_done: &mut dyn FnMut(),
+    ) -> Result<PairApproval> {
+        #[cfg(feature = "journal-pipeline-experiment")]
+        if let Some(journal) = &self.pipeline {
+            return journal.pair(self, pair, first_done);
+        }
+        let _ = (pair, first_done);
+        Ok(PairApproval::Declined)
+    }
+
+    fn write_buffered(&self, access: Access, offset: u64, input: bytes::Bytes) -> Result<()> {
+        match &self.pairs {
+            Some(lane) if input.len() == SECTOR_BYTES => lane.write(self, access, offset, input),
+            _ => self.write(access, offset, &input),
+        }
+    }
+
+    fn write_and_flush(&self, access: Access, offset: u64, input: &[u8]) -> Result<()> {
+        // Prior writes have completed and each native write becomes durable while
+        // its authoritative attachment is still protected.
+        self.write(access, offset, input)
+    }
+
+    fn write_buffered_and_flush(
+        &self,
+        access: Access,
+        offset: u64,
+        input: bytes::Bytes,
+    ) -> Result<()> {
+        self.write_buffered(access, offset, input)
+    }
+
+    fn max_io_bytes(&self) -> usize {
+        let limits = self.store.limits();
+        let key_overhead = self
+            .journal
+            .as_ref()
+            .map_or(0, journal::Journal::key_overhead);
+        #[cfg(feature = "journal-pipeline-experiment")]
+        let key_overhead = if self.pipeline.is_some() {
+            volume::journal::PipelinePageIndex::key_overhead()
+        } else {
+            key_overhead
+        };
+        let transaction_sectors = limits.max_write_operations.saturating_sub(1).min(
+            limits.max_write_bytes.saturating_sub(SCOPE_BYTES)
+                / (SECTOR_BYTES + SECTOR_KEY_BYTES + key_overhead),
+        );
+        (limits.max_transfer_bytes.min(MAX_BLOCK_IO_BYTES) / SECTOR_BYTES).min(transaction_sectors)
+            * SECTOR_BYTES
+    }
+
+    fn read(&self, access: Access, offset: u64, output: &mut [u8]) -> Result<()> {
+        #[cfg(feature = "journal-pipeline-experiment")]
+        if let Some(journal) = &self.pipeline {
+            return journal.read(self, access, offset, output);
+        }
+        if let Some(journal) = &self.journal {
+            return journal.read(self, access, offset, output);
+        }
+        let scope = self.access_scope(access)?;
+        self.check_transfer(output.len())?;
+        let view = self.store.snapshot()?;
+        let state = self.load_state(view.get(scope.key())?)?;
+        state.check_access(access)?;
+        checked_end(state.bytes, offset, output.len())?;
+        for (index, sector) in output
+            .as_chunks_mut::<SECTOR_BYTES>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let key = scope.sector(offset / SECTOR_BYTES as u64 + index as u64);
+            match view.get(&key)? {
+                Some(data) if data.len() == SECTOR_BYTES => sector.copy_from_slice(&data),
+                Some(_) => {
+                    return Err(Error::Corruption(
+                        "invalid persisted block sector length".into(),
+                    ));
+                }
+                None => sector.fill(0),
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&self, access: Access, offset: u64, input: &[u8]) -> Result<()> {
+        #[cfg(feature = "journal-pipeline-experiment")]
+        if let Some(journal) = &self.pipeline {
+            return journal.mutate(self, access, offset, input.len(), Some(input));
+        }
+        if let Some(journal) = &self.journal {
+            return journal.mutate(self, access, offset, input.len(), Some(input));
+        }
+        self.mutate(access, offset, input.len(), |scope, tx| {
+            for (index, sector) in input.as_chunks::<SECTOR_BYTES>().0.iter().enumerate() {
+                let key = scope.sector(offset / SECTOR_BYTES as u64 + index as u64);
+                write_sector(tx, &key, sector)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn discard(&self, access: Access, offset: u64, bytes: usize) -> Result<()> {
+        #[cfg(feature = "journal-pipeline-experiment")]
+        if let Some(journal) = &self.pipeline {
+            return journal.mutate(self, access, offset, bytes, None);
+        }
+        if let Some(journal) = &self.journal {
+            return journal.mutate(self, access, offset, bytes, None);
+        }
+        self.mutate(access, offset, bytes, |scope, tx| {
+            let first = offset / SECTOR_BYTES as u64;
+            for sector in first..first + (bytes / SECTOR_BYTES) as u64 {
+                tx.delete(&scope.sector(sector))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn flush(&self, access: Access) -> Result<()> {
+        #[cfg(feature = "journal-pipeline-experiment")]
+        if let Some(journal) = &self.pipeline {
+            return journal.flush(self, access);
+        }
+        if let Some(journal) = &self.journal {
+            return journal.flush(self, access);
+        }
+        let scope = self.access_scope(access)?;
+        // Callers finish earlier shard requests first. Their durable commits precede this view.
+        let view = self.store.snapshot()?;
+        self.load_state(view.get(scope.key())?)?
+            .check_access(access)
+    }
+}
+
+fn write_sector(tx: &mut Transaction<'_>, key: &[u8], sector: &[u8]) -> Result<()> {
+    if sector.iter().all(|&byte| byte == 0) {
+        tx.delete(key)
+    } else {
+        tx.put(key, sector)
+    }
+}
+
+#[cfg(test)]
+mod tests;

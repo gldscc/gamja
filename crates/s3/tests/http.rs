@@ -4,6 +4,8 @@ mod admission;
 mod deadlines;
 #[path = "http/maintenance.rs"]
 mod maintenance;
+#[path = "http/shared_read_bench.rs"]
+mod shared_read_bench;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -17,7 +19,7 @@ use std::{
 
 use bytes::Bytes;
 use contracts::ObjectService;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::{BodyExt, Full};
 use md5::{Digest, Md5};
 use model::*;
@@ -32,6 +34,7 @@ struct MemoryStore {
     objects: Mutex<StoredObjects>,
     history: Mutex<BTreeMap<(u64, u128), Vec<u8>>>,
     next: AtomicU64,
+    buffered_puts: AtomicU64,
     put_gate: Mutex<Option<Arc<PutGate>>>,
 }
 #[derive(Default)]
@@ -104,6 +107,17 @@ impl ObjectService for MemoryStore {
             .insert((dataset.0, operation.0), bytes.clone());
         objects.insert((dataset.0, key.to_owned()), (object.clone(), bytes));
         Ok(object)
+    }
+    fn put_object_bytes(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        mut bytes: &[u8],
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        self.buffered_puts.fetch_add(1, Ordering::Relaxed);
+        self.put_object(dataset, key, &mut bytes, condition, metadata)
     }
     fn get_range(
         &self,
@@ -269,6 +283,10 @@ impl Running {
         if let Some(policy) = policy {
             config.policies.insert(ACCESS.to_owned(), policy);
         }
+        Self::serve_config(store, config).await
+    }
+
+    async fn serve_config(store: Arc<dyn ObjectService>, config: Config) -> Self {
         let gateway = Gateway::new(store, config).unwrap();
         let handle = gateway.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

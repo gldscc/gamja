@@ -76,6 +76,10 @@ impl Fixture {
                 words: vec![bits as u32, (bits >> 32) as u32],
             }));
         }
+        self.compound(xid, uid, ops)
+    }
+
+    fn compound(&self, xid: u32, uid: u32, ops: Vec<ArgOp>) -> Vec<u8> {
         let mut body = Vec::new();
         CompoundArgs {
             tag: format!("pair-{xid}"),
@@ -178,6 +182,152 @@ fn writes(fs: &MemoryFs) -> (usize, usize) {
         fs.pair_calls.load(Ordering::Relaxed),
         fs.write_calls.load(Ordering::Relaxed),
     )
+}
+
+#[test]
+fn new_singleton_wait_retains_credit_and_cached_replay_skips_capacity_wait() {
+    use contracts::admission::Credits;
+    use model::io::Class;
+    use std::sync::atomic::AtomicUsize;
+
+    let size = 64 * 1024;
+    let mut fixture = Fixture::with_io_bytes(true, size);
+    let credits = Credits::new(4, 16 * 1024 * 1024, size, [false, false, true]).unwrap();
+    let shared = Arc::get_mut(&mut fixture.server.shared).unwrap();
+    shared.config.node_credits = Some(credits.clone());
+    shared.config.journaled_file_writes = true;
+    let first = fixture.request(10, 0, 1000, [0; 16], Some(1 << 4));
+    let shared = Arc::downgrade(&fixture.server.shared);
+    let inode = fixture.inode;
+    let expected_bytes = first.len() + fixture.server.shared.config.max_reply_bytes;
+    let waits = Arc::new(AtomicUsize::new(0));
+    let observed = waits.clone();
+    *fixture.fs.single_write_wait.lock().unwrap() = Some(Box::new(move |target, timeout| {
+        assert_eq!(target, inode);
+        assert_eq!(timeout, Duration::from_millis(20));
+        let shared = shared.upgrade().unwrap();
+        assert!(shared.replays.execution_idle());
+        assert!(shared.state.try_lock().is_ok());
+        let usage = credits.stats().classes[Class::Nfs as usize];
+        assert_eq!(usage.requests, 1);
+        assert!(usage.bytes >= expected_bytes);
+        observed.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    for _ in 0..2 {
+        let (mut client, worker) = fixture.frames(std::slice::from_ref(&first));
+        let reply = response(&mut client);
+        assert_eq!(reply.status, OK);
+        assert!(matches!(
+            reply.results[1].data,
+            ResOpData::WriteRes {
+                count: 65536,
+                committed: 2,
+                ..
+            }
+        ));
+        finish(client, worker);
+    }
+    assert_eq!(waits.load(Ordering::Relaxed), 1);
+    assert_eq!(writes(&fixture.fs), (0, 1));
+
+    fixture.fs.batch_limit.store(4, Ordering::Relaxed);
+    let paired = [
+        fixture.request(11, size as u64, 1000, [0; 16], None),
+        fixture.request(12, 2 * size as u64, 1000, [0; 16], None),
+    ];
+    let (mut client, worker) = fixture.frames(&paired);
+    assert_eq!(response(&mut client).status, OK);
+    assert_eq!(response(&mut client).status, OK);
+    finish(client, worker);
+    assert_eq!(fixture.fs.batch_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(waits.load(Ordering::Relaxed), 1);
+
+    fixture.handle[31] ^= 1;
+    let bad = fixture.request(13, 0, 1000, [0; 16], Some(1 << 4));
+    let (mut client, worker) = fixture.frames(&[bad]);
+    assert_eq!(response(&mut client).status, BADHANDLE);
+    finish(client, worker);
+    assert_eq!(waits.load(Ordering::Relaxed), 2);
+    assert_eq!(writes(&fixture.fs), (0, 1));
+}
+
+#[test]
+fn coordinated_cow_singleton_skips_journal_capacity_lookup() {
+    use contracts::admission::Credits;
+
+    let size = 64 * 1024;
+    let mut fixture = Fixture::with_io_bytes(true, size);
+    let shared = Arc::get_mut(&mut fixture.server.shared).unwrap();
+    assert!(!shared.config.journaled_file_writes);
+    shared.config.node_credits =
+        Some(Credits::new(4, 16 * 1024 * 1024, size, [false, false, true]).unwrap());
+    *fixture.fs.single_write_wait.lock().unwrap() = Some(Box::new(|_, _| {
+        panic!("ordinary COW must not consult the Files journal")
+    }));
+    let first = fixture.request(10, 0, 1000, [0; 16], None);
+    let (mut client, worker) = fixture.frames(&[first]);
+    assert_eq!(response(&mut client).status, OK);
+    finish(client, worker);
+    assert_eq!(writes(&fixture.fs), (0, 1));
+}
+
+#[test]
+fn singleton_write_waits_when_a_read_is_buffered_behind_it() {
+    use contracts::admission::Credits;
+    use model::io::Class;
+    use std::sync::atomic::AtomicUsize;
+
+    let size = 64 * 1024;
+    let mut fixture = Fixture::with_io_bytes(true, size);
+    let credits = Credits::new(4, 16 * 1024 * 1024, size, [false, false, true]).unwrap();
+    let shared = Arc::get_mut(&mut fixture.server.shared).unwrap();
+    shared.config.node_credits = Some(credits.clone());
+    shared.config.journaled_file_writes = true;
+    let shared = Arc::downgrade(&fixture.server.shared);
+    let inode = fixture.inode;
+    let waits = Arc::new(AtomicUsize::new(0));
+    let observed = waits.clone();
+    *fixture.fs.single_write_wait.lock().unwrap() = Some(Box::new(move |target, timeout| {
+        assert_eq!(target, inode);
+        assert_eq!(timeout, Duration::from_millis(20));
+        let shared = shared.upgrade().unwrap();
+        assert!(shared.replays.execution_idle());
+        assert!(shared.state.try_lock().is_ok());
+        assert_eq!(credits.stats().classes[Class::Nfs as usize].requests, 2);
+        observed.fetch_add(1, Ordering::Relaxed);
+    }));
+    let write = fixture.request(10, 0, 1000, [0; 16], None);
+    let read = fixture.compound(
+        11,
+        1000,
+        vec![
+            ArgOp::Putfh(fixture.handle.clone()),
+            ArgOp::Read {
+                stateid: [0; 16],
+                offset: 0,
+                count: 1,
+            },
+        ],
+    );
+    let (mut client, worker) = fixture.frames(&[write, read]);
+    let write = response(&mut client);
+    assert_eq!(write.status, OK);
+    assert!(matches!(
+        write.results[1].data,
+        ResOpData::WriteRes {
+            count: 65536,
+            committed: 2,
+            ..
+        }
+    ));
+    let read = response(&mut client);
+    assert_eq!(read.status, OK);
+    assert!(matches!(&read.results[1].data, ResOpData::Read { data, .. } if data == &[10]));
+    finish(client, worker);
+    assert_eq!(waits.load(Ordering::Relaxed), 1);
+    assert_eq!(writes(&fixture.fs), (0, 1));
+    assert_eq!(fixture.server.shared.pairs.snapshot().received_pairs, 1);
 }
 
 #[test]
@@ -412,7 +562,15 @@ fn freeze_waits_for_both_durable_pair_replies_to_enter_the_replay_snapshot() {
     });
     finish(client, worker);
     assert_eq!(writes(&fixture.fs), (1, 0));
-    assert_eq!(fixture.server.shared.replays.lock().unwrap().len(), 2);
+    assert_eq!(
+        fixture
+            .server
+            .shared
+            .replays
+            .snapshot(|current| Ok(current.len()))
+            .unwrap(),
+        2
+    );
 }
 
 #[test]
@@ -456,8 +614,13 @@ fn expiry_failure_is_a_cached_first_reply_not_an_optimization_retry() {
     let first = fixture.request(10, 0, 1000, [0; 16], None);
     let second = fixture.request(11, IO_BYTES as u64, 1000, [0; 16], None);
     let peer = "127.0.0.1".parse().unwrap();
-    let Some(Attempt::First(bytes)) = dispatch(&first, &second, peer, &fixture.server.shared)
-    else {
+    let Ok(Some(Attempt::First(bytes))) = dispatch(
+        &first,
+        &second,
+        *blake3::hash(&first).as_bytes(),
+        peer,
+        &fixture.server.shared,
+    ) else {
         panic!("expected a first-only expiry failure");
     };
     let mut reply = Decoder::new(&bytes[24..]);
@@ -467,11 +630,11 @@ fn expiry_failure_is_a_cached_first_reply_not_an_optimization_retry() {
     reply.finish().unwrap();
     assert_eq!(fixture.fs.close_calls.load(Ordering::Relaxed), 1);
     assert_eq!(
-        server::process(&first, peer, &fixture.server.shared).unwrap(),
+        server::process(&first, peer, &fixture.server.shared, None).unwrap(),
         bytes
     );
     assert_eq!(fixture.fs.close_calls.load(Ordering::Relaxed), 1);
-    server::process(&second, peer, &fixture.server.shared).unwrap();
+    server::process(&second, peer, &fixture.server.shared, None).unwrap();
     assert_eq!(fixture.fs.close_calls.load(Ordering::Relaxed), 2);
     assert_eq!(writes(&fixture.fs), (0, 0));
 }

@@ -47,7 +47,7 @@ fn pending_in(
     )?))
 }
 impl MetadataStore {
-    pub(crate) fn ensure_publication_schema(&self) -> Result<()> {
+    pub(crate) fn ensure_publication_schema(&self, repair: bool) -> Result<()> {
         let version = {
             let tx = self.database.begin_read().map_err(backend)?;
             tx.open_table(SYSTEM)
@@ -63,6 +63,11 @@ impl MetadataStore {
         }
         if version.is_some() {
             return Err(corrupt("unknown publication schema feature"));
+        }
+        if !repair {
+            return Err(Error::Conflict(
+                "publication schema requires initialization".into(),
+            ));
         }
         // Additive feature initialization preserves all schema-2 namespace and operation rows.
         let tx = self.database.begin_write().map_err(backend)?;

@@ -73,6 +73,7 @@ fn copy_reference(
                 hash: location.hash,
                 logical: item.length,
                 payload: None,
+                journal: None,
                 verified: Some(location),
             });
         }
@@ -89,6 +90,10 @@ fn copy_reference(
             hash: source.content_hash,
             logical: source.logical_bytes,
             chunks,
+            backing_bytes: 0,
+            body_backing: None,
+            deferred: None,
+            _verified_view: None,
             _memory: memory,
         },
     )

@@ -40,6 +40,11 @@ impl FrameSink for Sink {
     }
 }
 fn fixture() -> (tempfile::TempDir, Arc<volume::Store>, NativeBlob) {
+    fixture_with_views(volume::Limits::default().max_read_views)
+}
+fn fixture_with_views(
+    max_read_views: usize,
+) -> (tempfile::TempDir, Arc<volume::Store>, NativeBlob) {
     let dir = tempfile::tempdir().unwrap();
     let group =
         volume::device::Group::create_image(dir.path().join("frames.img"), 256 * 1024 * 1024)
@@ -49,6 +54,7 @@ fn fixture() -> (tempfile::TempDir, Arc<volume::Store>, NativeBlob) {
             group,
             volume::Limits {
                 cache_bytes: 0,
+                max_read_views,
                 ..Default::default()
             },
         )
@@ -56,6 +62,63 @@ fn fixture() -> (tempfile::TempDir, Arc<volume::Store>, NativeBlob) {
     );
     let blob = NativeBlob::initialize(store.clone()).unwrap();
     (dir, store, blob)
+}
+
+#[test]
+fn borrowed_copy_reads_the_selected_root_with_one_view() {
+    let (_dir, store, blob) = fixture_with_views(1);
+    let bytes = vec![3; 200000];
+    let receipt = blob
+        .prepare(DatasetId(7), OperationId(80), &mut bytes.as_slice())
+        .unwrap();
+    let snapshot = store.snapshot().unwrap();
+    store
+        .transaction(|tx| tx.delete(&keys::stage(receipt.dataset_id, receipt.operation_id)))
+        .unwrap();
+    assert!(matches!(store.snapshot(), Err(Error::ResourceExhausted(_))));
+    let before = store.budget_stats().used_bytes;
+    let mut output = Vec::new();
+    blob.read_range_at(&snapshot, &receipt, 65530, 70283, &mut output)
+        .unwrap();
+    assert_eq!(output, bytes[65530..65530 + 70283]);
+    assert_eq!(store.activity().read_views, 1);
+    assert_eq!(store.budget_stats().used_bytes, before);
+
+    drop(snapshot);
+    assert!(matches!(
+        blob.range(&receipt, 0, 1, &mut Vec::new()),
+        Err(Error::NotFound)
+    ));
+}
+
+#[test]
+fn pinned_frames_keep_the_view_until_the_last_loan_drops() {
+    let (_dir, store, blob) = fixture_with_views(2);
+    let bytes = vec![4; 200000];
+    let receipt = blob
+        .prepare(DatasetId(7), OperationId(81), &mut bytes.as_slice())
+        .unwrap();
+    let snapshot = store.snapshot().unwrap();
+    let memory = store.reserve_memory(1024).unwrap();
+    let logical_bytes = receipt.logical_bytes;
+    let digest = receipt.content_hash.0;
+    let body = Arc::new(blob)
+        .pinned_body(snapshot, receipt, memory, true)
+        .unwrap();
+    assert!(store.drain(std::time::Duration::from_millis(5)).is_err());
+    assert!(matches!(
+        store.reserve_memory(4096),
+        Err(Error::ResourceExhausted(_))
+    ));
+    let mut sink = Sink::default();
+    body.frames(0, logical_bytes, &mut sink).unwrap();
+    assert_eq!(sink.total, bytes.len());
+    assert_eq!(*sink.hash.finalize().as_bytes(), digest);
+    assert_eq!(sink.copies, 0);
+    assert_eq!(store.activity().read_views, 1);
+    drop(sink);
+    assert_eq!(store.activity().read_views, 0);
+    store.drain(std::time::Duration::from_secs(1)).unwrap();
 }
 #[test]
 fn owned_frames_cover_compressed_raw_ranges_and_retain_snapshot_budget_through_last_clone() {
@@ -100,6 +163,48 @@ fn owned_frames_cover_compressed_raw_ranges_and_retain_snapshot_budget_through_l
     }
     assert!(blob.frame_read_stats().peak_chunk_loans <= 2);
 }
+#[test]
+fn single_chunk_receipt_mismatch_preserves_partial_and_terminal_behavior() {
+    let (_dir, store, blob) = fixture();
+    let bytes = vec![23; 4096];
+    let mut receipt = blob
+        .prepare(DatasetId(7), OperationId(25), &mut bytes.as_slice())
+        .unwrap();
+    let key = keys::stage(receipt.dataset_id, receipt.operation_id);
+    let mut stage = Stage::decode(store.get(&key).unwrap().unwrap().as_ref()).unwrap();
+    assert_eq!(stage.chunks, 1);
+    let mut valid = Sink::default();
+    blob.range_frames(&receipt, 0, receipt.logical_bytes, &mut valid)
+        .unwrap();
+    assert_eq!(valid.total, bytes.len());
+    drop(valid);
+
+    stage.hash = ChunkId::from_bytes(b"wrong receipt digest");
+    receipt.content_hash = stage.hash;
+    store
+        .transaction(|tx| tx.put(&key, &stage.encode()))
+        .unwrap();
+    let mut sink = Sink::default();
+    assert!(matches!(
+        blob.range_frames(&receipt, 0, receipt.logical_bytes, &mut sink),
+        Err(Error::Corruption(message)) if message == "native object digest or Manifest terminal mismatch"
+    ));
+    assert_eq!(sink.total, 0);
+    let mut copied = Vec::new();
+    assert!(matches!(
+        blob.range(&receipt, 0, receipt.logical_bytes, &mut copied),
+        Err(Error::Corruption(message)) if message == "native object digest or Manifest terminal mismatch"
+    ));
+    assert_eq!(copied, bytes);
+    blob.range_frames(&receipt, 0, 0, &mut sink).unwrap();
+    assert_eq!(sink.total, 0);
+    blob.range_frames(&receipt, 7, 3, &mut sink).unwrap();
+    assert_eq!(sink.total, 3);
+    copied.clear();
+    blob.range(&receipt, 7, 3, &mut copied).unwrap();
+    assert_eq!(copied, bytes[7..10]);
+}
+
 #[test]
 fn valid_chunks_do_not_release_final_chunk_when_whole_hash_or_terminal_is_wrong() {
     let (_dir, store, blob) = fixture();

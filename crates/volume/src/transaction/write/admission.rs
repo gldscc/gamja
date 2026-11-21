@@ -1,27 +1,39 @@
-use super::super::{Kind, Permit, Store, fenced, lock_error, reserve_working};
+use super::super::{Admission, Kind, Permit, Store, fenced, lock_error, reserve_working};
 use super::Transaction;
-use crate::{Error, Result, telemetry::Stage, tree::Tree};
+use crate::{Error, Result, device::Group, telemetry::Stage, tree::Tree};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    sync::atomic::Ordering,
+    sync::{MutexGuard, atomic::Ordering},
     time::{Duration, Instant},
 };
+fn trace_admission() -> Option<model::io::trace::Span> {
+    use model::io::trace::{self, Stage};
+    if trace::enabled() {
+        trace::current().map(|trace| trace.span(Stage::CommitQueue))
+    } else {
+        None
+    }
+}
 impl Store {
     pub fn begin_write(&self) -> Result<Transaction<'_>> {
+        let trace = trace_admission();
         let permit = self
             .inner
             .metrics
             .commit
             .measure(Stage::WriterAdmission, || self.admit(Kind::Writer))?;
+        drop(trace);
         self.write_with_permit(permit)
     }
 
     pub fn begin_write_wait(&self, timeout: Duration) -> Result<Transaction<'_>> {
+        let trace = trace_admission();
         let permit = self
             .inner
             .metrics
             .commit
             .measure(Stage::WriterAdmission, || self.wait_writer_permit(timeout))?;
+        drop(trace);
         self.write_with_permit(permit)
     }
 
@@ -35,6 +47,9 @@ impl Store {
             .admission
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        if admission.queue.is_some() {
+            return self.wait_queued_writer(admission, deadline);
+        }
         if self.is_fenced() {
             return Err(fenced());
         }
@@ -45,12 +60,9 @@ impl Store {
             admission.writers = 1;
             drop(admission);
             drop(waiting);
-            return Ok(Permit {
-                inner: self.inner.clone(),
-                kind: Kind::Writer,
-            });
+            return Ok(Permit::new(self.inner.clone(), Kind::Writer));
         }
-        if admission.waiters >= self.limits().max_write_waiters {
+        if admission.waiters + admission.journal_waiters >= self.limits().max_write_waiters {
             return Err(Error::ResourceExhausted(
                 "raw writer waiter limit reached".to_owned(),
             ));
@@ -75,10 +87,7 @@ impl Store {
                 self.inner.changed.notify_all();
                 drop(admission);
                 drop(waiting);
-                return Ok(Permit {
-                    inner: self.inner.clone(),
-                    kind: Kind::Writer,
-                });
+                return Ok(Permit::new(self.inner.clone(), Kind::Writer));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -97,9 +106,100 @@ impl Store {
         }
     }
 
+    fn wait_queued_writer(
+        &self,
+        mut admission: MutexGuard<'_, Admission>,
+        deadline: Instant,
+    ) -> Result<Permit> {
+        let class = model::io::current();
+        let waiting = admission.waiters;
+        let limit = self
+            .limits()
+            .max_write_waiters
+            .saturating_sub(admission.journal_waiters);
+        let immediately = admission.writers == 0 && waiting == 0;
+        let fenced_before_admission = self.is_fenced();
+        let draining = admission.draining;
+        let queue = admission.queue.as_mut().expect("commit queue enabled");
+        if fenced_before_admission || draining {
+            queue.deny(class);
+            return Err(if fenced_before_admission {
+                fenced()
+            } else {
+                Error::ResourceExhausted("raw store is draining".to_owned())
+            });
+        }
+        if immediately {
+            queue.start(class);
+            admission.writers = 1;
+        } else {
+            let ticket = queue.push(class, waiting, limit, "raw writer waiter limit reached")?;
+            let began = Instant::now();
+            admission.waiters += 1;
+            let result = loop {
+                if admission.draining {
+                    break Err(Error::ResourceExhausted("raw store is draining".to_owned()));
+                }
+                if self.is_fenced() {
+                    break Err(fenced());
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break Err(Error::ResourceExhausted("raw writer wait timed out".into()));
+                }
+                if admission.writers == 0
+                    && admission
+                        .queue
+                        .as_ref()
+                        .expect("commit queue enabled")
+                        .is_next(ticket)
+                {
+                    break Ok(());
+                }
+                admission = self
+                    .inner
+                    .changed
+                    .wait_timeout(admission, remaining)
+                    .unwrap_or_else(|error| error.into_inner())
+                    .0;
+            };
+            admission.waiters -= 1;
+            admission
+                .queue
+                .as_mut()
+                .expect("commit queue enabled")
+                .finish(ticket, began.elapsed(), result.is_ok());
+            if let Err(error) = result {
+                self.inner.changed.notify_all();
+                return Err(error);
+            }
+            admission.writers = 1;
+        }
+        Ok(Permit::new(self.inner.clone(), Kind::Writer))
+    }
+
     fn write_with_permit(&self, permit: Permit) -> Result<Transaction<'_>> {
+        self.write_from(permit, |_group| {
+            #[cfg(test)]
+            if let Some(result) = _group.promote_derived_root() {
+                self.inner.finish_online_commit(_group, result)?;
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_replayable_write(&self) -> Result<Transaction<'_>> {
+        self.write_from(self.admit(Kind::Writer)?, |_| Ok(()))
+    }
+
+    fn write_from(
+        &self,
+        permit: Permit,
+        initialize: impl FnOnce(&mut Group) -> Result<()>,
+    ) -> Result<Transaction<'_>> {
         let working = reserve_working(&self.inner)?;
-        let group = self
+        let mut group = self
             .inner
             .metrics
             .commit
@@ -110,7 +210,8 @@ impl Store {
             self.inner.fenced.store(true, Ordering::Release);
             return Err(fenced());
         }
-        let tree = Tree::new(group.root());
+        initialize(&mut group)?;
+        let tree = Tree::new(group.visible_root());
         Ok(Transaction {
             group,
             inner: &self.inner,

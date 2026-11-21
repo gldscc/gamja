@@ -426,7 +426,11 @@ fn write_pins_protect_only_active_clients_and_restore_due_or_renewed_deadlines()
     }
     state.expire_if_due(&fs).unwrap();
     let sid = state.stateid(writer_token, 0);
-    assert!(state.pin_write_clients(std::iter::once(sid)));
+    let first = state.pin_write_clients(std::iter::once(sid)).unwrap();
+    let second = state.pin_write_clients(std::iter::once(sid)).unwrap();
+    assert_eq!(state.io_pin_count(), 2);
+    state.unpin_write_clients(first, false);
+    assert_eq!(state.io_pin_count(), 1);
     let expired = Instant::now() - state.lease - Duration::from_secs(1);
     state.clients.get_mut(&writer).unwrap().touched = expired;
     state.clients.get_mut(&other).unwrap().touched = expired;
@@ -438,13 +442,13 @@ fn write_pins_protect_only_active_clients_and_restore_due_or_renewed_deadlines()
     let scans = state.expiry_scans;
     state.renew(writer, 501).unwrap();
     let renewed = state.clients[&writer].touched;
-    state.unpin_write_clients(false);
+    state.unpin_write_clients(second, false);
     assert_eq!(state.io_pin_count(), 0);
     assert_eq!(state.expiry_scans, scans);
     assert!(state.next_expiry.unwrap() <= renewed + state.lease);
     state.expire_if_due(&fs).unwrap();
     assert_eq!(state.expiry_scans, scans);
-    assert!(state.pin_write_clients(std::iter::once(sid)));
+    let pins = state.pin_write_clients(std::iter::once(sid)).unwrap();
     state.clients.get_mut(&writer).unwrap().touched = expired;
     state.expire(&fs).unwrap();
     assert!(state.clients.contains_key(&writer));
@@ -455,14 +459,18 @@ fn write_pins_protect_only_active_clients_and_restore_due_or_renewed_deadlines()
             .unwrap_err(),
         NfsError(DELAY)
     );
-    state.unpin_write_clients(false);
+    state.unpin_write_clients(pins, false);
     assert!(state.expiry_due(Instant::now()));
     state.expire_if_due(&fs).unwrap();
     assert!(!state.clients.contains_key(&writer));
     assert_eq!(fs.close_attempts.load(Ordering::Relaxed), 2);
-    assert!(!state.pin_write_clients(std::iter::once(StateId {
-        sequence: 0,
-        other: [0; 12]
-    })));
+    assert!(
+        state
+            .pin_write_clients(std::iter::once(StateId {
+                sequence: 0,
+                other: [0; 12]
+            }))
+            .is_none()
+    );
     assert_eq!(state.io_pin_count(), 0);
 }

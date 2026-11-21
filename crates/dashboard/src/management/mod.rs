@@ -56,11 +56,24 @@ pub struct Outcome {
 }
 /// Native composition owns local paths and lifecycle. The dashboard never opens a supplied path.
 pub trait Manager: Send + Sync {
+    fn preview_placement(&self, _bytes: &[u8]) -> Result<Vec<u8>> {
+        Err(Error::NotFound)
+    }
     fn history(&self) -> Vec<Job> {
         Vec::new()
     }
     fn capabilities(&self) -> Vec<String>;
     fn candidates(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn candidate_states(
+        &self,
+        _group: [u8; 16],
+        _devices: &[crate::model::Device],
+    ) -> Vec<crate::model::CandidateState> {
+        Vec::new()
+    }
+    fn unapproved_devices(&self, _devices: &[crate::model::Device]) -> Vec<String> {
         Vec::new()
     }
     fn execute(

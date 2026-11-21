@@ -20,32 +20,37 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         change: u64,
     ) -> Result<(Option<ChunkId>, Vec<u8>)> {
         let _inode = self.locks[inode as usize % 64]
-            .lock()
+            .write()
             .map_err(|_| Error::Resource)?;
-        let node = self.node(inode)?;
-        if node.attrs.generation != generation || node.attrs.change != change {
-            return Err(Error::Conflict);
-        }
-        let tx = self.database.begin_read().map_err(backend)?;
-        let table = tx.open_table(OBJECT_META).map_err(backend)?;
-        let Some(value) = table.get(inode).map_err(backend)? else {
-            return Ok((None, Vec::new()));
-        };
-        let b = value.value();
-        if b.len() < 44 || b.len() > 44 + ::model::MAX_APPLICATION_METADATA_BYTES {
-            return Err(corrupt("invalid object application metadata"));
-        }
-        let stored = u64::from_be_bytes(b[..8].try_into().unwrap());
-        if stored != node.data_change {
-            return Ok((None, Vec::new()));
-        }
-        let len = u32::from_be_bytes(b[40..44].try_into().unwrap()) as usize;
-        if len != b.len() - 44 {
-            return Err(corrupt("invalid application metadata length"));
-        }
-        Ok((
-            Some(ChunkId(b[8..40].try_into().unwrap())),
-            b[44..].to_vec(),
-        ))
+        let (tx, pending) = self.capture_file_read()?;
+        let (node, _) = self.projected_node_at(&tx, inode, pending)?;
+        node.check_version(generation, change)?;
+        metadata_at(&tx, &node)
     }
+}
+
+pub(super) fn metadata_at(
+    tx: &kv::ReadTransaction,
+    node: &Node,
+) -> Result<(Option<ChunkId>, Vec<u8>)> {
+    let table = tx.open_table(OBJECT_META).map_err(backend)?;
+    let Some(value) = table.get(node.attrs.inode).map_err(backend)? else {
+        return Ok((None, Vec::new()));
+    };
+    let b = value.value();
+    if b.len() < 44 || b.len() > 44 + ::model::MAX_APPLICATION_METADATA_BYTES {
+        return Err(corrupt("invalid object application metadata"));
+    }
+    let stored = u64::from_be_bytes(b[..8].try_into().unwrap());
+    if stored != node.data_change {
+        return Ok((None, Vec::new()));
+    }
+    let len = u32::from_be_bytes(b[40..44].try_into().unwrap()) as usize;
+    if len != b.len() - 44 {
+        return Err(corrupt("invalid application metadata length"));
+    }
+    Ok((
+        Some(ChunkId(b[8..40].try_into().unwrap())),
+        b[44..].to_vec(),
+    ))
 }

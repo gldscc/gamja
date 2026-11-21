@@ -1,0 +1,41 @@
+{
+  "runs": [
+    {
+      "label": "task=gamja-mixed-block-journal",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-block-journal-diag",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    }
+  ],
+  "owned_legacy_images_removed": [
+    "805f7665486c",
+    "f5014b32bdde",
+    "a69d025ba416",
+    "d78532e90554",
+    "d6db958cc073",
+    "982b9a793807",
+    "613b39ae528c",
+    "c72cabd3c428",
+    "2143bff23ac8",
+    "3bdd2c175a55",
+    "55ad912fec6a",
+    "7d97b5cedaf8",
+    "72faf8328cc5",
+    "a0cbb805d781",
+    "5318985f6b5e"
+  ],
+  "task_images_remaining": 0,
+  "host_fixture_removed": true,
+  "client_profile_removed": true,
+  "server_restored": "Stopped",
+  "archives_sha256": {
+    "2026-11-20-native-sector-journal.json": "0ef508b8e8971ce6138abe08ee6c3dc2771fa29fbd86ed24240fc5b253bf865d",
+    "2026-11-20-native-sector-journal-raw.tar.gz": "1ce04f1dd9d6d7d6e9504141f31e20ffcc9385d1e803bcd0f7b1bf6a8262cdd7"
+  }
+}

@@ -17,14 +17,23 @@ pub(crate) fn node_in(tx: &WriteTransaction, inode: u64) -> Result<Node> {
 }
 pub(crate) fn save_node(tx: &WriteTransaction, node: &Node) -> Result<()> {
     if node.attrs.nlink > 0 && !crate::trees::private_in(tx, node)? {
-        let next = crate::trees::epoch_in(tx)?
-            .checked_add(1)
-            .ok_or(Error::Resource)?;
-        tx.open_table(SYSTEM)
-            .map_err(backend)?
-            .insert("live_epoch", next)
-            .map_err(backend)?;
+        return save_live_node(tx, node, 1);
     }
+    put_node(tx, node)
+}
+
+pub(crate) fn save_live_node(tx: &WriteTransaction, node: &Node, edits: u64) -> Result<()> {
+    let next = crate::trees::epoch_in(tx)?
+        .checked_add(edits)
+        .ok_or(Error::Resource)?;
+    tx.open_table(SYSTEM)
+        .map_err(backend)?
+        .insert("live_epoch", next)
+        .map_err(backend)?;
+    put_node(tx, node)
+}
+
+fn put_node(tx: &WriteTransaction, node: &Node) -> Result<()> {
     tx.open_table(NODES)
         .map_err(backend)?
         .insert(node.attrs.inode, encode_node(node).as_slice())

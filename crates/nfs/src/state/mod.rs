@@ -81,6 +81,16 @@ pub struct Denied {
     pub owner: Vec<u8>,
 }
 
+const WRITE_PIN_SLOTS: usize = 4;
+
+pub(crate) struct WritePins(u8);
+
+impl WritePins {
+    fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..WRITE_PIN_SLOTS).filter(|index| self.0 & (1 << index) != 0)
+    }
+}
+
 pub struct State {
     pub secret: [u8; 32],
     pub epoch: u32,
@@ -97,8 +107,8 @@ pub struct State {
     grace_until: Instant,
     // Advisory only: timestamps remain authoritative and this hint is never persisted.
     next_expiry: Option<Instant>,
-    // At most one replay-serialized WRITE group pins <=4 confirmed client states during I/O.
-    io_clients: [u64; 4],
+    // At most four confirmed client pins across all WRITE operations in flight.
+    io_clients: [u64; WRITE_PIN_SLOTS],
     #[cfg(test)]
     expiry_scans: usize,
     next_client: u32,
@@ -189,7 +199,7 @@ impl State {
             confirmed: BTreeSet::new(),
             grace_until,
             next_expiry: None,
-            io_clients: [0; 4],
+            io_clients: [0; WRITE_PIN_SLOTS],
             #[cfg(test)]
             expiry_scans: 0,
             next_client: 1,
@@ -335,50 +345,45 @@ impl State {
     pub(crate) fn io_pin_count(&self) -> usize {
         self.io_clients.iter().filter(|&&id| id != 0).count()
     }
-    pub(crate) fn pin_write_clients(&mut self, ids: impl Iterator<Item = StateId>) -> bool {
-        if self.io_clients != [0; 4] {
-            return false;
-        }
-        let mut pins = [0; 4];
-        let mut count = 0;
+    pub(crate) fn pin_write_clients(
+        &mut self,
+        ids: impl Iterator<Item = StateId>,
+    ) -> Option<WritePins> {
+        let mut clients = self.io_clients;
+        let mut pins = WritePins(0);
         for id in ids {
             if id.anonymous() {
-                return false;
+                return None;
             }
-            let Ok(token) = self.state_token(id) else {
-                return false;
-            };
+            let token = self.state_token(id).ok()?;
             let token = self.locks.get(&token).map_or(token, |lock| lock.open_token);
-            let Some(open) = self.opens.get(&token) else {
-                return false;
-            };
+            let open = self.opens.get(&token)?;
             let client = open.owner.client;
             if client == 0
                 || !open.confirmed
                 || !self.clients.get(&client).is_some_and(|c| c.confirmed)
             {
-                return false;
+                return None;
             }
-            if pins.contains(&client) {
+            if pins.indices().any(|i| clients[i] == client) {
                 continue;
             }
-            if count == pins.len() {
-                return false;
-            }
-            pins[count] = client;
-            count += 1;
+            let index = clients.iter().position(|id| *id == 0)?;
+            clients[index] = client;
+            pins.0 |= 1 << index;
         }
-        if count == 0 {
-            return false;
+        if pins.0 == 0 {
+            return None;
         }
-        self.io_clients = pins;
-        true
+        self.io_clients = clients;
+        Some(pins)
     }
-    pub(crate) fn unpin_write_clients(&mut self, failed: bool) {
+    pub(crate) fn unpin_write_clients(&mut self, pins: WritePins, failed: bool) {
         // A scan during I/O ignored these clients. Restore the earliest current deadline, without
         // turning every normal batch into a full expiry scan or undoing a concurrent renewal.
-        for id in self.io_clients {
-            if id != 0
+        for index in pins.indices() {
+            let id = std::mem::take(&mut self.io_clients[index]);
+            if !self.io_clients.contains(&id)
                 && let Some(client) = self.clients.get(&id)
             {
                 self.next_expiry = self
@@ -387,7 +392,6 @@ impl State {
                     .map(|(hint, deadline)| hint.min(deadline));
             }
         }
-        self.io_clients = [0; 4];
         if failed {
             self.fenced.set(true);
         }
@@ -707,6 +711,39 @@ struct Control {
     frozen: Option<[u8; 16]>,
     identities: BTreeSet<[u8; 32]>,
 }
+
+/// Carry the filehandle signing identity and boot epoch to an offline successor.
+/// Existing client and lock state belongs to a planned handoff, not a cold move.
+pub fn copy_cold_identity(
+    source: Arc<dyn StateStore>,
+    target: Arc<dyn StateStore>,
+    export: [u8; 16],
+) -> Result<()> {
+    let source = persistence::Persistence::native(source, export);
+    let target = persistence::Persistence::native(target, export);
+    let incoming = source.load_control()?;
+    let existing = target.load_control()?;
+    let Some(incoming) = incoming else {
+        return if existing.is_none() {
+            Ok(())
+        } else {
+            Err(NfsError(STALE_CLIENTID))
+        };
+    };
+    let mut control = Control::decode(&incoming, export)?;
+    if control.frozen.is_some() {
+        return Err(NfsError(DELAY));
+    }
+    control.identities.clear();
+    control.sequence = 0;
+    let record = control.encode()?;
+    match existing {
+        None => target.replace_control(&record),
+        Some(existing) if existing.as_ref() == record => Ok(()),
+        Some(_) => Err(NfsError(STALE_CLIENTID)),
+    }
+}
+
 impl Control {
     fn encode(&self) -> Result<Vec<u8>> {
         if self.identities.len() > 2048 {

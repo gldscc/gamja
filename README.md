@@ -6,6 +6,8 @@ Rust로 구현하는 범용 S3·NFS·OCI 레지스트리 저장소. 디스크 �
 
 ## 실행
 
+배포에는 [Docker Compose·Helm 설치 가이드](deploy/README.md)를, 개발 검증과 부하 측정에는 [개발 도구 안내](dev/README.md)를 사용한다.
+
 ```sh
 cargo build -p gamja
 cargo run -p gamja -- native help
@@ -49,7 +51,7 @@ Native Store 기본값은 요청 메모리 예산 32 MiB, 페이지 캐시 2 MiB
 
 S3·registry의 공통 [스트리밍 bridge](crates/streaming/README.md)는 기본 64 KiB 버퍼 2개 안에서 생산자·큐·소비자가 보유한 frame을 함께 제한한다. 짧은 응답은 더 작은 버퍼·개수를 사용하고, native에서는 할당 전에 같은 Store 예산을 예약한다. RAW decoding의 추가 사본을 없애고 범위 요청 안에서 입력·Zstd 출력 버퍼와 context를 재사용한다. HTTP payload로 옮기는 복사는 남으며, [메모리 소유권 불변식](docs/architecture.md#스트리밍-버퍼와-메모리-소유권)은 프로세스 전체 RSS 보장과 구분한다.
 
-Linux VM의 [S3/NFS 부하·최적화](deploy/verification/2026-11-14-load.md), [동일 코퍼스 NFS 조회 비교](deploy/verification/2026-11-14-point-lookup.md), [OCI 공식 suite·Docker·drain·메모리 검증](deploy/verification/2026-11-14-registry.md)을 보존한다. 최종 S3/registry 프로필은64 MiB 동시2 업로드·전체 GET 검증·관리자 로그인 뒤 같은 PID의60초 idle RSS20.50 MB였다. 선택적 libc 설정을 사용한 결과이며 cgroup 전체 사용량은194.82 MB로 page cache와 구분한다. 수억 청크·실제 장치·장기 p99 상한을 뜻하지 않는다.
+Linux VM의 [S3/NFS 부하·최적화](dev/verification/2026-11-14-load.md), [동일 코퍼스 NFS 조회 비교](dev/verification/2026-11-14-point-lookup.md), [OCI 공식 suite·Docker·drain·메모리 검증](dev/verification/2026-11-14-registry.md)을 보존한다. 최종 S3/registry 프로필은64 MiB 동시2 업로드·전체 GET 검증·관리자 로그인 뒤 같은 PID의60초 idle RSS20.50 MB였다. 선택적 libc 설정을 사용한 결과이며 cgroup 전체 사용량은194.82 MB로 page cache와 구분한다. 수억 청크·실제 장치·장기 p99 상한을 뜻하지 않는다.
 
 이전 macOS arm64 측정에서 빈 512 MiB 이미지에 S3·NFS·auth와 admin 초기화를 켠 release 메인은 반복 측정에서 RSS 25.58–25.78 MiB, Darwin physical footprint 약 21.58 MiB였다. 다른 실행의 늦은 RSS 표본 6.8 MiB는 재현되지 않았다. 같은 기능의 debug 시작 표본은 34,352 KiB였다. **release의 이 빈 이미지 조건에서는 30 MB 아래지만 대용량·고부하의 상한을 증명하지는 않는다.** ps RSS와 physical footprint·peak·cgroup 전체 사용량은 구분한다. 수억 청크·실제 NVMe 혼합 부하의 p99 역시 아직 측정하지 않았다. [원시 측정값·재현 코드](apps/gamja/src/daemon/native/measurements/README.md)를 제공하며 reference benchmark 결과를 native 결과로 대체하지 않는다.
 
@@ -61,15 +63,15 @@ cargo test --workspace --locked
 
 기존 파일/redb 구현은 비교·복구 테스트용 reference backend로 보존한다. `gamja init/put/get/serve` 등 `native` 접두어가 없는 명령과 `gamja-bench` 기본값은 이 reference 경로를 사용한다. `gamja-bench --native`는 별도의 새 이미지에서 실제 Pool 쓰기·읽기·재시작을 측정하며, 실행 방법과 한도는 [bench 문서](apps/bench/README.md)를 따른다.
 
-[후속 업로드·다운로드 검증](deploy/verification/2026-11-14-transfers.md)은 고정 payload 풀과 RAW 복사 제거·요청 내 decoder 재사용을 확인했다. 기본 전송 RSS peak는 기존20.41→20.32 MB로 차이가 작았고 idle RSS는 증가했다. 개선 범위는 정확한 동시 payload 상한과 할당 재사용이며 전체 RSS 절감 보증과 구분한다.
+[후속 업로드·다운로드 검증](dev/verification/2026-11-14-transfers.md)은 고정 payload 풀과 RAW 복사 제거·요청 내 decoder 재사용을 확인했다. 기본 전송 RSS peak는 기존20.41→20.32 MB로 차이가 작았고 idle RSS는 증가했다. 개선 범위는 정확한 동시 payload 상한과 할당 재사용이며 전체 RSS 절감 보증과 구분한다.
 
-[후속 낭비 제거](deploy/verification/2026-11-14-no-waste.md)에서는 버퍼·worker·예산을 유지하고 잘못된 요청을 본문 전에 거절하며 registry 완료 part 읽기2N→N, 64 KiB PUT의 temp fsync 제거로 건당5→4회 동기화를 확인했다. 입력은 flush하고 실제 영속 공개 위치의 장벽은 유지한다.
+[후속 낭비 제거](dev/verification/2026-11-14-no-waste.md)에서는 버퍼·worker·예산을 유지하고 잘못된 요청을 본문 전에 거절하며 registry 완료 part 읽기2N→N, 64 KiB PUT의 temp fsync 제거로 건당5→4회 동기화를 확인했다. 입력은 flush하고 실제 영속 공개 위치의 장벽은 유지한다.
 
-[제품 hot path 추가 개선](deploy/verification/2026-11-14-hotpath.md)은 고정 길이 키의 힙 할당, GC의 overflow 중복 순회, Registry 헤더 복사와 잘못된 COPY의 본문 읽기를 제거한다. 같은 locator 조회 1,000회의 할당은4,000→1,000회였으며 RSS·서비스 p99와는 구분한다.
+[제품 hot path 추가 개선](dev/verification/2026-11-14-hotpath.md)은 고정 길이 키의 힙 할당, GC의 overflow 중복 순회, Registry 헤더 복사와 잘못된 COPY의 본문 읽기를 제거한다. 같은 locator 조회 1,000회의 할당은4,000→1,000회였으며 RSS·서비스 p99와는 구분한다.
 
-[실제 세 프로토콜 A/B](deploy/verification/2026-11-15-protocol-comparison.md)에서는 개선과 회귀가 함께 관측됐다. 수정 후 기본 설정의 post-load idle RSS는53.12 MB로 목표를 넘었고, 기존 선택 glibc 프로필의 별도 재부하 후에는21.25 MB였다. 기본 설정의30 MB 달성을 주장하지 않는다.
+[실제 세 프로토콜 A/B](dev/verification/2026-11-15-protocol-comparison.md)에서는 개선과 회귀가 함께 관측됐다. 수정 후 기본 설정의 post-load idle RSS는53.12 MB로 목표를 넘었고, 기존 선택 glibc 프로필의 별도 재부하 후에는21.25 MB였다. 기본 설정의30 MB 달성을 주장하지 않는다.
 
-[Registry·NFS 쓰기 경로 개선](deploy/verification/2026-11-15-writepath.md)은 한도를 유지하고 커밋·조회·복사·잠금을 줄였다. 64 KiB·동시4 반복3회의 p99 중앙값은 Registry381.93→212.47 ms, NFS45.48→30.52 ms였다. 큰 요청 등의 회귀와 기본 idle53.96 MB 미달도 함께 기록한다.
+[Registry·NFS 쓰기 경로 개선](dev/verification/2026-11-15-writepath.md)은 한도를 유지하고 커밋·조회·복사·잠금을 줄였다. 64 KiB·동시4 반복3회의 p99 중앙값은 Registry381.93→212.47 ms, NFS45.48→30.52 ms였다. 큰 요청 등의 회귀와 기본 idle53.96 MB 미달도 함께 기록한다.
 
 ## 배포
 
@@ -87,18 +89,18 @@ cargo test --workspace --locked
 - [Chunk Index](docs/chunk-index.md), [메모리·디스크 연구](docs/research-memory-disk.md): 정보량 하한과 조회 비용
 - [검증 계획](docs/validation.md), [native 메인](apps/gamja/src/daemon/native/README.md)
 
-[1 MiB 쓰기 경로 재검증](deploy/verification/2026-11-15-largewrite.md)에서는 BLAKE3 portable 강제와 불변 페이지의 반복 검증을 제거하고 Registry clone·저장 I/O를 줄였다. 같은 allocator 정책의 전후3회 p99 중앙값은 Registry317.60→190.30 ms, NFS470.12→290.18 ms였다. 새 Linux 이미지 기본 allocator 정책에서 부하 후 idle RSS23.06 MB를 확인했다. NFS 단일 반복과 쓰기 증폭의 회귀, 기존 allocator 결과도 함께 보존한다.
+[1 MiB 쓰기 경로 재검증](dev/verification/2026-11-15-largewrite.md)에서는 BLAKE3 portable 강제와 불변 페이지의 반복 검증을 제거하고 Registry clone·저장 I/O를 줄였다. 같은 allocator 정책의 전후3회 p99 중앙값은 Registry317.60→190.30 ms, NFS470.12→290.18 ms였다. 새 Linux 이미지 기본 allocator 정책에서 부하 후 idle RSS23.06 MB를 확인했다. NFS 단일 반복과 쓰기 증폭의 회귀, 기존 allocator 결과도 함께 보존한다.
 
-[NFS 잔여 p99·쓰기 증폭 개선](deploy/verification/2026-11-15-nfswrite.md)은 COW batch의 불균형 분할을 수정했다. 동일 입력·한도에서 1 MiB/C4 p99 중앙값은467.48→138.89 ms, block 쓰기 증폭은4.64→2.66배, 부하 후 idle RSS는24.99→22.27 MB였다. 기존 깊은 트리는 일반 갱신으로 자동 축소되지 않으며 명시적 rewrite/drained GC가 필요하다.
+[NFS 잔여 p99·쓰기 증폭 개선](dev/verification/2026-11-15-nfswrite.md)은 COW batch의 불균형 분할을 수정했다. 동일 입력·한도에서 1 MiB/C4 p99 중앙값은467.48→138.89 ms, block 쓰기 증폭은4.64→2.66배, 부하 후 idle RSS는24.99→22.27 MB였다. 기존 깊은 트리는 일반 갱신으로 자동 축소되지 않으며 명시적 rewrite/drained GC가 필요하다.
 
-[기존 깊은 Pool 실제 drain·GC 검증](deploy/verification/2026-11-15-gcrewrite.md)에서는 같은 정지 snapshot으로 비교했다. 기존 CLI GC가 root level8→2로 재구성했고, 동일 현재 코드의1MiB/C4 p99 중앙값953.81→223.41ms·쓰기 증폭4.17→2.52배를 확인했다. 호스트 정체·idle-sleep 방지 재측정도 보존했으며, 추가 조회 최적화는 일관된 이득이 없어 복구했다.
+[기존 깊은 Pool 실제 drain·GC 검증](dev/verification/2026-11-15-gcrewrite.md)에서는 같은 정지 snapshot으로 비교했다. 기존 CLI GC가 root level8→2로 재구성했고, 동일 현재 코드의1MiB/C4 p99 중앙값953.81→223.41ms·쓰기 증폭4.17→2.52배를 확인했다. 호스트 정체·idle-sleep 방지 재측정도 보존했으며, 추가 조회 최적화는 일관된 이득이 없어 복구했다.
 
-[NFS p99·호스트 정체 분리 검증](deploy/verification/2026-11-15-nfstail.md)에서는 반복 헤더 검증·불필요한 wake-up을 줄이고, Linux 파일 이미지의 불필요한 inode 시간 동기화를 분리했다. 같은 한도의1MiB/C4·각6,000건에서 p99는231.44→173.46ms, API IOPS는37.69→40.76, 변경 후 idle RSS 최대21.07MB였다. 기존4개 durable barrier와 실패 fencing을 유지했고, 실제 guest 메모리 손실 뒤 S3·Registry·NFS SHA256을 확인했다. 이전 회귀·시험 도구 오류·VM 내부 TLS로 수행한 복구 검증 범위도 보고서에 보존한다.
+[NFS p99·호스트 정체 분리 검증](dev/verification/2026-11-15-nfstail.md)에서는 반복 헤더 검증·불필요한 wake-up을 줄이고, Linux 파일 이미지의 불필요한 inode 시간 동기화를 분리했다. 같은 한도의1MiB/C4·각6,000건에서 p99는231.44→173.46ms, API IOPS는37.69→40.76, 변경 후 idle RSS 최대21.07MB였다. 기존4개 durable barrier와 실패 fencing을 유지했고, 실제 guest 메모리 손실 뒤 S3·Registry·NFS SHA256을 확인했다. 이전 회귀·시험 도구 오류·VM 내부 TLS로 수행한 복구 검증 범위도 보고서에 보존한다.
 
-[NFS 동시16·32와 대기열 검증](deploy/verification/2026-11-15-nfsqueue.md)은 같은서버한도로측정했다. 서버RSS는약21.5MB수준을유지했고,8KiB고정metadata병합으로10MiB당pwrite4230→2538회를확인했다. 전체p99는C16 5.60→5.14초/C32 7.93→6.43초로관측됐지만,host정체·RPC직렬queue와실행산포가남아코드단독p99안정화로해석하지않는다. GC구간재사용시옛세대headerproof가남는결함도수정했으며fault·강제guest종료뒤SHA검증을통과했다.
+[NFS 동시16·32와 대기열 검증](dev/verification/2026-11-15-nfsqueue.md)은 같은서버한도로측정했다. 서버RSS는약21.5MB수준을유지했고,8KiB고정metadata병합으로10MiB당pwrite4230→2538회를확인했다. 전체p99는C16 5.60→5.14초/C32 7.93→6.43초로관측됐지만,host정체·RPC직렬queue와실행산포가남아코드단독p99안정화로해석하지않는다. GC구간재사용시옛세대headerproof가남는결함도수정했으며fault·강제guest종료뒤SHA검증을통과했다.
 
-[NFS 단일 TCP WRITE 병합 검증](deploy/verification/2026-11-15-nfspair.md)에서는 이미 수신한 두 WRITE를 기존 내구성 트랜잭션 하나로 게시했다. 한도와 단일 TCP를 유지한 ABBA 비교에서 1 MiB·동시16/32 각각 전후4,096건의 p99는699→339 ms/6,401→1,482 ms, API IOPS는40.2→67.5/36.5→57.0이었다. 변경 후 idle RSS 최대20.89 MB, 전체 HWM 최대21.26 MB였으며, 별도10 MiB 진단에서 커밋160→80회·동기화640→320회를 확인했다. 다만 동시32의 gap 미검출 집단 p99는1,296→1,270 ms로 비슷했고, 본 비교의 동시4 p99는190→338 ms로 악화됐다. 별도 cold 대조에서는167.9→124.1 ms로 악화가 재현되지 않았지만 원인은 확정하지 않았다. 실제 게스트 강제 종료 후 S3·Registry·NFS 해시 검증을 통과했으며 안정적인 p99 상한이나 host 전원 장애 보장을 뜻하지 않는다.
+[NFS 단일 TCP WRITE 병합 검증](dev/verification/2026-11-15-nfspair.md)에서는 이미 수신한 두 WRITE를 기존 내구성 트랜잭션 하나로 게시했다. 한도와 단일 TCP를 유지한 ABBA 비교에서 1 MiB·동시16/32 각각 전후4,096건의 p99는699→339 ms/6,401→1,482 ms, API IOPS는40.2→67.5/36.5→57.0이었다. 변경 후 idle RSS 최대20.89 MB, 전체 HWM 최대21.26 MB였으며, 별도10 MiB 진단에서 커밋160→80회·동기화640→320회를 확인했다. 다만 동시32의 gap 미검출 집단 p99는1,296→1,270 ms로 비슷했고, 본 비교의 동시4 p99는190→338 ms로 악화됐다. 별도 cold 대조에서는167.9→124.1 ms로 악화가 재현되지 않았지만 원인은 확정하지 않았다. 실제 게스트 강제 종료 후 S3·Registry·NFS 해시 검증을 통과했으며 안정적인 p99 상한이나 host 전원 장애 보장을 뜻하지 않는다.
 
-[NFS 동시32 대기열·동시4 p99 개선](deploy/verification/2026-11-16-nfsrpc.md)은 같은 설정 한도에서 내부 처리 단위를 최대4개 WRITE로 바꾸고, 추가 수신 버퍼를 기존32MiB 예산에 계상했다. 동일 snapshot의 ABBA·동시성별 전후4,096건에서 C4 p99는124.33→52.24ms, C32는585.41→397.38ms, C32 RPC 평균 대기는281.14→191.91ms였다. C32 API IOPS63.93→90.21·쓰기 증폭1.89→1.54배, 변경 후 idle RSS 최대22.17MB/HWM22.48MB를 확인했다. 두 인접 AB에서도 방향이 같았으며 10MiB 별도 진단의 커밋80→40회·동기화320→160회는 각 root의4개 barrier를 유지한 결과다. 실패한 초기 후보와 응답 전송 대조도 보존했다. 실제 게스트 강제 종료 후 승인된 S3·Registry·NFS 해시 검증을 통과했으며 공유 VM 밖의 장기 SLO·물리 전원 장애 보장은 아니다.
+[NFS 동시32 대기열·동시4 p99 개선](dev/verification/2026-11-16-nfsrpc.md)은 같은 설정 한도에서 내부 처리 단위를 최대4개 WRITE로 바꾸고, 추가 수신 버퍼를 기존32MiB 예산에 계상했다. 동일 snapshot의 ABBA·동시성별 전후4,096건에서 C4 p99는124.33→52.24ms, C32는585.41→397.38ms, C32 RPC 평균 대기는281.14→191.91ms였다. C32 API IOPS63.93→90.21·쓰기 증폭1.89→1.54배, 변경 후 idle RSS 최대22.17MB/HWM22.48MB를 확인했다. 두 인접 AB에서도 방향이 같았으며 10MiB 별도 진단의 커밋80→40회·동기화320→160회는 각 root의4개 barrier를 유지한 결과다. 실패한 초기 후보와 응답 전송 대조도 보존했다. 실제 게스트 강제 종료 후 승인된 S3·Registry·NFS 해시 검증을 통과했으며 공유 VM 밖의 장기 SLO·물리 전원 장애 보장은 아니다.
 
-[NFS 직렬 경로의 중복 metadata 조회 감소](deploy/verification/2026-11-16-nfspipe.md)는 worker·연결·그룹4개·32MiB 한도를 유지하고, 커밋 후 GETATTR의 성공 snapshot을 요청 그룹 안에서 공유하며 요청하지 않은 FSID/filehandle 계산을 생략한다. 같은 조건의 전후 각4,096건에서 C32 p99는720.43→622.95ms·IOPS70.40→72.79·RPC 평균 대기261.00→246.32ms였다. C4 p99는87.76→90.77ms, C16 pooled p50은220.12→252.79ms로 악화돼 전체 부하 개선으로 해석하지 않는다. 두 시간대의 CPU 속도 차이와 인접 AB 결과를 함께 보존했다. 변경 후 idle RSS 최대22.11MB/HWM22.59MB, 정상 재시작 및 실제 게스트 강제 종료 후 SHA 검증을 통과했다. 단일 TCP·writer 직렬화와 장기 SLO 검증은 남아 있다.
+[NFS 직렬 경로의 중복 metadata 조회 감소](dev/verification/2026-11-16-nfspipe.md)는 worker·연결·그룹4개·32MiB 한도를 유지하고, 커밋 후 GETATTR의 성공 snapshot을 요청 그룹 안에서 공유하며 요청하지 않은 FSID/filehandle 계산을 생략한다. 같은 조건의 전후 각4,096건에서 C32 p99는720.43→622.95ms·IOPS70.40→72.79·RPC 평균 대기261.00→246.32ms였다. C4 p99는87.76→90.77ms, C16 pooled p50은220.12→252.79ms로 악화돼 전체 부하 개선으로 해석하지 않는다. 두 시간대의 CPU 속도 차이와 인접 AB 결과를 함께 보존했다. 변경 후 idle RSS 최대22.11MB/HWM22.59MB, 정상 재시작 및 실제 게스트 강제 종료 후 SHA 검증을 통과했다. 단일 TCP·writer 직렬화와 장기 SLO 검증은 남아 있다.

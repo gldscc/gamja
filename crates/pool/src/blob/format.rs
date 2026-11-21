@@ -32,6 +32,7 @@ pub(crate) struct Stage {
     pub shared: Option<ManifestId>,
 }
 impl Stage {
+    pub(crate) const INLINE_BYTES: usize = 61;
     pub fn pending(epoch: u64) -> Self {
         Self {
             kind: StageKind::Pending,
@@ -45,7 +46,7 @@ impl Stage {
     pub fn manifest_id(&self, operation: OperationId) -> ManifestId {
         self.shared.unwrap_or(operation.into())
     }
-    pub fn encode(&self) -> EncodedStage {
+    pub fn encode(&self) -> Encoded<77> {
         let mut b = [0; 77];
         b[..4].copy_from_slice(if self.shared.is_some() {
             b"NBS2"
@@ -65,9 +66,13 @@ impl Stage {
         if let Some(id) = self.shared {
             b[61..].copy_from_slice(&id.0.to_be_bytes());
         }
-        EncodedStage {
+        Encoded {
             bytes: b,
-            length: if self.shared.is_some() { 77 } else { 61 },
+            length: if self.shared.is_some() {
+                77
+            } else {
+                Self::INLINE_BYTES
+            },
         }
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
@@ -126,11 +131,11 @@ impl Stage {
         })
     }
 }
-pub(crate) struct EncodedStage {
-    bytes: [u8; 77],
+pub(crate) struct Encoded<const CAPACITY: usize> {
+    bytes: [u8; CAPACITY],
     length: usize,
 }
-impl std::ops::Deref for EncodedStage {
+impl<const CAPACITY: usize> std::ops::Deref for Encoded<CAPACITY> {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         &self.bytes[..self.length]
@@ -193,8 +198,9 @@ pub struct Locator {
     pub hash: ChunkId,
 }
 impl Locator {
+    pub(crate) const ENCODED_BYTES: usize = 66;
     pub(crate) fn encode(&self) -> [u8; 66] {
-        let mut b = [0; 66];
+        let mut b = [0; Self::ENCODED_BYTES];
         b[0] = 1;
         b[1] = self.codec;
         b[2..6].copy_from_slice(&self.logical_bytes.to_be_bytes());
@@ -242,21 +248,27 @@ pub(crate) struct Block {
     pub count: usize,
 }
 impl Block {
-    pub fn encode(items: &[Item]) -> Result<Vec<u8>> {
+    const MAX_ENCODED_BYTES: usize = Self::encoded_len(MAX_BLOCK_CHUNKS);
+
+    pub(crate) const fn encoded_len(items: usize) -> usize {
+        2 + 12 * items
+    }
+
+    pub fn encode(items: &[Item]) -> Result<Encoded<{ Self::MAX_ENCODED_BYTES }>> {
         if items.is_empty() || items.len() > MAX_BLOCK_CHUNKS {
             return Err(corrupt("invalid Manifest block count"));
         }
-        let mut b = Vec::with_capacity(2 + 12 * items.len());
-        b.push(1);
-        b.push(items.len() as u8);
-        for item in items {
+        let mut bytes = [0; Self::MAX_ENCODED_BYTES];
+        let length = Self::encoded_len(items.len());
+        bytes[..2].copy_from_slice(&[1, items.len() as u8]);
+        for (entry, item) in bytes[2..length].chunks_exact_mut(12).zip(items) {
             if item.handle == 0 || item.length == 0 || item.length as usize > chunking::MAX_BYTES {
                 return Err(corrupt("invalid Manifest chunk"));
             }
-            b.extend_from_slice(&item.handle.to_be_bytes());
-            b.extend_from_slice(&item.length.to_be_bytes());
+            entry[..8].copy_from_slice(&item.handle.to_be_bytes());
+            entry[8..].copy_from_slice(&item.length.to_be_bytes());
         }
-        Ok(b)
+        Ok(Encoded { bytes, length })
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
         if b.len() < 2

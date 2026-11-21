@@ -147,22 +147,45 @@ impl Group {
         }
         result
     }
-    pub(super) fn witness(&mut self, root: &[u8; PAGE_BYTES], generation: u64) -> Result<()> {
-        self.witness_with_mode(root, generation, false)
-    }
-    pub(super) fn witness_with_mode(
+    pub(super) fn write_witness_pair(
         &mut self,
-        root: &[u8; PAGE_BYTES],
-        generation: u64,
+        witness: &Witness,
+        slot: usize,
         app_data: bool,
     ) -> Result<()> {
-        let page = Witness {
-            group: self.id(),
-            generation,
-            digest: *blake3::hash(root).as_bytes(),
+        let page = witness.encode();
+        let header = &self.devices[0].header;
+        let offsets = header.witness_offsets(slot);
+        if header.banked_witnesses {
+            let [first, second] = offsets;
+            let physical = &self.devices[0].physical;
+            if cfg!(target_os = "linux")
+                && app_data
+                && physical.image
+                && self.fault.is_none()
+                && physical.file.max_transfer() >= 2 * PAGE_BYTES
+            {
+                return self.measure(Stage::WitnessB, |group| {
+                    // Preserve the logical event count used by the injected page path.
+                    group.events += 3;
+                    let result = super::frame_io::write_durable(
+                        &group.devices[0].physical.file,
+                        first,
+                        [page.as_slice(); 2].into_iter(),
+                    );
+                    if let Some(metrics) = &group.commit_metrics {
+                        metrics.write(2 * PAGE_BYTES, result.is_err());
+                    }
+                    result.map_err(Error::from)
+                });
+            }
+            self.measure(Stage::WitnessA, |group| group.write_page(0, first, &page))?;
+            return self.measure(Stage::WitnessB, |group| {
+                group.write_page(0, second, &page)?;
+                group.flush_with_mode(0, app_data)
+            });
         }
-        .encode();
-        for (index, offset) in format::WITNESS_OFFSETS.into_iter().enumerate() {
+        for (index, offset) in offsets.into_iter().enumerate() {
             self.measure(
                 if index == 0 {
                     Stage::WitnessA

@@ -35,6 +35,7 @@ pub(super) struct Context<'a> {
     pub state: &'a mut State,
     pub fs: &'a dyn FileSystem,
     pub config: &'a Config,
+    pub trace: Option<&'a model::io::trace::Trace>,
 }
 
 pub(super) fn execute(
@@ -194,9 +195,7 @@ pub(super) fn execute(
             let offset = input.u64()?;
             let requested = input.u32()?.min(config.max_io_bytes);
             let attrs = attrs(*current, fs)?;
-            regular(&attrs)?;
-            check_io(state, &attrs, id, principal, false)?;
-            access(&attrs, principal, 4)?;
+            check_read(&attrs, state, id, principal)?;
             let available = attrs.size.saturating_sub(offset).min(requested as u64) as usize;
             let mut bytes = vec![0; available];
             let count = fs.read(attrs.inode, offset, &mut bytes)?;
@@ -357,13 +356,11 @@ pub(super) fn execute(
             }
             writable(config)?;
             let attrs = attrs(*current, fs)?;
-            regular(&attrs)?;
-            check_io(state, &attrs, id, principal, true)?;
-            access(&attrs, principal, 2)?;
-            let written = fs.write(attrs.inode, offset, bytes)?;
-            if written > bytes.len() || (written == 0 && !bytes.is_empty()) {
-                return Err(SERVERFAULT.into());
+            authorize_write(state, &attrs, id, principal)?;
+            if let Some(trace) = context.trace {
+                trace.mark_nfs_write_authorized();
             }
+            let written = write_file_sync(fs, &attrs, offset, bytes)?;
             out.u32(written as u32);
             out.u32(2);
             out.fixed(&state.verifier);
@@ -389,8 +386,15 @@ fn sticky(
     Ok(())
 }
 pub(super) fn attrs(current: Option<Handle>, fs: &dyn FileSystem) -> Result<Attributes> {
-    let (inode, generation) = current.ok_or(NfsError(NOFILEHANDLE))?;
-    let attrs = fs.getattr(inode).map_err(|error| {
+    let handle = current.ok_or(NfsError(NOFILEHANDLE))?;
+    handle_attributes(handle, fs.getattr(handle.0))
+}
+
+pub(super) fn handle_attributes(
+    (inode, generation): Handle,
+    input: Result<Attributes>,
+) -> Result<Attributes> {
+    let attrs = input.map_err(|error| {
         if error.0 == NOENT {
             NfsError(STALE)
         } else {
@@ -542,6 +546,17 @@ pub(super) fn decode_handle(bytes: &[u8], state: &State, export: [u8; 16]) -> Re
     Ok((inode, generation))
 }
 
+pub(super) fn check_read(
+    attrs: &Attributes,
+    state: &mut State,
+    id: StateId,
+    principal: &Principal,
+) -> Result<()> {
+    regular(attrs)?;
+    check_io(state, attrs, id, principal, false)?;
+    access(attrs, principal, 4)
+}
+
 pub(super) fn check_io(
     state: &mut State,
     attrs: &Attributes,
@@ -591,6 +606,30 @@ pub(super) fn check_io(
     State::check_owner(&open.owner, p.uid)?;
     state.client(client)?;
     Ok(())
+}
+
+pub(super) fn authorize_write(
+    state: &mut State,
+    attrs: &Attributes,
+    id: StateId,
+    principal: &Principal,
+) -> Result<()> {
+    regular(attrs)?;
+    check_io(state, attrs, id, principal, true)?;
+    access(attrs, principal, 2)
+}
+
+pub(super) fn write_file_sync(
+    fs: &dyn FileSystem,
+    attrs: &Attributes,
+    offset: u64,
+    bytes: &[u8],
+) -> Result<usize> {
+    let written = fs.write_checked(attrs.inode, attrs.generation, attrs.change, offset, bytes)?;
+    if written > bytes.len() || (written == 0 && !bytes.is_empty()) {
+        return Err(NfsError(SERVERFAULT));
+    }
+    Ok(written)
 }
 
 pub(super) fn sequenced<F>(

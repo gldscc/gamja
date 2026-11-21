@@ -1,0 +1,85 @@
+{
+  "containers": [],
+  "volumes": [
+    "gamja-minio-compare-gamjabase-log",
+    "gamja-minio-compare-gamjabase-log-second",
+    "gamja-minio-compare-gamjabase-random",
+    "gamja-minio-compare-gamjabase-random-second",
+    "gamja-minio-compare-gamjabasetrace-log",
+    "gamja-minio-compare-gamjabasetrace-random",
+    "gamja-minio-compare-gamjapeers-log",
+    "gamja-minio-compare-gamjapeers-log-second",
+    "gamja-minio-compare-gamjapeers-random",
+    "gamja-minio-compare-gamjapeers-random-second",
+    "gamja-minio-compare-gamjapeerstrace-log",
+    "gamja-minio-compare-gamjapeerstrace-random",
+    "gamja-minio-compare-gamjascan-log",
+    "gamja-minio-compare-gamjascan-log-crash",
+    "gamja-minio-compare-gamjascan-log-second",
+    "gamja-minio-compare-gamjascan-random",
+    "gamja-minio-compare-gamjascan-random-crash",
+    "gamja-minio-compare-gamjascan-random-second",
+    "gamja-minio-compare-gamjascancontrol-log",
+    "gamja-minio-compare-gamjascancontrol-log-second",
+    "gamja-minio-compare-gamjascancontrol-random",
+    "gamja-minio-compare-gamjascancontrol-random-second",
+    "gamja-minio-compare-gamjascancontrollate-log",
+    "gamja-minio-compare-gamjascancontrollate-log-second",
+    "gamja-minio-compare-gamjascancontrollate-random",
+    "gamja-minio-compare-gamjascancontrollate-random-second",
+    "gamja-minio-compare-gamjascancontroltrace-random",
+    "gamja-minio-compare-gamjascanlate-log",
+    "gamja-minio-compare-gamjascanlate-log-second",
+    "gamja-minio-compare-gamjascanlate-random",
+    "gamja-minio-compare-gamjascanlate-random-second",
+    "gamja-minio-compare-gamjascantrace-random"
+  ],
+  "images": [
+    "gamja:s3-put-pgo-base",
+    "gamja:s3-put-md5-peers",
+    "gamja:s3-put-stream-cdc"
+  ],
+  "protected_image": "sha256:40abeb951c69f6a25a5f2f1bd97c19fbaea61dfc7aa1b5ac0a6a635a5dd4ef45",
+  "cache_remaining": [],
+  "cache_removed": [
+    "18t0u4tg8kloq90ubgbz4ystg",
+    "81bjpa8aoo49ekeogag9tclgo",
+    "8mgyd5p7hr8z3rybb54w9zq3s",
+    "a7h1kbhtxasulh5gazhju9okq",
+    "bc2ptmr83al0obo1yrmztiw36",
+    "ciitp7cpvmc7bvvb4pnf0idpp",
+    "l3fzy3w8rzrkwb790hm20v87v",
+    "lhvu7d1o965cr0kfsww2fn5sv",
+    "lpda1esdh15vlcomw72t8itcs",
+    "oiavi84tgvnq3zz10av1joyg7",
+    "pyvvjv847jxmreigy06fqdj1w",
+    "s14qv2ru8lu4mz5a11zxzr1uv",
+    "s789hh713k6hghukm50s38jqw",
+    "tnvub5tjc09e4wa1i2ndhitcx",
+    "tuvzv704tyj7fnc8wroxj2wdx",
+    "ubd5plzjznf9dfvfd3eipncoq",
+    "uuo1hx0xjacbs9rppgze68kom",
+    "vjx9wvr5l51xdtgczvqxaqjxb",
+    "vkz954x943ldr7od0wyz1fopm",
+    "w9969upjcilh6ymcuhm7m15qu"
+  ],
+  "profiles": [
+    [
+      "channel-events",
+      "Running"
+    ],
+    [
+      "gamja",
+      "Stopped"
+    ],
+    [
+      "owlet",
+      "Stopped"
+    ]
+  ],
+  "context": "default",
+  "temporary_client_removed": true,
+  "fixtures_removed": true,
+  "server_fixture_secret_removed": true,
+  "completed_utc": "2026-11-19T07:10:13.251459+00:00"
+}

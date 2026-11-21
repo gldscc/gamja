@@ -2,10 +2,13 @@
 mod atomic;
 mod batch;
 mod clone;
+mod compressibility;
 mod encoded;
 mod format;
 pub(crate) mod gc;
 mod identity;
+pub(crate) mod ingest;
+pub(crate) mod journal;
 mod keys;
 mod migration;
 mod read;
@@ -25,9 +28,10 @@ use std::sync::{
 };
 use volume::Store;
 
-pub const MAX_SMALL_BYTES: usize = 1024 * 1024;
+pub const MAX_SMALL_BYTES: usize = contracts::MAX_BUFFERED_PUT_BYTES;
 pub const MAX_ATOMIC_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_ATOMIC_BLOBS: usize = 32;
+pub(crate) const MAX_ATOMIC_CHUNKS: usize = 128;
 pub(crate) const BASE_WORK_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const CODEC_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const READ_BYTES: usize = 2 * 1024 * 1024;

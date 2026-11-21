@@ -1,14 +1,22 @@
 mod blob;
+mod block;
 mod metadata;
+mod objects;
 pub use blob::BlobClient;
+pub use block::{BlockAdminClient, BlockClient};
 pub use metadata::MetadataClient;
+pub use objects::ObjectClient;
 
 use crate::{
     server::auth,
     wire::{self, Decoder, Encoder},
 };
 use model::{Error, Result};
-use std::{io::Read, net::SocketAddr, time::Duration};
+use std::{
+    io::{self, Read},
+    net::SocketAddr,
+    time::Duration,
+};
 
 #[derive(Clone)]
 pub struct ClientConfig {
@@ -44,40 +52,83 @@ impl ClientConfig {
 struct Connection {
     config: ClientConfig,
     agent: ureq::Agent,
+    secure: bool,
+    object_owner_epoch: Option<ureq::http::HeaderValue>,
 }
 impl Connection {
     fn new(config: ClientConfig) -> Result<Self> {
+        Self::build(config, false, None)
+    }
+
+    fn peer(config: ClientConfig, tls: Option<ureq::tls::TlsConfig>) -> Result<Self> {
+        if tls.is_none() && !config.address.ip().is_loopback() {
+            return Err(Error::InvalidArgument(
+                "non-loopback owner RPC requires TLS",
+            ));
+        }
+        Self::build(config, true, tls)
+    }
+
+    fn build(
+        config: ClientConfig,
+        keep_alive: bool,
+        tls: Option<ureq::tls::TlsConfig>,
+    ) -> Result<Self> {
         config.validate()?;
-        let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                .http_status_as_error(false)
-                .max_redirects(0)
-                .proxy(None)
-                .max_idle_connections(0)
-                .max_response_header_size(16 * 1024)
-                .timeout_global(Some(config.timeout))
-                .timeout_connect(Some(config.timeout))
-                .build(),
-        );
-        Ok(Self { config, agent })
+        let secure = tls.is_some();
+        let mut builder = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .proxy(None)
+            .max_idle_connections(if keep_alive { 2 } else { 0 })
+            .max_response_header_size(16 * 1024)
+            .timeout_global(Some(config.timeout))
+            .timeout_connect(Some(config.timeout));
+        if let Some(tls) = tls {
+            builder = builder.tls_config(tls);
+        }
+        let agent = ureq::Agent::new_with_config(builder.build());
+        Ok(Self {
+            config,
+            agent,
+            secure,
+            object_owner_epoch: None,
+        })
     }
     fn post(
         &self,
         path: &str,
         body: impl ureq::AsSendBody,
     ) -> Result<ureq::http::Response<ureq::Body>> {
-        let response = self
+        self.post_body(path, body, None)
+    }
+
+    fn post_body(
+        &self,
+        path: &str,
+        body: impl ureq::AsSendBody,
+        length: Option<usize>,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        let mut request = self
             .agent
-            .post(format!("http://{}{path}", self.config.address))
+            .post(format!(
+                "{}://{}{path}",
+                if self.secure { "https" } else { "http" },
+                self.config.address
+            ))
             .header("authorization", format!("Bearer {}", self.config.token))
-            .header("content-type", "application/x-gamja-rpc")
-            .send(body)
-            .map_err(|_| {
-                Error::OutcomeUnknown(
-                    "RPC transport failed; query operation decision before retrying mutations"
-                        .into(),
-                )
-            })?;
+            .header("content-type", "application/x-gamja-rpc");
+        if let Some(length) = length {
+            request = request.header("content-length", length);
+        }
+        if let Some(epoch) = &self.object_owner_epoch {
+            request = request.header(wire::OBJECT_OWNER_EPOCH_HEADER, epoch);
+        }
+        let response = request.send(body).map_err(|_| {
+            Error::OutcomeUnknown(
+                "RPC transport failed; query operation decision before retrying mutations".into(),
+            )
+        })?;
         if response.status() == ureq::http::StatusCode::UNAUTHORIZED
             || response.status() == ureq::http::StatusCode::FORBIDDEN
         {
@@ -90,25 +141,103 @@ impl Connection {
         encoder: Encoder,
         parse: impl FnOnce(&mut Decoder<'_>) -> Result<T>,
     ) -> Result<T> {
-        let bytes = encoder.finish()?;
-        let response = self.post("/v1/metadata", &bytes)?;
+        self.message("/v1/metadata", encoder, parse)
+    }
+
+    fn message<T>(
+        &self,
+        path: &str,
+        encoder: Encoder,
+        parse: impl FnOnce(&mut Decoder<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let response = self.post(path, encoder.finish()?)?;
         self.decode(response, parse)
+    }
+
+    fn upload(
+        &self,
+        path: &str,
+        prefix: Vec<u8>,
+        input: &mut dyn Read,
+    ) -> Result<(ureq::http::Response<ureq::Body>, u64, [u8; 32])> {
+        self.send_upload(path, prefix, input, None)
+    }
+
+    fn upload_bytes(
+        &self,
+        path: &str,
+        prefix: Vec<u8>,
+        mut input: &[u8],
+    ) -> Result<(ureq::http::Response<ureq::Body>, u64, [u8; 32])> {
+        let payload_bytes = input.len();
+        if payload_bytes as u64 > self.config.max_stream_bytes {
+            return Err(Error::ResourceExhausted(
+                "upload exceeds RPC client stream limit".into(),
+            ));
+        }
+        let content_length = prefix
+            .len()
+            .checked_add(payload_bytes)
+            .ok_or(Error::InvalidArgument("RPC content length overflow"))?;
+        let (response, sent, hash) =
+            self.send_upload(path, prefix, &mut input, Some(content_length))?;
+        if response.status().is_success() && sent != payload_bytes as u64 {
+            return Err(Error::Corruption(
+                "RPC upload did not consume the complete payload".into(),
+            ));
+        }
+        Ok((response, sent, hash))
+    }
+
+    fn send_upload(
+        &self,
+        path: &str,
+        prefix: Vec<u8>,
+        input: &mut dyn Read,
+        content_length: Option<usize>,
+    ) -> Result<(ureq::http::Response<ureq::Body>, u64, [u8; 32])> {
+        let mut limited = wire::input::BoundedInput::new(input, self.config.max_stream_bytes);
+        let mut hash = blake3::Hasher::new();
+        let response = {
+            let hashing = HashingInput {
+                input: &mut limited,
+                hash: &mut hash,
+            };
+            let mut body = io::Cursor::new(prefix).chain(hashing);
+            self.post_body(path, ureq::SendBody::from_reader(&mut body), content_length)
+        };
+        if limited.exceeded {
+            return Err(Error::ResourceExhausted(
+                "upload exceeds RPC client stream limit".into(),
+            ));
+        }
+        Ok((
+            response?,
+            self.config.max_stream_bytes - limited.remaining,
+            *hash.finalize().as_bytes(),
+        ))
     }
     fn decode<T>(
         &self,
         response: ureq::http::Response<ureq::Body>,
         parse: impl FnOnce(&mut Decoder<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.decode_with_limit(response, wire::MAX_MESSAGE, parse)
+    }
+
+    fn decode_with_limit<T>(
+        &self,
+        response: ureq::http::Response<ureq::Body>,
+        limit: usize,
+        parse: impl FnOnce(&mut Decoder<'_>) -> Result<T>,
+    ) -> Result<T> {
         let success_status = response.status().is_success();
-        let mut reader = response
-            .into_body()
-            .into_reader()
-            .take((wire::MAX_MESSAGE + 1) as u64);
+        let mut reader = response.into_body().into_reader().take((limit + 1) as u64);
         let mut bytes = Vec::new();
         reader
             .read_to_end(&mut bytes)
             .map_err(|_| Error::OutcomeUnknown("RPC reply was interrupted".into()))?;
-        if bytes.len() > wire::MAX_MESSAGE {
+        if bytes.len() > limit {
             return Err(Error::Corruption("RPC reply exceeds limit".into()));
         }
         let mut d = Decoder::response(&bytes)?;
@@ -120,5 +249,17 @@ impl Connection {
         let result = parse(&mut d)?;
         d.finish()?;
         Ok(result)
+    }
+}
+
+struct HashingInput<'a> {
+    input: &'a mut dyn Read,
+    hash: &'a mut blake3::Hasher,
+}
+impl Read for HashingInput<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let n = self.input.read(buffer)?;
+        self.hash.update(&buffer[..n]);
+        Ok(n)
     }
 }

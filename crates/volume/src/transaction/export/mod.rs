@@ -1,11 +1,12 @@
-use super::{Snapshot, reserve_working};
+use super::{Snapshot, read::reserve_cursor};
 use crate::{Result, budget::Lease, tree};
+use std::borrow::Borrow;
 
 /// A sorted bounded-memory export. Keeps its source root protected until dropped.
 /// Values may contain Addresses: copying these bytes is not a self-contained volume rebuild.
-pub struct Export {
+pub struct Export<S = Snapshot> {
     cursor: tree::Cursor,
-    snapshot: Snapshot,
+    snapshot: S,
     _working: Lease,
 }
 pub struct Row {
@@ -24,23 +25,30 @@ impl Row {
 
 impl Snapshot {
     pub fn export(self, after: Option<&[u8]>) -> Result<Export> {
-        let working = reserve_working(&self.inner)?;
-        let cursor = self.tree.cursor(after)?;
-        Ok(Export {
+        Export::from_snapshot(self, after)
+    }
+}
+
+impl<S: Borrow<Snapshot>> Export<S> {
+    /// Walk an owned or borrowed admitted view without taking another read permit.
+    pub fn from_snapshot(snapshot: S, after: Option<&[u8]>) -> Result<Self> {
+        let view = snapshot.borrow();
+        let working = reserve_cursor(&view.inner)?;
+        let cursor = view.tree.cursor(after)?;
+        Ok(Self {
             cursor,
-            snapshot: self,
+            snapshot,
             _working: working,
         })
     }
-}
-impl Export {
     pub fn generation(&self) -> u64 {
-        self.snapshot.generation()
+        self.snapshot().generation()
     }
     pub fn next_row(&mut self) -> Result<Option<Row>> {
-        super::read::next_row(&self.snapshot, &self.snapshot.inner, &mut self.cursor)
+        let view = self.snapshot.borrow();
+        super::read::next_row(view, &view.inner, &mut self.cursor)
     }
     pub fn snapshot(&self) -> &Snapshot {
-        &self.snapshot
+        self.snapshot.borrow()
     }
 }

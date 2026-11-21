@@ -1,0 +1,63 @@
+{
+  "volumes": [
+    "gamja-minio-compare-gamjaatomic-log",
+    "gamja-minio-compare-gamjaatomic-log-second",
+    "gamja-minio-compare-gamjaatomic-random",
+    "gamja-minio-compare-gamjaatomic-random-second",
+    "gamja-minio-compare-gamjagroup-log",
+    "gamja-minio-compare-gamjagroup-log-second",
+    "gamja-minio-compare-gamjagroup-random",
+    "gamja-minio-compare-gamjagroup-random-second",
+    "gamja-minio-compare-minio-random",
+    "gamja-minio-compare-minio-random-second",
+    "gamja-minio-compare-miniocompressed-log",
+    "gamja-minio-compare-miniocompressed-log-second"
+  ],
+  "images": [
+    "gamja:minio-compare-baseline",
+    "gamja:minio-ce-compare",
+    "gamja:minio-compare-group"
+  ],
+  "profiles": [
+    [
+      "channel-events",
+      "Running"
+    ],
+    [
+      "gamja",
+      "Stopped"
+    ],
+    [
+      "owlet",
+      "Stopped"
+    ]
+  ],
+  "protected_image": "sha256:40abeb951c69f6a25a5f2f1bd97c19fbaea61dfc7aa1b5ac0a6a635a5dd4ef45",
+  "cache_remaining": [],
+  "cache_removed": [
+    "1pb4lf4b3apb6lby59x7j577f",
+    "26kg255yy205mv95q4gnwzk7t",
+    "4uaqi98aextklc5syx1c52qh3",
+    "5uzp13o06wlahjl55qp95w34k",
+    "bvim8pwkf8nfrnngxjy88u4d6",
+    "e0uugktvj1w0kykprne90rwwa",
+    "f6fz2t9u5mza2l4aw0ph647wv",
+    "fe6pxgy3gjbem32zk28qdepyy",
+    "jl9x7l3slm278tu9kqu1ibz7k",
+    "k19tpzpj02o0m1ywlax8h33hq",
+    "l8m8s80n2axga2642z6f20h6j",
+    "lrd5ab0sjcoqvja1un9dsdlod",
+    "r3sn3zxdc3mh6dhn0fq98xwja",
+    "sexvg9eymr9hkl1w9yyujmcor",
+    "sz6c2e1an9avsd7lphaqhgs21",
+    "th74yjkskv83ybvzco0mosry8",
+    "vb3oheqm3eqd09rjmmj0v9lwl",
+    "vgk5bh075rw2yevll8a28xonr",
+    "xd2bhd82bun7xcdz2pkkgwmou"
+  ],
+  "context": "default",
+  "temporary_client_removed": true,
+  "fixtures_removed": true,
+  "server_fixture_secret_removed": true,
+  "completed_utc": "2026-11-18T15:17:35.841280+00:00"
+}

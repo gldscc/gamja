@@ -1,0 +1,13 @@
+--- a/crates/s3/src/object/read/mod.rs
++++ b/crates/s3/src/object/read/mod.rs
+@@ -18,7 +18,9 @@
+     {
+         return Err(s3s::s3_error!(NotImplemented));
+     }
+-    let whole = false;
++    let whole = req.input.range.is_none()
++        && req.input.if_match.is_none()
++        && req.input.if_none_match.is_none();
+     let (opened, meta) = gateway
+         .open_with_meta(dataset, req.input.key, whole)
+         .await?;

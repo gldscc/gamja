@@ -29,6 +29,82 @@
 .user-navigation > a[aria-current='page'] {
   color: var(--ink);
 }
+.user-guide-button {
+  flex-shrink: 0;
+  font-size: 12px;
+}
+.user-guide {
+  max-height: calc(100dvh - 36px);
+  overflow-y: auto;
+}
+.guide-connection {
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+}
+.guide-connection h3 {
+  margin: 0;
+}
+.guide-connection h3 a {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 26px;
+  color: var(--ink);
+  font-size: 14px;
+}
+.guide-connection a:hover {
+  text-decoration: underline;
+}
+.user-guide p {
+  margin: 4px 0 8px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.user-guide label {
+  display: block;
+  margin: 8px 0 4px;
+  font-size: 12px;
+}
+.user-guide select,
+.user-guide input {
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+}
+.guide-lookup {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+.guide-copy pre {
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 6px 0 12px;
+  padding: 10px;
+  background: var(--soft);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.guide-copy .button {
+  min-height: 44px;
+}
+@media (max-width: 480px) {
+  .user-guide { padding: 18px; }
+  .user-guide select,
+  .user-guide input { font-size: 16px; }
+  .user-header .user-header-actions {
+    max-width: 100%;
+    margin-inline-start: auto;
+    gap: 10px;
+  }
+  .user-guide-button {
+    padding-inline: 9px;
+  }
+  .user-guide-label {
+    display: none;
+  }
+}
 .user-main {
   max-width: 1200px;
   padding: 34px 36px 24px;
@@ -336,4 +412,8 @@
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.user-breadcrumb {
+  flex-wrap: wrap;
 }

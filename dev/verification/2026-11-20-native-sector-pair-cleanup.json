@@ -1,0 +1,44 @@
+{
+  "fixtures": [
+    {
+      "label": "task=gamja-mixed-sector-pair-long",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-sector-pair",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    }
+  ],
+  "removed_test_image_ids": [
+    "21034c86b85c",
+    "51638e950a30",
+    "e45ac1af3281",
+    "8382c6e243ba",
+    "fecfee6ca8e3",
+    "4947e3abf315",
+    "349b4710f104",
+    "2ed31ab94740",
+    "afa98cae101e",
+    "81932cb959a9",
+    "d354f727d920",
+    "af0761053e22",
+    "33eb9c328a0c",
+    "e1c64fca8f85",
+    "264b80bd9e8f",
+    "fd0cb3fe3f73",
+    "a357cf94d2bb",
+    "b6c84eb2e664"
+  ],
+  "profiles": {
+    "channel-events": "Running",
+    "gamja": "Stopped",
+    "owlet": "Stopped"
+  },
+  "removed_load_vm": "gamja-pair-load",
+  "fixture_directory_removed": true,
+  "measurement_sha256": "a11e7ceef6937ae9bf2590eadc4eda798ac99fb74e9991655ecf6fcbfb469d6f"
+}

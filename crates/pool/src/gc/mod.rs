@@ -1,5 +1,7 @@
 //! Offline typed reachability, immutable root rewrite, and sparse payload relocation.
 mod mark;
+mod repack;
+pub use repack::repack_indexed;
 mod rewrite;
 mod trace;
 use crate::{Pool, blob::gc as native};
@@ -42,6 +44,7 @@ pub struct Stats {
     pub retired_operations: u64,
     pub copied_chunks: u64,
     pub copied_bytes: u64,
+    pub reclaimed_journal_segments: u64,
     pub physical: volume::device::CollectionStats,
 }
 #[derive(Default)]
@@ -65,7 +68,9 @@ fn corrupt(message: &str) -> Error {
 /// Requires successful Pool::drain and closed protocol admission. The owner remains drained.
 /// Any failure before root publication rolls back unacknowledged output; ambiguous I/O fences it.
 pub fn collect(pool: &Pool, options: Options) -> Result<Stats> {
-    collect_with_publish_hook(pool, options, |_| Ok(()))
+    model::io::with_class(model::io::Class::Background, || {
+        collect_with_publish_hook(pool, options, |_| Ok(()))
+    })
 }
 fn collect_with_publish_hook(
     pool: &Pool,
@@ -77,6 +82,16 @@ fn collect_with_publish_hook(
         || options.relocate_below_percent > 100
     {
         return Err(Error::InvalidArgument("invalid GC limits"));
+    }
+    if pool.has_pending_object_journal()? {
+        return Err(Error::Conflict(
+            "logical GC requires all S3 journal publications to be checkpointed".into(),
+        ));
+    }
+    if pool.has_pending_files_journal()? {
+        return Err(Error::Conflict(
+            "logical GC requires the Files journal to be checkpointed".into(),
+        ));
     }
     sweep_indexed(pool)?;
     pool.raw_store().maintenance(|session| {
@@ -124,7 +139,9 @@ fn collect_with_publish_hook(
         let copy_bound = trace::copy_bound(&source, &marks, candidate)?;
         // Scratch gets its own extents. No temporary mark page may share a final tree extent.
         session.group().seal_metadata_segments()?;
-        if let Some(candidate) = candidate {
+        if let Some(candidate) = candidate
+            && !volume::journal::is_segment_address(candidate)
+        {
             session.group().retire_data_segment(candidate)?;
         }
         let available = session
@@ -142,10 +159,17 @@ fn collect_with_publish_hook(
             ));
         }
         let root = rewrite::run(&source, &marks, session.group(), candidate, &mut stats)?;
-        drop(marks);
         drop(source);
         before_publish(session.group())?;
         stats.published_generation = session.group().commit(root.root())?;
+        stats.reclaimed_journal_segments =
+            pool.reclaim_journal_segments(session, &mut |address| {
+                if candidate.is_some_and(|chosen| trace::same_segment(chosen, address)) {
+                    return Ok(false);
+                }
+                Ok(marks.get(&mark::segment(address))?.is_some())
+            })?;
+        drop(marks);
         stats.physical = session.group().collect_segments(|reader, emit| {
             let mut cursor =
                 Tree::new(reader.root()).cursor(Some(&native::kind_prefix(native::LOCATOR)))?;
@@ -155,7 +179,9 @@ fn collect_with_publish_hook(
                 }
                 let (dataset, handle) = native::decode_locator(&key)?;
                 let location = native::Locator::decode(dataset, handle, &value)?;
-                emit(location.address, location.stored_bytes as usize)?;
+                if !volume::journal::is_segment_address(location.address) {
+                    emit(location.address, location.stored_bytes as usize)?;
+                }
             }
             Ok(())
         })?;
@@ -256,6 +282,7 @@ pub fn sweep_indexed(pool: &Pool) -> Result<volume::device::CollectionStats> {
         while let Some(row) = rows.next_row()? {
             if let Some((address, length)) =
                 crate::blob::NativeBlob::payload_reference(row.key(), row.value())?
+                && !volume::journal::is_segment_address(address)
             {
                 emit(address, length)?;
             }

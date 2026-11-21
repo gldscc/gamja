@@ -16,6 +16,10 @@ impl Group {
     }
     pub fn snapshot_reader(&self) -> Result<SnapshotReader> {
         self.healthy()?;
+        #[cfg(test)]
+        if let Some(reader) = &self.derived {
+            return Ok(reader.clone());
+        }
         let mut cached = self
             .reader
             .lock()
@@ -23,10 +27,16 @@ impl Group {
         if let Some(reader) = cached.as_ref() {
             return Ok(reader.clone());
         }
+        let reader = self.reader_for_root(self.committed.clone());
+        *cached = Some(reader.clone());
+        Ok(reader)
+    }
+
+    pub(super) fn reader_for_root(&self, root: Root) -> SnapshotReader {
         let devices = self
             .devices
             .iter()
-            .zip(&self.committed.members)
+            .zip(&root.members)
             .map(|(d, m)| ReadDevice {
                 file: d.physical.file.clone(),
                 header: d.header.clone(),
@@ -42,15 +52,10 @@ impl Group {
             })
             .collect();
         self.pins.fetch_add(1, Ordering::AcqRel);
-        let reader = SnapshotReader {
+        SnapshotReader {
             pins: self.pins.clone(),
-            inner: Arc::new(Snapshot {
-                root: self.committed.clone(),
-                devices,
-            }),
-        };
-        *cached = Some(reader.clone());
-        Ok(reader)
+            inner: Arc::new(Snapshot { root, devices }),
+        }
     }
     pub fn stats(&self) -> Stats {
         Stats {
@@ -246,6 +251,10 @@ impl PageWrite for Group {
     fn append_page(&mut self, page: &[u8; PAGE_BYTES]) -> Result<Address> {
         Group::append_page(self, page)
     }
+
+    fn packed_tree_pages(&self) -> bool {
+        self.devices[0].header.packed_tree_pages
+    }
 }
 impl PageRead for SnapshotReader {
     fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
@@ -259,7 +268,7 @@ impl PageRead for SnapshotReader {
 }
 
 pub(super) struct Access<'a> {
-    pub(super) file: &'a File,
+    pub(super) file: &'a IoFile,
     pub(super) header: &'a DeviceHeader,
     pub(super) capacity: u64,
     pub(super) tail: u64,
@@ -333,13 +342,17 @@ pub(super) fn validate_range(access: &Access<'_>, address: Address, length: usiz
     Ok(())
 }
 pub(super) fn check_header(access: &Access<'_>, address: Address) -> Result<()> {
-    let mut cache = access
-        .cache
-        .lock()
-        .map_err(|_| Error::Corruption("segment header cache poisoned".into()))?;
-    if cache.touch((address.segment, address.generation)) {
+    let lock_cache = || {
+        access
+            .cache
+            .lock()
+            .map_err(|_| Error::Corruption("segment header cache poisoned".into()))
+    };
+    let identity = (address.segment, address.generation);
+    if lock_cache()?.touch(identity) {
         return Ok(());
     }
+    // The snapshot pin protects the segment while other readers use the cache.
     let base = address
         .segment
         .checked_mul(SEGMENT_BYTES)
@@ -348,7 +361,7 @@ pub(super) fn check_header(access: &Access<'_>, address: Address) -> Result<()> 
     let mut page = [0; PAGE_BYTES];
     io::read(access.file, base, &mut page)?;
     format::check_segment(&page, access.header, address.segment, address.generation)?;
-    cache.insert((address.segment, address.generation));
+    lock_cache()?.insert(identity);
     Ok(())
 }
 

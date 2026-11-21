@@ -1,5 +1,6 @@
 use std::{
     fs,
+    future::Future,
     io::{Read, Write},
     path::Path,
     sync::{
@@ -14,7 +15,10 @@ use s3s::{S3Result, dto::StreamingBlob, stream::ByteStream};
 use sha2::Sha256;
 use tokio::io::AsyncWriteExt;
 
+use super::md5_batch;
 use crate::Gateway;
+
+mod preparation;
 
 pub(crate) struct Quota {
     used: AtomicU64,
@@ -112,6 +116,99 @@ impl Quota {
     }
 }
 
+pub(super) struct BodyHashes {
+    md5: UploadMd5,
+    sha256: UploadSha256,
+    crc32: crc32fast::Hasher,
+    additional: s3s::checksum::ChecksumHasher,
+}
+
+enum UploadMd5 {
+    Scalar(Md5),
+    Batched(md5_batch::Batched),
+}
+
+// A signed single-chunk body's SHA-256 is checked by s3s while polling its body.
+enum UploadSha256 {
+    Compute(Sha256),
+    VerifyOnRead([u8; 32]),
+}
+
+impl BodyHashes {
+    fn new(
+        headers: &http::HeaderMap,
+        wire_digest: Option<[u8; 32]>,
+        batch_charge: Option<Box<dyn Send>>,
+    ) -> Self {
+        use s3s::crypto::Checksum as _;
+        let wanted = |name: &str, algorithm: &str| {
+            headers.contains_key(name)
+                || headers
+                    .get("x-amz-trailer")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.split(',').any(|part| part.trim() == name))
+                || headers
+                    .get("x-amz-sdk-checksum-algorithm")
+                    .is_some_and(|value| value == algorithm)
+        };
+        let checksums = s3s::checksum::ChecksumHasher {
+            crc32c: wanted("x-amz-checksum-crc32c", "CRC32C").then(s3s::crypto::Crc32c::new),
+            crc64nvme: wanted("x-amz-checksum-crc64nvme", "CRC64NVME")
+                .then(s3s::crypto::Crc64Nvme::new),
+            ..Default::default()
+        };
+        Self {
+            md5: match batch_charge {
+                Some(charge) => UploadMd5::Batched(md5_batch::Batched::new(charge)),
+                None => UploadMd5::Scalar(Md5::new()),
+            },
+            sha256: match wire_digest {
+                Some(digest) => UploadSha256::VerifyOnRead(digest),
+                None => UploadSha256::Compute(Sha256::new()),
+            },
+            crc32: crc32fast::Hasher::new(),
+            additional: checksums,
+        }
+    }
+
+    pub(super) async fn update(
+        &mut self,
+        bytes: &[u8],
+        queue: &md5_batch::Queue,
+        prepare: impl Future<Output = S3Result<()>>,
+    ) -> S3Result<()> {
+        if let UploadSha256::Compute(hasher) = &mut self.sha256 {
+            hasher.update(bytes);
+        }
+        self.crc32.update(bytes);
+        self.additional.update(bytes);
+        match &mut self.md5 {
+            UploadMd5::Scalar(md5) => {
+                md5.update(bytes);
+                prepare.await
+            }
+            UploadMd5::Batched(md5) => md5.update(bytes, queue, prepare).await.map_err(internal)?,
+        }
+    }
+
+    pub(super) fn finish(self, spool: &mut Spool) -> usize {
+        let (digest, parallel_bytes) = match self.md5 {
+            UploadMd5::Scalar(md5) => (md5.finalize().into(), 0),
+            UploadMd5::Batched(md5) => md5.finish(),
+        };
+        spool.md5 = digest;
+        spool.sha256 = match self.sha256 {
+            UploadSha256::Compute(hasher) => hasher.finalize().into(),
+            UploadSha256::VerifyOnRead(digest) => digest,
+        };
+        spool.crc32 = self.crc32.finalize();
+        let extra = self.additional.finalize();
+        spool.crc32c = extra.checksum_crc32c;
+        spool.crc64nvme = extra.checksum_crc64nvme;
+        parallel_bytes
+    }
+}
+
 pub(crate) struct Spool {
     pub file: Option<tempfile::NamedTempFile>,
     pub bytes: u64,
@@ -121,6 +218,49 @@ pub(crate) struct Spool {
     pub crc32c: Option<String>,
     pub crc64nvme: Option<String>,
     quota: Arc<Quota>,
+    buffered: Option<PutBuffer>,
+    pub(crate) prepared: Option<Box<dyn contracts::puts::PreparingPut>>,
+}
+
+enum PutMemory {
+    Generic(Box<dyn Send>),
+    Native(Box<dyn std::any::Any + Send>),
+    Owner(contracts::puts::BufferedPut),
+}
+
+pub(crate) struct PutBuffer {
+    data: Vec<u8>,
+    expected: u64,
+    memory: PutMemory,
+}
+
+impl PutBuffer {
+    pub(crate) fn publish(
+        self,
+        storage: &dyn contracts::ObjectService,
+        dataset: model::DatasetId,
+        key: &str,
+        condition: model::ObjectCondition,
+        metadata: &[u8],
+    ) -> model::Result<model::ObjectInfo> {
+        match self.memory {
+            PutMemory::Generic(_memory) => {
+                storage.put_object_bytes(dataset, key, &self.data, condition, metadata)
+            }
+            PutMemory::Native(memory) => storage.put_verified_buffered(
+                dataset,
+                key,
+                contracts::puts::VerifiedBufferedPut::new(
+                    self.data,
+                    self.expected as usize,
+                    memory,
+                )?,
+                condition,
+                metadata,
+            ),
+            PutMemory::Owner(plan) => plan.publish(self.data, condition, metadata),
+        }
+    }
 }
 
 pub(crate) enum SpoolReader {
@@ -147,6 +287,8 @@ impl Spool {
             crc32c: None,
             crc64nvme: None,
             quota,
+            buffered: None,
+            prepared: None,
         }
     }
     pub fn new(path: &Path, quota: Arc<Quota>) -> S3Result<Self> {
@@ -160,6 +302,9 @@ impl Spool {
             None if self.bytes == 0 => Ok(SpoolReader::Empty),
             None => Err(s3s::s3_error!(InternalError, "Missing nonempty spool")),
         }
+    }
+    pub(crate) fn take_buffered(&mut self) -> Option<PutBuffer> {
+        self.buffered.take()
     }
     pub fn persist(mut self, path: &Path) -> S3Result<()> {
         let previous = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -202,27 +347,94 @@ impl Gateway {
         body: Option<StreamingBlob>,
         headers: &http::HeaderMap,
     ) -> S3Result<Spool> {
-        use s3s::crypto::Checksum as _;
-        let wanted = |name: &str, algorithm: &str| {
-            headers.contains_key(name)
-                || headers
-                    .get("x-amz-trailer")
-                    .and_then(|value| value.to_str().ok())
-                    .is_some_and(|value| value.split(',').any(|part| part.trim() == name))
-                || headers
-                    .get("x-amz-sdk-checksum-algorithm")
-                    .is_some_and(|value| value == algorithm)
+        self.receive_body(body, headers, None, None, None).await
+    }
+
+    /// A known-size ordinary PUT can retain its immutable body under the owner budget.
+    /// Choose the backing before polling the request so a fallback never replays input.
+    pub(crate) async fn receive_put(
+        &self,
+        body: Option<StreamingBlob>,
+        headers: &http::HeaderMap,
+        declared: Option<i64>,
+        object: (model::DatasetId, &str),
+        wire_digest: Option<[u8; 32]>,
+    ) -> S3Result<Spool> {
+        let (dataset, key) = object;
+        let bounded = declared
+            .and_then(|length| usize::try_from(length).ok())
+            .filter(|&length| {
+                length != 0
+                    && length <= contracts::MAX_BUFFERED_PUT_BYTES
+                    && length as u64 <= self.state.config.max_object_bytes
+            });
+        let prepared = if let Some(length) = bounded {
+            self.state
+                .storage
+                .clone()
+                .prepare_put(dataset, key, length)
+                .map_err(crate::object::storage_error)?
+                .map(|put| (length, put))
+        } else {
+            None
         };
-        let mut checksums = s3s::checksum::ChecksumHasher {
-            crc32c: wanted("x-amz-checksum-crc32c", "CRC32C").then(s3s::crypto::Crc32c::new),
-            crc64nvme: wanted("x-amz-checksum-crc64nvme", "CRC64NVME")
-                .then(s3s::crypto::Crc64Nvme::new),
-            ..Default::default()
+        use contracts::puts::PutPreparation;
+        let (prepared, local) = match prepared {
+            Some((length, PutPreparation::Ingest(body))) => (Some((length as u64, body)), None),
+            Some((length, PutPreparation::Buffered(plan))) => {
+                if !plan.matches(dataset, key, length) {
+                    return Err(crate::object::storage_error(model::Error::Corruption(
+                        "prepared PUT belongs to another request".into(),
+                    )));
+                }
+                (None, Some(plan))
+            }
+            None => (None, None),
         };
+        let buffered = bounded.filter(|_| prepared.is_none()).and_then(|length| {
+            let memory = match (local, &self.state.config.put_memory_reserve) {
+                (Some(plan), _) => PutMemory::Owner(plan),
+                (None, Some(reserve)) => PutMemory::Native(reserve(length).ok()?),
+                (None, None) => {
+                    PutMemory::Generic(self.state.config.memory_reserve.as_ref()?(length).ok()?)
+                }
+            };
+            let mut data = Vec::new();
+            data.try_reserve_exact(length).ok()?;
+            if data.capacity() > length {
+                return None;
+            }
+            Some(PutBuffer {
+                data,
+                expected: length as u64,
+                memory,
+            })
+        });
+        self.receive_body(body, headers, buffered, prepared, wire_digest)
+            .await
+    }
+
+    async fn receive_body(
+        &self,
+        body: Option<StreamingBlob>,
+        headers: &http::HeaderMap,
+        buffered: Option<PutBuffer>,
+        prepared: Option<(u64, Box<dyn contracts::puts::PreparingPut>)>,
+        wire_digest: Option<[u8; 32]>,
+    ) -> S3Result<Spool> {
+        let trace = crate::object::put_trace();
+        let request_trace = crate::server::request_trace();
+        let mut socket_wait = std::time::Duration::ZERO;
+        let mut hash_time = std::time::Duration::ZERO;
+        let batch_charge = prepared
+            .as_ref()
+            .filter(|(bytes, _)| *bytes >= md5_batch::WINDOW as u64)
+            .and_then(|_| self.state.config.memory_reserve.as_ref()?(md5_batch::WINDOW).ok());
+        let mut hashes = BodyHashes::new(headers, wire_digest, batch_charge);
         let known_empty = body
             .as_ref()
             .is_none_or(|body| body.remaining_length().exact() == Some(0));
-        let mut spool = if known_empty {
+        let mut spool = if known_empty || buffered.is_some() || prepared.is_some() {
             Spool::empty(self.state.quota.clone())
         } else {
             let state = self.state.clone();
@@ -234,6 +446,17 @@ impl Gateway {
             })
             .await?
         };
+        spool.buffered = buffered;
+        let multithread = tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
+            runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        });
+        let mut prepared = prepared.map(|(length, input)| {
+            let charge = (multithread && length >= (2 * preparation::QUEUE_BYTES) as u64)
+                .then(|| self.state.config.memory_reserve.as_ref()?(preparation::QUEUE_BYTES).ok())
+                .flatten();
+            (length, preparation::Preparation::new(input, charge, trace))
+        });
+
         let mut file = spool
             .file
             .as_ref()
@@ -243,11 +466,23 @@ impl Gateway {
                     .map_err(internal)
             })
             .transpose()?;
-        let mut md5 = Md5::new();
-        let mut sha256 = Sha256::new();
-        let mut crc32 = crc32fast::Hasher::new();
+        let _spill_slot = if file.is_some() {
+            super::request::storage_slot().await?
+        } else {
+            None
+        };
         if let Some(mut body) = body {
-            while let Some(chunk) = body.next().await {
+            loop {
+                let started = trace.then(std::time::Instant::now);
+                let receiving = request_trace
+                    .as_ref()
+                    .map(|trace| trace.span(model::io::trace::Stage::Receive));
+                let next = body.next().await;
+                drop(receiving);
+                if let Some(started) = started {
+                    socket_wait += started.elapsed();
+                }
+                let Some(chunk) = next else { break };
                 let chunk =
                     chunk.map_err(|_| s3s::s3_error!(InvalidRequest, "Invalid request body"))?;
                 let length = chunk.len() as u64;
@@ -259,27 +494,65 @@ impl Gateway {
                     .checked_add(length)
                     .filter(|next| *next <= self.state.config.max_object_bytes)
                     .ok_or_else(|| s3s::s3_error!(EntityTooLarge))?;
+                if spool
+                    .buffered
+                    .as_ref()
+                    .is_some_and(|bytes| next > bytes.expected)
+                    || prepared
+                        .as_ref()
+                        .is_some_and(|(expected, _)| next > *expected)
+                {
+                    return Err(s3s::s3_error!(IncompleteBody));
+                }
                 self.state.quota.reserve(length)?;
                 spool.bytes = next;
-                if let Some(file) = &mut file {
+                if let Some((_, input)) = &mut prepared {
+                    input.handle_size(chunk.len()).await?;
+                }
+                let started = trace.then(std::time::Instant::now);
+                let mut preparing = std::time::Duration::ZERO;
+                hashes
+                    .update(&chunk, &self.state.md5_queue, async {
+                        if let Some((_, input)) = &mut prepared {
+                            preparing = input.feed(&chunk).await?;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                if let Some(started) = started {
+                    hash_time += started.elapsed().saturating_sub(preparing);
+                }
+                if prepared.is_some() {
+                    continue;
+                }
+                if let Some(bytes) = &mut spool.buffered {
+                    bytes.data.extend_from_slice(&chunk);
+                } else if let Some(file) = &mut file {
                     file.write_all(&chunk).await.map_err(internal)?;
                 }
-                md5.update(&chunk);
-                sha256.update(&chunk);
-                crc32.update(&chunk);
-                checksums.update(&chunk);
             }
         }
         if let Some(file) = &mut file {
             // Complete pending writes for the next reader; ObjectService owns durable publication.
             file.flush().await.map_err(internal)?;
         }
-        spool.md5 = md5.finalize().into();
-        spool.sha256 = sha256.finalize().into();
-        spool.crc32 = crc32.finalize();
-        let extra = checksums.finalize();
-        spool.crc32c = extra.checksum_crc32c;
-        spool.crc64nvme = extra.checksum_crc64nvme;
+        let md5_parallel_bytes = hashes.finish(&mut spool);
+        if let Some((_, input)) = prepared {
+            let ((put, service), wait, parallel) = input.finish().await?;
+            if trace {
+                eprintln!(
+                    "s3_wire prepared bytes={} socket_us={} prepare_us={} hash_us={} prepare_queue_us={} parallel_prepare={} md5_parallel_bytes={}",
+                    spool.bytes,
+                    socket_wait.as_micros(),
+                    service.as_micros(),
+                    hash_time.as_micros(),
+                    wait.as_micros(),
+                    u8::from(parallel),
+                    md5_parallel_bytes
+                );
+            }
+            spool.prepared = Some(put);
+        }
         Ok(spool)
     }
 }

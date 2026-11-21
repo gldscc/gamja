@@ -313,6 +313,7 @@ pub fn operation(
         )),
         "join" => Some(("devices", "create", format!("{group}/new"))),
         "analyze" => Some(("system", "analyze", group.into())),
+        "plan_placement" => Some(("system", "get", "placement".into())),
         "restart" => Some(("system", "restart", "owner".into())),
         "drain" => Some(("system", "drain", "owner".into())),
         "handoff" => Some(("system", "handoff", "owner".into())),

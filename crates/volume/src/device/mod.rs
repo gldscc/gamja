@@ -5,14 +5,21 @@ mod scratch;
 pub(crate) use scratch::scratch_read;
 mod append;
 mod commit;
+pub(crate) mod frame_io;
 mod gc;
+mod image;
 mod io;
 mod lifecycle;
 mod metadata_pair;
+mod probe;
+mod queue;
 mod read;
 mod state;
 mod transition;
 pub use gc::CollectionStats;
+pub use probe::{DeviceProbe, inspect_device};
+pub use queue::{DeviceIoCounters, DeviceIoStats, IoDomain, IoOp};
+pub(crate) use queue::{IoFile, IoLimits, JournalPhase};
 use read::{Access, check_header, validate_range};
 pub use transition::{COPY_BUFFER_BYTES, ReplacementStats};
 
@@ -22,10 +29,12 @@ use crate::{
     page::{PageRead, PageWrite},
 };
 use io::Physical;
+pub(crate) struct BlankDevice(Physical);
 #[cfg(all(test, unix))]
 pub(crate) use io::read_syscalls;
+#[cfg(test)]
+use std::fs::File;
 use std::{
-    fs::File,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -79,6 +88,28 @@ struct Device {
     metadata: Option<Cursor>,
     inventory: Arc<crate::space::BankCache>,
 }
+impl Device {
+    fn restore_committed(&mut self, member: &Member) {
+        let Member {
+            id: _,
+            uuid: _,
+            capacity,
+            tail,
+            bank,
+            bank_digest,
+            free_cursor,
+            data,
+            metadata,
+        } = member;
+        self.capacity = *capacity;
+        self.tail = *tail;
+        self.bank = *bank;
+        self.bank_digest = *bank_digest;
+        self.free_cursor = *free_cursor;
+        self.data = data.clone();
+        self.metadata = metadata.clone();
+    }
+}
 struct Pending {
     device: usize,
     offset: u64,
@@ -103,6 +134,8 @@ pub struct Group {
     pub(crate) commit_metrics: Option<Arc<crate::telemetry::CommitMetrics>>,
     devices: Vec<Device>,
     committed: Root,
+    #[cfg(test)]
+    derived: Option<SnapshotReader>,
     root_slot: usize,
     pending: Option<Pending>,
     metadata_pair: Option<metadata_pair::MetadataPair>,
@@ -116,7 +149,7 @@ pub struct Group {
     scratch_serial: Arc<AtomicU64>,
 }
 struct ReadDevice {
-    file: Arc<File>,
+    file: Arc<IoFile>,
     header: DeviceHeader,
     capacity: u64,
     tail: u64,

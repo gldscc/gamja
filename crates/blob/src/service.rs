@@ -202,6 +202,10 @@ impl BlobStore {
     }
 }
 impl BlobPort for BlobStore {
+    fn supports_coalesced_reads(&self) -> bool {
+        true
+    }
+
     fn prepare(
         &self,
         dataset: DatasetId,

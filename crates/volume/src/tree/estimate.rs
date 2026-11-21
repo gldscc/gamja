@@ -1,6 +1,6 @@
 //! Constant-memory upper bound for a sorted bulk rewrite, including checked overflow pages.
 use super::{MAX_KEY_BYTES, MAX_VALUE_BYTES, codec, node::INLINE, overflow};
-use crate::{Address, Error, Result};
+use crate::{Address, Error, PAGE_BYTES, Result};
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BulkEstimate {
     entries: u64,
@@ -24,7 +24,8 @@ impl BulkEstimate {
             value_len
         } else {
             self.add_overflow(value_len)?;
-            Address::ENCODED_BYTES
+            // Account for the larger descriptor even when estimating a legacy rewrite.
+            Address::ENCODED_BYTES + if value_len == PAGE_BYTES { 32 } else { 0 }
         };
         self.entries = self.entries.checked_add(1).ok_or_else(exhausted)?;
         self.leaf_bytes = self

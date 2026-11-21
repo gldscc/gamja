@@ -1,44 +1,54 @@
 //! Shape-only preflight. Authorization and all state/filesystem checks remain in dispatch.
-use crate::wire::{BADXDR, Decoder, NfsError, Result};
+use crate::{
+    rpc::{self, BorrowedCall},
+    wire::{BADXDR, Decoder, NfsError, Result, StateId},
+};
+mod cache;
+pub(super) use cache::Cache;
 
-/// An exact v4.0 AUTH_SYS COMPOUND(PUTFH, READ) has no mutation/owner sequence result to
-/// preserve. Borrowed bounds/trailing checks make every other request use the legacy cache.
-pub(super) fn uncached_read(bytes: &[u8]) -> bool {
-    fn parse(bytes: &[u8]) -> Result<()> {
-        let mut input = Decoder::new(bytes);
-        input.u32()?; // XID
-        for expected in [0, 2, 100003, 4, 1, 1] {
-            if input.u32() != Ok(expected) {
-                return Err(NfsError(BADXDR));
-            }
-        }
-        let mut auth = Decoder::new(input.opaque(400)?);
-        auth.u32()?;
-        auth.opaque(255)?;
-        auth.u32()?;
-        auth.u32()?;
-        let groups = auth.u32()?;
-        if groups > 16 {
+/// Only this exact v4.0 AUTH_SYS compound may bypass the mutation replay cache.
+pub(super) struct Read<'a> {
+    pub call: BorrowedCall<'a>,
+    pub tag: &'a [u8],
+    pub handle: &'a [u8],
+    pub state: StateId,
+    pub offset: u64,
+    pub count: u32,
+}
+
+impl<'a> Read<'a> {
+    pub fn decode(bytes: &'a [u8]) -> Result<Self> {
+        let call = rpc::decode_borrowed(bytes).map_err(|_| NfsError(BADXDR))?;
+        // The common decoder permits AUTH_NONE only for procedure zero.
+        if call.procedure != 1 {
             return Err(NfsError(BADXDR));
         }
-        auth.fixed(groups as usize * 4)?;
-        auth.finish()?;
-        if input.u32() != Ok(0) || !input.opaque(400)?.is_empty() {
-            return Err(NfsError(BADXDR));
-        }
-        input.opaque(1024)?; // COMPOUND tag
+        let mut input = Decoder::new(call.body);
+        let tag = input.opaque(1024)?;
         if input.u32() != Ok(0) || input.u32() != Ok(2) || input.u32() != Ok(22) {
             return Err(NfsError(BADXDR));
         }
-        if input.opaque(128)?.len() != 32 || input.u32() != Ok(25) {
+        let handle = input.opaque(128)?;
+        if handle.len() != 32 || input.u32() != Ok(25) {
             return Err(NfsError(BADXDR));
         }
-        input.fixed(16)?;
-        input.u64()?;
-        input.u32()?;
-        input.finish()
+        let state = StateId::decode(&mut input)?;
+        let offset = input.u64()?;
+        let count = input.u32()?;
+        input.finish()?;
+        Ok(Self {
+            call,
+            tag,
+            handle,
+            state,
+            offset,
+            count,
+        })
     }
-    parse(bytes).is_ok()
+}
+
+pub(super) fn uncached_read(bytes: &[u8]) -> bool {
+    Read::decode(bytes).is_ok()
 }
 
 #[cfg(test)]
@@ -46,10 +56,14 @@ mod tests {
     use super::*;
     use crate::wire::Encoder;
     fn call(minor: u32, ops: u32, last: u32, trailing: bool) -> Vec<u8> {
+        call_for(501, minor, ops, last, trailing)
+    }
+
+    fn call_for(uid: u32, minor: u32, ops: u32, last: u32, trailing: bool) -> Vec<u8> {
         let mut auth = Encoder::default();
         auth.u32(1);
         auth.opaque(b"host");
-        auth.u32(501);
+        auth.u32(uid);
         auth.u32(1000);
         auth.u32(1);
         auth.u32(1000);
@@ -74,6 +88,36 @@ mod tests {
         }
         call.bytes
     }
+
+    #[test]
+    fn uncached_read_and_replayed_rpc_use_the_same_principal() {
+        for uid in [0, 501] {
+            let bytes = call_for(uid, 0, 2, 25, false);
+            let read = Read::decode(&bytes).unwrap();
+            for root_squash in [false, true] {
+                let ordinary = rpc::decode(&bytes, root_squash).unwrap();
+                let principal = read.call.principal(root_squash);
+                assert_eq!(read.call.xid, ordinary.xid);
+                assert_eq!(read.call.body, ordinary.body);
+                if uid == 0 && root_squash {
+                    assert_eq!((principal.uid, principal.gid), (65534, 65534));
+                    assert!(principal.groups.is_empty());
+                } else {
+                    assert_eq!((principal.uid, principal.gid), (uid, 1000));
+                    assert_eq!(principal.groups, [1000]);
+                }
+                assert_eq!(
+                    (principal.uid, principal.gid, principal.groups),
+                    (
+                        ordinary.principal.uid,
+                        ordinary.principal.gid,
+                        ordinary.principal.groups
+                    )
+                );
+            }
+        }
+    }
+
     #[test]
     fn only_complete_exact_shape_is_uncached() {
         let valid = call(0, 2, 25, false);

@@ -205,6 +205,11 @@ impl BlobPort for FaultBlob {
         Ok(result)
     }
     fn read_range(&self, r: &PreparedReceipt, o: u64, n: u64, w: &mut dyn Write) -> Result<()> {
+        if n > BLOCK as u64 {
+            return Err(model::Error::InvalidArgument(
+                "test Blob range exceeds one block",
+            ));
+        }
         self.inner.read_range(r, o, n, w)
     }
     fn apply_decision(&self, d: &OperationDecision) -> Result<()> {
@@ -244,6 +249,25 @@ fn fault_fs(root: &std::path::Path) -> (FileSystem<MetadataStore, FaultBlob>, Ar
     )
     .unwrap();
     (fs, blob)
+}
+
+#[test]
+fn files_reads_preserve_block_ranges_for_a_bounded_blob_port() {
+    let root = tempfile::tempdir().unwrap();
+    let (fs, _) = fault_fs(root.path());
+    let source = bytes(17, 3 * BLOCK + 23);
+    let (attrs, _) = fs
+        .replace_object(
+            fs.root(),
+            "bounded",
+            &mut source.as_slice(),
+            filesystem::model::EntryCondition::Any,
+            &[],
+        )
+        .unwrap();
+    let mut output = vec![0; 3 * BLOCK];
+    assert_eq!(fs.read(attrs.inode, 17, &mut output).unwrap(), output.len());
+    assert_eq!(output, source[17..17 + output.len()]);
 }
 
 #[test]

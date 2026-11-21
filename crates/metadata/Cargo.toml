@@ -8,6 +8,7 @@ publish = false
 model = { path = "../model" }
 contracts = { path = "../contracts" }
 kv = { path="../kv" }
+volume = { path = "../volume" }
 
 [dev-dependencies]
 tempfile = "3"

@@ -154,6 +154,62 @@ fn copy_fallback_has_two_reusable_payloads_and_final_clone_holds_both_leases() {
     assert_eq!(live.load(Ordering::SeqCst), 0);
 }
 #[test]
+fn direct_fill_publishes_the_same_loan_and_cancel_releases_the_waiter() {
+    let live = Arc::new(AtomicUsize::new(0));
+    let count = live.clone();
+    let reserve: Arc<crate::MemoryReserve> = Arc::new(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(Lease(count.clone())))
+    });
+    let (mut writer, mut receiver) = crate::frame_channel(
+        crate::Config {
+            buffer_count: 1,
+            ..CONFIG
+        },
+        8192,
+        Some(&reserve),
+    )
+    .unwrap();
+    let (address, filled) = mpsc::channel();
+    let producer = thread::spawn(move || {
+        assert!(
+            writer
+                .try_fill_frame(8192, &mut |_| panic!("oversized fill ran"))
+                .is_none()
+        );
+        let failed = writer
+            .try_fill_frame(4096, &mut |out| {
+                out[0] = 0x99;
+                Err(Error::Corruption("short frame".into()))
+            })
+            .unwrap();
+        assert!(matches!(failed, Err(Error::Corruption(_))));
+        writer
+            .try_fill_frame(4096, &mut |out| {
+                address.send(out.as_mut_ptr() as usize).unwrap();
+                out.fill(0x37);
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        writer
+            .try_fill_frame(4096, &mut |_| panic!("canceled fill ran"))
+            .unwrap()
+            .unwrap_err()
+    });
+    let bytes = receiver.blocking_recv().unwrap().unwrap();
+    assert_eq!(bytes.as_ptr() as usize, filled.recv().unwrap());
+    assert!(bytes.iter().all(|&byte| byte == 0x37));
+    drop(receiver);
+    assert!(
+        matches!(producer.join().unwrap(), Error::Io(error) if error.kind() == io::ErrorKind::BrokenPipe)
+    );
+    assert_eq!(live.load(Ordering::SeqCst), 2);
+    drop(bytes);
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn foreign_credit_rejected_and_small_range_adapts_without_payload_allocation() {
     let (mut a, _ra) = crate::frame_channel(CONFIG, 1, None).unwrap();
     let (mut b, _rb) = crate::frame_channel(CONFIG, 1, None).unwrap();

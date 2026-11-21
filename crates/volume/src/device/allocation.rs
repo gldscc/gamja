@@ -91,7 +91,24 @@ impl Group {
                 ));
             }
         }
-        for i in 0..self.devices.len() {
+        let mut order: [usize; format::MAX_DEVICES] = std::array::from_fn(|i| i);
+        let order = &mut order[..self.devices.len()];
+        if !metadata && !self.maintenance && order.len() > 1 {
+            // Balance newly opened payload segments by the initialized fraction of each member.
+            // Existing payload and the metadata placement order stay stable.
+            order.sort_unstable_by(|&left, &right| {
+                let a = &self.devices[left];
+                let b = &self.devices[right];
+                let weighted = |used: u64, capacity: u64| {
+                    u128::from(used - format::DATA_START)
+                        * u128::from(capacity - format::DATA_START)
+                };
+                weighted(a.tail, b.capacity)
+                    .cmp(&weighted(b.tail, a.capacity))
+                    .then_with(|| a.header.id.cmp(&b.header.id))
+            });
+        }
+        for &i in order.iter() {
             let d = &self.devices[i];
             if Some(d.header.id) == self.excluded {
                 continue;
@@ -131,7 +148,7 @@ impl Group {
                 continue;
             }
             let generation = self
-                .generation()
+                .visible_generation()
                 .checked_add(1)
                 .ok_or_else(|| Error::ResourceExhausted("segment generations exhausted".into()))?;
             let p = format::segment(&d.header, candidate, generation);

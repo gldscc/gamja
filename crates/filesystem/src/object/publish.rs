@@ -47,8 +47,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     ) -> Result<super::StageOutcome> {
         let (publication, properties) = extra;
         let (parent, name) = target;
+        let _admission = self.admit_cow()?;
         let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
-        let mut tx = self.database.begin_write().map_err(backend)?;
+        let mut tx = self.begin_write()?;
         tx.set_durability(Durability::Immediate).map_err(backend)?;
         if let Some(request) = publication
             && let Some(object) = super::ledger::lookup_in(&tx, request)?
@@ -126,6 +127,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let result = if let Some(request) = publication {
             super::StageOutcome::Published(super::ledger::commit_in(
                 &tx,
+                self.export_id()?,
                 request,
                 &attributes,
                 hash,
@@ -136,7 +138,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         tx.commit().map_err(uncertain)?;
         if let Some((id, _)) = old {
             let _inode = self.locks[id as usize % 64]
-                .lock()
+                .write()
                 .map_err(|_| Error::Resource)?;
             self.reclaim_unlinked(id)?;
         }

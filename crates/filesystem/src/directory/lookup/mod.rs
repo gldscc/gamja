@@ -1,6 +1,20 @@
 use crate::{FileSystem, format::*, model::*};
 use contracts::{BlobPort, NamespacePort};
 
+pub(crate) fn decode_named_entry(key: &[u8], value: &[u8]) -> Result<DirectoryEntry> {
+    if !(9..=263).contains(&key.len()) || value.len() != 16 {
+        return Err(corrupt("invalid directory entry"));
+    }
+    let name = std::str::from_utf8(&key[8..])
+        .map_err(|_| corrupt("invalid directory name"))?
+        .to_owned();
+    Ok(DirectoryEntry {
+        inode: u64::from_be_bytes(value[..8].try_into().unwrap()),
+        cookie: u64::from_be_bytes(value[8..].try_into().unwrap()),
+        name,
+    })
+}
+
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn readdir_names(
         &self,
@@ -34,19 +48,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             if !k.value().starts_with(&inode.to_be_bytes()) {
                 break;
             }
-            let key = k.value();
-            let b = v.value();
-            if key.len() < 9 || key.len() > 263 || b.len() != 16 {
-                return Err(corrupt("invalid directory entry"));
-            }
-            let name = std::str::from_utf8(&key[8..])
-                .map_err(|_| corrupt("invalid directory name"))?
-                .to_owned();
-            entries.push(DirectoryEntry {
-                inode: u64::from_be_bytes(b[..8].try_into().unwrap()),
-                cookie: u64::from_be_bytes(b[8..].try_into().unwrap()),
-                name,
-            });
+            entries.push(decode_named_entry(k.value(), v.value())?);
             if entries.len() > limit {
                 break;
             }
@@ -58,7 +60,16 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         Ok(DirectoryPage { entries, eof })
     }
     pub fn lookup(&self, parent: u64, name: &str) -> Result<u64> {
-        let node = self.node(parent)?;
+        let tx = self.database.begin_read().map_err(backend)?;
+        self.lookup_at(&tx, parent, name)
+    }
+    pub(crate) fn lookup_at(
+        &self,
+        tx: &kv::ReadTransaction,
+        parent: u64,
+        name: &str,
+    ) -> Result<u64> {
+        let node = self.node_at(tx, parent)?;
         if node.attrs.kind != Kind::Directory {
             return Err(Error::NotDirectory);
         }
@@ -69,7 +80,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return Ok(node.parent);
         }
         let key = name_key(parent, name)?;
-        let tx = self.database.begin_read().map_err(backend)?;
         let table = tx.open_table(ENTRIES).map_err(backend)?;
         let value = table
             .get(key.as_slice())

@@ -118,6 +118,13 @@ pub(crate) struct Node {
 }
 
 impl Node {
+    pub(crate) fn check_version(&self, generation: u64, change: u64) -> Result<()> {
+        if self.attrs.generation != generation || self.attrs.change != change {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
     pub fn touch(&mut self, data: bool) -> Result<()> {
         self.attrs.change = self.attrs.change.checked_add(1).ok_or(Error::Resource)?;
         if data {

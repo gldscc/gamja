@@ -5,7 +5,7 @@ use super::{
 };
 use ::blob::compression;
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
-use std::io::Write;
+use std::{borrow::Borrow, io::Write, sync::Arc};
 use volume::{Export, Snapshot, budget::MemoryLease};
 mod owned;
 mod session;
@@ -83,7 +83,63 @@ pub(crate) fn lookup(
     }
     Ok(Some(location))
 }
+/// Resolve the entire prepared object's index and locator rows from one immutable root.
+pub(crate) fn lookup_batch(
+    snapshot: &Snapshot,
+    dataset: DatasetId,
+    chunks: &[super::encoded::Chunk],
+) -> Result<Vec<Option<Locator>>> {
+    let mut hits = {
+        let mut keys: Vec<_> = chunks
+            .iter()
+            .enumerate()
+            .map(|(i, chunk)| (keys::index(dataset, chunk.hash), i))
+            .collect();
+        keys.sort_unstable_by_key(|(key, _)| *key);
+        let sorted: Vec<_> = keys.iter().map(|(key, _)| key.as_slice()).collect();
+        let mut hits = Vec::with_capacity(chunks.len());
+        snapshot.visit_inline_sorted(&sorted, |i, value| {
+            if let Some(value) = value {
+                hits.push((format::handle(value)?, keys[i].1));
+            }
+            Ok(())
+        })?;
+        hits
+    };
+    let mut locations = vec![None; chunks.len()];
+    if hits.is_empty() {
+        return Ok(locations);
+    }
+    hits.sort_unstable_by_key(|&(handle, _)| handle);
+    let keys: Vec<_> = hits
+        .iter()
+        .map(|&(handle, _)| keys::locator(dataset, handle))
+        .collect();
+    let sorted: Vec<_> = keys.iter().map(|key| key.as_slice()).collect();
+    snapshot.visit_inline_sorted(&sorted, |i, value| {
+        let (handle, index) = hits[i];
+        let bytes =
+            value.ok_or_else(|| format::corrupt("hash index references a missing locator"))?;
+        let location = Locator::decode(dataset, handle, bytes)?;
+        if location.hash != chunks[index].hash {
+            return Err(format::corrupt("native hash index and locator disagree"));
+        }
+        locations[index] = Some(location);
+        Ok(())
+    })?;
+    Ok(locations)
+}
+
 pub(crate) fn chunk(snapshot: &Snapshot, location: Locator) -> Result<Vec<u8>> {
+    chunk_with(location, &mut |address, output| {
+        snapshot.read_bytes(address, output)
+    })
+}
+
+pub(super) fn chunk_with(
+    location: Locator,
+    read: &mut dyn FnMut(volume::Address, &mut [u8]) -> Result<()>,
+) -> Result<Vec<u8>> {
     if location.stored_bytes == 0
         || location.stored_bytes as usize > ::blob::chunking::MAX_BYTES
         || location.logical_bytes == 0
@@ -92,7 +148,7 @@ pub(crate) fn chunk(snapshot: &Snapshot, location: Locator) -> Result<Vec<u8>> {
         return Err(format::corrupt("native chunk exceeds bounded length"));
     }
     let mut encoded = vec![0; location.stored_bytes as usize];
-    snapshot.read_bytes(location.address, &mut encoded)?;
+    read(location.address, &mut encoded)?;
     let raw = compression::decode_owned(location.codec, encoded, location.logical_bytes as usize)?;
     if ChunkId::from_bytes(&raw) != location.hash {
         return Err(format::corrupt("native chunk digest mismatch"));
@@ -104,6 +160,19 @@ pub(crate) fn chunk(snapshot: &Snapshot, location: Locator) -> Result<Vec<u8>> {
 struct ChunkReader {
     encoded: Vec<u8>,
     decoder: compression::Decoder,
+}
+
+fn copy_scratch_bytes(logical: u64) -> usize {
+    // A RAW copy needs one input buffer. Account for old and new capacities
+    // during growth, plus the allocation bookkeeping.
+    let maximum = logical.min(::blob::chunking::MAX_BYTES as u64) as usize;
+    2 * maximum.next_power_of_two() + 4096
+}
+fn range_end(receipt: &PreparedReceipt, offset: u64, length: u64) -> Result<u64> {
+    offset
+        .checked_add(length)
+        .filter(|end| *end <= receipt.logical_bytes)
+        .ok_or(Error::InvalidArgument("invalid native Blob range"))
 }
 impl ChunkReader {
     fn read<'a>(&'a mut self, snapshot: &Snapshot, location: Locator) -> Result<&'a [u8]> {
@@ -139,8 +208,8 @@ pub struct ManifestChunk {
     pub logical_bytes: u32,
     pub handle: u64,
 }
-pub struct ManifestCursor {
-    export: Export,
+pub struct ManifestCursor<S = Snapshot> {
+    export: Export<S>,
     prefix: Vec<u8>,
     receipt: PreparedReceipt,
     expected_chunks: u64,
@@ -153,7 +222,45 @@ pub struct ManifestCursor {
     _memory: MemoryLease,
     _active: Active,
 }
-impl ManifestCursor {
+
+struct WholeDigest {
+    streaming: Option<blake3::Hasher>,
+    single: Option<ChunkId>,
+}
+
+impl WholeDigest {
+    fn new(expected_chunks: u64) -> Self {
+        Self {
+            streaming: (expected_chunks != 1).then(blake3::Hasher::new),
+            single: None,
+        }
+    }
+
+    // The caller has already verified the decoded bytes against the locator hash.
+    fn observe(&mut self, bytes: &[u8], chunk_hash: ChunkId) {
+        if let Some(hash) = &mut self.streaming {
+            hash.update(bytes);
+        } else {
+            self.single = Some(chunk_hash);
+        }
+    }
+
+    fn finish(self, cursor: &mut ManifestCursor<impl Borrow<Snapshot>>) -> Result<()> {
+        // Exhaust the manifest first. A full cursor rejects an incorrect chunk count.
+        if cursor.next_chunk()?.is_some()
+            || self.streaming.map_or(self.single, |hash| {
+                Some(ChunkId(*hash.finalize().as_bytes()))
+            }) != Some(cursor.receipt.content_hash)
+        {
+            return Err(format::corrupt(
+                "native object digest or Manifest terminal mismatch",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<S: Borrow<Snapshot>> ManifestCursor<S> {
     pub fn next_chunk(&mut self) -> Result<Option<ManifestChunk>> {
         if self.finished {
             return Ok(None);
@@ -233,34 +340,83 @@ impl NativeBlob {
         length: u64,
         sink: &mut dyn contracts::frames::FrameSink,
     ) -> Result<()> {
-        let end = offset
-            .checked_add(length)
-            .filter(|end| *end <= receipt.logical_bytes)
-            .ok_or(Error::InvalidArgument("invalid native Blob range"))?;
-        let memory = self.inner.store.reserve_memory(READ_BYTES)?;
-        let cursor = self.manifest_from(receipt, offset)?;
+        self.range_frames_with(
+            receipt,
+            offset,
+            length,
+            sink,
+            || self.store().reserve_memory(READ_BYTES),
+            || self.manifest_from(receipt, offset),
+        )
+    }
+
+    pub(crate) fn read_frames_at(
+        &self,
+        snapshot: &Snapshot,
+        receipt: &PreparedReceipt,
+        offset: u64,
+        length: u64,
+        sink: &mut dyn contracts::frames::FrameSink,
+    ) -> Result<()> {
+        if self.store().limits().max_read_views < 2 {
+            return Err(Error::InvalidArgument(
+                "owned frames require two native read views",
+            ));
+        }
+        self.check_snapshot(snapshot)?;
+        self.range_frames_with(
+            receipt,
+            offset,
+            length,
+            sink,
+            || snapshot.reserve_memory(READ_BYTES),
+            || self.manifest_borrowed(snapshot, receipt, offset),
+        )
+    }
+
+    fn range_frames_with<S: Borrow<Snapshot>>(
+        &self,
+        receipt: &PreparedReceipt,
+        offset: u64,
+        length: u64,
+        sink: &mut dyn contracts::frames::FrameSink,
+        reserve: impl FnOnce() -> Result<MemoryLease>,
+        manifest: impl FnOnce() -> Result<ManifestCursor<S>>,
+    ) -> Result<()> {
+        let end = range_end(receipt, offset, length)?;
+        let memory = reserve()?;
+        let cursor = manifest()?;
         self.frames_cursor(cursor, offset, end, memory, sink)
     }
     fn frames_cursor(
         &self,
-        mut cursor: ManifestCursor,
+        cursor: ManifestCursor<impl Borrow<Snapshot>>,
         offset: u64,
         end: u64,
         memory: MemoryLease,
         sink: &mut dyn contracts::frames::FrameSink,
     ) -> Result<()> {
-        let receipt = cursor.receipt.clone();
         if offset == end {
             return Ok(());
         }
-        if sink.frame_bytes() == 0 {
-            return Err(Error::InvalidArgument("zero frame capacity"));
-        }
+        check_frame_capacity(sink)?;
         let scope = owned::Scope::new(
             memory,
             cursor.export.snapshot().try_clone()?,
             self.inner.frame_reads.clone(),
         );
+        self.emit_frames(cursor, offset, end, &scope, sink)
+    }
+
+    fn emit_frames(
+        &self,
+        mut cursor: ManifestCursor<impl Borrow<Snapshot>>,
+        offset: u64,
+        end: u64,
+        scope: &Arc<owned::Scope>,
+        sink: &mut dyn contracts::frames::FrameSink,
+    ) -> Result<()> {
+        let receipt = cursor.receipt.clone();
         self.inner
             .frame_reads
             .ranges
@@ -268,7 +424,7 @@ impl NativeBlob {
         let _producer = owned::Producer(scope.clone());
         let mut reader = owned::Reader::default();
         let whole = offset == 0 && end == receipt.logical_bytes;
-        let mut hash = whole.then(blake3::Hasher::new);
+        let mut digest = whole.then(|| WholeDigest::new(cursor.expected_chunks));
         let mut position = offset;
         while position < end {
             // A producer credit is part of the same two queued/in-flight slots.
@@ -296,18 +452,14 @@ impl NativeBlob {
                 .frame_reads
                 .logical_bytes
                 .fetch_add(raw.len() as u64, Ordering::Relaxed);
-            if let Some(hash) = &mut hash {
-                hash.update(&raw);
+            if let Some(digest) = &mut digest {
+                digest.observe(&raw, location.hash);
             }
             let to = chunk_end.min(end);
             if to == end
-                && let Some(hash) = hash.take()
-                && (cursor.next_chunk()?.is_some()
-                    || *hash.finalize().as_bytes() != receipt.content_hash.0)
+                && let Some(digest) = digest.take()
             {
-                return Err(format::corrupt(
-                    "native object digest or Manifest terminal mismatch",
-                ));
+                digest.finish(&mut cursor)?;
             }
             let mut from = (position - entry.logical_offset) as usize;
             let until = (to - entry.logical_offset) as usize;
@@ -375,30 +527,47 @@ impl NativeBlob {
         let snapshot = self.inner.store.snapshot()?;
         self.manifest_at(snapshot, receipt, offset, active, memory)
     }
-    fn manifest_at(
+    fn manifest_borrowed<'a>(
         &self,
-        snapshot: Snapshot,
+        snapshot: &'a Snapshot,
         receipt: &PreparedReceipt,
         offset: u64,
-        active: Active,
-        memory: MemoryLease,
-    ) -> Result<ManifestCursor> {
+    ) -> Result<ManifestCursor<&'a Snapshot>> {
+        let active = self.enter()?;
+        let memory = snapshot.reserve_memory(4096)?;
+        self.manifest_at(snapshot, receipt, offset, active, memory)
+    }
+
+    fn check_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
         if !snapshot.belongs_to(self.store()) {
             return Err(Error::InvalidArgument(
                 "Blob snapshot belongs to another native owner",
             ));
         }
-        let stage = stage(&snapshot, receipt.dataset_id, receipt.operation_id)?;
+        Ok(())
+    }
+
+    fn manifest_at<S: Borrow<Snapshot>>(
+        &self,
+        snapshot: S,
+        receipt: &PreparedReceipt,
+        offset: u64,
+        active: Active,
+        memory: MemoryLease,
+    ) -> Result<ManifestCursor<S>> {
+        let view = snapshot.borrow();
+        self.check_snapshot(view)?;
+        let stage = stage(view, receipt.dataset_id, receipt.operation_id)?;
         if stage.receipt(receipt.dataset_id, receipt.operation_id)? != *receipt {
             return Err(format::corrupt("receipt differs from native stage"));
         }
-        let body = manifest_id(&snapshot, receipt.dataset_id, receipt.operation_id, &stage)?;
+        let body = manifest_id(view, receipt.dataset_id, receipt.operation_id, &stage)?;
         let prefix = keys::manifest_prefix(receipt.dataset_id, body);
         let (mut start, mut first, mut after) = (0, None, prefix.clone());
         if offset != 0 && offset < receipt.logical_bytes {
             let mut inclusive = keys::manifest(receipt.dataset_id, body, offset);
             inclusive.push(0);
-            let page = snapshot.scan_reverse(Some(&inclusive), 1)?;
+            let page = view.scan_reverse(Some(&inclusive), 1)?;
             let row = page
                 .entries
                 .first()
@@ -415,7 +584,7 @@ impl NativeBlob {
             first = Some(block);
             after = row.0.clone();
         }
-        let export = snapshot.export(Some(&after))?;
+        let export = Export::from_snapshot(snapshot, Some(&after))?;
         Ok(ManifestCursor {
             export,
             prefix,
@@ -438,20 +607,61 @@ impl NativeBlob {
         length: u64,
         output: &mut dyn Write,
     ) -> Result<()> {
-        let end = offset
-            .checked_add(length)
-            .filter(|end| *end <= receipt.logical_bytes)
-            .ok_or(Error::InvalidArgument("invalid native Blob range"))?;
-        let memory = self.inner.store.reserve_memory(READ_BYTES)?;
-        let cursor = self.manifest_from(receipt, offset)?;
+        self.copy_range_with(
+            receipt,
+            offset,
+            length,
+            output,
+            |bytes| self.store().reserve_memory(bytes),
+            || self.manifest_from(receipt, offset),
+        )
+    }
+    pub(crate) fn read_range_at(
+        &self,
+        snapshot: &Snapshot,
+        receipt: &PreparedReceipt,
+        offset: u64,
+        length: u64,
+        output: &mut dyn Write,
+    ) -> Result<()> {
+        self.check_snapshot(snapshot)?;
+        self.copy_range_with(
+            receipt,
+            offset,
+            length,
+            output,
+            // A pinned copy can grow scratch when it first observes a Zstd chunk.
+            |_| snapshot.reserve_memory(copy_scratch_bytes(receipt.logical_bytes)),
+            || self.manifest_borrowed(snapshot, receipt, offset),
+        )
+    }
+    fn copy_range_with<S: Borrow<Snapshot>>(
+        &self,
+        receipt: &PreparedReceipt,
+        offset: u64,
+        length: u64,
+        output: &mut dyn Write,
+        reserve: impl FnOnce(usize) -> Result<MemoryLease>,
+        manifest: impl FnOnce() -> Result<ManifestCursor<S>>,
+    ) -> Result<()> {
+        let end = range_end(receipt, offset, length)?;
+        // NFS overlay blocks use the synchronous range path. Large generic
+        // ranges keep their pre-admitted decoder budget through the copy.
+        let bytes = if receipt.logical_bytes <= filesystem::BLOCK_BYTES as u64 {
+            copy_scratch_bytes(receipt.logical_bytes)
+        } else {
+            READ_BYTES
+        };
+        let memory = reserve(bytes)?;
+        let cursor = manifest()?;
         self.copy_cursor(cursor, offset, end, memory, output)
     }
     fn copy_cursor(
         &self,
-        mut cursor: ManifestCursor,
+        mut cursor: ManifestCursor<impl Borrow<Snapshot>>,
         offset: u64,
         end: u64,
-        _memory: MemoryLease,
+        mut memory: MemoryLease,
         output: &mut dyn Write,
     ) -> Result<()> {
         let receipt = cursor.receipt.clone();
@@ -459,7 +669,7 @@ impl NativeBlob {
             return Ok(());
         }
         let whole = offset == 0 && end == receipt.logical_bytes;
-        let mut hash = whole.then(blake3::Hasher::new);
+        let mut digest = whole.then(|| WholeDigest::new(cursor.expected_chunks));
         let mut position = offset;
         let mut chunks = ChunkReader::default();
         while position < end {
@@ -477,9 +687,16 @@ impl NativeBlob {
             if location.logical_bytes != entry.logical_bytes {
                 return Err(format::corrupt("Manifest and locator lengths differ"));
             }
+            if u64::from(location.logical_bytes) > receipt.logical_bytes {
+                return Err(format::corrupt("native chunk exceeds object length"));
+            }
+            if location.codec == compression::ZSTD && memory.bytes() < READ_BYTES {
+                // Admit the decoder and its output before either can allocate.
+                memory.resize(READ_BYTES)?;
+            }
             let raw = chunks.read(cursor.export.snapshot(), location)?;
-            if let Some(hash) = &mut hash {
-                hash.update(raw);
+            if let Some(digest) = &mut digest {
+                digest.observe(raw, location.hash);
             }
             let to = chunk_end.min(end);
             output.write_all(
@@ -488,13 +705,8 @@ impl NativeBlob {
             )?;
             position = to;
         }
-        if let Some(hash) = hash
-            && (cursor.next_chunk()?.is_some()
-                || *hash.finalize().as_bytes() != receipt.content_hash.0)
-        {
-            return Err(format::corrupt(
-                "native object digest or Manifest terminal mismatch",
-            ));
+        if let Some(digest) = digest {
+            digest.finish(&mut cursor)?;
         }
         Ok(())
     }
@@ -536,6 +748,13 @@ impl NativeBlob {
         Locator::decode(dataset, handle, &bytes)?;
         Ok(bytes.to_vec())
     }
+}
+
+fn check_frame_capacity(sink: &dyn contracts::frames::FrameSink) -> Result<()> {
+    if sink.frame_bytes() == 0 {
+        return Err(Error::InvalidArgument("zero frame capacity"));
+    }
+    Ok(())
 }
 
 impl contracts::frames::VerifiedBlobSource for NativeBlob {

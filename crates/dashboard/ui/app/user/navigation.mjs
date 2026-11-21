@@ -4,7 +4,7 @@ export function navigation(hash, canAdmin) {
   const admin =
     route === 'admin' ||
     route.startsWith('admin/') ||
-    ['overview', 'volumes', 'activity', 'access'].includes(route);
+    ['overview', 'volumes', 'operations', 'activity', 'access'].includes(route);
   if (admin)
     return {
       mode: canAdmin === true ? 'admin' : 'user',
@@ -83,4 +83,19 @@ export function registryPath(repository = '', reference = null, manifests = fals
     (repository ? '/' + encodeURIComponent(repository) : '') +
     (query ? '?' + query : '')
   );
+}
+
+export function pathSegments(path) {
+  const segments = [];
+  let end = path.length;
+  while (end > 0 && segments.length < 5) {
+    const last = end - (path[end - 1] === '/' ? 2 : 1);
+    const slash = last < 0 ? -1 : path.lastIndexOf('/', last);
+    segments.unshift({
+      path: path.slice(0, end),
+      label: path.slice(slash + 1, end).replace(/\/$/, '') || '/',
+    });
+    end = slash + 1;
+  }
+  return segments;
 }

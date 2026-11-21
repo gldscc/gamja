@@ -62,6 +62,7 @@ impl Registry for Catalog {
         let permitted = selected && repo == Some("team/app");
         Grants {
             any_access: selected,
+            any_pull: selected,
             any_push: selected,
             catalog: selected,
             pull: permitted,

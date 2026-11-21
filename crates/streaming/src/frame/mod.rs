@@ -57,6 +57,11 @@ impl FrameWriter {
             pool: self.pool.clone(),
         })
     }
+
+    /// Bytes not yet accounted for by this writer, irrespective of peer delivery.
+    pub fn remaining_bytes(&self) -> u64 {
+        self.remaining
+    }
     /// Keep the final payload behind terminal validation (including errors/panics after all pushes).
     pub fn finish(mut self, result: io::Result<()>) {
         let result = result.and_then(|()| {
@@ -107,6 +112,28 @@ impl FrameWriter {
             })
         }
     }
+    fn check_payload_length(&self, length: usize) -> Result<()> {
+        if length == 0 || length > self.pool.size() || length as u64 > self.remaining {
+            return Err(Error::InvalidArgument("invalid copied frame length"));
+        }
+        Ok(())
+    }
+    fn payload_buffer(&mut self) -> Result<Buffer> {
+        if self.copy_pool.is_none() {
+            let config = crate::Config {
+                buffer_bytes: self.pool.size(),
+                buffer_count: self.pool.count(),
+            };
+            let charge = config.buffer_count * (config.buffer_bytes + 256) + 4096;
+            let reservation = self
+                .reserve
+                .as_ref()
+                .map(|reserve| reserve(charge))
+                .transpose()?;
+            self.copy_pool = Some(Pool::new(config, reservation)?);
+        }
+        Ok(self.copy_pool.as_ref().unwrap().acquire()?)
+    }
 }
 impl FrameSink for FrameWriter {
     fn frame_bytes(&self) -> usize {
@@ -126,25 +153,24 @@ impl FrameSink for FrameWriter {
     }
     fn push_copy(&mut self, credit: FrameCredit, bytes: &[u8]) -> Result<()> {
         let credit = self.credit(credit)?;
-        if bytes.is_empty() || bytes.len() > self.pool.size() || bytes.len() as u64 > self.remaining
-        {
-            return Err(Error::InvalidArgument("invalid copied frame length"));
-        }
-        if self.copy_pool.is_none() {
-            let config = crate::Config {
-                buffer_bytes: self.pool.size(),
-                buffer_count: self.pool.count(),
-            };
-            let charge = config.buffer_count * (config.buffer_bytes + 256) + 4096;
-            let reservation = self
-                .reserve
-                .as_ref()
-                .map(|reserve| reserve(charge))
-                .transpose()?;
-            self.copy_pool = Some(Pool::new(config, reservation)?);
-        }
-        let copied = self.copy_pool.as_ref().unwrap().acquire()?.copy(bytes);
+        self.check_payload_length(bytes.len())?;
+        let copied = self.payload_buffer()?.copy(bytes);
         self.send(credit, copied)
+    }
+    fn try_fill_frame(
+        &mut self,
+        length: usize,
+        fill: &mut dyn FnMut(&mut [u8]) -> Result<()>,
+    ) -> Option<Result<()>> {
+        if length > self.pool.size() {
+            return None;
+        }
+        Some((|| {
+            self.check_payload_length(length)?;
+            let credit = self.pool.acquire()?;
+            let bytes = self.payload_buffer()?.fill(length, fill)?;
+            self.send(credit, bytes)
+        })())
     }
 }
 

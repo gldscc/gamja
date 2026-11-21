@@ -8,8 +8,21 @@ impl Store {
             .geometry(|group| group.join_image(path, capacity))
     }
     pub fn join_online_blank_device(&self, path: impl AsRef<Path>) -> Result<u32> {
+        if self
+            .inner
+            .group
+            .lock()
+            .map_err(|_| Error::Corruption("device group lock poisoned".into()))?
+            .member_at(path.as_ref())?
+            .is_some()
+        {
+            return self
+                .begin_write_wait(Duration::from_secs(2))?
+                .geometry(|group| group.join_blank_device(path));
+        }
+        let device = crate::device::Group::verify_blank_device(path.as_ref())?;
         self.begin_write_wait(Duration::from_secs(2))?
-            .geometry(|group| group.join_blank_device(path))
+            .geometry(|group| group.join_verified_device(device))
     }
     pub fn grow_online_device(&self, id: u32) -> Result<u64> {
         self.begin_write_wait(Duration::from_secs(2))?
@@ -36,6 +49,7 @@ impl Transaction<'_> {
         }
         if result.is_ok() {
             self.closed = true;
+            return self.inner.finish_online_commit(&self.group, result);
         }
         result
     }

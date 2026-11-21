@@ -6,6 +6,8 @@ pub(super) struct Active {
     shares: BTreeMap<String, Arc<Container>>,
     pub datasets: BTreeMap<u64, Dataset>,
     slots: BTreeMap<u32, Arc<Container>>,
+    // A present entry with no service is fenced until the durable route is reopened.
+    pub object_ranges: BTreeMap<DatasetId, Option<Arc<node::RangeObjects>>>,
 }
 #[derive(Default)]
 pub(super) struct Dataset {

@@ -28,6 +28,12 @@ All clones of one NativeBlob share four-operation admission and 64 operation str
 
 `encode_small(dataset, bytes)` accepts at most 1 MiB and performs CDC, codec work and dedup verification before the writer is acquired. Its opaque `EncodedBlob` owns immutable encoded chunks and a Store memory lease. After codec/chunking workspace is freed, that lease is resized to actual retained payload/descriptors, so multiple 64 KiB filesystem patches do not each retain a full codec reservation.
 
+The encoder reserves Zstd workspace immediately before a compression candidate
+uses it. A buffered PUT can defer compression to storage preparation if the
+reservation fails during intake. Candidate content and hash verification
+still run before approval. RAW frames and existing verified chunks can complete
+without a codec reservation.
+
 `prepare_encoded_in(&mut Transaction, &EncodedBlob)` creates a complete COMMITTED stage in the caller's **uncommitted** root. It does not start or commit a nested transaction. The receipt becomes externally valid only when the caller publishes its namespace/inode/extents and commits that same transaction. Rollback removes data and metadata together from the authoritative root.
 
 Prefer `prepare_many_encoded_in(tx, &[&EncodedBlob])` when publishing multiple blocks: up to 32 blobs, 2 MiB total logical bytes and 128 chunks. It appends all batch payload before any index COW pages, preventing per-compressed-chunk page padding. The transaction's configured operation/byte/appended-page limits still apply and may reject a large pathological batch. Cross-pool IDs are rejected before mutation. A dedup change since encoding returns Conflict before payload append; re-encode outside the writer and retry the complete atomic operation.
@@ -36,11 +42,11 @@ Internal operation IDs use the reserved high-bit counter and check existing stag
 
 ## Read path and memory
 
-A range seek uses reverse B+Tree lookup of the logical start, then streams Manifest blocks and resolves only overlapping handles. It does not load or scan the whole object. Each affected chunk's bounds, codec, decoded length and digest are checked. Full-object reads additionally verify the final stream hash and Manifest terminal chunk count. Corruption in an unrelated chunk does not force a small range to decode that chunk.
+A range seek uses reverse B+Tree lookup of the logical start, then streams Manifest blocks and resolves only overlapping handles. Each affected chunk's bounds, codec, decoded length and digest are checked. Full-object reads additionally verify the final stream hash and Manifest terminal chunk count. Corruption in an unrelated chunk does not force a small range to decode that chunk.
 
 There is no all-hash map, all-handle map, all-Manifest vector, global Bloom filter or segment bitmap in this module. A streaming batch has at most 16 entries; atomic plans have at most 128 chunk entries; Manifest blocks have at most 16 entries; stage result pages have at most 128 records. Node/cache/state size does not increase with total stored chunk count.
 
-Each stream reserves 2 MiB for its chunk/batch/verification buffers. An additional conservative 4 MiB lease is acquired only when the first new chunk actually requires a Zstd context, and stays attached to that context until it is dropped. Slow empty inputs and fully deduplicated uploads do not reserve or construct an unused compression context. Read/decode work reserves 2 MiB. Metadata/tree/cache/result ownership is separately charged by Store. EncodedBlob and StagePage keep their leases attached to private owned buffers; StagePage exposes data only through immutable Deref. Inspection counters track requested memory, not all allocator/OS/native-library memory. The Rust Zstd backend is the same bounded single-pass codec as the reference service. Idle 30 MB RSS and high-load p99 remain whole-process measurement goals, not conclusions from these counters.
+Each write stream reserves 2 MiB for its chunk/batch/verification buffers. An additional 4 MiB lease covers the Zstd context and is acquired when a compression candidate uses it. A buffered PUT with deferred candidates releases the context before waiting for a storage slot and reacquires it only if verification leaves fresh payload to encode. Framed reads reserve 2 MiB through the final frame loan. A pinned NFS copy or a filesystem block read reserves at most two RAW input buffer capacities and allocation overhead, then grows the lease to 2 MiB before decoding its first compressed chunk. Metadata, tree, cache and result ownership are charged separately by the Store. EncodedBlob and StagePage own the leases for their buffers. Inspection counters track requested memory. The process RSS includes allocator, OS and library memory outside those counters.
 
 ## Cleanup and GC hooks
 

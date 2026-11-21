@@ -1,11 +1,15 @@
 pub(crate) mod auth;
 mod blob;
+mod block;
 mod limits;
 mod metadata;
+mod objects;
+mod response_chunk;
+mod work;
 
 use crate::wire;
 use bytes::Bytes;
-use contracts::{BlobPort, NamespacePort};
+use contracts::{BlobPort, NamespacePort, ObjectService};
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use hyper::{Method, Request, Response, body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -14,11 +18,15 @@ use std::{
     convert::Infallible,
     io,
     net::{Ipv4Addr, SocketAddr, TcpListener},
-    sync::Arc,
+    num::NonZeroU64,
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
-use tokio::sync::{Semaphore, oneshot};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::{Notify, Semaphore, oneshot},
+};
 
 pub struct ServerConfig {
     pub bind: SocketAddr,
@@ -27,7 +35,18 @@ pub struct ServerConfig {
     pub max_workers: usize,
     pub max_stream_bytes: u64,
     pub request_timeout: Duration,
+    pub node_credits: Option<Arc<contracts::admission::Credits>>,
+    pub share_ready_execution: bool,
+    pub memory_reserve: Option<Arc<MemoryReserve>>,
+    /// Durable ownership proof exposed by the Objects listener's authenticated probe.
+    pub object_activation_digest: Option<[u8; 32]>,
+    pub block_admin: Option<BlockAdminPeer>,
 }
+pub struct BlockAdminPeer {
+    pub identity: [u8; 16],
+    pub owner: Arc<dyn contracts::block::BlockAdmin>,
+}
+pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send + Sync>> + Send + Sync;
 impl ServerConfig {
     pub fn loopback(port: u16, token: impl Into<String>) -> Self {
         Self {
@@ -37,6 +56,11 @@ impl ServerConfig {
             max_workers: 4,
             max_stream_bytes: 64 * 1024 * 1024 * 1024,
             request_timeout: Duration::from_secs(30),
+            node_credits: None,
+            share_ready_execution: false,
+            memory_reserve: None,
+            object_activation_digest: None,
+            block_admin: None,
         }
     }
     fn validate(&self) -> Result<()> {
@@ -60,14 +84,20 @@ impl ServerConfig {
 enum Backend {
     Metadata(Arc<dyn NamespacePort + Send + Sync>),
     Blob(Arc<dyn BlobPort + Send + Sync>),
+    Objects(Arc<dyn ObjectService>, NonZeroU64),
+    Block(Arc<dyn contracts::block::BlockOwner>, Option<[u8; 16]>),
 }
 struct ServerState {
     config: ServerConfig,
     authorization: auth::Authorization,
     workers: Arc<Semaphore>,
     backend: Backend,
+    block_checkpoint: Option<Arc<Notify>>,
+    block_ready: Option<Arc<block::ReadyLane>>,
+    block_intake: Option<Arc<Semaphore>>,
 }
-type ResponseBody = UnsyncBoxBody<Bytes, Infallible>;
+use response_chunk::ResponseChunk;
+type ResponseBody = UnsyncBoxBody<ResponseChunk, Infallible>;
 
 pub struct ServerHandle {
     address: SocketAddr,
@@ -110,17 +140,89 @@ pub fn start_metadata(
     config: ServerConfig,
     service: Arc<dyn NamespacePort + Send + Sync>,
 ) -> Result<ServerHandle> {
-    start(config, Backend::Metadata(service))
+    start(config, Backend::Metadata(service), None)
 }
 pub fn start_blob(
     config: ServerConfig,
     service: Arc<dyn BlobPort + Send + Sync>,
 ) -> Result<ServerHandle> {
-    start(config, Backend::Blob(service))
+    start(config, Backend::Blob(service), None)
 }
 
-fn start(config: ServerConfig, backend: Backend) -> Result<ServerHandle> {
+pub fn start_objects(
+    config: ServerConfig,
+    service: Arc<dyn ObjectService>,
+    epoch: u64,
+) -> Result<ServerHandle> {
+    if !config.bind.ip().is_loopback() {
+        return Err(Error::InvalidArgument(
+            "non-loopback owner RPC requires TLS",
+        ));
+    }
+    start(
+        config,
+        Backend::Objects(service, wire::object_owner_epoch(epoch)?),
+        None,
+    )
+}
+
+pub fn start_objects_tls(
+    config: ServerConfig,
+    service: Arc<dyn ObjectService>,
+    epoch: u64,
+    certificate_pem: &[u8],
+    key_pem: &[u8],
+    client_ca_pem: &[u8],
+) -> Result<ServerHandle> {
+    let epoch = wire::object_owner_epoch(epoch)?;
+    let tls = crate::tls::server(certificate_pem, key_pem, client_ca_pem)?;
+    start(config, Backend::Objects(service, epoch), Some(tls))
+}
+
+pub fn start_block(
+    config: ServerConfig,
+    service: Arc<dyn contracts::block::BlockOwner>,
+    writer: [u8; 16],
+) -> Result<ServerHandle> {
+    if !config.bind.ip().is_loopback() || writer == [0; 16] {
+        return Err(Error::InvalidArgument(
+            "plain block RPC needs a loopback and a configured writer",
+        ));
+    }
+    start(config, Backend::Block(service, Some(writer)), None)
+}
+
+pub fn start_block_tls(
+    config: ServerConfig,
+    service: Arc<dyn contracts::block::BlockOwner>,
+    certificate_pem: &[u8],
+    key_pem: &[u8],
+    client_ca_pem: &[u8],
+) -> Result<ServerHandle> {
+    let tls = crate::tls::server(certificate_pem, key_pem, client_ca_pem)?;
+    start(config, Backend::Block(service, None), Some(tls))
+}
+
+fn start(
+    config: ServerConfig,
+    backend: Backend,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> Result<ServerHandle> {
     config.validate()?;
+    if let Some(admin) = &config.block_admin
+        && (admin.identity == [0; 16] || tls.is_none() || !matches!(backend, Backend::Block(..)))
+    {
+        return Err(Error::InvalidArgument(
+            "Block administration requires an explicitly authorized mTLS peer",
+        ));
+    }
+    let accepts_ready_pairs =
+        matches!(&backend, Backend::Block(owner, _) if owner.accepts_ready_sector_pairs());
+    if config.share_ready_execution && (!accepts_ready_pairs || config.node_credits.is_none()) {
+        return Err(Error::InvalidArgument(
+            "shared Block execution requires a ready owner and node credits",
+        ));
+    }
     let authorization = auth::Authorization::new(&config.token)?;
     let listener = TcpListener::bind(config.bind)?;
     listener.set_nonblocking(true)?;
@@ -133,42 +235,140 @@ fn start(config: ServerConfig, backend: Backend) -> Result<ServerHandle> {
         .enable_all()
         .build()?;
     let shutdown_timeout = config.request_timeout;
+    let block_checkpoint =
+        matches!(&backend, Backend::Block(owner, _) if owner.has_background_checkpoint())
+            .then(|| Arc::new(Notify::new()));
+    let block_ready = accepts_ready_pairs.then(|| Arc::new(block::ReadyLane::default()));
+    let block_intake = if config.share_ready_execution {
+        let launches = config
+            .node_credits
+            .as_ref()
+            .unwrap()
+            .class_launch_capacity(model::io::Class::Block)
+            .min(config.max_workers);
+        Some(Arc::new(Semaphore::new(launches)))
+    } else {
+        None
+    };
     let state = Arc::new(ServerState {
         workers: Arc::new(Semaphore::new(config.max_workers)),
         config,
         authorization,
         backend,
+        block_checkpoint,
+        block_ready,
+        block_intake,
     });
     let (stop, mut stopped) = oneshot::channel();
-    let thread=thread::Builder::new().name("gamja-rpc-owner".into()).spawn(move||{
-        let result=runtime.block_on(async move {
-            let listener=tokio::net::TcpListener::from_std(listener)?;let connections=Arc::new(Semaphore::new(state.config.max_connections));let mut tasks=tokio::task::JoinSet::new();
-            loop {
+    let thread = thread::Builder::new()
+        .name("gamja-rpc-owner".into())
+        .spawn(move || {
+            let result = runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener)?;
+            let connections = Arc::new(Semaphore::new(state.config.max_connections));
+            let mut tasks = tokio::task::JoinSet::new();
+            let mut checkpoint = None;
+            let result = loop {
                 tokio::select! {
-                    _=&mut stopped=>break,
-                    accepted=listener.accept()=>{
+                    _ = &mut stopped => break Ok(()),
+                    _ = async { state.block_checkpoint.as_ref().unwrap().notified().await },
+                        if state.block_checkpoint.is_some() && checkpoint.is_none() => {
+                            checkpoint = block::start_checkpoint(&state);
+                        }
+                    done = async { checkpoint.as_mut().unwrap().await }, if checkpoint.is_some() => {
+                        checkpoint = None;
+                        if let Err(error) = block::checkpoint_result(done) {
+                            break Err(error);
+                        }
+                    }
+                    accepted = listener.accept() => {
                         while tasks.try_join_next().is_some() {}
-                        let(stream,_)=accepted?;let permit=match connections.clone().try_acquire_owned(){Ok(p)=>p,Err(_)=>{drop(stream);continue}};
-                        if stream.set_nodelay(true).is_err(){continue}let state=state.clone();
+                        let (stream, _) = match accepted {
+                            Ok(stream) => stream,
+                            Err(error) => break Err(error.into()),
+                        };
+                        let Ok(permit) = connections.clone().try_acquire_owned() else { continue; };
+                        if stream.set_nodelay(true).is_err() { continue; }
+                        let state = state.clone();
+                        let tls = tls.clone();
                         tasks.spawn(async move {
-                            let _permit=permit;let timeout=state.config.request_timeout;let service=service_fn(move|request|{let state=state.clone();async move {Ok::<_,Infallible>(handle(request,state).await)}});
-                            let mut builder=http1::Builder::new();builder.keep_alive(false).max_headers(limits::HEADER_COUNT).max_buf_size(limits::HEADER_BYTES)
-                                .timer(TokioTimer::new()).header_read_timeout(timeout);
-                            let _=tokio::time::timeout(timeout,builder.serve_connection(TokioIo::new(stream),service)).await;
+                            let _permit = permit;
+                            if let Some(tls) = tls {
+                                let timeout = state.config.request_timeout;
+                                let Ok(Ok(stream)) = tokio::time::timeout(timeout, tls.accept(stream)).await else {
+                                    return;
+                                };
+                                let identity = stream.get_ref().1.peer_certificates()
+                                    .and_then(|chain| chain.first())
+                                    .map(|cert| crate::tls::writer_id(cert.as_ref()));
+                                serve_connection(stream, state, identity).await;
+                            } else {
+                                serve_connection(stream, state, None).await;
+                            }
                         });
                     },
-                    Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
+                    Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
                 }
+            };
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+            if let Some(job) = checkpoint {
+                let completed = block::checkpoint_result(job.await);
+                result.and(completed)
+            } else {
+                result
             }
-            tasks.abort_all();while tasks.join_next().await.is_some(){}Ok(())
         });
-        runtime.shutdown_timeout(shutdown_timeout);result
-    })?;
+            runtime.shutdown_timeout(shutdown_timeout);
+            result
+        })?;
     Ok(ServerHandle {
         address,
         stop: Some(stop),
         thread: Some(thread),
     })
+}
+
+#[derive(Clone, Copy)]
+struct PeerIdentity([u8; 16]);
+
+async fn serve_connection(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    state: Arc<ServerState>,
+    identity: Option<[u8; 16]>,
+) {
+    let timeout = state.config.request_timeout;
+    let keep_alive = matches!(&state.backend, Backend::Objects(..) | Backend::Block(..));
+    let deadline = Mutex::new(tokio::time::Instant::now() + timeout);
+    let service = service_fn(|mut request: Request<Incoming>| {
+        *deadline.lock().unwrap() = tokio::time::Instant::now() + timeout;
+        if let Some(identity) = identity {
+            request.extensions_mut().insert(PeerIdentity(identity));
+        }
+        let state = state.clone();
+        async move { Ok::<_, Infallible>(handle(request, state).await) }
+    });
+    let mut builder = http1::Builder::new();
+    builder
+        .keep_alive(keep_alive)
+        .max_headers(limits::HEADER_COUNT)
+        .max_buf_size(limits::HEADER_BYTES)
+        .timer(TokioTimer::new())
+        .header_read_timeout(timeout);
+    let connection = builder.serve_connection(TokioIo::new(stream), service);
+    tokio::pin!(connection);
+    loop {
+        // Hyper may stop polling the body when a peer stops reading. Bound the
+        // connection wait by the current request, with idle reads bounded as well.
+        let expires = *deadline.lock().unwrap();
+        if tokio::time::timeout_at(expires, &mut connection)
+            .await
+            .is_ok()
+            || *deadline.lock().unwrap() <= expires
+        {
+            return;
+        }
+    }
 }
 
 async fn handle(request: Request<Incoming>, state: Arc<ServerState>) -> Response<ResponseBody> {
@@ -199,37 +399,21 @@ async fn handle(request: Request<Incoming>, state: Arc<ServerState>) -> Response
     {
         return reply_error(Error::InvalidArgument("invalid RPC content type"));
     }
+    if let (
+        Backend::Objects(_, epoch),
+        "/v1/objects" | "/v1/objects/read" | "/v1/objects/write" | wire::OBJECT_ACTIVATION_PATH,
+    ) = (&state.backend, request.uri().path())
+        && let Err(error) = objects::check_epoch(request.headers(), *epoch)
+    {
+        return reply_error(error);
+    }
     match (&state.backend, request.uri().path()) {
         (Backend::Metadata(service), "/v1/metadata") => {
             let service = service.clone();
-            let permit = match state.workers.clone().try_acquire_owned() {
-                Ok(p) => p,
-                Err(_) => {
-                    return reply_error(Error::ResourceExhausted("RPC workers are busy".into()));
-                }
-            };
-            let bytes = match limits::body(
-                request.into_body(),
-                wire::MAX_MESSAGE,
-                state.config.request_timeout,
-            )
-            .await
-            {
-                Ok(b) => b,
-                Err(e) => return reply_error(e),
-            };
-            let result = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                metadata::dispatch(service.as_ref(), &bytes)
+            work::message(request.into_body(), &state, move |bytes| {
+                metadata::dispatch(service.as_ref(), bytes)
             })
-            .await;
-            match result {
-                Ok(Ok(bytes)) => response(200, bytes),
-                Ok(Err(error)) => reply_error(error),
-                Err(_) => reply_error(Error::Backend(Box::new(io::Error::other(
-                    "RPC worker failed",
-                )))),
-            }
+            .await
         }
         (Backend::Blob(service), "/v1/blob/prepare") => {
             blob::prepare(request, service.clone(), state.clone()).await
@@ -240,11 +424,30 @@ async fn handle(request: Request<Incoming>, state: Arc<ServerState>) -> Response
         (Backend::Blob(service), "/v1/blob/apply") => {
             blob::apply(request, service.clone(), state.clone()).await
         }
+        (Backend::Objects(service, _), "/v1/objects") => {
+            objects::call(request, service.clone(), state.clone()).await
+        }
+        (Backend::Objects(service, _), "/v1/objects/read") => {
+            objects::read(request, service.clone(), state.clone()).await
+        }
+        (Backend::Objects(service, _), "/v1/objects/write") => {
+            objects::write(request, service.clone(), state.clone()).await
+        }
+        (Backend::Objects(..), wire::OBJECT_ACTIVATION_PATH) => {
+            objects::activation(request.body(), state.config.object_activation_digest)
+        }
+        (Backend::Block(owner, local), "/v1/block") => {
+            block::call(request, owner.clone(), *local, &state).await
+        }
+        (Backend::Block(owner, local), "/v1/block/read") => {
+            block::read(request, owner.clone(), *local, &state).await
+        }
+        (Backend::Block(..), "/v1/block/admin") => block::admin(request, &state).await,
         _ => reply_error(Error::InvalidArgument("unknown RPC service path")),
     }
 }
-fn response(status: u16, bytes: Vec<u8>) -> Response<ResponseBody> {
-    let mut response = Response::new(Full::new(Bytes::from(bytes)).boxed_unsync());
+fn response(status: u16, bytes: impl Into<Bytes>) -> Response<ResponseBody> {
+    let mut response = Response::new(Full::new(ResponseChunk::from(bytes.into())).boxed_unsync());
     *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
     response.headers_mut().insert(
         hyper::header::CONTENT_TYPE,

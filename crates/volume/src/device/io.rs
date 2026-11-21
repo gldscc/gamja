@@ -1,4 +1,5 @@
 //! Safe positional buffered I/O. Raw Linux geometry uses rustix's checked ioctl wrappers.
+use super::IoFile;
 use crate::{Error, PAGE_BYTES, Result, format};
 #[cfg(target_os = "linux")]
 use std::io::{Seek, SeekFrom};
@@ -24,7 +25,7 @@ pub(super) fn write_syscalls() -> usize {
 }
 
 pub(super) struct Physical {
-    pub file: Arc<File>,
+    pub file: Arc<IoFile>,
     pub path: PathBuf,
     pub capacity: u64,
     pub logical_sector: u32,
@@ -33,6 +34,36 @@ pub(super) struct Physical {
 }
 
 impl Physical {
+    pub(super) fn require_blank(&self) -> Result<()> {
+        self.require_blank_except(None)
+    }
+
+    pub(super) fn require_blank_except(&self, known_page: Option<u64>) -> Result<()> {
+        let mut bytes = [0; 64 * 1024];
+        let mut offset = 0;
+        while offset < self.capacity {
+            if known_page == Some(offset) {
+                offset += PAGE_BYTES as u64;
+                continue;
+            }
+            let end = known_page
+                .filter(|page| *page > offset)
+                .unwrap_or(self.capacity);
+            let size = (end - offset).min(bytes.len() as u64) as usize;
+            let part = &mut bytes[..size];
+            read(&self.file, offset, part)?;
+            if part.iter().any(|byte| *byte != 0) {
+                return Err(Error::Conflict("device is not entirely blank".into()));
+            }
+            offset += size as u64;
+        }
+        if self.observed_capacity()? != self.capacity {
+            return Err(Error::Conflict(
+                "device capacity changed during blank check".into(),
+            ));
+        }
+        Ok(())
+    }
     pub(super) fn observed_capacity(&self) -> Result<u64> {
         Ok(geometry(&self.file)?.1)
     }
@@ -50,7 +81,7 @@ impl Physical {
         lock(&file)?;
         file.set_len(capacity)?;
         Ok(Self {
-            file: Arc::new(file),
+            file: Arc::new(IoFile::new(file)),
             path: path.to_owned(),
             capacity,
             logical_sector: PAGE_BYTES as u32,
@@ -59,15 +90,35 @@ impl Physical {
         })
     }
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_access(path, true)
+    }
+
+    pub(super) fn open_image_for_inspection(path: &Path) -> Result<Self> {
+        Self::open_with_access(path, false)
+    }
+
+    fn open_with_access(path: &Path, writable: bool) -> Result<Self> {
         let metadata = fs::metadata(path)?;
+        if !metadata.is_file() && !is_block(&metadata) {
+            return Err(Error::InvalidArgument(
+                "only regular images and Linux block devices are supported",
+            ));
+        }
+        if !writable && !metadata.is_file() {
+            return Err(Error::InvalidArgument(
+                "image inspection requires a regular file",
+            ));
+        }
         let mut options = OpenOptions::new();
-        options.read(true).write(true);
+        options.read(true).write(writable);
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+            let mut flags = rustix::fs::OFlags::NONBLOCK;
             if metadata.file_type().is_block_device() {
-                options.custom_flags(rustix::fs::OFlags::EXCL.bits() as i32);
+                flags |= rustix::fs::OFlags::EXCL;
             }
+            options.custom_flags(flags.bits() as i32);
         }
         let file = options.open(path)?;
         lock(&file)?;
@@ -78,7 +129,7 @@ impl Physical {
             ));
         }
         Ok(Self {
-            file: Arc::new(file),
+            file: Arc::new(IoFile::new(file)),
             path: path.to_owned(),
             capacity,
             logical_sector,
@@ -116,6 +167,18 @@ impl Physical {
         {
             Ok(fs::canonicalize(&self.path)? == fs::canonicalize(path)?)
         }
+    }
+}
+fn is_block(metadata: &fs::Metadata) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        metadata.file_type().is_block_device()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = metadata;
+        false
     }
 }
 fn lock(file: &File) -> Result<()> {
@@ -166,10 +229,9 @@ fn geometry(file: &File) -> Result<(bool, u64, u32, u32)> {
         "only regular images and Linux block devices are supported",
     ))
 }
-pub(super) fn read(file: &File, mut offset: u64, mut output: &mut [u8]) -> Result<()> {
+pub(super) fn read(file: &IoFile, mut offset: u64, mut output: &mut [u8]) -> Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::FileExt;
         while !output.is_empty() {
             #[cfg(test)]
             READ_SYSCALLS.with(|calls| calls.set(calls.get() + 1));
@@ -195,10 +257,9 @@ pub(super) fn read(file: &File, mut offset: u64, mut output: &mut [u8]) -> Resul
         ))
     }
 }
-pub(super) fn write(file: &File, mut offset: u64, mut input: &[u8]) -> Result<()> {
+pub(super) fn write(file: &IoFile, mut offset: u64, mut input: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::FileExt;
         while !input.is_empty() {
             #[cfg(test)]
             WRITE_SYSCALLS.with(|calls| calls.set(calls.get() + 1));
@@ -229,11 +290,11 @@ pub(super) fn write(file: &File, mut offset: u64, mut input: &[u8]) -> Result<()
     }
 }
 pub(super) fn parent_sync(path: &Path) -> Result<()> {
-    File::open(
+    IoFile::new(File::open(
         path.parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new(".")),
-    )?
+    )?)
     .sync_all()?;
     Ok(())
 }

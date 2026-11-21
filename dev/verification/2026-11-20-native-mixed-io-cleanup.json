@@ -1,0 +1,33 @@
+{
+  "preexisting_server_profile": "gamja",
+  "server_profile_initial_state": "Stopped",
+  "disposable_client_profile": "gamja-mixed-load-20261120",
+  "benchmark": {
+    "label": "task=gamja-mixed-20261120-wait",
+    "failures": [],
+    "task_containers_remaining": 0,
+    "task_volumes_remaining": 0
+  },
+  "task_containers_remaining": 0,
+  "task_volumes_remaining": 0,
+  "task_image_tags_remaining": [],
+  "builder_cache_preexisting_count": 255,
+  "builder_cache_preexisting_missing_count": 0,
+  "builder_cache_task_entries_removed": 35,
+  "builder_cache_task_entries_remaining": 0,
+  "server_guest_fixture_paths_remaining": [],
+  "client_profile_removed": true,
+  "archives_sha256": {
+    "2026-11-20-native-mixed-io.json": "d84de46d65ecd24c516636a8dd53a59ab9659925ab207fe45a70b724d510db8e",
+    "2026-11-20-native-mixed-io-raw.tar.gz": "0dedfb254e8aa1209359105a9d937c51fd1f0faa0191bac5a56bdaa9e6ae2b85"
+  },
+  "host_fixture_removed": true,
+  "final_profiles": {
+    "channel-events": "Running",
+    "gamja": "Stopped",
+    "owlet": "Stopped"
+  },
+  "builder_cache_non_task_entries_current": 255,
+  "builder_cache_non_task_entries_missing_in_followup": 0,
+  "builder_cache_task_entries_remaining_types": []
+}

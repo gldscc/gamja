@@ -8,7 +8,7 @@
 
 추가10배 처리량에 대한 [연구 설계](design/throughput-10x.md)는 직전 처리량 검증의 after 측정값을 기준으로 삼는다. v2 준비·게시 경계와 verified-frame은 아래와 같이 구현했다. NFS overlap pipeline과 v3 journal/delta/checkpoint는 제안 단계이며, 복구·예산·장기성능 gate 이전에는 현재 저장 형식을 대체하지 않는다.
 
-반복 작업 제거의 다음 방향은 [불변 Manifest 공유](design/shared-manifest.md)다. G1은 operation과 body 수명을 분리하고 기존 정확한 GC·검증을 유지한 공유 및 명시적 v1 이미지 복사·변환을 구현했다. 로컬 통합·원본 제거·GC·강제 종료 복구는 통과했지만, [실제 비교](../deploy/verification/2026-11-17-shared-manifest.md)에서 전체 처리량 개선과 C32 p99 회귀 해결은 입증하지 못해 성능 채택을 보류한다. 실제 읽기의 유효한 proof로 중복 순회를 제거하는 G2, locator 산술 주소와 증분 GC는 아직 미구현이다. [직전 Registry 실험](../deploy/verification/2026-11-17-registry-put.md)의 조회 축소 후보는 전부 복원했으며, 그 수치를 새 공유 구현의 결과로 해석하지 않는다.
+반복 작업 제거의 다음 방향은 [불변 Manifest 공유](design/shared-manifest.md)다. G1은 operation과 body 수명을 분리하고 기존 정확한 GC·검증을 유지한 공유 및 명시적 v1 이미지 복사·변환을 구현했다. 로컬 통합·원본 제거·GC·강제 종료 복구는 통과했지만, [실제 비교](../dev/verification/2026-11-17-shared-manifest.md)에서 전체 처리량 개선과 C32 p99 회귀 해결은 입증하지 못해 성능 채택을 보류한다. 실제 읽기의 유효한 proof로 중복 순회를 제거하는 G2, locator 산술 주소와 증분 GC는 아직 미구현이다. [직전 Registry 실험](../dev/verification/2026-11-17-registry-put.md)의 조회 축소 후보는 전부 복원했으며, 그 수치를 새 공유 구현의 결과로 해석하지 않는다.
 
 ## 배치와 소유권
 
@@ -16,7 +16,7 @@
 
 멀티노드 `distributed` 배치는 [별도 아키텍처](design/multinode-architecture.md)와 [코드베이스 설계](design/multinode-codebase.md)로 구체화했다. OSD 역할의 node가 로컬 Pool을 소유하고, gateway는 coarse authority 요청으로 직접 primary에 접근한다. 첫 단계는 dataset/export/registry realm의 정합성 상태와 데이터를 함께 배치한다. quorum·read fence·replication log·membership/GC를 구현하기 전에는 에이전트 설치만으로 멀티노드가 된다고 표시하지 않는다. 이 설계로 현재 실행/저장 형식을 자동 변경하지 않는다.
 
-[M1 owner executor](design/m1-local-owner.md)는 로컬 직접 호출로 구현했다. 최신 metadata와 본문의 소유권을 한 ReadReply로 연결하고 native 읽기는 같은 Snapshot을 소비한다. 파일 읽기는 기존 버전 검사를 유지한다. read permit·Snapshot·frame lease의 수명을 분리해 취소·오류·drain에서 추가 view나 조기 재사용이 생기지 않게 한다. 새 RPC·worker·cache·저장 형식은 추가하지 않았다. [실제 부하 검증](../deploy/verification/2026-11-17-m1.md)은 기능·복구 통과와 일부 p99 회귀를 함께 기록한다. cluster 권한/복제를 구현한 것으로 간주하지 않는다.
+[M1 owner executor](design/m1-local-owner.md)는 로컬 직접 호출로 구현했다. 최신 metadata와 본문의 소유권을 한 ReadReply로 연결하고 native 읽기는 같은 Snapshot을 소비한다. 파일 읽기는 기존 버전 검사를 유지한다. read permit·Snapshot·frame lease의 수명을 분리해 취소·오류·drain에서 추가 view나 조기 재사용이 생기지 않게 한다. 새 RPC·worker·cache·저장 형식은 추가하지 않았다. [실제 부하 검증](../dev/verification/2026-11-17-m1.md)은 기능·복구 통과와 일부 p99 회귀를 함께 기록한다. cluster 권한/복제를 구현한 것으로 간주하지 않는다.
 
 [내부 아키텍처 재검토](design/internal-architecture-review.md)는 현재 owner가 로컬 호환 facade인 점과 업무·자원 소유권의 남은 경계를 다룬다. 정상 라우팅의 목록 복제, StateStore 반환값의 예산 수명, capability 전체의 owner 검증, protocol service의 실행 위치를 먼저 정리한다. 원격화와 블록 기능은 이 계약을 바탕으로 진행하며, 정적 설계만으로 기존 p99 회귀를 해결했다고 간주하지 않는다.
 
@@ -65,7 +65,7 @@ native S3와 registry는 할당 **전**에 같은 Store의 기본 32 MiB 요청 
 
 native 범위 읽기는 청크마다 encoded Vec를 새로 만들지 않고 요청 안의 입력 버퍼를 재사용한다. RAW decoding은 기존 Vec를 넘기거나 입력 slice를 빌리며 decoded 사본을 만들지 않는다. Zstd 청크가 처음 나올 때만 context와 출력 버퍼를 만들고 같은 범위 요청에서 재사용한다. 입력·decoded payload 버퍼의 요청 capacity는 각각 기존 256 KiB 청크 상한 안에서 증가하며, RAW-only 범위에는 decoded 버퍼나 Zstd context를 만들지 않는다. 크기·decoded 길이·BLAKE3와 전체 읽기의 최종 해시 검사를 생략하지 않는다.
 
-저장소 출력에서 소유 HTTP payload 버퍼로 옮기는 복사는 남고, 이후 frame은 소유권을 전달한다. 이 제한은 bridge payload와 요청된 예산에 대한 것이다. HTTP/TLS·소켓·Zstd 내부 작업 공간·allocator·스택·OS page cache 전체의 RSS 상한이나 p99 개선 보장은 별도 측정이 필요하다. 기존 [측정 보고서](../deploy/verification/2026-11-14-registry.md)의 RSS 수치를 새 경로의 개선율로 해석하지 않는다.
+저장소 출력에서 소유 HTTP payload 버퍼로 옮기는 복사는 남고, 이후 frame은 소유권을 전달한다. 이 제한은 bridge payload와 요청된 예산에 대한 것이다. HTTP/TLS·소켓·Zstd 내부 작업 공간·allocator·스택·OS page cache 전체의 RSS 상한이나 p99 개선 보장은 별도 측정이 필요하다. 기존 [측정 보고서](../dev/verification/2026-11-14-registry.md)의 RSS 수치를 새 경로의 개선율로 해석하지 않는다.
 
 ## 준비·게시와 검증된 frame의 구현 상태
 
@@ -73,7 +73,7 @@ native full64KiB batch는 memory-only `PreparedBatch`를 만든 뒤, authoritati
 
 S3·Registry의 optional verified-frame 경로는 native immutable chunk와 shared-file whole base를 HTTP `Bytes` owner로 전달한다. 수정·희소 파일 등은 출력 전 bounded-copy 경로를 선택한다. chunk/whole hash·length·terminal 검증을 유지하고 마지막 data frame은 성공한 finish 전까지 보류한다. 64KiB×2 frame credit, native READ2MiB·Snapshot pin·read permit은 마지막 clone까지 유지한다. TLS/kernel copy와 frame owner·credit metadata 할당은 남는다. read view1 설정은 upfront legacy fallback으로 호환한다.
 
-세부 API·동결 소스·전후/상한 계측과 전원 이벤트의 영향은 [검증 보고서](../deploy/verification/2026-11-16-pipeline.md)에 남긴다. 설계의 나머지 항목을 구현된 것으로 간주하지 않는다.
+세부 API·동결 소스·전후/상한 계측과 전원 이벤트의 영향은 [검증 보고서](../dev/verification/2026-11-16-pipeline.md)에 남긴다. 설계의 나머지 항목을 구현된 것으로 간주하지 않는다.
 
 ## 논리 공개와 복구
 

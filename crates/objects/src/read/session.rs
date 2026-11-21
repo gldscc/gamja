@@ -15,6 +15,13 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
 {
     pub(crate) fn read_plan(&self, dataset: DatasetId, key: &str) -> Result<ReadReply> {
         self.check_dataset(dataset)?;
+        crate::path::validate_key(key)?;
+        if let Some(pinned) = self.filesystem.pin_object(key).map_err(map_error)? {
+            return Ok(ReadReply {
+                object: self.describe(key, &pinned.attributes, pinned.hash, pinned.metadata)?,
+                body: pinned.body,
+            });
+        }
         let memory = self
             .filesystem
             .reserve_read_plan(std::mem::size_of::<Body<M, B>>())

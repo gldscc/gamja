@@ -1,0 +1,75 @@
+{
+  "initial_profiles": [
+    [
+      "channel-events",
+      "Running"
+    ],
+    [
+      "gamja",
+      "Stopped"
+    ],
+    [
+      "owlet",
+      "Stopped"
+    ]
+  ],
+  "volume_removed": "gamja-nfs-rpc-data",
+  "images_removed": [
+    "gamja:nfs-rpc-after",
+    "gamja:nfs-rpc-after-trace",
+    "gamja:nfs-rpc-trace",
+    "gamja:nfs-rpc-base"
+  ],
+  "cache_remaining": [],
+  "cache_removed": [
+    "16181gs0qxhd3ky1zehm2cqu9",
+    "2m16ysep3bwfxtps1vom2bi9y",
+    "4sxqi277jerq3x2ep1mfnx9vp",
+    "b2kr7xwabkal6veblm4qh1ddj",
+    "c0eruo3gbwf9xfql0r9o4wpd6",
+    "eof28c3qe34rm7hjd5hvd0hxu",
+    "ijzm2x5vlou72m356zxcpps1x",
+    "j3qxpci1pmeksovdfqex0qdf9",
+    "jqqoxfeqpq1lhk299p4knvp5s",
+    "l03jip8f1vu32yoh5ltlv0po7",
+    "ljsvwro4zjunct1eh1u9ru0cx",
+    "lmin5yw8eaycpk3su1md1fq1l",
+    "n8595v2pi8891sewd427ffgun",
+    "ndvn2gzztu9kw9rvj42t5gv0f",
+    "ngy9ebovobw14tn6kkngltyg8",
+    "nukbclvzp5qqr8gvctrqaz9ku",
+    "oot12oqid71spj1lxnlzqqcyl",
+    "pfqia5tlz21q16byytbr978hf",
+    "pie6q0l2iqpa770md22ts3r1h",
+    "qlv7oz0ero8y3mryy4a10va9t",
+    "sw46yyokjblsnv38zpks6yk65",
+    "tfpk2drmv2ej274p9c4cg4jbe",
+    "uaa6j688dqkbf0747jyplfq6i",
+    "x3ge0qw0lf0pld74wlzhrztsf",
+    "xadviuutd5vani75c5wdxekfs",
+    "y4hqmaamltmik94i8ebo3iaxh",
+    "ykx2wf549zx5524xgn2c7lgfq",
+    "z2sv4syv0afno3tvo2kaeeent"
+  ],
+  "server_trace": "clear",
+  "client_trace": "clear",
+  "baseline_image_preserved": "sha256:40abeb951c69f6a25a5f2f1bd97c19fbaea61dfc7aa1b5ac0a6a635a5dd4ef45",
+  "final_profiles": [
+    [
+      "channel-events",
+      "Running"
+    ],
+    [
+      "gamja",
+      "Stopped"
+    ],
+    [
+      "owlet",
+      "Stopped"
+    ]
+  ],
+  "docker_context": "default",
+  "target_removed": true,
+  "temp_removed": true,
+  "finish_utc": "2026-11-18T13:17:12.917473+00:00"
+}

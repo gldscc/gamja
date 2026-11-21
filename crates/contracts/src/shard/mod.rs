@@ -34,6 +34,20 @@ pub enum Command<'a> {
         condition: ObjectCondition,
         metadata: &'a [u8],
     },
+    PutBytes {
+        dataset: DatasetId,
+        key: &'a str,
+        input: &'a [u8],
+        condition: ObjectCondition,
+        metadata: &'a [u8],
+    },
+    PutVerifiedBuffered {
+        dataset: DatasetId,
+        key: &'a str,
+        input: crate::puts::VerifiedBufferedPut,
+        condition: ObjectCondition,
+        metadata: &'a [u8],
+    },
     Delete {
         dataset: DatasetId,
         key: &'a str,
@@ -103,6 +117,19 @@ pub fn read(
         validate_reply(owner.read(request)?, request)
     } else {
         open_local(objects, request)
+    }
+}
+
+pub fn read_whole(
+    objects: &std::sync::Arc<dyn crate::ObjectService>,
+    request: ReadRequest<'_>,
+) -> Result<ReadReply> {
+    if request.expected_version.is_none()
+        && let Some(reply) = objects.open_whole_read(request.dataset, request.key)
+    {
+        validate_reply(reply?, request)
+    } else {
+        read(objects, request)
     }
 }
 

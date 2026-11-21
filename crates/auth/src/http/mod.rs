@@ -214,6 +214,31 @@ impl Authority {
         if method == http::Method::POST && path == "/auth/dav/credentials" {
             return self.dav_credentials_response(request, &cookie, &csrf).await;
         }
+        if method == http::Method::POST && path == "/console/api/placement/preview" {
+            self.require_admin(&cookie, Some(&csrf)).await?;
+            if self.config.rbac.is_some()
+                && !self.session_access(&cookie, Some(&csrf)).await?.resource(
+                    "system",
+                    "get",
+                    "placement",
+                )
+            {
+                return Err(Error::Unauthorized);
+            }
+            let console = self.config.console.as_ref().ok_or(Error::NotFound)?;
+            let value = console
+                .preview_placement(body(request).await?.to_vec())
+                .await?;
+            let mut response = Response::new(Full::new(Bytes::from(value)));
+            response
+                .headers_mut()
+                .insert("content-type", "application/json".parse().unwrap());
+            response
+                .headers_mut()
+                .insert("cache-control", "no-store".parse().unwrap());
+            console::security(&mut response);
+            return Ok(response);
+        }
         if method == http::Method::POST && path == "/console/api/operations" {
             self.require_admin(&cookie, Some(&csrf)).await?;
             let console = self.config.console.as_ref().ok_or(Error::NotFound)?;

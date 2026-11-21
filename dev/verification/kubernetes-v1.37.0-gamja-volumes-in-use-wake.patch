@@ -1,0 +1,331 @@
+diff --git a/pkg/controller/volume/attachdetach/statusupdater/node_status_updater.go b/pkg/controller/volume/attachdetach/statusupdater/node_status_updater.go
+--- a/pkg/controller/volume/attachdetach/statusupdater/node_status_updater.go
++++ b/pkg/controller/volume/attachdetach/statusupdater/node_status_updater.go
+@@ -20,6 +20,9 @@
+ 
+ import (
+ 	"fmt"
++	"os"
++	"strings"
++
+ 	"k8s.io/api/core/v1"
+ 	"k8s.io/apimachinery/pkg/api/errors"
+ 	"k8s.io/apimachinery/pkg/types"
+@@ -121,11 +124,18 @@
+ func (nsu *nodeStatusUpdater) updateNodeStatus(logger klog.Logger, nodeName types.NodeName, nodeObj *v1.Node, attachedVolumes []v1.AttachedVolume) error {
+ 	node := nodeObj.DeepCopy()
+ 	node.Status.VolumesAttached = attachedVolumes
+-	_, patchBytes, err := nodeutil.PatchNodeStatus(nsu.kubeClient.CoreV1(), nodeName, nodeObj, node)
++	updated, patchBytes, err := nodeutil.PatchNodeStatus(nsu.kubeClient.CoreV1(), nodeName, nodeObj, node)
+ 	if err != nil {
+ 		return err
+ 	}
+ 
++	if os.Getenv("GAMJA_CSI_INUSE_TRACE") == "1" && updated != nil && len(patchBytes) > 0 {
++		for _, disk := range attachedVolumes {
++			if strings.HasPrefix(string(disk.Name), "kubernetes.io/csi/block.gamja.io^") {
++				logger.Info("Gamja volumesAttached patch acknowledged", "version", updated.ResourceVersion, "node", nodeName, "volume", disk.Name)
++			}
++		}
++	}
+ 	logger.V(4).Info("Updating status for node succeeded", "node", klog.KObj(node), "patchBytes", patchBytes, "attachedVolumes", attachedVolumes)
+ 	return nil
+ }
+diff --git a/pkg/kubelet/kubelet.go b/pkg/kubelet/kubelet.go
+--- a/pkg/kubelet/kubelet.go
++++ b/pkg/kubelet/kubelet.go
+@@ -508,6 +508,27 @@
+ 		nodeInformer = kubeInformers.Core().V1().Nodes()
+ 		nodeLister = nodeInformer.Lister()
+ 		nodeHasSynced = newNodeHasSyncedFunc(nodeLister, nodeName)
++		if os.Getenv("GAMJA_CSI_INUSE_TRACE") == "1" {
++			if _, err := nodeInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
++				UpdateFunc: func(old, cur any) {
++					before, ok1 := old.(*v1.Node)
++					current, ok2 := cur.(*v1.Node)
++					if !ok1 || !ok2 {
++						return
++					}
++					for _, disk := range current.Status.VolumesAttached {
++						if strings.HasPrefix(string(disk.Name), "kubernetes.io/csi/block.gamja.io^") {
++							logger.Info("Gamja Node watch", "version", current.ResourceVersion,
++								"volume", disk.Name, "inUse", current.Status.VolumesInUse,
++								"previousVersion", before.ResourceVersion)
++						}
++					}
++				},
++			}); err != nil {
++				return nil, err
++			}
++		}
++
+ 		kubeInformers.Start(wait.NeverStop)
+ 		logger.Info("Attempting to sync node with API server")
+ 	} else {
+@@ -1067,6 +1088,11 @@
+ 		vmPodManager = &allocatedPodManager{baseManager: klet.podManager, allocationManager: klet.allocationManager}
+ 	}
+ 
++	var onDesiredVolume func(v1.UniqueVolumeName)
++	if os.Getenv("GAMJA_CSI_INUSE_WAKE") == "1" && klet.kubeClient != nil {
++		klet.gamjaVolumeStatusWake = make(chan struct{}, 1)
++		onDesiredVolume = klet.notifyGamjaDesiredVolume
++	}
+ 	klet.volumeManager = volumemanager.NewVolumeManager(
+ 		kubeCfg.EnableControllerAttachDetach,
+ 		nodeName,
+@@ -1080,7 +1106,7 @@
+ 		kubeDeps.Recorder,
+ 		volumepathhandler.NewBlockVolumePathHandler(),
+ 		klet.statusManager,
+-		kubeCfg.VolumeStatsAggPeriod.Duration)
++		kubeCfg.VolumeStatsAggPeriod.Duration, onDesiredVolume)
+ 
+ 	boMax, base := newCrashLoopBackOff(kubeCfg)
+ 
+@@ -1463,7 +1489,8 @@
+ 
+ 	// syncNodeStatusMux is a lock on updating the node status, because this path is not thread-safe.
+ 	// This lock is used by Kubelet.syncNodeStatus and Kubelet.fastNodeStatusUpdate functions and shouldn't be used anywhere else.
+-	syncNodeStatusMux sync.Mutex
++	syncNodeStatusMux     sync.Mutex
++	gamjaVolumeStatusWake chan struct{}
+ 
+ 	// updatePodCIDRMux is a lock on updating pod CIDR, because this path is not thread-safe.
+ 	// This lock is used by Kubelet.updatePodCIDR function and shouldn't be used anywhere else.
+@@ -1938,6 +1965,9 @@
+ 
+ 	// Start volume manager
+ 	go kl.volumeManager.Run(ctx, kl.sourcesReady)
++	if kl.gamjaVolumeStatusWake != nil {
++		go kl.runGamjaVolumeStatusReports(ctx)
++	}
+ 
+ 	if kl.kubeClient != nil {
+ 		// Start two go-routines to update the status.
+diff --git a/pkg/kubelet/kubelet_node_status.go b/pkg/kubelet/kubelet_node_status.go
+--- a/pkg/kubelet/kubelet_node_status.go
++++ b/pkg/kubelet/kubelet_node_status.go
+@@ -21,6 +21,7 @@
+ 	"fmt"
+ 	"math/rand"
+ 	"net"
++	"os"
+ 	goruntime "runtime"
+ 	"sort"
+ 	"strings"
+@@ -532,6 +533,14 @@
+ 	}
+ 	updatedNode, err := kl.patchNodeStatus(originalNode, node)
+ 	if err == nil {
++		if os.Getenv("GAMJA_CSI_INUSE_TRACE") == "1" {
++			for _, name := range updatedNode.Status.VolumesInUse {
++				if strings.HasPrefix(string(name), "kubernetes.io/csi/block.gamja.io^") {
++					logger := klog.FromContext(ctx)
++					logger.Info("Gamja volumesInUse patch acknowledged", "version", updatedNode.ResourceVersion, "volume", name)
++				}
++			}
++		}
+ 		kl.markVolumesFromNode(updatedNode)
+ 	}
+ 	return err
+diff --git a/pkg/kubelet/volumemanager/volume_manager.go b/pkg/kubelet/volumemanager/volume_manager.go
+--- a/pkg/kubelet/volumemanager/volume_manager.go
++++ b/pkg/kubelet/volumemanager/volume_manager.go
+@@ -201,7 +201,8 @@
+ 	recorder record.EventRecorder,
+ 	blockVolumePathHandler volumepathhandler.BlockVolumePathHandler,
+ 	volumeHealthStatusUpdater volumehealth.StatusUpdater,
+-	volumeHealthProbeInterval time.Duration) VolumeManager {
++	volumeHealthProbeInterval time.Duration,
++	onDesiredVolume ...func(v1.UniqueVolumeName)) VolumeManager {
+ 
+ 	seLinuxTranslator := util.NewSELinuxLabelTranslator()
+ 	vm := &volumeManager{
+@@ -230,7 +231,7 @@
+ 		vm.actualStateOfWorld,
+ 		csiMigratedPluginManager,
+ 		intreeToCSITranslator,
+-		volumePluginMgr)
++		volumePluginMgr, onDesiredVolume...)
+ 	vm.reconciler = reconciler.NewReconciler(
+ 		kubeClient,
+ 		controllerAttachDetachEnabled,
+diff --git a/pkg/kubelet/volumemanager/populator/desired_state_of_world_populator.go b/pkg/kubelet/volumemanager/populator/desired_state_of_world_populator.go
+--- a/pkg/kubelet/volumemanager/populator/desired_state_of_world_populator.go
++++ b/pkg/kubelet/volumemanager/populator/desired_state_of_world_populator.go
+@@ -102,7 +102,12 @@
+ 	actualStateOfWorld cache.ActualStateOfWorld,
+ 	csiMigratedPluginManager csimigration.PluginManager,
+ 	intreeToCSITranslator csimigration.InTreeToCSITranslator,
+-	volumePluginMgr *volume.VolumePluginMgr) DesiredStateOfWorldPopulator {
++	volumePluginMgr *volume.VolumePluginMgr,
++	onDesiredVolume ...func(v1.UniqueVolumeName)) DesiredStateOfWorldPopulator {
++	var notify func(v1.UniqueVolumeName)
++	if len(onDesiredVolume) != 0 {
++		notify = onDesiredVolume[0]
++	}
+ 	return &desiredStateOfWorldPopulator{
+ 		kubeClient:          kubeClient,
+ 		loopSleepDuration:   loopSleepDuration,
+@@ -117,6 +122,7 @@
+ 		csiMigratedPluginManager: csiMigratedPluginManager,
+ 		intreeToCSITranslator:    intreeToCSITranslator,
+ 		volumePluginMgr:          volumePluginMgr,
++		onDesiredVolume:          notify,
+ 	}
+ }
+ 
+@@ -133,6 +139,7 @@
+ 	csiMigratedPluginManager csimigration.PluginManager
+ 	intreeToCSITranslator    csimigration.InTreeToCSITranslator
+ 	volumePluginMgr          *volume.VolumePluginMgr
++	onDesiredVolume          func(v1.UniqueVolumeName)
+ }
+ 
+ type processedPods struct {
+@@ -316,6 +323,9 @@
+ 		}
+ 
+ 		logger.V(4).Info("Added volume to desired state", "pod", klog.KObj(pod), "volumeName", podVolume.Name, "volumeSpecName", volumeSpec.Name())
++		if dswp.onDesiredVolume != nil {
++			dswp.onDesiredVolume(uniqueVolumeName)
++		}
+ 		dswp.checkVolumeFSResize(logger, pod, podVolume, pvc, volumeSpec, uniqueVolumeName)
+ 	}
+ 
+diff --git a/pkg/kubelet/gamja_volume_status.go b/pkg/kubelet/gamja_volume_status.go
+new file mode 100644
+--- /dev/null
++++ b/pkg/kubelet/gamja_volume_status.go
+@@ -0,0 +1,77 @@
++/*
++Copyright 2016 The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package kubelet
++
++import (
++	"context"
++	"slices"
++	"strings"
++	"time"
++
++	v1 "k8s.io/api/core/v1"
++	"k8s.io/klog/v2"
++)
++
++const gamjaVolumePrefix = "kubernetes.io/csi/block.gamja.io^"
++
++func needsGamjaInUseReport(node *v1.Node, volume v1.UniqueVolumeName) bool {
++	return node != nil && strings.HasPrefix(string(volume), gamjaVolumePrefix) &&
++		!slices.Contains(node.Status.VolumesInUse, volume)
++}
++
++func (kl *Kubelet) notifyGamjaDesiredVolume(volume v1.UniqueVolumeName) {
++	if !strings.HasPrefix(string(volume), gamjaVolumePrefix) {
++		return
++	}
++	node, err := kl.nodeLister.Get(string(kl.nodeName))
++	if err != nil || !needsGamjaInUseReport(node, volume) {
++		return
++	}
++
++	// The populator must never wait for the status writer or the API.
++	select {
++	case kl.gamjaVolumeStatusWake <- struct{}{}:
++	default:
++	}
++}
++
++func (kl *Kubelet) runGamjaVolumeStatusReports(ctx context.Context) {
++	var nextAllowed time.Time
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-kl.gamjaVolumeStatusWake:
++		}
++
++		// Limit bursts when many replacement Pods become desired at once.
++		if delay := time.Until(nextAllowed); delay > 0 {
++			timer := time.NewTimer(delay)
++			select {
++			case <-ctx.Done():
++				timer.Stop()
++				return
++			case <-timer.C:
++			}
++		}
++
++		nextAllowed = time.Now().Add(100 * time.Millisecond)
++		klog.FromContext(ctx).V(4).Info("Gamja desired volume woke node status")
++		// Reuse the official setter, patch, retry and ReportedInUse path.
++		kl.syncNodeStatus(ctx)
++	}
++}
+diff --git a/pkg/kubelet/gamja_volume_status_test.go b/pkg/kubelet/gamja_volume_status_test.go
+new file mode 100644
+--- /dev/null
++++ b/pkg/kubelet/gamja_volume_status_test.go
+@@ -0,0 +1,48 @@
++/*
++Copyright 2016 The Kubernetes Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package kubelet
++
++import (
++	"testing"
++
++	v1 "k8s.io/api/core/v1"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	corelisters "k8s.io/client-go/listers/core/v1"
++	"k8s.io/client-go/tools/cache"
++)
++
++func TestGamjaDesiredVolumeStatusHint(t *testing.T) {
++	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
++	alreadyReported := v1.UniqueVolumeName(gamjaVolumePrefix + "reported")
++	node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker"}, Status: v1.NodeStatus{
++		VolumesInUse: []v1.UniqueVolumeName{alreadyReported},
++	}}
++	if err := indexer.Add(node); err != nil {
++		t.Fatal(err)
++	}
++	kl := &Kubelet{nodeName: "worker", nodeLister: corelisters.NewNodeLister(indexer), gamjaVolumeStatusWake: make(chan struct{}, 1)}
++	kl.notifyGamjaDesiredVolume("kubernetes.io/csi/other.driver^disk")
++	kl.notifyGamjaDesiredVolume(alreadyReported)
++	if len(kl.gamjaVolumeStatusWake) != 0 {
++		t.Fatal("unrelated or reported volumes triggered the status updater")
++	}
++	kl.notifyGamjaDesiredVolume(v1.UniqueVolumeName(gamjaVolumePrefix + "pending1"))
++	kl.notifyGamjaDesiredVolume(v1.UniqueVolumeName(gamjaVolumePrefix + "pending2"))
++	if len(kl.gamjaVolumeStatusWake) != 1 {
++		t.Fatal("pending volume notifications did not coalesce")
++	}
++}

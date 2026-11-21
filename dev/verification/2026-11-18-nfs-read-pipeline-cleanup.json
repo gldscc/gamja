@@ -1,0 +1,129 @@
+{
+  "owned_vm": "gamja-nfs-pipeline-client",
+  "initial_profiles": [
+    [
+      "channel-events",
+      "Running"
+    ],
+    [
+      "gamja",
+      "Stopped"
+    ],
+    [
+      "owlet",
+      "Stopped"
+    ]
+  ],
+  "volume_removed": "gamja-nfs-read-pipeline-data",
+  "task_images_removed": [
+    "gamja:nfs-read-pipeline-final",
+    "gamja:nfs-read-pipeline-trace-final",
+    "gamja:nfs-read-pipeline-product",
+    "gamja:nfs-read-pipeline-trace-after",
+    "gamja:nfs-read-pipeline-after",
+    "gamja:nfs-read-pipeline-trace-base"
+  ],
+  "task_cache_ids_removed": [
+    "100daxshh8bhdsmuwldzzu5fy",
+    "41k83zuv4xl22bpl87g2odyvn",
+    "5w9v24gspwp2poib7jzlmk6ij",
+    "69x4qgsnvn1722nmlpq18w0h3",
+    "6p2ezgdl8n2ysuo82my1t1svq",
+    "6soub1f4h000vzvqgx1mpumtp",
+    "7xtj0in5ew03ro771qeonfowc",
+    "9q0f11oyf6ygy64ba7dkd92ly",
+    "9tpsg70de902zkulqekcoev1y",
+    "ab64ersft3a257ybl8rmtrcdf",
+    "ao1cmvw8ur1slddfs9zq1hobw",
+    "bgjlimycr50nsxysmx7p4mhno",
+    "bkar52knmdm35waiyazfp4vih",
+    "caeycfc73ru1npe0aq6ky4yof",
+    "dt54elzlu9s3gizfi8us0wzvs",
+    "dtgpll3f435kxj9zl2swberp9",
+    "er77z0sbb07ejujnn2a7l77cq",
+    "f3e2q383wlkiqtxn8h4g4zmx3",
+    "fvr703yul1ofdr3jgf5np40ei",
+    "fzdggveygepc9b5yxs4miije2",
+    "h1in8adupgfpl1dun72ezehz3",
+    "lhlcge8zxz1fprfhwrb8nh915",
+    "oa9bjxw7unconm781v1q8fcbd",
+    "ofdw4ftjdmu240nxlrs6ek9c9",
+    "p4h5qdqvgm0ycviy0e85wl55r",
+    "pfi2d7hyngjdo3vgdylbki26z",
+    "q4xw4xq394agi6zojau29hpbl",
+    "s1aethb7w922pi14ey29cki89",
+    "snhevpguj1989sbufsle304je",
+    "ubogwpqdf9d0p7xratwkxpep1",
+    "vcre3ohnf9j55o4ef7ah3tf2u",
+    "vlzb8to369345wd5jxq0egp7w",
+    "w50w4amrwwn16txijiyimn0g0",
+    "wa40jkx6d9vf8iv26aavdurlf",
+    "x9szxvaw6q2vpsmvomdia1lv1",
+    "ytqtwjsa17l6hptjun0ptroyv",
+    "zdunxglhh4l8al11qxhr3igdl",
+    "zlrsvnxu7oxn2qh0wvm2otv1b"
+  ],
+  "task_cache_scope": [
+    "100daxshh8bhdsmuwldzzu5fy",
+    "41k83zuv4xl22bpl87g2odyvn",
+    "5w9v24gspwp2poib7jzlmk6ij",
+    "69x4qgsnvn1722nmlpq18w0h3",
+    "6p2ezgdl8n2ysuo82my1t1svq",
+    "6soub1f4h000vzvqgx1mpumtp",
+    "7xtj0in5ew03ro771qeonfowc",
+    "9q0f11oyf6ygy64ba7dkd92ly",
+    "9tpsg70de902zkulqekcoev1y",
+    "ab64ersft3a257ybl8rmtrcdf",
+    "ao1cmvw8ur1slddfs9zq1hobw",
+    "bgjlimycr50nsxysmx7p4mhno",
+    "bkar52knmdm35waiyazfp4vih",
+    "caeycfc73ru1npe0aq6ky4yof",
+    "dt54elzlu9s3gizfi8us0wzvs",
+    "dtgpll3f435kxj9zl2swberp9",
+    "er77z0sbb07ejujnn2a7l77cq",
+    "f3e2q383wlkiqtxn8h4g4zmx3",
+    "fvr703yul1ofdr3jgf5np40ei",
+    "fzdggveygepc9b5yxs4miije2",
+    "h1in8adupgfpl1dun72ezehz3",
+    "lhlcge8zxz1fprfhwrb8nh915",
+    "oa9bjxw7unconm781v1q8fcbd",
+    "ofdw4ftjdmu240nxlrs6ek9c9",
+    "p4h5qdqvgm0ycviy0e85wl55r",
+    "pfi2d7hyngjdo3vgdylbki26z",
+    "q4xw4xq394agi6zojau29hpbl",
+    "s1aethb7w922pi14ey29cki89",
+    "snhevpguj1989sbufsle304je",
+    "ubogwpqdf9d0p7xratwkxpep1",
+    "vcre3ohnf9j55o4ef7ah3tf2u",
+    "vlzb8to369345wd5jxq0egp7w",
+    "w50w4amrwwn16txijiyimn0g0",
+    "wa40jkx6d9vf8iv26aavdurlf",
+    "x9szxvaw6q2vpsmvomdia1lv1",
+    "ytqtwjsa17l6hptjun0ptroyv",
+    "zdunxglhh4l8al11qxhr3igdl",
+    "zlrsvnxu7oxn2qh0wvm2otv1b"
+  ],
+  "task_cache_ids_remaining": [],
+  "protected_baseline_image": "sha256:40abeb951c69f6a25a5f2f1bd97c19fbaea61dfc7aa1b5ac0a6a635a5dd4ef45",
+  "server_capture_instances_and_mount_check": "clear",
+  "client_mounts_and_trace_instances_check": "clear",
+  "final_profiles": [
+    [
+      "channel-events",
+      "Running"
+    ],
+    [
+      "gamja",
+      "Stopped"
+    ],
+    [
+      "owlet",
+      "Stopped"
+    ]
+  ],
+  "docker_context": "default",
+  "cargo_target_removed": true,
+  "workspace_removed": true,
+  "finished_utc": "2026-11-18T05:57:22.752536+00:00",
+  "remaining_cache_observations": {}
+}

@@ -1,0 +1,139 @@
+use contracts::{
+    block::{Access, Attachment, SECTOR_BYTES, VolumeId},
+    routing::{OwnerEpoch, ShardId},
+};
+use model::{Error, Result};
+use volume::Value;
+
+// Sector bytes are ordinary Volume tree values. The existing tree collector follows
+// their overflow pages, so an opaque physical pointer never escapes the block store.
+pub(super) const PREFIX: &[u8] = b"\x82pool/block/v1/";
+pub(super) const SCOPE_BYTES: usize = PREFIX.len() + 4 + 16;
+pub(super) const SECTOR_KEY_BYTES: usize = SCOPE_BYTES + 8;
+const STATE_BYTES: usize = 8 + 8 + 8 + 16 + 1;
+const JOURNAL: u8 = 0x80;
+
+pub(super) struct Scope([u8; SCOPE_BYTES]);
+
+impl Scope {
+    pub(super) fn new(shard: ShardId, volume: VolumeId) -> Result<Self> {
+        volume.validate()?;
+        let mut key = [0; SCOPE_BYTES];
+        key[..PREFIX.len()].copy_from_slice(PREFIX);
+        key[PREFIX.len()..PREFIX.len() + 4].copy_from_slice(&shard.0.to_be_bytes());
+        key[PREFIX.len() + 4..].copy_from_slice(&volume.0);
+        Ok(Self(key))
+    }
+
+    pub(super) fn key(&self) -> &[u8; SCOPE_BYTES] {
+        &self.0
+    }
+
+    pub(super) fn sector(&self, index: u64) -> [u8; SECTOR_KEY_BYTES] {
+        let mut key = [0; SECTOR_KEY_BYTES];
+        key[..SCOPE_BYTES].copy_from_slice(&self.0);
+        key[SCOPE_BYTES..].copy_from_slice(&index.to_be_bytes());
+        key
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Status {
+    Detached = 0,
+    Attached = 1,
+    Retired = 2,
+    MovingOut = 3,
+    Staging = 4,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct State {
+    pub owner_epoch: OwnerEpoch,
+    pub bytes: u64,
+    pub attachment: Attachment,
+    pub status: Status,
+    pub journal: bool,
+}
+
+impl State {
+    pub(super) fn new(owner_epoch: OwnerEpoch, bytes: u64, journal: bool) -> Self {
+        Self {
+            owner_epoch,
+            bytes,
+            attachment: Attachment {
+                generation: 0,
+                writer: [0; 16],
+            },
+            status: Status::Detached,
+            journal,
+        }
+    }
+
+    pub(super) fn encode(&self) -> [u8; STATE_BYTES] {
+        let mut value = [0; STATE_BYTES];
+        value[..8].copy_from_slice(&self.owner_epoch.0.to_be_bytes());
+        value[8..16].copy_from_slice(&self.bytes.to_be_bytes());
+        value[16..24].copy_from_slice(&self.attachment.generation.to_be_bytes());
+        value[24..40].copy_from_slice(&self.attachment.writer);
+        value[40] = self.status as u8 | if self.journal { JOURNAL } else { 0 };
+        value
+    }
+
+    pub(super) fn decode(value: &[u8]) -> Result<Self> {
+        if value.len() != STATE_BYTES {
+            return Err(corruption());
+        }
+        let status = match value[40] & !JOURNAL {
+            0 => Status::Detached,
+            1 => Status::Attached,
+            2 => Status::Retired,
+            3 => Status::MovingOut,
+            4 => Status::Staging,
+            _ => return Err(corruption()),
+        };
+        let owner_epoch = OwnerEpoch(u64::from_be_bytes(value[..8].try_into().unwrap()));
+        let bytes = u64::from_be_bytes(value[8..16].try_into().unwrap());
+        let generation = u64::from_be_bytes(value[16..24].try_into().unwrap());
+        let writer = value[24..40].try_into().unwrap();
+        if owner_epoch.0 == 0
+            || bytes == 0
+            || !bytes.is_multiple_of(SECTOR_BYTES as u64)
+            || (generation == 0) != (writer == [0; 16])
+            || (generation == 0 && status == Status::Attached)
+        {
+            return Err(corruption());
+        }
+        Ok(Self {
+            owner_epoch,
+            bytes,
+            attachment: Attachment { generation, writer },
+            status,
+            journal: value[40] & JOURNAL != 0,
+        })
+    }
+
+    pub(super) fn check_owner(&self, epoch: OwnerEpoch) -> Result<()> {
+        if self.owner_epoch != epoch || !matches!(self.status, Status::Detached | Status::Attached)
+        {
+            return Err(Error::Conflict("stale or retired block owner".into()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_access(&self, access: Access) -> Result<()> {
+        self.check_owner(access.owner_epoch)?;
+        if self.status != Status::Attached || self.attachment != access.attachment {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn load(value: Option<Value>) -> Result<State> {
+    State::decode(&value.ok_or(Error::NotFound)?)
+}
+
+fn corruption() -> Error {
+    Error::Corruption("invalid persisted block volume state".into())
+}

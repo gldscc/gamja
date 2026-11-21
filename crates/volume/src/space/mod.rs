@@ -74,7 +74,7 @@ struct CachedBankPage {
 impl BankCache {
     pub(crate) fn read(
         &self,
-        file: &std::fs::File,
+        file: &crate::device::IoFile,
         device: u32,
         bank: u8,
         digest: [u8; 32],

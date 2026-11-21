@@ -6,6 +6,12 @@ or network registration in this layer. Device descriptors are bounded by the
 Group membership limit. Public operations do not expose a device pathname as a
 physical address.
 
+Ordinary snapshots pin the last durable reader through a short publication lock. COW
+writes and witness synchronization hold the writer lock independently. The writer publishes
+the complete new reader before returning success, including after a checkpoint or online
+geometry change. Failed or uncertain commits fence new admission. Fully drained maintenance
+releases the retained reader before collecting or replacing physical extents.
+
 ## Read and write boundaries
 
 - `snapshot()` owns one immutable tree root and committed device bounds. It does

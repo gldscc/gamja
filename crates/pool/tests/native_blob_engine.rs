@@ -10,6 +10,37 @@ use std::{
 use volume::{Limits, Store, device::Group};
 
 #[test]
+fn raw_filesystem_block_reads_under_decoder_budget_pressure() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut raw = vec![0; filesystem::BLOCK_BYTES];
+    blake3::Hasher::new()
+        .update(b"raw filesystem read budget")
+        .finalize_xof()
+        .fill(&mut raw);
+    let raw_receipt = receipt(&f.blob, 1, &raw)?;
+    let compressed = vec![42; raw.len()];
+    let compressed_receipt = receipt(&f.blob, 2, &compressed)?;
+    let available = f.store.limits().memory_bytes - f.store.budget_stats().used_bytes;
+    let pressure = f.store.reserve_memory(available - 1024 * 1024)?;
+    assert_eq!(read(&f.blob, &raw_receipt)?, raw);
+    let mut output = Vec::new();
+    assert!(matches!(
+        f.blob.read_range(
+            &compressed_receipt,
+            0,
+            compressed_receipt.logical_bytes,
+            &mut output
+        ),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert!(output.is_empty());
+    assert_eq!(f.store.activity().read_views, 0);
+    drop(pressure);
+    assert_eq!(read(&f.blob, &compressed_receipt)?, compressed);
+    Ok(())
+}
+
+#[test]
 fn compressed_dataset_deduplication_stable_handles_and_indexed_range_reads() -> Result<()> {
     let f = Fixture::new()?;
     let bytes = vec![42; 2 * 1024 * 1024 + 17];

@@ -45,6 +45,10 @@ pub(crate) fn get(path: &str) -> Option<ConsoleAsset> {
             content_type: "text/javascript; charset=utf-8",
             bytes: include_bytes!("../../ui/app/user/containers/main.mjs"),
         }),
+        "/console/assets/app/controls/quick-open.mjs" => Some(ConsoleAsset {
+            content_type: "text/javascript; charset=utf-8",
+            bytes: include_bytes!("../../ui/app/controls/quick-open.mjs"),
+        }),
         "/console/assets/app/controls/tooltip.mjs" => Some(ConsoleAsset {
             content_type: "text/javascript; charset=utf-8",
             bytes: include_bytes!("../../ui/app/controls/tooltip.mjs"),
@@ -96,6 +100,10 @@ pub(crate) fn get(path: &str) -> Option<ConsoleAsset> {
         "/console/assets/app/user/main.mjs" => Some(ConsoleAsset {
             content_type: "text/javascript; charset=utf-8",
             bytes: include_bytes!("../../ui/app/user/main.mjs"),
+        }),
+        "/console/assets/app/user/guide.mjs" => Some(ConsoleAsset {
+            content_type: "text/javascript; charset=utf-8",
+            bytes: include_bytes!("../../ui/app/user/guide.mjs"),
         }),
         "/console/assets/app/user/views.mjs" => Some(ConsoleAsset {
             content_type: "text/javascript; charset=utf-8",

@@ -189,6 +189,7 @@ fn normal_getattr_verify_and_readdir_ignore_fsid_errors_when_not_requested() {
                 state: &mut state,
                 fs: fixture.fs.as_ref(),
                 config: &fixture.server.shared.config,
+                trace: None,
             },
         );
         if opcode == 17 {
@@ -213,6 +214,7 @@ fn normal_getattr_verify_and_readdir_ignore_fsid_errors_when_not_requested() {
             state: &mut state,
             fs: fixture.fs.as_ref(),
             config: &fixture.server.shared.config,
+            trace: None,
         },
     );
     assert!(result.is_ok());
@@ -255,6 +257,7 @@ fn unknown_and_invalid_bitmaps_keep_their_status_without_unrequested_fsid_failur
                 state: &mut state,
                 fs: fixture.fs.as_ref(),
                 config: &fixture.server.shared.config,
+                trace: None,
             },
         );
         assert_eq!(result.err().map_or(OK, |failure| failure.status), expected);

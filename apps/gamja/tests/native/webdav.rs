@@ -42,12 +42,22 @@ fn webdav_oidc_rbac_atomic_files_locks_and_native_nfs_share_one_tree() {
         assert_eq!(call("PUT","/persistent").body("blocked").send().await.unwrap().status(),423);
         let r=call("PUT","/persistent").header("if",format!("({lock})")).body("under lock").send().await.unwrap();assert_eq!(r.status(),204,"{}",r.text().await.unwrap());
         assert_eq!(call("UNLOCK","/persistent").header("lock-token",&lock).send().await.unwrap().status(),204);
-        assert_eq!(client.get(format!("{base}/persistent")).basic_auth("oidc",Some(&token)).send().await.unwrap().status(),200);
-        assert_eq!(client.get(format!("{base}/persistent")).basic_auth("oidc",Some(&dav_password)).send().await.unwrap().status(),200);
+        for password in [&token, &dav_password] {
+            let response=client.get(format!("{base}/persistent")).basic_auth("oidc",Some(password)).send().await.unwrap();
+            assert_eq!(response.status(),200);
+            assert_eq!(response.text().await.unwrap(),"under lock");
+        }
         assert_eq!(client.get(format!("{base}/persistent")).bearer_auth(idp.token_exp(1)).send().await.unwrap().status(),401);
         // Truncated PUT never publishes a new namespace entry.
-        {let mut socket=std::net::TcpStream::connect(address).unwrap();write!(socket,"PUT /dav/dataset-7/interrupted HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort").unwrap();socket.shutdown(std::net::Shutdown::Both).unwrap();}
-        tokio::time::sleep(Duration::from_millis(30)).await;assert_eq!(call("GET","/interrupted").send().await.unwrap().status(),404);
+        {
+            let mut socket=std::net::TcpStream::connect(address).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            write!(socket,"PUT /dav/dataset-7/interrupted HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort").unwrap();
+            socket.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut response=Vec::new();
+            socket.read_to_end(&mut response).unwrap();
+        }
+        assert_eq!(call("GET","/interrupted").send().await.unwrap().status(),404);
         // Expect:100-continue synchronizes after DAV open, rather than relying on sleeps.
         {
             let (handle,_) = read_nfs(ready.nfs.unwrap());
@@ -58,7 +68,17 @@ fn webdav_oidc_rbac_atomic_files_locks_and_native_nfs_share_one_tree() {
             while !interim.ends_with(b"\r\n\r\n") {socket.read_exact(&mut byte).unwrap();interim.push(byte[0]);assert!(interim.len()<1024);}
             assert!(interim.starts_with(b"HTTP/1.1 100"),"{}",String::from_utf8_lossy(&interim));
             socket.write_all(b"pend").unwrap();
-            let r=tokio::time::timeout(Duration::from_secs(2),call("GET","/persistent").send()).await.unwrap().unwrap();
+            // A previous canceled transfer can still own its slot while its close worker exits.
+            // Keep this PUT incomplete while waiting for the concurrent read to get a slot.
+            let r=tokio::time::timeout(Duration::from_secs(2),async {
+                loop {
+                    let r=call("GET","/persistent").send().await.unwrap();
+                    if r.status()!=507 { break r; }
+                    r.bytes().await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
             let before=r.headers()["etag"].to_str().unwrap().to_owned();assert_eq!(r.text().await.unwrap(),"under lock");
             let mut ops=nfs::wire::Encoder::default();ops.u32(22);ops.opaque(&handle);ops.u32(38);ops.fixed(&[0;16]);ops.u64(0);ops.u32(2);ops.opaque(b"NFSW");
             let result=nfs_call(ready.nfs.unwrap(),&ops.bytes,2);let mut d=nfs::wire::Decoder::new(&result);assert_eq!(d.u32().unwrap(),0);

@@ -77,6 +77,9 @@ impl<T: BlobPort + ?Sized> BlobPort for Arc<T> {
     fn verified_frames(&self) -> Option<&dyn crate::frames::VerifiedBlobSource> {
         (**self).verified_frames()
     }
+    fn supports_coalesced_reads(&self) -> bool {
+        (**self).supports_coalesced_reads()
+    }
     fn prepare(&self, d: DatasetId, o: OperationId, r: &mut dyn Read) -> Result<PreparedReceipt> {
         (**self).prepare(d, o, r)
     }

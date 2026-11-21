@@ -1,5 +1,5 @@
 //! Receipt reachability from one supplied immutable table snapshot. No open/reconcile/write path.
-use crate::{format::*, model::Kind};
+use crate::{format::*, model::Kind, store::export_identity_in};
 use ::model::{DatasetId, Error, PreparedReceipt, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,11 +43,7 @@ pub fn visit_snapshot_receipts(
     emit: &mut dyn FnMut(ReceiptRoot) -> Result<()>,
 ) -> Result<()> {
     let system = tx.open_table(SYSTEM)?;
-    if system.get("schema")?.map(|v| v.value()) != Some(2)
-        || system.get("dataset")?.map(|v| v.value()) != Some(dataset.0)
-    {
-        return Err(corrupt("unsupported filesystem snapshot schema or dataset"));
-    }
+    export_identity_in(&system, dataset).map_err(decode_error)?;
     if system
         .get("object_publication_version")?
         .is_some_and(|v| v.value() != 1)
@@ -81,6 +77,8 @@ pub fn visit_snapshot_receipts(
     }
     let blocks = tx.open_table(BLOCKS)?;
     count = 0;
+    // Byte-ordered block keys group rows by their big-endian inode prefix.
+    let mut validated_inode = None;
     for row in blocks.iter()? {
         let (key, value) = row?;
         let key = key.value();
@@ -88,12 +86,15 @@ pub fn visit_snapshot_receipts(
             return Err(corrupt("invalid dirty block key"));
         }
         let inode = u64::from_be_bytes(key[..8].try_into().unwrap());
-        let owner = nodes
-            .get(inode)?
-            .ok_or_else(|| corrupt("dirty block points to missing inode"))?;
-        let node = decode_node(owner.value()).map_err(decode_error)?;
-        if node.attrs.inode != inode || node.attrs.kind != Kind::File {
-            return Err(corrupt("invalid dirty block owner"));
+        if validated_inode != Some(inode) {
+            let owner = nodes
+                .get(inode)?
+                .ok_or_else(|| corrupt("dirty block points to missing inode"))?;
+            let node = decode_node(owner.value()).map_err(decode_error)?;
+            if node.attrs.inode != inode || node.attrs.kind != Kind::File {
+                return Err(corrupt("invalid dirty block owner"));
+            }
+            validated_inode = Some(inode);
         }
         let receipt = decode_receipt(value.value()).map_err(decode_error)?;
         if receipt.logical_bytes > BLOCK_BYTES as u64 {

@@ -44,28 +44,11 @@ pub(crate) fn lookup_in(
 }
 pub(crate) fn commit_in(
     tx: &WriteTransaction<'_>,
+    export_id: [u8; 16],
     request: &PublicationRequest,
     attributes: &Attributes,
     hash: ChunkId,
 ) -> Result<ObjectInfo> {
-    let system = tx.open_table(SYSTEM).map_err(backend)?;
-    let mut export_id = [0; 16];
-    export_id[..8].copy_from_slice(
-        &system
-            .get("export_hi")
-            .map_err(backend)?
-            .ok_or_else(|| corrupt("missing export identity"))?
-            .value()
-            .to_be_bytes(),
-    );
-    export_id[8..].copy_from_slice(
-        &system
-            .get("export_lo")
-            .map_err(backend)?
-            .ok_or_else(|| corrupt("missing export identity"))?
-            .value()
-            .to_be_bytes(),
-    );
     let object = ObjectInfo::from_file(
         request.dataset_id,
         request.key.clone(),
@@ -109,7 +92,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return Err(corrupt("unknown object publication feature"));
         }
         // Additive schema-2 feature: preserve every existing inode/dirent/extent.
-        let tx = self.database.begin_write().map_err(backend)?;
+        let tx = self.begin_write()?;
         tx.open_table(OBJECT_OPERATIONS).map_err(backend)?;
         tx.open_table(SYSTEM)
             .map_err(backend)?
@@ -143,7 +126,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if request.dataset_id != self.dataset {
             return Err(Error::Invalid);
         }
-        let tx = self.database.begin_write().map_err(backend)?;
+        let tx = self.begin_write()?;
         let mut table = tx.open_table(OBJECT_OPERATIONS).map_err(backend)?;
         if let Some(row) = table
             .get(request.request_id.0.as_slice())

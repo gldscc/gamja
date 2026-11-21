@@ -23,6 +23,9 @@ pub struct Mapping {
 }
 impl Mapping {
     pub fn validate(&self) -> Result<()> {
+        self.validated_policy().map(drop)
+    }
+    pub(crate) fn validated_policy(&self) -> Result<Policy> {
         if !valid_role(&self.role_arn)
             || self.issuer.is_empty()
             || self.issuer.len() > 2048
@@ -38,8 +41,7 @@ impl Mapping {
                 "invalid external permission mapping",
             ));
         }
-        Policy::parse(&self.policy_json)?;
-        Ok(())
+        Policy::parse(&self.policy_json)
     }
     pub fn matches(&self, identity: &Identity) -> bool {
         self.enabled

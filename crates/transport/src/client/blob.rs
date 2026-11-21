@@ -3,7 +3,7 @@ use crate::wire::{self, Encoder};
 use contracts::BlobPort;
 use model::{DatasetId, Error, OperationDecision, OperationId, PreparedReceipt, Result};
 use std::{
-    io::{self, Read, Write},
+    io::{Read, Write},
     net::SocketAddr,
 };
 
@@ -31,31 +31,16 @@ impl BlobPort for BlobClient {
         let mut e = Encoder::request(wire::PREPARE);
         e.dataset(dataset);
         e.operation(operation);
-        let prefix = e.finish()?;
-        let mut limited = LimitRead {
-            input,
-            remaining: self.connection.config.max_stream_bytes,
-            exceeded: false,
-            hash: blake3::Hasher::new(),
-        };
-        let mut body = io::Cursor::new(prefix).chain(&mut limited);
-        let response = self
-            .connection
-            .post("/v1/blob/prepare", ureq::SendBody::from_reader(&mut body));
-        if limited.exceeded {
-            return Err(Error::ResourceExhausted(
-                "upload exceeds RPC client stream limit".into(),
-            ));
-        }
-        let receipt = self.connection.decode(response?, |d| d.receipt())?;
+        let (response, length, digest) =
+            self.connection
+                .upload("/v1/blob/prepare", e.finish()?, input)?;
+        let receipt = self.connection.decode(response, |d| d.receipt())?;
         if receipt.dataset_id != dataset || receipt.operation_id != operation {
             return Err(Error::Corruption(
                 "remote prepare receipt identity mismatch".into(),
             ));
         }
-        if receipt.logical_bytes != self.connection.config.max_stream_bytes - limited.remaining
-            || receipt.content_hash.0 != *limited.hash.finalize().as_bytes()
-        {
+        if receipt.logical_bytes != length || receipt.content_hash.0 != digest {
             return Err(Error::Corruption(
                 "remote receipt does not match uploaded stream".into(),
             ));
@@ -95,34 +80,5 @@ impl BlobPort for BlobClient {
         e.decision(decision)?;
         let response = self.connection.post("/v1/blob/apply", e.finish()?)?;
         self.connection.decode(response, |_| Ok(()))
-    }
-}
-struct LimitRead<'a> {
-    input: &'a mut dyn Read,
-    remaining: u64,
-    exceeded: bool,
-    hash: blake3::Hasher,
-}
-impl Read for LimitRead<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        if self.remaining == 0 {
-            let mut byte = [0];
-            let count = self.input.read(&mut byte)?;
-            if count != 0 {
-                self.exceeded = true;
-                return Err(io::Error::other("RPC stream limit exceeded"));
-            }
-            return Ok(0);
-        }
-        let maximum = buffer
-            .len()
-            .min(self.remaining.min(usize::MAX as u64) as usize);
-        let count = self.input.read(&mut buffer[..maximum])?;
-        self.remaining -= count as u64;
-        self.hash.update(&buffer[..count]);
-        Ok(count)
     }
 }

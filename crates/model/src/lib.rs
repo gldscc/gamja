@@ -1,10 +1,11 @@
 //! Transport-independent identifiers, operation decisions, and errors.
+pub mod io;
 mod object;
 mod publication;
 pub use object::*;
 pub use publication::*;
 
-use std::{error::Error as StdError, fmt, io};
+use std::{error::Error as StdError, fmt, io as std_io};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DatasetId(pub u64);
@@ -82,7 +83,7 @@ pub enum Error {
     Corruption(String),
     ResourceExhausted(String),
     OutcomeUnknown(String),
-    Io(io::Error),
+    Io(std_io::Error),
     Backend(Box<dyn StdError + Send + Sync>),
 }
 
@@ -112,8 +113,8 @@ impl StdError for Error {
     }
 }
 
-impl From<io::Error> for Error {
-    fn from(error: io::Error) -> Self {
+impl From<std_io::Error> for Error {
+    fn from(error: std_io::Error) -> Self {
         Self::Io(error)
     }
 }

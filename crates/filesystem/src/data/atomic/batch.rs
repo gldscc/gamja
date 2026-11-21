@@ -1,6 +1,5 @@
 use super::*;
-const MAX_BATCH_BLOCKS: usize = 4;
-type NodeCheck<'a> = dyn FnMut(&Node) -> Result<()> + 'a;
+pub(super) const MAX_BATCH_BLOCKS: usize = 4;
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// Existing native transaction capacity; no setting or admission limit is increased.
@@ -19,11 +18,20 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         (count >= 2).then_some(count)
     }
 
+    /// Receive capacity for either an online journal group or a native COW group.
+    /// The write paths still check shape and permissions before publication.
+    pub fn max_write_group_blocks(&self) -> Option<usize> {
+        self.journal
+            .as_ref()
+            .and_then(|journal| journal.max_group_blocks())
+            .max(self.max_atomic_write_blocks())
+    }
+
     /// Charge caller-owned raw capacity plus allocation/lease bookkeeping until its buffer drops.
     /// Half the global budget must remain free at this observation; other protocols can race it.
     /// This cannot retroactively charge an already-read first RPC before its original allocation.
     pub fn reserve_write_buffer(&self, bytes: usize) -> Result<Option<Box<dyn Send>>> {
-        if bytes == 0 || self.max_atomic_write_blocks().is_none() {
+        if bytes == 0 || self.max_write_group_blocks().is_none() {
             return Ok(None);
         }
         let store = self.database.raw_store().ok_or(Error::Invalid)?;
@@ -93,7 +101,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let writer = self.atomic_writer.as_ref().ok_or(Error::Invalid)?;
         let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
         let _inode = self.locks[inode as usize % 64]
-            .lock()
+            .write()
             .map_err(|_| Error::Resource)?;
         self.finish_truncate(inode)?;
         let node = self.node(inode)?;
@@ -131,58 +139,13 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         hashes: &[model::ChunkId],
         plan: &dyn AtomicBlockPlan,
     ) -> Result<()> {
-        self.commit_atomic_plan_checked(inode, end, offsets, hashes, plan, None)
-    }
-    pub(super) fn commit_atomic_plan_checked(
-        &self,
-        inode: u64,
-        end: u64,
-        offsets: &[u64],
-        hashes: &[model::ChunkId],
-        plan: &dyn AtomicBlockPlan,
-        check: Option<&mut NodeCheck<'_>>,
-    ) -> Result<()> {
-        let transaction = self.database.begin_write().map_err(backend)?;
-        if let Some(check) = check {
-            let node = node_in(&transaction, inode)?;
-            if transaction
-                .open_table(STAGES)
-                .map_err(backend)?
-                .get(inode)
-                .map_err(backend)?
-                .is_some()
-                || crate::trees::private_in(&transaction, &node)?
-            {
-                return Err(Error::Stale);
-            }
-            check(&node)?;
-        }
-        let receipts = plan.publish(&transaction)?;
-        if receipts.len() != offsets.len() {
-            return Err(corrupt("atomic writer returned an incomplete block plan"));
-        }
-        for (index, receipt) in receipts.iter().enumerate() {
-            if receipt.dataset_id != self.dataset
-                || receipt.logical_bytes != BLOCK_BYTES as u64
-                || receipt.content_hash != hashes[index]
-                || receipts[..index]
-                    .iter()
-                    .any(|old| old.operation_id == receipt.operation_id)
-            {
-                return Err(corrupt("atomic writer returned mismatched blocks"));
-            }
-        }
-        {
-            let mut table = transaction.open_table(BLOCKS).map_err(backend)?;
-            for (offset, receipt) in offsets.iter().zip(&receipts) {
-                table
-                    .insert(
-                        block_key(inode, offset / BLOCK_BYTES as u64).as_slice(),
-                        encode_receipt(receipt).as_slice(),
-                    )
-                    .map_err(backend)?;
-            }
-        }
+        let transaction = self.begin_write()?;
+        self.install_atomic_blocks(
+            &transaction,
+            plan,
+            offsets.iter().map(|offset| (inode, *offset)),
+            hashes,
+        )?;
         // Reload in the authoritative writer: namespace operations need not hold this inode stripe.
         let mut node = node_in(&transaction, inode)?;
         node.attrs.size = node.attrs.size.max(end);
@@ -191,6 +154,43 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         }
         save_node(&transaction, &node)?;
         transaction.commit().map_err(uncertain)?;
+        Ok(())
+    }
+
+    pub(super) fn install_atomic_blocks(
+        &self,
+        transaction: &kv::WriteTransaction<'_>,
+        plan: &dyn AtomicBlockPlan,
+        targets: impl ExactSizeIterator<Item = (u64, u64)>,
+        hashes: &[model::ChunkId],
+    ) -> Result<()> {
+        if targets.len() != hashes.len() {
+            return Err(corrupt("atomic write targets and hashes do not match"));
+        }
+        let receipts = plan.publish(transaction)?;
+        if receipts.len() != hashes.len() {
+            return Err(corrupt("atomic writer returned an incomplete block plan"));
+        }
+        for (index, (receipt, hash)) in receipts.iter().zip(hashes).enumerate() {
+            if receipt.dataset_id != self.dataset
+                || receipt.logical_bytes != BLOCK_BYTES as u64
+                || receipt.content_hash != *hash
+                || receipts[..index]
+                    .iter()
+                    .any(|old| old.operation_id == receipt.operation_id)
+            {
+                return Err(corrupt("atomic writer returned mismatched blocks"));
+            }
+        }
+        let mut table = transaction.open_table(BLOCKS).map_err(backend)?;
+        for ((inode, offset), receipt) in targets.zip(&receipts) {
+            table
+                .insert(
+                    block_key(inode, offset / BLOCK_BYTES as u64).as_slice(),
+                    encode_receipt(receipt).as_slice(),
+                )
+                .map_err(backend)?;
+        }
         Ok(())
     }
 }

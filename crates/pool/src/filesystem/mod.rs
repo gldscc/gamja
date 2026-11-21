@@ -6,6 +6,33 @@ use filesystem::{
 use model::{DatasetId, PreparedReceipt};
 use std::sync::Arc;
 
+pub(crate) const CATALOGUE: &[u8] = b"\x80pool/filesystem/";
+pub(crate) const REGISTRATION: &[u8] = b"v1";
+
+pub(crate) fn read_registration(value: Option<&[u8]>) -> model::Result<bool> {
+    match value {
+        Some(REGISTRATION) => Ok(true),
+        None => Ok(false),
+        Some(_) => Err(model::Error::Corruption(
+            "invalid filesystem catalogue record".into(),
+        )),
+    }
+}
+
+pub(crate) fn catalogue_key(dataset: DatasetId) -> [u8; CATALOGUE.len() + 8] {
+    let mut key = [0; CATALOGUE.len() + 8];
+    key[..CATALOGUE.len()].copy_from_slice(CATALOGUE);
+    key[CATALOGUE.len()..].copy_from_slice(&dataset.0.to_be_bytes());
+    key
+}
+
+pub(crate) fn namespace(dataset: DatasetId) -> [u8; 19] {
+    let mut key = [0; 19];
+    key[..11].copy_from_slice(b"filesystem/");
+    key[11..].copy_from_slice(&dataset.0.to_be_bytes());
+    key
+}
+
 pub(crate) struct Blocks(pub Arc<NativeBlob>);
 struct Plan {
     blob: Arc<NativeBlob>,

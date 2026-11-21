@@ -26,6 +26,14 @@ The caller must already bound/lease the borrowed delta and reserve `Tree::batch_
 
 A Cursor does not retain a Rust borrow of its reader so that `rewrite` can alternate reads and appends through one writer. Callers must keep the same original volume/snapshot reader and its lease alive throughout cursor use. The transaction layer's owned Snapshot/Export supplies this lifetime boundary; attaching a Cursor to an unrelated PageRead is outside the contract.
 
+Snapshot scans and exports reserve cursor workspace for up to 64 verified
+pages with their key boundaries, two decoded nodes, the seek key and two
+external comparison keys. The decoded-node bound uses the maximum slot
+count enforced by the decoder. The backend and returned rows have their own
+allowances. A cursor consumes each decoded leaf entry in place and transfers
+inline key and value buffers to the returned row. External values still
+validate their overflow chain before returning.
+
 `bulk_load` consumes a strictly increasing iterator of `Result<(Vec<u8>, Vec<u8>)>`, rejecting duplicate or unordered keys. `rewrite` uses a streaming cursor and the same bulk builder. Neither collects the complete input. Each packed leaf/branch is appended once, apart from bounded fringe nodes; overflow payload pages scale with input bytes. This avoids the O(N log N) obsolete-page writes produced by replaying point inserts for a complete metadata rebuild.
 
 `visit_pages` traverses all reachable node and key/value overflow pages with bounded raw-page frames. A page shared by multiple key descriptors may be reported more than once; the GC mark sink must handle duplicate addresses idempotently. The tree never creates an all-address in-memory HashSet.

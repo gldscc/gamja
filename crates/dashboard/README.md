@@ -50,7 +50,7 @@ A mutation request has this shape:
 {"confirmation":"full-volume-group-id","command":{"operation":"grow","device":0,"capacity":null}}
 ```
 
-Supported commands: `analyze`, `grow`, `join`, `drain`, `handoff`, `restart`, `replace`, `remove`. Only configured capabilities are displayed. `join` identifies a candidate by list index. A non-null capacity creates a new image or expands an existing image; `null` selects raw-device geometry. Image capacity is in bytes on the API and MiB in the UI. Raw joins refuse a nonblank reserved control area; existing contents outside that area are not a supported imported filesystem.
+Supported commands: `analyze`, `grow`, `join`, `drain`, `handoff`, `restart`, `replace`, `remove`. Only configured capabilities are displayed. `join` identifies an approved candidate by list index. A non-null capacity selects image geometry while `null` selects raw-device geometry. Image capacity is in bytes on the API and MiB in the UI. An existing target must pass a full blank check under exclusive ownership before initialization.
 
 Expansion shares bounded writer admission, publishes membership/geometry through the existing witnessed root, and never relocates existing payload. Pinned readers keep their original bounds. Restart selects only approved candidates named by the authoritative membership; ordinary open still validates the exact device set, witnesses, activation and allocation banks. Do not remove a joined candidate from configuration unless its path is included in `devices`.
 
@@ -59,6 +59,16 @@ Drain and handoff **stop the owner** and disconnect the UI. Restart, replacement
 All accounts land at Buckets on the same address. Authorized users can create and delete empty buckets and independent NFS shares without editing configuration; large uploads support durable multipart resume. Select an allowed bucket to open Objects; prefix searches have a shareable URL, with a breadcrumb back to Buckets. Data actions are scoped by the current policy. [User data interfaces](DATA.md) describes NFS, S3, registry operations, transfer budgets and limits. The Admin console button is server-permission gated, and API authorization remains independent of navigation. [OIDC RBAC](../auth/RBAC.md) defines claim selectors, role inheritance, resource actions and viewer ranges. Native configuration is the policy source; the console displays current claim scopes and mapped roles. Buttons use delegated hover/focus tooltips, and select menus use shared monochrome CSS, listbox semantics, arrow-key navigation, Escape, outside-click dismissal and filtering for longer lists.
 
 ## Lists and navigation
+
+Use the search button or Control/Command+K to open pages and jump to buckets
+or file shares loaded for the current session. Quick open also refreshes the
+current view and copies links for the admin pages, buckets, and directories.
+The user portal filters bucket and share lists as you type, and nested path
+breadcrumbs link directly to ancestor locations. On the admin Activity page,
+search by operation ID, name, or detail and filter by status.
+Select multiple files in the ordinary upload picker to send them in order.
+If one fails, the dialog reports its name and how many files already succeeded.
+Replacing contents and resuming an upload each take one file.
 
 Buckets/File shares use20 rows per page, Objects/directories/registry lists20 server-paged entries, Devices10 and Operations5. Registry platforms and layers use10 per page. Client pages clamp after a list shrinks; searches reset to page1. Overview shows up to five devices with a link to the full list. Small status/property lists remain unpaged. One-page client lists hide pagination.
 

@@ -1,0 +1,40 @@
+---
+title: 빠른 시작
+description: 감자 소스 체크아웃으로 로컬 디스크 이미지를 만든 뒤 상태와 drain을 확인합니다.
+---
+
+감자 소스 체크아웃과 Rust 도구가 필요합니다. 아래는 실제 장치를 건드리지 않고 디스크 이미지로 시작하는 절차입니다.
+
+## 1. 빈 이미지 초기화
+
+저장소 루트에서 다음을 실행합니다. 이미지 경로는 기존 파일과 겹치지 않아야 합니다.
+
+```sh
+cargo build -p gamja
+cargo run -p gamja -- native create-image /tmp/gamja.img 536870912
+```
+
+## 2. 설정 복사 후 기동
+
+소스에 있는 `apps/gamja/src/daemon/native/examples/native.toml`을 원하는 위치로 복사합니다. `devices`를 `["/tmp/gamja.img"]`로 지정하고, 제어 소켓 경로와 사용할 프로토콜의 주소·권한을 환경에 맞춥니다. 콘솔과 인증을 활성화한다면 OIDC와 관리자 설정도 채웁니다. 상대 경로는 설정 파일 기준입니다.
+
+```sh
+cargo run -p gamja -- native serve /absolute/path/native.toml
+```
+
+`serve`는 초기화된 Pool을 엽니다. 누락됐거나 알 수 없는 형식의 장치는 열기를 거부합니다.
+
+## 3. 상태 확인과 종료 준비
+
+아래 소켓 경로를 `control_socket`의 실제 값으로 바꿉니다.
+
+```sh
+cargo run -p gamja -- native control /absolute/path/run/native.sock status
+cargo run -p gamja -- native control /absolute/path/run/native.sock drain
+```
+
+Drain이 성공하면 접수된 작업과 체크포인트가 끝난 상태입니다. 이후 앱이 정상 종료됐는지 확인하세요.
+
+## Compose와 Helm
+
+Compose는 소스의 `deploy/compose/README.md`에 초기화, 기본 HTTPS/S3와 NFS·Block·Registry 예제를 제공합니다. Helm 차트는 `deploy/helm/gamja`에 있습니다. 단일 인스턴스 구성을 시작점으로 삼고 장치, 인증, 백업과 복원 경로는 배포 환경에 맞게 검증하세요.

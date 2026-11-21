@@ -84,6 +84,6 @@ impl Group {
         self.write_page(index, format::physical(address)?, bytes)
     }
 }
-pub(crate) fn scratch_read(file: &File, offset: u64, output: &mut [u8]) -> Result<()> {
+pub(crate) fn scratch_read(file: &IoFile, offset: u64, output: &mut [u8]) -> Result<()> {
     io::read(file, offset, output)
 }

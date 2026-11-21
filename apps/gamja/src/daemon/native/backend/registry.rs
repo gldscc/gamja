@@ -262,6 +262,7 @@ pub(crate) fn console_grants(
                 .iter()
                 .any(|g| g.pull || g.push || g.delete);
         out.any_push |= role.repositories.iter().any(|g| g.push);
+        out.any_pull |= role.repositories.iter().any(|g| g.pull);
         out.catalog |= role.catalog;
         if permitted(role, repository, Action::Pull) {
             out.pull = true;

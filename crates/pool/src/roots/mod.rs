@@ -1,7 +1,8 @@
 //! Authoritative body roots from one immutable owner snapshot. No new Store admission or recovery.
+use crate::owner::format::{FORMAT_KEY, PoolFormat};
 use model::{DatasetId, Error, PreparedReceipt, Result};
 
-const CATALOGUE: &[u8] = b"\x80pool/filesystem/";
+use crate::filesystem::{CATALOGUE, namespace, read_registration};
 const PAGE: usize = 128;
 const PROTOCOL: &[u8] = b"\x81pool/protocol/v1/";
 
@@ -24,9 +25,7 @@ pub fn visit_live_receipts(
     source: &volume::Snapshot,
     emit: &mut dyn FnMut(RootReference) -> Result<()>,
 ) -> Result<()> {
-    if source.get(b"\x80pool/format")?.as_deref() != Some(b"gamja-native-pool/v1".as_slice()) {
-        return Err(Error::Corruption("unsupported native pool snapshot".into()));
-    }
+    PoolFormat::read(source.get(FORMAT_KEY)?.as_deref())?;
     visit_protocol_receipts(source, emit)?;
     for namespace in [b"metadata".as_slice(), b"system_metadata".as_slice()] {
         let transaction = kv::Database::read_from_snapshot(source.try_clone()?, namespace)?;
@@ -58,11 +57,12 @@ pub fn visit_live_receipts(
             if !key.starts_with(CATALOGUE) {
                 return Ok(());
             }
-            if key.len() != CATALOGUE.len() + 8 || value.as_slice() != b"v1" {
+            if key.len() != CATALOGUE.len() + 8 {
                 return Err(Error::Corruption(
                     "invalid filesystem catalogue record".into(),
                 ));
             }
+            read_registration(Some(value.as_slice()))?;
             let dataset = DatasetId(u64::from_be_bytes(
                 key[CATALOGUE.len()..].try_into().unwrap(),
             ));
@@ -71,10 +71,8 @@ pub fn visit_live_receipts(
                     "filesystem catalogue uses reserved protocol dataset".into(),
                 ));
             }
-            let mut namespace = [0; 19];
-            namespace[..11].copy_from_slice(b"filesystem/");
-            namespace[11..].copy_from_slice(&dataset.0.to_be_bytes());
-            let transaction = kv::Database::read_from_snapshot(source.try_clone()?, &namespace)?;
+            let transaction =
+                kv::Database::read_from_snapshot(source.try_clone()?, &namespace(dataset))?;
             filesystem::roots::visit_snapshot_receipts(&transaction, dataset, &mut |root| {
                 emit(RootReference {
                     receipt: root.receipt,

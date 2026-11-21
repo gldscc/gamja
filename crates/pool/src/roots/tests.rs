@@ -316,4 +316,19 @@ fn malformed_catalogue_rows_and_uninitialized_dataset_fail_closed() {
         }
         pool.raw_store().transaction(|tx| tx.delete(&key)).unwrap();
     }
+
+    let dataset = DatasetId(999);
+    pool.filesystem(dataset, true).unwrap();
+    let database = filesystem_database(&pool, dataset);
+    let tx = database.begin_write().unwrap();
+    tx.open_table(kv::TableDefinition::<&str, u64>::new("system"))
+        .unwrap()
+        .remove("export_lo")
+        .unwrap();
+    tx.commit().unwrap();
+    let source = pool.raw_store().snapshot().unwrap();
+    assert!(matches!(
+        visit_live_receipts(&source, &mut |_| Ok(())),
+        Err(Error::Corruption(message)) if message == "missing export ID"
+    ));
 }

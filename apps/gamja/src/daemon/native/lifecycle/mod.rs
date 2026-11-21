@@ -1,4 +1,7 @@
 //! Incremental maintenance; stop waits actual blocking work rather than aborting its future.
+mod journal;
+pub(crate) use journal::{journal_exit, start_journal};
+
 use contracts::containers::{Directory, Kind};
 use model::{Error, Result};
 use std::{
@@ -98,7 +101,9 @@ impl Maintenance {
                             managed_cursors.insert(c.slot, next);
                         }
                         Err(
-                            filesystem::model::Error::Resource | filesystem::model::Error::Conflict,
+                            filesystem::model::Error::Resource
+                            | filesystem::model::Error::Conflict
+                            | filesystem::model::Error::Storage(Error::ResourceExhausted(_)),
                         ) => {}
                         Err(e) => return Err(Error::Backend(Box::new(e))),
                     }

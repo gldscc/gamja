@@ -169,10 +169,56 @@ fn protocol_atomic_objects_keep_system_roles_fallback_eof_and_receiver_ledgers()
     );
 }
 #[test]
+fn verified_buffered_put_checks_conditions_and_reopens_with_exact_bytes() {
+    let (_dir, path, pool) = create();
+    let (_foreign_dir, _foreign_path, foreign_pool) = create();
+    let store = pool.raw_store();
+    let foreign = foreign_pool.raw_store();
+    let service = pool.user_objects();
+    let dataset = DatasetId(2);
+    let mut bytes = vec![0; contracts::MAX_BUFFERED_PUT_BYTES];
+    blake3::Hasher::new()
+        .update(b"verified buffered small object")
+        .finalize_xof()
+        .fill(&mut bytes);
+    let publish = |key, reserved_by: &volume::Store| {
+        let length = bytes.len();
+        let lease = reserved_by.reserve_memory(length).unwrap();
+        assert_eq!(
+            store.owns_memory_lease(&lease),
+            std::ptr::eq(store.as_ref(), reserved_by)
+        );
+        let input =
+            contracts::puts::VerifiedBufferedPut::new(bytes.clone(), length, Box::new(lease))
+                .unwrap();
+        service.put_verified_buffered(dataset, key, input, ObjectCondition::Missing, b"verified")
+    };
+    let own = publish("owned-buffer", &store).unwrap();
+    let borrowed = publish("foreign-buffer", &foreign).unwrap();
+    let before = store.generation().unwrap();
+    assert!(matches!(
+        publish("owned-buffer", &store),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(store.generation().unwrap(), before);
+    drop(service);
+    drop(store);
+    drop(pool);
+    let reopened = Pool::open(&[path], volume::Limits::default()).unwrap();
+    let service = reopened.user_objects();
+    for expected in [own, borrowed] {
+        let object = service.head_object(dataset, &expected.key).unwrap();
+        assert_eq!(object.version, expected.version);
+        assert_eq!(object.application_metadata, b"verified");
+        assert_eq!(read(service.as_ref(), &object), bytes);
+    }
+}
+
+#[test]
 fn small_objects_publish_payload_namespace_and_terminal_decision_in_one_root() {
     let (_dir, path, pool) = create();
     let service = pool.user_objects();
-    for size in [0, 4096, 65536] {
+    for size in [0, 4096, 65536, 1024 * 1024] {
         let bytes = vec![size as u8; size];
         let before = pool.raw_store().generation().unwrap();
         let object = service
@@ -214,7 +260,7 @@ fn small_objects_publish_payload_namespace_and_terminal_decision_in_one_root() {
 fn large_prefix_fallback_preserves_every_byte_across_short_reads() {
     let (_d, _p, pool) = create();
     let service = pool.user_objects();
-    for size in [65536, 65537, 140000] {
+    for size in [65536, 1024 * 1024, 1024 * 1024 + 1] {
         let bytes = (0..size).map(|n| (n % 251) as u8).collect::<Vec<_>>();
         let before = pool.raw_store().generation().unwrap();
         let object = service
@@ -231,7 +277,7 @@ fn large_prefix_fallback_preserves_every_byte_across_short_reads() {
             .unwrap();
         let commits = pool.raw_store().generation().unwrap() - before;
         assert_eq!(read(service.as_ref(), &object), bytes);
-        if size == 65536 {
+        if size <= 1024 * 1024 {
             assert_eq!(commits, 1)
         } else {
             assert!(commits > 1)
@@ -452,8 +498,20 @@ fn compare_and_swap_rechecks_after_input_when_delete_recreate_races() {
 }
 #[test]
 fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_graph() {
+    use contracts::puts::PutPreparation;
     use std::time::Duration;
     use volume::device::{FaultAction, FaultInjection};
+    let publish = |service: &Arc<dyn ObjectService>| {
+        let bytes = b"new body".to_vec();
+        let Some(PutPreparation::Buffered(plan)) = service
+            .clone()
+            .prepare_put(DatasetId(2), "candidate", bytes.len())
+            .unwrap()
+        else {
+            panic!("expected owner-reserved candidate");
+        };
+        plan.publish(bytes, ObjectCondition::Missing, b"attrs")
+    };
     let (_dir, _path, pool) = create();
     let service = pool.user_objects();
     service
@@ -471,15 +529,7 @@ fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_
         writer.inject_fault(None).unwrap();
         writer.abort().unwrap();
     }
-    service
-        .put_object(
-            DatasetId(2),
-            "candidate",
-            &mut Cursor::new(b"new body"),
-            ObjectCondition::Missing,
-            b"attrs",
-        )
-        .unwrap();
+    publish(&service).unwrap();
     drop(service);
     pool.drain(Duration::from_secs(1)).unwrap();
     let events = tx
@@ -515,13 +565,7 @@ fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_
                 .unwrap();
             writer.abort().unwrap();
         }
-        let result = service.put_object(
-            DatasetId(2),
-            "candidate",
-            &mut Cursor::new(b"new body"),
-            ObjectCondition::Missing,
-            b"attrs",
-        );
+        let result = publish(&service);
         assert!(result.is_err(), "event {event} should inject failure");
         drop(service);
         drop(pool);

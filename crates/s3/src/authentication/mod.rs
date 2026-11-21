@@ -35,7 +35,19 @@ impl S3Access for Access {
         let action = action(context.s3_op().name());
         let resource = resource(bucket, key);
         let identity = if let Some(provider) = &self.0.config.credential_provider {
-            let credential = provider::lookup(provider.as_ref(), &access_key).await?;
+            let (credential, policy) = match provider::take_request_credential(&access_key) {
+                Some(session) => (session.credential, Some(session.policy)),
+                None => (
+                    provider::lookup(provider.as_ref(), &access_key).await?,
+                    None,
+                ),
+            };
+            if credential
+                .expires_at
+                .is_some_and(|expiry| expiry <= crate::object::now())
+            {
+                return Err(s3s::s3_error!(ExpiredToken));
+            }
             match (
                 credential.session_token.as_deref(),
                 session_token.as_deref(),
@@ -48,11 +60,15 @@ impl S3Access for Access {
                 (None, None) => {}
                 _ => return Err(s3s::s3_error!(InvalidToken)),
             }
-            if !provider
-                .authorize(&access_key, session_token.as_deref(), &action, &resource)
-                .await
-                .map_err(provider_error)?
-            {
+            let allowed = if let Some(policy) = policy {
+                policy(&action, &resource)
+            } else {
+                provider
+                    .authorize(&access_key, session_token.as_deref(), &action, &resource)
+                    .await
+            }
+            .map_err(provider_error)?;
+            if !allowed {
                 return Err(s3s::s3_error!(AccessDenied));
             }
             Identity {

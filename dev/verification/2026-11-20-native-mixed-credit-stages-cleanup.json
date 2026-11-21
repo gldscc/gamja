@@ -1,0 +1,109 @@
+{
+  "server_initial_state": "Stopped",
+  "server_final_state": "Stopped",
+  "client_profile_removed": true,
+  "profiles": {
+    "channel-events": "Running",
+    "gamja": "Stopped",
+    "owlet": "Stopped"
+  },
+  "labels": [
+    {
+      "label": "task=gamja-mixed-credit-reference",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-credit-final",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-credit-final-trace",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-credit-local",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-credit-trace",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-credit-v2",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-credit-v2-trace",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-credit-v3",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-credit-v3-trace",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-credit-split-before",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-credit-split-retry",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-credit-split-final",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    {
+      "label": "task=gamja-mixed-credit-split",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    }
+  ],
+  "task_images_removed": [
+    "gamja-credit-trace-20261120:v3",
+    "gamja-credit-trace-20261120:v2",
+    "gamja-credit-trace-20261120:after",
+    "gamja-credit-trace-20261120:trace",
+    "gamja-credit-trace-20261120:before"
+  ],
+  "task_containers_remaining": 0,
+  "task_volumes_remaining": 0,
+  "guest_mount_and_secret_paths_remaining": 0,
+  "build_cache_existing_records_before": 255,
+  "build_cache_existing_records_missing": 0,
+  "task_build_cache_records_removed": 40,
+  "task_build_cache_records_remaining": [],
+  "archives_sha256": {
+    "2026-11-20-native-mixed-credit-stages-raw.tar.gz": "0c77c5774bdda145f6bd2f106dde3956296466c0cc2c9d449d1374d739437453",
+    "2026-11-20-native-mixed-credit-stages.json": "97a61ab85f5cc0c712b652ca423ef596b434f7881535d9b90d139605cef503c8"
+  },
+  "host_fixture_removed": true
+}

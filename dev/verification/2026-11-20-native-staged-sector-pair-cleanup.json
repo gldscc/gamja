@@ -1,0 +1,64 @@
+{
+  "fixtures": {
+    "unpaired": {
+      "label": "task=gamja-mixed-ready-unpaired",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    "final-run": {
+      "label": "task=gamja-mixed-ready-final",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    "coverage": {
+      "label": "task=gamja-mixed-ready-coverage",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    "primary": {
+      "label": "task=gamja-mixed-ready-primary",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    },
+    "policy": {
+      "label": "task=gamja-mixed-ready-policy",
+      "failures": [],
+      "task_containers_remaining": 0,
+      "task_volumes_remaining": 0
+    }
+  },
+  "removed_exact_test_images": [
+    "gamja:block-ready-after",
+    "gamja:block-ready-final",
+    "gamja:block-ready-before",
+    "gamja:block-ready-buildbase",
+    "1ef30088bab0",
+    "4c1453978f2b",
+    "70846a811367",
+    "c63616c365ba",
+    "e580cab957ae",
+    "9017446e0c88",
+    "4e0c0e833af0",
+    "f438cbb68537",
+    "796fdf64e938",
+    "694617824c31",
+    "6a9f8fa077f8",
+    "46d55b219b4f",
+    "0c8c94815498",
+    "ab62a9defaee",
+    "681bc8feaeba",
+    "d528a4e9ad27",
+    "78de92da7c25",
+    "9d3ab2877a4c"
+  ],
+  "preexisting_images_preserved": 14,
+  "guest_free_block_trim": "/var/lib/docker: 39.1 GiB (42016595968 bytes) trimmed",
+  "client_vm_deleted": true,
+  "server_vm_restored_to_stopped": true,
+  "profiles": "PROFILE           STATUS     ARCH       CPUS    MEMORY    DISK      RUNTIME    ADDRESS\nchannel-events    Running    aarch64    2       2GiB      10GiB     docker     \ngamja             Stopped    aarch64    4       6GiB      200GiB    docker     \nowlet             Stopped    aarch64    4       6GiB      80GiB     docker",
+  "temporary_workspace_verified_removed_after_report": true
+}

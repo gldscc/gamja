@@ -27,7 +27,9 @@ All format fields have explicit byte encoding, version and BLAKE3 checksum. Page
 4. Write witness A and flush; write witness B and flush.
 5. Return the acknowledged generation and invalidate the current snapshot-reader cache.
 
-Consequently a single-device commit without a partial page has seven fault-injectable events: data flush, root write/flush, and two witness write/flush pairs. These additional writes/flushes are deliberate durability cost and must be included in performance comparisons. Batching/owner drain scheduling belongs to the upper layer.
+This sequence applies to direct Group commits and maintenance. Application transactions stage the alternate root before flushing every member, so one barrier covers the candidate root, payload and metadata. Both old witnesses remain intact until that barrier has succeeded. The two witness write/flush pairs then run separately, preserving a valid witness if the other witness page tears.
+
+A single-device application commit with no partial page now has six fault-injectable events and three sync calls. Application commits write version 4 roots, which recovery accepts only with a matching witness. Earlier binaries reject acknowledged version 4 roots. Recovery also verifies the highest valid witness before selecting a legacy or maintenance root. A candidate root that reached storage before the first barrier cannot be selected without a new witness.
 
 `rollback_uncommitted` restores the last committed tails and drops the pending page. It refuses after an I/O/publication failure. Every write/flush failure fences mutation/new snapshots until drain and reopen; an uncertain root publication returns `OutcomeUnknown`. Cached `root()`/`generation()` are last acknowledged values, not a resolution of an uncertain publication.
 
@@ -39,7 +41,7 @@ Consequently a single-device commit without a partial page has seven fault-injec
 
 ## Recovery and failure model
 
-Mount reads reserved records and streams 33 inventory pages per member to verify their root-bound digest. It does not scan all segments or build an in-memory allocation bitmap. Version 2 reserves a fixed 512 KiB control area and supports at most 2^20 64 MiB segments per device (64 TiB plus control). Version 1 is explicitly rejected; there is no silent conversion. The highest valid witness must have a matching valid superblock generation and digest; otherwise mount fails instead of silently rolling back. A complete higher, unacknowledged superblock may be recovered after the witnessed root is verified. Witness redundancy and activation markers are repaired from authoritative roots.
+Mount reads reserved records and streams 33 inventory pages per member to verify their root-bound digest. It does not scan all segments or build an in-memory allocation bitmap. Version 2 reserves a fixed 512 KiB control area and supports at most 2^20 64 MiB segments per device (64 TiB plus control). Version 1 is explicitly rejected; there is no silent conversion. The highest valid witness must have a matching valid superblock generation and digest; otherwise mount fails instead of silently rolling back. A complete higher, unacknowledged legacy or maintenance superblock may be recovered after the witnessed root is verified. Version 4 application roots require an exact witness. Witness redundancy and activation markers are repaired from authoritative roots.
 
 The witness scheme detects loss/corruption of the acknowledged superblock under an explicitly **single-4KiB-page fault model**, assuming truthful flush ordering and checksum integrity. It does not establish recovery from arbitrary multi-copy corruption or devices that falsely report persistence. Process/error injection tests are not power-cut qualification.
 
@@ -58,6 +60,22 @@ Changes are local and managed through the upper layer's drain/checkpoint protoco
 `grow_image` explicitly extends a test image. `grow_device` re-queries real capacity and adopts additional capacity through a new root. Merely observing a larger device on open does not adopt it. Shrink and removal are refused. Device change and same-device growth are separate operations.
 
 ## I/O and memory limits
+
+`Store::enable_device_queue` shares positional I/O and durability admission across
+Volume and segmented S3 journal handles on the same Linux backing block device.
+Partitions of the same device share a queue. Unresolved backing uses one
+process-wide queue. The queue does not infer topology behind a VM or shared
+storage controller. Its outstanding operations use the existing read-view count
+and transfer budget. A 4 KiB minimum physical transfer preserves the existing
+metadata-page granularity. One sync or durable vectored write runs per backing
+at a time, and background work reserves one slot for other traffic at depth two
+or higher. Existing callers own request buffers. No payload enters the queue.
+
+Device stats count positional syscalls, bytes, failures, concurrency, admission
+wait and syscall wall time. These counters do not measure background kernel
+writeback or hardware queue depth. At depth one, all operations share the same
+slot. Admission releases before the caller proceeds and preserves data, witness
+and ACK order.
 
 The current backend is honestly **buffered positional I/O**, not O_DIRECT. Linux native-device geometry uses safe rustix `BLKSSZGET`/`BLKPBSZGET` wrappers and safe end-seek capacity checks; supported logical/physical sectors divide or fit the 4KiB page geometry. No handwritten unsafe is used. Real Linux block devices and CSI expansion have not been tested here, and tools only wrote temporary image files.
 

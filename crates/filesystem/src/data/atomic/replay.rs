@@ -1,0 +1,326 @@
+//! The typed Files part of an already-approved journal checkpoint.
+use super::*;
+use crate::directory::common::save_live_node;
+use ::model::PreparedReceipt;
+use std::{
+    sync::{Arc, RwLockReadGuard},
+    time::Duration,
+};
+
+mod approval;
+#[cfg(test)]
+mod tests;
+
+/// One admitted journal block and its immutable payload, held until its read body drops.
+#[derive(Clone)]
+pub struct ApprovedBlockEdit {
+    pub edit: JournalBlockEdit,
+    pub payload: Arc<dyn ApprovedPayload>,
+}
+
+/// The edits in one approval record, in approval order.
+pub type ApprovedBatch = Arc<[ApprovedBlockEdit]>;
+pub const MAX_JOURNAL_OVERWRITES: usize = 4;
+
+/// References to the approval records newer than the captured root's cut, in approval order.
+#[derive(Clone)]
+pub struct ApprovedView {
+    batches: [Option<ApprovedBatch>; MAX_JOURNAL_OVERWRITES],
+}
+
+impl ApprovedView {
+    pub fn new(batches: [Option<ApprovedBatch>; MAX_JOURNAL_OVERWRITES]) -> Option<Self> {
+        batches
+            .iter()
+            .flatten()
+            .any(|batch| !batch.is_empty())
+            .then_some(Self { batches })
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &ApprovedBlockEdit> {
+        self.batches.iter().flatten().flat_map(|batch| batch.iter())
+    }
+}
+
+pub trait ApprovedPayload: Send + Sync {
+    fn read(&self, snapshot: &kv::Snapshot, output: &mut [u8; BLOCK_BYTES]) -> ::model::Result<()>;
+
+    /// A proof that retains this exact durable block receipt.
+    fn reused_receipt(&self) -> Option<&PreparedReceipt> {
+        None
+    }
+}
+
+pub struct JournalApproval {
+    pub edit: JournalBlockEdit,
+    pub reuse: Option<(PreparedReceipt, kv::Snapshot)>,
+}
+
+pub struct JournalGroupApproval {
+    pub overwrites: [JournalBlockEdit; MAX_JOURNAL_OVERWRITES],
+    pub reuse: Option<(
+        kv::Snapshot,
+        [Option<PreparedReceipt>; MAX_JOURNAL_OVERWRITES],
+    )>,
+}
+
+pub trait JournalAccess: Send + Sync {
+    fn capture(&self) -> ::model::Result<(kv::Snapshot, Option<ApprovedView>)>;
+    fn admit_cow(&self) -> ::model::Result<RwLockReadGuard<'_, ()>>;
+    /// The online journal's maximum group of complete overwrite blocks.
+    fn max_group_blocks(&self) -> Option<usize> {
+        None
+    }
+    fn wait_for_capacity(
+        &self,
+        _edits: usize,
+        _timeout: Duration,
+    ) -> ::model::Result<Option<bool>> {
+        Ok(None)
+    }
+    fn try_approve(
+        &self,
+        bytes: &[u8; BLOCK_BYTES],
+        prepare: &mut dyn FnMut() -> Result<Option<JournalApproval>>,
+    ) -> Result<bool>;
+    fn reuse_matching_blocks(&self) -> bool {
+        false
+    }
+    fn try_approve_group(
+        &self,
+        blocks: &[&[u8; BLOCK_BYTES]],
+        prepare: &mut dyn FnMut() -> Result<Option<JournalGroupApproval>>,
+    ) -> Result<bool>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalEditKind {
+    Overwrite,
+    AppendAtEof,
+}
+
+/// A complete aligned block and the inode version on which approval is based.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JournalBlockEdit {
+    pub inode: u64,
+    pub generation: u64,
+    pub offset: u64,
+    pub predecessor_change: u64,
+    pub timestamp: Time,
+    pub kind: JournalEditKind,
+}
+
+impl JournalBlockEdit {
+    fn validate(self, node: &Node) -> Result<u64> {
+        if self.inode != node.attrs.inode
+            || self.generation != node.attrs.generation
+            || self.predecessor_change != node.attrs.change
+        {
+            return Err(Error::Stale);
+        }
+        let end = self
+            .offset
+            .checked_add(BLOCK_BYTES as u64)
+            .filter(|&end| end <= i64::MAX as u64)
+            .ok_or(Error::Invalid)?;
+        let valid_position = match self.kind {
+            JournalEditKind::Overwrite => end <= node.attrs.size,
+            JournalEditKind::AppendAtEof => self.offset == node.attrs.size,
+        };
+        if node.attrs.kind != Kind::File
+            || node.attrs.nlink == 0
+            || node.attrs.change == u64::MAX
+            || self.timestamp.nanos >= 1_000_000_000
+            || !self.offset.is_multiple_of(BLOCK_BYTES as u64)
+            || !valid_position
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(end)
+    }
+
+    /// Apply the approved state to a local inode version and return its block number.
+    pub(crate) fn project(self, node: &mut Node) -> Result<u64> {
+        let end = self.validate(node)?;
+        if self.kind == JournalEditKind::AppendAtEof {
+            node.attrs.size = end;
+        }
+        node.attrs.change += 1;
+        node.data_change = node.attrs.change;
+        node.attrs.mtime = self.timestamp;
+        node.attrs.ctime = self.timestamp;
+        Ok(self.offset / BLOCK_BYTES as u64)
+    }
+}
+
+/// Only the last approval for a block needs a receipt in the next root.
+pub fn journal_edit_survives(writes: &[(JournalBlockEdit, PreparedReceipt)], index: usize) -> bool {
+    let Some((write, _)) = writes.get(index) else {
+        return false;
+    };
+    !writes[index + 1..]
+        .iter()
+        .any(|(later, _)| later.inode == write.inode && later.offset == write.offset)
+}
+
+impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
+    /// Bind an already-admitted Pool writer to this Files namespace.
+    pub fn adopt_journal_checkpoint<'tx>(
+        &self,
+        tx: kv::NativeTransaction<'tx>,
+    ) -> Result<kv::WriteTransaction<'tx>> {
+        self.database.adopt_native_write(tx).map_err(backend)
+    }
+
+    /// Conservative operation and byte charges for typed Files staging in a shared writer.
+    /// Blob preparation and the journal cursor have separate budgets.
+    pub fn journal_checkpoint_cost(
+        &self,
+        writes: &[(JournalBlockEdit, PreparedReceipt)],
+        reuse: &[bool],
+    ) -> Result<(usize, usize)> {
+        if writes.is_empty() {
+            return Ok((0, 0));
+        }
+        let db = &self.database;
+        let inode_key = size_of::<u64>();
+        let (nodes, node) = db
+            .native_checked_insert_cost(NODES, inode_key, MAX_NODE_BYTES)
+            .map_err(backend)?;
+        let (system, epoch) = db
+            .native_checked_insert_cost(SYSTEM, "live_epoch".len(), size_of::<u64>())
+            .map_err(backend)?;
+        let (blocks, block) = db
+            .native_checked_insert_cost(BLOCKS, block_key(0, 0).len(), RECEIPT_BYTES)
+            .map_err(backend)?;
+        let (stages, stage) = db.native_lookup_cost(STAGES, inode_key).map_err(backend)?;
+        let (truncates, truncate) = db
+            .native_lookup_cost(TRUNCATES, inode_key)
+            .map_err(backend)?;
+        let (owners, owner) = db
+            .native_lookup_cost(TREE_OWNERS, inode_key)
+            .map_err(backend)?;
+        let (tree_stages, tree_stage) = db
+            .native_lookup_cost(TREE_STAGES, inode_key)
+            .map_err(backend)?;
+        let mut cost = nodes + system + blocks + stages + truncates + owners + tree_stages;
+        // Visibility checks look at both inode and parent owners and may open a tree stage.
+        let run = node + epoch + stage + truncate + owner + owner + tree_stage;
+        for _ in writes.chunk_by(|(a, _), (b, _)| a.inode == b.inode) {
+            cost = cost + run;
+        }
+        for index in 0..writes.len() {
+            if journal_edit_survives(writes, index) || reuse.get(index).copied().unwrap_or(false) {
+                cost = cost + block;
+            }
+        }
+        Ok((cost.operations, cost.bytes))
+    }
+
+    /// Replay the ordered writes and their journal cursor in one typed Files transaction.
+    /// The materializer returns receipts only for writes surviving in this root, in approval order.
+    pub fn replay_journal_edits(
+        &self,
+        writes: &[(JournalBlockEdit, PreparedReceipt)],
+        reuse: &[bool],
+        prepare: impl FnOnce(&kv::WriteTransaction<'_>) -> Result<Vec<PreparedReceipt>>,
+        cut: impl FnOnce(&kv::WriteTransaction<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let tx = self.database.begin_write().map_err(backend)?;
+        let receipts = prepare(&tx)?;
+        self.stage_journal_edits(&tx, writes, receipts, reuse)?;
+        cut(&tx)?;
+        tx.commit().map_err(uncertain)
+    }
+
+    /// Stage accepted edits in a transaction for this Files namespace.
+    /// The caller must abort the transaction on error.
+    pub fn stage_journal_edits(
+        &self,
+        tx: &kv::WriteTransaction<'_>,
+        writes: &[(JournalBlockEdit, PreparedReceipt)],
+        receipts: Vec<PreparedReceipt>,
+        reuse: &[bool],
+    ) -> Result<()> {
+        if !reuse.is_empty() && reuse.len() != writes.len() {
+            return Err(corrupt("Files journal reuse count differs"));
+        }
+        let mut receipts = receipts.into_iter();
+        let mut index = 0;
+        for run in writes.chunk_by(|(a, _), (b, _)| a.inode == b.inode) {
+            let mut current = None;
+            for (write, expected) in run {
+                if expected.dataset_id != self.dataset
+                    || expected.logical_bytes != BLOCK_BYTES as u64
+                {
+                    return Err(corrupt("Files journal receipt differs"));
+                }
+                let receipt = if journal_edit_survives(writes, index) {
+                    let receipt = receipts
+                        .next()
+                        .ok_or_else(|| corrupt("Files journal receipt count differs"))?;
+                    if receipt != *expected {
+                        return Err(corrupt("Files journal receipt differs"));
+                    }
+                    Some(receipt)
+                } else {
+                    None
+                };
+                let node = if let Some(node) = &mut current {
+                    node
+                } else {
+                    current.insert(replay_node(tx, write.inode)?)
+                };
+                let block = write.project(node)?;
+                if reuse.get(index).copied().unwrap_or(false) {
+                    let blocks = tx.open_table(BLOCKS).map_err(backend)?;
+                    let found = blocks
+                        .get(block_key(write.inode, block).as_slice())
+                        .map_err(backend)?;
+                    if found.as_ref().map(|raw| raw.value())
+                        != Some(encode_receipt(expected).as_slice())
+                    {
+                        return Err(corrupt(
+                            "Files reused journal receipt differs from the current block",
+                        ));
+                    }
+                } else if let Some(receipt) = receipt {
+                    tx.open_table(BLOCKS)
+                        .map_err(backend)?
+                        .insert(
+                            block_key(write.inode, block).as_slice(),
+                            encode_receipt(&receipt).as_slice(),
+                        )
+                        .map_err(backend)?;
+                }
+                index += 1;
+            }
+            save_live_node(tx, current.as_ref().unwrap(), run.len() as u64)?;
+        }
+        if receipts.next().is_some() {
+            return Err(corrupt("Files journal receipt count differs"));
+        }
+        Ok(())
+    }
+}
+
+fn replay_node(tx: &kv::WriteTransaction<'_>, inode: u64) -> Result<Node> {
+    let node = node_in(tx, inode)?;
+    if crate::trees::private_in(tx, &node)?
+        || tx
+            .open_table(STAGES)
+            .map_err(backend)?
+            .get(inode)
+            .map_err(backend)?
+            .is_some()
+        || tx
+            .open_table(TRUNCATES)
+            .map_err(backend)?
+            .get(inode)
+            .map_err(backend)?
+            .is_some()
+    {
+        return Err(Error::Stale);
+    }
+    Ok(node)
+}

@@ -68,6 +68,12 @@ impl StateStore for Memory {
 }
 struct Fixture(Arc<AtomicUsize>);
 impl Provider for Fixture {
+    fn preview_placement(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        if bytes != b"{\"revision\":1}" {
+            return Err(Error::InvalidArgument("fixture requires exact JSON bytes"));
+        }
+        Ok(br#"{"revision":1,"changes":[]}"#.to_vec())
+    }
     fn snapshot(&self) -> Result<Snapshot> {
         self.0.fetch_add(1, Ordering::SeqCst);
         let mut s: Snapshot =
@@ -147,6 +153,25 @@ async fn console_reuses_real_auth_and_serves_only_cached_bounded_snapshots() -> 
     assert!(raw.contains("HttpOnly"));
     let cookie = raw.split(';').next().unwrap().to_owned();
     let session: serde_json::Value = login.json().await.unwrap();
+    let preview = |token: &str| {
+        client
+            .post(format!("{origin}/console/api/placement/preview"))
+            .header("Origin", &origin)
+            .header("Cookie", &cookie)
+            .header("X-CSRF-Token", token)
+            .body("{\"revision\":1}")
+    };
+    assert_eq!(preview("forged").send().await.unwrap().status(), 401);
+    let planned = preview(session["csrf_token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(planned.status(), 200);
+    assert_eq!(planned.headers()["cache-control"], "no-store");
+    assert_eq!(
+        planned.json::<serde_json::Value>().await.unwrap()["revision"],
+        1
+    );
     for _ in 0..3 {
         let response = client
             .get(format!("{origin}/console/api/snapshot"))

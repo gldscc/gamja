@@ -76,7 +76,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
         let (root, source_attrs) = {
             let _ns = self.namespace.lock().map_err(|_| Error::Resource)?;
-            let mut tx = self.database.begin_write().map_err(backend)?;
+            let mut tx = self.begin_write()?;
             tx.set_durability(Durability::Immediate).map_err(backend)?;
             if epoch_in(&tx)? != epoch {
                 return Err(Error::Conflict);
@@ -193,7 +193,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                             },
                             None,
                         )?;
-                        let mut tx = self.database.begin_write().map_err(backend)?;
+                        let mut tx = self.begin_write()?;
                         tx.set_durability(Durability::Immediate).map_err(backend)?;
                         tx.open_table(TREE_OWNERS)
                             .map_err(backend)?
@@ -238,7 +238,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                             &metadata,
                             &props,
                         )?;
-                        let mut tx = self.database.begin_write().map_err(backend)?;
+                        let mut tx = self.begin_write()?;
                         tx.set_durability(Durability::Immediate).map_err(backend)?;
                         let mut n = node_in(&tx, created.inode)?;
                         n.attrs.mode = a.mode & 0o777;
@@ -258,7 +258,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         }
         let result = (|| {
             let _ns = self.namespace.lock().map_err(|_| Error::Resource)?;
-            let mut tx = self.database.begin_write().map_err(backend)?;
+            let mut tx = self.begin_write()?;
             tx.set_durability(Durability::Immediate).map_err(backend)?;
             if epoch_in(&tx)? != epoch || cancel.load(Ordering::Acquire) {
                 return Err(Error::Conflict);

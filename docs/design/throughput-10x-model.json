@@ -1,6 +1,6 @@
 {
   "status": "Design model, not an implementation or measured forecast",
-  "source": "../../deploy/verification/2026-11-16-throughput.json",
+  "source": "../../dev/verification/2026-11-16-throughput.json",
   "source_sha256": "46d80182797ef17bc5b6f09ec0f12eec75ca07d3e150ab433b3da82f08dda9d3",
   "baseline_phase": "after",
   "concurrency": 32,

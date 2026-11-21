@@ -93,19 +93,42 @@ impl Database {
             Backend::File(database) => {
                 WriteBackend::File(Box::new(database.begin_write().map_err(backend)?))
             }
-            Backend::Raw { store, namespace } => WriteBackend::Raw(Box::new(RawWriter {
-                transaction: RefCell::new(
-                    store.begin_write_wait(std::time::Duration::from_secs(2))?,
-                ),
-                namespace: namespace.clone(),
-                tables: RefCell::new(Vec::new()),
-                failed: Cell::new(false),
-            })),
+            Backend::Raw { store, namespace } => WriteBackend::Raw(Box::new(RawWriter::new(
+                store.begin_write_wait(std::time::Duration::from_secs(2))?,
+                namespace.clone(),
+            ))),
         };
         Ok(WriteTransaction { inner })
     }
+
+    /// Start typed staging in this namespace using the same admitted native writer.
+    pub fn adopt_native_write<'db>(
+        &self,
+        tx: volume::Transaction<'db>,
+    ) -> Result<WriteTransaction<'db>> {
+        let Backend::Raw { store, namespace } = &self.inner else {
+            return Err(Error::InvalidArgument(
+                "adopting a native writer requires a native database",
+            ));
+        };
+        if !tx.belongs_to(store) {
+            return Err(Error::InvalidArgument(
+                "native writer belongs to another owner",
+            ));
+        }
+        Ok(WriteTransaction {
+            inner: WriteBackend::Raw(Box::new(RawWriter::new(tx, namespace.clone()))),
+        })
+    }
 }
 impl ReadTransaction {
+    pub fn native_snapshot(&self) -> Option<&volume::Snapshot> {
+        match &self.inner {
+            ReadBackend::Raw(context) => Some(&context.snapshot),
+            ReadBackend::File(_) => None,
+        }
+    }
+
     /// All typed tables/ranges must drop before returning the one owned view to a body reader.
     pub fn into_snapshot(self) -> Result<volume::Snapshot> {
         match self.inner {
@@ -199,20 +222,50 @@ impl<'db> WriteTransaction<'db> {
             WriteBackend::File(transaction) => (*transaction)
                 .commit()
                 .map_err(|error| Error::OutcomeUnknown(error.to_string())),
-            WriteBackend::Raw(writer) => {
-                let mut transaction = writer.transaction.into_inner();
-                if writer.failed.get() {
-                    transaction.abort()?;
-                    return Err(Error::Conflict("native facade transaction failed".into()));
-                }
-                for state in writer.tables.into_inner() {
-                    if state.dirty {
-                        transaction.put(&state.registry_key, &state.registry.encode())?;
-                    }
-                }
-                transaction.commit().map(|_| ())
+            WriteBackend::Raw(writer) => writer.into_staged()?.commit().map(|_| ()),
+        }
+    }
+
+    /// Stage dirty table registries and return the writer without publishing its root.
+    pub fn into_staged_native(self) -> Result<volume::Transaction<'db>> {
+        match self.inner {
+            WriteBackend::Raw(writer) => writer.into_staged(),
+            WriteBackend::File(_) => {
+                Err(Error::InvalidArgument("file writes have no native writer"))
             }
         }
+    }
+
+    /// Logical charges at this point plus the registry puts deferred to commit.
+    /// This budget does not estimate physical COW pages or temporary allocations.
+    pub fn native_commit_budget(
+        &self,
+    ) -> Result<(volume::budget::WriteCost, volume::budget::WriteCost)> {
+        use volume::budget::WriteCost;
+        let WriteBackend::Raw(writer) = &self.inner else {
+            return Err(Error::InvalidArgument(
+                "logical budget requires a native writer",
+            ));
+        };
+        let transaction = writer.transaction_ref()?;
+        let tables = writer
+            .tables
+            .try_borrow()
+            .map_err(|_| Error::ResourceExhausted("native table registry is borrowed".into()))?;
+        let registries =
+            tables
+                .iter()
+                .filter(|state| state.dirty)
+                .fold(WriteCost::default(), |cost, state| {
+                    cost + WriteCost {
+                        operations: 1,
+                        bytes: state.registry_key.len() + state.registry.encoded_len(),
+                    }
+                });
+        Ok((
+            transaction.write_cost() + registries,
+            transaction.limits().write_limit(),
+        ))
     }
 }
 
@@ -228,6 +281,29 @@ impl Drop for CallbackGuard<'_> {
     }
 }
 impl<'db> RawWriter<'db> {
+    fn new(transaction: volume::Transaction<'db>, namespace: Vec<u8>) -> Self {
+        Self {
+            transaction: RefCell::new(transaction),
+            namespace,
+            tables: RefCell::new(Vec::new()),
+            failed: Cell::new(false),
+        }
+    }
+
+    fn into_staged(self) -> Result<volume::Transaction<'db>> {
+        let mut transaction = self.transaction.into_inner();
+        if self.failed.get() {
+            transaction.abort()?;
+            return Err(Error::Conflict("native facade transaction failed".into()));
+        }
+        for state in self.tables.into_inner() {
+            if state.dirty {
+                transaction.put(&state.registry_key, &state.registry.encode())?;
+            }
+        }
+        Ok(transaction)
+    }
+
     pub fn transaction_ref(&self) -> Result<RefMut<'_, volume::Transaction<'db>>> {
         if self.failed.get() {
             return Err(Error::Conflict("native facade transaction failed".into()));

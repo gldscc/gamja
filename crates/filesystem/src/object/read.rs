@@ -1,4 +1,5 @@
-use crate::{FileSystem, model::*};
+use crate::{FileSystem, format::validate_base_receipt, model::*};
+use ::model::DatasetId;
 use contracts::{BlobPort, NamespacePort};
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
@@ -11,13 +12,12 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         output: &mut [u8],
     ) -> Result<usize> {
         let _inode = self.locks[inode as usize % 64]
-            .lock()
+            .write()
             .map_err(|_| Error::Resource)?;
-        let node = self.node(inode)?;
-        if node.attrs.generation != generation || node.attrs.change != change {
-            return Err(Error::Conflict);
-        }
-        self.read_locked(inode, offset, output)
+        let (tx, pending) = self.capture_file_read()?;
+        let (node, pending) = self.projected_node_at(&tx, inode, pending)?;
+        node.check_version(generation, change)?;
+        self.read_projected(tx, node, pending, offset, output)
     }
 }
 
@@ -46,41 +46,56 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         };
         let receipt = {
             let _inode = self.locks[inode as usize % 64]
-                .lock()
+                .write()
                 .map_err(|_| Error::Resource)?;
-            let node = self.node(inode)?;
-            if node.attrs.generation != generation || node.attrs.change != change {
-                return Err(Error::Conflict);
-            }
+            let (transaction, pending) = self.capture_file_read()?;
+            let (node, pending) = self.projected_node_at(&transaction, inode, pending)?;
+            node.check_version(generation, change)?;
             if node.attrs.kind != Kind::File
                 || node.attrs.size != size
                 || offset.checked_add(length).is_none_or(|end| end > size)
             {
                 return Err(Error::Invalid);
             }
-            let Some(receipt) = node.base else {
-                return Ok(false);
-            };
-            if node.base_visible != size || receipt.logical_bytes != size {
+            if pending.is_some() {
                 return Ok(false);
             }
-            let tx = self.database.begin_read().map_err(crate::format::backend)?;
-            let table = tx
-                .open_table(crate::format::BLOCKS)
-                .map_err(crate::format::backend)?;
-            let from = crate::format::block_key(inode, 0);
-            let mut rows = table
-                .range::<&[u8]>(from.as_slice()..)
-                .map_err(crate::format::backend)?;
-            if let Some(row) = rows.next() {
-                let (key, _) = row.map_err(crate::format::backend)?;
-                if key.value().starts_with(&inode.to_be_bytes()) {
-                    return Ok(false);
-                }
-            }
-            receipt
+            whole_base(&transaction, &node, self.dataset)?
+        };
+        let Some(receipt) = receipt else {
+            return Ok(false);
         };
         source.read_range_frames(&receipt, offset, length, sink)?;
         Ok(true)
     }
+}
+
+pub(super) fn whole_base(
+    tx: &kv::ReadTransaction,
+    node: &Node,
+    dataset: DatasetId,
+) -> Result<Option<::model::PreparedReceipt>> {
+    let Some(receipt) = &node.base else {
+        return Ok(None);
+    };
+    validate_base_receipt(receipt, dataset)?;
+    if node.base_visible != node.attrs.size
+        || receipt.logical_bytes != node.attrs.size
+        || has_overlays(tx, node.attrs.inode)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(receipt.clone()))
+}
+
+fn has_overlays(tx: &kv::ReadTransaction, inode: u64) -> Result<bool> {
+    use crate::format::{BLOCKS, backend, block_key};
+    let table = tx.open_table(BLOCKS).map_err(backend)?;
+    let from = block_key(inode, 0);
+    let mut rows = table.range::<&[u8]>(from.as_slice()..).map_err(backend)?;
+    let Some(row) = rows.next() else {
+        return Ok(false);
+    };
+    let (key, _) = row.map_err(backend)?;
+    Ok(key.value().starts_with(&inode.to_be_bytes()))
 }

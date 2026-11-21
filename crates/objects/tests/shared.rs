@@ -208,15 +208,22 @@ fn list_is_lexical_across_directory_prefixes_and_rejects_path_aliases() {
     let mut expected = keys.map(str::to_owned).to_vec();
     expected.sort();
     assert_eq!(listed, expected);
-    let prefix = objects.list_objects(DATASET, "a-", None, 128).unwrap();
-    assert_eq!(
-        prefix
-            .objects
-            .into_iter()
-            .map(|object| object.key)
-            .collect::<Vec<_>>(),
-        vec!["a-", "a--/q"]
-    );
+    for (prefix, expected) in [
+        ("a-", &["a-", "a--/q"][..]),
+        ("a/", &["a/x"][..]),
+        ("a/x", &["a/x"][..]),
+        ("a//", &[][..]),
+        ("b/", &[][..]),
+    ] {
+        let page = objects.list_objects(DATASET, prefix, None, 128).unwrap();
+        assert_eq!(
+            page.objects
+                .into_iter()
+                .map(|object| object.key)
+                .collect::<Vec<_>>(),
+            expected,
+        );
+    }
     for key in [
         "/absolute",
         "../escape",

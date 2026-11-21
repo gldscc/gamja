@@ -1,0 +1,268 @@
+//! Non-graceful shutdown handling with an independent, read-only power authority.
+mod https;
+mod kubernetes;
+mod pods;
+mod power;
+
+use crate::config;
+use kubernetes::Kubernetes;
+use model::{Error, Result};
+use power::Redfish;
+use serde::Deserialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+const POD_RECOVERY_LABEL: &str = "storage.gamja.io/fast-failover";
+const OUT_OF_SERVICE: &str = "node.kubernetes.io/out-of-service";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    api_origin: String,
+    api_ca: PathBuf,
+    api_token: PathBuf,
+    redfish_ca: PathBuf,
+    poll_seconds: u64,
+    power_confirm_millis: Option<u64>,
+    #[serde(default)]
+    fast_pod_recovery_namespaces: Vec<String>,
+    nodes: Vec<Worker>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Worker {
+    name: String,
+    node_uid: String,
+    redfish_url: String,
+    system_uuid: String,
+    username_file: PathBuf,
+    password_file: PathBuf,
+}
+
+pub struct Failover {
+    api: Kubernetes,
+    power: Redfish,
+    workers: BTreeMap<String, Worker>,
+    interval: Duration,
+    confirm_delay: Duration,
+    fast_pod_recovery_namespaces: Vec<String>,
+}
+
+impl Failover {
+    pub fn open(path: &Path) -> Result<Self> {
+        let config: Config = config::read_config(path)?;
+        if !(1..=60).contains(&config.poll_seconds) || !(1..=64).contains(&config.nodes.len()) {
+            return Err(Error::InvalidArgument(
+                "failover expects 1..64 workers and a 1..60 second interval",
+            ));
+        }
+        if config
+            .power_confirm_millis
+            .is_some_and(|millis| !(100..=60_000).contains(&millis))
+        {
+            return Err(Error::InvalidArgument(
+                "power confirmation interval must be 100..60000 milliseconds",
+            ));
+        }
+        let namespaces: BTreeSet<_> = config.fast_pod_recovery_namespaces.iter().collect();
+        if namespaces.len() > 32
+            || namespaces.len() != config.fast_pod_recovery_namespaces.len()
+            || namespaces.iter().any(|name| !pods::valid_namespace(name))
+        {
+            return Err(Error::InvalidArgument(
+                "fast Pod recovery expects up to 32 distinct namespace names",
+            ));
+        }
+        let mut workers = BTreeMap::new();
+        let mut systems = BTreeSet::new();
+        for worker in config.nodes {
+            if !worker_name(&worker.name)
+                || !uuid(&worker.node_uid)
+                || !uuid(&worker.system_uuid)
+                || !systems.insert(worker.system_uuid.to_ascii_lowercase())
+                || !worker.username_file.is_absolute()
+                || !worker.password_file.is_absolute()
+            {
+                return Err(Error::InvalidArgument(
+                    "invalid failover worker identity or Redfish credentials",
+                ));
+            }
+            power::validate_url(&worker.redfish_url)?;
+            if workers.insert(worker.name.clone(), worker).is_some() {
+                return Err(Error::InvalidArgument("duplicate failover worker"));
+            }
+        }
+        Ok(Self {
+            api: Kubernetes::new(&config.api_origin, &config.api_ca, config.api_token)?,
+            power: Redfish::new(&config.redfish_ca)?,
+            workers,
+            interval: Duration::from_secs(config.poll_seconds),
+            confirm_delay: Duration::from_millis(
+                config
+                    .power_confirm_millis
+                    .unwrap_or(config.poll_seconds * 1000),
+            ),
+            fast_pod_recovery_namespaces: config.fast_pod_recovery_namespaces,
+        })
+    }
+
+    /// Guard every non-graceful revoke, including a Kubernetes force detach
+    /// that did not originate in our watcher. Node readiness alone grants no proof.
+    pub(crate) fn authorize_revoke(&self, node: &str) -> Result<()> {
+        let record = self.api.node(node)?;
+        let worker = self.workers.get(node);
+        if worker.is_some_and(|worker| !record.matches(&worker.node_uid)) {
+            return Err(Error::Conflict(
+                "worker UID changed before revocation".into(),
+            ));
+        }
+        if record.ready() && !record.out_of_service() {
+            return Ok(());
+        }
+        let worker = worker.ok_or_else(|| {
+            Error::Conflict("failed worker identity is not pinned for failover".into())
+        })?;
+        if !self.power.is_off(worker)? {
+            return Err(Error::Conflict(
+                "worker power-off has not been confirmed".into(),
+            ));
+        }
+        eprintln!("csi_failover revoke_power_verified node={node}");
+        Ok(())
+    }
+
+    pub async fn watch(self: Arc<Self>) {
+        loop {
+            let this = self.clone();
+            match tokio::task::spawn_blocking(move || this.observe_workers()).await {
+                Ok(Ok(candidates)) if !candidates.is_empty() => {
+                    // Share one timer across candidates; healthy nodes keep the usual poll rate.
+                    tokio::time::sleep(self.confirm_delay).await;
+                    let this = self.clone();
+                    if tokio::task::spawn_blocking(move || this.confirm_workers(candidates))
+                        .await
+                        .is_err()
+                    {
+                        eprintln!("csi_failover confirmation_failed");
+                    }
+                }
+                Ok(Ok(_)) => {}
+                _ => eprintln!("csi_failover observation_failed"),
+            }
+            tokio::time::sleep(self.interval).await;
+        }
+    }
+
+    fn observe_workers(&self) -> Result<Vec<String>> {
+        let mut off = Vec::new();
+        for name in self.api.attached_nodes()? {
+            let Some(worker) = self.workers.get(&name) else {
+                continue;
+            };
+            match self.off_node(worker) {
+                Ok(Some(_)) => {
+                    eprintln!("csi_failover power_off_observed node={name}");
+                    off.push(name);
+                }
+                Ok(None) => {}
+                Err(_) => eprintln!("csi_failover worker_observation_failed node={name}"),
+            }
+        }
+        Ok(off)
+    }
+
+    fn off_node(&self, worker: &Worker) -> Result<Option<kubernetes::Node>> {
+        let node = self.api.node(&worker.name)?;
+        if !node.matches(&worker.node_uid)
+            || (node.out_of_service() && self.fast_pod_recovery_namespaces.is_empty())
+            || !self.power.is_off(worker)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(node))
+    }
+
+    fn confirm_workers(&self, candidates: Vec<String>) {
+        let Ok(attached) = self.api.attached_nodes() else {
+            eprintln!("csi_failover confirmation_failed");
+            return;
+        };
+        let mut pending = Vec::new();
+        for name in &candidates {
+            if !attached.contains(name) {
+                continue;
+            }
+            let worker = &self.workers[name];
+            let node = match self.off_node(worker) {
+                Ok(Some(node)) => node,
+                Ok(None) => continue,
+                Err(_) => {
+                    eprintln!("csi_failover worker_observation_failed node={name}");
+                    continue;
+                }
+            };
+            let newly_tainted = !node.out_of_service();
+            if newly_tainted {
+                eprintln!(
+                    "csi_failover power_off_confirmed node={name} kube_ready={}",
+                    node.ready()
+                );
+                if self.api.mark_out_of_service(name, node).is_err() {
+                    eprintln!("csi_failover taint_retry node={name}");
+                    continue;
+                }
+                eprintln!("csi_failover out_of_service_published node={name}");
+            }
+            pending.extend(
+                self.fast_pod_recovery_namespaces
+                    .iter()
+                    .map(|ns| (worker, ns, newly_tainted)),
+            );
+        }
+        // Taint eviction is asynchronous. Revisit just the opted-in scopes with
+        // a Pod still waiting to terminate, then hand off to regular reconciliation.
+        for delay in [0, 25, 50, 100, 200] {
+            if pending.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(delay));
+            pending.retain(|(worker, namespace, newly_tainted)| {
+                match self.recover_pods(worker, namespace) {
+                    Ok(waiting_for_eviction) => *newly_tainted && waiting_for_eviction,
+                    Err(_) => {
+                        eprintln!(
+                            "csi_failover pod_recovery_retry node={} namespace={namespace}",
+                            worker.name
+                        );
+                        false
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn worker_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.')
+        })
+}
+
+fn uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, byte)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+        && id.bytes().any(|byte| byte != b'-' && byte != b'0')
+}

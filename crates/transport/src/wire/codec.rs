@@ -1,4 +1,6 @@
-use super::{MAX_MESSAGE, MAX_STRING, REQUEST_MAGIC, RESPONSE_MAGIC, VERSION};
+use super::{
+    MAX_MESSAGE, MAX_STRING, REQUEST_MAGIC, RESPONSE_MAGIC, RESPONSE_PREFIX_BYTES, VERSION,
+};
 use model::{
     ChunkId, CommittedObject, DatasetId, Error, NamespacePage, ObjectCondition, ObjectVersion,
     OperationDecision, OperationId, PreparedReceipt, Result, UploadRequest,
@@ -8,6 +10,15 @@ pub(crate) struct Encoder {
     bytes: Vec<u8>,
 }
 impl Encoder {
+    pub(crate) const EMPTY_SUCCESS: [u8; RESPONSE_PREFIX_BYTES] = {
+        let mut bytes = [0; RESPONSE_PREFIX_BYTES];
+        let (magic, tail) = bytes.split_at_mut(RESPONSE_MAGIC.len());
+        magic.copy_from_slice(RESPONSE_MAGIC);
+        let (version, _) = tail.split_at_mut(size_of::<u16>());
+        version.copy_from_slice(&VERSION.to_le_bytes());
+        bytes
+    };
+
     pub fn request(command: u8) -> Self {
         let mut s = Self {
             bytes: Vec::with_capacity(128),
@@ -21,9 +32,7 @@ impl Encoder {
         let mut s = Self {
             bytes: Vec::with_capacity(128),
         };
-        s.bytes.extend_from_slice(RESPONSE_MAGIC);
-        s.u16(VERSION);
-        s.u8(0);
+        s.bytes.extend_from_slice(&Self::EMPTY_SUCCESS);
         s
     }
     pub fn error() -> Self {
@@ -50,6 +59,9 @@ impl Encoder {
     }
     pub fn dataset(&mut self, id: DatasetId) {
         self.u64(id.0)
+    }
+    pub fn fixed<const N: usize>(&mut self, bytes: &[u8; N]) {
+        self.bytes.extend_from_slice(bytes);
     }
     pub fn operation(&mut self, id: OperationId) {
         self.bytes.extend_from_slice(&id.0.to_le_bytes())
@@ -342,5 +354,16 @@ impl<'a> Decoder<'a> {
         } else {
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_success_keeps_the_wire_status_prefix() -> Result<()> {
+        assert_eq!(&Encoder::EMPTY_SUCCESS, b"GAMJAS01\x01\x00\x00");
+        Decoder::response(&Encoder::EMPTY_SUCCESS)?.finish()
     }
 }

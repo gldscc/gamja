@@ -16,6 +16,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         name: &str,
         condition: Option<EntryCondition>,
     ) -> Result<()> {
+        let _admission = self.admit_cow()?;
         let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
         let inode = match self.lookup(parent, name) {
             Ok(inode) => inode,
@@ -28,9 +29,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             Err(error) => return Err(error),
         };
         let _inode = self.locks[inode as usize % 64]
-            .lock()
+            .write()
             .map_err(|_| Error::Resource)?;
-        let mut tx = self.database.begin_write().map_err(backend)?;
+        let mut tx = self.begin_write()?;
         tx.set_durability(Durability::Immediate).map_err(backend)?;
         let mut parent_node = directory(&tx, parent)?;
         let (current, cookie) = entry(&tx, parent, name)?.ok_or(Error::NotFound)?;
@@ -69,9 +70,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn link(&self, inode: u64, parent: u64, name: &str) -> Result<()> {
         let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
         let _inode = self.locks[inode as usize % 64]
-            .lock()
+            .write()
             .map_err(|_| Error::Resource)?;
-        let mut tx = self.database.begin_write().map_err(backend)?;
+        let mut tx = self.begin_write()?;
         tx.set_durability(Durability::Immediate).map_err(backend)?;
         let mut parent_node = directory(&tx, parent)?;
         let mut node = node_in(&tx, inode)?;
