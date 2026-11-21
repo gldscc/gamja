@@ -236,6 +236,7 @@ impl CommitMetricsStatus {
             "block_ordered_checkpoint_preparations":block_owner.map(pool::block::NativeBlockShard::ordered_checkpoint_preparations),
             "block_pipeline_transitions":block_owner.map(pool::block::NativeBlockShard::pipeline_transitions),
             "block_pipeline_reuses":reuse.map(|status| status.cycles),
+            "block_pipeline_prepared_reuse_windows":reuse.map(|status| status.prepared_windows),
             "block_pipeline_reuse":reuse.map(|status| json!({
                 "retired_through":status.retired_through,
                 "grants_since_open":status.grants,

@@ -276,6 +276,29 @@ impl ReuseCheck {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PayloadLayout {
+    incarnation: [u8; 16],
+    record_bytes: u64,
+    proof_offset: u64,
+}
+
+impl PayloadLayout {
+    pub(super) fn sequence(&self, extent: Extent) -> Result<u64> {
+        if extent.incarnation != self.incarnation
+            || extent.bytes != HEADER
+            || extent.offset < HEADER
+            || (extent.offset - HEADER) % self.record_bytes >= self.proof_offset
+            || !extent.offset.is_multiple_of(HEADER)
+        {
+            return Err(Error::InvalidArgument(
+                "pipeline extent identity or alignment differs",
+            ));
+        }
+        Ok(1 + (extent.offset - HEADER) / self.record_bytes)
+    }
+}
+
 impl PipelineShard {
     #[cfg(feature = "journal-pipeline-experiment")]
     pub(super) const CHECKPOINT_COST: crate::budget::WriteCost = crate::budget::WriteCost {
@@ -845,19 +868,37 @@ impl PipelineShard {
     }
 
     pub(super) fn payload_sequence(&self, extent: Extent) -> Result<u64> {
-        if extent.incarnation != self.identity.incarnation
-            || extent.bytes != HEADER
-            || extent.offset < HEADER
-            || (extent.offset - HEADER) % Self::record_bytes(self.grouped) >= self.proof_offset()
-            || !extent.offset.is_multiple_of(HEADER)
-            || extent.offset < self.cursor(self.reuse_cut)?.tails[0]
-            || extent.offset >= self.cursor(self.committed)?.tails[0]
-        {
+        let sequence = self.payload_layout().sequence(extent)?;
+        if !(self.reuse_cut < sequence && sequence <= self.committed) {
             return Err(Error::InvalidArgument(
-                "pipeline extent identity or range differs",
+                "pipeline extent is outside the live ring",
             ));
         }
-        Ok(1 + (extent.offset - HEADER) / Self::record_bytes(self.grouped))
+        Ok(sequence)
+    }
+
+    pub(super) fn payload_layout(&self) -> PayloadLayout {
+        PayloadLayout {
+            incarnation: self.identity.incarnation,
+            record_bytes: Self::record_bytes(self.grouped),
+            proof_offset: self.proof_offset(),
+        }
+    }
+
+    #[cfg(feature = "journal-pipeline-experiment")]
+    pub(super) fn reuse_scan_due(&self) -> bool {
+        self.cycle_end().saturating_sub(self.committed) <= SLOTS * 2
+            && self.checkpointed_sequence() > self.reuse_cut
+    }
+
+    #[cfg(feature = "journal-pipeline-experiment")]
+    pub(super) fn checkpoint_in(&self, snapshot: &crate::Snapshot) -> Result<u64> {
+        Self::read_checkpoint(
+            self.identity,
+            |key| snapshot.get(key),
+            "pipeline checkpoint binding disappeared",
+        )
+        .map(|cursor| cursor.sequence)
     }
 
     #[cfg(feature = "journal-pipeline-experiment")]

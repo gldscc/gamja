@@ -78,7 +78,14 @@ fn pipeline_owner_replays_pairs_and_fences_a_reattached_writer() -> Result<()> {
     let mut data = [[0; SECTOR_BYTES]; 2];
     owner.read(access(shard, NEW), 0, data.as_flattened_mut())?;
     assert_eq!(data, [[7; SECTOR_BYTES], [9; SECTOR_BYTES]]);
+    let before = pool.raw_store().telemetry().commit.root_publish.count;
     owner.write_and_flush(access(shard, NEW), 0, &[17; 2 * SECTOR_BYTES])?;
+    assert_eq!(
+        pool.raw_store().telemetry().commit.root_publish.count,
+        before
+    );
+    owner.read(access(shard, NEW), 0, data.as_flattened_mut())?;
+    assert_eq!(data, [[17; SECTOR_BYTES], [17; SECTOR_BYTES]]);
     owner.discard(access(shard, NEW), SECTOR_BYTES as u64, SECTOR_BYTES)?;
     owner.read(access(shard, NEW), 0, data.as_flattened_mut())?;
     assert_eq!(data, [[17; SECTOR_BYTES], [0; SECTOR_BYTES]]);

@@ -1,7 +1,8 @@
 //! Retire a bounded prefix of a fixed-size pipeline journal.
 use super::{Error, Extent, PAGE_BYTES, PREFIX, PipelinePageIndex, Result, corrupt, decode, live};
+use crate::journal::pipeline::PayloadLayout;
 use crate::{
-    Store,
+    Snapshot, Store,
     budget::{BACKEND_WORKING_BYTES, MemoryLease},
     tree::{CURSOR_WORKING_BYTES, Mutation, Tree},
 };
@@ -32,14 +33,14 @@ impl Candidate {
 
 /// Conservative set of live record slots from one checkpointed window.
 /// Later changes can replace references from this window but only create newer ones.
-pub(super) struct Window {
+pub struct PipelineReuseWindow {
     first: u64,
     end: u64,
     live: Vec<u64>,
     _memory: MemoryLease,
 }
 
-impl Window {
+impl PipelineReuseWindow {
     fn new(store: &Store, floor: u64, end: u64) -> Result<Self> {
         let words = usize::try_from((end - floor).div_ceil(64)).map_err(|_| {
             Error::ResourceExhausted("pipeline reuse map exceeds address space".into())
@@ -96,7 +97,86 @@ impl Window {
     }
 }
 
+pub struct PipelineReuseScan {
+    snapshot: Snapshot,
+    layout: PayloadLayout,
+    prefix: [u8; PREFIX.len() + 16],
+    window: PipelineReuseWindow,
+}
+
+impl PipelineReuseScan {
+    pub fn scan(mut self) -> Result<PipelineReuseWindow> {
+        let _working = self
+            .snapshot
+            .reserve_memory(CURSOR_WORKING_BYTES + BACKEND_WORKING_BYTES)?;
+        let mut cursor = Tree::new(self.snapshot.root()).cursor(Some(&self.prefix))?;
+        while !cursor.visit_prefix_value_headers(
+            &self.snapshot,
+            &self.prefix,
+            |key, length, inline| {
+                if key.len() > MAX_KEY {
+                    return Err(corrupt("pipeline reuse key exceeds bound"));
+                }
+                if length != PAGE_BYTES {
+                    let extent = Extent::decode(
+                        inline.ok_or_else(|| corrupt("invalid external pipeline page"))?,
+                    )?;
+                    self.window.mark(self.layout.sequence(extent)?)?;
+                }
+                Ok(true)
+            },
+        )? {}
+        Ok(self.window)
+    }
+}
+
 impl PipelinePageIndex {
+    pub fn reuse_scan_due(&self) -> bool {
+        self.journal.reuse_scan_due()
+            && self
+                .reuse_window
+                .as_ref()
+                .is_none_or(|map| self.journal.reuse_cut() == map.end)
+    }
+
+    pub fn prepare_reuse_scan(&self) -> Result<Option<PipelineReuseScan>> {
+        if !self.reuse_scan_due() {
+            return Ok(None);
+        }
+        self.healthy()?;
+        let scan = self.capture_reuse_scan()?;
+        Ok((scan.window.first <= scan.window.end).then_some(scan))
+    }
+
+    pub fn install_reuse_window(&mut self, window: PipelineReuseWindow) {
+        let floor = self.journal.reuse_cut();
+        if window.first == floor + 1
+            && window.end <= self.journal.checkpointed_sequence()
+            && self
+                .reuse_window
+                .as_ref()
+                .is_none_or(|current| floor == current.end)
+        {
+            self.reuse_window = Some(window);
+            self.reuse_status.prepared_windows += 1;
+        }
+    }
+
+    fn capture_reuse_scan(&self) -> Result<PipelineReuseScan> {
+        let floor = self.journal.reuse_cut();
+        let snapshot = self.store.snapshot()?;
+        let end = self.journal.checkpoint_in(&snapshot)?;
+        if end < floor {
+            return Err(corrupt("pipeline reuse floor is ahead of the snapshot cut"));
+        }
+        Ok(PipelineReuseScan {
+            snapshot,
+            prefix: self.prefix,
+            layout: self.journal.payload_layout(),
+            window: PipelineReuseWindow::new(&self.store, floor, end)?,
+        })
+    }
+
     pub(super) fn reuse_cycle(&mut self) -> Result<()> {
         let checkpoints = self.journal.checkpoints();
         let _turn = checkpoints.lock()?;
@@ -106,9 +186,17 @@ impl PipelinePageIndex {
             .unwrap_or_default();
         let due_ns = (self.journal.grouped() && model::io::trace::joint_cow_probe_enabled())
             .then(model::io::trace::monotonic_ns);
-        while self.checkpoint_observed("reuse", 1)? != 0 {}
-        let drained_ns = due_ns.map(|_| model::io::trace::monotonic_ns());
         let floor = self.journal.reuse_cut();
+        // An already checkpointed prefix is enough to reopen the ring. Leave
+        // later approvals to the ordinary checkpoint cadence.
+        if self
+            .reuse_window
+            .as_ref()
+            .is_none_or(|window| floor == window.end)
+        {
+            while self.checkpoint_observed("reuse", 1)? != 0 {}
+        }
+        let drained_ns = due_ns.map(|_| model::io::trace::monotonic_ns());
         let checkpoint = self.journal.checkpointed_sequence();
         if self
             .reuse_window
@@ -116,7 +204,7 @@ impl PipelinePageIndex {
             .is_none_or(|window| floor == window.end)
         {
             self.reuse_window = None;
-            self.reuse_window = Some(self.scan_reuse_window(floor, checkpoint)?);
+            self.reuse_window = Some(self.capture_reuse_scan()?.scan()?);
         }
         let scan_done_ns = due_ns.map(|_| model::io::trace::monotonic_ns());
         let window = self.reuse_window.as_ref().unwrap();
@@ -158,30 +246,6 @@ impl PipelinePageIndex {
             );
         }
         Ok(())
-    }
-
-    fn scan_reuse_window(&self, floor: u64, end: u64) -> Result<Window> {
-        let mut window = Window::new(&self.store, floor, end)?;
-        let snapshot = self.store.snapshot()?;
-        let _working = snapshot.reserve_memory(CURSOR_WORKING_BYTES + BACKEND_WORKING_BYTES)?;
-        let mut cursor = Tree::new(snapshot.root()).cursor(Some(&self.prefix))?;
-        while !cursor.visit_prefix_value_headers(
-            &snapshot,
-            &self.prefix,
-            |key, length, inline| {
-                if key.len() > MAX_KEY {
-                    return Err(corrupt("pipeline reuse key exceeds bound"));
-                }
-                if length != PAGE_BYTES {
-                    let extent = Extent::decode(
-                        inline.ok_or_else(|| corrupt("invalid external pipeline page"))?,
-                    )?;
-                    window.mark(self.journal.payload_sequence(extent)?)?;
-                }
-                Ok(true)
-            },
-        )? {}
-        Ok(window)
     }
 
     fn materialize_and_grant(
@@ -379,7 +443,7 @@ mod tests {
         )?;
         let start = 987;
         let end = start + 262;
-        let mut window = Window::new(&store, start, end)?;
+        let mut window = PipelineReuseWindow::new(&store, start, end)?;
         let marked = [1, 2, 63, 64, 65, 128, 193, 257, 262].map(|offset| start + offset);
         for slot in marked {
             window.mark(slot)?;
@@ -396,11 +460,57 @@ mod tests {
         }
         assert!(window.retained_after(u64::MAX).next().is_none());
         assert!(
-            Window::new(&store, end, end)?
+            PipelineReuseWindow::new(&store, end, end)?
                 .retained_after(end)
                 .next()
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn detached_scan_reuses_a_certified_prefix_without_checkpointing_later_approvals() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let store = Arc::new(Store::new(
+            Group::create_image_with_packed_tree_pages(root.join("pool"), 64 << 20)?,
+            Limits::default(),
+        )?);
+        let mut index = PipelinePageIndex::new(PipelineShard::create_grouped(
+            &root.join("journal"),
+            store.clone(),
+            3,
+            8,
+        )?)?;
+        for (key, data) in [(b"anchor".as_slice(), 1), (b"b", 2), (b"c", 3), (b"d", 4)] {
+            append(&mut index, key, data)?;
+        }
+        assert_eq!(index.checkpoint()?, 4);
+        let scan = index.prepare_reuse_scan()?.expect("near-boundary scan");
+        for (key, data) in [(b"b".as_slice(), 12), (b"c", 13), (b"d", 14), (b"e", 15)] {
+            append(&mut index, key, data)?;
+        }
+        index.install_reuse_window(scan.scan()?);
+        let before = store.telemetry().commit.root_publish.count;
+        assert!(index.reserve_approvals(1)?);
+        assert_eq!(index.journal.checkpointed_sequence(), 4);
+        assert_eq!(store.telemetry().commit.root_publish.count - before, 1);
+        index.stage(b"b", &[22; PAGE_BYTES])?;
+        index.finish()?;
+        drop((index, store));
+
+        let (_, index) = reopen(root)?;
+        let mut page = [0; PAGE_BYTES];
+        for (key, data) in [
+            (b"anchor".as_slice(), 1),
+            (b"b", 22),
+            (b"c", 13),
+            (b"e", 15),
+        ] {
+            index.read_page(key, &mut page)?;
+            assert_eq!(page, [data; PAGE_BYTES]);
+        }
         Ok(())
     }
 

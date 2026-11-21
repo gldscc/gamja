@@ -291,6 +291,16 @@ fn explicit_images_offline_objects_and_drained_expansion() {
     let body = directory.path().join("body");
     fs::write(&body, b"native CLI payload").unwrap();
     success(&["create-image", string(&image), "268435456"]);
+    {
+        use std::io::Read;
+        let mut header = [0; volume::PAGE_BYTES];
+        fs::File::open(&image)
+            .unwrap()
+            .read_exact(&mut header)
+            .unwrap();
+        let header = volume::format::DeviceHeader::decode(&header).unwrap();
+        assert!(header.packed_tree_pages && header.banked_witnesses);
+    }
     assert!(
         !command(&["create-image", string(&image), "268435456"])
             .status

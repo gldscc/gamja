@@ -120,3 +120,51 @@ NFS의 Files와 NFS 식별자 복사, Block 목적지의 복사·writer fence
 후보 셀은 `GAMJA_CONFIG__BLOCK__COLD__FRAME_BYTES=65536`과
 `GAMJA_CONFIG__BLOCK__COLD__MIN_IDLE_SECONDS=1`로 실행했다.
 [셀별 측정](../../dev/verification/2026-11-22-block-cold.json)
+
+## Hot 4 KiB COW 쓰기 비용 분해
+
+원본 1 MiB를 먼저 64 KiB 단위로 기록하고, 같은 16개 섹터에
+변경된 4 KiB를 총 512번 썼다. 모든 WRITE는 기존 방식으로
+영속화했다. 같은 호스트 파일시스템, 동일한 32 MiB Store 한도와
+희소 이미지 형상에서 세 포맷을 비교했다. GC 후 재개방해 마지막으로
+승인된 16개 섹터를 확인했다. 아래 수치는 호스트 positional write
+완료 바이트이며 SSD 내부 NAND 쓰기는 포함하지 않는다.
+
+| Hot 4 KiB 승인당 | 기본 포맷 | Banked witness | Packed tree pages |
+|---|---:|---:|---:|
+| 값 본문 페이지 | 8 KiB | 8 KiB | 4 KiB |
+| 새 COW 루트 레코드 | 4 KiB | 4 KiB | 4 KiB |
+| 복구 witness 두 페이지 | 8 KiB | 8 KiB | 8 KiB |
+| 트리·할당기 잔여 쓰기 | 8 KiB | 8 KiB | 8 KiB |
+| 합계 | **28 KiB** | **28 KiB** | **24 KiB** |
+| 동기화 호출 | 3 | 2 | 2 |
+
+값 본문 분해는 포맷의 실제 데이터 페이지 수를 적용했다. 루트와
+witness는 실측 승인 수에 페이지 크기를 곱했고 나머지는 계측 총량에서
+뺐다. 잔여 8 KiB는 이 크기의 트리에서 관찰한 평균이다. 트리가
+깊어지거나 페이지가 갈라지는 부하에서는 달라질 수 있다.
+
+기본과 banked의 전체 비용은 준비와 GC를 합해 각각
+20,029,440바이트였다. Packed는 15,790,080바이트였다.
+같은 승인 바이트 3 MiB로 나누면 6.37배에서 5.02배로 줄었다.
+준비와 GC를 제외한 Hot 구간은 7.00배에서 6.00배로 줄었다.
+Banked는 sync 수만 줄였다. Packed는 값 전체를 페이지에 담고
+해시를 트리 참조에 저장해, 페이지 헤더 때문에 4 KiB 값이 두 페이지로
+갈라지는 비용을 없앤다. 이 검증은 생성한 이미지에 한정했다.
+
+더 큰 절감은 이미 실험 중인 섹터 저널을 승인 경로로 사용하는 데서
+나온다. 현재 실험 포맷의 단일 승인 레코드는 4 KiB 본문과 8 KiB
+증명 기록을 쓰고, 두 섹터의 동시 승인은 8 KiB 본문이 8 KiB 증명을
+공유한다. 각각 3배와 2배는 **체크포인트, 재사용과 GC 전의 포맷
+비용**이다. 기존 Linux 혼합 시험에서 이 저널은 Block 지연을 낮추는
+대신 S3 성공 처리량을 줄였고, 롤오버의 일부 최대 지연은 280 ms
+이상이었다. 따라서 Hot/Cold 지원을 저널에 연결하기 전에 본문의
+재기록 비용과 구간 재사용 때의 꼬리 지연을 같은 분모에서 확인해야 한다.
+[Block 저널 및 롤오버 실험](distributed-block-csi.md)
+
+재현 명령은 다음과 같다.
+
+```sh
+cargo test --locked -p pool --lib -- --ignored --exact \
+  block::cold::tests::block_cow_write_bytes_breakdown --nocapture
+```

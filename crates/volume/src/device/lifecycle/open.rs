@@ -51,7 +51,7 @@ impl Group {
                 "format_raw requires a Linux block device; use create_image for images",
             ));
         }
-        Self::initialize(physical, false, false)
+        Self::initialize(physical, true, true)
     }
     /// Deployment initialization guard, checked while exclusive ownership is held.
     pub fn format_raw_if_blank(path: impl AsRef<Path>) -> Result<Self> {
@@ -65,7 +65,7 @@ impl Group {
     }
     fn initialize_if_blank(physical: Physical) -> Result<Self> {
         physical.require_blank()?;
-        Self::initialize(physical, false, false)
+        Self::initialize(physical, true, true)
     }
     fn initialize(
         physical: Physical,

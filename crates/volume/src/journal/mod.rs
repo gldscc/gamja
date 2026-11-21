@@ -13,7 +13,9 @@ pub use format::{ApprovedExtent, Extent, MAX_MUTATION_BYTES, Record};
 use format::{Cursor, HEADER, INTAKE_BIT, Identity, Page, corrupt, lane};
 pub use index::{CheckpointedPages, Index, IndexPage, ProjectedCheckpoint};
 #[cfg(feature = "journal-pipeline-experiment")]
-pub use index::{PipelineCheckpointPlan, PipelinePageIndex};
+pub use index::{
+    PipelineCheckpointPlan, PipelinePageIndex, PipelineReuseScan, PipelineReuseWindow,
+};
 pub use intake::{Intake, SealedIntake};
 #[cfg(any(test, feature = "journal-pipeline-experiment"))]
 pub use pipeline::PipelineShard;
@@ -25,6 +27,7 @@ pub(crate) use segments::{DEVICES, Segments};
 pub struct PipelineReuseStatus {
     pub cycles: u64,
     pub grants: u64,
+    pub prepared_windows: u64,
     pub retired_through: u64,
     pub last_start_unix_ns: u64,
     pub last_elapsed_ns: u64,
