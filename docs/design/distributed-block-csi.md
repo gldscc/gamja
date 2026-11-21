@@ -12,7 +12,7 @@
 - `NativeBlockShard`는 기존 Volume COW를 이용해 쓰기·폐기 및 writer 세대 변경을 영속화한다. `gamja native block`은 기존 Pool에서 샤드를 준비하고 연결·차단하거나 직접 RPC를 기동한다. [Volume owner](../../crates/pool/src/block/mod.rs) · [native 블록 명령](../../apps/gamja/src/command/native/block.rs)
 - 원격 블록 RPC는 인증된 owner와 직접 통신한다. 원격 모드는 mTLS의 클라이언트 인증서에서 writer identity를 확인하고, 전송 가능 크기를 시작 시 확인해 캐시한다. 두 실제 Pool에 걸쳐 한 볼륨을 읽고 쓰며 잘못된 writer 차단, FLUSH와 재오픈을 테스트한다. [블록 RPC](../../crates/transport/src/client/block.rs) · [두 owner 통합 테스트](../../crates/transport/tests/owner_paths.rs)
 
-- CSI Controller는 독립 COW owner 두 곳에 용량을 예약하고, writer 부여·회수와 삭제 의도를 별도 PVC의 ledger에 영속화한다. CSI Node는 Linux ublk 장치를 만들고 kubelet에 원시 블록 장치로 게시한다. [CSI 설치](../../deploy/helm/gamja-block/README.md)
+- CSI Controller는 독립 COW owner 두 곳에 용량을 예약하고, writer 부여·회수와 삭제 의도를 별도 PVC의 ledger에 영속화한다. CSI Node는 Linux ublk 장치를 만들고 kubelet에 원시 블록 장치로 게시한다. [CSI 설치](../../deploy/helm/charts/block-csi/README.md)
 - 현재 CSI는 PVC당 두 owner의 고정 스트라이프와 단일 워커 쓰기를 지원한다. 기존 PVC의 온라인 라우트 변경, Filesystem 모드, 확장, snapshot은 후속 범위다.
 
 Linux 혼합 ABBA는 같은 실행 파일과 한도에서 COW와 실험용 Block
@@ -177,7 +177,7 @@ v1 WRITE의 성공은 조각의 데이터와 참조 상태가 owner에서 안정
 | `crates/pool/src/block/` | extent 인덱스, 작은 덮어쓰기, 정확한 hole과 버전. `volume`의 주소·트랜잭션·예산·복구를 재사용 |
 | `crates/transport/src/block/` | 인증된 직접 RPC와 bounded multiplexing. 현재 codec·오류·credit 패턴을 재사용 |
 | `apps/gamja/src/block/{frontend,csi}/` | ublk 요청 디스패치와 CSI Controller/Node. 로컬 맵·queue·장치 수명 소유. 엔진에 kubelet 경로를 전달하지 않음 |
-| `deploy/helm/gamja-block/` | 별도 CSI 드라이버 배포, Controller와 워커 Node 플러그인, StorageClass. 기존 Gamja Helm이 자체 디스크를 받는 경로는 기존 구성으로 실행 |
+| `deploy/helm/charts/block-csi/` | 별도 CSI 드라이버 배포, Controller와 워커 Node 플러그인, StorageClass. 기존 Gamja Helm이 자체 디스크를 받는 경로는 기존 구성으로 실행 |
 
 1. 로컬 Volume 위에서 정렬·부분 덮어쓰기·hole·FUA·재시작 및 오류 계약을 만든다.
 2. 가중 Pool·layout과 저장 노드 두 곳에 걸친 직접 블록 RPC를 연결한다. warm 정상 경로의 Catalog RPC 0과 owner별 바이트·메모리 한도를 확인한다.

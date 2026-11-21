@@ -22,7 +22,7 @@ RUN apt-get update \
 # Bound freed-workspace retention; deployments can override this standard glibc setting.
 ENV GLIBC_TUNABLES=glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=131072:glibc.malloc.trim_threshold=131072
 COPY --from=build /out/gamja /usr/local/bin/gamja
-COPY deploy/container/native.toml /etc/gamja/native.toml
+COPY deploy/docker/server/native.toml /etc/gamja/native.toml
 USER 10001:10001
 EXPOSE 9400 9000 2049 9090 5000
 STOPSIGNAL SIGTERM

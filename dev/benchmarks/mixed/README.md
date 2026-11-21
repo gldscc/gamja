@@ -30,7 +30,7 @@ Use a workspace mounted into both Linux Colima guests, a dedicated Docker
 context, and a client guest with `nfs-common` and Python 3. The server VM
 needs Python 3, `curl`, OpenSSL with Ed25519 support, and cgroup v2. Give the lab separate addresses for TCP
 mounting. The guest network must permit the client to reach the S3 and NFS
-listeners. Build the image with `deploy/container/Dockerfile`.
+listeners. Build the image with `deploy/docker/server/Dockerfile`.
 
 ```sh
 python3 dev/benchmarks/mixed/lab.py \

@@ -9,8 +9,26 @@ The chart keeps initialization, inspection, and serving as separate modes.
 Supply an existing CSI provisioner, optional Ingress controller, and your own
 authentication configuration.
 The default `gamja:local` image is a local tag, not a published registry. Build
-[the container image](../../container/Dockerfile), push it to your registry, and
+[the container image](../docker/server/Dockerfile), push it to your registry, and
 configure its repository/tag and optional imagePullSecrets.
+
+## Enable Block CSI in the same release
+
+Set `blockCsi.enabled: true` in the root values and put the CSI configuration
+under `blockCsi`. Supply the independent Block owner routes, controller mTLS
+Secret and ledger storage described in the [CSI setup guide](charts/block-csi/README.md).
+Build and publish [the CSI image](../docker/block-csi/Dockerfile) and set
+`blockCsi.image.repository` and `blockCsi.image.tag` as well as the server image.
+
+```sh
+helm upgrade --install gamja ./deploy/helm -n storage --create-namespace \
+  -f site.yaml -f block-csi.yaml --set blockCsi.enabled=true
+```
+
+In this command `block-csi.yaml` is your site values file with the CSI settings
+under `blockCsi`. The bundled CSI chart can also be
+[installed independently](charts/block-csi/README.md#install). Keep an existing
+standalone CSI release as the owner of its cluster-scoped resources.
 
 ## Install with a Filesystem PVC
 
@@ -21,8 +39,8 @@ your own image tag in the site values. The example assumes
 `fullnameOverride: gamja` and namespace `storage`.
 
 ```sh
-helm upgrade --install gamja ./deploy/helm/gamja -n storage --create-namespace \
-  -f deploy/helm/gamja/profiles/filesystem.yaml -f site.yaml \
+helm upgrade --install gamja ./deploy/helm -n storage --create-namespace \
+  -f deploy/helm/profiles/filesystem.yaml -f site.yaml \
   --set daemon.enabled=false --set formatJob.enabled=true \
   --set formatJob.operationId=init --set formatJob.acknowledgeDataDestruction=true
 kubectl -n storage wait --for=condition=complete job/gamja-fmt-init --timeout=120s
@@ -36,8 +54,8 @@ when using raw Block storage.
 Before starting the owner, inspect the retained claim and record its Pool UUID:
 
 ```sh
-helm upgrade gamja ./deploy/helm/gamja -n storage --reset-values \
-  -f deploy/helm/gamja/profiles/filesystem.yaml -f site.yaml \
+helm upgrade gamja ./deploy/helm -n storage --reset-values \
+  -f deploy/helm/profiles/filesystem.yaml -f site.yaml \
   --set daemon.enabled=false --set inspectionJob.enabled=true --set inspectionJob.operationId=check
 kubectl -n storage wait --for=condition=complete job/gamja-ins-check --timeout=120s
 kubectl -n storage logs job/gamja-ins-check
@@ -48,8 +66,8 @@ Check that `selection_error` is null and the listed members match. Save
 same profile and site values, with the one-off Jobs disabled.
 
 ```sh
-helm upgrade gamja ./deploy/helm/gamja -n storage --reset-values \
-  -f deploy/helm/gamja/profiles/filesystem.yaml -f site.yaml
+helm upgrade gamja ./deploy/helm -n storage --reset-values \
+  -f deploy/helm/profiles/filesystem.yaml -f site.yaml
 kubectl -n storage wait --for=condition=Ready pod/gamja-0 --timeout=120s
 ```
 
@@ -78,7 +96,7 @@ storage:
 Operations also includes reconnect settings and the placement preview. Upload
 an inventory JSON file to review proposed S3, NFS and Block assignments. The
 preview accepts up to 64 KiB and can export the plan. Apply approved moves
-through the [placement workflow](../../../docs/design/multinode-architecture.md).
+through the [placement workflow](../../docs/design/multinode-architecture.md).
 
 ### Local administrator access
 
@@ -89,9 +107,9 @@ the password bytes without a trailing newline.
 
 ```sh
 kubectl -n storage create secret generic gamja-console-admin --from-file=password=/secure/admin-password
-helm upgrade gamja ./deploy/helm/gamja -n storage --reset-values \
-  -f deploy/helm/gamja/profiles/filesystem.yaml -f site.yaml \
-  -f deploy/helm/gamja/profiles/local-console.yaml
+helm upgrade gamja ./deploy/helm -n storage --reset-values \
+  -f deploy/helm/profiles/filesystem.yaml -f site.yaml \
+  -f deploy/helm/profiles/local-console.yaml
 kubectl -n storage port-forward pod/gamja-0 9400:9400
 ```
 
@@ -215,11 +233,11 @@ them against a cluster.
 
 ```sh
 # Provision the primary PVC only; no daemon and no formatter starts.
-helm install gamja ./deploy/helm/gamja -n storage -f production.yaml \
+helm install gamja ./deploy/helm -n storage -f production.yaml \
   --set daemon.enabled=false --set ingress.enabled=false
 
 # Render the ONE-OFF Job separately. Keep formatJob.enabled=false in production.yaml.
-helm template gamja ./deploy/helm/gamja -n storage -f production.yaml \
+helm template gamja ./deploy/helm -n storage -f production.yaml \
   --set daemon.enabled=false --set ingress.enabled=false \
   --set formatJob.enabled=true --set formatJob.acknowledgeDataDestruction=true \
   --set-string formatJob.operationId=init01 \
@@ -232,7 +250,7 @@ kubectl -n storage logs job/gamja-fmt-init01
 kubectl -n storage delete job/gamja-fmt-init01 --wait=true
 
 # The Job Pod must be gone so RWOP/CSI ownership is released.
-helm upgrade gamja ./deploy/helm/gamja -n storage -f production.yaml \
+helm upgrade gamja ./deploy/helm -n storage -f production.yaml \
   --set daemon.enabled=true --set formatJob.enabled=false
 ```
 
@@ -277,7 +295,7 @@ change the desired template but do not automatically replace the Pod. HPA and
 replica counts other than one are rejected. For an intentional replacement:
 
 ```sh
-helm upgrade gamja ./deploy/helm/gamja -n storage -f production.yaml
+helm upgrade gamja ./deploy/helm -n storage -f production.yaml
 kubectl -n storage exec gamja-0 -- /usr/local/bin/gamja native control \
   /run/gamja/control/owner.sock drain
 kubectl -n storage delete pod gamja-0 --wait=true
@@ -334,7 +352,7 @@ CSI volume can use its topology constraints.
 ## Kubernetes references
 
 ```sh
-helm lint --strict deploy/helm/gamja
+helm lint --strict deploy/helm
 ```
 
 Official references: [raw Block PVCs and access modes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#raw-block-volume-support),
@@ -342,7 +360,7 @@ Official references: [raw Block PVCs and access modes](https://kubernetes.io/doc
 [OnDelete StatefulSet updates](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#update-strategies),
 [preStop and the termination budget](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/#hook-handler-execution).
 
-`extraEnv` also accepts optional nonsecret `GLIBC_TUNABLES`, applied by libc before process startup. For the measured candidate profile, set `glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=1048576:glibc.malloc.trim_threshold=131072`; it is not enabled by chart defaults and is not a protocol standard. Native small-object/worker defaults are 1 MiB and 2/2 and can be overridden with `GAMJA_CONFIG__STORAGE__SMALL_OBJECT_THRESHOLD_BYTES`, `GAMJA_CONFIG__S3__STORAGE_WORKERS`, and `GAMJA_CONFIG__S3__READ_WORKERS`. See [numeric policy](../../../dev/benchmarks/numeric-policy.md).
+`extraEnv` also accepts optional nonsecret `GLIBC_TUNABLES`, applied by libc before process startup. For the measured candidate profile, set `glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=1048576:glibc.malloc.trim_threshold=131072`; it is not enabled by chart defaults and is not a protocol standard. Native small-object/worker defaults are 1 MiB and 2/2 and can be overridden with `GAMJA_CONFIG__STORAGE__SMALL_OBJECT_THRESHOLD_BYTES`, `GAMJA_CONFIG__S3__STORAGE_WORKERS`, and `GAMJA_CONFIG__S3__READ_WORKERS`. See [numeric policy](../../dev/benchmarks/numeric-policy.md).
 
 For an image-backed Pool, `extraEnv` can set `GAMJA_CONFIG__STORAGE__JOURNALED_PUTS: "true"`.
 Keep the journal directory next to the original control image on durable storage. The Pool

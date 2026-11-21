@@ -10,6 +10,10 @@ replicaCount: 1 # A Pool has one embedded owner; scaling is rejected.
 daemon:
   enabled: true
 
+# Optional CSI driver. See charts/block-csi/values.yaml for its settings.
+blockCsi:
+  enabled: false
+
 storage:
   existingClaim: ""
   volumeMode: Block

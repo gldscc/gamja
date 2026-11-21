@@ -1,4 +1,4 @@
-# Local Compose deployment
+# Docker deployment
 
 This starts one embedded owner on a regular image in a named volume. Auth and S3
 are available through a local HTTPS proxy; NFS is opt-in. There are no external
@@ -46,7 +46,7 @@ are deployment bounds, separate from the requested-memory Store budget.
 
 ## Independent Block Pool
 
-Use `block.yaml` to place Block data and its sector journal in their own named
+Use `compose.block.yaml` to place Block data and its sector journal in their own named
 volume. The embedded Block endpoint listens on `127.0.0.1:19080` inside the
 owner container. The overlay enables shared device admission and takes its
 Block memory share from the existing node budget. Two Docker named volumes
@@ -60,7 +60,7 @@ With the daemon drained and stopped, initialize the Block image and attach a
 volume. Use a new 32-digit hex volume ID and the writer configured in `.env`.
 
 ```sh
-compose_block() { docker compose --env-file .env -f compose.yaml -f block.yaml "$@"; }
+compose_block() { docker compose --env-file .env -f compose.yaml -f compose.block.yaml "$@"; }
 compose_block --profile init run --rm block-init
 compose_block --profile init run --rm block-admin native block create-volume /etc/gamja/block-owner.toml "$VOLUME_ID" 1 16777216
 compose_block --profile init run --rm block-admin native block attach /etc/gamja/block-owner.toml "$VOLUME_ID" 1 1 "$WRITER_ID"
@@ -136,8 +136,8 @@ No loaded p99 or hard RSS guarantee follows from this Compose file.
 ## Optional trusted NFS
 
 ```sh
-docker compose --env-file .env -f compose.yaml -f nfs.yaml config --quiet
-docker compose --env-file .env -f compose.yaml -f nfs.yaml up -d
+docker compose --env-file .env -f compose.yaml -f compose.nfs.yaml config --quiet
+docker compose --env-file .env -f compose.yaml -f compose.nfs.yaml up -d
 ```
 
 This additionally enables dataset 1 and publishes TCP 2049 on **host loopback
@@ -168,7 +168,7 @@ space is insufficient. These are offline operations; the volume lock rejects a
 second owner. Device growth/membership changes likewise require drain and an
 explicit command, followed by updating the configured device list and reopening.
 
-The optional [`registry.yaml`](registry.yaml) overlay adds the TLS container
+The optional [`compose.registry.yaml`](compose.registry.yaml) overlay adds the TLS container
 registry endpoint. See [registry configuration and OIDC Docker login](REGISTRY.md)
 for independent repository grants, client certificate trust, and transient spool
 limits. It is disabled in the base Compose configuration.
@@ -190,7 +190,7 @@ The TLS proxy waits for backend acceptance of `Expect:100-continue` before reque
 ## Shared public endpoint
 
 The default public address is https://localhost:9443 for the console, path-style
-S3 and (with registry.yaml) OCI /v2. Signed S3 requests take precedence over
+S3 and (with compose.registry.yaml) OCI /v2. Signed S3 requests take precedence over
 reserved web paths; Host, path, query and request bytes are preserved. Endpoint overrides belong in
 [endpoints] or GAMJA_CONFIG__ENDPOINTS__*; explicitly configure trusted proxy
 networks and expose native NFS through its TCP port, not an HTTPS path.

@@ -1,4 +1,4 @@
-# Opt in with -f compose.yaml -f block.yaml.
+# Opt in with -f compose.yaml -f compose.block.yaml.
 services:
   block-init:
     extends:
@@ -13,7 +13,7 @@ services:
       service: block-init
     command: [native, block]
     volumes:
-      - ./block-owner.toml:/etc/gamja/block-owner.toml:ro
+      - ./server/block-owner.toml:/etc/gamja/block-owner.toml:ro
 
   gamja:
     environment:

@@ -3,7 +3,7 @@ x-image: &image
   image: ${GAMJA_IMAGE:-gamja:local}
   build:
     context: ../..
-    dockerfile: deploy/container/Dockerfile
+    dockerfile: deploy/docker/server/Dockerfile
 x-owner-security: &owner-security
   user: "10001:10001"
   read_only: true
@@ -77,7 +77,7 @@ services:
     ports:
       - "127.0.0.1:${GAMJA_HTTPS_PORT:-9443}:8443"
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./proxy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
     tmpfs:
       # Cover the image's /config volume declaration without creating an anonymous volume.

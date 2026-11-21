@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import tomllib
 
-CHART = Path(__file__).resolve().parents[3] / "deploy" / "helm" / "gamja"
+CHART = Path(__file__).resolve().parents[3] / "deploy" / "helm"
 RUBY_YAML_JSON = 'require "yaml"; require "json"; puts JSON.generate(YAML.load_stream(STDIN.read).compact)'
 
 
@@ -104,10 +104,10 @@ def check_with_binary(docs):
 
 
 def check_block_csi():
-    chart = CHART.with_name("gamja-block")
+    chart = CHART / "charts" / "block-csi"
     values = Path(__file__).with_name("block-values.yaml")
     run(["helm", "lint", "--strict", str(chart), "-f", str(values)])
-    rendered = run(["helm", "template", "csi", str(chart), "--kube-version", "1.29.0",
+    rendered = run(["helm", "template", "test", str(chart), "--namespace", "storage", "--kube-version", "1.29.0",
                     "-f", str(values)]).stdout
     docs = json.loads(run(["ruby", "-e", RUBY_YAML_JSON], source=rendered).stdout)
     driver = one(docs, "CSIDriver")
@@ -129,6 +129,14 @@ def check_block_csi():
     rejected = run(["helm", "template", "csi", str(chart), "-f", str(values),
                     "--set", "controller.stateStorageClass=gamja-block"], ok=False)
     assert rejected.returncode and "independent Filesystem StorageClass" in rejected.stderr
+
+    csi_values, = json.loads(run(["ruby", "-e", RUBY_YAML_JSON], source=values.read_text()).stdout)
+    combined = render({"blockCsi": {**csi_values, "enabled": True}})
+    one(combined, "StatefulSet")
+    by_identity = {(doc["kind"], doc["metadata"]["name"]): doc for doc in combined}
+    for doc in docs:
+        assert by_identity[(doc["kind"], doc["metadata"]["name"])] == doc
+    assert "controller needs clusterId" in render({"blockCsi": {"enabled": True}}, ok=False)
 
 
 def main():
@@ -348,7 +356,7 @@ def main():
     render({}, ok=False, extra=("--kube-version", "1.28.0"))
     render({"formatJob": {"enabled": True}}, ok=False, extra=("--show-only", "templates/format-job.yaml"))
     check_block_csi()
-    print(f"Helm owner and CSI checks passed for representative configurations and {len(invalid) + 4} rejection cases; no cluster mutation.")
+    print(f"Helm owner and CSI checks passed for representative configurations and {len(invalid) + 5} rejection cases; no cluster mutation.")
 
 
 if __name__ == "__main__":

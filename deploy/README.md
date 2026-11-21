@@ -6,10 +6,11 @@ Gamja의 컨테이너 빌드·Docker Compose·Kubernetes Helm 구성을 이 디�
 
 | 경로 | 책임 |
 | --- | --- |
-| `container/` | Rust release 빌드와 최소 런타임 이미지 |
-| `compose/` | 로컬 이미지 저장소, 명시적 초기화, HTTPS 프록시, 선택적 NFS |
-| `helm/gamja/` | 단일 replica StatefulSet, Block·Filesystem PVC, Service·Ingress·Secret 참조·probes |
-| `helm/gamja-block/` | 기존 Block owner에 연결하고 사용자 raw Block PVC를 발급하는 [CSI 차트](helm/gamja-block/README.md) |
+| [`docker/`](docker/README.md) | Compose 진입점과 Block·NFS·Registry 오버레이 |
+| [`docker/server/`](docker/server/README.md) | 내장 Pool 서버 Dockerfile과 기본 설정 |
+| `docker/block-csi/` | Block CSI Controller·Node용 Dockerfile |
+| [`helm/`](helm/README.md) | Kubernetes 차트와 환경별 values 프로필 |
+| [`helm/charts/block-csi/`](helm/charts/block-csi/README.md) | 기존 Block owner에 연결하는 선택형 CSI 차트 |
 
 ## 설정 주입
 
@@ -37,11 +38,11 @@ Secret은 일반 설정 값에 넣지 않는다. `auth.bootstrap_admin_password_
 
 ## Docker Compose
 
-[Compose 문서](compose/README.md)의 절차로 `.env.example`을 복사하고, 비밀번호 파일을 준비한 뒤 명시적으로 이미지를 초기화한다.
-Block 데이터와 저널을 별도 Pool에 배치하려면 [Compose의 Block 오버레이](compose/README.md#independent-block-pool) 또는 [Helm의 Block 설정](helm/gamja/README.md#independent-block-pool)을 사용한다. 두 구성 모두 Block에 기존 노드 메모리 예산의 일부를 배정하고 동일 장치의 I/O 제어를 공유한다.
+[Compose 문서](docker/README.md)의 절차로 `.env.example`을 복사하고, 비밀번호 파일을 준비한 뒤 명시적으로 이미지를 초기화한다.
+Block 데이터와 저널을 별도 Pool에 배치하려면 [Compose의 Block 오버레이](docker/README.md#independent-block-pool) 또는 [Helm의 Block 설정](helm/README.md#independent-block-pool)을 사용한다. 두 구성 모두 Block에 기존 노드 메모리 예산의 일부를 배정하고 동일 장치의 I/O 제어를 공유한다.
 
 ```sh
-cd deploy/compose
+cd deploy/docker
 cp .env.example .env
 # README에 따라 비밀번호 파일과 권한을 먼저 준비한다.
 docker compose --env-file .env config --quiet
@@ -50,17 +51,18 @@ docker compose --env-file .env --profile init run --rm init
 docker compose --env-file .env up -d
 ```
 
-일반 시작은 기존 저장소만 연다. initializer는 새 regular image만 만들며 기존 파일을 거부한다. 콘솔·인증·S3와 선택형 Registry는 Caddy의 `https://localhost:9443`을 공유한다. 로컬 CA 신뢰와 외부 OIDC·권한 매핑은 별도로 설정한다. `nfs.yaml`로 NFS를 공개할 때는 신뢰하는 peer IP와 POSIX 소유자를 명시한다.
+일반 시작은 기존 저장소만 연다. initializer는 새 regular image만 만들며 기존 파일을 거부한다. 콘솔·인증·S3와 선택형 Registry는 Caddy의 `https://localhost:9443`을 공유한다. 로컬 CA 신뢰와 외부 OIDC·권한 매핑은 별도로 설정한다. `compose.nfs.yaml`로 NFS를 공개할 때는 신뢰하는 peer IP와 POSIX 소유자를 명시한다.
 
 ## Kubernetes / Helm
 
-[차트 문서](helm/gamja/README.md)에 있는 PVC 준비·1회 초기화·설치 순서를 따른다. 먼저 자기 레지스트리에 빌드한 이미지를 준비하고 실제 StorageClass·공개 HTTPS origin·OIDC·Secret·프록시 신뢰 범위를 지정한다.
+[차트 문서](helm/README.md)에 있는 PVC 준비·1회 초기화·설치 순서를 따른다. 먼저 자기 레지스트리에 빌드한 이미지를 준비하고 실제 StorageClass·공개 HTTPS origin·OIDC·Secret·프록시 신뢰 범위를 지정한다.
+기존 Block owner에 연결하는 CSI까지 같은 릴리스에서 운영하려면 `blockCsi.enabled=true`와 CSI 설정을 values에 추가한다.
 
 ```sh
-helm lint deploy/helm/gamja
-helm template gamja deploy/helm/gamja -f /path/to/values.yaml
+helm lint deploy/helm
+helm template gamja deploy/helm -f /path/to/values.yaml
 # PVC 준비와 명시적 초기화를 마친 뒤 실행한다.
-helm upgrade --install gamja deploy/helm/gamja \
+helm upgrade --install gamja deploy/helm \
   --namespace storage --create-namespace -f /path/to/values.yaml
 ```
 

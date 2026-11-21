@@ -5,3 +5,8 @@ type: application
 version: 0.2.0
 appVersion: "0.1.0"
 kubeVersion: ">=1.29.0-0"
+dependencies:
+  - name: block-csi
+    version: 0.1.0
+    alias: blockCsi
+    condition: blockCsi.enabled

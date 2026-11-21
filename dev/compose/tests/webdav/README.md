@@ -80,7 +80,7 @@ redirect as a WebClient login flow. Run the test in the same non-elevated user
 session that owns the mapped drive:
 
 ```powershell
-.\deploy\compose\tests\webdav\windows.ps1 `
+.\dev\compose\tests\webdav\windows.ps1 `
   -Url https://storage.example.test/dav/share-name/ `
   -ReportPath .\webdav-windows.json
 ```

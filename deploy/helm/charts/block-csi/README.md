@@ -47,10 +47,14 @@ rewrites.
 
 ## Install
 
+Install this chart by itself for a CSI-only release. To include it with the
+storage server, enable [`blockCsi` in the root chart](../../README.md#enable-block-csi-in-the-same-release)
+and nest the settings below under that key.
+
 Build and publish the CSI image:
 
 ```sh
-docker build -f deploy/container/block-csi.Dockerfile -t registry.example.com/gamja-block-csi:release .
+docker build -f deploy/docker/block-csi/Dockerfile -t registry.example.com/gamja-block-csi:release .
 ```
 
 Set the actual addresses, Pool UUIDs and budgets in release values. Set
@@ -85,7 +89,7 @@ node:
 Apply that label to the prepared workers before installing with this example.
 
 ```sh
-helm upgrade --install gamja-block ./deploy/helm/gamja-block \
+helm upgrade --install gamja-block ./deploy/helm/charts/block-csi \
   -n storage --create-namespace -f block-values.yaml
 ```
 

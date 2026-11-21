@@ -51,7 +51,7 @@ test(
         registry = await upstream("registry"),
         front = await unusedPort();
       const source = await readFile(
-        new URL("../../../deploy/compose/Caddyfile", import.meta.url),
+        new URL("../../../deploy/docker/proxy/Caddyfile", import.meta.url),
         "utf8",
       );
       const config = source

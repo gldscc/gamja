@@ -1,6 +1,6 @@
 # Optional container registry
 
-Add `-f registry.yaml` to the existing Compose commands. The endpoint is
+Add `-f compose.registry.yaml` to the existing Compose commands. The endpoint is
 `https://localhost:9443`; only Caddy publishes a host port. Initialization remains
 explicit, and acknowledged layers, manifests, upload offsets and repository
 membership live in the raw Pool. The named registry spool contains only bounded,

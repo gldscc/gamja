@@ -2,13 +2,6 @@
 /data/
 /.runtime/
 
-# Local deployment credentials and images
-deploy/compose/.env
-deploy/compose/.env.*
-!deploy/compose/.env.example
-deploy/compose/secrets/
-deploy/compose/.runtime/
-deploy/compose/local-ca.crt
 *.img
 __pycache__/
 *.pyc

@@ -41,7 +41,7 @@ def main():
     output = run([sys.executable, str(ROOT / "dev/helm/tests/check.py")], environment=environment)
     print(output.strip())
     for label, overlay in [
-        ("base", None), ("NFS", "nfs.yaml"), ("Block", "block.yaml"), ("Registry", "registry.yaml"),
+        ("base", None), ("NFS", "compose.nfs.yaml"), ("Block", "compose.block.yaml"), ("Registry", "compose.registry.yaml"),
     ]:
         command = compose + ["--env-file", ".env.example"]
         command += ["-f", "compose.yaml"]
@@ -52,7 +52,7 @@ def main():
             command += ["--profile", "init"]
             compose_environment = dict(os.environ, GAMJA_BLOCK_WRITER="a1" * 16)
         rendered = json.loads(run(command + ["config", "--format", "json"],
-                                  cwd=ROOT / "deploy/compose", environment=compose_environment))
+                                  cwd=ROOT / "deploy/docker", environment=compose_environment))
         if [port["target"] for port in rendered["services"]["proxy"]["ports"]] != [8443]:
             raise SystemExit(f"Compose {label}: Caddy must publish only the shared HTTPS listener")
         settings = {key: value for key, value in os.environ.items() if not key.startswith("GAMJA_CONFIG__")}
@@ -61,7 +61,7 @@ def main():
             settings["GAMJA_CONFIG__AUTH__OIDC"] = json.dumps({
                 "issuer": "https://identity.example.invalid", "client_id": "gamja-check",
             })
-        run([str(binary), "native", "check-config", str(ROOT / "deploy/container/native.toml")], environment=settings)
+        run([str(binary), "native", "check-config", str(ROOT / "deploy/docker/server/native.toml")], environment=settings)
         print(f"Compose {label}: rendered settings accepted by the actual native CLI")
     print("Render checks passed; image runtime and live CSI/Ingress remain untested.")
 

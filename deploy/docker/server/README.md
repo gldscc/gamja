@@ -1,9 +1,9 @@
-# Container image
+# Server image
 
 From the repository root:
 
 ```sh
-docker build -f deploy/container/Dockerfile -t gamja:local .
+docker build -f deploy/docker/server/Dockerfile -t gamja:local .
 ```
 
 The first stage builds the checked-in Rust source with `cargo build --locked
@@ -40,7 +40,7 @@ check without adding curl to the runtime. `/livez` is process liveness; `/readyz
 becomes unavailable during drain. Stop timeouts must exceed the configured drain
 timeout (the local Compose example allows 120 seconds for a 60 second drain and runtime shutdown).
 
-The [Compose example](../compose/README.md) provides explicit initialization,
+The [Compose example](../README.md) provides explicit initialization,
 HTTPS termination, file-backed secrets, named-volume permissions and offline GC.
 The image alone does not terminate TLS. Linux raw block permissions and device
 attachment belong to the deployment; this local example never formats `/dev`.

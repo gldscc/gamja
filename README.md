@@ -77,7 +77,7 @@ cargo test --workspace --locked
 
 [deploy/](deploy/README.md)에서 Docker Compose와 Helm 템플릿을 관리한다. 모든 native 설정 필드는 `GAMJA_CONFIG__` 환경변수로 덮어쓸 수 있고 Secret은 별도 환경변수·`_FILE`·Kubernetes Secret 참조로 주입한다. 배포는 내장 Pool 하나와 drain을 사용하며 일반 시작에서 자동 포맷하지 않는다.
 
-레지스트리는 선택적으로 켠다. [OCI 설정과 Docker 로그인](crates/registry/README.md), [Compose registry overlay](deploy/compose/registry.yaml), [Helm 설정](deploy/helm/gamja/README.md)을 따른다. S3 자격 증명이나 로컬 복구 admin 비밀번호를 registry 비밀번호로 사용하지 않는다.
+레지스트리는 선택적으로 켠다. [OCI 설정과 Docker 로그인](crates/registry/README.md), [Compose registry overlay](deploy/docker/compose.registry.yaml), [Helm 설정](deploy/helm/README.md)을 따른다. S3 자격 증명이나 로컬 복구 admin 비밀번호를 registry 비밀번호로 사용하지 않는다.
 
 ## 문서
 

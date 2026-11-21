@@ -1,4 +1,4 @@
-# Explicit opt-in: combine `-f compose.yaml -f nfs.yaml`. AUTH_SYS needs trusted peers.
+# Explicit opt-in: combine `-f compose.yaml -f compose.nfs.yaml`. AUTH_SYS needs trusted peers.
 services:
   gamja:
     environment:
