@@ -1,0 +1,24 @@
+name: M1 Pro pool routing smoke test
+
+"on":
+  push:
+    branches: [chore/verify-m1pro-routing-1122]
+
+permissions: {}
+
+jobs:
+  routing:
+    name: Shared runner routing
+    runs-on:
+      group: m1pro-ci
+    timeout-minutes: 4
+    steps:
+      - name: Verify runner architecture
+        shell: bash
+        run: |
+          test "$RUNNER_OS" = macOS
+          test "$RUNNER_ARCH" = ARM64
+          printf 'Runner %s is executing the probe\n' "$RUNNER_NAME"
+      - name: Hold concurrent slot
+        shell: bash
+        run: sleep 60
