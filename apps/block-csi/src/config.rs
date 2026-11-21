@@ -45,6 +45,7 @@ pub struct ControllerConfig {
     pub credentials: Credentials,
     pub owners: Vec<Target>,
     pub failover_config: Option<PathBuf>,
+    pub control_plane: Option<PathBuf>,
 }
 
 impl ControllerConfig {

@@ -12,6 +12,11 @@ The default `gamja:local` image is a local tag, not a published registry. Build
 [the container image](../docker/server/Dockerfile), push it to your registry, and
 configure its repository/tag and optional imagePullSecrets.
 
+## Deploy storage control and S3 owners independently
+
+See [the independent storage control guide](CONTROL.md) for topology state,
+private owner endpoints, and live activation of a reserved S3 key range.
+
 ## Enable Block CSI in the same release
 
 Set `blockCsi.enabled: true` in the root values and put the CSI configuration

@@ -42,6 +42,9 @@ spec:
           ports:
             - {name: auth, containerPort: 9400, protocol: TCP}
             - {name: health, containerPort: 9090, protocol: TCP}
+            {{- if .Values.objectRouting.ownerServicePort }}
+            - {name: object-rpc, containerPort: {{ int .Values.objectRouting.ownerServicePort }}, protocol: TCP}
+            {{- end }}
             {{- if .Values.s3.enabled }}
             - {name: s3, containerPort: 9000, protocol: TCP}
             {{- end }}
@@ -122,6 +125,12 @@ spec:
             - {name: data, mountPath: /var/lib/gamja/data}
             {{- end }}
             - {name: configuration, mountPath: /etc/gamja, readOnly: true}
+            {{- if .Values.controlPlane.clientSecret }}
+            - {name: authority-client, mountPath: /etc/gamja-control-client, readOnly: true}
+            {{- end }}
+            {{- if .Values.objectRouting.peerSecret }}
+            - {name: object-peer, mountPath: /etc/gamja-object-peer, readOnly: true}
+            {{- end }}
             - {name: control, mountPath: /run/gamja}
             - {name: spool, mountPath: /var/spool/gamja}
             {{- if .Values.block.enabled }}
@@ -138,6 +147,14 @@ spec:
             claimName: {{ include "gamja.claim" . }}
         {{- end }}
         {{- include "gamja.memberClaims" . | trim | nindent 8 }}
+        {{- if .Values.controlPlane.clientSecret }}
+        - name: authority-client
+          secret: {secretName: {{ .Values.controlPlane.clientSecret | quote }}}
+        {{- end }}
+        {{- if .Values.objectRouting.peerSecret }}
+        - name: object-peer
+          secret: {secretName: {{ .Values.objectRouting.peerSecret | quote }}}
+        {{- end }}
         - name: configuration
           configMap: {name: {{ include "gamja.fullname" . }}-config}
         - name: control

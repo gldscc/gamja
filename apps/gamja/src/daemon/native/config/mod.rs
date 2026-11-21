@@ -30,6 +30,7 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_pool_id: Option<String>,
     pub control_socket: PathBuf,
+    pub control_plane: Option<PathBuf>,
     #[serde(default)]
     pub limits: Memory,
     #[serde(default)]

@@ -7,6 +7,8 @@ mod backend {
 }
 #[path = "../src/block_rpc.rs"]
 mod block_rpc;
+#[path = "native/control_plane.rs"]
+mod control_plane;
 #[path = "native/files_eof.rs"]
 mod files_eof;
 #[allow(dead_code, unused_imports)]

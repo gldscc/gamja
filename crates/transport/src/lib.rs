@@ -1,6 +1,7 @@
 //! Authenticated, bounded HTTP/1 adapters. Owner ports can authenticate peers with direct TLS.
 
 pub mod client;
+pub mod control;
 pub mod server;
 mod tls;
 mod wire;

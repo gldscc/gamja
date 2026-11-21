@@ -8,6 +8,9 @@ data:
     socket = "/socket/csi.sock"
     state = "/state/controller.redb"
     cluster = {{ .Values.controller.clusterId | quote }}
+    {{- if .Values.controller.controlPlaneSecret }}
+    control_plane = "/etc/gamja-control-client/client.json"
+    {{- end }}
     {{- if .Values.failover.enabled }}
     failover_config = "/etc/gamja-csi/failover.toml"
     {{- end }}

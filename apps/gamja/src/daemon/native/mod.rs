@@ -609,7 +609,7 @@ async fn serve(
         &object_pools,
     )?;
     catalog.install_object_ranges(routed_objects);
-    let mut gateway_publisher = object_gateway::Publisher::new(settings);
+    let mut gateway_publisher = object_gateway::Publisher::new(settings, pool.id());
     let routes = if settings.s3.is_some() {
         let shared = files
             .as_ref()
@@ -1068,7 +1068,7 @@ async fn serve(
                         };
                         let _ = command.reply.send(route_reply(control::hex(&pool.id()), result));
                     },
-                    request @ (ControlRequest::PublishObjectOwner(_) | ControlRequest::EnrollObjectBucket(_)) => {
+                    request @ (ControlRequest::PublishObjectOwner(_) | ControlRequest::EnrollObjectBucket(_) | ControlRequest::ActivateObjectRange { .. }) => {
                         if command.reply.is_closed() {
                             continue;
                         }

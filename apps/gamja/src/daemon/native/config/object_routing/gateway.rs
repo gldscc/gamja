@@ -1,6 +1,7 @@
 //! Durable remote gateway routing overrides, scoped to an existing range.
 use super::*;
 pub(crate) mod enrollment;
+pub(crate) mod reservation;
 
 pub(crate) const RECORD_SCOPE: &str = "object-gateway-routes";
 const PREFIX: &str = "range/";
@@ -180,7 +181,7 @@ pub(crate) fn retire_endpoint(
         return Err(Error::InvalidArgument("invalid object endpoint"));
     }
     let mut effective = settings.clone();
-    merge(Some(&mut effective), records)?;
+    merge_transfers(Some(&mut effective), records)?;
     enrollment::prune_detached(Some(&mut effective), detached);
     if effective
         .datasets
@@ -204,6 +205,12 @@ pub(crate) fn retire_endpoint(
 
 /// The persisted endpoint wins whenever static settings are at an older owner epoch.
 pub(crate) fn merge(settings: Option<&mut Settings>, records: &dyn StateStore) -> Result<()> {
+    let mut settings = settings;
+    reservation::restore(settings.as_deref_mut(), records)?;
+    merge_transfers(settings, records)
+}
+
+fn merge_transfers(settings: Option<&mut Settings>, records: &dyn StateStore) -> Result<()> {
     let mut page = records.list(PREFIX, None, contracts::state::MAX_STATE_BATCH)?;
     if page.keys.is_empty() {
         return Ok(());
@@ -344,22 +351,29 @@ fn install(settings: &mut Settings, scope: &Scope, target: &Endpoint) -> Result<
         ));
     }
     if settings.epoch < target.epoch {
-        for range in settings
-            .datasets
-            .iter_mut()
-            .flat_map(|dataset| &mut dataset.ranges)
-        {
-            range.owner_epoch.get_or_insert(settings.epoch);
-        }
-        settings.epoch = target.epoch;
+        pin_epochs(settings, target.epoch);
     }
     let (route, index) = find(settings, scope.dataset, scope.shard)?;
-    let range = &mut settings.datasets[route].ranges[index];
+    set_endpoint(&mut settings.datasets[route].ranges[index], target);
+    Ok(())
+}
+
+fn pin_epochs(settings: &mut Settings, epoch: u64) {
+    for range in settings
+        .datasets
+        .iter_mut()
+        .flat_map(|dataset| &mut dataset.ranges)
+    {
+        range.owner_epoch.get_or_insert(settings.epoch);
+    }
+    settings.epoch = epoch;
+}
+
+fn set_endpoint(range: &mut Range, target: &Endpoint) {
     range.address = Some(target.address);
     range.owner_epoch = Some(target.epoch);
     range.token_file = Some(target.token_file.clone());
     range.tls.clone_from(&target.tls);
-    Ok(())
 }
 
 fn conflict(message: &str) -> Error {

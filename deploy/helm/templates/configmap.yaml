@@ -12,6 +12,9 @@ data:
     expected_pool_id = {{ .Values.storage.expectedPoolId | lower | toJson }}
     {{- end }}
     control_socket = "/run/gamja/control/owner.sock"
+    {{- if .Values.controlPlane.clientSecret }}
+    control_plane = "/etc/gamja-control-client/client.json"
+    {{- end }}
     max_blocking_workers = {{ .Values.native.maxBlockingWorkers | int64 }}
     drain_timeout_seconds = {{ .Values.native.drainTimeoutSeconds | int64 }}
     {{- if .Values.storage.candidateDevices }}
@@ -132,6 +135,9 @@ data:
     max_io_bytes = {{ .Values.nfs.maxIOBytes | int64 }}
     max_replay_bytes = {{ .Values.nfs.maxReplayBytes | int64 }}
     lease_seconds = {{ .Values.nfs.leaseSeconds | int64 }}
+    {{- end }}
+    {{- with .Values.objectRouting.toml }}
+    {{- . | trim | nindent 4 }}
     {{- end }}
     {{- if .Values.block.enabled }}
 

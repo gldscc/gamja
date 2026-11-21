@@ -96,6 +96,9 @@ impl Settings {
             }
         }
         settings.control_socket = resolve(base, &settings.control_socket);
+        if let Some(path) = &mut settings.control_plane {
+            *path = resolve(base, path);
+        }
         if let Some(path) = &mut settings.console.upload_work_directory {
             *path = resolve(base, path);
         }

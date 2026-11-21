@@ -203,3 +203,22 @@ ingress:
   registryHost: registry.example.invalid
   s3Host: s3.gamja.example.invalid
   tlsSecretName: "" # Existing TLS Secret covering all enabled hosts.
+
+# Run as a separate Helm release with daemon.enabled=false to deploy the authority only.
+controlPlane:
+  enabled: false
+  serverSecret: "" # token, admin-token, ca.crt, tls.crt, tls.key. Never mount this on data Pods.
+  stateClaim: "" # Existing Filesystem PVC, or the chart creates a retained claim.
+  stateStorageClass: null
+  stateSize: 1Gi
+  port: 9444
+  clientSecret: "" # Data gateway only. Includes client.json and its peer credentials.
+  resources:
+    requests: {cpu: 25m, memory: 32Mi}
+    limits: {cpu: 500m, memory: 128Mi}
+
+objectRouting:
+  toml: "" # Native [object_routing] tables. Include only the routing section.
+  peerSecret: "" # Token and mTLS credentials referenced from /etc/gamja-object-peer.
+  ownerServicePort: null # Dedicated private ClusterIP for an object owner; match owner.bind.
+  ingressPeers: [] # Kubernetes NetworkPolicyPeer records, required with networkPolicy.enabled.

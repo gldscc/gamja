@@ -35,6 +35,10 @@ pub enum ControlRequest {
     },
     PublishObjectOwner(ObjectRouteChange),
     EnrollObjectBucket(ObjectBucketEnrollment),
+    ActivateObjectRange {
+        candidate: PathBuf,
+        placement: PathBuf,
+    },
     RetireObjectEndpoint {
         address: std::net::SocketAddr,
     },
@@ -377,7 +381,9 @@ pub(crate) fn serve(path: &Path, commands: mpsc::Sender<Command>) -> Result<Runn
             let max_reply = reply_bound(&request);
             let publish = matches!(
                 request,
-                ControlRequest::PublishObjectOwner(_) | ControlRequest::EnrollObjectBucket(_)
+                ControlRequest::PublishObjectOwner(_)
+                    | ControlRequest::EnrollObjectBucket(_)
+                    | ControlRequest::ActivateObjectRange { .. }
             );
             if publish && !publications.is_empty() {
                 let response = ControlReply::rejected(Error::Conflict(

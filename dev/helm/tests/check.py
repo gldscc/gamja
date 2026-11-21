@@ -139,8 +139,70 @@ def check_block_csi():
     assert "controller needs clusterId" in render({"blockCsi": {"enabled": True}}, ok=False)
 
 
+def check_storage_control():
+    control = render({"daemon": {"enabled": False},
+                      "controlPlane": {"enabled": True, "serverSecret": "control-server"}})
+    assert sorted(doc["kind"] for doc in control) == [
+        "ConfigMap", "Deployment", "PersistentVolumeClaim", "Service"]
+    claim = one(control, "PersistentVolumeClaim")
+    assert claim["spec"]["volumeMode"] == "Filesystem"
+    assert claim["spec"]["accessModes"] == ["ReadWriteOncePod"]
+    assert claim["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
+    deployment = one(control, "Deployment")["spec"]
+    assert deployment["replicas"] == 1 and deployment["strategy"] == {"type": "Recreate"}
+    assert deployment["selector"]["matchLabels"] == one(control, "Service")["spec"]["selector"]
+    spec = deployment["template"]["spec"]
+    assert spec["automountServiceAccountToken"] is False
+    assert spec["containers"][0]["args"] == ["control-plane", "serve", "/etc/gamja-control/server.json"]
+    assert {v["secret"]["secretName"] for v in spec["volumes"] if "secret" in v} == {"control-server"}
+
+    gateway = render({"controlPlane": {"clientSecret": "control-client"}, "objectRouting": {"toml": """
+[object_routing]
+epoch = 1
+[[object_routing.datasets]]
+dataset = 1
+[[object_routing.datasets.ranges]]
+start = ""
+shard = 0
+[[object_routing.datasets.ranges]]
+start = "m"
+shard = 1
+reserved = true
+"""}})
+    assert not any(doc["kind"] == "Deployment" for doc in gateway)
+    assert config(gateway)["control_plane"] == "/etc/gamja-control-client/client.json"
+    assert {v["secret"]["secretName"] for v in pod(gateway)["volumes"] if "secret" in v} == {"control-client"}
+    check_with_binary(gateway)
+    owner = render({"s3": {"enabled": False},
+                    "networkPolicy": {"enabled": True},
+                    "objectRouting": {"peerSecret": "owner-peer", "ownerServicePort": 19100,
+                                      "ingressPeers": [{"podSelector": {"matchLabels": {"io": "gateway"}}}],
+                                      "toml": """
+[object_routing]
+epoch = 1
+[object_routing.owner]
+bind = "0.0.0.0:19100"
+token_file = "/etc/gamja-object-peer/token"
+dataset = 1
+start = "m"
+[object_routing.owner.tls]
+ca_file = "/etc/gamja-object-peer/ca.crt"
+certificate_file = "/etc/gamja-object-peer/tls.crt"
+key_file = "/etc/gamja-object-peer/tls.key"
+"""}})
+    private = next(doc for doc in owner if doc["kind"] == "Service" and doc["metadata"]["name"].endswith("-object"))
+    assert private["spec"]["type"] == "ClusterIP"
+    assert private["spec"]["ports"][0]["targetPort"] == "object-rpc"
+    assert one(owner, "NetworkPolicy")["spec"]["ingress"] == [{
+        "from": [{"podSelector": {"matchLabels": {"io": "gateway"}}}],
+        "ports": [{"port": 19100, "protocol": "TCP"}],
+    }]
+    check_with_binary(owner)
+
+
 def main():
     run(["helm", "lint", "--strict", str(CHART)])
+    check_storage_control()
     default = render()
     assert config(default)["s3"]["stream_buffer_bytes"] == 65536
     assert config(default)["s3"]["stream_buffer_count"] == 2

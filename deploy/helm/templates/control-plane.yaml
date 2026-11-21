@@ -1,0 +1,106 @@
+{{- if .Values.controlPlane.enabled }}
+{{- $name := printf "%s-control" (include "gamja.fullname" .) }}
+{{- $state := default (printf "%s-state" $name) .Values.controlPlane.stateClaim }}
+{{- if not .Values.controlPlane.stateClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $state }}
+  annotations: {helm.sh/resource-policy: keep}
+spec:
+  accessModes: [ReadWriteOncePod]
+  volumeMode: Filesystem
+  {{- if ne .Values.controlPlane.stateStorageClass nil }}
+  storageClassName: {{ .Values.controlPlane.stateStorageClass | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.controlPlane.stateSize | quote }}
+---
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+data:
+  server.json: |
+    {
+      "bind": "0.0.0.0:{{ int .Values.controlPlane.port }}",
+      "state": "/state/topology.redb",
+      "token_file": "/credentials/token",
+      "admin_token_file": "/credentials/admin-token",
+      "tls": {
+        "ca_file": "/credentials/ca.crt",
+        "certificate_file": "/credentials/tls.crt",
+        "key_file": "/credentials/tls.key"
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "gamja.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: control-plane
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: control-plane
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: control-plane
+          image: {{ include "gamja.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [control-plane, serve, /etc/gamja-control/server.json]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          ports:
+            - {name: control, containerPort: {{ int .Values.controlPlane.port }}, protocol: TCP}
+          readinessProbe: {tcpSocket: {port: control}}
+          resources:
+            {{- toYaml .Values.controlPlane.resources | nindent 12 }}
+          volumeMounts:
+            - {name: state, mountPath: /state}
+            - {name: config, mountPath: /etc/gamja-control, readOnly: true}
+            - {name: credentials, mountPath: /credentials, readOnly: true}
+      volumes:
+        - name: state
+          persistentVolumeClaim: {claimName: {{ $state | quote }}}
+        - name: config
+          configMap: {name: {{ $name }}}
+        - name: credentials
+          secret: {secretName: {{ required "controlPlane.serverSecret is required" .Values.controlPlane.serverSecret | quote }}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: control-plane
+  ports:
+    - {name: control, port: {{ int .Values.controlPlane.port }}, targetPort: control, protocol: TCP}
+{{- end }}

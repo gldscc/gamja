@@ -68,6 +68,8 @@ struct Range {
     shard: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reserved: bool,
     address: Option<SocketAddr>,
     token_file: Option<PathBuf>,
     tls: Option<Tls>,
@@ -427,7 +429,7 @@ pub(crate) fn validate_bindings(
         placement.check_embedded(embedded)?;
         for route in &placement.datasets {
             for (index, range) in route.ranges.iter().enumerate() {
-                if range.address.is_some() {
+                if range.address.is_some() || range.reserved {
                     continue;
                 }
                 let binding = Binding {
@@ -556,14 +558,35 @@ impl Settings {
                 ));
             }
             let ranges = route.layout();
-            let map = OwnerMap::new(self.epoch, ranges.iter().map(|range| (range.shard, ())))?;
-            RangeObjects::validate_layout(&ranges, &map)?;
+            let reserved = route.reservations();
+            let map = OwnerMap::new(
+                self.epoch,
+                ranges
+                    .iter()
+                    .filter(|range| !reserved.contains(&range.shard))
+                    .map(|range| (range.shard, ())),
+            )?;
+            RangeObjects::validate_layout_with_reservations(&ranges, &map, &reserved)?;
             let mut local = None;
             for (index, range) in route.ranges.iter().enumerate() {
                 if !(1..=self.epoch).contains(&range.epoch(self.epoch)) {
                     return Err(Error::InvalidArgument(
                         "object owner epoch exceeds active map bounds",
                     ));
+                }
+                if range.reserved {
+                    if native.control_plane.is_none()
+                        || self.owner.is_some()
+                        || range.address.is_some()
+                        || range.token_file.is_some()
+                        || range.tls.is_some()
+                        || embedded.contains(&range.shard)
+                    {
+                        return Err(Error::InvalidArgument(
+                            "reserved range cannot have an active owner",
+                        ));
+                    }
+                    continue;
                 }
                 match range.address {
                     Some(address) => {
@@ -727,6 +750,7 @@ impl Settings {
             let owners = route
                 .ranges
                 .iter()
+                .filter(|range| !range.reserved)
                 .map(|range| {
                     let shard = ShardId(range.shard);
                     let service = if range.address.is_some() {
@@ -737,10 +761,11 @@ impl Settings {
                     Ok((shard, service))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let objects = RangeObjects::new(
+            let objects = RangeObjects::with_reservations(
                 DatasetId(route.dataset),
                 route.layout(),
                 Arc::new(OwnerMap::new(self.epoch, owners)?),
+                &route.reservations(),
             )?;
             routes.insert(DatasetId(route.dataset), Arc::new(objects));
         }
@@ -775,19 +800,24 @@ impl Settings {
         let mut config = ServerConfig::loopback(owner.bind.port(), token(&owner.token_file)?);
         config.object_activation_digest = transfer::activation_digest(self, pool)?;
         if config.object_activation_digest.is_none()
-            && owner.start.is_empty()
-            && owner.end.is_none()
             && self.datasets.is_empty()
             && native.s3.is_none()
             && native.nfs.is_none()
             && native.registry.is_none()
             && native.block.is_none()
         {
-            config.object_activation_digest = Some(gateway::enrollment::proof(
-                pool.id(),
-                owner.dataset,
-                self.epoch,
-            ));
+            config.object_activation_digest =
+                Some(if owner.start.is_empty() && owner.end.is_none() {
+                    gateway::enrollment::proof(pool.id(), owner.dataset, self.epoch)
+                } else {
+                    transport::control::owner_proof(
+                        pool.id(),
+                        owner.dataset,
+                        self.epoch,
+                        &owner.start,
+                        owner.end.as_deref(),
+                    )?
+                });
         }
         config.bind = owner.bind;
         config.max_workers = config.max_workers.min(native.max_blocking_workers);
@@ -817,11 +847,19 @@ impl Settings {
 }
 
 impl Dataset {
+    fn reservations(&self) -> BTreeSet<ShardId> {
+        self.ranges
+            .iter()
+            .filter(|range| range.reserved)
+            .map(|range| ShardId(range.shard))
+            .collect()
+    }
+
     fn local_scope(&self, select: impl Fn(&Range) -> bool) -> Option<(&str, Option<&str>)> {
         let index = self
             .ranges
             .iter()
-            .position(|range| range.address.is_none() && select(range))?;
+            .position(|range| !range.reserved && range.address.is_none() && select(range))?;
         Some((
             self.ranges[index].start.as_str(),
             self.ranges.get(index + 1).map(|range| range.start.as_str()),

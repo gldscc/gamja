@@ -49,15 +49,15 @@ impl ClientConfig {
 }
 
 #[derive(Clone)]
-struct Connection {
+pub(crate) struct Connection {
     config: ClientConfig,
     agent: ureq::Agent,
-    secure: bool,
+    origin: String,
     object_owner_epoch: Option<ureq::http::HeaderValue>,
 }
 impl Connection {
     fn new(config: ClientConfig) -> Result<Self> {
-        Self::build(config, false, None)
+        Self::build(config, false, None, None)
     }
 
     fn peer(config: ClientConfig, tls: Option<ureq::tls::TlsConfig>) -> Result<Self> {
@@ -66,16 +66,42 @@ impl Connection {
                 "non-loopback owner RPC requires TLS",
             ));
         }
-        Self::build(config, true, tls)
+        Self::build(config, true, tls, None)
+    }
+
+    pub(crate) fn control(
+        authority: ureq::http::uri::Authority,
+        token: String,
+        tls: Option<ureq::tls::TlsConfig>,
+    ) -> Result<Self> {
+        let socket = authority.as_str().parse::<SocketAddr>().ok();
+        if authority.port_u16().is_none_or(|port| port == 0)
+            || authority.as_str().contains('@')
+            || (tls.is_none() && !socket.is_some_and(|socket| socket.ip().is_loopback()))
+        {
+            return Err(Error::InvalidArgument(
+                "control RPC needs a valid authority and mTLS outside loopback",
+            ));
+        }
+        let mut config =
+            ClientConfig::new(socket.unwrap_or_else(|| ([0, 0, 0, 0], 0).into()), token);
+        config.timeout = Duration::from_secs(2);
+        Self::build(config, false, tls, Some(authority))
     }
 
     fn build(
         config: ClientConfig,
         keep_alive: bool,
         tls: Option<ureq::tls::TlsConfig>,
+        authority: Option<ureq::http::uri::Authority>,
     ) -> Result<Self> {
         config.validate()?;
-        let secure = tls.is_some();
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        let authority = authority.map_or_else(
+            || config.address.to_string(),
+            |authority| authority.to_string(),
+        );
+        let origin = format!("{scheme}://{authority}");
         let mut builder = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
@@ -91,7 +117,7 @@ impl Connection {
         Ok(Self {
             config,
             agent,
-            secure,
+            origin,
             object_owner_epoch: None,
         })
     }
@@ -111,11 +137,7 @@ impl Connection {
     ) -> Result<ureq::http::Response<ureq::Body>> {
         let mut request = self
             .agent
-            .post(format!(
-                "{}://{}{path}",
-                if self.secure { "https" } else { "http" },
-                self.config.address
-            ))
+            .post(format!("{}{path}", self.origin))
             .header("authorization", format!("Bearer {}", self.config.token))
             .header("content-type", "application/x-gamja-rpc");
         if let Some(length) = length {
@@ -144,7 +166,7 @@ impl Connection {
         self.message("/v1/metadata", encoder, parse)
     }
 
-    fn message<T>(
+    pub(crate) fn message<T>(
         &self,
         path: &str,
         encoder: Encoder,
