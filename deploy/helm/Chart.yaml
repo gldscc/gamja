@@ -2,7 +2,7 @@ apiVersion: v2
 name: gamja
 description: Gamja storage on retained raw Block or Filesystem PVCs with explicit maintenance
 type: application
-version: 0.2.0
+version: 0.3.0
 appVersion: "0.1.0"
 kubeVersion: ">=1.29.0-0"
 dependencies:

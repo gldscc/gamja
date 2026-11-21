@@ -74,7 +74,6 @@ capabilities:
   drop: [ALL]
 {{- end -}}
 {{- define "gamja.validate" -}}
-{{- if and .Values.controlPlane.enabled .Values.controlPlane.clientSecret (eq .Values.controlPlane.serverSecret .Values.controlPlane.clientSecret) }}{{ fail "controlPlane.serverSecret and clientSecret must be distinct" }}{{ end -}}
 {{- if and .Values.objectRouting.ownerServicePort (or (empty .Values.objectRouting.toml) (empty .Values.objectRouting.peerSecret)) }}{{ fail "object owner Service requires routing configuration and peer Secret" }}{{ end -}}
 {{- if and .Values.objectRouting.ownerServicePort .Values.networkPolicy.enabled (empty .Values.objectRouting.ingressPeers) }}{{ fail "object owner NetworkPolicy requires explicit ingress peers" }}{{ end -}}
 

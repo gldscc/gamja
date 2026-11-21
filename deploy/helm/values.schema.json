@@ -11,36 +11,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "enabled": {
-          "type": "boolean"
-        },
-        "serverSecret": {
-          "type": "string"
-        },
-        "clientSecret": {
-          "type": "string"
-        },
-        "stateClaim": {
-          "type": "string"
-        },
-        "stateStorageClass": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "stateSize": {
-          "type": "string",
-          "minLength": 1
-        },
-        "port": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 65535
-        },
-        "resources": {
-          "type": "object"
-        }
+        "clientSecret": { "type": "string" }
       }
     },
     "objectRouting": {

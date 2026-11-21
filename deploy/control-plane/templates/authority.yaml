@@ -1,7 +1,6 @@
-{{- if .Values.controlPlane.enabled }}
-{{- $name := printf "%s-control" (include "gamja.fullname" .) }}
-{{- $state := default (printf "%s-state" $name) .Values.controlPlane.stateClaim }}
-{{- if not .Values.controlPlane.stateClaim }}
+{{- $name := include "control-plane.name" . }}
+{{- $state := default (printf "%s-state" $name) .Values.stateClaim }}
+{{- if not .Values.stateClaim }}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -10,12 +9,12 @@ metadata:
 spec:
   accessModes: [ReadWriteOncePod]
   volumeMode: Filesystem
-  {{- if ne .Values.controlPlane.stateStorageClass nil }}
-  storageClassName: {{ .Values.controlPlane.stateStorageClass | quote }}
+  {{- if ne .Values.stateStorageClass nil }}
+  storageClassName: {{ .Values.stateStorageClass | quote }}
   {{- end }}
   resources:
     requests:
-      storage: {{ .Values.controlPlane.stateSize | quote }}
+      storage: {{ .Values.stateSize | quote }}
 ---
 {{- end }}
 apiVersion: v1
@@ -25,7 +24,7 @@ metadata:
 data:
   server.json: |
     {
-      "bind": "0.0.0.0:{{ int .Values.controlPlane.port }}",
+      "bind": "0.0.0.0:{{ int .Values.port }}",
       "state": "/state/topology.redb",
       "token_file": "/credentials/token",
       "admin_token_file": "/credentials/admin-token",
@@ -41,19 +40,19 @@ kind: Deployment
 metadata:
   name: {{ $name }}
   labels:
-    {{- include "gamja.labels" . | nindent 4 }}
+    {{- include "control-plane.selector" . | nindent 4 }}
 spec:
   replicas: 1
   strategy: {type: Recreate}
   selector:
     matchLabels:
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: control-plane
+      {{- include "control-plane.selector" . | nindent 6 }}
   template:
     metadata:
       labels:
-        app.kubernetes.io/instance: {{ .Release.Name }}
-        app.kubernetes.io/component: control-plane
+        {{- include "control-plane.selector" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ .Values.port | toString | sha256sum }}
     spec:
       automountServiceAccountToken: false
       securityContext:
@@ -66,20 +65,28 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: control-plane
-          image: {{ include "gamja.image" . | quote }}
+          image: {{ printf "%s:%s" .Values.image.repository .Values.image.tag | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          args: [control-plane, serve, /etc/gamja-control/server.json]
+          args: [serve, /etc/gamja-control/server.json]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: {drop: [ALL]}
           ports:
-            - {name: control, containerPort: {{ int .Values.controlPlane.port }}, protocol: TCP}
+            - {name: control, containerPort: {{ int .Values.port }}, protocol: TCP}
           readinessProbe: {tcpSocket: {port: control}}
           resources:
-            {{- toYaml .Values.controlPlane.resources | nindent 12 }}
+            {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
             - {name: state, mountPath: /state}
             - {name: config, mountPath: /etc/gamja-control, readOnly: true}
@@ -90,7 +97,13 @@ spec:
         - name: config
           configMap: {name: {{ $name }}}
         - name: credentials
-          secret: {secretName: {{ required "controlPlane.serverSecret is required" .Values.controlPlane.serverSecret | quote }}}
+          secret:
+            secretName: {{ required "serverSecret is required" .Values.serverSecret | quote }}
+            defaultMode: 288
+            items:
+              {{- range list "token" "admin-token" "ca.crt" "tls.crt" "tls.key" }}
+              - {key: {{ . }}, path: {{ . }}}
+              {{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -99,8 +112,6 @@ metadata:
 spec:
   type: ClusterIP
   selector:
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    app.kubernetes.io/component: control-plane
+    {{- include "control-plane.selector" . | nindent 4 }}
   ports:
-    - {name: control, port: {{ int .Values.controlPlane.port }}, targetPort: control, protocol: TCP}
-{{- end }}
+    - {name: control, port: {{ int .Values.port }}, targetPort: control, protocol: TCP}

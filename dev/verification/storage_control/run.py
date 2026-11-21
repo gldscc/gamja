@@ -24,9 +24,12 @@ from run import signed_headers
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--context', required=True, help='Dedicated Docker context for the test')
 parser.add_argument('--image', default='gamja:control-verification')
+parser.add_argument('--control-image', default='gamja-control-plane:control-verification')
+parser.add_argument('--smoke', action='store_true', help='Run outage and recovery without load cells')
 args = parser.parse_args()
 context = args.context
 image = args.image
+control_image = args.control_image
 run_id = 'storage-control-' + uuid.uuid4().hex[:10]
 label = 'gamja.test=' + run_id
 network = run_id
@@ -61,11 +64,17 @@ def start(name, files, *args, publish=(), host=None):
         network_opts += ['--ip', ips[name], '--network-alias', name]
     for port in publish:
         network_opts += ['-p', f'127.0.0.1::{port}']
-    mount = []
-    if not host:
-        mount = ['-v', f'{named(name)}:/data']
-    binary = image if not host else 'python:3.13-alpine'
-    docker('run', '-d', '--user', '0', '--label', label, '--name', named(name), *network_opts,
+    binary = image
+    user = ['--user', '0']
+    mount = ['-v', f'{named(name)}:/data']
+    if name == 'sc-control':
+        binary = control_image
+        user = []
+        mount = ['-v', f'{named(name)}:/state']
+    elif host:
+        binary = 'python:3.13-alpine'
+        mount = []
+    docker('run', '-d', *user, '--label', label, '--name', named(name), *network_opts,
            '-v', f'{files}:/test:ro', *mount, binary, *args)
     containers.add(name)
 
@@ -87,10 +96,18 @@ def ready(name):
         time.sleep(.07)
     raise AssertionError(docker('logs', named(name)).stderr)
 
+def cp_call(files, *argv, check=True):
+    return docker('run', '--rm', '--label', label, '--user', '0', '--network', network,
+                  '-v', f'{files}:/test:ro', control_image, *argv, check=check)
+
+
 def cp_probe():
-    for _ in range(80):
-        if control('sc-gateway', 'control-plane', 'probe', '/test/client.json', check=False).returncode == 0:
+    for _ in range(20):
+        result = cp_call(work / 'gateway', 'probe', '/test/client.json', check=False)
+        if result.returncode == 0:
             return
+        if docker('inspect', '-f', '{{.State.Running}}', named('sc-control')).stdout.strip() == 'false':
+            break
         time.sleep(.05)
     raise AssertionError(docker('logs', named('sc-control')).stderr)
 
@@ -203,10 +220,12 @@ try:
         (directory/'ca.crt').write_bytes(ca.read_bytes())
         write(directory/'peer-token', 's' * 48)
     cp_tls = dict(ca_file='/test/ca.crt',certificate_file='/test/tls.crt',key_file='/test/tls.key')
-    write(work/'control/server.json',dict(bind='0.0.0.0:9444',state='/data/topology.redb',
+    write(work/'control/server.json',dict(bind='0.0.0.0:9444',state='/state/topology.redb',
                                          token_file='/test/control-token',admin_token_file='/test/admin-token',tls=cp_tls))
     write(work/'control/control-token','c' * 48)
     write(work/'control/admin-token','a' * 48)
+    # Synthetic test key mounted read-only for the image's nonroot service.
+    (work/'control/tls.key').chmod(0o444)
     write(work/'gateway/control-token','c' * 48)
     write(work/'gateway/client.json',dict(address='sc-control:9444',token_file='/test/control-token',tls=cp_tls))
     common = 'devices=["/data/pool.img"]\ncontrol_socket="/data/run/owner.sock"\n'
@@ -255,17 +274,21 @@ reserved=true
     write(work/'gateway/native.toml',gateway)
     write(work/'gateway/candidate.toml',gateway.replace('reserved=true',
            'address="10.95.66.12:19100"\ntoken_file="/test/peer-token"\n[object_routing.datasets.ranges.tls]\n'+peer_tls))
-    start('sc-control',work/'control','control-plane','serve','/test/server.json')
+    start('sc-control',work/'control','serve','/test/server.json')
+    cp_probe()
     start('sc-first',work/'first','native','serve','/test/native.toml')
     ready('sc-first')
     start('sc-gateway',work/'gateway','native','serve','/test/native.toml',publish=(9000,))
     gw = ready('sc-gateway')
-    # The independent control endpoint is resolved by DNS and authenticated with mTLS.
-    cp_probe()
     start('sc-idp',work/'identity/public','python','/test/oidc_fixture.py','--directory','/test',host='sc-gateway')
     auth = credentials()
     assert s3(auth,'PUT','/objects/apple',b'approved before outage')[0] == 200
-    bench(auth, 'before', False)
+    docker('exec', named('sc-gateway'), 'sh', '-c',
+           'test -x /usr/local/bin/gamja && test ! -e /usr/local/bin/control-plane')
+    docker('exec', named('sc-control'), 'sh', '-c',
+           'test -x /usr/local/bin/control-plane && test ! -e /usr/local/bin/gamja')
+    if not args.smoke:
+        bench(auth, 'before', False)
 
     stop('sc-control')
     start('sc-second',work/'second','native','serve','/test/native.toml')
@@ -283,9 +306,8 @@ reserved=true
     write(operator/'owner.json',owner)
     write(operator/'placement.json',placement)
     def admin(op, record, check=True):
-        return docker('run','--rm','--label',label,'--user','0','--network',network,
-                      '-v',f'{operator}:/test:ro',image,'control-plane',op,'/test/client.json',
-                      f'/test/{record}.json','/test/admin-token',check=check)
+        return cp_call(operator, op, '/test/client.json', f'/test/{record}.json',
+                       '/test/admin-token', check=check)
     def activate(check=True):
         return control('sc-gateway','native','activate-object-range','/data/run/owner.sock',
                        '/test/candidate.toml','/test/placement.json',check=check)
@@ -295,15 +317,16 @@ reserved=true
     assert s3(auth,'PUT','/objects/zebra',b'blocked')[0] == 503
     assert s3(auth,'PUT','/objects/apricot',b'approved during outage')[0] == 200
     assert s3(auth,'GET','/objects/apple') == (200,b'approved before outage')
-    start('sc-control',work/'control','control-plane','serve','/test/server.json')
+    start('sc-control',work/'control','serve','/test/server.json')
     cp_probe()
     admin('register','owner')
     admin('place','placement')
     activate()
     assert s3(auth,'PUT','/objects/zebra',b'new owner')[0] == 200
     assert s3(auth,'GET','/objects/zebra') == (200,b'new owner')
-    for trial, spread in [('a1',False),('b1',True),('b2',True),('a2',False)]:
-        bench(auth,trial,spread)
+    if not args.smoke:
+        for trial, spread in [('a1',False),('b1',True),('b2',True),('a2',False)]:
+            bench(auth,trial,spread)
 
     stop('sc-control')
     stop('sc-idp')

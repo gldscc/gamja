@@ -41,11 +41,28 @@ nodes or SSDs. Kubernetes manifests were rendered and checked separately.
 Use a dedicated Docker context with the workspace visible to its daemon.
 Python 3.11+, Docker, and OpenSSL are needed on the client. The program creates
 unique temporary resources, uses a private bridge subnet, and confirms their
-removal at exit. The image build and the Docker host are managed by the caller.
+removal at exit. The image builds and the Docker host are managed by the caller. Pass `--smoke`
+for the image separation, authority outage, live activation and recovery checks.
 
 ```sh
 docker --context storage-test build -f deploy/docker/server/Dockerfile -t gamja:control-verification .
+docker --context storage-test build -f deploy/docker/control-plane/Dockerfile -t gamja-control-plane:control-verification .
 PYTHONDONTWRITEBYTECODE=1 python3 dev/verification/storage_control/run.py --context storage-test
-cargo test --locked -p gamja --test native_daemon_config control_outage
+mise run test control-plane
 cargo test --locked -p gamja-block-csi durable_attach_retry
 ```
+
+## Separate deployment verification
+
+The dedicated authority and data images were built and checked on Linux. Each
+image contained only its role's executable. The Docker smoke test repeated the
+authority outage, mTLS owner activation and acknowledged-data recovery with the
+two images.
+
+On an isolated K3s 1.35.0 VM, the authority and gateway Helm releases ran in
+different namespaces with separate Secrets and Filesystem PVCs. An allowed
+management Pod authenticated successfully, and a sibling with identical
+credentials was blocked by the ingress policy. An outbound TCP connection from
+the authority was denied, succeeded with a temporary exact allow rule, and was
+denied again after the test rule was removed. The managed gateway regained
+readiness after a Pod restart with the authority scaled to zero.

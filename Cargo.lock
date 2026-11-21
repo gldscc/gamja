@@ -554,6 +554,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "control-plane"
+version = "0.1.0"
+dependencies = [
+ "constant_time_eq",
+ "model",
+ "redb",
+ "serde",
+ "serde_json",
+ "tokio",
+ "transport",
+]
+
+[[package]]
 name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1136,8 +1149,8 @@ dependencies = [
  "auth",
  "base64 0.22.1",
  "blob",
- "constant_time_eq",
  "contracts",
+ "control-plane",
  "dashboard",
  "ed25519-dalek",
  "filesystem",
@@ -1155,7 +1168,6 @@ dependencies = [
  "onc-rpc-client",
  "onc-xdr",
  "pool",
- "redb",
  "registry",
  "reqwest",
  "s3",

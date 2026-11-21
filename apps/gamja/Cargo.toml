@@ -38,10 +38,8 @@ tokio = { version = "1", features = ["rt", "net", "time", "signal", "sync", "io-
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 
-redb = "=4.5.0"
-constant_time_eq = "0.4.2"
-
 [dev-dependencies]
+control-plane = { path = "../control-plane" }
 tempfile = "3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
