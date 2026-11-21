@@ -37,6 +37,9 @@ pub(super) fn kind(path: &[String]) -> Option<Kind> {
             "bind" | "token_file" | "writer" | "journal_directory",
         ] => String,
         ["block", "shard"] => Number,
+        ["block", "cold"] => Object,
+        ["block", "cold", "adaptive"] => Bool,
+        ["block", "cold", "frame_bytes" | "min_idle_seconds"] => Number,
         [
             "block",
             "coalesce_writes"

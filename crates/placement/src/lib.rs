@@ -1,6 +1,8 @@
 //! Shared Pool capacity and placement. Callers publish only after the shard has moved.
+mod publication;
 mod rank;
 use model::{ChunkId, Error, Result};
+pub use publication::{PublishedOwner, publish_owner, read_publication};
 pub use rank::{MAX_WEIGHT, block_key, score};
 use serde::{Deserialize, Serialize};
 use std::{

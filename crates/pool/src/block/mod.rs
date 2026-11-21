@@ -1,6 +1,7 @@
 //! A durable Volume-backed block owner. Bind independent shards to independent stores.
 
 mod admin;
+mod cold;
 mod format;
 mod journal;
 mod migration;
@@ -10,6 +11,7 @@ mod pipeline;
 mod scope;
 mod selection;
 
+pub use cold::{ColdConfig, ColdStats};
 #[cfg(feature = "journal-pipeline-experiment")]
 pub(crate) use pipeline::preallocate_existing_pipeline;
 pub use selection::JournalChoice;
@@ -55,6 +57,7 @@ pub struct NativeBlockShard {
     scope_cache: scope::ScopeCache,
     pairs: Option<pair::Lane>,
     journal: Option<journal::Journal>,
+    cold: Option<cold::Runtime>,
     #[cfg(feature = "journal-pipeline-experiment")]
     pipeline: Option<pipeline::Journal>,
 }
@@ -67,6 +70,7 @@ impl NativeBlockShard {
             scope_cache: scope::ScopeCache::default(),
             pairs: None,
             journal: None,
+            cold: None,
             #[cfg(feature = "journal-pipeline-experiment")]
             pipeline: None,
         }
@@ -81,6 +85,20 @@ impl NativeBlockShard {
             #[cfg(feature = "journal-pipeline-experiment")]
             JournalChoice::Pipeline(path) => owner.with_pipeline_journal(path),
         }
+    }
+
+    pub fn with_cold_storage(mut self, config: ColdConfig) -> Result<Self> {
+        if self.uses_journal() {
+            return Err(Error::InvalidArgument(
+                "Cold Block storage requires a direct COW owner",
+            ));
+        }
+        self.cold = Some(cold::Runtime::new(&self, config)?);
+        Ok(self)
+    }
+
+    pub fn cold_stats(&self) -> Option<ColdStats> {
+        self.cold.as_ref().and_then(cold::Runtime::stats)
     }
 
     pub fn with_coalesced_writes(mut self) -> Self {
@@ -108,6 +126,11 @@ impl NativeBlockShard {
                 "block journal is already configured",
             ));
         }
+        if self.cold.is_some() {
+            return Err(Error::InvalidArgument(
+                "Cold Block storage requires a direct COW owner",
+            ));
+        }
         self.journal = Some(journal::Journal::open(
             self.store.clone(),
             self.shard,
@@ -118,6 +141,11 @@ impl NativeBlockShard {
     }
 
     pub fn with_pipeline_journal(self, path: &Path) -> Result<Self> {
+        if self.cold.is_some() {
+            return Err(Error::InvalidArgument(
+                "Cold Block storage requires a direct COW owner",
+            ));
+        }
         #[cfg(feature = "journal-pipeline-experiment")]
         {
             let mut owner = self;
@@ -402,6 +430,12 @@ impl NativeBlockShard {
         Ok(())
     }
 
+    fn record_access(&self, access: Access, offset: u64, bytes: usize) {
+        if let Some(cold) = &self.cold {
+            cold.access(access.volume, offset, bytes);
+        }
+    }
+
     fn mutate(
         &self,
         access: Access,
@@ -415,13 +449,21 @@ impl NativeBlockShard {
             let state = self.load_state(tx.get(scope.key())?)?;
             state.check_access(access)?;
             checked_end(state.bytes, offset, bytes)?;
+            self.record_access(access, offset, bytes);
             apply(&scope, tx)
         })
     }
 }
 
 impl BlockOwner for NativeBlockShard {
+    fn background_checkpoint_interval(&self) -> Option<Duration> {
+        self.cold.as_ref().map(|_| cold::SCAN_INTERVAL)
+    }
+
     fn has_background_checkpoint(&self) -> bool {
+        if self.cold.is_some() {
+            return true;
+        }
         #[cfg(feature = "journal-pipeline-experiment")]
         if let Some(journal) = &self.pipeline {
             return journal.background_checkpoint;
@@ -432,6 +474,9 @@ impl BlockOwner for NativeBlockShard {
     }
 
     fn checkpoint_background(&self) -> Result<()> {
+        if let Some(cold) = &self.cold {
+            return model::io::with_class(model::io::Class::Background, || cold.step(self));
+        }
         #[cfg(feature = "journal-pipeline-experiment")]
         if let Some(journal) = &self.pipeline {
             return if journal.background_checkpoint {
@@ -547,20 +592,22 @@ impl BlockOwner for NativeBlockShard {
         let state = self.load_state(view.get(scope.key())?)?;
         state.check_access(access)?;
         checked_end(state.bytes, offset, output.len())?;
+        if let Some(cold) = &self.cold {
+            cold.read_access(access.volume, offset, output.len());
+        }
+        let mut cold = cold::ReadFrames::default();
+        let first = offset / SECTOR_BYTES as u64;
+        let limit = state.bytes / SECTOR_BYTES as u64;
         for (index, sector) in output
             .as_chunks_mut::<SECTOR_BYTES>()
             .0
             .iter_mut()
             .enumerate()
         {
-            let key = scope.sector(offset / SECTOR_BYTES as u64 + index as u64);
-            match view.get(&key)? {
+            let index = first + index as u64;
+            match view.get(&scope.sector(index))? {
                 Some(data) if data.len() == SECTOR_BYTES => sector.copy_from_slice(&data),
-                Some(_) => {
-                    return Err(Error::Corruption(
-                        "invalid persisted block sector length".into(),
-                    ));
-                }
+                Some(data) => cold.sector(&view, &scope, index, limit, &data, sector)?,
                 None => sector.fill(0),
             }
         }

@@ -100,6 +100,10 @@ pub trait BlockOwner: Send + Sync {
         false
     }
 
+    fn background_checkpoint_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     fn background_checkpoint_due(&self) -> bool {
         false
     }

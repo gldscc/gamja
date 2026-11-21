@@ -27,6 +27,7 @@ pub struct Block {
     #[serde(default)]
     pub share_ready_execution: bool,
     pub journal_directory: Option<PathBuf>,
+    pub cold: Option<crate::block_rpc::ColdSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool: Option<PoolPlacement>,
 }
@@ -39,7 +40,10 @@ impl Block {
             ));
         }
         crate::block_rpc::identity(&self.writer)?;
-        self.journal_choice()?;
+        let journal = self.journal_choice()?;
+        if let Some(cold) = &self.cold {
+            cold.resolve(journal)?;
+        }
         if self.share_ready_execution && !self.pipeline_journal {
             return Err(Error::InvalidArgument(
                 "share_ready_execution requires pipeline_journal",
@@ -105,6 +109,14 @@ impl Block {
             } else if self.projected_checkpoint || background {
                 owner = owner.with_projected_checkpoint();
             }
+        }
+        if let Some(cold) = &self.cold {
+            if workers < 2 {
+                return Err(Error::InvalidArgument(
+                    "Cold Block storage requires at least two RPC workers",
+                ));
+            }
+            owner = owner.with_cold_storage(cold.resolve(journal)?)?;
         }
         if self.coalesce_writes {
             owner = owner.with_coalesced_writes();

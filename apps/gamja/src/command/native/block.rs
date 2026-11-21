@@ -53,6 +53,7 @@ struct Config {
     #[serde(default)]
     pipeline_journal: bool,
     rpc: Option<Rpc>,
+    cold: Option<crate::block_rpc::ColdSettings>,
 }
 
 #[derive(Deserialize)]
@@ -93,7 +94,11 @@ impl Config {
                 "block owner requires existing devices",
             ));
         }
-        cfg.journal_choice()?;
+        if let Some(cold) = &cfg.cold {
+            cold.resolve(cfg.journal_choice()?)?;
+        } else {
+            cfg.journal_choice()?;
+        }
         if let Some(pathname) = &mut cfg.journal_directory
             && !pathname.is_absolute()
         {
@@ -249,7 +254,15 @@ fn serve(config: Config) -> Result<()> {
     let rpc = config.rpc.as_ref().ok_or(Error::InvalidArgument(
         "block serving requires rpc configuration",
     ))?;
-    let (pool, owner) = config.open()?;
+    let (pool, mut owner) = config.open()?;
+    if let Some(cold) = &config.cold {
+        if rpc.max_workers.is_some_and(|workers| workers < 2) {
+            return Err(Error::InvalidArgument(
+                "Cold Block storage requires at least two RPC workers",
+            ));
+        }
+        owner = owner.with_cold_storage(cold.resolve(config.journal_choice()?)?)?;
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

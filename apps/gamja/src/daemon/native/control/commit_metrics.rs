@@ -220,6 +220,7 @@ impl CommitMetricsStatus {
                 "by_class":d.by_class.map(counters),"by_op":d.by_op.map(counters),
                 "durable_by_class":durable})
         }).collect::<Vec<_>>();
+        let cold = block_owner.and_then(pool::block::NativeBlockShard::cold_stats);
         let reuse = block_owner.and_then(pool::block::NativeBlockShard::pipeline_reuse_status);
         self.coordination = Some(json!({
             "class_order": Class::ALL.map(Class::name),
@@ -229,6 +230,8 @@ impl CommitMetricsStatus {
             "node": credits.map(contracts::admission::Credits::stats),
             "commit":queue(store.commit_queue_stats()),
             "journal":queue(store.journal_queue_stats()),
+            "block_cold_frames_published":cold.map(|stats| stats.frames_published),
+            "block_cold_frames_reclaimed":cold.map(|stats| stats.frames_reclaimed),
             "block_shared_checkpoints":block_owner.map(pool::block::NativeBlockShard::shared_checkpoint_count),
             "block_ordered_checkpoint_preparations":block_owner.map(pool::block::NativeBlockShard::ordered_checkpoint_preparations),
             "block_pipeline_transitions":block_owner.map(pool::block::NativeBlockShard::pipeline_transitions),

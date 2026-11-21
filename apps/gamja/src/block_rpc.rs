@@ -40,3 +40,37 @@ pub(crate) fn identity(text: &str) -> Result<[u8; 16]> {
     }
     Ok(result)
 }
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ColdSettings {
+    frame_bytes: Option<usize>,
+    #[serde(default)]
+    adaptive: bool,
+    #[serde(default = "cold_idle_seconds")]
+    min_idle_seconds: u64,
+}
+
+fn cold_idle_seconds() -> u64 {
+    30
+}
+
+impl ColdSettings {
+    pub(crate) fn resolve(
+        &self,
+        journal: pool::block::JournalChoice<'_>,
+    ) -> model::Result<pool::block::ColdConfig> {
+        if !matches!(journal, pool::block::JournalChoice::Direct) {
+            return Err(model::Error::InvalidArgument(
+                "Cold Block storage requires a direct COW owner",
+            ));
+        }
+        match (self.frame_bytes, self.adaptive) {
+            (Some(bytes), false) => pool::block::ColdConfig::new(bytes, self.min_idle_seconds),
+            (None, true) => pool::block::ColdConfig::adaptive(self.min_idle_seconds),
+            _ => Err(Error::InvalidArgument(
+                "Cold config needs frame_bytes or adaptive = true",
+            )),
+        }
+    }
+}

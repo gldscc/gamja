@@ -18,6 +18,7 @@ pub(super) struct Sectors<'a> {
     scope: &'a Scope,
     limit: u64,
     rows: Rows,
+    cold: cold::ReadFrames,
 }
 
 impl<'a> Sectors<'a> {
@@ -31,6 +32,7 @@ impl<'a> Sectors<'a> {
                     owner,
                     scope,
                     limit: bytes / SECTOR_BYTES as u64,
+                    cold: cold::ReadFrames::default(),
                     rows: Rows::Journal(
                         journal
                             .index
@@ -47,6 +49,7 @@ impl<'a> Sectors<'a> {
             scope,
             limit: bytes / SECTOR_BYTES as u64,
             rows,
+            cold: cold::ReadFrames::default(),
         })
     }
 
@@ -61,16 +64,28 @@ impl<'a> Sectors<'a> {
                 else {
                     return Ok(None);
                 };
-                if row.key() == self.scope.sector(u64::MAX - 1)
-                    || row.key() == self.scope.sector(u64::MAX)
-                {
-                    return Ok(None);
-                }
-                if row.key().len() != key.len() || row.value().len() != page.len() {
+                if row.key().len() != key.len() {
                     return Err(invalid_sector());
                 }
                 key.copy_from_slice(row.key());
-                page.copy_from_slice(row.value());
+                let index =
+                    u64::from_be_bytes(key[SCOPE_BYTES..].try_into().expect("sector key size"));
+                if index & cold::FRAME_FLAG != 0 {
+                    // Frames and move witnesses sort after all logical sectors.
+                    return Ok(None);
+                }
+                if row.value().len() == SECTOR_BYTES {
+                    page.copy_from_slice(row.value());
+                } else {
+                    self.cold.sector(
+                        rows.snapshot(),
+                        self.scope,
+                        index,
+                        self.limit,
+                        row.value(),
+                        &mut page,
+                    )?;
+                }
                 key.len()
             }
             Rows::Journal(rows) => {

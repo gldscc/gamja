@@ -122,12 +122,14 @@ impl Lane {
         }
         let first = checked_end(state.bytes, offset, SECTOR_BYTES).map(|_| ());
         if first.is_ok() {
+            owner.record_access(access, offset, SECTOR_BYTES);
             write_sector(&mut tx, &scope.sector(offset / SECTOR_BYTES as u64), &body)?;
         }
         drop(body);
         if let Some(Follower { offset, body, done }) = follower {
             let second = checked_end(state.bytes, offset, SECTOR_BYTES).map(|_| ());
             if second.is_ok() {
+                owner.record_access(access, offset, SECTOR_BYTES);
                 write_sector(&mut tx, &scope.sector(offset / SECTOR_BYTES as u64), &body)?;
             }
             drop(body);

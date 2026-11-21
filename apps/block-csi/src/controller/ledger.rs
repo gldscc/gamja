@@ -89,6 +89,30 @@ impl Ledger {
         Ok(())
     }
 
+    pub fn publish_relocation(
+        &self,
+        record: &Volume,
+        lane: usize,
+        owner: placement::PublishedOwner,
+    ) -> Result<()> {
+        let key = format!("volume/{}", record.id);
+        let witness_key = format!("published-owner/{}/{lane}", record.id);
+        let route = serde_json::to_vec(&record.routes[lane]).map_err(backend)?;
+        let witness = owner.encode(&route);
+        let bytes = serde_json::to_vec(record).map_err(backend)?;
+        let tx = self.0.begin_write().map_err(backend)?;
+        {
+            let mut table = tx.open_table(RECORDS).map_err(backend)?;
+            table
+                .insert(witness_key.as_str(), witness.as_slice())
+                .map_err(backend)?;
+            table
+                .insert(key.as_str(), bytes.as_slice())
+                .map_err(backend)?;
+        }
+        tx.commit().map_err(backend)
+    }
+
     pub fn visit(&self, mut visit: impl FnMut(Volume) -> Result<()>) -> Result<usize> {
         let transaction = self.0.begin_read().map_err(backend)?;
         let table = transaction.open_table(RECORDS).map_err(backend)?;
@@ -101,7 +125,22 @@ impl Ledger {
                     "CSI ledger exceeds its declared bound".into(),
                 ));
             }
-            visit(serde_json::from_slice(value.value()).map_err(backend)?)?;
+            let record: Volume = serde_json::from_slice(value.value()).map_err(backend)?;
+            for (lane, route) in record.routes.iter().enumerate() {
+                let witness = format!("published-owner/{}/{lane}", record.id);
+                if let Some(bytes) = table.get(witness.as_str()).map_err(backend)? {
+                    let route_bytes = serde_json::to_vec(route).map_err(backend)?;
+                    let owner = placement::PublishedOwner::decode(&route_bytes, bytes.value())?;
+                    if owner.destination != crate::config::identity(&route.pool)?
+                        || owner.epoch != route.epoch
+                    {
+                        return Err(Error::Corruption(
+                            "CSI route differs from the owner publication".into(),
+                        ));
+                    }
+                }
+            }
+            visit(record)?;
         }
         Ok(count)
     }

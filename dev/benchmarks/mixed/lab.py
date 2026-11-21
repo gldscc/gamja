@@ -937,6 +937,8 @@ def device_deltas(metrics, window_min_ns, window_max_ns):
 
 
 def bench_env(value):
+    if re.fullmatch(r"GAMJA_CONFIG__BLOCK__COLD__(?:FRAME_BYTES|MIN_IDLE_SECONDS)=[0-9]+", value):
+        return value
     if value in (BLOCK_JOURNAL_ENV, DISABLE_FILES_JOURNAL, "GAMJA_CONFIG__NFS__CROSS_INODE_WRITE_GROUPS=true",
                  "GAMJA_CONFIG__NFS__CROSS_INODE_WRITE_GROUPS=false",
                  "GAMJA_CONFIG__S3__STAGED_CREDITS=true",

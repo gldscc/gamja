@@ -84,7 +84,12 @@ impl Control {
             },
         )?;
         self.admit_mutation()?;
+        let publication = placement::PublishedOwner::new(
+            config::identity(&change.source.pool)?,
+            change.source.epoch,
+            config::identity(&change.destination.pool)?,
+        )?;
         record.routes[index] = change.destination;
-        self.ledger.save(&record)
+        self.ledger.publish_relocation(&record, index, publication)
     }
 }

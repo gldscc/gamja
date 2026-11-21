@@ -41,6 +41,7 @@ struct Records {
     store: Arc<dyn StateStore>,
     target: Option<Binding>,
     primary: Option<Binding>,
+    epoch: u64,
 }
 
 impl Records {
@@ -48,15 +49,26 @@ impl Records {
         let store = pool.protocol_records(SCOPE)?;
         let mut target = None;
         let mut primary = None;
+        let mut epoch = 1;
         store.read_inline(&mut |load| {
-            target = load(TARGET)?.as_deref().map(Binding::decode).transpose()?;
+            let bytes = load(TARGET)?;
+            target = bytes.as_deref().map(Binding::decode).transpose()?;
             primary = load(PRIMARY)?.as_deref().map(Binding::decode).transpose()?;
+            if let Some(witness) = placement::read_publication(load, TARGET, bytes.as_deref())? {
+                if !target.is_some_and(|binding| binding.pool == witness.destination) {
+                    return Err(Error::Corruption(
+                        "Files Pool differs from the owner publication".into(),
+                    ));
+                }
+                epoch = witness.epoch;
+            }
             Ok(())
         })?;
         Ok(Self {
             store,
             target,
             primary,
+            epoch,
         })
     }
 
@@ -196,11 +208,14 @@ pub(crate) fn move_owner(
     source.move_cow_files_to(target, dataset)?;
     nfs::copy_cold_identity(state, target.protocol_records(&scope)?, export)
         .map_err(|error| Error::Backend(Box::new(error)))?;
-    records.store.apply(&[StateMutation {
-        key: TARGET.into(),
-        condition: StateCondition::Revision(model::ChunkId::from_bytes(&prior.encode())),
-        value: Some(next.encode().to_vec()),
-    }])
+    let publication = placement::PublishedOwner::new(prior.pool, records.epoch, next.pool)?;
+    placement::publish_owner(
+        records.store.as_ref(),
+        TARGET.into(),
+        StateCondition::Revision(model::ChunkId::from_bytes(&prior.encode())),
+        next.encode().to_vec(),
+        publication,
+    )
 }
 
 /// Enroll an empty independent owner before opening the root filesystem. The primary
