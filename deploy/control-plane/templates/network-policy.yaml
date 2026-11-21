@@ -1,0 +1,26 @@
+{{- $clients := required "ingressClients must list management clients in other namespaces" .Values.ingressClients }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "control-plane.name" . }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "control-plane.selector" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  egress: []
+  ingress:
+    - from:
+        {{- range $clients }}
+        {{- if eq .namespace $.Release.Namespace }}
+        {{- fail "management clients must be outside the authority namespace" }}
+        {{- end }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .podLabels | nindent 14 }}
+        {{- end }}
+      ports:
+        - {port: {{ int .Values.port }}, protocol: TCP}

@@ -25,7 +25,7 @@ struct Settings {
     tls: Option<TlsFiles>,
 }
 
-pub(crate) fn run(args: &[OsString]) -> Result<()> {
+pub fn run(args: &[OsString]) -> Result<()> {
     match args {
         [op, config] if op == "serve" => serve(Path::new(config)),
         [op, config] if op == "probe" => Client::load(Path::new(config))?.call(&Request::Probe),

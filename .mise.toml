@@ -12,6 +12,10 @@ run = "sh .config/checks/run.sh build"
 description = "Build the Gamja storage server"
 run = "cargo build --locked -p gamja"
 
+[tasks."build:control-plane"]
+description = "Build the placement authority executable"
+run = "cargo build --locked -p control-plane"
+
 [tasks."build:block-csi"]
 description = "Build the Block CSI executable"
 run = "cargo build --locked -p gamja-block-csi"
@@ -21,9 +25,10 @@ description = "Build the Rust workspace"
 run = "cargo build --locked --workspace"
 
 [tasks."build:docker"]
-description = "Build both deployment images on the current Docker daemon"
+description = "Build the deployment images on the current Docker daemon"
 run = [
   'docker build -f deploy/docker/server/Dockerfile -t "${GAMJA_IMAGE:-gamja:local}" .',
+  'docker build -f deploy/docker/control-plane/Dockerfile -t "${GAMJA_CONTROL_PLANE_IMAGE:-gamja-control-plane:local}" .',
   'docker build -f deploy/docker/block-csi/Dockerfile -t "${GAMJA_BLOCK_CSI_IMAGE:-gamja-block-csi:local}" .',
 ]
 
@@ -34,6 +39,10 @@ run = "sh .config/checks/run.sh test"
 [tasks."test:server"]
 description = "Run the server package tests"
 run = "cargo test --locked -p gamja"
+
+[tasks."test:control-plane"]
+description = "Test the placement authority and its outage boundary"
+run = ["cargo test --locked -p control-plane", "cargo test --locked -p gamja --test native_daemon_config control_outage"]
 
 [tasks."test:block-csi"]
 description = "Run the Block CSI package tests"

@@ -4,7 +4,7 @@ use super::{
 use contracts::ObjectService;
 use serde_json::json;
 use std::{
-    fs,
+    env, fs,
     net::{SocketAddr, TcpListener},
     path::Path,
     process::{Command, Stdio},
@@ -30,6 +30,17 @@ fn image(path: &Path) -> [u8; 16] {
 fn kill(owner: &mut Owner) {
     owner.0.kill().unwrap();
     assert!(!owner.0.wait().unwrap().success());
+}
+
+// Run the production authority in a child so the test can kill it independently.
+#[test]
+#[ignore = "child entry point for the control outage test"]
+fn serve_authority() {
+    let args = [
+        "serve".into(),
+        env::var_os("GAMJA_TEST_AUTHORITY_CONFIG").expect("test authority configuration"),
+    ];
+    ::control_plane::run(&args).unwrap();
 }
 
 #[test]
@@ -83,13 +94,16 @@ fn control_outage_preserves_s3_and_reserved_range_activation_survives_restart() 
     )
     .unwrap();
     let client = Client::load(&client_path).unwrap();
-    let executable = std::env::var_os("GAMJA_TEST_OWNER_EXECUTABLE")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_gamja").into());
     let start_control = || {
         let mut control = Owner(
-            Command::new(&executable)
-                .args(["control-plane", "serve"])
-                .arg(&server_path)
+            Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "control_plane::serve_authority",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("GAMJA_TEST_AUTHORITY_CONFIG", &server_path)
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -274,18 +288,13 @@ reserved=true
     let owner_file = dir.join("owner.json");
     fs::write(&owner_file, serde_json::to_vec(&approved().owner).unwrap()).unwrap();
     let submit = |action: &str, record: &Path| {
-        let output = Command::new(&executable)
-            .args(["control-plane", action])
-            .arg(&client_path)
-            .arg(record)
-            .arg(dir.join("admin.token"))
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        ::control_plane::run(&[
+            action.into(),
+            client_path.clone().into_os_string(),
+            record.as_os_str().to_owned(),
+            dir.join("admin.token").into_os_string(),
+        ])
+        .unwrap();
     };
     submit("register", &owner_file);
     let rejected = apply();

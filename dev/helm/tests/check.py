@@ -18,11 +18,11 @@ def run(args, *, source=None, env=None, ok=True):
     return result
 
 
-def render(values=None, *, ok=True, extra=()):
+def render(values=None, *, ok=True, extra=(), chart=CHART, namespace="storage"):
     with tempfile.TemporaryDirectory(prefix="gamja-helm-") as directory:
         path = Path(directory) / "values.json"
         path.write_text(json.dumps(values or {}))
-        result = run(["helm", "template", "test", str(CHART), "--namespace", "storage",
+        result = run(["helm", "template", "test", str(chart), "--namespace", namespace,
                       "--kube-version", "1.29.0", "-f", str(path), *extra], ok=ok)
         if not ok:
             assert result.returncode, f"invalid values unexpectedly rendered: {values}"
@@ -140,21 +140,50 @@ def check_block_csi():
 
 
 def check_storage_control():
-    control = render({"daemon": {"enabled": False},
-                      "controlPlane": {"enabled": True, "serverSecret": "control-server"}})
+    chart = CHART.with_name("control-plane")
+    client = {"namespace": "storage", "podLabels": {"app.kubernetes.io/component": "owner"}}
+    values = {"serverSecret": "control-server", "ingressClients": [client]}
+    args = ("--set", "serverSecret=control-server", "--set",
+            "ingressClients[0].namespace=storage,ingressClients[0].podLabels.role=gateway")
+    run(["helm", "lint", "--strict", str(chart), "--namespace", "authority", *args])
+    control = render(values, chart=chart, namespace="authority")
     assert sorted(doc["kind"] for doc in control) == [
-        "ConfigMap", "Deployment", "PersistentVolumeClaim", "Service"]
+        "ConfigMap", "Deployment", "NetworkPolicy", "PersistentVolumeClaim", "Service"]
     claim = one(control, "PersistentVolumeClaim")
     assert claim["spec"]["volumeMode"] == "Filesystem"
     assert claim["spec"]["accessModes"] == ["ReadWriteOncePod"]
     assert claim["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
     deployment = one(control, "Deployment")["spec"]
     assert deployment["replicas"] == 1 and deployment["strategy"] == {"type": "Recreate"}
-    assert deployment["selector"]["matchLabels"] == one(control, "Service")["spec"]["selector"]
+    selector = deployment["selector"]["matchLabels"]
+    service = one(control, "Service")["spec"]
+    assert service["type"] == "ClusterIP" and service["selector"] == selector
     spec = deployment["template"]["spec"]
     assert spec["automountServiceAccountToken"] is False
-    assert spec["containers"][0]["args"] == ["control-plane", "serve", "/etc/gamja-control/server.json"]
-    assert {v["secret"]["secretName"] for v in spec["volumes"] if "secret" in v} == {"control-server"}
+    assert spec["securityContext"]["runAsNonRoot"] is True
+    assert spec["containers"][0]["image"] == "gamja-control-plane:local"
+    assert spec["containers"][0]["args"] == ["serve", "/etc/gamja-control/server.json"]
+    assert {v["name"] for v in spec["volumes"]} == {"state", "config", "credentials"}
+    secret = next(v["secret"] for v in spec["volumes"] if v["name"] == "credentials")
+    assert secret["secretName"] == "control-server"
+    assert {item["key"] for item in secret["items"]} == {
+        "token", "admin-token", "ca.crt", "tls.crt", "tls.key"}
+    policy = one(control, "NetworkPolicy")["spec"]
+    assert policy["podSelector"]["matchLabels"] == selector
+    assert policy["policyTypes"] == ["Ingress", "Egress"] and policy["egress"] == []
+    assert policy["ingress"] == [{
+        "from": [{
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "storage"}},
+            "podSelector": {"matchLabels": client["podLabels"]},
+        }],
+        "ports": [{"port": 9444, "protocol": "TCP"}],
+    }]
+    render(values, chart=chart, namespace="storage", ok=False)
+    render({**values, "ingressClients": []}, chart=chart, namespace="authority", ok=False)
+    render({**values, "ingressClients": [{**client, "podLabels": {}}]},
+           chart=chart, namespace="authority", ok=False)
+    render({"controlPlane": {"enabled": True, "serverSecret": "control-server"}}, ok=False)
+    render({**values, "blockCsi": {"enabled": True}}, chart=chart, namespace="authority", ok=False)
 
     gateway = render({"controlPlane": {"clientSecret": "control-client"}, "objectRouting": {"toml": """
 [object_routing]
@@ -418,7 +447,7 @@ def main():
     render({}, ok=False, extra=("--kube-version", "1.28.0"))
     render({"formatJob": {"enabled": True}}, ok=False, extra=("--show-only", "templates/format-job.yaml"))
     check_block_csi()
-    print(f"Helm owner and CSI checks passed for representative configurations and {len(invalid) + 5} rejection cases; no cluster mutation.")
+    print(f"Helm owner, authority and CSI checks passed for representative configurations and {len(invalid) + 10} rejection cases; no cluster mutation.")
 
 
 if __name__ == "__main__":

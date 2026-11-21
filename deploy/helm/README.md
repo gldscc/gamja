@@ -14,7 +14,8 @@ configure its repository/tag and optional imagePullSecrets.
 
 ## Deploy storage control and S3 owners independently
 
-See [the independent storage control guide](CONTROL.md) for topology state,
+Install [the control-plane chart](../control-plane) in its own namespace. See
+[the independent storage control guide](CONTROL.md) for topology state,
 private owner endpoints, and live activation of a reserved S3 key range.
 
 ## Enable Block CSI in the same release

@@ -1,4 +1,4 @@
-{{- if and (empty .Values.storage.existingClaim) (eq .Values.storage.claimMode "standalone") (or (not .Values.controlPlane.enabled) .Values.daemon.enabled .Values.formatJob.enabled .Values.inspectionJob.enabled) }}
+{{- if and (empty .Values.storage.existingClaim) (eq .Values.storage.claimMode "standalone") }}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
