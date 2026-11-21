@@ -27,6 +27,7 @@ const USAGE: &str = "Usage:
   gamja native plan-placement <inventory.json>
   gamja native execute-cold-moves <inventory.json> <approval.json>
   gamja native execute-placement <inventory.json> <approval.json>
+  gamja native activate-object-range <gateway-socket> <candidate-gateway.toml> <placement.json>
   gamja native retire-s3-endpoint <gateway-socket> <ip:port>
   gamja native move-files-pool <current.toml> <candidate.toml>
   gamja native serve [config.toml] [handoff-token-128hex]
@@ -90,6 +91,18 @@ pub fn run(args: &[OsString]) -> Result<()> {
             let reply = native::control(
                 Path::new(socket),
                 &native::ControlRequest::RetireObjectEndpoint { address },
+            )?;
+            if !reply.ok {
+                return Err(Error::Conflict(reply.error.unwrap_or_default()));
+            }
+        }
+        [command, socket, candidate, placement] if command == "activate-object-range" => {
+            let reply = native::control(
+                Path::new(socket),
+                &native::ControlRequest::ActivateObjectRange {
+                    candidate: std::path::absolute(candidate)?,
+                    placement: std::path::absolute(placement)?,
+                },
             )?;
             if !reply.ok {
                 return Err(Error::Conflict(reply.error.unwrap_or_default()));

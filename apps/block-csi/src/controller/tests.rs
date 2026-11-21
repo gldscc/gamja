@@ -114,6 +114,26 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
     let cluster = [4; 16];
     let state = dir.path().join("controller.redb");
     let power_off = Arc::new(AtomicBool::new(false));
+    let token = "p".repeat(32);
+    let token_file = dir.path().join("control-token");
+    std::fs::write(&token_file, &token)?;
+    let serve_control = |port| {
+        transport::control::start(
+            transport::ServerConfig::loopback(port, token.clone()),
+            None,
+            Arc::new(|request| match request {
+                transport::control::Request::Probe => Ok(()),
+                _ => Err(model::Error::Unauthorized),
+            }),
+        )
+    };
+    let authority = serve_control(0)?;
+    let authority_port = authority.address().port();
+    let settings = transport::control::ClientSettings {
+        address: authority.address().to_string(),
+        token_file,
+        tls: None,
+    };
     let open = || {
         Ok::<_, model::Error>(Controller {
             operations: Serial::new(Control::new(
@@ -121,6 +141,7 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
                 cluster,
                 targets(),
                 Some(power_off.clone()),
+                Some(transport::control::Client::connect(&settings)?),
             )?),
         })
     };
@@ -232,6 +253,16 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
     };
     assert!(a.grant(volume, OwnerEpoch(1), stale).is_err());
     assert!(b.grant(volume, OwnerEpoch(1), stale).is_err());
+    authority.shutdown()?;
+    assert_eq!(
+        control
+            .controller_publish_volume(publish(&next))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unavailable,
+    );
+    let authority = serve_control(authority_port)?;
     let expected = control
         .controller_publish_volume(publish(&next))
         .await?
@@ -287,6 +318,36 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
     let mut output = vec![0; payload.len()];
     frontend.read(STRIPE_BYTES - SECTOR_BYTES as u64, &mut output)?;
     assert_eq!(output, payload);
+    authority.shutdown()?;
+    let revocations = later.revoke_attempts.load(Ordering::Acquire);
+    assert_eq!(
+        control
+            .controller_unpublish_volume(unpublish(&next))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unavailable,
+    );
+    assert_eq!(later.revoke_attempts.load(Ordering::Acquire), revocations);
+    assert_eq!(
+        control
+            .create_volume(create("second"))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unavailable
+    );
+    assert!(
+        control
+            .controller_publish_volume(publish(&old))
+            .await
+            .is_err()
+    );
+    let payload = vec![8; SECTOR_BYTES * 2];
+    frontend.write_and_flush(STRIPE_BYTES - SECTOR_BYTES as u64, &payload)?;
+    frontend.read(STRIPE_BYTES - SECTOR_BYTES as u64, &mut output)?;
+    assert_eq!(output, payload);
+    let authority = serve_control(authority_port)?;
     assert!(control.delete_volume(delete()).await.is_err());
     control
         .controller_unpublish_volume(unpublish(&next))
@@ -305,5 +366,6 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
             .volume_id,
         id
     );
+    authority.shutdown()?;
     Ok(())
 }

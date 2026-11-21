@@ -1,0 +1,12 @@
+{{- if and .Values.daemon.enabled .Values.objectRouting.ownerServicePort }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "gamja.fullname" . }}-object
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "gamja.selector" . | nindent 4 }}
+  ports:
+    - {name: object-rpc, port: {{ int .Values.objectRouting.ownerServicePort }}, targetPort: object-rpc, protocol: TCP}
+{{- end }}

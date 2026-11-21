@@ -11,6 +11,7 @@ controller:
   clusterId: "" # Stable, nonzero, 32 hexadecimal digits. Keep this with the ledger.
   credentialsSecret: "" # ca.crt, tls.crt, tls.key, token. Dedicated admin certificate.
   owners: [] # [{shard: 0, pool: 32-hex UUID, address: "10.0.0.1:19080", epoch: 1, capacityBytes: 10737418240}]
+  controlPlaneSecret: "" # Optional client.json and peer credentials for mutation admission.
   stateClaim: "" # Existing Filesystem PVC, or the chart creates a retained claim.
   stateStorageClass: null
   stateSize: 1Gi

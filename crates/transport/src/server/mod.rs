@@ -82,6 +82,7 @@ impl ServerConfig {
 }
 #[derive(Clone)]
 enum Backend {
+    Control(Arc<crate::control::Handler>),
     Metadata(Arc<dyn NamespacePort + Send + Sync>),
     Blob(Arc<dyn BlobPort + Send + Sync>),
     Objects(Arc<dyn ObjectService>, NonZeroU64),
@@ -134,6 +135,14 @@ impl Drop for ServerHandle {
             let _ = thread.join();
         }
     }
+}
+
+pub(crate) fn start_control(
+    config: ServerConfig,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    handler: Arc<crate::control::Handler>,
+) -> Result<ServerHandle> {
+    start(config, Backend::Control(handler), tls)
 }
 
 pub fn start_metadata(
@@ -408,6 +417,13 @@ async fn handle(request: Request<Incoming>, state: Arc<ServerState>) -> Response
         return reply_error(error);
     }
     match (&state.backend, request.uri().path()) {
+        (Backend::Control(handler), crate::control::PATH) => {
+            let handler = handler.clone();
+            work::message(request.into_body(), &state, move |bytes| {
+                crate::control::dispatch(bytes, handler.as_ref())
+            })
+            .await
+        }
         (Backend::Metadata(service), "/v1/metadata") => {
             let service = service.clone();
             work::message(request.into_body(), &state, move |bytes| {

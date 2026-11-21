@@ -49,7 +49,12 @@ spec:
         {{- end }}
       ports: [{port: 9090, protocol: TCP}]
     {{- end }}
-    {{- if not (or .Values.networkPolicy.httpCIDRs (ne .Values.networkPolicy.httpNamespaceSelector nil) (ne .Values.networkPolicy.httpPodSelector nil) (and .Values.nfs.enabled .Values.networkPolicy.nfsCIDRs) .Values.networkPolicy.healthCIDRs) }}
+    {{- if .Values.objectRouting.ownerServicePort }}
+    - from:
+        {{- toYaml .Values.objectRouting.ingressPeers | nindent 8 }}
+      ports: [{port: {{ int .Values.objectRouting.ownerServicePort }}, protocol: TCP}]
+    {{- end }}
+    {{- if not (or .Values.objectRouting.ownerServicePort .Values.networkPolicy.httpCIDRs (ne .Values.networkPolicy.httpNamespaceSelector nil) (ne .Values.networkPolicy.httpPodSelector nil) (and .Values.nfs.enabled .Values.networkPolicy.nfsCIDRs) .Values.networkPolicy.healthCIDRs) }}
     []
     {{- end }}
 {{- end }}

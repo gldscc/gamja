@@ -34,6 +34,7 @@ impl Directory for Catalog {
         {
             return Err(Error::InvalidArgument("protocol listener is not enabled"));
         }
+        super::super::object_gateway::probe(self.control_plane.as_deref())?;
         let _mutation = self.mutation.lock().unwrap();
         if self.active.read().unwrap().count(r.kind)
             >= if r.kind == Kind::Share {
@@ -203,6 +204,7 @@ impl Directory for Catalog {
         Ok(c)
     }
     fn delete(&self, kind: Kind, name: &str, revision: u64) -> Result<()> {
+        super::super::object_gateway::probe(self.control_plane.as_deref())?;
         let _mutation = self.mutation.lock().unwrap();
         let k = key(kind, name);
         let c = self

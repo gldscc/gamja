@@ -23,7 +23,7 @@ pub(super) fn kind(path: &[String]) -> Option<Kind> {
             "endpoints",
             "public_origin" | "console_origin" | "s3_origin" | "registry_origin",
         ] => String,
-        ["control_socket" | "expected_pool_id"] => String,
+        ["control_socket" | "control_plane" | "expected_pool_id"] => String,
         ["max_blocking_workers" | "drain_timeout_seconds"] => Number,
         ["limits" | "storage" | "auth" | "s3" | "registry" | "nfs" | "health" | "console"] => {
             Object

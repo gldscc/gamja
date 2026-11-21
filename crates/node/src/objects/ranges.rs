@@ -37,7 +37,16 @@ impl RangeObjects {
         ranges: Vec<ObjectRange>,
         owners: Arc<OwnerMap<Arc<dyn ObjectService>>>,
     ) -> Result<Self> {
-        Self::validate_layout(&ranges, &owners)?;
+        Self::with_reservations(dataset, ranges, owners, &BTreeSet::new())
+    }
+
+    pub fn with_reservations(
+        dataset: DatasetId,
+        ranges: Vec<ObjectRange>,
+        owners: Arc<OwnerMap<Arc<dyn ObjectService>>>,
+        reserved: &BTreeSet<ShardId>,
+    ) -> Result<Self> {
+        Self::validate_layout_with_reservations(&ranges, &owners, reserved)?;
         Ok(Self {
             dataset,
             ranges,
@@ -53,24 +62,17 @@ impl RangeObjects {
         epoch: u64,
         replacement: Arc<dyn ObjectService>,
     ) -> Result<Self> {
-        if epoch < self.owners.epoch() || self.owners.get(shard).is_none() {
+        if epoch < self.owners.epoch() || !self.ranges.iter().any(|range| range.shard == shard) {
             return Err(Error::InvalidArgument("invalid object owner replacement"));
         }
-        let owners = self
-            .ranges
-            .iter()
-            .map(|range| {
-                let service = if range.shard == shard {
-                    replacement.clone()
-                } else {
-                    self.owners
-                        .get(range.shard)
-                        .ok_or_else(|| Error::Corruption("object range owner is missing".into()))?
-                        .clone()
-                };
-                Ok((range.shard, service))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let owners = self.ranges.iter().filter_map(|range| {
+            let service = if range.shard == shard {
+                &replacement
+            } else {
+                self.owners.get(range.shard)?
+            };
+            Some((range.shard, service.clone()))
+        });
         Ok(Self {
             dataset: self.dataset,
             ranges: self.ranges.clone(),
@@ -80,6 +82,14 @@ impl RangeObjects {
     }
 
     pub fn validate_layout<T>(ranges: &[ObjectRange], owners: &OwnerMap<T>) -> Result<()> {
+        Self::validate_layout_with_reservations(ranges, owners, &BTreeSet::new())
+    }
+
+    pub fn validate_layout_with_reservations<T>(
+        ranges: &[ObjectRange],
+        owners: &OwnerMap<T>,
+        reserved: &BTreeSet<ShardId>,
+    ) -> Result<()> {
         if ranges.first().is_none_or(|first| !first.start.is_empty())
             || ranges.windows(2).any(|pair| pair[0].start >= pair[1].start)
         {
@@ -90,7 +100,8 @@ impl RangeObjects {
         let mut shards = BTreeSet::new();
         for range in ranges {
             if range.start.len() > MAX_KEY_BYTES
-                || owners.get(range.shard).is_none()
+                || range.shard.0 >= 65_536
+                || owners.get(range.shard).is_none() != reserved.contains(&range.shard)
                 || !shards.insert(range.shard)
             {
                 return Err(Error::InvalidArgument(
@@ -162,14 +173,14 @@ impl RangeObjects {
         key >= self.ranges[0].start.as_str() && self.end.as_deref().is_none_or(|end| key < end)
     }
 
-    fn owner(&self, shard: ShardId) -> &Arc<dyn ObjectService> {
-        self.owners
-            .get(shard)
-            .expect("validated immutable routing map")
+    fn owner(&self, shard: ShardId) -> Result<&Arc<dyn ObjectService>> {
+        self.owners.get(shard).ok_or_else(|| {
+            Error::ResourceExhausted("object range is awaiting owner placement".into())
+        })
     }
 
     fn route(&self, dataset: DatasetId, key: &str) -> Result<&Arc<dyn ObjectService>> {
-        Ok(self.owner(self.target(dataset, key)?))
+        self.owner(self.target(dataset, key)?)
     }
 
     fn publication_for(&self, request: &PublicationRequest) -> Result<&dyn ObjectPublication> {
@@ -349,7 +360,7 @@ impl ObjectService for RangeObjects {
                 "cross-owner rename requires atomic coordination",
             ));
         }
-        self.owner(shard).rename_object(dataset, source, target)
+        self.owner(shard)?.rename_object(dataset, source, target)
     }
 
     fn list_objects(
@@ -385,13 +396,15 @@ impl ObjectService for RangeObjects {
             if offset != 0 && !range.start.starts_with(prefix) {
                 break;
             }
+            let Some(owner) = self.owners.get(range.shard) else {
+                // No route has ever accepted mutations for this interval.
+                continue;
+            };
             let cursor = after.filter(|after| *after >= range.start.as_str());
             // At a full boundary, look ahead for one real matching key before emitting a cursor.
             let remaining = limit - objects.len();
             let batch = remaining.max(1);
-            let page = self
-                .owner(range.shard)
-                .list_objects(dataset, prefix, cursor, batch)?;
+            let page = owner.list_objects(dataset, prefix, cursor, batch)?;
             self.validate_page(first + offset, prefix, cursor, batch, &page)?;
             if remaining == 0 {
                 if !page.objects.is_empty() {

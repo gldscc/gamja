@@ -1,6 +1,7 @@
 mod backend;
 mod block_rpc;
 mod command;
+mod control_plane;
 mod daemon;
 mod maintenance;
 mod store;
@@ -25,6 +26,7 @@ const USAGE: &str = "Usage:
   gamja serve <store> <config.toml>
   gamja stats <store>
   gamja gc <store>
+  gamja control-plane <serve|probe|register|place> ...
   gamja native help
 
 IDs and generations are decimal integers. New keys require generation 0 (default).
@@ -74,6 +76,7 @@ fn run() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let config = Config::default();
     match args.as_slice() {
+        [command, rest @ ..] if command == "control-plane" => control_plane::run(rest)?,
         [command, rest @ ..] if command == "native" => command::native::run(rest)?,
         [command, root, config] if command == "serve" => {
             daemon::run(Path::new(root), Path::new(config))?

@@ -42,6 +42,7 @@ pub(super) struct Catalog {
     legacy: Option<u64>,
     buckets_enabled: bool,
     shares_enabled: bool,
+    control_plane: Option<std::path::PathBuf>,
 }
 impl Catalog {
     pub(super) fn validate_root_dataset(pool: &pool::Pool, dataset: DatasetId) -> Result<()> {
@@ -100,6 +101,7 @@ impl Catalog {
             ),
             legacy: settings.nfs.as_ref().map(|n| n.dataset),
             buckets_enabled: settings.s3.is_some(),
+            control_plane: settings.control_plane.clone(),
             shares_enabled: settings.nfs.is_some(),
         });
         if let Some(f) = legacy {

@@ -10,6 +10,7 @@ use contracts::{
 };
 use model::{ChunkId, Error};
 use std::{collections::BTreeMap, sync::Arc};
+use transport::control::{Client, Request};
 
 pub(super) struct Target {
     pub route: Route,
@@ -26,6 +27,7 @@ pub(super) struct Control {
     cluster: [u8; 16],
     targets: BTreeMap<u32, Target>,
     failover: Option<Arc<dyn DetachAuthority>>,
+    control_plane: Option<Client>,
 }
 
 #[derive(Debug)]
@@ -49,12 +51,14 @@ impl Control {
         cluster: [u8; 16],
         targets: BTreeMap<u32, Target>,
         failover: Option<Arc<dyn DetachAuthority>>,
+        control_plane: Option<Client>,
     ) -> model::Result<Self> {
         let control = Self {
             ledger,
             cluster,
             targets,
             failover,
+            control_plane,
         };
         control.ledger.visit(|volume| {
             if volume.phase != Phase::Deleted {
@@ -67,6 +71,13 @@ impl Control {
 }
 
 impl Control {
+    fn admit_mutation(&self) -> Result<(), Rejection> {
+        if let Some(control) = &self.control_plane {
+            control.call(&Request::Probe)?;
+        }
+        Ok(())
+    }
+
     fn layout(record: &Volume) -> model::Result<VolumeLayout> {
         VolumeLayout::new(
             VolumeId(config::identity(&record.id)?),
@@ -171,9 +182,13 @@ impl Control {
                 {
                     return Err(Rejection::ReservationConflict);
                 }
+                if record.phase == Phase::Creating {
+                    self.admit_mutation()?;
+                }
                 record
             }
             None => {
+                self.admit_mutation()?;
                 let (count, used) = self.reserved()?;
                 if count >= MAX_VOLUMES {
                     return Err(Rejection::Limit(
@@ -233,6 +248,7 @@ impl Control {
                 "detach every writer before deleting the volume",
             ));
         }
+        self.admit_mutation()?;
         record.phase = Phase::Deleting;
         self.ledger.save(&record)?;
         self.each(&record, |route, owner, layout| {
@@ -261,6 +277,7 @@ impl Control {
         }
         match &record.attachment {
             Attachment::Detached => {
+                self.admit_mutation()?;
                 record.generation = record
                     .generation
                     .checked_add(1)
@@ -268,8 +285,8 @@ impl Control {
                 record.attachment = Attachment::Attaching(node.clone());
                 self.ledger.save(&record)?;
             }
-            Attachment::Attaching(previous) | Attachment::Active(previous) if previous == &node => {
-            }
+            Attachment::Attaching(previous) if previous == &node => self.admit_mutation()?,
+            Attachment::Active(previous) if previous == &node => {}
             _ => {
                 return Err(Rejection::Precondition(
                     "detach or finish fencing the prior writer",
@@ -319,6 +336,7 @@ impl Control {
             writer: writer.writer,
             generation: record.generation,
         };
+        self.admit_mutation()?;
         record.attachment = Attachment::Revoking(attached.clone());
         self.ledger.save(&record)?;
         self.each(&record, |route, owner, layout| {

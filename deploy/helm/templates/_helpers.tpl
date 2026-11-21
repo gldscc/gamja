@@ -74,6 +74,10 @@ capabilities:
   drop: [ALL]
 {{- end -}}
 {{- define "gamja.validate" -}}
+{{- if and .Values.controlPlane.enabled .Values.controlPlane.clientSecret (eq .Values.controlPlane.serverSecret .Values.controlPlane.clientSecret) }}{{ fail "controlPlane.serverSecret and clientSecret must be distinct" }}{{ end -}}
+{{- if and .Values.objectRouting.ownerServicePort (or (empty .Values.objectRouting.toml) (empty .Values.objectRouting.peerSecret)) }}{{ fail "object owner Service requires routing configuration and peer Secret" }}{{ end -}}
+{{- if and .Values.objectRouting.ownerServicePort .Values.networkPolicy.enabled (empty .Values.objectRouting.ingressPeers) }}{{ fail "object owner NetworkPolicy requires explicit ingress peers" }}{{ end -}}
+
 {{- if ne (int .Values.replicaCount) 1 }}{{ fail "replicaCount must equal 1: an embedded Pool has exactly one owner" }}{{ end -}}
 {{- if lt (int .Values.terminationGracePeriodSeconds) (add (int .Values.native.drainTimeoutSeconds) 35) }}{{ fail "terminationGracePeriodSeconds must be >= native.drainTimeoutSeconds + 35" }}{{ end -}}
 {{- if and .Values.s3.enabled (gt (add (int .Values.s3.requestTimeoutSeconds) 2) (int .Values.native.drainTimeoutSeconds)) }}{{ fail "native.drainTimeoutSeconds must exceed s3.requestTimeoutSeconds by at least 2" }}{{ end -}}
@@ -145,6 +149,8 @@ capabilities:
 {{- if .Values.auth.loopbackOnly -}}
 {{- $required = concat $required (list "GAMJA_CONFIG__AUTH__ALLOW_INSECURE_LOOPBACK" "GAMJA_CONFIG__AUTH__PUBLIC_ORIGIN" "GAMJA_CONFIG__AUTH__TRUSTED_PROXY_IPS" "GAMJA_CONFIG__AUTH__TRUSTED_PROXY_CIDRS" "GAMJA_CONFIG__AUTH__OIDC") -}}
 {{- end -}}
+{{- if .Values.controlPlane.clientSecret }}{{- $required = append $required "GAMJA_CONFIG__CONTROL_PLANE" -}}{{ end -}}
+{{- if .Values.objectRouting.toml }}{{- $required = append $required "GAMJA_CONFIG__OBJECT_ROUTING" -}}{{ end -}}
 {{- if .Values.storage.expectedPoolId }}{{- $required = append $required "GAMJA_CONFIG__EXPECTED_POOL_ID" -}}{{ end -}}
 {{- if .Values.storage.candidateDevices }}{{- $required = append $required "GAMJA_CONFIG__CONSOLE__JOIN_CANDIDATES" -}}{{ end -}}
 {{- if .Values.s3.enabled }}{{- $required = append (append $required "GAMJA_CONFIG__S3__BIND") "GAMJA_CONFIG__S3__WORK_DIRECTORY" -}}{{ end -}}

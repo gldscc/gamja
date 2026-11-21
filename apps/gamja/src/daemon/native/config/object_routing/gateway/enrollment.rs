@@ -166,6 +166,7 @@ impl Enrollment {
             dataset: self.dataset,
             ranges: vec![Range {
                 start: String::new(),
+                reserved: false,
                 shard: self.shard,
                 owner_epoch: Some(self.endpoint.epoch),
                 address: Some(self.endpoint.address),

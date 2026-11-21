@@ -66,7 +66,17 @@ impl Controller {
         }
         let authority = failover.map(|policy| policy as Arc<dyn DetachAuthority>);
         Ok(Self {
-            operations: Serial::new(Control::new(ledger, cluster, targets, authority)?),
+            operations: Serial::new(Control::new(
+                ledger,
+                cluster,
+                targets,
+                authority,
+                config
+                    .control_plane
+                    .as_deref()
+                    .map(transport::control::Client::load)
+                    .transpose()?,
+            )?),
         })
     }
 }

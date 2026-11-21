@@ -1136,6 +1136,7 @@ dependencies = [
  "auth",
  "base64 0.22.1",
  "blob",
+ "constant_time_eq",
  "contracts",
  "dashboard",
  "ed25519-dalek",
@@ -1154,6 +1155,7 @@ dependencies = [
  "onc-rpc-client",
  "onc-xdr",
  "pool",
+ "redb",
  "registry",
  "reqwest",
  "s3",
@@ -3789,6 +3791,8 @@ dependencies = [
  "node",
  "pool",
  "rustls",
+ "serde",
+ "serde_json",
  "storage",
  "streaming",
  "tempfile",
@@ -3797,6 +3801,7 @@ dependencies = [
  "tokio-stream",
  "ureq",
  "volume",
+ "zeroize",
 ]
 
 [[package]]
