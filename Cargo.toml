@@ -17,6 +17,7 @@ members = [
     "crates/objects",
     "crates/volume",
     "crates/pool",
+    "crates/placement",
     "crates/kv",
     "crates/auth",
     "crates/webdav",

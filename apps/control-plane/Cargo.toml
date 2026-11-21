@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+placement = { path = "../../crates/placement" }
 model = { path = "../../crates/model" }
 transport = { path = "../../crates/transport" }
 constant_time_eq = "0.4.2"

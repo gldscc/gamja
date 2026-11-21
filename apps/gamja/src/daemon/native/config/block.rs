@@ -92,7 +92,7 @@ impl Block {
         config.node_credits = credits;
         config.share_ready_execution = self.share_ready_execution;
         let journal = self.journal_choice()?;
-        let mut owner = NativeBlockShard::open(pool.raw_store(), ShardId(self.shard), journal)?;
+        let mut owner = pool.block_owner(ShardId(self.shard), journal)?;
         if !matches!(journal, JournalChoice::Direct) {
             if self.sector_dsync {
                 owner = owner.with_sector_dsync();

@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+placement = { path = "../../crates/placement" }
 base64 = "0.22"
 contracts = { path = "../../crates/contracts" }
 model = { path = "../../crates/model" }

@@ -1,4 +1,7 @@
 //! Durable reservations and writer transitions, independent of the CSI transport.
+mod relocation;
+pub use relocation::RouteChange;
+
 use super::ledger::{Attachment, Ledger, MAX_VOLUMES, Phase, Volume};
 use crate::{
     config::{self, Route, STRIPE_BYTES},
@@ -15,6 +18,8 @@ use transport::control::{Client, Request};
 pub(super) struct Target {
     pub route: Route,
     pub capacity: u64,
+    pub node: Option<String>,
+    pub weight: u8,
     pub admin: Arc<dyn BlockAdmin>,
 }
 
@@ -25,9 +30,10 @@ pub(super) trait DetachAuthority: Send + Sync {
 pub(super) struct Control {
     ledger: Ledger,
     cluster: [u8; 16],
-    targets: BTreeMap<u32, Target>,
+    targets: BTreeMap<String, Target>,
     failover: Option<Arc<dyn DetachAuthority>>,
     control_plane: Option<Client>,
+    rendezvous: bool,
 }
 
 #[derive(Debug)]
@@ -49,9 +55,10 @@ impl Control {
     pub(super) fn new(
         ledger: Ledger,
         cluster: [u8; 16],
-        targets: BTreeMap<u32, Target>,
+        targets: BTreeMap<String, Target>,
         failover: Option<Arc<dyn DetachAuthority>>,
         control_plane: Option<Client>,
+        rendezvous: bool,
     ) -> model::Result<Self> {
         let control = Self {
             ledger,
@@ -59,6 +66,7 @@ impl Control {
             targets,
             failover,
             control_plane,
+            rendezvous,
         };
         control.ledger.visit(|volume| {
             if volume.phase != Phase::Deleted {
@@ -71,7 +79,7 @@ impl Control {
 }
 
 impl Control {
-    fn admit_mutation(&self) -> Result<(), Rejection> {
+    fn admit_mutation(&self) -> model::Result<()> {
         if let Some(control) = &self.control_plane {
             control.call(&Request::Probe)?;
         }
@@ -96,7 +104,7 @@ impl Control {
         for route in &record.routes {
             if !self
                 .targets
-                .get(&route.shard)
+                .get(&route.pool)
                 .is_some_and(|target| target.route == *route)
             {
                 return Err(Error::Conflict(
@@ -114,13 +122,13 @@ impl Control {
         config::hex(hash.0[..16].try_into().expect("volume ID prefix"))
     }
 
-    fn reserved(&self) -> model::Result<(usize, BTreeMap<u32, u64>)> {
-        let mut used = BTreeMap::<u32, u64>::new();
+    fn reserved(&self) -> model::Result<(usize, BTreeMap<String, u64>)> {
+        let mut used = BTreeMap::<String, u64>::new();
         let count = self.ledger.visit(|volume| {
             if volume.phase != Phase::Deleted {
                 let layout = Self::layout(&volume)?;
                 for route in &volume.routes {
-                    let entry = used.entry(route.shard).or_default();
+                    let entry = used.entry(route.pool.clone()).or_default();
                     *entry = entry
                         .checked_add(
                             layout
@@ -135,35 +143,53 @@ impl Control {
         Ok((count, used))
     }
 
-    fn select(&self, size: u64, used: &BTreeMap<u32, u64>) -> Result<[Route; 2], Rejection> {
+    fn select(
+        &self,
+        volume: [u8; 16],
+        size: u64,
+        used: &BTreeMap<String, u64>,
+    ) -> Result<[Route; 2], Rejection> {
         let first = stripe_lane_bytes(size, STRIPE_BYTES, 2, 0).expect("two-lane layout");
-        let pick = |bytes, other| {
-            self.targets
+        let candidates = |lane, bytes| {
+            let mut eligible = self
+                .targets
                 .values()
-                .filter(|target| Some(target.route.shard) != other)
                 .filter_map(|target| {
                     let projected = used
-                        .get(&target.route.shard)
+                        .get(&target.route.pool)
                         .copied()
                         .unwrap_or(0)
                         .checked_add(bytes)?;
                     (projected <= target.capacity).then_some((projected, target))
                 })
-                .min_by(|(a, left), (b, right)| {
+                .collect::<Vec<_>>();
+            if self.rendezvous {
+                let key = placement::block_key(volume, lane);
+                eligible.sort_by_cached_key(|(_, target)| {
+                    let pool = config::identity(&target.route.pool).expect("validated CSI Pool");
+                    std::cmp::Reverse((placement::score(key, pool, target.weight), pool))
+                });
+            } else {
+                eligible.sort_unstable_by(|(a, left), (b, right)| {
                     (u128::from(*a) * u128::from(right.capacity))
                         .cmp(&(u128::from(*b) * u128::from(left.capacity)))
                         .then_with(|| left.route.shard.cmp(&right.route.shard))
-                })
-                .map(|(_, target)| target.route.clone())
-                .ok_or_else(|| {
-                    Rejection::Limit(
-                        "two independent Block owners need space for the requested volume",
-                    )
-                })
+                        .then_with(|| left.route.pool.cmp(&right.route.pool))
+                });
+            }
+            eligible
         };
-        let a = pick(first, None)?;
-        let b = pick(size - first, Some(a.shard))?;
-        Ok([a, b])
+        let second = candidates(1, size - first);
+        for (_, a) in candidates(0, first) {
+            if let Some((_, b)) = second.iter().find(|(_, b)| {
+                a.route.shard != b.route.shard && (a.node.is_none() || a.node != b.node)
+            }) {
+                return Ok([a.route.clone(), b.route.clone()]);
+            }
+        }
+        Err(Rejection::Limit(
+            "two independent Block owners need space for the requested volume",
+        ))
     }
 
     pub(super) fn create(
@@ -195,11 +221,12 @@ impl Control {
                         "CSI reservation ledger has reached its record limit",
                     ));
                 }
+                let routes = self.select(config::identity(&id)?, size, &used)?;
                 let record = Volume {
                     name,
                     id,
                     bytes: size,
-                    routes: self.select(size, &used)?,
+                    routes,
                     phase: Phase::Creating,
                     generation: 0,
                     attachment: Attachment::Detached,
@@ -231,7 +258,7 @@ impl Control {
     ) -> Result<(), Rejection> {
         let layout = self.verify(record)?;
         for route in &record.routes {
-            action(route, self.targets[&route.shard].admin.as_ref(), &layout)?;
+            action(route, self.targets[&route.pool].admin.as_ref(), &layout)?;
         }
         Ok(())
     }

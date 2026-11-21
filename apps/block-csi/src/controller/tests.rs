@@ -6,7 +6,9 @@ use crate::{
     config::{self, Route, STRIPE_BYTES},
     csi,
 };
-use contracts::block::{Attachment as Grant, BlockAdmin, SECTOR_BYTES, VolumeId, VolumeLayout};
+use contracts::block::{
+    Attachment as Grant, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId, VolumeLayout,
+};
 use contracts::routing::OwnerMap;
 use contracts::routing::{OwnerEpoch, ShardId};
 use csi::controller_server::Controller as _;
@@ -96,7 +98,7 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
         .into_iter()
         .map(|(id, admin)| {
             (
-                id,
+                config::hex(admin.pool_id()),
                 Target {
                     route: Route {
                         shard: id,
@@ -105,6 +107,8 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
                         epoch: 1,
                     },
                     capacity: MIN_VOLUME / 2,
+                    node: None,
+                    weight: 1,
                     admin,
                 },
             )
@@ -142,6 +146,7 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
                 targets(),
                 Some(power_off.clone()),
                 Some(transport::control::Client::connect(&settings)?),
+                false,
             )?),
         })
     };
@@ -367,5 +372,149 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
         id
     );
     authority.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn relocated_stripe_keeps_its_data_and_previous_grant_stays_fenced() -> model::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let open = |name: &str, shard| -> model::Result<Arc<NativeBlockShard>> {
+        Ok(Arc::new(NativeBlockShard::new(
+            Arc::new(Store::new(
+                Group::create_image(directory.path().join(name), 16 << 20)?,
+                Limits::default(),
+            )?),
+            ShardId(shard),
+        )))
+    };
+    let first = open("first", 1)?;
+    let second = open("second", 2)?;
+    let successor = open("successor", 1)?;
+    let old_epoch = OwnerEpoch(1);
+    let next_epoch = OwnerEpoch(2);
+    let volume = VolumeId([4; 16]);
+    let old_grant = Grant {
+        generation: 1,
+        writer: [5; 16],
+    };
+    let capacity = STRIPE_BYTES;
+    let access = |epoch, grant| contracts::block::Access {
+        volume,
+        shard: ShardId(1),
+        owner_epoch: epoch,
+        attachment: grant,
+    };
+    first.create(volume, old_epoch, capacity)?;
+    first.grant(volume, old_epoch, old_grant)?;
+    second.create(volume, old_epoch, capacity)?;
+    second.grant(volume, old_epoch, old_grant)?;
+    let expected = [7; SECTOR_BYTES];
+    first.write_and_flush(access(old_epoch, old_grant), 0, &expected)?;
+    second.write_and_flush(
+        contracts::block::Access {
+            shard: ShardId(2),
+            ..access(old_epoch, old_grant)
+        },
+        0,
+        &expected,
+    )?;
+    first.revoke(volume, old_epoch, old_grant)?;
+    second.revoke(volume, old_epoch, old_grant)?;
+
+    let route = |shard, owner: &NativeBlockShard, epoch, port| config::Route {
+        shard,
+        pool: config::hex(owner.pool_id()),
+        address: format!("127.0.0.1:{port}").parse().unwrap(),
+        epoch,
+    };
+    let source = route(1, &first, 1, 9401);
+    let sibling = route(2, &second, 1, 9402);
+    let destination = route(1, &successor, 2, 9403);
+    let change = || super::RouteChange {
+        volume: config::hex(volume.0),
+        source: source.clone(),
+        destination: destination.clone(),
+    };
+    let state = directory.path().join("relocation.redb");
+    let cluster = [9; 16];
+    let ledger = Ledger::open(&state, &cluster)?;
+    ledger.save(&super::ledger::Volume {
+        name: "attached-data".into(),
+        id: config::hex(volume.0),
+        bytes: capacity * 2,
+        routes: [source.clone(), sibling.clone()],
+        phase: super::ledger::Phase::Ready,
+        generation: 1,
+        attachment: super::ledger::Attachment::Detached,
+    })?;
+    let targets = || {
+        [
+            (source.clone(), first.clone()),
+            (sibling.clone(), second.clone()),
+            (destination.clone(), successor.clone()),
+        ]
+        .into_iter()
+        .map(|(route, admin)| {
+            (
+                route.pool.clone(),
+                Target {
+                    route,
+                    admin,
+                    capacity,
+                    weight: 1,
+                    node: None,
+                },
+            )
+        })
+        .collect()
+    };
+    let control = Control::new(ledger, cluster, targets(), None, None, true)?;
+    assert!(
+        control.rebind(change()).is_err(),
+        "a blank Pool has no relocation proof"
+    );
+    assert_eq!(
+        first.move_volume_to(&successor, volume, old_epoch)?,
+        next_epoch
+    );
+    control.rebind(change())?;
+    control.rebind(change())?;
+    drop(control);
+
+    let ledger = Ledger::open(&state, &cluster)?;
+    let mut live_targets = targets();
+    live_targets.remove(&source.pool);
+    let control = Control::new(ledger, cluster, live_targets, None, None, true)?;
+    let grant = control
+        .publish(
+            &config::hex(volume.0),
+            format!("next@{}", config::hex([6; 16])),
+        )
+        .unwrap();
+    assert_eq!(grant.routes, [destination, sibling]);
+    assert_eq!(grant.generation, 2);
+    assert!(
+        first
+            .write(access(old_epoch, old_grant), 0, &expected)
+            .is_err()
+    );
+    assert!(
+        successor
+            .write(access(next_epoch, old_grant), 0, &expected)
+            .is_err()
+    );
+    let mut data = [0; SECTOR_BYTES];
+    successor.read(
+        access(
+            next_epoch,
+            Grant {
+                generation: 2,
+                writer: [6; 16],
+            },
+        ),
+        0,
+        &mut data,
+    )?;
+    assert_eq!(data, expected);
     Ok(())
 }

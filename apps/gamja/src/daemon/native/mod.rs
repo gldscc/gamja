@@ -9,7 +9,6 @@ mod lifecycle;
 mod nfs_exports;
 mod object_gateway;
 mod operation;
-pub(crate) mod placement;
 use crate::backend::nfs::Export;
 pub use config::Settings;
 use contracts::routing::ShardId;
@@ -31,7 +30,7 @@ pub fn inspect_devices(configuration: &Path) -> Result<String> {
     console::inspect_members(&Settings::check(configuration)?)
 }
 pub fn plan_placement(inventory: &Path) -> Result<String> {
-    placement::plan(inventory)
+    placement::plan_json(inventory)
 }
 
 pub fn move_files_pool(current: &Path, candidate: &Path) -> Result<()> {

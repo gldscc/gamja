@@ -21,7 +21,7 @@ pub(super) struct Native {
 }
 impl Manager for Native {
     fn preview_placement(&self, bytes: &[u8]) -> Result<Vec<u8>> {
-        let plan = super::super::placement::plan_bytes(bytes)?;
+        let plan = placement::plan_bytes(bytes)?;
         serde_json::to_vec_pretty(&plan).map_err(|error| Error::Backend(Box::new(error)))
     }
 

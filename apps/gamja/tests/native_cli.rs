@@ -116,8 +116,8 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
     let limits = volume::Limits::default();
     let source_pool = pool::Pool::create_image(&source, capacity, limits.clone())?;
     let target_pool = pool::Pool::create_image(&target, capacity, limits.clone())?;
-    let [from, to] =
-        [source_pool.id(), target_pool.id()].map(|id| format!("{:032x}", u128::from_be_bytes(id)));
+    let [source_id, target_id] = [source_pool.id(), target_pool.id()];
+    let [from, to] = [source_id, target_id].map(|id| format!("{:032x}", u128::from_be_bytes(id)));
     drop(target_pool);
     for (config, path, journal) in [
         (&source_config, &source, &source_journal),
@@ -137,7 +137,16 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
         }
     };
     let shard = ShardId(4);
-    let volume = VolumeId([0x11; 16]);
+    let volume = VolumeId(
+        (1u128..=4096)
+            .map(u128::to_be_bytes)
+            .find(|volume| {
+                let key = placement::block_key(*volume, 0);
+                placement::score(key, target_id, 1) > placement::score(key, source_id, 1)
+            })
+            .expect("fixture needs a stripe won by the joining Pool"),
+    );
+    let volume_key = format!("{:032x}", u128::from_be_bytes(volume.0));
     let owner_epoch = OwnerEpoch(1);
     let attachment = Attachment {
         generation: 1,
@@ -165,7 +174,7 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
         },
         string(&source_config),
         string(&target_config),
-        "11111111111111111111111111111111",
+        &volume_key,
         "1",
     ];
     if journaled {
@@ -176,16 +185,22 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
             "revision":1,
             "pools":[
                 {"pool":from,"node":"old","capacity_bytes":capacity,"unavailable_bytes":0,"protocols":["block"]},
-                {"pool":to,"node":"new","capacity_bytes":capacity,"unavailable_bytes":0,"protocols":["block"]}
+                {"pool":to,"node":"new","capacity_bytes":capacity,"unavailable_bytes":0,"protocols":["block"],"block_shards":[4]}
             ],
-            "units":[{"id":id, "bytes":capacity, "current":{"pool":from,"epoch":1}}],
-            "drain_nodes":["old"]
+            "units":[{"id":id, "lane":0, "bytes":capacity, "current":{"pool":from,"epoch":1}}],
+            "growth":{"joining_nodes":["new"],"max_move_bytes":capacity}
         }).to_string())?;
         fs::write(
             &approval,
             serde_json::json!({
                 "revision":1,
-                "moves":[{"id":id,"source_config":"source.toml","target_config":"target.toml"}]
+                "moves":[{
+                    "id":id,
+                    "source":{"pool":from,"epoch":1},
+                    "destination":{"pool":to,"epoch":2},
+                    "source_config":"source.toml",
+                    "target_config":"target.toml"
+                }]
             })
             .to_string(),
         )?;

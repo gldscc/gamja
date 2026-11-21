@@ -8,6 +8,7 @@ publish = false
 journal-pipeline-experiment = ["pool/journal-pipeline-experiment"]
 
 [dependencies]
+placement = { path = "../../crates/placement" }
 webdav = { path = "../../crates/webdav" }
 model = { path = "../../crates/model" }
 storage = { path = "../../crates/storage" }

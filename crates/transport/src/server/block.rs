@@ -97,6 +97,15 @@ pub(super) async fn admin(
                     admin.revoke(volume, epoch, attachment)?;
                 }
             }
+            block::VERIFY_RELOCATION => {
+                let proof = contracts::block::Relocation {
+                    source_pool: decoder.take(16)?.try_into().unwrap(),
+                    bytes: decoder.u64()?,
+                    writer_generation: decoder.u64()?,
+                };
+                decoder.finish()?;
+                admin.verify_relocation(volume, epoch, proof)?;
+            }
             block::DELETE => {
                 decoder.finish()?;
                 admin.delete(volume, epoch)?;

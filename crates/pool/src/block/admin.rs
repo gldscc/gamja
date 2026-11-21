@@ -88,6 +88,16 @@ impl BlockAdmin for NativeBlockShard {
         }
         self.detach(volume, epoch, attachment)
     }
+    fn verify_relocation(
+        &self,
+        volume: VolumeId,
+        epoch: OwnerEpoch,
+        proof: contracts::block::Relocation,
+    ) -> Result<()> {
+        self.validate_provisioning()?;
+        self.check_relocation(volume, epoch, proof)
+    }
+
     fn delete(&self, volume: VolumeId, epoch: OwnerEpoch) -> Result<()> {
         self.delete_cow(volume, epoch)
     }

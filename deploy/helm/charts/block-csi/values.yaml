@@ -8,6 +8,7 @@ sidecars:
   attacher: registry.k8s.io/sig-storage/csi-attacher:v4.9.0
   registrar: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.15.0
 controller:
+  rendezvous: false # Stable weighted placement for new PVCs.
   clusterId: "" # Stable, nonzero, 32 hexadecimal digits. Keep this with the ledger.
   credentialsSecret: "" # ca.crt, tls.crt, tls.key, token. Dedicated admin certificate.
   owners: [] # [{shard: 0, pool: 32-hex UUID, address: "10.0.0.1:19080", epoch: 1, capacityBytes: 10737418240}]

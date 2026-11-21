@@ -152,8 +152,25 @@ async fn node(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [role, configuration, relocation] = args.as_slice()
+        && role == "publish-relocation"
+    {
+        let result = ControllerConfig::read(Path::new(configuration)).and_then(|config| {
+            let change = gamja_block_csi::config::read_config(Path::new(relocation))?;
+            Controller::rebind(&config, change)
+        });
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("gamja-block-csi: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let [role, config] = args.as_slice() else {
-        eprintln!("usage: gamja-block-csi controller|node <config.toml>");
+        eprintln!(
+            "usage: gamja-block-csi controller|node <config.toml> | publish-relocation <config.toml> <move.toml>"
+        );
         return ExitCode::FAILURE;
     };
     let result = match role.to_str() {

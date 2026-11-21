@@ -27,6 +27,10 @@ struct Settings {
 
 pub fn run(args: &[OsString]) -> Result<()> {
     match args {
+        [op, inventory] if op == "plan" => {
+            println!("{}", placement::plan_json(Path::new(inventory))?);
+            Ok(())
+        }
         [op, config] if op == "serve" => serve(Path::new(config)),
         [op, config] if op == "probe" => Client::load(Path::new(config))?.call(&Request::Probe),
         [op, config, record, admin] if op == "register" || op == "place" => {
@@ -48,7 +52,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
             client.call(&request)
         }
         _ => Err(Error::InvalidArgument(
-            "control-plane serve <server.json> | probe <client.json> | register|place <client.json> <record.json> <admin-token-file>",
+            "control-plane plan <inventory.json> | serve <server.json> | probe <client.json> | register|place <client.json> <record.json> <admin-token-file>",
         )),
     }
 }

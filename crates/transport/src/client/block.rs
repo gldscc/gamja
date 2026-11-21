@@ -196,6 +196,19 @@ impl contracts::block::BlockAdmin for BlockAdminClient {
             encoder.fixed(&attachment.writer);
         })
     }
+    fn verify_relocation(
+        &self,
+        volume: contracts::block::VolumeId,
+        epoch: contracts::routing::OwnerEpoch,
+        proof: contracts::block::Relocation,
+    ) -> Result<()> {
+        self.apply(block::VERIFY_RELOCATION, volume, epoch, |encoder| {
+            encoder.fixed(&proof.source_pool);
+            encoder.u64(proof.bytes);
+            encoder.u64(proof.writer_generation);
+        })
+    }
+
     fn delete(
         &self,
         volume: contracts::block::VolumeId,

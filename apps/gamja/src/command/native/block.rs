@@ -116,7 +116,7 @@ impl Config {
     fn open(&self) -> Result<(pool::Pool, NativeBlockShard)> {
         let journal = self.journal_choice()?;
         let pool = pool::Pool::open(&self.devices, volume::Limits::default())?;
-        let shard = NativeBlockShard::open(pool.raw_store(), ShardId(self.shard), journal)?;
+        let shard = pool.block_owner(ShardId(self.shard), journal)?;
         Ok((pool, shard))
     }
 

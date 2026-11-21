@@ -16,6 +16,30 @@ impl NativeBlockShard {
         self.move_volume(destination, volume, owner_epoch, || Ok(()))
     }
 
+    pub(super) fn check_relocation(
+        &self,
+        volume: VolumeId,
+        epoch: OwnerEpoch,
+        proof: contracts::block::Relocation,
+    ) -> Result<()> {
+        let scope = Scope::new(self.shard, volume)?;
+        let view = self.store.snapshot()?;
+        let state = self.load_state(view.get(scope.key())?)?;
+        let incoming = scope.sector(u64::MAX - 1);
+        if proof.source_pool == self.store.id()
+            || state.status != Status::Detached
+            || state.owner_epoch != epoch
+            || state.bytes != proof.bytes
+            || state.attachment.generation != proof.writer_generation
+            || view.get(&incoming)?.as_deref() != Some(proof.source_pool.as_slice())
+        {
+            return Err(conflict(
+                "destination has no matching completed Block relocation",
+            ));
+        }
+        Ok(())
+    }
+
     fn move_volume(
         &self,
         destination: &Self,

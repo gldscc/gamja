@@ -467,6 +467,15 @@ impl Pool {
     pub fn objects(&self) -> Arc<Objects> {
         self.objects.clone()
     }
+    /// Open the block view on the same storage engine used by Objects and Files.
+    pub fn block_owner(
+        &self,
+        shard: contracts::routing::ShardId,
+        journal: crate::block::JournalChoice<'_>,
+    ) -> Result<crate::block::NativeBlockShard> {
+        crate::block::NativeBlockShard::open(self.store.clone(), shard, journal)
+    }
+
     /// Ordinary user PUTs up to 1 MiB are eligible for atomic publication by default.
     pub fn user_objects(&self) -> Arc<dyn contracts::ObjectService> {
         self.user_service(crate::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES)

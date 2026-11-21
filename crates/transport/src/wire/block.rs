@@ -15,6 +15,7 @@ pub(crate) const CREATE: u8 = 36;
 pub(crate) const GRANT: u8 = 37;
 pub(crate) const REVOKE: u8 = 38;
 pub(crate) const DELETE: u8 = 39;
+pub(crate) const VERIFY_RELOCATION: u8 = 40;
 // Request envelope, volume, shard, owner epoch, generation, writer, offset and length.
 const WRITE_HEADER: usize = 11 + 16 + 4 + 8 + 8 + 16 + 8 + 4;
 pub(crate) const WIRE_LIMIT: usize = {

@@ -128,6 +128,14 @@ pub trait BlockOwner: Send + Sync {
     fn flush(&self, access: Access) -> Result<()>;
 }
 
+/// Exact durable destination witness required for replacing a published stripe route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Relocation {
+    pub source_pool: [u8; 16],
+    pub bytes: u64,
+    pub writer_generation: u64,
+}
+
 /// Provisioning and fencing authority. A data-plane writer grant carries none of these rights.
 pub trait BlockAdmin: Send + Sync {
     fn shard(&self) -> ShardId;
@@ -136,6 +144,11 @@ pub trait BlockAdmin: Send + Sync {
     fn grant(&self, volume: VolumeId, epoch: OwnerEpoch, attachment: Attachment) -> Result<()>;
     fn revoke(&self, volume: VolumeId, epoch: OwnerEpoch, attachment: Attachment) -> Result<()>;
     fn delete(&self, volume: VolumeId, epoch: OwnerEpoch) -> Result<()>;
+    fn verify_relocation(&self, _: VolumeId, _: OwnerEpoch, _: Relocation) -> Result<()> {
+        Err(Error::InvalidArgument(
+            "owner does not expose durable relocation proof",
+        ))
+    }
 }
 
 pub fn flush_after_write_error(error: Error) -> Error {

@@ -214,7 +214,10 @@ end="t"
     let remote =
         transport::ObjectClient::with_config(transport::ClientConfig::new(address, token), 7)
             .unwrap();
-    assert_eq!(remote.activation_digest().unwrap(), None);
+    assert_eq!(
+        remote.activation_digest().unwrap(),
+        Some(transport::control::owner_proof(source_pool, 7, 7, "m", Some("t")).unwrap()),
+    );
     let body = b"acknowledged before stopping the owner";
     let accepted = remote
         .put_object_bytes(
@@ -795,35 +798,47 @@ token_file="sibling.token"
     let approval = root.path().join("drain-approval.json");
     let unit = serde_json::json!({"protocol":"s3","resource":"7","shard":1});
     let write_inventory = |source_pool: [u8; 16]| {
-        fs::write(&inventory, serde_json::json!({
-            "revision": 3,
-            "pools":[
-                {"pool":native::control::hex(&source_pool),"node":"origin","capacity_bytes":1024,"unavailable_bytes":0,"protocols":["s3"]},
-                {"pool":"b1000000000000000000000000000000","node":"successor","capacity_bytes":1024,"unavailable_bytes":0,"protocols":["s3"]}
-            ],
-            "units":[{"id":unit,"bytes":128,"current":{"pool":native::control::hex(&source_pool),"epoch":7}}],
-            "drain_nodes":["origin"]
-        }).to_string()).unwrap()
+        let source_pool = native::control::hex(&source_pool);
+        let (request, destination) = (1u128..=4096).find_map(|id| {
+            let destination = format!("{:032x}", id + (1u128 << 120));
+            if destination == source_pool {
+                return None;
+            }
+            let request = serde_json::to_vec(&serde_json::json!({
+                "revision": 3,
+                "pools":[
+                    {"pool":source_pool,"node":"origin","capacity_bytes":1024,"unavailable_bytes":0,"protocols":["s3"]},
+                    {"pool":destination,"node":"successor","capacity_bytes":1024,"unavailable_bytes":0,"protocols":["s3"]}
+                ],
+                "units":[{"id":unit,"bytes":128,"current":{"pool":source_pool,"epoch":7}}],
+                "growth":{"joining_nodes":["successor"],"max_move_bytes":128}
+            })).unwrap();
+            let plan = placement::plan_bytes(&request).unwrap();
+            (!plan.changes.is_empty()).then_some((request, destination))
+        }).expect("select a capacity Pool won by the joining node");
+        fs::write(&inventory, request).unwrap();
+        fs::write(
+            &approval,
+            serde_json::json!({
+                "revision": 3,
+                "retire_s3_endpoints":[{"gateway_socket":gateway_socket, "address":address}],
+                "moves":[{
+                    "id":unit,
+                    "source":{"pool":source_pool,"epoch":7},
+                    "destination":{"pool":destination,"epoch":8},
+                    "target_config":candidate,
+                    "s3":{
+                        "gateway_socket":gateway_socket,
+                        "authorization":authorization,
+                        "source_public_key":public,
+                        "target_address":new_address
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
     };
-    fs::write(
-        &approval,
-        serde_json::json!({
-            "revision": 3,
-            "retire_s3_endpoints":[{"gateway_socket":gateway_socket, "address":address}],
-            "moves":[{
-                "id":unit,
-                "target_config":candidate,
-                "s3":{
-                    "gateway_socket":gateway_socket,
-                    "authorization":authorization,
-                    "source_public_key":public,
-                    "target_address":new_address
-                }
-            }]
-        })
-        .to_string(),
-    )
-    .unwrap();
     let execute = || {
         std::process::Command::new(env!("CARGO_BIN_EXE_gamja"))
             .args(["native", "execute-cold-moves"])
@@ -1255,7 +1270,8 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     let approve = |revision| {
         fs::write(&approval, serde_json::json!({
         "revision": revision,
-        "moves": [{"id":id, "source_config":"current.toml", "target_config":"candidate.toml"}]
+        "moves": [{"id":id, "source":{"pool":from,"epoch":1}, "destination":{"pool":to,"epoch":2},
+                       "source_config":"current.toml", "target_config":"candidate.toml"}]
     }).to_string()).unwrap()
     };
     approve(4);
