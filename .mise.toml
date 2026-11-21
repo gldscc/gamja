@@ -1,0 +1,75 @@
+[tools]
+rust = "1.99.1"
+python = "3.13.18"
+helm = "4.3.1"
+docker-compose = "2.40.3"
+
+[tasks.build]
+description = "Build a component or the Docker images"
+run = "sh .config/checks/run.sh build"
+
+[tasks."build:server"]
+description = "Build the Gamja storage server"
+run = "cargo build --locked -p gamja"
+
+[tasks."build:block-csi"]
+description = "Build the Block CSI executable"
+run = "cargo build --locked -p gamja-block-csi"
+
+[tasks."build:all"]
+description = "Build the Rust workspace"
+run = "cargo build --locked --workspace"
+
+[tasks."build:docker"]
+description = "Build both deployment images on the current Docker daemon"
+run = [
+  'docker build -f deploy/docker/server/Dockerfile -t "${GAMJA_IMAGE:-gamja:local}" .',
+  'docker build -f deploy/docker/block-csi/Dockerfile -t "${GAMJA_BLOCK_CSI_IMAGE:-gamja-block-csi:local}" .',
+]
+
+[tasks.test]
+description = "Run tests for a component, or the workspace with all"
+run = "sh .config/checks/run.sh test"
+
+[tasks."test:server"]
+description = "Run the server package tests"
+run = "cargo test --locked -p gamja"
+
+[tasks."test:block-csi"]
+description = "Run the Block CSI package tests"
+run = "cargo test --locked -p gamja-block-csi"
+
+[tasks."test:all"]
+description = "Run the workspace tests, excluding ignored manual tests"
+run = "cargo test --locked --workspace"
+
+[tasks.check]
+description = "Check Rust, Docker Compose, Helm, or all"
+run = "sh .config/checks/run.sh check"
+
+[tasks."check:rust"]
+description = "Check the Rust workspace"
+run = "cargo check --locked --workspace"
+
+[tasks."check:format"]
+description = "Check Rust workspace formatting"
+run = "cargo fmt --all --check"
+
+[tasks."check:docker"]
+description = "Render Docker Compose and validate the native configuration"
+depends = ["build:server"]
+run = "python3 .config/checks/deploy.py docker"
+
+[tasks."check:helm"]
+description = "Lint and render Helm charts and validate the native configuration"
+depends = ["build:server"]
+run = "python3 .config/checks/deploy.py helm"
+
+[tasks."check:deploy"]
+description = "Run both render-only deployment checks"
+depends = ["build:server"]
+run = "python3 .config/checks/deploy.py"
+
+[tasks."check:all"]
+description = "Check Rust formatting, compilation and both deployment formats"
+run = ["mise run check:format", "mise run check:rust", "mise run check:deploy"]

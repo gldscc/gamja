@@ -55,12 +55,6 @@ Linux VM의 [S3/NFS 부하·최적화](dev/verification/2026-11-14-load.md), [�
 
 이전 macOS arm64 측정에서 빈 512 MiB 이미지에 S3·NFS·auth와 admin 초기화를 켠 release 메인은 반복 측정에서 RSS 25.58–25.78 MiB, Darwin physical footprint 약 21.58 MiB였다. 다른 실행의 늦은 RSS 표본 6.8 MiB는 재현되지 않았다. 같은 기능의 debug 시작 표본은 34,352 KiB였다. **release의 이 빈 이미지 조건에서는 30 MB 아래지만 대용량·고부하의 상한을 증명하지는 않는다.** ps RSS와 physical footprint·peak·cgroup 전체 사용량은 구분한다. 수억 청크·실제 NVMe 혼합 부하의 p99 역시 아직 측정하지 않았다. [원시 측정값·재현 코드](apps/gamja/src/daemon/native/measurements/README.md)를 제공하며 reference benchmark 결과를 native 결과로 대체하지 않는다.
 
-```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-```
-
 기존 파일/redb 구현은 비교·복구 테스트용 reference backend로 보존한다. `gamja init/put/get/serve` 등 `native` 접두어가 없는 명령과 `gamja-bench` 기본값은 이 reference 경로를 사용한다. `gamja-bench --native`는 별도의 새 이미지에서 실제 Pool 쓰기·읽기·재시작을 측정하며, 실행 방법과 한도는 [bench 문서](apps/bench/README.md)를 따른다.
 
 [후속 업로드·다운로드 검증](dev/verification/2026-11-14-transfers.md)은 고정 payload 풀과 RAW 복사 제거·요청 내 decoder 재사용을 확인했다. 기본 전송 RSS peak는 기존20.41→20.32 MB로 차이가 작았고 idle RSS는 증가했다. 개선 범위는 정확한 동시 payload 상한과 할당 재사용이며 전체 RSS 절감 보증과 구분한다.
@@ -72,6 +66,19 @@ cargo test --workspace --locked
 [실제 세 프로토콜 A/B](dev/verification/2026-11-15-protocol-comparison.md)에서는 개선과 회귀가 함께 관측됐다. 수정 후 기본 설정의 post-load idle RSS는53.12 MB로 목표를 넘었고, 기존 선택 glibc 프로필의 별도 재부하 후에는21.25 MB였다. 기본 설정의30 MB 달성을 주장하지 않는다.
 
 [Registry·NFS 쓰기 경로 개선](dev/verification/2026-11-15-writepath.md)은 한도를 유지하고 커밋·조회·복사·잠금을 줄였다. 64 KiB·동시4 반복3회의 p99 중앙값은 Registry381.93→212.47 ms, NFS45.48→30.52 ms였다. 큰 요청 등의 회귀와 기본 idle53.96 MB 미달도 함께 기록한다.
+
+## 개발
+
+도구 버전은 mise에서 관리한다. 전체 검증은 다음 명령을 사용한다.
+
+```sh
+mise install
+mise run build all
+mise run test all
+mise run check all
+```
+
+컴포넌트별 빌드·테스트와 Docker 이미지 빌드는 [개발 검사 안내](.config/checks/README.md)를 참고한다.
 
 ## 배포
 
