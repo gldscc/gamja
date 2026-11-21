@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Render-only deployment validation; never builds images, contacts Kubernetes or formats storage."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,7 @@ import shutil
 import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def run(arguments, *, cwd=ROOT, environment=None):
@@ -21,25 +22,25 @@ def compose_command():
     explicit = os.environ.get("GAMJA_COMPOSE_BIN")
     if explicit:
         return [explicit]
-    docker = shutil.which("docker")
-    if docker and subprocess.run([docker, "compose", "version"], capture_output=True).returncode == 0:
-        return [docker, "compose"]
     standalone = shutil.which("docker-compose")
     if standalone:
         return [standalone]
+    docker = shutil.which("docker")
+    if docker and subprocess.run([docker, "compose", "version"], capture_output=True).returncode == 0:
+        return [docker, "compose"]
     raise SystemExit("Docker Compose CLI is required (no daemon needed); or set GAMJA_COMPOSE_BIN")
 
 
-def main():
-    binary = Path(os.environ.get("GAMJA_BIN", ROOT / "target/debug/gamja")).resolve()
-    if not binary.is_file() or not os.access(binary, os.X_OK):
-        raise SystemExit("Build gamja first: cargo build --locked -p gamja; or set GAMJA_BIN")
+def check_helm(binary):
     if not shutil.which("helm") or not shutil.which("ruby"):
         raise SystemExit("Helm and Ruby's standard YAML parser are required for chart validation")
-    compose = compose_command()
     environment = dict(os.environ, GAMJA_BIN=str(binary))
     output = run([sys.executable, str(ROOT / "dev/helm/tests/check.py")], environment=environment)
     print(output.strip())
+
+
+def check_docker(binary):
+    compose = compose_command()
     for label, overlay in [
         ("base", None), ("NFS", "compose.nfs.yaml"), ("Block", "compose.block.yaml"), ("Registry", "compose.registry.yaml"),
     ]:
@@ -63,6 +64,20 @@ def main():
             })
         run([str(binary), "native", "check-config", str(ROOT / "deploy/docker/server/native.toml")], environment=settings)
         print(f"Compose {label}: rendered settings accepted by the actual native CLI")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("component", nargs="?", choices=("all", "docker", "helm"), default="all")
+    component = parser.parse_args().component
+    target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
+    binary = Path(os.environ.get("GAMJA_BIN") or target / "debug/gamja").resolve()
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise SystemExit("Build gamja first: mise run build server; or set GAMJA_BIN")
+    if component in ("all", "helm"):
+        check_helm(binary)
+    if component in ("all", "docker"):
+        check_docker(binary)
     print("Render checks passed; image runtime and live CSI/Ingress remain untested.")
 
 
