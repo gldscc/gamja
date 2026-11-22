@@ -13,7 +13,7 @@ def load(path):
         if not line.startswith("journal_durable_phase "):
             continue
         fields = dict(word.split("=", 1) for word in line.split()[1:])
-        row = {key: value if key in ("phase", "class", "op") else int(value)
+        row = {key: value if key in ("phase", "class", "op", "commit_stage") else int(value)
                for key, value in fields.items()}
         if not row["ready_ns"] <= row["granted_ns"] <= row["done_ns"]:
             raise ValueError("journal phase timestamps are out of order")
