@@ -283,6 +283,7 @@ fn singleton_write_waits_when_a_read_is_buffered_behind_it() {
 
     let size = 64 * 1024;
     let mut fixture = Fixture::with_io_bytes(true, size);
+    fixture.fs.pinned_reads.store(true, Ordering::Relaxed);
     let credits = Credits::new(4, 16 * 1024 * 1024, size, [false, false, true]).unwrap();
     let shared = Arc::get_mut(&mut fixture.server.shared).unwrap();
     shared.config.node_credits = Some(credits.clone());
@@ -330,6 +331,7 @@ fn singleton_write_waits_when_a_read_is_buffered_behind_it() {
     finish(client, worker);
     assert_eq!(waits.load(Ordering::Relaxed), 1);
     assert_eq!(writes(&fixture.fs), (0, 1));
+    assert_eq!(fixture.fs.read_calls.load(Ordering::Relaxed), 0);
     assert_eq!(fixture.server.shared.pairs.snapshot().received_pairs, 1);
 }
 

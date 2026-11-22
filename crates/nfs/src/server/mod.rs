@@ -600,13 +600,9 @@ fn serve_record(
         send_record(stream, &response, trace)?;
         return Ok(());
     };
-    if let Ok(read) = replay::Read::decode(&bytes) {
-        if let Some(trace) = trace {
-            trace.set_operation(Operation::Read);
-        }
-        reads::serve(read, stream, shared, request, trace)?;
+    let Some(request) = reads::try_serve(&bytes, stream, shared, request, trace)? else {
         return Ok(());
-    }
+    };
     let digest = *blake3::hash(&bytes).as_bytes();
     if let Some(response) = shared.replays.lookup(peer, digest)? {
         if let Some(trace) = trace
@@ -701,12 +697,19 @@ fn serve_record(
             if let Some(trace) = &second_trace {
                 trace.mark(Stage::WorkerStart);
             }
-            let response = if second_request.is_some() {
-                process(&second[4..], peer, shared, second_trace.as_deref())?
+            let bytes = &second[4..];
+            let response = if let Some(request) = second_request {
+                let Some(request) =
+                    reads::try_serve(bytes, stream, shared, request, second_trace.as_ref())?
+                else {
+                    return Ok(());
+                };
+                let response = process(bytes, peer, shared, second_trace.as_deref())?;
+                drop(request);
+                response
             } else {
-                dispatch(&second[4..], shared, false)
+                dispatch(bytes, shared, false)
             };
-            drop(second_request);
             send_record(stream, &response, second_trace.as_ref())
         })?;
     }
@@ -781,11 +784,6 @@ fn process(
     shared: &Shared,
     trace: Option<&Trace>,
 ) -> io::Result<Vec<u8>> {
-    if replay::uncached_read(bytes) {
-        // READ is idempotent. Re-dispatch checks current state, UID and permissions each time,
-        // without retaining file data or holding the replay-cache lock across filesystem I/O.
-        return Ok(dispatch(bytes, shared, true));
-    }
     let digest = *blake3::hash(bytes).as_bytes();
     if let Some(response) = shared.replays.lookup(peer, digest)? {
         return Ok(response);

@@ -57,7 +57,24 @@ impl Drop for Lane {
     }
 }
 
-pub(super) fn serve(
+pub(super) fn try_serve<'a>(
+    bytes: &[u8],
+    stream: &mut TcpStream,
+    shared: &'a Shared,
+    request: Request<'a>,
+    trace: Option<&Arc<super::Trace>>,
+) -> io::Result<Option<Request<'a>>> {
+    let Ok(shape) = Read::decode(bytes) else {
+        return Ok(Some(request));
+    };
+    if let Some(trace) = trace {
+        trace.set_operation(super::Operation::Read);
+    }
+    serve(shape, stream, shared, request, trace)?;
+    Ok(None)
+}
+
+fn serve(
     shape: Read<'_>,
     stream: &mut TcpStream,
     shared: &Shared,
