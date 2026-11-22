@@ -83,7 +83,7 @@ class Load(unittest.TestCase):
                 return {}
         try:
             with tempfile.TemporaryDirectory() as root:
-                args = argparse.Namespace(timeout_seconds=2, corpus_bytes=8192, corpus_object_bytes=1024, seed=17, bucket='objects', prefix='test', output_dir=pathlib.Path(root))
+                args = argparse.Namespace(timeout_seconds=2, corpus_bytes=8192, corpus_object_bytes=1024, seed=17, prefix='test', output_dir=pathlib.Path(root))
                 credentials = Credentials()
                 report = load.corpus_preflight(args, Client(server.server_address), credentials)
                 self.assertTrue(report['ok'])
@@ -117,7 +117,7 @@ class Load(unittest.TestCase):
         server.lock, server.requests, server.objects = threading.Lock(), 0, {}
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        args = argparse.Namespace(timeout_seconds=2, max_seconds=.4, min_seconds=.08, operations=10, hotset_objects=8, bucket='objects', prefix='test', pattern='unique', seed=17, write_generation=1, corpus_bytes=8192, corpus_object_bytes=1024)
+        args = argparse.Namespace(timeout_seconds=2, max_seconds=.4, min_seconds=.08, operations=10, hotset_objects=8, prefix='test', pattern='unique', seed=17, write_generation=1, corpus_bytes=8192, corpus_object_bytes=1024)
         for index in range(8):
             server.objects['/objects/test/corpus/' + str(index)] = load.payload(17, 'corpus-' + str(index), 1024)
         client = Client(server.server_address)

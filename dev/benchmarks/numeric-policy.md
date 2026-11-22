@@ -48,7 +48,9 @@ The S3 client reads `GAMJA_BENCH_S3_*` defaults, then explicit CLI options win. 
 | `SEED` / `WRITE_GENERATION` | 1 / fresh timestamp | `--seed` / `--write-generation` |
 | `HOTSET_OBJECTS` / `TIMEOUT_SECONDS` | 64 / 10 | `--hotset-objects` / `--timeout-seconds` |
 | `PHASES` / `PATTERN` | `put,get,range` / `unique` | `--phases` / `--pattern` |
-| `PREFIX` / `BUCKET` | `s3-load-v1` / `objects` | `--prefix` / `--bucket` |
+| `PREFIX` | `s3-load-v1` | `--prefix` |
+
+The S3 runner uses the `objects` bucket granted by the benchmark fixture.
 
 The geometric size/concurrency matrix probes small, boundary and larger requests under increasing contention. It is a selected application profile. fio similarly exposes workload size, jobs, queue depth, runtime/ramp and percentile controls; those controls do not establish a universal worker count or eight-/thirty-second test standard. [fio workload/time options](https://fio.readthedocs.io/en/latest/fio_doc.html#time-related-parameters), [fio depth and achieved-depth caveats](https://fio.readthedocs.io/en/latest/fio_doc.html#i-o-depth).
 

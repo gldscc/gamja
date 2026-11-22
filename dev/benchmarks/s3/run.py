@@ -24,6 +24,7 @@ helper = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helper)
 MAX_SAMPLES = 100000
 MAX_OBJECT = 1024 * 1024
+BUCKET = 'objects'
 
 class Failure(Exception):
     pass
@@ -145,7 +146,7 @@ def corpus_preflight(args, client, credentials):
         for index in range(count):
             body = payload(args.seed, 'corpus-' + str(index), args.corpus_object_bytes)
             sha = digest(body)
-            path = '/' + args.bucket + '/' + args.prefix + '/corpus/' + str(index)
+            path = '/' + BUCKET + '/' + args.prefix + '/corpus/' + str(index)
             report['head_attempts'] += 1
             status, data, fields = setup_call(connection, client, credentials.get(args.timeout_seconds), 'HEAD', path)
             statuses=report['http_status_counts']
@@ -172,7 +173,7 @@ def corpus(args, client, credentials):
             size = min(args.corpus_object_bytes, args.corpus_bytes - index * args.corpus_object_bytes)
             body = payload(args.seed, 'corpus-' + str(index), size)
             sha = digest(body)
-            path = '/' + args.bucket + '/' + args.prefix + '/corpus/' + str(index)
+            path = '/' + BUCKET + '/' + args.prefix + '/corpus/' + str(index)
             status, data, fields = setup_call(connection, client, credentials.get(args.timeout_seconds), 'HEAD', path)
             if status == 200:
                 require(int(fields.get('content-length', '-1')) == size and fields.get('x-amz-meta-bench-sha256') == sha, 'existing corpus differs; use a new prefix')
@@ -196,7 +197,7 @@ def hotset(args, client, credentials, size):
             body = payload(args.seed, group, size)
             sha = digest(body)
             key = args.prefix + '/read/' + args.pattern + '/' + str(size) + '/' + str(index)
-            path = '/' + args.bucket + '/' + key
+            path = '/' + BUCKET + '/' + key
             status, data, fields = setup_call(connection, client, credentials.get(args.timeout_seconds), 'HEAD', path)
             if status == 200:
                 require(int(fields.get('content-length', '-1')) == size and fields.get('x-amz-meta-bench-sha256') == sha, 'existing hotset differs; use a new prefix')
@@ -274,7 +275,7 @@ class Cell:
                     obj = self.readset[(worker + local * self.concurrency) % len(self.readset)]
                     key, method = obj['key'], 'GET'
                     expected, length = obj['sha256'], self.size
-                path = '/' + self.args.bucket + '/' + key
+                path = '/' + BUCKET + '/' + key
                 headers = signed(self.client, self.credential, method, path, body, extras)
                 try:
                     connection.connect()
@@ -333,7 +334,6 @@ class Cell:
 BENCH_PREFIX = 'GAMJA_BENCH_S3_'
 BENCH_DEFAULTS = {
     'prefix': ('PREFIX', 's3-load-v1', str),
-    'bucket': ('BUCKET', 'objects', str),
     'seed': ('SEED', 1, int),
     'write_generation': ('WRITE_GENERATION', None, int),
     'corpus_bytes': ('CORPUS_BYTES', 128 * 1024 * 1024, int),
@@ -376,7 +376,6 @@ def main():
     parser.add_argument('--ca-file', required=True, type=pathlib.Path)
     parser.add_argument('--output-dir', required=True, type=pathlib.Path)
     parser.add_argument('--prefix')
-    parser.add_argument('--bucket')
     parser.add_argument('--seed', type=int)
     parser.add_argument('--write-generation', type=int, help='reported deterministic stream generation; use a fresh generation for each unique-write comparison')
     parser.add_argument('--corpus-bytes', type=int)
@@ -406,9 +405,9 @@ def main():
         require(0 <= args.write_generation < 2 ** 64, 'write generation must be uint64')
         require(len(phases) <= 3 and all(phase in ['put', 'get', 'range'] for phase in phases), 'invalid matrix phases')
         require(args.prefix and all(char.isalnum() or char in '/-_' for char in args.prefix) and all(char.isascii() for char in args.prefix) and len(args.prefix) <= 128, 'invalid benchmark prefix')
-        require(args.bucket == 'objects', 'fixture mapping grants objects bucket only')
         args.output_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
         settings = {key: str(value) if isinstance(value, pathlib.Path) else value for key, value in vars(args).items()}
+        settings['bucket'] = BUCKET
         (args.output_dir / 'settings.json').write_text(encode(settings) + '\n')
         client = helper.Client(args.fixtures_dir, args.ca_file)
         credentials = Credentials(client, args.fixtures_dir)
