@@ -120,17 +120,18 @@ def cell(args, size, concurrency, phase, hotset, corpus, raw):
     case_id = f'{size}-{concurrency}-{phase}'
 
     def worker(index):
-        client = Client(args)
+        client = None
         rng = random.Random(args.seed ^ (index << 16) ^ size)
         local = 0
         setup_error = None
         try:
+            client = Client(args)
             client.connect()
+            client.http_counts.clear()
         except Exception as error:
             setup_error = type(error).__name__
             with lock:
                 state['setup_errors'].append(setup_error)
-        client.http_counts.clear()
         barrier.wait()
         try:
             while setup_error is None:
@@ -187,9 +188,10 @@ def cell(args, size, concurrency, phase, hotset, corpus, raw):
                         state['cleanup_errors'] += 1
                 local += 1
         finally:
-            client.close()
-            with lock:
-                http_counts.update(client.http_counts)
+            if client is not None:
+                client.close()
+                with lock:
+                    http_counts.update(client.http_counts)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
         futures = [executor.submit(worker, n) for n in range(concurrency)]
