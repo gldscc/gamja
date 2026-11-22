@@ -25,14 +25,6 @@ struct gamja_block_rebind {
 	struct gamja_block_attach next;
 };
 
-/* On success returns an owned peer FD. Initialize it only when initialize is set. */
-struct gamja_block_peer {
-	struct gamja_block_grant route;
-	__u8 realm[32];
-	__u32 initialize;
-	__u32 reserved;
-};
-
 #define GAMJA_BLOCK_ATTACH _IOW('G', 0x01, struct gamja_block_attach)
 #define GAMJA_BLOCK_DETACH _IOW('G', 0x02, __u32)
 #define GAMJA_BLOCK_PAUSE _IOW('G', 0x03, __u32)
@@ -46,8 +38,5 @@ struct gamja_block_peer {
 #define GAMJA_BLOCK_HOLD_LANE _IOW('G', 0x0b, struct gamja_block_grant)
 #define GAMJA_BLOCK_RESUME_LANE _IOW('G', 0x0c, struct gamja_block_grant)
 #define GAMJA_BLOCK_REBIND_LANE _IOW('G', 0x0d, struct gamja_block_rebind)
-#define GAMJA_BLOCK_PEER_GET _IOWR('G', 0x0e, struct gamja_block_peer)
-#define GAMJA_BLOCK_PEER_INSTALL _IOW('G', 0x0f, __s32)
-#define GAMJA_BLOCK_REFRESH _IOW('G', 0x10, struct gamja_block_attach)
 
 #endif

@@ -40,7 +40,7 @@ static bool gm_peer_matches(struct socket *socket, const struct gm_block_route *
 	return false;
 }
 
-int gm_socket_import(struct gm_connection *connection, int fd,
+int gm_connection_import(struct gm_connection *connection, int fd,
 			 const struct gm_block_route *route)
 {
 	struct tls_context *tls;
@@ -83,7 +83,7 @@ fail:
 	return error;
 }
 
-void gm_socket_release(struct gm_connection *connection)
+void gm_connection_release(struct gm_connection *connection)
 {
 	if (connection->socket) {
 		xa_erase(&gm_imported_sockets, (unsigned long)connection->socket->sk);
@@ -92,7 +92,7 @@ void gm_socket_release(struct gm_connection *connection)
 	}
 }
 
-bool gm_socket_usable(const struct gm_connection *connection)
+bool gm_connection_usable(const struct gm_connection *connection)
 {
 	struct socket *socket = connection->socket;
 	struct sock *sk = socket ? socket->sk : NULL;
@@ -123,13 +123,12 @@ static int gm_send(struct socket *socket, const void *input, size_t length,
 	return 0;
 }
 
-static int gm_rpc_exchange(struct gm_rpc *rpc, struct gm_connection *connection,
+int gm_rpc_call(struct gm_rpc *rpc, struct gm_connection *connection,
 		const struct gm_block_map *map, const struct gm_block_route *route,
 		const char *token, enum gm_block_op op, u64 offset, void *payload,
-		u32 length, unsigned long deadline, bool *write_uncertain, bool idle)
+		u32 length, unsigned long deadline, bool *write_uncertain)
 {
-	struct socket *socket;
-	bool locked = false;
+	struct socket *socket = connection->socket;
 	u8 request[GM_RANGE_BYTES] = "GAMJAR01\1\0";
 	bool write = op == GM_BLOCK_WRITE || op == GM_BLOCK_WRITE_FUA;
 	bool body_attempted = false;
@@ -137,41 +136,19 @@ static int gm_rpc_exchange(struct gm_rpc *rpc, struct gm_connection *connection,
 		      op == GM_BLOCK_FLUSH ? GM_ACCESS_BYTES : GM_RANGE_BYTES;
 	bool traced = rpc->trace_cookie && trace_gamja_block_owner_rpc_enabled();
 	u64 started = traced ? ktime_get_ns() : 0;
-	u64 owner_request = 0, channel_wait = 0;
+	u64 owner_request = 0;
 	u8 error_tag = 0;
 	int header, error;
 
-	if (connection->shared) {
-		long remaining = (long)(deadline - jiffies);
-
-		if (idle) {
-			if (down_trylock(&connection->exchange))
-				return 0;
-		} else {
-			error = remaining > 0 ? down_timeout(&connection->exchange, remaining) : -ETIME;
-			if (traced)
-				channel_wait = ktime_get_ns() - started;
-			if (error) {
-				error = -ETIMEDOUT;
-				goto traced_result;
-			}
-		}
-		locked = true;
-	}
-	if (idle && time_before(jiffies, READ_ONCE(connection->activity) + 5 * HZ)) {
-		error = 0;
-		goto traced_result;
-	}
 	if (time_after_eq(jiffies, deadline)) {
 		error = -ETIMEDOUT;
 		goto traced_result;
 	}
-	if (!gm_socket_usable(connection)) {
+	if (!gm_connection_usable(connection)) {
 		WRITE_ONCE(connection->unusable, true);
 		error = -ENOTCONN;
 		goto traced_result;
 	}
-	socket = connection->socket;
 	request[10] = op;
 	memcpy(request + 11, map->volume, 16);
 	put_unaligned_le32(route->shard, request + 27);
@@ -214,39 +191,19 @@ static int gm_rpc_exchange(struct gm_rpc *rpc, struct gm_connection *connection,
 	if (write_uncertain && write && (error_tag == GM_RPC_OUTCOME_UNKNOWN ||
 					 (body_attempted && error && !error_tag)))
 		*write_uncertain = true;
-	if (error && (!error_tag || (op == GM_BLOCK_LIMIT && error_tag == 9))) {
+	if (error && !error_tag) {
 		WRITE_ONCE(connection->unusable, true);
 		kernel_sock_shutdown(socket, SHUT_RDWR);
 	} else {
-		WRITE_ONCE(connection->activity, jiffies);
+		connection->activity = jiffies;
 	}
 traced_result:
-	if (locked)
-		up(&connection->exchange);
 	if (traced) {
 		u32 span = rpc->trace_span++;
 
 		trace_gamja_block_owner_rpc(rpc->trace_cookie, span, route, op,
 					   offset, length, owner_request, started,
-					   ktime_get_ns() - started, channel_wait, error);
+					   ktime_get_ns() - started, error);
 	}
 	return error;
-}
-
-
-int gm_rpc_call(struct gm_rpc *rpc, struct gm_connection *connection,
-		const struct gm_block_map *map, const struct gm_block_route *route,
-		const char *token, enum gm_block_op op, u64 offset, void *payload,
-		u32 length, unsigned long deadline, bool *write_uncertain)
-{
-	return gm_rpc_exchange(rpc, connection, map, route, token, op, offset, payload,
-			       length, deadline, write_uncertain, false);
-}
-
-void gm_rpc_keepalive(struct gm_rpc *rpc, struct gm_connection *connection,
-		      const struct gm_block_map *map, u32 lane, const char *token,
-		      unsigned long deadline)
-{
-	gm_rpc_exchange(rpc, connection, map, &map->route[lane], token, GM_BLOCK_LIMIT,
-			0, NULL, map->max_io_bytes, deadline, NULL, true);
 }

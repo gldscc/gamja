@@ -2,7 +2,6 @@
 #define GAMJA_BLOCK_RPC_H
 
 #include <linux/net.h>
-#include <linux/semaphore.h>
 
 #include "map.h"
 
@@ -19,11 +18,9 @@ enum gm_block_op {
 };
 
 struct gm_connection {
-	struct semaphore exchange;
 	struct socket *socket;
 	unsigned long activity;
 	bool unusable;
-	bool shared;
 };
 
 /* Scratch for one active exchange, with bounded incremental reads. */
@@ -48,18 +45,14 @@ struct gm_rpc {
 	char request_header[GM_BLOCK_TOKEN_MAX + 256];
 };
 
-int gm_socket_import(struct gm_connection *connection, int fd,
-		     const struct gm_block_route *route);
-void gm_socket_release(struct gm_connection *connection);
-bool gm_socket_usable(const struct gm_connection *connection);
+int gm_connection_import(struct gm_connection *connection, int fd,
+			 const struct gm_block_route *route);
+void gm_connection_release(struct gm_connection *connection);
+bool gm_connection_usable(const struct gm_connection *connection);
 int gm_reply_receive(struct gm_reply *reply, enum gm_block_op op, void *payload, u32 length);
 int gm_rpc_call(struct gm_rpc *rpc, struct gm_connection *connection,
 		const struct gm_block_map *map, const struct gm_block_route *route,
 		const char *token, enum gm_block_op op, u64 offset, void *payload,
 		u32 length, unsigned long deadline, bool *write_uncertain);
-
-void gm_rpc_keepalive(struct gm_rpc *rpc, struct gm_connection *connection,
-		      const struct gm_block_map *map, u32 lane, const char *token,
-		      unsigned long deadline);
 
 #endif

@@ -2,7 +2,6 @@
 """Exercise Block WRITE outcome handling on a loaded Linux driver with a TLS test owner."""
 
 import argparse
-from contextlib import contextmanager
 import errno
 import http.server
 import json
@@ -145,8 +144,10 @@ def test(helper, path, server):
         command("detach-grant", active)
 
 
-@contextmanager
-def owner_fixture(handler, server_type=http.server.ThreadingHTTPServer):
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("helper", type=Path, help="path to the built Gamja kernel attach helper")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="gamja-write-outcome-", dir="/var/tmp") as directory:
         path = Path(directory)
         cert, key = path / "cert.pem", path / "key.pem"
@@ -160,27 +161,20 @@ def owner_fixture(handler, server_type=http.server.ThreadingHTTPServer):
         context.load_cert_chain(cert, key)
         context.load_verify_locations(cert)
         context.verify_mode = ssl.CERT_REQUIRED
-        with server_type(("127.0.0.1", 0), handler) as server:
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Owner) as server:
             server.socket = context.wrap_socket(server.socket, server_side=True)
             server.generation = 1
             server.events = []
             worker = Thread(target=server.serve_forever)
             worker.start()
             try:
-                yield path, server
+                test(args.helper.resolve(), path, server)
             finally:
                 server.shutdown()
                 worker.join()
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("helper", type=Path, help="path to the built Gamja kernel attach helper")
-    args = parser.parse_args()
-    with owner_fixture(Owner) as (path, server):
-        test(args.helper.resolve(), path, server)
-    print(json.dumps({"known_rejection_flush": "passed", "unknown_write_fence": "passed",
-                      "new_generation_owner_authorization": "passed",
-                      "dropped_reply_no_retry": "passed", "unrelated_lane": "passed"}))
+        print(json.dumps({"known_rejection_flush": "passed", "unknown_write_fence": "passed",
+                          "new_generation_owner_authorization": "passed",
+                          "dropped_reply_no_retry": "passed", "unrelated_lane": "passed"}))
 
 
 if __name__ == "__main__":
