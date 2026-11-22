@@ -2,6 +2,7 @@
 """Align mixed benchmark attempts and bounded guest scheduler samples."""
 import argparse
 from bisect import bisect_left, bisect_right
+from collections import deque
 import json
 import os
 from pathlib import Path
@@ -132,17 +133,43 @@ def host_sample(processes):
     return sample
 
 
-def sample_loop(seconds, sample):
+def triggered(path):
+    try:
+        return path.is_file()
+    except PermissionError:
+        # A host-shared marker may be temporarily inaccessible as it appears.
+        return False
+
+
+def sample_loop(seconds, sample, trigger=None):
     next_sample = monotonic_ns()
     deadline = next_sample + int(seconds * 1e9)
+    pending = deque(maxlen=256)
+    if trigger is not None:
+        print('{"ring_ready":true}', flush=True)
+
+    def dump():
+        for item in pending:
+            print(json.dumps(item, separators=(",", ":")))
+        sys.stdout.flush()
+
     with selectors.DefaultSelector() as stop:
         stop.register(sys.stdin, selectors.EVENT_READ)
         while next_sample < deadline:
-            print(json.dumps(sample(), separators=(",", ":")), flush=True)
+            row = sample()
+            if trigger is None:
+                print(json.dumps(row, separators=(",", ":")), flush=True)
+            else:
+                pending.append(row)
+                if triggered(trigger):
+                    dump()
+                    return
             now = monotonic_ns()
             next_sample = max(next_sample + INTERVAL_NS, now)
             if stop.select((next_sample - now) / 1e9):
                 break
+    if trigger is not None and triggered(trigger):
+        dump()
 
 
 def clock_envelope(before, after):
@@ -153,7 +180,9 @@ def clock_envelope(before, after):
 def read_rows(path):
     with path.open() as stream:
         for line in stream:
-            yield json.loads(line)
+            row = json.loads(line)
+            if not row.get("ring_ready"):
+                yield row
 
 
 def clock_statistics(rows):
@@ -228,6 +257,8 @@ def align_gap_cpu(gaps, origin, bounds, host):
 def shared_stall(dest, clock_bounds, grant=None, *, paired_guest="server"):
     attempts = []
     roles = [("block", "server"), ("files", "client")]
+    if (dest / "s3.jsonl").is_file():
+        roles.append(("s3", "client"))
     if (dest / "paired.jsonl").is_file():
         roles.append(("paired", paired_guest))
     for role, guest in roles:
@@ -337,6 +368,7 @@ def main():
     p.add_argument("mode", choices=("clock", "sample", "host-timer"))
     p.add_argument("--seconds", type=float)
     p.add_argument("--vm-process", action="append", default=[], type=vm_process)
+    p.add_argument("--trigger-file", type=Path)
     args = p.parse_args()
     if args.mode == "clock":
         for line in sys.stdin:
@@ -345,9 +377,9 @@ def main():
         if args.mode == "sample":
             sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
             tick_hz = os.sysconf("SC_CLK_TCK")
-            sample_loop(args.seconds, lambda: dict(guest_sample(), cpu_tick_hz=tick_hz))
+            sample_loop(args.seconds, lambda: dict(guest_sample(), cpu_tick_hz=tick_hz), args.trigger_file)
         else:
-            sample_loop(args.seconds, host_sample(dict(args.vm_process)))
+            sample_loop(args.seconds, host_sample(dict(args.vm_process)), args.trigger_file)
     else:
         p.error("sample requires a positive duration of at most 72s")
 

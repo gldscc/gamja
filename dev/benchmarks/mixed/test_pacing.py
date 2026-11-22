@@ -43,6 +43,10 @@ class PacingTests(unittest.TestCase):
 
     def test_new_modes_are_explicit_and_block_only_config_is_legacy(self):
         self.assertEqual(lab.fixed_offered_rates(SimpleNamespace(block_offered_rate=150)), {})
+        read_rates = lab.fixed_offered_rates(
+            SimpleNamespace(block_offered_rate=150, mixed_reads_only=True))
+        self.assertEqual(read_rates, dict(block_read=150, block_write_flush=150))
+        self.assertLessEqual(read_rates.keys(), run.PACED_OPERATIONS)
         modes = lab.fixed_offered_rates(SimpleNamespace(
             block_offered_rate=240, s3_offered_rate=135,
             nfs_read_offered_rate=180, nfs_write_offered_rate=95))

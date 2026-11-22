@@ -62,7 +62,7 @@ concurrency recommendations.
 | CONCURRENCY | --concurrency | 1,4,16 |
 | OPERATIONS | --operations | read,write_durable |
 | SAMPLES | --samples | 1000 |
-| MIN_SECONDS / MAX_SECONDS | --min-seconds / --seconds (--max-seconds alias) | 8 / 30 |
+| MIN_SECONDS / MAX_SECONDS | --min-seconds / --seconds | 8 / 30 |
 | IO_MODE | --io-mode | auto |
 | SEED | --seed | 20261114 |
 | NCONNECT | --expect-nconnect | Check only when supplied; never changes mount |

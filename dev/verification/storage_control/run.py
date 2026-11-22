@@ -203,8 +203,8 @@ try:
         if role != 'control':
             docker('run', '--rm', '--label', label, '--user', '0', '--network', 'none',
                    '-v', f'{named(name)}:/data', image, 'native', 'create-image', '/data/pool.img', str(1024 << 20))
-    prepare(argparse.Namespace(fixtures_dir=work/'identity', issuer='http://127.0.0.1:19090',
-                              auth_url='https://localhost', s3_url='https://localhost'))
+    prepare(argparse.Namespace(fixtures_dir=work/'identity',
+                              auth_url='https://localhost', s3_url=None))
     ca, cakey = work / 'ca.crt', work / 'ca.key'
     openssl('req','-x509','-newkey','rsa:2048','-nodes','-subj','/CN=storage-control-test',
             '-keyout',cakey,'-out',ca,'-days','1')

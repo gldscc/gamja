@@ -156,8 +156,9 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual((value.io_mode,value.expect_nconnect,value.seed),("buffered",4,77))
     def test_cli_wins_even_invalid_corresponding_environment(self):
         import run
-        value,_=run.parse_settings(["run","--seed","88","--io-mode","direct","--max-seconds","2","--min-seconds","0"],
-            self.base()|{"GAMJA_BENCH_NFS_SEED":"DO-NOT-PRINT-THIS","GAMJA_BENCH_NFS_IO_MODE":"invalid"})
+        value,_=run.parse_settings(["run","--seed","88","--io-mode","direct","--seconds","2","--min-seconds","0"],
+            self.base()|{"GAMJA_BENCH_NFS_SEED":"DO-NOT-PRINT-THIS","GAMJA_BENCH_NFS_IO_MODE":"invalid",
+                         "GAMJA_BENCH_NFS_MAX_SECONDS":"invalid"})
         self.assertEqual((value.seed,value.io_mode,value.seconds),(88,"direct",2))
     def test_invalid_env_values_are_rejected_without_echoing_contents(self):
         import contextlib,io,run

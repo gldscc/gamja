@@ -23,7 +23,12 @@ def join(rows,samples,device):
     return merged
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--results',type=pathlib.Path,required=True);p.add_argument('--samples',type=pathlib.Path,required=True);p.add_argument('--output',type=pathlib.Path,required=True);p.add_argument('--device',default='253:16');a=p.parse_args()
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--results', type=pathlib.Path, required=True)
+    parser.add_argument('--samples', type=pathlib.Path, required=True)
+    parser.add_argument('--output', type=pathlib.Path, required=True)
+    parser.add_argument('--device', required=True, metavar='MAJOR:MINOR')
+    a = parser.parse_args()
     report=json.loads(a.results.read_text());report['rows']=join(report.get('rows',report.get('cells',[])),[json.loads(l) for l in a.samples.read_text().splitlines()],a.device)
     report['server_observer_note']='RSS is process bytes; cgroup includes kernel/pagecache; guest vdb data-disk IOPS include VM filesystem/journal/proxy, not physical host NVMe. Window endpoints sampled approximately100ms around client boundaries.'
     with a.output.open('x') as f:json.dump(report,f,indent=2);f.write('\n')

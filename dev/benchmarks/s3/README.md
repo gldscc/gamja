@@ -33,11 +33,6 @@ The initial27-cell matrix takes at most roughly13.5minutes of admission plus set
 
 Offline correctness checks: `python3 -m unittest discover -s dev/benchmarks/s3 -p 'test_*.py'`. They check environment precedence, separate error/success latency populations, persistent workers, explicit503 accounting and full-corpus range verification with a local HTTP fixture. Those fixtures are not performance evidence. Actual baseline and optimized results must use the real verified-TLS service and external server sampler.
 
-Normalize older baseline raw JSONL with the exact same quantiles/populations before comparing:
+The runner reports exact nearest-rank quantiles for all attempts and for successful requests, with error and status counts. Use both populations when reporting p99.
 
-```sh
-python3 dev/benchmarks/s3/summarize.py /private/runtime/baseline/latencies.jsonl \
-  --output /private/runtime/baseline/latency-populations.json
-```
-
-The normalizer streams one grouped cell at a time and retains at most100,000 samples perpopulation. Successful-only p99 is conditional on success; it must always be presented with error counts/status distributions and never replace the all-attempt population.
+The [November 14 baseline archive](../../verification/2026-11-14-load.md) uses a historical normalizer. Restore `dev/benchmarks/s3/summarize.py`, its sibling `run.py`, and `dev/compose/tests/e2e.py` from Git revision `3af9db92bd767e22afbe57af1f2700e1427353b7` under their original paths to regenerate the archived summary.

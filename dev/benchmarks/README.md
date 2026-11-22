@@ -1,6 +1,6 @@
 # Storage load experiments
 
-This directory contains reproducible clients and a separate Linux observer for the embedded native owner. Results are experiments on a controlled VM/container deployment, not device specifications or production latency/RSS guarantees. The coordinator owns Docker lifecycle, image formatting, mounts, observation windows and the final validated CSV/report. This index does not duplicate numeric results or private runtime artifact maps.
+This directory contains reproducible clients and a separate Linux observer for the embedded native owner. Results are experiments on a controlled VM/container deployment, not device specifications or production latency/RSS guarantees. The coordinator owns Docker lifecycle, image formatting, mounts, observation windows and the final validated report. This index does not duplicate numeric results or private runtime artifact maps.
 
 Numeric choices, standards boundaries and environment overrides are documented in [numeric policy](numeric-policy.md), with a [nonsecret environment example](environment.example).
 
@@ -9,11 +9,9 @@ Numeric choices, standards boundaries and environment overrides are documented i
 | Tool | Responsibility |
 | --- | --- |
 | [S3 runner](s3/README.md) | Verified HTTPS/SigV4, deterministic corpus, PUT/GET/RANGE matrix, raw observations and client CPU |
-| [S3 population normalizer](s3/summarize.py) | Derive identical all-attempt and successful-only quantiles from older grouped raw JSONL |
 | [Kernel NFS runner](nfs/README.md) | Mounted-export preparation/readback, read/durable-write matrix, mountstats RPCs and integrity checks |
 | [Linux observer](common/observe.py) | Explicit main PID/cgroup memory, CPU, process I/O and guest data-disk counters |
 | [Window merger](common/merge.py) | Join protocol case timestamps with observer samples |
-| [CSV exporter](common/export_csv.py) | Export already validated merged profiles; never run or retry workloads |
 | [Point lookup experiment](../../crates/volume/examples/point_lookup.rs) | Deterministic in-memory page source, half hit/miss queries and exact lookup latency/page-read counts; no disk/RSS inference |
 
 The point-lookup example runs with `cargo run --release --locked -p volume
@@ -31,7 +29,7 @@ same settings, without builds or other protocol loads during timing.
 2. Start the observer on the **Linux VM**, using the host PID of the main `gamja` process rather than its container-namespace PID. Confirm cgroup v2 membership and the actual data-device major/minor. Keep output outside the measured data volume.
 3. Prepare and verify the intended corpus. S3 matrix preflight must pass for every expected key; NFS preparation must finish full readback validation. Run S3 and NFS sequentially, with no build, compilation, profiling, other protocol load or diagnostic admin login during timed cells.
 4. Run the selected client matrix using the protocol README. Preserve raw samples, setup/preflight reports, event windows, metadata/cache mode, error counts and client CPU. Do not replace failed requests with hidden retries.
-5. Join each case to observer samples, classify eligibility, then export. Record idle memory separately after load and an explicitly quiet interval. Follow the protocol instructions for graceful drain/stop and integrity verification.
+5. Join each case to observer samples and classify eligibility. Preserve the merged JSON with the report. Record idle memory separately after load and an explicitly quiet interval. Follow the protocol instructions for graceful drain/stop and integrity verification.
 
 Observer/merge examples (substitute the actual PID, paths and cgroup device):
 
@@ -45,11 +43,15 @@ python3 dev/benchmarks/common/merge.py --results /tmp/protocol-result.json \
 
 Client and observer realtime clocks must be aligned and their offset recorded; monotonic clocks are local to each process. The merger brackets case boundaries with approximately 100 ms samples, so counter windows include a small boundary margin. NFS close/verification and corpus setup are separate windows, not silently charged to the main API interval.
 
+The CSV exporter for the fixed [November 14 profiles](../verification/2026-11-14-load-raw-manifest.json) is available at Git revision `3af9db92bd767e22afbe57af1f2700e1427353b7` under `dev/benchmarks/common/export_csv.py`.
+
 ## What each metric means
 
 - **API IOPS** counts client attempts and successful calls separately. Report both rates and all HTTP/errno/error classes. One API operation can issue many storage transactions or NFS RPCs; API calls are not block-device I/O operations.
 - **NFS RPC counters** come from client mountstats. A one-MiB call can split into multiple 64 KiB READ/WRITE RPCs, and buffered calls can coalesce. READ/WRITE/COMMIT, retransmissions and cumulative queue/RTT/execute counters are separate from API latency.
 - **Cgroup block I/O** comes from the selected `io.stat` device. **Guest `vdb` I/O/flush counters** cover the VM's data disk, including filesystem/journal and other deployment activity such as the proxy. Process `read_bytes`/`write_bytes` and syscall counters are another population. None is physical host NVMe IOPS, NAND write amplification or an isolated hardware limit.
+- A standalone `gamja native block serve` owner with `GAMJA_IO_BLOCK_COMMIT_SUMMARY=1` prints its cumulative Store commit and I/O counters once after the listener stops and before Pool drain. Use a fresh owner per trial. These counters include all work since startup and exclude any drain work. Treat them separately from guest device deltas and timed request counts.
+- The [raw CSI workload](block-csi/raw_io.py) reports `missed_busy` when the same worker's preceding WRITE+fsync covered the arrival cutoff, `missed_dispatch` for other skipped arrivals, and `missed_deadline` for slots discarded on exit at the end of the window. These sum to `missed`; none is a server rejection. `late_starts` counts requests issued past the arrival cutoff. In a separate diagnostic run, `--tail-ms` emits at most one event with up to 16 preceding syscall timelines from the triggering worker. Use the offset and guest monotonic timestamps for trace correlation; the dispatch counter alone cannot identify host scheduler delays.
 - **Main RSS** is the explicit process's resident bytes. Keep anonymous/file-backed components and high-water marks distinct. **Cgroup memory** additionally charges other container processes, kernel/socket memory and file cache. A near-limit cache charge is not the same as a main-process heap leak; no OOM event alone does not prove a memory bound.
 - The native default **32 MiB requested-memory budget** and configured **2 MiB cache** are software accounting/admission settings, not a process RSS or cgroup ceiling. Preserve bytes in artifacts and label decimal MB versus binary MiB in displays.
 
@@ -75,7 +77,7 @@ The post-change runtime is a **bundle**: request/response deadline correction, T
 
 Assess the idle-30-MB goal with an explicitly defined unit and quiet-window main RSS after at least 60 seconds, retaining cold/load/post-idle and cgroup-cache context. Admin password login allocates Argon workspace and perturbs that window; if needed for diagnostics, log in outside timing and wait again. Background maintenance remains part of the recorded deployment. A passing empty/small-corpus idle observation is not a hard RSS ceiling, large-capacity proof, 100-million-chunk qualification or loaded p99 guarantee.
 
-Keep credentials, JWTs, cookies, passwords and private fixture keys out of reports. Archive sanitized settings, raw measurements and exclusion/validation records; the coordinator's final report and CSV own the numeric conclusions.
+Keep credentials, JWTs, cookies, passwords and private fixture keys out of reports. Archive sanitized settings, raw measurements, merged results and exclusion/validation records alongside the final report.
 
 ## Default end-of-test cleanup
 
@@ -115,3 +117,12 @@ fsync per second). Record syscall and scheduling times with independent heartbea
 The probe shares the backing filesystem/device and adds observation load. A shared
 spike supports shared-path contention; a 1Hz probe can miss short stalls. Retain
 every API attempt in the primary p99 and label conditional cohorts as diagnostics.
+
+### CSI Block COW writes
+
+Use [the raw CSI driver](block-csi/raw_io.py) in a benchmark Pod with a 64 MiB
+raw PVC at `/dev/gamja-data`. The `seed` case initializes two disjoint ranges.
+The `repeat` case writes the seeded bytes and `change` writes distinct
+per-cell colors. Compare both modes at the same offered rate and worker count,
+starting with identical disposable Pool images for each cell. The driver
+reports successful p99, missed pacing slots and errors separately.

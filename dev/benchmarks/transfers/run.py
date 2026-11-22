@@ -345,7 +345,7 @@ def parser(environment=None):
         result.add_argument('--' + name, required=True, type=pathlib.Path)
     result.add_argument('--bucket', default='objects')
     result.add_argument('--namespace', default='transfers')
-    result.add_argument('--phase', choices=['basic', 'all'], default='all', help='basic runs only concurrent full PUT/GET/hash for both protocols')
+    result.add_argument('--phase', choices=('basic',), help='basic runs only concurrent full PUT/GET/hash for both protocols')
     for name, default in [('bytes', 64 << 20), ('concurrency', 2), ('seed', 17),
                           ('client-buffer-bytes', 65536), ('pause-seconds', 3), ('timeout-seconds', 120)]:
         variable = 'GAMJA_BENCH_TRANSFER_' + name.upper().replace('-', '_')
@@ -353,8 +353,8 @@ def parser(environment=None):
         result.add_argument('--' + name, type=int, default=value, help='default from ' + variable)
     return result
 
-def main(argv=None):
-    args = parser().parse_args(argv)
+def main():
+    args = parser().parse_args()
     require(256 << 10 <= args.bytes <= 256 << 20, 'bytes must be 256 KiB..256 MiB')
     require(1 <= args.concurrency <= 2, 'concurrency must be 1..2')
     require(0 <= args.seed <= (1 << 64) - 2, 'seed must fit bounded unsigned identity')

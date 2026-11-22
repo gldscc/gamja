@@ -80,8 +80,7 @@ def prepare(args):
     directory.mkdir(mode=0o700, parents=False, exist_ok=False)
     public = directory / 'public'
     public.mkdir(mode=0o755)
-    issuer = args.issuer.rstrip('/')
-    require(issuer == 'http://127.0.0.1:19090', 'fixture issuer must be isolated shared-netns loopback')
+    issuer = 'http://127.0.0.1:19090'
     key = directory / 'private.pem'
     openssl('genpkey', '-algorithm', 'ED25519', '-out', key)
     os.chmod(key, 0o600)
@@ -349,7 +348,6 @@ def main():
     prepare_parser.add_argument('--fixtures-dir', type=pathlib.Path, required=True)
     prepare_parser.add_argument('--auth-url', default='https://localhost:19443')
     prepare_parser.add_argument('--s3-url', help='Use only when the test deploys S3 on a separate origin')
-    prepare_parser.add_argument('--issuer', default='http://127.0.0.1:19090')
     for phase in ['basic', 'verify', 'drain']:
         item = sub.add_parser(phase)
         item.add_argument('--fixtures-dir', type=pathlib.Path, required=True)

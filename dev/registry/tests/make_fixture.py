@@ -25,5 +25,10 @@ def create(directory,architecture='arm64',marker='gamja OCI registry marker\n',l
   member(archive,'manifest.json',encode([{'Config':config_name,'RepoTags':[local_tag],'Layers':[layer_name]}]))
  expected={'manifest_digest':digest(manifest),'manifest_bytes':len(manifest),'config_digest':digest(config),'layer_digest':digest(layer),'diff_id':digest(layer_tar),'architecture':architecture,'local_tag':local_tag,'marker':marker,'runnable':False}
  (directory/'expected.json').write_bytes(encode(expected)+b'\n');return expected
-if __name__=='__main__':
- parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('new_directory',type=pathlib.Path);parser.add_argument('--architecture',choices=['arm64','amd64'],default='arm64');parser.add_argument('--marker',default='gamja OCI registry marker\n');parser.add_argument('--local-tag',default='gamja-registry-fixture:smoke');args=parser.parse_args();print(json.dumps(create(args.new_directory,args.architecture,args.marker,args.local_tag),indent=2))
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('new_directory', type=pathlib.Path)
+    parser.add_argument('--architecture', choices=['arm64', 'amd64'], default='arm64')
+    parser.add_argument('--local-tag', default='gamja-registry-fixture:smoke')
+    args = parser.parse_args()
+    print(json.dumps(create(args.new_directory, args.architecture, local_tag=args.local_tag), indent=2))

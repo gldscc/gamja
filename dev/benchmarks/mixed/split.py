@@ -57,11 +57,7 @@ class SplitLab(Lab):
         self.owner.write_text(f'devices = ["{DATA}/block.img"]\nshard = 0\n')
 
     def provision(self, volume):
-        self.args.smoke = True
-        try:
-            super().provision(volume)
-        finally:
-            self.args.smoke = False
+        super().provision(volume, provision_block=False)
         common = ("run", "--rm", "--network", "none", "--label", self.label, "-v", f"{volume}:{DATA}",
                   "--mount", f"type=bind,source={self.owner},target=/etc/gamja/owner.toml,readonly",
                   self.args.image, "native")
@@ -243,7 +239,6 @@ def main():
     parser.add_argument("--nfs-read-workers", type=int, choices=range(1, 5), default=2)
     parser.add_argument("--nfs-write-workers", type=int, choices=range(1, 5), default=2)
     diagnostic_args(parser)
-    parser.set_defaults(smoke=False)
     args = parser.parse_args()
     if not re.fullmatch(r"gamja-mixed-[a-z0-9-]{1,32}", args.name) or not 2 <= args.seconds <= 30:
         parser.error("use an isolated gamja-mixed-* prefix and a 2–30 second cell")
