@@ -58,8 +58,8 @@ def range_digest(fixture, offset, length):
     require(len(data) == length, 'fixture range is truncated')
     return hashlib.sha256(data).hexdigest()
 
-def signed_headers(credentials, host, method, target, payload_sha, extras=None, now=None):
-    now = now or datetime.datetime.now(datetime.timezone.utc)
+def signed_headers(credentials, host, method, target, payload_sha, extras=None):
+    now = datetime.datetime.now(datetime.timezone.utc)
     stamp = now.strftime('%Y%m%dT%H%M%SZ')
     headers = {'host': host, 'x-amz-date': stamp, 'x-amz-content-sha256': payload_sha,
                'x-amz-security-token': credentials['session_token']}

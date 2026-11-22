@@ -20,4 +20,3 @@ class Checks(unittest.TestCase):
   original=m.docker;m.docker=lambda *_a:''
   try:self.assertEqual(m.plan('test','gamja-load-test'),{'project':'gamja-load-test','containers':[],'volumes':[],'networks':[]})
   finally:m.docker=original
-if __name__=='__main__':unittest.main()
