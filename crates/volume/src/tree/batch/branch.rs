@@ -69,19 +69,11 @@ pub(super) fn apply<W: PageWrite + ?Sized>(
         }
     }
     match emitter {
-        Some(emitter) => {
-            let (children, contracted_root) = if ancestors.len() == 1 {
-                emitter.finish_root(writer)?
-            } else {
-                (emitter.finish(writer)?, false)
-            };
-            Ok(Forest {
-                children,
-                contracted_root,
-                changed: true,
-                append_tail,
-            })
-        }
+        Some(emitter) => Ok(Forest {
+            children: emitter.finish(writer)?,
+            changed: true,
+            append_tail,
+        }),
         None => Ok(unchanged(Some(original))),
     }
 }
@@ -98,50 +90,6 @@ mod tests {
             node::{Node, Value},
         },
     };
-
-    #[test]
-    fn batch_root_contraction_keeps_the_survivor_without_appending_a_branch() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("pool");
-        let mut group = Group::create_image(&path, 32 << 20)?;
-        let tree = Tree::bulk_load(
-            &mut group,
-            (0u32..5000).map(|key| Ok((key.to_be_bytes().to_vec(), vec![7; 8]))),
-        )?;
-        group.commit(tree.root())?;
-        let old_root = tree.root().unwrap();
-        let old = group.snapshot_reader()?;
-        let page = group.read_verified_page(old_root)?;
-        let Node::Branch { children, .. } = Node::decode(&group, &page)? else {
-            panic!("fixture must have a branch root")
-        };
-        let survivor = children.last().unwrap();
-        assert_eq!(survivor.level, 0);
-        let first = survivor.min.read(&group)?;
-        let keys: Vec<_> = (0..u32::from_be_bytes(first.as_slice().try_into().unwrap()))
-            .map(u32::to_be_bytes)
-            .collect();
-        let delete: Vec<_> = keys
-            .iter()
-            .map(|key| Mutation { key, value: None })
-            .collect();
-        let tail = group.stats().devices[0].append_tail;
-        let changed = tree.apply_batch(&mut group, &delete)?;
-        assert_eq!(changed.root(), Some(survivor.address));
-        assert_eq!(group.stats().devices[0].append_tail, tail);
-        group.commit(changed.root())?;
-        assert!(
-            Tree::new(Some(old_root))
-                .get(&old, &0u32.to_be_bytes())?
-                .is_some()
-        );
-        drop((old, group));
-        let group = Group::open(&[path])?;
-        assert_eq!(group.root(), changed.root());
-        assert!(changed.get(&group, &0u32.to_be_bytes())?.is_none());
-        assert_eq!(changed.get(&group, &first)?.unwrap(), [7; 8]);
-        Ok(())
-    }
 
     #[test]
     fn inline_bounds_and_values_avoid_actual_vec_copy_sites_without_extra_reads_or_pages() {

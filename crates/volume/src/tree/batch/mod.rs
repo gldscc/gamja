@@ -20,7 +20,6 @@ pub(super) struct Forest {
     pub children: Vec<Child>,
     pub changed: bool,
     pub append_tail: bool,
-    pub contracted_root: bool,
 }
 
 impl Tree {
@@ -74,9 +73,6 @@ impl Tree {
             return Ok(*self);
         }
         let mut roots = forest.children;
-        if forest.contracted_root {
-            return super::mutate::collapse_child(writer, roots.remove(0));
-        }
         loop {
             match roots.len() {
                 0 => return Ok(Tree::empty()),
@@ -140,6 +136,5 @@ pub(super) fn unchanged(original: Option<Child>) -> Forest {
         children: original.into_iter().collect(),
         changed: false,
         append_tail: false,
-        contracted_root: false,
     }
 }

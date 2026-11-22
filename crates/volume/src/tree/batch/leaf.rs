@@ -56,7 +56,6 @@ pub(super) fn apply<W: PageWrite + ?Sized>(
         return Ok(unchanged(original));
     }
     Ok(Forest {
-        contracted_root: false,
         children: pack::leaves(writer, out, !append_tail)?,
         changed: true,
         append_tail,
