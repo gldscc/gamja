@@ -2,6 +2,7 @@
 pub(super) mod inventory;
 use model::{Error, Result};
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -10,7 +11,7 @@ use volume::{
     PAGE_BYTES,
     device::Group,
     format::{
-        DeviceHeader,
+        DeviceHeader, Root,
         transition::{INTENT_OFFSET, Phase, Record, TARGET_OFFSET},
     },
 };
@@ -160,23 +161,36 @@ pub(super) fn resolve_with_identity(
         return Err(Error::Conflict("ambiguous control device aliases".into()));
     }
     let authoritative = Group::inspect_authoritative_root(control, &h)?;
-    let mut selected = Vec::new();
-    for member in &authoritative.members {
-        let matches: Vec<_> = all
-            .iter()
-            .filter(|p| {
-                header(p)
-                    .is_some_and(|h| h.group == group && h.id == member.id && h.uuid == member.uuid)
-            })
-            .collect();
-        if matches.len() != 1 {
-            return Err(Error::Conflict(
-                "missing or ambiguous authoritative member".into(),
-            ));
+    select_members(&all, &authoritative, header)
+}
+
+fn select_members(
+    candidates: &[PathBuf],
+    authoritative: &Root,
+    mut read_header: impl FnMut(&Path) -> Option<DeviceHeader>,
+) -> Result<Vec<PathBuf>> {
+    let mut by_identity = BTreeMap::new();
+    for path in candidates {
+        if let Some(header) = read_header(path).filter(|header| header.group == authoritative.group)
+        {
+            by_identity
+                .entry((header.id, header.uuid))
+                .and_modify(|candidate| *candidate = None)
+                .or_insert(Some(path));
         }
-        selected.push(matches[0].clone());
     }
-    Ok(selected)
+    authoritative
+        .members
+        .iter()
+        .map(|member| {
+            by_identity
+                .get(&(member.id, member.uuid))
+                .copied()
+                .flatten()
+                .cloned()
+                .ok_or_else(|| Error::Conflict("missing or ambiguous authoritative member".into()))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -184,6 +198,47 @@ mod tests {
     use super::*;
     use std::{fs::OpenOptions, os::unix::fs::FileExt};
     use volume::format;
+
+    #[test]
+    fn authoritative_members_read_each_candidate_header_once() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let control = directory.path().join("control.img");
+        let first = directory.path().join("first.img");
+        let second = directory.path().join("second.img");
+        let blank = directory.path().join("blank.img");
+        let mut group = Group::create_image(&control, 1 << 20)?;
+        group.join_image(&first, 1 << 20)?;
+        group.join_image(&second, 1 << 20)?;
+        let generation = group.generation();
+        drop(group);
+        std::fs::write(&blank, [0; PAGE_BYTES])?;
+
+        let candidates = [
+            second.clone(),
+            blank.clone(),
+            control.clone(),
+            first.clone(),
+        ];
+        let control_header = header(&control).expect("formatted control");
+        let root = Group::inspect_authoritative_root(&control, &control_header)?;
+        let mut reads = 0;
+        let selected = select_members(&candidates, &root, |path| {
+            reads += 1;
+            header(path)
+        })?;
+        assert_eq!(reads, candidates.len());
+        assert_eq!(selected, [control.clone(), first.clone(), second.clone()]);
+        assert_eq!(resolve(&[control.clone()], &candidates)?, selected);
+        assert_eq!(Group::open(&selected)?.generation(), generation);
+
+        let alias = directory.path().join("first-alias.img");
+        std::fs::hard_link(&first, &alias)?;
+        assert!(matches!(
+            resolve(&[control], &[first, second, blank, alias]),
+            Err(Error::Conflict(message)) if message == "missing or ambiguous authoritative member"
+        ));
+        Ok(())
+    }
 
     #[test]
     fn repeated_control_replacement_keeps_discovery_anchored_after_both_donors_unplug() -> Result<()>
