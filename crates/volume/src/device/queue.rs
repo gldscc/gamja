@@ -257,8 +257,6 @@ struct State {
     waiting: [usize; LANES],
     waiters: usize,
     next: usize,
-    foreground_head: u64,
-    foreground_tail: u64,
     files_flush_yielded: bool,
     peak_inflight: usize,
     peak_bytes: usize,
@@ -301,34 +299,6 @@ impl State {
                 .find(|&lane| foreground_durable(lane))
                 .or(Some(FILES_FLUSH)),
             lane => Some(lane),
-        }
-    }
-
-    fn enqueue(&mut self, lane: usize) -> Option<u64> {
-        self.waiting[lane] += 1;
-        self.waiters += 1;
-        foreground_durable(lane).then(|| {
-            let ticket = self.foreground_tail;
-            self.foreground_tail = ticket.wrapping_add(1);
-            ticket
-        })
-    }
-
-    fn turn_for(&self, limits: IoLimits, lane: usize, ticket: Option<u64>) -> Option<usize> {
-        self.turn(limits).filter(|&turn| match ticket {
-            // Foreground barriers have identical eligibility. Let the oldest
-            // consume the selected foreground turn, even across different lanes.
-            Some(ticket) => foreground_durable(turn) && ticket == self.foreground_head,
-            None => turn == lane,
-        })
-    }
-
-    fn dequeue(&mut self, lane: usize, ticket: Option<u64>) {
-        self.waiting[lane] -= 1;
-        self.waiters -= 1;
-        if let Some(ticket) = ticket {
-            debug_assert_eq!(ticket, self.foreground_head);
-            self.foreground_head = ticket.wrapping_add(1);
         }
     }
 
@@ -442,24 +412,18 @@ impl DeviceQueue {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let blocked_by_durable = op.flush() && state.flushes != 0;
         let mut wakeups: u64 = 0;
-        let turn = if state.waiters != 0 || !state.can_start(class, op, limits) {
-            let ticket = state.enqueue(lane);
-            let turn = loop {
-                if let Some(turn) = state.turn_for(limits, lane, ticket) {
-                    break turn;
-                }
+        if state.waiters != 0 || !state.can_start(class, op, limits) {
+            state.waiting[lane] += 1;
+            state.waiters += 1;
+            while state.turn(limits) != Some(lane) {
                 state.peak_waiters = state.peak_waiters.max(state.waiters);
                 state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
                 wakeups = wakeups.saturating_add(1);
-            };
-            state.dequeue(lane, ticket);
-            turn
-        } else {
-            lane
-        };
-        // Keep the round-robin cursor moving past the selected turn. The
-        // actual FIFO recipient can be in an earlier lane.
-        state.advance(turn);
+            }
+            state.waiting[lane] -= 1;
+            state.waiters -= 1;
+        }
+        state.advance(lane);
         state.inflight += 1;
         state.bytes += bytes;
         state.backgrounds += usize::from(class == Class::Background);
@@ -977,95 +941,21 @@ mod tests {
     fn files_payload_flush_yields_to_one_queued_foreground_barrier() {
         let limits = IoLimits::new(2, 4096).unwrap();
         let block = Class::Block as usize * IoOp::ALL.len() + IoOp::DurableWrite as usize;
-        let nfs = Class::Nfs as usize * IoOp::ALL.len() + IoOp::Flush as usize;
         let mut state = State {
             next: FILES_FLUSH,
-            foreground_head: u64::MAX,
-            foreground_tail: u64::MAX,
             ..State::default()
         };
-        let files_ticket = state.enqueue(FILES_FLUSH);
+        state.waiting[FILES_FLUSH] = 1;
         assert_eq!(state.turn(limits), Some(FILES_FLUSH));
-        let older = state.enqueue(nfs);
-        let younger = state.enqueue(block);
-        assert_eq!(state.turn_for(limits, nfs, older), Some(block));
-        assert_eq!(state.turn_for(limits, block, younger), None);
-        state.dequeue(nfs, older);
+        state.waiting[block] = 2;
+        assert_eq!(state.turn(limits), Some(block));
+        state.waiting[block] -= 1;
         state.advance(block);
-        assert_eq!(
-            state.turn_for(limits, FILES_FLUSH, files_ticket),
-            Some(FILES_FLUSH)
-        );
-        state.dequeue(FILES_FLUSH, files_ticket);
+        assert_eq!(state.turn(limits), Some(FILES_FLUSH));
+        state.waiting[FILES_FLUSH] = 0;
         state.advance(FILES_FLUSH);
-        assert_eq!(state.turn_for(limits, block, younger), Some(block));
+        assert_eq!(state.turn(limits), Some(block));
         assert!(!state.files_flush_yielded);
-    }
-
-    #[test]
-    fn older_foreground_barriers_take_the_turn_across_and_within_lanes() {
-        let queue = Arc::new(DeviceQueue {
-            domain: IoDomain::Unknown,
-            limits: OnceLock::new(),
-            state: Mutex::default(),
-            changed: Condvar::new(),
-        });
-        queue.enable(IoLimits::new(2, 4096).unwrap()).unwrap();
-        let timeout = Duration::from_secs(5);
-        let (active_tx, active) = mpsc::channel();
-        let (release, release_rx) = mpsc::channel();
-        let (served_tx, served) = mpsc::channel();
-        let active_queue = queue.clone();
-        let initial = thread::spawn(move || {
-            owner::with_class(Class::Block, || {
-                active_queue.run(IoOp::DurableWrite, 4096, None, || {
-                    active_tx.send(()).unwrap();
-                    release_rx.recv_timeout(timeout).unwrap();
-                    Ok(4096)
-                })
-            })
-            .unwrap();
-        });
-        active.recv_timeout(timeout).unwrap();
-        let mut waiters = Vec::new();
-        for (index, (class, op)) in [
-            (Class::Block, IoOp::Flush),
-            (Class::S3, IoOp::DurableWrite),
-            (Class::Nfs, IoOp::DurableWrite),
-            (Class::Block, IoOp::Flush),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let served = served_tx.clone();
-            let queued = queue.clone();
-            waiters.push(thread::spawn(move || {
-                let result = owner::with_class(class, || {
-                    queued.run(op, 0, None, || {
-                        served.send(index).unwrap();
-                        if index == 0 {
-                            Err(io::Error::other("submitted I/O failed"))
-                        } else {
-                            Ok(0)
-                        }
-                    })
-                });
-                assert_eq!(result.is_err(), index == 0);
-            }));
-            let start = Instant::now();
-            while queue.stats().unwrap().waiters < index + 1 {
-                assert!(start.elapsed() < timeout);
-                thread::yield_now();
-            }
-        }
-        release.send(()).unwrap();
-        for index in 0..4 {
-            assert_eq!(served.recv_timeout(timeout).unwrap(), index);
-        }
-        initial.join().unwrap();
-        for waiter in waiters {
-            waiter.join().unwrap();
-        }
     }
 
     #[cfg(feature = "journal-pipeline-experiment")]
