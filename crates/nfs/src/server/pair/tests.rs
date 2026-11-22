@@ -120,6 +120,9 @@ impl Fixture {
         frames: &[u8],
     ) -> (TcpStream, thread::JoinHandle<std::io::Result<()>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // The fixture queues the full burst before the server consumes any bytes.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        rustix::net::sockopt::set_socket_recv_buffer_size(&listener, frames.len() * 2).unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
