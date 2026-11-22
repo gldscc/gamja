@@ -1263,15 +1263,17 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     let inventory = base.join("inventory.json");
     let approval = base.join("approval.json");
     let id = serde_json::json!({"protocol":"nfs", "resource":"7", "shard":0});
-    fs::write(&inventory, serde_json::json!({
+    let describe = |epoch| {
+        fs::write(&inventory, serde_json::json!({
         "revision": 3,
         "pools": [
             {"pool":from, "node":"storage", "backing_devices":["ssd-source","ssd-member"], "capacity_bytes":1024, "unavailable_bytes":0, "protocols":["nfs"]},
             {"pool":to, "node":"storage", "backing_device":"ssd-target", "capacity_bytes":1024, "unavailable_bytes":0, "protocols":["nfs"]}
         ],
-        "units":[{"id": id, "bytes": 100, "current": {"pool":from, "epoch":1}}],
+        "units":[{"id": id, "bytes": 100, "current": {"pool":from, "epoch":epoch}}],
         "drain_stores":[from],
-    }).to_string()).unwrap();
+    }).to_string()).unwrap()
+    };
     let execute = || {
         std::process::Command::new(env!("CARGO_BIN_EXE_gamja"))
             .args(["native", "execute-placement"])
@@ -1280,16 +1282,49 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
             .output()
             .unwrap()
     };
-    let approve = |revision| {
+    let approve = |revision, epoch| {
         fs::write(&approval, serde_json::json!({
         "revision": revision,
-        "moves": [{"id":id, "source":{"pool":from,"epoch":1}, "destination":{"pool":to,"epoch":2},
+        "moves": [{"id":id, "source":{"pool":from,"epoch":epoch}, "destination":{"pool":to,"epoch":epoch + 1},
                        "source_config":"current.toml", "target_config":"candidate.toml"}]
     }).to_string()).unwrap()
     };
-    approve(4);
+    let generations = || {
+        let limits = volume::Limits::default();
+        [
+            pool::Pool::open(&[base.join("primary.img")], limits.clone())
+                .unwrap()
+                .raw_store()
+                .generation()
+                .unwrap(),
+            pool::Pool::open(&source_devices, limits.clone())
+                .unwrap()
+                .raw_store()
+                .generation()
+                .unwrap(),
+            pool::Pool::open(&[base.join("new.img")], limits)
+                .unwrap()
+                .raw_store()
+                .generation()
+                .unwrap(),
+        ]
+    };
+    describe(1);
+    approve(4, 1);
     assert!(!execute().status.success());
-    approve(3);
+    describe(2);
+    approve(3, 2);
+    let before_move = generations();
+    let rejected = execute();
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr)
+            .contains("Files move epoch differs from the durable owner epoch")
+    );
+    assert_eq!(generations(), before_move);
+
+    describe(1);
+    approve(3, 1);
     let applied = execute();
     assert!(
         applied.status.success(),
@@ -1298,7 +1333,18 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     );
     let outcome: serde_json::Value = serde_json::from_slice(&applied.stdout).unwrap();
     assert_eq!(outcome["destination_pool"], to);
+    let after_move = generations();
+    assert!(execute().status.success());
+    describe(2);
+    approve(3, 2);
+    let rejected = execute();
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr)
+            .contains("Files move differs from the durable owner publication")
+    );
     apply();
+    assert_eq!(generations(), after_move);
     assert_owner_start_rejected(
         &current,
         "Files Pool placement does not match its durable binding",

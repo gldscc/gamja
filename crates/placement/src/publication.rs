@@ -5,7 +5,7 @@ use model::{ChunkId, Error, Result};
 
 const PREFIX: &str = "published-owner/";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PublishedOwner {
     pub source: [u8; 16],
     pub destination: [u8; 16],
@@ -81,6 +81,7 @@ pub fn publish_owner(
     records: &dyn StateStore,
     route_key: String,
     condition: StateCondition,
+    witness_condition: StateCondition,
     route: Vec<u8>,
     owner: PublishedOwner,
 ) -> Result<()> {
@@ -88,7 +89,7 @@ pub fn publish_owner(
     records.apply(&[
         StateMutation {
             key: witness_key(&route_key),
-            condition: StateCondition::Any,
+            condition: witness_condition,
             value: Some(witness.to_vec()),
         },
         StateMutation {

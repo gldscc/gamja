@@ -1,6 +1,7 @@
 //! Durable selection of one Files Pool for the native root export.
 use contracts::{ObjectService, StateCondition, StateMutation, StateStore};
-use model::{DatasetId, Error, Result};
+use model::{ChunkId, DatasetId, Error, Result};
+use placement::PublishedOwner;
 use pool::Pool;
 use std::sync::Arc;
 
@@ -41,7 +42,7 @@ struct Records {
     store: Arc<dyn StateStore>,
     target: Option<Binding>,
     primary: Option<Binding>,
-    epoch: u64,
+    publication: Option<PublishedOwner>,
 }
 
 impl Records {
@@ -49,7 +50,7 @@ impl Records {
         let store = pool.protocol_records(SCOPE)?;
         let mut target = None;
         let mut primary = None;
-        let mut epoch = 1;
+        let mut publication = None;
         store.read_inline(&mut |load| {
             let bytes = load(TARGET)?;
             target = bytes.as_deref().map(Binding::decode).transpose()?;
@@ -60,7 +61,7 @@ impl Records {
                         "Files Pool differs from the owner publication".into(),
                     ));
                 }
-                epoch = witness.epoch;
+                publication = Some(witness);
             }
             Ok(())
         })?;
@@ -68,7 +69,7 @@ impl Records {
             store,
             target,
             primary,
-            epoch,
+            publication,
         })
     }
 
@@ -78,6 +79,21 @@ impl Records {
             condition: StateCondition::Missing,
             value: Some(binding.encode().to_vec()),
         }])
+    }
+
+    fn publish_move(&self, prior: Binding, next: Binding, owner: PublishedOwner) -> Result<()> {
+        let prior = prior.encode();
+        let witness_condition = self.publication.map_or(StateCondition::Missing, |owner| {
+            StateCondition::Revision(ChunkId::from_bytes(&owner.encode(&prior)))
+        });
+        placement::publish_owner(
+            self.store.as_ref(),
+            TARGET.into(),
+            StateCondition::Revision(ChunkId::from_bytes(&prior)),
+            witness_condition,
+            next.encode().to_vec(),
+            owner,
+        )
     }
 }
 
@@ -130,8 +146,17 @@ fn check_bindings(
 /// Validate the exact already-enrolled pair without creating roles or opening file data.
 pub(crate) fn verify(primary: &Pool, target: &Pool, dataset: DatasetId) -> Result<()> {
     let primary_records = Records::open(primary)?;
+    verify_enrolled(primary, &primary_records, target, dataset)
+}
+
+fn verify_enrolled(
+    primary: &Pool,
+    primary_records: &Records,
+    target: &Pool,
+    dataset: DatasetId,
+) -> Result<()> {
     let target_records = Records::open(target)?;
-    check_bindings(primary, &primary_records, target, &target_records, dataset)?;
+    check_bindings(primary, primary_records, target, &target_records, dataset)?;
     if primary_records.target.is_none() || target_records.primary.is_none() {
         return Err(conflict("Files Pool placement is not completely enrolled"));
     }
@@ -145,6 +170,7 @@ pub(crate) fn move_owner(
     source: &Pool,
     target: &Pool,
     dataset: DatasetId,
+    expected: Option<PublishedOwner>,
 ) -> Result<()> {
     if primary.id() == target.id() || primary.id() == source.id() || source.id() == target.id() {
         return Err(conflict("Files move requires three independent Pools"));
@@ -163,9 +189,23 @@ pub(crate) fn move_owner(
         dataset,
     };
     if records.target == Some(next) {
-        return verify(primary, target, dataset);
+        if !records.publication.is_some_and(|owner| {
+            owner.source == prior.pool && expected.is_none_or(|expected| owner == expected)
+        }) {
+            return Err(conflict(
+                "Files move differs from the durable owner publication",
+            ));
+        }
+        return verify_enrolled(primary, &records, target, dataset);
     }
-    verify(primary, source, dataset)?;
+    let epoch = records.publication.map_or(1, |owner| owner.epoch);
+    let publication = PublishedOwner::new(prior.pool, epoch, next.pool)?;
+    if expected.is_some_and(|expected| expected != publication) {
+        return Err(conflict(
+            "Files move epoch differs from the durable owner epoch",
+        ));
+    }
+    verify_enrolled(primary, &records, source, dataset)?;
     source.validate_cow_files_move(target, dataset)?;
     let recipient = Records::open(target)?;
     if recipient.target.is_some() || recipient.primary.is_some_and(|owner| owner != reverse) {
@@ -208,14 +248,7 @@ pub(crate) fn move_owner(
     source.move_cow_files_to(target, dataset)?;
     nfs::copy_cold_identity(state, target.protocol_records(&scope)?, export)
         .map_err(|error| Error::Backend(Box::new(error)))?;
-    let publication = placement::PublishedOwner::new(prior.pool, records.epoch, next.pool)?;
-    placement::publish_owner(
-        records.store.as_ref(),
-        TARGET.into(),
-        StateCondition::Revision(model::ChunkId::from_bytes(&prior.encode())),
-        next.encode().to_vec(),
-        publication,
-    )
+    records.publish_move(prior, next, publication)
 }
 
 /// Enroll an empty independent owner before opening the root filesystem. The primary
@@ -327,6 +360,54 @@ mod tests {
         );
         assert!(!primary.contains_filesystem(DATASET)?);
         assert!(target.contains_filesystem(DATASET)?);
+        Ok(())
+    }
+
+    #[test]
+    fn files_publication_fences_stale_witness_even_when_route_bytes_match() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let primary = create(&directory.path().join("primary"))?;
+        let target = create(&directory.path().join("target"))?;
+        let source = create(&directory.path().join("source"))?;
+        bind(&primary, Some(&target), Some(DATASET))?;
+        assert!(matches!(
+            move_owner(&primary, &source, &target, DATASET, None),
+            Err(Error::Conflict(message)) if message == "Files move differs from the durable owner publication"
+        ));
+        let initial = Records::open(&primary)?;
+        let route = initial.target.expect("enrolled route");
+        let current = PublishedOwner::new(source.id(), 1, target.id())?;
+        initial.publish_move(route, route, current)?;
+
+        let previously_current = Records::open(&primary)?;
+        let advanced = PublishedOwner::new(source.id(), current.epoch, target.id())?;
+        previously_current.publish_move(route, route, advanced)?;
+        assert!(matches!(
+            move_owner(&primary, &source, &target, DATASET, Some(current)),
+            Err(Error::Conflict(message)) if message == "Files move differs from the durable owner publication"
+        ));
+        let generation = primary.raw_store().generation()?;
+        let attempted_route = Binding {
+            pool: [5; 16],
+            dataset: DATASET,
+        };
+        let attempted = PublishedOwner::new(target.id(), 2, attempted_route.pool)?;
+        for stale in [initial, previously_current] {
+            assert!(matches!(
+                stale.publish_move(route, attempted_route, attempted),
+                Err(Error::Conflict(_))
+            ));
+        }
+
+        let final_records = Records::open(&primary)?;
+        assert!(final_records.target == Some(route));
+        assert_eq!(final_records.publication, Some(advanced));
+        assert_eq!(primary.raw_store().generation()?, generation);
+        let unrelated_source = create(&directory.path().join("unrelated"))?;
+        assert!(matches!(
+            move_owner(&primary, &unrelated_source, &target, DATASET, None),
+            Err(Error::Conflict(message)) if message == "Files move differs from the durable owner publication"
+        ));
         Ok(())
     }
 

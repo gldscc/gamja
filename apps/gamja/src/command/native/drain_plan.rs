@@ -65,7 +65,7 @@ struct S3Enrollment {
 
 enum Resource {
     Block(ShardId, VolumeId, OwnerEpoch),
-    Files(DatasetId),
+    Files(DatasetId, placement::PublishedOwner),
     Object(PathBuf, native::ObjectRouteChange),
     NewBlock(ShardId, VolumeId, OwnerEpoch, u64),
     NewFiles(DatasetId),
@@ -167,10 +167,19 @@ pub(super) fn execute(inventory: &Path, approval: &Path, allow_enroll: bool) -> 
                     change.bytes,
                 )
             }
-            (StorageKind::Filesystem, Some(_), None, None) if change.id.shard == 0 => {
-                Resource::Files(DatasetId(change.id.resource.parse().map_err(|_| {
-                    Error::InvalidArgument("NFS move requires a numeric dataset ID")
-                })?))
+            (StorageKind::Filesystem, Some(source), None, None) if change.id.shard == 0 => {
+                let publication = placement::PublishedOwner::new(pools[0], source.epoch, pools[1])?;
+                if publication.epoch != change.target.epoch {
+                    return Err(Error::Conflict(
+                        "planned Files successor epoch is invalid".into(),
+                    ));
+                }
+                Resource::Files(
+                    DatasetId(change.id.resource.parse().map_err(|_| {
+                        Error::InvalidArgument("NFS move requires a numeric dataset ID")
+                    })?),
+                    publication,
+                )
             }
             (StorageKind::Filesystem, None, None, None)
                 if change.id.shard == 0 && source_cfg.is_none() && allow_enroll =>
@@ -262,11 +271,11 @@ pub(super) fn execute(inventory: &Path, approval: &Path, allow_enroll: bool) -> 
                 )?
                 .0,
             ),
-            Resource::Files(dataset) => {
+            Resource::Files(dataset, publication) => {
                 native::move_files_pool_checked(
                     &source.expect("validated NFS configuration"),
                     &target,
-                    Some((dataset, pools)),
+                    Some((dataset, publication)),
                 )?;
                 None
             }

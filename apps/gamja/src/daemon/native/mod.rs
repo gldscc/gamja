@@ -71,7 +71,7 @@ pub(crate) fn provision_files_pool(
 pub(crate) fn move_files_pool_checked(
     current: &Path,
     candidate: &Path,
-    expected: Option<(DatasetId, [[u8; 16]; 2])>,
+    expected: Option<(DatasetId, placement::PublishedOwner)>,
 ) -> Result<()> {
     let current = Settings::read(current)?;
     let candidate = Settings::read(candidate)?;
@@ -112,12 +112,20 @@ pub(crate) fn move_files_pool_checked(
     let primary = pool::Pool::open(&primary_devices, old.files)?;
     let source = pool::Pool::open(source.devices, source.limits)?;
     let target = pool::Pool::open(target.devices, target.limits)?;
-    if expected.is_some_and(|(id, pools)| id != dataset || pools != [source.id(), target.id()]) {
+    if expected.is_some_and(|(id, owner)| {
+        id != dataset || owner.source != source.id() || owner.destination != target.id()
+    }) {
         return Err(Error::Conflict(
             "Files move does not match the planned dataset or Pools".into(),
         ));
     }
-    nfs_exports::placement::move_owner(&primary, &source, &target, dataset)
+    nfs_exports::placement::move_owner(
+        &primary,
+        &source,
+        &target,
+        dataset,
+        expected.map(|(_, owner)| owner),
+    )
 }
 pub(crate) fn files_journal_target(
     settings: &Settings,
