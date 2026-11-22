@@ -721,6 +721,9 @@ lease_seconds = {LEASE_SECONDS}
                     (dest / "s3-checkpoints.log").write_text("".join(
                         line + "\n" for line in lines
                         if line.startswith(("s3_checkpoint_probe ", "s3_checkpoint_dispatch_probe "))))
+                    if "block" in result:
+                        (dest / "block-cow-pairs.log").write_text("".join(
+                            line + "\n" for line in lines if line.startswith("block_cow_pair ")))
                 if files_probe:
                     (dest / "files-journal.log").write_text("".join(
                         line + "\n" for line in lines if line.startswith((
