@@ -43,6 +43,10 @@ Full collection performs this sweep first, then:
    verified once, instead of rereading every deduplicated logical reference.
 4. Chooses one mixed sparse data segment after a persisted relocation cursor.
    Default threshold is 50% live encoded bytes among allocated Locator bytes.
+   The candidate walk accumulates the copy-space bound for the best eligible
+   segment after the cursor and for the wraparound fallback. Eligibility is
+   fixed by the marks before the walk. Once a lower segment wins within either
+   range, none of its live Locators could have appeared earlier in that range.
    Copies are bounded by one 64 MiB source segment per pass. All-live partial
    tails are not candidates. Only a selected active data cursor is retired;
    other payload tails remain available for subsequent appends.

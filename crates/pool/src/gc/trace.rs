@@ -184,11 +184,35 @@ fn identity(address: volume::Address) -> (u32, u64, u64) {
 pub(super) fn same_segment(left: volume::Address, right: volume::Address) -> bool {
     identity(left) == identity(right)
 }
+
+pub(super) struct Relocation {
+    pub address: volume::Address,
+    pub copy_bound: u64,
+}
+
+fn consider(best: &mut Option<Relocation>, address: volume::Address, bytes: u64) -> Result<()> {
+    let best = best.get_or_insert(Relocation {
+        address,
+        copy_bound: 0,
+    });
+    match identity(address).cmp(&identity(best.address)) {
+        std::cmp::Ordering::Greater => return Ok(()),
+        std::cmp::Ordering::Equal => {}
+        std::cmp::Ordering::Less => {
+            // Segment eligibility is fixed for this walk. A new minimum has
+            // not appeared before, so no earlier live locator was missed.
+            best.address = address;
+            best.copy_bound = 0;
+        }
+    }
+    add(&mut best.copy_bound, bytes)
+}
+
 pub(super) fn candidate(
     source: &Snapshot,
     marks: &mark::Marks,
     percent: u8,
-) -> Result<Option<volume::Address>> {
+) -> Result<Option<Relocation>> {
     if percent == 0 {
         return Ok(None);
     }
@@ -198,7 +222,7 @@ pub(super) fn candidate(
         .transpose()?;
     let prefix = native::kind_prefix(native::LOCATOR);
     let mut rows = source.try_clone()?.export(Some(&prefix))?;
-    let mut first = None;
+    let mut wrapped = None;
     let mut following = None;
     while let Some(row) = rows.next_row()? {
         if !row.key().starts_with(&prefix) {
@@ -220,43 +244,52 @@ pub(super) fn candidate(
         }
         location.address.offset = PAGE_BYTES as u32;
         let address = location.address;
-        if first.is_none_or(|value| identity(address) < identity(value)) {
-            first = Some(address);
-        }
-        if after.is_none_or(|value| identity(address) > identity(value))
-            && following.is_none_or(|value| identity(address) < identity(value))
-        {
-            following = Some(address);
+        let bytes = u64::from(location.stored_bytes) + PAGE_BYTES as u64;
+        if after.is_none_or(|value| identity(address) > identity(value)) {
+            consider(&mut following, address, bytes)?;
+        } else {
+            consider(&mut wrapped, address, bytes)?;
         }
     }
-    Ok(following.or(first))
+    Ok(following.or(wrapped))
 }
-pub(super) fn copy_bound(
-    source: &Snapshot,
-    marks: &mark::Marks,
-    candidate: Option<volume::Address>,
-) -> Result<u64> {
-    let Some(candidate) = candidate else {
-        return Ok(0);
-    };
-    let prefix = native::kind_prefix(native::LOCATOR);
-    let mut rows = source.try_clone()?.export(Some(&prefix))?;
-    let mut bytes = 0;
-    while let Some(row) = rows.next_row()? {
-        if !row.key().starts_with(&prefix) {
-            break;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimum_segment_keeps_each_interleaved_copy_charge() -> Result<()> {
+        let address = |device, segment, generation| volume::Address {
+            device,
+            segment,
+            generation,
+            offset: PAGE_BYTES as u32,
+        };
+        let chosen = address(0, 7, 3);
+        let visits = [
+            (address(1, 0, 1), 1),
+            (address(0, 8, 1), 2),
+            (chosen, 3),
+            (address(0, 7, 4), 4),
+            (chosen, 5),
+            (address(2, 0, 1), 6),
+            (chosen, 7),
+        ];
+        for rotating_start in 0..visits.len() {
+            let mut best = None;
+            for &(address, bytes) in visits
+                .iter()
+                .cycle()
+                .skip(rotating_start)
+                .take(visits.len())
+            {
+                consider(&mut best, address, bytes)?;
+            }
+            let best = best.unwrap();
+            assert_eq!(best.address, chosen);
+            assert_eq!(best.copy_bound, 15);
         }
-        let (dataset, handle) = native::decode_locator(row.key())?;
-        if marks.get(&mark::chunk(dataset, handle))?.is_none() {
-            continue;
-        }
-        let location = native::Locator::decode(dataset, handle, row.value())?;
-        if same_segment(location.address, candidate) {
-            add(
-                &mut bytes,
-                u64::from(location.stored_bytes) + PAGE_BYTES as u64,
-            )?;
-        }
+        Ok(())
     }
-    Ok(bytes)
 }

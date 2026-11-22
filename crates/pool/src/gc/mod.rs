@@ -132,8 +132,9 @@ pub(crate) fn collect_with_publish_hook(
             ..Default::default()
         };
         trace::roots(&source, &mut marks, session.group(), &mut stats)?;
-        let candidate = trace::candidate(&source, &marks, options.relocate_below_percent)?;
-        let copy_bound = trace::copy_bound(&source, &marks, candidate)?;
+        let relocation = trace::candidate(&source, &marks, options.relocate_below_percent)?;
+        let copy_bound = relocation.as_ref().map_or(0, |plan| plan.copy_bound);
+        let candidate = relocation.map(|plan| plan.address);
         // Scratch gets its own extents. No temporary mark page may share a final tree extent.
         session.group().seal_metadata_segments()?;
         if let Some(candidate) = candidate
