@@ -1,0 +1,20 @@
+{
+  "source_main": "4447f7fd",
+  "binary_sha256": "a430ba3469794eaf16649bf98ed9691a9e464974bdedd7a6282504fdbee0451e",
+  "scope": "macOS shared native Block/S3/NFS Store, loopback native Block RPC and Linux client VM. This iteration does not rerun the Kubernetes PVC, lane relocation, or stale writer checks.",
+  "procedure": [
+    "Format a fresh 2 GiB sparse Store on the same physical host SSD for each arm. Use the same process with coordinated I/O and journaled S3 PUT, four workers, 32 MiB Store memory and 1 MiB transfer cap. Include the sector journal directory and background checkpoint only in the B arms.",
+    "Use a Linux NFSv4.0 mount with one TCP connection and the repository mixed client for real NFS and SigV4 S3. Drive 1 MiB S3 PUT at 8/s, 64 KiB NFS READ at 40/s and NFS WRITE+fsync at 24/s with two workers per operation. Issue 4 KiB Block write+flush at 60/s from one loopback worker.",
+    "Run four 12-second gated, untraced ABBA windows. Repeat one separate diagnostic per arm with GAMJA_IO_REQUEST_TAIL_US=18000 and GAMJA_IO_JOURNAL_PHASE_PROBE=1. Read client tcpdump records using nfs_wire.py and correlate the server traces in commit_timeline.py. Sample VM and host clocks every 20 ms during diagnostics.",
+    "Cleanly unmount between phases, SIGKILL the owner, reopen the same image and journal, and verify acknowledged S3, NFS and Block sentinel data in all six runs."
+  ],
+  "accounting": "Write amplification is engine issued completed bytes divided by successful foreground write payload. Guest counters and timer gaps cannot identify physical SSD service time. RPC RTT refers to the guest wire capture. The application p99 is measured separately on logical writes with fsync.",
+  "finding": [
+    "Untraced NFS WRITE+fsync p99 rose in both ABBA directions while total NFS Store writer wait fell by roughly 6\u20138\u00d7. In this fixture the configured sector journal improves Block but does not improve all co-located operations.",
+    "Traced COW matched its slowest NFS WRITE XID 2213013725 to 17.13 ms of writer admission, 17.12 ms overlapping a prior Block writer lease.",
+    "Traced Sector XID 54290390 spent 16.34 ms waiting on a control writer lease and had a 3.47 ms device queue wait with approximately 3.46 ms of Block durable occupancy. The two largest Sector RPCs had only microseconds of writer and device queue wait. Their wire RTTs were about 95.75\u201397.41 ms and their owner intervals were about 44.46\u201348.11 ms.",
+    "Timer samples showed no host or guest scheduling gap above 29 ms in either diagnostic. The cross-domain wall offset measurements do not bracket this run tightly enough to identify the direction of the unaccounted interval. A client guest wire trace and the owner duration alone cannot distinguish TCP delivery and receive-loop waiting.",
+    "Keep COW as the deployment default. This run does not justify a scheduling or durability change."
+  ],
+  "cleanup": "Unmounted NFS, terminated the fixture issuer and owners, removed the isolated VM and the scratch images, packet traces and credentials."
+}
