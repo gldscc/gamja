@@ -257,8 +257,6 @@ struct State {
     waiting: [usize; LANES],
     waiters: usize,
     next: usize,
-    foreground: [Option<Class>; 3],
-    foreground_last_flush: [bool; 3],
     files_flush_yielded: bool,
     peak_inflight: usize,
     peak_bytes: usize,
@@ -304,70 +302,12 @@ impl State {
         }
     }
 
-    fn enqueue(&mut self, lane: usize, class: Class) {
-        if foreground_durable(lane) && !self.foreground_waiting(class) {
-            self.push_foreground(class);
-        }
-        self.waiting[lane] += 1;
-        self.waiters += 1;
-    }
-
-    fn recipient(&self, turn: usize) -> usize {
-        if !foreground_durable(turn) || self.foreground[1].is_none() {
-            return turn;
-        }
-        let class = self.foreground[0].expect("foreground turn has a queued class");
-        let base = class as usize * IoOp::ALL.len();
-        let flush = base + IoOp::Flush as usize;
-        let write = base + IoOp::DurableWrite as usize;
-        // The shared cursor can visit a protocol at the same phase of its
-        // two operations every round. Alternate within a contended class.
-        if self.waiting[write] != 0
-            && (self.waiting[flush] == 0 || self.foreground_last_flush[class as usize])
-        {
-            write
-        } else {
-            flush
-        }
-    }
-
-    fn dequeue(&mut self, lane: usize, class: Class) {
-        self.waiting[lane] -= 1;
-        self.waiters -= 1;
-        if foreground_durable(lane) {
-            debug_assert_eq!(self.foreground[0], Some(class));
-            self.foreground.rotate_left(1);
-            self.foreground[2] = None;
-            if self.foreground_waiting(class) {
-                self.push_foreground(class);
-            }
-        }
-    }
-
-    fn push_foreground(&mut self, class: Class) {
-        *self
-            .foreground
-            .iter_mut()
-            .find(|slot| slot.is_none())
-            .expect("only three foreground durable classes") = Some(class);
-    }
-
-    fn foreground_waiting(&self, class: Class) -> bool {
-        let base = class as usize * IoOp::ALL.len();
-        self.waiting[base + IoOp::Flush as usize] != 0
-            || self.waiting[base + IoOp::DurableWrite as usize] != 0
-    }
-
-    fn advance(&mut self, turn: usize, lane: usize) {
-        self.next = (turn + 1) % LANES;
+    fn advance(&mut self, lane: usize) {
+        self.next = (lane + 1) % LANES;
         if lane == FILES_FLUSH {
             self.files_flush_yielded = false;
-        } else if foreground_durable(lane) {
-            self.foreground_last_flush[lane / IoOp::ALL.len()] =
-                lane % IoOp::ALL.len() == IoOp::Flush as usize;
-            if self.waiting[FILES_FLUSH] != 0 {
-                self.files_flush_yielded = true;
-            }
+        } else if self.waiting[FILES_FLUSH] != 0 && foreground_durable(lane) {
+            self.files_flush_yielded = true;
         }
     }
 }
@@ -472,24 +412,18 @@ impl DeviceQueue {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let blocked_by_durable = op.flush() && state.flushes != 0;
         let mut wakeups: u64 = 0;
-        let turn = if state.waiters != 0 || !state.can_start(class, op, limits) {
-            state.enqueue(lane, class);
-            let turn = loop {
-                if let Some(turn) = state.turn(limits)
-                    && state.recipient(turn) == lane
-                {
-                    break turn;
-                }
+        if state.waiters != 0 || !state.can_start(class, op, limits) {
+            state.waiting[lane] += 1;
+            state.waiters += 1;
+            while state.turn(limits) != Some(lane) {
                 state.peak_waiters = state.peak_waiters.max(state.waiters);
                 state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
                 wakeups = wakeups.saturating_add(1);
-            };
-            state.dequeue(lane, class);
-            turn
-        } else {
-            lane
-        };
-        state.advance(turn, lane);
+            }
+            state.waiting[lane] -= 1;
+            state.waiters -= 1;
+        }
+        state.advance(lane);
         state.inflight += 1;
         state.bytes += bytes;
         state.backgrounds += usize::from(class == Class::Background);
@@ -1007,66 +941,21 @@ mod tests {
     fn files_payload_flush_yields_to_one_queued_foreground_barrier() {
         let limits = IoLimits::new(2, 4096).unwrap();
         let block = Class::Block as usize * IoOp::ALL.len() + IoOp::DurableWrite as usize;
-        let nfs = Class::Nfs as usize * IoOp::ALL.len() + IoOp::Flush as usize;
         let mut state = State {
             next: FILES_FLUSH,
             ..State::default()
         };
-        state.enqueue(FILES_FLUSH, Class::Control);
+        state.waiting[FILES_FLUSH] = 1;
         assert_eq!(state.turn(limits), Some(FILES_FLUSH));
-        state.enqueue(nfs, Class::Nfs);
-        state.enqueue(block, Class::Block);
+        state.waiting[block] = 2;
         assert_eq!(state.turn(limits), Some(block));
-        assert_eq!(state.recipient(block), nfs);
-        state.dequeue(nfs, Class::Nfs);
-        state.advance(block, nfs);
+        state.waiting[block] -= 1;
+        state.advance(block);
         assert_eq!(state.turn(limits), Some(FILES_FLUSH));
-        state.dequeue(FILES_FLUSH, Class::Control);
-        state.advance(FILES_FLUSH, FILES_FLUSH);
+        state.waiting[FILES_FLUSH] = 0;
+        state.advance(FILES_FLUSH);
         assert_eq!(state.turn(limits), Some(block));
         assert!(!state.files_flush_yielded);
-    }
-
-    #[test]
-    fn foreground_turns_rotate_classes_and_both_barriers_under_sustained_contention() {
-        let limits = IoLimits::new(2, 4096).unwrap();
-        let mut state = State::default();
-        let classes = [Class::Block, Class::S3, Class::Nfs];
-        for class in classes {
-            let base = class as usize * IoOp::ALL.len();
-            state.enqueue(base + IoOp::Flush as usize, class);
-            state.enqueue(base + IoOp::DurableWrite as usize, class);
-        }
-        // The local round-robin cursor initially points to a younger class.
-        state.next = Class::S3 as usize * IoOp::ALL.len() + IoOp::Flush as usize;
-        let mut served = [[0; IoOp::ALL.len()]; 3];
-        for expected in classes.into_iter().cycle().take(60) {
-            let turn = state.turn(limits).unwrap();
-            let lane = state.recipient(turn);
-            let class = Class::ALL[lane / IoOp::ALL.len()];
-            assert_eq!(class, expected);
-            state.dequeue(lane, class);
-            state.advance(turn, lane);
-            served[class as usize][lane % IoOp::ALL.len()] += 1;
-            state.enqueue(lane, class);
-        }
-        assert_eq!(served, [[0, 0, 10, 10]; 3]);
-    }
-
-    #[test]
-    fn a_single_foreground_class_keeps_its_existing_lane_order() {
-        let limits = IoLimits::new(2, 4096).unwrap();
-        let base = Class::Nfs as usize * IoOp::ALL.len();
-        let flush = base + IoOp::Flush as usize;
-        let write = base + IoOp::DurableWrite as usize;
-        let mut state = State {
-            next: write,
-            ..State::default()
-        };
-        state.enqueue(flush, Class::Nfs);
-        state.enqueue(write, Class::Nfs);
-        assert_eq!(state.turn(limits), Some(write));
-        assert_eq!(state.recipient(write), write);
     }
 
     #[cfg(feature = "journal-pipeline-experiment")]
