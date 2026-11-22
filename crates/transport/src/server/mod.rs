@@ -471,10 +471,7 @@ async fn handle(request: Request<Incoming>, state: Arc<ServerState>) -> Response
         (Backend::Block(owner, local), "/v1/block/read") => {
             block::read(request, owner.clone(), *local, &state).await
         }
-        (Backend::Block(..), "/v1/block/admin") => block::admin(request, &state, false).await,
-        (Backend::Block(..), crate::wire::block::RELOCATE_PATH) => {
-            block::admin(request, &state, true).await
-        }
+        (Backend::Block(..), "/v1/block/admin") => block::admin(request, &state).await,
         _ => reply_error(Error::InvalidArgument("unknown RPC service path")),
     }
 }

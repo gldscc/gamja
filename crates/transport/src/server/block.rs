@@ -2,10 +2,7 @@ use super::{PeerIdentity, ResponseBody, ServerState, limits, reply_error, work};
 use crate::wire::{Decoder, Encoder, block};
 use contracts::block::{BlockOwner, SECTOR_BYTES};
 use hyper::{Request, Response, body::Incoming};
-use model::io::{
-    Class,
-    trace::{self, Operation, Stage},
-};
+use model::io::trace::{self, Operation, Stage};
 use model::{Error, Result};
 use std::sync::Arc;
 
@@ -57,20 +54,9 @@ fn writer(request: &Request<Incoming>, local: Option<[u8; 16]>) -> Result<[u8; 1
         .ok_or(Error::Unauthorized)
 }
 
-fn relocation_class(credits: Option<&contracts::admission::Credits>) -> Class {
-    if credits.is_none_or(|credits| credits.class_launch_capacity(Class::Background) != 0) {
-        Class::Background
-    } else {
-        // If foreground floors cover the entire budget, the Block lane is the
-        // only eligible lane for relocation at this configured capacity.
-        Class::Block
-    }
-}
-
 pub(super) async fn admin(
     request: Request<Incoming>,
     state: &ServerState,
-    outbound: bool,
 ) -> Response<ResponseBody> {
     let Some(admin) = state.config.block_admin.as_ref().filter(|admin| {
         request
@@ -81,18 +67,8 @@ pub(super) async fn admin(
         return reply_error(Error::Unauthorized);
     };
     let admin = admin.owner.clone();
-    let class = if outbound {
-        relocation_class(state.config.node_credits.as_deref())
-    } else {
-        Class::Block
-    };
-    work::message_in_class(request.into_body(), state, class, move |bytes| {
+    work::message(request.into_body(), state, move |bytes| {
         let (command, mut decoder) = Decoder::request(bytes)?;
-        if (command == block::RELOCATE) != outbound {
-            return Err(Error::InvalidArgument(
-                "Block command does not match admin endpoint",
-            ));
-        }
         let volume = contracts::block::VolumeId(decoder.take(16)?.try_into().unwrap());
         volume.validate()?;
         let shard = contracts::routing::ShardId(decoder.u32()?);
@@ -391,27 +367,4 @@ pub(super) async fn read(
         output.write_all(&bytes)?;
         Ok(())
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use contracts::admission::Credits;
-
-    #[test]
-    fn relocation_uses_surplus_without_borrowing_the_block_floor() -> Result<()> {
-        let without_surplus = Credits::new(3, 4096, 1024, [true; 3])?;
-        assert_eq!(relocation_class(Some(&without_surplus)), Class::Block);
-
-        let credits = Credits::new(4, 4096, 1024, [true; 3])?;
-        let class = relocation_class(Some(&credits));
-        assert_eq!(class, Class::Background);
-        let copying = credits.acquire(class, 1, 128)?;
-        let block = credits.acquire(Class::Block, 1, 1024)?;
-        let objects = credits.acquire(Class::S3, 1, 1024)?;
-        let files = credits.acquire(Class::Nfs, 1, 1024)?;
-        assert!(credits.acquire(class, 1, 0).is_err());
-        drop((copying, block, objects, files));
-        Ok(())
-    }
 }
