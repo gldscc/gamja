@@ -535,6 +535,8 @@ lease_seconds = {LEASE_SECONDS}
                 import stalls
 
                 before_clocks = clock_probes()
+                with (dest / "server.jsonl").open() as samples:
+                    data_device = json.loads(samples.readline()).get("guest_data_device")
                 for guest in (*before_clocks, "host"):
                     mode = "host-timer" if guest == "host" else "sample"
                     command_args = ("python3", STALLS, mode, "--seconds", self.args.seconds + 40)
@@ -543,6 +545,8 @@ lease_seconds = {LEASE_SECONDS}
                     if guest == "host":
                         command_args += tuple(arg for process in self.args.stall_host_vm
                                               for arg in ("--vm-process", process))
+                    elif guest == "server" and data_device is not None:
+                        command_args += ("--disk", data_device["major_minor"])
                     args = (sys.executable, *command_args[1:]) if guest == "host" else self.guest_args(
                         "env", "PYTHONDONTWRITEBYTECODE=1", *command_args, client=guest == "client")
                     path = dest / f"{guest}-stall.jsonl"
@@ -1229,9 +1233,9 @@ def main():
     if args.s3_repeat_puts and (not (args.mixed_only or args.standalone == "s3")
                                or args.coverage or args.block_reads):
         p.error("--s3-repeat-puts requires the standard --mixed-only cell or --standalone s3")
-    if args.stall_trace and (not (args.mixed_only or args.mixed_reads_only)
+    if args.stall_trace and (not (args.mixed_only or args.mixed_reads_only or args.standalone)
                              or args.coverage or args.block_reads):
-        p.error("--stall-trace requires --mixed-only or --mixed-reads-only")
+        p.error("--stall-trace requires a standard mixed or standalone cell")
     if args.stall_host_vm:
         import stalls
         if not args.stall_trace or sys.platform != "darwin":

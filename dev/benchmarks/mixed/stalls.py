@@ -6,6 +6,7 @@ from collections import deque
 import json
 import os
 from pathlib import Path
+import re
 import selectors
 import subprocess
 import sys
@@ -77,7 +78,7 @@ def measure_clock(args):
         process.stdout.close()
 
 
-def guest_sample():
+def guest_sample(disk=None):
     from observe import pressure_totals
 
     start = sample_clocks()
@@ -87,10 +88,9 @@ def guest_sample():
         raise ValueError("guest CPU counters missing")
     cpu = dict(zip(CPU_FIELDS, map(int, fields[1:])))
     psi = {kind: pressure_totals(Path("/proc/pressure") / kind) for kind in ("cpu", "io", "memory")}
-    disk = Path("/sys/block/vdb/stat")
     backing = {}
-    if disk.is_file():
-        fields = list(map(int, disk.read_text().split()))
+    if disk is not None:
+        fields = list(map(int, (disk / "stat").read_text().split()))
         backing = dict(reads=fields[0], writes=fields[4], in_flight=fields[8], io_ms=fields[9],
                        weighted_io_ms=fields[10])
         if len(fields) >= 17:
@@ -262,8 +262,11 @@ def shared_stall(dest, clock_bounds, grant=None, *, paired_guest="server"):
     if (dest / "paired.jsonl").is_file():
         roles.append(("paired", paired_guest))
     for role, guest in roles:
+        source = dest / f"{role}.jsonl"
+        if not source.is_file():
+            continue
         low, high = clock_bounds[guest]["monotonic_ns"]
-        for ordinal, row in enumerate(read_rows(dest / f"{role}.jsonl"), 1):
+        for ordinal, row in enumerate(read_rows(source), 1):
             if row["ns"] < LONG_NS:
                 continue
             start = row["start_monotonic_ns"]
@@ -369,7 +372,10 @@ def main():
     p.add_argument("--seconds", type=float)
     p.add_argument("--vm-process", action="append", default=[], type=vm_process)
     p.add_argument("--trigger-file", type=Path)
+    p.add_argument("--disk", metavar="MAJOR:MINOR")
     args = p.parse_args()
+    if args.disk is not None and (args.mode != "sample" or not re.fullmatch(r"[0-9]+:[0-9]+", args.disk)):
+        p.error("--disk requires a Linux guest sample and numeric major:minor")
     if args.mode == "clock":
         for line in sys.stdin:
             print(json.dumps(clocks()), flush=True)
@@ -377,7 +383,8 @@ def main():
         if args.mode == "sample":
             sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
             tick_hz = os.sysconf("SC_CLK_TCK")
-            sample_loop(args.seconds, lambda: dict(guest_sample(), cpu_tick_hz=tick_hz), args.trigger_file)
+            disk = (Path("/sys/dev/block") / args.disk).resolve(strict=True) if args.disk is not None else None
+            sample_loop(args.seconds, lambda: dict(guest_sample(disk), cpu_tick_hz=tick_hz), args.trigger_file)
         else:
             sample_loop(args.seconds, host_sample(dict(args.vm_process)), args.trigger_file)
     else:
