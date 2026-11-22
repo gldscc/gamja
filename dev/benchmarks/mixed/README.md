@@ -414,6 +414,13 @@ time only when the full request range and interval match.
 Check the kernel ring's overrun counters before matching events. Guest block
 completion time includes virtualization and does not isolate the physical SSD.
 
+Use `--standalone nfs --stall-trace --proof-kernel-trace --nfs-wire` to match
+NFS WRITE XIDs to guest durability calls. The trace uses the actual Pool
+filesystem and backing disk. `commit_timeline.py` reports time before device
+admission, guest call wall time, guest thread CPU, and runnable or sleeping
+intervals when the retained trace covers them. It also reports the captured
+durability syscalls and the observed ext4, JBD2, and guest FLUSH overlaps.
+
 Files checkpoint device rows also include the enclosing COW commit stage.
 The kernel capture includes ext4 sync events for the Pool image and JBD2
 commits on its data partition. Use these with guest flush dispatch/completion
