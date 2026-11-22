@@ -33,7 +33,8 @@ generation이 필요하다.
 재전송하지 않는다.
 유휴 소켓은 기존 owner의 `LIMIT` 요청으로 유지한다. `control.c`는 권한 있는
 관리 프로세스가 전달한 kTLS 소켓을 검증·보존한다. TLS 핸드셰이크와 인증은
-소켓 인계 전에 관리 프로세스가 완료해야 한다.
+소켓 인계 전에 관리 프로세스가 완료해야 한다. 연결 도구는 `TCP_NODELAY`를
+설정해 WRITE의 남은 TLS 조각이 앞선 조각의 지연 ACK를 기다리지 않게 한다.
 [Linux TLS handshake](https://docs.kernel.org/networking/tls-handshake.html) · [Linux blk-mq](https://docs.kernel.org/block/blk-mq.html)
 
 워커의 writer 권한을 교체할 때는 볼륨 큐를 멈추고, 이전 writer를 영속
