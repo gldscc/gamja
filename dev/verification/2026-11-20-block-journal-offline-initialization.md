@@ -34,4 +34,6 @@ Block 시도율이 근접했던 이 한 쌍에서는 NFS와 S3 p99가 함께 낮
 
 최종 Linux 빌드에서 CLI의 선행 할당을 다시 실행했고, 사용 후에는 같은 명령을 거부한 뒤 Block·NFS·S3의 승인 데이터를 재개방해 읽었다. 표의 성능 반복과 최종 CLI smoke는 각각 별도로 기록했다.
 
+현재 제품에서는 이 실험 CLI와 사전 할당 writer를 제거했다. 기존 grouped 저널의 파일 형식과 재개방 경로는 유지한다.
+
 남은 동기 비용 중 하나는 기존 승인 데이터를 COW로 옮긴 직후 여러 섹터 쓰기나 DISCARD를 위해 COW를 다시 커밋하는 경로다. 두 변경이 기존 예산 안에 들면 한 트랜잭션에 묶을 수 있는지 검증할 수 있다. 승인된 미관련 쓰기의 복구, 새 쓰기와 범위 삭제의 최종 순서, 낮은 예산에서의 폴백을 각각 확인해야 한다. 이 경로는 정상적인 4 KiB nonzero 쓰기의 측정값과 구분한다. [Pipeline 인덱스](/Users/sigee/Dev/gamja/crates/volume/src/journal/index/pipeline.rs:240)

@@ -1,0 +1,245 @@
+{
+  "scope": "Linux ARM64 Colima, 4 vCPUs, 6 GiB guest, one SSD ext4 vdb1. Real Kubernetes raw Block PVC through shipped CSI Dockerfile plus an incremental build of its kernel-default preference. Two mTLS native owners, each 256 MiB cgroup, zero swap, 4 RPC workers, 8 connections. Allocation and backend are the same in both matched arms.",
+  "source": "3e7700464f1ccb585239bf92238eed7a0640e17d plus current worktree. Kernel prefers the driver and falls back when unavailable. Exact grant matching and automatic removal after Node restart are product paths.",
+  "previous": "dev/verification/2026-11-22-kernel-block-direct-io.json",
+  "adoption": {
+    "idle_without_csi_node_seconds": 36,
+    "before_and_after_major_minor": "fb:0",
+    "marker": {
+      "offset": 60878848,
+      "length": 8192,
+      "sha256": "f01951ccb5672d303c3ca2f6becfb60905cefc99a4746edf6b92c311f862cbc4"
+    },
+    "generation_at_adoption": 1,
+    "generation_after_worker_move": 2,
+    "flush_ack_both": [
+      {
+        "shard": 1,
+        "op": "FLUSH",
+        "status": 200,
+        "generation": 1
+      },
+      {
+        "shard": 2,
+        "op": "FLUSH",
+        "status": 200,
+        "generation": 1
+      }
+    ],
+    "owner_crash_exits": [
+      137,
+      137
+    ],
+    "same_pvc_data_after_crash_and_other_worker": {
+      "offset": 60878848,
+      "length": 8192,
+      "sha256": "f01951ccb5672d303c3ca2f6becfb60905cefc99a4746edf6b92c311f862cbc4"
+    },
+    "old_writer_refused_both": [
+      {
+        "shard": 1,
+        "op": "WRITE",
+        "status": 401,
+        "generation": 1
+      },
+      {
+        "shard": 1,
+        "op": "FLUSH",
+        "status": 401,
+        "generation": 1
+      },
+      {
+        "shard": 2,
+        "op": "WRITE",
+        "status": 401,
+        "generation": 1
+      },
+      {
+        "shard": 2,
+        "op": "FLUSH",
+        "status": 401,
+        "generation": 1
+      }
+    ],
+    "stale_map_detach_abi_probe": [
+      "0",
+      "detach Gamja grant: Stale file handle",
+      "0"
+    ],
+    "unstage_removed_kernel_device_without_manual_detach": true
+  },
+  "matched_workload": "ABBA on the same PVC, same worker and bytes, eight seconds of 4 KiB O_DIRECT changed WRITE+fsync at 400 scheduled operations/s with 4 workers and the same 128 KiB queue limit. Refresh the seed with deterministic bytes before each trial. Arm defaults use kernel; control arms explicitly pin ublk. Both paths acknowledge stable writes. Kernel preference uses worker networking; the explicit ublk control uses its normal Pod networking.",
+  "arms": [
+    {
+      "backend": "ublk",
+      "pacing": {
+        "mode": "change",
+        "workers": 4,
+        "offered_ops_s": 400,
+        "scheduled": 3200,
+        "attempts": 3199,
+        "successes": 3199,
+        "success_ops_s": 399.875,
+        "missed": 1,
+        "missed_busy": 1,
+        "missed_dispatch": 0,
+        "missed_deadline": 0,
+        "late_starts": 0,
+        "tail_captured": false,
+        "late_completions": 0,
+        "requested_bytes": 4096,
+        "errors": {},
+        "client_cpu_ns": 108481297,
+        "p50_ns": 853551,
+        "p99_ns": 3925856,
+        "max_ns": 29504585,
+        "monotonic_start_ns": 1013037169906,
+        "monotonic_deadline_ns": 1021037169906,
+        "wall_start_ns": 1795329564312216402
+      },
+      "guest_device_read_ops": 5,
+      "guest_device_write_ops": 19565,
+      "guest_device_write_bytes": 173445120,
+      "guest_device_flushes": 9701,
+      "guest_device_write_bytes_per_ack_byte": 13.236949046577056,
+      "host_samples": 301,
+      "host_max_sample_gap_ns": 30445000
+    },
+    {
+      "backend": "kernel",
+      "pacing": {
+        "mode": "change",
+        "workers": 4,
+        "offered_ops_s": 400,
+        "scheduled": 3200,
+        "attempts": 3200,
+        "successes": 3200,
+        "success_ops_s": 400.0,
+        "missed": 0,
+        "missed_busy": 0,
+        "missed_dispatch": 0,
+        "missed_deadline": 0,
+        "late_starts": 0,
+        "tail_captured": false,
+        "late_completions": 0,
+        "requested_bytes": 4096,
+        "errors": {},
+        "client_cpu_ns": 124609534,
+        "p50_ns": 905264,
+        "p99_ns": 2247097,
+        "max_ns": 8250589,
+        "monotonic_start_ns": 1043980693735,
+        "monotonic_deadline_ns": 1051980693735,
+        "wall_start_ns": 1795329595255740231
+      },
+      "guest_device_read_ops": 7,
+      "guest_device_write_ops": 19292,
+      "guest_device_write_bytes": 171896832,
+      "guest_device_flushes": 9623,
+      "guest_device_write_bytes_per_ack_byte": 13.1146875,
+      "host_samples": 273,
+      "host_max_sample_gap_ns": 37227000
+    },
+    {
+      "backend": "kernel",
+      "pacing": {
+        "mode": "change",
+        "workers": 4,
+        "offered_ops_s": 400,
+        "scheduled": 3200,
+        "attempts": 3198,
+        "successes": 3198,
+        "success_ops_s": 399.75,
+        "missed": 2,
+        "missed_busy": 2,
+        "missed_dispatch": 0,
+        "missed_deadline": 0,
+        "late_starts": 0,
+        "tail_captured": false,
+        "late_completions": 0,
+        "requested_bytes": 4096,
+        "errors": {},
+        "client_cpu_ns": 104220744,
+        "p50_ns": 655110,
+        "p99_ns": 2505899,
+        "max_ns": 22273175,
+        "monotonic_start_ns": 1074311314888,
+        "monotonic_deadline_ns": 1082311314888,
+        "wall_start_ns": 1795329625586361384
+      },
+      "guest_device_read_ops": 23,
+      "guest_device_write_ops": 19678,
+      "guest_device_write_bytes": 174403584,
+      "guest_device_flushes": 9692,
+      "guest_device_write_bytes_per_ack_byte": 13.314258911819888,
+      "host_samples": 272,
+      "host_max_sample_gap_ns": 35547000
+    },
+    {
+      "backend": "ublk",
+      "pacing": {
+        "mode": "change",
+        "workers": 4,
+        "offered_ops_s": 400,
+        "scheduled": 3200,
+        "attempts": 3200,
+        "successes": 3200,
+        "success_ops_s": 400.0,
+        "missed": 0,
+        "missed_busy": 0,
+        "missed_dispatch": 0,
+        "missed_deadline": 0,
+        "late_starts": 0,
+        "tail_captured": false,
+        "late_completions": 0,
+        "requested_bytes": 4096,
+        "errors": {},
+        "client_cpu_ns": 108281726,
+        "p50_ns": 838860,
+        "p99_ns": 2197625,
+        "max_ns": 5795101,
+        "monotonic_start_ns": 1105208230605,
+        "monotonic_deadline_ns": 1113208230605,
+        "wall_start_ns": 1795329656483277059
+      },
+      "guest_device_read_ops": 0,
+      "guest_device_write_ops": 19424,
+      "guest_device_write_bytes": 173441024,
+      "guest_device_flushes": 9637,
+      "guest_device_write_bytes_per_ack_byte": 13.2325,
+      "host_samples": 281,
+      "host_max_sample_gap_ns": 35214000
+    }
+  ],
+  "median_p99_ms": {
+    "ublk": 3.0617405,
+    "kernel": 2.376498
+  },
+  "default_fallback": {
+    "kernel_module_unloaded": true,
+    "uses_ublk_device": [
+      259,
+      1
+    ],
+    "marker": {
+      "offset": 60878848,
+      "length": 8192,
+      "sha256": "f01951ccb5672d303c3ca2f6becfb60905cefc99a4746edf6b92c311f862cbc4"
+    }
+  },
+  "limits": [
+    "Guest vdb bytes bracket the workload and include ext4, Kubernetes and both owners. They do not measure NAND amplification or attribute exact I/O to one request.",
+    "No S3/NFS traffic or cross-SSD scaling comparison. No relocation while this Kubernetes PVC is serving I/O; the earlier direct device trial covers offline owner move under a pinned disk separately.",
+    "Throughput and p99 only describe the stated fixed-rate cell. Host sampling is coarse and does not resolve per-vCPU run delays.",
+    "Module absence fallback was exercised. Kernel TLS direction unavailability was not injected separately. Authentication failure and conflicting grant paths fail closed."
+  ],
+  "cleanup": {
+    "kind_removed": true,
+    "test_pvcs_reclaimed": true,
+    "volumeattachments_remaining": 0,
+    "containers_remaining": 0,
+    "volumes_remaining": 0,
+    "kernel_module_unloaded": true,
+    "colima_profile_and_backing_disk_removed": true
+  }
+}

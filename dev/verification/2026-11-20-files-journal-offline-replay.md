@@ -1,5 +1,11 @@
 # Files 저널의 오프라인 승인과 재생
 
+아래 로컬 실험의 전용 명령과 환경변수는 당시 실행 기록이다.
+`native_files_pressure_bench`, `native_files_same_cut_bench` 및
+선택적 S3 혼합 모드는 `0af7a95f617b62ce9331669a337785165717e4bf`의
+테스트 코드에서 확인할 수 있다. 현재 혼합 부하는
+[혼합 벤치마크](../benchmarks/mixed/README.md)로 실행한다.
+
 예약한 Files 슬롯 5에 정지된 owner의 정렬된 64 KiB 덮어쓰기를 승인하는 경로를 연결했다. `gamja native approve-file-overwrite <config.toml> <inode> <offset> <64KiB-file>`는 이미 바인딩된 데이터셋의 기존 일반 파일 범위에만 적용된다. 이 파일럿은 기본 native 재생 한도인 Store 32 MiB, 512 write operations, 4 MiB write bytes 이상과 64 KiB 전송 한도를 승인 전에 확인한다.
 
 바인딩과 파일 범위를 검증한 뒤 첫 승인은 Pool을 재생 가능 포맷으로 전환한다. 포맷 전환 뒤 본문 승인 전에 중단되면 재생 가능한 빈 저널 상태다. 이후에는 기존 Volume 저널의 본문·승인 내구화 경계를 이용한다. 승인에는 inode 세대, 직전 change, 오프셋, 시각과 저널 작업 ID가 들어간다. dataset과 export ID는 기존 영속 바인딩의 권위에서 확인한다.
@@ -66,7 +72,7 @@ Apple M5의 루프백에서 실제 SigV4 `GET Range: bytes=1-1048576` 요청을 
 
 동시 4에서는 두 비교 쌍의 처리량이 각각 4.49배와 4.48배였다. 읽기 API가 보고한 바이트는 요청당 약 2.77 MB에서 0.98 MB로 줄었다. Store 카운터는 논리 읽기를 계측한다. 이 실험은 클라이언트와 서버가 같은 프로세스에 있는 루프백 비교이며, 서버 단독 RSS·물리 IOPS·TLS 비용과 실제 혼합 부하는 후속 실측 범위다.
 
-`cargo test --locked --release -p s3 --test http shared_read_bench::shared_files_http_abba -- --exact --ignored --nocapture`로 재현한다. A는 격리된 소스 사본에서 `FileObjects::read_plan`의 신규 키 검증과 `pin_object` 분기만 빼고, 기존 `head_object`와 `copy_open` 경로를 사용한다. B는 네이티브 읽기 뷰를 사용하는 현재 소스다. 각 실행 뒤 게이트웨이를 종료하고 Pool을 drain한 뒤 임시 이미지를 정리했다.
+당시 `cargo test --locked --release -p s3 --test http shared_read_bench::shared_files_http_abba -- --exact --ignored --nocapture`로 실행했다. 픽스처 소스는 Git `3af9db92bd767e22afbe57af1f2700e1427353b7`의 `crates/s3/tests/http/shared_read_bench.rs`에 있다. A는 격리된 소스 사본에서 `FileObjects::read_plan`의 신규 키 검증과 `pin_object` 분기만 빼고, 기존 `head_object`와 `copy_open` 경로를 사용했다. B는 네이티브 읽기 뷰를 사용했다. 각 실행 뒤 게이트웨이를 종료하고 Pool을 drain한 뒤 임시 이미지를 정리했다.
 
 ## NFS READ의 동일 파일 뷰
 
@@ -393,7 +399,7 @@ Linux 커널 클라이언트가 보낸 이 부하에서는 대부분의 WRITE가
 | B2 독립 READ 우선 | 285.0 · 18.25 ms | 195.2 · 21.09 ms | 263.9 | 238.8 |
 | A2 기본 | 237.2 · 20.26 ms | 222.6 · 20.38 ms | 307.0 | 249.6 |
 
-READ p99는 두 비교 모두 낮았고 두 번째 비교에서는 WRITE와 Block 성공 처리량도 떨어졌다. 기본값은 유지했다. 모든 셀이 세 프로토콜의 재시작 검증과 drain을 통과했다.
+READ p99는 두 비교 모두 낮았고 두 번째 비교에서는 WRITE와 Block 성공 처리량도 떨어졌다. 모든 셀이 세 프로토콜의 재시작 검증과 drain을 통과했다. 이 실험 옵션과 WRITE 앞 READ 재정렬 경로는 제품 코드에서 제거했다.
 
 다음 후보에서는 같은 옵션을 양쪽에 켜고, B에서만 WRITE 공간 대기 뒤 독립 READ를 한 번 더 비차단 확인했다. 무추적 8초 ABBA에서 A의 READ p99는 17.76/20.45 ms, B는 19.40/21.46 ms였다. 성공 READ는 대응하는 순서에서 320.1/276.5건/s에서 292.0/268.3건/s로 줄었다. Block, WRITE, S3도 두 비교 쌍에서 모두 처리량이 줄었다. TCP 순서와 중복 WRITE 테스트는 통과했으나 실측 회귀로 후속 확인 코드를 되돌렸다.
 

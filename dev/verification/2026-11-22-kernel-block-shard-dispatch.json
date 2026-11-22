@@ -1,0 +1,1228 @@
+{
+  "scope": "Real Kubernetes raw Block PVC using the default Helm kernel path in a disposable 3-node kind cluster. Four aarch64 guest vCPUs, 6 GiB Colima VM, Linux 6.8.0-117-generic and two distinct COW Pool images sharing the same ext4 guest SSD backing. Trace disabled.",
+  "workload": "One 64 MiB PVC, two threads and file descriptors with O_DIRECT, 4 KiB pwrite and fsync, one logical 64 KiB stripe lane per thread. 8 s at 100 scheduled ops/s per lane. Each thread uses consecutive 4 KiB offsets in its lane, skipping slots >20 ms late. Offsets and injection are matched. Each cell changes the marker byte. p99 uses ceil(0.99 * successful samples). Missed slots are reported separately.",
+  "injection": "Only owner1 receives six STOP/CONT pairs, beginning around 250 ms after scheduled start. Each STOP sleeps 200 ms before CONT, followed by 720 ms before the next STOP. Host command overhead adds to the Stop duration. The other owner, Kubernetes and guest stay up. Control cells omit the signals.",
+  "comparison": "The single-slot control is the same compiled driver source with GM_IO_SLOTS=1 in a temporary build directory. The parallel module has two slots. Both used the same PVC, worker, owners, protocol, queue tags and 128 KiB device buffer. No production feature flag was added for the comparison. This isolates dispatch serialization from other changes in the previous driver.",
+  "source_hashes": {
+    "device.c": "a2dce82124da5f059603986a29169f1c59769cec6c190798e151db65840373a4",
+    "control.c": "f3d9041f8d2d0ae121cace5b1a01a4037aada17a2f2723e02792b3f24b22605c",
+    "rpc.h": "2eb8ce37a0321050d1c707a10df532f366ae15d3a7b9f2bdf4451aac5bf96767"
+  },
+  "budgets": {
+    "worker_shared_request_tags": 32,
+    "keepalive_uses_shared_tag": true,
+    "bounce_buffer_bytes_per_device": 131072,
+    "per_request_kernel_private_bytes": 32,
+    "device_structure_bytes_from_arm64_DWARF": 7592,
+    "rpc_workspace_bytes_each": 2336,
+    "owner_memory_limit_bytes_each": 268435456,
+    "owner_workers_each": 4,
+    "owner_connections_each": 8,
+    "client_memory_limit_bytes": 50331648
+  },
+  "cells": [
+    {
+      "cell": "parallel-control",
+      "lanes": [
+        {
+          "lane": 1,
+          "planned": 800,
+          "success": 800,
+          "skipped": 0,
+          "errors": [],
+          "p50_ns": 2020881,
+          "p99_ns": 3723370,
+          "max_ns": 9381650,
+          "success_per_second": 100.0,
+          "longest_samples": [
+            {
+              "scheduled_index": 750,
+              "begin_relative_ns": 7500179558,
+              "duration_ns": 9381650
+            },
+            {
+              "scheduled_index": 413,
+              "begin_relative_ns": 4130182994,
+              "duration_ns": 8314903
+            },
+            {
+              "scheduled_index": 207,
+              "begin_relative_ns": 2070244220,
+              "duration_ns": 4258062
+            },
+            {
+              "scheduled_index": 313,
+              "begin_relative_ns": 3130930845,
+              "duration_ns": 3974298
+            },
+            {
+              "scheduled_index": 725,
+              "begin_relative_ns": 7250200330,
+              "duration_ns": 3933918
+            },
+            {
+              "scheduled_index": 409,
+              "begin_relative_ns": 4090802823,
+              "duration_ns": 3852209
+            },
+            {
+              "scheduled_index": 310,
+              "begin_relative_ns": 3100094163,
+              "duration_ns": 3836376
+            },
+            {
+              "scheduled_index": 7,
+              "begin_relative_ns": 70220903,
+              "duration_ns": 3724832
+            }
+          ]
+        },
+        {
+          "lane": 2,
+          "planned": 800,
+          "success": 800,
+          "skipped": 0,
+          "errors": [],
+          "p50_ns": 2022046,
+          "p99_ns": 3808667,
+          "max_ns": 8287527,
+          "success_per_second": 100.0,
+          "longest_samples": [
+            {
+              "scheduled_index": 413,
+              "begin_relative_ns": 4130220746,
+              "duration_ns": 8287527
+            },
+            {
+              "scheduled_index": 750,
+              "begin_relative_ns": 7500141932,
+              "duration_ns": 8162139
+            },
+            {
+              "scheduled_index": 207,
+              "begin_relative_ns": 2070177342,
+              "duration_ns": 4369900
+            },
+            {
+              "scheduled_index": 751,
+              "begin_relative_ns": 7510383993,
+              "duration_ns": 4191887
+            },
+            {
+              "scheduled_index": 324,
+              "begin_relative_ns": 3240233492,
+              "duration_ns": 4047843
+            },
+            {
+              "scheduled_index": 409,
+              "begin_relative_ns": 4090424307,
+              "duration_ns": 4010258
+            },
+            {
+              "scheduled_index": 699,
+              "begin_relative_ns": 6990142040,
+              "duration_ns": 4001130
+            },
+            {
+              "scheduled_index": 313,
+              "begin_relative_ns": 3130986806,
+              "duration_ns": 3874627
+            }
+          ]
+        }
+      ],
+      "guest_cpu_some_stall_usec": 172356,
+      "guest_disk_reads": 10,
+      "guest_disk_writes": 8598,
+      "guest_disk_write_bytes": 75751424,
+      "guest_disk_flushes": 3504,
+      "guest_disk_io_busy_ms": 961,
+      "guest_disk_weighted_queue_ms": 2398
+    },
+    {
+      "cell": "parallel-stopped",
+      "lanes": [
+        {
+          "lane": 1,
+          "planned": 800,
+          "success": 674,
+          "skipped": 126,
+          "errors": [],
+          "p50_ns": 1479477,
+          "p99_ns": 4486228,
+          "max_ns": 240966984,
+          "success_per_second": 84.25,
+          "longest_samples": [
+            {
+              "scheduled_index": 229,
+              "begin_relative_ns": 2290229470,
+              "duration_ns": 240966984
+            },
+            {
+              "scheduled_index": 529,
+              "begin_relative_ns": 5290404114,
+              "duration_ns": 234675988
+            },
+            {
+              "scheduled_index": 330,
+              "begin_relative_ns": 3300216062,
+              "duration_ns": 233837468
+            },
+            {
+              "scheduled_index": 31,
+              "begin_relative_ns": 310192553,
+              "duration_ns": 232566149
+            },
+            {
+              "scheduled_index": 130,
+              "begin_relative_ns": 1300190327,
+              "duration_ns": 231813944
+            },
+            {
+              "scheduled_index": 430,
+              "begin_relative_ns": 4300362819,
+              "duration_ns": 226236939
+            },
+            {
+              "scheduled_index": 222,
+              "begin_relative_ns": 2220208426,
+              "duration_ns": 4486228
+            },
+            {
+              "scheduled_index": 417,
+              "begin_relative_ns": 4170321953,
+              "duration_ns": 4196007
+            }
+          ]
+        },
+        {
+          "lane": 2,
+          "planned": 800,
+          "success": 800,
+          "skipped": 0,
+          "errors": [],
+          "p50_ns": 1398140,
+          "p99_ns": 3417517,
+          "max_ns": 5099666,
+          "success_per_second": 100.0,
+          "longest_samples": [
+            {
+              "scheduled_index": 636,
+              "begin_relative_ns": 6360209583,
+              "duration_ns": 5099666
+            },
+            {
+              "scheduled_index": 222,
+              "begin_relative_ns": 2220261094,
+              "duration_ns": 4620651
+            },
+            {
+              "scheduled_index": 86,
+              "begin_relative_ns": 860581483,
+              "duration_ns": 4181759
+            },
+            {
+              "scheduled_index": 417,
+              "begin_relative_ns": 4170267784,
+              "duration_ns": 4057459
+            },
+            {
+              "scheduled_index": 512,
+              "begin_relative_ns": 5121212127,
+              "duration_ns": 3796406
+            },
+            {
+              "scheduled_index": 515,
+              "begin_relative_ns": 5150521622,
+              "duration_ns": 3768030
+            },
+            {
+              "scheduled_index": 229,
+              "begin_relative_ns": 2290120174,
+              "duration_ns": 3593733
+            },
+            {
+              "scheduled_index": 199,
+              "begin_relative_ns": 1990842236,
+              "duration_ns": 3583816
+            }
+          ]
+        }
+      ],
+      "guest_cpu_some_stall_usec": 128662,
+      "guest_disk_reads": 7,
+      "guest_disk_writes": 8182,
+      "guest_disk_write_bytes": 71204864,
+      "guest_disk_flushes": 3470,
+      "guest_disk_io_busy_ms": 740,
+      "guest_disk_weighted_queue_ms": 1690
+    },
+    {
+      "cell": "serial-stopped",
+      "lanes": [
+        {
+          "lane": 1,
+          "planned": 800,
+          "success": 669,
+          "skipped": 131,
+          "errors": [],
+          "p50_ns": 1436050,
+          "p99_ns": 47192385,
+          "max_ns": 244986221,
+          "success_per_second": 83.625,
+          "longest_samples": [
+            {
+              "scheduled_index": 334,
+              "begin_relative_ns": 3349346947,
+              "duration_ns": 244986221
+            },
+            {
+              "scheduled_index": 229,
+              "begin_relative_ns": 2290158663,
+              "duration_ns": 241195804
+            },
+            {
+              "scheduled_index": 130,
+              "begin_relative_ns": 1300182671,
+              "duration_ns": 236831272
+            },
+            {
+              "scheduled_index": 533,
+              "begin_relative_ns": 5330116023,
+              "duration_ns": 234811452
+            },
+            {
+              "scheduled_index": 31,
+              "begin_relative_ns": 310150301,
+              "duration_ns": 229716764
+            },
+            {
+              "scheduled_index": 435,
+              "begin_relative_ns": 4350164519,
+              "duration_ns": 224506001
+            },
+            {
+              "scheduled_index": 328,
+              "begin_relative_ns": 3296941960,
+              "duration_ns": 47192385
+            },
+            {
+              "scheduled_index": 327,
+              "begin_relative_ns": 3277024752,
+              "duration_ns": 19750910
+            }
+          ]
+        },
+        {
+          "lane": 2,
+          "planned": 800,
+          "success": 672,
+          "skipped": 128,
+          "errors": [],
+          "p50_ns": 1368841,
+          "p99_ns": 53656573,
+          "max_ns": 244077271,
+          "success_per_second": 84.0,
+          "longest_samples": [
+            {
+              "scheduled_index": 335,
+              "begin_relative_ns": 3351887246,
+              "duration_ns": 244077271
+            },
+            {
+              "scheduled_index": 533,
+              "begin_relative_ns": 5330138190,
+              "duration_ns": 235828863
+            },
+            {
+              "scheduled_index": 230,
+              "begin_relative_ns": 2300725040,
+              "duration_ns": 231666923
+            },
+            {
+              "scheduled_index": 31,
+              "begin_relative_ns": 310172926,
+              "duration_ns": 230596087
+            },
+            {
+              "scheduled_index": 131,
+              "begin_relative_ns": 1310429664,
+              "duration_ns": 227555231
+            },
+            {
+              "scheduled_index": 436,
+              "begin_relative_ns": 4360680058,
+              "duration_ns": 214825158
+            },
+            {
+              "scheduled_index": 328,
+              "begin_relative_ns": 3287810677,
+              "duration_ns": 53656573
+            },
+            {
+              "scheduled_index": 327,
+              "begin_relative_ns": 3270703236,
+              "duration_ns": 17110775
+            }
+          ]
+        }
+      ],
+      "guest_cpu_some_stall_usec": 103168,
+      "guest_disk_reads": 9,
+      "guest_disk_writes": 8250,
+      "guest_disk_write_bytes": 74756096,
+      "guest_disk_flushes": 4134,
+      "guest_disk_io_busy_ms": 811,
+      "guest_disk_weighted_queue_ms": 1315
+    },
+    {
+      "cell": "serial-control",
+      "lanes": [
+        {
+          "lane": 1,
+          "planned": 800,
+          "success": 800,
+          "skipped": 0,
+          "errors": [],
+          "p50_ns": 1394673,
+          "p99_ns": 3832630,
+          "max_ns": 13883602,
+          "success_per_second": 100.0,
+          "longest_samples": [
+            {
+              "scheduled_index": 0,
+              "begin_relative_ns": 312936,
+              "duration_ns": 13883602
+            },
+            {
+              "scheduled_index": 277,
+              "begin_relative_ns": 2770758220,
+              "duration_ns": 12848935
+            },
+            {
+              "scheduled_index": 278,
+              "begin_relative_ns": 2783637865,
+              "duration_ns": 8629460
+            },
+            {
+              "scheduled_index": 350,
+              "begin_relative_ns": 3500092693,
+              "duration_ns": 5459185
+            },
+            {
+              "scheduled_index": 279,
+              "begin_relative_ns": 2792259824,
+              "duration_ns": 5442268
+            },
+            {
+              "scheduled_index": 526,
+              "begin_relative_ns": 5260176153,
+              "duration_ns": 4706700
+            },
+            {
+              "scheduled_index": 468,
+              "begin_relative_ns": 4680467974,
+              "duration_ns": 4153223
+            },
+            {
+              "scheduled_index": 284,
+              "begin_relative_ns": 2841302528,
+              "duration_ns": 3961093
+            }
+          ]
+        },
+        {
+          "lane": 2,
+          "planned": 800,
+          "success": 800,
+          "skipped": 0,
+          "errors": [],
+          "p50_ns": 1429423,
+          "p99_ns": 3971257,
+          "max_ns": 12601142,
+          "success_per_second": 100.0,
+          "longest_samples": [
+            {
+              "scheduled_index": 0,
+              "begin_relative_ns": 151014,
+              "duration_ns": 12601142
+            },
+            {
+              "scheduled_index": 278,
+              "begin_relative_ns": 2781037402,
+              "duration_ns": 8398076
+            },
+            {
+              "scheduled_index": 350,
+              "begin_relative_ns": 3500107694,
+              "duration_ns": 6385883
+            },
+            {
+              "scheduled_index": 277,
+              "begin_relative_ns": 2770706760,
+              "duration_ns": 6370633
+            },
+            {
+              "scheduled_index": 284,
+              "begin_relative_ns": 2841527119,
+              "duration_ns": 6024663
+            },
+            {
+              "scheduled_index": 468,
+              "begin_relative_ns": 4680511726,
+              "duration_ns": 5111380
+            },
+            {
+              "scheduled_index": 279,
+              "begin_relative_ns": 2790289257,
+              "duration_ns": 4403400
+            },
+            {
+              "scheduled_index": 442,
+              "begin_relative_ns": 4421144699,
+              "duration_ns": 4386023
+            }
+          ]
+        }
+      ],
+      "guest_cpu_some_stall_usec": 91977,
+      "guest_disk_reads": 16,
+      "guest_disk_writes": 9799,
+      "guest_disk_write_bytes": 86310912,
+      "guest_disk_flushes": 4846,
+      "guest_disk_io_busy_ms": 735,
+      "guest_disk_weighted_queue_ms": 1586
+    },
+    {
+      "cell": "serial-control-2",
+      "lanes": [
+        {
+          "lane": 1,
+          "planned": 800,
+          "success": 800,
+          "skipped": 0,
+          "errors": [],
+          "p50_ns": 1411463,
+          "p99_ns": 3223355,
+          "max_ns": 4978659,
+          "success_per_second": 100.0,
+          "longest_samples": [
+            {
+              "scheduled_index": 611,
+              "begin_relative_ns": 6110855947,
+              "duration_ns": 4978659
+            },
+            {
+              "scheduled_index": 619,
+              "begin_relative_ns": 6190087062,
+              "duration_ns": 4307096
+            },
+            {
+              "scheduled_index": 734,
+              "begin_relative_ns": 7340086866,
+              "duration_ns": 4217134
+            },
+            {
+              "scheduled_index": 597,
+              "begin_relative_ns": 5970106156,
+              "duration_ns": 4155341
+            },
+            {
+              "scheduled_index": 25,
+              "begin_relative_ns": 250106121,
+              "duration_ns": 3783249
+            },
+            {
+              "scheduled_index": 580,
+              "begin_relative_ns": 5800321812,
+              "duration_ns": 3426944
+            },
+            {
+              "scheduled_index": 154,
+              "begin_relative_ns": 1541292569,
+              "duration_ns": 3339942
+            },
+            {
+              "scheduled_index": 652,
+              "begin_relative_ns": 6520104109,
+              "duration_ns": 3300522
+            }
+          ]
+        },
+        {
+          "lane": 2,
+          "planned": 800,
+          "success": 800,
+          "skipped": 0,
+          "errors": [],
+          "p50_ns": 1501757,
+          "p99_ns": 3235773,
+          "max_ns": 5759059,
+          "success_per_second": 100.0,
+          "longest_samples": [
+            {
+              "scheduled_index": 611,
+              "begin_relative_ns": 6111244376,
+              "duration_ns": 5759059
+            },
+            {
+              "scheduled_index": 755,
+              "begin_relative_ns": 7550987993,
+              "duration_ns": 4134465
+            },
+            {
+              "scheduled_index": 37,
+              "begin_relative_ns": 370545158,
+              "duration_ns": 3792958
+            },
+            {
+              "scheduled_index": 277,
+              "begin_relative_ns": 2770261385,
+              "duration_ns": 3715079
+            },
+            {
+              "scheduled_index": 363,
+              "begin_relative_ns": 3630157242,
+              "duration_ns": 3677328
+            },
+            {
+              "scheduled_index": 157,
+              "begin_relative_ns": 1570267974,
+              "duration_ns": 3337942
+            },
+            {
+              "scheduled_index": 32,
+              "begin_relative_ns": 320449055,
+              "duration_ns": 3319484
+            },
+            {
+              "scheduled_index": 730,
+              "begin_relative_ns": 7300302725,
+              "duration_ns": 3278813
+            }
+          ]
+        }
+      ],
+      "guest_cpu_some_stall_usec": 102760,
+      "guest_disk_reads": 8,
+      "guest_disk_writes": 9708,
+      "guest_disk_write_bytes": 85676032,
+      "guest_disk_flushes": 4845,
+      "guest_disk_io_busy_ms": 691,
+      "guest_disk_weighted_queue_ms": 1552
+    },
+    {
+      "cell": "serial-stopped-2",
+      "lanes": [
+        {
+          "lane": 1,
+          "planned": 800,
+          "success": 681,
+          "skipped": 119,
+          "errors": [],
+          "p50_ns": 1316791,
+          "p99_ns": 14071101,
+          "max_ns": 232552760,
+          "success_per_second": 85.125,
+          "longest_samples": [
+            {
+              "scheduled_index": 420,
+              "begin_relative_ns": 4200097503,
+              "duration_ns": 232552760
+            },
+            {
+              "scheduled_index": 518,
+              "begin_relative_ns": 5180100930,
+              "duration_ns": 228951035
+            },
+            {
+              "scheduled_index": 323,
+              "begin_relative_ns": 3230175092,
+              "duration_ns": 227174791
+            },
+            {
+              "scheduled_index": 226,
+              "begin_relative_ns": 2260165637,
+              "duration_ns": 222133540
+            },
+            {
+              "scheduled_index": 130,
+              "begin_relative_ns": 1300166408,
+              "duration_ns": 219601991
+            },
+            {
+              "scheduled_index": 34,
+              "begin_relative_ns": 340181388,
+              "duration_ns": 217843965
+            },
+            {
+              "scheduled_index": 495,
+              "begin_relative_ns": 4950554205,
+              "duration_ns": 14071101
+            },
+            {
+              "scheduled_index": 92,
+              "begin_relative_ns": 921110297,
+              "duration_ns": 12051295
+            }
+          ]
+        },
+        {
+          "lane": 2,
+          "planned": 800,
+          "success": 683,
+          "skipped": 117,
+          "errors": [],
+          "p50_ns": 1316541,
+          "p99_ns": 13401205,
+          "max_ns": 233876301,
+          "success_per_second": 85.375,
+          "longest_samples": [
+            {
+              "scheduled_index": 420,
+              "begin_relative_ns": 4200163838,
+              "duration_ns": 233876301
+            },
+            {
+              "scheduled_index": 518,
+              "begin_relative_ns": 5180127098,
+              "duration_ns": 229550845
+            },
+            {
+              "scheduled_index": 34,
+              "begin_relative_ns": 340267516,
+              "duration_ns": 219079921
+            },
+            {
+              "scheduled_index": 324,
+              "begin_relative_ns": 3240107484,
+              "duration_ns": 218014591
+            },
+            {
+              "scheduled_index": 227,
+              "begin_relative_ns": 2270095987,
+              "duration_ns": 212866876
+            },
+            {
+              "scheduled_index": 131,
+              "begin_relative_ns": 1310117469,
+              "duration_ns": 210371745
+            },
+            {
+              "scheduled_index": 496,
+              "begin_relative_ns": 4960662100,
+              "duration_ns": 13401205
+            },
+            {
+              "scheduled_index": 629,
+              "begin_relative_ns": 6290174420,
+              "duration_ns": 8286712
+            }
+          ]
+        }
+      ],
+      "guest_cpu_some_stall_usec": 92480,
+      "guest_disk_reads": 11,
+      "guest_disk_writes": 8375,
+      "guest_disk_write_bytes": 74760192,
+      "guest_disk_flushes": 4190,
+      "guest_disk_io_busy_ms": 811,
+      "guest_disk_weighted_queue_ms": 1314
+    },
+    {
+      "cell": "parallel-stopped-2",
+      "lanes": [
+        {
+          "lane": 1,
+          "planned": 800,
+          "success": 681,
+          "skipped": 119,
+          "errors": [],
+          "p50_ns": 1058529,
+          "p99_ns": 4354162,
+          "max_ns": 227458069,
+          "success_per_second": 85.125,
+          "longest_samples": [
+            {
+              "scheduled_index": 229,
+              "begin_relative_ns": 2290099399,
+              "duration_ns": 227458069
+            },
+            {
+              "scheduled_index": 520,
+              "begin_relative_ns": 5200142904,
+              "duration_ns": 225517278
+            },
+            {
+              "scheduled_index": 131,
+              "begin_relative_ns": 1310304055,
+              "duration_ns": 222939468
+            },
+            {
+              "scheduled_index": 33,
+              "begin_relative_ns": 330225977,
+              "duration_ns": 222833573
+            },
+            {
+              "scheduled_index": 424,
+              "begin_relative_ns": 4240282735,
+              "duration_ns": 219894731
+            },
+            {
+              "scheduled_index": 326,
+              "begin_relative_ns": 3260115499,
+              "duration_ns": 219662998
+            },
+            {
+              "scheduled_index": 0,
+              "begin_relative_ns": 298988,
+              "duration_ns": 4354162
+            },
+            {
+              "scheduled_index": 744,
+              "begin_relative_ns": 7440285158,
+              "duration_ns": 4343742
+            }
+          ]
+        },
+        {
+          "lane": 2,
+          "planned": 800,
+          "success": 800,
+          "skipped": 0,
+          "errors": [],
+          "p50_ns": 1029737,
+          "p99_ns": 3143044,
+          "max_ns": 4744836,
+          "success_per_second": 100.0,
+          "longest_samples": [
+            {
+              "scheduled_index": 744,
+              "begin_relative_ns": 7440246115,
+              "duration_ns": 4744836
+            },
+            {
+              "scheduled_index": 0,
+              "begin_relative_ns": 251695,
+              "duration_ns": 4515083
+            },
+            {
+              "scheduled_index": 10,
+              "begin_relative_ns": 101284277,
+              "duration_ns": 4333078
+            },
+            {
+              "scheduled_index": 119,
+              "begin_relative_ns": 1191601581,
+              "duration_ns": 4222324
+            },
+            {
+              "scheduled_index": 285,
+              "begin_relative_ns": 2850692778,
+              "duration_ns": 3519512
+            },
+            {
+              "scheduled_index": 743,
+              "begin_relative_ns": 7431288499,
+              "duration_ns": 3356757
+            },
+            {
+              "scheduled_index": 262,
+              "begin_relative_ns": 2620801292,
+              "duration_ns": 3267214
+            },
+            {
+              "scheduled_index": 746,
+              "begin_relative_ns": 7460593245,
+              "duration_ns": 3188544
+            }
+          ]
+        }
+      ],
+      "guest_cpu_some_stall_usec": 92086,
+      "guest_disk_reads": 43,
+      "guest_disk_writes": 8219,
+      "guest_disk_write_bytes": 72654848,
+      "guest_disk_flushes": 3522,
+      "guest_disk_io_busy_ms": 475,
+      "guest_disk_weighted_queue_ms": 1256
+    },
+    {
+      "cell": "parallel-control-2",
+      "lanes": [
+        {
+          "lane": 1,
+          "planned": 800,
+          "success": 800,
+          "skipped": 0,
+          "errors": [],
+          "p50_ns": 1130654,
+          "p99_ns": 2789281,
+          "max_ns": 4839668,
+          "success_per_second": 100.0,
+          "longest_samples": [
+            {
+              "scheduled_index": 491,
+              "begin_relative_ns": 4910946154,
+              "duration_ns": 4839668
+            },
+            {
+              "scheduled_index": 736,
+              "begin_relative_ns": 7360412189,
+              "duration_ns": 3725888
+            },
+            {
+              "scheduled_index": 490,
+              "begin_relative_ns": 4900566091,
+              "duration_ns": 3470924
+            },
+            {
+              "scheduled_index": 492,
+              "begin_relative_ns": 4920676200,
+              "duration_ns": 3257001
+            },
+            {
+              "scheduled_index": 145,
+              "begin_relative_ns": 1450403804,
+              "duration_ns": 3248962
+            },
+            {
+              "scheduled_index": 250,
+              "begin_relative_ns": 2501403768,
+              "duration_ns": 3189959
+            },
+            {
+              "scheduled_index": 496,
+              "begin_relative_ns": 4960471697,
+              "duration_ns": 3162749
+            },
+            {
+              "scheduled_index": 495,
+              "begin_relative_ns": 4950471436,
+              "duration_ns": 3140832
+            }
+          ]
+        },
+        {
+          "lane": 2,
+          "planned": 800,
+          "success": 800,
+          "skipped": 0,
+          "errors": [],
+          "p50_ns": 1139863,
+          "p99_ns": 3075455,
+          "max_ns": 7633618,
+          "success_per_second": 100.0,
+          "longest_samples": [
+            {
+              "scheduled_index": 254,
+              "begin_relative_ns": 2540106582,
+              "duration_ns": 7633618
+            },
+            {
+              "scheduled_index": 491,
+              "begin_relative_ns": 4910813609,
+              "duration_ns": 4966547
+            },
+            {
+              "scheduled_index": 736,
+              "begin_relative_ns": 7360341521,
+              "duration_ns": 3878851
+            },
+            {
+              "scheduled_index": 492,
+              "begin_relative_ns": 4920642324,
+              "duration_ns": 3870934
+            },
+            {
+              "scheduled_index": 495,
+              "begin_relative_ns": 4950370391,
+              "duration_ns": 3690346
+            },
+            {
+              "scheduled_index": 490,
+              "begin_relative_ns": 4900480547,
+              "duration_ns": 3401672
+            },
+            {
+              "scheduled_index": 145,
+              "begin_relative_ns": 1450271634,
+              "duration_ns": 3383381
+            },
+            {
+              "scheduled_index": 250,
+              "begin_relative_ns": 2501461187,
+              "duration_ns": 3083248
+            }
+          ]
+        }
+      ],
+      "guest_cpu_some_stall_usec": 101233,
+      "guest_disk_reads": 39,
+      "guest_disk_writes": 8538,
+      "guest_disk_write_bytes": 73261056,
+      "guest_disk_flushes": 3503,
+      "guest_disk_io_busy_ms": 575,
+      "guest_disk_weighted_queue_ms": 1296
+    }
+  ],
+  "ublk_followup_cells": [
+    {
+      "cell": "ublk-control",
+      "lanes": [
+        {
+          "lane": 1,
+          "planned": 800,
+          "success": 791,
+          "skipped": 9,
+          "errors": [],
+          "p50_ns": 1409697,
+          "p99_ns": 16987113,
+          "max_ns": 34294232,
+          "success_per_second": 98.875,
+          "longest_samples": [
+            {
+              "scheduled_index": 717,
+              "begin_relative_ns": 7180093794,
+              "duration_ns": 34294232
+            },
+            {
+              "scheduled_index": 650,
+              "begin_relative_ns": 6503469517,
+              "duration_ns": 29478504
+            },
+            {
+              "scheduled_index": 645,
+              "begin_relative_ns": 6452164547,
+              "duration_ns": 26014138
+            },
+            {
+              "scheduled_index": 658,
+              "begin_relative_ns": 6580508453,
+              "duration_ns": 25768966
+            },
+            {
+              "scheduled_index": 659,
+              "begin_relative_ns": 6606275337,
+              "duration_ns": 23103118
+            },
+            {
+              "scheduled_index": 663,
+              "begin_relative_ns": 6644170437,
+              "duration_ns": 21771715
+            },
+            {
+              "scheduled_index": 720,
+              "begin_relative_ns": 7214394651,
+              "duration_ns": 18906445
+            },
+            {
+              "scheduled_index": 733,
+              "begin_relative_ns": 7330971515,
+              "duration_ns": 16987113
+            }
+          ]
+        },
+        {
+          "lane": 2,
+          "planned": 800,
+          "success": 790,
+          "skipped": 10,
+          "errors": [],
+          "p50_ns": 1396738,
+          "p99_ns": 13150197,
+          "max_ns": 42295569,
+          "success_per_second": 98.75,
+          "longest_samples": [
+            {
+              "scheduled_index": 658,
+              "begin_relative_ns": 6580542162,
+              "duration_ns": 42295569
+            },
+            {
+              "scheduled_index": 718,
+              "begin_relative_ns": 7191784044,
+              "duration_ns": 39840809
+            },
+            {
+              "scheduled_index": 645,
+              "begin_relative_ns": 6452246840,
+              "duration_ns": 27475920
+            },
+            {
+              "scheduled_index": 663,
+              "begin_relative_ns": 6638468774,
+              "duration_ns": 24446480
+            },
+            {
+              "scheduled_index": 650,
+              "begin_relative_ns": 6500999381,
+              "duration_ns": 19336622
+            },
+            {
+              "scheduled_index": 651,
+              "begin_relative_ns": 6520360211,
+              "duration_ns": 18989947
+            },
+            {
+              "scheduled_index": 733,
+              "begin_relative_ns": 7330630841,
+              "duration_ns": 15821130
+            },
+            {
+              "scheduled_index": 724,
+              "begin_relative_ns": 7241088638,
+              "duration_ns": 13150197
+            }
+          ]
+        }
+      ],
+      "guest_cpu_some_stall_usec": 163120,
+      "guest_disk_reads": 7,
+      "guest_disk_writes": 9650,
+      "guest_disk_write_bytes": 86007808,
+      "guest_disk_flushes": 4818,
+      "guest_disk_io_busy_ms": 930,
+      "guest_disk_weighted_queue_ms": 1642
+    },
+    {
+      "cell": "ublk-stopped",
+      "lanes": [
+        {
+          "lane": 1,
+          "planned": 800,
+          "success": 681,
+          "skipped": 119,
+          "errors": [],
+          "p50_ns": 1316819,
+          "p99_ns": 8326881,
+          "max_ns": 249939778,
+          "success_per_second": 85.125,
+          "longest_samples": [
+            {
+              "scheduled_index": 32,
+              "begin_relative_ns": 320111010,
+              "duration_ns": 249939778
+            },
+            {
+              "scheduled_index": 516,
+              "begin_relative_ns": 5160135939,
+              "duration_ns": 220655147
+            },
+            {
+              "scheduled_index": 324,
+              "begin_relative_ns": 3240138719,
+              "duration_ns": 217168178
+            },
+            {
+              "scheduled_index": 132,
+              "begin_relative_ns": 1320167918,
+              "duration_ns": 217101072
+            },
+            {
+              "scheduled_index": 420,
+              "begin_relative_ns": 4200192501,
+              "duration_ns": 215770764
+            },
+            {
+              "scheduled_index": 228,
+              "begin_relative_ns": 2280148970,
+              "duration_ns": 215101728
+            },
+            {
+              "scheduled_index": 631,
+              "begin_relative_ns": 6312280623,
+              "duration_ns": 8326881
+            },
+            {
+              "scheduled_index": 360,
+              "begin_relative_ns": 3600797944,
+              "duration_ns": 5881665
+            }
+          ]
+        },
+        {
+          "lane": 2,
+          "planned": 800,
+          "success": 683,
+          "skipped": 117,
+          "errors": [],
+          "p50_ns": 1286360,
+          "p99_ns": 10682013,
+          "max_ns": 251499019,
+          "success_per_second": 85.375,
+          "longest_samples": [
+            {
+              "scheduled_index": 32,
+              "begin_relative_ns": 320147635,
+              "duration_ns": 251499019
+            },
+            {
+              "scheduled_index": 324,
+              "begin_relative_ns": 3240162011,
+              "duration_ns": 218293493
+            },
+            {
+              "scheduled_index": 132,
+              "begin_relative_ns": 1320215461,
+              "duration_ns": 218020925
+            },
+            {
+              "scheduled_index": 228,
+              "begin_relative_ns": 2280169804,
+              "duration_ns": 216141416
+            },
+            {
+              "scheduled_index": 517,
+              "begin_relative_ns": 5170082355,
+              "duration_ns": 211474747
+            },
+            {
+              "scheduled_index": 421,
+              "begin_relative_ns": 4211194107,
+              "duration_ns": 205598217
+            },
+            {
+              "scheduled_index": 631,
+              "begin_relative_ns": 6313010597,
+              "duration_ns": 10682013
+            },
+            {
+              "scheduled_index": 629,
+              "begin_relative_ns": 6290335292,
+              "duration_ns": 5326736
+            }
+          ]
+        }
+      ],
+      "guest_cpu_some_stall_usec": 108397,
+      "guest_disk_reads": 2,
+      "guest_disk_writes": 8395,
+      "guest_disk_write_bytes": 74829824,
+      "guest_disk_flushes": 4183,
+      "guest_disk_io_busy_ms": 646,
+      "guest_disk_weighted_queue_ms": 1114
+    }
+  ],
+  "ublk_followup_scope": "Same 64 MiB PVC, Pool images, offered schedule and owner process limits, after the crash-recovery test. The ublk worker uses its existing policy. This follow-up has one control and one delayed cell, without counterbalancing.",
+  "crash_recovery": {
+    "method": "Repeated both-lane covering 128 KiB O_DIRECT overwrites at 44 MiB, checked readback and fsync. The explicit kernel hold operation waits for both owner FLUSH responses before resume. SIGKILL both owner processes, reopen the same Pools, unstage the first worker, reattach the same PVC on the second worker and compare every byte.",
+    "explicit_owner_flush_passed": true,
+    "offset_bytes": 46137344,
+    "length_bytes": 131072,
+    "approved_sha256": "59eec34f8f9ea7e557405352ed096fa110898660b176bc4a0d7d906d08e676a6",
+    "recovered_sha256": "59eec34f8f9ea7e557405352ed096fa110898660b176bc4a0d7d906d08e676a6"
+  },
+  "fallback": {
+    "method": "Unload gamja_block and restart CSI Node pods with untouched default Helm configuration and ublk_drv available. Provision and map a new 64 MiB Block PVC. Confirm ublk device identity via sysfs, seed with direct writes and verify in a separate pod exec.",
+    "device": "ublkb0",
+    "verified_marker": {
+      "offset": 54587392,
+      "length": 8192,
+      "sha256": "84548d3546ccaa802d276d1d023d04166936cffc00ab2b765e337331b34ed745"
+    }
+  },
+  "limits": "Fixed offered rate, no inference about saturation or separated physical SSDs. Guest disk and PSI counters span the entire guest and the cell invocation. Owner and host RSS were not compared. The run verifies independent small request execution and approved data after owner-process crashes. Online pre-copy, shard-local cutover or crash at its publication boundary were not exercised. A 128 KiB request still borrows both halves.",
+  "prior_volume_wide_relocation": "dev/verification/2026-11-22-mounted-csi-relocation-and-lane-stall.json",
+  "cleanup": "Deleted the three workload PVCs, the Helm release and its dedicated namespace, both labeled owner containers and their volumes, the kind cluster, and the dedicated Colima profile and datadisk. All temporary keys, maps, kubeconfig and trial logs were scoped to the removed .runtime/kernel-lanes fixture."
+}
