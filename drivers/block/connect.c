@@ -34,7 +34,19 @@ static size_t load(const char *path, void *target, size_t limit)
 	return count;
 }
 
-static int connect_lane(SSL_CTX *context, const struct gm_block_route *route)
+static int split_socket_buffer(int fd, int option, int banks)
+{
+	int bytes;
+	socklen_t size = sizeof(bytes);
+
+	if (getsockopt(fd, SOL_SOCKET, option, &bytes, &size))
+		return -1;
+	/* Linux reports the doubled buffer and doubles the requested size. */
+	bytes /= 2 * banks;
+	return setsockopt(fd, SOL_SOCKET, option, &bytes, sizeof(bytes));
+}
+
+static int connect_lane(SSL_CTX *context, const struct gm_block_route *route, int banks)
 {
 	const int family = route->family == 4 ? AF_INET : AF_INET6;
 	struct sockaddr_in address4 = { .sin_family = AF_INET, .sin_port = htons(route->port) };
@@ -52,6 +64,11 @@ static int connect_lane(SSL_CTX *context, const struct gm_block_route *route)
 	/* Do not hold a WRITE's remaining TLS bytes behind the peer's delayed ACK. */
 	if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay))) {
 		perror("set Block owner TCP_NODELAY");
+		goto fail;
+	}
+	if (banks > 1 && (split_socket_buffer(fd, SO_SNDBUF, banks) ||
+			  split_socket_buffer(fd, SO_RCVBUF, banks))) {
+		perror("split Block owner TCP buffers");
 		goto fail;
 	}
 	memcpy(&address4.sin_addr, route->address, 4);
@@ -102,9 +119,9 @@ int main(int argc, char **argv)
 	gm_u8 image[GM_BLOCK_MAP_IMAGE_MAX];
 	char token[1026];
 	struct gm_block_map map;
-	int fds[GM_BLOCK_MAP_MAX_ROUTES];
-	int result = 1, control, index;
-	unsigned int count = 0;
+	int fds[GM_BLOCK_MAP_MAX_ROUTES * GAMJA_BLOCK_MAX_SOCKET_BANKS];
+	int result = 1, control, index, banks;
+	unsigned int count = 0, routes;
 	SSL_CTX *tls = NULL;
 
 	bool rebind_lane = !strcmp(action, "rebind-lane");
@@ -184,6 +201,18 @@ int main(int argc, char **argv)
 		}
 	}
 
+	banks = ioctl(control, GAMJA_BLOCK_SOCKET_BANKS, 0);
+	if (banks < 0 && errno == ENOTTY)
+		banks = 1;
+	if (banks < 0) {
+		perror("query Gamja socket banks");
+		goto done;
+	}
+	if (banks < 1 || banks > GAMJA_BLOCK_MAX_SOCKET_BANKS) {
+		fprintf(stderr, "unsupported Gamja socket bank count\n");
+		goto done;
+	}
+
 	attach.token_bytes = load(argv[map_arg + 1], token, sizeof(token));
 	while (attach.token_bytes &&
 	       (token[attach.token_bytes - 1] == '\n' || token[attach.token_bytes - 1] == '\r'))
@@ -204,8 +233,10 @@ int main(int argc, char **argv)
 		ERR_print_errors_fp(stderr);
 		goto done;
 	}
-	while (count < (rebind_lane ? 1 : map.nr_routes)) {
-		fds[count] = connect_lane(tls, &map.route[rebind_lane ? lane : count]);
+	routes = rebind_lane ? 1 : map.nr_routes;
+	while (count < routes * (unsigned int)banks) {
+		fds[count] = connect_lane(tls, &map.route[rebind_lane ? lane : count % routes],
+					  banks);
 		if (fds[count] < 0) {
 			if (fds[count] == -2)
 				result = 4;

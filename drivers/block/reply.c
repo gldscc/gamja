@@ -234,6 +234,7 @@ static int gm_error_payload(struct gm_reply *reply, u32 length)
 	error = gm_body_end(reply);
 	if (error)
 		return error;
+	reply->error_tag = header[0];
 	return header[0] == 9 ? -EACCES : -EREMOTEIO;
 }
 
@@ -270,6 +271,7 @@ int gm_reply_receive(struct gm_reply *reply, enum gm_block_op op, void *payload,
 	u8 prefix[11];
 	int status, error;
 
+	reply->error_tag = 0;
 	error = gm_headers(reply, &status);
 	if (error)
 		return error;
