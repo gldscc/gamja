@@ -586,6 +586,93 @@ fn full_window_fallback_stages_the_suffix_before_the_next_approval() -> Result<(
 }
 
 #[test]
+fn ready_cow_pair_survives_sigkill_and_rejects_the_retired_writer() -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("block");
+    let status = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "block::tests::ready_cow_pair_crash_child",
+            "--ignored",
+        ])
+        .env("GAMJA_READY_COW_PAIR_FIXTURE", &path)
+        .status()?;
+    assert_eq!(status.signal(), Some(9));
+
+    let shard = ShardId(3);
+    let pool = Pool::open(&[path], Limits::default())?;
+    let owner = NativeBlockShard::new(pool.raw_store(), shard).with_coalesced_writes();
+    owner.detach(VOLUME, EPOCH, OLD)?;
+    owner.attach(VOLUME, EPOCH, NEW)?;
+    assert!(matches!(
+        owner.flush(access(shard, OLD)),
+        Err(Error::Unauthorized)
+    ));
+    let generation = owner.store.generation()?;
+    let stale = [0, SECTOR_BYTES as u64].map(|offset| ReadySectorWrite {
+        access: access(shard, OLD),
+        offset,
+        bytes: &[11; SECTOR_BYTES],
+    });
+    assert!(matches!(
+        owner.try_write_ready_pair(stale, &mut || panic!("retired writer was acknowledged")),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(owner.store.generation()?, generation);
+    let mut actual = [[0; SECTOR_BYTES]; 2];
+    owner.read(access(shard, NEW), 0, actual.as_flattened_mut())?;
+    assert_eq!(actual, [[7; SECTOR_BYTES], [9; SECTOR_BYTES]]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "child process for a crash immediately after shared COW approval"]
+fn ready_cow_pair_crash_child() -> Result<()> {
+    let path = std::env::var_os("GAMJA_READY_COW_PAIR_FIXTURE").expect("temporary fixture path");
+    let pool = Pool::create_image(path, 64 << 20, Limits::default())?;
+    let shard = ShardId(3);
+    let owner = NativeBlockShard::new(pool.raw_store(), shard).with_coalesced_writes();
+    owner.create_volume(VOLUME, EPOCH, 2 * SECTOR_BYTES as u64)?;
+    owner.attach(VOLUME, EPOCH, OLD)?;
+    let write = |offset, bytes| ReadySectorWrite {
+        access: access(shard, OLD),
+        offset,
+        bytes,
+    };
+    let generation = owner.store.generation()?;
+    let mut early = || panic!("COW must not acknowledge only one write");
+    assert!(matches!(
+        owner.try_write_ready_pair(
+            [
+                write(0, &[7; SECTOR_BYTES]),
+                write(2 * SECTOR_BYTES as u64, &[9; SECTOR_BYTES])
+            ],
+            &mut early
+        )?,
+        PairApproval::Declined
+    ));
+    assert_eq!(owner.store.generation()?, generation);
+    assert!(matches!(
+        owner.try_write_ready_pair(
+            [
+                write(0, &[7; SECTOR_BYTES]),
+                write(SECTOR_BYTES as u64, &[9; SECTOR_BYTES])
+            ],
+            &mut early
+        )?,
+        PairApproval::BothApproved
+    ));
+    assert_eq!(owner.store.generation()?, generation + 1);
+    std::process::Command::new("kill")
+        .args(["-KILL", &std::process::id().to_string()])
+        .status()?;
+    panic!("crash fixture survived SIGKILL");
+}
+
+#[test]
 fn buffered_writes_share_a_commit_and_revalidate_the_durable_fence() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("block.img");

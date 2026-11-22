@@ -4,8 +4,8 @@ use super::{
     write_sector,
 };
 use bytes::Bytes;
-use contracts::block::{BlockOwner, shared_approval_error};
-use model::{Error, Result};
+use contracts::block::{BlockOwner, ReadySectorWrite, shared_approval_error};
+use model::{Error, Result, io::PairApproval};
 use std::{
     sync::{Condvar, Mutex, MutexGuard, mpsc},
     time::Duration,
@@ -84,6 +84,10 @@ impl Lane {
         self.slot.lock().unwrap_or_else(|err| err.into_inner())
     }
 
+    pub(super) fn accepts_ready_cow(&self) -> bool {
+        !self.cross_volume
+    }
+
     pub(super) fn write(
         &self,
         owner: &NativeBlockShard,
@@ -149,16 +153,28 @@ impl Lane {
             let first = checked
                 .and_then(|capacity| checked_end(capacity, offset, SECTOR_BYTES).map(|_| ()));
             if first.is_ok() {
-                owner.record_access(access, offset, SECTOR_BYTES);
-                write_sector(&mut tx, &scope.sector(offset / SECTOR_BYTES as u64), &body)?;
+                stage_sector(
+                    owner,
+                    &mut tx,
+                    &scope,
+                    ReadySectorWrite {
+                        access,
+                        offset,
+                        bytes: &body,
+                    },
+                )?;
             }
             drop(body);
             if let (Some(peer), Some(Ok(peer_scope))) = (follower.as_ref(), second.as_ref()) {
-                owner.record_access(peer.access, peer.offset, SECTOR_BYTES);
-                write_sector(
+                stage_sector(
+                    owner,
                     &mut tx,
-                    &peer_scope.sector(peer.offset / SECTOR_BYTES as u64),
-                    &peer.body,
+                    peer_scope,
+                    ReadySectorWrite {
+                        access: peer.access,
+                        offset: peer.offset,
+                        bytes: &peer.body,
+                    },
                 )?;
             }
             tx.commit()?;
@@ -175,15 +191,8 @@ impl Lane {
                 {
                     drop(body);
                     let second = second.expect("follower was checked").map(|_| ());
-                    if first.is_ok()
-                        && second.is_ok()
-                        && model::io::trace::joint_cow_probe_enabled()
-                    {
-                        let request = model::io::trace::current().map_or(0, |trace| trace.id());
-                        eprintln!(
-                            "block_cow_pair request={request} cross_volume={}",
-                            u8::from(access.volume != peer.volume)
-                        );
+                    if first.is_ok() && second.is_ok() {
+                        trace_pair(access.volume != peer.volume);
                     }
                     let _ = done.send(second);
                 }
@@ -206,6 +215,58 @@ impl Lane {
             slot.is_some(),
             slot.as_ref().is_some_and(|slot| slot.follower.is_some()),
         )
+    }
+}
+
+pub(super) fn write_ready_cow_pair(
+    owner: &NativeBlockShard,
+    pair: [ReadySectorWrite<'_>; 2],
+) -> Result<PairApproval> {
+    let [first, second] = pair;
+    if first.access != second.access
+        || first.offset == second.offset
+        || pair.iter().any(|write| write.bytes.len() != SECTOR_BYTES)
+    {
+        return Ok(PairApproval::Declined);
+    }
+    let scope = owner.access_scope(first.access)?;
+    let mut tx = owner.store.begin_write_wait(WRITE_WAIT)?;
+    let capacity = checked_capacity(owner, &mut tx, &scope, first.access)?;
+    if pair
+        .iter()
+        .any(|write| checked_end(capacity, write.offset, SECTOR_BYTES).is_err())
+    {
+        return Ok(PairApproval::Declined);
+    }
+    for write in pair {
+        stage_sector(owner, &mut tx, &scope, write)?;
+    }
+    tx.commit()?;
+    trace_pair(false);
+    Ok(PairApproval::BothApproved)
+}
+
+fn stage_sector(
+    owner: &NativeBlockShard,
+    tx: &mut Transaction<'_>,
+    scope: &Scope,
+    write: ReadySectorWrite<'_>,
+) -> Result<()> {
+    owner.record_access(write.access, write.offset, SECTOR_BYTES);
+    write_sector(
+        tx,
+        &scope.sector(write.offset / SECTOR_BYTES as u64),
+        write.bytes,
+    )
+}
+
+fn trace_pair(cross_volume: bool) {
+    if model::io::trace::joint_cow_probe_enabled() {
+        let request = model::io::trace::current().map_or(0, |trace| trace.id());
+        eprintln!(
+            "block_cow_pair request={request} cross_volume={}",
+            u8::from(cross_volume)
+        );
     }
 }
 
