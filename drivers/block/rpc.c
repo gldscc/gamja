@@ -4,12 +4,14 @@
 #include <linux/in6.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/string.h>
 #include <linux/xarray.h>
 #include <net/tcp.h>
 #include <net/tls.h>
 
 #include "rpc.h"
+#include "trace.h"
 
 #define GM_ACCESS_BYTES 63
 #define GM_RANGE_BYTES 75
@@ -119,10 +121,15 @@ int gm_rpc_call(struct gm_rpc *rpc, struct gm_connection *connection,
 	bool write = op == GM_BLOCK_WRITE || op == GM_BLOCK_WRITE_FUA;
 	u32 framing = op == GM_BLOCK_LIMIT ? 11 :
 		      op == GM_BLOCK_FLUSH ? GM_ACCESS_BYTES : GM_RANGE_BYTES;
+	bool traced = rpc->trace_cookie && trace_gamja_block_owner_rpc_enabled();
+	u64 started = traced ? ktime_get_ns() : 0;
+	u64 owner_request = 0;
 	int header, error;
 
-	if (connection->unusable)
-		return -ENOTCONN;
+	if (connection->unusable) {
+		error = -ENOTCONN;
+		goto traced_result;
+	}
 	request[10] = op;
 	memcpy(request + 11, map->volume, 16);
 	put_unaligned_le32(route->shard, request + 27);
@@ -135,8 +142,10 @@ int gm_rpc_call(struct gm_rpc *rpc, struct gm_connection *connection,
 		"POST /v1/block%s HTTP/1.1\r\nHost: gamja\r\nAuthorization: Bearer %s\r\n"
 		"Content-Type: application/x-gamja-rpc\r\nContent-Length: %u\r\n\r\n",
 		op == GM_BLOCK_READ ? "/read" : "", token, framing + (write ? length : 0));
-	if (header >= sizeof(rpc->request_header))
-		return -EMSGSIZE;
+	if (header >= sizeof(rpc->request_header)) {
+		error = -EMSGSIZE;
+		goto traced_result;
+	}
 	error = gm_send(socket, rpc->request_header, header, deadline, true);
 	if (!error)
 		error = gm_send(socket, request, framing, deadline, write);
@@ -152,7 +161,12 @@ int gm_rpc_call(struct gm_rpc *rpc, struct gm_connection *connection,
 		reply->end = 0;
 		reply->chunked = false;
 		reply->final = false;
+		reply->trace_owner = traced;
+		if (traced)
+			reply->owner_request = 0;
 		error = gm_reply_receive(reply, op, payload, length);
+		if (traced)
+			owner_request = reply->owner_request;
 	}
 	if (error && error != -EACCES && error != -EREMOTEIO) {
 		/* A request may have committed before the connection failed. */
@@ -160,6 +174,14 @@ int gm_rpc_call(struct gm_rpc *rpc, struct gm_connection *connection,
 		kernel_sock_shutdown(socket, SHUT_RDWR);
 	} else {
 		connection->activity = jiffies;
+	}
+traced_result:
+	if (traced) {
+		u32 span = rpc->trace_span++;
+
+		trace_gamja_block_owner_rpc(rpc->trace_cookie, span, route, op,
+					   offset, length, owner_request, started,
+					   ktime_get_ns() - started, error);
 	}
 	return error;
 }

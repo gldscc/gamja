@@ -31,11 +31,15 @@ struct gm_reply {
 	u16 end;
 	bool chunked;
 	bool final;
+	bool trace_owner;
+	u64 owner_request;
 	u8 buffer[1024];
 };
 
 struct gm_rpc {
 	struct gm_reply reply;
+	u64 trace_cookie;
+	u32 trace_span;
 	char request_header[GM_BLOCK_TOKEN_MAX + 256];
 };
 

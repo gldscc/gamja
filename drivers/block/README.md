@@ -80,3 +80,24 @@ Rust에서 발행한 맵으로 C 주소 계산기를 검사한다. 격리된 Lin
 `dev/benchmarks/block-csi/kernel-map/check-linux.sh`로 커널 모듈의
 map 교체와 기존 pin 보존을 검사할 수 있다. Linux arm64 6.8.0-117에서
 테스트 모듈을 로드해 이를 검증하고 언로드했다.
+
+## 요청 지연 진단
+
+`gamja_block:gamja_block_request`는 요청 하나의 큐 대기, 워크큐 스케줄링,
+실행, 완료 준비 시간을 기록한다. `gamja_block:gamja_block_owner_rpc`는
+같은 요청 번호로 각 shard RPC의 순번, Pool ID, epoch, 소요 시간과 owner가
+보낸 `x-gamja-io-trace` 값을 기록한다. 여러 stripe를 지나는 요청과
+여러 lane에 보내는 FLUSH에는 RPC 기록이 여러 개 붙을 수 있다.
+
+두 이벤트는 기본 비활성이다. 활성화한 요청에서만 추적 번호를 발급하고,
+owner RPC 이벤트가 활성일 때만 응답 ID를 파싱한다. ID가 없거나 중복 또는
+오류가 있으면 응답 자체의 성공·실패는 기존과 같고 진단 ID는 0이다.
+
+격리된 tracefs 인스턴스에서 두 이벤트를 켜고 요청 이벤트의
+`snapshot:1 if elapsed_ns > 50000000` 트리거를 사용하면 50 ms를 넘긴 첫
+요청의 직전 링을 보존할 수 있다. 캡처별로 Pool owner 로그를 분리하고
+`dev/benchmarks/block-csi/request_timing.py`에 snapshot, `--owner <pool>=<log>`,
+`--wall-offset-ns <min> <max>`를 넘겨 연결한다. 같은 캡처에서 커널 단조
+시각과 owner 벽시계 사이의 오프셋 범위를 측정해야 한다. 수집기는 RPC
+생존 구간 밖의 로그를 제외하고, 구간 안에서 중복되는 ID를 모호한 연결로
+보고한다. owner가 재시작하기 전과 후의 로그는 프로세스별로 분리한다.

@@ -1,8 +1,10 @@
+#include <linux/atomic.h>
 #include <linux/blk-mq.h>
 #include <linux/blkdev.h>
 #include <linux/err.h>
 #include <linux/highmem.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -12,6 +14,7 @@
 #include "device.h"
 #include "map_slot.h"
 #include "rpc.h"
+#include "trace.h"
 
 #define GM_IO_SLOTS 2
 #define GM_BUFFER_HALF (GM_BLOCK_QUEUE_BYTES / 2)
@@ -20,6 +23,9 @@ struct gm_request {
 	struct list_head pending;
 	const struct gm_block_map *map;
 	u64 lanes;
+	u64 trace_cookie;
+	u64 queued_at;
+	u64 dispatched_at;
 	bool drain;
 };
 
@@ -61,6 +67,7 @@ struct gm_device {
 
 static struct blk_mq_tag_set gm_tags;
 static struct workqueue_struct *gm_workers;
+static atomic64_t gm_trace_sequence = ATOMIC64_INIT(0);
 
 static u32 gm_active_lanes(const struct gm_block_map *map)
 {
@@ -127,6 +134,8 @@ static void gm_dispatch(struct gm_device *device)
 		blocked |= io->lanes;
 		device->active_lanes |= io->lanes;
 		device->busy_halves |= halves;
+		if (request->trace_cookie)
+			request->dispatched_at = ktime_get_ns();
 		queue_work(gm_workers, &io->work);
 	}
 }
@@ -287,9 +296,15 @@ static void gm_execute(struct work_struct *work)
 	struct request *rq = blk_mq_rq_from_pdu(request);
 	const struct gm_block_map *map = request->map;
 	unsigned long deadline = jiffies + 30 * HZ;
+	u64 started = 0, executed = 0;
 	unsigned long flags;
 	int error;
 
+	if (request->trace_cookie) {
+		io->rpc.trace_cookie = request->trace_cookie;
+		io->rpc.trace_span = 0;
+		started = ktime_get_ns();
+	}
 	switch (req_op(rq)) {
 	case REQ_OP_READ:
 		error = gm_data_io(io, map, rq, GM_BLOCK_READ, deadline);
@@ -305,6 +320,10 @@ static void gm_execute(struct work_struct *work)
 	default:
 		error = -EOPNOTSUPP;
 	}
+	if (request->trace_cookie) {
+		executed = ktime_get_ns();
+		io->rpc.trace_cookie = 0;
+	}
 	gm_map_slot_put(map);
 	spin_lock_irqsave(&device->dispatch, flags);
 	if (io->lanes & device->held_lane)
@@ -312,6 +331,13 @@ static void gm_execute(struct work_struct *work)
 	gm_release_io(device, io);
 	gm_dispatch(device);
 	spin_unlock_irqrestore(&device->dispatch, flags);
+	if (request->trace_cookie)
+		trace_gamja_block_request(request->trace_cookie, disk_devt(device->disk),
+					  (u64)blk_rq_pos(rq) << SECTOR_SHIFT, blk_rq_bytes(rq),
+					  req_op(rq), request->lanes,
+					  request->dispatched_at - request->queued_at,
+					  started - request->dispatched_at, executed - started,
+					  ktime_get_ns() - executed, error);
 	blk_mq_end_request(rq, errno_to_blk_status(error));
 }
 
@@ -346,6 +372,11 @@ static blk_status_t gm_queue(struct blk_mq_hw_ctx *hctx, const struct blk_mq_que
 	}
 	request->lanes = lanes;
 	request->drain = false;
+	request->trace_cookie = 0;
+	if (trace_gamja_block_request_enabled() || trace_gamja_block_owner_rpc_enabled()) {
+		request->trace_cookie = atomic64_inc_return(&gm_trace_sequence);
+		request->queued_at = ktime_get_ns();
+	}
 	blk_mq_start_request(rq);
 	spin_lock_irqsave(&device->dispatch, flags);
 	list_add_tail(&request->pending, &device->pending);
