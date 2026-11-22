@@ -9,7 +9,6 @@ use tokio::{
 };
 
 const CHECKPOINT_WINDOW: Duration = Duration::from_millis(20);
-const OBJECT_CHECKPOINT_WINDOW: Duration = Duration::from_millis(150);
 
 #[repr(u8)]
 enum CheckpointRelease {
@@ -236,13 +235,8 @@ async fn wait_for_checkpoint(
                 return Ok(ready.then_some(CheckpointRelease::Legacy));
             }
             CheckpointReadiness::Partial => {
-                // With a Files journal, preserve the shorter joint-publication window.
-                let window = if files_enabled {
-                    CHECKPOINT_WINDOW
-                } else {
-                    OBJECT_CHECKPOINT_WINDOW
-                };
-                let deadline = *object_deadline.get_or_insert_with(|| Instant::now() + window);
+                let deadline =
+                    *object_deadline.get_or_insert_with(|| Instant::now() + CHECKPOINT_WINDOW);
                 if Instant::now() >= deadline {
                     return Ok(Some(CheckpointRelease::Deadline));
                 }
