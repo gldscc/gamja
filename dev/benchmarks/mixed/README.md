@@ -273,8 +273,11 @@ The request trace records the last general Store reservation denied on that
 request's traced thread, including the bytes requested and available.
 
 Set `GAMJA_IO_REQUEST_TAIL_US=30000` instead of the live trace to keep up to
-128 recent completed requests in memory. A request lasting at least 30 ms
-emits the retained window and its trigger ID at most once per second.
+128 recent completed requests and retained peaks. A request lasting at least
+30 ms schedules the window and its trigger ID for background output at most
+once per second. While output is blocked, the recorder keeps the active window
+and its per-class peaks without queuing more captures. A capture still being
+written can be lost when the process is terminated.
 Records can be skipped during simultaneous completion. Diagnostic S3 and
 Block HTTP responses expose the same numeric trace ID. With
 `--stall-trace`, the Block driver saves separate IDs for WRITE and FLUSH
