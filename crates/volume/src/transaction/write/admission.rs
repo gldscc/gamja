@@ -227,6 +227,7 @@ impl Store {
             dirty: false,
             failed: false,
             closed: false,
+            checkpoint: None,
             _working: working,
             _permit: permit,
         })

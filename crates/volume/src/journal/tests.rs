@@ -1091,6 +1091,69 @@ fn approved_prefix_checks_the_shard_and_the_current_cut() {
 }
 
 #[test]
+fn aborted_typed_checkpoint_cannot_retire_approved_data() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("shard");
+    let store = create_pool(dir.path());
+    let shard = Shard::create(&path, store.clone(), 0, 1 << 20)?;
+    let approval = shard
+        .append(b"approved")?
+        .publish(b"write")?
+        .approved_extent();
+    assert!(matches!(
+        shard.checkpoint_prefix(approval, approval, |cut| {
+            let mut tx = store.begin_write()?;
+            cut(&mut tx)?;
+            tx.abort()
+        }),
+        Err(Error::Corruption(_))
+    ));
+    assert_eq!(shard.checkpoint_sequence(&store.snapshot()?)?, 0);
+    drop(shard);
+    let shard = Shard::open(&path, store, 0)?;
+    let mut extent = None;
+    shard.visit_pending(|record| {
+        extent = Some(record.extent());
+        Ok(())
+    })?;
+    let mut recovered = [0; 8];
+    shard.read_payload(extent.unwrap(), &mut recovered)?;
+    assert_eq!(&recovered, b"approved");
+    Ok(())
+}
+
+#[test]
+fn committed_typed_checkpoint_reports_later_failure_as_uncertain() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("shard");
+    let store = create_pool(dir.path());
+    let shard = Shard::create(&path, store.clone(), 0, 1 << 20)?;
+    let approval = shard
+        .append(b"approved")?
+        .publish(b"write")?
+        .approved_extent();
+    assert!(matches!(
+        shard.checkpoint_prefix(approval, approval, |cut| {
+            store.transaction(|tx| {
+                tx.put(b"visible", b"approved")?;
+                cut(tx)
+            })?;
+            Err(Error::Conflict("caller cleanup failed".into()))
+        }),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(shard.has_pending().is_err());
+    drop(shard);
+    let shard = Shard::open(&path, store.clone(), 0)?;
+    assert!(!shard.has_pending()?);
+    assert_eq!(
+        store.get(b"visible")?.as_deref(),
+        Some(b"approved".as_slice())
+    );
+    Ok(())
+}
+
+#[test]
 fn one_torn_publication_page_preserves_the_payload_and_missing_payload_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("shard");

@@ -21,6 +21,12 @@ their journal pages are reused. The data file has a capacity bound and retains
 its extents. Physical data reclamation needs a separate ownership and
 retirement protocol.
 
+The engine owns checkpoint cursor validation and retirement. A typed caller
+materializes namespace rows in its Store transaction. All cuts in that
+transaction share one budgeted publication witness, which the Store marks
+only after a durable commit. Staging a cut and aborting the transaction
+cannot retire journal records.
+
 `Index` merges exact keys and tombstones from that fixed journal window with a
 leased COW snapshot. Lookup scans at most the live window; pagination merges a
 bounded page of base entries with that window. The checkpoint gate protects the

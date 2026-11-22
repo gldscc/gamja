@@ -97,14 +97,22 @@ impl Transaction<'_> {
     }
 
     fn commit_batch(
-        self,
+        mut self,
         borrowed: Option<&[Mutation<'_>]>,
         publication: Publication,
     ) -> Result<u64> {
         let started = std::time::Instant::now();
         let inner = self.inner;
         let bytes = self.logical_bytes as u64;
+        let checkpoint = self.checkpoint.take();
+        let durable = matches!(publication, Publication::Durable);
         let result = self.commit_measured(borrowed, publication);
+        if result.is_ok()
+            && durable
+            && let Some(checkpoint) = checkpoint
+        {
+            checkpoint.committed.store(true, Ordering::Release);
+        }
         let elapsed = started.elapsed();
         inner
             .metrics
