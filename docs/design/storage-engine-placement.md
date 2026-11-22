@@ -11,6 +11,9 @@ S3, NFS, CSI는 같은 Pool 저장 엔진 위의 프로토콜 어댑터다. 객�
 
 Block의 64 KiB 스트라이프, S3의 정렬된 키 범위, NFS의 안정적인 파일핸들은 유지한다. 기존 데이터를 다시 해시해서 단번에 경로를 바꾸면 읽기가 새 owner로 잘못 갈 수 있다. 배치 결과는 목표 위치이며, 실제 라우팅은 이관이 끝났다는 증거를 적용한 뒤 바뀐다.
 
+논리 Pool 아래에 SSD별 Store를 배치하는 구성과 물리 장치 비교 조건은
+[논리 Pool과 SSD별 Store](logical-pool-local-stores.md)에 정의한다.
+
 ## 합류 계획
 
 `control-plane plan <inventory.json>`과 `gamja native plan-placement <inventory.json>`은 같은 계획기를 호출한다. 기존 인벤토리에 `growth`를 주면 노드 추가 계획을 생성한다.
@@ -52,7 +55,10 @@ gamja-block-csi publish-relocation /path/controller.toml /path/move.toml
 
 Files는 기존 콜드 이전을 사용한다. NFS export는 drain과 재개방을 거쳐 바인딩을 넘기며 inode와 파일핸들은 유지한다.
 
-현재 노드 발견부터 원격 복사, 컨트롤러 drain과 새 라우트 게시까지 무인으로 이어지는 reconciler, 열린 CSI 볼륨의 실시간 이관, 단일 NFS namespace의 다중 원격 owner 이전은 남아 있다. 이 단계의 계획기를 사용하려면 관리 경로에서 합류 인벤토리와 실제 이전 작업의 승인·증거를 공급해야 한다.
+열린 CSI 볼륨은 이동 lane만 보류한 채 COW 대상으로 전환할 수 있다.
+[Sector 원본의 실제 커널 PVC 검증](../../dev/verification/2026-11-23-kernel-csi-sector-relocation-mixed.json)을 참고한다.
+노드 발견부터 원격 복사, 컨트롤러 drain과 새 라우트 게시까지 무인으로
+이어지는 reconciler와 단일 NFS namespace의 다중 원격 owner 이전은 남아 있다. 이 단계의 계획기를 사용하려면 관리 경로에서 합류 인벤토리와 실제 이전 작업의 승인·증거를 공급해야 한다.
 
 ## 공통 Pool 혼합 부하
 
