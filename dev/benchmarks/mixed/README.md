@@ -435,8 +435,9 @@ original XID and follows the client task to its new XID. With
 time together exceed the chosen threshold. Run release comparisons
 separately with these probes disabled.
 
-Use `--s3-repeat-puts --mixed-only` to measure repeated 1 MiB S3 payloads
-under distinct keys. The lab pre-seeds one pseudorandom body in the same
+Use `--s3-repeat-puts` with `--mixed-only` or `--standalone s3` to measure
+repeated 1 MiB S3 payloads under distinct keys. The lab pre-seeds one
+pseudorandom body in the same
 bucket, drains and reopens the daemon, and verifies the seed before timing.
 With `--files-journal`, both seeds share the existing restart boundary.
 Timed S3 workers use the seed for every PUT. After SIGKILL, the lab reads

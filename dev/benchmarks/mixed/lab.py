@@ -442,9 +442,13 @@ lease_seconds = {LEASE_SECONDS}
             validate_block_placement(snapshot, self.embedded_block)
         return snapshot
 
+    def observer_target(self):
+        inspect = '{{.State.Pid}} {{range .Mounts}}{{if eq .Destination "%s"}}{{.Source}}{{end}}{{end}}' % DATA
+        return self.docker("inspect", "--format", inspect, self.server).split(maxsplit=1)
+
     def observe_args(self, dest, seconds):
-        pid = int(self.docker("inspect", "--format", "{{.State.Pid}}", self.server))
-        return self.guest_args("sudo", "python3", OBSERVE, "--pid", pid, "--interval", 0.1,
+        pid, data_path = self.observer_target()
+        return self.guest_args("sudo", "python3", OBSERVE, "--pid", pid, "--data-path", data_path, "--interval", 0.1,
                                "--duration", seconds, "--stop-file", dest / "stop-observer")
 
     def capture_nfs(self, stack, dest):
@@ -977,7 +981,9 @@ def stop_child(proc):
 
 
 def aggregate_sampling(path, start=None, finish=None, *, clock="wall_ns"):
-    rows = [row for row in (json.loads(s) for s in path.read_text().splitlines()) if "wall_ns" in row]
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    header = next((row for row in records if row.get("kind") == "header"), {})
+    rows = [row for row in records if "wall_ns" in row]
     selected = [row for row in rows if (start is None or row[clock] >= start)
                 and (finish is None or row[clock] <= finish)]
     if len(selected) < 2:
@@ -995,7 +1001,7 @@ def aggregate_sampling(path, start=None, finish=None, *, clock="wall_ns"):
          "cgroup_stat_peaks_bytes": {key: max(s.get("memory_stat", {}).get(key, 0) for s in selected)
                                       for key in ("anon", "file", "kernel", "sock", "file_dirty", "file_writeback")},
          "cgroup_oom_kills": last["memory_events"].get("oom_kill", 0) - first["memory_events"].get("oom_kill", 0),
-         "guest_data_disk_delta": disk, "pressure_delta_us": pressure,
+         "guest_data_device": header.get("guest_data_device"), "guest_data_disk_delta": disk, "pressure_delta_us": pressure,
          "cpu_delta": {k: v - first["cpu_stat"][k] for k, v in last["cpu_stat"].items() if k in first["cpu_stat"]}}
     if disk:
         r["guest_data_disk_iops"] = (disk["read_ops"] + disk["write_ops"]) / elapsed
@@ -1220,8 +1226,9 @@ def main():
         p.error("--standalone only combines with --block-reads for standalone Block")
     if args.coverage and args.mixed_reads_only:
         p.error("--mixed-reads-only cannot run the coverage matrix")
-    if args.s3_repeat_puts and (not args.mixed_only or args.coverage or args.block_reads):
-        p.error("--s3-repeat-puts requires the standard --mixed-only cell")
+    if args.s3_repeat_puts and (not (args.mixed_only or args.standalone == "s3")
+                               or args.coverage or args.block_reads):
+        p.error("--s3-repeat-puts requires the standard --mixed-only cell or --standalone s3")
     if args.stall_trace and (not (args.mixed_only or args.mixed_reads_only)
                              or args.coverage or args.block_reads):
         p.error("--stall-trace requires --mixed-only or --mixed-reads-only")
