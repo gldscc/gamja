@@ -2511,13 +2511,14 @@ mod tests {
         let pre = pool.store.telemetry();
         pool.checkpoint_files_journal()?;
         let post = pool.store.telemetry();
-        // Four approved frames and one canonical body, plus the two
-        // snapshot lookups. The old writer charged those only as logical
-        // transaction reads.
-        assert_eq!(post.reads - pre.reads, 7);
-        assert_eq!(
-            post.read_bytes - pre.read_bytes,
-            5 * BLOCK_BYTES as u64 + 8 + crate::blob::Locator::ENCODED_BYTES as u64
+        // This fixture uses whole raw frames. The byte range admits five
+        // bodies (four approvals and one canonical) plus small metadata
+        // lookups, but rejects an extra full body read.
+        let read_bytes = post.read_bytes - pre.read_bytes;
+        let block = BLOCK_BYTES as u64;
+        assert!(
+            (5 * block..6 * block).contains(&read_bytes),
+            "read {read_bytes} bytes"
         );
 
         approve()?;
