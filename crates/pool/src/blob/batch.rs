@@ -399,14 +399,26 @@ mod tests {
         };
         let first = restore(b"first")?;
         let second = restore(b"second")?;
-        let reads = store.telemetry().reads;
-        assert!(ProjectionProofs::build(&store, &[&first])?.is_none());
-        assert_eq!(store.telemetry().reads, reads);
-        let proofs = ProjectionProofs::build(&store, &[&first, &second])?.unwrap();
         let sources = [
             (dataset, first.chunks.as_slice()),
             (dataset, second.chunks.as_slice()),
         ];
+        let views = (0..store.limits().max_read_views)
+            .map(|_| store.snapshot())
+            .collect::<Result<Vec<_>>>()?;
+        let reads = store.telemetry().reads;
+        assert!(ProjectionProofs::build(&store, &[&first])?.is_none());
+        assert_eq!(store.telemetry().reads, reads);
+        assert!(matches!(
+            ProjectionProofs::build(&store, &[&first, &second]),
+            Err(Error::ResourceExhausted(_))
+        ));
+        let mut tx = store.begin_write()?;
+        plan_projection(&mut tx, &sources, &store, true, None)?;
+        tx.abort()?;
+        drop(views);
+
+        let proofs = ProjectionProofs::build(&store, &[&first, &second])?.unwrap();
         let mut tx = store.begin_write()?;
         let before = store.telemetry();
         plan_projection(&mut tx, &sources, &store, true, None)?;
