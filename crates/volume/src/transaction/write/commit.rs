@@ -64,7 +64,6 @@ impl Transaction<'_> {
     }
 
     /// Check the committed base under the same writer before applying borrowed edits.
-    #[cfg(feature = "journal-pipeline-experiment")]
     pub(crate) fn commit_sorted_with_check(
         mut self,
         mutations: &[Mutation<'_>],

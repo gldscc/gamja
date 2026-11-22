@@ -6,6 +6,7 @@ use super::{
 use crate::{
     Error, PAGE_BYTES, Result, Snapshot, Transaction, Value,
     budget::{MemoryLease, WriteCost},
+    tree::Mutation,
 };
 use std::{
     collections::BTreeMap,
@@ -33,6 +34,7 @@ pub use pipeline::{
 };
 
 const PREFIX: &[u8] = b"\x81volume/shard-index/";
+const SCOPED_KEY_BYTES: usize = PREFIX.len() + 16 + live::KEY_BYTES;
 type PageWrite<'a> = dyn FnMut(&[u8], Option<&[u8; PAGE_BYTES]>) -> Result<()> + 'a;
 
 enum Location {
@@ -61,6 +63,12 @@ pub struct ProjectedCheckpoint {
     end: Cursor,
     edits: Vec<(live::Key, Option<Extent>)>,
     _memory: MemoryLease,
+}
+
+struct CheckpointEdit {
+    key: [u8; SCOPED_KEY_BYTES],
+    length: usize,
+    value: Option<[u8; Extent::ENCODED_BYTES]>,
 }
 
 impl IndexPage {
@@ -426,14 +434,21 @@ impl Index {
             Ok(None) | Err(Error::ResourceExhausted(_)) => return Ok(None),
             Err(error) => return Err(error),
         };
-        self.validate_projection(&plan)?;
-        // A timed-out writer admission must not start another wait through the fallback.
-        let tx = self.shard.store.begin_write_wait(Duration::from_secs(2))?;
-        match self.apply_projection_in(&plan, tx) {
-            Err(Error::ResourceExhausted(_)) if !self.shard.fenced.load(Ordering::Acquire) => {
-                Ok(None)
+        let mut prepared = false;
+        let result = self.with_projected_edits(&plan, |edits| {
+            prepared = true;
+            // A timed-out writer admission must not start another wait through the fallback.
+            let tx = self.shard.store.begin_write_wait(Duration::from_secs(2))?;
+            match self.apply_projection_in(&plan, edits, tx) {
+                Err(Error::ResourceExhausted(_)) if !self.shard.fenced.load(Ordering::Acquire) => {
+                    Ok(None)
+                }
+                result => result.map(Some),
             }
-            result => result.map(Some),
+        });
+        match result {
+            Err(Error::ResourceExhausted(_)) if !prepared => Ok(None),
+            result => result,
         }
     }
 
@@ -536,20 +551,31 @@ impl Index {
     }
 
     fn apply_projection(&self, plan: &ProjectedCheckpoint, writer_wait: Duration) -> Result<usize> {
-        self.validate_projection(plan)?;
-        let tx = self.shard.begin_checkpoint_write(writer_wait)?;
-        self.apply_projection_in(plan, tx)
+        self.with_projected_edits(plan, |edits| {
+            let tx = self.shard.begin_checkpoint_write(writer_wait)?;
+            self.apply_projection_in(plan, edits, tx)
+        })
     }
 
     fn apply_projection_in(
         &self,
         plan: &ProjectedCheckpoint,
+        edits: &[Mutation<'_>],
         tx: Transaction<'_>,
     ) -> Result<usize> {
-        self.shard.commit_checkpoint_in(plan.start, tx, |tx| {
-            self.write_projection(plan, tx)?;
-            Ok(plan.end)
-        })?;
+        let key = self.shard.identity.checkpoint_key();
+        let mut validated = false;
+        let committed = tx.commit_sorted_with_check(edits, |read| {
+            self.shard
+                .validate_checkpoint_cursor(plan.start, read(&key)?)?;
+            validated = true;
+            Ok(())
+        });
+        if !validated {
+            committed?;
+        } else {
+            self.shard.finish_checkpoint(plan.end, committed)?;
+        }
         self.prune_projection(plan)?;
         Ok((plan.end.sequence - plan.start.sequence) as usize)
     }
@@ -568,19 +594,48 @@ impl Index {
         Ok(())
     }
 
-    fn write_projection(&self, plan: &ProjectedCheckpoint, tx: &mut Transaction<'_>) -> Result<()> {
-        let mut scoped = [0; PREFIX.len() + 16 + live::KEY_BYTES];
-        scoped[..self.prefix.len()].copy_from_slice(&self.prefix);
+    fn with_projected_edits<T>(
+        &self,
+        plan: &ProjectedCheckpoint,
+        apply: impl FnOnce(&[Mutation<'_>]) -> Result<T>,
+    ) -> Result<T> {
+        self.validate_projection(plan)?;
+        let count = plan.edits.len();
+        let _memory = self.shard.store.reserve_memory(
+            count * size_of::<CheckpointEdit>() + (count + 1) * size_of::<Mutation<'_>>(),
+        )?;
+        let mut encoded = Vec::new();
+        let mut edits = Vec::new();
+        encoded
+            .try_reserve_exact(count)
+            .map_err(|_| crate::budget::exhausted())?;
+        edits
+            .try_reserve_exact(count + 1)
+            .map_err(|_| crate::budget::exhausted())?;
+        let key = self.shard.identity.checkpoint_key();
+        let (cursor, length) = self.shard.identity.encode_cursor(plan.end);
+        // The cut key sorts before the index keys and publishes in the same root.
+        edits.push(Mutation {
+            key: &key,
+            value: Some(&cursor[..length]),
+        });
         for (key, extent) in &plan.edits {
             let key = key.as_slice();
-            let end = self.prefix.len() + key.len();
-            scoped[self.prefix.len()..end].copy_from_slice(key);
-            match extent {
-                Some(extent) => tx.put(&scoped[..end], &extent.encode())?,
-                None => tx.delete(&scoped[..end])?,
-            }
+            let length = self.prefix.len() + key.len();
+            let mut scoped = [0; SCOPED_KEY_BYTES];
+            scoped[..self.prefix.len()].copy_from_slice(&self.prefix);
+            scoped[self.prefix.len()..length].copy_from_slice(key);
+            encoded.push(CheckpointEdit {
+                key: scoped,
+                length,
+                value: extent.map(Extent::encode),
+            });
         }
-        Ok(())
+        edits.extend(encoded.iter().map(|edit| Mutation {
+            key: &edit.key[..edit.length],
+            value: edit.value.as_ref().map(|value| value.as_slice()),
+        }));
+        apply(&edits)
     }
 
     fn projection_edit_cost(&self, key: &live::Key, extent: Option<Extent>) -> WriteCost {

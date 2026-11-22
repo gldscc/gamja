@@ -1365,16 +1365,22 @@ impl Shard {
         mut tx: Transaction<'_>,
         materialize: impl FnOnce(&mut Transaction<'_>) -> Result<Cursor>,
     ) -> Result<()> {
-        let marker = self.identity.checkpoint_key();
-        let saved = tx
-            .get(&marker)?
-            .ok_or_else(|| corrupt("shard checkpoint binding disappeared"))?;
+        self.validate_checkpoint_cursor(start, tx.get(&self.identity.checkpoint_key())?)?;
+        let cursor = materialize(&mut tx)?;
+        self.identity.put_cursor(&mut tx, cursor)?;
+        self.finish_checkpoint(cursor, tx.commit())
+    }
+
+    fn validate_checkpoint_cursor(&self, start: Cursor, saved: Option<crate::Value>) -> Result<()> {
+        let saved = saved.ok_or_else(|| corrupt("shard checkpoint binding disappeared"))?;
         if self.identity.read_cursor(Some(&saved))? != start {
             return Err(corrupt("durable checkpoint and shard cut disagree"));
         }
-        let cursor = materialize(&mut tx)?;
-        self.identity.put_cursor(&mut tx, cursor)?;
-        if let Err(e) = tx.commit() {
+        Ok(())
+    }
+
+    fn finish_checkpoint(&self, cursor: Cursor, committed: Result<u64>) -> Result<()> {
+        if let Err(e) = committed {
             // Store fences any failed publication or rollback. A resource
             // refusal before publication with successful rollback leaves the cut live.
             if !matches!(e, Error::ResourceExhausted(_)) || self.store.is_fenced() {
