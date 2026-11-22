@@ -59,6 +59,12 @@ Changes are local and managed through the upper layer's drain/checkpoint protoco
 
 `grow_image` explicitly extends a test image. `grow_device` re-queries real capacity and adopts additional capacity through a new root. Merely observing a larger device on open does not adopt it. Shrink and removal are refused. Device change and same-device growth are separate operations.
 
+Replacement verifies the allocation bank against the committed member digest
+using the control bytes it will write to the target. Progress counts allocated
+segments from that bitmap and subtracts any partial tail and append cursor
+slack. The copy skips free extents and verifies every target range. Source
+retirement starts only after the verified target has been synced.
+
 ## I/O and memory limits
 
 `Store::enable_device_queue` shares positional I/O and durability admission across
