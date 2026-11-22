@@ -13,12 +13,22 @@ def join(rows,samples,device):
         lo=max(0,bisect.bisect_right(times,start)-1);hi=min(len(samples)-1,bisect.bisect_left(times,end))
         window=samples[lo:hi+1]
         if len(window)<2:raise ValueError('insufficient observer samples for case')
-        before,after=window[0],window[-1];elapsed=(after['wall_ns']-before['wall_ns'])/1e9
+        before, after = window[0], window[-1]
+        elapsed = (after['wall_ns'] - before['wall_ns']) / 1e9
+        if elapsed <= 0:
+            raise ValueError('observer window has no elapsed time')
+        missing_start = max(0, before['wall_ns'] - start)
+        missing_end = max(0, end - after['wall_ns'])
         def delta(a,b):return {k:b[k]-a.get(k,0) for k in b if isinstance(b[k],int)}
         io=delta(before['block_io'].get(device,{}),after['block_io'].get(device,{}))
         guest=delta(before.get('guest_data_disk',{}),after.get('guest_data_disk',{}))
         cpu=delta(before.get('cpu_stat',{}),after.get('cpu_stat',{}))
         result=dict(row);result['server']={'observer_samples':len(window),'window_seconds':elapsed,'rss_peak_bytes':max(s['process']['VmRSS'] for s in window),'rss_mean_bytes':statistics.mean(s['process']['VmRSS'] for s in window),'rss_end_bytes':after['process']['VmRSS'],'cgroup_memory_peak_current_bytes':max(s.get('memory_current',0) for s in window),'cgroup_anon_peak_bytes':max(s.get('memory_stat',{}).get('anon',0) for s in window),'cgroup_file_peak_bytes':max(s.get('memory_stat',{}).get('file',0) for s in window),'cpu_one_core_percent':cpu.get('usage_usec',0)/elapsed/10000,'cgroup_io_device':device,'cgroup_io_delta':io,'cgroup_block_iops':(io.get('rios',0)+io.get('wios',0))/elapsed,'guest_data_disk_delta':guest,'guest_data_disk_iops':(guest.get('read_ops',0)+guest.get('write_ops',0))/elapsed,'guest_flush_ops_per_second':guest.get('flush_ops',0)/elapsed,'cgroup_oom_kill_delta':after.get('memory_events',{}).get('oom_kill',0)-before.get('memory_events',{}).get('oom_kill',0),'process_io_delta':delta(before.get('process_io',{}),after.get('process_io',{}))}
+        result['server'].update(
+            observer_covers_case=missing_start == 0 and missing_end == 0,
+            unobserved_start_ns=missing_start,
+            unobserved_end_ns=missing_end,
+        )
         merged.append(result)
     return merged
 

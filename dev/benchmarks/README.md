@@ -41,7 +41,7 @@ python3 dev/benchmarks/common/merge.py --results /tmp/protocol-result.json \
   --output /tmp/protocol-merged.json
 ```
 
-Client and observer realtime clocks must be aligned and their offset recorded; monotonic clocks are local to each process. The merger brackets case boundaries with approximately 100 ms samples, so counter windows include a small boundary margin. NFS close/verification and corpus setup are separate windows, not silently charged to the main API interval.
+Client and observer realtime clocks must be aligned and their offset recorded; monotonic clocks are local to each process. The merger brackets case boundaries with approximately 100 ms samples, so counter windows include a small boundary margin. NFS close/verification and corpus setup are separate windows, not silently charged to the main API interval. If samples do not bracket a case, the output marks the server window as incomplete and reports the uncovered time at each end.
 
 The CSV exporter for the fixed [November 14 profiles](../verification/2026-11-14-load-raw-manifest.json) is available at Git revision `3af9db92bd767e22afbe57af1f2700e1427353b7` under `dev/benchmarks/common/export_csv.py`.
 
