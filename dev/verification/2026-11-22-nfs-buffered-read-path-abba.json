@@ -1,6 +1,6 @@
 {
   "baseline": "26390588",
-  "candidate": "HEAD of this iteration; NFS exact READ unification",
+  "candidate": "fbc84453",
   "binary_sha256": {
     "baseline": "0c8d5956776dbe6d8ee5e06a8b9e3edd55e1db1e3302a6d793e48ed96a626a02",
     "candidate": "90108ffcad56f3f10231d6fd3a0b2bd29acb9fa48287e20a2bc51a1f429c21c5"
