@@ -350,20 +350,42 @@ impl JournalAccess for FilesJournal {
                         "Files mutation admission is closed".into(),
                     ));
                 }
-                if edits <= projection.available_edits() {
-                    return Ok(Some(true));
+                let wait_for_mutation = edits <= projection.available_edits();
+                if wait_for_mutation {
+                    // This is a hint before protocol execution admission.
+                    // Do not hold either lock while probing the other.
+                    drop(projection);
+                    match self.exclusive() {
+                        Ok(_guard) if !self.closing.load(Ordering::Acquire) => {
+                            return Ok(Some(true));
+                        }
+                        Ok(_) | Err(Error::ResourceExhausted(_)) => {}
+                        Err(error) => return Err(error),
+                    }
+                    projection = self.projection.lock().map_err(|_| projection_error())?;
+                    if self.closing.load(Ordering::Acquire) {
+                        continue;
+                    }
+                } else {
+                    projection.check_checkpoint_space()?;
                 }
-                projection.check_checkpoint_space()?;
                 let remaining = timeout.saturating_sub(started.elapsed());
                 if remaining.is_zero() {
                     return Ok(Some(false));
                 }
-                if projection.request_checkpoint() {
+                if !wait_for_mutation && projection.request_checkpoint() {
                     drop(projection);
                     wake();
                     projection = self.projection.lock().map_err(|_| projection_error())?;
                     continue;
                 }
+                // Mutation guards do not signal the projection Condvar on
+                // release. Recheck briefly only while that gate is contended.
+                let remaining = if wait_for_mutation {
+                    remaining.min(Duration::from_millis(1))
+                } else {
+                    remaining
+                };
                 let waiting = model::io::trace::joint_cow_probe_enabled().then(Instant::now);
                 let resumed = self.capacity_changed.wait_timeout(projection, remaining);
                 if let Some(waiting) = waiting {
@@ -2104,6 +2126,16 @@ mod tests {
             files.wait_for_journal_capacity(5, timeout),
             Err(filesystem::model::Error::Invalid)
         ));
+
+        {
+            let _mutation = journal.exclusive()?;
+            assert_eq!(
+                journal.wait_for_capacity(1, Duration::from_millis(5))?,
+                Some(false)
+            );
+            assert!(signalled.try_recv().is_err());
+        }
+        assert_eq!(journal.wait_for_capacity(1, timeout)?, Some(true));
 
         let body = [7; BLOCK_BYTES];
         let fill_half = || -> Result<()> {
