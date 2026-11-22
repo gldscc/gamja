@@ -10,7 +10,7 @@
   ],
   "accounting": "Write amplification is engine issued completed bytes divided by successful foreground write payload. Guest counters and timer gaps cannot identify physical SSD service time. RPC RTT refers to the guest wire capture. The application p99 is measured separately on logical writes with fsync.",
   "finding": [
-    "Untraced NFS WRITE+fsync p99 rose in both ABBA directions while total NFS Store writer wait fell by roughly 6\u20138\u00d7. In this fixture the configured sector journal improves Block but does not improve all co-located operations.",
+    "Untraced NFS WRITE+fsync p99 rose in both ABBA directions while total NFS Store writer wait fell by roughly 5\u20138\u00d7. In this fixture the configured sector journal improves Block but does not improve all co-located operations.",
     "Traced COW matched its slowest NFS WRITE XID 2213013725 to 17.13 ms of writer admission, 17.12 ms overlapping a prior Block writer lease.",
     "Traced Sector XID 54290390 spent 16.34 ms waiting on a control writer lease and had a 3.47 ms device queue wait with approximately 3.46 ms of Block durable occupancy. The two largest Sector RPCs had only microseconds of writer and device queue wait. Their wire RTTs were about 95.75\u201397.41 ms and their owner intervals were about 44.46\u201348.11 ms.",
     "Timer samples showed no host or guest scheduling gap above 29 ms in either diagnostic. The cross-domain wall offset measurements do not bracket this run tightly enough to identify the direction of the unaccounted interval. A client guest wire trace and the owner duration alone cannot distinguish TCP delivery and receive-loop waiting.",
