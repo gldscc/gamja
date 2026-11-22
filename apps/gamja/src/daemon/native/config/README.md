@@ -74,13 +74,18 @@ sector journal directory. Sector writes are acknowledged by the journal and
 materialized in the same Store by checkpointing. CSI can provision, fence
 and delete these volumes.
 
-Online lane relocation through a standalone `native block serve` source
-supports either COW or the Sector journal. The destination uses COW. The
+Online lane relocation supports COW and Sector journal sources with a COW
+destination. Set `[block.relocation_target]` for an embedded Block source or
+`[rpc.relocation_target]` for standalone `native block serve`. The target entry
+takes `address`, `pool`, `token_file`, `ca_file`, `certificate_file`, and
+`key_file`. Its client certificate must match the destination's
+`admin_identity`. The source uses its inbound `admin_identity` to authenticate
+the CSI controller and requires at least two configured Block RPC workers. The
 source checkpoints approved sectors before each copy pass and persists its
 writer fence before taking the final view. Data transfer runs outside the
 source request gate. After an interrupted copy, retrying CatchUp reconciles a
-fresh source checkpoint with the existing staged destination. The embedded
-endpoint does not expose outbound relocation configuration.
+fresh source checkpoint with the existing staged destination. Drain closes
+relocation admission and releases prepared snapshots before draining the Pool.
 
 An embedded Block owner can use an existing Pool independent of the file and
 object Pool. Enable `storage.coordinated_io` and set:

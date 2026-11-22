@@ -12,7 +12,7 @@ mod scope;
 mod selection;
 
 pub use cold::{ColdConfig, ColdStats};
-pub use migration::CowRelocation;
+pub use migration::{CowRelocation, RelocationAdmin};
 pub use selection::JournalChoice;
 
 use contracts::{

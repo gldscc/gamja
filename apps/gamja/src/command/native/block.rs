@@ -1,7 +1,7 @@
 //! Explicit offline block provisioning and a separate durable owner endpoint.
 
 use crate::{
-    block_rpc::{Security, identity, read_pem},
+    block_rpc::{self, RelocationPeer, Security, identity, read_pem},
     number, text,
 };
 use contracts::{
@@ -9,7 +9,7 @@ use contracts::{
     routing::{OwnerEpoch, ShardId},
 };
 use model::{Error, Result};
-use pool::block::{JournalChoice, NativeBlockShard};
+use pool::block::{JournalChoice, NativeBlockShard, RelocationAdmin};
 use serde::Deserialize;
 use std::{
     ffi::OsString,
@@ -19,7 +19,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use transport::ServerHandle;
 use zeroize::Zeroizing;
@@ -73,7 +73,7 @@ struct Rpc {
     request_timeout_seconds: Option<u64>,
     /// Fingerprint reported by `native block peer-writer` for the CSI controller certificate.
     admin_identity: Option<String>,
-    relocation_target: Option<relocation::PeerConfig>,
+    relocation_target: Option<RelocationPeer>,
     security: Security,
 }
 
@@ -94,15 +94,22 @@ impl Config {
         } else {
             cfg.journal_choice()?;
         }
-        if let Some(pathname) = &mut cfg.journal_directory
-            && !pathname.is_absolute()
-        {
-            let parent = path.canonicalize()?;
-            *pathname = parent.parent().unwrap_or(Path::new("/")).join(&pathname);
+        let canonical = path.canonicalize()?;
+        let base = canonical.parent().unwrap_or(Path::new("/"));
+        if let Some(directory) = &mut cfg.journal_directory {
+            *directory = base.join(&*directory);
         }
-        if let Some(rpc) = &cfg.rpc {
+        if let Some(rpc) = &mut cfg.rpc {
             rpc.security
                 .validate(rpc.bind, rpc.admin_identity.as_deref())?;
+            if let Some(target) = &mut rpc.relocation_target {
+                target.resolve_paths(base);
+                target.validate(
+                    Some(&rpc.security),
+                    rpc.admin_identity.as_deref(),
+                    rpc.max_workers.unwrap_or(2),
+                )?;
+            }
         }
         Ok(cfg)
     }
@@ -123,7 +130,7 @@ impl Rpc {
     fn start(
         &self,
         owner: Arc<NativeBlockShard>,
-    ) -> Result<(ServerHandle, Option<Arc<relocation::SourceAdmin>>)> {
+    ) -> Result<(ServerHandle, Option<Arc<RelocationAdmin>>)> {
         let mut settings = crate::block_rpc::settings(self.bind, &self.token_file)?;
         if let Some(max) = self.max_connections {
             settings.max_connections = max;
@@ -134,33 +141,19 @@ impl Rpc {
         if let Some(seconds) = self.request_timeout_seconds {
             settings.request_timeout = Duration::from_secs(seconds);
         }
-        let source_admin = if let Some(target) = &self.relocation_target {
-            owner.validate_relocation_source()?;
-            if self.admin_identity.is_none()
-                || settings.max_workers < 2
-                || !matches!(&self.security, Security::Mtls { .. })
-            {
-                return Err(Error::InvalidArgument(
-                    "outbound Block relocation requires mTLS administration and two existing workers",
-                ));
-            }
-            Some(Arc::new(relocation::SourceAdmin::new(
-                owner.clone(),
-                target,
-            )?))
-        } else {
-            None
-        };
-        if let Some(admin) = &self.admin_identity {
-            owner.validate_provisioning()?;
-            settings.block_admin = Some(transport::BlockAdminPeer {
-                identity: identity(admin)?,
-                owner: match &source_admin {
-                    Some(admin) => admin.clone(),
-                    None => owner.clone(),
-                },
-            });
+        if let Some(target) = &self.relocation_target {
+            target.validate(
+                Some(&self.security),
+                self.admin_identity.as_deref(),
+                settings.max_workers,
+            )?;
         }
+        let source_admin = block_rpc::configure_admin(
+            &mut settings,
+            &owner,
+            self.admin_identity.as_deref(),
+            self.relocation_target.as_ref(),
+        )?;
         let server = self.security.start(settings, owner)?;
         Ok((server, source_admin))
     }
@@ -274,8 +267,15 @@ fn serve(config: Config) -> Result<()> {
                 }
             }
         };
+        let deadline = Instant::now() + BLOCK_DRAIN_TIMEOUT;
+        if let Some(source) = &source_admin {
+            source.begin_drain();
+        }
         let stopped = server.shutdown();
-        drop(source_admin);
+        let relocation = match source_admin {
+            Some(source) => block_rpc::quiesce_relocation(&source, deadline).await,
+            None => Ok(()),
+        };
         if std::env::var_os("GAMJA_IO_BLOCK_COMMIT_SUMMARY").is_some_and(|value| value == "1") {
             let commit = pool.raw_store().telemetry().commit;
             eprintln!(
@@ -289,8 +289,12 @@ fn serve(config: Config) -> Result<()> {
                 commit.io.flush_calls,
             );
         }
-        let drained = pool.drain(BLOCK_DRAIN_TIMEOUT);
-        signal.and(stopped).and(drained.map(|_| ()))
+        let drained = pool.drain(deadline.saturating_duration_since(Instant::now()));
+        signal.and(stopped).and(relocation).and(drained.map(|_| ()))?;
+        if Instant::now() > deadline {
+            return Err(Error::ResourceExhausted("Block owner drain deadline exceeded".into()));
+        }
+        Ok(())
     })
 }
 

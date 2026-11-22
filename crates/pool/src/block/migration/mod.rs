@@ -2,9 +2,11 @@
 use super::*;
 use contracts::block::{BlockAdmin, BlockRouteOwner};
 
+mod admin;
 mod live;
 mod sectors;
 mod staging;
+pub use admin::RelocationAdmin;
 pub use live::CowRelocation;
 use sectors::Sectors;
 

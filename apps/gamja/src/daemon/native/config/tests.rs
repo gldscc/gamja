@@ -76,6 +76,46 @@ fn native_block_can_authenticate_csi_without_a_separate_pool() {
 }
 
 #[test]
+fn embedded_relocation_configuration_uses_the_shared_pool_and_requires_mtls_workers() {
+    let mut env = required();
+    env.extend(pairs(&[
+        ("GAMJA_CONFIG__BLOCK__BIND", "127.0.0.1:0"),
+        ("GAMJA_CONFIG__BLOCK__SHARD", "2"),
+        ("GAMJA_CONFIG__BLOCK__TOKEN_FILE", "block.token"),
+        (
+            "GAMJA_CONFIG__BLOCK__RELOCATION_TARGET",
+            r#"{"address":"127.0.0.1:19801","pool":"05050505050505050505050505050505","token_file":"target.token","ca_file":"target-ca.pem","certificate_file":"mover.pem","key_file":"mover.key"}"#,
+        ),
+        ("GAMJA_CONFIG__BLOCK__RELOCATION_TARGET__TOKEN_FILE", "new-target.token"),
+        ("GAMJA_CONFIG__BLOCK__SECURITY__MODE", "mtls"),
+        ("GAMJA_CONFIG__BLOCK__SECURITY__CERTIFICATE_FILE", "owner.pem"),
+        ("GAMJA_CONFIG__BLOCK__SECURITY__KEY_FILE", "owner.key"),
+        ("GAMJA_CONFIG__BLOCK__SECURITY__CLIENT_CA_FILE", "worker-ca.pem"),
+    ]));
+    assert!(Settings::check_env_with(env.clone()).is_err());
+    env.extend(pairs(&[
+        (
+            "GAMJA_CONFIG__BLOCK__ADMIN_IDENTITY",
+            "07070707070707070707070707070707",
+        ),
+        ("GAMJA_CONFIG__MAX_BLOCKING_WORKERS", "2"),
+    ]));
+    let settings = Settings::check_env_with(env.clone()).unwrap();
+    assert!(settings.block.as_ref().unwrap().pool.is_none());
+    let json = serde_json::to_value(settings.block.unwrap()).unwrap();
+    assert_eq!(
+        json["relocation_target"]["token_file"],
+        std::env::current_dir()
+            .unwrap()
+            .join("new-target.token")
+            .to_str()
+            .unwrap(),
+    );
+    env.last_mut().unwrap().1 = "1".into();
+    assert!(Settings::check_env_with(env).is_err());
+}
+
+#[test]
 fn independent_nfs_pool_reuses_the_node_partition_and_rejects_aliases() {
     let mut env = required();
     env.extend(pairs(&[
@@ -159,7 +199,7 @@ fn pipeline_background_checkpoint_runs_at_idle_and_keeps_flush_fence_and_reopen(
     let settings = Settings::check_env_with(env)?;
     let config = settings.block.unwrap();
     let pool = pool::Pool::create_image(&image, 128 << 20, volume::Limits::default())?;
-    let (server, owner) = config.start(&pool, 2, None)?;
+    let (server, owner, _) = config.start(&pool, 2, None)?;
     assert!(owner.has_background_checkpoint());
     let old = Access {
         volume: VolumeId([8; 16]),

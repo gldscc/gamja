@@ -453,3 +453,55 @@ fn exercise_move(
     assert_eq!(read, [23; SECTOR_BYTES]);
     Ok(())
 }
+
+#[test]
+fn relocation_drain_waits_for_an_admitted_move_and_releases_its_snapshot() -> Result<()> {
+    use contracts::block::{RelocationAction, RelocationRequest, RelocationState};
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir()?;
+    let (source, target) = live_owners_with_sector(dir.path(), true, true)?;
+    let source = Arc::new(source);
+    let target = Arc::new(target);
+    let access = LIVE_ACCESS;
+    source.create_volume(access.volume, access.owner_epoch, LIVE_CAPACITY)?;
+    source.attach(access.volume, access.owner_epoch, access.attachment)?;
+    source.write_and_flush(access, 0, &[6; SECTOR_BYTES])?;
+    let request = RelocationRequest {
+        id: [18; 16],
+        source: access,
+        target_pool: target.store.id(),
+    };
+    let admin = RelocationAdmin::new(source.clone(), target.clone())?;
+
+    std::thread::scope(|threads| -> Result<()> {
+        let target_writer = target.store.begin_write()?;
+        let copy = threads.spawn(|| admin.relocate(request, RelocationAction::Prepare));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while (source.store.activity().read_views == 0
+            || target.store.activity().write_waiters == 0)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let blocked =
+            source.store.activity().read_views > 0 && target.store.activity().write_waiters > 0;
+        admin.begin_drain();
+        let busy = admin.try_quiesce();
+        drop(target_writer);
+        assert!(blocked);
+        assert!(!busy?);
+        assert_eq!(copy.join().unwrap()?, RelocationState::Prepared);
+        Ok(())
+    })?;
+
+    assert!(source.store.activity().read_views > 0);
+    assert!(admin.try_quiesce()?);
+    assert_eq!(source.store.activity().read_views, 0);
+    assert!(matches!(
+        admin.relocate(request, RelocationAction::Prepare),
+        Err(Error::ResourceExhausted(message)) if message == "Block relocation is draining"
+    ));
+    source.store.drain(Duration::from_secs(2))?;
+    Ok(())
+}

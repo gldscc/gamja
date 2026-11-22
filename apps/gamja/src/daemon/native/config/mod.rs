@@ -645,7 +645,7 @@ impl Settings {
             return Err(Error::InvalidArgument("invalid native NFS limits"));
         }
         if let Some(block) = &self.block {
-            block.validate()?;
+            block.validate(self.max_blocking_workers)?;
             if block.share_ready_execution && !self.storage.coordinated_io {
                 return Err(Error::InvalidArgument(
                     "share_ready_execution requires coordinated I/O",

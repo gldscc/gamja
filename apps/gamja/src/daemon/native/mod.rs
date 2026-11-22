@@ -880,8 +880,12 @@ async fn serve(
             )
         })
         .transpose()?;
-    let block_metrics = block.as_ref().map(|(_, owner)| Arc::downgrade(owner));
-    let block_owner = block.map(|(server, _)| server);
+    let (block_owner, block_metrics, block_relocation) = match block {
+        Some((server, owner, relocation)) => {
+            (Some(server), Some(Arc::downgrade(&owner)), relocation)
+        }
+        None => (None, None, None),
+    };
     let mut journals = tokio::task::JoinSet::new();
     let primary_journal = lifecycle::start_journal(
         pool.clone(),
@@ -989,6 +993,9 @@ async fn serve(
     loop {
         tokio::select! {
             _ = async { owner_watch.as_mut().expect("owner health watcher").tick().await }, if owner_watch.is_some() => {
+                if let Some(relocation) = &block_relocation {
+                    relocation.expire_idle();
+                }
                 if [&object_owner, &block_owner].iter().any(|owner| owner.as_ref().is_some_and(transport::ServerHandle::is_finished)) {
                     capture(&mut failure, Err(Error::ResourceExhausted("native owner RPC stopped".into())));
                     break;
@@ -1167,6 +1174,9 @@ async fn serve(
     }
     let _ = stop.send(true);
     let auth_stopping = tokio::spawn(auth_server.shutdown());
+    if let Some(relocation) = &block_relocation {
+        relocation.begin_drain();
+    }
     let owners_stopping = [object_owner, block_owner]
         .map(|owner| owner.map(|owner| tokio::task::spawn_blocking(move || owner.shutdown())));
     // Shutdown is sequential and awaited: cancellation never claims a blocking backend stopped.
@@ -1284,6 +1294,12 @@ async fn serve(
                 )),
             ),
         }
+    }
+    if let Some(relocation) = block_relocation {
+        capture(
+            &mut failure,
+            crate::block_rpc::quiesce_relocation(&relocation, deadline).await,
+        );
     }
     capture(&mut failure, authority.quiesce(remaining(deadline)).await);
     drop(authority);
