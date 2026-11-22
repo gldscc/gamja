@@ -54,13 +54,17 @@ def call(data):
     except struct.error:
         return None
     operation = OPERATIONS[op]
+    shape = {"operation_count": operations}
+    # A WRITE's opaque body extends past the retained prefix at larger sizes.
+    if op == 25 and operations > 2 and len(data) >= after + 36:
+        shape["next_opcode"] = xdr_u32(data, after + 32)
     try:
         offset = struct.unpack_from("!Q", data, after + 20)[0]
         count = xdr_u32(data, after + (32 if op == 38 else 28))
     except struct.error:
-        return operation, None
+        return operation, None, shape
     handle = data[compound + 16:compound + 16 + handle_size]
-    return operation, (operation, handle, offset, count)
+    return operation, (operation, handle, offset, count), shape
 
 
 def reply(data):
@@ -98,8 +102,8 @@ def summarize(rows, start_ns, end_ns):
             if kind == 0 and not server:
                 request = call(data)
                 if request is not None and (stream, xid) not in pending:
-                    operation, identity = request
-                    event = dict(xid=xid, operation=operation, call_ns=stamp)
+                    operation, identity, shape = request
+                    event = dict(xid=xid, operation=operation, call_ns=stamp, **shape)
                     if identity is not None:
                         event["subject"] = subjects.setdefault(identity, len(subjects) + 1)
                         event["offset"] = identity[2]

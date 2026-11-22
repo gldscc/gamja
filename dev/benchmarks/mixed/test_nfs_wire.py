@@ -20,7 +20,7 @@ class ReplyCompletionTest(unittest.TestCase):
             "4\t0\t12049\t65\t32\t\n",
         ]
         with (
-            patch.object(nfs_wire, "call", return_value=("READ", ("READ", b"file", 65536, 65536))),
+            patch.object(nfs_wire, "call", return_value=("READ", ("READ", b"file", 65536, 65536), {})),
             patch.object(nfs_wire, "reply", return_value=0),
         ):
             result = nfs_wire.summarize(rows, 0, 5_000_000_000)
@@ -38,7 +38,7 @@ class ReplyCompletionTest(unittest.TestCase):
             f"4\t0\t12049\t1\t32\t{record(17, 1, 28)}\n",
         ]
         with (
-            patch.object(nfs_wire, "call", return_value=("WRITE", None)),
+            patch.object(nfs_wire, "call", return_value=("WRITE", None, {})),
             patch.object(nfs_wire, "reply", return_value=0),
         ):
             [event] = nfs_wire.summarize(rows, 0, 5_000_000_000)["attempts"]
