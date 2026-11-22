@@ -306,6 +306,9 @@ saves the corresponding shard wait, append and durable publication stages
 in `s3-put.log`. Match it to `io_request id` and `journal_durable_phase request`.
 Compare a Files checkpoint's writer interval with the matched request
 before attributing time to shared storage.
+With the joint checkpoint and journal phase probes together, the S3 timeline
+matches `s3-checkpoints.log` to the actual Control writer leases. It reports
+overlap before and after body readiness within the same owner process.
 
 For a mixed Block READ or WRITE cell, add `--block-sched-trace` and
 `--server-env GAMJA_IO_JOURNAL_PHASE_PROBE=1` to collect device, ext4 and JBD2

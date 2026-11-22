@@ -7,8 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from block_scheduler import durations, retained_window, timeline, timestamp
-from commit_timeline import records
-from journal_phases import load
+from journal_phases import load, records
 from put_timeline import BLOCK_REQUEST, EVENT, overlap
 
 def kernel_reads(path, threads):

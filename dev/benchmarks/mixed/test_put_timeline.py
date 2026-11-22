@@ -3,10 +3,20 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from put_timeline import UNKNOWN_DOMAIN, durable_queue_wait, kernel_evidence, kernel_intervals, overlap
+from put_timeline import (UNKNOWN_DOMAIN, checkpoint_writer_intervals, durable_queue_wait,
+                          kernel_evidence, kernel_intervals, overlap, request_checkpoint_overlap)
 
 
 class PutTimelineTests(unittest.TestCase):
+    def test_matches_one_control_lease_and_splits_at_body_ready(self):
+        probe = dict(pid=1, writer_ns=1500, commit_ns=2800, done_ns=4500)
+        lease = dict(pid=1, granted_ns=1450, released_ns=3100, **{"class": "control"})
+        matched = checkpoint_writer_intervals([probe], [lease, dict(lease, pid=2)])
+        owner = dict(mono_start_ns=1000, total_us=4, body_ready_us=1)
+        self.assertEqual(request_checkpoint_overlap(owner, matched[1]), {
+            "request_ns": 1650, "before_body_ready_ns": 550, "after_body_ready_ns": 1100})
+        self.assertFalse(checkpoint_writer_intervals([probe], [lease, dict(lease, released_ns=4000)]))
+
     def test_clips_and_merges_intersecting_grants(self):
         self.assertEqual(overlap((10, 30), [(27, 35), (1, 11), (12, 20), (14, 22)]), 14)
 

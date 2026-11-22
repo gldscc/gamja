@@ -9,15 +9,18 @@ import sys
 
 
 def load(path):
-    for line in path.read_text().splitlines():
-        if not line.startswith("journal_durable_phase "):
-            continue
-        fields = dict(word.split("=", 1) for word in line.split()[1:])
-        row = {key: value if key in ("phase", "class", "op", "commit_stage") else int(value)
-               for key, value in fields.items()}
+    for row in records(path, "journal_durable_phase ", ("phase", "class", "op", "commit_stage")):
         if not row["ready_ns"] <= row["granted_ns"] <= row["done_ns"]:
             raise ValueError("journal phase timestamps are out of order")
         yield row
+
+
+def records(path, prefix, labels=()):
+    with path.open() as source:
+        for line in source:
+            if line.startswith(prefix):
+                fields = dict(word.split("=", 1) for word in line[len(prefix):].split())
+                yield {k: v if k in labels else int(v) for k, v in fields.items()}
 
 
 def ready_pairs(rows):

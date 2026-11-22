@@ -8,16 +8,9 @@ import re
 from pathlib import Path
 
 from block_scheduler import timestamp
-from journal_phases import load
+from journal_phases import load, records
 from put_timeline import EVENT, durable_queue_wait, kernel_evidence, kernel_intervals, overlap, stats
 from request_stages import requests
-
-
-def records(path, prefix, labels=()):
-    for line in path.read_text().splitlines():
-        if line.startswith(prefix):
-            fields = dict(word.split("=", 1) for word in line[len(prefix):].split())
-            yield {k: v if k in labels else int(v) for k, v in fields.items()}
 
 
 def preceding(waiter, leases):
@@ -257,7 +250,7 @@ def analyze(folder):
                 block_grants[row["request"]].append(row)
         if row["op"] in ("flush", "durable_write"):
             phases[row["pid"], row["class"], row["request"]].append((row["granted_ns"], row["done_ns"]))
-    checkpoint_log = folder/"block-checkpoints.log"
+    checkpoint_log = folder/"s3-checkpoints.log"
     checkpoints = list(records(checkpoint_log, "s3_checkpoint_probe ")) if checkpoint_log.is_file() else []
     files_log = folder/"files-journal.log"
     files_checkpoints = list(records(files_log, "files_checkpoint ", ("pool",))) if files_log.is_file() else []

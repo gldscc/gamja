@@ -648,11 +648,12 @@ lease_seconds = {LEASE_SECONDS}
             requests = any(value in ("GAMJA_IO_REQUEST_TRACE=1", "GAMJA_NFS_SPLIT_TRACE=1")
                            or value.startswith("GAMJA_IO_REQUEST_TAIL_US=")
                            for value in self.server_env)
-            files_probe = self.files_journal and "GAMJA_IO_JOINT_COW_PROBE=1" in self.server_env
+            joint_probe = "GAMJA_IO_JOINT_COW_PROBE=1" in self.server_env
+            files_probe = self.files_journal and joint_probe
             journal_probe = "GAMJA_IO_JOURNAL_PHASE_PROBE=1" in self.server_env
             s3_probe = "GAMJA_S3_PUT_TRACE=1" in self.server_env
             retain = trigger is None or captured_tail
-            if retain and (requests or files_probe or journal_probe or s3_probe):
+            if retain and (requests or joint_probe or journal_probe or s3_probe):
                 since, until = (f"{stamp // 10**9}.{stamp % 10**9:09d}"
                                 for stamp in (local_start, local_finish))
                 logs = command(self.docker_args("logs", "--since", since, "--until", until, self.server))
@@ -670,13 +671,17 @@ lease_seconds = {LEASE_SECONDS}
                         line + "\n" for line in lines if line.startswith("journal_durable_phase ")))
                     (dest / "commit-writers.log").write_text("".join(
                         line + "\n" for line in lines if line.startswith("commit_writer ")))
+                if joint_probe:
+                    (dest / "s3-checkpoints.log").write_text("".join(
+                        line + "\n" for line in lines
+                        if line.startswith(("s3_checkpoint_probe ", "s3_checkpoint_dispatch_probe "))))
                 if files_probe:
                     (dest / "files-journal.log").write_text("".join(
                         line + "\n" for line in lines if line.startswith((
                             "files_approval ", "files_checkpoint ", "files_joint_checkpoint ",
                             "files_admission_refusal ", "files_s3_preempt ", "files_capacity_wait ",
                         ))))
-            if retain and "block" in result and "GAMJA_IO_JOINT_COW_PROBE=1" in self.server_env:
+            if retain and "block" in result and joint_probe:
                 block = result["block"]
                 begin = block["start_wall_ns"]
                 end = begin + round(block["seconds"] * 10**9)
@@ -685,7 +690,7 @@ lease_seconds = {LEASE_SECONDS}
                 logs = command(self.docker_args("logs", "--since", since, "--until", until, self.server))
                 prefixes = (
                     "block_pipeline_checkpoint ", "block_pipeline_checkpoint_writer ",
-                    "block_pipeline_reuse ", "s3_checkpoint_dispatch_probe ", "s3_checkpoint_probe ",
+                    "block_pipeline_reuse ",
                 )
                 lines = (logs.stdout + "\n" + logs.stderr).splitlines()
                 (dest / "block-checkpoints.log").write_text("".join(
