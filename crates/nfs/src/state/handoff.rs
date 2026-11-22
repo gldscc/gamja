@@ -5,12 +5,13 @@ use super::{
 };
 use crate::{
     filesystem::{FileSystem, Kind},
-    server::{Config, Replay},
+    replay_log::{MAX_REPLAY_ENTRIES, ReplayLog},
+    server::Config,
     wire::*,
 };
 use contracts::state::MAX_STATE_BYTES;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -49,14 +50,14 @@ struct Capture {
 }
 struct Decoded {
     state: State,
-    replays: VecDeque<Replay>,
+    replays: ReplayLog,
     control: Vec<u8>,
 }
 
 impl State {
     pub(crate) fn freeze_snapshot(
         &mut self,
-        replays: &VecDeque<Replay>,
+        replays: &ReplayLog,
         config: &Config,
     ) -> Result<HandoffToken> {
         if self.io_clients.iter().any(|client| *client != 0) {
@@ -172,7 +173,7 @@ impl State {
         fs: &dyn FileSystem,
         config: &Config,
         token: &HandoffToken,
-    ) -> Result<(Self, VecDeque<Replay>)> {
+    ) -> Result<(Self, ReplayLog)> {
         let current = persistence
             .load_control()?
             .ok_or(NfsError(STALE_CLIENTID))?;
@@ -318,7 +319,7 @@ fn wall() -> Result<u64> {
 fn serialize(
     out: &mut Writer,
     state: &State,
-    replays: &VecDeque<Replay>,
+    replays: &ReplayLog,
     config: &Config,
     time: &Capture,
     id: [u8; 16],
@@ -412,13 +413,11 @@ fn serialize(
             out.u32(range.kind)?;
         }
     }
-    if replays.len() > 128
-        || replays.iter().map(|r| r.response.len()).sum::<usize>() > config.max_replay_bytes
-    {
+    if replays.bytes() > config.max_replay_bytes {
         return Err(NfsError(RESOURCE));
     }
-    out.u32(replays.len() as u32)?;
-    for replay in replays {
+    out.u32(replays.entries().len() as u32)?;
+    for replay in replays.entries() {
         match replay.peer {
             IpAddr::V4(ip) => {
                 out.u32(4)?;
@@ -708,9 +707,8 @@ fn decode(
             return Err(NfsError(SERVERFAULT));
         }
     }
-    let n = count(&mut input, 128, 44)?;
-    let mut replays = VecDeque::with_capacity(n);
-    let mut replay_bytes = 0usize;
+    let n = count(&mut input, MAX_REPLAY_ENTRIES, 44)?;
+    let mut replays = ReplayLog::new(config.max_replay_bytes);
     for _ in 0..n {
         let peer = match input.u32()? {
             4 => IpAddr::V4(Ipv4Addr::from(
@@ -723,18 +721,12 @@ fn decode(
         };
         let digest = input.fixed(32)?.try_into().unwrap();
         let response = input.opaque(config.max_reply_bytes + 24)?;
-        replay_bytes = replay_bytes
-            .checked_add(response.len())
-            .filter(|n| *n <= config.max_replay_bytes)
-            .ok_or(NfsError(RESOURCE))?;
         if response.len() < 20 || !config.allowed_peers.contains(&peer) {
             return Err(NfsError(SERVERFAULT));
         }
-        replays.push_back(Replay {
-            peer,
-            digest,
-            response: response.to_vec(),
-        });
+        if !replays.restore(peer, digest, response) {
+            return Err(NfsError(RESOURCE));
+        }
     }
     input.finish()?;
     let mut state = State {

@@ -572,7 +572,7 @@ fn freeze_waits_for_both_durable_pair_replies_to_enter_the_replay_snapshot() {
             .server
             .shared
             .replays
-            .snapshot(|current| Ok(current.len()))
+            .snapshot(|current| Ok(current.entries().len()))
             .unwrap(),
         2
     );

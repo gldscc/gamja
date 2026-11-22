@@ -12,9 +12,9 @@ mod reads;
 mod replay;
 pub use pair::PairStats;
 
-use crate::{filesystem::FileSystem, rpc, state::State, wire::*};
+use crate::{filesystem::FileSystem, replay_log::ReplayLog, rpc, state::State, wire::*};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     io,
     net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     path::PathBuf,
@@ -161,11 +161,6 @@ impl Config {
     }
 }
 
-pub(crate) struct Replay {
-    pub(crate) peer: IpAddr,
-    pub(crate) digest: [u8; 32],
-    pub(crate) response: Vec<u8>,
-}
 #[derive(Default)]
 struct Admission {
     paused: bool,
@@ -296,9 +291,9 @@ impl Server {
                 )
             }
             .map_err(io::Error::other)?;
-            (state, VecDeque::new())
+            (state, ReplayLog::new(config.max_replay_bytes))
         };
-        let replays = replay::Cache::new(replays, config.max_replay_bytes);
+        let replays = replay::Cache::new(replays);
         Ok(Self {
             listener,
             shared: Arc::new(Shared {
