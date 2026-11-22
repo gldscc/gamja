@@ -62,6 +62,19 @@ pub struct ReadySectorWrite<'a> {
     pub bytes: &'a [u8],
 }
 
+pub struct BufferedSectorWrite {
+    pub access: Access,
+    pub offset: u64,
+    pub body: bytes::Bytes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadySectorPairing {
+    Disabled,
+    AtDispatch { cross_volume: bool },
+    AtWriter,
+}
+
 /// A shard's offsets are in its compact logical space.
 /// WRITE and DISCARD complete only after the data and its references are durable.
 /// The caller must finish all preceding shard requests before issuing FLUSH.
@@ -84,12 +97,8 @@ pub trait BlockOwner: Send + Sync {
         false
     }
 
-    fn accepts_ready_sector_pairs(&self) -> bool {
-        false
-    }
-
-    fn accepts_cross_volume_ready_pairs(&self) -> bool {
-        false
+    fn ready_sector_pairing(&self) -> ReadySectorPairing {
+        ReadySectorPairing::Disabled
     }
 
     /// Approve two already-ready sectors. Invoke first_done once after the first
@@ -100,6 +109,20 @@ pub trait BlockOwner: Send + Sync {
         _: &mut dyn FnMut(),
     ) -> Result<PairApproval> {
         Ok(PairApproval::Declined)
+    }
+
+    /// An AtWriter owner takes the peer once when its writer acquisition
+    /// completes, including on acquisition failure. Each result is the final
+    /// outcome for that sector. A successful write is durable and visible.
+    fn write_and_claim_ready_peer(
+        &self,
+        first: BufferedSectorWrite,
+        take: &mut dyn FnMut() -> Option<BufferedSectorWrite>,
+    ) -> (Result<()>, Option<Result<()>>) {
+        let peer = take();
+        let first = self.write_and_flush(first.access, first.offset, &first.body);
+        let peer = peer.map(|write| self.write_and_flush(write.access, write.offset, &write.body));
+        (first, peer)
     }
 
     fn has_background_checkpoint(&self) -> bool {

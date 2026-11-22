@@ -213,20 +213,28 @@ impl PreparedMessage {
         tokio::time::Instant::now() >= self.permit.deadline
     }
 
-    pub(super) fn execute<T>(&mut self, dispatch: impl FnOnce() -> T) -> T {
+    pub(super) fn observe_worker_start(&mut self) {
         let first = self.queued.take().is_some();
         if let Some(trace) = self.trace()
             && first
         {
             trace.mark(Stage::WorkerStart);
         }
+    }
+
+    pub(super) fn observe_worker_done(&self) {
+        if let Some(trace) = self.trace() {
+            trace.mark(Stage::WorkerDone);
+        }
+    }
+
+    pub(super) fn execute<T>(&mut self, dispatch: impl FnOnce() -> T) -> T {
+        self.observe_worker_start();
         let result = trace::with_trace(self.permit.trace.clone(), || {
             let _storage = self.trace().map(|trace| trace.span(Stage::Storage));
             model::io::with_class(self.permit.class, dispatch)
         });
-        if let Some(trace) = self.trace() {
-            trace.mark(Stage::WorkerDone);
-        }
+        self.observe_worker_done();
         result
     }
 }

@@ -260,7 +260,12 @@ fn pipeline_ready_pair_validates_each_volume_and_reopens_equal_offsets() -> Resu
             owner.create_volume(access.volume, access.owner_epoch, SECTOR_BYTES as u64)?;
             owner.attach(access.volume, access.owner_epoch, access.attachment)?;
         }
-        assert_eq!(owner.accepts_cross_volume_ready_pairs(), grouped);
+        assert_eq!(
+            owner.ready_sector_pairing(),
+            ReadySectorPairing::AtDispatch {
+                cross_volume: grouped
+            }
+        );
         let stale = Access {
             attachment: OLD,
             ..second
@@ -583,6 +588,130 @@ fn full_window_fallback_stages_the_suffix_before_the_next_approval() -> Result<(
     owner.read(access, 0, &mut data)?;
     assert_eq!(data, [65; SECTOR_BYTES]);
     Ok(())
+}
+
+#[test]
+fn cow_peer_claim_waits_for_the_writer_and_recovers_both_sectors() -> Result<()> {
+    use std::{os::unix::process::ExitStatusExt, process::Command};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("block");
+    let status = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "block::tests::cow_peer_claim_crash_child",
+            "--ignored",
+        ])
+        .env("GAMJA_COW_PEER_FIXTURE", &path)
+        .status()?;
+    assert_eq!(status.signal(), Some(9));
+
+    let shard = ShardId(3);
+    let pool = Pool::open(&[path.clone()], Limits::default())?;
+    let owner = NativeBlockShard::new(pool.raw_store(), shard).with_coalesced_writes();
+    let mut read = [[0; SECTOR_BYTES]; 2];
+    owner.read(access(shard, OLD), 0, read.as_flattened_mut())?;
+    assert_eq!(read, [[7; SECTOR_BYTES], [9; SECTOR_BYTES]]);
+    owner.detach(VOLUME, EPOCH, OLD)?;
+    owner.attach(VOLUME, EPOCH, NEW)?;
+    drop((owner, pool));
+
+    let pool = Pool::open(&[path], Limits::default())?;
+    let owner = NativeBlockShard::new(pool.raw_store(), shard).with_coalesced_writes();
+    let stale = access(shard, OLD);
+    let before = owner.store.generation()?;
+    let (first, peer) = owner.write_and_claim_ready_peer(buffered(stale, 0, 11), &mut || {
+        Some(buffered(stale, SECTOR_BYTES as u64, 13))
+    });
+    assert!(matches!(first, Err(Error::Unauthorized)));
+    assert!(matches!(peer, Some(Err(Error::Unauthorized))));
+    assert_eq!(owner.store.generation()?, before);
+    owner.read(access(shard, NEW), 0, read.as_flattened_mut())?;
+    assert_eq!(read, [[7; SECTOR_BYTES], [9; SECTOR_BYTES]]);
+
+    owner.store.drain(Duration::from_secs(1))?;
+    let current = access(shard, NEW);
+    let mut claims = 0;
+    let (first, peer) = owner.write_and_claim_ready_peer(buffered(current, 0, 11), &mut || {
+        claims += 1;
+        Some(buffered(current, SECTOR_BYTES as u64, 13))
+    });
+    assert_eq!(claims, 1);
+    assert!(matches!(first, Err(Error::ResourceExhausted(_))));
+    assert!(matches!(peer, Some(Err(Error::ResourceExhausted(_)))));
+    Ok(())
+}
+
+#[test]
+#[ignore = "child process for SIGKILL after a shared COW approval"]
+fn cow_peer_claim_crash_child() -> Result<()> {
+    let Some(path) = std::env::var_os("GAMJA_COW_PEER_FIXTURE") else {
+        return Ok(());
+    };
+    let pool = Pool::create_image(path, 64 << 20, Limits::default())?;
+    let shard = ShardId(3);
+    let owner = NativeBlockShard::new(pool.raw_store(), shard).with_coalesced_writes();
+    let capacity = 2 * SECTOR_BYTES as u64;
+    owner.create_volume(VOLUME, EPOCH, capacity)?;
+    owner.attach(VOLUME, EPOCH, OLD)?;
+    assert_eq!(owner.ready_sector_pairing(), ReadySectorPairing::AtWriter);
+    let access = access(shard, OLD);
+
+    for bad_first in [false, true] {
+        let before = owner.store.generation()?;
+        let (first, second) = if bad_first {
+            (capacity, 0)
+        } else {
+            (0, capacity)
+        };
+        let (first, peer) = owner
+            .write_and_claim_ready_peer(buffered(access, first, 4), &mut || {
+                Some(buffered(access, second, 5))
+            });
+        let (valid, invalid) = if bad_first {
+            (peer.unwrap(), first)
+        } else {
+            (first, peer.unwrap())
+        };
+        valid?;
+        assert!(matches!(invalid, Err(Error::InvalidArgument(_))));
+        assert_eq!(owner.store.generation()?, before + 1);
+    }
+
+    let before = owner.store.generation()?;
+    let peer = std::sync::Mutex::new(None);
+    std::thread::scope(|threads| -> Result<()> {
+        let writer = owner.store.begin_write()?;
+        let request = threads.spawn(|| {
+            owner.write_and_claim_ready_peer(buffered(access, 0, 7), &mut || {
+                peer.lock().unwrap().take()
+            })
+        });
+        let until = std::time::Instant::now() + Duration::from_secs(1);
+        while owner.store.activity().write_waiters == 0 {
+            assert!(std::time::Instant::now() < until, "COW writer did not wait");
+            std::thread::yield_now();
+        }
+        *peer.lock().unwrap() = Some(buffered(access, SECTOR_BYTES as u64, 9));
+        writer.abort()?;
+        let (first, second) = request.join().unwrap();
+        first?;
+        second.expect("waiting writer did not claim its peer")?;
+        Ok(())
+    })?;
+    assert_eq!(owner.store.generation()?, before + 1);
+    std::process::Command::new("kill")
+        .args(["-KILL", &std::process::id().to_string()])
+        .status()?;
+    panic!("crash fixture survived SIGKILL");
+}
+
+fn buffered(access: Access, offset: u64, value: u8) -> BufferedSectorWrite {
+    BufferedSectorWrite {
+        access,
+        offset,
+        body: bytes::Bytes::from(vec![value; SECTOR_BYTES]),
+    }
 }
 
 #[test]

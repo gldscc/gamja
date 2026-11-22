@@ -1,6 +1,6 @@
 use contracts::{
     ObjectService,
-    block::{Attachment, BlockOwner, SECTOR_BYTES, VolumeId, VolumeLayout},
+    block::{Attachment, BlockOwner, ReadySectorPairing, SECTOR_BYTES, VolumeId, VolumeLayout},
     routing::{OwnerEpoch, OwnerMap, ShardId},
 };
 use model::{DatasetId, Error, ObjectCondition};
@@ -464,8 +464,14 @@ fn combined_block_rpc_reports_uncertainty_if_flush_fails_after_write() {
         fn coalesces_sector_writes(&self) -> bool {
             self.buffered
         }
-        fn accepts_ready_sector_pairs(&self) -> bool {
-            self.ready
+        fn ready_sector_pairing(&self) -> ReadySectorPairing {
+            if self.ready {
+                ReadySectorPairing::AtDispatch {
+                    cross_volume: false,
+                }
+            } else {
+                ReadySectorPairing::Disabled
+            }
         }
     }
     let writer = [8; 16];
@@ -550,8 +556,14 @@ fn check_block_checkpoint_with_two_workers(ready: bool) {
         fn flush(&self, _: Access) -> model::Result<()> {
             Ok(())
         }
-        fn accepts_ready_sector_pairs(&self) -> bool {
-            self.ready_lane
+        fn ready_sector_pairing(&self) -> ReadySectorPairing {
+            if self.ready_lane {
+                ReadySectorPairing::AtDispatch {
+                    cross_volume: false,
+                }
+            } else {
+                ReadySectorPairing::Disabled
+            }
         }
         fn has_background_checkpoint(&self) -> bool {
             true

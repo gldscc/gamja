@@ -237,9 +237,15 @@ fn start(
             "Block administration requires an explicitly authorized mTLS peer",
         ));
     }
-    let accepts_ready_pairs =
-        matches!(&backend, Backend::Block(owner, _) if owner.accepts_ready_sector_pairs());
-    if config.share_ready_execution && (!accepts_ready_pairs || config.node_credits.is_none()) {
+    use contracts::block::ReadySectorPairing;
+    let pairing = match &backend {
+        Backend::Block(owner, _) => owner.ready_sector_pairing(),
+        _ => ReadySectorPairing::Disabled,
+    };
+    if config.share_ready_execution
+        && (!matches!(pairing, ReadySectorPairing::AtDispatch { .. })
+            || config.node_credits.is_none())
+    {
         return Err(Error::InvalidArgument(
             "shared Block execution requires a ready owner and node credits",
         ));
@@ -263,7 +269,8 @@ fn start(
     let block_checkpoint =
         matches!(&backend, Backend::Block(owner, _) if owner.has_background_checkpoint())
             .then(|| Arc::new(Notify::new()));
-    let block_ready = accepts_ready_pairs.then(|| Arc::new(block::ReadyLane::default()));
+    let block_ready =
+        (pairing != ReadySectorPairing::Disabled).then(|| Arc::new(block::ReadyLane::new(pairing)));
     let block_intake = if config.share_ready_execution {
         let launches = config
             .node_credits

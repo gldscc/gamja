@@ -4,7 +4,7 @@ use super::{
     write_sector,
 };
 use bytes::Bytes;
-use contracts::block::{BlockOwner, shared_approval_error};
+use contracts::block::{BlockOwner, BufferedSectorWrite, shared_approval_error};
 use model::{Error, Result};
 use std::{
     sync::{Condvar, Mutex, MutexGuard, mpsc},
@@ -84,6 +84,10 @@ impl Lane {
         self.slot.lock().unwrap_or_else(|err| err.into_inner())
     }
 
+    pub(super) fn same_volume_only(&self) -> bool {
+        !self.cross_volume
+    }
+
     pub(super) fn write(
         &self,
         owner: &NativeBlockShard,
@@ -129,74 +133,26 @@ impl Lane {
                 offer.close_after(Duration::from_micros(50))
             });
         }
-        let started = owner.store.begin_write_wait(WRITE_WAIT);
-        let follower = offer.close();
-        let decision = (|| {
-            let mut tx = started?;
-            let checked = checked_capacity(owner, &mut tx, &scope, access);
-
-            // A different CSI volume has its own durable epoch, attachment and bound.
-            let second = follower.as_ref().map(|peer| {
-                let peer_scope = owner.access_scope(peer.access)?;
-                let capacity = if peer.access == access {
-                    *checked.as_ref().map_err(shared_approval_error)?
-                } else {
-                    checked_capacity(owner, &mut tx, &peer_scope, peer.access)?
-                };
-                checked_end(capacity, peer.offset, SECTOR_BYTES)?;
-                Ok(peer_scope)
-            });
-            let first = checked
-                .and_then(|capacity| checked_end(capacity, offset, SECTOR_BYTES).map(|_| ()));
-            if first.is_ok() {
-                owner.record_access(access, offset, SECTOR_BYTES);
-                write_sector(&mut tx, &scope.sector(offset / SECTOR_BYTES as u64), &body)?;
-            }
-            drop(body);
-            if let (Some(peer), Some(Ok(peer_scope))) = (follower.as_ref(), second.as_ref()) {
-                owner.record_access(peer.access, peer.offset, SECTOR_BYTES);
-                write_sector(
-                    &mut tx,
-                    &peer_scope.sector(peer.offset / SECTOR_BYTES as u64),
-                    &peer.body,
-                )?;
-            }
-            tx.commit()?;
-            Ok((first, second))
-        })();
-        match decision {
-            Ok((first, second)) => {
-                if let Some(Follower {
-                    access: peer,
-                    body,
-                    done,
-                    ..
-                }) = follower
-                {
-                    drop(body);
-                    let second = second.expect("follower was checked").map(|_| ());
-                    if first.is_ok()
-                        && second.is_ok()
-                        && model::io::trace::joint_cow_probe_enabled()
-                    {
-                        let request = model::io::trace::current().map_or(0, |trace| trace.id());
-                        eprintln!(
-                            "block_cow_pair request={request} cross_volume={}",
-                            u8::from(access.volume != peer.volume)
-                        );
-                    }
-                    let _ = done.send(second);
+        let mut reply = None;
+        let first = BufferedSectorWrite {
+            access,
+            offset,
+            body,
+        };
+        let (first, second) = write_cow_offered(owner, Ok(scope), first, || {
+            offer.close().map(|peer| {
+                reply = Some(peer.done);
+                BufferedSectorWrite {
+                    access: peer.access,
+                    offset: peer.offset,
+                    body: peer.body,
                 }
-                first
-            }
-            Err(error) => {
-                let result = Err(error);
-                if let Some(peer) = follower {
-                    peer.reply_shared(&result);
-                }
-                result
-            }
+            })
+        });
+        if let Some(reply) = reply {
+            let _ = reply.send(second.expect("claimed follower has an approval outcome"));
         }
+        first
     }
 
     #[cfg(test)]
@@ -207,6 +163,102 @@ impl Lane {
             slot.as_ref().is_some_and(|slot| slot.follower.is_some()),
         )
     }
+}
+
+pub(super) fn write_cow_offered(
+    owner: &NativeBlockShard,
+    scope: Result<Scope>,
+    first: BufferedSectorWrite,
+    take: impl FnOnce() -> Option<BufferedSectorWrite>,
+) -> (Result<()>, Option<Result<()>>) {
+    let started = scope.and_then(|scope| {
+        owner
+            .store
+            .begin_write_wait(WRITE_WAIT)
+            .map(|tx| (scope, tx))
+    });
+    let peer = take();
+    let paired = peer.is_some();
+    let decision = (|| {
+        let (scope, mut tx) = started?;
+        let cross_volume = peer
+            .as_ref()
+            .is_some_and(|peer| peer.access.volume != first.access.volume);
+        let capacity = checked_capacity(owner, &mut tx, &scope, first.access);
+        let second = peer.as_ref().map(|peer| {
+            let peer_scope = if peer.access == first.access {
+                if peer.offset == first.offset {
+                    return Err(Error::InvalidArgument("paired Block sectors overlap"));
+                }
+                None
+            } else {
+                Some(owner.access_scope(peer.access)?)
+            };
+            // Each volume has its own durable epoch, attachment and bound.
+            let capacity = if let Some(peer_scope) = &peer_scope {
+                checked_capacity(owner, &mut tx, peer_scope, peer.access)?
+            } else {
+                *capacity.as_ref().map_err(shared_approval_error)?
+            };
+            check_sector(capacity, peer)?;
+            Ok(peer_scope)
+        });
+        let first_result = capacity.and_then(|capacity| check_sector(capacity, &first));
+        if first_result.is_ok() {
+            stage_sector(owner, &mut tx, &scope, &first)?;
+        }
+        drop(first);
+        let second_result = match peer.zip(second) {
+            Some((peer, Ok(peer_scope))) => {
+                stage_sector(owner, &mut tx, peer_scope.as_ref().unwrap_or(&scope), &peer)?;
+                Some(Ok(()))
+            }
+            Some((_, Err(error))) => Some(Err(error)),
+            None => None,
+        };
+        tx.commit()?;
+        if first_result.is_ok()
+            && matches!(second_result, Some(Ok(())))
+            && model::io::trace::joint_cow_probe_enabled()
+        {
+            let request = model::io::trace::current().map_or(0, |trace| trace.id());
+            eprintln!(
+                "block_cow_pair request={request} cross_volume={}",
+                u8::from(cross_volume),
+            );
+        }
+        Ok((first_result, second_result))
+    })();
+    match decision {
+        Ok(result) => result,
+        Err(error) => {
+            let second = paired.then(|| Err(shared_approval_error(&error)));
+            (Err(error), second)
+        }
+    }
+}
+
+fn check_sector(capacity: u64, write: &BufferedSectorWrite) -> Result<()> {
+    if write.body.len() != SECTOR_BYTES {
+        return Err(Error::InvalidArgument(
+            "paired Block write must be one sector",
+        ));
+    }
+    checked_end(capacity, write.offset, SECTOR_BYTES).map(|_| ())
+}
+
+fn stage_sector(
+    owner: &NativeBlockShard,
+    tx: &mut Transaction<'_>,
+    scope: &Scope,
+    write: &BufferedSectorWrite,
+) -> Result<()> {
+    owner.record_access(write.access, write.offset, SECTOR_BYTES);
+    write_sector(
+        tx,
+        &scope.sector(write.offset / SECTOR_BYTES as u64),
+        &write.body,
+    )
 }
 
 fn checked_capacity(

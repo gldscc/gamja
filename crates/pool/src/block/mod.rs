@@ -17,8 +17,8 @@ pub use selection::JournalChoice;
 
 use contracts::{
     block::{
-        Access, Attachment, BlockOwner, MAX_BLOCK_IO_BYTES, ReadySectorWrite, SECTOR_BYTES,
-        VolumeId, checked_end,
+        Access, Attachment, BlockOwner, BufferedSectorWrite, MAX_BLOCK_IO_BYTES,
+        ReadySectorPairing, ReadySectorWrite, SECTOR_BYTES, VolumeId, checked_end,
     },
     routing::{OwnerEpoch, ShardId},
 };
@@ -488,20 +488,23 @@ impl BlockOwner for NativeBlockShard {
         self.pairs.is_some()
     }
 
-    fn accepts_ready_sector_pairs(&self) -> bool {
-        #[cfg(feature = "journal-pipeline-experiment")]
-        if self.pipeline.is_some() {
-            return true;
-        }
-        false
-    }
-
-    fn accepts_cross_volume_ready_pairs(&self) -> bool {
+    fn ready_sector_pairing(&self) -> ReadySectorPairing {
         #[cfg(feature = "journal-pipeline-experiment")]
         if let Some(journal) = &self.pipeline {
-            return journal.uses_grouped_approvals();
+            return ReadySectorPairing::AtDispatch {
+                cross_volume: journal.uses_grouped_approvals(),
+            };
         }
-        false
+        if self.journal.is_none()
+            && self
+                .pairs
+                .as_ref()
+                .is_some_and(pair::Lane::same_volume_only)
+        {
+            ReadySectorPairing::AtWriter
+        } else {
+            ReadySectorPairing::Disabled
+        }
     }
 
     fn try_write_ready_pair(
@@ -515,6 +518,21 @@ impl BlockOwner for NativeBlockShard {
         }
         let _ = (pair, first_done);
         Ok(PairApproval::Declined)
+    }
+
+    fn write_and_claim_ready_peer(
+        &self,
+        first: BufferedSectorWrite,
+        take: &mut dyn FnMut() -> Option<BufferedSectorWrite>,
+    ) -> (Result<()>, Option<Result<()>>) {
+        let scope = if self.ready_sector_pairing() == ReadySectorPairing::AtWriter {
+            self.access_scope(first.access)
+        } else {
+            Err(Error::InvalidArgument(
+                "Block owner does not pair sectors at writer acquisition",
+            ))
+        };
+        pair::write_cow_offered(self, scope, first, take)
     }
 
     fn write_buffered(&self, access: Access, offset: u64, input: bytes::Bytes) -> Result<()> {

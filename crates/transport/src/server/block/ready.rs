@@ -2,7 +2,10 @@
 use super::{Encoder, Operation, ResponseBody, reply_error, work};
 use bytes::Bytes;
 use contracts::admission::Credit;
-use contracts::block::{Access, BlockOwner, ReadySectorWrite, SECTOR_BYTES, shared_approval_error};
+use contracts::block::{
+    Access, BlockOwner, BufferedSectorWrite, ReadySectorPairing, ReadySectorWrite, SECTOR_BYTES,
+    shared_approval_error,
+};
 use hyper::Response;
 use model::{Error, Result, io::PairApproval};
 use std::{
@@ -11,10 +14,17 @@ use std::{
 };
 use tokio::sync::{Notify, oneshot};
 
-#[derive(Default)]
 pub(in crate::server) struct ReadyLane {
-    offered: Mutex<Option<Batch>>,
+    offered: Mutex<Option<Offered>>,
     peer_ready: Condvar,
+    pairing: ReadySectorPairing,
+}
+
+struct Offered {
+    access: Access,
+    offset: u64,
+    first: Option<Job>,
+    second: Option<Job>,
 }
 
 struct Batch {
@@ -43,6 +53,14 @@ impl Job {
 }
 
 impl ReadyLane {
+    pub(in crate::server) fn new(pairing: ReadySectorPairing) -> Self {
+        Self {
+            offered: Mutex::new(None),
+            peer_ready: Condvar::new(),
+            pairing,
+        }
+    }
+
     pub(super) async fn submit(
         self: &Arc<Self>,
         owner: Arc<dyn BlockOwner>,
@@ -87,15 +105,19 @@ impl ReadyLane {
         let mut slot = self.offered.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(batch) = slot.as_mut() {
             if batch.second.is_none()
-                && ((batch.first.access == job.access && batch.first.offset != job.offset)
-                    || (owner.accepts_cross_volume_ready_pairs()
-                        && batch.first.access.shard == job.access.shard
-                        && batch.first.access.volume != job.access.volume))
+                && ((batch.access == job.access && batch.offset != job.offset)
+                    || (matches!(
+                        self.pairing,
+                        ReadySectorPairing::AtDispatch { cross_volume: true }
+                    ) && batch.access.shard == job.access.shard
+                        && batch.access.volume != job.access.volume))
             {
                 job.mark_ready(false);
                 batch.second = Some(job);
                 drop(slot);
-                self.peer_ready.notify_one();
+                if matches!(self.pairing, ReadySectorPairing::AtDispatch { .. }) {
+                    self.peer_ready.notify_one();
+                }
                 return;
             }
             job.mark_ready(true);
@@ -109,15 +131,31 @@ impl ReadyLane {
             });
         } else {
             job.mark_ready(false);
-            *slot = Some(Batch {
-                first: job,
+            *slot = Some(Offered {
+                access: job.access,
+                offset: job.offset,
+                first: None,
                 second: None,
             });
+            if self.pairing == ReadySectorPairing::AtWriter {
+                debug_assert!(execution.is_none());
+                let offer = WriterOffer(Some(self.clone()));
+                drop(slot);
+                tokio::task::spawn_blocking(move || {
+                    run_writer_offer(job, offer, owner, checkpoint)
+                });
+                return;
+            }
+            slot.as_mut().unwrap().first = Some(job);
             drop(slot);
             let lane = self.clone();
             dispatch(execution, move |credit| {
                 let mut slot = lane.offered.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(trace) = slot.as_ref().and_then(|batch| batch.first.work.trace()) {
+                if let Some(trace) = slot
+                    .as_ref()
+                    .and_then(|batch| batch.first.as_ref())
+                    .and_then(|job| job.work.trace())
+                {
                     trace.mark_block_peer_check();
                 }
                 // A peer can save an execution credit only in shared mode.
@@ -130,9 +168,13 @@ impl ReadyLane {
                         .unwrap_or_else(|e| e.into_inner())
                         .0;
                 }
-                let batch = slot
+                let offer = slot
                     .take()
                     .expect("scheduled Block offer belongs to this worker");
+                let batch = Batch {
+                    first: offer.first.expect("dispatch offer has a leader"),
+                    second: offer.second,
+                };
                 if let Some(trace) = batch.first.work.trace() {
                     trace.mark_block_claimed();
                     if let Some(trace) = batch.second.as_ref().and_then(|job| job.work.trace()) {
@@ -144,6 +186,93 @@ impl ReadyLane {
             });
         }
     }
+}
+
+struct WriterOffer(Option<Arc<ReadyLane>>);
+
+impl WriterOffer {
+    fn take(&mut self) -> Option<Job> {
+        let lane = self.0.take()?;
+        let offer = lane
+            .offered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        offer.and_then(|offer| offer.second)
+    }
+}
+
+impl Drop for WriterOffer {
+    fn drop(&mut self) {
+        let _ = self.take();
+    }
+}
+
+fn run_writer_offer(
+    job: Job,
+    mut offer: WriterOffer,
+    owner: Arc<dyn BlockOwner>,
+    checkpoint: Option<Arc<Notify>>,
+) {
+    let (write, mut work, reply) = take_sector(job);
+    let trace = work.trace().cloned();
+    let mut follower = None;
+    let (result, peer_result) = work.execute(|| {
+        owner.write_and_claim_ready_peer(write, &mut || {
+            let peer = offer.take();
+            if let Some(trace) = &trace {
+                trace.mark_block_claimed();
+            }
+            let (write, mut peer_work, peer_reply) = take_sector(peer?);
+            if let Some(trace) = peer_work.trace() {
+                trace.mark_block_claimed();
+            }
+            peer_work.observe_worker_start();
+            follower = Some((peer_work, peer_reply));
+            Some(write)
+        })
+    });
+    drop(work);
+    let follower = follower.map(|(work, reply)| {
+        work.observe_worker_done();
+        drop(work);
+        (
+            reply,
+            peer_result.unwrap_or_else(|| {
+                Err(Error::OutcomeUnknown(
+                    "Block writer did not report the peer result".into(),
+                ))
+            }),
+        )
+    });
+    if let Some(checkpoint) = checkpoint
+        && owner.background_checkpoint_due()
+    {
+        checkpoint.notify_one();
+    }
+    if let Some((reply, result)) = follower {
+        let _ = reply.send(result);
+    }
+    let _ = reply.send(result);
+}
+
+fn take_sector(
+    job: Job,
+) -> (
+    BufferedSectorWrite,
+    work::PreparedMessage,
+    oneshot::Sender<Result<()>>,
+) {
+    let at = job.bytes.len() - SECTOR_BYTES;
+    (
+        BufferedSectorWrite {
+            access: job.access,
+            offset: job.offset,
+            body: Bytes::from(job.bytes).slice(at..),
+        },
+        job.work,
+        job.reply,
+    )
 }
 
 fn dispatch(
