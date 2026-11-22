@@ -84,11 +84,16 @@ pub(crate) fn move_files_pool_checked(
     );
     if candidate.nfs.as_ref().map(|nfs| nfs.dataset) != Some(dataset.0)
         || candidate.storage.journaled_file_writes
-        || current.member_devices()? != candidate.member_devices()?
         || current.control_socket != candidate.control_socket
     {
         return Err(Error::InvalidArgument(
-            "Files move requires the same cold COW export and primary Pool",
+            "Files move requires the same cold COW export and control socket",
+        ));
+    }
+    let primary_devices = current.member_devices()?;
+    if primary_devices != candidate.member_devices()? {
+        return Err(Error::InvalidArgument(
+            "Files move requires the same primary Pool",
         ));
     }
     if control::load_handoff(&current.control_socket)?.is_some() {
@@ -104,7 +109,7 @@ pub(crate) fn move_files_pool_checked(
     let target = new.nfs.ok_or(Error::InvalidArgument(
         "candidate has no independent Files Pool",
     ))?;
-    let primary = pool::Pool::open(&current.member_devices()?, old.files)?;
+    let primary = pool::Pool::open(&primary_devices, old.files)?;
     let source = pool::Pool::open(source.devices, source.limits)?;
     let target = pool::Pool::open(target.devices, target.limits)?;
     if expected.is_some_and(|(id, pools)| id != dataset || pools != [source.id(), target.id()]) {
