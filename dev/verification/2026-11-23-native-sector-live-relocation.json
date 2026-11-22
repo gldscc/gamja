@@ -1,0 +1,416 @@
+{
+  "commit": "193ecdc14ef1e855536e2065759a96c3095ec73d",
+  "binary_sha256": "3d00368382baf71e1b04d226ceb32a7094002caba0e350233123d46c48c1596a",
+  "purpose": "Enable an existing Sector source to migrate while serving writes. Use the same COW destination, proof and owner fencing as the existing live relocation.",
+  "environment": "Darwin arm64, two native gamja release owner processes, loopback mTLS, distinct images on the same host filesystem. Default Store limits, four RPC workers and sixteen RPC connections per owner.",
+  "workload": "One foreground writer offers 100 WRITE+FLUSH/s for 2 seconds with 4 KiB payloads. Scheduled slots missed are separated from server rejection. Modes use the same binary and a fresh 4 MiB logical volume with 2 MiB seeded. The timed prepare starts 250 ms into the load. Idle or host-wide memory is outside this measurement.",
+  "active_approval_boundary": "Sector request gate drains in-flight approvals before persisting MovingOut. The gate also protects the final checkpoint capture. Source-to-target network I/O is outside this gate. The existing staged target and relocation proof own progress and publication.",
+  "retired_extent_boundary": "Read one page under the source request gate. If the file is absent, release that gate, capture a read view and check its bounded approval prefix, then release the checkpointer before scanning the pinned tree. Only closed segments with no checkpoint or pending approval references are retryable. A missing segment referenced by another live page in the same journal is corruption.",
+  "procedure": [
+    "Build the release gamja binary, create two 64 MiB images with native create-image, and obtain their Pool IDs from native inspect-devices.",
+    "Configure standalone native block serve for both owners with independent mTLS data-writer and admin certificates. Point rpc.relocation_target at the COW owner. Set journal_directory only for the Sector source trials.",
+    "Create and attach the source volume at epoch/generation 1. Seed 16 successive 128 KiB writes with FLUSH. Pace one client at offset 3 MiB and run relocate-cow prepare against the source with the fixed expected writer and destination scope.",
+    "SIGKILL and reopen the source. Verify idle, then catch-up with the original relocation request. After reprepare write two pages, discard one, write a third page and FLUSH.",
+    "Finish and check published epoch 2. SIGKILL and reopen both owners. Verify published status and denial of old source WRITE and FLUSH. Attach epoch/generation 2 on the target and verify seed-region changed bytes, tombstone, last accepted paced WRITE, and target FLUSH.",
+    "Repeat in ABBA and BAAB order. Run a separate Sector diagnostic with the request tail threshold 1800 us. Use native Block response trace IDs to match owner spans for writes overlapping prepare."
+  ],
+  "comparison": {
+    "direct": {
+      "min_acknowledged_per_200": 178,
+      "median_p99_ms": 15.577,
+      "max_p99_ms": 21.071,
+      "median_prepare_ms": 323.283,
+      "median_finish_ms": 39.075,
+      "max_source_rss_sample_mib": 16.266
+    },
+    "sector": {
+      "min_acknowledged_per_200": 161,
+      "median_p99_ms": 15.924,
+      "max_p99_ms": 167.811,
+      "median_prepare_ms": 478.012,
+      "median_finish_ms": 49.558,
+      "max_source_rss_sample_mib": 15.703
+    }
+  },
+  "untraced_ABBA": [
+    {
+      "mode": "direct",
+      "prepare_ns": 346796250,
+      "finish_ns": 42568333,
+      "offered": {
+        "scheduled": 200,
+        "acknowledged": 195,
+        "rejected": 0,
+        "missed": 5,
+        "p99_ns": 16556583,
+        "last": 44,
+        "overlapping_prepare": 30,
+        "overlapping_prepare_p99_ns": 19019709
+      },
+      "last_body_digest": "71c977c756a7cefeb080cc566338b1085a943428c2dacd619e3cd7b0bc14b0f8",
+      "rss_bytes_after_load": [
+        16826368,
+        14303232
+      ],
+      "recovered_after_kill_and_catchup": true,
+      "old_writer_rejected": true
+    },
+    {
+      "mode": "sector",
+      "prepare_ns": 470982750,
+      "finish_ns": 44273458,
+      "offered": {
+        "scheduled": 200,
+        "acknowledged": 161,
+        "rejected": 0,
+        "missed": 39,
+        "p99_ns": 167811292,
+        "last": 29,
+        "overlapping_prepare": 48,
+        "overlapping_prepare_p99_ns": 15616000
+      },
+      "last_body_digest": "71c977c756a7cefeb080cc566338b1085a943428c2dacd619e3cd7b0bc14b0f8",
+      "rss_bytes_after_load": [
+        16269312,
+        14548992
+      ],
+      "recovered_after_kill_and_catchup": true,
+      "old_writer_rejected": true
+    },
+    {
+      "mode": "sector",
+      "prepare_ns": 460629167,
+      "finish_ns": 51640000,
+      "offered": {
+        "scheduled": 200,
+        "acknowledged": 200,
+        "rejected": 0,
+        "missed": 0,
+        "p99_ns": 13898709,
+        "last": 44,
+        "overlapping_prepare": 47,
+        "overlapping_prepare_p99_ns": 13955375
+      },
+      "last_body_digest": "71c977c756a7cefeb080cc566338b1085a943428c2dacd619e3cd7b0bc14b0f8",
+      "rss_bytes_after_load": [
+        16252928,
+        14401536
+      ],
+      "recovered_after_kill_and_catchup": true,
+      "old_writer_rejected": true
+    },
+    {
+      "mode": "direct",
+      "prepare_ns": 299770666,
+      "finish_ns": 26787916,
+      "offered": {
+        "scheduled": 200,
+        "acknowledged": 200,
+        "rejected": 0,
+        "missed": 0,
+        "p99_ns": 14597500,
+        "last": 44,
+        "overlapping_prepare": 29,
+        "overlapping_prepare_p99_ns": 15010292
+      },
+      "last_body_digest": "71c977c756a7cefeb080cc566338b1085a943428c2dacd619e3cd7b0bc14b0f8",
+      "rss_bytes_after_load": [
+        16908288,
+        14319616
+      ],
+      "recovered_after_kill_and_catchup": true,
+      "old_writer_rejected": true
+    }
+  ],
+  "untraced_BAAB": [
+    {
+      "mode": "sector",
+      "prepare_ns": 599239875,
+      "finish_ns": 53654459,
+      "offered": {
+        "scheduled": 200,
+        "acknowledged": 199,
+        "rejected": 0,
+        "missed": 1,
+        "missed_busy": 1,
+        "missed_dispatch": 0,
+        "p99_ns": 16976083,
+        "last": 44,
+        "overlapping_prepare": 60,
+        "overlapping_prepare_p99_ns": 15106625
+      },
+      "last_body_digest": "71c977c756a7cefeb080cc566338b1085a943428c2dacd619e3cd7b0bc14b0f8",
+      "rss_bytes_after_load": [
+        16465920,
+        14368768
+      ],
+      "recovered_after_kill_and_catchup": true,
+      "old_writer_rejected": true
+    },
+    {
+      "mode": "direct",
+      "prepare_ns": 509616792,
+      "finish_ns": 80843125,
+      "offered": {
+        "scheduled": 200,
+        "acknowledged": 178,
+        "rejected": 0,
+        "missed": 22,
+        "missed_busy": 22,
+        "missed_dispatch": 0,
+        "p99_ns": 21070708,
+        "last": 44,
+        "overlapping_prepare": 37,
+        "overlapping_prepare_p99_ns": 21052625
+      },
+      "last_body_digest": "71c977c756a7cefeb080cc566338b1085a943428c2dacd619e3cd7b0bc14b0f8",
+      "rss_bytes_after_load": [
+        17022976,
+        14467072
+      ],
+      "recovered_after_kill_and_catchup": true,
+      "old_writer_rejected": true
+    },
+    {
+      "mode": "direct",
+      "prepare_ns": 279697542,
+      "finish_ns": 35582334,
+      "offered": {
+        "scheduled": 200,
+        "acknowledged": 198,
+        "rejected": 0,
+        "missed": 2,
+        "missed_busy": 2,
+        "missed_dispatch": 0,
+        "p99_ns": 14164375,
+        "last": 44,
+        "overlapping_prepare": 27,
+        "overlapping_prepare_p99_ns": 14164375
+      },
+      "last_body_digest": "71c977c756a7cefeb080cc566338b1085a943428c2dacd619e3cd7b0bc14b0f8",
+      "rss_bytes_after_load": [
+        17055744,
+        14303232
+      ],
+      "recovered_after_kill_and_catchup": true,
+      "old_writer_rejected": true
+    },
+    {
+      "mode": "sector",
+      "prepare_ns": 485040625,
+      "finish_ns": 47476750,
+      "offered": {
+        "scheduled": 200,
+        "acknowledged": 200,
+        "rejected": 0,
+        "missed": 0,
+        "missed_busy": 0,
+        "missed_dispatch": 0,
+        "p99_ns": 14871000,
+        "last": 44,
+        "overlapping_prepare": 50,
+        "overlapping_prepare_p99_ns": 18259875
+      },
+      "last_body_digest": "71c977c756a7cefeb080cc566338b1085a943428c2dacd619e3cd7b0bc14b0f8",
+      "rss_bytes_after_load": [
+        16187392,
+        14237696
+      ],
+      "recovered_after_kill_and_catchup": true,
+      "old_writer_rejected": true
+    }
+  ],
+  "diagnostic": {
+    "overlapping_ids": 27,
+    "retained_owner_requests": 27,
+    "server_storage_queue_us_p99": 38,
+    "server_storage_execution_us_p99": 11538,
+    "scoped_samples": [
+      {
+        "id": 43,
+        "total_us": 6022,
+        "storage_queue_us": 7,
+        "storage_us": 5986
+      },
+      {
+        "id": 45,
+        "total_us": 5144,
+        "storage_queue_us": 38,
+        "storage_us": 5079
+      },
+      {
+        "id": 46,
+        "total_us": 4046,
+        "storage_queue_us": 6,
+        "storage_us": 4007
+      },
+      {
+        "id": 47,
+        "total_us": 7415,
+        "storage_queue_us": 8,
+        "storage_us": 7374
+      },
+      {
+        "id": 48,
+        "total_us": 4139,
+        "storage_queue_us": 4,
+        "storage_us": 4089
+      },
+      {
+        "id": 49,
+        "total_us": 5819,
+        "storage_queue_us": 5,
+        "storage_us": 5773
+      },
+      {
+        "id": 50,
+        "total_us": 6738,
+        "storage_queue_us": 13,
+        "storage_us": 6693
+      },
+      {
+        "id": 51,
+        "total_us": 11603,
+        "storage_queue_us": 5,
+        "storage_us": 11538
+      },
+      {
+        "id": 52,
+        "total_us": 4783,
+        "storage_queue_us": 5,
+        "storage_us": 4747
+      },
+      {
+        "id": 53,
+        "total_us": 5714,
+        "storage_queue_us": 4,
+        "storage_us": 5640
+      },
+      {
+        "id": 54,
+        "total_us": 11474,
+        "storage_queue_us": 7,
+        "storage_us": 11420
+      },
+      {
+        "id": 55,
+        "total_us": 3994,
+        "storage_queue_us": 4,
+        "storage_us": 3966
+      },
+      {
+        "id": 56,
+        "total_us": 6983,
+        "storage_queue_us": 5,
+        "storage_us": 6953
+      },
+      {
+        "id": 57,
+        "total_us": 8795,
+        "storage_queue_us": 4,
+        "storage_us": 8768
+      },
+      {
+        "id": 58,
+        "total_us": 4147,
+        "storage_queue_us": 6,
+        "storage_us": 4111
+      },
+      {
+        "id": 59,
+        "total_us": 6521,
+        "storage_queue_us": 6,
+        "storage_us": 6490
+      },
+      {
+        "id": 60,
+        "total_us": 4151,
+        "storage_queue_us": 4,
+        "storage_us": 4124
+      },
+      {
+        "id": 61,
+        "total_us": 6256,
+        "storage_queue_us": 5,
+        "storage_us": 6228
+      },
+      {
+        "id": 62,
+        "total_us": 5808,
+        "storage_queue_us": 6,
+        "storage_us": 5771
+      },
+      {
+        "id": 63,
+        "total_us": 8186,
+        "storage_queue_us": 9,
+        "storage_us": 8154
+      },
+      {
+        "id": 64,
+        "total_us": 5366,
+        "storage_queue_us": 7,
+        "storage_us": 5343
+      },
+      {
+        "id": 65,
+        "total_us": 5936,
+        "storage_queue_us": 6,
+        "storage_us": 5917
+      },
+      {
+        "id": 66,
+        "total_us": 10394,
+        "storage_queue_us": 6,
+        "storage_us": 10346
+      },
+      {
+        "id": 67,
+        "total_us": 5719,
+        "storage_queue_us": 8,
+        "storage_us": 5679
+      },
+      {
+        "id": 68,
+        "total_us": 8225,
+        "storage_queue_us": 17,
+        "storage_us": 8155
+      },
+      {
+        "id": 69,
+        "total_us": 10068,
+        "storage_queue_us": 13,
+        "storage_us": 9955
+      },
+      {
+        "id": 70,
+        "total_us": 5141,
+        "storage_queue_us": 13,
+        "storage_us": 5050
+      }
+    ]
+  },
+  "checks": {
+    "engine": [
+      [
+        "115",
+        "0",
+        "4"
+      ],
+      [
+        "116",
+        "0",
+        "0"
+      ]
+    ],
+    "pipeline": [
+      [
+        "7",
+        "0",
+        "1"
+      ]
+    ]
+  },
+  "interpretation": "Sector adds a supported source mode, not a default change. The anomalous 167.81 ms Sector cell did not recur in BAAB; direct COW also had busy pacing misses in the reversed order. The metrics do not resolve which portion was host scheduling versus durable device service. No claim of p99 gain. Kernel CSI, shared S3/NFS traffic, guest IOPS/write amplification, and whole-machine power loss were not measured in this round.",
+  "cleanup": "All scoped owner processes were reaped. Temporary images and mTLS fixtures were removed by the probe. The temporary harness, traces and logs were removed after recording the sanitized measurements."
+}
