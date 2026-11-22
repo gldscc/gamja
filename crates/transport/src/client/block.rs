@@ -251,7 +251,7 @@ impl contracts::block::BlockAdmin for BlockAdminClient {
         encoder.u64(request.source.attachment.generation);
         encoder.fixed(&request.source.attachment.writer);
         self.connection
-            .message("/v1/block/admin", encoder, block::decode_state)
+            .message(block::RELOCATE_PATH, encoder, block::decode_state)
     }
 
     fn create(

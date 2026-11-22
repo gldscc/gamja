@@ -8,6 +8,8 @@ use contracts::{
 };
 use model::{Error, Result};
 
+pub(crate) const RELOCATE_PATH: &str = "/v1/block/relocate";
+
 pub(crate) const READ: u8 = 30;
 pub(crate) const WRITE: u8 = 31;
 pub(crate) const DISCARD: u8 = 32;

@@ -92,20 +92,30 @@ impl ExecutionTicket {
     }
 }
 
-pub(super) async fn admit(state: &ServerState, bytes: usize) -> Result<Work> {
-    admit_message(state, bytes, false).await
-}
-
-async fn admit_message(state: &ServerState, bytes: usize, defer_execution: bool) -> Result<Work> {
-    let class = match &state.backend {
+fn request_class(state: &ServerState) -> Class {
+    match &state.backend {
         Backend::Block(..) => Class::Block,
         Backend::Objects(..) => Class::S3,
         _ => Class::Other,
-    };
+    }
+}
+
+pub(super) async fn admit(state: &ServerState, bytes: usize) -> Result<Work> {
+    admit_message(state, bytes, request_class(state), false).await
+}
+
+async fn admit_message(
+    state: &ServerState,
+    bytes: usize,
+    class: Class,
+    defer_execution: bool,
+) -> Result<Work> {
     let trace = Trace::begin(class, Operation::Other);
     let deadline = tokio::time::Instant::now() + state.config.request_timeout;
     // Keep the strict class launch bound even if an intake holds only byte credits.
-    let intake = if let Some(intake) = &state.block_intake {
+    let intake = if class == Class::Block
+        && let Some(intake) = &state.block_intake
+    {
         Some(
             tokio::time::timeout_at(deadline, intake.clone().acquire_owned())
                 .await
@@ -177,7 +187,25 @@ pub(super) async fn owned_message(
     state: &ServerState,
     dispatch: impl FnOnce(Vec<u8>) -> Result<Vec<u8>> + Send + 'static,
 ) -> Response<ResponseBody> {
-    let (prepared, bytes) = match prepare_message(body, state, false).await {
+    dispatch_message(body, state, request_class(state), dispatch).await
+}
+
+pub(super) async fn message_in_class(
+    body: Incoming,
+    state: &ServerState,
+    class: Class,
+    dispatch: impl FnOnce(&[u8]) -> Result<Vec<u8>> + Send + 'static,
+) -> Response<ResponseBody> {
+    dispatch_message(body, state, class, move |bytes| dispatch(&bytes)).await
+}
+
+async fn dispatch_message(
+    body: Incoming,
+    state: &ServerState,
+    class: Class,
+    dispatch: impl FnOnce(Vec<u8>) -> Result<Vec<u8>> + Send + 'static,
+) -> Response<ResponseBody> {
+    let (prepared, bytes) = match prepare_message_in_class(body, state, class, false).await {
         Ok(message) => message,
         Err(error) => return reply_error(error),
     };
@@ -237,12 +265,21 @@ pub(super) async fn prepare_message(
     state: &ServerState,
     defer_execution: bool,
 ) -> Result<(PreparedMessage, Vec<u8>)> {
+    prepare_message_in_class(body, state, request_class(state), defer_execution).await
+}
+
+async fn prepare_message_in_class(
+    body: Incoming,
+    state: &ServerState,
+    class: Class,
+    defer_execution: bool,
+) -> Result<(PreparedMessage, Vec<u8>)> {
     let charged = body
         .size_hint()
         .upper()
         .unwrap_or(wire::MAX_MESSAGE as u64)
         .min(wire::MAX_MESSAGE as u64) as usize;
-    let permit = admit_message(state, charged, defer_execution).await?;
+    let permit = admit_message(state, charged, class, defer_execution).await?;
     let bytes = limits::body(body, wire::MAX_MESSAGE, state.config.request_timeout).await?;
     if let Some(trace) = &permit.trace {
         trace.mark(Stage::BodyReady);
