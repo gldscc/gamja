@@ -966,9 +966,13 @@ fn flush_checks_the_published_fence_while_an_unrelated_writer_is_open() -> Resul
             })
         });
         admitted.recv().unwrap();
+        let before = alias.store.telemetry().commit.io;
         let flushed = alias.flush(access(shard, OLD));
+        let after = alias.store.telemetry().commit.io;
         release.send(()).unwrap();
         writer.join().unwrap()?;
+        assert_eq!(after.flush_calls, before.flush_calls);
+        assert_eq!(after.write_calls, before.write_calls);
         flushed
     })?;
     alias.detach(VOLUME, EPOCH, OLD)?;
