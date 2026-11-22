@@ -1,0 +1,57 @@
+{
+  "kernel": "6.8.0-142-generic",
+  "verified_window_ns": [
+    60639535000,
+    60644860000
+  ],
+  "retained_real_flushes": 4,
+  "retained_real_jbd2_commits": 2,
+  "results": [
+    {
+      "call_wall_ns": 3986223,
+      "observed_guest_jbd2_overlap_ns": 3646000,
+      "ext4_sync_count": 1,
+      "before_ext4_sync_ns": 7821,
+      "ext4_sync_ns": 3968000,
+      "observed_guest_flush_overlap_ns": 665000,
+      "wrong_thread_matches": 0,
+      "wrong_filesystem_matches": {
+        "observed_guest_jbd2_overlap_ns": 0,
+        "ext4_sync_count": 0,
+        "observed_guest_flush_overlap_ns": 665000
+      },
+      "wrong_backing_flush_ns": 0
+    },
+    {
+      "call_wall_ns": 889914,
+      "observed_guest_jbd2_overlap_ns": 692000,
+      "ext4_sync_count": 1,
+      "before_ext4_sync_ns": 3372,
+      "ext4_sync_ns": 883000,
+      "observed_guest_flush_overlap_ns": 305000,
+      "wrong_thread_matches": 0,
+      "wrong_filesystem_matches": {
+        "observed_guest_jbd2_overlap_ns": 0,
+        "ext4_sync_count": 0,
+        "observed_guest_flush_overlap_ns": 305000
+      },
+      "wrong_backing_flush_ns": 0
+    }
+  ],
+  "fixture": [
+    "Run an isolated Linux arm64 VM with a 2-vCPU, 2-GiB limit and an ext4 scratch file.",
+    "Use a 512 KiB per-CPU tracefs instance with the mono clock. Enable ext4_sync_file_enter/exit filtered by file inode, JBD2 start/end by filesystem device, and block request issue/complete by parent backing device.",
+    "Dirty one 4 KiB page at offset 0, call fdatasync and record CLOCK_MONOTONIC before and after. On a second native thread repeat at offset 4096 on the same open file. Use trace markers to bracket both calls.",
+    "Save one guest ring capture and per-CPU stats. Match each candidate with kernel_evidence in dev/benchmarks/mixed/put_timeline.py, then repeat the lookup with swapped thread or altered device identities."
+  ],
+  "scope": "Real guest ext4, JBD2, and backing-device events used to verify correlation. The pilot uses fdatasync from Python as ground truth. It does not run a protocol A/B, assign device time to the host SSD, or reproduce the prior mixed workload stalls.",
+  "checks": {
+    "mixed_benchmark_analyzers": 19,
+    "volume_device_queue_tests": 4,
+    "linux_arm64_cargo_check": [
+      "blake3/pure",
+      "blake3/pure,journal-pipeline-experiment"
+    ]
+  },
+  "cleanup": "Removed the tracefs instance and scratch file inside the guest, then deleted the disposable VM and workspace scratch directory."
+}
