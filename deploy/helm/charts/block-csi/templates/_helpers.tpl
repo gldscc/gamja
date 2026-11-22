@@ -8,7 +8,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- define "gamja-block.validate" -}}
 {{- $id := "^[0-9a-fA-F]{32}$" -}}
 {{- if or (not (regexMatch $id .Values.controller.clusterId)) (eq .Values.controller.clusterId "00000000000000000000000000000000") (empty .Values.controller.credentialsSecret) }}{{ fail "controller needs clusterId and a credential Secret" }}{{ end -}}
-{{- if or (lt (len .Values.controller.owners) 2) (gt (len .Values.controller.owners) 64) }}{{ fail "configure 2..64 independent COW Block owners" }}{{ end -}}
+{{- if or (lt (len .Values.controller.owners) 2) (gt (len .Values.controller.owners) 64) }}{{ fail "configure 2..64 independent Block owners" }}{{ end -}}
 {{- $pools := dict -}}{{- $addresses := dict -}}
 {{- range .Values.controller.owners -}}
 {{- $pool := lower .pool -}}
