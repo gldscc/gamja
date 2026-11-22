@@ -184,12 +184,16 @@ Files. Projected locators can continue to refer to the sidecar, so retain it
 with the Pool even after a clean drain. Ordinary NFS writes use COW.
 
 `block.coalesce_writes` defaults to false and is available through
-`GAMJA_CONFIG__BLOCK__COALESCE_WRITES`. With `block.journal_directory`
-configured, the owner can approve two ready nonzero 4 KiB writes for the same
-attachment in one durable journal record. The leader can wait up to a
-50 µs condition-variable timeout for a compatible second write. The worker,
-request and memory limits are unchanged. If a pair would roll over the
-payload segment, both writes use the ordinary sector path.
+`GAMJA_CONFIG__BLOCK__COALESCE_WRITES`. For direct COW, same-volume 4 KiB
+`WRITE_AND_FLUSH` requests can share one commit. The second request waits for
+its reply asynchronously, and the first owner worker takes it after acquiring
+the Store writer. Both requests retain their normal admission reservations.
+
+With `block.journal_directory` configured, the owner can approve two ready
+nonzero 4 KiB writes for the same attachment in one durable journal record.
+The leader can wait up to 50 µs for a compatible second write within the
+worker, request and memory limits. If a pair would roll over the payload
+segment, both writes use the ordinary sector path.
 
 `block.background_checkpoint` defaults to false and requires
 `block.journal_directory`. Set `GAMJA_CONFIG__BLOCK__BACKGROUND_CHECKPOINT=true`
