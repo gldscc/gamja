@@ -351,10 +351,7 @@ impl NativeBlob {
     ) -> Result<Vec<PreparedReceipt>> {
         let _active = self.enter()?;
         let proofs = proofs.filter(|proofs| proofs.belongs_to(self.store()));
-        // The checkpoint certificates and bounded batch arrays share the
-        // existing workspace. Payload comparison scratch is charged separately.
-        let retained = proofs.map_or(0, super::ProjectionProofs::bytes);
-        let _memory = self.inner.store.reserve_memory(256 * 1024 - retained)?;
+        let _memory = self.inner.store.reserve_memory(256 * 1024)?;
         if tx.id() != self.inner.store.id() || encoded.iter().any(|blob| blob.store_id != tx.id()) {
             return Err(Error::InvalidArgument(
                 "encoded data and transaction belong to different native pools",

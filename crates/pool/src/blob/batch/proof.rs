@@ -1,16 +1,19 @@
 //! Verify repeated approved frames against a frozen canonical body, before writer admission.
-use super::{Chunk, Locator, MemoryLease, Result, Store, comparison_bytes};
-use crate::blob::{EncodedBlob, MAX_ATOMIC_BLOBS, read};
+use super::{Chunk, Locator, Result, Store, comparison_bytes};
+use crate::blob::{EncodedBlob, read};
+
+// Inline hints for short checkpoint prefixes. A larger prefix keeps the
+// ordinary writer path and its existing limits.
+const PROOF_SLOTS: usize = 4;
 
 pub(crate) struct ProjectionProofs<'a> {
     store: &'a Store,
-    verified: Vec<(&'a Chunk, Locator)>,
-    memory: MemoryLease,
+    verified: [Option<(&'a Chunk, Locator)>; PROOF_SLOTS],
 }
 
 impl<'a> ProjectionProofs<'a> {
     pub(crate) fn build(store: &'a Store, blobs: &[&'a EncodedBlob]) -> Result<Option<Self>> {
-        if blobs.len() > MAX_ATOMIC_BLOBS
+        if blobs.len() > PROOF_SLOTS
             || blobs.iter().any(|blob| {
                 !matches!(&blob.chunks[..], [chunk] if chunk.journal.is_some() && chunk.payload.is_none())
             })
@@ -32,8 +35,8 @@ impl<'a> ProjectionProofs<'a> {
             return Ok(None);
         }
         let view = store.snapshot()?;
-        let memory = store.reserve_memory(blobs.len() * size_of::<(&Chunk, Locator)>())?;
-        let mut verified = Vec::with_capacity(blobs.len());
+        let mut verified = [None; PROOF_SLOTS];
+        let mut count = 0;
         let mut scratch = store.reserve_memory(0)?;
         for (index, first) in groups {
             let Some(location) = read::lookup(&view, first.dataset, first.chunks[0].hash)? else {
@@ -51,27 +54,21 @@ impl<'a> ProjectionProofs<'a> {
                     location,
                     Some(&mut canonical),
                 )?;
-                verified.push((chunk, location));
+                verified[count] = Some((chunk, location));
+                count += 1;
             }
         }
-        Ok((!verified.is_empty()).then_some(Self {
-            store,
-            verified,
-            memory,
-        }))
+        Ok((count > 0).then_some(Self { store, verified }))
     }
 
     pub(super) fn verifies(&self, chunk: &Chunk, location: Locator) -> bool {
         self.verified
             .iter()
+            .flatten()
             .any(|&(input, canonical)| std::ptr::eq(input, chunk) && canonical == location)
     }
 
     pub(in crate::blob) fn belongs_to(&self, store: &Store) -> bool {
         std::ptr::eq(self.store, store)
-    }
-
-    pub(in crate::blob) fn bytes(&self) -> usize {
-        self.memory.bytes()
     }
 }
