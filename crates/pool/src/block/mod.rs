@@ -493,11 +493,7 @@ impl BlockOwner for NativeBlockShard {
         if self.pipeline.is_some() {
             return true;
         }
-        self.journal.is_none()
-            && self
-                .pairs
-                .as_ref()
-                .is_some_and(pair::Lane::accepts_ready_cow)
+        false
     }
 
     fn accepts_cross_volume_ready_pairs(&self) -> bool {
@@ -516,9 +512,6 @@ impl BlockOwner for NativeBlockShard {
         #[cfg(feature = "journal-pipeline-experiment")]
         if let Some(journal) = &self.pipeline {
             return journal.pair(self, pair, first_done);
-        }
-        if self.accepts_ready_sector_pairs() {
-            return pair::write_ready_cow_pair(self, pair);
         }
         let _ = (pair, first_done);
         Ok(PairApproval::Declined)
