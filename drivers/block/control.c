@@ -68,7 +68,7 @@ static int gm_apply_grant(struct gamja_block_attach args, bool rebind,
 {
 	struct gm_device *device;
 	struct gm_block_map *grant = NULL;
-	int fds[GM_BLOCK_MAP_MAX_ROUTES * GAMJA_BLOCK_MAX_SOCKET_BANKS];
+	int fds[GM_BLOCK_MAP_MAX_ROUTES];
 	u8 *image;
 	char *token;
 	u32 i;
@@ -76,9 +76,8 @@ static int gm_apply_grant(struct gamja_block_attach args, bool rebind,
 
 	if (args.index >= GM_BLOCK_DEVICES || !args.map_bytes ||
 	    args.map_bytes > GM_BLOCK_MAP_IMAGE_MAX ||
-	    (lane < 0 ? args.nr_sockets < 2 :
-	     !args.nr_sockets || args.nr_sockets > GAMJA_BLOCK_MAX_SOCKET_BANKS) ||
-	    args.nr_sockets > ARRAY_SIZE(fds) || !args.token_bytes ||
+	    (lane < 0 ? args.nr_sockets < 2 : args.nr_sockets != 1) ||
+	    args.nr_sockets > GM_BLOCK_MAP_MAX_ROUTES || !args.token_bytes ||
 	    args.token_bytes > GM_BLOCK_TOKEN_MAX)
 		return -EINVAL;
 	if (copy_from_user(fds, u64_to_user_ptr(args.sockets), args.nr_sockets * sizeof(fds[0])))
@@ -113,7 +112,7 @@ static int gm_apply_grant(struct gamja_block_attach args, bool rebind,
 			error = -ENOENT;
 		else if (lane >= 0)
 			error = gm_device_rebind_lane(gm_devices[index], lane, image,
-						      args.map_bytes, fds, args.nr_sockets, token);
+						      args.map_bytes, fds[0], token);
 		else
 			error = gm_device_rebind(gm_devices[index], image, args.map_bytes,
 						 fds, args.nr_sockets, token);
@@ -239,8 +238,6 @@ static long gm_ioctl(struct file *file, unsigned int cmd, unsigned long argument
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
 	switch (cmd) {
-	case GAMJA_BLOCK_SOCKET_BANKS:
-		return GAMJA_BLOCK_MAX_SOCKET_BANKS;
 	case GAMJA_BLOCK_ATTACH:
 	case GAMJA_BLOCK_REBIND:
 	case GAMJA_BLOCK_REBIND_GRANT:

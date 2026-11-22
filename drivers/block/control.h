@@ -4,11 +4,9 @@
 #include <linux/ioctl.h>
 #include <linux/types.h>
 
-#define GAMJA_BLOCK_MAX_SOCKET_BANKS 2
-
 struct gamja_block_attach {
 	__aligned_u64 map;
-	__aligned_u64 sockets; /* Bank-major: every route in bank 0, then bank 1. */
+	__aligned_u64 sockets;
 	__aligned_u64 token;
 	__u32 map_bytes;
 	__u32 nr_sockets;
@@ -40,6 +38,5 @@ struct gamja_block_rebind {
 #define GAMJA_BLOCK_HOLD_LANE _IOW('G', 0x0b, struct gamja_block_grant)
 #define GAMJA_BLOCK_RESUME_LANE _IOW('G', 0x0c, struct gamja_block_grant)
 #define GAMJA_BLOCK_REBIND_LANE _IOW('G', 0x0d, struct gamja_block_rebind)
-#define GAMJA_BLOCK_SOCKET_BANKS _IO('G', 0x0e)
 
 #endif

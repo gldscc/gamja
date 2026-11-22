@@ -75,8 +75,6 @@ int gm_connection_import(struct gm_connection *connection, int fd,
 	error = xa_insert(&gm_imported_sockets, (unsigned long)sk, xa_mk_value(1), GFP_KERNEL);
 	if (error)
 		goto fail;
-	connection->unusable = false;
-	connection->write_uncertain = false;
 	connection->socket = socket;
 	return 0;
 fail:
@@ -93,17 +91,8 @@ void gm_connection_release(struct gm_connection *connection)
 	}
 }
 
-bool gm_connection_usable(const struct gm_connection *connection)
-{
-	struct socket *socket = connection->socket;
-	struct sock *sk = socket ? socket->sk : NULL;
-
-	return sk && !READ_ONCE(connection->unusable) &&
-	       READ_ONCE(sk->sk_state) == TCP_ESTABLISHED;
-}
-
 static int gm_send(struct socket *socket, const void *input, size_t length,
-		   unsigned long deadline, bool more, bool *attempted)
+		   unsigned long deadline, bool more)
 {
 	while (length) {
 		struct msghdr msg = { .msg_flags = MSG_NOSIGNAL | (more ? MSG_MORE : 0) };
@@ -113,8 +102,6 @@ static int gm_send(struct socket *socket, const void *input, size_t length,
 		if (time_after_eq(jiffies, deadline))
 			return -ETIMEDOUT;
 		WRITE_ONCE(socket->sk->sk_sndtimeo, max_t(long, 1, (long)(deadline - jiffies)));
-		if (attempted)
-			*attempted = true;
 		sent = kernel_sendmsg(socket, &msg, &bytes, 1, length);
 		if (sent <= 0)
 			return sent ? sent : -ECONNRESET;
@@ -132,21 +119,14 @@ int gm_rpc_call(struct gm_rpc *rpc, struct gm_connection *connection,
 	struct socket *socket = connection->socket;
 	u8 request[GM_RANGE_BYTES] = "GAMJAR01\1\0";
 	bool write = op == GM_BLOCK_WRITE || op == GM_BLOCK_WRITE_FUA;
-	bool body_attempted = false;
 	u32 framing = op == GM_BLOCK_LIMIT ? 11 :
 		      op == GM_BLOCK_FLUSH ? GM_ACCESS_BYTES : GM_RANGE_BYTES;
 	bool traced = rpc->trace_cookie && trace_gamja_block_owner_rpc_enabled();
 	u64 started = traced ? ktime_get_ns() : 0;
 	u64 owner_request = 0;
-	u8 error_tag = 0;
 	int header, error;
 
-	if (time_after_eq(jiffies, deadline)) {
-		error = -ETIMEDOUT;
-		goto traced_result;
-	}
-	if (!gm_connection_usable(connection)) {
-		WRITE_ONCE(connection->unusable, true);
+	if (connection->unusable) {
 		error = -ENOTCONN;
 		goto traced_result;
 	}
@@ -166,11 +146,11 @@ int gm_rpc_call(struct gm_rpc *rpc, struct gm_connection *connection,
 		error = -EMSGSIZE;
 		goto traced_result;
 	}
-	error = gm_send(socket, rpc->request_header, header, deadline, true, NULL);
+	error = gm_send(socket, rpc->request_header, header, deadline, true);
 	if (!error)
-		error = gm_send(socket, request, framing, deadline, write, NULL);
+		error = gm_send(socket, request, framing, deadline, write);
 	if (!error && write)
-		error = gm_send(socket, payload, length, deadline, false, &body_attempted);
+		error = gm_send(socket, payload, length, deadline, false);
 	if (!error) {
 		struct gm_reply *reply = &rpc->reply;
 
@@ -185,15 +165,12 @@ int gm_rpc_call(struct gm_rpc *rpc, struct gm_connection *connection,
 		if (traced)
 			reply->owner_request = 0;
 		error = gm_reply_receive(reply, op, payload, length);
-		error_tag = reply->error_tag;
 		if (traced)
 			owner_request = reply->owner_request;
 	}
-	if (write && (error_tag == GM_RPC_OUTCOME_UNKNOWN ||
-		      (body_attempted && error && !error_tag)))
-		WRITE_ONCE(connection->write_uncertain, true);
-	if (error && !error_tag) {
-		WRITE_ONCE(connection->unusable, true);
+	if (error && error != -EACCES && error != -EREMOTEIO) {
+		/* A request may have committed before the connection failed. */
+		connection->unusable = true;
 		kernel_sock_shutdown(socket, SHUT_RDWR);
 	} else {
 		connection->activity = jiffies;
