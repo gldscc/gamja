@@ -231,6 +231,13 @@ completed before SIGKILL requires separate evidence.
   independently identified, provisioned physical devices and repeated
   runs with the same caps and workload.
 
+Use `--idle-group-members 2` to join two additional images to the same
+Group before starting the three protocols. The fixture checks that the
+members share the guest device and records their inode, allocated bytes
+and mtime around the timed cells. It rejects changes to the additional
+members during the observation window. Use the Volume FLUSH counters to
+measure sync calls and the guest device counters to measure completions.
+
 To measure independent commit owners on the same filesystem, run `split.py`
 with the same arguments except `--order` and a fresh directory and name. It
 runs one mixed cell and records both owners under one container cgroup.

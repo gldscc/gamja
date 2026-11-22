@@ -27,9 +27,9 @@ All format fields have explicit byte encoding, version and BLAKE3 checksum. Page
 4. Write witness A and flush; write witness B and flush.
 5. Return the acknowledged generation and invalidate the current snapshot-reader cache.
 
-This sequence applies to direct Group commits and maintenance. Application transactions stage the alternate root before flushing every member, so one barrier covers the candidate root, payload and metadata. Both old witnesses remain intact until that barrier has succeeded. The two witness write/flush pairs then run separately, preserving a valid witness if the other witness page tears.
+This sequence applies to direct Group commits and maintenance. Application transactions stage the alternate root, then synchronize the control member and each member written since its last successful synchronization. This covers the candidate root, payload and metadata before writing new witnesses. The member write flag survives transaction rollback because the device may still be writing submitted pages.
 
-A single-device application commit with no partial page now has six fault-injectable events and three sync calls. Application commits write version 4 roots, which recovery accepts only with a matching witness. Earlier binaries reject acknowledged version 4 roots. Recovery also verifies the highest valid witness before selecting a legacy or maintenance root. A candidate root that reached storage before the first barrier cannot be selected without a new witness.
+With unbanked witnesses, a single-device application commit with no partial page has six fault-injectable events and three sync calls. Application commits write version 4 roots, which recovery accepts only with a matching witness. Earlier binaries reject acknowledged version 4 roots. Recovery also verifies the highest valid witness before selecting a legacy or maintenance root. A candidate root that reached storage before the first barrier cannot be selected without a new witness.
 
 `rollback_uncommitted` restores the last committed tails and drops the pending page. It refuses after an I/O/publication failure. Every write/flush failure fences mutation/new snapshots until drain and reopen; an uncertain root publication returns `OutcomeUnknown`. Cached `root()`/`generation()` are last acknowledged values, not a resolution of an uncertain publication.
 
