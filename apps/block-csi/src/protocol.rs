@@ -14,6 +14,12 @@ use tonic::Status;
 
 const GRANT_KEY: &str = "gamja.grant";
 
+pub(crate) fn is_route_successor(source: &Route, next: &Route) -> bool {
+    source.shard == next.shard
+        && source.pool != next.pool
+        && source.epoch.checked_add(1) == Some(next.epoch)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PublishGrant {
