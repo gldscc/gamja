@@ -1,6 +1,6 @@
 //! The typed Files part of an already-approved journal checkpoint.
 use super::*;
-use crate::directory::common::save_live_node;
+use crate::directory::common::{advance_live_epoch, put_node};
 use ::model::PreparedReceipt;
 use std::{
     sync::{Arc, RwLockReadGuard},
@@ -163,6 +163,33 @@ pub fn journal_edit_survives(writes: &[(JournalBlockEdit, PreparedReceipt)], ind
         .any(|(later, _)| later.inode == write.inode && later.offset == write.offset)
 }
 
+/// A block receipt remains unchanged until the last edit for that block is staged.
+fn needs_reused_receipt_check(
+    writes: &[(JournalBlockEdit, PreparedReceipt)],
+    reuse: &[bool],
+    index: usize,
+) -> bool {
+    if !reuse.get(index).copied().unwrap_or(false) {
+        return false;
+    }
+    let (edit, receipt) = &writes[index];
+    !writes[..index]
+        .iter()
+        .zip(reuse)
+        .any(|((prior, saved), reused)| {
+            *reused && prior.inode == edit.inode && prior.offset == edit.offset && saved == receipt
+        })
+}
+
+// A bounded replay block keeps one projected node for each participating inode.
+fn inode_slot(chunk: &[(JournalBlockEdit, PreparedReceipt)], index: usize) -> usize {
+    let inode = chunk[index].0.inode;
+    chunk[..index]
+        .iter()
+        .position(|(edit, _)| edit.inode == inode)
+        .unwrap_or(index)
+}
+
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// Bind an already-admitted Pool writer to this Files namespace.
     pub fn adopt_journal_checkpoint<'tx>(
@@ -193,6 +220,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let (blocks, block) = db
             .native_checked_insert_cost(BLOCKS, block_key(0, 0).len(), RECEIPT_BYTES)
             .map_err(backend)?;
+        let (_, block_read) = db
+            .native_lookup_cost(BLOCKS, block_key(0, 0).len())
+            .map_err(backend)?;
         let (stages, stage) = db.native_lookup_cost(STAGES, inode_key).map_err(backend)?;
         let (truncates, truncate) = db
             .native_lookup_cost(TRUNCATES, inode_key)
@@ -203,14 +233,22 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let (tree_stages, tree_stage) = db
             .native_lookup_cost(TREE_STAGES, inode_key)
             .map_err(backend)?;
-        let mut cost = nodes + system + blocks + stages + truncates + owners + tree_stages;
+        let mut cost = nodes + system + blocks + stages + truncates + owners + tree_stages + epoch;
         // Visibility checks look at both inode and parent owners and may open a tree stage.
-        let run = node + epoch + stage + truncate + owner + owner + tree_stage;
-        for _ in writes.chunk_by(|(a, _), (b, _)| a.inode == b.inode) {
-            cost = cost + run;
+        let inode = node + stage + truncate + owner + owner + tree_stage;
+        for chunk in writes.chunks(MAX_JOURNAL_OVERWRITES) {
+            for index in 0..chunk.len() {
+                if inode_slot(chunk, index) == index {
+                    cost = cost + inode;
+                }
+            }
         }
         for index in 0..writes.len() {
-            if journal_edit_survives(writes, index) || reuse.get(index).copied().unwrap_or(false) {
+            if needs_reused_receipt_check(writes, reuse, index) {
+                cost = cost + block_read;
+            } else if !reuse.get(index).copied().unwrap_or(false)
+                && journal_edit_survives(writes, index)
+            {
                 cost = cost + block;
             }
         }
@@ -246,10 +284,11 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return Err(corrupt("Files journal reuse count differs"));
         }
         let mut receipts = receipts.into_iter();
+        let mut blocks = None;
         let mut index = 0;
-        for run in writes.chunk_by(|(a, _), (b, _)| a.inode == b.inode) {
-            let mut current = None;
-            for (write, expected) in run {
+        for chunk in writes.chunks(MAX_JOURNAL_OVERWRITES) {
+            let mut nodes: [Option<Node>; MAX_JOURNAL_OVERWRITES] = std::array::from_fn(|_| None);
+            for (offset, (write, expected)) in chunk.iter().enumerate() {
                 if expected.dataset_id != self.dataset
                     || expected.logical_bytes != BLOCK_BYTES as u64
                 {
@@ -266,15 +305,18 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 } else {
                     None
                 };
-                let node = if let Some(node) = &mut current {
-                    node
-                } else {
-                    current.insert(replay_node(tx, write.inode)?)
+                let node = match &mut nodes[inode_slot(chunk, offset)] {
+                    Some(node) => node,
+                    slot => slot.insert(replay_node(tx, write.inode)?),
                 };
                 let block = write.project(node)?;
-                if reuse.get(index).copied().unwrap_or(false) {
-                    let blocks = tx.open_table(BLOCKS).map_err(backend)?;
-                    let found = blocks
+                let reused = reuse.get(index).copied().unwrap_or(false);
+                if needs_reused_receipt_check(writes, reuse, index) {
+                    let table = match &mut blocks {
+                        Some(table) => table,
+                        slot => slot.insert(tx.open_table(BLOCKS).map_err(backend)?),
+                    };
+                    let found = table
                         .get(block_key(write.inode, block).as_slice())
                         .map_err(backend)?;
                     if found.as_ref().map(|raw| raw.value())
@@ -284,9 +326,12 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                             "Files reused journal receipt differs from the current block",
                         ));
                     }
-                } else if let Some(receipt) = receipt {
-                    tx.open_table(BLOCKS)
-                        .map_err(backend)?
+                } else if !reused && let Some(receipt) = receipt {
+                    let table = match &mut blocks {
+                        Some(table) => table,
+                        slot => slot.insert(tx.open_table(BLOCKS).map_err(backend)?),
+                    };
+                    table
                         .insert(
                             block_key(write.inode, block).as_slice(),
                             encode_receipt(&receipt).as_slice(),
@@ -295,10 +340,15 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 }
                 index += 1;
             }
-            save_live_node(tx, current.as_ref().unwrap(), run.len() as u64)?;
+            for node in nodes.into_iter().flatten() {
+                put_node(tx, &node)?;
+            }
         }
         if receipts.next().is_some() {
             return Err(corrupt("Files journal receipt count differs"));
+        }
+        if !writes.is_empty() {
+            advance_live_epoch(tx, writes.len() as u64)?;
         }
         Ok(())
     }

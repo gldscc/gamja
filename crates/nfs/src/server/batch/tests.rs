@@ -154,7 +154,6 @@ fn four_complete_records_publish_once_stop_at_cap_and_release_raw_before_sender(
     assert_eq!(fixture.fs.pair_calls.load(Ordering::Relaxed), 0);
     let stats = fixture.server.shared.batches.snapshot();
     assert_eq!(stats.preflight_ready, 1);
-    assert_eq!(stats.lock_timing_samples, u64::from(timing_enabled()));
     assert_eq!(
         (
             stats.groups_committed,

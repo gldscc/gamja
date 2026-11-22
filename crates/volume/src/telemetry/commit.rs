@@ -56,7 +56,7 @@ pub struct CommitCounters {
     pub io: IoCounters,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Stage {
     WriterAdmission,
     GroupMutexWait,

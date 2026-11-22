@@ -104,7 +104,13 @@ pub(crate) struct Permit {
 impl Permit {
     fn new(inner: Arc<Inner>, kind: Kind) -> Self {
         Self {
-            _local: AdmissionLease { inner, kind },
+            _local: AdmissionLease {
+                inner,
+                kind,
+                writer: matches!(kind, Kind::Writer)
+                    .then(queue::probe::WriterProbe::admitted)
+                    .flatten(),
+            },
             shared: None,
         }
     }
@@ -113,6 +119,7 @@ impl Permit {
 struct AdmissionLease {
     inner: Arc<Inner>,
     kind: Kind,
+    writer: Option<Box<queue::probe::WriterProbe>>,
 }
 impl Drop for AdmissionLease {
     fn drop(&mut self) {
@@ -127,9 +134,22 @@ impl Drop for AdmissionLease {
             Kind::Intake => admission.journal_intakes -= 1,
             Kind::View => admission.views -= 1,
         };
+        let released = self
+            .writer
+            .as_ref()
+            .map(|_| model::io::trace::monotonic_ns());
         // Writers do not wait for views. Drain does, and registers under this same mutex.
-        if admission.draining || (matches!(self.kind, Kind::Writer) && admission.waiters != 0) {
+        if admission.draining
+            || (matches!(self.kind, Kind::Writer) && admission.waiters != 0)
+            || (matches!(self.kind, Kind::Journal)
+                && admission.journal_waiters != 0
+                && self.inner.node_journal_admission.get().is_none())
+        {
             self.inner.changed.notify_all();
+        }
+        drop(admission);
+        if let Some((writer, released)) = self.writer.as_ref().zip(released) {
+            writer.released(self.inner.id, released);
         }
     }
 }

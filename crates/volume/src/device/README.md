@@ -69,7 +69,9 @@ storage controller. Its outstanding operations use the existing read-view count
 and transfer budget. A 4 KiB minimum physical transfer preserves the existing
 metadata-page granularity. One sync or durable vectored write runs per backing
 at a time, and background work reserves one slot for other traffic at depth two
-or higher. Existing callers own request buffers. No payload enters the queue.
+or higher. A queued Files checkpoint payload flush can yield to one
+foreground barrier before receiving its own turn. Existing callers own
+request buffers. No payload enters the queue.
 
 Device stats count positional syscalls, bytes, failures, concurrency, admission
 wait and syscall wall time. These counters do not measure background kernel
@@ -77,7 +79,16 @@ writeback or hardware queue depth. At depth one, all operations share the same
 slot. Admission releases before the caller proceeds and preserves data, witness
 and ACK order.
 
-The current backend is honestly **buffered positional I/O**, not O_DIRECT. Linux native-device geometry uses safe rustix `BLKSSZGET`/`BLKPBSZGET` wrappers and safe end-seek capacity checks; supported logical/physical sectors divide or fit the 4KiB page geometry. No handwritten unsafe is used. Real Linux block devices and CSI expansion have not been tested here, and tools only wrote temporary image files.
+Pool members use buffered positional I/O. Linux compact Block journal proofs
+may use a separate `O_DIRECT` handle on the same device queue when the
+filesystem supports 512-byte alignment. The journal body uses buffered I/O.
+Files singleton and Block page appends can combine the body write and its
+payload barrier in one data-synchronous write when the body fits a device
+transfer. Other payload sizes retain buffered writes followed by a payload
+barrier. The approval proof is written after the payload barrier in both paths.
+Linux native-device geometry uses safe rustix `BLKSSZGET` and `BLKPBSZGET`
+wrappers and safe end-seek capacity checks. Supported logical and physical
+sectors fit the 4 KiB page geometry.
 
 The group's heap/state is bounded by 32 descriptors, fixed root/witness/inventory pages and a 4KiB pending buffer, independent of stored segment count. GC inventory pages are streamed, never loaded as an all-segment map. Mutable unacknowledged `ScratchPages` uses at most 128 contiguous-run descriptors (runs may span many consecutive segments); excessive fragmentation is a checked error. Its capability expires on rollback/root publication for writes, and its pins must drop before physical collection. Concurrent snapshot count/cache budget is controlled by the transaction owner. This is not a whole-process or cgroup memory bound: buffered kernel page cache, thread stacks, upper-layer metadata and allocator retention must be measured separately. No 30 MB RSS claim follows from these image tests.
 

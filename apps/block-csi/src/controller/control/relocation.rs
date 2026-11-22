@@ -1,10 +1,11 @@
-//! Publish a completed offline move under the exclusive CSI ledger lock.
+//! Fence and publish owner moves under the exclusive CSI ledger lock.
 use super::*;
-use contracts::block::Relocation;
+use crate::controller::ledger::LanePhase;
+use contracts::block::{Access, Relocation, RelocationAction, RelocationRequest, RelocationState};
 use model::Result;
 use serde::Deserialize;
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RouteChange {
     pub volume: String,
@@ -12,41 +13,386 @@ pub struct RouteChange {
     pub destination: Route,
 }
 
-impl Control {
-    pub(in crate::controller) fn rebind(&self, change: RouteChange) -> Result<()> {
-        change.source.validate()?;
-        change.destination.validate()?;
-        if change.source.shard != change.destination.shard
-            || change.source.pool == change.destination.pool
-            || change.source.epoch.checked_add(1) != Some(change.destination.epoch)
+/// The exact attached writer being moved. Binds retries to one source and destination.
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LiveRelocation {
+    pub change: RouteChange,
+    pub node: String,
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LaneRelocation {
+    pub id: String,
+    pub intent: LiveRelocation,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HeldLane {
+    pub request: LaneRelocation,
+    pub lane: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ResumedLane {
+    pub request: LaneRelocation,
+    pub grant: PublishGrant,
+}
+
+impl RouteChange {
+    fn validate(&self) -> Result<()> {
+        self.source.validate()?;
+        self.destination.validate()?;
+        if self.source.shard != self.destination.shard
+            || self.source.pool == self.destination.pool
+            || self.source.epoch.checked_add(1) != Some(self.destination.epoch)
         {
             return Err(Error::InvalidArgument(
                 "Block relocation requires the same shard and its exact successor epoch",
             ));
         }
-        let volume = VolumeId(config::identity(&change.volume)?);
+        Ok(())
+    }
+
+    fn index(&self, record: &Volume) -> Result<usize> {
+        self.validate()?;
+        record
+            .routes
+            .iter()
+            .position(|route| route.shard == self.source.shard)
+            .ok_or(Error::InvalidArgument(
+                "relocated shard is absent from the CSI volume",
+            ))
+    }
+}
+
+impl LaneRelocation {
+    pub(crate) fn validate(&self) -> Result<()> {
+        config::identity(&self.id)?;
+        config::identity(&self.intent.change.volume)?;
+        WriterIdentity::parse(&self.intent.node)?;
+        if self.intent.generation == 0 {
+            return Err(Error::InvalidArgument(
+                "Block lane relocation needs a writer generation",
+            ));
+        }
+        self.intent.change.validate()
+    }
+}
+
+impl Control {
+    fn requested_lane(
+        &self,
+        request: &LaneRelocation,
+    ) -> Result<(Volume, usize, RelocationRequest)> {
+        let intent = &request.intent;
+        let change = &intent.change;
+        let id = config::identity(&request.id)?;
+        let writer = WriterIdentity::parse(&intent.node)?.writer;
+        let record = self.ledger.find(&change.volume)?.ok_or(Error::NotFound)?;
+        if record.phase != Phase::Ready || record.generation != intent.generation {
+            return Err(Error::Conflict(
+                "Block attachment changed before lane relocation".into(),
+            ));
+        }
+        let index = change.index(&record)?;
+        let operation = RelocationRequest {
+            id,
+            source: Access {
+                volume: VolumeId(config::identity(&record.id)?),
+                shard: ShardId(change.source.shard),
+                owner_epoch: OwnerEpoch(change.source.epoch),
+                attachment: Grant {
+                    generation: record.generation,
+                    writer,
+                },
+            },
+            target_pool: config::identity(&change.destination.pool)?,
+        };
+        Ok((record, index, operation))
+    }
+
+    fn lane_source(&self, change: &RouteChange) -> Result<&Target> {
+        self.targets
+            .get(&change.source.pool)
+            .filter(|target| target.route == change.source)
+            .ok_or(Error::InvalidArgument(
+                "configure the exact source owner on the CSI controller",
+            ))
+    }
+
+    pub(in crate::controller) fn prepare_lane(
+        &self,
+        request: LaneRelocation,
+        catch_up: bool,
+    ) -> Result<()> {
+        let (mut record, index, operation) = self.requested_lane(&request)?;
+        let change = &request.intent.change;
+        let source = self.lane_source(change)?;
+        self.move_target(&record, index, change)?;
+        self.admit_mutation()?;
+        match &record.attachment {
+            Attachment::Active(node) if node == &request.intent.node && !catch_up => {
+                record.attachment = Attachment::MovingLane {
+                    request: request.clone(),
+                    phase: LanePhase::Preparing,
+                };
+                self.ledger.save(&record)?;
+            }
+            Attachment::MovingLane {
+                request: current,
+                phase: LanePhase::Prepared,
+            } if current == &request => {}
+            Attachment::MovingLane {
+                request: current,
+                phase: LanePhase::Preparing,
+            } if current == &request && !catch_up => {}
+            _ => {
+                return Err(Error::Conflict(
+                    "Block lane relocation is not ready to copy".into(),
+                ));
+            }
+        }
+        let action = if catch_up {
+            RelocationAction::CatchUp
+        } else {
+            RelocationAction::Prepare
+        };
+        if source.admin.relocate(operation, action)? != RelocationState::Prepared {
+            return Err(Error::Conflict(
+                "source did not prepare the Block lane".into(),
+            ));
+        }
+        record.attachment = Attachment::MovingLane {
+            request,
+            phase: LanePhase::Prepared,
+        };
+        self.ledger.save(&record)
+    }
+
+    pub(in crate::controller) fn cut_over_lane(&self, held: HeldLane) -> Result<PublishGrant> {
+        let request = held.request;
+        let (mut record, index, operation) = self.requested_lane(&request)?;
+        let change = &request.intent.change;
+        if held.lane != index {
+            return Err(Error::InvalidArgument(
+                "held Block lane differs from the relocation",
+            ));
+        }
+        match &record.attachment {
+            Attachment::MovingLane {
+                request: current,
+                phase: LanePhase::Published,
+            } if current == &request && record.routes[index] == change.destination => {
+                return Ok(Self::grant(record));
+            }
+            Attachment::MovingLane {
+                request: current,
+                phase: LanePhase::Prepared | LanePhase::Cutover,
+            } if current == &request => {}
+            _ => {
+                return Err(Error::Conflict(
+                    "Block lane relocation is not prepared".into(),
+                ));
+            }
+        }
+        let source = self.lane_source(change)?;
+        let (target, bytes) = self.move_target(&record, index, change)?;
+        self.admit_mutation()?;
+        record.attachment = Attachment::MovingLane {
+            request: request.clone(),
+            phase: LanePhase::Cutover,
+        };
+        self.ledger.save(&record)?;
+        let epoch = OwnerEpoch(change.destination.epoch);
+        let mut state = source.admin.relocate(operation, RelocationAction::Status)?;
+        if state == RelocationState::Idle {
+            state = source
+                .admin
+                .relocate(operation, RelocationAction::Prepare)?;
+        }
+        if state == RelocationState::Prepared {
+            state = source.admin.relocate(operation, RelocationAction::Finish)?;
+        }
+        if state != RelocationState::Published(epoch) {
+            return Err(Error::Conflict(
+                "source did not publish the expected Block owner epoch".into(),
+            ));
+        }
+        target.admin.activate_relocation(
+            operation.source.volume,
+            epoch,
+            Relocation {
+                source_pool: config::identity(&change.source.pool)?,
+                bytes,
+                writer_generation: operation.source.attachment.generation,
+            },
+            operation.source.attachment,
+        )?;
+        record.attachment = Attachment::MovingLane {
+            request: request.clone(),
+            phase: LanePhase::Published,
+        };
+        self.publish_move(&mut record, index, change)?;
+        Ok(Self::grant(record))
+    }
+
+    pub(in crate::controller) fn complete_lane(&self, resumed: ResumedLane) -> Result<()> {
+        let (mut record, index, _) = self.requested_lane(&resumed.request)?;
+        if record.routes[index] != resumed.request.intent.change.destination
+            || resumed.grant.generation != record.generation
+            || resumed.grant.bytes != record.bytes
+            || resumed.grant.routes != record.routes
+        {
+            return Err(Error::Conflict(
+                "resumed Block grant differs from the published grant".into(),
+            ));
+        }
+        match &record.attachment {
+            Attachment::Active(node) if node == &resumed.request.intent.node => return Ok(()),
+            Attachment::MovingLane {
+                request,
+                phase: LanePhase::Published,
+            } if request == &resumed.request => {}
+            _ => {
+                return Err(Error::Conflict(
+                    "Block lane is not ready to complete".into(),
+                ));
+            }
+        }
+        self.admit_mutation()?;
+        record.attachment = Attachment::Active(resumed.request.intent.node);
+        self.ledger.save(&record)
+    }
+
+    pub(in crate::controller) fn rebind(&self, change: RouteChange) -> Result<()> {
         let mut record = self.ledger.find(&change.volume)?.ok_or(Error::NotFound)?;
         if record.phase != Phase::Ready || record.attachment != Attachment::Detached {
             return Err(Error::Conflict(
                 "detach the CSI volume before publishing a relocation".into(),
             ));
         }
-        let index = record
-            .routes
-            .iter()
-            .position(|route| route.shard == change.source.shard)
-            .ok_or(Error::InvalidArgument(
-                "relocated shard is absent from the CSI volume",
-            ))?;
+        let index = change.index(&record)?;
         if record.routes[index] == change.destination {
             return Ok(());
         }
+        self.verify_move(&record, index, &change)?;
+        self.admit_mutation()?;
+        self.publish_move(&mut record, index, &change)
+    }
+
+    pub(in crate::controller) fn fence_live(&self, intent: LiveRelocation) -> Result<()> {
+        let writer = WriterIdentity::parse(&intent.node)?.writer;
+        if intent.generation == u64::MAX {
+            return Err(Error::InvalidArgument("writer generations exhausted"));
+        }
+        let mut record = self
+            .ledger
+            .find(&intent.change.volume)?
+            .ok_or(Error::NotFound)?;
+        if record.phase != Phase::Ready || record.generation != intent.generation {
+            return Err(Error::Conflict(
+                "Block attachment changed before relocation".into(),
+            ));
+        }
+        let index = intent.change.index(&record)?;
+        self.move_target(&record, index, &intent.change)?;
+        match &record.attachment {
+            Attachment::Relocating {
+                intent: stored,
+                fenced: true,
+            } if stored == &intent => return Ok(()),
+            Attachment::Relocating {
+                intent: stored,
+                fenced: false,
+            } if stored == &intent => {}
+            Attachment::Active(node) if node == &intent.node => {}
+            _ => {
+                return Err(Error::Conflict(
+                    "Block relocation does not match the active writer or intent".into(),
+                ));
+            }
+        }
+        self.admit_mutation()?;
+        record.attachment = Attachment::Relocating {
+            intent: intent.clone(),
+            fenced: false,
+        };
+        self.ledger.save(&record)?;
+        self.revoke(
+            &record,
+            Grant {
+                generation: intent.generation,
+                writer,
+            },
+        )?;
+        record.attachment = Attachment::Relocating {
+            intent,
+            fenced: true,
+        };
+        self.ledger.save(&record)
+    }
+
+    pub(in crate::controller) fn finish_live(
+        &self,
+        intent: LiveRelocation,
+    ) -> Result<PublishGrant> {
+        let writer = WriterIdentity::parse(&intent.node)?.writer;
+        let mut record = self
+            .ledger
+            .find(&intent.change.volume)?
+            .ok_or(Error::NotFound)?;
+        let generation = intent
+            .generation
+            .checked_add(1)
+            .ok_or(Error::InvalidArgument("writer generations exhausted"))?;
+        if record.phase != Phase::Ready {
+            return Err(Error::Conflict("Block volume is not ready".into()));
+        }
+        let index = intent.change.index(&record)?;
+        match &record.attachment {
+            Attachment::Relocating {
+                intent: stored,
+                fenced: true,
+            } if stored == &intent && record.generation == intent.generation => {
+                self.verify_move(&record, index, &intent.change)?;
+                self.admit_mutation()?;
+                record.generation = generation;
+                record.attachment = Attachment::Attaching(intent.node.clone());
+                self.publish_move(&mut record, index, &intent.change)?;
+            }
+            Attachment::Attaching(node) | Attachment::Active(node)
+                if node == &intent.node
+                    && record.generation == generation
+                    && record.routes[index] == intent.change.destination => {}
+            _ => {
+                return Err(Error::Conflict(
+                    "Block relocation is not fenced or already superseded".into(),
+                ));
+            }
+        }
+        if matches!(record.attachment, Attachment::Attaching(_)) {
+            self.admit_mutation()?;
+            self.activate(&mut record, intent.node, writer)?;
+        }
+        Ok(Self::grant(record))
+    }
+
+    fn move_target(
+        &self,
+        record: &Volume,
+        index: usize,
+        change: &RouteChange,
+    ) -> Result<(&Target, u64)> {
         if record.routes[index] != change.source {
             return Err(Error::Conflict(
                 "CSI source route changed before relocation publication".into(),
             ));
         }
-        let sibling = &self.targets[&record.routes[1 - index].pool];
         let target = self
             .targets
             .get(&change.destination.pool)
@@ -54,42 +400,62 @@ impl Control {
             .ok_or(Error::InvalidArgument(
                 "configure the exact successor owner on the CSI controller",
             ))?;
-        if target.route.pool == sibling.route.pool
-            || (target.node.is_some() && target.node == sibling.node)
-        {
-            return Err(Error::InvalidArgument(
-                "relocation would share the surviving stripe's Pool or node",
-            ));
+        for (lane, route) in record.routes.iter().enumerate() {
+            if lane == index {
+                continue;
+            }
+            let other = self
+                .targets
+                .get(&route.pool)
+                .ok_or_else(|| Error::Conflict("CSI route changed for a reserved volume".into()))?;
+            if target.route.pool == other.route.pool
+                || (target.node.is_some() && target.node == other.node)
+            {
+                return Err(Error::InvalidArgument(
+                    "relocation would share a surviving stripe's Pool or node",
+                ));
+            }
         }
-        let bytes = Self::layout(&record)?
+        let bytes = Self::layout(record)?
             .shard_bytes(ShardId(change.source.shard))
             .ok_or(Error::InvalidArgument("relocated stripe has no data range"))?;
         let (_, reserved) = self.reserved()?;
-        if bytes
-            > target
-                .capacity
-                .saturating_sub(reserved.get(&target.route.pool).copied().unwrap_or(0))
+        let mut destination_used = reserved.get(&target.route.pool).copied().unwrap_or(0);
+        if matches!(&record.attachment, Attachment::MovingLane { request, phase }
+            if *phase != LanePhase::Published && request.intent.change == *change)
         {
+            destination_used = destination_used
+                .checked_sub(bytes)
+                .ok_or_else(|| Error::Corruption("missing CSI lane staging reservation".into()))?;
+        }
+        if bytes > target.capacity.saturating_sub(destination_used) {
             return Err(Error::ResourceExhausted(
                 "CSI successor has insufficient unreserved capacity".into(),
             ));
         }
+        Ok((target, bytes))
+    }
+
+    fn verify_move(&self, record: &Volume, index: usize, change: &RouteChange) -> Result<()> {
+        let (target, bytes) = self.move_target(record, index, change)?;
         target.admin.verify_relocation(
-            volume,
+            VolumeId(config::identity(&record.id)?),
             OwnerEpoch(change.destination.epoch),
             Relocation {
                 source_pool: config::identity(&change.source.pool)?,
                 bytes,
                 writer_generation: record.generation,
             },
-        )?;
-        self.admit_mutation()?;
+        )
+    }
+
+    fn publish_move(&self, record: &mut Volume, index: usize, change: &RouteChange) -> Result<()> {
         let publication = placement::PublishedOwner::new(
             config::identity(&change.source.pool)?,
             change.source.epoch,
             config::identity(&change.destination.pool)?,
         )?;
-        record.routes[index] = change.destination;
-        self.ledger.publish_relocation(&record, index, publication)
+        record.routes[index] = change.destination.clone();
+        self.ledger.publish_relocation(record, index, publication)
     }
 }

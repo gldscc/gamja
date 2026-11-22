@@ -4,25 +4,34 @@ use contracts::block::BlockAdmin;
 
 impl NativeBlockShard {
     pub fn validate_provisioning(&self) -> Result<()> {
-        if self.uses_journal() {
+        #[cfg(feature = "journal-pipeline-experiment")]
+        if self.pipeline.is_some() {
             return Err(Error::InvalidArgument(
-                "remote Block provisioning currently requires a COW owner",
+                "remote Block provisioning requires a COW or sector journal owner",
             ));
         }
         Ok(())
     }
 
-    fn delete_cow(&self, volume: VolumeId, epoch: OwnerEpoch) -> Result<()> {
+    pub fn validate_cow_relocation(&self) -> Result<()> {
+        if self.uses_journal() {
+            return Err(Error::InvalidArgument(
+                "online Block relocation requires a COW owner",
+            ));
+        }
+        Ok(())
+    }
+
+    fn delete_volume(&self, volume: VolumeId, epoch: OwnerEpoch) -> Result<()> {
         self.validate_provisioning()?;
         let scope = Scope::new(self.shard, volume)?;
         if self.store.get(scope.key())?.is_none() {
             return Ok(());
         }
-        // Retiring a migration donor is not permission to erase its recovery source.
-        if self.store.get(&scope.sector(u64::MAX))?.is_some() {
-            return Err(Error::Conflict("Block move source must be retained".into()));
+        self.retire(&scope, epoch, true)?;
+        if let Some(journal) = &self.journal {
+            return journal.delete_retired(&self.store, &scope);
         }
-        self.retire_volume(volume, epoch)?;
         let batch = self.store.limits().max_write_operations.min(32);
         let mut cursor = scope.key().to_vec();
         loop {
@@ -56,6 +65,9 @@ impl BlockAdmin for NativeBlockShard {
     fn pool_id(&self) -> [u8; 16] {
         self.store.id()
     }
+    fn import(&self) -> Option<&dyn contracts::block::BlockImport> {
+        (!self.uses_journal()).then_some(self)
+    }
     fn create(&self, volume: VolumeId, epoch: OwnerEpoch, bytes: u64) -> Result<()> {
         self.validate_provisioning()?;
         self.create_volume(volume, epoch, bytes)
@@ -73,7 +85,7 @@ impl BlockAdmin for NativeBlockShard {
         if state.status == Status::Detached && state.attachment.generation < attachment.generation {
             // Persist the fence even if the grant was never observed. A delayed grant
             // arriving after this revoke must not make the generation usable.
-            return self.change_state(volume, epoch, |state| {
+            return self.change_state(volume, epoch, |state, scope, tx| {
                 if state.status != Status::Detached
                     || state.attachment.generation >= attachment.generation
                 {
@@ -83,6 +95,7 @@ impl BlockAdmin for NativeBlockShard {
                 }
                 attachment.validate()?;
                 state.attachment = attachment;
+                super::migration::revoke_live_activation(tx, scope)?;
                 Ok(true)
             });
         }
@@ -98,7 +111,17 @@ impl BlockAdmin for NativeBlockShard {
         self.check_relocation(volume, epoch, proof)
     }
 
+    fn activate_relocation(
+        &self,
+        volume: VolumeId,
+        epoch: OwnerEpoch,
+        proof: contracts::block::Relocation,
+        attachment: Attachment,
+    ) -> Result<()> {
+        self.activate_moved_writer(volume, epoch, proof, attachment)
+    }
+
     fn delete(&self, volume: VolumeId, epoch: OwnerEpoch) -> Result<()> {
-        self.delete_cow(volume, epoch)
+        self.delete_volume(volume, epoch)
     }
 }

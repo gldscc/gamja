@@ -54,7 +54,7 @@ impl BlobPort for BlobClient {
         length: u64,
         output: &mut dyn Write,
     ) -> Result<()> {
-        if length > self.connection.config.max_stream_bytes
+        if length > self.connection.max_stream_bytes
             || offset
                 .checked_add(length)
                 .is_none_or(|end| end > receipt.logical_bytes)

@@ -23,6 +23,11 @@ pub(crate) fn save_node(tx: &WriteTransaction, node: &Node) -> Result<()> {
 }
 
 pub(crate) fn save_live_node(tx: &WriteTransaction, node: &Node, edits: u64) -> Result<()> {
+    advance_live_epoch(tx, edits)?;
+    put_node(tx, node)
+}
+
+pub(crate) fn advance_live_epoch(tx: &WriteTransaction, edits: u64) -> Result<()> {
     let next = crate::trees::epoch_in(tx)?
         .checked_add(edits)
         .ok_or(Error::Resource)?;
@@ -30,10 +35,10 @@ pub(crate) fn save_live_node(tx: &WriteTransaction, node: &Node, edits: u64) -> 
         .map_err(backend)?
         .insert("live_epoch", next)
         .map_err(backend)?;
-    put_node(tx, node)
+    Ok(())
 }
 
-fn put_node(tx: &WriteTransaction, node: &Node) -> Result<()> {
+pub(crate) fn put_node(tx: &WriteTransaction, node: &Node) -> Result<()> {
     tx.open_table(NODES)
         .map_err(backend)?
         .insert(node.attrs.inode, encode_node(node).as_slice())

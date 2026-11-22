@@ -18,16 +18,6 @@ use volume::{
 
 const PIPELINE_MAX_FILE_BYTES: u64 = 256 << 20;
 
-pub(crate) fn preallocate_existing_pipeline(
-    store: Arc<Store>,
-    shard: ShardId,
-    path: &Path,
-) -> Result<u64> {
-    validate_path(path)?;
-    journal::require_store_binding(&store, shard)?;
-    PipelineShard::open(path, store, journal::SEGMENTED_BINDING)?.preallocate_empty()
-}
-
 fn validate_path(path: &Path) -> Result<()> {
     if !path.is_absolute() {
         return Err(Error::InvalidArgument(
@@ -89,13 +79,13 @@ impl Journal {
     }
 
     pub(super) fn background_checkpoint_due(&self) -> bool {
-        self.index
-            .try_read()
-            .is_ok_and(|index| index.background_checkpoint_due() || index.reuse_scan_due())
+        self.index.try_read().is_ok_and(|index| {
+            index.background_checkpoint_due() || index.reuse_scan_due() || index.reuse_read_due()
+        })
     }
 
     pub(super) fn checkpoint_background(&self) -> Result<()> {
-        let (checkpoint, scan) = {
+        let (checkpoint, scan, read) = {
             let index = match self.index.try_read() {
                 Ok(index) => index,
                 Err(TryLockError::WouldBlock) => return Ok(()),
@@ -109,7 +99,12 @@ impl Journal {
             } else {
                 None
             };
-            (checkpoint, scan)
+            let read = if checkpoint.is_none() && scan.is_none() {
+                index.prepare_reuse_read()?
+            } else {
+                None
+            };
+            (checkpoint, scan, read)
         };
         if let Some(plan) = checkpoint {
             plan.commit()?;
@@ -119,6 +114,12 @@ impl Journal {
             if let Ok(mut index) = self.index.try_write() {
                 index.install_reuse_window(window);
             }
+        }
+        if let Some(read) = read
+            && let Ok(prepared) = read.read()
+            && let Ok(mut index) = self.index.try_write()
+        {
+            index.install_reuse_read(prepared);
         }
         Ok(())
     }

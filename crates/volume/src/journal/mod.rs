@@ -7,6 +7,7 @@ mod index;
 mod intake;
 #[cfg(any(test, feature = "journal-pipeline-experiment"))]
 mod pipeline;
+mod proof;
 mod segments;
 
 pub use format::{ApprovedExtent, Extent, MAX_MUTATION_BYTES, Record};
@@ -19,6 +20,7 @@ pub use index::{
 pub use intake::{Intake, SealedIntake};
 #[cfg(any(test, feature = "journal-pipeline-experiment"))]
 pub use pipeline::PipelineShard;
+use proof::ProofIo;
 pub use segments::is_segment_address;
 pub(crate) use segments::{DEVICES, Segments};
 
@@ -55,9 +57,11 @@ use std::{
 
 const DATA_MAGIC: &[u8; 8] = b"GJDATA01";
 const SEGMENTED_LOG_MAGIC: &[u8; 8] = b"GJPACK01";
+const MIXED_LOG_MAGIC: &[u8; 8] = b"GJPACK02";
 const LOG_MAGIC: &[u8; 8] = b"GJJOUR01";
 pub const SLOTS: u64 = 64;
 const LOG_LENGTH: u64 = PAGE_BYTES as u64 * (1 + 2 * SLOTS);
+const MIXED_LOG_LENGTH: u64 = LOG_LENGTH + HEADER * (SLOTS + 1);
 const BUFFER_CHARGE: usize = PAGE_BYTES * 6;
 
 struct State {
@@ -78,6 +82,8 @@ pub struct Shard {
     data: IoFile,
     segments: Option<Arc<Segments>>,
     log: IoFile,
+    compact_proof: Option<ProofIo>,
+    compact_slots_written: AtomicU64,
     // One append may own the unpublished tail while checkpoints advance their cut.
     writer: Mutex<()>,
     state: Mutex<State>,
@@ -113,7 +119,7 @@ pub struct PublishedRecord {
 
 enum AppendMode {
     Buffered,
-    Stable,
+    StableSingleTransfer,
     EmptyIndexEdit,
     ProofOnly,
 }
@@ -133,8 +139,17 @@ fn page_at(file: &IoFile, offset: u64) -> Result<Page> {
 }
 
 fn offsets(sequence: u64) -> [u64; 2] {
-    let start = 1 + 2 * ((sequence - 1) % SLOTS);
+    let start = 1 + 2 * proof_slot(sequence);
     [start * PAGE_BYTES as u64, (start + 1) * PAGE_BYTES as u64]
+}
+
+fn proof_slot(sequence: u64) -> u64 {
+    (sequence - 1) % SLOTS
+}
+
+fn compact_offset(sequence: u64) -> u64 {
+    // Each pair straddles a page boundary. Neighbors share one page only.
+    LOG_LENGTH + proof_slot(sequence) * HEADER
 }
 
 fn open_file(path: &Path, create: bool, directory: &IoFile) -> Result<IoFile> {
@@ -406,18 +421,23 @@ impl Shard {
         fs::create_dir(directory)?;
         let io_directory = IoFile::new(File::open(directory)?);
         store.attach_journal_io_file(&io_directory)?;
-        let log = open_file(&directory.join("publication"), true, &io_directory)?;
+        let log_path = directory.join("publication");
+        let log = open_file(&log_path, true, &io_directory)?;
         lock(&log)?;
         let data = open_file(&directory.join("payload"), true, &io_directory)?;
         data.write_all_at(&identity.encode(DATA_MAGIC), 0)?;
         data.sync_all()?;
-        log.set_len(LOG_LENGTH)?;
-        let magic = if segmented {
+        let mixed = segmented && ProofIo::supports_compact(&log);
+        log.set_len(if mixed { MIXED_LOG_LENGTH } else { LOG_LENGTH })?;
+        let magic = if mixed {
+            MIXED_LOG_MAGIC
+        } else if segmented {
             SEGMENTED_LOG_MAGIC
         } else {
             LOG_MAGIC
         };
         log.write_all_at(&identity.encode(magic), 0)?;
+        let compact_proof = mixed.then(|| ProofIo::compact(&log_path, &log));
         log.sync_all()?;
         io_directory.sync_all()?;
         sync_parent(directory)?;
@@ -431,6 +451,8 @@ impl Shard {
             owner,
             identity,
             log,
+            compact_proof,
+            compact_slots_written: AtomicU64::new(0),
             data,
             segments,
             writer: Mutex::new(()),
@@ -518,10 +540,13 @@ impl Shard {
         let log = open_member("publication")?;
         lock(&log)?;
         let header = page_at(&log, 0)?;
-        let segmented = &header[..8] == SEGMENTED_LOG_MAGIC;
+        let mixed = &header[..8] == MIXED_LOG_MAGIC;
+        let segmented = mixed || &header[..8] == SEGMENTED_LOG_MAGIC;
         let identity = Identity::decode(
             &header,
-            if segmented {
+            if mixed {
+                MIXED_LOG_MAGIC
+            } else if segmented {
                 SEGMENTED_LOG_MAGIC
             } else {
                 LOG_MAGIC
@@ -529,11 +554,17 @@ impl Shard {
         )?;
         if identity.pool != store.id()
             || identity.shard != shard
-            || log.metadata()?.len() != LOG_LENGTH
+            || log.metadata()?.len() != if mixed { MIXED_LOG_LENGTH } else { LOG_LENGTH }
             || (segmented && identity.capacity != i64::MAX as u64)
         {
             return Err(corrupt("shard journal geometry or Pool mismatch"));
         }
+        if mixed && !ProofIo::supports_compact(&log) {
+            return Err(Error::InvalidArgument(
+                "compact publication requires 4 KiB filesystem blocks",
+            ));
+        }
+        let compact_proof = mixed.then(|| ProofIo::compact(&directory.join("publication"), &log));
         let data = open_member("payload")?;
         if Identity::decode(&page_at(&data, 0)?, DATA_MAGIC)? != identity {
             return Err(corrupt("payload and publication identities disagree"));
@@ -554,6 +585,8 @@ impl Shard {
             owner,
             identity,
             log,
+            compact_proof,
+            compact_slots_written: AtomicU64::new(0),
             data,
             segments,
             writer: Mutex::new(()),
@@ -608,11 +641,12 @@ impl Shard {
         self.append_parts(&[], payload)
     }
 
-    /// Stabilize one sector's dirty range before returning a publication handle.
-    fn append_stable_page(&self, payload: &[u8; PAGE_BYTES]) -> Result<Append<'_>> {
-        let parts = std::iter::once(payload.as_slice());
+    /// Stabilize a contiguous payload as part of its write when it fits one device transfer.
+    /// A larger payload retains the buffered append and one final payload barrier.
+    pub fn append_single_transfer(&self, payload: &[u8]) -> Result<Append<'_>> {
+        let parts = std::iter::once(payload);
         let bytes = self.checked_frame_bytes(&[], parts.clone())?;
-        self.append_parts_checked(parts, bytes as u64, false, AppendMode::Stable)
+        self.append_parts_checked(parts, bytes as u64, false, AppendMode::StableSingleTransfer)
     }
 
     fn append_empty_index_edit(&self) -> Result<Append<'_>> {
@@ -731,7 +765,6 @@ impl Shard {
                 "framed publication requires a segmented verifier",
             ));
         }
-        let permit = self.store.admit(Kind::Journal)?;
         let memory = self.store.reserve_memory(BUFFER_CHARGE)?;
         let reply_memory = self
             .store
@@ -745,6 +778,8 @@ impl Shard {
             }
             *hash.finalize().as_bytes()
         };
+        // Only ordered append work needs a node slot.
+        let permit = self.store.admit(Kind::Journal)?;
         let writer = self.lock_writer()?;
         let cursor = {
             let state = self.state()?;
@@ -776,7 +811,7 @@ impl Shard {
             // An index tombstone carries no bytes to stabilize. Prior appends
             // already synchronized their own payload before publishing proof.
             if proof_only || matches!(mode, AppendMode::EmptyIndexEdit) {
-                return Ok(None);
+                return Ok((None, true));
             }
             let segment = self
                 .segments
@@ -789,14 +824,19 @@ impl Shard {
             } else {
                 offset
             };
-            if matches!(mode, AppendMode::Stable) {
-                frames::write_durable(data, at, parts)?;
+            let stable = matches!(mode, AppendMode::StableSingleTransfer)
+                && bytes <= data.max_transfer() as u64;
+            if stable {
+                data.observe_journal_phase(JournalPhase::Payload, || {
+                    frames::write_durable(data, at, parts)
+                })?;
             } else {
                 frames::write(data, at, parts)?;
             }
-            Ok::<_, Error>(segment)
+            Ok::<_, Error>((segment, stable))
         })();
-        let segment = write.inspect_err(|_| self.fenced.store(true, Ordering::Release))?;
+        let (segment, payload_stable) =
+            write.inspect_err(|_| self.fenced.store(true, Ordering::Release))?;
         Ok(Append {
             shard: self,
             cursor,
@@ -807,7 +847,7 @@ impl Shard {
             hash,
             framed,
             joinable: false,
-            payload_stable: !matches!(mode, AppendMode::Buffered),
+            payload_stable,
             reply_memory,
             _permit: permit,
             _memory: memory,
@@ -1039,6 +1079,11 @@ impl Shard {
     }
 
     fn lock_writer(&self) -> Result<MutexGuard<'_, ()>> {
+        use model::io::trace::{self, Stage};
+        let trace = trace::enabled().then(trace::current).flatten();
+        let _waiting = trace
+            .as_ref()
+            .map(|trace| trace.span(Stage::ShardWriterWait));
         self.writer
             .lock()
             .map_err(|_| corrupt("shard writer lock poisoned"))
@@ -1341,36 +1386,68 @@ impl Shard {
         Ok(())
     }
 
+    fn write_approval(&self, record: &Record) -> std::io::Result<()> {
+        let sequence = record.sequence();
+        if let Some(proof) = &self.compact_proof
+            && record.mutation().len() <= proof.mutation_limit()
+        {
+            let slot = 1u64 << proof_slot(sequence);
+            let reused = self.compact_slots_written.load(Ordering::Relaxed) & slot != 0;
+            proof.publish(&self.log, compact_offset(sequence), record, None, reused)?;
+            self.compact_slots_written.fetch_or(slot, Ordering::Relaxed);
+            return Ok(());
+        }
+        ProofIo::Full.publish(&self.log, offsets(sequence)[0], record, None, false)
+    }
+
     fn record(&self, sequence: u64, checkpoint: u64) -> Result<Option<Record>> {
-        let [offset, _] = offsets(sequence);
-        let mut copies = [[0; PAGE_BYTES]; 2];
-        self.log.read_exact_at(copies.as_flattened_mut(), offset)?;
-        let [a, b] = &copies;
-        let first = Record::decode(a, self.identity, self.owner)?;
-        // A verified page already proves its byte-for-byte duplicate.
-        let second = if first.is_some() && a == b {
-            None
-        } else {
-            Record::decode(b, self.identity, self.owner)?
+        self.read_approval(sequence, checkpoint, false)
+    }
+
+    fn read_approval(
+        &self,
+        sequence: u64,
+        checkpoint: u64,
+        recovery: bool,
+    ) -> Result<Option<Record>> {
+        // The other ring can still contain the previous, checkpointed occupant.
+        let minimum = checkpoint.max(sequence.saturating_sub(SLOTS));
+        let full = || {
+            ProofIo::Full.read(
+                &self.log,
+                offsets(sequence)[0],
+                self.identity,
+                self.owner,
+                minimum,
+            )
         };
-        if first.is_none()
-            && second.is_none()
-            && a.iter().any(|&v| v != 0)
-            && b.iter().any(|&v| v != 0)
-        {
-            return Err(corrupt("both publication copies are invalid"));
-        }
-        let first = first.filter(|r| r.sequence() > checkpoint);
-        let second = second.filter(|r| r.sequence() > checkpoint);
-        if first
+        let result = if let Some(proof) = &self.compact_proof {
+            match proof.read(
+                &self.log,
+                compact_offset(sequence),
+                self.identity,
+                self.owner,
+                minimum,
+            ) {
+                Ok(Some(compact)) => {
+                    if recovery
+                        && let Ok(Some(other)) = full()
+                        && other != compact
+                    {
+                        return Err(corrupt("conflicting compact and full publications"));
+                    }
+                    Some(compact)
+                }
+                Ok(None) => full()?,
+                Err(compact_error) => Some(full()?.ok_or(compact_error)?),
+            }
+        } else {
+            full()?
+        };
+        if result
             .as_ref()
-            .zip(second.as_ref())
-            .is_some_and(|(x, y)| x != y)
+            .is_some_and(|record| record.sequence() != sequence)
         {
-            return Err(corrupt("conflicting publication copies"));
-        }
-        let result = first.or(second);
-        if result.as_ref().is_some_and(|r| r.sequence() != sequence) {
             return Err(corrupt("publication sequence is outside its slot"));
         }
         Ok(result)
@@ -1383,7 +1460,8 @@ impl Shard {
             let Some(sequence) = checkpointed.sequence.checked_add(delta) else {
                 break;
             };
-            let Some(mut record) = self.record(sequence, checkpointed.sequence)? else {
+            let Some(mut record) = self.read_approval(sequence, checkpointed.sequence, true)?
+            else {
                 missing = true;
                 continue;
             };
@@ -1573,15 +1651,8 @@ impl Append<'_> {
             cut: Cursor::EMPTY,
         };
         record.cut = self.shard.advance(self.cursor, record.extent())?;
-        let page = record.encode();
-        let [a, _] = offsets(record.sequence());
         let data_flush = start.map(|time| (time.elapsed(), Instant::now()));
-        let result = self
-            .shard
-            .log
-            .observe_journal_phase(JournalPhase::Proof, || {
-                frames::write_durable(&self.shard.log, a, [page.as_slice(); 2].into_iter())
-            });
+        let result = self.shard.write_approval(&record);
         if let Err(e) = result {
             self.shard.fenced.store(true, Ordering::Release);
             return Err(Error::OutcomeUnknown(format!(

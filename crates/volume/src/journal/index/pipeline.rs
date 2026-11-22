@@ -17,6 +17,7 @@ use std::{
 };
 
 mod reuse;
+use reuse::PipelinePreparedReuse;
 pub use reuse::{PipelineReuseScan, PipelineReuseWindow};
 #[cfg(test)]
 mod updates;
@@ -64,7 +65,8 @@ pub struct PipelinePageIndex {
     live: Live,
     prefix: [u8; PREFIX.len() + 16],
     checkpoint_batch: usize,
-    reuse_window: Option<PipelineReuseWindow>,
+    reuse_window: Option<Arc<PipelineReuseWindow>>,
+    prepared_reuse: Option<PipelinePreparedReuse>,
     reuse_status: PipelineReuseStatus,
 }
 
@@ -123,6 +125,7 @@ impl PipelinePageIndex {
             prefix,
             checkpoint_batch,
             reuse_window: None,
+            prepared_reuse: None,
             reuse_status: PipelineReuseStatus::default(),
         }
     }

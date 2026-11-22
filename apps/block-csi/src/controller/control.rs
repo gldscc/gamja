@@ -1,6 +1,6 @@
 //! Durable reservations and writer transitions, independent of the CSI transport.
 mod relocation;
-pub use relocation::RouteChange;
+pub use relocation::{HeldLane, LaneRelocation, LiveRelocation, ResumedLane, RouteChange};
 
 use super::ledger::{Attachment, Ledger, MAX_VOLUMES, Phase, Volume};
 use crate::{
@@ -127,7 +127,15 @@ impl Control {
         let count = self.ledger.visit(|volume| {
             if volume.phase != Phase::Deleted {
                 let layout = Self::layout(&volume)?;
-                for route in &volume.routes {
+                let staging = match &volume.attachment {
+                    Attachment::MovingLane { request, phase }
+                        if *phase != super::ledger::LanePhase::Published =>
+                    {
+                        Some(&request.intent.change.destination)
+                    }
+                    _ => None,
+                };
+                for route in volume.routes.iter().chain(staging) {
                     let entry = used.entry(route.pool.clone()).or_default();
                     *entry = entry
                         .checked_add(
@@ -255,7 +263,7 @@ impl Control {
         &self,
         record: &Volume,
         mut action: impl FnMut(&Route, &dyn BlockAdmin, &VolumeLayout) -> model::Result<()>,
-    ) -> Result<(), Rejection> {
+    ) -> model::Result<()> {
         let layout = self.verify(record)?;
         for route in &record.routes {
             action(route, self.targets[&route.pool].admin.as_ref(), &layout)?;
@@ -321,25 +329,34 @@ impl Control {
             }
         }
         if matches!(record.attachment, Attachment::Attaching(_)) {
-            let attachment = Grant {
-                generation: record.generation,
-                writer,
-            };
-            self.each(&record, |route, owner, layout| {
-                owner.grant(layout.volume(), OwnerEpoch(route.epoch), attachment)
-            })?;
-            record.attachment = Attachment::Active(node);
-            self.ledger.save(&record)?;
-            eprintln!(
-                "csi_writer granted volume={} generation={}",
-                record.id, record.generation
-            );
+            self.activate(&mut record, node, writer)?;
         }
-        Ok(PublishGrant {
-            bytes: record.bytes,
-            routes: record.routes,
+        Ok(Self::grant(record))
+    }
+
+    fn activate(&self, record: &mut Volume, node: String, writer: [u8; 16]) -> model::Result<()> {
+        let attachment = Grant {
             generation: record.generation,
-        })
+            writer,
+        };
+        self.each(record, |route, owner, layout| {
+            owner.grant(layout.volume(), OwnerEpoch(route.epoch), attachment)
+        })?;
+        record.attachment = Attachment::Active(node);
+        self.ledger.save(record)?;
+        eprintln!(
+            "csi_writer granted volume={} generation={}",
+            record.id, record.generation
+        );
+        Ok(())
+    }
+
+    fn grant(record: Volume) -> PublishGrant {
+        PublishGrant {
+            bytes: record.bytes,
+            routes: record.routes.into(),
+            generation: record.generation,
+        }
     }
 
     pub(super) fn unpublish(&self, id: &str, node: &str) -> Result<(), Rejection> {
@@ -351,6 +368,11 @@ impl Control {
             Attachment::Attaching(attached)
             | Attachment::Active(attached)
             | Attachment::Revoking(attached) => attached,
+            Attachment::Relocating { .. } | Attachment::MovingLane { .. } => {
+                return Err(Rejection::Precondition(
+                    "finish the Block relocation before detaching",
+                ));
+            }
         };
         if !node.is_empty() && attached != node {
             return Ok(());
@@ -366,14 +388,7 @@ impl Control {
         self.admit_mutation()?;
         record.attachment = Attachment::Revoking(attached.clone());
         self.ledger.save(&record)?;
-        self.each(&record, |route, owner, layout| {
-            owner.revoke(layout.volume(), OwnerEpoch(route.epoch), attachment)?;
-            eprintln!(
-                "csi_writer owner_revoked volume={} generation={} shard={}",
-                record.id, record.generation, route.shard,
-            );
-            Ok(())
-        })?;
+        self.revoke(&record, attachment)?;
         record.attachment = Attachment::Detached;
         self.ledger.save(&record)?;
         eprintln!(
@@ -381,5 +396,16 @@ impl Control {
             record.id, record.generation
         );
         Ok(())
+    }
+
+    fn revoke(&self, record: &Volume, attachment: Grant) -> model::Result<()> {
+        self.each(record, |route, owner, layout| {
+            owner.revoke(layout.volume(), OwnerEpoch(route.epoch), attachment)?;
+            eprintln!(
+                "csi_writer owner_revoked volume={} generation={} shard={}",
+                record.id, record.generation, route.shard,
+            );
+            Ok(())
+        })
     }
 }

@@ -158,10 +158,66 @@ impl Cursor {
             }
         }
     }
-    fn advance<R: PageRead + ?Sized>(&mut self, reader: &R) -> Result<bool> {
+    /// Both forward cursors just yielded the same key in pinned views of one Store.
+    pub(super) fn skip_shared<R: PageRead + ?Sized, S: PageRead + ?Sized>(
+        &mut self,
+        reader: &R,
+        other: &mut Self,
+        other_reader: &S,
+    ) -> Result<()> {
+        let shared = self
+            .frames
+            .iter()
+            .rev()
+            .zip(other.frames.iter().rev())
+            .take_while(|(left, right)| {
+                left.address == right.address && left.bounds == right.bounds
+            })
+            .count();
+        if shared != 0 {
+            // Dropping the shared frame positions advance() at its next sibling.
+            self.frames.truncate(self.frames.len() - shared);
+            other.frames.truncate(other.frames.len() - shared);
+            self.leaf = Vec::new().into_iter();
+            other.leaf = Vec::new().into_iter();
+        }
+        if !self.leaf.as_slice().is_empty() || !other.leaf.as_slice().is_empty() {
+            return Ok(());
+        }
+        self.pop_leaf_frame();
+        other.pop_leaf_frame();
+        let (Some(left), Some(right)) = (self.frames.last_mut(), other.frames.last_mut()) else {
+            return Ok(());
+        };
+        if left.level != right.level {
+            return Ok(());
+        }
+        let (Node::Branch { children: old, .. }, Node::Branch { children: new, .. }) =
+            (left.decode(reader)?, right.decode(other_reader)?)
+        else {
+            return Err(corrupt("cursor ancestor is not a branch"));
+        };
+        // Both cursors finished the same key. The next matching child ranges
+        // can be passed using their parent descriptors without loading a page.
+        let shared = (left.index + 1..old.len())
+            .zip(right.index + 1..new.len())
+            .take_while(|&(a, b)| {
+                old[a].address == new[b].address
+                    && old[a].min == new[b].min
+                    && left.bounds.child_upper(&old, a) == right.bounds.child_upper(&new, b)
+            })
+            .count();
+        left.index += shared;
+        right.index += shared;
+        Ok(())
+    }
+    fn pop_leaf_frame(&mut self) {
         if self.frames.last().is_some_and(|f| f.level == 0) {
             self.frames.pop();
         }
+    }
+    fn advance<R: PageRead + ?Sized>(&mut self, reader: &R) -> Result<bool> {
+        self.pop_leaf_frame();
         while let Some(frame) = self.frames.last() {
             let node = frame.decode(reader)?;
             let Node::Branch { level, children } = node else {

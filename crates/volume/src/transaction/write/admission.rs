@@ -28,11 +28,15 @@ impl Store {
 
     pub fn begin_write_wait(&self, timeout: Duration) -> Result<Transaction<'_>> {
         let trace = trace_admission();
-        let permit = self
+        let queued = super::super::queue::probe::now();
+        let mut permit = self
             .inner
             .metrics
             .commit
             .measure(Stage::WriterAdmission, || self.wait_writer_permit(timeout))?;
+        if let Some((probe, queued)) = permit._local.writer.as_mut().zip(queued) {
+            probe.queued_ns = queued;
+        }
         drop(trace);
         self.write_with_permit(permit)
     }

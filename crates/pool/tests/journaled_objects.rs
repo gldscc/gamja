@@ -5,68 +5,6 @@ use std::{fs, time::Duration};
 use volume::Limits;
 
 #[test]
-fn s3_and_block_checkpoint_commit_one_root_and_recover_both() -> Result<()> {
-    use contracts::{
-        block::{Access, Attachment, BlockOwner, SECTOR_BYTES, VolumeId},
-        routing::{OwnerEpoch, ShardId},
-    };
-    use pool::block::NativeBlockShard;
-
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("pool");
-    let sectors = dir.path().join("sectors");
-    let mut pool = Pool::create_image(&path, 256 << 20, Limits::default())?;
-    pool.enable_object_journal()?;
-    let access = Access {
-        volume: VolumeId([7; 16]),
-        shard: ShardId(0),
-        owner_epoch: OwnerEpoch(1),
-        attachment: Attachment {
-            generation: 1,
-            writer: [3; 16],
-        },
-    };
-    let block = NativeBlockShard::new(pool.raw_store(), access.shard)
-        .with_sector_journal(&sectors)?
-        .with_checkpoint_with_s3();
-    block.create_volume(access.volume, access.owner_epoch, SECTOR_BYTES as u64)?;
-    block.attach(access.volume, access.owner_epoch, access.attachment)?;
-    let before = pool.raw_store().generation()?;
-    for value in 1..=29 {
-        block.write(access, 0, &[value; SECTOR_BYTES])?;
-    }
-    block.flush(access)?;
-    let object = pool.user_objects().put_object_bytes(
-        DatasetId(7),
-        "shared",
-        &[9; 65536],
-        ObjectCondition::Missing,
-        &[],
-    )?;
-    assert_eq!(pool.raw_store().generation()?, before);
-    assert_eq!(
-        pool.checkpoint_object_journal_with_block(Some(&block), None)?,
-        1
-    );
-    assert_eq!(block.shared_checkpoint_count(), 1);
-    assert_eq!(pool.raw_store().generation()?, before + 1);
-    drop((block, pool));
-
-    let pool = Pool::open(&[path], Limits::default())?;
-    let block =
-        NativeBlockShard::new(pool.raw_store(), access.shard).with_sector_journal(&sectors)?;
-    let mut page = [0; SECTOR_BYTES];
-    block.read(access, 0, &mut page)?;
-    assert_eq!(page, [29; SECTOR_BYTES]);
-    assert!(pool.metadata().head(DatasetId(7), "shared").is_ok());
-    assert_eq!(
-        pool.user_objects().head_object(DatasetId(7), "shared")?,
-        object
-    );
-    Ok(())
-}
-
-#[test]
 fn journal_acknowledges_before_cow_and_recovery_preserves_identity_through_gc() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("pool");

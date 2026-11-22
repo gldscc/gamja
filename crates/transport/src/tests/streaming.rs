@@ -224,6 +224,23 @@ fn stream_decoder_requires_terminal_success_and_bounds_frame_lengths() -> Result
 }
 
 #[test]
+fn filled_frame_preserves_wire_payload_and_propagates_backend_failure() -> Result<()> {
+    let frame = wire::stream::fill_frame(4096, |output| {
+        output.fill(0xc2);
+        Ok(())
+    })?;
+    assert_eq!(frame.as_slice(), wire::stream::data(&[0xc2; 4096]).as_ref());
+    assert!(matches!(
+        wire::stream::fill_frame(4096, |output| {
+            output[0] = 0xc2;
+            Err(Error::Unauthorized)
+        }),
+        Err(Error::Unauthorized)
+    ));
+    Ok(())
+}
+
+#[test]
 fn direct_or_small_wire_output_requires_a_complete_frame_and_typed_terminal() {
     let payload = vec![0x68; wire::FRAME_BYTES];
     for capacity in [wire::FRAME_BYTES, 4096] {

@@ -1,0 +1,76 @@
+//! Decode bounded Block staging commands after Block administration authentication.
+use crate::wire::{Decoder, Encoder, block};
+use contracts::block::{
+    BlockImport, MAX_RELOCATION_SECTORS, RelocationChange, RelocationImport, SECTOR_BYTES,
+};
+use model::{Error, Result};
+
+pub(super) fn dispatch(
+    target: &dyn BlockImport,
+    command: u8,
+    import: RelocationImport,
+    mut d: Decoder<'_>,
+) -> Result<Vec<u8>> {
+    let mut response = Encoder::response();
+    match command {
+        block::BEGIN_IMPORT => {
+            let resume = block::flag(&mut d)?;
+            d.finish()?;
+            let ticket = target.begin_import(import, resume)?;
+            if ticket.revision == 0 || !(1..=MAX_RELOCATION_SECTORS).contains(&ticket.batch_sectors)
+            {
+                return Err(Error::Corruption("invalid Block import ticket".into()));
+            }
+            response.u64(ticket.revision);
+            response.u8(ticket.batch_sectors as u8);
+            response.u8(u8::from(ticket.empty));
+        }
+        block::IMPORT_ROWS => {
+            let revision = d.u64()?;
+            let after = block::flag(&mut d)?.then(|| d.u64()).transpose()?;
+            d.finish()?;
+            let rows = target.import_rows(import, revision, after)?;
+            if rows.len() > MAX_RELOCATION_SECTORS {
+                return Err(Error::Corruption(
+                    "Block import backend exceeded row limit".into(),
+                ));
+            }
+            response.u8(rows.len() as u8);
+            for row in rows {
+                response.u64(row.index);
+                response.fixed(&row.digest);
+            }
+        }
+        block::IMPORT_BATCH => {
+            let revision = d.u64()?;
+            let sequence = d.u64()?;
+            let count = d.u8()? as usize;
+            if !(1..=MAX_RELOCATION_SECTORS).contains(&count) {
+                return Err(Error::InvalidArgument("invalid Block import batch size"));
+            }
+            let mut changes = Vec::with_capacity(count);
+            for _ in 0..count {
+                let index = d.u64()?;
+                let data = block::flag(&mut d)?
+                    .then(|| d.take(SECTOR_BYTES))
+                    .transpose()?
+                    .map(|data| data.try_into().expect("exact sector width"));
+                changes.push(RelocationChange { index, data });
+            }
+            d.finish()?;
+            target.import_batch(import, revision, sequence, &changes)?;
+        }
+        block::CHECK_IMPORT | block::PUBLISH_IMPORT => {
+            let revision = d.u64()?;
+            let sequence = d.u64()?;
+            d.finish()?;
+            if command == block::CHECK_IMPORT {
+                target.check_import(import, revision, sequence)?;
+            } else {
+                target.publish_import(import, revision, sequence)?;
+            }
+        }
+        _ => return Err(Error::InvalidArgument("unknown Block import command")),
+    }
+    response.finish()
+}

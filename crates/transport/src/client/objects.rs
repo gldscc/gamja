@@ -150,7 +150,7 @@ impl ObjectService for ObjectClient {
             }
             let mut reader = response.into_body().into_reader();
             let object = verify(wire::stream::read_object_prefix(&mut reader)?, dataset, key)?;
-            if object.size > self.connection.config.max_stream_bytes {
+            if object.size > self.connection.max_stream_bytes {
                 return Err(Error::InvalidArgument("object exceeds RPC stream limit"));
             }
             let body = Box::new(WholeRead {
@@ -212,7 +212,7 @@ impl ObjectService for ObjectClient {
         length: u64,
         output: &mut dyn Write,
     ) -> Result<()> {
-        if length > self.connection.config.max_stream_bytes
+        if length > self.connection.max_stream_bytes
             || offset
                 .checked_add(length)
                 .is_none_or(|end| end > object.size)

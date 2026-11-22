@@ -277,14 +277,24 @@ pub(super) async fn run_message_then<T: Send + 'static>(
 }
 
 pub(super) fn observed_reply(
-    response: Response<ResponseBody>,
+    mut response: Response<ResponseBody>,
     trace: Option<&Arc<Trace>>,
 ) -> Response<ResponseBody> {
     if let Some(trace) = trace {
         trace.set_status(u32::from(response.status().as_u16()));
         trace.mark(Stage::ReplyReady);
     }
+    trace_header(&mut response, trace.map(Arc::as_ref));
     response
+}
+
+fn trace_header(response: &mut Response<ResponseBody>, trace: Option<&Trace>) {
+    if let Some(trace) = trace {
+        response.headers_mut().insert(
+            trace::RESPONSE_ID_HEADER,
+            hyper::header::HeaderValue::from(trace.id()),
+        );
+    }
 }
 
 pub(super) async fn upload(
@@ -335,7 +345,41 @@ pub(super) fn stream(
     read: impl FnOnce(&mut dyn Write) -> Result<()> + Send + 'static,
 ) -> Response<ResponseBody> {
     let (sender, receiver) = mpsc::channel(STREAM_FRAMES);
-    let permit = spawn_stream(permit, move |_| copy_stream(sender, None, length, read));
+    let permit = spawn_stream(permit, move |_| {
+        copy_stream(sender, None, length, |output| read(output))
+    });
+    stream_response(permit, ReceiverStream::new(receiver))
+}
+
+struct RetainedFrame {
+    bytes: Vec<u8>,
+    _permit: Arc<Work>,
+}
+
+impl AsRef<[u8]> for RetainedFrame {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+pub(super) fn single_frame_stream(
+    permit: Work,
+    length: usize,
+    read: impl FnOnce(&mut [u8]) -> Result<()> + Send + 'static,
+) -> Response<ResponseBody> {
+    let (sender, receiver) = mpsc::channel(STREAM_FRAMES);
+    let permit = spawn_stream(permit, move |work| {
+        copy_stream(sender, None, length as u64, |output| {
+            let bytes = wire::stream::fill_frame(length, read)?;
+            // Hyper may retain the frame past the lifetime of the response body.
+            output.send_frame(Bytes::from_owner(RetainedFrame {
+                bytes,
+                _permit: work.clone(),
+            }))?;
+            output.remaining = 0;
+            Ok(())
+        })
+    });
     stream_response(permit, ReceiverStream::new(receiver))
 }
 
@@ -361,10 +405,14 @@ fn spawn_stream(
         .trace
         .as_ref()
         .map(|trace| trace.span(Stage::StorageQueue));
+    if let Some(trace) = &permit.trace {
+        trace.blocking_submitted();
+    }
     tokio::task::spawn_blocking(move || {
         let _hold = &executing;
         drop(queued);
         if let Some(trace) = &executing.trace {
+            trace.blocking_started();
             trace.mark(Stage::WorkerStart);
         }
         let result = trace::with_trace(executing.trace.clone(), || {
@@ -403,7 +451,7 @@ fn copy_stream(
     sender: mpsc::Sender<Bytes>,
     prefix: Option<Bytes>,
     length: u64,
-    read: impl FnOnce(&mut dyn Write) -> Result<()>,
+    read: impl FnOnce(&mut Output<'_>) -> Result<()>,
 ) -> Option<StreamFinish> {
     if prefix.is_some_and(|prefix| sender.blocking_send(prefix).is_err())
         || sender.blocking_send(wire::stream::prefix()).is_err()
@@ -430,6 +478,7 @@ fn stream_response<T: Into<ResponseChunk> + Send + 'static>(
     permit: Arc<Work>,
     stream: impl Stream<Item = T> + Send + 'static,
 ) -> Response<ResponseBody> {
+    let trace = permit.trace.clone();
     let stream = stream.map(move |bytes| {
         let _hold = &permit;
         Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(bytes.into()))
@@ -439,6 +488,7 @@ fn stream_response<T: Into<ResponseChunk> + Send + 'static>(
         hyper::header::CONTENT_TYPE,
         hyper::header::HeaderValue::from_static("application/x-gamja-stream"),
     );
+    trace_header(&mut response, trace.as_deref());
     response
 }
 
@@ -463,17 +513,21 @@ struct Output<'a> {
     sender: &'a mpsc::Sender<Bytes>,
     remaining: u64,
 }
+impl Output<'_> {
+    fn send_frame(&self, frame: Bytes) -> io::Result<()> {
+        self.sender
+            .blocking_send(frame)
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "RPC receiver disconnected"))
+    }
+}
+
 impl Write for Output<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() as u64 > self.remaining {
             return Err(io::Error::other("backend range exceeds requested length"));
         }
         for chunk in bytes.chunks(wire::FRAME_BYTES) {
-            self.sender
-                .blocking_send(wire::stream::data(chunk))
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::BrokenPipe, "RPC receiver disconnected")
-                })?;
+            self.send_frame(wire::stream::data(chunk))?;
         }
         self.remaining -= bytes.len() as u64;
         Ok(bytes.len())

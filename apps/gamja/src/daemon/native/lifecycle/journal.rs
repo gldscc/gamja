@@ -1,12 +1,14 @@
 use model::io::trace;
 use model::{Error, Result};
-use pool::CheckpointReadiness;
+use pool::{CheckpointReadiness, ObjectCheckpointSelection};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{Notify, watch},
     task::JoinHandle,
     time::Instant,
 };
+
+const CHECKPOINT_WINDOW: Duration = Duration::from_millis(20);
 
 #[repr(u8)]
 enum CheckpointRelease {
@@ -19,7 +21,6 @@ enum CheckpointRelease {
 
 pub(crate) fn start_journal(
     pool: Arc<pool::Pool>,
-    block_checkpoint: Option<Arc<pool::block::NativeBlockShard>>,
     mut stopping: watch::Receiver<bool>,
     files_enabled: bool,
 ) -> Result<Option<JoinHandle<Result<()>>>> {
@@ -47,9 +48,13 @@ pub(crate) fn start_journal(
             let mut prefer_objects = false;
             let mut files_deadline = None;
             let mut object_deadline = None;
+            let mut due_join_tried = false;
             loop {
                 if *stopping.borrow() {
                     return Ok(());
+                }
+                if object_deadline.is_none() {
+                    due_join_tried = false;
                 }
                 let allow_files = files_enabled && (!objects_enabled || !prefer_objects);
                 let release = if allow_files && pool.files_checkpoint_ready()? {
@@ -84,17 +89,13 @@ pub(crate) fn start_journal(
                 };
                 if matches!(release, CheckpointRelease::Files) {
                     // A partial prefix can absorb more approvals in the same bounded cut.
-                    let deadline = *files_deadline.get_or_insert_with(|| {
-                        tokio::time::Instant::now() + Duration::from_millis(20)
-                    });
+                    let deadline =
+                        *files_deadline.get_or_insert_with(|| Instant::now() + CHECKPOINT_WINDOW);
                     while tokio::time::Instant::now() < deadline && !pool.files_checkpoint_due()? {
                         if objects_enabled
-                            && matches!(
-                                pool.object_journal_checkpoint_readiness()?,
-                                CheckpointReadiness::Full
-                            )
+                            && pool.object_journal_checkpoint_readiness()?
+                                == CheckpointReadiness::Full
                         {
-                            // Both have work ready, so try one shared writer immediately.
                             break;
                         }
                         tokio::select! {
@@ -104,7 +105,12 @@ pub(crate) fn start_journal(
                         }
                     }
                 }
-                let files = matches!(release, CheckpointRelease::Files);
+                let files = matches!(release, CheckpointRelease::Files)
+                    || (matches!(release, CheckpointRelease::Deadline)
+                        && files_enabled
+                        && !due_join_tried
+                        && pool.files_checkpoint_due()?);
+                let join_deadline = object_deadline;
                 if files {
                     files_deadline = None;
                 }
@@ -116,27 +122,19 @@ pub(crate) fn start_journal(
                     object_deadline = None;
                 }
                 let checkpoint_pool = pool.clone();
-                let block_checkpoint = block_checkpoint.clone();
                 let dispatch_ns = release_ns.map(|_| trace::monotonic_ns());
-                match tokio::task::spawn_blocking(move || {
+                let completed = tokio::task::spawn_blocking(move || {
                     let worker_ns = dispatch_ns.map(|_| trace::monotonic_ns());
                     let result = model::io::with_class(model::io::Class::Control, || {
                         if files {
-                            // Taking a partial S3 batch can create an extra S3 root for its remainder.
-                            let ready = objects_enabled
-                                && checkpoint_pool.object_journal_checkpoint_readiness()?
-                                    == CheckpointReadiness::Full;
-                            let result = if ready {
-                                checkpoint_pool.checkpoint_files_journal_with_objects()
-                            } else {
-                                checkpoint_pool.checkpoint_files_journal()
-                            };
-                            return result.map(|()| 1);
+                            return commit_files_checkpoint(
+                                &checkpoint_pool,
+                                objects_enabled,
+                                join_deadline,
+                            ).map(|whole_batch| (1, whole_batch));
                         }
-                        checkpoint_pool.checkpoint_object_journal_with_block(
-                            block_checkpoint.as_deref(),
-                            dispatch_ns,
-                        )
+                        checkpoint_pool.checkpoint_object_journal_observed(dispatch_ns)
+                            .map(|objects| (objects, false))
                     });
                     if let (Some(release_ns), Some(dispatch_ns), Some(worker_ns)) =
                         (release_ns, dispatch_ns, worker_ns)
@@ -146,7 +144,7 @@ pub(crate) fn start_journal(
                             "s3_checkpoint_dispatch_probe pid={} reason={} release_ns={release_ns} dispatch_ns={dispatch_ns} worker_ns={worker_ns} done_ns={done_ns} objects={} ok={}",
                             std::process::id(),
                             release as u8,
-                            result.as_ref().copied().unwrap_or(0),
+                            result.as_ref().map_or(0, |(objects, _)| *objects),
                             u8::from(result.is_ok()),
                         );
                     }
@@ -155,12 +153,24 @@ pub(crate) fn start_journal(
                 .await
                 .map_err(|_| {
                     Error::ResourceExhausted("Native journal checkpoint worker failed".into())
-                })? {
-                    Ok(0) if !files_enabled || !pool.files_checkpoint_ready()? => break,
-                    Ok(_) => retry = false,
+                })?;
+                // A joint refusal must leave the overdue S3 batch next in line.
+                if files && join_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    due_join_tried = true;
+                }
+                match completed {
+                    Ok((0, _)) if !files_enabled || !pool.files_checkpoint_ready()? => break,
+                    Ok((_, whole_batch)) => {
+                        if whole_batch {
+                            object_deadline = None;
+                        }
+                        retry = false;
+                    }
                     Err(Error::ResourceExhausted(_) | Error::Conflict(_)) => {
                         retry = !files;
-                        if files { files_deadline = Some(tokio::time::Instant::now()); }
+                        if files {
+                            files_deadline = Some(tokio::time::Instant::now());
+                        }
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                     Err(e) => return Err(e),
@@ -169,6 +179,32 @@ pub(crate) fn start_journal(
         }
         Ok(())
     })))
+}
+
+fn commit_files_checkpoint(
+    pool: &pool::Pool,
+    objects_enabled: bool,
+    object_deadline: Option<Instant>,
+) -> Result<bool> {
+    if objects_enabled {
+        match pool.object_journal_checkpoint_readiness()? {
+            CheckpointReadiness::Full => {
+                return pool
+                    .checkpoint_files_journal_with_objects(ObjectCheckpointSelection::Prefix)
+                    .map(|_| false);
+            }
+            CheckpointReadiness::Partial
+                if object_deadline.is_some_and(|deadline| Instant::now() >= deadline) =>
+            {
+                // The partial batch is already due. Avoid trading one root for
+                // the same number of roots by taking only part of that batch.
+                return pool
+                    .checkpoint_files_journal_with_objects(ObjectCheckpointSelection::WholeBatch);
+            }
+            _ => {}
+        }
+    }
+    pool.checkpoint_files_journal().map(|()| false)
 }
 
 async fn wait_for_checkpoint(
@@ -199,8 +235,8 @@ async fn wait_for_checkpoint(
                 return Ok(ready.then_some(CheckpointRelease::Legacy));
             }
             CheckpointReadiness::Partial => {
-                let deadline = *object_deadline
-                    .get_or_insert_with(|| Instant::now() + Duration::from_millis(20));
+                let deadline =
+                    *object_deadline.get_or_insert_with(|| Instant::now() + CHECKPOINT_WINDOW);
                 if Instant::now() >= deadline {
                     return Ok(Some(CheckpointRelease::Deadline));
                 }
@@ -245,8 +281,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn worker_commits_ready_files_and_s3_in_one_root() -> Result<()> {
-        check_worker_roots(8, 1).await?;
-        check_worker_roots(1, 2).await
+        check_worker_roots(8, 1, false).await?;
+        check_worker_roots(1, 2, false).await?;
+        check_worker_roots(1, 1, true).await
     }
 
     fn provisioned_pool(dataset: DatasetId) -> Result<(tempfile::TempDir, Arc<Pool>, u64)> {
@@ -368,12 +405,16 @@ mod tests {
             .await?,
             Some(CheckpointRelease::Full)
         ));
-        pool.checkpoint_files_journal_with_objects()?;
+        pool.checkpoint_files_journal_with_objects(ObjectCheckpointSelection::Prefix)?;
         pool.drain(Duration::from_secs(3))?;
         Ok(())
     }
 
-    async fn check_worker_roots(object_count: usize, expected_roots: u64) -> Result<()> {
+    async fn check_worker_roots(
+        object_count: usize,
+        expected_roots: u64,
+        s3_due: bool,
+    ) -> Result<()> {
         let dataset = DatasetId(7);
         let (_dir, pool, inode) = provisioned_pool(dataset)?;
         let file_error = |error| Error::Backend(Box::new(error));
@@ -382,7 +423,7 @@ mod tests {
         let store = pool.raw_store();
         let before = store.generation()?;
         let (stop, stopping) = watch::channel(false);
-        let mut worker = start_journal(pool.clone(), None, stopping, true)?;
+        let mut worker = start_journal(pool.clone(), stopping, true)?;
         assert!(worker.is_some());
 
         // On this runtime the worker cannot run until both proofs are published.
@@ -414,13 +455,33 @@ mod tests {
         assert!(pool.files_checkpoint_ready()?);
         assert_eq!(
             pool.object_journal_checkpoint_readiness()?,
-            if expected_roots == 1 {
+            if object_count == 8 {
                 CheckpointReadiness::Full
             } else {
                 CheckpointReadiness::Partial
             }
         );
         assert_eq!(store.generation()?, before);
+        if object_count == 1 {
+            let deadline = if s3_due {
+                Instant::now()
+            } else {
+                Instant::now() + Duration::from_secs(60)
+            };
+            assert_eq!(
+                commit_files_checkpoint(&pool, true, Some(deadline))?,
+                s3_due
+            );
+            assert_eq!(store.generation()?, before + 1);
+            assert_eq!(
+                pool.object_journal_checkpoint_readiness()?,
+                if s3_due {
+                    CheckpointReadiness::Empty
+                } else {
+                    CheckpointReadiness::Partial
+                }
+            );
+        }
 
         let timeout = Duration::from_secs(3);
         tokio::time::timeout(timeout, async {

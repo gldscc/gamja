@@ -47,31 +47,3 @@ fn offline_block_provisioning_never_creates_a_device_or_reuses_a_revoked_grant()
     run(&args(&["attach", config, VOLUME, "1", "2", WRITER]))?;
     Ok(())
 }
-
-#[test]
-#[cfg(feature = "journal-pipeline-experiment")]
-fn offline_preallocation_does_not_bind_an_unprovisioned_pool() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let image = dir.path().join("block.img");
-    let config = dir.path().join("config.toml");
-    let journal = dir.path().join("pipeline");
-    std::fs::write(
-        &config,
-        format!(
-            "devices = [{:?}]\nshard = 7\npipeline_journal = true\njournal_directory = \"pipeline\"",
-            image.to_str().unwrap()
-        ),
-    )?;
-    let pool = pool::Pool::create_image(&image, 128 << 20, volume::Limits::default())?;
-    let generation = pool.raw_store().generation()?;
-    drop(pool);
-
-    assert!(matches!(
-        run(&args(&["preallocate-journal", config.to_str().unwrap()])),
-        Err(Error::Conflict(_))
-    ));
-    assert!(!journal.exists());
-    let pool = pool::Pool::open(&[image], volume::Limits::default())?;
-    assert_eq!(pool.raw_store().generation()?, generation);
-    Ok(())
-}

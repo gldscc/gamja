@@ -32,6 +32,22 @@ uses its existing Blob and Metadata path. A product cutover needs full logical
 namespace and condition handling, durable extent participation in dedup and GC,
 and equivalent restart verification through the S3 API.
 
+### Block ring rollover
+
+With background checkpointing enabled, the Block maintenance lane can read one
+upcoming reuse batch before writes reach the ring boundary. A bounded prefix
+of checkpointed locators can seed the batch. Its pages are verified against
+their payload hashes, and an uncovered prefix uses the retained proofs.
+Preparation holds neither the live index guard nor the Store writer.
+It charges locator and body memory against the Store and uses the existing
+background device admission.
+
+A prepared batch is valid only for the same window and reuse floor. The
+foreground checks the current durable locators before materializing any pages,
+and commits the replacements and reuse marker through the usual COW path.
+A missed or stale preparation uses the same on-demand read and publication
+path. The journal format and recovery protocol are unchanged.
+
 ### Paired index approvals
 
 `Index::put_pair` takes two ready writes with distinct keys. It borrows both
@@ -44,12 +60,10 @@ Recovery validates the common payload and exposes both ranges from that
 decision. The existing publication sequence, checkpoint and slot reuse rules
 apply to the pair.
 
-To repeat the local comparison, build
-`cargo build --locked --release -p volume --example paired_index` and run
-`paired_index <directory-on-the-test-device> single` and
-`paired_index <directory-on-the-test-device> pair` in crossed order.
-Each run creates and clears its own temporary files and verifies the
-checkpointed values after reopening the shard.
+The [paired approval measurements](../../../../dev/verification/2026-11-20-paired-index-approval.json)
+record the original fixture and results. The
+`paired_index_approval_reopens_both_ranges_after_a_torn_copy` unit test checks
+that both values survive a damaged approval copy and a reopen.
 
 ### Latest-key lookup
 
@@ -66,10 +80,10 @@ before releasing its projection guard, so a concurrent prune cannot hide a
 value. Recovery rebuilds this table from the inspected journal window. Ordered
 scans continue to merge the log with the checkpoint at a consistent cut.
 
-Build `cargo build --locked --release -p volume --example live_index` and run
-`live_index <directory-on-the-test-device> walk` and
-`live_index <directory-on-the-test-device> live` in crossed order.
-`paired_index` offers `pair` and `pair-live` for the publication comparison.
+The [live projection measurements](../../../../dev/verification/2026-11-20-live-index-projection.json)
+record the original lookup and publication experiments. The
+`projected_index_prunes_a_full_window_and_reuses_its_budget` unit test checks
+that checkpointing releases space in the bounded projection for new records.
 
 The paired entry point is exercised at the Volume layer. Native Block still
 needs bounded ready-request matching, fence validation on the authoritative

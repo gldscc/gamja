@@ -1,4 +1,5 @@
 //! Node-wide journal slots independent of any Store's write and recovery state.
+mod trace;
 use super::{
     Admission, Kind, Permit, Store, fenced, lock_error,
     queue::{CommitQueue, CommitQueueStats},
@@ -33,6 +34,7 @@ struct State {
     intakes: usize,
     waiters: usize,
     fairness: Fairness,
+    history: Option<Box<trace::History>>,
 }
 
 impl State {
@@ -48,6 +50,8 @@ impl NodeJournalAdmission {
     fn admit(self: &Arc<Self>, store: &Store, kind: Kind) -> Result<NodeJournalPermit> {
         let class = model::io::current();
         let mut state = self.state.lock().map_err(|_| lock_error())?;
+        let mut traced_slot = None;
+        let mut capture = None;
         if matches!(kind, Kind::Intake) {
             if state.intakes == SLOTS {
                 return Err(Error::ResourceExhausted(
@@ -73,8 +77,10 @@ impl NodeJournalAdmission {
                     "journal append waiter limit reached",
                 )?;
                 state.waiters += 1;
+                let initial = state.history.as_ref().map(|history| history.snapshot());
                 let start = Instant::now();
                 let deadline = start + self.timeout;
+                let mut expired = false;
                 let result = loop {
                     // Only the requesting owner can cancel its wait.
                     if let Err(error) = store.journal_state() {
@@ -82,6 +88,7 @@ impl NodeJournalAdmission {
                     }
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
+                        expired = true;
                         break Err(Error::ResourceExhausted(
                             "journal append wait timed out".into(),
                         ));
@@ -96,19 +103,47 @@ impl NodeJournalAdmission {
                         .0;
                 };
                 state.waiters -= 1;
+                let waited = start.elapsed();
+                if let Some(initial) = initial
+                    && (expired || waited >= Duration::from_millis(2))
+                {
+                    let eligible = state.appends < SLOTS && state.queue().unwrap().is_next(ticket);
+                    capture = state
+                        .history
+                        .as_mut()
+                        .unwrap()
+                        .capture(initial, expired)
+                        .map(|capture| capture.for_waiter(class, waited, eligible, result.is_ok()));
+                }
                 state
                     .queue()
                     .unwrap()
-                    .finish(ticket, start.elapsed(), result.is_ok());
+                    .finish(ticket, waited, result.is_ok());
                 drop(waiter);
                 self.changed.notify_all();
-                result?;
+                if model::io::trace::enabled()
+                    && let Some(trace) = model::io::trace::current()
+                {
+                    trace.elapsed(model::io::trace::Stage::JournalQueue, waited);
+                }
+                if let Err(error) = result {
+                    drop(state);
+                    if let Some(capture) = capture {
+                        capture.emit();
+                    }
+                    return Err(error);
+                }
             }
             state.appends += 1;
+            traced_slot = state
+                .history
+                .as_mut()
+                .map(|history| history.start(class, capture));
         }
         Ok(NodeJournalPermit {
             node: self.clone(),
             kind,
+            traced_slot,
         })
     }
 
@@ -129,6 +164,7 @@ impl NodeJournalAdmission {
 pub(super) struct NodeJournalPermit {
     node: Arc<NodeJournalAdmission>,
     kind: Kind,
+    traced_slot: Option<u8>,
 }
 
 impl Drop for NodeJournalPermit {
@@ -141,8 +177,15 @@ impl Drop for NodeJournalPermit {
         if matches!(self.kind, Kind::Intake) {
             state.intakes -= 1;
         } else {
+            let capture = self
+                .traced_slot
+                .and_then(|slot| state.history.as_mut().unwrap().release(slot));
             state.appends -= 1;
             self.node.changed.notify_all();
+            drop(state);
+            if let Some(capture) = capture {
+                capture.emit();
+            }
         }
     }
 }
@@ -179,12 +222,19 @@ impl Store {
                 "invalid node journal admission limits",
             ));
         }
-        let memory =
-            self.reserve_memory(size_of::<NodeJournalAdmission>() + 2 * size_of::<usize>())?;
+        let tracing = model::io::trace::enabled();
+        let history_bytes = if tracing {
+            size_of::<trace::History>()
+        } else {
+            0
+        };
+        let memory = self.reserve_memory(
+            size_of::<NodeJournalAdmission>() + 2 * size_of::<usize>() + history_bytes,
+        )?;
         let fairness = if timeout.is_zero() {
             Fairness::Immediate { _memory: memory }
         } else {
-            Fairness::Queued(CommitQueue::new(memory, 0))
+            Fairness::Queued(CommitQueue::new(memory))
         };
         Ok(Arc::new(NodeJournalAdmission {
             state: Mutex::new(State {
@@ -192,6 +242,7 @@ impl Store {
                 intakes: 0,
                 waiters: 0,
                 fairness,
+                history: tracing.then(|| Box::new(trace::History::default())),
             }),
             changed: Condvar::new(),
             max_waiters,
@@ -248,19 +299,69 @@ impl Store {
         Ok(permit)
     }
 
-    fn journal_state(&self) -> Result<MutexGuard<'_, Admission>> {
-        let state = self.inner.admission.lock().map_err(|_| lock_error())?;
+    /// Wait for local append capacity without taking a permit. A configured node
+    /// queue still owns cross-Pool admission, including any configured wait.
+    pub fn wait_for_local_journal_capacity(&self, timeout: Duration) -> Result<Option<bool>> {
+        if timeout.is_zero() || self.inner.node_journal_admission.get().is_some() {
+            return Ok(None);
+        }
+        let start = Instant::now();
+        let state = self.journal_state()?;
+        if state.check_journal_capacity(Kind::Journal).is_ok() {
+            return Ok(Some(true));
+        }
+        let mut state = state;
+        let waiter = self.register_journal_waiter_in(&mut state)?;
+        let result = (|| {
+            // Keep this guard inside the closure so the waiter can safely release
+            // its registration on success, timeout or drain.
+            let mut state = state;
+            loop {
+                self.check_journal_state(&state)?;
+                if state.check_journal_capacity(Kind::Journal).is_ok() {
+                    return Ok(Some(true));
+                }
+                let remaining = timeout.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    return Ok(Some(false));
+                }
+                state = self
+                    .inner
+                    .changed
+                    .wait_timeout(state, remaining)
+                    .map_err(|_| lock_error())?
+                    .0;
+            }
+        })();
+        drop(waiter);
+        if let Some(trace) = model::io::trace::current() {
+            trace.elapsed(model::io::trace::Stage::JournalQueue, start.elapsed());
+        }
+        result
+    }
+
+    fn check_journal_state(&self, state: &Admission) -> Result<()> {
         if self.is_fenced() {
             return Err(fenced());
         }
         if state.draining {
             return Err(Error::ResourceExhausted("raw store is draining".into()));
         }
+        Ok(())
+    }
+
+    fn journal_state(&self) -> Result<MutexGuard<'_, Admission>> {
+        let state = self.inner.admission.lock().map_err(|_| lock_error())?;
+        self.check_journal_state(&state)?;
         Ok(state)
     }
 
     fn register_journal_waiter(&self) -> Result<LocalWaiter<'_>> {
         let mut state = self.journal_state()?;
+        self.register_journal_waiter_in(&mut state)
+    }
+
+    fn register_journal_waiter_in(&self, state: &mut Admission) -> Result<LocalWaiter<'_>> {
         if state.journal_waiters
             >= self
                 .limits()

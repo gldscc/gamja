@@ -12,8 +12,7 @@ mod scope;
 mod selection;
 
 pub use cold::{ColdConfig, ColdStats};
-#[cfg(feature = "journal-pipeline-experiment")]
-pub(crate) use pipeline::preallocate_existing_pipeline;
+pub use migration::CowRelocation;
 pub use selection::JournalChoice;
 
 use contracts::{
@@ -101,7 +100,15 @@ impl NativeBlockShard {
         self.cold.as_ref().and_then(cold::Runtime::stats)
     }
 
-    pub fn with_coalesced_writes(mut self) -> Self {
+    pub fn with_coalesced_writes(self) -> Self {
+        self.coalesce_ready_writes(false)
+    }
+
+    pub fn with_cross_volume_coalescing(self) -> Self {
+        self.coalesce_ready_writes(true)
+    }
+
+    fn coalesce_ready_writes(mut self, cross_volume: bool) -> Self {
         #[cfg(feature = "journal-pipeline-experiment")]
         if self.pipeline.is_some() {
             return self;
@@ -115,7 +122,14 @@ impl NativeBlockShard {
             journal::Journal::supports_pair,
         ) && self.max_io_bytes() >= SECTOR_BYTES
         {
-            self.pairs = Some(pair::Lane::default());
+            let cross_volume = cross_volume
+                && self.journal.is_none()
+                && (volume::budget::WriteCost {
+                    operations: 4,
+                    bytes: 2 * (SCOPE_BYTES + SECTOR_KEY_BYTES + SECTOR_BYTES),
+                })
+                .fits(self.store.limits().write_limit());
+            self.pairs = Some(pair::Lane::new(cross_volume));
         }
         self
     }
@@ -177,13 +191,6 @@ impl NativeBlockShard {
         self.journal.is_some()
     }
 
-    pub fn with_sector_dsync(mut self) -> Self {
-        if let Some(journal) = &mut self.journal {
-            journal.sector_dsync = true;
-        }
-        self
-    }
-
     pub fn with_projected_checkpoint(mut self) -> Self {
         if let Some(journal) = &mut self.journal {
             journal.projected_checkpoint = true;
@@ -201,20 +208,6 @@ impl NativeBlockShard {
             journal.background_checkpoint = journal.uses_grouped_approvals();
         }
         self
-    }
-
-    pub fn with_checkpoint_with_s3(mut self) -> Self {
-        self = self.with_background_checkpoint();
-        if let Some(journal) = &mut self.journal {
-            journal.checkpoint_with_s3 = true;
-        }
-        self
-    }
-
-    pub fn shared_checkpoint_count(&self) -> u64 {
-        self.journal
-            .as_ref()
-            .map_or(0, journal::Journal::shared_checkpoint_count)
     }
 
     pub fn ordered_checkpoint_preparations(&self) -> u64 {
@@ -237,31 +230,6 @@ impl NativeBlockShard {
             return journal.reuse_status();
         }
         None
-    }
-
-    pub fn shared_checkpoint_budget_skips(&self) -> u64 {
-        self.journal
-            .as_ref()
-            .map_or(0, journal::Journal::shared_checkpoint_budget_skips)
-    }
-
-    pub(crate) fn shared_checkpoint_cost(&self) -> volume::budget::WriteCost {
-        self.journal
-            .as_ref()
-            .map(journal::Journal::shared_checkpoint_cost)
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn checkpoint_with_object(
-        &self,
-        materialize: impl Fn(&dyn Fn(&mut Transaction<'_>) -> Result<()>) -> Result<()>,
-    ) -> Result<()> {
-        if let Some(journal) = &self.journal
-            && journal.checkpoint_with_s3
-        {
-            return journal.checkpoint_with_object(materialize);
-        }
-        materialize(&|_| Ok(()))
     }
 
     fn admin_gate(&self) -> Result<Option<RwLockWriteGuard<'_, ()>>> {
@@ -339,7 +307,7 @@ impl NativeBlockShard {
         attachment: Attachment,
     ) -> Result<()> {
         attachment.validate()?;
-        self.change_state(volume, owner_epoch, |state| {
+        self.change_state(volume, owner_epoch, |state, scope, tx| {
             if state.status == Status::Attached && state.attachment == attachment {
                 return Ok(false);
             }
@@ -350,6 +318,7 @@ impl NativeBlockShard {
             }
             state.status = Status::Attached;
             state.attachment = attachment;
+            migration::revoke_live_activation(tx, scope)?;
             Ok(true)
         })
     }
@@ -362,10 +331,11 @@ impl NativeBlockShard {
         attachment: Attachment,
     ) -> Result<()> {
         attachment.validate()?;
-        self.change_state(volume, owner_epoch, |state| {
+        self.change_state(volume, owner_epoch, |state, scope, tx| {
             if state.attachment != attachment {
                 return Err(Error::Unauthorized);
             }
+            migration::revoke_live_activation(tx, scope)?;
             if state.status == Status::Detached {
                 return Ok(false);
             }
@@ -377,9 +347,16 @@ impl NativeBlockShard {
     /// Permanently revoke this local owner after detaching its writer.
     pub fn retire_volume(&self, volume: VolumeId, owner_epoch: OwnerEpoch) -> Result<()> {
         let scope = Scope::new(self.shard, volume)?;
+        self.retire(&scope, owner_epoch, false)
+    }
+
+    fn retire(&self, scope: &Scope, owner_epoch: OwnerEpoch, deleting: bool) -> Result<()> {
         let _gate = self.admin_gate()?;
         self.store.transaction_wait(WRITE_WAIT, |tx| {
             let mut state = self.load_state(tx.get(scope.key())?)?;
+            if deleting && tx.get(&scope.sector(migration::OUTGOING))?.is_some() {
+                return Err(Error::Conflict("Block move source must be retained".into()));
+            }
             if state.owner_epoch != owner_epoch
                 || !matches!(state.status, Status::Detached | Status::Retired)
             {
@@ -399,14 +376,14 @@ impl NativeBlockShard {
         &self,
         volume: VolumeId,
         owner_epoch: OwnerEpoch,
-        update: impl FnOnce(&mut State) -> Result<bool>,
+        update: impl FnOnce(&mut State, &Scope, &mut Transaction<'_>) -> Result<bool>,
     ) -> Result<()> {
         let scope = Scope::new(self.shard, volume)?;
         let _gate = self.admin_gate()?;
         self.store.transaction_wait(WRITE_WAIT, |tx| {
             let mut state = self.load_state(tx.get(scope.key())?)?;
             state.check_owner(owner_epoch)?;
-            if update(&mut state)? {
+            if update(&mut state, &scope, tx)? {
                 tx.put(scope.key(), &state.encode())?;
             }
             Ok(())
@@ -668,7 +645,7 @@ fn write_sector(tx: &mut Transaction<'_>, key: &[u8], sector: &[u8]) -> Result<(
     if sector.iter().all(|&byte| byte == 0) {
         tx.delete(key)
     } else {
-        tx.put(key, sector)
+        tx.put_if_changed(key, sector)
     }
 }
 

@@ -19,6 +19,57 @@ fn bytes(store: &Store, key: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[test]
+fn pinned_prefix_delta_streams_updates_and_tombstones_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = create(&dir.path().join("source"), Limits::default());
+    let sector = [42; PAGE_BYTES];
+    store
+        .transaction(|tx| {
+            tx.put(b"block", b"old header")?;
+            tx.put(b"block/a", &sector)?;
+            tx.put(b"block/b", &[7; PAGE_BYTES])?;
+            tx.put(b"block/c", &[8; PAGE_BYTES])?;
+            tx.put(b"other", &[9; PAGE_BYTES])
+        })
+        .unwrap();
+    let baseline = store.snapshot().unwrap();
+    store
+        .transaction(|tx| {
+            tx.put(b"block", b"new header")?;
+            tx.put(b"block/b", &[11; PAGE_BYTES])?;
+            tx.delete(b"block/c")?;
+            tx.put(b"block/d", &[12; PAGE_BYTES])?;
+            tx.delete(b"other")
+        })
+        .unwrap();
+    let next = store.snapshot().unwrap();
+    let mut changed = Vec::new();
+    next.visit_prefix_changes(&baseline, b"block", |key, value| {
+        changed.push((key.to_vec(), value.map(<[u8]>::to_vec)));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        changed,
+        [
+            (b"block/b".to_vec(), Some(vec![11; PAGE_BYTES])),
+            (b"block/c".to_vec(), None),
+            (b"block/d".to_vec(), Some(vec![12; PAGE_BYTES])),
+        ]
+    );
+    assert!(
+        baseline
+            .visit_prefix_changes(&next, b"block", |_, _| Ok(()))
+            .is_err()
+    );
+    let foreign = create(&dir.path().join("foreign"), Limits::default());
+    assert!(
+        next.visit_prefix_changes(&foreign.snapshot().unwrap(), b"block", |_, _| Ok(()))
+            .is_err()
+    );
+}
+
+#[test]
 fn point_lookup_with_large_keys_and_values_works_with_bounded_scratch_headroom() {
     let dir = tempfile::tempdir().unwrap();
     let limits = Limits {

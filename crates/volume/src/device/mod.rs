@@ -1,5 +1,5 @@
 //! Single-owner local device group with immutable extents, quiescent reuse and witnessed COW roots.
-//! All I/O is buffered positional I/O; this module does not claim O_DIRECT semantics.
+//! Pool member I/O is buffered. The compact journal can submit direct proof writes through the same queue.
 mod allocation;
 mod scratch;
 pub(crate) use scratch::scratch_read;
@@ -19,7 +19,7 @@ mod transition;
 pub use gc::CollectionStats;
 pub use probe::{DeviceProbe, inspect_device};
 pub use queue::{DeviceIoCounters, DeviceIoStats, IoDomain, IoOp};
-pub(crate) use queue::{IoFile, IoLimits, JournalPhase};
+pub(crate) use queue::{IoFile, IoLimits, JournalPhase, journal_phase_probe_enabled};
 use read::{Access, check_header, validate_range};
 pub use transition::{COPY_BUFFER_BYTES, ReplacementStats};
 

@@ -27,10 +27,17 @@ impl BulkEstimate {
             // Account for the larger descriptor even when estimating a legacy rewrite.
             Address::ENCODED_BYTES + if value_len == PAGE_BYTES { 32 } else { 0 }
         };
+        self.add_encoded(3 + key + 5 + value, 0)
+    }
+    pub(super) fn add_encoded(&mut self, length: usize, copied_pages: usize) -> Result<()> {
         self.entries = self.entries.checked_add(1).ok_or_else(exhausted)?;
         self.leaf_bytes = self
             .leaf_bytes
-            .checked_add((3 + key + 5 + value) as u64)
+            .checked_add(length as u64)
+            .ok_or_else(exhausted)?;
+        self.overflow_pages = self
+            .overflow_pages
+            .checked_add(copied_pages as u64)
             .ok_or_else(exhausted)?;
         Ok(())
     }

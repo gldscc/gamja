@@ -87,6 +87,19 @@ pub enum Error {
     Backend(Box<dyn StdError + Send + Sync>),
 }
 
+impl Error {
+    const SEGMENT_RESERVE_MESSAGE: &str =
+        "emergency collection segment reserve reached; drain/collect or grow";
+
+    pub fn segment_reserve_exhausted() -> Self {
+        Self::ResourceExhausted(Self::SEGMENT_RESERVE_MESSAGE.into())
+    }
+
+    pub fn is_segment_reserve_exhausted(&self) -> bool {
+        matches!(self, Self::ResourceExhausted(message) if message == Self::SEGMENT_RESERVE_MESSAGE)
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

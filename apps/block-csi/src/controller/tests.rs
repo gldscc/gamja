@@ -25,6 +25,7 @@ struct Interrupt {
     fail: AtomicBool,
     fail_revoke: AtomicBool,
     revoke_attempts: std::sync::atomic::AtomicUsize,
+    fail_activation_ack: AtomicBool,
 }
 
 impl BlockAdmin for Interrupt {
@@ -56,6 +57,20 @@ impl BlockAdmin for Interrupt {
     }
     fn delete(&self, volume: VolumeId, epoch: OwnerEpoch) -> model::Result<()> {
         self.owner.delete(volume, epoch)
+    }
+    fn activate_relocation(
+        &self,
+        volume: VolumeId,
+        epoch: OwnerEpoch,
+        proof: contracts::block::Relocation,
+        attachment: Grant,
+    ) -> model::Result<()> {
+        self.owner
+            .activate_relocation(volume, epoch, proof, attachment)?;
+        if self.fail_activation_ack.swap(false, Ordering::AcqRel) {
+            return Err(Error::OutcomeUnknown("activation reply was lost".into()));
+        }
+        Ok(())
     }
 }
 
@@ -89,6 +104,7 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
         fail: AtomicBool::new(true),
         fail_revoke: AtomicBool::new(false),
         revoke_attempts: std::sync::atomic::AtomicUsize::new(0),
+        fail_activation_ack: AtomicBool::new(false),
     });
     let targets = || {
         [
@@ -377,6 +393,272 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
 
 #[test]
 fn relocated_stripe_keeps_its_data_and_previous_grant_stays_fenced() -> model::Result<()> {
+    relocate_stripe(false)
+}
+
+#[test]
+fn live_relocation_fences_before_publishing_and_reopens_the_same_attachment() -> model::Result<()> {
+    relocate_stripe(true)
+}
+
+#[test]
+fn lane_publication_replays_both_owner_boundaries_with_the_same_writer() -> model::Result<()> {
+    use super::ledger::{Attachment, Phase, Volume};
+    use super::{HeldLane, LaneRelocation, LiveRelocation, ResumedLane, RouteChange};
+    use contracts::block::{Access, RelocationAction, RelocationRequest, RelocationState};
+    use std::sync::Mutex;
+
+    struct Source {
+        owner: Arc<NativeBlockShard>,
+        target: Arc<NativeBlockShard>,
+        copy: Mutex<Option<pool::block::CowRelocation<'static>>>,
+        lose_finish: AtomicBool,
+    }
+    impl BlockAdmin for Source {
+        fn shard(&self) -> ShardId {
+            self.owner.shard()
+        }
+        fn pool_id(&self) -> [u8; 16] {
+            self.owner.pool_id()
+        }
+        fn create(&self, _: VolumeId, _: OwnerEpoch, _: u64) -> model::Result<()> {
+            unreachable!()
+        }
+        fn grant(&self, _: VolumeId, _: OwnerEpoch, _: Grant) -> model::Result<()> {
+            unreachable!()
+        }
+        fn revoke(&self, _: VolumeId, _: OwnerEpoch, _: Grant) -> model::Result<()> {
+            unreachable!()
+        }
+        fn delete(&self, _: VolumeId, _: OwnerEpoch) -> model::Result<()> {
+            unreachable!()
+        }
+        fn relocate(
+            &self,
+            request: RelocationRequest,
+            action: RelocationAction,
+        ) -> model::Result<RelocationState> {
+            let mut copy = self.copy.lock().unwrap();
+            match action {
+                RelocationAction::Prepare => {
+                    *copy = Some(
+                        self.owner
+                            .prepare_owned_cow_relocation(self.target.clone(), request.source)?,
+                    );
+                    Ok(RelocationState::Prepared)
+                }
+                RelocationAction::CatchUp => {
+                    *copy = Some(copy.take().unwrap().catch_up()?);
+                    Ok(RelocationState::Prepared)
+                }
+                RelocationAction::Status if copy.is_some() => Ok(RelocationState::Prepared),
+                RelocationAction::Status => Ok(self
+                    .owner
+                    .completed_cow_relocation(&*self.target, request.source)?
+                    .map_or(RelocationState::Idle, RelocationState::Published)),
+                RelocationAction::Finish => {
+                    let epoch = copy.take().unwrap().finish()?;
+                    if self.lose_finish.swap(false, Ordering::AcqRel) {
+                        return Err(Error::OutcomeUnknown(
+                            "source cutover reply was lost".into(),
+                        ));
+                    }
+                    Ok(RelocationState::Published(epoch))
+                }
+                RelocationAction::Abort => unreachable!(),
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let open = |name: &str, shard| -> model::Result<Arc<NativeBlockShard>> {
+        Ok(Arc::new(NativeBlockShard::new(
+            Arc::new(Store::new(
+                Group::create_image(directory.path().join(name), 64 << 20)?,
+                Limits::default(),
+            )?),
+            ShardId(shard),
+        )))
+    };
+    let first = open("first", 1)?;
+    let second = open("second", 2)?;
+    let next = open("next", 1)?;
+    let volume = VolumeId([4; 16]);
+    let grant = Grant {
+        generation: 3,
+        writer: [12; 16],
+    };
+    let capacity = STRIPE_BYTES;
+    let old_epoch = OwnerEpoch(1);
+    let access = Access {
+        volume,
+        shard: ShardId(1),
+        owner_epoch: old_epoch,
+        attachment: grant,
+    };
+    let stationary = Access {
+        shard: ShardId(2),
+        ..access
+    };
+    let new_access = Access {
+        owner_epoch: OwnerEpoch(2),
+        ..access
+    };
+    first.create(volume, old_epoch, capacity)?;
+    first.grant(volume, old_epoch, grant)?;
+    second.create(volume, old_epoch, capacity)?;
+    second.grant(volume, old_epoch, grant)?;
+    let route = |owner: &NativeBlockShard, epoch, port| Route {
+        shard: owner.shard().0,
+        pool: config::hex(owner.pool_id()),
+        address: format!("127.0.0.1:{port}").parse().unwrap(),
+        epoch,
+    };
+    let source = route(&first, 1, 9401);
+    let sibling = route(&second, 1, 9402);
+    let destination = route(&next, 2, 9403);
+    let node = format!("worker@{}", config::hex(grant.writer));
+    let request = LaneRelocation {
+        id: config::hex([38; 16]),
+        intent: LiveRelocation {
+            change: RouteChange {
+                volume: config::hex(volume.0),
+                source: source.clone(),
+                destination: destination.clone(),
+            },
+            node: node.clone(),
+            generation: grant.generation,
+        },
+    };
+    let source_port: Arc<dyn BlockAdmin> = Arc::new(Source {
+        owner: first.clone(),
+        target: next.clone(),
+        copy: Mutex::new(None),
+        lose_finish: AtomicBool::new(true),
+    });
+    let target_port: Arc<dyn BlockAdmin> = Arc::new(Interrupt {
+        owner: next.clone(),
+        fail: AtomicBool::new(false),
+        fail_revoke: AtomicBool::new(false),
+        revoke_attempts: Default::default(),
+        fail_activation_ack: AtomicBool::new(true),
+    });
+    let targets = || {
+        [
+            (source.clone(), source_port.clone()),
+            (sibling.clone(), second.clone() as Arc<dyn BlockAdmin>),
+            (destination.clone(), target_port.clone()),
+        ]
+        .into_iter()
+        .map(|(route, admin)| {
+            (
+                route.pool.clone(),
+                Target {
+                    route,
+                    admin,
+                    capacity,
+                    node: None,
+                    weight: 1,
+                },
+            )
+        })
+        .collect()
+    };
+    let state = directory.path().join("lane.redb");
+    let cluster = [9; 16];
+    let ledger = Ledger::open(&state, &cluster)?;
+    ledger.save(&Volume {
+        id: config::hex(volume.0),
+        name: "managed-lane".into(),
+        bytes: 2 * capacity,
+        routes: [source.clone(), sibling.clone()],
+        phase: Phase::Ready,
+        generation: grant.generation,
+        attachment: Attachment::Active(node.clone()),
+    })?;
+    drop(ledger);
+    let reopen = || {
+        Control::new(
+            Ledger::open(&state, &cluster)?,
+            cluster,
+            targets(),
+            None,
+            None,
+            true,
+        )
+    };
+    let control = reopen()?;
+    assert!(
+        control
+            .cut_over_lane(HeldLane {
+                request: request.clone(),
+                lane: 0
+            })
+            .is_err()
+    );
+    first.write_and_flush(access, 0, &[11; SECTOR_BYTES])?;
+    control.prepare_lane(request.clone(), false)?;
+    assert!(control.unpublish(&config::hex(volume.0), &node).is_err());
+    first.write_and_flush(access, 0, &[13; SECTOR_BYTES])?;
+    control.prepare_lane(request.clone(), true)?;
+    assert!(
+        control
+            .cut_over_lane(HeldLane {
+                request: request.clone(),
+                lane: 1
+            })
+            .is_err()
+    );
+    let held = HeldLane {
+        request: request.clone(),
+        lane: 0,
+    };
+    assert!(matches!(
+        control.cut_over_lane(held.clone()),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(first.flush(access).is_err());
+    second.flush(stationary)?;
+    assert!(next.flush(new_access).is_err());
+    drop(control);
+
+    let control = reopen()?;
+    assert!(matches!(
+        control.cut_over_lane(held.clone()),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    second.flush(stationary)?;
+    next.flush(new_access)?;
+    drop(control);
+
+    let control = reopen()?;
+    let published = control.cut_over_lane(held.clone())?;
+    assert_eq!(published.routes, [destination, sibling]);
+    assert_eq!(published.generation, grant.generation);
+    assert_eq!(control.cut_over_lane(held)?, published);
+    assert!(
+        control
+            .publish(&config::hex(volume.0), node.clone())
+            .is_err()
+    );
+    let mut output = [0; SECTOR_BYTES];
+    next.read(new_access, 0, &mut output)?;
+    assert_eq!(output, [13; SECTOR_BYTES]);
+    second.write_and_flush(stationary, 0, &[17; SECTOR_BYTES])?;
+    let resumed = ResumedLane {
+        request,
+        grant: published.clone(),
+    };
+    control.complete_lane(resumed.clone())?;
+    control.complete_lane(resumed)?;
+    assert_eq!(
+        control.publish(&config::hex(volume.0), node).unwrap(),
+        published
+    );
+    Ok(())
+}
+
+fn relocate_stripe(live: bool) -> model::Result<()> {
     let directory = tempfile::tempdir()?;
     let open = |name: &str, shard| -> model::Result<Arc<NativeBlockShard>> {
         Ok(Arc::new(NativeBlockShard::new(
@@ -418,8 +700,11 @@ fn relocated_stripe_keeps_its_data_and_previous_grant_stays_fenced() -> model::R
         0,
         &expected,
     )?;
-    first.revoke(volume, old_epoch, old_grant)?;
-    second.revoke(volume, old_epoch, old_grant)?;
+    let node = format!("source@{}", config::hex(old_grant.writer));
+    if !live {
+        first.revoke(volume, old_epoch, old_grant)?;
+        second.revoke(volume, old_epoch, old_grant)?;
+    }
 
     let route = |shard, owner: &NativeBlockShard, epoch, port| config::Route {
         shard,
@@ -435,6 +720,11 @@ fn relocated_stripe_keeps_its_data_and_previous_grant_stays_fenced() -> model::R
         source: source.clone(),
         destination: destination.clone(),
     };
+    let intent = || super::LiveRelocation {
+        change: change(),
+        node: node.clone(),
+        generation: old_grant.generation,
+    };
     let state = directory.path().join("relocation.redb");
     let cluster = [9; 16];
     let ledger = Ledger::open(&state, &cluster)?;
@@ -445,7 +735,11 @@ fn relocated_stripe_keeps_its_data_and_previous_grant_stays_fenced() -> model::R
         routes: [source.clone(), sibling.clone()],
         phase: super::ledger::Phase::Ready,
         generation: 1,
-        attachment: super::ledger::Attachment::Detached,
+        attachment: if live {
+            super::ledger::Attachment::Active(node.clone())
+        } else {
+            super::ledger::Attachment::Detached
+        },
     })?;
     let targets = || {
         [
@@ -469,16 +763,58 @@ fn relocated_stripe_keeps_its_data_and_previous_grant_stays_fenced() -> model::R
         .collect()
     };
     let control = Control::new(ledger, cluster, targets(), None, None, true)?;
-    assert!(
-        control.rebind(change()).is_err(),
-        "a blank Pool has no relocation proof"
-    );
+    let control = if live {
+        control.fence_live(intent())?;
+        assert!(
+            control
+                .publish(&config::hex(volume.0), node.clone())
+                .is_err()
+        );
+        assert!(control.unpublish(&config::hex(volume.0), &node).is_err());
+        assert!(
+            control.finish_live(intent()).is_err(),
+            "a blank Pool has no relocation proof"
+        );
+        drop(control);
+        let reopened = Control::new(
+            Ledger::open(&state, &cluster)?,
+            cluster,
+            targets(),
+            None,
+            None,
+            true,
+        )?;
+        reopened.fence_live(intent())?;
+        assert!(first.flush(access(old_epoch, old_grant)).is_err());
+        assert!(
+            second
+                .flush(contracts::block::Access {
+                    shard: ShardId(2),
+                    ..access(old_epoch, old_grant)
+                })
+                .is_err()
+        );
+        reopened
+    } else {
+        assert!(
+            control.rebind(change()).is_err(),
+            "a blank Pool has no relocation proof"
+        );
+        control
+    };
     assert_eq!(
         first.move_volume_to(&successor, volume, old_epoch)?,
         next_epoch
     );
-    control.rebind(change())?;
-    control.rebind(change())?;
+    let writer = if live {
+        let grant = control.finish_live(intent())?;
+        assert_eq!(grant, control.finish_live(intent())?);
+        old_grant.writer
+    } else {
+        control.rebind(change())?;
+        control.rebind(change())?;
+        [6; 16]
+    };
     drop(control);
 
     let ledger = Ledger::open(&state, &cluster)?;
@@ -488,7 +824,11 @@ fn relocated_stripe_keeps_its_data_and_previous_grant_stays_fenced() -> model::R
     let grant = control
         .publish(
             &config::hex(volume.0),
-            format!("next@{}", config::hex([6; 16])),
+            if live {
+                node
+            } else {
+                format!("next@{}", config::hex(writer))
+            },
         )
         .unwrap();
     assert_eq!(grant.routes, [destination, sibling]);
@@ -509,7 +849,7 @@ fn relocated_stripe_keeps_its_data_and_previous_grant_stays_fenced() -> model::R
             next_epoch,
             Grant {
                 generation: 2,
-                writer: [6; 16],
+                writer,
             },
         ),
         0,

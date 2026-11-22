@@ -3,9 +3,9 @@ use super::*;
 use volume::{Export, journal::CheckpointedPages};
 
 #[derive(PartialEq, Eq)]
-struct Sector {
-    index: u64,
-    page: [u8; SECTOR_BYTES],
+pub(super) struct Sector {
+    pub(super) index: u64,
+    pub(super) page: [u8; SECTOR_BYTES],
 }
 
 enum Rows {
@@ -22,6 +22,21 @@ pub(super) struct Sectors<'a> {
 }
 
 impl<'a> Sectors<'a> {
+    pub(super) fn cow(
+        owner: &'a NativeBlockShard,
+        scope: &'a Scope,
+        bytes: u64,
+        view: volume::Snapshot,
+    ) -> Result<Self> {
+        Ok(Self {
+            owner,
+            scope,
+            limit: bytes / SECTOR_BYTES as u64,
+            rows: Rows::Direct(view.export(Some(scope.key()))?),
+            cold: cold::ReadFrames::default(),
+        })
+    }
+
     pub(super) fn open(owner: &'a NativeBlockShard, scope: &'a Scope, bytes: u64) -> Result<Self> {
         let rows = if let Some(journal) = &owner.journal {
             Rows::Journal(journal.index.checkpointed_pages(scope.key())?)
@@ -42,7 +57,7 @@ impl<'a> Sectors<'a> {
                     ),
                 });
             }
-            Rows::Direct(owner.store.snapshot()?.export(Some(scope.key()))?)
+            return Self::cow(owner, scope, bytes, owner.store.snapshot()?);
         };
         Ok(Self {
             owner,
@@ -53,7 +68,7 @@ impl<'a> Sectors<'a> {
         })
     }
 
-    fn next(&mut self) -> Result<Option<Sector>> {
+    pub(super) fn next(&mut self) -> Result<Option<Sector>> {
         let mut key = [0; SECTOR_KEY_BYTES];
         let mut page = [0; SECTOR_BYTES];
         let len = match &mut self.rows {

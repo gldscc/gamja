@@ -1,20 +1,22 @@
 //! Retire a bounded prefix of a fixed-size pipeline journal.
 use super::{Error, Extent, PAGE_BYTES, PREFIX, PipelinePageIndex, Result, corrupt, decode, live};
-use crate::journal::pipeline::PayloadLayout;
+use crate::journal::Record;
+use crate::journal::pipeline::{PayloadLayout, PipelineReuseReader};
 use crate::{
     Snapshot, Store,
     budget::{BACKEND_WORKING_BYTES, MemoryLease},
     tree::{CURSOR_WORKING_BYTES, Mutation, Tree},
 };
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_KEY: usize = PREFIX.len() + 16 + live::KEY_BYTES;
 const MAX_BATCH: usize = 24;
 const FALLBACK_BATCH: usize = 16;
+const REUSE_LOCATOR_BYTES: usize = 192 * 1024;
 
 struct Replacement {
-    key: [u8; MAX_KEY],
-    key_len: usize,
+    candidate: Candidate,
     body: [u8; PAGE_BYTES],
 }
 
@@ -31,12 +33,127 @@ impl Candidate {
     }
 }
 
+#[derive(Default)]
+struct ReuseTiming {
+    matched_ns: u64,
+    loaded_ns: u64,
+    prepared: bool,
+}
+
+struct ReuseBatch {
+    through: u64,
+    records: usize,
+    pages: usize,
+    candidates: Option<[Candidate; MAX_BATCH]>,
+}
+
+impl ReuseBatch {
+    fn push(&mut self, candidate: Candidate) -> Result<()> {
+        let candidates = self
+            .candidates
+            .get_or_insert_with(|| [candidate; MAX_BATCH]);
+        let slot = candidates
+            .get_mut(self.pages)
+            .ok_or_else(|| corrupt("pipeline reuse candidates exceed the page bound"))?;
+        *slot = candidate;
+        self.pages += 1;
+        Ok(())
+    }
+}
+
+struct ReuseLocator {
+    sequence: u64,
+    candidate: Candidate,
+}
+
+struct ReuseLocators {
+    entries: Vec<ReuseLocator>,
+    end: u64,
+    memory: MemoryLease,
+}
+
+impl ReuseLocators {
+    fn push(&mut self, locator: ReuseLocator) -> bool {
+        let entries = &mut self.entries;
+        if entries.len() == entries.capacity() {
+            let capacity = (entries.len() * 2)
+                .max(MAX_BATCH)
+                .min(REUSE_LOCATOR_BYTES / size_of::<ReuseLocator>());
+            let bytes = capacity * size_of::<ReuseLocator>();
+            // Growth may briefly have both old and new allocations.
+            if capacity == entries.len()
+                || self.memory.resize(self.memory.bytes() + bytes).is_err()
+                || entries.try_reserve_exact(capacity - entries.len()).is_err()
+            {
+                return false;
+            }
+            self.memory
+                .resize(bytes)
+                .expect("shrinking reuse locator lease");
+        }
+        entries.push(locator);
+        true
+    }
+}
+
+pub struct PipelineReusePlan {
+    journal: PipelineReuseReader,
+    store: Arc<Store>,
+    window: Arc<PipelineReuseWindow>,
+    prefix: [u8; PREFIX.len() + 16],
+    floor: u64,
+    batch: usize,
+}
+
+pub struct PipelinePreparedReuse {
+    window: Arc<PipelineReuseWindow>,
+    floor: u64,
+    through: u64,
+    records: usize,
+    replacements: Vec<Replacement>,
+    _memory: MemoryLease,
+}
+
+impl PipelineReusePlan {
+    /// Verify live-body candidates off the request lane. Publication still needs the current index.
+    pub fn read(self) -> Result<PipelinePreparedReuse> {
+        crate::device::JournalPhase::BlockRollover.observe_store(|| {
+            let plan = match self.window.locator_plan(self.floor, self.batch)? {
+                Some(plan) => plan,
+                None => {
+                    plan_reuse_batch(&self.prefix, &self.window, self.floor, self.batch, |seq| {
+                        self.journal.retained_record(seq)
+                    })?
+                }
+            };
+            let mut candidates = plan.candidates;
+            let candidates = candidates
+                .as_mut()
+                .map_or(&mut [][..], |c| &mut c[..plan.pages]);
+            candidates.sort_unstable_by(|a, b| a.key().cmp(b.key()));
+            let (replacements, memory) =
+                load_replacements(&self.store, candidates.iter().copied(), |extent, body| {
+                    self.journal.read_payload(extent, body)
+                })?;
+            Ok(PipelinePreparedReuse {
+                window: self.window,
+                floor: self.floor,
+                through: plan.through,
+                records: plan.records,
+                replacements,
+                _memory: memory,
+            })
+        })
+    }
+}
+
 /// Conservative set of live record slots from one checkpointed window.
 /// Later changes can replace references from this window but only create newer ones.
 pub struct PipelineReuseWindow {
     first: u64,
     end: u64,
     live: Vec<u64>,
+    locators: Option<ReuseLocators>,
     _memory: MemoryLease,
 }
 
@@ -48,7 +165,7 @@ impl PipelineReuseWindow {
         let bytes = words.checked_mul(size_of::<u64>()).ok_or_else(|| {
             Error::ResourceExhausted("pipeline reuse map exceeds address space".into())
         })?;
-        let memory = store.reserve_memory(bytes)?;
+        let memory = store.reserve_memory(bytes + size_of::<Self>() + 2 * size_of::<usize>())?;
         let mut live = Vec::new();
         live.try_reserve_exact(words)
             .map_err(|_| Error::ResourceExhausted("pipeline reuse map allocation failed".into()))?;
@@ -57,6 +174,7 @@ impl PipelineReuseWindow {
             first: floor + 1,
             end,
             live,
+            locators: None,
             _memory: memory,
         })
     }
@@ -70,6 +188,49 @@ impl PipelineReuseWindow {
         let slot = (sequence - self.first) as usize;
         self.live[slot / 64] |= 1 << (slot % 64);
         Ok(())
+    }
+
+    fn locator_plan(&self, floor: u64, batch: usize) -> Result<Option<ReuseBatch>> {
+        let Some(locators) = &self.locators else {
+            return Ok(None);
+        };
+        let start = locators
+            .entries
+            .partition_point(|entry| entry.sequence <= floor);
+        let remaining = &locators.entries[start..];
+        if remaining.is_empty() {
+            return Ok(None);
+        }
+        let first_uncovered = || self.retained_after(locators.end).next();
+        if remaining.len() < batch && first_uncovered().is_some() {
+            return Ok(None);
+        }
+        let mut groups = remaining
+            .chunk_by(|a, b| a.sequence == b.sequence)
+            .peekable();
+        let mut plan = ReuseBatch {
+            through: self.end,
+            records: 0,
+            pages: 0,
+            candidates: None,
+        };
+        while plan.records < MAX_BATCH && plan.pages < batch {
+            let Some(group) = groups.next() else { break };
+            if plan.pages != 0 && plan.pages + group.len() > batch {
+                plan.through = group[0].sequence - 1;
+                return Ok(Some(plan));
+            }
+            plan.records += 1;
+            for entry in group {
+                plan.push(entry.candidate)?;
+            }
+        }
+        plan.through = groups
+            .peek()
+            .map(|group| group[0].sequence)
+            .or_else(first_uncovered)
+            .map_or(self.end, |next| next - 1);
+        Ok(Some(plan))
     }
 
     fn retained_after(&self, floor: u64) -> impl Iterator<Item = u64> + '_ {
@@ -121,11 +282,33 @@ impl PipelineReuseScan {
                     let extent = Extent::decode(
                         inline.ok_or_else(|| corrupt("invalid external pipeline page"))?,
                     )?;
-                    self.window.mark(self.layout.sequence(extent)?)?;
+                    let sequence = self.layout.sequence(extent)?;
+                    self.window.mark(sequence)?;
+                    if let Some(locators) = &mut self.window.locators
+                        && sequence <= locators.end
+                    {
+                        let mut buffer = [0; MAX_KEY];
+                        buffer[..key.len()].copy_from_slice(key);
+                        if !locators.push(ReuseLocator {
+                            sequence,
+                            candidate: Candidate {
+                                key: buffer,
+                                key_len: key.len(),
+                                extent,
+                            },
+                        }) {
+                            self.window.locators = None;
+                        }
+                    }
                 }
                 Ok(true)
             },
         )? {}
+        if let Some(locators) = &mut self.window.locators {
+            locators
+                .entries
+                .sort_unstable_by_key(|entry| entry.sequence);
+        }
         Ok(self.window)
     }
 }
@@ -144,7 +327,20 @@ impl PipelinePageIndex {
             return Ok(None);
         }
         self.healthy()?;
-        let scan = self.capture_reuse_scan()?;
+        let mut scan = self.capture_reuse_scan()?;
+        scan.window.locators = self
+            .store
+            .reserve_memory(0)
+            .ok()
+            .map(|memory| ReuseLocators {
+                entries: Vec::new(),
+                end: scan.window.end.min(
+                    self.journal
+                        .reuse_cut()
+                        .saturating_add((REUSE_LOCATOR_BYTES / size_of::<ReuseLocator>()) as u64),
+                ),
+                memory,
+            });
         Ok((scan.window.first <= scan.window.end).then_some(scan))
     }
 
@@ -157,9 +353,59 @@ impl PipelinePageIndex {
                 .as_ref()
                 .is_none_or(|current| floor == current.end)
         {
-            self.reuse_window = Some(window);
+            self.reuse_window = Some(Arc::new(window));
             self.reuse_status.prepared_windows += 1;
         }
+    }
+
+    pub fn reuse_read_due(&self) -> bool {
+        self.journal.reuse_scan_due()
+            && self.prepared_reuse.is_none()
+            && self
+                .reuse_window
+                .as_ref()
+                .is_some_and(|window| self.journal.reuse_cut() < window.end)
+    }
+
+    pub fn prepare_reuse_read(&self) -> Result<Option<PipelineReusePlan>> {
+        if !self.reuse_read_due() {
+            return Ok(None);
+        }
+        self.healthy()?;
+        let window = self.reuse_window.as_ref().unwrap().clone();
+        Ok(Some(PipelineReusePlan {
+            journal: self.journal.reuse_reader(window.end),
+            store: self.store.clone(),
+            window,
+            prefix: self.prefix,
+            floor: self.journal.reuse_cut(),
+            batch: self.reuse_batch_capacity()?,
+        }))
+    }
+
+    pub fn install_reuse_read(&mut self, prepared: PipelinePreparedReuse) {
+        if self.prepared_reuse.is_none()
+            && prepared.floor == self.journal.reuse_cut()
+            && self
+                .reuse_window
+                .as_ref()
+                .is_some_and(|window| Arc::ptr_eq(window, &prepared.window))
+        {
+            self.prepared_reuse = Some(prepared);
+        }
+    }
+
+    fn reuse_batch_capacity(&self) -> Result<usize> {
+        let limits = self.store.limits();
+        let batch = MAX_BATCH
+            .min(limits.max_write_operations)
+            .min(limits.max_write_bytes / (PAGE_BYTES + MAX_KEY));
+        if batch == 0 {
+            return Err(Error::ResourceExhausted(
+                "Store budget cannot materialize a pipeline page".into(),
+            ));
+        }
+        Ok(batch)
     }
 
     fn capture_reuse_scan(&self) -> Result<PipelineReuseScan> {
@@ -179,13 +425,14 @@ impl PipelinePageIndex {
 
     pub(super) fn reuse_cycle(&mut self) -> Result<()> {
         let checkpoints = self.journal.checkpoints();
-        let _turn = checkpoints.lock()?;
         let start = Instant::now();
         let wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
         let due_ns = (self.journal.grouped() && model::io::trace::joint_cow_probe_enabled())
             .then(model::io::trace::monotonic_ns);
+        let _turn = checkpoints.lock()?;
+        let turn_ns = due_ns.map(|_| model::io::trace::monotonic_ns());
         let floor = self.journal.reuse_cut();
         // An already checkpointed prefix is enough to reopen the ring. Leave
         // later approvals to the ordinary checkpoint cadence.
@@ -204,45 +451,87 @@ impl PipelinePageIndex {
             .is_none_or(|window| floor == window.end)
         {
             self.reuse_window = None;
-            self.reuse_window = Some(self.capture_reuse_scan()?.scan()?);
+            self.reuse_window = Some(Arc::new(self.capture_reuse_scan()?.scan()?));
         }
         let scan_done_ns = due_ns.map(|_| model::io::trace::monotonic_ns());
-        let window = self.reuse_window.as_ref().unwrap();
-        let limits = self.store.limits();
-        let batch = MAX_BATCH
-            .min(limits.max_write_operations)
-            .min(limits.max_write_bytes / (PAGE_BYTES + MAX_KEY));
-        if batch == 0 {
-            return Err(Error::ResourceExhausted(
-                "Store budget cannot materialize a pipeline page".into(),
-            ));
+        let batch = self.reuse_batch_capacity()?;
+        let mut timing = due_ns.map(|_| ReuseTiming::default());
+        let (through, count, moved_pages, planned_ns) = crate::device::JournalPhase::BlockRollover
+            .observe_store(|| {
+                let window = self.reuse_window.as_ref().unwrap();
+                if let Some(mut prepared) = self.prepared_reuse.take()
+                    && prepared.floor == floor
+                    && Arc::ptr_eq(window, &prepared.window)
+                {
+                    let planned_ns = due_ns.map(|_| model::io::trace::monotonic_ns());
+                    let (through, count) = (prepared.through, prepared.records);
+                    let matches = self.current_reuse_matches(
+                        prepared.replacements.iter().map(|r| &r.candidate),
+                    )?;
+                    if let Some(timing) = &mut timing {
+                        timing.matched_ns = model::io::trace::monotonic_ns();
+                        timing.loaded_ns = timing.matched_ns;
+                        timing.prepared = true;
+                    }
+                    let mut matches = matches.into_iter();
+                    prepared
+                        .replacements
+                        .retain(|_| matches.next().unwrap_or(false));
+                    self.commit_reuse_replacements(through, batch, &prepared.replacements)?;
+                    return Ok((through, count, prepared.replacements.len(), planned_ns));
+                }
+                let plan = plan_reuse_batch(&self.prefix, window, floor, batch, |seq| {
+                    self.journal.retained_record(seq)
+                })?;
+                let (through, count) = (plan.through, plan.records);
+                let planned_ns = due_ns.map(|_| model::io::trace::monotonic_ns());
+                let moved_pages = self.materialize_and_grant(plan, batch, &mut timing)?;
+                Ok::<_, Error>((through, count, moved_pages, planned_ns))
+            })?;
+        if self
+            .reuse_window
+            .as_ref()
+            .is_some_and(|window| window.end == through)
+        {
+            self.reuse_window = None;
+        } else if let Some(window) = self.reuse_window.as_mut().and_then(Arc::get_mut)
+            && window
+                .locators
+                .as_ref()
+                .is_some_and(|locators| locators.end <= through)
+        {
+            window.locators = None;
         }
-        // Each grouped proof can name two pages. A one-page writer falls back to two commits.
-        let records = (batch / self.journal.payload_pages_per_approval()).max(1);
-        let mut sequences = [0; MAX_BATCH];
-        let mut retained = window.retained_after(floor);
-        let mut count = 0;
-        for (slot, sequence) in sequences[..records].iter_mut().zip(retained.by_ref()) {
-            *slot = sequence;
-            count += 1;
-        }
-        let through = retained.next().map_or(window.end, |sequence| sequence - 1);
-        drop(retained);
-        let moved_pages = self.materialize_and_grant(&sequences[..count], batch, through)?;
         self.reuse_status.grants += 1;
         self.reuse_status.last_start_unix_ns = wall.as_nanos().min(u128::from(u64::MAX)) as u64;
         self.reuse_status.last_elapsed_ns =
             start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
         self.reuse_status.last_moved_pages = moved_pages;
-        if let (Some(due_ns), Some(drained_ns), Some(scan_done_ns)) =
-            (due_ns, drained_ns, scan_done_ns)
-        {
+        if let (
+            Some(due_ns),
+            Some(turn_ns),
+            Some(drained_ns),
+            Some(scan_done_ns),
+            Some(planned_ns),
+            Some(timing),
+        ) = (
+            due_ns,
+            turn_ns,
+            drained_ns,
+            scan_done_ns,
+            planned_ns,
+            timing,
+        ) {
             let done_ns = model::io::trace::monotonic_ns();
+            let request = model::io::trace::current().map_or(0, |trace| trace.id());
             eprintln!(
-                "block_pipeline_reuse pid={} pool={:032x} incarnation={:032x} floor={floor} through={through} checkpoint={checkpoint} records={count} moved_pages={moved_pages} due_ns={due_ns} drained_ns={drained_ns} scan_done_ns={scan_done_ns} done_ns={done_ns}",
+                "block_pipeline_reuse pid={} pool={:032x} incarnation={:032x} request={request} floor={floor} through={through} checkpoint={checkpoint} records={count} moved_pages={moved_pages} due_ns={due_ns} turn_ns={turn_ns} drained_ns={drained_ns} scan_done_ns={scan_done_ns} planned_ns={planned_ns} matched_ns={} loaded_ns={} prepared={} done_ns={done_ns}",
                 std::process::id(),
                 u128::from_be_bytes(self.store.id()),
                 u128::from_be_bytes(self.journal.incarnation()),
+                timing.matched_ns,
+                timing.loaded_ns,
+                u8::from(timing.prepared),
             );
         }
         Ok(())
@@ -250,80 +539,74 @@ impl PipelinePageIndex {
 
     fn materialize_and_grant(
         &mut self,
-        sequences: &[u64],
+        plan: ReuseBatch,
         batch: usize,
-        through: u64,
+        timing: &mut Option<ReuseTiming>,
     ) -> Result<usize> {
-        if sequences.is_empty() {
-            self.journal.authorize_reuse_through(through)?;
-            return Ok(0);
-        }
-        let maximum = sequences.len() * self.journal.payload_pages_per_approval();
-        let _memory = self
-            .store
-            .reserve_memory(maximum * size_of::<Replacement>())?;
-        let mut replacements = Vec::new();
-        replacements.try_reserve_exact(maximum).map_err(|_| {
-            Error::ResourceExhausted("pipeline reuse buffer allocation failed".into())
-        })?;
-        let mut candidates = None;
-        let mut count = 0;
-        for &sequence in sequences {
-            let record = self.journal.retained_record(sequence)?;
-            for (key, extent) in decode(&record)?.into_iter().flatten() {
-                let Some(extent) = extent else { continue };
-                let (key, key_len) = self.key(key)?;
-                let candidate = Candidate {
-                    key,
-                    key_len,
-                    extent,
-                };
-                let candidates = candidates.get_or_insert_with(|| [candidate; MAX_BATCH]);
-                let slot = candidates[..maximum]
-                    .get_mut(count)
-                    .ok_or_else(|| corrupt("pipeline reuse candidates exceed the slot bound"))?;
-                *slot = candidate;
-                count += 1;
-            }
-        }
-        let Some(mut candidates) = candidates else {
+        let through = plan.through;
+        let count = plan.pages;
+        let Some(mut candidates) = plan.candidates else {
             self.journal.authorize_reuse_through(through)?;
             return Ok(0);
         };
         let candidates = &mut candidates[..count];
         candidates.sort_unstable_by(|a, b| a.key().cmp(b.key()));
+        let matches = self.current_reuse_matches(candidates.iter())?;
+        if let Some(timing) = timing {
+            timing.matched_ns = model::io::trace::monotonic_ns();
+        }
+        let live = candidates
+            .iter()
+            .copied()
+            .zip(matches)
+            .filter_map(|(candidate, matched)| matched.then_some(candidate));
+        let (replacements, _memory) = load_replacements(&self.store, live, |extent, body| {
+            self.journal.read_payload(extent, body)
+        })?;
+        if let Some(timing) = timing {
+            timing.loaded_ns = model::io::trace::monotonic_ns();
+        }
+        self.commit_reuse_replacements(through, batch, &replacements)?;
+        Ok(replacements.len())
+    }
+
+    fn current_reuse_matches<'a>(
+        &self,
+        mut pages: impl ExactSizeIterator<Item = &'a Candidate>,
+    ) -> Result<[bool; MAX_BATCH]> {
         let mut matches = [false; MAX_BATCH];
-        {
-            let mut keys = [&[][..]; MAX_BATCH];
-            for (key, candidate) in keys.iter_mut().zip(&*candidates) {
-                *key = candidate.key();
-            }
-            self.store.snapshot()?.matches_sorted(
-                &keys[..count],
-                |i| candidates[i].extent.encode(),
-                &mut matches[..count],
-            )?;
+        let count = pages.len();
+        let Some(first) = pages.next() else {
+            return Ok(matches);
+        };
+        let mut candidates = [first; MAX_BATCH];
+        for (entry, candidate) in candidates[1..count].iter_mut().zip(pages) {
+            *entry = candidate;
         }
-        for (candidate, matches) in candidates.iter().zip(matches) {
-            if !matches {
-                continue;
-            }
-            let mut replacement = Replacement {
-                key: candidate.key,
-                key_len: candidate.key_len,
-                body: [0; PAGE_BYTES],
-            };
-            self.journal
-                .read_payload(candidate.extent, &mut replacement.body)?;
-            replacements.push(replacement);
+        let mut keys = [&[][..]; MAX_BATCH];
+        for (key, candidate) in keys[..count].iter_mut().zip(&candidates[..count]) {
+            *key = candidate.key();
         }
+        self.store.snapshot()?.matches_sorted(
+            &keys[..count],
+            |i| candidates[i].extent.encode(),
+            &mut matches[..count],
+        )?;
+        Ok(matches)
+    }
+
+    fn commit_reuse_replacements(
+        &mut self,
+        through: u64,
+        batch: usize,
+        replacements: &[Replacement],
+    ) -> Result<()> {
         let mut batches = replacements.chunks(batch);
         let final_batch = batches.next_back().unwrap_or_default();
         for batch in batches {
             self.materialize_replacements(batch)?;
         }
-        self.grant_with_replacements(through, final_batch)?;
-        Ok(replacements.len())
+        self.grant_with_replacements(through, final_batch)
     }
 
     fn grant_with_replacements(
@@ -401,9 +684,78 @@ impl PipelinePageIndex {
     }
 }
 
+fn plan_reuse_batch(
+    prefix: &[u8; PREFIX.len() + 16],
+    window: &PipelineReuseWindow,
+    floor: u64,
+    batch: usize,
+    mut retained_record: impl FnMut(u64) -> Result<Record>,
+) -> Result<ReuseBatch> {
+    let mut plan = ReuseBatch {
+        through: window.end,
+        records: 0,
+        pages: 0,
+        candidates: None,
+    };
+    let mut retained = window.retained_after(floor);
+    while plan.records < MAX_BATCH && plan.pages < batch {
+        let Some(sequence) = retained.next() else {
+            return Ok(plan);
+        };
+        let record = retained_record(sequence)?;
+        let entries = decode(&record)?;
+        let pages = entries
+            .iter()
+            .flatten()
+            .filter(|(_, extent)| extent.is_some())
+            .count();
+        // Keep a proof intact. A two-page first proof can use the
+        // existing split materialization when the writer fits one page.
+        if plan.pages != 0 && plan.pages + pages > batch {
+            plan.through = sequence - 1;
+            return Ok(plan);
+        }
+        plan.records += 1;
+        for (key, extent) in entries.into_iter().flatten() {
+            let Some(extent) = extent else { continue };
+            let (key, key_len) = PipelinePageIndex::checked_scoped(prefix, key)?;
+            let candidate = Candidate {
+                key,
+                key_len,
+                extent,
+            };
+            plan.push(candidate)?;
+        }
+    }
+    plan.through = retained.next().map_or(window.end, |sequence| sequence - 1);
+    Ok(plan)
+}
+
+fn load_replacements(
+    store: &Store,
+    candidates: impl Iterator<Item = Candidate> + Clone,
+    mut read_payload: impl FnMut(Extent, &mut [u8; PAGE_BYTES]) -> Result<()>,
+) -> Result<(Vec<Replacement>, MemoryLease)> {
+    let count = candidates.clone().count();
+    let memory = store.reserve_memory(count * size_of::<Replacement>())?;
+    let mut replacements = Vec::new();
+    replacements
+        .try_reserve_exact(count)
+        .map_err(|_| Error::ResourceExhausted("pipeline reuse buffer allocation failed".into()))?;
+    for candidate in candidates {
+        let mut replacement = Replacement {
+            candidate,
+            body: [0; PAGE_BYTES],
+        };
+        read_payload(candidate.extent, &mut replacement.body)?;
+        replacements.push(replacement);
+    }
+    Ok((replacements, memory))
+}
+
 fn replacement_edit(entry: &Replacement) -> Mutation<'_> {
     Mutation {
-        key: &entry.key[..entry.key_len],
+        key: entry.candidate.key(),
         value: Some(&entry.body),
     }
 }
@@ -432,6 +784,41 @@ mod tests {
         assert!(index.reserve_approvals(1)?);
         index.stage(key, &[byte; PAGE_BYTES])?;
         index.finish()
+    }
+
+    #[test]
+    fn grouped_rollover_fills_the_page_budget_with_singleton_proofs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let store = Arc::new(Store::new(
+            Group::create_image_with_packed_tree_pages(root.join("pool"), 64 << 20)?,
+            Limits::default(),
+        )?);
+        let mut index = PipelinePageIndex::new(PipelineShard::create_grouped(
+            &root.join("journal"),
+            store.clone(),
+            3,
+            32,
+        )?)?;
+        for value in 1..=32 {
+            append(&mut index, &[value], value)?;
+        }
+        assert_eq!(index.checkpoint()?, 32);
+        assert!(index.reserve_approvals(1)?);
+        assert_eq!(index.journal.reuse_cut(), MAX_BATCH as u64);
+        index.stage(b"new", &[33; PAGE_BYTES])?;
+        index.finish()?;
+        drop((index, store));
+
+        let (_, index) = reopen(root)?;
+        let mut page = [0; PAGE_BYTES];
+        for value in 1..=32 {
+            index.read_page(&[value], &mut page)?;
+            assert_eq!(page, [value; PAGE_BYTES]);
+        }
+        index.read_page(b"new", &mut page)?;
+        assert_eq!(page, [33; PAGE_BYTES]);
+        Ok(())
     }
 
     #[test]
@@ -515,6 +902,55 @@ mod tests {
     }
 
     #[test]
+    fn prepared_reuse_cannot_replace_a_newer_checkpointed_extent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let store = Arc::new(Store::new(
+            Group::create_image_with_packed_tree_pages(root.join("pool"), 64 << 20)?,
+            Limits::default(),
+        )?);
+        let mut index = PipelinePageIndex::new(PipelineShard::create_grouped(
+            &root.join("journal"),
+            store.clone(),
+            3,
+            4,
+        )?)?;
+        append(&mut index, b"anchor", 7)?;
+        append(&mut index, b"updated", 1)?;
+        assert_eq!(index.checkpoint()?, 2);
+        let window = index.prepare_reuse_scan()?.unwrap().scan()?;
+        assert_eq!(window.locator_plan(0, 2)?.unwrap().pages, 2);
+        index.install_reuse_window(window);
+        let prepared = index.prepare_reuse_read()?.unwrap().read()?;
+        let delayed = index.prepare_reuse_read()?.unwrap();
+        append(&mut index, b"updated", 2)?;
+        append(&mut index, b"tail", 3)?;
+        assert_eq!(index.checkpoint()?, 2);
+        index.install_reuse_read(prepared);
+        assert!(index.prepared_reuse.is_some());
+        assert!(index.reserve_approvals(1)?);
+        assert_eq!(index.reuse_status().last_moved_pages, 1);
+        assert!(delayed.read().is_ok_and(|late| {
+            index.install_reuse_read(late);
+            index.prepared_reuse.is_none()
+        }));
+        append(&mut index, b"first-reused", 4)?;
+        drop((index, store));
+
+        let (_, index) = reopen(root)?;
+        let mut body = [0; PAGE_BYTES];
+        for (key, byte) in [
+            (b"anchor".as_slice(), 7),
+            (b"updated", 2),
+            (b"first-reused", 4),
+        ] {
+            index.read_page(key, &mut body)?;
+            assert_eq!(body, [byte; PAGE_BYTES]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fused_reuse_recovers_the_marker_and_surviving_pages_together() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -567,13 +1003,19 @@ mod tests {
         let before = store.telemetry().commit.io.flush_calls;
         index.materialize_replacements(&[
             Replacement {
-                key: anchor,
-                key_len: anchor_len,
+                candidate: Candidate {
+                    key: anchor,
+                    key_len: anchor_len,
+                    extent: index.journal.retained_record(1)?.extent(),
+                },
                 body: [7; PAGE_BYTES],
             },
             Replacement {
-                key: tail,
-                key_len: tail_len,
+                candidate: Candidate {
+                    key: tail,
+                    key_len: tail_len,
+                    extent: index.journal.retained_record(2)?.extent(),
+                },
                 body: [8; PAGE_BYTES],
             },
         ])?;
@@ -685,18 +1127,18 @@ mod tests {
             &root.join("journal"),
             store.clone(),
             3,
-            48,
+            60,
         )?)?;
         append(&mut index, b"old-anchor", 7)?;
         for byte in 2..=32 {
             append(&mut index, b"hot", byte)?;
         }
-        for key in 33..=48 {
+        for key in 33..=60 {
             append(&mut index, &[key], key)?;
         }
         assert!(index.reserve_approvals(1)?);
-        // Twelve survivor slots were copied. The free interval includes 30 dead slots.
-        assert_eq!(index.journal.reuse_cut(), 42);
+        // Twenty-four survivor slots were copied across 30 dead slots.
+        assert_eq!(index.journal.reuse_cut(), 54);
         let reuse = index.reuse_status();
         assert_eq!(
             (
@@ -705,37 +1147,37 @@ mod tests {
                 reuse.retired_through,
                 reuse.last_moved_pages
             ),
-            (1, 1, 42, 12)
+            (1, 1, 54, 24)
         );
-        let (tail, len) = index.key(&[48])?;
+        let (tail, len) = index.key(&[60])?;
         assert_eq!(
             store.get(&tail[..len])?.unwrap().len(),
             Extent::ENCODED_BYTES
         );
         // Overwrite a later key after the scan; retaining a stale set bit must not resurrect it.
-        append(&mut index, &[48], 90)?;
-        for byte in 50..=90 {
+        append(&mut index, &[60], 61)?;
+        for byte in 62..=114 {
             append(&mut index, b"hot", byte)?;
         }
         assert!(index.reserve_approvals(1)?);
-        assert_eq!(index.journal.reuse_cut(), 48);
+        assert_eq!(index.journal.reuse_cut(), 60);
         assert_eq!(index.reuse_status().grants, 2);
-        append(&mut index, b"new", 91)?;
+        append(&mut index, b"new", 115)?;
         drop((index, store));
 
         let (_, index) = reopen(root)?;
         let reuse = index.reuse_status();
         assert_eq!(
             (reuse.cycles, reuse.grants, reuse.retired_through),
-            (1, 0, 48)
+            (1, 0, 60)
         );
         let mut output = [0; PAGE_BYTES];
         for (key, byte) in [
             (b"old-anchor".as_slice(), 7),
-            (&[43], 43),
-            (&[48], 90),
-            (b"hot", 90),
-            (b"new", 91),
+            (&[55], 55),
+            (&[60], 61),
+            (b"hot", 114),
+            (b"new", 115),
         ] {
             index.read_page(key, &mut output)?;
             assert_eq!(output, [byte; PAGE_BYTES]);

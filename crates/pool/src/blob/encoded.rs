@@ -16,40 +16,13 @@ pub(super) fn created_contexts() -> usize {
 
 pub(crate) struct Context {
     codec: Option<compression::Compressor>,
-    trace: Option<CompressionTrace>,
     memory: Option<MemoryLease>,
-}
-
-#[derive(Default)]
-struct CompressionTrace {
-    zstd_calls: u64,
-    zstd_bytes: u64,
-    zstd_cpu_ns: u64,
-    probe_cpu_ns: u64,
-    skipped: u64,
-    reused: u64,
-}
-
-#[cfg(target_os = "linux")]
-fn thread_cpu_ns() -> u64 {
-    use rustix::time::{ClockId, clock_gettime};
-    let time = clock_gettime(ClockId::ThreadCPUTime);
-    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
-}
-
-#[cfg(not(target_os = "linux"))]
-fn thread_cpu_ns() -> u64 {
-    0
 }
 
 impl Context {
     pub(super) fn new() -> Self {
-        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let context = Self {
             codec: None,
-            trace: TRACE
-                .get_or_init(|| std::env::var_os("GAMJA_COMPRESSION_TRACE").is_some())
-                .then(CompressionTrace::default),
             memory: None,
         };
         #[cfg(test)]
@@ -69,51 +42,12 @@ impl Context {
         self.memory = None;
     }
 
-    pub(super) fn should_try(&mut self, raw: &[u8]) -> bool {
-        let start = self.trace.as_ref().map(|_| thread_cpu_ns());
-        let attempt = super::compressibility::should_try(raw);
-        if let Some((trace, start)) = self.trace.as_mut().zip(start) {
-            trace.probe_cpu_ns += thread_cpu_ns().saturating_sub(start);
-            trace.skipped += u64::from(!attempt);
-        }
-        attempt
-    }
-
     pub(super) fn encode<'a>(&'a mut self, raw: &'a [u8]) -> Result<(u8, &'a [u8])> {
         debug_assert!(self.memory.is_some());
         if self.codec.is_none() {
             self.codec = Some(compression::Compressor::new()?);
         }
-        let start = self.trace.as_ref().map(|_| thread_cpu_ns());
-        let result = self.codec.as_mut().unwrap().encode(raw);
-        if let Some((trace, start)) = self.trace.as_mut().zip(start) {
-            trace.zstd_cpu_ns += thread_cpu_ns().saturating_sub(start);
-            trace.zstd_calls += 1;
-            trace.zstd_bytes += raw.len() as u64;
-        }
-        result
-    }
-
-    pub(super) fn reused(&mut self) {
-        if let Some(trace) = &mut self.trace {
-            trace.reused += 1;
-        }
-    }
-}
-
-impl Drop for Context {
-    fn drop(&mut self) {
-        if let Some(trace) = &self.trace {
-            eprintln!(
-                "blob_compression zstd_calls={} zstd_bytes={} zstd_cpu_ns={} probe_cpu_ns={} skipped={} reused={}",
-                trace.zstd_calls,
-                trace.zstd_bytes,
-                trace.zstd_cpu_ns,
-                trace.probe_cpu_ns,
-                trace.skipped,
-                trace.reused
-            );
-        }
+        self.codec.as_mut().unwrap().encode(raw)
     }
 }
 
@@ -236,7 +170,7 @@ impl Chunk {
             });
         }
         let compressor = compressor.get_or_insert_with(Context::new);
-        let payload = if compressor.should_try(bytes) {
+        let payload = if super::compressibility::should_try(bytes) {
             compressor.reserve(store)?;
             match compressor.encode(bytes)? {
                 (compression::RAW, _) => raw.into_payload(),
@@ -266,8 +200,6 @@ impl Chunk {
                     bytes: bytes.to_vec(),
                 };
             }
-        } else {
-            compressor.reused();
         }
         Ok(())
     }

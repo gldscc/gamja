@@ -1,11 +1,12 @@
 //! Commit admission without changing the Store's single durable writer.
+pub(super) mod probe;
+
 use super::{Store, fenced, lock_error};
 use crate::{Error, Result, budget};
 use model::io::Class;
 use std::{collections::LinkedList, mem::size_of, time::Duration};
 
 const CLASSES: usize = Class::ALL.len();
-const BACKGROUND: usize = Class::Background as usize;
 
 /// A class's writer admissions and total time spent in the queued portion of admission.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -41,8 +42,6 @@ pub(super) struct CommitQueue {
     next_ticket: u64,
     next_lane: usize,
     peak_waiting: usize,
-    foreground_quota: u16,
-    foreground_since_background: u16,
     _memory: budget::MemoryLease,
 }
 
@@ -53,14 +52,12 @@ pub(super) struct Ticket {
 }
 
 impl CommitQueue {
-    pub(super) fn new(memory: budget::MemoryLease, foreground_quota: u16) -> Self {
+    pub(super) fn new(memory: budget::MemoryLease) -> Self {
         Self {
             lanes: Default::default(),
             next_ticket: 0,
             next_lane: 0,
             peak_waiting: 0,
-            foreground_quota,
-            foreground_since_background: 0,
             _memory: memory,
         }
     }
@@ -103,23 +100,13 @@ impl CommitQueue {
     }
 
     pub fn is_next(&self, ticket: Ticket) -> bool {
-        let background = self.lanes[BACKGROUND].tickets.front();
-        if self.foreground_quota != 0
-            && self.foreground_since_background >= self.foreground_quota
-            && let Some(id) = background
-        {
-            return ticket.lane == BACKGROUND && ticket.id == *id;
-        }
         for offset in 0..CLASSES {
             let index = (self.next_lane + offset) % CLASSES;
-            if self.foreground_quota != 0 && index == BACKGROUND {
-                continue;
-            }
             if let Some(id) = self.lanes[index].tickets.front() {
                 return index == ticket.lane && *id == ticket.id;
             }
         }
-        ticket.lane == BACKGROUND && background == Some(&ticket.id)
+        false
     }
 
     pub fn start(&mut self, class: Class) {
@@ -129,17 +116,6 @@ impl CommitQueue {
     fn start_lane(&mut self, lane: usize) {
         let stats = &mut self.lanes[lane].stats;
         stats.started = stats.started.saturating_add(1);
-        if self.foreground_quota != 0 {
-            if lane == BACKGROUND {
-                self.foreground_since_background = 0;
-                return;
-            }
-            // Keep grants earned across short-lived background tickets.
-            self.foreground_since_background = self
-                .foreground_since_background
-                .saturating_add(1)
-                .min(self.foreground_quota);
-        }
         self.next_lane = (lane + 1) % CLASSES;
     }
 
@@ -192,12 +168,6 @@ impl Store {
     /// Enable fair writer admission before accepting traffic. The queue uses the Store's
     /// existing waiter count, descriptor allowance and single durable writer.
     pub fn enable_commit_queue(&self) -> Result<()> {
-        self.enable_commit_queue_with_foreground_quota(0)
-    }
-
-    /// Grants between background writers when both types have queued work.
-    /// Zero selects class round-robin. Idle writer capacity can serve either type.
-    pub fn enable_commit_queue_with_foreground_quota(&self, foreground_quota: u16) -> Result<()> {
         let mut admission = self.inner.admission.lock().map_err(|_| lock_error())?;
         if self.is_fenced() {
             return Err(fenced());
@@ -205,14 +175,8 @@ impl Store {
         if admission.draining {
             return Err(Error::ResourceExhausted("raw store is draining".into()));
         }
-        if let Some(queue) = &admission.queue {
-            return if queue.foreground_quota == foreground_quota {
-                Ok(())
-            } else {
-                Err(Error::Conflict(
-                    "writer admission policy already enabled".into(),
-                ))
-            };
+        if admission.queue.is_some() {
+            return Ok(());
         }
         if admission.writers != 0 || admission.waiters != 0 {
             return Err(Error::Conflict("writer admission is in use".into()));
@@ -221,7 +185,7 @@ impl Store {
             .inner
             .budget
             .reserve(size_of::<CommitQueue>(), budget::Class::General)?;
-        admission.queue = Some(Box::new(CommitQueue::new(memory, foreground_quota)));
+        admission.queue = Some(Box::new(CommitQueue::new(memory)));
         Ok(())
     }
 
@@ -238,37 +202,5 @@ impl Store {
                 ..CommitQueueStats::default()
             },
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn foreground_quota_survives_background_retry_and_never_idles_the_writer() -> Result<()> {
-        let budget = budget::Budget::new(crate::Limits::default())?;
-        let memory = budget.reserve(size_of::<CommitQueue>(), budget::Class::General)?;
-        let mut queue = CommitQueue::new(memory, 2);
-        let expired = queue.push(Class::Background, 0, 16, "full")?;
-        let s3 = queue.push(Class::S3, 1, 16, "full")?;
-        let nfs = queue.push(Class::Nfs, 2, 16, "full")?;
-        assert!(!queue.is_next(expired));
-        assert!(queue.is_next(s3));
-        queue.finish(s3, Duration::ZERO, true);
-        queue.finish(expired, Duration::from_millis(5), false);
-        assert!(queue.is_next(nfs));
-        queue.finish(nfs, Duration::ZERO, true);
-
-        let retry = queue.push(Class::Background, 0, 16, "full")?;
-        let nfs = queue.push(Class::Nfs, 1, 16, "full")?;
-        assert!(queue.is_next(retry));
-        queue.finish(retry, Duration::ZERO, true);
-        let idle = queue.push(Class::Background, 1, 16, "full")?;
-        assert!(!queue.is_next(idle));
-        assert!(queue.is_next(nfs));
-        queue.finish(nfs, Duration::ZERO, true);
-        assert!(queue.is_next(idle));
-        Ok(())
     }
 }

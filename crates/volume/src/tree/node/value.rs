@@ -9,7 +9,7 @@ use crate::{
     },
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ValueData<T> {
     Inline(T),
     External { length: usize, first: Address },
@@ -39,6 +39,24 @@ impl Value {
             ValueRef::External { length, first } => Self::External { length, first },
             ValueRef::Packed { page, digest } => Self::Packed { page, digest },
         })
+    }
+    pub fn copy_overflow<R: PageRead + ?Sized, W: PageWrite + ?Sized>(
+        self,
+        reader: &R,
+        writer: &mut W,
+    ) -> Result<Self> {
+        match self {
+            Self::Packed { page, digest } => Ok(Self::Packed {
+                page: writer.append_page(&read_packed(reader, page, &digest)?)?,
+                digest,
+            }),
+            Self::External { length, first } => {
+                let bytes = overflow::read(reader, first, length, codec::VALUE_BLOB)?;
+                let first = overflow::write(writer, codec::VALUE_BLOB, &bytes)?;
+                Ok(Self::External { length, first })
+            }
+            inline => Ok(inline),
+        }
     }
 }
 impl<'a> ValueRef<'a> {

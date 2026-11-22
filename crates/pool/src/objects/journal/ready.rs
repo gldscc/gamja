@@ -6,7 +6,7 @@ use super::{
 };
 use crate::blob::EncodedBlob;
 use contracts::puts::{PutWorker, VerifiedPut};
-use model::{ChunkId, Error, ObjectCondition, ObjectInfo, Result};
+use model::{Error, ObjectCondition, ObjectInfo, Result};
 use std::{
     collections::VecDeque,
     sync::{
@@ -59,17 +59,10 @@ impl Waiting {
 }
 
 impl Ready {
-    pub(super) fn take_joinable(
-        &self,
-        hash: [u8; 32],
-        content: Option<ChunkId>,
-    ) -> Option<Waiting> {
+    pub(super) fn take_joinable(&self, hash: [u8; 32]) -> Option<Waiting> {
         let mut pending = self.pending.lock().ok()?;
         let ready = pending.front().is_some_and(|put| {
-            put.put.condition == ObjectCondition::Any
-                && !put.reply.is_closed()
-                && put.hash != hash
-                && content.is_none_or(|hash| put.encoded.content_hash() == hash)
+            put.put.condition == ObjectCondition::Any && !put.reply.is_closed() && put.hash != hash
         });
         if ready { pending.pop_front() } else { None }
     }
@@ -343,15 +336,6 @@ mod tests {
 
     #[test]
     fn ready_reused_pair_publishes_one_proof_and_no_payload() -> Result<()> {
-        reused_pair_publishes_one_proof_and_no_payload(false)
-    }
-
-    #[test]
-    fn late_reused_pair_publishes_one_proof_and_no_payload() -> Result<()> {
-        reused_pair_publishes_one_proof_and_no_payload(true)
-    }
-
-    fn reused_pair_publishes_one_proof_and_no_payload(late: bool) -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("pool");
         let sidecar = directory.path().join("journal");
@@ -362,7 +346,7 @@ mod tests {
         let body = vec![5; 128 * 1024];
         journal.put(dataset, "seed", &body, ObjectCondition::Missing, &[])?;
         assert_eq!(journal.checkpoint_step()?, 1);
-        journal.enable_inline_reuse(late)?;
+        journal.enable_inline_reuse()?;
         let keys: Vec<_> = (0..32)
             .map(|n| format!("reuse-{n}"))
             .filter(|key| Journal::index(key_hash(dataset, key)) == 0)
@@ -376,31 +360,9 @@ mod tests {
         let right = pool.blob().encode_small(dataset, &body)?;
         let log = &journal.logs[0];
         let before = log.shard.committed_payload_tail();
-        let pair = if late {
-            let (reply, mut response) = oneshot::channel();
-            log.ready.pending.lock().unwrap().push_back(Waiting {
-                ticket: 0,
-                key: keys[1].clone(),
-                hash: targets[1].hash,
-                encoded: right,
-                put: VerifiedPut {
-                    condition: ObjectCondition::Any,
-                    metadata: b"right".to_vec(),
-                    hold: Box::new(()),
-                },
-                reply,
-                slot: Some(log.ready.slots.clone().try_acquire_owned().unwrap()),
-                _memory: journal.store.reserve_memory(512)?,
-            });
-            [
-                journal.publish_encoded(targets[0], &left, None, Some(&log.ready))?,
-                response.try_recv().expect("late inline follower joined")?,
-            ]
-        } else {
-            journal
-                .publish_pair(log, targets, [&left, &right])?
-                .unwrap()
-        };
+        let pair = journal
+            .publish_pair(log, targets, [&left, &right])?
+            .unwrap();
         assert_eq!(journal.inline_reuse_metrics(), (2, 1));
         assert_eq!(log.shard.committed_payload_tail(), before);
         drop((left, journal, pool));

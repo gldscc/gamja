@@ -21,58 +21,115 @@ fn reopen(root: &Path) -> Result<(Arc<Store>, PipelineShard)> {
 }
 
 #[test]
-fn adjacent_approval_reads_respect_transfer_limit_and_short_file() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let (_, mut journal) = fixture(temp.path())?;
-    journal.stage(&[7; PAGE_BYTES], b"key")?;
-    let approved = journal.finish()?;
-    for (transfer, operations) in [(2 * PAGE_BYTES, 1), (PAGE_BYTES, 2)] {
-        journal.file.isolate_queue_for_test(transfer)?;
-        let record = journal.read_record(approved.sequence())?.unwrap();
-        assert_eq!(record.mutation(), b"key");
-        assert_eq!(record.extent(), approved.extent());
-        let stats = journal.file.queue_stats().unwrap();
-        let reads = stats.by_op[crate::device::IoOp::Read as usize];
-        assert_eq!(reads.operations, operations);
-        assert_eq!(reads.completed_bytes, 2 * HEADER);
-    }
-    journal
-        .file
-        .set_len(approved.extent().offset + 2 * HEADER + 1)?;
-    assert!(matches!(
-        journal.read_record(approved.sequence()),
-        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
-    ));
-    Ok(())
-}
-
-#[test]
 #[cfg(feature = "journal-pipeline-experiment")]
-fn offline_preallocation_leaves_spare_pages_and_never_overwrites_an_approval() -> Result<()> {
+fn compact_proofs_survive_loss_of_either_page() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let store = Arc::new(Store::new(
         Group::create_image(root.join("pool"), 64 << 20)?,
         Limits::default(),
     )?);
-    let mut journal = PipelineShard::create_grouped(&root.join("journal"), store.clone(), 7, 3)?;
-    let first = [7; PAGE_BYTES];
-    journal.file.write_all_at(&first, HEADER)?;
-    journal.file.write_all_at(&first, 2 * HEADER)?;
-    assert_eq!(journal.preallocate_empty()?, 9 * HEADER);
-    assert_eq!(page_at(&journal.file, HEADER)?, [0; PAGE_BYTES]);
-    assert_eq!(page_at(&journal.file, 2 * HEADER)?, first);
-    journal.stage(&first, b"approved")?;
-    let extent = journal.finish()?.extent();
-    assert!(matches!(
-        journal.preallocate_empty(),
-        Err(Error::Conflict(_))
-    ));
+    let path = root.join("journal");
+    let mut journal = PipelineShard::create_bounded(&path, store.clone(), 7, 9 * HEADER, true)?;
+    assert_eq!(&page_at(&journal.read.files.file, 0)?[..8], COMPACT_MAGIC);
+
+    let body = [7; PAGE_BYTES];
+    journal.stage(&body, b"unapproved")?;
     drop((journal, store));
-    let (_store, journal) = reopen(root)?;
+    let (store, mut journal) = reopen(root)?;
+    assert_eq!(journal.committed, 0);
+    journal.stage(&body, b"first copy only")?;
+    let staged = &journal.pending.as_ref().unwrap().body.record;
+    let offset = journal.read.physical_offset(staged.offset) + journal.read.proof_offset();
+    journal
+        .read
+        .files
+        .file
+        .write_all_at(&staged.encode_sized::<512>(), offset + proof::COMPACT_START)?;
+    journal.read.files.file.sync_data()?;
+    drop((journal, store));
+
+    let (store, mut journal) = reopen(root)?;
+    assert_eq!(journal.committed, 1);
+    let approved = journal.publish_group([&body, &[8; PAGE_BYTES]], b"both copies")?;
+    let proof =
+        journal.read.physical_offset(approved.extent().offset) + journal.read.proof_offset();
+    let a = page_at(&journal.read.files.file, proof)?;
+    let b = page_at(&journal.read.files.file, proof + HEADER)?;
+    assert_eq!(&a[PAGE_BYTES - 512..], &b[..512]);
+    assert!(
+        a[..PAGE_BYTES - 512]
+            .iter()
+            .chain(&b[512..])
+            .all(|byte| *byte == 0)
+    );
+    journal
+        .read
+        .files
+        .file
+        .write_all_at(&[0xFD; PAGE_BYTES], proof)?;
+    journal.read.files.file.sync_data()?;
+    drop((journal, store));
+
+    let (store, journal) = reopen(root)?;
+    assert_eq!(journal.committed, 2);
+    journal.read.files.file.write_all_at(&a, proof)?;
+    journal
+        .read
+        .files
+        .file
+        .write_all_at(&[0xFD; PAGE_BYTES], proof + HEADER)?;
+    journal.read.files.file.sync_data()?;
+    drop((journal, store));
+
+    let (_, journal) = reopen(root)?;
+    let recovered = journal.read_record(2)?.unwrap();
+    assert_eq!(recovered.mutation(), b"both copies");
     let mut output = [0; PAGE_BYTES];
-    journal.read_payload(extent, &mut output)?;
-    assert_eq!(output, first);
+    journal.read.files.file.read_exact_at(
+        &mut output,
+        journal.read.physical_offset(recovered.offset) + HEADER,
+    )?;
+    assert_eq!(output, [8; PAGE_BYTES]);
+    journal
+        .read
+        .files
+        .file
+        .write_all_at(&[0xFD; PAGE_BYTES], proof)?;
+    journal.read.files.file.sync_data()?;
+    drop(journal);
+    assert!(matches!(reopen(root), Err(Error::Corruption(_))));
+    Ok(())
+}
+
+#[test]
+fn adjacent_approval_reads_respect_transfer_limit_and_short_file() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_, mut journal) = fixture(temp.path())?;
+    journal.stage(&[7; PAGE_BYTES], b"key")?;
+    let approved = journal.finish()?;
+    for (transfer, operations) in [(2 * PAGE_BYTES, 1), (PAGE_BYTES, 2)] {
+        Arc::get_mut(&mut journal.read.files)
+            .unwrap()
+            .file
+            .isolate_queue_for_test(transfer)?;
+        let record = journal.read_record(approved.sequence())?.unwrap();
+        assert_eq!(record.mutation(), b"key");
+        assert_eq!(record.extent(), approved.extent());
+        let stats = journal.read.files.file.queue_stats().unwrap();
+        let reads = stats.by_op[crate::device::IoOp::Read as usize];
+        assert_eq!(reads.operations, operations);
+        assert_eq!(reads.completed_bytes, 2 * HEADER);
+    }
+    journal
+        .read
+        .files
+        .file
+        .set_len(approved.extent().offset + 2 * HEADER + 1)?;
+    assert!(matches!(
+        journal.read_record(approved.sequence()),
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
+    ));
     Ok(())
 }
 
@@ -108,7 +165,7 @@ fn grouped_approval_recovers_both_bodies_or_fails_closed() -> Result<()> {
     file.sync_data()?;
     assert!(matches!(
         reopen(root),
-        Err(Error::Corruption(message)) if message == "conflicting pipeline approval copies"
+        Err(Error::Corruption(message)) if message == "conflicting journal approval copies"
     ));
     file.write_all_at(b"torn", extent.offset + 2 * HEADER)?;
     file.sync_data()?;
@@ -288,7 +345,8 @@ fn failed_combined_write_fences_without_holding_append_permits() -> Result<()> {
     let (store, mut journal) = fixture(root)?;
     journal.stage(&[7; PAGE_BYTES], b"key")?;
     let first = journal.advance(&[8; PAGE_BYTES], b"unapproved")?.extent();
-    journal.file = IoFile::new(File::open(root.join("journal/pipeline"))?);
+    Arc::get_mut(&mut journal.read.files).unwrap().file =
+        IoFile::new(File::open(root.join("journal/pipeline"))?);
     assert!(matches!(
         journal.advance(&[9; PAGE_BYTES], b"not attempted twice"),
         Err(Error::OutcomeUnknown(_))
@@ -330,7 +388,7 @@ fn reused_slot_ignores_an_old_copy_without_exposing_the_retired_extent() -> Resu
     let new = record.extent();
     assert_ne!(new.offset, retired.offset);
     let proof = record.encode();
-    let at = journal.physical_offset(record.offset);
+    let at = journal.read.physical_offset(record.offset);
     drop((journal, store));
     let file = OpenOptions::new()
         .write(true)
@@ -411,8 +469,11 @@ fn partial_reuse_preserves_pending_proofs_and_declines_noncontiguous_advance() -
     let fourth = journal.finish()?.extent();
     journal.stage(&[5; PAGE_BYTES], b"fifth")?;
     let fifth = journal.finish()?.extent();
-    assert_eq!(journal.file.metadata()?.len(), journal.identity.capacity);
-    assert_eq!(&page_at(&journal.file, 0)?[..8], MAGIC);
+    assert_eq!(
+        journal.read.files.file.metadata()?.len(),
+        journal.read.identity.capacity
+    );
+    assert_eq!(&page_at(&journal.read.files.file, 0)?[..8], MAGIC);
     drop((journal, store));
 
     let (_store, journal) = reopen(root)?;
@@ -531,7 +592,10 @@ fn partial_reuse_recovers_the_certified_slot_boundary_after_a_commit_error() -> 
             assert_eq!(output, [1; PAGE_BYTES]);
             assert!(!journal.can_stage(1)?);
         }
-        assert_eq!(journal.file.metadata()?.len(), journal.identity.capacity);
+        assert_eq!(
+            journal.read.files.file.metadata()?.len(),
+            journal.read.identity.capacity
+        );
     }
     Ok(())
 }
@@ -613,7 +677,12 @@ fn sorted_checkpoint_distinguishes_a_stale_cut_from_uncertain_publication() -> R
     };
 
     let (store, mut journal) = restore()?;
-    store.transaction(|tx| journal.identity.put_cursor(tx, journal.cursor(1)?))?;
+    store.transaction(|tx| {
+        journal
+            .read
+            .identity
+            .put_cursor(tx, journal.read.cursor(1)?)
+    })?;
     assert!(matches!(
         checkpoint(&mut journal),
         Err(Error::Corruption(message)) if message == "durable pipeline checkpoint and local cut disagree"

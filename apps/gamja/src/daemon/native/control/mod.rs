@@ -143,14 +143,6 @@ pub struct NfsBatchingStatus {
     #[serde(default)]
     pub preflight_ready: u64,
     #[serde(default)]
-    pub lock_timing_samples: u64,
-    #[serde(default)]
-    pub replay_wait_ns_total: u64,
-    #[serde(default)]
-    pub replay_hold_ns_total: u64,
-    #[serde(default)]
-    pub state_wait_ns_total: u64,
-    #[serde(default)]
     pub state_unlocked_groups: u64,
     #[serde(default)]
     pub backend_ns_total: u64,
@@ -185,10 +177,6 @@ impl From<nfs::BatchStats> for NfsBatchingStatus {
             follower_shape_rejections: stats.follower_shape_rejections,
             follower_state_rejections: stats.follower_state_rejections,
             preflight_ready: stats.preflight_ready,
-            lock_timing_samples: stats.lock_timing_samples,
-            replay_wait_ns_total: stats.replay_wait_ns_total,
-            replay_hold_ns_total: stats.replay_hold_ns_total,
-            state_wait_ns_total: stats.state_wait_ns_total,
             state_unlocked_groups: stats.state_unlocked_groups,
             backend_ns_total: stats.backend_ns_total,
             backend_ns_max: stats.backend_ns_max,

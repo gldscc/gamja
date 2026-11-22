@@ -1,7 +1,11 @@
 mod tree_support;
 use std::collections::BTreeSet;
 use tree_support::Pages;
-use volume::{Error, Result, tree::Tree};
+use volume::{
+    Address, Error, PAGE_BYTES, Result,
+    page::{PageRead, PageWrite},
+    tree::Tree,
+};
 
 #[test]
 fn sorted_bulk_load_uses_linear_packed_pages_and_supports_streaming_rewrite() -> Result<()> {
@@ -60,6 +64,67 @@ fn bulk_large_overflow_values_and_keys_are_reachable_and_old_roots_stay_independ
     let new = tree.insert(&mut pages, &key, b"new")?;
     assert_eq!(old.get(&pages, &key)?, None);
     assert_eq!(new.get(&pages, &key)?, Some(b"new".to_vec()));
+    Ok(())
+}
+
+#[test]
+fn extent_rewrite_copies_intersecting_chains_and_keeps_other_pages() -> Result<()> {
+    #[derive(Clone, Default)]
+    struct Extents(Vec<[u8; PAGE_BYTES]>);
+    impl PageRead for Extents {
+        fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
+            let slot = address.segment as usize * 4 + address.offset as usize / PAGE_BYTES - 1;
+            Ok(self.0[slot])
+        }
+    }
+    impl PageWrite for Extents {
+        fn append_page(&mut self, page: &[u8; PAGE_BYTES]) -> Result<Address> {
+            let index = self.0.len();
+            self.0.push(*page);
+            Ok(Address {
+                device: 1,
+                generation: 1,
+                segment: (index / 4) as u64,
+                offset: ((index % 4 + 1) * PAGE_BYTES) as u32,
+            })
+        }
+
+        fn packed_tree_pages(&self) -> bool {
+            true
+        }
+    }
+
+    let mut source = Extents::default();
+    let tree = Tree::bulk_load(
+        &mut source,
+        (0..12).map(|id| {
+            let value_len = if id % 2 == 0 { 8500 } else { PAGE_BYTES };
+            Ok((vec![id; 8192], vec![id + 1; value_len]))
+        }),
+    )?;
+    let expected = tree.scan(&source, None, 12)?.entries;
+    for segment in [1, 2] {
+        let victim = Address {
+            device: 1,
+            generation: 1,
+            segment,
+            offset: PAGE_BYTES as u32,
+        };
+        let mut writer = source.clone();
+        let start = writer.0.len();
+        let (full_bound, bound) = tree.rewrite_page_bounds(&source, victim)?;
+        assert!(bound < full_bound);
+        let rewritten = tree.rewrite_extent(&source, &mut writer, victim)?;
+        assert!((writer.0.len() - start) as u64 <= bound);
+        let mut shared = false;
+        rewritten.visit_pages(&writer, |page| {
+            assert_ne!(page.segment, victim.segment);
+            shared |= page.segment as usize * 4 + page.offset as usize / PAGE_BYTES <= start;
+            Ok(())
+        })?;
+        assert!(shared);
+        assert_eq!(rewritten.scan(&writer, None, 12)?.entries, expected);
+    }
     Ok(())
 }
 

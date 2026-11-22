@@ -16,8 +16,14 @@ use std::{
 pub(crate) enum JournalPhase {
     Payload,
     Proof,
-    #[cfg(any(test, feature = "journal-pipeline-experiment"))]
     ProofAndPayload,
+    FilesCheckpoint,
+    NfsRead,
+    Durable,
+    #[cfg(any(test, feature = "journal-pipeline-experiment"))]
+    BlockCheckpoint,
+    #[cfg(feature = "journal-pipeline-experiment")]
+    BlockRollover,
 }
 
 impl JournalPhase {
@@ -25,25 +31,81 @@ impl JournalPhase {
         match self {
             Self::Payload => "payload",
             Self::Proof => "proof",
-            #[cfg(any(test, feature = "journal-pipeline-experiment"))]
             Self::ProofAndPayload => "proof_and_payload",
+            Self::FilesCheckpoint => "files_checkpoint",
+            Self::NfsRead => "nfs_read",
+            Self::Durable => "durable",
+            #[cfg(any(test, feature = "journal-pipeline-experiment"))]
+            Self::BlockCheckpoint => "block_checkpoint",
+            #[cfg(feature = "journal-pipeline-experiment")]
+            Self::BlockRollover => "block_rollover",
         }
+    }
+
+    pub(crate) fn observe_store<T>(self, io: impl FnOnce() -> T) -> T {
+        if !matches!(self, Self::FilesCheckpoint) && !journal_phase_probe_enabled() {
+            return io();
+        }
+        // A Store operation can use multiple member files.
+        JournalTrace {
+            phase: self,
+            commit_stage: None,
+        }
+        .observe(io)
     }
 }
 
 #[derive(Clone, Copy)]
 struct JournalTrace {
     phase: JournalPhase,
+    commit_stage: Option<crate::telemetry::Stage>,
+}
+
+impl JournalTrace {
+    fn observe<T>(self, io: impl FnOnce() -> T) -> T {
+        struct Restore(Option<JournalTrace>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                JOURNAL_TRACE.set(self.0);
+            }
+        }
+        let _restore = Restore(JOURNAL_TRACE.replace(Some(self)));
+        io()
+    }
 }
 
 thread_local! {
     static JOURNAL_TRACE: Cell<Option<JournalTrace>> = const { Cell::new(None) };
 }
 
-fn journal_phase_probe_enabled() -> bool {
+pub(crate) fn journal_phase_probe_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED
         .get_or_init(|| std::env::var_os("GAMJA_IO_JOURNAL_PHASE_PROBE").is_some_and(|v| v == "1"))
+}
+
+fn journal_phase_slow_ns() -> u64 {
+    static MINIMUM: OnceLock<u64> = OnceLock::new();
+    *MINIMUM.get_or_init(|| {
+        std::env::var("GAMJA_IO_JOURNAL_SLOW_US")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(1000)
+    })
+}
+
+pub(super) fn observe_commit_stage<T>(
+    stage: crate::telemetry::Stage,
+    work: impl FnOnce() -> T,
+) -> T {
+    if let Some(mut trace) = JOURNAL_TRACE.get()
+        && matches!(trace.phase, JournalPhase::FilesCheckpoint)
+    {
+        trace.commit_stage = Some(stage);
+        return trace.observe(work);
+    }
+    work()
 }
 
 fn journal_guest_clock_ns() -> u64 {
@@ -57,6 +119,14 @@ fn journal_guest_clock_ns() -> u64 {
     {
         0
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "journal-pipeline-experiment"))]
+fn rollover_read_cpu_ns() -> u64 {
+    use rustix::time::{ClockId, clock_gettime};
+
+    let now = clock_gettime(ClockId::ThreadCPUTime);
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -94,7 +164,8 @@ impl IoOp {
     }
 }
 
-const LANES: usize = Class::ALL.len() * IoOp::ALL.len();
+const FILES_FLUSH: usize = Class::ALL.len() * IoOp::ALL.len();
+const LANES: usize = FILES_FLUSH + 1;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DeviceIoCounters {
     pub operations: u64,
@@ -186,6 +257,7 @@ struct State {
     waiting: [usize; LANES],
     waiters: usize,
     next: usize,
+    files_flush_yielded: bool,
     peak_inflight: usize,
     peak_bytes: usize,
     peak_waiters: usize,
@@ -202,17 +274,51 @@ impl State {
     }
 
     fn turn(&self, limits: IoLimits) -> Option<usize> {
-        (0..LANES)
-            .map(|step| (self.next + step) % LANES)
-            .find(|&lane| {
-                self.waiting[lane] > 0
-                    && self.can_start(
-                        Class::ALL[lane / IoOp::ALL.len()],
-                        IoOp::ALL[lane % IoOp::ALL.len()],
-                        limits,
-                    )
-            })
+        let files_ready =
+            self.waiting[FILES_FLUSH] != 0 && self.can_start(Class::Control, IoOp::Flush, limits);
+        if files_ready && self.files_flush_yielded {
+            return Some(FILES_FLUSH);
+        }
+        let eligible = || {
+            (0..LANES)
+                .map(|step| (self.next + step) % LANES)
+                .filter(|&lane| {
+                    if lane == FILES_FLUSH {
+                        return files_ready;
+                    }
+                    self.waiting[lane] > 0
+                        && self.can_start(
+                            Class::ALL[lane / IoOp::ALL.len()],
+                            IoOp::ALL[lane % IoOp::ALL.len()],
+                            limits,
+                        )
+                })
+        };
+        match eligible().next()? {
+            FILES_FLUSH => eligible()
+                .find(|&lane| foreground_durable(lane))
+                .or(Some(FILES_FLUSH)),
+            lane => Some(lane),
+        }
     }
+
+    fn advance(&mut self, lane: usize) {
+        self.next = (lane + 1) % LANES;
+        if lane == FILES_FLUSH {
+            self.files_flush_yielded = false;
+        } else if self.waiting[FILES_FLUSH] != 0 && foreground_durable(lane) {
+            self.files_flush_yielded = true;
+        }
+    }
+}
+
+fn foreground_durable(lane: usize) -> bool {
+    lane < FILES_FLUSH
+        && matches!(
+            Class::ALL[lane / IoOp::ALL.len()],
+            Class::Block | Class::S3 | Class::Nfs
+        )
+        && IoOp::ALL[lane % IoOp::ALL.len()].flush()
 }
 
 pub(crate) struct DeviceQueue {
@@ -271,10 +377,36 @@ impl DeviceQueue {
             ));
         }
         let class = owner::current();
-        let lane = class as usize * IoOp::ALL.len() + op as usize;
+        let lane = if class == Class::Control
+            && op == IoOp::Flush
+            && JOURNAL_TRACE.get().is_some_and(|trace| {
+                matches!(trace.phase, JournalPhase::FilesCheckpoint)
+                    && matches!(
+                        trace.commit_stage,
+                        Some(crate::telemetry::Stage::PayloadFlush)
+                    )
+            }) {
+            FILES_FLUSH
+        } else {
+            class as usize * IoOp::ALL.len() + op as usize
+        };
         let since = Instant::now();
-        let journal_trace = (op.flush() && journal_phase_probe_enabled())
-            .then(|| JOURNAL_TRACE.get())
+        let journal_trace = journal_phase_probe_enabled()
+            .then(|| {
+                JOURNAL_TRACE.get().or_else(|| {
+                    let phase = if op.flush() {
+                        JournalPhase::Durable
+                    } else if class == Class::Nfs && op == IoOp::Read {
+                        JournalPhase::NfsRead
+                    } else {
+                        return None;
+                    };
+                    Some(JournalTrace {
+                        phase,
+                        commit_stage: None,
+                    })
+                })
+            })
             .flatten()
             .map(|trace| (trace, owner::trace::monotonic_ns()));
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -291,7 +423,7 @@ impl DeviceQueue {
             state.waiting[lane] -= 1;
             state.waiters -= 1;
         }
-        state.next = (lane + 1) % LANES;
+        state.advance(lane);
         state.inflight += 1;
         state.bytes += bytes;
         state.backgrounds += usize::from(class == Class::Background);
@@ -320,19 +452,31 @@ impl DeviceQueue {
             completed: None,
         };
         let guest_start_ns = journal_trace.map(|_| journal_guest_clock_ns()).unwrap_or(0);
+        #[cfg(all(target_os = "linux", feature = "journal-pipeline-experiment"))]
+        let cpu_start = journal_trace
+            .filter(|(trace, _)| matches!(trace.phase, JournalPhase::BlockRollover))
+            .filter(|_| matches!(op, IoOp::Read) && owner::trace::joint_cow_probe_enabled())
+            .map(|_| rollover_read_cpu_ns());
         let result = io();
+        #[cfg(all(target_os = "linux", feature = "journal-pipeline-experiment"))]
+        let cpu_end = cpu_start.map(|start| rollover_read_cpu_ns().saturating_sub(start));
         permit.completed = result.as_ref().ok().copied();
         if let Some(((trace, ready_ns), granted_ns)) = journal_trace.zip(granted_ns) {
             let guest_end_ns = journal_guest_clock_ns();
             let done_ns = owner::trace::monotonic_ns();
             drop(permit);
+            if done_ns - ready_ns < journal_phase_slow_ns() {
+                return result;
+            }
+            let request = owner::trace::current().map_or(0, |trace| trace.id());
             let domain = match self.domain {
                 IoDomain::LinuxBlock { major, minor } => {
                     (u64::from(major) << 32) | u64::from(minor)
                 }
                 IoDomain::Unknown => u64::MAX,
             };
-            let request = owner::trace::current().map_or(0, |trace| trace.id());
+            let completed_bytes = result.as_ref().copied().unwrap_or(0);
+            let commit_stage = trace.commit_stage;
             use std::os::unix::fs::MetadataExt;
             let (dev, inode) = file
                 .and_then(|file| file.metadata().ok())
@@ -341,8 +485,12 @@ impl DeviceQueue {
             let tid = rustix::thread::gettid().as_raw_pid();
             #[cfg(not(target_os = "linux"))]
             let tid = 0;
+            #[cfg(all(target_os = "linux", feature = "journal-pipeline-experiment"))]
+            let thread_cpu_ns = cpu_end.unwrap_or(0);
+            #[cfg(not(all(target_os = "linux", feature = "journal-pipeline-experiment")))]
+            let thread_cpu_ns = 0;
             eprintln!(
-                "journal_durable_phase pid={} class={} phase={} op={} domain={domain} dev={dev} inode={inode} ready_ns={ready_ns} granted_ns={granted_ns} done_ns={done_ns} guest_start_ns={guest_start_ns} guest_end_ns={guest_end_ns} tid={tid} request={request} bytes={bytes} ok={}",
+                "journal_durable_phase pid={} class={} phase={} op={} domain={domain} dev={dev} inode={inode} ready_ns={ready_ns} granted_ns={granted_ns} done_ns={done_ns} guest_start_ns={guest_start_ns} guest_end_ns={guest_end_ns} tid={tid} thread_cpu_ns={thread_cpu_ns} request={request} bytes={bytes} completed_bytes={completed_bytes} commit_stage={commit_stage:?} ok={}",
                 std::process::id(),
                 class.name(),
                 trace.phase.name(),
@@ -494,15 +642,11 @@ impl IoFile {
         if !journal_phase_probe_enabled() {
             return io();
         }
-        let trace = Some(JournalTrace { phase });
-        struct Restore(Option<JournalTrace>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                JOURNAL_TRACE.set(self.0);
-            }
+        JournalTrace {
+            phase,
+            commit_stage: None,
         }
-        let _restore = Restore(JOURNAL_TRACE.replace(trace));
-        io()
+        .observe(io)
     }
 
     pub fn new(file: File) -> Self {
@@ -701,6 +845,11 @@ impl Group {
 }
 
 impl Store {
+    /// Identify Files checkpoint I/O for queue ordering and optional phase diagnostics.
+    pub fn observe_files_checkpoint_io<T>(&self, work: impl FnOnce() -> T) -> T {
+        JournalPhase::FilesCheckpoint.observe_store(work)
+    }
+
     /// Sample only the raw Pool members. The observations are not I/O permits.
     #[cfg(feature = "journal-pipeline-experiment")]
     pub(crate) fn try_member_durable_pressure(
@@ -720,11 +869,12 @@ impl Store {
             }
             let state = queue.state.try_lock().map_err(|_| "queue_unavailable")?;
             active |= state.flushes != 0;
-            waiting |= Class::ALL.iter().any(|&class| {
-                let lane = class as usize * IoOp::ALL.len();
-                state.waiting[lane + IoOp::Flush as usize] != 0
-                    || state.waiting[lane + IoOp::DurableWrite as usize] != 0
-            });
+            waiting |= state.waiting[FILES_FLUSH] != 0
+                || Class::ALL.iter().any(|&class| {
+                    let lane = class as usize * IoOp::ALL.len();
+                    state.waiting[lane + IoOp::Flush as usize] != 0
+                        || state.waiting[lane + IoOp::DurableWrite as usize] != 0
+                });
         }
         Ok((active, waiting))
     }
@@ -786,6 +936,27 @@ impl Store {
 mod tests {
     use super::*;
     use std::{sync::mpsc, thread};
+
+    #[test]
+    fn files_payload_flush_yields_to_one_queued_foreground_barrier() {
+        let limits = IoLimits::new(2, 4096).unwrap();
+        let block = Class::Block as usize * IoOp::ALL.len() + IoOp::DurableWrite as usize;
+        let mut state = State {
+            next: FILES_FLUSH,
+            ..State::default()
+        };
+        state.waiting[FILES_FLUSH] = 1;
+        assert_eq!(state.turn(limits), Some(FILES_FLUSH));
+        state.waiting[block] = 2;
+        assert_eq!(state.turn(limits), Some(block));
+        state.waiting[block] -= 1;
+        state.advance(block);
+        assert_eq!(state.turn(limits), Some(FILES_FLUSH));
+        state.waiting[FILES_FLUSH] = 0;
+        state.advance(FILES_FLUSH);
+        assert_eq!(state.turn(limits), Some(block));
+        assert!(!state.files_flush_yielded);
+    }
 
     #[cfg(feature = "journal-pipeline-experiment")]
     #[test]

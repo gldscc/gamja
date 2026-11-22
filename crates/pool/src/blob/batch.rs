@@ -62,13 +62,18 @@ impl ProjectionReader<'_> {
     fn with_bytes<T>(
         &mut self,
         tx: &Transaction<'_>,
+        writer_scratch: usize,
         read: impl FnOnce(&mut dyn FnMut(volume::Address, &mut [u8]) -> Result<()>) -> Result<T>,
     ) -> Result<T> {
         match self {
             Self::Writer(store, scratch) => tx.with_committed_payload_reader(|committed| {
                 read(&mut |address, output| {
-                    if scratch.is_none() {
-                        *scratch = Some(store.reserve_memory(super::READ_BYTES)?);
+                    match scratch {
+                        Some(lease) if lease.bytes() < writer_scratch => {
+                            lease.resize(writer_scratch)?
+                        }
+                        Some(_) => {}
+                        None => *scratch = Some(store.reserve_memory(writer_scratch)?),
                     }
                     committed(address, output)
                 })
@@ -104,7 +109,19 @@ fn needs_verification(
     if chunk.payload.is_none() && chunk.journal.is_none() {
         return Ok(false);
     }
-    reader.with_bytes(tx, |read| {
+    let raw_journal = chunk.journal.is_some_and(|frame| {
+        frame.codec == ::blob::compression::RAW && frame.stored == chunk.logical
+    });
+    let scratch = if raw_journal
+        && location.codec == ::blob::compression::RAW
+        && location.stored_bytes == location.logical_bytes
+    {
+        // RAW verification holds the approved frame and one canonical body.
+        2 * chunk.logical as usize + volume::PAGE_BYTES
+    } else {
+        super::READ_BYTES
+    };
+    reader.with_bytes(tx, scratch, |read| {
         chunk.verify_contents_reusing(read, location, canonical)
     })?;
     Ok(false)
@@ -146,7 +163,9 @@ fn plan_sources(
                     let other = &sources[previous.source].1[previous.chunk];
                     let equal = if let Some(reader) = projection.as_deref_mut() {
                         // Published frames use the read budget even when a writer protects them.
-                        reader.with_bytes(tx, |read| chunk.same_payload(other, read))?
+                        reader.with_bytes(tx, 2 * volume::PAGE_BYTES, |read| {
+                            chunk.same_payload(other, read)
+                        })?
                     } else {
                         chunk
                             .same_payload(other, |address, output| tx.read_bytes(address, output))?

@@ -15,6 +15,10 @@ spec:
         app.kubernetes.io/component: node
     spec:
       automountServiceAccountToken: false
+      {{- if .Values.node.kernelBackend }}
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}

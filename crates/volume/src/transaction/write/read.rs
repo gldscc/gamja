@@ -27,6 +27,14 @@ impl Transaction<'_> {
             inner: self.inner,
         })
     }
+    /// Read a guard from the committed root under this writer's existing lease.
+    pub fn get_committed(&self, key: &[u8]) -> Result<Option<Value>> {
+        if key.len() > tree::MAX_KEY_BYTES {
+            return Err(Error::InvalidArgument("raw key exceeds tree limit"));
+        }
+        read::get_value(&self.tree, &self.committed_reader()?, self.inner, key)
+    }
+
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Value>> {
         self.run(key.len(), |transaction| {
             if key.len() > tree::MAX_KEY_BYTES {
@@ -138,6 +146,8 @@ mod tests {
             assert_eq!(tx.get(b"key").unwrap().unwrap().as_ref(), b"old");
             tx.put(b"key", b"abandoned").unwrap();
             tx.put(b"new", b"abandoned").unwrap();
+            assert_eq!(tx.get_committed(b"key").unwrap().unwrap().as_ref(), b"old");
+            assert!(tx.get_committed(b"new").unwrap().is_none());
             let address = tx.append_bytes(b"pending").unwrap();
             let mut pending = [0; 7];
             tx.read_bytes(address, &mut pending).unwrap();

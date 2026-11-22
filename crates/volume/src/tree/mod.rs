@@ -3,6 +3,7 @@
 
 mod batch;
 mod bulk;
+mod delta;
 pub use bulk::BulkBuilder;
 mod estimate;
 pub use estimate::BulkEstimate;
@@ -13,6 +14,7 @@ mod overflow;
 mod path;
 mod point;
 mod read;
+mod relocate;
 
 use crate::{Address, Error, Result};
 pub use batch::Mutation;

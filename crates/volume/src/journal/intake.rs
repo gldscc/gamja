@@ -102,11 +102,11 @@ impl Shard {
                 "intake belongs to another shard owner",
             ));
         }
-        let permit = self.store.admit(Kind::Journal)?;
         let memory = self.store.reserve_memory(BUFFER_CHARGE)?;
         let reply_memory = self
             .store
             .reserve_memory(MAX_MUTATION_BYTES + size_of::<PublishedRecord>())?;
+        let permit = self.store.admit(Kind::Journal)?;
         let writer = self.lock_writer()?;
         let cursor = {
             let state = self.state()?;
@@ -153,8 +153,6 @@ impl Intake {
         &mut self,
         frames: impl Iterator<Item = &'a [u8]> + Clone,
     ) -> Result<()> {
-        let _permit = self.store.admit(Kind::Journal)?;
-        let _memory = self.store.reserve_memory(BUFFER_CHARGE)?;
         let bytes = frames
             .clone()
             .try_fold(0u64, |n, frame| n.checked_add(frame.len() as u64))
@@ -168,6 +166,8 @@ impl Intake {
                 "journal intake exceeds its transfer limit",
             ));
         }
+        let _memory = self.store.reserve_memory(BUFFER_CHARGE)?;
+        let _permit = self.store.admit(Kind::Journal)?;
         self.write_parts(frames, bytes)
     }
 
@@ -178,8 +178,8 @@ impl Intake {
                 "intake descriptor outside its transfer limit",
             ));
         }
-        let _permit = self.store.admit(Kind::Journal)?;
         let _memory = self.store.reserve_memory(BUFFER_CHARGE)?;
+        let _permit = self.store.admit(Kind::Journal)?;
         self.write_parts(std::iter::once(descriptor), descriptor.len() as u64)?;
         self.file
             .as_ref()

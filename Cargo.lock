@@ -1193,6 +1193,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "contracts",
+ "hyper-util",
  "io-uring",
  "libc",
  "libublk",
@@ -1215,6 +1216,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "tower",
  "transport",
  "ureq",
  "volume",
@@ -1998,6 +2000,7 @@ name = "model"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "rustix 1.1.6",
 ]
 
 [[package]]
@@ -2989,6 +2992,7 @@ dependencies = [
  "streaming",
  "tempfile",
  "tokio",
+ "tokio-util",
  "volume",
 ]
 

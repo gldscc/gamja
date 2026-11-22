@@ -20,7 +20,7 @@ use std::{
 use transport::BlockAdminClient;
 
 pub use crate::protocol::{PublishGrant, check_capabilities, parse_node_id};
-pub use control::RouteChange;
+pub use control::{HeldLane, LaneRelocation, LiveRelocation, ResumedLane, RouteChange};
 
 pub struct Controller {
     operations: Serial<Control>,
@@ -38,6 +38,53 @@ impl Controller {
 
     pub fn rebind(config: &ControllerConfig, change: RouteChange) -> model::Result<()> {
         Self::open_control(config, None)?.rebind(change)
+    }
+
+    pub fn fence_relocation(
+        config: &ControllerConfig,
+        intent: LiveRelocation,
+    ) -> model::Result<()> {
+        Self::open_control(config, None)?.fence_live(intent)
+    }
+
+    pub fn finish_relocation(
+        config: &ControllerConfig,
+        intent: LiveRelocation,
+    ) -> model::Result<PublishGrant> {
+        Self::open_control(config, None)?.finish_live(intent)
+    }
+
+    pub async fn prepare_lane(
+        &self,
+        request: LaneRelocation,
+        catch_up: bool,
+    ) -> Result<(), tonic::Status> {
+        self.operations
+            .run("a CSI operation is in progress", move |control| {
+                control
+                    .prepare_lane(request, catch_up)
+                    .map_err(rpc::backend_status)
+            })
+            .await
+            .map(tonic::Response::into_inner)
+    }
+
+    pub async fn cut_over_lane(&self, held: HeldLane) -> Result<PublishGrant, tonic::Status> {
+        self.operations
+            .run("a CSI operation is in progress", move |control| {
+                control.cut_over_lane(held).map_err(rpc::backend_status)
+            })
+            .await
+            .map(tonic::Response::into_inner)
+    }
+
+    pub async fn complete_lane(&self, resumed: ResumedLane) -> Result<(), tonic::Status> {
+        self.operations
+            .run("a CSI operation is in progress", move |control| {
+                control.complete_lane(resumed).map_err(rpc::backend_status)
+            })
+            .await
+            .map(tonic::Response::into_inner)
     }
 
     fn open_control(

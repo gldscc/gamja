@@ -16,8 +16,15 @@ const BATCH_OBJECTS: usize = 8;
 #[derive(Clone, Copy)]
 pub(crate) struct JointFiles<'a> {
     pub(crate) cost: WriteCost,
+    pub(crate) selection: ObjectCheckpointSelection,
     pub(crate) stage:
         &'a dyn for<'tx> Fn(volume::Transaction<'tx>) -> Result<volume::Transaction<'tx>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObjectCheckpointSelection {
+    Prefix,
+    WholeBatch,
 }
 
 struct CheckpointProbe {
@@ -74,15 +81,11 @@ impl Journal {
 
     /// Collect complete approved records across both shards, then project one COW root.
     pub(crate) fn checkpoint_step(&self) -> Result<usize> {
-        self.checkpoint_step_with_block(None, None)
+        self.checkpoint_step_observed(None)
     }
 
-    pub(crate) fn checkpoint_step_with_block(
-        &self,
-        block: Option<&crate::block::NativeBlockShard>,
-        dispatch_ns: Option<u64>,
-    ) -> Result<usize> {
-        self.checkpoint_step_inner(block, None, dispatch_ns)
+    pub(crate) fn checkpoint_step_observed(&self, dispatch_ns: Option<u64>) -> Result<usize> {
+        self.checkpoint_step_inner(None, dispatch_ns)
     }
 
     /// A clean refusal leaves both participants untouched.
@@ -91,13 +94,12 @@ impl Journal {
         files: JointFiles<'_>,
         dispatch_ns: Option<u64>,
     ) -> Result<(usize, bool)> {
-        let objects = self.checkpoint_step_inner(None, Some(files), dispatch_ns)?;
+        let objects = self.checkpoint_step_inner(Some(files), dispatch_ns)?;
         Ok((objects, objects != 0))
     }
 
     fn checkpoint_step_inner(
         &self,
-        block: Option<&crate::block::NativeBlockShard>,
         files: Option<JointFiles<'_>>,
         dispatch_ns: Option<u64>,
     ) -> Result<usize> {
@@ -118,11 +120,10 @@ impl Journal {
                 .lock()
                 .map_err(|_| corrupt("Native S3 projector lock poisoned"))?
         };
-        let probe = direct
-            && block.is_none()
-            && files.is_none()
-            && model::io::trace::joint_cow_probe_enabled();
+        let probe = direct && files.is_none() && model::io::trace::joint_cow_probe_enabled();
         let maximum = if direct { BATCH_OBJECTS } else { 2 };
+        let whole_batch =
+            files.is_some_and(|files| files.selection == ObjectCheckpointSelection::WholeBatch);
         let mut _memory = None;
         let mut available = [Vec::new(), Vec::new()];
         for (log, output) in self.logs.iter().zip(&mut available) {
@@ -138,6 +139,9 @@ impl Journal {
             if pending.is_empty() {
                 continue;
             }
+            if whole_batch && pending.len() > maximum {
+                return Ok(0);
+            }
             if _memory.is_none() {
                 _memory = Some(
                     self.store
@@ -146,20 +150,27 @@ impl Journal {
             }
             output.extend(pending.iter().take(maximum).copied());
             if output.last().is_some_and(|entry| !entry.last) {
+                if whole_batch {
+                    return Ok(0);
+                }
                 output.pop();
             }
         }
-        let minimum = available
-            .iter()
-            .filter_map(|entries| entries.first())
-            .map(|entry| if entry.last { 1 } else { 2 })
-            .min()
-            .unwrap_or_default();
-        if minimum == 0 {
+        let minimum = if whole_batch {
+            available.iter().map(Vec::len).sum()
+        } else {
+            available
+                .iter()
+                .filter_map(|entries| entries.first())
+                .map(|entry| if entry.last { 1 } else { 2 })
+                .min()
+                .unwrap_or_default()
+        };
+        if minimum == 0 || minimum > maximum {
             return Ok(0);
         }
 
-        let mut limit = maximum;
+        let mut limit = if whole_batch { minimum } else { maximum };
         let (prefix, phases) = loop {
             let mut prefix = select(available.each_ref().map(Vec::as_slice), limit);
             let proposed = [&available[0][..prefix[0]], &available[1][..prefix[1]]];
@@ -171,14 +182,7 @@ impl Journal {
                 });
                 let descriptors = self.describe_checkpoint(proposed)?;
                 if direct && (files.is_some() || prefix.iter().sum::<usize>() > minimum) {
-                    let reserve = files.map_or_else(
-                        || {
-                            block
-                                .map(|owner| owner.shared_checkpoint_cost())
-                                .unwrap_or_default()
-                        },
-                        |files| files.cost,
-                    );
+                    let reserve = files.map(|files| files.cost).unwrap_or_default();
                     let Some(selected) = self.fit_checkpoint(
                         proposed,
                         &descriptors,
@@ -192,7 +196,7 @@ impl Journal {
                     prefix = selected;
                 }
                 let entries = [&available[0][..prefix[0]], &available[1][..prefix[1]]];
-                self.project(entries, descriptors, start, block, probe, files)
+                self.project(entries, descriptors, start, probe, files)
                     .map(Some)
             })();
             match attempt {
@@ -321,7 +325,6 @@ impl Journal {
         entries: [&[Entry]; 2],
         descriptors: [Vec<Descriptor>; 2],
         start: Option<Instant>,
-        block: Option<&crate::block::NativeBlockShard>,
         probe: Option<CheckpointProbe>,
         files: Option<JointFiles<'_>>,
     ) -> Result<Option<(Duration, Duration)>> {
@@ -363,46 +366,36 @@ impl Journal {
         let observation = Cell::new(NativeCheckpointObservation::default());
         let joint_committed = Cell::new(false);
         let materialize = |cut: &dyn Fn(&mut volume::Transaction<'_>) -> Result<()>| {
-            let commit = |block_cut: &dyn Fn(&mut volume::Transaction<'_>) -> Result<()>| {
-                let prepare = |tx: &mut volume::Transaction<'_>| {
-                    self.blob
-                        .prepare_named_encoded_in(tx, &plans, Some(&operations))
-                };
-                if let Some(files) = files {
-                    self.metadata.checkpoint_native_objects_with_files(
-                        self.store.id(),
-                        &descriptions,
-                        prepare,
-                        cut,
-                        files.stage,
-                    )?;
-                    joint_committed.set(true);
-                    return Ok(());
-                }
-                let mut sample = NativeCheckpointObservation::default();
-                if probe.is_some() {
-                    ready_ns.set(model::io::trace::monotonic_ns());
-                }
-                let result = self.metadata.checkpoint_native_objects(
+            let prepare = |tx: &mut volume::Transaction<'_>| {
+                self.blob
+                    .prepare_named_encoded_in(tx, &plans, Some(&operations))
+            };
+            if let Some(files) = files {
+                self.metadata.checkpoint_native_objects_with_files(
                     self.store.id(),
                     &descriptions,
                     prepare,
-                    &|tx| {
-                        cut(tx)?;
-                        block_cut(tx)
-                    },
-                    probe.is_some().then_some(&mut sample),
-                );
-                if probe.is_some() {
-                    observation.set(sample);
-                }
-                result
-            };
-            if let Some(block) = block {
-                block.checkpoint_with_object(commit)
-            } else {
-                commit(&|_| Ok(()))
+                    cut,
+                    files.stage,
+                )?;
+                joint_committed.set(true);
+                return Ok(());
             }
+            let mut sample = NativeCheckpointObservation::default();
+            if probe.is_some() {
+                ready_ns.set(model::io::trace::monotonic_ns());
+            }
+            let result = self.metadata.checkpoint_native_objects(
+                self.store.id(),
+                &descriptions,
+                prepare,
+                cut,
+                probe.is_some().then_some(&mut sample),
+            );
+            if probe.is_some() {
+                observation.set(sample);
+            }
+            result
         };
         let cuts = entries.map(|entries| {
             entries
@@ -524,6 +517,7 @@ mod tests {
                 operations: 1,
                 bytes: 1024,
             },
+            selection: ObjectCheckpointSelection::Prefix,
             stage: &stage,
         };
         assert_eq!(
@@ -645,8 +639,18 @@ mod tests {
             .sum::<usize>();
         assert!((5..8).contains(&planned), "planned {planned} objects");
         let generation = pool.raw_store().generation()?;
+        let joint = journal.checkpoint_step_with_files(
+            JointFiles {
+                cost: WriteCost::default(),
+                selection: ObjectCheckpointSelection::WholeBatch,
+                stage: &|_| panic!("an over-budget whole batch must refuse before staging"),
+            },
+            None,
+        )?;
+        assert_eq!(joint, (0, false));
+        assert_eq!(pool.raw_store().generation()?, generation);
         assert!(matches!(
-            journal.project(entries, descriptors, None, None, None, None),
+            journal.project(entries, descriptors, None, None, None),
             Err(Error::ResourceExhausted(message)) if message.contains("operation limit")
         ));
         assert_eq!(pool.raw_store().generation()?, generation);

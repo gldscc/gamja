@@ -24,12 +24,17 @@ impl Pool {
     }
 
     pub(super) fn check_files_move(&self, dataset: DatasetId) -> Result<()> {
-        if self.store.get(&key(OUT, dataset))?.is_some() {
+        Self::check_files_move_with(dataset, |key| self.store.get(key))
+    }
+
+    pub(super) fn check_files_move_with(
+        dataset: DatasetId,
+        mut get: impl FnMut(&[u8]) -> Result<Option<volume::Value>>,
+    ) -> Result<()> {
+        if get(&key(OUT, dataset))?.is_some() {
             return Err(conflict("Files dataset is fenced for transfer"));
         }
-        if self.store.get(&key(IN, dataset))?.is_some()
-            && self.store.get(&key(READY, dataset))?.is_none()
-        {
+        if get(&key(IN, dataset))?.is_some() && get(&key(READY, dataset))?.is_none() {
             return Err(conflict("Files destination has not been verified"));
         }
         Ok(())

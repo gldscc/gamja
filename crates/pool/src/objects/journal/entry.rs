@@ -519,7 +519,7 @@ mod tests {
     use crate::objects::journal::publish::Target;
     use contracts::frames::FrameCredit;
     use std::{fs::OpenOptions, os::unix::fs::FileExt};
-    use volume::{Limits, PAGE_BYTES};
+    use volume::Limits;
 
     #[test]
     fn pending_raw_frames_verify_before_emitting_and_keep_only_loan_memory() -> Result<()> {
@@ -839,6 +839,10 @@ mod tests {
             let entry = log.entries()?[0];
             let body = entry.address(&log.shard, 0, 1)?;
             assert!(entry.describe(&log.shard, &journal.store)?.frames[0].stored() < 128 * 1024);
+            log.shard.visit_pending(|record| {
+                assert!(record.is_framed());
+                Ok(())
+            })?;
             let at = u64::from(body.offset)
                 - if descriptor {
                     entry.description_bytes as u64
@@ -849,12 +853,6 @@ mod tests {
             drop(pool);
 
             let root = sidecar.join(index.to_string());
-            let mut magic = [0; 8];
-            OpenOptions::new()
-                .read(true)
-                .open(root.join("publication"))?
-                .read_exact_at(&mut magic, PAGE_BYTES as u64)?;
-            assert_eq!(&magic, b"GJREC002");
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)

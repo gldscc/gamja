@@ -10,7 +10,7 @@ use crate::{
 };
 use std::cmp::Ordering;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Bounds {
     pub minimum: Option<Key>,
     pub upper: Option<Key>,
@@ -19,11 +19,18 @@ impl Bounds {
     pub fn child(&self, children: &[Child], index: usize) -> Self {
         Self {
             minimum: Some(children[index].min.clone()),
-            upper: children
-                .get(index + 1)
-                .map(|c| c.min.clone())
-                .or_else(|| self.upper.clone()),
+            upper: self.child_upper(children, index).cloned(),
         }
+    }
+    pub(super) fn child_upper<'a>(
+        &'a self,
+        children: &'a [Child],
+        index: usize,
+    ) -> Option<&'a Key> {
+        children
+            .get(index + 1)
+            .map(|c| &c.min)
+            .or(self.upper.as_ref())
     }
     fn validate<R: PageRead + ?Sized>(&self, reader: &R, node: &Node) -> Result<()> {
         self.validate_keys(reader, node.min(), node.max())

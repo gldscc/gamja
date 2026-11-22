@@ -385,6 +385,85 @@ fn replay_materializes_one_receipt_for_two_edits_and_rolls_back_epoch_overflow()
 }
 
 #[test]
+fn checkpoint_preserves_interleaved_reused_approvals_and_checks_conflicting_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, files) = native_files(dir.path());
+    let first = create_file(&files, "first");
+    let second = create_file(&files, "second");
+    for (inode, byte) in [(first.inode, 7), (second.inode, 9)] {
+        files.write(inode, 0, &[byte; BLOCK_BYTES]).unwrap();
+    }
+    let inodes = [first.inode, second.inode].map(|inode| files.getattr(inode).unwrap());
+    let originals = {
+        let snapshot = files.database.begin_read().unwrap();
+        let blocks = snapshot.open_table(BLOCKS).unwrap();
+        inodes.each_ref().map(|attrs| {
+            crate::data::read::block_receipt(&blocks, attrs.inode, 0)
+                .unwrap()
+                .unwrap()
+        })
+    };
+    let writes = std::array::from_fn::<_, 4, _>(|index| {
+        let inode = index % 2;
+        let attrs = &inodes[inode];
+        (
+            JournalBlockEdit {
+                inode: attrs.inode,
+                generation: attrs.generation,
+                offset: 0,
+                predecessor_change: attrs.change + (index / 2) as u64,
+                timestamp: Time {
+                    seconds: 42 + index as i64,
+                    nanos: 0,
+                },
+                kind: JournalEditKind::Overwrite,
+            },
+            originals[inode].clone(),
+        )
+    });
+    let reuse = [true; 4];
+    let epoch = files.live_epoch().unwrap();
+    let mut conflicting = writes.clone();
+    conflicting[0].1.content_hash = ::model::ChunkId([0xff; 32]);
+    assert!(matches!(
+        files.replay_journal_edits(
+            &conflicting,
+            &reuse,
+            |_| Ok(originals.to_vec()),
+            |_| panic!("a conflicting shadowed receipt cannot advance the cut")
+        ),
+        Err(Error::Storage(::model::Error::Corruption(_)))
+    ));
+    assert_eq!(files.live_epoch().unwrap(), epoch);
+
+    let raw = store.begin_write().unwrap();
+    let before = raw.write_cost();
+    let tx = files.adopt_journal_checkpoint(raw).unwrap();
+    files
+        .stage_journal_edits(&tx, &writes, originals.to_vec(), &reuse)
+        .unwrap();
+    let raw = tx.into_staged_native().unwrap();
+    let after = raw.write_cost();
+    let (operations, bytes) = files.journal_checkpoint_cost(&writes, &reuse).unwrap();
+    let (operations_used, bytes_used) = (
+        after.operations - before.operations,
+        after.bytes - before.bytes,
+    );
+    assert!(operations_used <= operations && bytes_used <= bytes);
+    eprintln!("files-replay-charge operations={operations_used} bytes={bytes_used}");
+    raw.commit().unwrap();
+    assert_eq!(files.live_epoch().unwrap(), epoch + 4);
+    let mut body = [0; BLOCK_BYTES];
+    for (index, byte) in [7, 9].into_iter().enumerate() {
+        let attrs = files.getattr(inodes[index].inode).unwrap();
+        assert_eq!(attrs.change, inodes[index].change + 2);
+        assert_eq!(attrs.mtime, writes[index + 2].0.timestamp);
+        assert_eq!(files.read(attrs.inode, 0, &mut body).unwrap(), BLOCK_BYTES);
+        assert_eq!(body, [byte; BLOCK_BYTES]);
+    }
+}
+
+#[test]
 fn mixed_inode_approvals_project_in_order_and_read_the_latest_block() {
     let dir = tempfile::tempdir().unwrap();
     let (store, files) = native_files(dir.path());

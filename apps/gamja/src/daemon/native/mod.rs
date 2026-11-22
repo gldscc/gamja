@@ -389,9 +389,9 @@ fn run_settings(
         }
     }
     if settings.storage.inline_s3_reuse_descriptors {
-        pool.enable_object_inline_reuse(settings.storage.inline_s3_late_join)?;
+        pool.enable_object_inline_reuse()?;
         for owner in object_pools.values() {
-            owner.enable_object_inline_reuse(settings.storage.inline_s3_late_join)?;
+            owner.enable_object_inline_reuse()?;
         }
     }
     operation::recover_journal(&settings, &pool)?;
@@ -538,11 +538,9 @@ async fn serve(
         for owner in owners() {
             let store = owner.raw_store();
             store.enable_device_queue_with_limits(&node_limits)?;
-            store.enable_commit_queue_with_foreground_quota(
-                settings.storage.background_commit_foreground_grants,
-            )?;
+            store.enable_commit_queue()?;
         }
-        Some(contracts::admission::Credits::configured(
+        Some(contracts::admission::Credits::new(
             settings.max_blocking_workers,
             node_limits.memory_bytes,
             node_limits.max_transfer_bytes,
@@ -551,7 +549,6 @@ async fn serve(
                 settings.s3.is_some(),
                 settings.nfs.is_some(),
             ],
-            std::env::var_os("GAMJA_IO_STAGED_CREDITS").is_some_and(|value| value == "1"),
         )?)
     } else {
         None
@@ -746,6 +743,7 @@ async fn serve(
     let mut gateway = if let (Some(s3), Some(routes)) = (&settings.s3, routes) {
         let provider = Arc::new(backend::Credentials(authority.clone()));
         let mut config = s3.build(&pool, provider)?;
+        config.staged_credits = settings.staged_s3_credits();
         config.bucket_directory = Some(catalog.clone());
         config.node_credits = credits.clone();
         let service = s3::Gateway::new(routes, config)?;
@@ -883,21 +881,10 @@ async fn serve(
         })
         .transpose()?;
     let block_metrics = block.as_ref().map(|(_, owner)| Arc::downgrade(owner));
-    let (block_owner, block_checkpoint) = match block {
-        Some((server, owner)) => (
-            Some(server),
-            settings
-                .block
-                .as_ref()
-                .is_some_and(|config| config.checkpoint_with_s3)
-                .then_some(owner),
-        ),
-        None => (None, None),
-    };
+    let block_owner = block.map(|(server, _)| server);
     let mut journals = tokio::task::JoinSet::new();
     let primary_journal = lifecycle::start_journal(
         pool.clone(),
-        block_checkpoint.clone(),
         journal_stopping.clone(),
         settings.storage.journaled_file_writes && nfs_pool.is_none(),
     )?;
@@ -912,7 +899,6 @@ async fn serve(
     if let Some(owner) = &nfs_pool
         && let Some(worker) = lifecycle::start_journal(
             owner.clone(),
-            None,
             journal_stopping.clone(),
             settings.storage.journaled_file_writes,
         )?
@@ -921,7 +907,7 @@ async fn serve(
     }
     for (&shard, owner) in &object_pools {
         if let Some(worker) =
-            lifecycle::start_journal(owner.clone(), None, journal_stopping.clone(), false)?
+            lifecycle::start_journal(owner.clone(), journal_stopping.clone(), false)?
         {
             journals.spawn(async move {
                 (
@@ -1314,7 +1300,6 @@ async fn serve(
             }),
         );
     }
-    drop(block_checkpoint);
     let group = control::hex(&pool.id());
     let maintenance_allowed = failure.is_none();
     let maintenance_settings = settings.console.clone();

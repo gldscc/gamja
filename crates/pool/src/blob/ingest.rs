@@ -83,7 +83,7 @@ impl Ingest {
             };
             let compressor = self.compressor.as_mut().unwrap();
             let mut payload = None;
-            if compressor.should_try(raw) {
+            if super::compressibility::should_try(raw) {
                 let fresh = self.snapshot.as_ref().is_some_and(|view| {
                     view.cached_key_absent(&super::keys::index(self.dataset, hash))
                 });

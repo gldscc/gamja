@@ -563,9 +563,13 @@ pub(super) fn append(
         return Err(Error::InvalidArgument("Files journal must be segmented"));
     }
     let mutation = write.encode()?;
-    publish(shard.append(bytes)?, &mutation, 1, started, |record| {
-        install(decode(record)?)
-    })
+    publish(
+        shard.append_single_transfer(bytes)?,
+        &mutation,
+        1,
+        started,
+        |record| install(decode(record)?),
+    )
 }
 
 pub(super) fn append_reused(

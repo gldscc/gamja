@@ -8,7 +8,7 @@ use std::{
     io,
     sync::{
         Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 use tokio::sync::oneshot;
@@ -38,8 +38,23 @@ struct Waiting {
 
 #[derive(Default)]
 pub(super) struct Queue {
+    active_bodies: AtomicUsize,
     next: AtomicU64,
     waiting: Mutex<VecDeque<Waiting>>,
+}
+
+pub(super) struct BodyActivity<'a>(&'a Queue);
+
+impl BodyActivity<'_> {
+    pub(super) fn has_peer(&self) -> bool {
+        self.0.active_bodies.load(Ordering::Relaxed) > 1
+    }
+}
+
+impl Drop for BodyActivity<'_> {
+    fn drop(&mut self) {
+        self.0.active_bodies.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 struct Registered<'a> {
@@ -90,6 +105,12 @@ impl Registered<'_> {
             }
             // A whole preparation pass has already run. Only a still-solo job
             // lets the runtime schedule another stream before hashing.
+            let trace = model::io::trace::enabled()
+                .then(crate::server::request_trace)
+                .flatten();
+            let _waiting = trace
+                .as_ref()
+                .map(|trace| trace.span(model::io::trace::Stage::PutHashYield));
             tokio::task::yield_now().await;
             yielded = true;
         };
@@ -99,6 +120,11 @@ impl Registered<'_> {
 }
 
 impl Queue {
+    pub(super) fn begin_body(&self) -> BodyActivity<'_> {
+        self.active_bodies.fetch_add(1, Ordering::Relaxed);
+        BodyActivity(self)
+    }
+
     fn register(&self, input: Input) -> Result<Registered<'_>, Input> {
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         if waiting.len() == LANES {
@@ -236,6 +262,18 @@ impl Batched {
 mod tests {
     use super::*;
     use md5::Digest;
+
+    #[test]
+    fn a_batch_peer_exists_only_while_another_body_is_active() {
+        let queue = Queue::default();
+        let first = queue.begin_body();
+        assert!(!first.has_peer());
+        {
+            let second = queue.begin_body();
+            assert!(first.has_peer() && second.has_peer());
+        }
+        assert!(!first.has_peer());
+    }
 
     #[tokio::test]
     async fn digest_and_single_preparation_are_independent_of_fragment_size() -> io::Result<()> {

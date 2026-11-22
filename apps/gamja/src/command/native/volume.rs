@@ -80,9 +80,6 @@ pub fn run(args: &[OsString]) -> Result<()> {
         [command, path, capacity, options @ ..] if command == "create-image" => {
             let create = match options {
                 [] => pool::Pool::create_image_with_packed_tree_pages,
-                [option] if option == "--packed-tree-pages" => {
-                    pool::Pool::create_image_with_packed_tree_pages
-                }
                 [option] if option == "--banked-witnesses" => {
                     pool::Pool::create_image_with_banked_witnesses
                 }

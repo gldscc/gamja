@@ -1,4 +1,5 @@
 use super::PoolPlacement;
+use crate::block_rpc::{Security, identity, loopback_writer};
 use contracts::{admission::Credits, routing::ShardId};
 use model::{Error, Result};
 use pool::block::{JournalChoice, NativeBlockShard};
@@ -11,17 +12,16 @@ pub struct Block {
     pub bind: SocketAddr,
     pub token_file: PathBuf,
     pub shard: u32,
-    pub writer: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security: Option<Security>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admin_identity: Option<String>,
     #[serde(default)]
     pub coalesce_writes: bool,
     #[serde(default)]
-    pub sector_dsync: bool,
-    #[serde(default)]
-    pub projected_checkpoint: bool,
-    #[serde(default)]
     pub background_checkpoint: bool,
-    #[serde(default)]
-    pub checkpoint_with_s3: bool,
     #[serde(default)]
     pub pipeline_journal: bool,
     #[serde(default)]
@@ -34,12 +34,19 @@ pub struct Block {
 
 impl Block {
     pub(super) fn validate(&self) -> Result<()> {
-        if !self.bind.ip().is_loopback() {
-            return Err(Error::InvalidArgument(
-                "embedded block owner requires loopback",
-            ));
+        match (&self.security, &self.writer) {
+            (Some(security), None) => {
+                security.validate(self.bind, self.admin_identity.as_deref())?
+            }
+            (None, Some(writer)) if self.admin_identity.is_none() => {
+                loopback_writer(self.bind, writer)?;
+            }
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "embedded Block requires security or a legacy loopback writer; administration requires mTLS",
+                ));
+            }
         }
-        crate::block_rpc::identity(&self.writer)?;
         let journal = self.journal_choice()?;
         if let Some(cold) = &self.cold {
             cold.resolve(journal)?;
@@ -49,31 +56,14 @@ impl Block {
                 "share_ready_execution requires pipeline_journal",
             ));
         }
-        if self.pipeline_journal
-            && (self.coalesce_writes
-                || self.sector_dsync
-                || self.projected_checkpoint
-                || self.checkpoint_with_s3)
-        {
+        if self.pipeline_journal && self.coalesce_writes {
             return Err(Error::InvalidArgument(
                 "pipeline_journal requires its own journal directory and policy",
             ));
         }
-        if self.sector_dsync && self.journal_directory.is_none() {
+        if self.background_checkpoint && self.journal_directory.is_none() {
             return Err(Error::InvalidArgument(
-                "sector_dsync requires the block journal",
-            ));
-        }
-        if self.projected_checkpoint && self.journal_directory.is_none() {
-            return Err(Error::InvalidArgument(
-                "projected_checkpoint requires the block journal",
-            ));
-        }
-        if (self.background_checkpoint || self.checkpoint_with_s3)
-            && self.journal_directory.is_none()
-        {
-            return Err(Error::InvalidArgument(
-                "background or shared checkpoint requires the block journal",
+                "background checkpoint requires the block journal",
             ));
         }
         Ok(())
@@ -97,16 +87,10 @@ impl Block {
         config.share_ready_execution = self.share_ready_execution;
         let journal = self.journal_choice()?;
         let mut owner = pool.block_owner(ShardId(self.shard), journal)?;
-        if !matches!(journal, JournalChoice::Direct) {
-            if self.sector_dsync {
-                owner = owner.with_sector_dsync();
-            }
-            let background = self.background_checkpoint || self.checkpoint_with_s3;
-            if self.checkpoint_with_s3 && workers > 1 && pool.has_object_journal() {
-                owner = owner.with_checkpoint_with_s3();
-            } else if background && workers > 1 {
+        if !matches!(journal, JournalChoice::Direct) && self.background_checkpoint {
+            if workers > 1 {
                 owner = owner.with_background_checkpoint();
-            } else if self.projected_checkpoint || background {
+            } else {
                 owner = owner.with_projected_checkpoint();
             }
         }
@@ -122,11 +106,22 @@ impl Block {
             owner = owner.with_coalesced_writes();
         }
         let owner = Arc::new(owner);
-        let server = transport::start_block(
-            config,
-            owner.clone(),
-            crate::block_rpc::identity(&self.writer)?,
-        )?;
+        if let Some(admin) = &self.admin_identity {
+            owner.validate_provisioning()?;
+            config.block_admin = Some(transport::BlockAdminPeer {
+                identity: identity(admin)?,
+                owner: owner.clone(),
+            });
+        }
+        let server = if let Some(security) = &self.security {
+            security.start(config, owner.clone())?
+        } else {
+            let writer = self
+                .writer
+                .as_deref()
+                .ok_or(Error::InvalidArgument("embedded Block writer is missing"))?;
+            transport::start_block(config, owner.clone(), loopback_writer(self.bind, writer)?)?
+        };
         Ok((server, owner))
     }
 

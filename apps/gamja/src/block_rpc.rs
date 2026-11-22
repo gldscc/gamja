@@ -1,7 +1,100 @@
 use model::{Error, Result};
-use std::{fs::File, io::Read, net::SocketAddr, path::Path};
+use std::{
+    fs::File,
+    io::Read,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use transport::ServerConfig;
 use zeroize::Zeroizing;
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Security {
+    Loopback {
+        writer: String,
+    },
+    Mtls {
+        certificate_file: PathBuf,
+        key_file: PathBuf,
+        client_ca_file: PathBuf,
+    },
+}
+
+pub(crate) fn loopback_writer(bind: SocketAddr, writer: &str) -> Result<[u8; 16]> {
+    if !bind.ip().is_loopback() {
+        return Err(Error::InvalidArgument(
+            "plaintext block RPC requires a loopback bind",
+        ));
+    }
+    identity(writer)
+}
+
+impl Security {
+    pub(crate) fn resolve_paths(&mut self, base: &Path) {
+        if let Self::Mtls {
+            certificate_file,
+            key_file,
+            client_ca_file,
+        } = self
+        {
+            for path in [certificate_file, key_file, client_ca_file] {
+                if !path.is_absolute() {
+                    *path = base.join(&*path);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn validate(&self, bind: SocketAddr, admin: Option<&str>) -> Result<()> {
+        if let Self::Loopback { writer } = self {
+            loopback_writer(bind, writer)?;
+            if admin.is_some() {
+                return Err(Error::InvalidArgument("Block administration requires mTLS"));
+            }
+        }
+        if let Some(admin) = admin {
+            identity(admin)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn start(
+        &self,
+        settings: ServerConfig,
+        owner: Arc<pool::block::NativeBlockShard>,
+    ) -> Result<transport::ServerHandle> {
+        match self {
+            Self::Loopback { writer } => {
+                let writer = loopback_writer(settings.bind, writer)?;
+                transport::start_block(settings, owner, writer)
+            }
+            Self::Mtls {
+                certificate_file,
+                key_file,
+                client_ca_file,
+            } => {
+                let certificate = read_pem(certificate_file)?;
+                let key = read_pem(key_file)?;
+                let ca = read_pem(client_ca_file)?;
+                transport::start_block_tls(settings, owner, &certificate, &key, &ca)
+            }
+        }
+    }
+}
+
+pub(crate) fn read_pem(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    const MAX_PEM_BYTES: usize = 64 * 1024;
+    let mut data = Zeroizing::new(Vec::new());
+    File::open(path)?
+        .take((MAX_PEM_BYTES + 1) as u64)
+        .read_to_end(&mut data)?;
+    if data.is_empty() || data.len() > MAX_PEM_BYTES {
+        return Err(Error::InvalidArgument("invalid Block TLS credential size"));
+    }
+    Ok(data)
+}
 
 pub(crate) fn settings(bind: SocketAddr, token_file: &Path) -> Result<ServerConfig> {
     const MAX_TOKEN_BYTES: usize = 1026;

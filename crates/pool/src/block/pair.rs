@@ -1,5 +1,8 @@
 //! One ready follower may join a sector write while it acquires the Store writer.
-use super::{Access, NativeBlockShard, SECTOR_BYTES, WRITE_WAIT, checked_end, write_sector};
+use super::{
+    Access, NativeBlockShard, SECTOR_BYTES, Scope, Transaction, WRITE_WAIT, checked_end,
+    write_sector,
+};
 use bytes::Bytes;
 use contracts::block::{BlockOwner, shared_approval_error};
 use model::{Error, Result};
@@ -8,8 +11,8 @@ use std::{
     time::Duration,
 };
 
-#[derive(Default)]
 pub(super) struct Lane {
+    cross_volume: bool,
     slot: Mutex<Option<Slot>>,
     ready: Condvar,
 }
@@ -21,6 +24,7 @@ struct Slot {
 }
 
 pub(super) struct Follower {
+    access: Access,
     pub(super) offset: u64,
     pub(super) body: Bytes,
     pub(super) done: mpsc::Sender<Result<()>>,
@@ -68,6 +72,14 @@ impl Drop for Offer<'_> {
 }
 
 impl Lane {
+    pub(super) fn new(cross_volume: bool) -> Self {
+        Self {
+            cross_volume,
+            slot: Mutex::new(None),
+            ready: Condvar::new(),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Option<Slot>> {
         self.slot.lock().unwrap_or_else(|err| err.into_inner())
     }
@@ -83,9 +95,16 @@ impl Lane {
         checked_end(u64::MAX, offset, SECTOR_BYTES)?;
         let mut slot = self.lock();
         if let Some(first) = slot.as_mut() {
-            if first.access == access && first.offset != offset && first.follower.is_none() {
+            let separate_sectors = first.access == access && first.offset != offset;
+            let separate_volumes = self.cross_volume && first.access.volume != access.volume;
+            if first.follower.is_none() && (separate_sectors || separate_volumes) {
                 let (done, receive) = mpsc::channel();
-                first.follower = Some(Follower { offset, body, done });
+                first.follower = Some(Follower {
+                    access,
+                    offset,
+                    body,
+                    done,
+                });
                 drop(slot);
                 self.ready.notify_one();
                 return receive.recv().map_err(|_| {
@@ -110,35 +129,74 @@ impl Lane {
                 offer.close_after(Duration::from_micros(50))
             });
         }
-        let mut tx = owner.store.begin_write_wait(WRITE_WAIT)?;
+        let started = owner.store.begin_write_wait(WRITE_WAIT);
         let follower = offer.close();
-        let state = owner.load_state(tx.get(scope.key())?)?;
-        if let Err(error) = state.check_access(access) {
-            if let Some(Follower { body, done, .. }) = follower {
-                drop(body);
-                let _ = done.send(state.check_access(access));
-            }
-            return Err(error);
-        }
-        let first = checked_end(state.bytes, offset, SECTOR_BYTES).map(|_| ());
-        if first.is_ok() {
-            owner.record_access(access, offset, SECTOR_BYTES);
-            write_sector(&mut tx, &scope.sector(offset / SECTOR_BYTES as u64), &body)?;
-        }
-        drop(body);
-        if let Some(Follower { offset, body, done }) = follower {
-            let second = checked_end(state.bytes, offset, SECTOR_BYTES).map(|_| ());
-            if second.is_ok() {
+        let decision = (|| {
+            let mut tx = started?;
+            let checked = checked_capacity(owner, &mut tx, &scope, access);
+
+            // A different CSI volume has its own durable epoch, attachment and bound.
+            let second = follower.as_ref().map(|peer| {
+                let peer_scope = owner.access_scope(peer.access)?;
+                let capacity = if peer.access == access {
+                    *checked.as_ref().map_err(shared_approval_error)?
+                } else {
+                    checked_capacity(owner, &mut tx, &peer_scope, peer.access)?
+                };
+                checked_end(capacity, peer.offset, SECTOR_BYTES)?;
+                Ok(peer_scope)
+            });
+            let first = checked
+                .and_then(|capacity| checked_end(capacity, offset, SECTOR_BYTES).map(|_| ()));
+            if first.is_ok() {
                 owner.record_access(access, offset, SECTOR_BYTES);
                 write_sector(&mut tx, &scope.sector(offset / SECTOR_BYTES as u64), &body)?;
             }
             drop(body);
+            if let (Some(peer), Some(Ok(peer_scope))) = (follower.as_ref(), second.as_ref()) {
+                owner.record_access(peer.access, peer.offset, SECTOR_BYTES);
+                write_sector(
+                    &mut tx,
+                    &peer_scope.sector(peer.offset / SECTOR_BYTES as u64),
+                    &peer.body,
+                )?;
+            }
             tx.commit()?;
-            let _ = done.send(second);
-        } else {
-            tx.commit()?;
+            Ok((first, second))
+        })();
+        match decision {
+            Ok((first, second)) => {
+                if let Some(Follower {
+                    access: peer,
+                    body,
+                    done,
+                    ..
+                }) = follower
+                {
+                    drop(body);
+                    let second = second.expect("follower was checked").map(|_| ());
+                    if first.is_ok()
+                        && second.is_ok()
+                        && model::io::trace::joint_cow_probe_enabled()
+                    {
+                        let request = model::io::trace::current().map_or(0, |trace| trace.id());
+                        eprintln!(
+                            "block_cow_pair request={request} cross_volume={}",
+                            u8::from(access.volume != peer.volume)
+                        );
+                    }
+                    let _ = done.send(second);
+                }
+                first
+            }
+            Err(error) => {
+                let result = Err(error);
+                if let Some(peer) = follower {
+                    peer.reply_shared(&result);
+                }
+                result
+            }
         }
-        first
     }
 
     #[cfg(test)]
@@ -149,4 +207,15 @@ impl Lane {
             slot.as_ref().is_some_and(|slot| slot.follower.is_some()),
         )
     }
+}
+
+fn checked_capacity(
+    owner: &NativeBlockShard,
+    tx: &mut Transaction<'_>,
+    scope: &Scope,
+    access: Access,
+) -> Result<u64> {
+    let state = owner.load_state(tx.get(scope.key())?)?;
+    state.check_access(access)?;
+    Ok(state.bytes)
 }

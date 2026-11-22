@@ -129,8 +129,6 @@ pub struct Storage {
     #[serde(default)]
     pub inline_s3_reuse_descriptors: bool,
     #[serde(default)]
-    pub inline_s3_late_join: bool,
-    #[serde(default)]
     pub journaled_file_writes: bool,
     #[serde(default)]
     pub reuse_files_overwrite_payload: bool,
@@ -138,8 +136,6 @@ pub struct Storage {
     pub coordinated_io: bool,
     #[serde(default)]
     pub journal_wait_ms: u64,
-    #[serde(default)]
-    pub background_commit_foreground_grants: u16,
 }
 impl Default for Storage {
     fn default() -> Self {
@@ -147,12 +143,10 @@ impl Default for Storage {
             small_object_threshold_bytes: small_threshold(),
             journaled_puts: false,
             inline_s3_reuse_descriptors: false,
-            inline_s3_late_join: false,
             journaled_file_writes: false,
             reuse_files_overwrite_payload: false,
             coordinated_io: false,
             journal_wait_ms: 0,
-            background_commit_foreground_grants: 0,
         }
     }
 }
@@ -328,8 +322,8 @@ pub struct S3 {
     pub max_connections: usize,
     #[serde(default = "active")]
     pub max_active_requests: usize,
-    #[serde(default)]
-    pub staged_credits: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_credits: Option<bool>,
     #[serde(default)]
     pub remote_whole_reads: bool,
     #[serde(default = "s3_workers")]
@@ -505,9 +499,9 @@ impl Settings {
         if let Some(block) = &self.block
             && let Some(placement) = &block.pool
         {
-            if !self.storage.coordinated_io || block.checkpoint_with_s3 {
+            if !self.storage.coordinated_io {
                 return Err(Error::InvalidArgument(
-                    "independent Block Pool requires coordinated I/O and an independent checkpoint",
+                    "independent Block Pool requires coordinated I/O",
                 ));
             }
             plan.block =
@@ -540,11 +534,6 @@ impl Settings {
         {
             return Err(Error::InvalidArgument(
                 "nonloopback authority listener requires HTTPS origin and trusted proxy networks",
-            ));
-        }
-        if self.storage.background_commit_foreground_grants != 0 && !self.storage.coordinated_io {
-            return Err(Error::InvalidArgument(
-                "background commit foreground grants require coordinated I/O",
             ));
         }
         if self.devices.is_empty()
@@ -613,7 +602,12 @@ impl Settings {
         {
             return Err(Error::InvalidArgument("invalid native S3 limits"));
         }
-        if self.s3.as_ref().is_some_and(|s3| s3.staged_credits) && !self.storage.coordinated_io {
+        if self
+            .s3
+            .as_ref()
+            .is_some_and(|s3| s3.staged_credits == Some(true))
+            && !self.storage.coordinated_io
+        {
             return Err(Error::InvalidArgument(
                 "S3 staged credits require coordinated I/O",
             ));
@@ -806,6 +800,16 @@ fn resolve(base: &Path, path: &Path) -> PathBuf {
         base.join(path)
     }
 }
+impl Settings {
+    pub(super) fn staged_s3_credits(&self) -> bool {
+        self.s3.as_ref().is_some_and(|s3| {
+            s3.staged_credits.unwrap_or(
+                self.storage.coordinated_io && (self.block.is_some() || self.nfs.is_some()),
+            )
+        })
+    }
+}
+
 impl S3 {
     pub fn build(
         &self,
@@ -825,7 +829,6 @@ impl S3 {
         });
         config.max_connections = self.max_connections;
         config.max_active_requests = self.max_active_requests;
-        config.staged_credits = self.staged_credits;
         config.remote_whole_reads = self.remote_whole_reads;
         config.storage_workers = self.storage_workers;
         config.read_workers = self.read_workers;

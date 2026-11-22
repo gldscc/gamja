@@ -1,7 +1,9 @@
 //! Wiring for the Linux node plugin and its exclusive host state.
 mod attachment;
 mod device;
+mod kernel;
 mod record;
+mod relocation;
 mod rpc;
 mod target;
 
@@ -10,14 +12,13 @@ use crate::{
     config::{self, Credentials},
     protocol::parse_node_id,
 };
-use device::Device;
 use record::Record;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 const MAX_VOLUMES: usize = 32;
@@ -30,7 +31,27 @@ pub struct WorkerConfig {
     pub state_directory: PathBuf,
     pub kubelet_root: PathBuf,
     pub node_name: Option<String>,
+    #[serde(default = "kernel_preferred")]
+    pub kernel_backend: bool,
     pub credentials: Credentials,
+}
+
+fn kernel_preferred() -> bool {
+    true
+}
+
+enum Device {
+    Ublk(device::Device),
+    Kernel(kernel::Device),
+}
+
+impl Device {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Ublk(device) => device.path(),
+            Self::Kernel(device) => device.path(),
+        }
+    }
 }
 
 pub struct Node {
@@ -43,6 +64,7 @@ struct State {
     directory: PathBuf,
     kubelet: PathBuf,
     writer: [u8; 16],
+    kernel_backend: bool,
     credentials: Credentials,
     devices: BTreeMap<String, Device>,
     stalled_start: bool,
@@ -50,8 +72,8 @@ struct State {
 
 impl Node {
     pub fn open(config: WorkerConfig) -> io::Result<Self> {
-        fs::metadata("/dev/ublk-control")?;
         let directory = config.state_directory.canonicalize()?;
+        let kernel_backend = kernel::configure(config.kernel_backend)?;
         let kubelet = config.kubelet_root.canonicalize()?;
         let lock = OpenOptions::new()
             .create(true)
@@ -75,6 +97,7 @@ impl Node {
                 directory,
                 kubelet,
                 writer,
+                kernel_backend,
                 credentials: config.credentials,
                 devices: BTreeMap::new(),
                 stalled_start: false,

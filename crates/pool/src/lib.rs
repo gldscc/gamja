@@ -10,6 +10,6 @@ mod owner;
 mod protocol;
 pub mod roots;
 pub use objects::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES;
-pub use objects::journal::{CheckpointReadiness, S3JournalLaneProgress};
+pub use objects::journal::{CheckpointReadiness, ObjectCheckpointSelection, S3JournalLaneProgress};
 pub use owner::{Files, Objects, Pool};
 pub use protocol::SYSTEM_DATASET;

@@ -1,4 +1,5 @@
-//! Opt-in request timelines. Each request emits a single record at the end of its last lease.
+//! Opt-in request timelines, recorded when the last request lease drops.
+mod tail;
 use super::Class;
 use std::{
     cell::RefCell,
@@ -44,17 +45,35 @@ pub enum Stage {
     NfsStateWait,
     NfsStateHeld,
     NfsReadBody,
+    HttpAdmitted,
+    JournalQueue,
+    IngressWait,
+    BytesWait,
+    ShardWriterWait,
+    OwnerRpc,
+    PutHashYield,
 }
 
-const PHASES: usize = Stage::NfsReadBody as usize + 1;
+const PHASES: usize = Stage::PutHashYield as usize + 1;
 static NEXT: AtomicU64 = AtomicU64::new(1);
+pub const RESPONSE_ID_HEADER: &str = "x-gamja-io-trace";
 
 #[derive(Default)]
 struct BlockApproval {
     ready_ns: AtomicU64,
     claimed_ns: AtomicU64,
+    peer_check_ns: AtomicU64,
     proof_submit_ns: AtomicU64,
     proof_flags: AtomicU8,
+}
+
+#[derive(Default)]
+struct OwnerReplies {
+    count: AtomicU32,
+    first_shard: AtomicU32,
+    first_id: AtomicU64,
+    last_shard: AtomicU32,
+    last_id: AtomicU64,
 }
 
 #[derive(Default)]
@@ -78,8 +97,27 @@ fn monotonic_at(at: Instant) -> u64 {
 }
 
 pub fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("GAMJA_IO_REQUEST_TRACE").is_some_and(|v| v == "1"))
+    !matches!(mode(), Mode::Off)
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Off,
+    Live,
+    Tail(u64),
+}
+
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        if let Some(threshold) = tail::threshold_us() {
+            Mode::Tail(threshold)
+        } else if std::env::var_os("GAMJA_IO_REQUEST_TRACE").is_some_and(|value| value == "1") {
+            Mode::Live
+        } else {
+            Mode::Off
+        }
+    })
 }
 
 pub fn joint_cow_probe_enabled() -> bool {
@@ -126,6 +164,26 @@ fn read_failure_event(
     }
 }
 
+#[derive(Default)]
+struct BlockingHandoff {
+    submitted_ns: AtomicU64,
+    started_ns: AtomicU64,
+    worker_tid: AtomicU32,
+}
+
+#[cfg(target_os = "linux")]
+fn guest_monotonic_ns() -> u64 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+}
+
+#[derive(Default)]
+struct UblkRequest {
+    sector: AtomicU64,
+    sectors: AtomicU32,
+    callback_ns: AtomicU64,
+}
+
 pub struct Trace {
     class: Class,
     id: u64,
@@ -139,10 +197,20 @@ pub struct Trace {
     marks: [AtomicU64; PHASES],
     times: [AtomicU64; PHASES],
     block_approval: BlockApproval,
+    owner_replies: OwnerReplies,
     nfs_write: NfsWrite,
+    blocking: BlockingHandoff,
+    ublk: UblkRequest,
 }
 
 impl Trace {
+    #[cfg(target_os = "linux")]
+    pub fn record_ublk_request(&self, sector: u64, sectors: u32) {
+        self.ublk.sector.store(sector, Relaxed);
+        self.ublk.sectors.store(sectors, Relaxed);
+        self.ublk.callback_ns.store(guest_monotonic_ns(), Relaxed);
+    }
+
     pub fn begin(class: Class, operation: Operation) -> Option<Arc<Self>> {
         enabled().then(|| {
             let start = Instant::now();
@@ -157,15 +225,14 @@ impl Trace {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_nanos() as u64,
-                monotonic_start_ns: if class == Class::Nfs {
-                    monotonic_at(start)
-                } else {
-                    0
-                },
+                monotonic_start_ns: monotonic_at(start),
                 marks: Default::default(),
                 times: Default::default(),
                 block_approval: BlockApproval::default(),
+                owner_replies: OwnerReplies::default(),
                 nfs_write: NfsWrite::default(),
+                blocking: BlockingHandoff::default(),
+                ublk: UblkRequest::default(),
                 memory_denial: 0.into(),
             })
         })
@@ -190,6 +257,26 @@ impl Trace {
         self.marks[stage as usize].store(micros(self.start).saturating_add(1), Relaxed);
     }
 
+    /// Linux CLOCK_MONOTONIC matches the guest tracefs mono clock.
+    pub fn blocking_submitted(&self) {
+        #[cfg(target_os = "linux")]
+        self.blocking
+            .submitted_ns
+            .store(guest_monotonic_ns(), Relaxed);
+    }
+
+    pub fn blocking_started(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.blocking
+                .started_ns
+                .store(guest_monotonic_ns(), Relaxed);
+            self.blocking
+                .worker_tid
+                .store(rustix::thread::gettid().as_raw_pid() as u32, Relaxed);
+        }
+    }
+
     pub fn mark_nfs_received(&self) {
         self.nfs_write.received_ns.store(monotonic_ns(), Relaxed);
     }
@@ -210,6 +297,12 @@ impl Trace {
         if dispatched {
             self.block_approval.claimed_ns.store(ready, Relaxed);
         }
+    }
+
+    pub fn mark_block_peer_check(&self) {
+        self.block_approval
+            .peer_check_ns
+            .store(monotonic_ns(), Relaxed);
     }
 
     pub fn mark_block_claimed(&self) {
@@ -240,6 +333,17 @@ impl Trace {
         self.times[stage as usize].fetch_add(nanos, Relaxed);
     }
 
+    /// Record the endpoints of this request's serial owner calls for trace correlation.
+    pub fn record_owner_reply(&self, shard: u32, id: u64) {
+        let replies = &self.owner_replies;
+        if replies.count.fetch_add(1, Relaxed) == 0 {
+            replies.first_shard.store(shard, Relaxed);
+            replies.first_id.store(id, Relaxed);
+        }
+        replies.last_shard.store(shard, Relaxed);
+        replies.last_id.store(id, Relaxed);
+    }
+
     pub fn record_memory_denial(&self, requested: usize, available: usize) {
         let requested = requested.min(u32::MAX as usize) as u64;
         let available = available.min(u32::MAX as usize) as u64;
@@ -250,20 +354,99 @@ impl Trace {
 
 impl Drop for Trace {
     fn drop(&mut self) {
-        let at = |stage: Stage| self.marks[stage as usize].load(Relaxed).saturating_sub(1);
-        let time = |stage: Stage| self.times[stage as usize].load(Relaxed) / 1000;
-        let op = ["other", "put", "get", "read", "write", "flush"]
-            [self.operation.load(Relaxed) as usize];
-        let denial = self.memory_denial.load(Relaxed);
-        eprintln!(
-            "io_request pid={} id={} class={} op={op} xid={} status={} wall_ns={} total_us={} admitted_us={} bytes_admitted_us={} body_ready_us={} worker_start_us={} worker_done_us={} reply_ready_us={} reply_sent_us={} slot_released_us={} bytes_released_us={} storage_queue_us={} storage_us={} receive_us={} send_us={} slot_wait_us={} slot_held_us={} commit_queue_us={} device_queue_us={} device_us={} denied_memory_bytes={} available_memory_bytes={} block_ready_ns={} block_claimed_ns={} block_proof_submit_ns={} block_proof_flags={} nfs_state_wait_us={} nfs_state_held_us={} nfs_read_body_us={} mono_start_ns={} nfs_body_ready_ns={} nfs_replay_claim_ns={} nfs_write_auth_ns={}",
+        let record = Record {
+            id: self.id,
+            class: self.class,
+            operation: self.operation.load(Relaxed),
+            xid: self.xid(),
+            status: self.status.load(Relaxed),
+            wall_ns: self.wall_ns,
+            total_us: micros(self.start),
+            monotonic_start_ns: self.monotonic_start_ns,
+            denial: self.memory_denial.load(Relaxed),
+            marks: self
+                .marks
+                .each_ref()
+                .map(|mark| mark.load(Relaxed).saturating_sub(1)),
+            times: self.times.each_ref().map(|time| time.load(Relaxed) / 1000),
+            block_ready_ns: self.block_approval.ready_ns.load(Relaxed),
+            block_claimed_ns: self.block_approval.claimed_ns.load(Relaxed),
+            block_peer_check_ns: self.block_approval.peer_check_ns.load(Relaxed),
+            block_proof_submit_ns: self.block_approval.proof_submit_ns.load(Relaxed),
+            block_proof_flags: self.block_approval.proof_flags.load(Relaxed),
+            owner_reply_count: self.owner_replies.count.load(Relaxed),
+            first_owner_shard: self.owner_replies.first_shard.load(Relaxed),
+            first_owner_id: self.owner_replies.first_id.load(Relaxed),
+            last_owner_shard: self.owner_replies.last_shard.load(Relaxed),
+            last_owner_id: self.owner_replies.last_id.load(Relaxed),
+            nfs_body_ready_ns: self.nfs_write.received_ns.load(Relaxed),
+            nfs_replay_claim_ns: self.nfs_write.replay_claim_ns.load(Relaxed),
+            nfs_write_auth_ns: self.nfs_write.authorized_ns.load(Relaxed),
+            blocking_submitted_ns: self.blocking.submitted_ns.load(Relaxed),
+            blocking_started_ns: self.blocking.started_ns.load(Relaxed),
+            blocking_worker_tid: self.blocking.worker_tid.load(Relaxed),
+            ublk_sector: self.ublk.sector.load(Relaxed),
+            ublk_sectors: self.ublk.sectors.load(Relaxed),
+            ublk_callback_ns: self.ublk.callback_ns.load(Relaxed),
+        };
+        if let Mode::Tail(threshold) = mode() {
+            tail::record(record, threshold);
+        } else {
+            eprintln!("{record}");
+        }
+    }
+}
+
+#[cfg_attr(test, derive(Default))]
+struct Record {
+    id: u64,
+    class: Class,
+    operation: u8,
+    xid: u32,
+    status: u32,
+    wall_ns: u64,
+    total_us: u64,
+    monotonic_start_ns: u64,
+    denial: u64,
+    marks: [u64; PHASES],
+    times: [u64; PHASES],
+    block_ready_ns: u64,
+    block_claimed_ns: u64,
+    block_peer_check_ns: u64,
+    block_proof_submit_ns: u64,
+    block_proof_flags: u8,
+    owner_reply_count: u32,
+    first_owner_shard: u32,
+    first_owner_id: u64,
+    last_owner_shard: u32,
+    last_owner_id: u64,
+    nfs_body_ready_ns: u64,
+    nfs_replay_claim_ns: u64,
+    nfs_write_auth_ns: u64,
+    blocking_submitted_ns: u64,
+    blocking_started_ns: u64,
+    blocking_worker_tid: u32,
+    ublk_sector: u64,
+    ublk_sectors: u32,
+    ublk_callback_ns: u64,
+}
+
+impl std::fmt::Display for Record {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let at = |stage: Stage| self.marks[stage as usize];
+        let time = |stage: Stage| self.times[stage as usize];
+        let op = ["other", "put", "get", "read", "write", "flush"][self.operation as usize];
+        let denial = self.denial;
+        write!(
+            formatter,
+            "io_request pid={} id={} class={} op={op} xid={} status={} wall_ns={} total_us={} admitted_us={} bytes_admitted_us={} body_ready_us={} worker_start_us={} worker_done_us={} reply_ready_us={} reply_sent_us={} slot_released_us={} bytes_released_us={} storage_queue_us={} storage_us={} receive_us={} send_us={} slot_wait_us={} slot_held_us={} commit_queue_us={} device_queue_us={} device_us={} denied_memory_bytes={} available_memory_bytes={} block_ready_ns={} block_claimed_ns={} block_peer_check_ns={} block_proof_submit_ns={} block_proof_flags={} nfs_state_wait_us={} nfs_state_held_us={} nfs_read_body_us={} mono_start_ns={} nfs_body_ready_ns={} nfs_replay_claim_ns={} nfs_write_auth_ns={} http_admitted_us={} journal_queue_us={} ingress_wait_us={} bytes_wait_us={} shard_writer_wait_us={} owner_rpc_us={} owner_reply_count={} first_owner_shard={} first_owner_id={} last_owner_shard={} last_owner_id={} blocking_submitted_ns={} blocking_started_ns={} blocking_worker_tid={} put_hash_yield_us={} ublk_sector={} ublk_sectors={} ublk_callback_ns={}",
             std::process::id(),
             self.id,
             self.class.name(),
-            self.xid(),
-            self.status.load(Relaxed),
+            self.xid,
+            self.status,
             self.wall_ns,
-            micros(self.start),
+            self.total_us,
             at(Stage::Admitted),
             at(Stage::BytesAdmitted),
             at(Stage::BodyReady),
@@ -284,18 +467,37 @@ impl Drop for Trace {
             time(Stage::Device),
             denial >> 32,
             denial as u32,
-            self.block_approval.ready_ns.load(Relaxed),
-            self.block_approval.claimed_ns.load(Relaxed),
-            self.block_approval.proof_submit_ns.load(Relaxed),
-            self.block_approval.proof_flags.load(Relaxed),
+            self.block_ready_ns,
+            self.block_claimed_ns,
+            self.block_peer_check_ns,
+            self.block_proof_submit_ns,
+            self.block_proof_flags,
             time(Stage::NfsStateWait),
             time(Stage::NfsStateHeld),
             time(Stage::NfsReadBody),
             self.monotonic_start_ns,
-            self.nfs_write.received_ns.load(Relaxed),
-            self.nfs_write.replay_claim_ns.load(Relaxed),
-            self.nfs_write.authorized_ns.load(Relaxed),
-        );
+            self.nfs_body_ready_ns,
+            self.nfs_replay_claim_ns,
+            self.nfs_write_auth_ns,
+            at(Stage::HttpAdmitted),
+            time(Stage::JournalQueue),
+            time(Stage::IngressWait),
+            time(Stage::BytesWait),
+            time(Stage::ShardWriterWait),
+            time(Stage::OwnerRpc),
+            self.owner_reply_count,
+            self.first_owner_shard,
+            self.first_owner_id,
+            self.last_owner_shard,
+            self.last_owner_id,
+            self.blocking_submitted_ns,
+            self.blocking_started_ns,
+            self.blocking_worker_tid,
+            time(Stage::PutHashYield),
+            self.ublk_sector,
+            self.ublk_sectors,
+            self.ublk_callback_ns,
+        )
     }
 }
 

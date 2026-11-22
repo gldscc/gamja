@@ -10,11 +10,7 @@ use crate::{
 use std::{
     io,
     net::{IpAddr, TcpStream},
-    sync::{
-        OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Instant,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 const MAX_RECORDS: usize = 4;
@@ -48,10 +44,6 @@ pub struct BatchStats {
     pub follower_shape_rejections: u64,
     pub follower_state_rejections: u64,
     pub preflight_ready: u64,
-    pub lock_timing_samples: u64,
-    pub replay_wait_ns_total: u64,
-    pub replay_hold_ns_total: u64,
-    pub state_wait_ns_total: u64,
 }
 #[derive(Default)]
 pub(super) struct Counters {
@@ -81,10 +73,6 @@ pub(super) struct Counters {
     follower_shape_rejections: AtomicU64,
     follower_state_rejections: AtomicU64,
     preflight_ready: AtomicU64,
-    lock_timing_samples: AtomicU64,
-    replay_wait_ns: AtomicU64,
-    replay_hold_ns: AtomicU64,
-    state_wait_ns: AtomicU64,
 }
 impl Counters {
     pub(super) fn snapshot(&self) -> BatchStats {
@@ -115,10 +103,6 @@ impl Counters {
             follower_shape_rejections: self.follower_shape_rejections.load(Ordering::Relaxed),
             follower_state_rejections: self.follower_state_rejections.load(Ordering::Relaxed),
             preflight_ready: self.preflight_ready.load(Ordering::Relaxed),
-            lock_timing_samples: self.lock_timing_samples.load(Ordering::Relaxed),
-            replay_wait_ns_total: self.replay_wait_ns.load(Ordering::Relaxed),
-            replay_hold_ns_total: self.replay_hold_ns.load(Ordering::Relaxed),
-            state_wait_ns_total: self.state_wait_ns.load(Ordering::Relaxed),
         }
     }
 }
@@ -156,30 +140,6 @@ struct Held<'a> {
     xid: u32,
     digest: [u8; 32],
     handle: super::operations::Handle,
-}
-
-struct ReplayHold<'a> {
-    started: Instant,
-    total: &'a AtomicU64,
-}
-impl Drop for ReplayHold<'_> {
-    fn drop(&mut self) {
-        record_elapsed(self.total, self.started);
-    }
-}
-
-fn record_elapsed(total: &AtomicU64, started: Instant) {
-    total.fetch_add(
-        started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-        Ordering::Relaxed,
-    );
-}
-
-fn timing_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("GAMJA_IO_NFS_BATCH_TIMING").is_some_and(|value| value == "1")
-    })
 }
 
 pub(super) fn dispatch(
@@ -315,32 +275,15 @@ fn prepare(
         }
         _ => None,
     };
-    let replay_wait = timing_enabled().then(Instant::now);
-    let replay_hold;
     let execute = shared.replays.exclusive()?;
-    replay_hold = replay_wait.map(|started| {
-        record_elapsed(&shared.batches.replay_wait_ns, started);
-        shared
-            .batches
-            .lock_timing_samples
-            .fetch_add(1, Ordering::Relaxed);
-        ReplayHold {
-            started: Instant::now(),
-            total: &shared.batches.replay_hold_ns,
-        }
-    });
     if let Some(cached) = execute.lookup(peer, first_digest)? {
         drop(preflight.take());
         return Ok(vec![cached]);
     }
-    let state_wait = replay_hold.as_ref().map(|_| Instant::now());
     let mut state = shared
         .state
         .lock()
         .map_err(|_| io::Error::other("NFS state poisoned"))?;
-    if let Some(started) = state_wait {
-        record_elapsed(&shared.batches.state_wait_ns, started);
-    }
     if let Err(error) = state
         .ensure_serving()
         .and_then(|_| state.expire_if_due(shared.fs.as_ref()))

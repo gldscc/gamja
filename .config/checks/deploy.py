@@ -68,15 +68,15 @@ def check_docker(binary):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("component", nargs="?", choices=("all", "docker", "helm"), default="all")
+    parser.add_argument("component", nargs="?", choices=("docker", "helm"))
     component = parser.parse_args().component
     target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
     binary = Path(os.environ.get("GAMJA_BIN") or target / "debug/gamja").resolve()
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise SystemExit("Build gamja first: mise run build server; or set GAMJA_BIN")
-    if component in ("all", "helm"):
+    if component in (None, "helm"):
         check_helm(binary)
-    if component in ("all", "docker"):
+    if component in (None, "docker"):
         check_docker(binary)
     print("Render checks passed; image runtime and live CSI/Ingress remain untested.")
 

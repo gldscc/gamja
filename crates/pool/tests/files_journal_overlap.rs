@@ -187,7 +187,8 @@ fn direct_s3_and_files_share_a_checkpoint_and_recover_from_a_failed_cut() -> Res
         }
         let before_io = store.telemetry().commit.io;
         if let Some(failure) = failure {
-            let result = pool.checkpoint_files_journal_with_objects();
+            let result = pool
+                .checkpoint_files_journal_with_objects(pool::ObjectCheckpointSelection::WholeBatch);
             assert!(result.is_err());
             if matches!(failure, Failure::AfterWitness) {
                 assert!(matches!(result, Err(Error::OutcomeUnknown(_))));
@@ -195,7 +196,9 @@ fn direct_s3_and_files_share_a_checkpoint_and_recover_from_a_failed_cut() -> Res
             assert!(store.is_fenced());
         } else {
             if join {
-                pool.checkpoint_files_journal_with_objects()?;
+                pool.checkpoint_files_journal_with_objects(
+                    pool::ObjectCheckpointSelection::WholeBatch,
+                )?;
                 assert_eq!(pool.checkpoint_object_journal()?, 0);
             } else {
                 pool.checkpoint_files_journal()?;

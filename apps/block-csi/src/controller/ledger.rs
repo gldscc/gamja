@@ -22,6 +22,22 @@ pub(super) enum Attachment {
     Attaching(String),
     Active(String),
     Revoking(String),
+    Relocating {
+        intent: super::control::LiveRelocation,
+        fenced: bool,
+    },
+    MovingLane {
+        request: super::control::LaneRelocation,
+        phase: LanePhase,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) enum LanePhase {
+    Preparing,
+    Prepared,
+    Cutover,
+    Published,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

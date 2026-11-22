@@ -1,5 +1,6 @@
 use gamja_block_csi::{DRIVER, config::ControllerConfig, controller::Controller, csi};
 use std::{
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io,
     os::unix::fs::{FileTypeExt, PermissionsExt},
@@ -10,6 +11,7 @@ use std::{
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status, transport::Server};
+mod lane_rpc;
 
 struct Identity {
     controller: bool,
@@ -113,7 +115,7 @@ async fn controller(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
         .map(gamja_block_csi::failover::Failover::open)
         .transpose()?
         .map(Arc::new);
-    let owner = Controller::open(&config, failover.clone())?;
+    let owner = Arc::new(Controller::open(&config, failover.clone())?);
     let (_socket, incoming) = CsiSocket::bind(&config.socket)?;
     let watcher = failover.map(|policy| tokio::spawn(policy.watch()));
     let result = Server::builder()
@@ -121,8 +123,14 @@ async fn controller(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
             controller: true,
         }))
         .add_service(
-            csi::controller_server::ControllerServer::new(owner)
+            csi::controller_server::ControllerServer::from_arc(owner.clone())
                 .max_decoding_message_size(64 * 1024),
+        )
+        .add_service(
+            gamja_block_csi::lane::lane_control_server::LaneControlServer::new(
+                lane_rpc::Service::Controller(owner),
+            )
+            .max_decoding_message_size(lane_rpc::MESSAGE_LIMIT),
         )
         .serve_with_incoming_shutdown(incoming, shutdown())
         .await;
@@ -137,21 +145,113 @@ async fn controller(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
 async fn node(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let config: gamja_block_csi::node::WorkerConfig = gamja_block_csi::config::read_config(config)?;
     let path = config.socket.clone();
-    let worker = gamja_block_csi::node::Node::open(config)?;
+    let worker = Arc::new(gamja_block_csi::node::Node::open(config)?);
     let (_socket, incoming) = CsiSocket::bind(&path)?;
     Server::builder()
         .add_service(csi::identity_server::IdentityServer::new(Identity {
             controller: false,
         }))
-        .add_service(csi::node_server::NodeServer::new(worker).max_decoding_message_size(64 * 1024))
+        .add_service(
+            csi::node_server::NodeServer::from_arc(worker.clone())
+                .max_decoding_message_size(64 * 1024),
+        )
+        .add_service(
+            gamja_block_csi::lane::lane_control_server::LaneControlServer::new(
+                lane_rpc::Service::Node(worker),
+            )
+            .max_decoding_message_size(lane_rpc::MESSAGE_LIMIT),
+        )
         .serve_with_incoming_shutdown(incoming, shutdown())
         .await?;
+    Ok(())
+}
+
+async fn live_relocation(
+    role: &OsStr,
+    config: &Path,
+    intent: &Path,
+    grant: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let intent = gamja_block_csi::config::read_config(intent)?;
+    match role.to_str() {
+        Some("fence-relocation") => {
+            Controller::fence_relocation(&ControllerConfig::read(config)?, intent)?
+        }
+        Some("publish-live-relocation") => {
+            let grant = Controller::finish_relocation(&ControllerConfig::read(config)?, intent)?;
+            println!("{}", serde_json::to_string(&grant)?);
+        }
+        #[cfg(target_os = "linux")]
+        Some("hold-relocation" | "hold-lane-relocation") => {
+            let node =
+                gamja_block_csi::node::Node::open(gamja_block_csi::config::read_config(config)?)?;
+            node.hold_relocation(intent, role == "hold-lane-relocation")
+                .await?;
+        }
+        #[cfg(target_os = "linux")]
+        Some("resume-relocation") => {
+            let node =
+                gamja_block_csi::node::Node::open(gamja_block_csi::config::read_config(config)?)?;
+            let grant = gamja_block_csi::config::read_file(
+                grant.ok_or("missing successor grant")?,
+                16 * 1024,
+            )?;
+            node.finish_relocation(intent, serde_json::from_slice(&grant)?)
+                .await?;
+        }
+        _ => return Err("invalid CSI live relocation command".into()),
+    }
     Ok(())
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [role, request @ ..] = args.as_slice()
+        && role == "relocate-lane"
+    {
+        return match lane_rpc::command(request).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("gamja-block-csi: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let relocation = match args.as_slice() {
+        [role, config, intent]
+            if matches!(
+                role.to_str(),
+                Some(
+                    "hold-relocation"
+                        | "hold-lane-relocation"
+                        | "fence-relocation"
+                        | "publish-live-relocation"
+                )
+            ) =>
+        {
+            Some(live_relocation(role, Path::new(config), Path::new(intent), None).await)
+        }
+        [role, config, intent, grant] if role == "resume-relocation" => Some(
+            live_relocation(
+                role,
+                Path::new(config),
+                Path::new(intent),
+                Some(Path::new(grant)),
+            )
+            .await,
+        ),
+        _ => None,
+    };
+    if let Some(result) = relocation {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("gamja-block-csi: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let [role, configuration, relocation] = args.as_slice()
         && role == "publish-relocation"
     {
@@ -169,7 +269,7 @@ async fn main() -> ExitCode {
     }
     let [role, config] = args.as_slice() else {
         eprintln!(
-            "usage: gamja-block-csi controller|node <config.toml> | publish-relocation <config.toml> <move.toml>"
+            "usage: gamja-block-csi controller|node <config.toml> | relocate-lane <socket> <prepare|catch-up|hold|cut-over|resume|complete> <document> [grant.json] | publish-relocation <config.toml> <move.toml> | hold-relocation|hold-lane-relocation|fence-relocation|publish-live-relocation <config.toml> <intent.toml> | resume-relocation <config.toml> <intent.toml> <grant.json>"
         );
         return ExitCode::FAILURE;
     };

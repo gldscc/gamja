@@ -455,6 +455,9 @@ impl Gateway {
                                     Ok(Err(_))=>return Ok::<_,s3s::HttpError>(deadline::ResponseBody::wrap(overload(),token,None,None)),
                                     _=>return Ok::<_,s3s::HttpError>(deadline::ResponseBody::wrap(timeout_response(),token,None,None)),
                                 };
+                                if let Some(trace) = &trace {
+                                    trace.mark(Stage::HttpAdmitted);
+                                }
                                 let body = credits.as_ref().filter(|_| single_put)
                                     .and_then(|_| request.headers().get(http::header::CONTENT_LENGTH))
                                     .and_then(|value| value.to_str().ok()).and_then(|size| size.parse::<usize>().ok())

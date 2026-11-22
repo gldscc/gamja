@@ -42,6 +42,20 @@ pub(crate) fn data_header(bytes: usize) -> [u8; 5] {
     header[1..].copy_from_slice(&(bytes as u32).to_le_bytes());
     header
 }
+
+pub(crate) fn fill_frame(
+    length: usize,
+    read: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Result<Vec<u8>> {
+    debug_assert!((1..=FRAME_BYTES).contains(&length));
+    let header = data_header(length);
+    let mut frame = Vec::with_capacity(length + header.len());
+    frame.extend_from_slice(&header);
+    frame.resize(length + header.len(), 0);
+    read(&mut frame[header.len()..])?;
+    Ok(frame)
+}
+
 pub(crate) fn terminal(result: Result<()>) -> Bytes {
     let (kind, payload) = match result {
         Ok(()) => (0, Vec::new()),
@@ -60,7 +74,8 @@ pub(crate) fn terminal(result: Result<()>) -> Bytes {
 pub(crate) fn decode(reader: &mut dyn Read, expected: u64, output: &mut dyn Write) -> Result<()> {
     let mut buffer = None;
     decode_stream(reader, expected, |reader, length, received| {
-        let buffer = buffer.get_or_insert_with(|| vec![0; FRAME_BYTES]);
+        let buffer =
+            buffer.get_or_insert_with(|| vec![0; expected.min(FRAME_BYTES as u64) as usize]);
         read_stream_exact(
             reader,
             &mut buffer[..length],

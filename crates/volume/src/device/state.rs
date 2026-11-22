@@ -7,6 +7,8 @@ impl Group {
         stage: Stage,
         operation: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        let operation =
+            |group: &mut Self| super::queue::observe_commit_stage(stage, || operation(group));
         if self.commit_metrics.is_none() {
             return operation(self);
         }
