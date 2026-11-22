@@ -6,8 +6,13 @@ owner and leave admission closed. Network workers/readers must finish first.
 Only temporary raw images are used by tests; these APIs never discover devices.
 
 The conservative indexed sweep traces the current COW tree plus every allocated
-Locator payload. It requires no new metadata tree or logical mark table and can
-recover obsolete COW/unindexed extents when a rewrite lacks scratch headroom.
+Locator payload. The Blob reference visitor seeks directly to the Locator and
+shared-manifest header ranges and validates every matching record. The same
+visitor supplies references after logical GC and verifies member evacuation.
+Volume still walks and protects every reachable metadata page and overflow
+chain. The additional Blob pass performs two index seeks and reads only those
+two ranges. No new metadata tree or logical mark table is required, so the sweep
+can recover obsolete COW/unindexed extents when a rewrite lacks scratch headroom.
 
 `repack_indexed` first sweeps, then sizes both a full index rewrite and a rewrite
 that relocates the current root extent. If only the latter fits, it rebuilds the

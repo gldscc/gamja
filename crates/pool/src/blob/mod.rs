@@ -12,6 +12,7 @@ pub(crate) mod journal;
 mod keys;
 mod migration;
 mod read;
+pub(crate) mod references;
 mod stage;
 mod stats;
 

@@ -26,6 +26,7 @@ pub(crate) const CURSOR_WORKING_BYTES: usize = super::MAX_DEPTH * (size_of::<Fra
 pub struct Cursor {
     root: Option<Address>,
     after: Option<Vec<u8>>,
+    inclusive: bool,
     reverse: bool,
     frames: Vec<Frame>,
     leaf: std::vec::IntoIter<Entry>,
@@ -40,6 +41,7 @@ impl Cursor {
         Ok(Self {
             root,
             after: after.map(<[u8]>::to_vec),
+            inclusive: false,
             reverse,
             frames: Vec::new(),
             leaf: Vec::new().into_iter(),
@@ -77,7 +79,6 @@ impl Cursor {
         result
     }
     /// Visit matching leaf entries without loading their overflow values.
-    #[cfg(feature = "journal-pipeline-experiment")]
     pub(crate) fn visit_prefix_value_headers<R: PageRead + ?Sized>(
         &mut self,
         reader: &R,
@@ -119,7 +120,7 @@ impl Cursor {
         };
         let (mut frames, leaf, entries) = path::seek(reader, root, target)?;
         let position = match self.after.as_deref() {
-            Some(key) => path::position(reader, &entries, key, !self.reverse)?,
+            Some(key) => path::position(reader, &entries, key, !self.reverse && !self.inclusive)?,
             None if self.reverse => entries.len(),
             None => 0,
         };
@@ -303,6 +304,22 @@ impl Tree {
     pub fn cursor_reverse(&self, before: Option<&[u8]>) -> Result<Cursor> {
         Cursor::new(self.root, before, true)
     }
+    /// Include an exact prefix key and visit only that key range. External value
+    /// bytes are not fetched. Their length is provided for validation instead.
+    pub fn visit_prefix_value_headers<R: PageRead + ?Sized>(
+        &self,
+        reader: &R,
+        prefix: &[u8],
+        mut visit: impl FnMut(&[u8], usize, Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        let mut cursor = self.cursor(Some(prefix))?;
+        cursor.inclusive = true;
+        while !cursor.visit_prefix_value_headers(reader, prefix, |key, length, inline| {
+            visit(key, length, inline)?;
+            Ok(true)
+        })? {}
+        Ok(())
+    }
     pub fn scan<R: PageRead + ?Sized>(
         &self,
         reader: &R,
@@ -407,7 +424,7 @@ impl Tree {
     }
 }
 
-#[cfg(all(test, feature = "journal-pipeline-experiment"))]
+#[cfg(test)]
 mod projection_tests {
     use super::*;
     use crate::{PAGE_BYTES, device::Group};
@@ -434,8 +451,25 @@ mod projection_tests {
             tree = tree.insert(&mut disk, &key, value)?;
         }
         tree = tree.insert(&mut disk, b"p\xff", b"extent")?;
-        tree = tree.insert(&mut disk, b"q", b"outside")?;
+        tree = tree.insert(&mut disk, b"p", b"exact")?;
+        tree = tree.insert(&mut disk, b"q", &[0; PAGE_BYTES])?;
         let reader = ReadCounter(&disk, Cell::new(0));
+        let mut full = tree.cursor(None)?;
+        while full.next(&reader)?.is_some() {}
+        assert_eq!(reader.1.replace(0), 2 * (MAX_SCAN + 2));
+
+        let mut matching = 0;
+        tree.visit_prefix_value_headers(&reader, b"p", |key, _, inline| {
+            if matching == 0 {
+                assert_eq!((key, inline), (&b"p"[..], Some(&b"exact"[..])));
+            }
+            assert!(key.starts_with(b"p"));
+            matching += 1;
+            Ok(())
+        })?;
+        assert_eq!(matching, MAX_SCAN + 3);
+        assert_eq!(reader.1.get(), 0);
+
         let mut after = [b'p', 0];
         assert!(!tree.cursor(Some(b"p"))?.visit_prefix_value_headers(
             &reader,
