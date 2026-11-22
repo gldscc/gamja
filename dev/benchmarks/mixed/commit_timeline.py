@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Join Block WRITE attempts to the Store writer that occupied their admission."""
+"""Join Block attempts to their individual WRITE and FLUSH RPCs."""
 import argparse
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
@@ -233,6 +233,48 @@ def classify(holder, checkpoints):
     return holder["class"]
 
 
+def block_rpc_roles(attempt):
+    write = attempt.get("server_write_request")
+    flush = attempt.get("server_flush_request")
+    if write and (write == flush or (
+        not flush and attempt.get("kind") == "block_write_flush" and "write_ns" not in attempt
+    )):
+        return [("write_flush", write)]
+    return [(role, request) for role, request in (("write", write), ("flush", flush)) if request]
+
+
+def block_writer_detail(candidates, by_store, phases):
+    lease = max(candidates, key=lambda row: row["granted_ns"] - row["queued_ns"])
+    wait = lease["queued_ns"], lease["granted_ns"]
+    spans, active_spans = defaultdict(list), defaultdict(list)
+    holders = []
+    for holder, elapsed in preceding(lease, by_store[lease["pid"], lease["store"]]):
+        source = holder["source"]
+        interval = max(wait[0], holder["granted_ns"]), min(wait[1], holder["released_ns"])
+        spans[source].append(interval)
+        already_active = holder["granted_ns"] <= wait[0]
+        if already_active:
+            active_spans[source].append(interval)
+        device = phases[holder["pid"], holder["class"], holder["request"]]
+        holders.append(dict(source=source, request=holder["request"], overlap_ns=elapsed,
+                            already_held_at_enqueue=already_active,
+                            observed_durable_grant_overlap_ns=overlap(interval, device)))
+    return dict(lease_count=len(candidates), writer_wait_ns=wait[1] - wait[0],
+                waiter_hold_ns=lease["released_ns"] - lease["granted_ns"],
+                covered_by_writer_ns=overlap(wait, [span for group in spans.values() for span in group]),
+                writer_overlap_ns={source: overlap(wait, group) for source, group in spans.items()},
+                already_active_holder_overlap_ns={source: overlap(wait, group)
+                                                  for source, group in active_spans.items()},
+                holders=sorted(holders, key=lambda holder: holder["overlap_ns"], reverse=True)[:4])
+
+
+def block_phase_detail(rows):
+    bounds = min(row["ready_ns"] for row in rows), max(row["done_ns"] for row in rows)
+    return dict(operations=len(rows),
+                queue_ns=overlap(bounds, [(row["ready_ns"], row["granted_ns"]) for row in rows]),
+                service_ns=overlap(bounds, [(row["granted_ns"], row["done_ns"]) for row in rows]))
+
+
 def analyze(folder):
     writer_log = folder/"commit-writers.log"
     leases = list(records(writer_log, "commit_writer ", ("store", "class"))) if writer_log.is_file() else []
@@ -240,6 +282,7 @@ def analyze(folder):
     phases = defaultdict(list)
     block_device_phases = Counter()
     block_grants = defaultdict(list)
+    block_pids = defaultdict(set)
     kernel_log = folder/"block-scheduler.log"
     kernel = kernel_intervals(kernel_log) if kernel_log.is_file() else ({}, {}, {}, (None, None))
     device_rows = list(load(folder/"journal-phases.log"))
@@ -247,7 +290,8 @@ def analyze(folder):
         if row["class"] == "block":
             block_device_phases[f'{row["phase"]}/{row["op"]}'] += 1
             if row["request"]:
-                block_grants[row["request"]].append(row)
+                block_pids[row["request"]].add(row["pid"])
+                block_grants[row["pid"], row["request"]].append(row)
         if row["op"] in ("flush", "durable_write"):
             phases[row["pid"], row["class"], row["request"]].append((row["granted_ns"], row["done_ns"]))
     checkpoint_log = folder/"s3-checkpoints.log"
@@ -262,79 +306,77 @@ def analyze(folder):
         held_by_source[row["source"]] += row["released_ns"] - row["granted_ns"]
         by_store[row["pid"], row["store"]].append(row)
         if row["class"] == "block" and row["request"]:
-            by_request[row["request"]].append(row)
+            block_pids[row["request"]].add(row["pid"])
+            by_request[row["pid"], row["request"]].append(row)
     block_log = folder/"block.jsonl"
     attempts = [json.loads(line) for line in block_log.read_text().splitlines()] if block_log.is_file() else []
     traced = list(requests(folder/"requests.log"))
-    owner = {r["id"]:r for r in traced if r["class"] == "block"}
+    owner = {}
+    for row in traced:
+        if row["class"] == "block":
+            block_pids[row["id"]].add(row["pid"])
+            owner[row["pid"], row["id"]] = row
     wire_log = folder/"nfs-wire.json"
     nfs_writes = (nfs_write_timeline(json.loads(wire_log.read_text()), traced, device_rows, by_store, kernel)
                   if wire_log.is_file() else None)
-    joined = []
+    joined, writer_rpcs = [], []
+    ambiguous_rpcs = set()
     active_at_enqueue = defaultdict(int)
-    for attempt in attempts:
-        if attempt["result"] != "ok":
-            continue
-        request = attempt.get("server_write_request")
-        if request not in by_request:
-            continue
-        candidates = by_request[request]
-        lease = max(candidates, key=lambda r: r["granted_ns"]-r["queued_ns"])
-        holders = []
-        totals = defaultdict(int)
-        for holder, elapsed in preceding(lease, by_store[lease["pid"],lease["store"]]):
-            source = holder["source"]
-            totals[source] += elapsed
-            already_active = holder["granted_ns"] <= lease["queued_ns"]
-            if already_active:
-                active_at_enqueue[source] += elapsed
-            interval = max(holder["granted_ns"], lease["queued_ns"]), min(holder["released_ns"], lease["granted_ns"])
-            device = phases[holder["pid"],holder["class"],holder["request"]]
-            holders.append(dict(source=source, request=holder["request"], overlap_ns=elapsed,
-                                already_held_at_enqueue=already_active,
-                                observed_durable_grant_overlap_ns=overlap(interval, device)))
-        wait = lease["granted_ns"]-lease["queued_ns"]
-        tail = owner.get(request)
-        joined.append(dict(request=request, client_ns=attempt["ns"], lease_count=len(candidates),
-                           writer_wait_ns=wait, waiter_hold_ns=lease["released_ns"]-lease["granted_ns"],
-                           covered_by_writer_ns=sum(totals.values()), writer_overlap_ns=dict(totals),
-                           holders=sorted(holders,key=lambda h:h["overlap_ns"],reverse=True)[:4],
-                           owner_us={k:tail[k] for k in ("storage_queue_us", "storage_us", "commit_queue_us",
-                                     "device_queue_us", "device_us")} if tail else None))
     by_holder = defaultdict(int)
-    for row in joined:
-        for source, elapsed in row["writer_overlap_ns"].items():
-            by_holder[source] += elapsed
     retained = [row for row in owner.values() if row["op"] in ("write", "flush")]
     by_phase = defaultdict(lambda: defaultdict(list))
     phase_totals = defaultdict(lambda: defaultdict(list))
     kernel_by_phase = defaultdict(lambda: defaultdict(list))
     slowest_block_grants = []
     for attempt in sorted(attempts, key=lambda row: row["ns"], reverse=True):
-        request = attempt.get("server_write_request")
-        if attempt["result"] != "ok" or request not in block_grants:
+        if attempt["result"] != "ok":
             continue
-        measured = defaultdict(lambda: {"operations": 0, "queue_ns": 0, "service_ns": 0})
-        for grant in block_grants[request]:
-            kind = f'{grant["phase"]}/{grant["op"]}'
-            phase = measured[kind]
-            phase["operations"] += 1
-            phase["queue_ns"] += grant["granted_ns"] - grant["ready_ns"]
-            phase["service_ns"] += grant["done_ns"] - grant["granted_ns"]
-            for name, value in kernel_evidence(grant, kernel).items():
-                if name != "ext4_sync_count":
-                    kernel_by_phase[kind][name.removeprefix("observed_")].append(value)
-        if len(slowest_block_grants) < 5:
-            slowest_block_grants.append(dict(request=request, client_ns=attempt["ns"], phases=dict(measured)))
-        combined = defaultdict(lambda: defaultdict(int))
-        for name, totals in measured.items():
-            stage = name.split("/", 1)[0]
-            for key, value in totals.items():
-                by_phase[name][key].append(value)
-                combined[stage][key] += value
-        for stage, totals in combined.items():
-            for key, value in totals.items():
-                phase_totals[stage][key].append(value)
+        rpcs = []
+        for role, request in block_rpc_roles(attempt):
+            pids = block_pids.get(request, ())
+            if len(pids) != 1:
+                if len(pids) > 1:
+                    ambiguous_rpcs.add(request)
+                continue
+            pid, = pids
+            identity = pid, request
+            rpc = dict(role=role, request=request, pid=pid)
+            rpcs.append(rpc)
+            if tail := owner.get(identity):
+                rpc["owner_us"] = {key: tail[key] for key in (
+                    "total_us", "storage_queue_us", "storage_us", "commit_queue_us",
+                    "device_queue_us", "device_us",
+                ) if key in tail}
+            if candidates := by_request.get(identity):
+                writer = block_writer_detail(candidates, by_store, phases)
+                rpc["writer"] = writer
+                writer_rpcs.append(dict(role=role, request=request, pid=pid, client_ns=attempt["ns"], **writer))
+                for source, elapsed in writer["writer_overlap_ns"].items():
+                    by_holder[source] += elapsed
+                for source, elapsed in writer["already_active_holder_overlap_ns"].items():
+                    active_at_enqueue[source] += elapsed
+            phase_ops, stage_ops = defaultdict(list), defaultdict(list)
+            for grant in block_grants.get(identity, ()):
+                kind = f'{grant["phase"]}/{grant["op"]}'
+                phase_ops[kind].append(grant)
+                stage_ops[grant["phase"]].append(grant)
+                for name, value in kernel_evidence(grant, kernel).items():
+                    if name != "ext4_sync_count":
+                        kernel_by_phase[kind][name.removeprefix("observed_")].append(value)
+            if phase_ops:
+                rpc["phases"] = {kind: block_phase_detail(rows) for kind, rows in phase_ops.items()}
+                # Statistics are per RPC, not delays to add to the client operation.
+                for kind, totals in rpc["phases"].items():
+                    for field, value in totals.items():
+                        by_phase[kind][field].append(value)
+                for stage, rows in stage_ops.items():
+                    for field, value in block_phase_detail(rows).items():
+                        phase_totals[stage][field].append(value)
+        if rpcs:
+            logical = dict(client_ns=attempt["ns"], rpcs=rpcs)
+            joined.append(logical)
+            if len(slowest_block_grants) < 5 and any("phases" in rpc for rpc in rpcs):
+                slowest_block_grants.append(logical)
     ready_spans = {}
     for begin, end in (
         ("block_ready_ns", "block_peer_check_ns"),
@@ -346,6 +388,7 @@ def analyze(folder):
         if values:
             ready_spans[f"{begin.removesuffix('_ns')}_to_{end.removesuffix('_ns')}"] = stats(values)
     return dict(joined=len(joined), block_successes=sum(row["result"] == "ok" for row in attempts),
+                ambiguous_block_rpc_ids=sorted(ambiguous_rpcs),
                 block_writer_leases=sum(row["class"] == "block" for row in leases),
                 retained_owner_stage_us={
                     field: stats([row[field] for row in retained])
@@ -368,11 +411,11 @@ def analyze(folder):
                 raw_writer_leases=len(leases), checkpoint_markers=len(checkpoints),
                 successful_checkpoints_by_objects=dict(Counter(row["objects"] for row in checkpoints if row["ok"])),
                 observed_writer_hold_ns=dict(held_by_source),
-                writer_wait_ns=stats([r["writer_wait_ns"] for r in joined]) if joined else {},
+                writer_wait_ns=stats([rpc["writer_wait_ns"] for rpc in writer_rpcs]) if writer_rpcs else {},
                 observed_holder_overlap_ns=dict(by_holder),
                 already_active_holder_overlap_ns=dict(active_at_enqueue),
-                slowest_client=sorted(joined,key=lambda r:r["client_ns"],reverse=True)[:10],
-                slowest_writer_wait=sorted(joined,key=lambda r:r["writer_wait_ns"],reverse=True)[:10])
+                slowest_client=joined[:10],
+                slowest_writer_wait=sorted(writer_rpcs, key=lambda rpc: rpc["writer_wait_ns"], reverse=True)[:10])
 
 
 if __name__ == "__main__":

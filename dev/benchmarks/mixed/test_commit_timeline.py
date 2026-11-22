@@ -3,10 +3,112 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from commit_timeline import classify, files_checkpoint_holds, files_witness_admission, nfs_delay_tail, nfs_write_timeline, preceding
+from commit_timeline import (
+    analyze,
+    classify,
+    files_checkpoint_holds,
+    files_witness_admission,
+    nfs_delay_tail,
+    nfs_write_timeline,
+    preceding,
+)
+
+
+def block_grant(request, ready, granted, done, *, pid=1, phase="payload", op="durable_write"):
+    return dict(pid=pid, request=request, domain=1, phase=phase, op=op, ok=1,
+                ready_ns=ready, granted_ns=granted, done_ns=done,
+                guest_start_ns=0, guest_end_ns=0, **{"class": "block"})
+
+
+def block_lease(request, queued, granted, released, *, pid=1):
+    return dict(pid=pid, request=request, store="pool", queued_ns=queued, granted_ns=granted,
+                released_ns=released, **{"class": "block"})
+
+
+def block_timeline(attempts, *, owners=(), grants=(), leases=()):
+    with tempfile.TemporaryDirectory() as temporary:
+        folder = Path(temporary)
+        (folder / "block.jsonl").write_text("".join(json.dumps(row) + "\n" for row in attempts))
+        for name, prefix, rows in (
+            ("requests.log", "io_request", owners),
+            ("journal-phases.log", "journal_durable_phase", grants),
+            ("commit-writers.log", "commit_writer", leases),
+        ):
+            (folder / name).write_text("".join(
+                prefix + " " + " ".join(f"{key}={value}" for key, value in row.items()) + "\n"
+                for row in rows))
+        return analyze(folder)
 
 
 class CommitTimelineTests(unittest.TestCase):
+    def test_block_attempt_keeps_separate_write_and_flush_rpcs(self):
+        # The RPC IDs and times reproduce the separate pair in the ingress trace.
+        attempt = dict(kind="block_write_flush", result="ok", ns=18_883_728,
+                       server_write_request=34304, server_flush_request=34309)
+        owners = [
+            dict(pid=1, id=request, op=role, total_us=total, commit_queue_us=0,
+                 device_queue_us=0, device_us=0, **{"class": "block"})
+            for request, role, total in ((34304, "write", 16334), (34309, "flush", 2094))
+        ]
+        result = block_timeline(
+            [attempt],
+            owners=owners,
+            grants=[
+                block_grant(34304, 10, 20, 40),
+                block_grant(34304, 12, 30, 45),
+                block_grant(34304, 8, 32, 44, op="flush"),
+                block_grant(34309, 50, 53, 60, phase="barrier", op="flush"),
+            ],
+            leases=[block_lease(34304, 1, 11, 20), block_lease(34309, 30, 130, 140)],
+        )
+        logical, = result["slowest_client"]
+        self.assertEqual(logical["client_ns"], 18_883_728)
+        self.assertNotIn("writer_wait_ns", logical)
+        self.assertEqual(result["slowest_block_grants"], [logical])
+        write, flush = logical["rpcs"]
+        self.assertEqual((write["role"], write["request"], write["owner_us"]["total_us"]), ("write", 34304, 16334))
+        self.assertEqual((flush["role"], flush["request"], flush["owner_us"]["total_us"]), ("flush", 34309, 2094))
+        self.assertEqual((write["writer"]["writer_wait_ns"], flush["writer"]["writer_wait_ns"]), (10, 100))
+        self.assertEqual(write["phases"]["payload/durable_write"], dict(operations=2, queue_ns=20, service_ns=25))
+        self.assertEqual(flush["phases"]["barrier/flush"], dict(operations=1, queue_ns=3, service_ns=7))
+        self.assertEqual(result["block_total_by_phase"]["payload"]["queue_ns"]["p50"], 24)
+        self.assertEqual(result["block_total_by_phase"]["payload"]["service_ns"]["p50"], 25)
+        self.assertEqual(result["writer_wait_ns"]["count"], 2)
+        self.assertEqual([rpc["role"] for rpc in result["slowest_writer_wait"]], ["flush", "write"])
+
+    def test_combined_block_rpc_is_counted_once_with_one_or_two_id_fields(self):
+        separate_fields = dict(kind="block_write_flush", result="ok", ns=11, server_write_request=7,
+                               server_flush_request=7)
+        single_field = dict(kind="block_write_flush", result="ok", ns=10, server_write_request=8)
+        result = block_timeline(
+            [separate_fields, single_field],
+            grants=[block_grant(7, 1, 2, 3), block_grant(8, 2, 3, 4)],
+            leases=[block_lease(7, 1, 2, 3), block_lease(8, 2, 3, 4)],
+        )
+        rpcs = [entry["rpcs"] for entry in result["slowest_client"]]
+        self.assertEqual([[(rpc["role"], rpc["request"]) for rpc in group] for group in rpcs],
+                         [[("write_flush", 7)], [("write_flush", 8)]])
+        self.assertEqual(result["block_grants_by_phase"]["payload/durable_write"]["operations"]["count"], 2)
+        self.assertEqual(result["writer_wait_ns"]["count"], 2)
+
+    def test_ambiguous_block_pid_skips_only_the_colliding_rpc(self):
+        attempt = dict(kind="block_write_flush", result="ok", ns=100, server_write_request=7,
+                       server_flush_request=8)
+        owner = dict(pid=1, id=7, op="write", total_us=50, commit_queue_us=0,
+                     device_queue_us=0, device_us=0, **{"class": "block"})
+        result = block_timeline(
+            [attempt],
+            owners=[owner],
+            grants=[block_grant(7, 1, 2, 3, pid=2), block_grant(8, 2, 3, 4, phase="barrier")],
+            leases=[block_lease(7, 1, 2, 3, pid=1)],
+        )
+        logical, = result["slowest_client"]
+        rpc, = logical["rpcs"]
+        self.assertEqual((rpc["role"], rpc["request"], rpc["pid"]), ("flush", 8, 1))
+        self.assertEqual(result["ambiguous_block_rpc_ids"], [7])
+        self.assertEqual(set(result["block_grants_by_phase"]), {"barrier/durable_write"})
+        self.assertEqual(result["writer_wait_ns"], {})
+
     def test_nfs_write_joins_unique_xid_and_discounts_other_queues(self):
         attempt = dict(operation="WRITE", xid=20, status=0, rtt_ns=90)
         wire = {"attempts": [attempt, dict(attempt, xid=21), dict(attempt, xid=21, operation="READ")]}

@@ -334,8 +334,11 @@ snapshots as the durable-service totals and are available with tracing off.
 
 `GAMJA_IO_JOURNAL_PHASE_PROBE=1` also saves Store writer leases in
 `commit-writers.log`. In a traced Block write cell use
-`python3 dev/benchmarks/mixed/commit_timeline.py CELL_DIRECTORY` to join a
-waiting Block request to the earlier leases on its Store. Adding
+`python3 dev/benchmarks/mixed/commit_timeline.py CELL_DIRECTORY` to join each
+Block RPC to the earlier leases on its Store. The client operation retains
+separate WRITE and FLUSH RPCs, and a combined RPC is joined once. IDs found
+under more than one process in the cell are counted as ambiguous and left
+unjoined. Adding
 `GAMJA_IO_JOINT_COW_PROBE=1` supplies object checkpoint markers for identifying
 the Control leases used by those checkpoints.
 With `--nfs-wire`, the same analyzer includes the twelve slowest captured
