@@ -9,7 +9,7 @@ from pathlib import Path
 
 from block_scheduler import timestamp
 from journal_phases import load
-from put_timeline import EVENT, kernel_evidence, kernel_intervals, overlap, stats
+from put_timeline import EVENT, durable_queue_wait, kernel_evidence, kernel_intervals, overlap, stats
 from request_stages import requests
 
 
@@ -27,6 +27,58 @@ def preceding(waiter, leases):
 
 
 NFS_TASK_XID = re.compile(r"task:([0-9a-f@]+) xid=(0x[0-9a-f]+)")
+
+
+def nfs_write_timeline(wire, owner, device_rows, stores, kernel):
+    writes = [row for row in wire["attempts"] if row["operation"] == "WRITE" and "rtt_ns" in row]
+    write_xids = {row["xid"] for row in writes}
+    wire_xids = Counter(row["xid"] for row in wire["attempts"] if row["xid"] in write_xids)
+    owners = defaultdict(dict)
+    for row in owner:
+        if row["class"] == "nfs" and row.get("xid"):
+            owners[row["xid"]][row["pid"], row["id"]] = row
+    unique = {xid: next(iter(records.values())) for xid, records in owners.items()
+              if wire_xids[xid] == 1 and len(records) == 1}
+    unique = {xid: row for xid, row in unique.items() if row.get("op") != "read"}
+    grants, durable, leases = defaultdict(list), defaultdict(list), defaultdict(list)
+    for row in device_rows:
+        if row["class"] == "nfs" and row["request"]:
+            grants[row["pid"], row["request"]].append(row)
+        if row["op"] in ("flush", "durable_write"):
+            durable[row["pid"], row["domain"]].append(row)
+    for store_leases in stores.values():
+        for row in store_leases:
+            if row["class"] == "nfs" and row["request"]:
+                leases[row["pid"], row["request"]].append(row)
+    slowest = []
+    for attempt in sorted(writes, key=lambda row: row["rtt_ns"], reverse=True)[:12]:
+        result = dict(attempt)
+        slowest.append(result)
+        if not (row := unique.get(attempt["xid"])):
+            continue
+        identity = row["pid"], row["id"]
+        result["owner"] = {key: row[key] for key in (
+            "pid", "id", "total_us", "receive_us", "storage_queue_us", "storage_us",
+            "slot_wait_us", "nfs_state_wait_us", "commit_queue_us", "journal_queue_us",
+            "device_queue_us", "device_us", "send_us",
+        ) if key in row}
+        result["device_grants"] = [
+            dict(phase=grant["phase"], op=grant["op"], queue_ns=grant["granted_ns"]-grant["ready_ns"],
+                 service_ns=grant["done_ns"]-grant["granted_ns"],
+                 **durable_queue_wait(grant, durable[grant["pid"], grant["domain"]]),
+                 **kernel_evidence(grant, kernel))
+            for grant in grants[identity]
+        ]
+        result["store_writer_leases"] = [
+            dict(wait_ns=lease["granted_ns"]-lease["queued_ns"],
+                 hold_ns=lease["released_ns"]-lease["granted_ns"],
+                 holders=[dict(source=holder["source"], request=holder["request"], overlap_ns=elapsed)
+                          for holder, elapsed in preceding(lease, stores[lease["pid"], lease["store"]])])
+            for lease in leases[identity]
+        ]
+    return dict(writes=len(writes), joined=len(unique),
+                slowest=slowest,
+                ambiguous_xids=sum(wire_xids[xid] > 1 or len(owners.get(xid, ())) > 1 for xid in wire_xids))
 
 
 def nfs_delay_tail(folder):
@@ -188,7 +240,8 @@ def classify(holder, checkpoints):
 
 
 def analyze(folder):
-    leases = list(records(folder/"commit-writers.log", "commit_writer ", ("store", "class")))
+    writer_log = folder/"commit-writers.log"
+    leases = list(records(writer_log, "commit_writer ", ("store", "class"))) if writer_log.is_file() else []
     by_store, by_request = defaultdict(list), defaultdict(list)
     phases = defaultdict(list)
     block_device_phases = Counter()
@@ -216,8 +269,13 @@ def analyze(folder):
         by_store[row["pid"], row["store"]].append(row)
         if row["class"] == "block" and row["request"]:
             by_request[row["request"]].append(row)
-    attempts = [json.loads(line) for line in (folder/"block.jsonl").read_text().splitlines()]
-    owner = {r["id"]:r for r in requests(folder/"requests.log") if r["class"] == "block"}
+    block_log = folder/"block.jsonl"
+    attempts = [json.loads(line) for line in block_log.read_text().splitlines()] if block_log.is_file() else []
+    traced = list(requests(folder/"requests.log"))
+    owner = {r["id"]:r for r in traced if r["class"] == "block"}
+    wire_log = folder/"nfs-wire.json"
+    nfs_writes = (nfs_write_timeline(json.loads(wire_log.read_text()), traced, device_rows, by_store, kernel)
+                  if wire_log.is_file() else None)
     joined = []
     active_at_enqueue = defaultdict(int)
     for attempt in attempts:
@@ -312,6 +370,7 @@ def analyze(folder):
                 files_witness_admission=files_witness_admission(device_rows),
                 files_checkpoint_holds=files_checkpoint_holds(files_checkpoints, leases, device_rows),
                 nfs_delay_tail=nfs_delay_tail(folder),
+                nfs_writes=nfs_writes,
                 raw_writer_leases=len(leases), checkpoint_markers=len(checkpoints),
                 successful_checkpoints_by_objects=dict(Counter(row["objects"] for row in checkpoints if row["ok"])),
                 observed_writer_hold_ns=dict(held_by_source),

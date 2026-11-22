@@ -3,10 +3,26 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from commit_timeline import classify, files_checkpoint_holds, files_witness_admission, nfs_delay_tail, preceding
+from commit_timeline import classify, files_checkpoint_holds, files_witness_admission, nfs_delay_tail, nfs_write_timeline, preceding
 
 
 class CommitTimelineTests(unittest.TestCase):
+    def test_nfs_write_joins_unique_xid_and_discounts_other_queues(self):
+        attempt = dict(operation="WRITE", xid=20, status=0, rtt_ns=90)
+        wire = {"attempts": [attempt, dict(attempt, xid=21), dict(attempt, xid=21, operation="READ")]}
+        nfs = dict(pid=1, id=7, xid=20, total_us=1, **{"class": "nfs"})
+        owners = [nfs, nfs, dict(nfs, id=8, xid=21)]
+        grant = dict(pid=1, domain=3, request=7, ready_ns=20, granted_ns=30, done_ns=45,
+                     guest_start_ns=0, guest_end_ns=0, phase="durable", op="flush", **{"class": "nfs"})
+        block = dict(grant, request=8, ready_ns=5, granted_ns=10, done_ns=26, **{"class": "block"})
+        result = nfs_write_timeline(wire, owners, [grant, block, dict(block, domain=4)], {}, ({}, {}, {}, (None, None)))
+        self.assertEqual((result["writes"], result["joined"], result["ambiguous_xids"]), (2, 1, 1))
+        first, second = result["slowest"]
+        self.assertNotIn("owner", second)
+        measured, = first["device_grants"]
+        self.assertEqual((measured["queue_ns"], measured["service_ns"]), (10, 15))
+        self.assertEqual(measured["observed_durable_overlap_ns"], {"block": 6})
+
     def test_clips_prior_leases_to_wait_interval(self):
         waiting = {"queued_ns": 20, "granted_ns": 50, "released_ns": 60}
         previous = {"granted_ns": 10, "released_ns": 30}

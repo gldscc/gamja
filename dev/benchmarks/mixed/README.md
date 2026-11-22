@@ -330,6 +330,10 @@ snapshots as the durable-service totals and are available with tracing off.
 waiting Block request to the earlier leases on its Store. Adding
 `GAMJA_IO_JOINT_COW_PROBE=1` supplies object checkpoint markers for identifying
 the Control leases used by those checkpoints.
+With `--nfs-wire`, the same analyzer includes the twelve slowest captured
+NFS WRITE RPCs and joins unambiguous XIDs to the owner and its writer leases
+and device grants. Ambiguous XIDs and missing retained records remain visible
+without a server attribution. RPC RTT and server timings can overlap.
 With the guest kernel capture, the writer timeline also reports time before
 the matching ext4 sync and overlap with guest FLUSH and JBD2 intervals.
 Durable operations are aggregated per request before calculating stage
