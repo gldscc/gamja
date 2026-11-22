@@ -193,7 +193,12 @@ completed before SIGKILL requires separate evidence.
   guest monotonic time, including file-only cells selected by wall time.
 - Control snapshots include commit phases with per-cell delta counts,
   total time and mean. Available coordination counters identify stage
-  limits, peaks and combined waits. The raw cumulative control maxima
+  limits, peaks and combined waits. `coordination.block_sector_checkpoint`
+  samples the durable and checkpointed Sector sequences together. Their
+  difference is the number of approvals pending at the sample, and progress
+  between samples counts retired approvals. A missing sample cannot establish
+  a zero backlog. These sequences count journal approvals, which can precede
+  client acknowledgement. The raw cumulative control maxima
   describe the lifetime of each native process.
 - Each device interval reports completed operation counts, wait and service
   time by I/O type. On supporting servers it also reports the durable
@@ -256,7 +261,12 @@ attribute elapsed time to a specific macOS vCPU thread.
 
 On Darwin, use `--stall-host-vm server=PID --stall-host-vm client=PID` to add
 cumulative CPU from the two identified VM processes. Verify each PID against
-its active VM backing file before the run. The gap records report the previous
+its active VM backing file before the run. For Colima on VZ, use the PID
+holding the VM's data disk instead of the Lima host-agent PID in `vz.pid`.
+For example, use `lsof -t "$HOME/.colima/_lima/_disks/colima-gamja/datadisk"`
+and check the executable with `ps` before passing the PID. A fixture with
+both roles in one VM uses a single `server=PID` argument. The gap records
+report the previous
 collection time, bracketed wall and suspend clock changes, plus whole-VM CPU
 when host samples fall inside the guest gap under the endpoint offset
 envelope. Collect platform power transitions separately. For an awake

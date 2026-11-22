@@ -492,12 +492,10 @@ fn background_checkpoint_keeps_a_prefix_after_the_live_window_grows() -> Result<
     }
     let request = owner.admin_gate()?;
     assert!(owner.background_checkpoint_due());
+    assert_eq!(owner.try_sector_publication_sequences(), Some((40, 0)));
     owner.checkpoint_background()?;
     assert!(!owner.background_checkpoint_due());
-    assert_eq!(
-        owner.journal.as_ref().unwrap().index.pending_approvals()?,
-        12
-    );
+    assert_eq!(owner.try_sector_publication_sequences(), Some((40, 28)));
     drop(request);
     owner.flush(access)?;
     let mut data = [0; SECTOR_BYTES];

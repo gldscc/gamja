@@ -210,6 +210,10 @@ impl NativeBlockShard {
         self
     }
 
+    pub fn try_sector_publication_sequences(&self) -> Option<(u64, u64)> {
+        self.journal.as_ref()?.index.try_publication_sequences()
+    }
+
     pub fn ordered_checkpoint_preparations(&self) -> u64 {
         self.journal
             .as_ref()

@@ -222,6 +222,8 @@ impl CommitMetricsStatus {
         }).collect::<Vec<_>>();
         let cold = block_owner.and_then(pool::block::NativeBlockShard::cold_stats);
         let reuse = block_owner.and_then(pool::block::NativeBlockShard::pipeline_reuse_status);
+        let sector =
+            block_owner.and_then(pool::block::NativeBlockShard::try_sector_publication_sequences);
         self.coordination = Some(json!({
             "class_order": Class::ALL.map(Class::name),
             "device_op_order": IoOp::ALL.map(IoOp::name),
@@ -233,6 +235,10 @@ impl CommitMetricsStatus {
             "block_cold_frames_published":cold.map(|stats| stats.frames_published),
             "block_cold_frames_reclaimed":cold.map(|stats| stats.frames_reclaimed),
             "block_ordered_checkpoint_preparations":block_owner.map(pool::block::NativeBlockShard::ordered_checkpoint_preparations),
+            "block_sector_checkpoint":sector.map(|(durable_sequence, checkpointed_sequence)| json!({
+                "durable_sequence":durable_sequence,
+                "checkpointed_sequence":checkpointed_sequence,
+            })),
             "block_pipeline_transitions":block_owner.map(pool::block::NativeBlockShard::pipeline_transitions),
             "block_pipeline_reuses":reuse.map(|status| status.cycles),
             "block_pipeline_prepared_reuse_windows":reuse.map(|status| status.prepared_windows),
