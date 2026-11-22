@@ -29,6 +29,41 @@ def owner_requests(owners):
     return index
 
 
+def observed_route_overlap(exchanges):
+    routes = defaultdict(list)
+    for exchange in exchanges:
+        routes[(exchange["pool"], exchange["shard"], exchange["op"])].append(exchange)
+    summary = []
+    for (pool, shard, op), spans in sorted(routes.items()):
+        edges = []
+        for span in spans:
+            begin, elapsed = span["started_ns"], span["elapsed_ns"]
+            if elapsed > 0:
+                edges.extend(((begin, 1), (begin + elapsed, -1)))
+        active = peak = 0
+        # Intervals are half-open. Completion sorts before another start at that tick.
+        for _, delta in sorted(edges):
+            active += delta
+            peak = max(peak, active)
+        summary.append(dict(pool=pool, shard=shard, wire_op=op, captured_rpcs=len(spans),
+                            observed_peak_inflight=peak))
+    return summary
+
+
+def observed_kernel_stages(requests):
+    operations = defaultdict(list)
+    for request in requests:
+        operations[request["op"]].append(request)
+    result = {}
+    for op, rows in sorted(operations.items()):
+        rank = (99 * len(rows) + 99) // 100 - 1
+        result[op] = dict(captured_requests=len(rows), **{
+            field: sorted(row[field] for row in rows)[rank]
+            for field in ("queue_ns", "schedule_ns", "execute_ns", "completion_ns")
+        })
+    return result
+
+
 def analyze(trace, owners, wall_offsets=None):
     native = owner_requests(owners)
     requests, exchanges = {}, defaultdict(list)
@@ -93,6 +128,8 @@ def analyze(trace, owners, wall_offsets=None):
         "matched_owner_requests": matched,
         "ambiguous_owner_requests": ambiguous,
         "missing_owner_requests": missing,
+        "observed_route_overlap": observed_route_overlap(span for group in exchanges.values() for span in group),
+        "captured_kernel_stage_p99_by_op": observed_kernel_stages(requests.values()),
         "slowest": sorted(requests.values(), key=lambda row: row["elapsed_ns"], reverse=True)[:16],
     }
 
