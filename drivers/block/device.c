@@ -271,6 +271,8 @@ static void gm_keepalive(struct work_struct *work)
 		spin_lock_irqsave(&device->dispatch, flags);
 retry:
 		if (READ_ONCE(device->paused) || READ_ONCE(device->dying)) {
+			if (reserved)
+				gm_dispatch(device);
 			spin_unlock_irqrestore(&device->dispatch, flags);
 			break;
 		}
