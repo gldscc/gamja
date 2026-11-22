@@ -5,6 +5,8 @@ import unittest
 
 from commit_timeline import (
     analyze,
+    device_service,
+    durable_syscalls,
     files_checkpoint_holds,
     files_witness_admission,
     nfs_delay_tail,
@@ -41,6 +43,32 @@ def block_timeline(attempts, *, owners=(), grants=(), leases=(), checkpoints=())
 
 
 class CommitTimelineTests(unittest.TestCase):
+    def test_durable_syscalls_join_the_guest_rendering_by_thread(self):
+        lines = [
+            "nfs-client-7 [002] ...1. 286.658756: sys_pwritev2(fd: 3, vlen: 2)",
+            "nfs-client-8 [002] ...1. 286.659000: sys_pwritev2 -> 0x10000",
+            "nfs-client-7 [002] ...1. 286.722375: sys_pwritev2 -> 0x10000",
+        ]
+        syscalls = durable_syscalls(lines, (286_000_000_000, 287_000_000_000))
+        grant = dict(granted_ns=1, done_ns=64_000_001, guest_start_ns=286_658_700_000,
+                     guest_end_ns=286_722_400_000, tid=7)
+        self.assertEqual(device_service(grant, None, syscalls)["guest_durable_syscalls"],
+                         [dict(call="pwritev2", wall_ns=63_619_000)])
+        self.assertNotIn(8, syscalls)
+
+    def test_durable_service_reports_guest_cpu_and_scheduler_only_inside_capture(self):
+        grant = dict(granted_ns=20, done_ns=100, guest_start_ns=200, guest_end_ns=275,
+                     thread_cpu_ns=26, tid=7)
+        scheduler = ({7: [(195, "running"), (220, "sleeping"), (255, "runnable"),
+                          (260, "running")]}, (195, 280))
+        result = device_service(grant, scheduler)
+        self.assertEqual(result["guest_call_wall_ns"], 75)
+        self.assertEqual(result["grant_outside_guest_call_ns"], 5)
+        self.assertEqual(result["guest_thread_cpu_ns"], 26)
+        self.assertEqual(result["guest_call_states_ns"],
+                         dict(running=35, sleeping=35, runnable=5, unknown=0))
+        self.assertEqual(device_service(grant, ({}, (201, 280)))["guest_call_states_ns"]["unknown"], 75)
+
     def test_block_attempt_keeps_separate_write_and_flush_rpcs(self):
         # The RPC IDs and times reproduce the separate pair in the ingress trace.
         attempt = dict(kind="block_write_flush", result="ok", ns=18_883_728,

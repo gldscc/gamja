@@ -7,7 +7,7 @@ import json
 import re
 from pathlib import Path
 
-from block_scheduler import timestamp
+from block_scheduler import durations, retained_window, timeline, timestamp
 from journal_phases import load, records
 from put_timeline import (
     EVENT, UNKNOWN_DOMAIN, checkpoint_writers, durable_queue_wait, kernel_evidence,
@@ -23,9 +23,56 @@ def preceding(waiter, leases):
 
 
 NFS_TASK_XID = re.compile(r"task:([0-9a-f@]+) xid=(0x[0-9a-f]+)")
+DURABLE_SYSCALL = re.compile(
+    r"-(\d+)\s+\[\d+\].*? (\d+)\.(\d+): sys_(pwritev2|pwrite64|fdatasync|fsync)(\(|\s+->)"
+)
 
 
-def nfs_write_timeline(wire, owner, device_rows, stores, kernel):
+def device_service(grant, scheduler, syscalls=None):
+    start, end = grant.get("guest_start_ns", 0), grant.get("guest_end_ns", 0)
+    service = grant["done_ns"] - grant["granted_ns"]
+    if not 0 < start <= end:
+        return {}
+    elapsed = end - start
+    result = {
+        "guest_call_wall_ns": elapsed,
+        "grant_outside_guest_call_ns": max(0, service - elapsed),
+    }
+    if cpu := grant.get("thread_cpu_ns"):
+        result["guest_thread_cpu_ns"] = cpu
+    if scheduler is not None and (tid := grant.get("tid")):
+        states, window = scheduler
+        result["guest_call_states_ns"] = durations(states.get(tid, ()), start, end, window)
+    if syscalls is not None and (tid := grant.get("tid")):
+        matched = [dict(call=call, wall_ns=finish-begin)
+                   for begin, finish, call in syscalls.get(tid, ()) if start <= begin <= finish <= end]
+        if matched:
+            result["guest_durable_syscalls"] = matched
+    return result
+
+
+def durable_syscalls(lines, window):
+    first, last = window
+    pending, completed = {}, defaultdict(list)
+    if first is None:
+        return completed
+    for line in lines:
+        event = DURABLE_SYSCALL.search(line)
+        if not event:
+            continue
+        tid, seconds, fraction, call, separator = event.groups()
+        at = timestamp(seconds, fraction)
+        if not first <= at <= last:
+            continue
+        tid = int(tid)
+        if separator == "(":
+            pending[tid, call] = at
+        elif (begin := pending.pop((tid, call), None)) is not None and at >= begin:
+            completed[tid].append((begin, at, call))
+    return completed
+
+
+def nfs_write_timeline(wire, owner, device_rows, stores, kernel, scheduler=None, syscalls=None):
     writes = [row for row in wire["attempts"] if row["operation"] == "WRITE" and "rtt_ns" in row]
     write_xids = {row["xid"] for row in writes}
     wire_xids = Counter(row["xid"] for row in wire["attempts"] if row["xid"] in write_xids)
@@ -62,6 +109,7 @@ def nfs_write_timeline(wire, owner, device_rows, stores, kernel):
         result["device_grants"] = [
             dict(phase=grant["phase"], op=grant["op"], queue_ns=grant["granted_ns"]-grant["ready_ns"],
                  service_ns=grant["done_ns"]-grant["granted_ns"],
+                 **device_service(grant, scheduler, syscalls),
                  **durable_queue_wait(grant, durable[grant["pid"], grant["domain"]]),
                  **kernel_evidence(grant, kernel))
             for grant in grants[identity]
@@ -277,7 +325,8 @@ def analyze(folder):
     block_device_phases = Counter()
     block_grants = defaultdict(list)
     block_pids = defaultdict(set)
-    kernel_log = folder/"block-scheduler.log"
+    proof = folder/"proof-kernel.log"
+    kernel_log = proof if proof.is_file() else folder/"block-scheduler.log"
     kernel = kernel_intervals(kernel_log) if kernel_log.is_file() else ({}, {}, {}, (None, None))
     device_rows = list(load(folder/"journal-phases.log"))
     for row in device_rows:
@@ -316,7 +365,17 @@ def analyze(folder):
             block_pids[row["id"]].add(row["pid"])
             owner[row["pid"], row["id"]] = row
     wire_log = folder/"nfs-wire.json"
-    nfs_writes = (nfs_write_timeline(json.loads(wire_log.read_text()), traced, device_rows, by_store, kernel)
+    scheduler = syscalls = None
+    if wire_log.is_file() and proof.is_file():
+        tids = {row["tid"] for row in device_rows if row["class"] == "nfs" and row.get("tid")}
+        with proof.open() as stream:
+            states, window = timeline(stream, tids)
+        ring = json.loads(proof.with_suffix(".stats.json").read_text())
+        scheduler = states, retained_window(window, ring)
+        with proof.open() as stream:
+            syscalls = durable_syscalls(stream, kernel[3])
+    nfs_writes = (nfs_write_timeline(json.loads(wire_log.read_text()), traced, device_rows, by_store, kernel,
+                                    scheduler, syscalls)
                   if wire_log.is_file() else None)
     joined, writer_rpcs = [], []
     ambiguous_rpcs = set()

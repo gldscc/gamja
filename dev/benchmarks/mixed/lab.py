@@ -555,32 +555,36 @@ lease_seconds = {LEASE_SECONDS}
                     if time.monotonic() >= until or any(child.poll() is not None for _, child in sampled.values()):
                         raise RuntimeError(f"stall sampler readiness failed in {dest}")
                     time.sleep(.01)
-            kernel = None
+            kernel = client_kernel = None
             kernel_watch = None
             client_kernel_watch = None
             if getattr(self.args, "proof_kernel_trace", False):
-                inode = self.docker("exec", self.server, "stat", "-c", "%i",
-                                    f"{DATA}/block-journal/pipeline").strip()
+                owner_pid, data_path = self.observer_target()
                 pool_inode = self.docker("exec", self.server, "stat", "-c", "%i",
                                          f"{DATA}/pool.img").strip()
-                major, minor = map(int, self.guest("cat", "/sys/block/vdb/dev").strip().split(":"))
+                journal = ("--owner-pid", owner_pid)
+                if getattr(self.args, "block_rollover_prefill", False):
+                    inode = self.docker("exec", self.server, "stat", "-c", "%i",
+                                         f"{DATA}/block-journal/pipeline").strip()
+                    journal = ("--journal-inode", inode)
                 kernel = ("sudo", "python3", PROOF_KERNEL, self.tag)
                 rolling = ("--rolling",) if trigger is not None else ()
-                self.guest(*kernel, "start", inode, (major << 20) | minor, pool_inode, *rolling)
+                self.guest(*kernel, "start", data_path, pool_inode, *journal, *rolling)
                 stack.callback(self.guest, *kernel, "discard")
                 if trigger is not None:
                     kernel_watch = launch(self.guest_args(*kernel, "watch", trigger),
                                           dest / "kernel-freeze.log")
-                    self.guest(*kernel, "start-client", client=True)
-                    stack.callback(self.guest, *kernel, "discard", client=True)
-                    client_kernel_watch = launch(self.guest_args(*kernel, "watch", trigger, client=True),
+                    client_kernel = (*kernel[:-1], self.tag + "-client")
+                    self.guest(*client_kernel, "start-client", client=True)
+                    stack.callback(self.guest, *client_kernel, "discard", client=True)
+                    client_kernel_watch = launch(self.guest_args(*client_kernel, "watch", trigger, client=True),
                                                  dest / "client-kernel-freeze.log")
             elif getattr(self.args, "block_sched_trace", False):
                 kernel = ("sudo", "python3", PROOF_KERNEL, self.tag)
                 backing = ()
                 if "GAMJA_IO_JOURNAL_PHASE_PROBE=1" in self.server_env:
-                    major, minor = map(int, self.guest("cat", "/sys/block/vdb/dev").strip().split(":"))
-                    backing = ((major << 20) | minor,)
+                    _, data_path = self.observer_target()
+                    backing = (data_path,)
                 self.guest(*kernel, "start-block-scheduler", *backing)
                 stack.callback(self.guest, *kernel, "discard")
             pause_child = None
@@ -618,10 +622,10 @@ lease_seconds = {LEASE_SECONDS}
                     if client_kernel_watch is not None:
                         if client_kernel_watch.wait(timeout=4):
                             raise RuntimeError("client kernel tail watcher failed")
-                        self.guest(*kernel, "stop", dest / "client-kernel.log", client=True)
+                        self.guest(*client_kernel, "stop", dest / "client-kernel.log", client=True)
                 else:
                     self.guest(*kernel, "discard")
-                    self.guest(*kernel, "discard", client=True)
+                    self.guest(*client_kernel, "discard", client=True)
             if obs.wait(timeout=5):
                 raise RuntimeError(f"observer failed in {dest}/server.jsonl")
             for path, child in sampled.values():
@@ -1188,7 +1192,7 @@ def main():
     p.add_argument("--nfs-write-tail-ms", type=int, default=0,
                    help="retain rolling traces only after the first NFS WRITE plus FLUSH above this threshold")
     p.add_argument("--proof-kernel-trace", action="store_true",
-                   help="trace the Block proof inode, guest disk requests and guest scheduler")
+                   help="trace guest durability and scheduling for Block rollover or standalone NFS")
     p.add_argument("--embedded-block-pool", action="store_true",
                    help="compare one shared 32 MiB Pool with an embedded 8 MiB Block Pool")
     diagnostic_args(p)
@@ -1205,9 +1209,9 @@ def main():
         p.error("host pauses require --stall-trace and an identified server VZ PID")
     if args.host_server_pause_ms and args.s3_body_pause_ms:
         p.error("measure host and body-only pauses in separate cells")
-    if args.proof_kernel_trace and (not args.stall_trace or not args.block_rollover_prefill
-                                    or BLOCK_PIPELINE_ENV not in args.server_env):
-        p.error("--proof-kernel-trace requires --stall-trace and a Block pipeline rollover in both arms")
+    pipeline_rollover = args.block_rollover_prefill and BLOCK_PIPELINE_ENV in args.server_env
+    if args.proof_kernel_trace and (not args.stall_trace or not (pipeline_rollover or args.standalone == "nfs")):
+        p.error("--proof-kernel-trace requires --stall-trace with Block pipeline rollover or --standalone nfs")
     if args.block_sched_trace and not (args.stall_trace and (args.mixed_reads_only or args.mixed_only) and
             any(value.startswith("GAMJA_IO_REQUEST_TAIL_US=") for value in args.server_env)):
         p.error("--block-sched-trace requires a mixed cell, --stall-trace and a request tail threshold")

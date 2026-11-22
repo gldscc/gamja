@@ -121,8 +121,8 @@ fn journal_guest_clock_ns() -> u64 {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "journal-pipeline-experiment"))]
-fn rollover_read_cpu_ns() -> u64 {
+#[cfg(target_os = "linux")]
+fn journal_thread_cpu_ns() -> u64 {
     use rustix::time::{ClockId, clock_gettime};
 
     let now = clock_gettime(ClockId::ThreadCPUTime);
@@ -452,14 +452,23 @@ impl DeviceQueue {
             completed: None,
         };
         let guest_start_ns = journal_trace.map(|_| journal_guest_clock_ns()).unwrap_or(0);
-        #[cfg(all(target_os = "linux", feature = "journal-pipeline-experiment"))]
+        #[cfg(target_os = "linux")]
         let cpu_start = journal_trace
-            .filter(|(trace, _)| matches!(trace.phase, JournalPhase::BlockRollover))
-            .filter(|_| matches!(op, IoOp::Read) && owner::trace::joint_cow_probe_enabled())
-            .map(|_| rollover_read_cpu_ns());
+            .filter(|(trace, _)| {
+                let _ = trace;
+                #[cfg(feature = "journal-pipeline-experiment")]
+                if matches!(trace.phase, JournalPhase::BlockRollover)
+                    && op == IoOp::Read
+                    && owner::trace::joint_cow_probe_enabled()
+                {
+                    return true;
+                }
+                op.flush()
+            })
+            .map(|_| journal_thread_cpu_ns());
         let result = io();
-        #[cfg(all(target_os = "linux", feature = "journal-pipeline-experiment"))]
-        let cpu_end = cpu_start.map(|start| rollover_read_cpu_ns().saturating_sub(start));
+        #[cfg(target_os = "linux")]
+        let cpu_end = cpu_start.map(|start| journal_thread_cpu_ns().saturating_sub(start));
         permit.completed = result.as_ref().ok().copied();
         if let Some(((trace, ready_ns), granted_ns)) = journal_trace.zip(granted_ns) {
             let guest_end_ns = journal_guest_clock_ns();
@@ -485,9 +494,9 @@ impl DeviceQueue {
             let tid = rustix::thread::gettid().as_raw_pid();
             #[cfg(not(target_os = "linux"))]
             let tid = 0;
-            #[cfg(all(target_os = "linux", feature = "journal-pipeline-experiment"))]
+            #[cfg(target_os = "linux")]
             let thread_cpu_ns = cpu_end.unwrap_or(0);
-            #[cfg(not(all(target_os = "linux", feature = "journal-pipeline-experiment")))]
+            #[cfg(not(target_os = "linux"))]
             let thread_cpu_ns = 0;
             eprintln!(
                 "journal_durable_phase pid={} class={} phase={} op={} domain={domain} dev={dev} inode={inode} ready_ns={ready_ns} granted_ns={granted_ns} done_ns={done_ns} guest_start_ns={guest_start_ns} guest_end_ns={guest_end_ns} tid={tid} thread_cpu_ns={thread_cpu_ns} request={request} bytes={bytes} completed_bytes={completed_bytes} commit_stage={commit_stage:?} ok={}",
