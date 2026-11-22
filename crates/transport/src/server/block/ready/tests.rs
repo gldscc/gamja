@@ -99,7 +99,7 @@ async fn writer_offer_accepts_an_admitted_peer_after_the_leader_starts() -> Resu
     });
     let writer = [5; 16];
     let credits = Credits::new(2, 16 << 20, 1 << 20, [true, false, false])?;
-    let mut config = ServerConfig::loopback(0, "cow-ready-writer-fixture-token");
+    let mut config = ServerConfig::loopback(0, "cow-ready-writer-fixture-token-for-loopback");
     config.node_credits = Some(credits.clone());
     let state = ServerState {
         authorization: auth::Authorization::new(&config.token)?,
