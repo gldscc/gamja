@@ -213,6 +213,10 @@ completed before SIGKILL requires separate evidence.
   `--candidate-env GAMJA_CONFIG__NFS__CROSS_INODE_WRITE_GROUPS=true` and the
   same image in both arms. A low group count limits causal attribution even
   when a throughput or p99 sample differs.
+- `host_clock_steps_ns` brackets wall and suspend-clock steps between
+  workload start and finish, including in trace-off cells. A positive lower
+  suspend bound indicates a host suspend-clock advance during the cell.
+  Hosts without both clocks report `null` for that bound.
 - Guest IOPS and write bytes come from the existing Linux guest sampler and
   describe its data disk. Cgroup I/O counters remain in the raw samples.
   Guest disk write bytes per successful logical write byte are a sampled

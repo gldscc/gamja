@@ -13,6 +13,8 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 
+import stalls
+
 ROOT = Path(__file__).resolve().parents[3]
 DRIVER = ROOT / "dev/benchmarks/mixed/run.py"
 OBSERVE = ROOT / "dev/benchmarks/common/observe.py"
@@ -532,8 +534,6 @@ lease_seconds = {LEASE_SECONDS}
             sampled = {}
             trace = getattr(self.args, "stall_trace", False)
             if trace:
-                import stalls
-
                 before_clocks = clock_probes()
                 with (dest / "server.jsonl").open() as samples:
                     data_device = json.loads(samples.readline()).get("guest_data_device")
@@ -598,7 +598,8 @@ lease_seconds = {LEASE_SECONDS}
                     if pause_child.poll() is not None or time.monotonic() >= until:
                         raise RuntimeError(f"host pause readiness failed in {path}")
                     time.sleep(.01)
-            local_start = time.time_ns()
+            host_start = stalls.sample_clocks()
+            local_start = host_start["wall_ns"]
             (dest / "go").touch()
             if pause_child is not None:
                 pause_child.stdin.write(b"go now\n")
@@ -606,7 +607,8 @@ lease_seconds = {LEASE_SECONDS}
             for role, proc in workers.items():
                 if proc.wait(timeout=self.args.seconds + 30):
                     raise RuntimeError(f"workload failed in {dest}/{role}.log")
-            local_finish = time.time_ns()
+            host_finish = stalls.sample_clocks()
+            local_finish = host_finish["wall_ns"]
             captured_tail = trigger is not None and trigger.is_file()
             if pause_child is not None and pause_child.wait(timeout=2):
                 raise RuntimeError("host pause controller failed")
@@ -726,6 +728,10 @@ lease_seconds = {LEASE_SECONDS}
                                     final_end_ns - initial_start_ns)
             outcome = dict(roles=result, server=stats, control=metrics, commit_stage_deltas=stages,
                            device_stage_deltas=devices, nfs_batch_deltas=nfs_batches)
+            outcome["host_clock_steps_ns"] = {
+                "wall": stalls.clock_step(host_start, host_finish, "wall_mono_offset_ns"),
+                "suspend": stalls.clock_step(host_start, host_finish, "suspend_offset_ns"),
+            }
             if collect_nfs_batches and getattr(self.args, "nfs_paired_writes", False):
                 outcome["nfs_batch_counters_before_after"] = {"before": before_nfs, "after": after_nfs}
             if self.embedded_block:
@@ -1242,7 +1248,6 @@ def main():
                              or args.coverage or args.block_reads):
         p.error("--stall-trace requires a standard mixed or standalone cell")
     if args.stall_host_vm:
-        import stalls
         if not args.stall_trace or sys.platform != "darwin":
             p.error("--stall-host-vm requires --stall-trace on Darwin")
         try:
