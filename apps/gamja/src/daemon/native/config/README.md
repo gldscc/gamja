@@ -250,6 +250,9 @@ replay write budget, and a blocking slot for checkpoints. With the default
 The pilot accepts aligned 64 KiB NFS overwrites within a linked regular file,
 and a single aligned 64 KiB write at the file's current end. Ready write groups
 use the existing overwrite path.
+Online NFS preflight checks projection space and the Files mutation gate
+before taking an execution credit, within the existing journal admission
+deadline. Actual approval reacquires the gate and validates the current state.
 Optional `storage.reuse_files_overwrite_payload` enables the proof-only path
 for overwrites that exactly match existing durable blocks.
 Set `GAMJA_CONFIG__STORAGE__REUSE_FILES_OVERWRITE_PAYLOAD=true` to test it.
