@@ -43,6 +43,19 @@ def block_timeline(attempts, *, owners=(), grants=(), leases=(), checkpoints=())
 
 
 class CommitTimelineTests(unittest.TestCase):
+    def test_analyze_accepts_nfs_wire_with_or_without_a_kernel_capture(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / "journal-phases.log").touch()
+            (folder / "requests.log").touch()
+            (folder / "nfs-wire.json").write_text(json.dumps({
+                "attempts": [{"operation": "WRITE", "xid": 20, "rtt_ns": 100}],
+            }))
+            self.assertEqual(analyze(folder)["nfs_writes"]["writes"], 1)
+            (folder / "proof-kernel.log").write_text("")
+            (folder / "proof-kernel.stats.json").write_text("{}")
+            self.assertEqual(analyze(folder)["nfs_writes"]["writes"], 1)
+
     def test_durable_syscalls_join_the_guest_rendering_by_thread(self):
         lines = [
             "nfs-client-7 [002] ...1. 286.658756: sys_pwritev2(fd: 3, vlen: 2)",

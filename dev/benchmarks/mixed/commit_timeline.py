@@ -363,6 +363,7 @@ def analyze(folder):
             block_pids[row["id"]].add(row["pid"])
             owner[row["pid"], row["id"]] = row
     wire_log = folder/"nfs-wire.json"
+    proof = folder/"proof-kernel.log"
     scheduler = syscalls = None
     if wire_log.is_file() and proof.is_file():
         tids = {row["tid"] for row in device_rows if row["class"] == "nfs" and row.get("tid")}
