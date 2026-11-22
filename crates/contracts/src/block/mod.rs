@@ -71,10 +71,7 @@ pub struct BufferedSectorWrite {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadySectorPairing {
     Disabled,
-    AtDispatch {
-        cross_volume: bool,
-    },
-    /// Accept both ordinary and combined writes. Each sector is durable on ACK.
+    AtDispatch { cross_volume: bool },
     AtWriter,
 }
 

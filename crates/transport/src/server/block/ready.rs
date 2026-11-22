@@ -53,10 +53,6 @@ impl Job {
 }
 
 impl ReadyLane {
-    pub(super) fn accepts_plain_write(&self) -> bool {
-        self.pairing == ReadySectorPairing::AtWriter
-    }
-
     pub(in crate::server) fn new(pairing: ReadySectorPairing) -> Self {
         Self {
             offered: Mutex::new(None),
