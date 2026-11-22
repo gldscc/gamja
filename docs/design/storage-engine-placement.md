@@ -32,6 +32,23 @@ Block의 64 KiB 스트라이프, S3의 정렬된 키 범위, NFS의 안정적인
 - Block 인벤토리의 `lane`은 볼륨 안의 고정 스트라이프 순서다. `id.shard`는 owner 엔진에서 사용되는 기존 논리 샤드 번호다. 합류 Pool의 `block_shards`에 같은 번호가 있어야 이전 대상이 되며, 한 볼륨의 두 레인은 서로 다른 노드로 배치한다. CSI의 `controller.rendezvous`를 켜면 새 볼륨에도 같은 가중치와 레인 키를 사용한다. 이 모드에서는 각 CSI 대상의 `node`를 명시해야 하며, 같은 물리 노드의 Pool을 두 레인에 함께 선택할 수 없다.
 - NFS의 현재 이전 단위는 독립 Files dataset 또는 export다. S3 범위와 Block 레인도 각 타입의 이전 계약에 따라 수행한다. 다른 프로토콜이 같은 장치에서 실행되더라도 배치기는 장치 I/O나 durable commit 순서를 공유 락으로 직렬화하지 않는다.
 
+### 같은 노드의 Store 증설과 드레인
+
+노드를 그대로 두고 저장 장치를 추가할 때는 `growth.joining_stores`에
+인벤토리의 영속 Store UUID를 넣는다. 제거하려는 Store는 `drain_stores`로
+지정한다. 노드 선택자와 Store 선택자는 합집합으로 처리하고, 해소된 증설과
+드레인 집합이 겹치면 요청을 거부한다. `backing_device`를 제공하면 Block
+스트라이프는 다른 lane의 노드와 물리 장치 예약을 함께 검사한다. 같은 노드의
+Store 범위 이동은 두 Store에 서로 다른 장치 ID가 선언돼 있어야 한다.
+Block에서는 이동 lane의 현재 위치만 제외하고 형제 lane의 예약을 유지한다. 장치 ID는
+인벤토리 입력이며, 실행기는 Store UUID와 epoch를 대조한다.
+
+Store 범위의 이전은 정확한 원본·목적지 Store UUID와 epoch를 승인에 담는다.
+Block 목적지는 해당 shard를 선언해야 한다. 기존 S3 범위를 Store 단위로 옮기려면
+내구성 있는 목적지 Store 식별 증명이 필요하다. 현재 서명된
+S3 활성화는 논리 owner와 주소를 확인하므로, 실행기는 그 증명이 필요한
+Store 범위 이동에서 게시를 거부한다.
+
 ## 실행과 게시
 
 `gamja native execute-placement <inventory.json> <approval.json>`은 승인된 계획의 항목만 실행한다. `growth`를 쓴 승인 항목에는 기존 설정 파일과 함께 아래 값을 포함한다. 인벤토리 revision, 목록, source와 successor가 모두 일치해야 한다.

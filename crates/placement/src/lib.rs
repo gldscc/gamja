@@ -1,6 +1,7 @@
 //! Shared Pool capacity and placement. Callers publish only after the shard has moved.
 mod publication;
 mod rank;
+mod scope;
 use model::{ChunkId, Error, Result};
 pub use publication::{PublishedOwner, publish_owner, read_publication};
 pub use rank::{MAX_WEIGHT, block_key, score};
@@ -57,6 +58,8 @@ struct Unit {
 struct Target {
     pool: String,
     node: String,
+    /// Stable physical device identity supplied by the placement inventory.
+    backing_device: Option<String>,
     capacity_bytes: u64,
     unavailable_bytes: u64,
     protocols: Vec<StorageKind>,
@@ -74,13 +77,18 @@ struct Request {
     units: Vec<Unit>,
     #[serde(default)]
     drain_nodes: BTreeSet<String>,
+    #[serde(default)]
+    drain_stores: BTreeSet<String>,
     growth: Option<Growth>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Growth {
+    #[serde(default)]
     joining_nodes: BTreeSet<String>,
+    #[serde(default)]
+    joining_stores: BTreeSet<String>,
     max_move_bytes: u64,
 }
 
@@ -103,6 +111,8 @@ pub struct Change {
     pub source: Option<Owner>,
     pub target: Owner,
     target_node: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub store_scoped: bool,
 }
 
 #[derive(Default)]
@@ -161,7 +171,6 @@ impl Request {
             || self.pools.is_empty()
             || self.pools.len() > MAX_POOLS
             || self.units.len() > MAX_UNITS
-            || self.drain_nodes.len() > MAX_POOLS
         {
             return Err(Error::InvalidArgument(
                 "invalid placement inventory bounds or revision",
@@ -174,6 +183,10 @@ impl Request {
         for target in &self.pools {
             pool_ids.insert(target.pool.as_str(), pool_id(&target.pool)?);
             if !valid_id(&target.node)
+                || target
+                    .backing_device
+                    .as_deref()
+                    .is_some_and(|device| !valid_id(device))
                 || target.capacity_bytes == 0
                 || target.unavailable_bytes > target.capacity_bytes
                 || target.protocols.is_empty()
@@ -195,32 +208,35 @@ impl Request {
                 .checked_add(target.capacity_bytes)
                 .ok_or(Error::InvalidArgument("node capacity exceeds 64-bit bytes"))?;
         }
-        if !self
-            .drain_nodes
-            .iter()
-            .all(|node| nodes.contains_key(node.as_str()))
-        {
-            return Err(Error::InvalidArgument(
-                "drain node is absent from the inventory",
-            ));
-        }
-
-        if let Some(growth) = &self.growth
-            && (growth.joining_nodes.is_empty()
-                || growth.max_move_bytes == 0
-                || growth.joining_nodes.iter().any(|node| {
-                    !nodes.contains_key(node.as_str()) || self.drain_nodes.contains(node)
-                }))
-        {
-            return Err(Error::InvalidArgument(
-                "invalid growth nodes or move budget",
-            ));
-        }
+        let pools: BTreeMap<_, _> = self.pools.iter().map(|p| (p.pool.as_str(), p)).collect();
+        let draining_stores = scope::stores(&pools, &nodes, &self.drain_nodes, &self.drain_stores)?;
+        let joining_stores = self
+            .growth
+            .as_ref()
+            .map(|growth| {
+                let stores = scope::stores(
+                    &pools,
+                    &nodes,
+                    &growth.joining_nodes,
+                    &growth.joining_stores,
+                )?;
+                if stores.is_empty()
+                    || growth.max_move_bytes == 0
+                    || !stores.is_disjoint(&draining_stores)
+                {
+                    return Err(Error::InvalidArgument(
+                        "invalid growth membership or move budget",
+                    ));
+                }
+                Ok(stores)
+            })
+            .transpose()?;
+        let growth = self.growth.as_ref().zip(joining_stores.as_ref());
+        let explicit_joining = self.growth.as_ref().map(|growth| &growth.joining_stores);
 
         let mut seen = BTreeSet::new();
         let mut lanes = BTreeSet::new();
-        let mut block_nodes = BTreeMap::<String, BTreeSet<String>>::new();
-        let pools: BTreeMap<_, _> = self.pools.iter().map(|p| (p.pool.as_str(), p)).collect();
+        let mut stripes = BTreeMap::<String, scope::StripeReservations<'_>>::new();
         for unit in &self.units {
             if !valid_id(&unit.id.resource) || unit.bytes == 0 || !seen.insert(&unit.id) {
                 return Err(Error::InvalidArgument(
@@ -252,10 +268,10 @@ impl Request {
                         "current owner is absent or incompatible",
                     ))?;
                 if unit.id.kind == StorageKind::BlockStripe {
-                    block_nodes
+                    stripes
                         .entry(unit.id.resource.clone())
                         .or_default()
-                        .insert(target.node.clone());
+                        .reserve(target);
                 }
                 if current.epoch == 0 {
                     return Err(Error::InvalidArgument("owner epoch must be nonzero"));
@@ -287,12 +303,17 @@ impl Request {
                 .current
                 .as_ref()
                 .map(|owner| pools[owner.pool.as_str()]);
-            let draining = current.is_some_and(|pool| self.drain_nodes.contains(&pool.node));
+            let draining = current.is_some_and(|pool| draining_stores.contains(pool.pool.as_str()));
+            let store_drain = current.is_some_and(|pool| self.drain_stores.contains(&pool.pool));
             let growing = current.is_some() && !draining;
-            let growth = self.growth.as_ref();
+            let store_scoped = |target: &Target| {
+                current.is_some()
+                    && (store_drain
+                        || explicit_joining.is_some_and(|joining| joining.contains(&target.pool)))
+            };
             if growing
-                && growth.is_none_or(|limits| {
-                    current.is_some_and(|pool| limits.joining_nodes.contains(&pool.node))
+                && growth.is_none_or(|(limits, joining)| {
+                    current.is_some_and(|pool| joining.contains(pool.pool.as_str()))
                         || unit.bytes > limits.max_move_bytes - growth_bytes
                 })
             {
@@ -302,22 +323,26 @@ impl Request {
                 .pools
                 .iter()
                 .filter(|pool| {
-                    !self.drain_nodes.contains(&pool.node)
+                    let scoped = store_scoped(pool);
+                    !draining_stores.contains(pool.pool.as_str())
+                        && current.is_none_or(|source| {
+                            source.pool != pool.pool
+                                && (!scoped || scope::allows_store_move(source, pool))
+                        })
                         && pool.protocols.contains(&unit.id.kind)
                         && (unit.id.kind != StorageKind::BlockStripe
-                            || !growing
-                            || pool.block_shards.contains(&unit.id.shard))
-                        && (unit.id.kind != StorageKind::BlockStripe
-                            || !block_nodes
-                                .get(&unit.id.resource)
-                                .is_some_and(|nodes| nodes.contains(&pool.node)))
+                            || ((!growing && !scoped)
+                                || pool.block_shards.contains(&unit.id.shard))
+                                && stripes
+                                    .get(&unit.id.resource)
+                                    .is_none_or(|reserved| reserved.allows(pool, current, scoped)))
                 })
                 .filter_map(|pool| {
                     let reserved = usage[pool.pool.as_str()].checked_add(unit.bytes)?;
                     (reserved <= pool.capacity_bytes).then_some((pool, reserved))
                 });
 
-            let choice = if growth.is_some() {
+            let choice = if let Some((_, joining)) = growth {
                 let key = unit.id.rank_key(unit.lane);
                 let rank = |pool: &Target| {
                     (
@@ -332,9 +357,7 @@ impl Request {
                         .chain(std::iter::once(source))
                         .max_by_key(|(pool, _)| rank(pool))
                         .expect("source always participates in growth ranking");
-                    if winner.0.pool == current.pool
-                        || !growth.unwrap().joining_nodes.contains(&winner.0.node)
-                    {
+                    if winner.0.pool == current.pool || !joining.contains(winner.0.pool.as_str()) {
                         continue;
                     }
                     Some(winner)
@@ -384,10 +407,10 @@ impl Request {
                 .expect("validated node")
                 .reserved += unit.bytes;
             if unit.id.kind == StorageKind::BlockStripe {
-                block_nodes
+                stripes
                     .entry(unit.id.resource.clone())
                     .or_default()
-                    .insert(target.node.clone());
+                    .reserve(target);
             }
             changes.push(Change {
                 id: unit.id,
@@ -398,6 +421,7 @@ impl Request {
                     epoch,
                 },
                 target_node: target.node.clone(),
+                store_scoped: store_scoped(target),
             });
         }
         Ok(Plan {
@@ -447,6 +471,134 @@ pub fn plan_json(path: &Path) -> Result<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn fixture_store(
+        id: u8,
+        node: &str,
+        device: &str,
+        unavailable_bytes: u64,
+    ) -> serde_json::Value {
+        json!({
+            "pool":format!("{id:032x}"),
+            "node":node,
+            "backing_device":device,
+            "capacity_bytes":1048576,
+            "unavailable_bytes":unavailable_bytes,
+            "protocols":["s3","nfs","block"],
+            "block_shards":[7,8]
+        })
+    }
+
+    #[test]
+    fn same_node_store_growth_uses_the_resolved_union() -> Result<()> {
+        let source = format!("{:032x}", 1);
+        let added = format!("{:032x}", 2);
+        let completed = format!("{:032x}", 3);
+        let resource = (0..96)
+            .map(|i| UnitId {
+                kind: StorageKind::ObjectRange,
+                resource: format!("bucket-{i}"),
+                shard: 0,
+            })
+            .find(|unit| {
+                let key = unit.rank_key(None);
+                [source.as_str(), completed.as_str()]
+                    .into_iter()
+                    .all(|owner| {
+                        score(key, pool_id(owner).unwrap(), 1)
+                            < score(key, pool_id(&added).unwrap(), 1)
+                    })
+            })
+            .unwrap();
+        let mut inventory = json!({
+            "revision":1,
+            "pools":[fixture_store(1,"node-a","ssd-a1",0),fixture_store(2,"node-a","ssd-a2",0),
+                     fixture_store(3,"node-b","ssd-b",0)],
+            "units":[{"id":resource,"bytes":4096,"current":{"pool":source,"epoch":1}}],
+            "growth":{"joining_nodes":["node-b"],"joining_stores":[added,completed],"max_move_bytes":4096}
+        });
+        let plan =
+            |inventory: &serde_json::Value| plan_bytes(&serde_json::to_vec(inventory).unwrap());
+        let changes = plan(&inventory)?.changes;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].target.pool, added);
+        assert_eq!(changes[0].target.epoch, 2);
+        assert!(changes[0].store_scoped);
+
+        inventory["drain_nodes"] = json!(["node-a"]);
+        assert!(matches!(plan(&inventory), Err(Error::InvalidArgument(_))));
+        inventory["drain_nodes"] = json!([]);
+        inventory["growth"]["joining_stores"] = json!([format!("{:032x}", 9)]);
+        assert!(matches!(plan(&inventory), Err(Error::InvalidArgument(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn draining_one_store_preserves_sibling_stripe_reservations() -> Result<()> {
+        let source = format!("{:032x}", 1);
+        let sibling = format!("{:032x}", 2);
+        let destination = format!("{:032x}", 3);
+        let volume = format!("{:032x}", 15);
+        let mut incompatible = fixture_store(5, "node-d", "ssd-d", 0);
+        incompatible["block_shards"] = json!([8]);
+        let mut inventory = json!({
+            "revision":2,
+            "pools":[fixture_store(1,"node-a","ssd-a1",0),fixture_store(2,"node-b","ssd-b",0),
+                     fixture_store(3,"node-a","ssd-a2",524288),fixture_store(4,"node-c","ssd-b",0),
+                     incompatible],
+            "units":[
+                {"id":{"protocol":"block","resource":volume,"shard":7},"lane":0,
+                 "bytes":4096,"current":{"pool":source,"epoch":5}},
+                {"id":{"protocol":"block","resource":volume,"shard":8},"lane":1,
+                 "bytes":4096,"current":{"pool":sibling,"epoch":6}}
+            ],
+            "drain_stores":[source]
+        });
+        let plan =
+            |inventory: &serde_json::Value| plan_bytes(&serde_json::to_vec(inventory).unwrap());
+        let changes = plan(&inventory)?.changes;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].id.shard, 7);
+        assert_eq!(changes[0].target.pool, destination);
+        assert_eq!(changes[0].target.epoch, 6);
+        assert!(changes[0].store_scoped);
+
+        inventory["pools"][2]["backing_device"] = json!(null);
+        assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
+        inventory["pools"][2]["backing_device"] = json!("ssd-a1");
+        assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
+        inventory["pools"][2]["backing_device"] = json!("ssd-a2");
+
+        // Even an inventory with both original owners on one node must retain
+        // the sibling's reservation when it excludes the moving lane's source.
+        inventory["pools"][1]["node"] = json!("node-a");
+        assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn same_node_files_drain_requires_two_distinct_declared_devices() -> Result<()> {
+        let source = format!("{:032x}", 1);
+        let target = format!("{:032x}", 2);
+        let mut inventory = json!({
+            "revision":3,
+            "pools":[fixture_store(1,"node-a","ssd-a1",0),fixture_store(2,"node-a","ssd-a2",0)],
+            "units":[{"id":{"protocol":"nfs","resource":"7","shard":0},
+                      "bytes":4096,"current":{"pool":source,"epoch":4}}],
+            "drain_stores":[source]
+        });
+        let plan =
+            |inventory: &serde_json::Value| plan_bytes(&serde_json::to_vec(inventory).unwrap());
+        assert_eq!(plan(&inventory)?.changes[0].target.pool, target);
+
+        inventory["pools"][1]["backing_device"] = json!("ssd-a1");
+        assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
+        inventory["pools"][1]["backing_device"] = json!(null);
+        assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
+        inventory["pools"][0]["backing_device"] = json!(null);
+        assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
+        Ok(())
+    }
 
     #[test]
     fn joining_pool_only_takes_higher_ranked_shards_within_budget() -> Result<()> {

@@ -137,15 +137,7 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
         }
     };
     let shard = ShardId(4);
-    let volume = VolumeId(
-        (1u128..=4096)
-            .map(u128::to_be_bytes)
-            .find(|volume| {
-                let key = placement::block_key(*volume, 0);
-                placement::score(key, target_id, 1) > placement::score(key, source_id, 1)
-            })
-            .expect("fixture needs a stripe won by the joining Pool"),
-    );
+    let volume = VolumeId([21; 16]);
     let volume_key = format!("{:032x}", u128::from_be_bytes(volume.0));
     let owner_epoch = OwnerEpoch(1);
     let attachment = Attachment {
@@ -184,28 +176,29 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
         fs::write(&inventory, serde_json::json!({
             "revision":1,
             "pools":[
-                {"pool":from,"node":"old","capacity_bytes":capacity,"unavailable_bytes":0,"protocols":["block"]},
-                {"pool":to,"node":"new","capacity_bytes":capacity,"unavailable_bytes":0,"protocols":["block"],"block_shards":[4]}
+                {"pool":from,"node":"storage","backing_device":"ssd-source","capacity_bytes":capacity,"unavailable_bytes":0,"protocols":["block"],"block_shards":[4]},
+                {"pool":to,"node":"storage","backing_device":"ssd-target","capacity_bytes":capacity,"unavailable_bytes":0,"protocols":["block"],"block_shards":[4]}
             ],
             "units":[{"id":id, "lane":0, "bytes":capacity, "current":{"pool":from,"epoch":1}}],
-            "growth":{"joining_nodes":["new"],"max_move_bytes":capacity}
+            "drain_stores":[from]
         }).to_string())?;
-        fs::write(
-            &approval,
-            serde_json::json!({
-                "revision":1,
-                "moves":[{
-                    "id":id,
-                    "source":{"pool":from,"epoch":1},
-                    "destination":{"pool":to,"epoch":2},
-                    "source_config":"source.toml",
-                    "target_config":"target.toml"
-                }]
-            })
-            .to_string(),
-        )?;
+        let mut approved = serde_json::json!({
+            "revision":1,
+            "moves":[{
+                "id":id,
+                "source_config":"source.toml",
+                "target_config":"target.toml"
+            }]
+        });
+        fs::write(&approval, approved.to_string())?;
+        let result = command(&["execute-placement", string(&inventory), string(&approval)]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("exact source and successor"));
+        approved["moves"][0]["source"] = serde_json::json!({"pool":from,"epoch":1});
+        approved["moves"][0]["destination"] = serde_json::json!({"pool":to,"epoch":2});
+        fs::write(&approval, approved.to_string())?;
         let outcome: serde_json::Value = serde_json::from_slice(
-            &success(&["execute-cold-moves", string(&inventory), string(&approval)]).stdout,
+            &success(&["execute-placement", string(&inventory), string(&approval)]).stdout,
         )
         .unwrap();
         assert_eq!(outcome["block_successor_epoch"], 2);
@@ -214,6 +207,11 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
         assert_eq!(success(&args).stdout, b"2\n");
     }
     assert_eq!(success(&args).stdout, b"2\n");
+    let retired = pool::Pool::open(&[source], limits.clone())?;
+    let retired_owner = NativeBlockShard::open(retired.raw_store(), shard, mode(&source_journal))?;
+    assert!(retired_owner.flush(access).is_err());
+    assert!(retired_owner.write(access, 0, &data).is_err());
+    drop((retired_owner, retired));
     let target_pool = pool::Pool::open(&[target], limits)?;
     let owner = NativeBlockShard::open(target_pool.raw_store(), shard, mode(&target_journal))?;
     let owner_epoch = OwnerEpoch(2);
@@ -353,5 +351,60 @@ fn explicit_images_offline_objects_and_drained_expansion() {
         !command(&["serve", string(&config), &"g".repeat(128)])
             .status
             .success()
+    );
+}
+
+#[test]
+fn store_growth_combined_with_node_drain_requires_s3_destination_proof() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let inventory = dir.path().join("inventory.json");
+    let approval = dir.path().join("approval.json");
+    let from = format!("{:032x}", 1);
+    let to = format!("{:032x}", 2);
+    let id = json!({"protocol":"s3","resource":"7","shard":0});
+    fs::write(
+        &inventory,
+        json!({
+            "revision":5,
+            "pools":[
+                {"pool":from,"node":"retiring","capacity_bytes":100,"unavailable_bytes":0,"protocols":["s3"]},
+                {"pool":to,"node":"active","capacity_bytes":100,"unavailable_bytes":0,"protocols":["s3"]}
+            ],
+            "units":[{"id":id,"bytes":50,"current":{"pool":from,"epoch":1}}],
+            "drain_nodes":["retiring"],
+            "growth":{"joining_stores":[to],"max_move_bytes":1}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let planned: serde_json::Value =
+        serde_json::from_slice(&success(&["plan-placement", string(&inventory)]).stdout).unwrap();
+    assert_eq!(
+        planned["changes"][0]["target"],
+        json!({"pool":to,"epoch":2})
+    );
+    assert_eq!(planned["changes"][0]["store_scoped"], true);
+
+    fs::write(
+        &approval,
+        json!({
+            "revision":5,
+            "moves":[{
+                "id":id,
+                "target_config":"target.toml",
+                "source":{"pool":from,"epoch":1},
+                "destination":{"pool":to,"epoch":2}
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let result = command(&["execute-placement", string(&inventory), string(&approval)]);
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("verified destination Store identity")
     );
 }

@@ -1251,15 +1251,15 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     fs::write(&inventory, serde_json::json!({
         "revision": 3,
         "pools": [
-            {"pool":from, "node":"source", "capacity_bytes":1024, "unavailable_bytes":0, "protocols":["nfs"]},
-            {"pool":to, "node":"target", "capacity_bytes":1024, "unavailable_bytes":0, "protocols":["nfs"]}
+            {"pool":from, "node":"storage", "backing_device":"ssd-source", "capacity_bytes":1024, "unavailable_bytes":0, "protocols":["nfs"]},
+            {"pool":to, "node":"storage", "backing_device":"ssd-target", "capacity_bytes":1024, "unavailable_bytes":0, "protocols":["nfs"]}
         ],
         "units":[{"id": id, "bytes": 100, "current": {"pool":from, "epoch":1}}],
-        "drain_nodes":["source"],
+        "drain_stores":[from],
     }).to_string()).unwrap();
     let execute = || {
         std::process::Command::new(env!("CARGO_BIN_EXE_gamja"))
-            .args(["native", "execute-cold-moves"])
+            .args(["native", "execute-placement"])
             .arg(&inventory)
             .arg(&approval)
             .output()

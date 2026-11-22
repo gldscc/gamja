@@ -126,11 +126,19 @@ pub(super) fn execute(inventory: &Path, approval: &Path, allow_enroll: bool) -> 
         let binding = bindings.remove(&change.id).ok_or(Error::InvalidArgument(
             "move is missing exact configuration approval",
         ))?;
-        if (plan.growth || binding.destination.is_some() || binding.source.is_some())
+        if (plan.growth
+            || change.store_scoped
+            || binding.destination.is_some()
+            || binding.source.is_some())
             && (binding.source != source || binding.destination.as_ref() != Some(&change.target))
         {
             return Err(Error::Conflict(
                 "move approval does not match the exact source and successor binding".into(),
+            ));
+        }
+        if change.store_scoped && change.id.kind == StorageKind::ObjectRange && source.is_some() {
+            return Err(Error::InvalidArgument(
+                "Store-scoped S3 relocation requires verified destination Store identity",
             ));
         }
         let source_cfg = binding.source_config.map(|path| root.join(path));
