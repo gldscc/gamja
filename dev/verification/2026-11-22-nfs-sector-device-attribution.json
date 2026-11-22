@@ -16,5 +16,167 @@
     "Timer samples showed no host or guest scheduling gap above 29 ms in either diagnostic. The cross-domain wall offset measurements do not bracket this run tightly enough to identify the direction of the unaccounted interval. A client guest wire trace and the owner duration alone cannot distinguish TCP delivery and receive-loop waiting.",
     "Keep COW as the deployment default. This run does not justify a scheduling or durability change."
   ],
-  "cleanup": "Unmounted NFS, terminated the fixture issuer and owners, removed the isolated VM and the scratch images, packet traces and credentials."
+  "cleanup": "Unmounted NFS, terminated the fixture issuer and owners, removed the isolated VM and the scratch images, packet traces and credentials.",
+  "untraced": {
+    "planned_operations_per_arm": {
+      "block_write_flush": 720,
+      "nfs_read": 480,
+      "nfs_write_flush": 288,
+      "s3_put": 96
+    },
+    "rows": [
+      {
+        "mode": "cow",
+        "block": [
+          711,
+          27.0
+        ],
+        "nfs_read": [
+          480,
+          23.64
+        ],
+        "nfs_write": [
+          288,
+          35.96
+        ],
+        "s3_put": [
+          96,
+          60.58
+        ],
+        "total_nfs_writer_wait_ms": 1664.25,
+        "engine_write_amplification": 1.372,
+        "peak_server_rss_kib": 43776
+      },
+      {
+        "mode": "sector",
+        "block": [
+          720,
+          16.43
+        ],
+        "nfs_read": [
+          480,
+          26.83
+        ],
+        "nfs_write": [
+          288,
+          39.29
+        ],
+        "s3_put": [
+          96,
+          64.11
+        ],
+        "total_nfs_writer_wait_ms": 217.66,
+        "engine_write_amplification": 1.247,
+        "peak_server_rss_kib": 44240
+      },
+      {
+        "mode": "sector",
+        "block": [
+          720,
+          16.38
+        ],
+        "nfs_read": [
+          480,
+          30.09
+        ],
+        "nfs_write": [
+          288,
+          37.52
+        ],
+        "s3_put": [
+          96,
+          62.61
+        ],
+        "total_nfs_writer_wait_ms": 267.84,
+        "engine_write_amplification": 1.246,
+        "peak_server_rss_kib": 44192
+      },
+      {
+        "mode": "cow",
+        "block": [
+          719,
+          22.27
+        ],
+        "nfs_read": [
+          480,
+          23.47
+        ],
+        "nfs_write": [
+          288,
+          28.8
+        ],
+        "s3_put": [
+          96,
+          57.05
+        ],
+        "total_nfs_writer_wait_ms": 1404.45,
+        "engine_write_amplification": 1.373,
+        "peak_server_rss_kib": 43808
+      }
+    ],
+    "each_operation_value": [
+      "successful_requests",
+      "p99_ms"
+    ]
+  },
+  "traced": [
+    {
+      "mode": "cow",
+      "write_xids_seen": 287,
+      "write_xids_joined": 200,
+      "ambiguous_xids": 0,
+      "host_max_sampler_gap_ms": 23.031,
+      "guest_max_sampler_gap_ms": 28.244,
+      "nfs_write_p99_ms": 37.38,
+      "selected": [
+        {
+          "xid": 2213013725,
+          "wire_rtt_ms": 39.47,
+          "owner_us": 39193,
+          "writer_wait_ns": 17128500,
+          "block_writer_overlap_ns": 17119000,
+          "device_queue_us": 5,
+          "device_us": 8435
+        }
+      ]
+    },
+    {
+      "mode": "sector",
+      "write_xids_seen": 287,
+      "write_xids_joined": 199,
+      "ambiguous_xids": 0,
+      "host_max_sampler_gap_ms": 20.998,
+      "guest_max_sampler_gap_ms": 25.715,
+      "nfs_write_p99_ms": 91.44,
+      "selected": [
+        {
+          "xid": 1262249942,
+          "wire_rtt_ms": 97.41,
+          "owner_us": 44464,
+          "writer_wait_ns": 2583,
+          "device_queue_us": 21,
+          "device_us": 10590
+        },
+        {
+          "xid": 1279027158,
+          "wire_rtt_ms": 95.75,
+          "owner_us": 48109,
+          "writer_wait_ns": 1083,
+          "device_queue_us": 5,
+          "device_us": 10337
+        },
+        {
+          "xid": 54290390,
+          "wire_rtt_ms": 90.14,
+          "owner_us": 56499,
+          "writer_wait_ns": 16344542,
+          "control_writer_overlap_ns": 16333500,
+          "block_device_overlap_ns": 3458084,
+          "device_queue_us": 3473,
+          "device_us": 9861
+        }
+      ]
+    }
+  ],
+  "retention": "The report retains summary measurements and selected matched requests. Full per-request, rejection and retransmission logs are unavailable after scratch cleanup."
 }
