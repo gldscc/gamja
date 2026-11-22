@@ -321,6 +321,17 @@ fn explicit_images_offline_objects_and_drained_expansion() {
     );
     let settings = "devices=[\"pool.img\"]\ncontrol_socket=\"run/native.sock\"\n[auth]\nbind=\"127.0.0.1:0\"\npublic_origin=\"http://127.0.0.1\"\nallow_insecure_loopback=true\n";
     fs::write(&config, settings).unwrap();
+    let info = success(&["info", string(&config)]);
+    let info = std::str::from_utf8(&info.stdout).unwrap();
+    let backing = info
+        .lines()
+        .find_map(|line| line.strip_prefix("kernel_backing_devices="))
+        .unwrap();
+    let devices: Option<Vec<String>> = serde_json::from_str(backing).unwrap();
+    if let Some(devices) = devices {
+        assert_eq!(devices.len(), 1);
+        assert!(devices[0].starts_with("wwid-"));
+    }
     success(&["put", string(&config), "1", "original", string(&body)]);
     assert_eq!(
         success(&["get", string(&config), "1", "original", "7", "3"]).stdout,

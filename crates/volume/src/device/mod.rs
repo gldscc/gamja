@@ -4,6 +4,7 @@ mod allocation;
 mod scratch;
 pub(crate) use scratch::scratch_read;
 mod append;
+mod backing;
 mod commit;
 pub(crate) mod frame_io;
 mod gc;

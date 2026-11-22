@@ -612,25 +612,9 @@ fn backing_id(file: &File) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 fn domain(dev: Option<u64>) -> IoDomain {
-    fn linux_backing(dev: u64) -> Option<IoDomain> {
-        let major = rustix::fs::major(dev);
-        let minor = rustix::fs::minor(dev);
-        let mut path = std::fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")).ok()?;
-        if path.join("partition").is_file() {
-            path.pop();
-        }
-        // Loop, DM/MD and filesystems without a block identity may share other backing.
-        if path.starts_with("/sys/devices/virtual") {
-            return None;
-        }
-        let dev = std::fs::read_to_string(path.join("dev")).ok()?;
-        let (major, minor) = dev.trim().split_once(':')?;
-        Some(IoDomain::LinuxBlock {
-            major: major.parse().ok()?,
-            minor: minor.parse().ok()?,
-        })
-    }
-    dev.and_then(linux_backing).unwrap_or(IoDomain::Unknown)
+    super::backing::linux_device(dev)
+        .map(|device| device.domain)
+        .unwrap_or(IoDomain::Unknown)
 }
 
 /// Persistent handle with optional shared queue admission. Activation is visible to cached clones.
@@ -694,6 +678,17 @@ impl IoFile {
             #[cfg(target_os = "linux")]
             backing_id,
         })
+    }
+
+    pub(super) fn stable_backing_id(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            let device = super::backing::linux_device(self.backing_id)?;
+            if device.domain == self.queue.domain {
+                return device.stable_id();
+            }
+        }
+        None
     }
 
     pub fn enable_queue(&self, limits: IoLimits) -> Result<()> {

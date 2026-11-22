@@ -99,7 +99,11 @@ pub fn run(args: &[OsString]) -> Result<()> {
             println!("{:?}", pool.stats()?);
         }
         [command, configuration] if command == "info" => {
-            println!("{:?}", open_maintenance(configuration)?.stats()?)
+            let pool = open_maintenance(configuration)?;
+            println!("{:?}", pool.stats()?);
+            let backing = serde_json::to_string(&pool.raw_store().stable_backing_ids()?)
+                .map_err(|error| Error::Backend(Box::new(error)))?;
+            println!("kernel_backing_devices={backing}");
         }
         [command, configuration] if command == "gc-physical" => {
             let pool = open_physical(configuration)?;
