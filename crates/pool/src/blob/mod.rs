@@ -1,6 +1,7 @@
 //! Native compressed chunks and short-handle manifests in the Volume's authoritative COW root.
 mod atomic;
 mod batch;
+pub(crate) use batch::ProjectionProofs;
 mod clone;
 mod compressibility;
 mod encoded;
