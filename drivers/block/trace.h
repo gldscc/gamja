@@ -57,9 +57,9 @@ TRACE_EVENT(gamja_block_request,
 TRACE_EVENT(gamja_block_owner_rpc,
 	TP_PROTO(u64 cookie, u32 span, const struct gm_block_route *route,
 		 enum gm_block_op op, u64 offset, u32 length, u64 owner_request,
-		 u64 started_ns, u64 elapsed_ns, int error),
+		 u64 started_ns, u64 elapsed_ns, u64 channel_wait_ns, int error),
 
-	TP_ARGS(cookie, span, route, op, offset, length, owner_request, started_ns, elapsed_ns, error),
+	TP_ARGS(cookie, span, route, op, offset, length, owner_request, started_ns, elapsed_ns, channel_wait_ns, error),
 
 	TP_STRUCT__entry(
 		__field(u64, cookie)
@@ -73,6 +73,7 @@ TRACE_EVENT(gamja_block_owner_rpc,
 		__field(u64, owner_request)
 		__field(u64, started_ns)
 		__field(u64, elapsed_ns)
+		__field(u64, channel_wait_ns)
 		__field(int, error)
 	),
 
@@ -88,14 +89,15 @@ TRACE_EVENT(gamja_block_owner_rpc,
 		__entry->owner_request = owner_request;
 		__entry->started_ns = started_ns;
 		__entry->elapsed_ns = elapsed_ns;
+		__entry->channel_wait_ns = channel_wait_ns;
 		__entry->error = error;
 	),
 
-	TP_printk("cookie=%llu span=%u pool=%16phN shard=%u epoch=%llu op=%u offset=%llu bytes=%u owner_request=%llu started_ns=%llu elapsed_ns=%llu error=%d",
+	TP_printk("cookie=%llu span=%u pool=%16phN shard=%u epoch=%llu op=%u offset=%llu bytes=%u owner_request=%llu started_ns=%llu elapsed_ns=%llu channel_wait_ns=%llu error=%d",
 		  __entry->cookie, __entry->span, __entry->pool, __entry->shard,
 		  __entry->epoch, __entry->op, __entry->offset, __entry->length,
 		  __entry->owner_request, __entry->started_ns,
-		  __entry->elapsed_ns, __entry->error)
+		  __entry->elapsed_ns, __entry->channel_wait_ns, __entry->error)
 );
 
 #endif

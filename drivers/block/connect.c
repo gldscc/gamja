@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 static size_t load(const char *path, void *target, size_t limit)
@@ -82,6 +83,91 @@ fail:
 	return -1;
 }
 
+/* Hash the credentials that OpenSSL actually loaded, including the chain and trust store. */
+static bool realm_digest(SSL_CTX *tls, const char *token, size_t token_bytes,
+			 unsigned char realm[32])
+{
+	STACK_OF(X509_OBJECT) *trust = X509_STORE_get0_objects(SSL_CTX_get_cert_store(tls));
+	STACK_OF(X509) *chain = NULL;
+	EVP_MD_CTX *digest = EVP_MD_CTX_new();
+	const EVP_MD *sha = EVP_sha256();
+	unsigned char fingerprint[32];
+	unsigned int bytes;
+	bool ok = false;
+	int index, count;
+
+	if (!digest)
+		return false;
+	if (!EVP_DigestInit_ex(digest, sha, NULL) ||
+	    !EVP_DigestUpdate(digest, &token_bytes, sizeof(token_bytes)) ||
+	    !EVP_DigestUpdate(digest, token, token_bytes) ||
+	    !X509_digest(SSL_CTX_get0_certificate(tls), sha, fingerprint, &bytes) ||
+	    !EVP_DigestUpdate(digest, fingerprint, sizeof(fingerprint)))
+		goto done;
+	SSL_CTX_get0_chain_certs(tls, &chain);
+	count = chain ? sk_X509_num(chain) : 0;
+	if (!EVP_DigestUpdate(digest, &count, sizeof(count)))
+		goto done;
+	for (index = 0; index < count; index++) {
+		if (!X509_digest(sk_X509_value(chain, index), sha, fingerprint, &bytes) ||
+		    !EVP_DigestUpdate(digest, fingerprint, sizeof(fingerprint)))
+			goto done;
+	}
+	count = sk_X509_OBJECT_num(trust);
+	if (count <= 0 || !EVP_DigestUpdate(digest, &count, sizeof(count)))
+		goto done;
+	for (index = 0; index < count; index++) {
+		X509_OBJECT *entry = sk_X509_OBJECT_value(trust, index);
+
+		if (X509_OBJECT_get_type(entry) != X509_LU_X509 ||
+		    !X509_digest(X509_OBJECT_get0_X509(entry), sha, fingerprint, &bytes) ||
+		    !EVP_DigestUpdate(digest, fingerprint, sizeof(fingerprint)))
+			goto done;
+	}
+	ok = EVP_DigestFinal_ex(digest, realm, &bytes) && bytes == 32;
+done:
+	EVP_MD_CTX_free(digest);
+	OPENSSL_cleanse(fingerprint, sizeof(fingerprint));
+	return ok;
+}
+
+static int connect_peer(int control, SSL_CTX *tls, struct gamja_block_peer *peer,
+			const struct gm_block_route *route)
+{
+	int fd, socket_fd;
+
+	do {
+		fd = ioctl(control, GAMJA_BLOCK_PEER_GET, peer);
+		if (fd < 0 && errno == EAGAIN) {
+			const struct timespec delay = { .tv_nsec = 2000000 };
+
+			nanosleep(&delay, NULL);
+		} else {
+			break;
+		}
+	} while (true);
+	if (fd < 0) {
+		if (errno == ENOTTY)
+			return -3;
+		perror("get Gamja owner channel");
+		return -1;
+	}
+	if (!peer->initialize)
+		return fd;
+	socket_fd = connect_lane(tls, route);
+	if (socket_fd >= 0) {
+		int result = ioctl(fd, GAMJA_BLOCK_PEER_INSTALL, &socket_fd);
+
+		close(socket_fd);
+		if (!result)
+			return fd;
+		perror("install Gamja owner channel");
+		socket_fd = -1;
+	}
+	close(fd);
+	return socket_fd;
+}
+
 static int existing(int control, unsigned long command, const gm_u8 *map, size_t len,
 		    unsigned int lane)
 {
@@ -97,18 +183,20 @@ int main(int argc, char **argv)
 {
 	const char *action = argc > 1 ? argv[1] : "";
 	struct gamja_block_attach attach = {};
+	struct gamja_block_peer peer = {};
 	struct gamja_block_rebind update = {};
 	gm_u8 previous[GM_BLOCK_MAP_IMAGE_MAX];
 	gm_u8 image[GM_BLOCK_MAP_IMAGE_MAX];
 	char token[1026];
 	struct gm_block_map map;
 	int fds[GM_BLOCK_MAP_MAX_ROUTES];
-	int result = 1, control, index;
+	int result = 1, control, index, attached = -1;
 	unsigned int count = 0;
 	SSL_CTX *tls = NULL;
 
 	bool rebind_lane = !strcmp(action, "rebind-lane");
 	bool opens = !strcmp(action, "open");
+	bool recovers = !strcmp(action, "recover");
 	bool rebind = rebind_lane || !strcmp(action, "rebind");
 	bool scoped = rebind_lane;
 	unsigned int lane = 0;
@@ -128,9 +216,9 @@ int main(int argc, char **argv)
 		command = GAMJA_BLOCK_RESUME_LANE;
 
 	scoped |= command == GAMJA_BLOCK_HOLD_LANE || command == GAMJA_BLOCK_RESUME_LANE;
-	expected = (rebind ? 8 : opens ? 7 : 3) + scoped;
-	if (argc != expected || (!rebind && !opens && !command && strcmp(action, "find"))) {
-		fprintf(stderr, "usage: %s open MAP TOKEN CA CERT KEY | rebind OLD MAP TOKEN CA CERT KEY | rebind-lane OLD MAP TOKEN CA CERT KEY LANE | find/hold/resume/detach-grant MAP | hold-lane/resume-lane MAP LANE\n", argv[0]);
+	expected = (rebind ? 8 : (opens || recovers) ? 7 : 3) + scoped;
+	if (argc != expected || (!rebind && !opens && !recovers && !command && strcmp(action, "find"))) {
+		fprintf(stderr, "usage: %s open/recover MAP TOKEN CA CERT KEY | rebind OLD MAP TOKEN CA CERT KEY | rebind-lane OLD MAP TOKEN CA CERT KEY LANE | find/hold/resume/detach-grant MAP | hold-lane/resume-lane MAP LANE\n", argv[0]);
 		return 1;
 	}
 	if (scoped) {
@@ -172,13 +260,15 @@ int main(int argc, char **argv)
 
 	if (!rebind) {
 		index = existing(control, GAMJA_BLOCK_FIND, image, attach.map_bytes, 0);
-		if (index >= 0)
-			goto found;
-		if (errno != ENOENT) {
+		if (index >= 0) {
+			if (!opens && !recovers)
+				goto found;
+			attached = index;
+		} else if (errno != ENOENT) {
 			perror("find Gamja grant");
 			goto done;
 		}
-		if (!strcmp(action, "find")) {
+		if (index < 0 && (recovers || !strcmp(action, "find"))) {
 			result = 3;
 			goto done;
 		}
@@ -200,12 +290,25 @@ int main(int argc, char **argv)
 	    !SSL_CTX_set_max_proto_version(tls, TLS1_2_VERSION) ||
 	    !SSL_CTX_load_verify_locations(tls, argv[map_arg + 2], NULL) ||
 	    !SSL_CTX_use_certificate_chain_file(tls, argv[map_arg + 3]) ||
-	    !SSL_CTX_use_PrivateKey_file(tls, argv[map_arg + 4], SSL_FILETYPE_PEM)) {
+	    !SSL_CTX_use_PrivateKey_file(tls, argv[map_arg + 4], SSL_FILETYPE_PEM) ||
+	    !SSL_CTX_check_private_key(tls) ||
+	    !realm_digest(tls, token, attach.token_bytes, peer.realm)) {
 		ERR_print_errors_fp(stderr);
 		goto done;
 	}
+	peer.route.map = (uintptr_t)image;
+	peer.route.map_bytes = attach.map_bytes;
 	while (count < (rebind_lane ? 1 : map.nr_routes)) {
-		fds[count] = connect_lane(tls, &map.route[rebind_lane ? lane : count]);
+		peer.route.lane = rebind_lane ? lane : count;
+		peer.initialize = 0;
+		fds[count] = connect_peer(control, tls, &peer, &map.route[peer.route.lane]);
+		if (fds[count] == -3) {
+			if (attached >= 0) {
+				index = attached;
+				goto found;
+			}
+			fds[count] = connect_lane(tls, &map.route[peer.route.lane]);
+		}
 		if (fds[count] < 0) {
 			if (fds[count] == -2)
 				result = 4;
@@ -217,6 +320,14 @@ int main(int argc, char **argv)
 	attach.sockets = (uintptr_t)fds;
 	attach.token = (uintptr_t)token;
 	attach.nr_sockets = count;
+	if (attached >= 0) {
+		index = ioctl(control, GAMJA_BLOCK_REFRESH, &attach);
+		if (index < 0) {
+			perror("verify Gamja owner channels");
+			goto done;
+		}
+		goto found;
+	}
 	if (rebind) {
 		update.next = attach;
 		if (ioctl(control, rebind_lane ? GAMJA_BLOCK_REBIND_LANE : GAMJA_BLOCK_REBIND_GRANT, &update))

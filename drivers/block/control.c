@@ -11,6 +11,7 @@
 #include "control.h"
 #include "device.h"
 #include "rpc.h"
+#include "peer.h"
 
 static struct gm_device *gm_devices[GM_BLOCK_DEVICES];
 static DEFINE_MUTEX(gm_devices_lock);
@@ -63,7 +64,7 @@ static struct gm_block_map *gm_user_grant(const struct gamja_block_grant *args, 
 	return grant;
 }
 
-static int gm_apply_grant(struct gamja_block_attach args, bool rebind,
+static int gm_apply_grant(struct gamja_block_attach args, bool rebind, bool refresh,
 			  const struct gm_block_map *previous, int lane)
 {
 	struct gm_device *device;
@@ -119,8 +120,12 @@ static int gm_apply_grant(struct gamja_block_attach args, bool rebind,
 	} else {
 		error = gm_find_grant(grant);
 		if (error >= 0) {
-			error = -EEXIST;
-		} else if (error == -ENOENT) {
+			index = error;
+			error = refresh ? gm_device_check_peers(gm_devices[index], fds,
+								args.nr_sockets, token) : -EEXIST;
+			if (!error)
+				error = index;
+		} else if (!refresh && error == -ENOENT) {
 			if (gm_devices[args.index]) {
 				error = -EBUSY;
 			} else {
@@ -152,14 +157,14 @@ static int gm_attach(void __user *argument, unsigned int cmd)
 	if (cmd != GAMJA_BLOCK_REBIND_GRANT && !scoped_lane) {
 		if (copy_from_user(&args, argument, sizeof(args)))
 			return -EFAULT;
-		return gm_apply_grant(args, cmd == GAMJA_BLOCK_REBIND, NULL, -1);
+		return gm_apply_grant(args, cmd == GAMJA_BLOCK_REBIND, cmd == GAMJA_BLOCK_REFRESH, NULL, -1);
 	}
 	if (copy_from_user(&update, argument, sizeof(update)))
 		return -EFAULT;
 	previous = gm_user_grant(&update.previous, scoped_lane);
 	if (IS_ERR(previous))
 		return PTR_ERR(previous);
-	error = gm_apply_grant(update.next, true, previous,
+	error = gm_apply_grant(update.next, true, false, previous,
 			       scoped_lane ? (int)update.previous.lane : -1);
 	kfree(previous);
 	return error;
@@ -238,10 +243,13 @@ static long gm_ioctl(struct file *file, unsigned int cmd, unsigned long argument
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
 	switch (cmd) {
+	case GAMJA_BLOCK_PEER_GET:
+		return gm_peer_get((void __user *)argument);
 	case GAMJA_BLOCK_ATTACH:
 	case GAMJA_BLOCK_REBIND:
 	case GAMJA_BLOCK_REBIND_GRANT:
 	case GAMJA_BLOCK_REBIND_LANE:
+	case GAMJA_BLOCK_REFRESH:
 		return gm_attach((void __user *)argument, cmd);
 	case GAMJA_BLOCK_DETACH:
 	case GAMJA_BLOCK_PAUSE:
