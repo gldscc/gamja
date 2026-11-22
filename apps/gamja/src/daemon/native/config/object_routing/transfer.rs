@@ -39,11 +39,11 @@ pub(super) fn freeze(records: &dyn StateStore, changes: [StateMutation; 2]) -> R
 pub(super) fn decode_prepared(
     bytes: &[u8],
     source: FreezeReceipt,
-    generation: u64,
+    destination: &pool::Pool,
 ) -> Result<PreparedCopyReceipt> {
     let prepared = serde_json::from_slice(bytes)
         .map_err(|_| Error::Corruption("invalid prepared object copy record".into()))?;
-    validate_prepared(prepared, source, Some(generation))?;
+    validate_destination(prepared, source, destination)?;
     Ok(prepared)
 }
 
@@ -52,7 +52,10 @@ fn validate_prepared(
     source: FreezeReceipt,
     generation: Option<u64>,
 ) -> Result<()> {
-    if prepared.version != 1
+    if !matches!(prepared.version, 1 | 2)
+        || (prepared.version == 1 && source.store_instance.is_some())
+        || (prepared.version == 2
+            && (prepared.copy_id == source.source_store() || prepared.copy_id == source.pool))
         || prepared.source != source
         || prepared.copy_id == [0; 16]
         || prepared.destination_generation <= source.cut_generation
@@ -60,6 +63,29 @@ fn validate_prepared(
     {
         return Err(Error::Corruption(
             "invalid prepared object copy record".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_destination(
+    prepared: PreparedCopyReceipt,
+    source: FreezeReceipt,
+    destination: &pool::Pool,
+) -> Result<()> {
+    validate_prepared(
+        prepared,
+        source,
+        Some(destination.raw_store().generation()?),
+    )?;
+    let expected = if prepared.version == 2 {
+        prepared.copy_id
+    } else {
+        source.pool
+    };
+    if destination.object_store_instance()? != expected {
+        return Err(Error::Conflict(
+            "object activation belongs to another Store instance".into(),
         ));
     }
     Ok(())
@@ -141,7 +167,6 @@ fn destination_change(
     }
     let (binding, frozen) = load_freeze_state(destination, records)?;
     let prepared = records.load(PREPARED_COPY_KEY)?;
-    let generation = destination.raw_store().generation()?;
     if let Some(active) = records.load(ACTIVATION_KEY)? {
         if binding.as_deref() != Some(desired.as_slice()) || prepared.is_some() || frozen.is_some()
         {
@@ -161,7 +186,7 @@ fn destination_change(
                 "object activation refers to another frozen cut".into(),
             ));
         }
-        validate_prepared(receipt.prepared, source, Some(generation))?;
+        validate_destination(receipt.prepared, source, destination)?;
         return Ok((receipt, None));
     }
 
@@ -176,7 +201,7 @@ fn destination_change(
         Error::Conflict("destination object copy has no verified preparation".into())
     })?;
     let receipt = ActivationReceipt {
-        prepared: decode_prepared(&prepared, frozen, generation)?,
+        prepared: decode_prepared(&prepared, frozen, destination)?,
         epoch: next.epoch,
     };
     let seal = records
@@ -334,7 +359,17 @@ mod tests {
             Err(Error::Conflict(_))
         ));
 
+        assert_eq!(
+            receipt.prepared.copy_id,
+            destination.object_store_instance()?
+        );
+        assert_ne!(receipt.prepared.copy_id, alternate.object_store_instance()?);
+        assert!(matches!(
+            validate_destination(receipt.prepared, seal, &alternate),
+            Err(Error::Conflict(_))
+        ));
         let second_seal = freeze_source(&next, &destination, next.epoch)?;
+        assert_eq!(second_seal.source_store(), receipt.prepared.copy_id);
         assert_eq!(
             source_freeze_receipt(&next, &destination, next.epoch)?,
             second_seal
@@ -344,7 +379,10 @@ mod tests {
         })?;
         let last = pool::Pool::open_for_object_owner_transfer(&[last], limits)?;
         let final_owner = owner(6);
-        transfer(&next, &destination, &final_owner, &last)?;
+        let second = transfer(&next, &destination, &final_owner, &last)?;
+        assert_eq!(second.prepared.copy_id, last.object_store_instance()?);
+        assert_ne!(second.prepared.copy_id, receipt.prepared.copy_id);
+        assert_eq!(last.id(), source.id());
         validate_bindings(Some(&final_owner), &last, &BTreeMap::new())?;
         Ok(())
     }

@@ -2360,6 +2360,7 @@ dependencies = [
  "bytes",
  "contracts",
  "filesystem",
+ "getrandom 0.4.3",
  "kv",
  "metadata",
  "model",

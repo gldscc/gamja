@@ -155,6 +155,14 @@ pub(crate) struct FreezeReceipt {
     epoch: u64,
     cut_generation: u64,
     binding_hash: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    store_instance: Option<[u8; 16]>,
+}
+
+impl FreezeReceipt {
+    fn source_store(self) -> [u8; 16] {
+        self.store_instance.unwrap_or(self.pool)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -268,9 +276,12 @@ fn source_state(
             "object owner binding differs from the durable placement".into(),
         ));
     }
-    if existing.is_some_and(|receipt| receipt.epoch != expected_epoch) {
+    if let Some(receipt) = existing
+        && (receipt.epoch != expected_epoch
+            || receipt.source_store() != pool.object_store_instance()?)
+    {
         return Err(Error::Corruption(
-            "object owner freeze epoch differs from the durable binding".into(),
+            "object owner freeze differs from the durable epoch or Store".into(),
         ));
     }
     Ok((desired, existing))
@@ -312,12 +323,14 @@ pub(crate) fn freeze_source(
     }
 
     let hash = ChunkId::from_bytes(&desired);
+    let store_instance = pool.object_store_instance()?;
     let receipt = FreezeReceipt {
         version: 1,
         pool: pool.id(),
         epoch: expected_epoch,
         cut_generation: pool.checkpoint()?,
         binding_hash: hash.0,
+        store_instance: (store_instance != pool.id()).then_some(store_instance),
     };
     let seal = serde_json::to_vec(&receipt).map_err(|error| Error::Backend(Box::new(error)))?;
     let changes = [
@@ -392,20 +405,20 @@ pub(crate) fn mark_prepared_copy(
         ));
     }
 
-    let generation = destination.raw_store().generation()?;
     if let Some(value) = records.load(PREPARED_COPY_KEY)? {
-        return transfer::decode_prepared(&value, *source_receipt, generation);
+        return transfer::decode_prepared(&value, *source_receipt, destination);
     }
 
-    let mut copy_id = [0; 16];
-    getrandom::fill(&mut copy_id).map_err(|error| Error::Backend(Box::new(error)))?;
-    if copy_id == [0; 16] {
-        return Err(Error::ResourceExhausted("zero object copy ID".into()));
+    let copy_id = destination.object_store_instance()?;
+    if copy_id == destination.id() || copy_id == source_receipt.source_store() {
+        return Err(Error::Conflict(
+            "prepared object copy requires an independent Store instance".into(),
+        ));
     }
     let receipt = PreparedCopyReceipt {
-        version: 1,
+        version: 2,
         source: *source_receipt,
-        destination_generation: generation,
+        destination_generation: destination.raw_store().generation()?,
         copy_id,
     };
     let value = serde_json::to_vec(&receipt).map_err(|error| Error::Backend(Box::new(error)))?;
@@ -1559,7 +1572,8 @@ mod tests {
             Value::Null,
         )?;
         let routing = owner.object_routing.as_ref().unwrap();
-        let source = pool::Pool::create_image(&owner.devices()[0], 64 << 20, limits.clone())?;
+        let mut source = pool::Pool::create_image(&owner.devices()[0], 64 << 20, limits.clone())?;
+        source.enable_object_journal()?;
         validate_bindings(Some(routing), &source, &BTreeMap::new())?;
         let before = source.raw_store().generation()?;
         assert!(matches!(
@@ -1581,12 +1595,11 @@ mod tests {
         let source_generation = source.raw_store().generation()?;
         assert_eq!(source_freeze_receipt(routing, &source, 7)?, seal);
         assert_eq!(source.raw_store().generation()?, source_generation);
+        let image =
+            source.prepare_object_owner_copy(&temp.path().join("destination"), |_| Ok(()))?;
         drop(source);
-
-        let image = temp.path().join("destination.img");
-        fs::copy(&owner.devices()[0], &image)?;
         let paths = std::slice::from_ref(&image);
-        let destination = pool::Pool::open(paths, limits.clone())?;
+        let destination = pool::Pool::open_for_object_owner_transfer(paths, limits.clone())?;
         let mut wrong = seal;
         wrong.epoch += 1;
         assert!(matches!(
@@ -1616,7 +1629,7 @@ mod tests {
             Err(Error::Conflict(_))
         ));
         drop((destination, objects));
-        let destination = pool::Pool::open(paths, limits.clone())?;
+        let destination = pool::Pool::open_for_object_owner_transfer(paths, limits.clone())?;
         assert_eq!(mark_prepared_copy(&seal, &destination)?, receipt);
         assert_eq!(
             destination.raw_store().generation()?,

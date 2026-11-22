@@ -328,6 +328,12 @@ end="t"
         String::from_utf8_lossy(&result.stderr)
     );
     assert_eq!(source_generation(), before);
+    let prepared: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(prepared["version"], 2);
+    let chosen_store: [u8; 16] = serde_json::from_value(prepared["copy_id"].clone()).unwrap();
+    let logical_pool: [u8; 16] =
+        serde_json::from_value(prepared["source"]["pool"].clone()).unwrap();
+    assert_ne!(chosen_store, logical_pool);
     let prepared_receipt = root.path().join("prepared.json");
     fs::write(&prepared_receipt, result.stdout).unwrap();
     assert!(
@@ -349,6 +355,8 @@ end="t"
     {
         let pool =
             pool::Pool::open(&[destination.join("pool.img")], volume::Limits::default()).unwrap();
+        assert_eq!(pool.id(), logical_pool);
+        assert_eq!(pool.object_store_instance().unwrap(), chosen_store);
         let objects = pool.user_objects();
         assert_eq!(
             objects.head_object(model::DatasetId(7), "omega").unwrap(),
