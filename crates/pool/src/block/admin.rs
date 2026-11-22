@@ -13,10 +13,20 @@ impl NativeBlockShard {
         Ok(())
     }
 
+    pub fn validate_relocation_source(&self) -> Result<()> {
+        #[cfg(feature = "journal-pipeline-experiment")]
+        if self.pipeline.is_some() {
+            return Err(Error::InvalidArgument(
+                "online Block relocation requires a COW or sector journal source",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate_cow_relocation(&self) -> Result<()> {
         if self.uses_journal() {
             return Err(Error::InvalidArgument(
-                "online Block relocation requires a COW owner",
+                "online Block relocation requires a COW destination",
             ));
         }
         Ok(())

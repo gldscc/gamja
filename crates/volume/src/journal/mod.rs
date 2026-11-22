@@ -857,6 +857,11 @@ impl Shard {
 
     /// Read an already-issued immutable extent into the caller's existing byte budget.
     pub fn read_payload(&self, extent: Extent, out: &mut [u8]) -> Result<()> {
+        self.read_payload_version(extent, out)
+            .map_err(segments::missing_segment)
+    }
+
+    fn read_payload_version(&self, extent: Extent, out: &mut [u8]) -> Result<()> {
         if extent.bytes != out.len() as u64 {
             return Err(Error::InvalidArgument("shard payload length differs"));
         }
@@ -865,7 +870,7 @@ impl Shard {
                 "framed extent requires descriptor verification",
             ));
         }
-        self.read_part(extent, 0, out)?;
+        self.read_part_version(extent, 0, out)?;
         if *blake3::hash(out).as_bytes() != extent.hash {
             return Err(corrupt("published payload digest differs"));
         }
@@ -874,6 +879,11 @@ impl Shard {
 
     /// Read a frame within an immutable published extent. The caller verifies its frame digest.
     pub fn read_part(&self, extent: Extent, offset: u64, out: &mut [u8]) -> Result<()> {
+        self.read_part_version(extent, offset, out)
+            .map_err(segments::missing_segment)
+    }
+
+    fn read_part_version(&self, extent: Extent, offset: u64, out: &mut [u8]) -> Result<()> {
         if extent.incarnation != self.identity.incarnation
             || offset
                 .checked_add(out.len() as u64)
@@ -893,7 +903,7 @@ impl Shard {
         {
             return Err(corrupt("referenced extent has no durable publication"));
         }
-        self.read_at(extent.offset + offset, out)?;
+        self.read_at_version(extent.offset + offset, out)?;
         Ok(())
     }
 
@@ -946,6 +956,11 @@ impl Shard {
     }
 
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<()> {
+        self.read_at_version(offset, output)
+            .map_err(segments::missing_segment)
+    }
+
+    fn read_at_version(&self, offset: u64, output: &mut [u8]) -> Result<()> {
         match &self.segments {
             Some(segments) => segments.read(offset, output),
             None => {

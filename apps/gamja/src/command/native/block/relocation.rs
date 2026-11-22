@@ -108,6 +108,13 @@ impl SourceAdmin {
             }
             _ => {}
         }
+        // After a lost or interrupted pass, reconcile committed target rows with a
+        // fresh checkpoint under a new import revision, as Prepare already does.
+        let action = if action == CatchUp && active.is_none() {
+            Prepare
+        } else {
+            action
+        };
         match action {
             Prepare | Status => {
                 if let Some(epoch) = self

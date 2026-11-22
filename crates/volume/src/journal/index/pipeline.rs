@@ -261,7 +261,7 @@ impl PipelinePageIndex {
         row: &crate::Row,
         out: &mut [u8; PAGE_BYTES],
     ) -> Result<()> {
-        super::pages::read_page(row, out, |extent, out| {
+        super::pages::read_page(row.value(), out, |extent, out| {
             self.journal.read_payload(extent, out)
         })
     }

@@ -96,6 +96,21 @@ impl Journal {
         self.request_gate.read().map_err(|_| broken())
     }
 
+    pub(super) fn read_relocation_page(
+        &self,
+        value: &[u8],
+        out: &mut [u8; SECTOR_BYTES],
+    ) -> Result<()> {
+        let missing = {
+            let _gate = self.read_gate()?;
+            self.index.read_page_if_resident(value, out)?
+        };
+        if let Some(extent) = missing {
+            return self.index.missing_page(extent);
+        }
+        Ok(())
+    }
+
     pub(super) fn read(
         &self,
         owner: &NativeBlockShard,

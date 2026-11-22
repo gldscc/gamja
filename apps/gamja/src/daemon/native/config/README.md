@@ -72,8 +72,15 @@ instead of `block.security`.
 On a stationary CSI lane, `block.journal_directory` may name an absolute
 sector journal directory. Sector writes are acknowledged by the journal and
 materialized in the same Store by checkpointing. CSI can provision, fence
-and delete these volumes. Online lane relocation requires COW on the moving
-source and destination.
+and delete these volumes.
+
+Online lane relocation through a standalone `native block serve` source
+supports either COW or the Sector journal. The destination uses COW. The
+source checkpoints approved sectors before each copy pass and persists its
+writer fence before taking the final view. Data transfer runs outside the
+source request gate. After an interrupted copy, retrying CatchUp reconciles a
+fresh source checkpoint with the existing staged destination. The embedded
+endpoint does not expose outbound relocation configuration.
 
 An embedded Block owner can use an existing Pool independent of the file and
 object Pool. Enable `storage.coordinated_io` and set:

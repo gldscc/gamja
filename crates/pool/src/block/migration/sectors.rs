@@ -11,6 +11,7 @@ pub(super) struct Sector {
 enum Rows {
     Direct(Export),
     Journal(CheckpointedPages),
+    Checkpoint(CheckpointedPages),
 }
 
 pub(super) struct Sectors<'a> {
@@ -33,6 +34,24 @@ impl<'a> Sectors<'a> {
             scope,
             limit: bytes / SECTOR_BYTES as u64,
             rows: Rows::Direct(view.export(Some(scope.key()))?),
+            cold: cold::ReadFrames::default(),
+        })
+    }
+
+    pub(super) fn at(
+        owner: &'a NativeBlockShard,
+        scope: &'a Scope,
+        bytes: u64,
+        view: volume::Snapshot,
+    ) -> Result<Self> {
+        let Some(journal) = &owner.journal else {
+            return Self::cow(owner, scope, bytes, view);
+        };
+        Ok(Self {
+            owner,
+            scope,
+            limit: bytes / SECTOR_BYTES as u64,
+            rows: Rows::Checkpoint(journal.index.checkpointed_pages_at(view, scope.key())?),
             cold: cold::ReadFrames::default(),
         })
     }
@@ -102,6 +121,14 @@ impl<'a> Sectors<'a> {
                     )?;
                 }
                 key.len()
+            }
+            Rows::Checkpoint(rows) => {
+                let journal = self.owner.journal.as_ref().expect("checkpoint source");
+                let Some((len, row)) = rows.next_row(&mut key)? else {
+                    return Ok(None);
+                };
+                journal.read_relocation_page(row.value(), &mut page)?;
+                len
             }
             Rows::Journal(rows) => {
                 let Some((len, row)) = rows.next_row(&mut key)? else {

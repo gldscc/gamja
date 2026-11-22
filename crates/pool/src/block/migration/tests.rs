@@ -28,6 +28,15 @@ const NEXT_ACCESS: Access = Access {
 const LIVE_CAPACITY: u64 = 64 << 20;
 
 fn live_owners(dir: &Path, create: bool) -> Result<(NativeBlockShard, NativeBlockShard)> {
+    live_owners_with_sector(dir, create, false)
+}
+
+fn live_owners_with_sector(
+    dir: &Path,
+    create: bool,
+    sector: bool,
+) -> Result<(NativeBlockShard, NativeBlockShard)> {
+    let journal = dir.join("source-journal");
     let open = |name: &str| -> Result<NativeBlockShard> {
         let path = dir.join(name);
         let group = if create {
@@ -38,7 +47,11 @@ fn live_owners(dir: &Path, create: bool) -> Result<(NativeBlockShard, NativeBloc
         NativeBlockShard::open(
             Arc::new(Store::new(group, Limits::default())?),
             LIVE_ACCESS.shard,
-            JournalChoice::Direct,
+            if sector && name == "source" {
+                JournalChoice::Sector(&journal)
+            } else {
+                JournalChoice::Direct
+            },
         )
     };
     Ok((open("source")?, open("target")?))
@@ -47,7 +60,10 @@ fn live_owners(dir: &Path, create: bool) -> Result<(NativeBlockShard, NativeBloc
 #[test]
 fn live_cow_relocation_recovers_acknowledged_writes_after_sigkill() -> Result<()> {
     use std::os::unix::process::ExitStatusExt;
-    for stop_after in ["0", "1", "2"] {
+    for (sector, stop_after) in [false, true]
+        .into_iter()
+        .flat_map(|sector| ["0", "1", "2"].map(|stop_after| (sector, stop_after)))
+    {
         let dir = tempfile::tempdir()?;
         let result = std::process::Command::new(std::env::current_exe()?)
             .args([
@@ -57,13 +73,14 @@ fn live_cow_relocation_recovers_acknowledged_writes_after_sigkill() -> Result<()
             ])
             .env("GAMJA_BLOCK_COPY_FIXTURE", dir.path())
             .env("GAMJA_BLOCK_COPY_CUT", stop_after)
+            .env("GAMJA_BLOCK_COPY_SECTOR", u8::from(sector).to_string())
             .status()?;
         assert_eq!(
             result.signal(),
             Some(9),
             "process must reach the requested cut"
         );
-        let (source, target) = live_owners(dir.path(), false)?;
+        let (source, target) = live_owners_with_sector(dir.path(), false, sector)?;
         if stop_after == "0" {
             source.flush(LIVE_ACCESS)?;
         } else {
@@ -235,7 +252,8 @@ fn live_cow_crash_child() -> Result<()> {
         volume: VolumeId([6; 16]),
         ..access
     };
-    let (source, target) = live_owners(Path::new(&path), true)?;
+    let sector = std::env::var("GAMJA_BLOCK_COPY_SECTOR").as_deref() == Ok("1");
+    let (source, target) = live_owners_with_sector(Path::new(&path), true, sector)?;
     for grant in [access, unrelated] {
         source.create_volume(grant.volume, grant.owner_epoch, LIVE_CAPACITY)?;
         source.attach(grant.volume, grant.owner_epoch, grant.attachment)?;
@@ -261,7 +279,9 @@ fn live_cow_crash_child() -> Result<()> {
     source.write_and_flush(access, 0, &[3; SECTOR_BYTES])?;
     source.write_and_flush(access, 2 * page, &[4; SECTOR_BYTES])?;
     let prepared = prepared.catch_up()?;
-    source.write_and_flush(access, 0, &[5; SECTOR_BYTES])?;
+    // A wide sector write changes the index without advancing its journal sequence.
+    source.write_and_flush(access, 0, &[5; 2 * SECTOR_BYTES])?;
+    source.discard(access, page, SECTOR_BYTES)?;
     source.discard(access, 2 * page, SECTOR_BYTES)?;
     source.write_and_flush(access, 3 * page, &[6; SECTOR_BYTES])?;
     source.flush(access)?;

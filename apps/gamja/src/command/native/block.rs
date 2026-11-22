@@ -135,7 +135,7 @@ impl Rpc {
             settings.request_timeout = Duration::from_secs(seconds);
         }
         let source_admin = if let Some(target) = &self.relocation_target {
-            owner.validate_cow_relocation()?;
+            owner.validate_relocation_source()?;
             if self.admin_identity.is_none()
                 || settings.max_workers < 2
                 || !matches!(&self.security, Security::Mtls { .. })
