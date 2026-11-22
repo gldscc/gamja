@@ -205,6 +205,33 @@ fn pipeline_owner_replays_pairs_and_fences_a_reattached_writer() -> Result<()> {
 }
 
 #[test]
+fn failed_journal_open_leaves_owner_and_cursor_unbound() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let pool = Pool::create_image(directory.path().join("pool"), 32 << 20, Limits::default())?;
+    let store = pool.raw_store();
+    let path = directory.path().join("journal");
+    let shard = ShardId(7);
+    std::fs::write(&path, b"occupied")?;
+    let before = store.generation()?;
+    assert!(NativeBlockShard::open(store.clone(), shard, JournalChoice::Sector(&path)).is_err());
+    assert_eq!(store.generation()?, before);
+    assert!(!journal::validate_owner(&store, shard)?);
+    assert!(!volume::journal::Shard::has_binding(
+        &store,
+        journal::SEGMENTED_BINDING
+    )?);
+    std::fs::remove_file(&path)?;
+    let _owner = NativeBlockShard::open(store.clone(), shard, JournalChoice::Sector(&path))?;
+    assert!(journal::validate_owner(&store, shard)?);
+    assert!(volume::journal::Shard::has_binding(
+        &store,
+        journal::SEGMENTED_BINDING
+    )?);
+    assert_eq!(store.generation()?, before + 1);
+    Ok(())
+}
+
+#[test]
 #[cfg(feature = "journal-pipeline-experiment")]
 fn pipeline_ready_pair_validates_each_volume_and_reopens_equal_offsets() -> Result<()> {
     for grouped in [false, true] {

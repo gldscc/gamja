@@ -37,20 +37,6 @@ pub fn move_files_pool(current: &Path, candidate: &Path) -> Result<()> {
     move_files_pool_checked(current, candidate, None, None)
 }
 
-pub(crate) fn verify_move_backing(
-    stores: [&pool::Pool; 2],
-    expected: [&BTreeSet<String>; 2],
-) -> Result<()> {
-    let [source, target] = stores;
-    placement::verify_store_backings(
-        expected,
-        [
-            source.raw_store().stable_backing_ids()?,
-            target.raw_store().stable_backing_ids()?,
-        ],
-    )
-}
-
 pub(crate) fn provision_files_pool(
     configuration: &Path,
     dataset: DatasetId,
@@ -125,17 +111,15 @@ pub(crate) fn move_files_pool_checked(
         "candidate has no independent Files Pool",
     ))?;
     let primary = pool::Pool::open(&primary_devices, old.files)?;
-    let source = pool::Pool::open(source.devices, source.limits)?;
-    let target = pool::Pool::open(target.devices, target.limits)?;
+    let [source_backing, target_backing] = backing.map_or([None; 2], |devices| devices.map(Some));
+    let source = pool::Pool::open_for_store_move(source.devices, source.limits, source_backing)?;
+    let target = pool::Pool::open_for_store_move(target.devices, target.limits, target_backing)?;
     if expected.is_some_and(|(id, owner)| {
         id != dataset || owner.source != source.id() || owner.destination != target.id()
     }) {
         return Err(Error::Conflict(
             "Files move does not match the planned dataset or Pools".into(),
         ));
-    }
-    if let Some(backing) = backing {
-        verify_move_backing([&source, &target], backing)?;
     }
     nfs_exports::placement::move_owner(
         &primary,

@@ -437,7 +437,7 @@ impl PipelineShard {
     };
 
     pub fn create(directory: &Path, store: Arc<Store>, shard: u16, records: u64) -> Result<Self> {
-        Self::create_layout(directory, store, shard, records, MAGIC)
+        Self::create_layout(directory, store, shard, records, MAGIC, |_| Ok(()))
     }
 
     #[cfg(feature = "journal-pipeline-experiment")]
@@ -447,7 +447,7 @@ impl PipelineShard {
         shard: u16,
         records: u64,
     ) -> Result<Self> {
-        Self::create_layout(directory, store, shard, records, GROUP_MAGIC)
+        Self::create_layout(directory, store, shard, records, GROUP_MAGIC, |_| Ok(()))
     }
 
     /// Use the largest whole-slot file within the byte limit, including its header.
@@ -458,6 +458,7 @@ impl PipelineShard {
         shard: u16,
         max_file_bytes: u64,
         grouped: bool,
+        bind: impl FnOnce(&mut Transaction<'_>) -> Result<()>,
     ) -> Result<Self> {
         let records = max_file_bytes.saturating_sub(HEADER) / Self::record_bytes(grouped);
         Self::create_layout(
@@ -466,6 +467,7 @@ impl PipelineShard {
             shard,
             records,
             if grouped { COMPACT_MAGIC } else { MAGIC },
+            bind,
         )
     }
 
@@ -475,6 +477,7 @@ impl PipelineShard {
         shard: u16,
         records: u64,
         magic: &[u8; 8],
+        bind: impl FnOnce(&mut Transaction<'_>) -> Result<()>,
     ) -> Result<Self> {
         let grouped = magic != MAGIC;
         let capacity = records
@@ -498,9 +501,7 @@ impl PipelineShard {
             ));
         }
         let _memory = store.reserve_memory(BUFFER_CHARGE)?;
-        fs::create_dir(directory)?;
-        let io_directory = IoFile::new(File::open(directory)?);
-        store.attach_journal_io_file(&io_directory)?;
+        let (io_directory, parent) = create_directory(directory, &store)?;
         let path = directory.join("pipeline");
         let file = open_file(&path, true, &io_directory)?;
         lock(&file)?;
@@ -518,19 +519,14 @@ impl PipelineShard {
         };
         file.sync_all()?;
         io_directory.sync_all()?;
-        IoFile::new(File::open(
-            directory
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        )?)
-        .sync_all()?;
+        sync_created_parent(directory, parent)?;
         store.transaction(|tx| {
-            if tx.get(&key)?.is_some() {
+            if tx.get_committed(&key)?.is_some() {
                 return Err(Error::Conflict(
                     "Pool already has this shard binding".into(),
                 ));
             }
+            bind(tx)?;
             identity.put_cursor(tx, Cursor::EMPTY)
         })?;
         Self::new(store, file, proof, identity, 0, 0, grouped)
@@ -548,8 +544,8 @@ impl PipelineShard {
         observe: impl FnMut(&Store, u64, &Record),
     ) -> Result<Self> {
         let _memory = store.reserve_memory(BUFFER_CHARGE)?;
-        let io_directory = IoFile::new(File::open(directory)?);
-        store.attach_journal_io_file(&io_directory)?;
+        let mut io_directory = IoFile::new(File::open(directory)?);
+        store.attach_journal_io_file(&mut io_directory)?;
         let path = directory.join("pipeline");
         let file = open_file(&path, false, &io_directory)?;
         lock(&file)?;

@@ -49,7 +49,7 @@ impl Segments {
         }
         Ok(Self {
             identity,
-            directory: directory.to_owned(),
+            directory: sync.directory_path(directory).into_owned(),
             sync,
             tails: std::array::from_fn(|_| AtomicU64::new(HEADER)),
             cached: Default::default(),

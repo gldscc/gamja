@@ -1226,7 +1226,7 @@ impl Pool {
                     &directory,
                     pool.store.clone(),
                     SHARD,
-                    files_write::verify_group_frames,
+                    Some(files_write::verify_group_frames),
                     |tx| bind(tx, None),
                 )?
             }
@@ -1364,7 +1364,7 @@ mod tests {
                 &anchor,
                 pool.raw_store(),
                 SHARD,
-                files_write::verify_group_frames,
+                Some(files_write::verify_group_frames),
                 |_| Err(Error::Conflict("stop before binding publication".into())),
             ),
             Err(Error::Conflict(message)) if message == "stop before binding publication"

@@ -621,6 +621,7 @@ fn domain(dev: Option<u64>) -> IoDomain {
 pub(crate) struct IoFile {
     file: File,
     queue: Arc<DeviceQueue>,
+    restrict_members: bool,
     #[cfg(target_os = "linux")]
     backing_id: Option<u64>,
 }
@@ -652,6 +653,7 @@ impl IoFile {
         Self {
             file,
             queue,
+            restrict_members: false,
             #[cfg(target_os = "linux")]
             backing_id,
         }
@@ -659,7 +661,20 @@ impl IoFile {
 
     pub fn from_directory(file: File, directory: &Self) -> Result<Self> {
         #[cfg(target_os = "linux")]
-        let backing_id = backing_id(&file);
+        let backing_id = if directory.restrict_members {
+            use std::os::unix::fs::MetadataExt;
+
+            let metadata = file.metadata()?;
+            let device = Some(metadata.dev());
+            if device != directory.backing_id || !metadata.is_file() {
+                return Err(Error::Conflict(
+                    "journal member differs from its approved directory backing".into(),
+                ));
+            }
+            device
+        } else {
+            backing_id(&file)
+        };
         #[cfg(target_os = "linux")]
         let queue = if backing_id.is_some() && backing_id == directory.backing_id {
             directory.queue.clone()
@@ -675,9 +690,32 @@ impl IoFile {
         Ok(Self {
             file,
             queue,
+            restrict_members: directory.restrict_members,
             #[cfg(target_os = "linux")]
             backing_id,
         })
+    }
+
+    pub(crate) fn restricts_members(&self) -> bool {
+        self.restrict_members
+    }
+
+    pub(crate) fn restrict_members(&mut self) {
+        self.restrict_members = true;
+    }
+
+    pub(crate) fn directory_path<'a>(
+        &self,
+        configured: &'a std::path::Path,
+    ) -> std::borrow::Cow<'a, std::path::Path> {
+        #[cfg(target_os = "linux")]
+        if self.restrict_members {
+            use std::os::fd::AsRawFd;
+            return std::borrow::Cow::Owned(
+                format!("/proc/self/fd/{}", self.file.as_raw_fd()).into(),
+            );
+        }
+        std::borrow::Cow::Borrowed(configured)
     }
 
     pub(super) fn stable_backing_id(&self) -> Option<String> {
@@ -905,7 +943,19 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn attach_journal_io_file(&self, file: &IoFile) -> Result<()> {
+    pub(crate) fn attach_journal_io_file(&self, file: &mut IoFile) -> Result<()> {
+        if let Some(expected) = self.inner.approved_backings.get() {
+            if !file.metadata()?.is_dir()
+                || !file
+                    .stable_backing_id()
+                    .is_some_and(|id| expected.contains(&id))
+            {
+                return Err(Error::Conflict(
+                    "journal directory is outside the approved Store backing devices".into(),
+                ));
+            }
+            file.restrict_members();
+        }
         let limits = self
             .inner
             .group

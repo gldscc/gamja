@@ -117,13 +117,9 @@ impl Config {
 
     fn open(&self) -> Result<(pool::Pool, NativeBlockShard)> {
         let journal = self.journal_choice()?;
-        let pool = self.open_pool()?;
+        let pool = pool::Pool::open(&self.devices, volume::Limits::default())?;
         let shard = pool.block_owner(ShardId(self.shard), journal)?;
         Ok((pool, shard))
-    }
-
-    fn open_pool(&self) -> Result<pool::Pool> {
-        pool::Pool::open(&self.devices, volume::Limits::default())
     }
 
     fn journal_choice(&self) -> Result<JournalChoice<'_>> {
@@ -360,15 +356,21 @@ fn move_between(
     }
     let source_journal = source.journal_choice()?;
     let target_journal = target.journal_choice()?;
-    let source_pool = source.open_pool()?;
-    let target_pool = target.open_pool()?;
+    let [source_backing, target_backing] = backing.map_or([None; 2], |devices| devices.map(Some));
+    let source_pool = pool::Pool::open_for_store_move(
+        &source.devices,
+        volume::Limits::default(),
+        source_backing,
+    )?;
+    let target_pool = pool::Pool::open_for_store_move(
+        &target.devices,
+        volume::Limits::default(),
+        target_backing,
+    )?;
     if expected.is_some_and(|ids| ids != [source_pool.id(), target_pool.id()]) {
         return Err(Error::Conflict(
             "Block move does not match the planned Pools".into(),
         ));
-    }
-    if let Some(backing) = backing {
-        crate::daemon::native::verify_move_backing([&source_pool, &target_pool], backing)?;
     }
     let source = source_pool.block_owner(ShardId(source.shard), source_journal)?;
     let target = target_pool.block_owner(ShardId(target.shard), target_journal)?;

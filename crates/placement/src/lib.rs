@@ -5,7 +5,6 @@ mod scope;
 use model::{ChunkId, Error, Result};
 pub use publication::{PublishedOwner, publish_owner, read_publication};
 pub use rank::{MAX_WEIGHT, block_key, score};
-pub use scope::verify_store_backings;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},

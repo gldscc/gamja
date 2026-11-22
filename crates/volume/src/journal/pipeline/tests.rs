@@ -30,7 +30,8 @@ fn compact_proofs_survive_loss_of_either_page() -> Result<()> {
         Limits::default(),
     )?);
     let path = root.join("journal");
-    let mut journal = PipelineShard::create_bounded(&path, store.clone(), 7, 9 * HEADER, true)?;
+    let mut journal =
+        PipelineShard::create_bounded(&path, store.clone(), 7, 9 * HEADER, true, |_| Ok(()))?;
     assert_eq!(&page_at(&journal.read.files.file, 0)?[..8], COMPACT_MAGIC);
 
     let body = [7; PAGE_BYTES];

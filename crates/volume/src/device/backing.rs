@@ -30,6 +30,19 @@ impl Store {
             .map_err(|_| Error::Corruption("device group lock poisoned".into()))?
             .stable_backing_ids())
     }
+
+    /// Bind an offline Store open to its approved Group members before opening its journals.
+    pub fn approve_backings(&self, expected: &BTreeSet<String>) -> Result<()> {
+        if expected.is_empty() || self.stable_backing_ids()?.as_ref() != Some(expected) {
+            return Err(Error::Conflict(
+                "opened Store backing devices do not match the approved identities".into(),
+            ));
+        }
+        self.inner
+            .approved_backings
+            .set(expected.clone())
+            .map_err(|_| Error::Conflict("Store backing devices are already approved".into()))
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]

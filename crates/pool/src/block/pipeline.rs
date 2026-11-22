@@ -38,7 +38,7 @@ pub(super) struct Journal {
 impl Journal {
     pub(super) fn open(store: Arc<Store>, shard: ShardId, path: &Path) -> Result<Self> {
         validate_path(path)?;
-        journal::bind_store(&store, shard)?;
+        let bound = journal::validate_owner(&store, shard)?;
         if Shard::has_binding(&store, journal::LINEAR_BINDING)? {
             return Err(Error::Conflict(
                 "Pool already has a linear sector journal".into(),
@@ -46,7 +46,11 @@ impl Journal {
         }
         let binding = journal::SEGMENTED_BINDING;
         let index = if Shard::has_binding(&store, binding)? {
-            PipelinePageIndex::open(path, store, binding)?
+            let index = PipelinePageIndex::open(path, store.clone(), binding)?;
+            if !bound {
+                journal::bind_store(&store, shard)?;
+            }
+            index
         } else {
             let grouped = PipelinePageIndex::supports_grouped_checkpoints(store.limits());
             PipelinePageIndex::new(PipelineShard::create_bounded(
@@ -55,6 +59,7 @@ impl Journal {
                 binding,
                 PIPELINE_MAX_FILE_BYTES,
                 grouped,
+                |tx| journal::bind_owner(tx, shard),
             )?)?
         };
         Ok(Self {

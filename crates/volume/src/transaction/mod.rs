@@ -43,6 +43,7 @@ pub struct Activity {
 
 pub(crate) struct Inner {
     pub journal_segments: [OnceLock<Arc<crate::journal::Segments>>; crate::journal::DEVICES],
+    pub(crate) approved_backings: OnceLock<std::collections::BTreeSet<String>>,
     node_journal_admission: OnceLock<Arc<NodeJournalAdmission>>,
     pub metrics: crate::telemetry::Metrics,
     pub group: Mutex<Group>,
@@ -232,6 +233,7 @@ impl Store {
             inner: Arc::new(Inner {
                 journal_segments: std::array::from_fn(|_| OnceLock::new()),
                 node_journal_admission: OnceLock::new(),
+                approved_backings: OnceLock::new(),
                 metrics: crate::telemetry::Metrics::with_commit(commit_metrics),
                 group: Mutex::new(group),
                 published: Mutex::new(Some(published)),

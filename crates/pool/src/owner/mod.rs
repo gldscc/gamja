@@ -104,7 +104,16 @@ impl Pool {
         })
     }
     pub fn open(paths: &[PathBuf], limits: Limits) -> Result<Self> {
-        Self::open_roles(paths, limits, OpenMode::Serve)
+        Self::open_roles(paths, limits, OpenMode::Serve, None)
+    }
+
+    /// Check Group and journal backings before replaying an offline move participant.
+    pub fn open_for_store_move(
+        paths: &[PathBuf],
+        limits: Limits,
+        approved: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<Self> {
+        Self::open_roles(paths, limits, OpenMode::Serve, approved)
     }
 
     /// Read committed Pool metadata before an offline operation without applying recovery.
@@ -115,7 +124,7 @@ impl Pool {
 
     /// Logical GC requires the sealed objects and their deduplication roots to be projected.
     pub fn open_for_maintenance(paths: &[PathBuf], limits: Limits) -> Result<Self> {
-        let pool = Self::open_roles(paths, limits, OpenMode::LogicalMaintenance)?;
+        let pool = Self::open_roles(paths, limits, OpenMode::LogicalMaintenance, None)?;
         pool.drain(Duration::from_secs(60))?;
         Ok(pool)
     }
@@ -123,7 +132,7 @@ impl Pool {
     /// A full pool may need growth or an index-preserving sweep before journal replay can run.
     /// This owner is permanently drained and logical GC rejects outstanding publication records.
     pub fn open_for_physical_maintenance(paths: &[PathBuf], limits: Limits) -> Result<Self> {
-        let pool = Self::open_roles(paths, limits, OpenMode::PhysicalMaintenance)?;
+        let pool = Self::open_roles(paths, limits, OpenMode::PhysicalMaintenance, None)?;
         pool.store.drain(Duration::from_secs(60))?;
         Ok(pool)
     }
@@ -165,8 +174,16 @@ impl Pool {
         })
     }
 
-    fn open_roles(paths: &[PathBuf], limits: Limits, mode: OpenMode) -> Result<Self> {
+    fn open_roles(
+        paths: &[PathBuf],
+        limits: Limits,
+        mode: OpenMode,
+        approved: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<Self> {
         let (store, format) = Self::open_store(Group::open(paths)?, limits)?;
+        if let Some(approved) = approved {
+            store.approve_backings(approved)?;
+        }
         let mut pool = Self::from_open_store(store)?;
         pool.files_journal = files_journal::open_bound(&pool, format)?;
         pool.load_object_journal(format)?;

@@ -153,6 +153,19 @@ fn compact_offset(sequence: u64) -> u64 {
 }
 
 fn open_file(path: &Path, create: bool, directory: &IoFile) -> Result<IoFile> {
+    if directory.restricts_members() {
+        use rustix::fs::{Mode, OFlags, openat};
+        let name = path
+            .file_name()
+            .ok_or(Error::InvalidArgument("invalid journal member"))?;
+        let mut flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        if create {
+            flags |= OFlags::CREATE | OFlags::EXCL;
+        }
+        let file = openat(&**directory, name, flags, Mode::from_bits_truncate(0o666))
+            .map_err(std::io::Error::from)?;
+        return IoFile::from_directory(File::from(file), directory);
+    }
     IoFile::from_directory(
         OpenOptions::new()
             .read(true)
@@ -169,13 +182,49 @@ fn lock(file: &File) -> Result<()> {
 }
 
 fn sync_parent(path: &Path) -> Result<()> {
-    IoFile::new(File::open(
-        path.parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )?)
-    .sync_all()?;
+    IoFile::new(File::open(parent_path(path))?).sync_all()?;
     Ok(())
+}
+
+fn parent_path(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn create_directory(directory: &Path, store: &Store) -> Result<(IoFile, Option<IoFile>)> {
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+
+    let (file, parent) = if store.inner.approved_backings.get().is_some() {
+        let mut parent = IoFile::new(File::open(parent_path(directory))?);
+        store.attach_journal_io_file(&mut parent)?;
+        let name = directory
+            .file_name()
+            .ok_or(Error::InvalidArgument("invalid journal directory"))?;
+        mkdirat(&*parent, name, Mode::from_bits_truncate(0o777)).map_err(std::io::Error::from)?;
+        let file = openat(
+            &*parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        (File::from(file), Some(parent))
+    } else {
+        fs::create_dir(directory)?;
+        (File::open(directory)?, None)
+    };
+    let mut file = IoFile::new(file);
+    store.attach_journal_io_file(&mut file)?;
+    Ok((file, parent))
+}
+
+fn sync_created_parent(path: &Path, parent: Option<IoFile>) -> Result<()> {
+    if let Some(parent) = parent {
+        parent.sync_all()?;
+        return Ok(());
+    }
+    sync_parent(path)
 }
 
 fn next_owner() -> Result<u64> {
@@ -203,9 +252,7 @@ impl Shard {
     }
 
     pub fn create_segmented(directory: &Path, store: Arc<Store>, shard: u16) -> Result<Self> {
-        Self::create_with_payload(directory, store, shard, i64::MAX as u64, true, None, |_| {
-            Ok(())
-        })
+        Self::create_segmented_with_binding(directory, store, shard, None, |_| Ok(()))
     }
 
     pub fn create_segmented_with_frame_verifier(
@@ -214,7 +261,7 @@ impl Shard {
         shard: u16,
         verify: FrameVerifier,
     ) -> Result<Self> {
-        Self::create_segmented_with_binding(directory, store, shard, verify, |_| Ok(()))
+        Self::create_segmented_with_binding(directory, store, shard, Some(verify), |_| Ok(()))
     }
 
     /// Publish application binding records and the zero cursor in one transaction after syncing
@@ -223,18 +270,10 @@ impl Shard {
         directory: &Path,
         store: Arc<Store>,
         shard: u16,
-        verify: FrameVerifier,
+        verify: Option<FrameVerifier>,
         bind: impl FnOnce(&mut Transaction<'_>) -> Result<()>,
     ) -> Result<Self> {
-        Self::create_with_payload(
-            directory,
-            store,
-            shard,
-            i64::MAX as u64,
-            true,
-            Some(verify),
-            bind,
-        )
+        Self::create_with_payload(directory, store, shard, i64::MAX as u64, true, verify, bind)
     }
 
     /// Prepare two private lanes, then publish both zero cursors and the application binding.
@@ -306,7 +345,7 @@ impl Shard {
             ));
         }
         let (instance, directory) = Self::prepare_instance_path(anchor)?;
-        Self::create_segmented_with_binding(&directory, store, shard, verify, |tx| {
+        Self::create_segmented_with_binding(&directory, store, shard, Some(verify), |tx| {
             bind(tx, instance)
         })
     }
@@ -367,7 +406,10 @@ impl Shard {
     ) -> Result<[Self; N]> {
         store.transaction(|tx| {
             for shard in &prepared {
-                if tx.get(&shard.identity.checkpoint_key())?.is_some() {
+                if tx
+                    .get_committed(&shard.identity.checkpoint_key())?
+                    .is_some()
+                {
                     return Err(Error::Conflict(
                         "Pool already has this shard binding".into(),
                     ));
@@ -418,9 +460,7 @@ impl Shard {
                 "Pool already has this shard checkpoint".into(),
             ));
         }
-        fs::create_dir(directory)?;
-        let io_directory = IoFile::new(File::open(directory)?);
-        store.attach_journal_io_file(&io_directory)?;
+        let (io_directory, parent) = create_directory(directory, &store)?;
         let log_path = directory.join("publication");
         let log = open_file(&log_path, true, &io_directory)?;
         lock(&log)?;
@@ -440,7 +480,7 @@ impl Shard {
         let compact_proof = mixed.then(|| ProofIo::compact(&log_path, &log));
         log.sync_all()?;
         io_directory.sync_all()?;
-        sync_parent(directory)?;
+        sync_created_parent(directory, parent)?;
         let zero = Cursor::EMPTY;
         let segments = segmented
             .then(|| Segments::open(directory, identity, io_directory))
@@ -516,11 +556,11 @@ impl Shard {
                 .map_err(std::io::Error::from)?,
             )
         };
-        let io_directory = IoFile::new(directory_file);
-        store.attach_journal_io_file(&io_directory)?;
+        let mut io_directory = IoFile::new(directory_file);
+        store.attach_journal_io_file(&mut io_directory)?;
         let open_member = |name| {
             let path = directory.join(name);
-            if repair {
+            if repair || io_directory.restricts_members() {
                 return open_file(&path, false, &io_directory);
             }
             use rustix::fs::{Mode, OFlags, open};
