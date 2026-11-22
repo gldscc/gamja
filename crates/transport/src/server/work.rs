@@ -96,7 +96,11 @@ pub(super) async fn admit(state: &ServerState, bytes: usize) -> Result<Work> {
     admit_message(state, bytes, false).await
 }
 
-async fn admit_message(state: &ServerState, bytes: usize, defer_execution: bool) -> Result<Work> {
+pub(super) async fn admit_message(
+    state: &ServerState,
+    bytes: usize,
+    defer_execution: bool,
+) -> Result<Work> {
     let class = match &state.backend {
         Backend::Block(..) => Class::Block,
         Backend::Objects(..) => Class::S3,
@@ -116,12 +120,7 @@ async fn admit_message(state: &ServerState, bytes: usize, defer_execution: bool)
     } else {
         None
     };
-    let staged = state
-        .config
-        .node_credits
-        .as_ref()
-        .is_some_and(|node| node.staged() || defer_execution)
-        && class == Class::Block;
+    let staged = defer_execution && class == Class::Block && state.config.node_credits.is_some();
     let credit = match &state.config.node_credits {
         Some(credits) => Some(
             if staged {

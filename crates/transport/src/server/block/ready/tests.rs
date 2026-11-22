@@ -83,7 +83,7 @@ impl BlockOwner for DeclinedCrossVolumePair {
 
 #[tokio::test]
 async fn declined_cross_volume_pair_falls_back_with_each_original_access() -> Result<()> {
-    let credits = Credits::configured(4, 16 << 20, 1 << 20, [true; 3], true)?;
+    let credits = Credits::new(4, 16 << 20, 1 << 20, [true; 3])?;
     let _s3 = credits.acquire(Class::S3, 2, 0)?;
     let _nfs = credits.acquire(Class::Nfs, 1, 0)?;
     let occupied = credits.acquire(Class::Block, 1, 0)?;
@@ -105,7 +105,8 @@ async fn declined_cross_volume_pair_falls_back_with_each_original_access() -> Re
     let lane = Arc::new(ReadyLane::default());
     let mut replies = Vec::with_capacity(2);
     for volume in [1, 2] {
-        let work = work::PreparedMessage::new(work::admit(&state, SECTOR_BYTES).await?);
+        let work =
+            work::PreparedMessage::new(work::admit_message(&state, SECTOR_BYTES, true).await?);
         let ticket = work.execution_ticket(&state);
         let (reply, response) = oneshot::channel();
         replies.push(response);
@@ -157,7 +158,7 @@ async fn declined_cross_volume_pair_falls_back_with_each_original_access() -> Re
 
 #[tokio::test]
 async fn staged_pair_keeps_one_execution_slot_after_the_first_reply() -> Result<()> {
-    let credits = Credits::configured(4, 16 << 20, 1 << 20, [true; 3], true)?;
+    let credits = Credits::new(4, 16 << 20, 1 << 20, [true; 3])?;
     let _s3 = credits.acquire(Class::S3, 2, 0)?;
     let _nfs = credits.acquire(Class::Nfs, 1, 0)?;
     let occupied = credits.acquire(Class::Block, 1, 0)?;
@@ -190,7 +191,8 @@ async fn staged_pair_keeps_one_execution_slot_after_the_first_reply() -> Result<
     };
     let mut replies = Vec::with_capacity(2);
     for offset in [0, SECTOR_BYTES as u64] {
-        let work = work::PreparedMessage::new(work::admit(&state, SECTOR_BYTES).await?);
+        let work =
+            work::PreparedMessage::new(work::admit_message(&state, SECTOR_BYTES, true).await?);
         let ticket = work.execution_ticket(&state);
         let (reply, response) = oneshot::channel();
         replies.push(response);

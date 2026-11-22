@@ -23,7 +23,6 @@ pub struct Credits {
     usage: Mutex<Usage>,
     changed: Condvar,
     released: tokio::sync::watch::Sender<()>,
-    staged: bool,
 }
 
 #[derive(Clone, Copy, Default, Debug, serde::Serialize)]
@@ -61,16 +60,6 @@ impl Credits {
         start_bytes: usize,
         enabled: [bool; FOREGROUND.len()],
     ) -> Result<Arc<Self>> {
-        Self::configured(requests, bytes, start_bytes, enabled, false)
-    }
-
-    pub fn configured(
-        requests: usize,
-        bytes: usize,
-        start_bytes: usize,
-        enabled: [bool; FOREGROUND.len()],
-        staged: bool,
-    ) -> Result<Arc<Self>> {
         if requests == 0 || bytes == 0 || start_bytes == 0 {
             return Err(Error::InvalidArgument(
                 "node credit limits must be positive",
@@ -86,12 +75,7 @@ impl Credits {
             usage: Mutex::new(Usage::default()),
             changed: Condvar::new(),
             released: tokio::sync::watch::Sender::new(()),
-            staged,
         }))
-    }
-
-    pub fn staged(&self) -> bool {
-        self.staged
     }
 
     /// Maximum simultaneous starts this class could occupy under the original gate.

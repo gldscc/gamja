@@ -216,7 +216,7 @@ mod tests {
 
     #[tokio::test]
     async fn staged_upload_credits_follow_the_detached_worker() {
-        let credits = Credits::configured(4, 16 * 1024, 1024, [true; 3], true).unwrap();
+        let credits = Credits::new(4, 16 * 1024, 1024, [true; 3]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
         let ingress = Arc::new(Semaphore::new(1));
         let response = admit(
