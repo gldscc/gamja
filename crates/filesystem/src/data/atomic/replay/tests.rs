@@ -318,22 +318,62 @@ fn replay_materializes_one_receipt_for_two_edits_and_rolls_back_epoch_overflow()
         files.replay_journal_edits(
             &invalid,
             &[],
+            None,
             |_| Ok(vec![receipts[1].clone()]),
             |_| panic!("the shadowed approval still requires valid metadata"),
         ),
         Err(Error::Storage(::model::Error::Corruption(_)))
     ));
-    let mut raw = store.begin_write().unwrap();
-    raw.put(b"test/files-checkpoint-cut", b"atomic").unwrap();
-    let before_stage = raw.write_cost();
-    let (operations, bytes) = files.journal_checkpoint_cost(&first, &[]).unwrap();
-    let tx = files.adopt_journal_checkpoint(raw).unwrap();
-    files
-        .stage_journal_edits(&tx, &first, vec![receipts[1].clone()], &[])
+    let prepared = files.prepare_journal_replay(&first).unwrap();
+    let stage = |plan: Option<&PreparedJournalReplay<'_>>| {
+        let mut raw = store.begin_write().unwrap();
+        raw.put(b"test/files-checkpoint-cut", b"atomic").unwrap();
+        let before = raw.write_cost();
+        let tx = files.adopt_journal_checkpoint(raw).unwrap();
+        let reused = files
+            .stage_journal_edits(&tx, &first, vec![receipts[1].clone()], &[], plan)
+            .unwrap();
+        (tx.into_staged_native().unwrap(), before, reused)
+    };
+    let (slow, before_slow, reused) = stage(None);
+    assert!(!reused);
+    let slow_operations = slow.write_cost().operations - before_slow.operations;
+    drop(slow);
+    let (fast, before_fast, reused) = stage(Some(&prepared));
+    assert!(reused);
+    assert!(fast.write_cost().operations - before_fast.operations < slow_operations);
+    drop(fast);
+
+    let tx = files
+        .adopt_journal_checkpoint(store.begin_write().unwrap())
         .unwrap();
+    tx.open_table(TRUNCATES)
+        .unwrap()
+        .insert(first[0].0.inode, 0)
+        .unwrap();
+    assert!(matches!(
+        files.stage_journal_edits(&tx, &first, vec![receipts[1].clone()], &[], Some(&prepared)),
+        Err(Error::Stale)
+    ));
+    drop(tx);
+
+    store
+        .transaction(|tx| tx.put(b"test/unrelated", b"generation changed"))
+        .unwrap();
+    let (stale, before_stale, reused) = stage(Some(&prepared));
+    assert!(!reused);
+    assert_eq!(
+        stale.write_cost().operations - before_stale.operations,
+        slow_operations
+    );
+    drop(stale);
+
+    let prepared = files.prepare_journal_replay(&first).unwrap();
+    let (raw, before_stage, reused) = stage(Some(&prepared));
+    assert!(reused);
+    let (operations, bytes) = files.journal_checkpoint_cost(&first, &[]).unwrap();
     assert_eq!(files.live_epoch().unwrap(), epoch);
     assert!(store.get(b"test/files-checkpoint-cut").unwrap().is_none());
-    let raw = tx.into_staged_native().unwrap();
     let after_stage = raw.write_cost();
     assert!(after_stage.operations - before_stage.operations <= operations);
     assert!(after_stage.bytes - before_stage.bytes <= bytes);
@@ -364,6 +404,7 @@ fn replay_materializes_one_receipt_for_two_edits_and_rolls_back_epoch_overflow()
         files.replay_journal_edits(
             &second,
             &[],
+            None,
             |_| Ok(vec![receipts[0].clone()]),
             |_| panic!("overflow must fail before committing the cut"),
         ),
@@ -429,6 +470,7 @@ fn checkpoint_preserves_interleaved_reused_approvals_and_checks_conflicting_rece
         files.replay_journal_edits(
             &conflicting,
             &reuse,
+            None,
             |_| Ok(originals.to_vec()),
             |_| panic!("a conflicting shadowed receipt cannot advance the cut")
         ),
@@ -440,7 +482,7 @@ fn checkpoint_preserves_interleaved_reused_approvals_and_checks_conflicting_rece
     let before = raw.write_cost();
     let tx = files.adopt_journal_checkpoint(raw).unwrap();
     files
-        .stage_journal_edits(&tx, &writes, originals.to_vec(), &reuse)
+        .stage_journal_edits(&tx, &writes, originals.to_vec(), &reuse, None)
         .unwrap();
     let raw = tx.into_staged_native().unwrap();
     let after = raw.write_cost();

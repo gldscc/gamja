@@ -5,22 +5,31 @@ pub(crate) const ABORTED: u64 = 1 << 63;
 use crate::{FileSystem, format::*, model::*};
 use contracts::{BlobPort, NamespacePort};
 use kv::{Durability, WriteTransaction};
+fn private(
+    node: &Node,
+    owner_at: impl Fn(u64) -> Result<Option<u64>>,
+    is_staged: impl FnOnce(u64) -> Result<bool>,
+) -> Result<bool> {
+    match owner_at(node.attrs.inode)?.or(owner_at(node.parent)?) {
+        Some(owner) => is_staged(owner),
+        None => Ok(false),
+    }
+}
+
 pub(crate) fn private_in(tx: &WriteTransaction, node: &Node) -> Result<bool> {
     let owners = tx.open_table(TREE_OWNERS).map_err(backend)?;
-    let owner = owners
-        .get(node.attrs.inode)
-        .map_err(backend)?
-        .map(|v| v.value())
-        .or(owners.get(node.parent).map_err(backend)?.map(|v| v.value()));
-    Ok(if let Some(owner) = owner {
-        tx.open_table(TREE_STAGES)
-            .map_err(backend)?
-            .get(owner)
-            .map_err(backend)?
-            .is_some()
-    } else {
-        false
-    })
+    private(
+        node,
+        |inode| Ok(owners.get(inode).map_err(backend)?.map(|v| v.value())),
+        |owner| {
+            Ok(tx
+                .open_table(TREE_STAGES)
+                .map_err(backend)?
+                .get(owner)
+                .map_err(backend)?
+                .is_some())
+        },
+    )
 }
 pub(crate) fn epoch_in(tx: &WriteTransaction) -> Result<u64> {
     Ok(tx
@@ -99,23 +108,17 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
     pub(crate) fn hidden_tree_node(&self, tx: &kv::ReadTransaction, node: &Node) -> Result<bool> {
         let owners = tx.open_table(TREE_OWNERS).map_err(backend)?;
-        let owner = owners
-            .get(node.attrs.inode)
-            .map_err(backend)?
-            .map(|v| v.value())
-            .or(owners.get(node.parent).map_err(backend)?.map(|v| v.value()));
-        let Some(owner) = owner else {
-            return Ok(false);
-        };
-        if tx
-            .open_table(TREE_STAGES)
-            .map_err(backend)?
-            .get(owner)
-            .map_err(backend)?
-            .is_some()
-        {
-            return Ok(true);
-        }
-        Ok(false)
+        private(
+            node,
+            |inode| Ok(owners.get(inode).map_err(backend)?.map(|v| v.value())),
+            |owner| {
+                Ok(tx
+                    .open_table(TREE_STAGES)
+                    .map_err(backend)?
+                    .get(owner)
+                    .map_err(backend)?
+                    .is_some())
+            },
+        )
     }
 }

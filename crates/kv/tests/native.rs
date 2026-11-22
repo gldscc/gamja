@@ -101,10 +101,31 @@ fn staged_native_writer_preserves_both_namespace_registries_in_one_root() {
     assert_eq!(table_right.get("shared").unwrap().unwrap().value(), 22);
     assert!(table_right.get("left-only").unwrap().is_none());
 
+    let stamp = left.native_read_stamp(&read_left, 0).unwrap();
+    assert!(right.native_read_stamp(&read_left, 0).is_none());
+    let tx = right.begin_write().unwrap();
+    assert!(!tx.can_reuse_native_read(&stamp));
+    tx.open_table(TABLE)
+        .unwrap()
+        .insert("unrelated", 23)
+        .unwrap();
+    let tx = left
+        .adopt_native_write(tx.into_staged_native().unwrap())
+        .unwrap();
+    assert!(tx.can_reuse_native_read(&stamp));
+    let prefix = Database::native_namespace_prefix(b"native").unwrap();
+    tx.with_native(|raw| raw.delete(&prefix)).unwrap();
+    assert!(!tx.can_reuse_native_read(&stamp));
+    drop(tx);
+
     let clone = dir.path().join("same-uuid.img");
     std::fs::copy(&path, &clone).unwrap();
-    let other = Store::new(Group::open(&[clone]).unwrap(), Limits::default()).unwrap();
+    let other = Arc::new(Store::new(Group::open(&[clone]).unwrap(), Limits::default()).unwrap());
     assert_eq!(other.id(), store.id());
+    let copied_db = Database::raw(other.clone(), b"native").unwrap();
+    let copied = copied_db.begin_write().unwrap();
+    assert!(!copied.can_reuse_native_read(&stamp));
+    drop(copied);
     let mut foreign = other.begin_write().unwrap();
     foreign.put(b"unpublished", b"foreign").unwrap();
     assert!(matches!(

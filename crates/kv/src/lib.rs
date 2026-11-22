@@ -15,7 +15,7 @@ pub use redb::{
     TableHandle, Value,
 };
 pub use table::{ReadOnlyTable, Table};
-pub use transaction::{ReadTransaction, WriteTransaction};
+pub use transaction::{NativeReadStamp, ReadTransaction, WriteTransaction};
 pub use volume::Snapshot;
 pub use volume::Transaction as NativeTransaction;
 pub mod backends {

@@ -118,6 +118,11 @@ impl Transaction<'_> {
     pub fn generation(&self) -> u64 {
         self.group.generation()
     }
+    /// Check for modifications, including deletions, in this writer's overlay.
+    pub fn has_pending_prefix(&self, prefix: &[u8]) -> bool {
+        self.overlay.has_prefix(prefix)
+    }
+
     pub fn operations(&self) -> usize {
         self.operations
     }
