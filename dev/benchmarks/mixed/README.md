@@ -314,6 +314,9 @@ Records can be skipped during simultaneous completion. Diagnostic S3 and
 Block HTTP responses expose the same numeric trace ID. With
 `--stall-trace`, the Block driver saves separate IDs for WRITE and FLUSH
 when it sends separate RPCs. NFS carries the RPC XID in its trace record.
+For a retained NFS write tail, the analyzer also joins sends made by the
+triggering client thread to unique server XIDs using the client kernel trace.
+Sends on other threads and ambiguous server matches remain unjoined.
 For staged S3 PUT, `ingress_wait_us` times the body gate and `bytes_wait_us`
 times the subsequent shared byte reservation. `journal_queue_us` is
 the separate shared append-slot wait, including a timed-out admission.

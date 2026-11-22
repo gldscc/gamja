@@ -135,12 +135,14 @@ def nfs_delay_tail(folder):
     attempt = json.loads(trigger.read_text())
     start, finish = attempt["start_monotonic_ns"], attempt["end_monotonic_ns"]
     tasks = defaultdict(list)
+    client_tid = attempt.get("client_tid")
+    sends = {}
     with kernel.open() as lines:
         for line in lines:
             event = EVENT.search(line)
             if not event:
                 continue
-            _, seconds, fraction, kind, fields = event.groups()
+            tid, seconds, fraction, kind, fields = event.groups()
             at = timestamp(seconds, fraction)
             if not start <= at <= finish:
                 continue
@@ -151,7 +153,10 @@ def nfs_delay_tail(folder):
             else:
                 continue
             if match := NFS_TASK_XID.search(fields):
-                tasks[match[1]].append((at, state, int(match[2], 16)))
+                task, xid = match[1], int(match[2], 16)
+                tasks[task].append((at, state, xid))
+                if state == "send" and int(tid) == client_tid:
+                    sends.setdefault((task, xid), at - start)
 
     refusal_file = folder / "requests.log"
     reasons = defaultdict(list)
@@ -162,10 +167,11 @@ def nfs_delay_tail(folder):
                 reasons[row["xid"]].append(row)
         for row in requests(refusal_file):
             if row["class"] == "nfs" and row.get("xid"):
-                requests_by_xid[row["xid"]][row["id"]] = {
+                requests_by_xid[row["xid"]][row["pid"], row["id"]] = {
                     field: row[field] for field in (
-                        "id", "status", "total_us", "storage_queue_us", "storage_us",
-                        "journal_queue_us", "slot_wait_us", "nfs_state_wait_us"
+                        "pid", "id", "op", "status", "total_us", "storage_queue_us", "storage_us",
+                        "journal_queue_us", "commit_queue_us", "device_queue_us", "device_us",
+                        "slot_wait_us", "nfs_state_wait_us"
                     ) if field in row
                 }
     chains = []
@@ -174,6 +180,8 @@ def nfs_delay_tail(folder):
             if (initial[1], delay[1], retry[1]) != ("send", "delay", "send"):
                 continue
             if initial[2] != delay[2] or initial[2] == retry[2]:
+                continue
+            if client_tid is not None and (task, initial[2]) not in sends:
                 continue
             chains.append({
                 "task": task, "initial_xid": initial[2], "retry_xid": retry[2],
@@ -184,7 +192,13 @@ def nfs_delay_tail(folder):
                 "initial_server_stages": list(requests_by_xid[initial[2]].values()),
                 "retry_server_stages": list(requests_by_xid[retry[2]].values()),
             })
-    return {"request": attempt, "delay_chains": chains}
+    requests_from_caller = [
+        {"task": task, "xid": xid, "send_after_start_ns": since_start,
+         "server_matches": len(requests_by_xid[xid]),
+         "server_stages": list(requests_by_xid[xid].values()) if len(requests_by_xid[xid]) == 1 else []}
+        for (task, xid), since_start in sends.items()
+    ]
+    return {"request": attempt, "delay_chains": chains, "requests_from_caller": requests_from_caller}
 
 
 def files_witness_admission(rows):

@@ -312,6 +312,7 @@ def nfs_worker(config, name, worker, read, tail_trigger=None):
                 try:
                     with tail_trigger.open("x") as output:
                         json.dump({"worker": worker, "sequence": sequence, "offset": offset,
+                                   "client_tid": threading.get_native_id(),
                                    "start_monotonic_ns": mark, "end_monotonic_ns": mark + row["ns"],
                                    "end_wall_ns": row.get("end_wall_ns", time.time_ns()),
                                    "write_ns": row["write_ns"], "flush_ns": row["flush_ns"],

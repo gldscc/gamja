@@ -261,3 +261,27 @@ class CommitTimelineTests(unittest.TestCase):
             self.assertEqual(chain["retry_gap_ns"], 102_000_000)
             self.assertEqual(chain["retry_xid"], 34)
             self.assertEqual(chain["backend_refusals"][0]["reason"], "journal_slots")
+
+    def test_nfs_tail_joins_the_trigger_thread_and_keeps_ambiguous_xids_unmatched(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / "nfs-write-tail.json").write_text(json.dumps({
+                "client_tid": 4, "start_monotonic_ns": 1_000_000_000,
+                "end_monotonic_ns": 1_100_000_000,
+            }))
+            (folder / "client-kernel.log").write_text(
+                "worker-5 [001] ..... 1.001000: xprt_transmit: task:1a@01 xid=0x20 status=0\n"
+                "worker-4 [001] ..... 1.002000: xprt_transmit: task:1b@01 xid=0x21 status=0\n"
+                "worker-4 [001] ..... 1.003000: xprt_transmit: task:1c@01 xid=0x22 status=0\n"
+            )
+            (folder / "requests.log").write_text(
+                "io_request pid=7 id=10 class=nfs op=write xid=32 total_us=10\n"
+                "io_request pid=7 id=11 class=nfs op=write xid=33 total_us=10\n"
+                "io_request pid=7 id=12 class=nfs op=commit xid=34 total_us=10\n"
+                "io_request pid=8 id=12 class=nfs op=commit xid=34 total_us=20\n"
+            )
+            joined, ambiguous = nfs_delay_tail(folder)["requests_from_caller"]
+            self.assertEqual((joined["xid"], joined["send_after_start_ns"]), (33, 2_000_000))
+            self.assertEqual(joined["server_stages"][0]["id"], 11)
+            self.assertEqual((ambiguous["xid"], ambiguous["server_matches"]), (34, 2))
+            self.assertEqual(ambiguous["server_stages"], [])
