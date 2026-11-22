@@ -108,6 +108,8 @@ impl Tree {
             }
             replacement = if children.is_empty() {
                 None
+            } else if frames.is_empty() && children.len() == 1 {
+                return collapse_child(writer, children.pop().unwrap());
             } else {
                 Some(Node::Branch { level, children }.write(writer)?)
             };
@@ -119,9 +121,24 @@ impl Tree {
     }
 }
 
-pub(super) fn collapse<W: PageWrite + ?Sized>(writer: &W, mut child: Child) -> Result<Tree> {
+pub(super) fn collapse<W: PageWrite + ?Sized>(writer: &W, child: Child) -> Result<Tree> {
+    collapse_with_bounds(writer, child, Bounds::default())
+}
+
+pub(super) fn collapse_child<W: PageWrite + ?Sized>(writer: &W, child: Child) -> Result<Tree> {
+    let bounds = Bounds {
+        minimum: Some(child.min.clone()),
+        upper: None,
+    };
+    collapse_with_bounds(writer, child, bounds)
+}
+
+fn collapse_with_bounds<W: PageWrite + ?Sized>(
+    writer: &W,
+    mut child: Child,
+    mut bounds: Bounds,
+) -> Result<Tree> {
     let mut ancestors = Vec::<Frame>::with_capacity(MAX_DEPTH);
-    let mut bounds = Bounds::default();
     loop {
         let (frame, node) = path::load(
             writer,

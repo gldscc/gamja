@@ -145,6 +145,27 @@ impl Branches {
         }
         Ok(self.out)
     }
+
+    pub(super) fn finish_root<W: PageWrite + ?Sized>(
+        self,
+        writer: &mut W,
+    ) -> Result<(Vec<Child>, bool)> {
+        if self.out.is_empty() && self.tail.is_none() && self.count == 1 {
+            let mut decoder = Decoder::new(&self.payload);
+            let min = KeyRef::decode(&mut decoder)?.owned();
+            let address = decoder.address()?;
+            decoder.finish()?;
+            return Ok((
+                vec![Child {
+                    min,
+                    address,
+                    level: self.level - 1,
+                }],
+                true,
+            ));
+        }
+        Ok((self.finish(writer)?, false))
+    }
 }
 pub(super) fn leaves<W: PageWrite + ?Sized>(
     writer: &mut W,
