@@ -313,35 +313,6 @@ impl Entry {
             (true, Some(second)) => second,
             _ => first,
         };
-        self.describe_inline_part(store, part)
-    }
-
-    pub(super) fn describe_inline_pair(
-        &self,
-        second: &Self,
-        shard: &Shard,
-        store: &Store,
-    ) -> Result<[Descriptor; 2]> {
-        if !self.is_inline()
-            || self.last
-            || !second.is_inline()
-            || !second.last
-            || self.approved != second.approved
-        {
-            return Err(corrupt("inline Native S3 pair differs from its approval"));
-        }
-        shard.with_approved_mutation(self.approved, |mutation| {
-            let (left, right) = inline_parts(mutation)?;
-            let right =
-                right.ok_or_else(|| corrupt("inline Native S3 checkpoint pair is missing"))?;
-            Ok([
-                self.describe_inline_part(store, left)?,
-                second.describe_inline_part(store, right)?,
-            ])
-        })
-    }
-
-    fn describe_inline_part(&self, store: &Store, part: InlinePart<'_>) -> Result<Descriptor> {
         if part.key_hash != self.key_hash
             || part.position as u64 != self.position
             || part.descriptor.len() != self.description_bytes
@@ -764,8 +735,6 @@ mod tests {
         drop(pool);
 
         let pool = crate::Pool::open(&[image], Limits::default())?;
-        let store = pool.raw_store();
-        store.enable_device_queue()?;
         let journal = attach(&pool, false)?;
         let log = &journal.logs[index];
         let [first, second] = {
@@ -776,32 +745,6 @@ mod tests {
         assert!(first.is_inline() && second.is_inline());
         assert!(!first.last && second.last);
         assert_eq!(first.approved, second.approved);
-        let reads = || -> Result<u64> {
-            Ok(store
-                .device_io_stats()?
-                .iter()
-                .map(|device| device.by_op[volume::device::IoOp::Read as usize].operations)
-                .sum())
-        };
-        let before = reads()?;
-        let independent = [
-            first.describe(&log.shard, &store)?,
-            second.describe(&log.shard, &store)?,
-        ];
-        let separate_reads = reads()? - before;
-        let pair = [first, second];
-        let mut lanes: [&[Entry]; 2] = [&[], &[]];
-        lanes[index] = &pair;
-        let before = reads()?;
-        let mut grouped = journal.describe_checkpoint(lanes)?;
-        let grouped_reads = reads()? - before;
-        // This record is larger than the compact proof. Each lookup checks the
-        // compact location and then reads the full proof.
-        assert_eq!((separate_reads, grouped_reads), (4, 2));
-        for (actual, expected) in grouped[index].drain(..).zip(independent) {
-            assert_eq!(actual.object, expected.object);
-            assert_eq!(actual.frames.len(), expected.frames.len());
-        }
         assert_eq!(journal.checkpoint_step()?, 2);
         assert_eq!(
             first.describe(&log.shard, &journal.store)?.object,

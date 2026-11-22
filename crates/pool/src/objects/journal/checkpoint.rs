@@ -240,26 +240,11 @@ impl Journal {
         Ok(done)
     }
 
-    pub(super) fn describe_checkpoint(
-        &self,
-        entries: [&[Entry]; 2],
-    ) -> Result<[Vec<Descriptor>; 2]> {
+    fn describe_checkpoint(&self, entries: [&[Entry]; 2]) -> Result<[Vec<Descriptor>; 2]> {
         let mut descriptors = entries.map(|list| Vec::with_capacity(list.len()));
         for ((log, list), descriptors) in self.logs.iter().zip(entries).zip(&mut descriptors) {
-            let mut entries = list.iter();
-            while let Some(entry) = entries.next() {
-                if entry.is_inline() && !entry.last {
-                    let second = entries
-                        .next()
-                        .ok_or_else(|| corrupt("inline Native S3 checkpoint pair is incomplete"))?;
-                    descriptors.extend(entry.describe_inline_pair(
-                        second,
-                        &log.shard,
-                        &self.store,
-                    )?);
-                } else {
-                    descriptors.push(entry.describe(&log.shard, &self.store)?);
-                }
+            for entry in list {
+                descriptors.push(entry.describe(&log.shard, &self.store)?);
             }
         }
         Ok(descriptors)
