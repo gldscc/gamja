@@ -340,7 +340,9 @@ separate WRITE and FLUSH RPCs, and a combined RPC is joined once. IDs found
 under more than one process in the cell are counted as ambiguous and left
 unjoined. Adding
 `GAMJA_IO_JOINT_COW_PROBE=1` supplies object checkpoint markers for identifying
-the Control leases used by those checkpoints.
+the Control leases used by those checkpoints. The join uses the Store ID and
+lease interval. A marker without a Store ID must match exactly one lease in
+its process.
 With `--nfs-wire`, the same analyzer includes the twelve slowest captured
 NFS WRITE RPCs and joins unambiguous XIDs to the owner and its writer leases
 and device grants. Ambiguous XIDs and missing retained records remain visible

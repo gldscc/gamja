@@ -17,9 +17,10 @@ class PutTimelineTests(unittest.TestCase):
                 "io_request pid=1 id=7 class=s3 op=put mono_start_ns=1000 total_us=3 body_ready_us=1\n")
             (cell/"s3-put.log").write_text("s3_wire receive request=7 receive_body_us=1\n")
             (cell/"s3-checkpoints.log").write_text(
-                "s3_checkpoint_probe pid=1 writer_ns=1500 commit_ns=2800 done_ns=4000\n")
+                "s3_checkpoint_probe pid=1 store=primary writer_ns=1500 commit_ns=2800 done_ns=4000\n")
             (cell/"commit-writers.log").write_text(
-                "commit_writer pid=1 class=control store=store granted_ns=1400 released_ns=3200\n")
+                "commit_writer pid=1 class=control store=primary granted_ns=1400 released_ns=3200\n"
+                "commit_writer pid=1 class=control store=other granted_ns=1300 released_ns=3500\n")
             (cell/"journal-phases.log").touch()
             result = analyze(cell)
         self.assertEqual(result["matched_s3_checkpoint_writer_intervals"], 1)
@@ -33,6 +34,8 @@ class PutTimelineTests(unittest.TestCase):
         self.assertEqual(request_checkpoint_overlap(owner, matched[1]), {
             "request_ns": 1650, "before_body_ready_ns": 550, "after_body_ready_ns": 1100})
         self.assertFalse(checkpoint_writer_intervals([probe], [lease, dict(lease, released_ns=4000)]))
+        self.assertFalse(checkpoint_writer_intervals(
+            [dict(probe, store="primary", ok=0)], [dict(lease, store="primary")]))
 
     def test_clips_and_merges_intersecting_grants(self):
         self.assertEqual(overlap((10, 30), [(27, 35), (1, 11), (12, 20), (14, 22)]), 14)

@@ -150,21 +150,33 @@ def stats(values):
                                      for name, p in (("p50", .5), ("p95", .95), ("p99", .99), ("max", 1))}}
 
 
-def checkpoint_writer_intervals(probes, leases):
-    by_process = defaultdict(list)
+def checkpoint_writers(probes, leases):
+    """Attribute each successful checkpoint to at most one Store writer."""
+    by_process = defaultdict(lambda: defaultdict(list))
     for lease in leases:
         if lease["class"] == "control":
-            by_process[lease["pid"]].append(lease)
-    matched = defaultdict(set)
+            by_process[lease["pid"]][lease.get("store")].append(lease)
+    matched = set()
     for probe in probes:
-        if not 0 < probe["writer_ns"] <= probe["commit_ns"] <= probe["done_ns"]:
+        if not probe.get("ok", 1) or not 0 < probe["writer_ns"] <= probe["commit_ns"] <= probe["done_ns"]:
             continue
-        candidates = [(row["granted_ns"], row["released_ns"]) for row in by_process[probe["pid"]]
+        stores = by_process.get(probe["pid"], {})
+        rows = (stores.get(probe["store"], ()) if "store" in probe
+                else (row for leases in stores.values() for row in leases))
+        candidates = [row for row in rows
                       if row["granted_ns"] <= probe["writer_ns"] <= probe["commit_ns"]
                       <= row["released_ns"] <= probe["done_ns"]]
         if len(candidates) == 1:
-            matched[probe["pid"]].add(candidates[0])
+            row, = candidates
+            matched.add((row["pid"], row.get("store"), row["granted_ns"], row["released_ns"]))
     return matched
+
+
+def checkpoint_writer_intervals(probes, leases):
+    intervals = defaultdict(set)
+    for pid, _, begin, end in checkpoint_writers(probes, leases):
+        intervals[pid].add((begin, end))
+    return intervals
 
 
 def request_checkpoint_overlap(owner, holds):
@@ -214,7 +226,7 @@ def analyze(directory):
     holds = None
     if checkpoint_log.is_file() and lease_log.is_file():
         holds = checkpoint_writer_intervals(
-            records(checkpoint_log, "s3_checkpoint_probe "),
+            records(checkpoint_log, "s3_checkpoint_probe ", ("store",)),
             records(lease_log, "commit_writer ", ("class", "store")),
         )
 

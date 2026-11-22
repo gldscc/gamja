@@ -9,7 +9,7 @@ from pathlib import Path
 
 from block_scheduler import timestamp
 from journal_phases import load, records
-from put_timeline import EVENT, durable_queue_wait, kernel_evidence, kernel_intervals, overlap, stats
+from put_timeline import EVENT, checkpoint_writers, durable_queue_wait, kernel_evidence, kernel_intervals, overlap, stats
 from request_stages import requests
 
 
@@ -223,16 +223,6 @@ def files_checkpoint_holds(checkpoints, leases, device_rows):
             for edits, samples in sorted(grouped.items())}
 
 
-def classify(holder, checkpoints):
-    if holder["class"] == "control" and any(
-        row["ok"] and row["pid"] == holder["pid"]
-        and holder["granted_ns"] <= row["writer_ns"] <= row["commit_ns"] <= holder["released_ns"] <= row["done_ns"]
-        for row in checkpoints
-    ):
-        return "object_checkpoint"
-    return holder["class"]
-
-
 def block_rpc_roles(attempt):
     write = attempt.get("server_write_request")
     flush = attempt.get("server_flush_request")
@@ -295,14 +285,17 @@ def analyze(folder):
         if row["op"] in ("flush", "durable_write"):
             phases[row["pid"], row["class"], row["request"]].append((row["granted_ns"], row["done_ns"]))
     checkpoint_log = folder/"s3-checkpoints.log"
-    checkpoints = list(records(checkpoint_log, "s3_checkpoint_probe ")) if checkpoint_log.is_file() else []
+    checkpoints = list(records(checkpoint_log, "s3_checkpoint_probe ", ("store",))) if checkpoint_log.is_file() else []
+    object_writers = checkpoint_writers(checkpoints, leases)
     files_log = folder/"files-journal.log"
     files_checkpoints = list(records(files_log, "files_checkpoint ", ("pool",))) if files_log.is_file() else []
     held_by_source = defaultdict(int)
     for row in leases:
         if not row["queued_ns"] <= row["granted_ns"] <= row["released_ns"]:
             raise ValueError("out-of-order writer lease")
-        row["source"] = classify(row, checkpoints)
+        writer = row["pid"], row["store"], row["granted_ns"], row["released_ns"]
+        row["source"] = ("object_checkpoint" if row["class"] == "control" and writer in object_writers
+                         else row["class"])
         held_by_source[row["source"]] += row["released_ns"] - row["granted_ns"]
         by_store[row["pid"], row["store"]].append(row)
         if row["class"] == "block" and row["request"]:

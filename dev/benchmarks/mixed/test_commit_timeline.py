@@ -5,7 +5,6 @@ import unittest
 
 from commit_timeline import (
     analyze,
-    classify,
     files_checkpoint_holds,
     files_witness_admission,
     nfs_delay_tail,
@@ -25,7 +24,7 @@ def block_lease(request, queued, granted, released, *, pid=1):
                 released_ns=released, **{"class": "block"})
 
 
-def block_timeline(attempts, *, owners=(), grants=(), leases=()):
+def block_timeline(attempts, *, owners=(), grants=(), leases=(), checkpoints=()):
     with tempfile.TemporaryDirectory() as temporary:
         folder = Path(temporary)
         (folder / "block.jsonl").write_text("".join(json.dumps(row) + "\n" for row in attempts))
@@ -33,6 +32,7 @@ def block_timeline(attempts, *, owners=(), grants=(), leases=()):
             ("requests.log", "io_request", owners),
             ("journal-phases.log", "journal_durable_phase", grants),
             ("commit-writers.log", "commit_writer", leases),
+            ("s3-checkpoints.log", "s3_checkpoint_probe", checkpoints),
         ):
             (folder / name).write_text("".join(
                 prefix + " " + " ".join(f"{key}={value}" for key, value in row.items()) + "\n"
@@ -132,12 +132,16 @@ class CommitTimelineTests(unittest.TestCase):
         self.assertEqual(preceding(waiting, [previous, interleaved, waiting]),
                          [(previous, 10), (interleaved, 14)])
 
-    def test_checkpoint_marker_must_match_holder_and_process(self):
-        holder = {"class": "control", "pid": 4, "granted_ns": 30, "released_ns": 80}
-        mark = {"ok": 1, "pid": 4, "writer_ns": 32, "commit_ns": 49, "done_ns": 83}
-        self.assertEqual(classify(holder, [mark]), "object_checkpoint")
-        self.assertEqual(classify(holder, [dict(mark, pid=8)]), "control")
-        self.assertEqual(classify(holder, [dict(mark, writer_ns=29)]), "control")
+    def test_checkpoint_marker_must_match_one_store_and_process(self):
+        holder = dict(pid=4, store="primary", queued_ns=25, granted_ns=30, released_ns=80,
+                      request=0, **{"class": "control"})
+        other = dict(holder, store="secondary", granted_ns=26, released_ns=82)
+        mark = dict(ok=1, objects=1, pid=4, writer_ns=32, commit_ns=49, done_ns=83)
+        def observed(checkpoint):
+            return block_timeline([], leases=[holder, other], checkpoints=[checkpoint])["observed_writer_hold_ns"]
+        self.assertEqual(observed(mark), {"control": 106})
+        self.assertEqual(observed(dict(mark, store="primary")), {"object_checkpoint": 50, "control": 56})
+        self.assertEqual(observed(dict(mark, store="primary", pid=8)), {"control": 106})
 
 
     def test_witness_distinguishes_inflight_from_later_grants(self):
