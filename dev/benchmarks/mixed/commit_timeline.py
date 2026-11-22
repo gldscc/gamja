@@ -58,7 +58,8 @@ def nfs_write_timeline(wire, owner, device_rows, stores, kernel):
             continue
         identity = row["pid"], row["id"]
         result["owner"] = {key: row[key] for key in (
-            "pid", "id", "total_us", "receive_us", "storage_queue_us", "storage_us",
+            "pid", "id", "wall_ns", "total_us", "body_ready_us", "reply_ready_us", "reply_sent_us",
+            "receive_us", "storage_queue_us", "storage_us",
             "slot_wait_us", "nfs_state_wait_us", "commit_queue_us", "journal_queue_us",
             "device_queue_us", "device_us", "send_us",
         ) if key in row}

@@ -264,8 +264,10 @@ For request attribution, make a separate `--mixed-only --order B` run with
 `--server-env GAMJA_IO_REQUEST_TRACE=1`. The `requests.log` timeline starts
 inside the server and includes only requests completed in the measured window.
 Use `request_stages.py` to summarize residence and wait times. On the disposable
-NFS client, `--nfs-wire` needs tcpdump and tshark. It saves reply statuses and
-timing without retaining packet data. For a split memory-pressure diagnostic,
+NFS client, `--nfs-wire` needs tcpdump and tshark. It saves reply statuses
+and the first and last observed TCP bytes of each decoded call and reply
+without retaining packet data. A missing completion timestamp means the
+capture did not cover the full record. For a split memory-pressure diagnostic,
 add `--server-env GAMJA_NFS_SPLIT_TRACE=1` to the traced split run.
 The request trace records the last general Store reservation denied on that
 request's traced thread, including the bytes requested and available.
