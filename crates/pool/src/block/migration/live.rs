@@ -64,6 +64,7 @@ impl NativeBlockShard {
         target: &dyn BlockImport,
         access: Access,
     ) -> Result<Option<OwnerEpoch>> {
+        let epoch = self.relocation_epoch(target, access.owner_epoch)?;
         let scope = self.access_scope(access)?;
         let view = self.store.snapshot()?;
         let state = self.load_state(view.get(scope.key())?)?;
@@ -72,13 +73,6 @@ impl NativeBlockShard {
         if state.status != Status::Retired {
             return Ok(None);
         }
-        let epoch = OwnerEpoch(
-            access
-                .owner_epoch
-                .0
-                .checked_add(1)
-                .ok_or(Error::InvalidArgument("block owner epoch cannot advance"))?,
-        );
         match target.verify_relocation(
             access.volume,
             epoch,
@@ -117,19 +111,8 @@ impl<'a> CowRelocation<'a> {
         boundary: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
         owner.validate_cow_relocation()?;
-        if owner.shard != target.shard() || owner.store.id() == target.pool_id() {
-            return Err(Error::InvalidArgument(
-                "block move requires distinct Pools with the same shard ID",
-            ));
-        }
+        let successor = owner.relocation_epoch(&*target, access.owner_epoch)?;
         let scope = owner.access_scope(access)?;
-        let successor = OwnerEpoch(
-            access
-                .owner_epoch
-                .0
-                .checked_add(1)
-                .ok_or(Error::InvalidArgument("block owner epoch cannot advance"))?,
-        );
         let baseline = owner.store.snapshot()?;
         let source = owner.load_state(baseline.get(scope.key())?)?;
         let outgoing = baseline.get(&scope.sector(OUTGOING))?;
