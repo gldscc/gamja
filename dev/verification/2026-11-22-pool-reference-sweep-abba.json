@@ -58,5 +58,21 @@
     "Read/write figures are Volume device-queue operations and bytes, not physical SSD or NAND counters.",
     "OS page cache was not evicted between repetitions. The Pool was drained, so this run does not measure live S3/NFS/CSI p99, RSS, or write amplification.",
     "The Volume graph walk still visits all reachable tree and overflow pages; the Blob reference pass no longer exports unrelated rows."
-  ]
+  ],
+  "logical_relocation": {
+    "baseline": "6ae48a72",
+    "candidate": "c7dc83ca",
+    "fixture": "One 768 MiB sparse APFS image cloned before each run. 72 distinct 1 MiB BLAKE3 XOF objects (input is the big-endian u64 object index); delete each object whose index is not divisible by 9.",
+    "procedure": "Run separately compiled native release binaries sequentially with the default Volume limits and default GC options. Enable device queue counters, drain, time collect once per cloned image without tracing, reopen, then compare all eight live objects with their original bytes.",
+    "order": "ABBABAAB",
+    "elapsed_us": [252021, 245976, 232047, 240939, 224989, 234033, 229003, 221960],
+    "median_us": {"A": 237486, "B": 228518},
+    "per_collection": {
+      "A": {"read_calls": 16313, "read_bytes": 82625413, "write_calls": 1722, "write_bytes": 14487552},
+      "B": {"read_calls": 14253, "read_bytes": 74187653, "write_calls": 1722, "write_bytes": 14487552},
+      "both": {"input_rows": 2314, "copied_chunks": 114, "copied_bytes": 8356741, "pruned_locators": 793, "free_segments": 2}
+    },
+    "readback": "Passed after reopening all eight trial images.",
+    "limitations": "Warm file-backed Pool maintenance on one SSD. OS cache was not evicted. Counters are Volume device-queue operations, not physical SSD or NAND traffic."
+  }
 }
