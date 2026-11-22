@@ -34,8 +34,6 @@ impl JournalPhase {
 #[derive(Clone, Copy)]
 struct JournalTrace {
     phase: JournalPhase,
-    dev: u64,
-    inode: u64,
 }
 
 thread_local! {
@@ -46,6 +44,19 @@ fn journal_phase_probe_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED
         .get_or_init(|| std::env::var_os("GAMJA_IO_JOURNAL_PHASE_PROBE").is_some_and(|v| v == "1"))
+}
+
+fn journal_guest_clock_ns() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::time::{ClockId, clock_gettime};
+        let now = clock_gettime(ClockId::Monotonic);
+        now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -246,6 +257,7 @@ impl DeviceQueue {
         &self,
         op: IoOp,
         bytes: usize,
+        file: Option<&File>,
         io: impl FnOnce() -> io::Result<usize>,
     ) -> io::Result<usize> {
         let Some(&limits) = self.limits.get() else {
@@ -307,9 +319,11 @@ impl DeviceQueue {
             started,
             completed: None,
         };
+        let guest_start_ns = journal_trace.map(|_| journal_guest_clock_ns()).unwrap_or(0);
         let result = io();
         permit.completed = result.as_ref().ok().copied();
         if let Some(((trace, ready_ns), granted_ns)) = journal_trace.zip(granted_ns) {
+            let guest_end_ns = journal_guest_clock_ns();
             let done_ns = owner::trace::monotonic_ns();
             drop(permit);
             let domain = match self.domain {
@@ -318,14 +332,21 @@ impl DeviceQueue {
                 }
                 IoDomain::Unknown => u64::MAX,
             };
+            let request = owner::trace::current().map_or(0, |trace| trace.id());
+            use std::os::unix::fs::MetadataExt;
+            let (dev, inode) = file
+                .and_then(|file| file.metadata().ok())
+                .map_or((0, 0), |metadata| (metadata.dev(), metadata.ino()));
+            #[cfg(target_os = "linux")]
+            let tid = rustix::thread::gettid().as_raw_pid();
+            #[cfg(not(target_os = "linux"))]
+            let tid = 0;
             eprintln!(
-                "journal_durable_phase pid={} class={} phase={} op={} domain={domain} dev={} inode={} ready_ns={ready_ns} granted_ns={granted_ns} done_ns={done_ns} bytes={bytes} ok={}",
+                "journal_durable_phase pid={} class={} phase={} op={} domain={domain} dev={dev} inode={inode} ready_ns={ready_ns} granted_ns={granted_ns} done_ns={done_ns} guest_start_ns={guest_start_ns} guest_end_ns={guest_end_ns} tid={tid} request={request} bytes={bytes} ok={}",
                 std::process::id(),
                 class.name(),
                 trace.phase.name(),
                 op.name(),
-                trace.dev,
-                trace.inode,
                 u8::from(result.is_ok()),
             );
         }
@@ -464,22 +485,16 @@ pub(crate) struct IoFile {
 }
 
 impl IoFile {
-    /// Classify only the enclosed durable I/O. Metadata failure suppresses the diagnostic row.
+    /// Classify only the enclosed durable I/O.
     pub(crate) fn observe_journal_phase<T>(
         &self,
         phase: JournalPhase,
         io: impl FnOnce() -> T,
     ) -> T {
-        use std::os::unix::fs::MetadataExt;
-
         if !journal_phase_probe_enabled() {
             return io();
         }
-        let trace = self.file.metadata().ok().map(|metadata| JournalTrace {
-            phase,
-            dev: metadata.dev(),
-            inode: metadata.ino(),
-        });
+        let trace = Some(JournalTrace { phase });
         struct Restore(Option<JournalTrace>);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -562,7 +577,7 @@ impl IoFile {
         bytes: usize,
         io: impl FnOnce() -> io::Result<usize>,
     ) -> io::Result<usize> {
-        self.queue.run(op, bytes, io)
+        self.queue.run(op, bytes, Some(&self.file), io)
     }
 
     #[cfg(unix)]
@@ -850,7 +865,7 @@ mod tests {
             let queue = &queue;
             let first = scope.spawn(move || {
                 owner::with_class(Class::Background, || {
-                    queue.run(IoOp::DurableWrite, 4096, || {
+                    queue.run(IoOp::DurableWrite, 4096, None, || {
                         first_tx.send(()).unwrap();
                         release_rx.recv_timeout(timeout).unwrap();
                         Ok(4096)
@@ -859,14 +874,17 @@ mod tests {
             });
             first_rx.recv_timeout(timeout).unwrap();
             let second = scope.spawn(move || {
-                owner::with_class(Class::Block, || queue.run(IoOp::Flush, 0, || Ok(0)))
+                owner::with_class(Class::Block, || queue.run(IoOp::Flush, 0, None, || Ok(0)))
             });
             let since = Instant::now();
             while queue.stats().unwrap().waiters == 0 {
                 assert!(since.elapsed() < timeout, "flush did not queue");
                 thread::yield_now();
             }
-            owner::with_class(Class::Nfs, || queue.run(IoOp::Read, 4096, || Ok(4096))).unwrap();
+            owner::with_class(Class::Nfs, || {
+                queue.run(IoOp::Read, 4096, None, || Ok(4096))
+            })
+            .unwrap();
             assert_eq!(queue.stats().unwrap().waiters, 1);
             release_tx.send(()).unwrap();
             first.join().unwrap().unwrap();
@@ -906,7 +924,7 @@ mod tests {
         let (active_tx, active_rx) = mpsc::channel();
         let active = Arc::clone(&queue);
         let first = thread::spawn(move || {
-            active.run(IoOp::Flush, 0, || {
+            active.run(IoOp::Flush, 0, None, || {
                 active_tx.send(()).unwrap();
                 release_rx.recv_timeout(timeout).unwrap();
                 Ok(0)
@@ -924,8 +942,10 @@ mod tests {
             let queue = Arc::clone(&queue);
             let done = done_tx.clone();
             thread::spawn(move || {
-                owner::with_class(class, || queue.run(IoOp::DurableWrite, 4096, || Ok(4096)))
-                    .unwrap();
+                owner::with_class(class, || {
+                    queue.run(IoOp::DurableWrite, 4096, None, || Ok(4096))
+                })
+                .unwrap();
                 done.send(()).unwrap();
             });
         }
