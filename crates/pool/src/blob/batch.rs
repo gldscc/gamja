@@ -4,7 +4,12 @@ use super::{
     keys,
 };
 use model::{ChunkId, DatasetId, Error, OperationId, Result};
-use volume::{Snapshot, Store, Transaction, budget::MemoryLease};
+use volume::{
+    Snapshot, Store, Transaction,
+    budget::{MemoryLease, WriteCost},
+};
+mod preparation;
+pub(crate) use preparation::ProjectionPreparation;
 
 pub(crate) struct Plan {
     unique: Vec<Unique>,
@@ -36,7 +41,7 @@ impl Check {
 }
 
 pub(crate) fn plan(tx: &mut Transaction<'_>, sources: &[(DatasetId, &[Chunk])]) -> Result<Check> {
-    plan_sources(tx, sources, None, false)
+    plan_sources(tx, sources, None, false, None)
 }
 
 pub(super) fn plan_projection(
@@ -44,13 +49,14 @@ pub(super) fn plan_projection(
     sources: &[(DatasetId, &[Chunk])],
     store: &Store,
     reuse_canonical: bool,
+    prepared: Option<&ProjectionPreparation<'_>>,
 ) -> Result<Plan> {
     let mut reader = if reuse_canonical {
         ProjectionReader::Writer(store, None)
     } else {
         ProjectionReader::Snapshot(store, None)
     };
-    plan_sources(tx, sources, Some(&mut reader), reuse_canonical)?.ready()
+    plan_sources(tx, sources, Some(&mut reader), reuse_canonical, prepared)?.ready()
 }
 
 enum ProjectionReader<'a> {
@@ -109,10 +115,17 @@ fn needs_verification(
     if chunk.payload.is_none() && chunk.journal.is_none() {
         return Ok(false);
     }
+    reader.with_bytes(tx, comparison_bytes(chunk, location), |read| {
+        chunk.verify_contents_reusing(read, location, canonical)
+    })?;
+    Ok(false)
+}
+
+fn comparison_bytes(chunk: &Chunk, location: Locator) -> usize {
     let raw_journal = chunk.journal.is_some_and(|frame| {
         frame.codec == ::blob::compression::RAW && frame.stored == chunk.logical
     });
-    let scratch = if raw_journal
+    if raw_journal
         && location.codec == ::blob::compression::RAW
         && location.stored_bytes == location.logical_bytes
     {
@@ -120,11 +133,7 @@ fn needs_verification(
         2 * chunk.logical as usize + volume::PAGE_BYTES
     } else {
         super::READ_BYTES
-    };
-    reader.with_bytes(tx, scratch, |read| {
-        chunk.verify_contents_reusing(read, location, canonical)
-    })?;
-    Ok(false)
+    }
 }
 
 fn plan_sources(
@@ -132,7 +141,14 @@ fn plan_sources(
     sources: &[(DatasetId, &[Chunk])],
     mut projection: Option<&mut ProjectionReader<'_>>,
     reuse_canonical: bool,
+    prepared: Option<&ProjectionPreparation<'_>>,
 ) -> Result<Check> {
+    let prepared = prepared.filter(|plan| tx.belongs_to(plan.store));
+    let cache_current = if let Some(plan) = prepared {
+        tx.accept_prepared_lookups(plan.store, plan.generation, plan.root, plan.cost)?
+    } else {
+        false
+    };
     let mut unique = Vec::<Unique>::new();
     let mut assignments = Vec::with_capacity(sources.len());
     let mut counters = Vec::<(DatasetId, u64)>::new();
@@ -141,6 +157,7 @@ fn plan_sources(
     for (source_index, (dataset, chunks)) in sources.iter().enumerate() {
         let mut row = Vec::with_capacity(chunks.len());
         for (chunk_index, chunk) in chunks.iter().enumerate() {
+            let observed = prepared.map(|plan| plan.rows[source_index][chunk_index]);
             if let Some(index) = unique
                 .iter()
                 .position(|entry| entry.dataset == *dataset && entry.hash == chunk.hash)
@@ -150,13 +167,15 @@ fn plan_sources(
                     if location.logical_bytes != chunk.logical {
                         return Err(format::corrupt("deduplication candidate length differs"));
                     }
-                    if needs_verification(
-                        tx,
-                        chunk,
-                        location,
-                        projection.as_deref_mut(),
-                        reuse_canonical.then_some(&mut canonical),
-                    )? {
+                    if !observed.is_some_and(|proof| proof.verifies(location))
+                        && needs_verification(
+                            tx,
+                            chunk,
+                            location,
+                            projection.as_deref_mut(),
+                            reuse_canonical.then_some(&mut canonical),
+                        )?
+                    {
                         verify.push((source_index, chunk_index, location));
                     }
                 } else {
@@ -177,29 +196,29 @@ fn plan_sources(
                 row.push(index);
                 continue;
             }
-            let stored = tx.get(&keys::index(*dataset, chunk.hash))?;
-            let (location, handle) = if let Some(stored) = stored {
-                let handle = format::handle(stored.as_ref())?;
-                drop(stored);
-                let value = tx.get(&keys::locator(*dataset, handle))?.ok_or_else(|| {
-                    format::corrupt("hash index references missing native locator")
-                })?;
-                let location = Locator::decode(*dataset, handle, value.as_ref())?;
+            let location = if cache_current {
+                observed.and_then(|proof| proof.location)
+            } else {
+                locate(tx, *dataset, chunk.hash)?
+            };
+            let (location, handle) = if let Some(location) = location {
                 if location.hash != chunk.hash || location.logical_bytes != chunk.logical {
                     return Err(format::corrupt(
                         "native hash index and encoded chunk disagree",
                     ));
                 }
-                if needs_verification(
-                    tx,
-                    chunk,
-                    location,
-                    projection.as_deref_mut(),
-                    reuse_canonical.then_some(&mut canonical),
-                )? {
+                if !observed.is_some_and(|proof| proof.verifies(location))
+                    && needs_verification(
+                        tx,
+                        chunk,
+                        location,
+                        projection.as_deref_mut(),
+                        reuse_canonical.then_some(&mut canonical),
+                    )?
+                {
                     verify.push((source_index, chunk_index, location));
                 }
-                (Some(location), handle)
+                (Some(location), location.handle)
             } else {
                 if projection.is_some() && chunk.payload.is_none() && chunk.journal.is_none() {
                     return Err(format::corrupt(
@@ -253,6 +272,18 @@ fn plan_sources(
     } else {
         Ok(Check::Verify(verify))
     }
+}
+
+fn locate(tx: &mut Transaction<'_>, dataset: DatasetId, hash: ChunkId) -> Result<Option<Locator>> {
+    let Some(stored) = tx.get(&keys::index(dataset, hash))? else {
+        return Ok(None);
+    };
+    let handle = format::handle(stored.as_ref())?;
+    drop(stored);
+    let value = tx
+        .get(&keys::locator(dataset, handle))?
+        .ok_or_else(|| format::corrupt("hash index references missing native locator"))?;
+    Locator::decode(dataset, handle, value.as_ref()).map(Some)
 }
 
 pub(crate) fn append_and_publish(
@@ -358,8 +389,70 @@ pub(crate) fn write_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blob::encoded::JournalFrame;
+    use crate::blob::{NativeBlob, encoded::JournalFrame, journal::Frame, read};
     use volume::{Limits, device::Group, journal::Shard};
+
+    #[test]
+    fn checkpoint_preparation_reuses_verified_bytes_and_revalidates_the_current_locator()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = std::sync::Arc::new(Store::new(
+            Group::create_image(dir.path().join("pool"), 128 << 20)?,
+            Limits::default(),
+        )?);
+        let blobs = NativeBlob::initialize(store.clone())?;
+        let shard = Shard::create_segmented(&dir.path().join("shard"), store.clone(), 0)?;
+        let bytes = [5; 4096];
+        let dataset = DatasetId(3);
+        let body = blobs.encode_small(dataset, &bytes)?;
+        let receipt = store.transaction(|tx| blobs.prepare_encoded_in(tx, &body))?;
+        let old = read::lookup(&store.snapshot()?, dataset, receipt.content_hash)?.unwrap();
+        let approved = shard.append(&bytes)?.publish(b"frame")?;
+        let source = blobs.restore_encoded(
+            &receipt,
+            &[Frame::raw(receipt.content_hash, bytes.len() as u32)],
+            |_, _| unreachable!(),
+            Some(&|offset, length| shard.segment_address(approved.extent(), offset, length)),
+        )?;
+        let inputs = [&source];
+        let sources = [(dataset, source.chunks.as_slice())];
+        let prepared = ProjectionPreparation::build(&store, &inputs, true)?;
+        let mut tx = store.begin_write()?;
+        let before = store.telemetry();
+        let plan = plan_projection(&mut tx, &sources, &store, true, Some(&prepared))?;
+        assert_eq!(store.telemetry().reads, before.reads);
+        assert_eq!(plan.unique[0].location, Some(old));
+        assert_eq!(tx.write_cost(), prepared.cost);
+        tx.abort()?;
+
+        // A mutation to the index inside this writer invalidates the negative
+        // and positive lookup cache, even against the same base generation.
+        let mut tx = store.begin_write()?;
+        tx.delete(&keys::index(dataset, receipt.content_hash))?;
+        let plan = plan_projection(&mut tx, &sources, &store, true, Some(&prepared))?;
+        assert_eq!(plan.unique[0].location, None);
+        assert_ne!(
+            append_and_publish(&mut tx, &sources, plan)?[0][0],
+            old.handle
+        );
+        tx.abort()?;
+
+        let moved = store.transaction(|tx| {
+            let mut moved = old;
+            moved.address = tx.append_bytes(&bytes)?;
+            moved.codec = ::blob::compression::RAW;
+            moved.stored_bytes = bytes.len() as u32;
+            tx.put(&keys::locator(dataset, old.handle), &moved.encode())?;
+            Ok(moved)
+        })?;
+        let mut tx = store.begin_write()?;
+        let before = store.telemetry();
+        let plan = plan_projection(&mut tx, &sources, &store, true, Some(&prepared))?;
+        assert_eq!(store.telemetry().reads - before.reads, 2);
+        assert_eq!(plan.unique[0].location, Some(moved));
+        tx.abort()?;
+        Ok(())
+    }
 
     #[test]
     fn frame_comparison_does_not_consume_the_projection_write_budget() -> Result<()> {
@@ -413,7 +506,7 @@ mod tests {
         tx.abort()?;
 
         let mut tx = store.begin_write()?;
-        let plan = plan_projection(&mut tx, &sources, &store, false)?;
+        let plan = plan_projection(&mut tx, &sources, &store, false, None)?;
         let handles = append_and_publish(&mut tx, &sources, plan)?;
         assert_eq!(handles[0], handles[1]);
         assert!(tx.operations() < store.limits().max_write_operations);

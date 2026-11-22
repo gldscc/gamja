@@ -913,6 +913,9 @@ impl FilesJournal {
                 operations.push(receipt.operation_id);
             }
             let plans: Vec<_> = encoded.iter().collect();
+            let prepared_projection = (!plans.is_empty())
+                .then(|| crate::blob::ProjectionPreparation::build(&self.store, &plans, true).ok())
+                .flatten();
             let writer = std::cell::Cell::new(None);
             let prepare = |raw: &mut volume::Transaction<'_>| {
                 Pool::check_files_move_with(self.binding.dataset, |key| raw.get_committed(key))?;
@@ -931,8 +934,12 @@ impl FilesJournal {
                 let prepared = if plans.is_empty() {
                     Vec::new()
                 } else {
-                    pool.blob
-                        .prepare_files_encoded_in(raw, &plans, &operations)?
+                    pool.blob.prepare_files_encoded_in(
+                        raw,
+                        &plans,
+                        &operations,
+                        prepared_projection.as_ref(),
+                    )?
                 };
                 if !reuse.contains(&true) {
                     return Ok(prepared);
@@ -2502,9 +2509,14 @@ mod tests {
         let pre = pool.store.telemetry();
         pool.checkpoint_files_journal()?;
         let post = pool.store.telemetry();
-        // The admitted writer checks movement guards separately from these body reads.
-        assert_eq!(post.reads - pre.reads, 5); // Four approved frames and one canonical body.
-        assert_eq!(post.read_bytes - pre.read_bytes, 5 * BLOCK_BYTES as u64);
+        // Four approved frames and one canonical body, plus two snapshot
+        // metadata reads. Transaction metadata reads used to be charged only
+        // to the writer's logical budget.
+        assert_eq!(post.reads - pre.reads, 7);
+        assert_eq!(
+            post.read_bytes - pre.read_bytes,
+            5 * BLOCK_BYTES as u64 + 8 + crate::blob::Locator::ENCODED_BYTES as u64
+        );
 
         approve()?;
         let cut = journal.shard.checkpoint_sequence(&pool.store.snapshot()?)?;

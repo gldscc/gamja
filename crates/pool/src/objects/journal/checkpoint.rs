@@ -357,10 +357,12 @@ impl Journal {
                 objects.push((object, memory));
             }
         }
-        let load = start.map(|start| start.elapsed());
-        let committing = self.trace.then(Instant::now);
         let descriptions: Vec<_> = objects.iter().map(|(object, _memory)| object).collect();
         let plans: Vec<_> = encoded.iter().collect();
+        // A refused or stale prepass leaves the authoritative writer path available.
+        let prepared = crate::blob::ProjectionPreparation::build(&self.store, &plans, false).ok();
+        let load = start.map(|start| start.elapsed());
+        let committing = self.trace.then(Instant::now);
         let descriptor_ready_ns = probe.is_some().then(model::io::trace::monotonic_ns);
         let ready_ns = Cell::new(0);
         let observation = Cell::new(NativeCheckpointObservation::default());
@@ -368,7 +370,7 @@ impl Journal {
         let materialize = |cut: &dyn Fn(&mut volume::Transaction<'_>) -> Result<()>| {
             let prepare = |tx: &mut volume::Transaction<'_>| {
                 self.blob
-                    .prepare_named_encoded_in(tx, &plans, Some(&operations))
+                    .prepare_named_encoded_in(tx, &plans, Some(&operations), prepared.as_ref())
             };
             if let Some(files) = files {
                 self.metadata.checkpoint_native_objects_with_files(

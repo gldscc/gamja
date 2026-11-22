@@ -299,7 +299,7 @@ impl NativeBlob {
         tx: &mut Transaction<'_>,
         encoded: &[&EncodedBlob],
     ) -> Result<Vec<PreparedReceipt>> {
-        self.prepare_named_encoded_in(tx, encoded, None)
+        self.prepare_named_encoded_in(tx, encoded, None, None)
     }
 
     pub(crate) fn check_named_operation(
@@ -327,8 +327,9 @@ impl NativeBlob {
         tx: &mut Transaction<'_>,
         encoded: &[&EncodedBlob],
         names: Option<&[model::OperationId]>,
+        prepared: Option<&super::batch::ProjectionPreparation<'_>>,
     ) -> Result<Vec<PreparedReceipt>> {
-        self.prepare_encoded_batch_in(tx, encoded, names, false)
+        self.prepare_encoded_batch_in(tx, encoded, names, false, prepared)
     }
 
     pub(crate) fn prepare_files_encoded_in(
@@ -336,8 +337,9 @@ impl NativeBlob {
         tx: &mut Transaction<'_>,
         encoded: &[&EncodedBlob],
         names: &[model::OperationId],
+        prepared: Option<&super::batch::ProjectionPreparation<'_>>,
     ) -> Result<Vec<PreparedReceipt>> {
-        self.prepare_encoded_batch_in(tx, encoded, Some(names), true)
+        self.prepare_encoded_batch_in(tx, encoded, Some(names), true, prepared)
     }
 
     fn prepare_encoded_batch_in(
@@ -346,6 +348,7 @@ impl NativeBlob {
         encoded: &[&EncodedBlob],
         names: Option<&[model::OperationId]>,
         reuse_canonical: bool,
+        prepared: Option<&super::batch::ProjectionPreparation<'_>>,
     ) -> Result<Vec<PreparedReceipt>> {
         let _active = self.enter()?;
         let _memory = self.inner.store.reserve_memory(256 * 1024)?;
@@ -399,8 +402,9 @@ impl NativeBlob {
             .iter()
             .map(|blob| (blob.dataset, blob.chunks.as_slice()))
             .collect();
+        let prepared = prepared.filter(|prepared| prepared.matches(encoded));
         let plan = if names.is_some() {
-            super::batch::plan_projection(tx, &sources, self.store(), reuse_canonical)?
+            super::batch::plan_projection(tx, &sources, self.store(), reuse_canonical, prepared)?
         } else {
             super::batch::plan(tx, &sources)?.ready()?
         };
