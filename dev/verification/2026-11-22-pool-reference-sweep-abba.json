@@ -1,0 +1,62 @@
+{
+  "comparison": "Offline indexed sweep only, using the 6afe4aa6 callback for A and the common Blob reference visitor for B.",
+  "host": "macOS arm64, same native release process, same sparse 512 MiB Pool image on APFS",
+  "fixture": {
+    "protocol_objects": [
+      {
+        "dataset": 1,
+        "key": "object",
+        "bytes": 196608,
+        "byte_pattern": "((i * 17) ^ (i >> 5)) as u8"
+      }
+    ],
+    "opaque_rows": 512,
+    "opaque_value_bytes": 12288,
+    "batch_size": 32,
+    "limits": "volume::Limits::default()"
+  },
+  "procedure": "Seed the object via user_objects().put_object, then insert opaque/{batch:02}/{i:02} values filled with 0x11. Enable the default device queue, drain the Pool once, and alternate the two Store::collect_segments callbacks without tracing. Sample read/write counter deltas outside the timer. Reopen and verify the object and opaque/15/31 after the last sweep.",
+  "order": "ABBABAABABBABAAB",
+  "elapsed_us": [
+    75344,
+    57954,
+    62977,
+    74180,
+    63709,
+    78174,
+    75050,
+    61737,
+    75209,
+    64839,
+    66047,
+    75635,
+    70356,
+    78088,
+    79925,
+    63844
+  ],
+  "per_sweep": {
+    "A": {
+      "median_us": 75489.5,
+      "read_calls": 6219,
+      "read_bytes": 25473024,
+      "write_calls": 77,
+      "write_bytes": 315392,
+      "retained_segments": 2
+    },
+    "B": {
+      "median_us": 63776.5,
+      "read_calls": 4162,
+      "read_bytes": 17047552,
+      "write_calls": 77,
+      "write_bytes": 315392,
+      "retained_segments": 2
+    }
+  },
+  "readback": "Passed after close and reopen for both fixture values.",
+  "limitations": [
+    "Read/write figures are Volume device-queue operations and bytes, not physical SSD or NAND counters.",
+    "OS page cache was not evicted between repetitions. The Pool was drained, so this run does not measure live S3/NFS/CSI p99, RSS, or write amplification.",
+    "The Volume graph walk still visits all reachable tree and overflow pages; the Blob reference pass no longer exports unrelated rows."
+  ]
+}
