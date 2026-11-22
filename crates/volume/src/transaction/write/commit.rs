@@ -60,22 +60,38 @@ impl Transaction<'_> {
     /// The owner holds the input's Store reservation until this fresh writer finishes.
     #[cfg(feature = "journal-pipeline-experiment")]
     pub(crate) fn commit_sorted(self, mutations: &[Mutation<'_>]) -> Result<u64> {
-        self.commit_sorted_with_check(mutations, |_| Ok(()))
+        self.commit_sorted_if(mutations, |_| Ok(true))
     }
 
     /// Check the committed base under the same writer before applying borrowed edits.
     #[cfg(feature = "journal-pipeline-experiment")]
     pub(crate) fn commit_sorted_with_check(
-        mut self,
+        self,
         mutations: &[Mutation<'_>],
         check: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<Option<crate::Value>>) -> Result<()>,
+    ) -> Result<u64> {
+        self.commit_sorted_if(mutations, |get| {
+            check(get)?;
+            Ok(true)
+        })
+    }
+
+    /// Check a fresh writer's committed base and apply the reserved, sorted edits
+    /// only when the check returns true. The caller holds a Store reservation that
+    /// covers the borrowed input. A false result leaves the durable root alone.
+    pub fn commit_sorted_if(
+        mut self,
+        mutations: &[Mutation<'_>],
+        check: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<Option<crate::Value>>) -> Result<bool>,
     ) -> Result<u64> {
         if self.operations != 0 {
             return Err(Error::Conflict(
                 "sorted commit requires a fresh writer".into(),
             ));
         }
-        check(&mut |key| self.get(key))?;
+        if !check(&mut |key| self.get(key))? {
+            return self.commit();
+        }
         let bytes = mutations
             .iter()
             .try_fold(self.logical_bytes, |sum, mutation| {

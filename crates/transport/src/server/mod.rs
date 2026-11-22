@@ -45,6 +45,8 @@ pub struct ServerConfig {
 pub struct BlockAdminPeer {
     pub identity: [u8; 16],
     pub owner: Arc<dyn contracts::block::BlockAdmin>,
+    /// The server memory callback charges inbound bodies to this admin owner's Store.
+    pub input_reserved: bool,
 }
 pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send + Sync>> + Send + Sync;
 impl ServerConfig {
@@ -65,6 +67,16 @@ impl ServerConfig {
     }
     fn validate(&self) -> Result<()> {
         auth::validate_token(&self.token)?;
+        if self.memory_reserve.is_none()
+            && self
+                .block_admin
+                .as_ref()
+                .is_some_and(|admin| admin.input_reserved)
+        {
+            return Err(Error::InvalidArgument(
+                "Block import input reservation is missing",
+            ));
+        }
         if self.max_connections == 0
             || self.max_connections > 1024
             || self.max_workers == 0

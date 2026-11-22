@@ -396,29 +396,37 @@ struct Batch<'a> {
     operation: &'a CowRelocation<'a>,
     sequence: u64,
     changes: Vec<Change>,
+    limit: usize,
     _budget: MemoryLease,
 }
 
 impl<'a> Batch<'a> {
     fn new(operation: &'a CowRelocation<'a>) -> Result<Self> {
-        let limit = operation.ticket.batch_sectors;
+        let limit = operation
+            .ticket
+            .batch_sectors
+            .min(operation.source.max_io_bytes() / SECTOR_BYTES);
+        if limit == 0 {
+            return Err(Error::ResourceExhausted(
+                "no Block copy buffer budget".into(),
+            ));
+        }
         let budget = operation.source.store.reserve_memory(
-            limit
-                * (size_of::<Change>()
-                    + size_of::<RelocationRow>()
-                    + size_of::<RelocationChange>()),
+            limit * (size_of::<Change>() + size_of::<RelocationChange>())
+                + operation.ticket.batch_sectors * size_of::<RelocationRow>(),
         )?;
         Ok(Self {
             operation,
             sequence: operation.sequence,
             changes: Vec::with_capacity(limit),
+            limit,
             _budget: budget,
         })
     }
 
     fn push(&mut self, index: u64, page: Option<[u8; SECTOR_BYTES]>) -> Result<()> {
         self.changes.push((index, page));
-        if self.changes.len() == self.operation.ticket.batch_sectors {
+        if self.changes.len() == self.limit {
             self.flush()?;
         }
         Ok(())
@@ -431,10 +439,6 @@ impl<'a> Batch<'a> {
 
     fn flush(&mut self) -> Result<()> {
         if !self.changes.is_empty() {
-            self.sequence = self
-                .sequence
-                .checked_add(1)
-                .ok_or_else(|| conflict("Block import sequences exhausted"))?;
             let changes: Vec<_> = self
                 .changes
                 .iter()
@@ -443,11 +447,35 @@ impl<'a> Batch<'a> {
                     data: page.as_ref(),
                 })
                 .collect();
-            let op = self.operation;
-            op.target
-                .import_batch(op.import, op.ticket.revision, self.sequence, &changes)?;
+            let old_limit = MAX_RELOCATION_SECTORS / 2;
+            match self.send(&changes) {
+                Ok(sequence) => self.sequence = sequence,
+                Err(error @ Error::ResourceExhausted(_)) if changes.len() > old_limit => {
+                    // Retry only if durable progress proves the larger batch was not published.
+                    let op = self.operation;
+                    op.target
+                        .check_import(op.import, op.ticket.revision, self.sequence)
+                        .map_err(|_| error)?;
+                    self.limit = old_limit;
+                    for part in changes.chunks(self.limit) {
+                        self.sequence = self.send(part)?;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
             self.changes.clear();
         }
         Ok(())
+    }
+
+    fn send(&self, changes: &[RelocationChange<'_>]) -> Result<u64> {
+        let next = self
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| conflict("Block import sequences exhausted"))?;
+        let op = self.operation;
+        op.target
+            .import_batch(op.import, op.ticket.revision, next, changes)?;
+        Ok(next)
     }
 }

@@ -86,6 +86,7 @@ pub(crate) fn configure_admin(
         })
         .transpose()?;
     config.block_admin = Some(BlockAdminPeer {
+        input_reserved: config.memory_reserve.is_some(),
         identity: identity(admin)?,
         owner: match &source {
             Some(source) => source.clone(),

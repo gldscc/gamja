@@ -43,7 +43,9 @@ pub struct Relocation {
     pub writer_generation: u64,
 }
 
-pub const MAX_RELOCATION_SECTORS: usize = 32;
+/// Maximum sectors per import publication. Each owner can negotiate
+/// a smaller batch from its configured transfer and transaction limits.
+pub const MAX_RELOCATION_SECTORS: usize = 64;
 
 #[derive(Clone, Copy, Debug)]
 pub struct RelocationImport {
@@ -110,6 +112,16 @@ pub trait BlockImport: BlockAdmin {
         sequence: u64,
         changes: &[RelocationChange<'_>],
     ) -> Result<()>;
+    /// The receiving transport holds an input reservation for this owner's Store.
+    fn import_reserved_batch(
+        &self,
+        import: RelocationImport,
+        revision: u64,
+        sequence: u64,
+        changes: &[RelocationChange<'_>],
+    ) -> Result<()> {
+        self.import_batch(import, revision, sequence, changes)
+    }
     fn check_import(&self, import: RelocationImport, revision: u64, sequence: u64) -> Result<()>;
     fn publish_import(&self, import: RelocationImport, revision: u64, sequence: u64) -> Result<()>;
 }

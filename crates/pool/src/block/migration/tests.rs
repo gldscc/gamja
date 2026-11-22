@@ -1,4 +1,5 @@
 use super::*;
+use contracts::block::BlockImport;
 use std::path::PathBuf;
 use volume::{Limits, device::Group};
 
@@ -503,5 +504,188 @@ fn relocation_drain_waits_for_an_admitted_move_and_releases_its_snapshot() -> Re
         Err(Error::ResourceExhausted(message)) if message == "Block relocation is draining"
     ));
     source.store.drain(Duration::from_secs(2))?;
+    Ok(())
+}
+
+fn import_full_window(
+    target: &NativeBlockShard,
+    import: contracts::block::RelocationImport,
+    revision: u64,
+    body: &[u8; SECTOR_BYTES],
+) -> Result<()> {
+    let changes: Vec<_> = (0..contracts::block::MAX_RELOCATION_SECTORS as u64)
+        .map(|index| contracts::block::RelocationChange {
+            index,
+            data: (index != 3).then_some(body),
+        })
+        .collect();
+    target.import_batch(import, revision, 1, &changes)
+}
+
+#[test]
+fn target_import_window_replays_or_retries_atomically_after_sigkill() -> Result<()> {
+    use contracts::block::{MAX_RELOCATION_SECTORS, RelocationImport};
+    use std::os::unix::process::ExitStatusExt;
+
+    for cut in ["before-publication", "after-publication"] {
+        let dir = tempfile::tempdir()?;
+        let process = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "block::migration::tests::target_import_window_crash_child",
+                "--ignored",
+            ])
+            .env("GAMJA_BLOCK_IMPORT_FIXTURE", dir.path())
+            .env("GAMJA_BLOCK_IMPORT_CUT", cut)
+            .status()?;
+        assert_eq!(process.signal(), Some(9), "target did not reach {cut}");
+        let (source, target) = live_owners(dir.path(), false)?;
+        let import = RelocationImport {
+            volume: LIVE_ACCESS.volume,
+            epoch: NEXT_ACCESS.owner_epoch,
+            source_pool: source.store.id(),
+            bytes: LIVE_CAPACITY,
+            attachment: LIVE_ACCESS.attachment,
+        };
+        let already_durable = cut == "after-publication";
+        target.check_import(import, 1, u64::from(already_durable))?;
+        if !already_durable {
+            assert!(target.import_rows(import, 1, None)?.is_empty());
+        }
+        let before = target.store.telemetry().commit.device_commit.count;
+        import_full_window(&target, import, 1, &[0x82; SECTOR_BYTES])?;
+        assert_eq!(
+            target.store.telemetry().commit.device_commit.count - before,
+            u64::from(!already_durable)
+        );
+        assert!(matches!(
+            import_full_window(&target, import, 1, &[0x91; SECTOR_BYTES]),
+            Err(Error::Conflict(_))
+        ));
+        let rows = target.import_rows(import, 1, None)?;
+        assert_eq!(rows.len(), MAX_RELOCATION_SECTORS - 1);
+        assert!(rows.iter().all(|row| {
+            row.index != 3 && row.digest == *blake3::hash(&[0x82; SECTOR_BYTES]).as_bytes()
+        }));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "child process for interrupted target import"]
+fn target_import_window_crash_child() -> Result<()> {
+    use contracts::block::{MAX_RELOCATION_SECTORS, RelocationImport};
+    use volume::device::{FaultAction, FaultInjection};
+
+    let Some(dir) = std::env::var_os("GAMJA_BLOCK_IMPORT_FIXTURE") else {
+        return Ok(());
+    };
+    let (source, target) = live_owners(Path::new(&dir), true)?;
+    let import = RelocationImport {
+        volume: LIVE_ACCESS.volume,
+        epoch: NEXT_ACCESS.owner_epoch,
+        source_pool: source.store.id(),
+        bytes: LIVE_CAPACITY,
+        attachment: LIVE_ACCESS.attachment,
+    };
+    let ticket = target.begin_import(import, false)?;
+    assert_eq!(ticket.batch_sectors, MAX_RELOCATION_SECTORS);
+    let before_publication =
+        std::env::var("GAMJA_BLOCK_IMPORT_CUT").as_deref() == Ok("before-publication");
+    if before_publication {
+        let mut tx = target.store.begin_write()?;
+        tx.inject_fault(Some(FaultInjection {
+            event: 1,
+            action: FaultAction::FailBefore,
+        }))?;
+        tx.abort()?;
+    }
+    let result = import_full_window(&target, import, ticket.revision, &[0x82; SECTOR_BYTES]);
+    assert_eq!(result.is_err(), before_publication);
+    std::process::Command::new("kill")
+        .args(["-KILL", &std::process::id().to_string()])
+        .status()?;
+    panic!("target fixture survived SIGKILL");
+}
+
+#[test]
+fn import_batch_negotiates_existing_operation_and_transfer_limits() -> Result<()> {
+    use contracts::block::{RelocationChange, RelocationImport};
+
+    for (transfer_sectors, expected) in [(64, 36), (32, 32)] {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(Store::new(
+            Group::create_image(dir.path().join("target"), LIVE_CAPACITY)?,
+            Limits {
+                max_write_operations: 40,
+                max_transfer_bytes: transfer_sectors * SECTOR_BYTES,
+                ..Limits::default()
+            },
+        )?);
+        let target = NativeBlockShard::open(store, LIVE_ACCESS.shard, JournalChoice::Direct)?;
+        let import = RelocationImport {
+            volume: LIVE_ACCESS.volume,
+            epoch: NEXT_ACCESS.owner_epoch,
+            source_pool: [17; 16],
+            bytes: LIVE_CAPACITY,
+            attachment: LIVE_ACCESS.attachment,
+        };
+        let ticket = target.begin_import(import, false)?;
+        assert_eq!(ticket.batch_sectors, expected);
+        let page = [41; SECTOR_BYTES];
+        let changes: Vec<_> = (0..expected as u64)
+            .map(|index| RelocationChange {
+                index,
+                data: Some(&page),
+            })
+            .collect();
+        target.import_batch(import, ticket.revision, 1, &changes)?;
+        target.check_import(import, ticket.revision, 1)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn relocation_refits_a_rejected_window_under_the_existing_append_budget() -> Result<()> {
+    use contracts::block::MAX_RELOCATION_SECTORS;
+    let dir = tempfile::tempdir()?;
+    let (source, _) = live_owners(dir.path(), true)?;
+    let target = NativeBlockShard::open(
+        Arc::new(Store::new(
+            // The unpacked layout uses two overflow pages for each full sector.
+            Group::create_image(dir.path().join("small-append-budget"), LIVE_CAPACITY)?,
+            Limits {
+                max_write_bytes: MAX_RELOCATION_SECTORS * SECTOR_BYTES * 2,
+                ..Limits::default()
+            },
+        )?),
+        LIVE_ACCESS.shard,
+        JournalChoice::Direct,
+    )?;
+    source.create_volume(LIVE_ACCESS.volume, LIVE_ACCESS.owner_epoch, LIVE_CAPACITY)?;
+    source.attach(
+        LIVE_ACCESS.volume,
+        LIVE_ACCESS.owner_epoch,
+        LIVE_ACCESS.attachment,
+    )?;
+    let input = vec![42; MAX_RELOCATION_SECTORS * SECTOR_BYTES];
+    source.write_and_flush(LIVE_ACCESS, 0, &input)?;
+
+    let before = target.store.telemetry().commit.device_commit.count;
+    let copied = source.prepare_cow_relocation(&target, LIVE_ACCESS)?;
+    assert_eq!(
+        target.store.telemetry().commit.device_commit.count - before,
+        3
+    );
+
+    copied.finish()?;
+    target.attach(
+        NEXT_ACCESS.volume,
+        NEXT_ACCESS.owner_epoch,
+        NEXT_ACCESS.attachment,
+    )?;
+    let mut actual = vec![0; input.len()];
+    target.read(NEXT_ACCESS, 0, &mut actual)?;
+    assert_eq!(actual, input);
     Ok(())
 }

@@ -66,6 +66,7 @@ pub(super) async fn admin(
     }) else {
         return reply_error(Error::Unauthorized);
     };
+    let input_reserved = admin.input_reserved;
     let admin = admin.owner.clone();
     work::message(request.into_body(), state, move |bytes| {
         let (command, mut decoder) = Decoder::request(bytes)?;
@@ -117,7 +118,7 @@ pub(super) async fn admin(
                     "owner does not support Block import",
                 ))?;
                 return model::io::with_class(model::io::Class::Background, || {
-                    staging::dispatch(target, command, import, decoder)
+                    staging::dispatch(target, command, import, decoder, input_reserved)
                 });
             }
             block::CREATE => {
