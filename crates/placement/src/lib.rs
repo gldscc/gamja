@@ -5,6 +5,7 @@ mod scope;
 use model::{ChunkId, Error, Result};
 pub use publication::{PublishedOwner, publish_owner, read_publication};
 pub use rank::{MAX_WEIGHT, block_key, score};
+pub use scope::verify_store_backings;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -101,6 +102,9 @@ const fn unit_weight() -> u8 {
 pub struct Plan {
     pub revision: u64,
     pub changes: Vec<Change>,
+    /// Backing identities for Store-scoped transfers, listed once per Store.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub backing_devices: BTreeMap<String, BTreeSet<String>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub growth: bool,
 }
@@ -300,6 +304,7 @@ impl Request {
         self.units
             .sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.id.cmp(&b.id)));
         let mut changes = Vec::new();
+        let mut backing_devices = BTreeMap::new();
         let mut growth_bytes = 0u64;
         for unit in self.units {
             let current = unit
@@ -415,6 +420,14 @@ impl Request {
                     .or_default()
                     .reserve(target);
             }
+            let store_scoped = store_scoped(target);
+            if store_scoped {
+                for pool in current.into_iter().chain(std::iter::once(target)) {
+                    backing_devices
+                        .entry(pool.pool.clone())
+                        .or_insert_with(|| pool.backing_devices.iter().cloned().collect());
+                }
+            }
             changes.push(Change {
                 id: unit.id,
                 bytes: unit.bytes,
@@ -424,12 +437,13 @@ impl Request {
                     epoch,
                 },
                 target_node: target.node.clone(),
-                store_scoped: store_scoped(target),
+                store_scoped,
             });
         }
         Ok(Plan {
             revision: self.revision,
             changes,
+            backing_devices,
             growth: self.growth.is_some(),
         })
     }
@@ -611,6 +625,9 @@ mod tests {
         inventory["pools"][1]["backing_devices"] = json!([]);
         assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
         inventory["pools"][0]["backing_devices"] = json!([]);
+        assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
+        inventory["pools"][1]["node"] = json!("node-b");
+        inventory["pools"][1]["backing_devices"] = json!(["ssd-a3"]);
         assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
         Ok(())
     }

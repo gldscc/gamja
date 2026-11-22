@@ -12,6 +12,7 @@ use model::{Error, Result};
 use pool::block::{JournalChoice, NativeBlockShard, RelocationAdmin};
 use serde::Deserialize;
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     fmt::Write as _,
     fs::File,
@@ -116,9 +117,13 @@ impl Config {
 
     fn open(&self) -> Result<(pool::Pool, NativeBlockShard)> {
         let journal = self.journal_choice()?;
-        let pool = pool::Pool::open(&self.devices, volume::Limits::default())?;
+        let pool = self.open_pool()?;
         let shard = pool.block_owner(ShardId(self.shard), journal)?;
         Ok((pool, shard))
+    }
+
+    fn open_pool(&self) -> Result<pool::Pool> {
+        pool::Pool::open(&self.devices, volume::Limits::default())
     }
 
     fn journal_choice(&self) -> Result<JournalChoice<'_>> {
@@ -210,7 +215,7 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
                     "move-cow-volume requires COW configurations",
                 ));
             }
-            let successor = move_between(source, target, volume, epoch, None)?;
+            let successor = move_between(source, target, volume, epoch, None, None)?;
             println!("{}", successor.0);
         }
         [cmd, certificate] if cmd == "peer-writer" => {
@@ -305,6 +310,7 @@ pub(super) fn move_planned(
     volume: VolumeId,
     epoch: OwnerEpoch,
     pools: [[u8; 16]; 2],
+    backing: Option<[&BTreeSet<String>; 2]>,
 ) -> Result<OwnerEpoch> {
     let source = Config::read(source)?;
     let target = Config::read(target)?;
@@ -313,7 +319,7 @@ pub(super) fn move_planned(
             "Block move does not match the planned shard".into(),
         ));
     }
-    move_between(source, target, volume, epoch, Some(pools))
+    move_between(source, target, volume, epoch, Some(pools), backing)
 }
 
 pub(super) fn provision_planned(
@@ -345,19 +351,27 @@ fn move_between(
     volume: VolumeId,
     epoch: OwnerEpoch,
     expected: Option<[[u8; 16]; 2]>,
+    backing: Option<[&BTreeSet<String>; 2]>,
 ) -> Result<OwnerEpoch> {
     if source.shard != target.shard {
         return Err(Error::InvalidArgument(
             "block move requires the same shard ID",
         ));
     }
-    let (source_pool, source) = source.open()?;
-    let (target_pool, target) = target.open()?;
+    let source_journal = source.journal_choice()?;
+    let target_journal = target.journal_choice()?;
+    let source_pool = source.open_pool()?;
+    let target_pool = target.open_pool()?;
     if expected.is_some_and(|ids| ids != [source_pool.id(), target_pool.id()]) {
         return Err(Error::Conflict(
             "Block move does not match the planned Pools".into(),
         ));
     }
+    if let Some(backing) = backing {
+        crate::daemon::native::verify_move_backing([&source_pool, &target_pool], backing)?;
+    }
+    let source = source_pool.block_owner(ShardId(source.shard), source_journal)?;
+    let target = target_pool.block_owner(ShardId(target.shard), target_journal)?;
     source.move_volume_to(&target, volume, epoch)
 }
 

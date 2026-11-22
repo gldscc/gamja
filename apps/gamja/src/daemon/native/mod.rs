@@ -34,7 +34,21 @@ pub fn plan_placement(inventory: &Path) -> Result<String> {
 }
 
 pub fn move_files_pool(current: &Path, candidate: &Path) -> Result<()> {
-    move_files_pool_checked(current, candidate, None)
+    move_files_pool_checked(current, candidate, None, None)
+}
+
+pub(crate) fn verify_move_backing(
+    stores: [&pool::Pool; 2],
+    expected: [&BTreeSet<String>; 2],
+) -> Result<()> {
+    let [source, target] = stores;
+    placement::verify_store_backings(
+        expected,
+        [
+            source.raw_store().stable_backing_ids()?,
+            target.raw_store().stable_backing_ids()?,
+        ],
+    )
 }
 
 pub(crate) fn provision_files_pool(
@@ -72,6 +86,7 @@ pub(crate) fn move_files_pool_checked(
     current: &Path,
     candidate: &Path,
     expected: Option<(DatasetId, placement::PublishedOwner)>,
+    backing: Option<[&BTreeSet<String>; 2]>,
 ) -> Result<()> {
     let current = Settings::read(current)?;
     let candidate = Settings::read(candidate)?;
@@ -118,6 +133,9 @@ pub(crate) fn move_files_pool_checked(
         return Err(Error::Conflict(
             "Files move does not match the planned dataset or Pools".into(),
         ));
+    }
+    if let Some(backing) = backing {
+        verify_move_backing([&source, &target], backing)?;
     }
     nfs_exports::placement::move_owner(
         &primary,

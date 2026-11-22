@@ -183,7 +183,7 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
         let inventory = directory.path().join("inventory.json");
         let approval = directory.path().join("approval.json");
         let id = serde_json::json!({"protocol":"block", "resource":args[4], "shard":4});
-        fs::write(&inventory, serde_json::json!({
+        let mut planned = serde_json::json!({
             "revision":1,
             "pools":[
                 {"pool":from,"node":"storage","backing_devices":["ssd-source","ssd-member"],"capacity_bytes":2 * capacity,"unavailable_bytes":0,"protocols":["block"],"block_shards":[4]},
@@ -191,7 +191,8 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
             ],
             "units":[{"id":id, "lane":0, "bytes":capacity, "current":{"pool":from,"epoch":1}}],
             "drain_stores":[from]
-        }).to_string())?;
+        });
+        fs::write(&inventory, planned.to_string())?;
         let mut approved = serde_json::json!({
             "revision":1,
             "moves":[{
@@ -206,6 +207,34 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
         assert!(String::from_utf8_lossy(&result.stderr).contains("exact source and successor"));
         approved["moves"][0]["source"] = serde_json::json!({"pool":from,"epoch":1});
         approved["moves"][0]["destination"] = serde_json::json!({"pool":to,"epoch":2});
+        fs::write(&approval, approved.to_string())?;
+        let result = command(&["execute-placement", string(&inventory), string(&approval)]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("planned Store backing devices"));
+
+        approved["backing_devices"] = serde_json::json!({
+            (&from): ["ssd-source", "ssd-member"],
+            (&to): ["ssd-target"]
+        });
+        fs::write(&approval, approved.to_string())?;
+        planned["pools"][1]["backing_devices"] = serde_json::json!(["ssd-replaced"]);
+        fs::write(&inventory, planned.to_string())?;
+        let result = command(&["execute-placement", string(&inventory), string(&approval)]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("planned Store backing devices"));
+        planned["pools"][1]["backing_devices"] = serde_json::json!(["ssd-target"]);
+        fs::write(&inventory, planned.to_string())?;
+        let result = command(&["execute-placement", string(&inventory), string(&approval)]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("opened Store backing devices"));
+        assert!(!target_journal.exists());
+
+        // File fixtures on one disk can exercise the logical node-drain path.
+        planned.as_object_mut().unwrap().remove("drain_stores");
+        planned["drain_nodes"] = serde_json::json!(["storage"]);
+        planned["pools"][1]["node"] = serde_json::json!("destination");
+        approved.as_object_mut().unwrap().remove("backing_devices");
+        fs::write(&inventory, planned.to_string())?;
         fs::write(&approval, approved.to_string())?;
         let outcome: serde_json::Value = serde_json::from_slice(
             &success(&["execute-placement", string(&inventory), string(&approval)]).stdout,
@@ -395,8 +424,8 @@ fn store_growth_combined_with_node_drain_requires_s3_destination_proof() {
         json!({
             "revision":5,
             "pools":[
-                {"pool":from,"node":"retiring","capacity_bytes":100,"unavailable_bytes":0,"protocols":["s3"]},
-                {"pool":to,"node":"active","capacity_bytes":100,"unavailable_bytes":0,"protocols":["s3"]}
+                {"pool":from,"node":"retiring","backing_devices":["ssd-source"],"capacity_bytes":100,"unavailable_bytes":0,"protocols":["s3"]},
+                {"pool":to,"node":"active","backing_devices":["ssd-target"],"capacity_bytes":100,"unavailable_bytes":0,"protocols":["s3"]}
             ],
             "units":[{"id":id,"bytes":50,"current":{"pool":from,"epoch":1}}],
             "drain_nodes":["retiring"],

@@ -1263,15 +1263,21 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     let inventory = base.join("inventory.json");
     let approval = base.join("approval.json");
     let id = serde_json::json!({"protocol":"nfs", "resource":"7", "shard":0});
-    let describe = |epoch| {
+    let describe = |epoch, store_scoped: bool| {
+        let target_node = if store_scoped {
+            "storage"
+        } else {
+            "destination"
+        };
         fs::write(&inventory, serde_json::json!({
         "revision": 3,
         "pools": [
             {"pool":from, "node":"storage", "backing_devices":["ssd-source","ssd-member"], "capacity_bytes":1024, "unavailable_bytes":0, "protocols":["nfs"]},
-            {"pool":to, "node":"storage", "backing_devices":["ssd-target"], "capacity_bytes":1024, "unavailable_bytes":0, "protocols":["nfs"]}
+            {"pool":to, "node":target_node, "backing_devices":["ssd-target"], "capacity_bytes":1024, "unavailable_bytes":0, "protocols":["nfs"]}
         ],
         "units":[{"id": id, "bytes": 100, "current": {"pool":from, "epoch":epoch}}],
-        "drain_stores":[from],
+        "drain_stores":if store_scoped { vec![from.as_str()] } else { vec![] },
+        "drain_nodes":if store_scoped { vec![] } else { vec!["storage"] },
     }).to_string()).unwrap()
     };
     let execute = || {
@@ -1282,9 +1288,12 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
             .output()
             .unwrap()
     };
-    let approve = |revision, epoch| {
+    let approve = |revision, epoch, store_scoped| {
         fs::write(&approval, serde_json::json!({
         "revision": revision,
+            "backing_devices": if store_scoped {
+                serde_json::json!({(&from): ["ssd-source", "ssd-member"], (&to): ["ssd-target"]})
+            } else { serde_json::json!({}) },
         "moves": [{"id":id, "source":{"pool":from,"epoch":epoch}, "destination":{"pool":to,"epoch":epoch + 1},
                        "source_config":"current.toml", "target_config":"candidate.toml"}]
     }).to_string()).unwrap()
@@ -1309,12 +1318,18 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
                 .unwrap(),
         ]
     };
-    describe(1);
-    approve(4, 1);
+    describe(1, true);
+    approve(4, 1, true);
     assert!(!execute().status.success());
-    describe(2);
-    approve(3, 2);
     let before_move = generations();
+    approve(3, 1, true);
+    let rejected = execute();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("opened Store backing devices"));
+    assert_eq!(generations(), before_move);
+
+    describe(2, false);
+    approve(3, 2, false);
     let rejected = execute();
     assert!(!rejected.status.success());
     assert!(
@@ -1323,8 +1338,8 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     );
     assert_eq!(generations(), before_move);
 
-    describe(1);
-    approve(3, 1);
+    describe(1, false);
+    approve(3, 1, false);
     let applied = execute();
     assert!(
         applied.status.success(),
@@ -1335,8 +1350,8 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     assert_eq!(outcome["destination_pool"], to);
     let after_move = generations();
     assert!(execute().status.success());
-    describe(2);
-    approve(3, 2);
+    describe(2, false);
+    approve(3, 2, false);
     let rejected = execute();
     assert!(!rejected.status.success());
     assert!(

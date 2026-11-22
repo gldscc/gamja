@@ -31,14 +31,31 @@ pub(super) fn stores<'a>(
 pub(super) fn allows_store_move(source: &Target, target: &Target) -> bool {
     let source_devices = &source.backing_devices;
     let target_devices = &target.backing_devices;
-    if source.node != target.node && source_devices.is_empty() {
-        return true;
-    }
     !source_devices.is_empty()
         && !target_devices.is_empty()
         && !source_devices
             .iter()
             .any(|device| target_devices.contains(device))
+}
+
+/// The two open Stores must have exactly the approved, disjoint backing identities.
+pub fn verify_store_backings(
+    expected: [&BTreeSet<String>; 2],
+    actual: [Option<BTreeSet<String>>; 2],
+) -> Result<()> {
+    if expected
+        .into_iter()
+        .zip(actual.iter())
+        .any(|(expected, actual)| expected.is_empty() || actual.as_ref() != Some(expected))
+    {
+        return Err(Error::Conflict(
+            "opened Store backing devices do not match the approved identities".into(),
+        ));
+    }
+    if !expected[0].is_disjoint(expected[1]) {
+        return Err(Error::Conflict("Store move shares a backing device".into()));
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -73,5 +90,35 @@ impl<'a> StripeReservations<'a> {
                     && source.is_some_and(|source| source.backing_devices.contains(device));
                 self.devices.get(device.as_str()).copied().unwrap_or(0) <= usize::from(same_device)
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_move_requires_both_approved_backings() -> Result<()> {
+        let source = BTreeSet::from(["wwid-a".into(), "wwid-b".into()]);
+        let destination = BTreeSet::from(["wwid-c".into()]);
+        let third = BTreeSet::from(["wwid-d".into()]);
+        let overlapping = BTreeSet::from(["wwid-b".into()]);
+        let expected = [&source, &destination];
+        verify_store_backings(expected, [Some(source.clone()), Some(destination.clone())])?;
+        for actual in [
+            [None, Some(destination.clone())],
+            [Some(source.clone()), None],
+            [Some(source.clone()), Some(third)],
+        ] {
+            assert!(verify_store_backings(expected, actual).is_err());
+        }
+        assert!(
+            verify_store_backings(
+                [&source, &overlapping],
+                [Some(source.clone()), Some(overlapping.clone())],
+            )
+            .is_err()
+        );
+        Ok(())
     }
 }

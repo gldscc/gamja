@@ -9,7 +9,7 @@ use model::{DatasetId, Error, Result};
 use placement::{Owner, StorageKind, UnitId, plan_file};
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::Read,
     net::SocketAddr,
@@ -23,6 +23,8 @@ const MAX_APPROVAL_BYTES: usize = 1024 * 1024;
 struct Approval {
     revision: u64,
     moves: Vec<Binding>,
+    #[serde(default)]
+    backing_devices: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
     retire_s3_endpoints: Vec<RetireEndpoint>,
 }
@@ -141,6 +143,12 @@ pub(super) fn execute(inventory: &Path, approval: &Path, allow_enroll: bool) -> 
                 "Store-scoped S3 relocation requires verified destination Store identity",
             ));
         }
+        let backing = change.store_scoped.then(|| {
+            [
+                &plan.backing_devices[&source.as_ref().expect("Store move has a source").pool],
+                &plan.backing_devices[&change.target.pool],
+            ]
+        });
         let source_cfg = binding.source_config.map(|path| root.join(path));
         let target_cfg = root.join(binding.target_config);
         let resource = match (change.id.kind, source, binding.s3, binding.s3_new) {
@@ -250,10 +258,15 @@ pub(super) fn execute(inventory: &Path, approval: &Path, allow_enroll: bool) -> 
                 "approved move configurations must exist",
             ));
         }
-        actions.push((change.id, resource, pools, source_cfg, target_cfg));
+        actions.push((change.id, resource, pools, backing, source_cfg, target_cfg));
+    }
+    if approval.backing_devices != plan.backing_devices {
+        return Err(Error::Conflict(
+            "move approval does not match the planned Store backing devices".into(),
+        ));
     }
 
-    for (id, resource, pools, source, target) in actions {
+    for (id, resource, pools, backing, source, target) in actions {
         let logical_pool = if matches!(resource, Resource::Object(..)) {
             pools[0]
         } else {
@@ -268,6 +281,7 @@ pub(super) fn execute(inventory: &Path, approval: &Path, allow_enroll: bool) -> 
                     volume,
                     epoch,
                     pools,
+                    backing,
                 )?
                 .0,
             ),
@@ -276,6 +290,7 @@ pub(super) fn execute(inventory: &Path, approval: &Path, allow_enroll: bool) -> 
                     &source.expect("validated NFS configuration"),
                     &target,
                     Some((dataset, publication)),
+                    backing,
                 )?;
                 None
             }

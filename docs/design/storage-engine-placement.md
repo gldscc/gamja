@@ -38,10 +38,14 @@ Block의 64 KiB 스트라이프, S3의 정렬된 키 범위, NFS의 안정적인
 인벤토리의 영속 Store UUID를 넣는다. 제거하려는 Store는 `drain_stores`로
 지정한다. 노드 선택자와 Store 선택자는 합집합으로 처리하고, 해소된 증설과
 드레인 집합이 겹치면 요청을 거부한다. `backing_devices`에 Store의 모든
-물리 장치 ID를 선언한다. 독립 SSD Store에는 ID를 하나 넣는다. 같은 노드의
-Store 범위 이동에는 양쪽 장치 목록이 필요하고, 공통 장치가 없어야 한다.
+Group 멤버 장치 ID를 선언한다. 독립 SSD Store에는 ID를 하나 넣는다. Store 범위
+이동에는 양쪽 장치 목록이 필요하고, 공통 장치가 없어야 한다.
 Block 스트라이프는 형제 lane의 노드와 모든 물리 장치 예약을 유지한다.
-장치 ID는 인벤토리 입력이며, 실행기는 Store UUID와 epoch를 대조한다.
+로컬 Block·Files Store 이전을 실행할 때는 `gamja native info`의
+`kernel_backing_devices`에 관측된 WWID 기반 ID를 인벤토리에 사용한다.
+실행기는 Store UUID와 epoch를 대조하고, 이전에 사용할 Group 멤버
+핸들에서 양쪽 장치 집합을 다시 확인한다. 하나라도 확인할 수 없거나,
+승인과 다르거나, 양쪽에 공통 장치가 있으면 이전을 거부한다.
 
 Store 범위의 이전은 정확한 원본·목적지 Store UUID와 epoch를 승인에 담는다.
 Block 목적지는 해당 shard를 선언해야 한다. 전용 S3 owner의 새 복제본은
@@ -61,6 +65,12 @@ Store 단위 게시를 거부한다.
   "destination": {"pool": "02000000000000000000000000000000", "epoch": 8}
 }
 ```
+
+Store 범위 이전의 승인 파일 최상위에는 `plan-placement` 출력의
+`backing_devices` 맵을 넣는다. 각 키는 Store UUID이고 값은 기대하는
+Group 멤버 장치 ID 배열이다. 같은 revision에서도 목록이 바뀌면 다시
+승인해야 한다. 커널 WWID로 확인하는 범위는 Group 멤버다. 실물 SSD 매핑과
+별도 저널의 물리 위치는 장치 제거 전에 별도로 확인한다.
 
 S3는 원본 owner를 차단한 뒤 복사본을 검증하고 서명된 활성화 증거를 사용한다. 대상 서비스 주소도 게이트웨이가 검증한다. 서명은 이전되는 논리 Pool의 정체성을 보존한다. 인벤토리의 물리 노드 및 용량 Pool 귀속은 운영자가 공급하는 배치 정보다.
 
