@@ -248,7 +248,7 @@ pub(super) async fn call(
         Err(error) => return reply_error(error),
     };
     if let (Some(lane), Some(owner)) = (&state.block_ready, ready_owner) {
-        match ready_sector(&bytes, writer, maximum) {
+        match ready_sector(&bytes, writer, maximum, lane.accepts_plain_write()) {
             Ok(Some(sector)) => {
                 let execution = share.then(|| prepared.execution_ticket(state).unwrap());
                 return lane
@@ -287,9 +287,10 @@ fn ready_sector(
     bytes: &[u8],
     writer: [u8; 16],
     maximum: usize,
+    plain_write: bool,
 ) -> Result<Option<(contracts::block::Access, u64)>> {
     let (command, mut d) = Decoder::request(bytes)?;
-    if command != block::WRITE_AND_FLUSH {
+    if !(command == block::WRITE_AND_FLUSH || (plain_write && command == block::WRITE)) {
         return Ok(None);
     }
     let access = authorize(&mut d, writer)?;
@@ -302,6 +303,59 @@ fn ready_sector(
     d.take(length)?;
     d.finish()?;
     Ok(Some((access, offset)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::{
+        block::{Access, Attachment, VolumeId},
+        routing::{OwnerEpoch, ShardId},
+    };
+
+    #[test]
+    fn only_writer_time_pairing_accepts_a_plain_write() -> Result<()> {
+        let writer = [7; 16];
+        let access = Access {
+            volume: VolumeId([8; 16]),
+            shard: ShardId(0),
+            owner_epoch: OwnerEpoch(1),
+            attachment: Attachment {
+                generation: 1,
+                writer,
+            },
+        };
+        let frame = |command| {
+            let mut encoded = Encoder::request(command);
+            block::encode(&mut encoded, access);
+            if command != block::FLUSH {
+                encoded.u64(0);
+                encoded.u32(SECTOR_BYTES as u32);
+                encoded.fixed(&[1; SECTOR_BYTES]);
+            }
+            encoded.finish()
+        };
+        let plain = frame(block::WRITE)?;
+        assert_eq!(ready_sector(&plain, writer, SECTOR_BYTES, false)?, None);
+        assert_eq!(
+            ready_sector(&plain, writer, SECTOR_BYTES, true)?,
+            Some((access, 0))
+        );
+        assert!(matches!(
+            ready_sector(&plain, [5; 16], SECTOR_BYTES, true),
+            Err(Error::Unauthorized)
+        ));
+        let combined = frame(block::WRITE_AND_FLUSH)?;
+        assert_eq!(
+            ready_sector(&combined, writer, SECTOR_BYTES, false)?,
+            Some((access, 0))
+        );
+        assert_eq!(
+            ready_sector(&frame(block::FLUSH)?, writer, SECTOR_BYTES, true)?,
+            None
+        );
+        Ok(())
+    }
 }
 
 pub(super) async fn read(
