@@ -112,6 +112,7 @@ impl Group {
                 header: header.clone(),
                 capacity,
                 tail: format::DATA_START,
+                needs_flush: false,
                 cache: Mutex::new(HeaderEntries::default()),
                 bank: 0,
                 bank_digest: [1; 32],
@@ -204,6 +205,7 @@ impl Group {
             devices.push(Device {
                 capacity: physical.capacity,
                 tail: format::DATA_START,
+                needs_flush: false,
                 physical,
                 header,
                 cache: Mutex::new(HeaderEntries::default()),

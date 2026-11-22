@@ -136,6 +136,9 @@ class Lab:
         self.owner = self.directory / "block-owner.toml"
         self.config = self.directory / "client.json"
         self.container_config = self.directory / "native.toml"
+        self.pool_devices = [f"{DATA}/pool.img"] + [
+            f"{DATA}/idle-{index}.img" for index in range(getattr(args, "idle_group_members", 0))
+        ]
         self.mounted = False
         self.mount_created = False
         self.secret_created = False
@@ -256,7 +259,7 @@ token_file = "/test-secrets/block"
                 and not getattr(self.args, "nfs_paired_remote", False)):
             peers.append(self.guest_address)
         self.container_config.write_text(f"""
-devices = ["{DATA}/pool.img"]
+devices = {json.dumps(self.pool_devices)}
 control_socket = "{SOCKET}"
 max_blocking_workers = 4
 drain_timeout_seconds = 60
@@ -327,12 +330,13 @@ lease_seconds = {LEASE_SECONDS}
         self.guest("sudo", "chown", "10001:10001", data_root)
         self.guest("sudo", "install", "-d", "-o", 10001, "-g", 10001, data_root + "/spool")
         owner = self.directory / f"{volume}-block.toml" if self.compare_block_placement else self.owner
-        block_device = DATA + ("/block.img" if self.embedded_block else "/pool.img")
+        block_device = DATA + "/block.img" if self.embedded_block else self.pool_devices[0]
+        block_devices = [block_device] if self.embedded_block else self.pool_devices
         if provision_block:
             journal = f'journal_directory = "{DATA}/block-journal"\n' if BLOCK_JOURNAL_ENV in self.server_env else ""
             if BLOCK_PIPELINE_ENV in self.server_env:
                 journal += "pipeline_journal = true\n"
-            config = f'devices = ["{block_device}"]\nshard = 0\n{journal}'
+            config = f'devices = {json.dumps(block_devices)}\nshard = 0\n{journal}'
             owner.write_text(config)
             if self.compare_block_placement and self.guest("cat", owner) != config.strip():
                 raise RuntimeError("guest Block provisioning configuration differs")
@@ -340,13 +344,31 @@ lease_seconds = {LEASE_SECONDS}
                   "--mount", f"type=bind,source={owner},target=/etc/gamja/owner.toml,readonly",
                   self.args.image, "native")
         layout = ("--banked-witnesses",) if self.banked else ()
-        self.docker(*common, "create-image", DATA + "/pool.img", self.pool_image_bytes, *layout)
+        self.docker(*common, "create-image", self.pool_devices[0], self.pool_image_bytes, *layout)
+        if len(self.pool_devices) > 1:
+            config = self.container_config.read_text().splitlines(keepends=True)
+            with TemporaryDirectory(prefix="join-", dir=self.directory) as temporary:
+                settings = Path(temporary) / "native.toml"
+                mount = f"type=bind,source={settings},target=/etc/gamja/join.toml,readonly"
+                for index, member in enumerate(self.pool_devices[1:], 1):
+                    settings.write_text(f"devices = {json.dumps(self.pool_devices[:index])}\n" +
+                                        "".join(config[1:]))
+                    self.docker(*common[:-2], "--mount", mount, *common[-2:],
+                                "join-image", "/etc/gamja/join.toml", member, 16 * MIB)
         if self.embedded_block:
             self.docker(*common, "create-image", block_device, POOL_IMAGE_BYTES, *layout)
         if provision_block:
             for block_volume in self.block_volumes:
                 self.docker(*common, "block", "create-volume", "/etc/gamja/owner.toml", block_volume, 1, CAPACITY)
                 self.docker(*common, "block", "attach", "/etc/gamja/owner.toml", block_volume, 1, 1, WRITER)
+
+    def group_member_stats(self):
+        rows = self.docker("exec", self.server, "stat", "-c", "%d %i %b %B %y", *self.pool_devices)
+        info = [line.split(maxsplit=4) for line in rows.splitlines()]
+        if len(info) != len(self.pool_devices) or len({row[0] for row in info}) != 1:
+            raise RuntimeError("fixture requires one guest device for every Group member")
+        return [{"inode": int(inode), "allocated_bytes": int(blocks) * int(block_size), "mtime": mtime}
+                for _, inode, blocks, block_size, mtime in info]
 
     def start(self, volume):
         self.docker("run", "-d", "--name", self.server, "--label", self.label, "--network", "host",
@@ -846,6 +868,8 @@ lease_seconds = {LEASE_SECONDS}
         if self.files_journal:
             res["files_journal_seed"] = prepared
             journal_before = self.files_journal_digest()
+        if len(self.pool_devices) > 1:
+            before = self.group_member_stats()
         for cell, protocols in cases.items():
             if (self.args.block_reads or self.args.mixed_reads_only) and "block-read" in protocols:
                 command(self.driver_args("prepare", "block"))
@@ -895,6 +919,12 @@ lease_seconds = {LEASE_SECONDS}
             res["block_journal_payload_bytes"] = (sum(map(int, sizes.splitlines())) if sizes else
                 int(self.docker("exec", self.server, "stat", "-c", "%s", f"{DATA}/block-journal/payload")))
             res["block_journal_segments"] = len(sizes.splitlines())
+        if len(self.pool_devices) > 1:
+            after = self.group_member_stats()
+            if before[1:] != after[1:]:
+                raise RuntimeError("idle Group member changed during the timed workload")
+            res["group_devices"] = {"same_guest_device": True, "count": len(after),
+                                    "before": before, "after": after}
         roles = ("block", "files")
         self.refresh_credentials()
         res["acknowledged_before_kill"] = {role: json.loads(command(self.driver_args("sentinel-write", role)).stdout)
@@ -1149,6 +1179,8 @@ def main():
     p.add_argument("--block-reads", action="store_true",
                    help="add verified Block READ alone and alongside S3 PUT and NFS read/write")
     p.add_argument("--seconds", type=float, default=5)
+    p.add_argument("--idle-group-members", type=int, choices=range(5), default=0,
+                  help="join additional unused member images on the same guest device")
     p.add_argument("--block-workers", type=int, choices=range(1, 4), default=2)
     p.add_argument("--block-volume-per-worker", action="store_true",
                    help="use two Block volumes on the same Pool, one per existing worker")
@@ -1287,6 +1319,8 @@ def main():
             or not {BLOCK_PIPELINE_ENV, BLOCK_JOURNAL_ENV}.issubset(args.server_env)
             or DISABLE_FILES_JOURNAL in args.server_env):
         p.error("--embedded-block-pool requires one image, online Files and the same Block pipeline in both arms")
+    if args.idle_group_members and args.embedded_block_pool:
+        p.error("--idle-group-members requires one Group shared by the benchmark protocols")
     lab = Lab(args)
     image_id = lab.docker("image", "inspect", "--format", "{{.Id}}", args.image)
     candidate = lab.docker("image", "inspect", "--format", "{{.Id}}", args.candidate_image) \

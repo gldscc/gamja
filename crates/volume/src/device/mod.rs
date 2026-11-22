@@ -81,6 +81,7 @@ struct Device {
     header: DeviceHeader,
     capacity: u64,
     tail: u64,
+    needs_flush: bool,
     cache: HeaderCache,
     bank: u8,
     bank_digest: [u8; 32],

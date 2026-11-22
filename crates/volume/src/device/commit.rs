@@ -151,7 +151,9 @@ impl Group {
         let flush_members = |group: &mut Self| {
             group.measure(Stage::PayloadFlush, |group| {
                 for index in 0..group.devices.len() {
-                    group.flush_with_mode(index, app_data)?;
+                    if !app_data || group.devices[index].needs_flush {
+                        group.flush_with_mode(index, app_data)?;
+                    }
                 }
                 Ok(())
             })
@@ -201,6 +203,7 @@ impl Group {
         if let Some(pair) = &mut self.metadata_pair {
             pair.used = 0;
         }
+        // Rollback discards reachability, while submitted writes still need a flush.
         for (device, member) in self.devices.iter_mut().zip(&base.members) {
             device.restore_committed(member);
         }
@@ -235,6 +238,59 @@ mod tests {
             }
             root => panic!("unexpected recovered root {root:?} at {fault:?}"),
         }
+    }
+
+    #[test]
+    fn app_commit_flushes_written_members_and_recovers_if_a_member_barrier_fails() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = ["control", "payload", "idle"].map(|name| dir.path().join(name));
+        let mut group =
+            Group::create_image_with_banked_witnesses(&paths[0], format::minimum_capacity())?;
+        group.join_image(&paths[1], 1 << 20)?;
+        group.join_image(&paths[2], 1 << 20)?;
+
+        let control = group.append_page(&[1; PAGE_BYTES])?;
+        assert_eq!(control.device, 0);
+        let before = group.io_events();
+        group.commit_app_data(Some(control))?;
+        // Root, control flush, and three logical witness events.
+        assert_eq!(group.io_events() - before, 5);
+
+        let payload = group.append_page(&[2; PAGE_BYTES])?;
+        assert_eq!(payload.device, 1);
+        let before = group.io_events();
+        group.commit_app_data(Some(payload))?;
+        assert_eq!(group.io_events() - before, 6);
+        assert_eq!(group.read_page(payload)?, [2; PAGE_BYTES]);
+
+        let appended = group.append_page(&[3; PAGE_BYTES])?;
+        assert_eq!(appended.device, 1);
+        group.rollback_uncommitted()?;
+        let before = group.io_events();
+        group.commit_app_data(Some(payload))?;
+        assert_eq!(group.io_events() - before, 6);
+
+        let appended = group.append_page(&[4; PAGE_BYTES])?;
+        assert_eq!(appended.device, 1);
+        group.inject_fault(Some(FaultInjection {
+            event: 3,
+            action: FaultAction::FailBefore,
+        }))?;
+        assert!(matches!(
+            group.commit_app_data(Some(appended)),
+            Err(Error::Io(_))
+        ));
+        assert!(group.is_fenced());
+        assert!(!group.devices[0].needs_flush);
+        assert!(group.devices[1].needs_flush);
+        assert!(!group.devices[2].needs_flush);
+        drop(group);
+
+        let group = Group::open(&paths)?;
+        assert_eq!(group.root(), Some(payload));
+        assert_eq!(group.read_page(control)?, [1; PAGE_BYTES]);
+        assert_eq!(group.read_page(payload)?, [2; PAGE_BYTES]);
+        Ok(())
     }
 
     #[test]

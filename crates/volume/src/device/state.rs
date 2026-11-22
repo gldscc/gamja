@@ -19,8 +19,10 @@ impl Group {
         }
         result
     }
-    fn write_measured(&self, index: usize, offset: u64, bytes: &[u8]) -> Result<()> {
-        let result = io::write(&self.devices[index].physical.file, offset, bytes);
+    fn write_measured(&mut self, index: usize, offset: u64, bytes: &[u8]) -> Result<()> {
+        let device = &mut self.devices[index];
+        device.needs_flush = true;
+        let result = io::write(&device.physical.file, offset, bytes);
         if let Some(metrics) = &self.commit_metrics {
             metrics.write(bytes.len(), result.is_err());
         }
@@ -144,7 +146,9 @@ impl Group {
                 }
             })
         };
-        if result.is_err() {
+        if result.is_ok() {
+            self.devices[index].needs_flush = false;
+        } else {
             self.poisoned = true;
         }
         result

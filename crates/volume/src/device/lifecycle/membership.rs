@@ -132,6 +132,7 @@ impl Group {
             header: header.clone(),
             capacity,
             tail: format::DATA_START,
+            needs_flush: false,
             cache: Mutex::new(HeaderEntries::default()),
             bank: 0,
             bank_digest: [1; 32],
@@ -187,6 +188,7 @@ impl Group {
         if capacity == self.devices[index].capacity {
             return Ok(self.generation());
         }
+        self.devices[index].needs_flush = true;
         if let Err(error) = self.devices[index].physical.file.set_len(capacity) {
             self.poisoned = true;
             return Err(error.into());
