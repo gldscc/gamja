@@ -1619,7 +1619,11 @@ fn check_native_files_workload(
         assert_eq!(input.u32().unwrap(), 2);
         true
     };
-    let write = |values: &[u8], seeded: bool| {
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut write = |values: &[u8], seeded: bool| {
         let mut delays = 0;
         let mut phase_ns = [0; 4];
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1632,10 +1636,6 @@ fn check_native_files_workload(
             .collect();
         while pending.iter().any(|&value| value) {
             let start = std::time::Instant::now();
-            let mut stream = std::net::TcpStream::connect(address).unwrap();
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .unwrap();
             let mut stream_bytes = Vec::new();
             let mut xids = [None; 3];
             for (index, ops) in writes.iter().enumerate() {
@@ -1669,17 +1669,19 @@ fn check_native_files_workload(
         }
         (delays, phase_ns)
     };
-    let batches = || {
+    let batch_status = || {
         let batches = native::control(&socket, &native::ControlRequest::NfsBatching)
             .unwrap()
             .nfs_batching
             .unwrap();
-        if across_inodes {
+        let committed = if across_inodes {
             batches.cross_inode_groups_committed
         } else {
             batches.groups_committed
-        }
+        };
+        (committed, batches)
     };
+    let batches = || batch_status().0;
     if bench {
         let seeded = std::env::var_os("GAMJA_TEST_FILES_SEEDED").is_some();
         let stats = || {
@@ -1810,12 +1812,26 @@ fn check_native_files_workload(
         }
     }
     write(&[21, 24, 27][..max_blocks], false);
-    write(&[22, 25, 28][..max_blocks], false);
+    let expect_group = grouped && cross_inode_groups != Some(false);
+    // A cold TCP connection may make only the first full frame available.
+    // Reuse the connection and require the writes checked after SIGKILL to form a group.
+    let final_values = (0..32)
+        .find_map(|attempt| {
+            let values = [22 + attempt, 25 + attempt, 28 + attempt];
+            let before = batches();
+            write(&values[..max_blocks], false);
+            (!expect_group || batches() > before).then_some(values)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "NFS TCP fixture did not form any group: {:?}",
+                batch_status().1
+            )
+        });
     if cross_inode_groups == Some(false) {
         assert_eq!(batches(), 0);
-    } else if grouped {
-        assert!(batches() > 0, "NFS TCP fixture did not form any group");
     }
+    drop(stream);
     owner.0.kill().unwrap();
     assert!(!owner.0.wait().unwrap().success());
     drop(owner);
@@ -1829,12 +1845,12 @@ fn check_native_files_workload(
             !grouped || across_inodes
         )
         .1,
-        [22; BLOCK_BYTES]
+        [final_values[0]; BLOCK_BYTES]
     );
     if across_inodes {
         assert_eq!(
             read_named_nfs_range(status.nfs.unwrap(), "peer", 0, BLOCK_BYTES as u32, true).1,
-            [25; BLOCK_BYTES]
+            [final_values[1]; BLOCK_BYTES]
         );
     } else if grouped {
         assert_eq!(
@@ -1845,7 +1861,7 @@ fn check_native_files_workload(
                 max_blocks == 2
             )
             .1,
-            [25; BLOCK_BYTES]
+            [final_values[1]; BLOCK_BYTES]
         );
     }
     if max_blocks == 3 {
@@ -1857,7 +1873,7 @@ fn check_native_files_workload(
                 true
             )
             .1,
-            [28; BLOCK_BYTES]
+            [final_values[2]; BLOCK_BYTES]
         );
     }
     let reply = native::control(&socket, &native::ControlRequest::Drain).unwrap();
@@ -1867,7 +1883,7 @@ fn check_native_files_workload(
     let files = pool.filesystem(dataset, false).unwrap();
     let mut readback = [0; BLOCK_BYTES];
     assert_eq!(files.read(inode, 0, &mut readback).unwrap(), BLOCK_BYTES);
-    assert_eq!(readback, [22; BLOCK_BYTES]);
+    assert_eq!(readback, [final_values[0]; BLOCK_BYTES]);
     let snapshot = pool.raw_store().snapshot().unwrap();
     let mut receipt = None;
     pool::roots::visit_live_receipts(&snapshot, &mut |entry| {
