@@ -29,7 +29,11 @@ def main():
     parser.add_argument('--output', type=pathlib.Path, required=True)
     parser.add_argument('--device', required=True, metavar='MAJOR:MINOR')
     a = parser.parse_args()
-    report=json.loads(a.results.read_text());report['rows']=join(report.get('rows',report.get('cells',[])),[json.loads(l) for l in a.samples.read_text().splitlines()],a.device)
+    report = json.loads(a.results.read_text())
+    if 'rows' not in report and 'cells' not in report:
+        parser.error("results must contain measurement rows or cells")
+    rows = report['rows'] if 'rows' in report else report['cells']
+    report['rows'] = join(rows, [json.loads(line) for line in a.samples.read_text().splitlines()], a.device)
     report['server_observer_note']='RSS is process bytes; cgroup includes kernel/pagecache; guest vdb data-disk IOPS include VM filesystem/journal/proxy, not physical host NVMe. Window endpoints sampled approximately100ms around client boundaries.'
     with a.output.open('x') as f:json.dump(report,f,indent=2);f.write('\n')
 if __name__=='__main__':main()
