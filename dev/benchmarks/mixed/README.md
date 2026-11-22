@@ -274,8 +274,9 @@ report the previous
 collection time, bracketed wall and suspend clock changes, plus whole-VM CPU
 when host samples fall inside the guest gap under the endpoint offset
 envelope. Collect platform power transitions separately. For an awake
-control, use `caffeinate -i` around the lab command only and record that
-condition with the results.
+control on AC power, use `caffeinate -is` around the lab command and verify
+the recorded host suspend-clock bounds. A run using `-i` alone can still
+include maintenance sleep.
 
 For guest checkpoint diagnostics, add `--proof-kernel-trace` to a
 `--mixed-only --files-journal --stall-trace` run. With the journal phase
