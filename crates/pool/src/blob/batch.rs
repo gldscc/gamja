@@ -419,10 +419,17 @@ mod tests {
         let prepared = ProjectionPreparation::build(&store, &inputs, true)?;
         let mut tx = store.begin_write()?;
         let before = store.telemetry();
+        plan_projection(&mut tx, &sources, &store, true, None)?;
+        assert_eq!(store.telemetry().reads - before.reads, 2);
+        let original_cost = tx.write_cost();
+        tx.abort()?;
+
+        let mut tx = store.begin_write()?;
+        let before = store.telemetry();
         let plan = plan_projection(&mut tx, &sources, &store, true, Some(&prepared))?;
         assert_eq!(store.telemetry().reads, before.reads);
         assert_eq!(plan.unique[0].location, Some(old));
-        assert_eq!(tx.write_cost(), prepared.cost);
+        assert_eq!(tx.write_cost(), original_cost);
         tx.abort()?;
 
         // A mutation to the index inside this writer invalidates the negative
@@ -435,6 +442,23 @@ mod tests {
             append_and_publish(&mut tx, &sources, plan)?[0][0],
             old.handle
         );
+        tx.abort()?;
+
+        // A preceding participant in a joint projection can stage a Locator
+        // referring directly to an already approved journal frame.
+        let mut tx = store.begin_write()?;
+        let frame = source.chunks[0].journal.unwrap();
+        let staged = Locator {
+            address: frame.address,
+            codec: frame.codec,
+            stored_bytes: frame.stored,
+            ..old
+        };
+        tx.put(&keys::locator(dataset, old.handle), &staged.encode())?;
+        let before = store.telemetry();
+        let plan = plan_projection(&mut tx, &sources, &store, true, Some(&prepared))?;
+        assert_eq!(store.telemetry().reads - before.reads, 2);
+        assert_eq!(plan.unique[0].location, Some(staged));
         tx.abort()?;
 
         let moved = store.transaction(|tx| {
