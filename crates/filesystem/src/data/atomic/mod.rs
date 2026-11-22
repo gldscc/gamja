@@ -13,7 +13,7 @@ use model::PreparedReceipt;
 pub use prepare::{PreparedBatch, PreparedGroupError};
 pub use replay::{
     ApprovedBatch, ApprovedBlockEdit, ApprovedPayload, ApprovedView, JournalAccess,
-    JournalApproval, JournalBlockEdit, JournalEditKind, JournalGroupApproval, JournalReplayReuse,
+    JournalApproval, JournalBlockEdit, JournalEditKind, JournalGroupApproval,
     MAX_JOURNAL_OVERWRITES, PreparedJournalReplay, journal_edit_survives,
 };
 use std::{borrow::Cow, sync::Arc};

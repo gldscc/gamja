@@ -14,7 +14,7 @@ pub use redb::{
     CommitError, DatabaseError, Durability, Key, StorageError, TableDefinition, TableError,
     TableHandle, Value,
 };
-pub use table::{NativeRowStamp, ReadOnlyTable, Table};
+pub use table::{ReadOnlyTable, Table};
 pub use transaction::{NativeReadStamp, ReadTransaction, WriteTransaction};
 pub use volume::Snapshot;
 pub use volume::Transaction as NativeTransaction;

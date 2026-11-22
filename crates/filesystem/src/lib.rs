@@ -12,8 +12,8 @@ mod trees;
 pub use data::atomic::{
     ApprovedBatch, ApprovedBlockEdit, ApprovedPayload, ApprovedView, AtomicBlockPlan,
     AtomicBlockWriter, JournalAccess, JournalApproval, JournalBlockEdit, JournalEditKind,
-    JournalGroupApproval, JournalReplayReuse, MAX_JOURNAL_OVERWRITES, PreparedBatch,
-    PreparedGroupError, PreparedJournalReplay, journal_edit_survives,
+    JournalGroupApproval, MAX_JOURNAL_OVERWRITES, PreparedBatch, PreparedGroupError,
+    PreparedJournalReplay, journal_edit_survives,
 };
 pub use format::BLOCK_BYTES;
 pub use object::{NativeListing, NativeListingNode, PinnedFile, PinnedObject};

@@ -123,11 +123,6 @@ impl Transaction<'_> {
         self.overlay.has_prefix(prefix)
     }
 
-    /// Check a single staged key, including a deletion.
-    pub fn has_pending_key(&self, key: &[u8]) -> bool {
-        self.overlay.get(key).is_some()
-    }
-
     pub fn operations(&self) -> usize {
         self.operations
     }

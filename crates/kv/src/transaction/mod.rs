@@ -21,42 +21,11 @@ pub(crate) struct ReadContext {
     pub namespace: Vec<u8>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct NativeReadBase<'db> {
+/// The base of a typed native read and the memory charged for its retained result.
+pub struct NativeReadStamp<'db> {
     database: &'db Database,
     generation: u64,
     root: Option<volume::Address>,
-}
-
-impl NativeReadBase<'_> {
-    pub(crate) fn matches_view(&self, view: &ReadContext) -> bool {
-        let Backend::Raw { store, namespace } = &self.database.inner else {
-            return false;
-        };
-        &view.namespace == namespace
-            && view.snapshot.belongs_to(store)
-            && view.snapshot.generation() == self.generation
-            && view.snapshot.root() == self.root
-    }
-
-    pub(crate) fn matches_writer(
-        &self,
-        writer: &RawWriter<'_>,
-        tx: &volume::Transaction<'_>,
-    ) -> bool {
-        let Backend::Raw { store, namespace } = &self.database.inner else {
-            return false;
-        };
-        &writer.namespace == namespace
-            && tx.belongs_to(store)
-            && tx.generation() == self.generation
-            && tx.root() == self.root
-    }
-}
-
-/// The base of a typed native read and the memory charged for its retained result.
-pub struct NativeReadStamp<'db> {
-    pub(crate) base: NativeReadBase<'db>,
     _memory: volume::budget::MemoryLease,
 }
 
@@ -121,19 +90,19 @@ impl Database {
         read: &ReadTransaction,
         retained_bytes: usize,
     ) -> Option<NativeReadStamp<'_>> {
+        let Backend::Raw { store, namespace } = &self.inner else {
+            return None;
+        };
         let ReadBackend::Raw(view) = &read.inner else {
             return None;
         };
-        let base = NativeReadBase {
-            database: self,
-            generation: view.snapshot.generation(),
-            root: view.snapshot.root(),
-        };
-        if !base.matches_view(view) {
+        if !view.snapshot.belongs_to(store) || &view.namespace != namespace {
             return None;
         }
         Some(NativeReadStamp {
-            base,
+            database: self,
+            generation: view.snapshot.generation(),
+            root: view.snapshot.root(),
             _memory: view.snapshot.reserve_memory(retained_bytes).ok()?,
         })
     }
@@ -251,7 +220,9 @@ impl<'db> WriteTransaction<'db> {
     }
     /// Reuse a prepared read only while this namespace still sees that immutable base.
     pub fn can_reuse_native_read(&self, stamp: &NativeReadStamp<'_>) -> bool {
-        let WriteBackend::Raw(writer) = &self.inner else {
+        let (WriteBackend::Raw(writer), Backend::Raw { store, namespace }) =
+            (&self.inner, &stamp.database.inner)
+        else {
             return false;
         };
         let (Ok(transaction), Ok(tables)) =
@@ -259,9 +230,12 @@ impl<'db> WriteTransaction<'db> {
         else {
             return false;
         };
-        stamp.base.matches_writer(writer, &transaction)
+        &writer.namespace == namespace
+            && transaction.belongs_to(store)
+            && transaction.generation() == stamp.generation
+            && transaction.root() == stamp.root
             && !tables.iter().any(|table| table.dirty)
-            && !transaction.has_pending_prefix(&writer.namespace)
+            && !transaction.has_pending_prefix(namespace)
     }
 
     pub fn set_durability(&mut self, durability: Durability) -> Result<()> {
