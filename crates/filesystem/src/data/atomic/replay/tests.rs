@@ -336,11 +336,13 @@ fn replay_materializes_one_receipt_for_two_edits_and_rolls_back_epoch_overflow()
         (tx.into_staged_native().unwrap(), before, reused)
     };
     let (slow, before_slow, reused) = stage(None);
-    assert!(!reused);
+    assert!(!reused.inodes);
+    assert_eq!(reused.rows, 0);
     let slow_operations = slow.write_cost().operations - before_slow.operations;
     drop(slow);
     let (fast, before_fast, reused) = stage(Some(&prepared));
-    assert!(reused);
+    assert!(reused.inodes);
+    assert_eq!(reused.rows, 1);
     assert!(fast.write_cost().operations - before_fast.operations < slow_operations);
     drop(fast);
 
@@ -361,7 +363,8 @@ fn replay_materializes_one_receipt_for_two_edits_and_rolls_back_epoch_overflow()
         .transaction(|tx| tx.put(b"test/unrelated", b"generation changed"))
         .unwrap();
     let (stale, before_stale, reused) = stage(Some(&prepared));
-    assert!(!reused);
+    assert!(!reused.inodes);
+    assert_eq!(reused.rows, 0);
     assert_eq!(
         stale.write_cost().operations - before_stale.operations,
         slow_operations
@@ -370,7 +373,8 @@ fn replay_materializes_one_receipt_for_two_edits_and_rolls_back_epoch_overflow()
 
     let prepared = files.prepare_journal_replay(&first).unwrap();
     let (raw, before_stage, reused) = stage(Some(&prepared));
-    assert!(reused);
+    assert!(reused.inodes);
+    assert_eq!(reused.rows, 1);
     let (operations, bytes) = files.journal_checkpoint_cost(&first, &[]).unwrap();
     assert_eq!(files.live_epoch().unwrap(), epoch);
     assert!(store.get(b"test/files-checkpoint-cut").unwrap().is_none());

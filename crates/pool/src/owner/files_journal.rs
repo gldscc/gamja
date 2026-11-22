@@ -959,7 +959,7 @@ impl FilesJournal {
             };
             let prepared = started.map(|_| Instant::now());
             let mut joint = false;
-            let reused_inodes = std::cell::Cell::new(false);
+            let reuse_metrics = std::cell::Cell::new(filesystem::JournalReplayReuse::default());
             let result = self.store.observe_files_checkpoint_io(|| {
                 self.shard.checkpoint_prefix(
                     prefix[0].approved,
@@ -978,7 +978,7 @@ impl FilesJournal {
                                         let reused = files
                                             .stage_journal_edits(&tx, &writes, receipts, reuse, prepared_nodes.as_ref())
                                             .map_err(file_error)?;
-                                        reused_inodes.set(reused);
+                                        reuse_metrics.set(reused);
                                         tx.with_native(cut)?;
                                         tx.into_staged_native()
                                     },
@@ -1022,7 +1022,7 @@ impl FilesJournal {
                                 },
                                 |tx| tx.with_native(cut).map_err(filesystem::model::Error::from),
                             )
-                            .map(|reused| reused_inodes.set(reused))
+                            .map(|reused| reuse_metrics.set(reused))
                             .map_err(file_error)
                     },
                 )
@@ -1072,7 +1072,7 @@ impl FilesJournal {
             ) = (started, prepared, prefix_at, released_at, writer.get())
             {
                 eprintln!(
-                    "files_checkpoint through={through} records={} edits={count} prepare_ns={} publish_ns={} pid={} pool={:032x} live={} joint={} reused_inodes={} base_generation={base_generation} prefix_at={prefix_at} stage_at={stage_at} released_at={released_at}",
+                    "files_checkpoint through={through} records={} edits={count} prepare_ns={} publish_ns={} pid={} pool={:032x} live={} joint={} reused_inodes={} reused_inode_rows={} base_generation={base_generation} prefix_at={prefix_at} stage_at={stage_at} released_at={released_at}",
                     prefix.len(),
                     (prepared - started).as_nanos(),
                     prepared.elapsed().as_nanos(),
@@ -1080,7 +1080,8 @@ impl FilesJournal {
                     u128::from_be_bytes(pool.id()),
                     u8::from(live_prefix),
                     u8::from(joint),
-                    u8::from(reused_inodes.get()),
+                    u8::from(reuse_metrics.get().inodes),
+                    reuse_metrics.get().rows,
                 );
             }
             if live_prefix {

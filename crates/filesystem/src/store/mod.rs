@@ -355,6 +355,20 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
 
     pub(crate) fn node_at(&self, tx: &kv::ReadTransaction, inode: u64) -> Result<Node> {
+        self.node_at_with(tx, inode, || {
+            let table = tx.open_table(NODES).map_err(backend)?;
+            let value = table.get(inode).map_err(backend)?.ok_or(Error::Stale)?;
+            Ok((decode_node(value.value())?, ()))
+        })
+        .map(|(node, ())| node)
+    }
+
+    pub(crate) fn node_at_with<T>(
+        &self,
+        tx: &kv::ReadTransaction,
+        inode: u64,
+        read: impl FnOnce() -> Result<(Node, T)>,
+    ) -> Result<(Node, T)> {
         if tx
             .open_table(STAGES)
             .map_err(backend)?
@@ -364,21 +378,14 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         {
             return Err(Error::Stale);
         }
-        let table = tx.open_table(NODES).map_err(backend)?;
-        let node = decode_node(
-            table
-                .get(inode)
-                .map_err(backend)?
-                .ok_or(Error::Stale)?
-                .value(),
-        )?;
+        let (node, proof) = read()?;
         if node.attrs.inode != inode {
             return Err(corrupt("inode identity mismatch"));
         }
         if self.hidden_tree_node(tx, &node)? {
             return Err(Error::Stale);
         }
-        Ok(node)
+        Ok((node, proof))
     }
     pub fn dataset_id(&self) -> DatasetId {
         self.dataset

@@ -1,9 +1,17 @@
 use crate::{
     AccessGuard, Error, Key, Range, Result, Value, backend,
     encoding::{self, Registry},
-    transaction::{RawWriter, ReadContext, Source},
+    transaction::{NativeReadBase, NativeReadStamp, RawWriter, ReadContext, Source},
 };
 use std::{borrow::Borrow, marker::PhantomData, ops::RangeBounds, sync::Arc};
+
+/// An existing typed row read from a specific immutable native base.
+pub struct NativeRowStamp<'db, K, V> {
+    base: NativeReadBase<'db>,
+    key: Vec<u8>,
+    _types: PhantomData<(K, V)>,
+    _memory: volume::budget::MemoryLease,
+}
 
 pub struct ReadOnlyTable<K: Key + 'static, V: Value + 'static> {
     inner: ReadTable<K, V>,
@@ -57,17 +65,63 @@ impl<K: Key + 'static, V: Value + 'static> ReadOnlyTable<K, V> {
                 context,
                 prefix,
                 registry,
-            } => {
-                let bytes = K::as_bytes(key.borrow());
-                let encoded = encoding::row_key(prefix.as_slice(), registry.key, bytes.as_ref())?;
-                context
-                    .snapshot
-                    .get(&encoded)?
-                    .map(|value| AccessGuard::raw_value(value, registry.value))
-                    .transpose()
-            }
+            } => Self::raw_row(context, prefix, registry, key.borrow()).map(|(_, value)| value),
         }
     }
+
+    fn raw_row(
+        context: &ReadContext,
+        prefix: &volume::Value,
+        registry: &Registry,
+        key: &K::SelfType<'_>,
+    ) -> Result<(Vec<u8>, Option<AccessGuard<'static, V>>)> {
+        let bytes = K::as_bytes(key);
+        let encoded = encoding::row_key(prefix.as_slice(), registry.key, bytes.as_ref())?;
+        let value = context
+            .snapshot
+            .get(&encoded)?
+            .map(|value| AccessGuard::raw_value(value, registry.value))
+            .transpose()?;
+        Ok((encoded, value))
+    }
+
+    /// Read a native row and retain its key so the same row can be replaced without rereading.
+    pub fn get_stamped<'db, 'k>(
+        &self,
+        key: impl Borrow<K::SelfType<'k>>,
+        stamp: &NativeReadStamp<'db>,
+    ) -> Result<Option<(AccessGuard<'static, V>, NativeRowStamp<'db, K, V>)>> {
+        let ReadTable::Raw {
+            context,
+            prefix,
+            registry,
+        } = &self.inner
+        else {
+            return Err(Error::InvalidArgument(
+                "row stamping requires a native table",
+            ));
+        };
+        if !stamp.base.matches_view(context) {
+            return Err(Error::InvalidArgument(
+                "row stamp differs from the table view",
+            ));
+        }
+        let (key, value) = Self::raw_row(context, prefix, registry, key.borrow())?;
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let memory = context.snapshot.reserve_memory(key.capacity())?;
+        Ok(Some((
+            value,
+            NativeRowStamp {
+                base: stamp.base,
+                key,
+                _types: PhantomData,
+                _memory: memory,
+            },
+        )))
+    }
+
     pub fn len(&self) -> Result<u64> {
         match &self.inner {
             ReadTable::File(table) => redb::ReadableTableMetadata::len(table).map_err(backend),
@@ -155,12 +209,7 @@ impl<'table, 'db, K: Key + 'static, V: Value + 'static> Table<'table, 'db, K, V>
                     encoding::row_key(&state.prefix, state.registry.key, raw_key.as_ref())?;
                 let raw_value = V::as_bytes(value.borrow());
                 let bytes = raw_value.as_ref();
-                state.registry.value.validate(bytes)?;
-                if bytes.len() > volume::tree::MAX_VALUE_BYTES {
-                    return Err(Error::InvalidArgument(
-                        "native table value exceeds page tree bound",
-                    ));
-                }
+                validate_native_value(state.registry.value, bytes)?;
                 let mut transaction = writer.transaction_ref()?;
                 let old = transaction.get(&encoded)?;
                 if let Some(old) = &old {
@@ -183,6 +232,33 @@ impl<'table, 'db, K: Key + 'static, V: Value + 'static> Table<'table, 'db, K, V>
             }
         }
     }
+    /// Replace exactly the stamped row when the writer has not changed it or its registry.
+    /// A false result leaves the writer untouched; the caller may use ordinary insertion.
+    pub fn replace_stamped<'v>(
+        &mut self,
+        row: &NativeRowStamp<'_, K, V>,
+        value: impl Borrow<V::SelfType<'v>>,
+    ) -> Result<bool> {
+        let WriteTable::Raw { writer, index, .. } = &self.inner else {
+            return Ok(false);
+        };
+        let tables = writer.tables.try_borrow().map_err(|_| borrowed())?;
+        let state = &tables[*index];
+        let mut transaction = writer.transaction_ref()?;
+        if !row.key.starts_with(&state.prefix)
+            || !row.base.matches_writer(writer, &transaction)
+            || state.dirty
+            || transaction.has_pending_key(&state.registry_key)
+            || transaction.has_pending_key(&row.key)
+        {
+            return Ok(false);
+        }
+        let value = V::as_bytes(value.borrow());
+        validate_native_value(state.registry.value, value.as_ref())?;
+        transaction.put(&row.key, value.as_ref())?;
+        Ok(true)
+    }
+
     pub fn remove<'k>(
         &mut self,
         key: impl Borrow<K::SelfType<'k>>,
@@ -254,6 +330,16 @@ impl<'table, 'db, K: Key + 'static, V: Value + 'static> Table<'table, 'db, K, V>
         self.range::<K::SelfType<'static>>(..)
     }
 }
+fn validate_native_value(codec: encoding::Kind, bytes: &[u8]) -> Result<()> {
+    codec.validate(bytes)?;
+    if bytes.len() > volume::tree::MAX_VALUE_BYTES {
+        return Err(Error::InvalidArgument(
+            "native table value exceeds page tree bound",
+        ));
+    }
+    Ok(())
+}
+
 impl<K: Key + 'static, V: Value + 'static> Drop for Table<'_, '_, K, V> {
     fn drop(&mut self) {
         if let WriteTable::Raw { writer, index, .. } = &self.inner
