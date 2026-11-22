@@ -29,14 +29,16 @@ pub(super) fn stores<'a>(
 }
 
 pub(super) fn allows_store_move(source: &Target, target: &Target) -> bool {
-    if source.node != target.node && source.backing_device.is_none() {
+    let source_devices = source.devices();
+    let target_devices = target.devices();
+    if source.node != target.node && source_devices.is_empty() {
         return true;
     }
-    source
-        .backing_device
-        .as_deref()
-        .zip(target.backing_device.as_deref())
-        .is_some_and(|(source, target)| source != target)
+    !source_devices.is_empty()
+        && !target_devices.is_empty()
+        && !source_devices
+            .iter()
+            .any(|device| target_devices.contains(device))
 }
 
 #[derive(Default)]
@@ -48,7 +50,7 @@ pub(super) struct StripeReservations<'a> {
 impl<'a> StripeReservations<'a> {
     pub(super) fn reserve(&mut self, owner: &'a Target) {
         *self.nodes.entry(&owner.node).or_default() += 1;
-        if let Some(device) = owner.backing_device.as_deref() {
+        for device in owner.devices() {
             *self.devices.entry(device).or_default() += 1;
         }
     }
@@ -66,10 +68,9 @@ impl<'a> StripeReservations<'a> {
             return false;
         }
         self.nodes.get(target.node.as_str()).copied().unwrap_or(0) <= usize::from(same_node)
-            && target.backing_device.as_deref().is_none_or(|device| {
-                let same_device =
-                    source.is_some_and(|source| source.backing_device.as_deref() == Some(device));
-                self.devices.get(device).copied().unwrap_or(0) <= usize::from(same_device)
+            && target.devices().iter().all(|device| {
+                let same_device = source.is_some_and(|source| source.devices().contains(device));
+                self.devices.get(device.as_str()).copied().unwrap_or(0) <= usize::from(same_device)
             })
     }
 }

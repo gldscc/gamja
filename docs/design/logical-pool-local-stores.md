@@ -2,8 +2,9 @@
 
 S3 버킷·객체 키·버전, NFS export·파일핸들, CSI 볼륨 ID·논리 오프셋은
 그대로 사용한다. 논리 Pool은 이름과 배치 정책, 용량 및 장애 도메인을 묶는다.
-SSD마다 로컬 Store를 한 번 열고, 그 Store가 COW 루트, writer, 체크포인트,
-저널, GC, 장치 개방과 재시작 복구를 전담한다.
+로컬 Store의 장치는 기존 다중 SSD Group 또는 독립 SSD 한 개로 구성한다.
+같은 논리 Pool에 두 구성을 함께 배치할 수 있다. 각 Store는 자신의 COW 루트,
+writer, 체크포인트, 저널, GC, 장치 개방과 재시작 복구를 전담한다.
 
 현재 `Pool::id()`는 온디스크 Store UUID다. 제어면에 별도의 `LogicalPoolId`
 및 Store membership을 두고, 기존 라우트와 인증 증명의 Pool UUID는 계속 실제
@@ -25,9 +26,11 @@ Store를 가리키게 한다. 이미 공개된 논리 식별자는 카탈로그 
 기존 `placement::Request::plan`의 논리 단위, 가중치, 이동 바이트 예산,
 라우트 CAS와 영속 이전 증명을 재사용한다. 기존 노드의 SSD 증설·제거는 노드 이름과 별개로 `growth.joining_stores`와
 `drain_stores`로 지정한다. 배치기는 이를 기존 노드 선택자와 함께 Store
-집합으로 해소한다.
-같은 SSD를 여러 파티션·PVC·장치 별칭으로 제시하면 같은 물리 장애 및 I/O
-도메인으로 묶는다. [배치 계획](
+집합으로 해소한다. 다중 SSD Group은 인벤토리의 `backing_devices`에
+모든 물리 장치 ID를 넣고, 독립 SSD는 `backing_device`를 쓴다. Store
+단위 이동과 Block의 SSD 배치 제약은 모든 멤버의 ID를 대조한다.
+인벤토리의 ID는 운영자가 확인한 물리 식별자로 입력한다. 같은 SSD를 공유하는
+파티션·PVC·장치 별칭은 같은 ID다. [배치 계획](
 ../../crates/placement/src/lib.rs) · [라우트 게시](
 ../../crates/placement/src/publication.rs) · [장치 도메인](
 ../../crates/volume/src/device/queue.rs)
@@ -65,7 +68,7 @@ file과 journal sidecar에는 같은 장치 큐를 적용한다. 독립 SSD에�
   ../../crates/nfs/src/server/operations/mod.rs) · [Files owner 전환](
   ../../apps/gamja/src/daemon/native/nfs_exports/placement.rs)
 - **Block**의 lane 순서, PVC ID, writer generation, stripe geometry는
-  유지한다. SSD당 Block owner 하나에서 시작하고 같은 owner에 여러 볼륨의
+  유지한다. Store당 Block owner 하나에서 시작하고 같은 owner에 여러 볼륨의
   lane을 둔다. 현재 Sector journal binding은 Store 제어 이미지와 한 shard를
   영속 연결한다. 한 Store에서 여러 Sector shard를 열려면 독립 바인딩과
   sidecar 이름 공간이 필요하다. SSD 위치와 노드 anti-affinity를 각각
@@ -114,6 +117,12 @@ owner가 확인될 때까지 차단한다. [Group 루트 게시](
 | A | 전용 물리 SSD D0…Dk를 한 Group으로 열고 공유 writer를 사용 |
 | B | 같은 D0…Dk를 SSD별 single-member Group으로 열고 논리 Pool에서 샤드를 배치 |
 | 대조군 | 같은 실물 SSD의 독립 파일이나 파티션에 두 Store를 열어 writer 분리와 SSD 병렬화 효과 분리 |
+
+운영 중인 다중 SSD Group의 증설은 별도 셀로 비교한다. A는 새 SSD를
+기존 Group의 멤버로 추가하고, B는 기존 Group을 열어 둔 상태에서 같은
+SSD를 독립 Store로 등록한 다음 이동 바이트 예산에 해당하는 샤드만
+옮긴다. 각 비교의 기준 상태는 동일한 승인 데이터에서 시작하고, 같은 PVC와
+export·버킷 식별자로 작업을 재개한다.
 
 두 구성에서 실제 SSD ID·성능·용량, 총 메모리와 cgroup 제한, 작업자 수와
 크레딧, 초기 사용량과 조각화, 데이터·압축·요청 순서와 내구성 설정을

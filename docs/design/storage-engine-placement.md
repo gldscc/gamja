@@ -37,17 +37,20 @@ Block의 64 KiB 스트라이프, S3의 정렬된 키 범위, NFS의 안정적인
 노드를 그대로 두고 저장 장치를 추가할 때는 `growth.joining_stores`에
 인벤토리의 영속 Store UUID를 넣는다. 제거하려는 Store는 `drain_stores`로
 지정한다. 노드 선택자와 Store 선택자는 합집합으로 처리하고, 해소된 증설과
-드레인 집합이 겹치면 요청을 거부한다. `backing_device`를 제공하면 Block
-스트라이프는 다른 lane의 노드와 물리 장치 예약을 함께 검사한다. 같은 노드의
-Store 범위 이동은 두 Store에 서로 다른 장치 ID가 선언돼 있어야 한다.
-Block에서는 이동 lane의 현재 위치만 제외하고 형제 lane의 예약을 유지한다. 장치 ID는
-인벤토리 입력이며, 실행기는 Store UUID와 epoch를 대조한다.
+드레인 집합이 겹치면 요청을 거부한다. 독립 SSD는 `backing_device`에,
+다중 SSD Group은 `backing_devices`에 Store의 물리 장치 ID를 선언한다.
+두 필드는 함께 쓰지 않는다. 같은 노드의 Store 범위 이동에는 양쪽 장치
+목록이 필요하고, 둘 사이에 공통 장치가 없어야 한다.
+Block 스트라이프는 형제 lane의 노드와 모든 물리 장치 예약을 유지한다.
+장치 ID는 인벤토리 입력이며, 실행기는 Store UUID와 epoch를 대조한다.
 
 Store 범위의 이전은 정확한 원본·목적지 Store UUID와 epoch를 승인에 담는다.
-Block 목적지는 해당 shard를 선언해야 한다. 기존 S3 범위를 Store 단위로 옮기려면
-내구성 있는 목적지 Store 식별 증명이 필요하다. 현재 서명된
-S3 활성화는 논리 owner와 주소를 확인하므로, 실행기는 그 증명이 필요한
-Store 범위 이동에서 게시를 거부한다.
+Block 목적지는 해당 shard를 선언해야 한다. 전용 S3 owner의 새 복제본은
+별도 Store 인스턴스 ID를 영속화한다. 서명된 이전 기록은 그 ID와 논리 owner를
+함께 고정하고, 목적지는 활성화와 재시작에서 자기 기록과 대조한다.
+Store 단위 자동 배치에 연결하려면 목적지 이미지와 저널이 승인된 물리
+장치에 있는지 검증해야 한다. 실행기는 이 확인이 필요한 기존 S3 범위의
+Store 단위 게시를 거부한다.
 
 ## 실행과 게시
 
