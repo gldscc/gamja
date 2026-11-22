@@ -170,7 +170,7 @@ int gm_rpc_call(struct gm_rpc *rpc, struct gm_connection *connection,
 	}
 	if (error && error != -EACCES && error != -EREMOTEIO) {
 		/* A request may have committed before the connection failed. */
-		WRITE_ONCE(connection->unusable, true);
+		connection->unusable = true;
 		kernel_sock_shutdown(socket, SHUT_RDWR);
 	} else {
 		connection->activity = jiffies;
