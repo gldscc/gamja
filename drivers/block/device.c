@@ -58,6 +58,7 @@ struct gm_device {
 	unsigned int openers;
 	bool dying;
 	bool paused;
+	bool keepalive_waiting;
 	bool lane_flushed;
 	bool lane_rebound;
 	u32 nr_routes;
@@ -193,6 +194,9 @@ static void gm_dispatch(struct gm_device *device)
 	struct gm_request *request, *next;
 	u64 active = gm_active_mask(device), blocked = 0;
 
+	if (device->keepalive_waiting)
+		return;
+
 	list_for_each_entry_safe(request, next, &device->pending, pending) {
 		struct request *rq = blk_mq_rq_from_pdu(request);
 		struct gm_io *io;
@@ -239,52 +243,73 @@ static void gm_dispatch(struct gm_device *device)
 	}
 }
 
+static bool gm_keepalive_slot_ready(struct gm_device *device)
+{
+	unsigned long flags;
+	bool ready;
+
+	spin_lock_irqsave(&device->dispatch, flags);
+	ready = READ_ONCE(device->paused) || READ_ONCE(device->dying) || gm_free_io(device);
+	spin_unlock_irqrestore(&device->dispatch, flags);
+	return ready;
+}
+
 static void gm_keepalive(struct work_struct *work)
 {
 	struct gm_device *device = container_of(to_delayed_work(work), struct gm_device, keepalive);
-	struct request *credit;
 	unsigned long deadline = jiffies + HZ;
 	unsigned long flags;
 	u32 lane;
 
-	/* Keepalive shares the request budget with foreground I/O. */
-	credit = blk_mq_alloc_request(device->disk->queue, REQ_OP_DRV_IN, BLK_MQ_REQ_NOWAIT);
-	if (IS_ERR(credit))
-		goto reschedule;
 	for (lane = 0; lane < device->io_lanes && time_before(jiffies, deadline); lane++) {
 		const struct gm_block_map *map;
 		struct gm_connection *connection;
 		struct gm_io *io;
+		bool reserved = false;
 		int bank;
 
 		spin_lock_irqsave(&device->dispatch, flags);
+retry:
 		if (READ_ONCE(device->paused) || READ_ONCE(device->dying)) {
 			spin_unlock_irqrestore(&device->dispatch, flags);
 			break;
 		}
-		io = gm_free_io(device);
-		if (!io) {
-			spin_unlock_irqrestore(&device->dispatch, flags);
-			break;
-		}
-		if ((gm_active_mask(device) | device->held_lane) & BIT_ULL(lane)) {
-			spin_unlock_irqrestore(&device->dispatch, flags);
-			continue;
-		}
+		if ((gm_active_mask(device) | device->held_lane) & BIT_ULL(lane))
+			goto skip_lane;
 		bank = gm_idle_bank(device->connections, device->nr_routes, device->nr_banks, lane);
-		if (bank < 0) {
-			spin_unlock_irqrestore(&device->dispatch, flags);
-			continue;
-		}
+		if (bank < 0)
+			goto skip_lane;
 		connection = gm_connection_at(device, lane, bank);
 		/* A busy shard must not starve an unrelated idle owner's channel. */
 		if (time_before(jiffies, connection->activity +
-				(list_empty(&device->pending) ? 5 : 10) * HZ)) {
+				(list_empty(&device->pending) ? 5 : 10) * HZ))
+			goto skip_lane;
+		/* An idle owner gets one turn on an existing slot when both are busy. */
+		io = gm_free_io(device);
+		if (!io) {
+			long remaining = (long)(deadline - jiffies);
+
+			if (remaining <= 0) {
+				spin_unlock_irqrestore(&device->dispatch, flags);
+				break;
+			}
+			device->keepalive_waiting = true;
 			spin_unlock_irqrestore(&device->dispatch, flags);
-			continue;
+			remaining = wait_event_timeout(device->lane_wait,
+						       gm_keepalive_slot_ready(device), remaining);
+			spin_lock_irqsave(&device->dispatch, flags);
+			device->keepalive_waiting = false;
+			reserved = true;
+			if (remaining && time_before(jiffies, deadline) &&
+			    !READ_ONCE(device->paused) && !READ_ONCE(device->dying))
+				goto retry;
+			gm_dispatch(device);
+			spin_unlock_irqrestore(&device->dispatch, flags);
+			break;
 		}
 		io->lanes = BIT_ULL(lane);
 		map = gm_map_slot_get(&device->maps);
+		gm_dispatch(device);
 		spin_unlock_irqrestore(&device->dispatch, flags);
 
 		gm_rpc_call(&io->rpc, connection, map, &map->route[lane], device->token,
@@ -297,9 +322,12 @@ static void gm_keepalive(struct work_struct *work)
 		gm_release_io(device, io);
 		gm_dispatch(device);
 		spin_unlock_irqrestore(&device->dispatch, flags);
+		continue;
+skip_lane:
+		if (reserved)
+			gm_dispatch(device);
+		spin_unlock_irqrestore(&device->dispatch, flags);
 	}
-	blk_mq_free_request(credit);
-reschedule:
 	if (!READ_ONCE(device->paused) && !READ_ONCE(device->dying))
 		schedule_delayed_work(&device->keepalive, 5 * HZ);
 }
@@ -461,7 +489,7 @@ static void gm_execute(struct work_struct *work)
 	}
 	gm_map_slot_put(map);
 	spin_lock_irqsave(&device->dispatch, flags);
-	if (io->lanes & device->held_lane)
+	if (device->keepalive_waiting || io->lanes & device->held_lane)
 		wake_up(&device->lane_wait);
 	gm_release_io(device, io);
 	gm_dispatch(device);
@@ -731,6 +759,7 @@ int gm_device_remove(struct gm_device *device)
 	}
 	WRITE_ONCE(device->dying, true);
 	mutex_unlock(&device->lifetime);
+	wake_up(&device->lane_wait);
 	cancel_delayed_work_sync(&device->keepalive);
 	if (device->held_lane)
 		gm_unhold_lane(device);
@@ -751,6 +780,7 @@ int gm_device_pause(struct gm_device *device)
 	if (device->paused || device->held_lane)
 		return -EBUSY;
 	WRITE_ONCE(device->paused, true);
+	wake_up(&device->lane_wait);
 	cancel_delayed_work_sync(&device->keepalive);
 	blk_mq_freeze_queue(device->disk->queue);
 	return 0;

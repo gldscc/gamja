@@ -141,6 +141,10 @@ int gm_rpc_call(struct gm_rpc *rpc, struct gm_connection *connection,
 	u8 error_tag = 0;
 	int header, error;
 
+	if (time_after_eq(jiffies, deadline)) {
+		error = -ETIMEDOUT;
+		goto traced_result;
+	}
 	if (!gm_connection_usable(connection)) {
 		WRITE_ONCE(connection->unusable, true);
 		error = -ENOTCONN;
