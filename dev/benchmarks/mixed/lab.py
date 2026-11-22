@@ -1192,7 +1192,7 @@ def main():
     p.add_argument("--nfs-write-tail-ms", type=int, default=0,
                    help="retain rolling traces only after the first NFS WRITE plus FLUSH above this threshold")
     p.add_argument("--proof-kernel-trace", action="store_true",
-                   help="trace guest durability and scheduling for Block rollover or standalone NFS")
+                   help="trace guest durability and scheduling for Block rollover, Files mixed load or standalone NFS")
     p.add_argument("--embedded-block-pool", action="store_true",
                    help="compare one shared 32 MiB Pool with an embedded 8 MiB Block Pool")
     diagnostic_args(p)
@@ -1210,8 +1210,9 @@ def main():
     if args.host_server_pause_ms and args.s3_body_pause_ms:
         p.error("measure host and body-only pauses in separate cells")
     pipeline_rollover = args.block_rollover_prefill and BLOCK_PIPELINE_ENV in args.server_env
-    if args.proof_kernel_trace and (not args.stall_trace or not (pipeline_rollover or args.standalone == "nfs")):
-        p.error("--proof-kernel-trace requires --stall-trace with Block pipeline rollover or --standalone nfs")
+    files_mixed = args.mixed_only and args.files_journal
+    if args.proof_kernel_trace and (not args.stall_trace or not (pipeline_rollover or files_mixed or args.standalone == "nfs")):
+        p.error("--proof-kernel-trace requires --stall-trace with Block pipeline rollover, Files mixed load or --standalone nfs")
     if args.block_sched_trace and not (args.stall_trace and (args.mixed_reads_only or args.mixed_only) and
             any(value.startswith("GAMJA_IO_REQUEST_TAIL_US=") for value in args.server_env)):
         p.error("--block-sched-trace requires a mixed cell, --stall-trace and a request tail threshold")

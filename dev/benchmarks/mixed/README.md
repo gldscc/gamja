@@ -273,6 +273,13 @@ envelope. Collect platform power transitions separately. For an awake
 control, use `caffeinate -i` around the lab command only and record that
 condition with the results.
 
+For guest checkpoint diagnostics, add `--proof-kernel-trace` to a
+`--mixed-only --files-journal --stall-trace` run. With the journal phase
+probe enabled, the PUT and commit timelines match retained ext4 events by
+device, inode and thread for both the queued request and its largest durable
+queue holders. JBD2 and device FLUSH times describe interval overlap. Keep this
+trace separate from trace-off performance measurements.
+
 For request attribution, make a separate `--mixed-only --order B` run with
 `--server-env GAMJA_IO_REQUEST_TRACE=1`. The `requests.log` timeline starts
 inside the server and includes only requests completed in the measured window.

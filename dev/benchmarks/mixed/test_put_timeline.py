@@ -4,7 +4,7 @@ import tempfile
 import unittest
 
 from put_timeline import (UNKNOWN_DOMAIN, analyze, checkpoint_writer_intervals, durable_queue_wait,
-                          kernel_evidence, kernel_intervals, overlap, request_checkpoint_overlap)
+                          kernel_capture, kernel_evidence, overlap, request_checkpoint_overlap)
 
 
 class PutTimelineTests(unittest.TestCase):
@@ -61,13 +61,13 @@ class PutTimelineTests(unittest.TestCase):
             ("000009", "ext4_sync_file_exit: dev 253,17 ino 3 ret 0"),
         ]
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "block-scheduler.log"
+            path = Path(directory) / "proof-kernel.log"
             path.write_text("".join(f"worker-7 [000] ..... 1.{offset}: {event}\n"
                                     for offset, event in events))
             path.with_suffix(".stats.json").write_text(json.dumps({
                 "cpu0": "overrun: 0\ncommit overrun: 0\ndropped events: 0\n",
             }))
-            kernel = kernel_intervals(path)
+            kernel = kernel_capture(Path(directory))
         phase = dict(dev=(253 << 8) | 17, domain=(253 << 32) | 16, inode=3, tid=7,
                      guest_start_ns=1000000000, guest_end_ns=1000009000)
         self.assertEqual(kernel_evidence(phase, kernel), {
@@ -83,3 +83,11 @@ class PutTimelineTests(unittest.TestCase):
                          ["observed_guest_flush_overlap_ns"], 0)
         unknown = kernel_evidence(dict(phase, dev=0, domain=UNKNOWN_DOMAIN, tid=0), kernel)
         self.assertEqual(unknown, {})
+        holder = dict(phase, granted_ns=100, done_ns=9100, phase="files_checkpoint",
+                      op="flush", request=0, **{"class": "control"})
+        waiting = {"ready_ns": 300, "granted_ns": 9200}
+        evidence = durable_queue_wait(waiting, [holder], kernel)["largest_durable_holders"][0]
+        self.assertEqual(evidence["overlap_ns"], 8800)
+        self.assertEqual(evidence["kernel"], kernel_evidence(phase, kernel))
+        uncovered = dict(holder, guest_end_ns=1000010000)
+        self.assertNotIn("kernel", durable_queue_wait(waiting, [uncovered], kernel)["largest_durable_holders"][0])

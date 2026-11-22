@@ -88,6 +88,14 @@ def kernel_intervals(path):
     return syncs, flushes, commits, capture
 
 
+def kernel_capture(directory):
+    for name in ("proof-kernel.log", "block-scheduler.log"):
+        path = directory / name
+        if path.is_file():
+            return kernel_intervals(path)
+    return {}, {}, {}, (None, None)
+
+
 def overlap(interval, others):
     """Duration covered by the union, clipped to interval."""
     start, end = interval
@@ -127,7 +135,7 @@ def kernel_evidence(phase, kernel):
     return evidence
 
 
-def durable_queue_wait(phase, grants):
+def durable_queue_wait(phase, grants, kernel=None):
     queued = phase["ready_ns"], phase["granted_ns"]
     by_class = defaultdict(list)
     competing = []
@@ -136,12 +144,18 @@ def durable_queue_wait(phase, grants):
         end = min(queued[1], holder["done_ns"])
         if end > begin:
             by_class[holder["class"]].append((begin, end))
-            competing.append(dict(overlap_ns=end - begin, **{
-                key: holder[key] for key in ("class", "phase", "op", "request")}))
+            competing.append((end - begin, holder))
+    largest = []
+    for duration, holder in sorted(competing, key=lambda row: row[0], reverse=True)[:4]:
+        detail = dict(overlap_ns=duration, **{
+            key: holder[key] for key in ("class", "phase", "op", "request")})
+        if kernel is not None and (evidence := kernel_evidence(holder, kernel)):
+            detail["kernel"] = evidence
+        largest.append(detail)
     return dict(
         observed_durable_overlap_ns={kind: overlap(queued, spans) for kind, spans in by_class.items()},
         observed_durable_busy_ns=overlap(queued, [span for spans in by_class.values() for span in spans]),
-        largest_durable_holders=sorted(competing, key=lambda row: row["overlap_ns"], reverse=True)[:4],
+        largest_durable_holders=largest,
     )
 
 
@@ -219,8 +233,7 @@ def analyze(directory):
             intervals[row["pid"], row["domain"]].append(row)
         if row["class"] == "s3" and row["request"]:
             phases[row["request"]].append(row)
-    kernel_log = directory / "block-scheduler.log"
-    kernel = kernel_intervals(kernel_log) if kernel_log.is_file() else ({}, {}, {}, (None, None))
+    kernel = kernel_capture(directory)
     checkpoint_log = directory / "s3-checkpoints.log"
     lease_log = directory / "commit-writers.log"
     holds = None
@@ -248,7 +261,7 @@ def analyze(directory):
                              queue_ns=queued[1] - queued[0],
                              grant_service_ns=phase["done_ns"] - phase["granted_ns"],
                              syscall_ns=end-start if start else None,
-                             **durable_queue_wait(phase, intervals[phase["pid"], phase["domain"]]),
+                             **durable_queue_wait(phase, intervals[phase["pid"], phase["domain"]], kernel),
                              **kernel_evidence(phase, kernel)))
         sent, headers = (attempt.get(name) for name in
                          ("body_sent_monotonic_ns", "response_headers_monotonic_ns"))

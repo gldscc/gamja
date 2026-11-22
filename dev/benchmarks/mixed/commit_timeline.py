@@ -11,7 +11,7 @@ from block_scheduler import durations, retained_window, timeline, timestamp
 from journal_phases import load, records
 from put_timeline import (
     EVENT, UNKNOWN_DOMAIN, checkpoint_writers, durable_queue_wait, kernel_evidence,
-    kernel_intervals, overlap, stats,
+    kernel_capture, overlap, stats,
 )
 from request_stages import requests
 
@@ -110,7 +110,7 @@ def nfs_write_timeline(wire, owner, device_rows, stores, kernel, scheduler=None,
             dict(phase=grant["phase"], op=grant["op"], queue_ns=grant["granted_ns"]-grant["ready_ns"],
                  service_ns=grant["done_ns"]-grant["granted_ns"],
                  **device_service(grant, scheduler, syscalls),
-                 **durable_queue_wait(grant, durable[grant["pid"], grant["domain"]]),
+                 **durable_queue_wait(grant, durable[grant["pid"], grant["domain"]], kernel),
                  **kernel_evidence(grant, kernel))
             for grant in grants[identity]
         ]
@@ -325,9 +325,7 @@ def analyze(folder):
     block_device_phases = Counter()
     block_grants = defaultdict(list)
     block_pids = defaultdict(set)
-    proof = folder/"proof-kernel.log"
-    kernel_log = proof if proof.is_file() else folder/"block-scheduler.log"
-    kernel = kernel_intervals(kernel_log) if kernel_log.is_file() else ({}, {}, {}, (None, None))
+    kernel = kernel_capture(folder)
     device_rows = list(load(folder/"journal-phases.log"))
     for row in device_rows:
         if row["class"] == "block":
@@ -440,7 +438,7 @@ def analyze(folder):
                         dict(phase=grant["phase"], op=grant["op"], domain=grant["domain"],
                              ready_ns=grant["ready_ns"], granted_ns=grant["granted_ns"],
                              queue_ns=grant["granted_ns"] - grant["ready_ns"],
-                             **durable_queue_wait(grant, competing_durable[rpc["pid"], grant["domain"]]))
+                             **durable_queue_wait(grant, competing_durable[rpc["pid"], grant["domain"]], kernel))
                         for grant in block_grants.get((rpc["pid"], rpc["request"]), ())
                         if grant["domain"] != UNKNOWN_DOMAIN and grant["granted_ns"] > grant["ready_ns"]
                     ]
