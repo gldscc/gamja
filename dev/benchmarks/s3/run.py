@@ -385,7 +385,7 @@ def main():
     parser.add_argument('--phases')
     parser.add_argument('--pattern', choices=['unique', 'duplicate'])
     parser.add_argument('--hotset-objects', type=int)
-    parser.add_argument('--operations', '--samples', dest='operations', type=int)
+    parser.add_argument('--operations', type=int)
     parser.add_argument('--min-seconds', type=float)
     parser.add_argument('--max-seconds', type=float)
     parser.add_argument('--timeout-seconds', type=float)

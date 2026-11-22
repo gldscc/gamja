@@ -43,7 +43,7 @@ The S3 client reads `GAMJA_BENCH_S3_*` defaults, then explicit CLI options win. 
 | `SIZES` | `4096,65536,1048576` | `--sizes` |
 | `CONCURRENCY` | `1,4,16` | `--concurrency` |
 | `CORPUS_BYTES` / `CORPUS_OBJECT_BYTES` | 134,217,728 / 1,048,576 | `--corpus-bytes` / `--corpus-object-bytes` |
-| `SAMPLES` | 1,000 | `--operations` or `--samples` |
+| `SAMPLES` | 1,000 | `--operations` |
 | `MIN_SECONDS` / `MAX_SECONDS` | 8 / 30 | `--min-seconds` / `--max-seconds` |
 | `SEED` / `WRITE_GENERATION` | 1 / fresh timestamp | `--seed` / `--write-generation` |
 | `HOTSET_OBJECTS` / `TIMEOUT_SECONDS` | 64 / 10 | `--hotset-objects` / `--timeout-seconds` |
