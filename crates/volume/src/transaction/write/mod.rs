@@ -82,18 +82,6 @@ impl Transaction<'_> {
         bytes: usize,
         operation: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        self.charge(WriteCost {
-            operations: 1,
-            bytes,
-        })?;
-        let result = operation(self);
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
-    }
-
-    fn charge(&mut self, cost: WriteCost) -> Result<()> {
         if self.failed {
             return Err(Error::Conflict(
                 "raw transaction is already failed".to_owned(),
@@ -105,33 +93,22 @@ impl Transaction<'_> {
             operations: limit.operations - used.operations,
             bytes: limit.bytes - used.bytes,
         };
-        if let Err(error) = cost.check(remaining) {
+        if let Err(error) = (WriteCost {
+            operations: 1,
+            bytes,
+        })
+        .check(remaining)
+        {
             self.failed = true;
             return Err(error);
         }
-        self.operations += cost.operations;
-        self.logical_bytes += cost.bytes;
-        Ok(())
-    }
-
-    /// Charge trusted lookups from the same committed view before using their
-    /// decoded results. Any pending metadata edits require normal reads.
-    pub fn accept_prepared_lookups(
-        &mut self,
-        store: &crate::Store,
-        generation: u64,
-        root: Option<Address>,
-        cost: WriteCost,
-    ) -> Result<bool> {
-        if !self.belongs_to(store)
-            || self.generation() != generation
-            || self.root() != root
-            || self.overlay.len() != 0
-        {
-            return Ok(false);
+        self.operations += 1;
+        self.logical_bytes += bytes;
+        let result = operation(self);
+        if result.is_err() {
+            self.failed = true;
         }
-        self.charge(cost)?;
-        Ok(true)
+        result
     }
 
     /// Committed base root; deferred metadata receives its new physical root only during commit.

@@ -393,12 +393,8 @@ mod tests {
                 bytes: 585
             }
         );
-        let receipts = blob.prepare_named_encoded_in(
-            &mut tx,
-            &[&encoded],
-            Some(&[receipt.operation_id]),
-            None,
-        )?;
+        let receipts =
+            blob.prepare_named_encoded_in(&mut tx, &[&encoded], Some(&[receipt.operation_id]))?;
         assert_eq!(receipts, [receipt.clone()]);
         assert_eq!(tx.write_cost(), probe + expected);
         assert_eq!(tx.appended_bytes(), 0);
