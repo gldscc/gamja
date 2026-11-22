@@ -1,0 +1,441 @@
+{
+  "linux": {
+    "owner_memory_bytes": 33554432,
+    "container_memory_bytes": 268435456,
+    "disk": "shared guest ext4 sparse file allocation; device NAND counters not measured"
+  },
+  "direct_frame_comparison": [
+    {
+      "round": 0,
+      "mode": "0",
+      "files_bytes_after_seed": 2437120,
+      "files_bytes_before_gc": 10825728,
+      "files_bytes_after_gc": 13361152,
+      "live_value_bytes": 1114112,
+      "frame_value_bytes": 0,
+      "frame_count": 0,
+      "frames_4k": 0,
+      "frames_16k": 0,
+      "frames_64k": 0,
+      "reusable_segments": 1,
+      "host_write_bytes_before_gc": 17117184,
+      "host_write_bytes_total": 20029440,
+      "ack_bytes": 3145728,
+      "hot_p99_ns": 2212488,
+      "random_first_p50_ns": 78191,
+      "random_first_p95_ns": 117495,
+      "sequential_first_p50_ns": 423050,
+      "sequential_first_p95_ns": 588852
+    },
+    {
+      "round": 0,
+      "mode": "4096",
+      "files_bytes_after_seed": 2437120,
+      "files_bytes_before_gc": 14446592,
+      "files_bytes_after_gc": 14770176,
+      "live_value_bytes": 10288,
+      "frame_value_bytes": 8112,
+      "frame_count": 272,
+      "frames_4k": 272,
+      "frames_16k": 0,
+      "frames_64k": 0,
+      "reusable_segments": 1,
+      "host_write_bytes_before_gc": 24375296,
+      "host_write_bytes_total": 25075712,
+      "ack_bytes": 3145728,
+      "hot_p99_ns": 4924624,
+      "random_first_p50_ns": 111660,
+      "random_first_p95_ns": 325643,
+      "sequential_first_p50_ns": 238241,
+      "sequential_first_p95_ns": 487610
+    },
+    {
+      "round": 0,
+      "mode": "16384",
+      "files_bytes_after_seed": 2437120,
+      "files_bytes_before_gc": 11804672,
+      "files_bytes_after_gc": 12111872,
+      "live_value_bytes": 5334,
+      "frame_value_bytes": 3158,
+      "frame_count": 68,
+      "frames_4k": 0,
+      "frames_16k": 68,
+      "frames_64k": 0,
+      "reusable_segments": 1,
+      "host_write_bytes_before_gc": 19079168,
+      "host_write_bytes_total": 19763200,
+      "ack_bytes": 3145728,
+      "hot_p99_ns": 3044612,
+      "random_first_p50_ns": 73897,
+      "random_first_p95_ns": 180973,
+      "sequential_first_p50_ns": 245075,
+      "sequential_first_p95_ns": 587056
+    },
+    {
+      "round": 0,
+      "mode": "65536",
+      "files_bytes_after_seed": 2437120,
+      "files_bytes_before_gc": 11055104,
+      "files_bytes_after_gc": 11362304,
+      "live_value_bytes": 4144,
+      "frame_value_bytes": 1968,
+      "frame_count": 17,
+      "frames_4k": 0,
+      "frames_16k": 0,
+      "frames_64k": 17,
+      "reusable_segments": 1,
+      "host_write_bytes_before_gc": 17555456,
+      "host_write_bytes_total": 18239488,
+      "ack_bytes": 3145728,
+      "hot_p99_ns": 2852707,
+      "random_first_p50_ns": 45930,
+      "random_first_p95_ns": 61143,
+      "sequential_first_p50_ns": 109908,
+      "sequential_first_p95_ns": 138167
+    },
+    {
+      "round": 0,
+      "mode": "adaptive",
+      "files_bytes_after_seed": 2437120,
+      "files_bytes_before_gc": 12623872,
+      "files_bytes_after_gc": 12939264,
+      "live_value_bytes": 7113,
+      "frame_value_bytes": 4937,
+      "frame_count": 140,
+      "frames_4k": 128,
+      "frames_16k": 4,
+      "frames_64k": 8,
+      "reusable_segments": 1,
+      "host_write_bytes_before_gc": 20684800,
+      "host_write_bytes_total": 21377024,
+      "ack_bytes": 3145728,
+      "hot_p99_ns": 2341701,
+      "random_first_p50_ns": 66269,
+      "random_first_p95_ns": 95695,
+      "sequential_first_p50_ns": 128121,
+      "sequential_first_p95_ns": 162632
+    },
+    {
+      "round": 1,
+      "mode": "adaptive",
+      "files_bytes_after_seed": 2437120,
+      "files_bytes_before_gc": 12701696,
+      "files_bytes_after_gc": 13017088,
+      "live_value_bytes": 7113,
+      "frame_value_bytes": 4937,
+      "frame_count": 140,
+      "frames_4k": 128,
+      "frames_16k": 4,
+      "frames_64k": 8,
+      "reusable_segments": 1,
+      "host_write_bytes_before_gc": 20860928,
+      "host_write_bytes_total": 21553152,
+      "ack_bytes": 3145728,
+      "hot_p99_ns": 1928907,
+      "random_first_p50_ns": 105240,
+      "random_first_p95_ns": 202102,
+      "sequential_first_p50_ns": 223525,
+      "sequential_first_p95_ns": 313635
+    },
+    {
+      "round": 1,
+      "mode": "65536",
+      "files_bytes_after_seed": 2437120,
+      "files_bytes_before_gc": 11055104,
+      "files_bytes_after_gc": 11362304,
+      "live_value_bytes": 4144,
+      "frame_value_bytes": 1968,
+      "frame_count": 17,
+      "frames_4k": 0,
+      "frames_16k": 0,
+      "frames_64k": 17,
+      "reusable_segments": 1,
+      "host_write_bytes_before_gc": 17555456,
+      "host_write_bytes_total": 18239488,
+      "ack_bytes": 3145728,
+      "hot_p99_ns": 1568502,
+      "random_first_p50_ns": 50474,
+      "random_first_p95_ns": 102238,
+      "sequential_first_p50_ns": 136873,
+      "sequential_first_p95_ns": 192306
+    },
+    {
+      "round": 1,
+      "mode": "16384",
+      "files_bytes_after_seed": 2437120,
+      "files_bytes_before_gc": 11784192,
+      "files_bytes_after_gc": 12091392,
+      "live_value_bytes": 5334,
+      "frame_value_bytes": 3158,
+      "frame_count": 68,
+      "frames_4k": 0,
+      "frames_16k": 68,
+      "frames_64k": 0,
+      "reusable_segments": 1,
+      "host_write_bytes_before_gc": 19034112,
+      "host_write_bytes_total": 19718144,
+      "ack_bytes": 3145728,
+      "hot_p99_ns": 2167881,
+      "random_first_p50_ns": 72021,
+      "random_first_p95_ns": 169924,
+      "sequential_first_p50_ns": 204100,
+      "sequential_first_p95_ns": 353269
+    },
+    {
+      "round": 1,
+      "mode": "4096",
+      "files_bytes_after_seed": 2437120,
+      "files_bytes_before_gc": 14225408,
+      "files_bytes_after_gc": 14548992,
+      "live_value_bytes": 10288,
+      "frame_value_bytes": 8112,
+      "frame_count": 272,
+      "frames_4k": 272,
+      "frames_16k": 0,
+      "frames_64k": 0,
+      "reusable_segments": 1,
+      "host_write_bytes_before_gc": 23883776,
+      "host_write_bytes_total": 24584192,
+      "ack_bytes": 3145728,
+      "hot_p99_ns": 2495632,
+      "random_first_p50_ns": 84233,
+      "random_first_p95_ns": 146834,
+      "sequential_first_p50_ns": 216936,
+      "sequential_first_p95_ns": 319758
+    },
+    {
+      "round": 1,
+      "mode": "0",
+      "files_bytes_after_seed": 2437120,
+      "files_bytes_before_gc": 10825728,
+      "files_bytes_after_gc": 13361152,
+      "live_value_bytes": 1114112,
+      "frame_value_bytes": 0,
+      "frame_count": 0,
+      "frames_4k": 0,
+      "frames_16k": 0,
+      "frames_64k": 0,
+      "reusable_segments": 1,
+      "host_write_bytes_before_gc": 17117184,
+      "host_write_bytes_total": 20029440,
+      "ack_bytes": 3145728,
+      "hot_p99_ns": 8824180,
+      "random_first_p50_ns": 122076,
+      "random_first_p95_ns": 206809,
+      "sequential_first_p50_ns": 577372,
+      "sequential_first_p95_ns": 791849
+    }
+  ],
+  "actual_protocol_mixed": {
+    "steady": {
+      "order": "AB",
+      "seconds_per_cell": 15.0,
+      "offered_rates": {
+        "s3_put": 25,
+        "s3_get": 25,
+        "nfs_read": 40,
+        "nfs_write_flush": 40,
+        "block_write_flush": 80
+      },
+      "trials": [
+        {
+          "variant": "A",
+          "block_cold_published": [
+            null,
+            null
+          ],
+          "block_cold_reclaimed": [
+            null,
+            null
+          ],
+          "detached_block_move": null,
+          "crash_exit": 137,
+          "drain_exit": 0,
+          "reopened": {
+            "block": true,
+            "files": true
+          },
+          "metrics": {
+            "block_write_flush": {
+              "ok": 1016,
+              "attempts": 1016,
+              "retries": 0,
+              "p99_ms": 123.722
+            },
+            "nfs_read": {
+              "ok": 545,
+              "attempts": 545,
+              "retries": 0,
+              "p99_ms": 166.92
+            },
+            "nfs_write_flush": {
+              "ok": 539,
+              "attempts": 539,
+              "retries": 0,
+              "p99_ms": 195.5
+            },
+            "s3_put": {
+              "ok": 372,
+              "attempts": 372,
+              "retries": 0,
+              "p99_ms": 165.968
+            }
+          }
+        },
+        {
+          "variant": "B",
+          "block_cold_published": [
+            2,
+            2
+          ],
+          "block_cold_reclaimed": [
+            0,
+            0
+          ],
+          "detached_block_move": null,
+          "crash_exit": 137,
+          "drain_exit": 0,
+          "reopened": {
+            "block": true,
+            "files": true
+          },
+          "metrics": {
+            "block_write_flush": {
+              "ok": 1181,
+              "attempts": 1181,
+              "retries": 0,
+              "p99_ms": 13.356
+            },
+            "nfs_read": {
+              "ok": 595,
+              "attempts": 595,
+              "retries": 0,
+              "p99_ms": 28.372
+            },
+            "nfs_write_flush": {
+              "ok": 593,
+              "attempts": 593,
+              "retries": 0,
+              "p99_ms": 21.329
+            },
+            "s3_put": {
+              "ok": 373,
+              "attempts": 373,
+              "retries": 0,
+              "p99_ms": 50.245
+            }
+          }
+        }
+      ]
+    },
+    "move": {
+      "order": "BA",
+      "seconds_per_cell": 15.0,
+      "offered_rates": {
+        "s3_put": 25,
+        "s3_get": 25,
+        "nfs_read": 40,
+        "nfs_write_flush": 40,
+        "block_write_flush": 80
+      },
+      "trials": [
+        {
+          "variant": "B",
+          "block_cold_published": [
+            2,
+            12
+          ],
+          "block_cold_reclaimed": [
+            0,
+            0
+          ],
+          "detached_block_move": {
+            "copied_bytes": 4194304,
+            "successor_epoch": 2,
+            "duration_ms": 159.74
+          },
+          "crash_exit": 137,
+          "drain_exit": 0,
+          "reopened": {
+            "block": true,
+            "files": true
+          },
+          "metrics": {
+            "block_write_flush": {
+              "ok": 1192,
+              "attempts": 1192,
+              "retries": 0,
+              "p99_ms": 12.626
+            },
+            "nfs_read": {
+              "ok": 599,
+              "attempts": 599,
+              "retries": 0,
+              "p99_ms": 20.637
+            },
+            "nfs_write_flush": {
+              "ok": 599,
+              "attempts": 599,
+              "retries": 0,
+              "p99_ms": 20.658
+            },
+            "s3_put": {
+              "ok": 375,
+              "attempts": 375,
+              "retries": 0,
+              "p99_ms": 26.728
+            }
+          }
+        },
+        {
+          "variant": "A",
+          "block_cold_published": [
+            null,
+            null
+          ],
+          "block_cold_reclaimed": [
+            null,
+            null
+          ],
+          "detached_block_move": {
+            "copied_bytes": 4194304,
+            "successor_epoch": 2,
+            "duration_ms": 99.94
+          },
+          "crash_exit": 137,
+          "drain_exit": 0,
+          "reopened": {
+            "block": true,
+            "files": true
+          },
+          "metrics": {
+            "block_write_flush": {
+              "ok": 1200,
+              "attempts": 1200,
+              "retries": 0,
+              "p99_ms": 3.922
+            },
+            "nfs_read": {
+              "ok": 600,
+              "attempts": 600,
+              "retries": 0,
+              "p99_ms": 5.606
+            },
+            "nfs_write_flush": {
+              "ok": 600,
+              "attempts": 600,
+              "retries": 0,
+              "p99_ms": 6.338
+            },
+            "s3_put": {
+              "ok": 375,
+              "attempts": 375,
+              "retries": 0,
+              "p99_ms": 10.202
+            }
+          }
+        }
+      ]
+    }
+  }
+}

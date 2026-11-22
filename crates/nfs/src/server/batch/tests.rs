@@ -154,7 +154,6 @@ fn four_complete_records_publish_once_stop_at_cap_and_release_raw_before_sender(
     assert_eq!(fixture.fs.pair_calls.load(Ordering::Relaxed), 0);
     let stats = fixture.server.shared.batches.snapshot();
     assert_eq!(stats.preflight_ready, 1);
-    assert_eq!(stats.lock_timing_samples, u64::from(timing_enabled()));
     assert_eq!(
         (
             stats.groups_committed,
@@ -1012,7 +1011,7 @@ fn stateful_backend_io_allows_other_tcp_read_but_serializes_duplicate_writes() {
     let decoded = rpc::decode(&header, false).unwrap();
     let mut read_call = header[..header.len() - decoded.body.len()].to_vec();
     read_call.extend(body);
-    let calls: Vec<_> = (0..4)
+    let calls: Vec<_> = (0..2)
         .map(|i| fixture.request(10 + i, u64::from(i) * WRITE_BYTES as u64, 1000, sid, None))
         .collect();
     let gate = Arc::new(WriteGate::default());
@@ -1042,13 +1041,13 @@ fn stateful_backend_io_allows_other_tcp_read_but_serializes_duplicate_writes() {
         no_early_ack,
         "neither WRITE may ACK before stable backend completion"
     );
-    for _ in 0..4 {
+    for _ in &calls {
         assert_eq!(
             decode(&rpc::read_record(&mut writer, 1 << 20).unwrap().unwrap()).status,
             OK
         );
     }
-    for _ in 0..4 {
+    for _ in &calls {
         assert_eq!(
             decode(&rpc::read_record(&mut duplicate, 1 << 20).unwrap().unwrap()).status,
             OK

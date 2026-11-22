@@ -7,6 +7,7 @@ use model::{Error, Result};
 use std::sync::Arc;
 
 mod ready;
+mod staging;
 pub(super) use ready::ReadyLane;
 
 pub(super) fn start_checkpoint(state: &ServerState) -> Option<tokio::task::JoinHandle<Result<()>>> {
@@ -79,6 +80,46 @@ pub(super) async fn admin(
             ));
         }
         match command {
+            block::RELOCATE => {
+                let action = block::decode_action(&mut decoder)?;
+                let id = decoder.take(16)?.try_into().unwrap();
+                let target_pool = decoder.take(16)?.try_into().unwrap();
+                let attachment = contracts::block::Attachment {
+                    generation: decoder.u64()?,
+                    writer: decoder.take(16)?.try_into().unwrap(),
+                };
+                attachment.validate()?;
+                decoder.finish()?;
+                let request = contracts::block::RelocationRequest {
+                    id,
+                    target_pool,
+                    source: contracts::block::Access {
+                        volume,
+                        shard,
+                        owner_epoch: epoch,
+                        attachment,
+                    },
+                };
+                let result = model::io::with_class(model::io::Class::Background, || {
+                    admin.relocate(request, action)
+                })?;
+                let mut response = Encoder::response();
+                block::encode_state(&mut response, result);
+                return response.finish();
+            }
+            block::BEGIN_IMPORT
+            | block::IMPORT_ROWS
+            | block::IMPORT_BATCH
+            | block::CHECK_IMPORT
+            | block::PUBLISH_IMPORT => {
+                let import = block::decode_import(&mut decoder, volume, epoch)?;
+                let target = admin.import().ok_or(Error::InvalidArgument(
+                    "owner does not support Block import",
+                ))?;
+                return model::io::with_class(model::io::Class::Background, || {
+                    staging::dispatch(target, command, import, decoder)
+                });
+            }
             block::CREATE => {
                 let capacity = decoder.u64()?;
                 decoder.finish()?;
@@ -95,6 +136,24 @@ pub(super) async fn admin(
                     admin.grant(volume, epoch, attachment)?;
                 } else {
                     admin.revoke(volume, epoch, attachment)?;
+                }
+            }
+            block::VERIFY_RELOCATION | block::ACTIVATE_RELOCATION => {
+                let proof = contracts::block::Relocation {
+                    source_pool: decoder.take(16)?.try_into().unwrap(),
+                    bytes: decoder.u64()?,
+                    writer_generation: decoder.u64()?,
+                };
+                if command == block::ACTIVATE_RELOCATION {
+                    let attachment = contracts::block::Attachment {
+                        generation: proof.writer_generation,
+                        writer: decoder.take(16)?.try_into().unwrap(),
+                    };
+                    decoder.finish()?;
+                    admin.activate_relocation(volume, epoch, proof, attachment)?;
+                } else {
+                    decoder.finish()?;
+                    admin.verify_relocation(volume, epoch, proof)?;
                 }
             }
             block::DELETE => {
@@ -296,6 +355,11 @@ pub(super) async fn read(
     }
     if let Err(error) = permit.start(state).await {
         return reply_error(error);
+    }
+    if length <= crate::wire::FRAME_BYTES {
+        return work::single_frame_stream(permit, length, move |output| {
+            owner.read(access, offset, output)
+        });
     }
     work::stream(permit, length as u64, move |output| {
         let mut bytes = vec![0; length];

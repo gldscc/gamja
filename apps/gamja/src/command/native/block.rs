@@ -1,6 +1,9 @@
 //! Explicit offline block provisioning and a separate durable owner endpoint.
 
-use crate::{block_rpc::identity, number, text};
+use crate::{
+    block_rpc::{Security, identity, read_pem},
+    number, text,
+};
 use contracts::{
     block::{Attachment, VolumeId},
     routing::{OwnerEpoch, ShardId},
@@ -21,6 +24,8 @@ use std::{
 use transport::ServerHandle;
 use zeroize::Zeroizing;
 
+mod relocation;
+
 const USAGE: &str = "Usage:
   gamja native block serve <config.toml>
   gamja native block create-volume <config.toml> <volume-32hex> <owner-epoch> <shard-bytes>
@@ -29,8 +34,8 @@ const USAGE: &str = "Usage:
   gamja native block retire <config.toml> <volume-32hex> <owner-epoch>
   gamja native block move-cow-volume <source.toml> <target.toml> <volume-32hex> <owner-epoch>
   gamja native block move-volume <source.toml> <target.toml> <volume-32hex> <owner-epoch>
+  gamja native block relocate-cow <client.toml> <prepare|catch-up|finish|status|abort> <id-32hex> <volume-32hex> <owner-epoch> <generation> <writer-32hex> <target-pool-32hex>
   gamja native block reclaim <config.toml>
-  gamja native block preallocate-journal <config.toml> (experimental grouped pipeline only)
   gamja native block peer-writer <client-certificate.pem>
 
 The configuration contains devices and shard. Optional journal_directory selects a sector
@@ -38,10 +43,10 @@ journal for newly created volumes and is required again when opening those volum
 To serve, add [rpc] with bind and token_file.
 [rpc.security] uses mode = \"mtls\" with certificate_file, key_file and client_ca_file,
 or mode = \"loopback\" with writer restricted to a loopback bind.
-Provisioning and fencing require a stopped owner. Volume devices must already exist.";
+Local device commands require a stopped owner. relocate-cow uses a running mTLS owner.
+Volume devices must already exist.";
 
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
-const MAX_PEM_BYTES: usize = 64 * 1024;
 const BLOCK_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize)]
@@ -52,7 +57,10 @@ struct Config {
     journal_directory: Option<PathBuf>,
     #[serde(default)]
     pipeline_journal: bool,
+    #[serde(default)]
+    coalesce_writes: bool,
     rpc: Option<Rpc>,
+    cold: Option<crate::block_rpc::ColdSettings>,
 }
 
 #[derive(Deserialize)]
@@ -65,20 +73,8 @@ struct Rpc {
     request_timeout_seconds: Option<u64>,
     /// Fingerprint reported by `native block peer-writer` for the CSI controller certificate.
     admin_identity: Option<String>,
+    relocation_target: Option<relocation::PeerConfig>,
     security: Security,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-enum Security {
-    Loopback {
-        writer: String,
-    },
-    Mtls {
-        certificate_file: PathBuf,
-        key_file: PathBuf,
-        client_ca_file: PathBuf,
-    },
 }
 
 impl Config {
@@ -93,22 +89,20 @@ impl Config {
                 "block owner requires existing devices",
             ));
         }
-        cfg.journal_choice()?;
+        if let Some(cold) = &cfg.cold {
+            cold.resolve(cfg.journal_choice()?)?;
+        } else {
+            cfg.journal_choice()?;
+        }
         if let Some(pathname) = &mut cfg.journal_directory
             && !pathname.is_absolute()
         {
             let parent = path.canonicalize()?;
             *pathname = parent.parent().unwrap_or(Path::new("/")).join(&pathname);
         }
-        if let Some(rpc) = &cfg.rpc
-            && let Security::Loopback { writer } = &rpc.security
-        {
-            if !rpc.bind.ip().is_loopback() {
-                return Err(Error::InvalidArgument(
-                    "plaintext block RPC requires a loopback bind",
-                ));
-            }
-            identity(writer)?;
+        if let Some(rpc) = &cfg.rpc {
+            rpc.security
+                .validate(rpc.bind, rpc.admin_identity.as_deref())?;
         }
         Ok(cfg)
     }
@@ -116,7 +110,7 @@ impl Config {
     fn open(&self) -> Result<(pool::Pool, NativeBlockShard)> {
         let journal = self.journal_choice()?;
         let pool = pool::Pool::open(&self.devices, volume::Limits::default())?;
-        let shard = NativeBlockShard::open(pool.raw_store(), ShardId(self.shard), journal)?;
+        let shard = pool.block_owner(ShardId(self.shard), journal)?;
         Ok((pool, shard))
     }
 
@@ -126,7 +120,10 @@ impl Config {
 }
 
 impl Rpc {
-    fn start(&self, owner: Arc<NativeBlockShard>) -> Result<ServerHandle> {
+    fn start(
+        &self,
+        owner: Arc<NativeBlockShard>,
+    ) -> Result<(ServerHandle, Option<Arc<relocation::SourceAdmin>>)> {
         let mut settings = crate::block_rpc::settings(self.bind, &self.token_file)?;
         if let Some(max) = self.max_connections {
             settings.max_connections = max;
@@ -137,28 +134,35 @@ impl Rpc {
         if let Some(seconds) = self.request_timeout_seconds {
             settings.request_timeout = Duration::from_secs(seconds);
         }
+        let source_admin = if let Some(target) = &self.relocation_target {
+            owner.validate_cow_relocation()?;
+            if self.admin_identity.is_none()
+                || settings.max_workers < 2
+                || !matches!(&self.security, Security::Mtls { .. })
+            {
+                return Err(Error::InvalidArgument(
+                    "outbound Block relocation requires mTLS administration and two existing workers",
+                ));
+            }
+            Some(Arc::new(relocation::SourceAdmin::new(
+                owner.clone(),
+                target,
+            )?))
+        } else {
+            None
+        };
         if let Some(admin) = &self.admin_identity {
             owner.validate_provisioning()?;
             settings.block_admin = Some(transport::BlockAdminPeer {
                 identity: identity(admin)?,
-                owner: owner.clone(),
+                owner: match &source_admin {
+                    Some(admin) => admin.clone(),
+                    None => owner.clone(),
+                },
             });
         }
-        match &self.security {
-            Security::Loopback { writer } => {
-                transport::start_block(settings, owner, identity(writer)?)
-            }
-            Security::Mtls {
-                certificate_file,
-                key_file,
-                client_ca_file,
-            } => {
-                let certificate = bounded_file(certificate_file, MAX_PEM_BYTES)?;
-                let key = bounded_file(key_file, MAX_PEM_BYTES)?;
-                let ca = bounded_file(client_ca_file, MAX_PEM_BYTES)?;
-                transport::start_block_tls(settings, owner, &certificate, &key, &ca)
-            }
-        }
+        let server = self.security.start(settings, owner)?;
+        Ok((server, source_admin))
     }
 }
 
@@ -170,22 +174,6 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
         [cmd, config] if cmd == "reclaim" => {
             let (_pool, owner) = Config::read(Path::new(config))?.open()?;
             println!("{}", owner.reclaim_sector_segments()?);
-        }
-        #[cfg(feature = "journal-pipeline-experiment")]
-        [cmd, config] if cmd == "preallocate-journal" => {
-            let config = Config::read(Path::new(config))?;
-            let JournalChoice::Pipeline(directory) = config.journal_choice()? else {
-                return Err(Error::InvalidArgument(
-                    "preallocation requires a pipeline journal",
-                ));
-            };
-            let bytes = pool::Pool::preallocate_block_pipeline(
-                &config.devices,
-                volume::Limits::default(),
-                ShardId(config.shard),
-                directory,
-            )?;
-            println!("{bytes}");
         }
         [cmd, config, volume, epoch, bytes] if cmd == "create-volume" => {
             let volume = VolumeId(identity(text(volume)?)?);
@@ -233,12 +221,15 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
             println!("{}", successor.0);
         }
         [cmd, certificate] if cmd == "peer-writer" => {
-            let certificate = bounded_file(Path::new(certificate), MAX_PEM_BYTES)?;
+            let certificate = read_pem(Path::new(certificate))?;
             let mut hex = String::with_capacity(32);
             for byte in transport::peer_writer_identity(&certificate)? {
                 write!(hex, "{byte:02x}").expect("format into String");
             }
             println!("{hex}");
+        }
+        [cmd, config, request @ ..] if cmd == "relocate-cow" => {
+            relocation::command(Path::new(config), request)?;
         }
         _ => return Err(Error::InvalidArgument(USAGE)),
     }
@@ -249,13 +240,24 @@ fn serve(config: Config) -> Result<()> {
     let rpc = config.rpc.as_ref().ok_or(Error::InvalidArgument(
         "block serving requires rpc configuration",
     ))?;
-    let (pool, owner) = config.open()?;
+    let (pool, mut owner) = config.open()?;
+    if let Some(cold) = &config.cold {
+        if rpc.max_workers.is_some_and(|workers| workers < 2) {
+            return Err(Error::InvalidArgument(
+                "Cold Block storage requires at least two RPC workers",
+            ));
+        }
+        owner = owner.with_cold_storage(cold.resolve(config.journal_choice()?)?)?;
+    }
+    if config.coalesce_writes {
+        owner = owner.with_cross_volume_coalescing();
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async move {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let server = rpc.start(Arc::new(owner))?;
+        let (server, source_admin) = rpc.start(Arc::new(owner))?;
         println!("Block owner shard {} listening on {}", config.shard, server.address());
         let mut poll = tokio::time::interval(Duration::from_secs(1));
         let signal = loop {
@@ -263,6 +265,9 @@ fn serve(config: Config) -> Result<()> {
                 _ = term.recv() => break Ok(()),
                 result = tokio::signal::ctrl_c() => break result.map_err(Error::Io),
                 _ = poll.tick() => {
+                    if let Some(admin) = &source_admin {
+                        admin.expire_idle();
+                    }
                     if server.is_finished() {
                         break Err(Error::ResourceExhausted("block owner listener stopped unexpectedly".into()));
                     }
@@ -270,6 +275,20 @@ fn serve(config: Config) -> Result<()> {
             }
         };
         let stopped = server.shutdown();
+        drop(source_admin);
+        if std::env::var_os("GAMJA_IO_BLOCK_COMMIT_SUMMARY").is_some_and(|value| value == "1") {
+            let commit = pool.raw_store().telemetry().commit;
+            eprintln!(
+                "block_owner_commit_summary shard={} device_commits={} root_publishes={} witness_pairs={} write_calls={} write_completed_bytes={} flush_calls={}",
+                config.shard,
+                commit.device_commit.count,
+                commit.root_publish.count,
+                commit.witness_b.count,
+                commit.io.write_calls,
+                commit.io.write_completed_bytes,
+                commit.io.flush_calls,
+            );
+        }
         let drained = pool.drain(BLOCK_DRAIN_TIMEOUT);
         signal.and(stopped).and(drained.map(|_| ()))
     })

@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""Join Block WRITE attempts to the Store writer that occupied their admission."""
+import argparse
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
+import json
+import re
+from pathlib import Path
+
+from block_scheduler import timestamp
+from journal_phases import load
+from put_timeline import EVENT, kernel_evidence, kernel_intervals, overlap, stats
+from request_stages import requests
+
+
+def records(path, prefix, labels=()):
+    for line in path.read_text().splitlines():
+        if line.startswith(prefix):
+            fields = dict(word.split("=", 1) for word in line[len(prefix):].split())
+            yield {k: v if k in labels else int(v) for k, v in fields.items()}
+
+
+def preceding(waiter, leases):
+    begin, end = waiter["queued_ns"], waiter["granted_ns"]
+    return [(holder, duration) for holder in leases if (
+        duration := min(end, holder["released_ns"]) - max(begin, holder["granted_ns"])) > 0]
+
+
+NFS_TASK_XID = re.compile(r"task:([0-9a-f@]+) xid=(0x[0-9a-f]+)")
+
+
+def nfs_delay_tail(folder):
+    """Join client protocol DELAY and retry to bounded server refusal markers."""
+    trigger = folder / "nfs-write-tail.json"
+    kernel = folder / "client-kernel.log"
+    if not trigger.is_file() or not kernel.is_file():
+        return None
+    attempt = json.loads(trigger.read_text())
+    start, finish = attempt["start_monotonic_ns"], attempt["end_monotonic_ns"]
+    tasks = defaultdict(list)
+    with kernel.open() as lines:
+        for line in lines:
+            event = EVENT.search(line)
+            if not event:
+                continue
+            _, seconds, fraction, kind, fields = event.groups()
+            at = timestamp(seconds, fraction)
+            if not start <= at <= finish:
+                continue
+            if kind == "xprt_transmit":
+                state = "send"
+            elif kind == "nfs4_xdr_status" and "(DELAY) operation=38" in fields:
+                state = "delay"
+            else:
+                continue
+            if match := NFS_TASK_XID.search(fields):
+                tasks[match[1]].append((at, state, int(match[2], 16)))
+
+    refusal_file = folder / "requests.log"
+    reasons = defaultdict(list)
+    requests_by_xid = defaultdict(dict)
+    if refusal_file.is_file():
+        for row in records(refusal_file, "nfs_backend_delay ", ("op", "reason")):
+            if row["xid"]:
+                reasons[row["xid"]].append(row)
+        for row in requests(refusal_file):
+            if row["class"] == "nfs" and row.get("xid"):
+                requests_by_xid[row["xid"]][row["id"]] = {
+                    field: row[field] for field in (
+                        "id", "status", "total_us", "storage_queue_us", "storage_us",
+                        "journal_queue_us", "slot_wait_us", "nfs_state_wait_us"
+                    ) if field in row
+                }
+    chains = []
+    for task, events in tasks.items():
+        for initial, delay, retry in zip(events, events[1:], events[2:]):
+            if (initial[1], delay[1], retry[1]) != ("send", "delay", "send"):
+                continue
+            if initial[2] != delay[2] or initial[2] == retry[2]:
+                continue
+            chains.append({
+                "task": task, "initial_xid": initial[2], "retry_xid": retry[2],
+                "response_ns": delay[0] - initial[0],
+                "retry_gap_ns": retry[0] - delay[0],
+                "retry_to_completion_ns": finish - retry[0],
+                "backend_refusals": reasons[initial[2]],
+                "initial_server_stages": list(requests_by_xid[initial[2]].values()),
+                "retry_server_stages": list(requests_by_xid[retry[2]].values()),
+            })
+    return {"request": attempt, "delay_chains": chains}
+
+
+def files_witness_admission(rows):
+    """Separate in-flight barriers from durable grants made while WitnessB waited."""
+    devices = defaultdict(list)
+    for row in rows:
+        if row["ok"] and row["domain"] != (1 << 64) - 1 and row["op"] in ("flush", "durable_write"):
+            devices[row["pid"], row["domain"]].append(row)
+    witnesses = []
+    for durable in devices.values():
+        durable.sort(key=lambda row: row["granted_ns"])
+        for index, row in enumerate(durable):
+            if (row["phase"], row.get("commit_stage"), row["op"]) != (
+                "files_checkpoint", "Some(WitnessB)", "durable_write"
+            ):
+                continue
+            ready, granted = row["ready_ns"], row["granted_ns"]
+            first = bisect_left(durable, ready, hi=index, key=lambda other: other["granted_ns"])
+            active = durable[first - 1] if first else None
+            bypassed = durable[first:index]
+            witnesses.append(dict(
+                ready_ns=ready,
+                granted_ns=granted,
+                queue_ns=granted-ready,
+                active_at_ready_ns=max(0, min(granted, active["done_ns"])-ready) if active else 0,
+                other_grants=len(bypassed),
+                newer_grants=sum(other["ready_ns"] > ready for other in bypassed),
+                admitted_during_wait_ns=overlap((ready, granted), [
+                    (other["granted_ns"], other["done_ns"]) for other in bypassed
+                ]),
+                admitted_classes=dict(Counter(other["class"] for other in bypassed)),
+            ))
+    return dict(
+        count=len(witnesses),
+        queue_ns=stats([row["queue_ns"] for row in witnesses]) if witnesses else {},
+        other_grants=sum(row["other_grants"] for row in witnesses),
+        newer_grants=sum(row["newer_grants"] for row in witnesses),
+        active_at_ready_ns=sum(row["active_at_ready_ns"] for row in witnesses),
+        admitted_during_wait_ns=sum(row["admitted_during_wait_ns"] for row in witnesses),
+        slowest=sorted(witnesses, key=lambda row: row["queue_ns"], reverse=True)[:5],
+    )
+
+
+def files_checkpoint_holds(checkpoints, leases, device_rows):
+    """Join each Files stage to its Store lease and first observed payload barrier."""
+    writers = defaultdict(list)
+    control = defaultdict(list)
+    for row in leases:
+        if row["class"] == "control":
+            writers[row["pid"], row["store"]].append(row)
+            control[row["pid"]].append(row)
+    flushes = defaultdict(list)
+    for row in device_rows:
+        if (row["phase"], row.get("commit_stage"), row["op"]) == (
+            "files_checkpoint", "Some(PayloadFlush)", "flush"
+        ):
+            flushes[row["pid"]].append(row["ready_ns"])
+    for holds in writers.values():
+        holds.sort(key=lambda row: row["granted_ns"])
+    for times in flushes.values():
+        times.sort()
+
+    grouped = defaultdict(list)
+    for row in checkpoints:
+        holds = writers[row["pid"], row["pool"]]
+        rank = bisect_right(holds, row["stage_at"], key=lambda holder: holder["granted_ns"])
+        if rank == 0:
+            continue
+        holder = holds[rank - 1]
+        if not row["stage_at"] <= holder["released_ns"] <= row["released_at"]:
+            continue
+        times = flushes[row["pid"]]
+        barrier = bisect_left(times, row["stage_at"])
+        if barrier == len(times) or times[barrier] >= holder["released_ns"]:
+            continue
+        first_flush = times[barrier]
+        # Phase events carry the process identity, not the Store identity.
+        if any(other is not holder and other["granted_ns"] <= first_flush < other["released_ns"]
+               for other in control[row["pid"]]):
+            continue
+        grouped[row["edits"]].append({
+            "stage_to_payload_flush_ns": first_flush - row["stage_at"],
+            "writer_hold_ns": holder["released_ns"] - holder["granted_ns"],
+        })
+    return {str(edits): {name: stats([sample[name] for sample in samples])
+                         for name in ("stage_to_payload_flush_ns", "writer_hold_ns")}
+            for edits, samples in sorted(grouped.items())}
+
+
+def classify(holder, checkpoints):
+    if holder["class"] == "control" and any(
+        row["ok"] and row["pid"] == holder["pid"]
+        and holder["granted_ns"] <= row["writer_ns"] <= row["commit_ns"] <= holder["released_ns"] <= row["done_ns"]
+        for row in checkpoints
+    ):
+        return "object_checkpoint"
+    return holder["class"]
+
+
+def analyze(folder):
+    leases = list(records(folder/"commit-writers.log", "commit_writer ", ("store", "class")))
+    by_store, by_request = defaultdict(list), defaultdict(list)
+    phases = defaultdict(list)
+    block_device_phases = Counter()
+    block_grants = defaultdict(list)
+    kernel_log = folder/"block-scheduler.log"
+    kernel = kernel_intervals(kernel_log) if kernel_log.is_file() else ({}, {}, {}, (None, None))
+    device_rows = list(load(folder/"journal-phases.log"))
+    for row in device_rows:
+        if row["class"] == "block":
+            block_device_phases[f'{row["phase"]}/{row["op"]}'] += 1
+            if row["request"]:
+                block_grants[row["request"]].append(row)
+        if row["op"] in ("flush", "durable_write"):
+            phases[row["pid"], row["class"], row["request"]].append((row["granted_ns"], row["done_ns"]))
+    checkpoint_log = folder/"block-checkpoints.log"
+    checkpoints = list(records(checkpoint_log, "s3_checkpoint_probe ")) if checkpoint_log.is_file() else []
+    files_log = folder/"files-journal.log"
+    files_checkpoints = list(records(files_log, "files_checkpoint ", ("pool",))) if files_log.is_file() else []
+    held_by_source = defaultdict(int)
+    for row in leases:
+        if not row["queued_ns"] <= row["granted_ns"] <= row["released_ns"]:
+            raise ValueError("out-of-order writer lease")
+        row["source"] = classify(row, checkpoints)
+        held_by_source[row["source"]] += row["released_ns"] - row["granted_ns"]
+        by_store[row["pid"], row["store"]].append(row)
+        if row["class"] == "block" and row["request"]:
+            by_request[row["request"]].append(row)
+    attempts = [json.loads(line) for line in (folder/"block.jsonl").read_text().splitlines()]
+    owner = {r["id"]:r for r in requests(folder/"requests.log") if r["class"] == "block"}
+    joined = []
+    active_at_enqueue = defaultdict(int)
+    for attempt in attempts:
+        if attempt["result"] != "ok":
+            continue
+        request = attempt.get("server_write_request")
+        if request not in by_request:
+            continue
+        candidates = by_request[request]
+        lease = max(candidates, key=lambda r: r["granted_ns"]-r["queued_ns"])
+        holders = []
+        totals = defaultdict(int)
+        for holder, elapsed in preceding(lease, by_store[lease["pid"],lease["store"]]):
+            source = holder["source"]
+            totals[source] += elapsed
+            already_active = holder["granted_ns"] <= lease["queued_ns"]
+            if already_active:
+                active_at_enqueue[source] += elapsed
+            interval = max(holder["granted_ns"], lease["queued_ns"]), min(holder["released_ns"], lease["granted_ns"])
+            device = phases[holder["pid"],holder["class"],holder["request"]]
+            holders.append(dict(source=source, request=holder["request"], overlap_ns=elapsed,
+                                already_held_at_enqueue=already_active,
+                                observed_durable_grant_overlap_ns=overlap(interval, device)))
+        wait = lease["granted_ns"]-lease["queued_ns"]
+        tail = owner.get(request)
+        joined.append(dict(request=request, client_ns=attempt["ns"], lease_count=len(candidates),
+                           writer_wait_ns=wait, waiter_hold_ns=lease["released_ns"]-lease["granted_ns"],
+                           covered_by_writer_ns=sum(totals.values()), writer_overlap_ns=dict(totals),
+                           holders=sorted(holders,key=lambda h:h["overlap_ns"],reverse=True)[:4],
+                           owner_us={k:tail[k] for k in ("storage_queue_us", "storage_us", "commit_queue_us",
+                                     "device_queue_us", "device_us")} if tail else None))
+    by_holder = defaultdict(int)
+    for row in joined:
+        for source, elapsed in row["writer_overlap_ns"].items():
+            by_holder[source] += elapsed
+    retained = [row for row in owner.values() if row["op"] in ("write", "flush")]
+    by_phase = defaultdict(lambda: defaultdict(list))
+    phase_totals = defaultdict(lambda: defaultdict(list))
+    kernel_by_phase = defaultdict(lambda: defaultdict(list))
+    slowest_block_grants = []
+    for attempt in sorted(attempts, key=lambda row: row["ns"], reverse=True):
+        request = attempt.get("server_write_request")
+        if attempt["result"] != "ok" or request not in block_grants:
+            continue
+        measured = defaultdict(lambda: {"operations": 0, "queue_ns": 0, "service_ns": 0})
+        for grant in block_grants[request]:
+            kind = f'{grant["phase"]}/{grant["op"]}'
+            phase = measured[kind]
+            phase["operations"] += 1
+            phase["queue_ns"] += grant["granted_ns"] - grant["ready_ns"]
+            phase["service_ns"] += grant["done_ns"] - grant["granted_ns"]
+            for name, value in kernel_evidence(grant, kernel).items():
+                if name != "ext4_sync_count":
+                    kernel_by_phase[kind][name.removeprefix("observed_")].append(value)
+        if len(slowest_block_grants) < 5:
+            slowest_block_grants.append(dict(request=request, client_ns=attempt["ns"], phases=dict(measured)))
+        combined = defaultdict(lambda: defaultdict(int))
+        for name, totals in measured.items():
+            stage = name.split("/", 1)[0]
+            for key, value in totals.items():
+                by_phase[name][key].append(value)
+                combined[stage][key] += value
+        for stage, totals in combined.items():
+            for key, value in totals.items():
+                phase_totals[stage][key].append(value)
+    ready_spans = {}
+    for begin, end in (
+        ("block_ready_ns", "block_peer_check_ns"),
+        ("block_peer_check_ns", "block_claimed_ns"),
+        ("block_claimed_ns", "block_proof_submit_ns"),
+    ):
+        values = [row[end] - row[begin] for row in retained
+                  if 0 < row.get(begin, 0) <= row.get(end, 0)]
+        if values:
+            ready_spans[f"{begin.removesuffix('_ns')}_to_{end.removesuffix('_ns')}"] = stats(values)
+    return dict(joined=len(joined), block_successes=sum(row["result"] == "ok" for row in attempts),
+                block_writer_leases=sum(row["class"] == "block" for row in leases),
+                retained_owner_stage_us={
+                    field: stats([row[field] for row in retained])
+                    for field in ("commit_queue_us", "device_queue_us", "device_us")
+                } if retained else {},
+                block_device_phases=dict(block_device_phases),
+                block_grants_by_phase={name:{k:stats(values) for k,values in stages.items()}
+                                       for name,stages in by_phase.items()},
+                block_total_by_phase={name:{k:stats(values) for k,values in stages.items()}
+                                      for name,stages in phase_totals.items()},
+                block_kernel_by_phase={name:{k:stats(values) for k,values in stages.items()}
+                                       for name,stages in kernel_by_phase.items()},
+                block_kernel_trace_window_ns=kernel[3],
+                slowest_block_grants=slowest_block_grants,
+                ready_spans_ns=ready_spans,
+                files_witness_admission=files_witness_admission(device_rows),
+                files_checkpoint_holds=files_checkpoint_holds(files_checkpoints, leases, device_rows),
+                nfs_delay_tail=nfs_delay_tail(folder),
+                raw_writer_leases=len(leases), checkpoint_markers=len(checkpoints),
+                successful_checkpoints_by_objects=dict(Counter(row["objects"] for row in checkpoints if row["ok"])),
+                observed_writer_hold_ns=dict(held_by_source),
+                writer_wait_ns=stats([r["writer_wait_ns"] for r in joined]) if joined else {},
+                observed_holder_overlap_ns=dict(by_holder),
+                already_active_holder_overlap_ns=dict(active_at_enqueue),
+                slowest_client=sorted(joined,key=lambda r:r["client_ns"],reverse=True)[:10],
+                slowest_writer_wait=sorted(joined,key=lambda r:r["writer_wait_ns"],reverse=True)[:10])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("cell_directory",type=Path)
+    args=parser.parse_args()
+    print(json.dumps(analyze(args.cell_directory),indent=2))

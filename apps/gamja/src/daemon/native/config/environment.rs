@@ -34,16 +34,22 @@ pub(super) fn kind(path: &[String]) -> Option<Kind> {
         ["block" | "nfs", "pool", "memory_bytes"] => Number,
         [
             "block",
-            "bind" | "token_file" | "writer" | "journal_directory",
+            "bind" | "token_file" | "writer" | "journal_directory" | "admin_identity",
+        ] => String,
+        ["block", "security"] => Object,
+        [
+            "block",
+            "security",
+            "mode" | "writer" | "certificate_file" | "key_file" | "client_ca_file",
         ] => String,
         ["block", "shard"] => Number,
+        ["block", "cold"] => Object,
+        ["block", "cold", "adaptive"] => Bool,
+        ["block", "cold", "frame_bytes" | "min_idle_seconds"] => Number,
         [
             "block",
             "coalesce_writes"
-            | "sector_dsync"
-            | "projected_checkpoint"
             | "background_checkpoint"
-            | "checkpoint_with_s3"
             | "pipeline_journal"
             | "share_ready_execution",
         ] => Bool,
@@ -76,15 +82,12 @@ pub(super) fn kind(path: &[String]) -> Option<Kind> {
         ] => Number,
         [
             "storage",
-            "small_object_threshold_bytes"
-            | "journal_wait_ms"
-            | "background_commit_foreground_grants",
+            "small_object_threshold_bytes" | "journal_wait_ms",
         ] => Number,
         [
             "storage",
             "journaled_puts"
             | "inline_s3_reuse_descriptors"
-            | "inline_s3_late_join"
             | "journaled_file_writes"
             | "reuse_files_overwrite_payload"
             | "coordinated_io",

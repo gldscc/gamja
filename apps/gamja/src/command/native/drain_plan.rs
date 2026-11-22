@@ -1,14 +1,12 @@
 //! Execute protocol-specific owner transfers from an explicit inventory and approval.
 use crate::block_rpc::identity;
-use crate::daemon::native::{
-    self,
-    placement::{Protocol, UnitId, plan_file},
-};
+use crate::daemon::native;
 use contracts::{
     block::VolumeId,
     routing::{OwnerEpoch, ShardId},
 };
 use model::{DatasetId, Error, Result};
+use placement::{Owner, StorageKind, UnitId, plan_file};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -40,6 +38,8 @@ struct RetireEndpoint {
 #[serde(deny_unknown_fields)]
 struct Binding {
     id: UnitId,
+    source: Option<Owner>,
+    destination: Option<Owner>,
     source_config: Option<PathBuf>,
     target_config: PathBuf,
     s3: Option<S3Approval>,
@@ -126,15 +126,24 @@ pub(super) fn execute(inventory: &Path, approval: &Path, allow_enroll: bool) -> 
         let binding = bindings.remove(&change.id).ok_or(Error::InvalidArgument(
             "move is missing exact configuration approval",
         ))?;
+        if (plan.growth || binding.destination.is_some() || binding.source.is_some())
+            && (binding.source != source || binding.destination.as_ref() != Some(&change.target))
+        {
+            return Err(Error::Conflict(
+                "move approval does not match the exact source and successor binding".into(),
+            ));
+        }
         let source_cfg = binding.source_config.map(|path| root.join(path));
         let target_cfg = root.join(binding.target_config);
-        let resource = match (change.id.protocol, source, binding.s3, binding.s3_new) {
-            (Protocol::Block, Some(source), None, None) => Resource::Block(
+        let resource = match (change.id.kind, source, binding.s3, binding.s3_new) {
+            (StorageKind::BlockStripe, Some(source), None, None) => Resource::Block(
                 ShardId(change.id.shard),
                 VolumeId(identity(&change.id.resource)?),
                 OwnerEpoch(source.epoch),
             ),
-            (Protocol::Block, None, None, None) if source_cfg.is_none() && allow_enroll => {
+            (StorageKind::BlockStripe, None, None, None)
+                if source_cfg.is_none() && allow_enroll =>
+            {
                 if !change
                     .bytes
                     .is_multiple_of(contracts::block::SECTOR_BYTES as u64)
@@ -150,19 +159,21 @@ pub(super) fn execute(inventory: &Path, approval: &Path, allow_enroll: bool) -> 
                     change.bytes,
                 )
             }
-            (Protocol::Nfs, Some(_), None, None) if change.id.shard == 0 => {
+            (StorageKind::Filesystem, Some(_), None, None) if change.id.shard == 0 => {
                 Resource::Files(DatasetId(change.id.resource.parse().map_err(|_| {
                     Error::InvalidArgument("NFS move requires a numeric dataset ID")
                 })?))
             }
-            (Protocol::Nfs, None, None, None)
+            (StorageKind::Filesystem, None, None, None)
                 if change.id.shard == 0 && source_cfg.is_none() && allow_enroll =>
             {
                 Resource::NewFiles(DatasetId(change.id.resource.parse().map_err(|_| {
                     Error::InvalidArgument("NFS enrollment requires a numeric dataset ID")
                 })?))
             }
-            (Protocol::S3, Some(source), Some(approval), None) if source_cfg.is_none() => {
+            (StorageKind::ObjectRange, Some(source), Some(approval), None)
+                if source_cfg.is_none() =>
+            {
                 let target_address = approval.target_address;
                 let authorization = root.join(approval.authorization);
                 let source_public_key = root.join(approval.source_public_key);
@@ -192,7 +203,9 @@ pub(super) fn execute(inventory: &Path, approval: &Path, allow_enroll: bool) -> 
                     },
                 )
             }
-            (Protocol::S3, None, None, Some(approval)) if source_cfg.is_none() && allow_enroll => {
+            (StorageKind::ObjectRange, None, None, Some(approval))
+                if source_cfg.is_none() && allow_enroll =>
+            {
                 Resource::NewObject(
                     root.join(approval.gateway_socket),
                     native::ObjectBucketEnrollment {

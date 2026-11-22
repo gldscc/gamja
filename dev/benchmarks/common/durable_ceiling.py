@@ -17,7 +17,7 @@ FILE_BYTES = 64 * 1024 * 1024
 MAX_SAMPLES = 262_144
 
 
-def measure(operation, seconds, stride=PAGE):
+def measure(operation, seconds):
     samples = array("Q")
     rng = random.Random(97251)
     cpu_start = time.thread_time_ns()
@@ -25,7 +25,7 @@ def measure(operation, seconds, stride=PAGE):
     deadline = start + int(seconds * 1e9)
     stopped = start
     while stopped < deadline and len(samples) < MAX_SAMPLES:
-        offset = stride * rng.randrange(FILE_BYTES // stride)
+        offset = PAGE * rng.randrange(FILE_BYTES // PAGE)
         began = time.perf_counter_ns()
         operation(offset, len(samples))
         stopped = time.perf_counter_ns()
@@ -68,24 +68,6 @@ def probe(directory, seconds):
 
                 sync = measure(write, seconds)
                 dsync = measure(lambda offset, ordinal: write(offset, ordinal, os.RWF_DSYNC), seconds)
-                # Time the physical shape of a data page plus two independent proof pages.
-                # These buffers do not implement a crash-recoverable record format.
-                proof = data[PAGE:2 * PAGE]
-
-                def record(offset, ordinal, separate_data_sync):
-                    view[:8] = ordinal.to_bytes(8, "little")
-                    if separate_data_sync:
-                        if os.pwritev(fd, [view], offset) != PAGE:
-                            raise OSError("short record data write")
-                        os.fdatasync(fd)
-                        parts, offset = [proof, proof], offset + PAGE
-                    else:
-                        parts = [view, proof, proof]
-                    if os.pwritev(fd, parts, offset, os.RWF_DSYNC) != len(parts) * PAGE:
-                        raise OSError("short record write")
-
-                record_one = measure(lambda at, seq: record(at, seq, False), seconds, 3 * PAGE)
-                record_two = measure(lambda at, seq: record(at, seq, True), seconds, 3 * PAGE)
                 direct_fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
                 try:
                     def direct(offset, _):
@@ -99,14 +81,11 @@ def probe(directory, seconds):
 
     return {
         "bytes_per_operation": PAGE,
-        "bytes_per_record": 3 * PAGE,
         "file_bytes": FILE_BYTES,
         "guest_filesystem_device": os.stat(directory).st_dev,
         "single_stream": {
             "pwrite_fdatasync": sync,
             "pwritev_rwf_dsync": dsync,
-            "data_twins_one_barrier": record_one,
-            "data_twins_two_barriers": record_two,
             "pread_o_direct": read,
         },
     }

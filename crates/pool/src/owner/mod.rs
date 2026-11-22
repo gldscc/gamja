@@ -128,18 +128,6 @@ impl Pool {
         Ok(pool)
     }
 
-    /// Materialize the mandatory pages of an existing, unused Block pipeline journal.
-    #[cfg(feature = "journal-pipeline-experiment")]
-    pub fn preallocate_block_pipeline(
-        paths: &[PathBuf],
-        limits: Limits,
-        shard: contracts::routing::ShardId,
-        directory: &Path,
-    ) -> Result<u64> {
-        let (store, _) = Self::open_store(Group::open_without_repair(paths)?, limits)?;
-        crate::block::preallocate_existing_pipeline(store, shard, directory)
-    }
-
     fn open_store(group: Group, limits: Limits) -> Result<(Arc<Store>, PoolFormat)> {
         let store = Arc::new(Store::new(group, limits)?);
         let format = PoolFormat::read(store.get(FORMAT_KEY)?.as_deref())?;
@@ -277,13 +265,13 @@ impl Pool {
         tx.put(FORMAT_KEY, format.encoded())
     }
 
-    pub fn enable_object_inline_reuse(&self, late_join: bool) -> Result<()> {
+    pub fn enable_object_inline_reuse(&self) -> Result<()> {
         self.journal
             .get()
             .ok_or(Error::InvalidArgument(
                 "Native S3 journal is not provisioned",
             ))?
-            .enable_inline_reuse(late_join)
+            .enable_inline_reuse()
     }
 
     pub fn s3_inline_reuse_metrics(&self) -> Option<(u64, u64)> {
@@ -421,10 +409,14 @@ impl Pool {
         self.replay_files_journal()
     }
 
-    pub fn checkpoint_files_journal_with_objects(&self) -> Result<()> {
-        self.files_journal
-            .as_ref()
-            .map_or(Ok(()), |journal| journal.replay_with_objects(self))
+    /// Returns whether the committed Files cut included any object approvals.
+    pub fn checkpoint_files_journal_with_objects(
+        &self,
+        selection: crate::ObjectCheckpointSelection,
+    ) -> Result<bool> {
+        self.files_journal.as_ref().map_or(Ok(false), |journal| {
+            journal.replay_with_objects(self, selection)
+        })
     }
 
     pub fn set_object_journal_waker(&self, wake: impl Fn() + Send + Sync + 'static) -> Result<()> {
@@ -440,13 +432,9 @@ impl Pool {
             .map_or(Ok(0), |journal| journal.checkpoint_step())
     }
 
-    pub fn checkpoint_object_journal_with_block(
-        &self,
-        block: Option<&crate::block::NativeBlockShard>,
-        dispatch_ns: Option<u64>,
-    ) -> Result<usize> {
+    pub fn checkpoint_object_journal_observed(&self, dispatch_ns: Option<u64>) -> Result<usize> {
         self.journal.get().map_or(Ok(0), |journal| {
-            journal.checkpoint_step_with_block(block, dispatch_ns)
+            journal.checkpoint_step_observed(dispatch_ns)
         })
     }
 
@@ -467,6 +455,15 @@ impl Pool {
     pub fn objects(&self) -> Arc<Objects> {
         self.objects.clone()
     }
+    /// Open the block view on the same storage engine used by Objects and Files.
+    pub fn block_owner(
+        &self,
+        shard: contracts::routing::ShardId,
+        journal: crate::block::JournalChoice<'_>,
+    ) -> Result<crate::block::NativeBlockShard> {
+        crate::block::NativeBlockShard::open(self.store.clone(), shard, journal)
+    }
+
     /// Ordinary user PUTs up to 1 MiB are eligible for atomic publication by default.
     pub fn user_objects(&self) -> Arc<dyn contracts::ObjectService> {
         self.user_service(crate::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES)
@@ -708,5 +705,19 @@ impl Pool {
         let filesystem = Arc::new(filesystem);
         files.insert(dataset, Arc::downgrade(&filesystem));
         Ok(filesystem)
+    }
+
+    /// A live checkpoint checks the move fence inside its admitted writer.
+    fn filesystem_for_checkpoint(&self, dataset: DatasetId) -> Result<Arc<Files>> {
+        let cached = self
+            .files
+            .lock()
+            .map_err(|_| Error::ResourceExhausted("filesystem registry is poisoned".into()))?
+            .get(&dataset)
+            .and_then(Weak::upgrade);
+        match cached {
+            Some(files) => Ok(files),
+            None => self.filesystem(dataset, false),
+        }
     }
 }

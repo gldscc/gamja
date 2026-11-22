@@ -1,5 +1,7 @@
 //! A single bounded ublk queue backed by the existing direct Block frontend.
 mod path;
+#[cfg(test)]
+mod tests;
 
 use self::path::DeviceNode;
 use libublk::{
@@ -7,6 +9,10 @@ use libublk::{
     ctrl::{UblkCtrl, UblkCtrlBuilder},
     io::{BufDescList, UblkDev, UblkQueue},
     sys,
+};
+use model::io::{
+    Class,
+    trace::{self, Operation, Stage, Trace},
 };
 use node::BlockFrontend;
 use std::{cell::RefCell, io, thread};
@@ -154,8 +160,20 @@ fn serve_queue(qid: u16, dev: &UblkDev, frontend: &BlockFrontend) {
     };
     queue.wait_and_handle_io(|queue, tag, _| {
         let descriptor = queue.get_iod(tag);
-        let result = (|| {
-            let op = descriptor.op_flags & 0xff;
+        let op = descriptor.op_flags & 0xff;
+        let trace = Trace::begin(
+            Class::Block,
+            match op {
+                sys::UBLK_IO_OP_FLUSH => Operation::Flush,
+                sys::UBLK_IO_OP_READ => Operation::Read,
+                sys::UBLK_IO_OP_WRITE => Operation::Write,
+                _ => Operation::Other,
+            },
+        );
+        if let Some(trace) = &trace {
+            trace.record_ublk_request(descriptor.start_sector, descriptor.nr_sectors);
+        }
+        let result = trace::with_trace(trace.clone(), || {
             let mut bufs = buffers.borrow_mut();
             let buf = &mut bufs[tag as usize];
             let offset = descriptor
@@ -165,6 +183,7 @@ fn serve_queue(qid: u16, dev: &UblkDev, frontend: &BlockFrontend) {
             let bytes = (descriptor.nr_sectors as usize)
                 .checked_mul(512)
                 .ok_or(libc::EINVAL)?;
+            let _rpc = trace.as_ref().map(|trace| trace.span(Stage::OwnerRpc));
             let result = match op {
                 sys::UBLK_IO_OP_FLUSH => frontend.flush().map(|_| 0),
                 sys::UBLK_IO_OP_READ => {
@@ -179,13 +198,20 @@ fn serve_queue(qid: u16, dev: &UblkDev, frontend: &BlockFrontend) {
                 _ => return Err(libc::EOPNOTSUPP),
             };
             result.map_err(|_| libc::EIO)
-        })()
+        })
         .unwrap_or_else(|errno| -errno);
+        if let Some(trace) = &trace {
+            trace.set_status(if result < 0 { result.unsigned_abs() } else { 0 });
+            trace.mark(Stage::ReplyReady);
+        }
         let bufs = buffers.borrow();
         let _ = queue.complete_io_cmd_unified(
             tag,
             BufDesc::Slice(bufs[tag as usize].as_slice()),
             Ok(UblkIORes::Result(result)),
         );
+        if let Some(trace) = &trace {
+            trace.mark(Stage::ReplySent);
+        }
     });
 }

@@ -24,14 +24,16 @@ def xdr_opaque_end(data, offset):
 
 def headers(payload):
     """Yield TCP record prefixes. The snap length may omit only the tail of a record."""
+    offset = 0
     while len(payload) >= 32:
         marker, xid, kind = struct.unpack_from("!III", payload)
         size = marker & 0x7FFF_FFFF
         if marker >> 31 != 1 or not 28 <= size <= 4 * 1024**2 or kind > 1:
             break
         end = 4 + size
-        yield xid, kind, payload[4:end]
+        yield xid, kind, payload[4:end], offset, end
         payload = payload[end:]
+        offset += end
 
 
 def call(data):
@@ -79,29 +81,33 @@ def summarize(rows, start_ns, end_ns):
     statuses = Counter()
     attempts = []
     delayed = {}
+    finishing = {}
     for line in rows:
         fields = line.rstrip("\n").split("\t")
-        if len(fields) != 4 or not all(fields):
+        if len(fields) != 6 or not all(fields[:5]):
             continue
-        epoch, stream, source, encoded = fields
+        epoch, stream, source, seq, length, encoded = fields
+        seq, length = int(seq), int(length)
         stamp = int(Decimal(epoch) * 1_000_000_000)
         if not start_ns <= stamp <= end_ns:
             continue
-        for xid, kind, data in headers(bytes.fromhex(encoded.replace(":", ""))):
+        for xid, kind, data, record_offset, record_size in headers(bytes.fromhex(encoded.replace(":", ""))):
             if kind == 0 and int(source) != NFS_PORT:
                 request = call(data)
                 if request is not None:
                     operation, identity = request
                     subject = None
+                    logical_offset = None
                     if identity is not None:
                         subject = subjects.setdefault(identity, len(subjects) + 1)
-                    pending.setdefault((stream, xid), (operation, subject, stamp))
+                        logical_offset = identity[2]
+                    pending.setdefault((stream, xid), (operation, subject, logical_offset, stamp))
             elif kind == 1 and int(source) == NFS_PORT:
                 status = reply(data)
                 if status is None:
                     continue
                 entry = pending.pop((stream, xid), None)
-                operation, subject, sent = entry or ("OTHER", None, None)
+                operation, subject, logical_offset, sent = entry or ("OTHER", None, None, None)
                 statuses[operation, status] += 1
                 if entry is None and status != DELAY:
                     continue
@@ -111,6 +117,7 @@ def summarize(rows, start_ns, end_ns):
                     event.update(call_ns=sent, rtt_ns=stamp - sent)
                 if subject is not None:
                     event["subject"] = subject
+                    event["offset"] = logical_offset
                     last = delayed.get(subject)
                     if last is not None and sent >= last:
                         event["since_delay_ns"] = sent - last
@@ -118,6 +125,23 @@ def summarize(rows, start_ns, end_ns):
                     if status == DELAY:
                         delayed[subject] = stamp
                 attempts.append(event)
+                start = seq + record_offset
+                finishing.setdefault(stream, []).append((event, start, start + record_size, []))
+        if int(source) == NFS_PORT and stream in finishing:
+            incomplete = []
+            for event, start, end, spans in finishing[stream]:
+                if seq < end and seq + length > start:
+                    spans.append((seq, seq + length))
+                covered = start
+                for lo, hi in sorted(spans):
+                    if lo > covered:
+                        break
+                    covered = max(covered, hi)
+                if covered >= end:
+                    event["reply_complete_ns"] = stamp
+                else:
+                    incomplete.append((event, start, end, spans))
+            finishing[stream] = incomplete
     return {
         "statuses": {f"{operation}:{status}": count for (operation, status), count in statuses.items()},
         "attempts": attempts,
@@ -131,9 +155,9 @@ def main():
     parser.add_argument("end_ns", type=int)
     args = parser.parse_args()
     command = ["tshark", "-n", "-r", args.capture, "-Y",
-               f"(tcp.dstport == {NFS_PORT} || tcp.srcport == {NFS_PORT}) && tcp.len >= 32",
+               f"(tcp.dstport == {NFS_PORT} || tcp.srcport == {NFS_PORT}) && tcp.len > 0",
                "-T", "fields", "-e", "frame.time_epoch", "-e", "tcp.stream",
-               "-e", "tcp.srcport", "-e", "tcp.payload"]
+               "-e", "tcp.srcport", "-e", "tcp.seq", "-e", "tcp.len", "-e", "tcp.payload"]
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as process:
         result = summarize(process.stdout, args.start_ns, args.end_ns)
         if process.wait():

@@ -244,6 +244,10 @@ fn start(
         .enable_all()
         .build()?;
     let shutdown_timeout = config.request_timeout;
+    let checkpoint_interval = match &backend {
+        Backend::Block(owner, _) => owner.background_checkpoint_interval(),
+        _ => None,
+    };
     let block_checkpoint =
         matches!(&backend, Backend::Block(owner, _) if owner.has_background_checkpoint())
             .then(|| Arc::new(Notify::new()));
@@ -277,11 +281,20 @@ fn start(
             let connections = Arc::new(Semaphore::new(state.config.max_connections));
             let mut tasks = tokio::task::JoinSet::new();
             let mut checkpoint = None;
+            let mut checkpoint_timer = checkpoint_interval.map(|period| {
+                let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                timer
+            });
             let result = loop {
                 tokio::select! {
                     _ = &mut stopped => break Ok(()),
                     _ = async { state.block_checkpoint.as_ref().unwrap().notified().await },
                         if state.block_checkpoint.is_some() && checkpoint.is_none() => {
+                            checkpoint = block::start_checkpoint(&state);
+                        }
+                    _ = async { checkpoint_timer.as_mut().unwrap().tick().await },
+                        if checkpoint_timer.is_some() && checkpoint.is_none() => {
                             checkpoint = block::start_checkpoint(&state);
                         }
                     done = async { checkpoint.as_mut().unwrap().await }, if checkpoint.is_some() => {

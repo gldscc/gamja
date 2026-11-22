@@ -3,6 +3,10 @@ use crate::{
     config::{self, Route},
     csi,
 };
+use contracts::{
+    block::{VolumeId, VolumeLayout},
+    routing::ShardId,
+};
 use model::Error;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -10,15 +14,35 @@ use tonic::Status;
 
 const GRANT_KEY: &str = "gamja.grant";
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PublishGrant {
     pub bytes: u64,
     pub generation: u64,
-    pub routes: [Route; 2],
+    pub routes: Vec<Route>,
 }
 
 impl PublishGrant {
+    pub(crate) fn placement(&self, volume: VolumeId) -> model::Result<(VolumeLayout, u64)> {
+        let layout = VolumeLayout::new(
+            volume,
+            self.bytes,
+            config::STRIPE_BYTES,
+            self.routes
+                .iter()
+                .map(|route| ShardId(route.shard))
+                .collect(),
+        )?;
+        // A published replacement increments exactly one durable lane epoch.
+        let epoch = self.routes.iter().try_fold(0u64, |epoch, route| {
+            route.validate()?;
+            epoch
+                .checked_add(route.epoch)
+                .ok_or(Error::InvalidArgument("Block placement epoch exhausted"))
+        })?;
+        Ok((layout, epoch))
+    }
+
     pub(crate) fn into_context(self) -> Result<HashMap<String, String>, Status> {
         let grant =
             serde_json::to_string(&self).map_err(|_| Status::internal("invalid CSI grant"))?;
@@ -30,8 +54,59 @@ impl PublishGrant {
         let grant = context
             .get(GRANT_KEY)
             .ok_or_else(|| Status::invalid_argument("missing controller attachment grant"))?;
+        if grant.len() > 16 * 1024 {
+            return Err(Status::invalid_argument(
+                "controller attachment grant is too large",
+            ));
+        }
         serde_json::from_str(grant)
             .map_err(|_| Status::invalid_argument("invalid controller attachment grant"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placement_preserves_lane_order_and_advances_for_any_relocated_lane() {
+        let stripe = config::STRIPE_BYTES;
+        let mut grant = PublishGrant {
+            bytes: stripe * 8,
+            generation: 5,
+            routes: [7, 2, 5, 3]
+                .into_iter()
+                .enumerate()
+                .map(|(lane, shard)| Route {
+                    shard,
+                    epoch: lane as u64 + 2,
+                    pool: format!("{:032x}", lane + 1),
+                    address: ([127, 0, 0, 1], 2000 + lane as u16).into(),
+                })
+                .collect(),
+        };
+        let volume = VolumeId([1; 16]);
+        let (layout, epoch) = grant.placement(volume).unwrap();
+        assert_eq!(
+            layout.shards(),
+            [ShardId(7), ShardId(2), ShardId(5), ShardId(3)]
+        );
+        assert_eq!(
+            layout
+                .segments(stripe * 5, 4096)
+                .unwrap()
+                .next()
+                .unwrap()
+                .offset,
+            stripe
+        );
+        grant.routes[1].epoch += 1;
+        assert_eq!(grant.placement(volume).unwrap().1, epoch + 1);
+        grant.routes[1].epoch = u64::MAX;
+        assert!(grant.placement(volume).is_err());
+        grant.routes[1].epoch = 1;
+        grant.routes[1].shard = grant.routes[0].shard;
+        assert!(grant.placement(volume).is_err());
     }
 }
 

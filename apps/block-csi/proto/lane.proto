@@ -1,0 +1,27 @@
+syntax = "proto3";
+package gamja.lane.v1;
+
+// Local administration on the existing owner-only CSI Unix socket.
+service LaneControl {
+  rpc Advance (Request) returns (Reply);
+}
+
+enum Step {
+  UNSPECIFIED = 0;
+  PREPARE = 1;
+  CATCH_UP = 2;
+  HOLD = 3;
+  CUT_OVER = 4;
+  RESUME = 5;
+  COMPLETE = 6;
+}
+
+message Request {
+  Step step = 1;
+  bytes record = 2;
+  bytes grant = 3;
+}
+
+message Reply {
+  bytes record = 1;
+}

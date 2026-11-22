@@ -182,6 +182,29 @@ impl Snapshot {
         self.reader.id()
     }
 
+    /// Stream changed and removed rows strictly below a prefix, using immutable
+    /// page addresses and value descriptors to skip shared subtrees and unchanged
+    /// payloads. Both views must be pinned in this Store. Callback slices remain
+    /// valid only during the call.
+    pub fn visit_prefix_changes(
+        &self,
+        previous: &Self,
+        prefix: &[u8],
+        visit: impl FnMut(&[u8], Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        if !Arc::ptr_eq(&self.inner, &previous.inner) || previous.generation() > self.generation() {
+            return Err(Error::InvalidArgument(
+                "delta needs ordered snapshots of the same Store",
+            ));
+        }
+        let _old_cursor = reserve_cursor(&self.inner)?;
+        let _new_cursor = reserve_cursor(&self.inner)?;
+        let _row = self.reserve_memory(tree::MAX_VALUE_BYTES)?;
+        previous
+            .tree
+            .visit_prefix_changes(previous, &self.tree, self, prefix, visit)
+    }
+
     pub fn get(&self, key: &[u8]) -> Result<Option<Value>> {
         let started = std::time::Instant::now();
         let result = self.get_measured(key);

@@ -69,13 +69,22 @@ impl BulkBuilder {
             key: Key::create(writer, key)?,
             value: Value::create(writer, value)?,
         };
+        self.push_entry(writer, entry)?;
+        self.previous = Some(key.to_vec());
+        Ok(())
+    }
+    /// Entries from a checked forward cursor already have strictly increasing keys.
+    pub(super) fn push_entry<W: PageWrite + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        entry: Entry,
+    ) -> Result<()> {
         let size = entry.size();
         if self.leaf_bytes + size > codec::BODY_BYTES && !self.leaf.is_empty() {
             self.flush_leaf(writer)?;
         }
         self.leaf_bytes += size;
         self.leaf.push(entry);
-        self.previous = Some(key.to_vec());
         Ok(())
     }
     fn flush_leaf<W: PageWrite + ?Sized>(&mut self, writer: &mut W) -> Result<()> {

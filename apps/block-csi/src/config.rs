@@ -25,6 +25,9 @@ pub struct Route {
 pub struct Target {
     pub route: Route,
     pub capacity_bytes: u64,
+    #[serde(default = "unit_weight")]
+    pub weight: u8,
+    pub node: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -46,6 +49,8 @@ pub struct ControllerConfig {
     pub owners: Vec<Target>,
     pub failover_config: Option<PathBuf>,
     pub control_plane: Option<PathBuf>,
+    #[serde(default)]
+    pub rendezvous: bool,
 }
 
 impl ControllerConfig {
@@ -75,14 +80,24 @@ impl ControllerConfig {
             target.route.validate()?;
             if target.capacity_bytes < STRIPE_BYTES
                 || !target.capacity_bytes.is_multiple_of(SECTOR_BYTES as u64)
+                || !(1..=placement::MAX_WEIGHT).contains(&target.weight)
+                || (config.rendezvous && target.node.is_none())
+                || target
+                    .node
+                    .as_ref()
+                    .is_some_and(|node| node.is_empty() || node.len() > 128)
             {
                 return Err(Error::InvalidArgument(
-                    "CSI owner capacity must hold a stripe and be sector aligned",
+                    "invalid CSI owner capacity, weight or node",
                 ));
             }
         }
         Ok(config)
     }
+}
+
+fn unit_weight() -> u8 {
+    1
 }
 
 impl Route {

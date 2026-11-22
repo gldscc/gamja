@@ -53,8 +53,9 @@ kubectl -n storage wait --for=condition=complete job/gamja-fmt-init --timeout=12
 ```
 
 Filesystem initialization uses `create-image`, which creates a new file
-exclusively. Raw initialization opens the device exclusively and scans its full
-contents for zeroes before writing. Use the separate [raw PVC workflow](#fresh-raw-pvc-preparation)
+exclusively. New images and explicitly formatted raw devices use packed tree
+pages and banked witnesses. Existing Pools reopen with their stored format.
+Raw initialization opens the device exclusively and scans its full contents for zeroes before writing. Use the separate [raw PVC workflow](#fresh-raw-pvc-preparation)
 when using raw Block storage.
 
 Before starting the owner, inspect the retained claim and record its Pool UUID:

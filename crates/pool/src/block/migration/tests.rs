@@ -8,6 +8,295 @@ fn sparse_move_recovers_before_and_after_source_retirement() -> Result<()> {
     exercise_move(dir.path(), JournalChoice::Direct, JournalChoice::Direct)
 }
 
+const LIVE_ACCESS: Access = Access {
+    volume: VolumeId([5; 16]),
+    shard: ShardId(4),
+    owner_epoch: OwnerEpoch(9),
+    attachment: Attachment {
+        generation: 8,
+        writer: [3; 16],
+    },
+};
+const NEXT_ACCESS: Access = Access {
+    owner_epoch: OwnerEpoch(10),
+    attachment: Attachment {
+        generation: 9,
+        writer: [3; 16],
+    },
+    ..LIVE_ACCESS
+};
+const LIVE_CAPACITY: u64 = 64 << 20;
+
+fn live_owners(dir: &Path, create: bool) -> Result<(NativeBlockShard, NativeBlockShard)> {
+    let open = |name: &str| -> Result<NativeBlockShard> {
+        let path = dir.join(name);
+        let group = if create {
+            Group::create_image(&path, LIVE_CAPACITY)?
+        } else {
+            Group::open(&[path])?
+        };
+        NativeBlockShard::open(
+            Arc::new(Store::new(group, Limits::default())?),
+            LIVE_ACCESS.shard,
+            JournalChoice::Direct,
+        )
+    };
+    Ok((open("source")?, open("target")?))
+}
+
+#[test]
+fn live_cow_relocation_recovers_acknowledged_writes_after_sigkill() -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    for stop_after in ["0", "1", "2"] {
+        let dir = tempfile::tempdir()?;
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "block::migration::tests::live_cow_crash_child",
+                "--ignored",
+            ])
+            .env("GAMJA_BLOCK_COPY_FIXTURE", dir.path())
+            .env("GAMJA_BLOCK_COPY_CUT", stop_after)
+            .status()?;
+        assert_eq!(
+            result.signal(),
+            Some(9),
+            "process must reach the requested cut"
+        );
+        let (source, target) = live_owners(dir.path(), false)?;
+        if stop_after == "0" {
+            source.flush(LIVE_ACCESS)?;
+        } else {
+            assert!(source.flush(LIVE_ACCESS).is_err());
+        }
+        let next = NEXT_ACCESS;
+        let access = LIVE_ACCESS;
+        assert!(
+            target
+                .attach(access.volume, next.owner_epoch, next.attachment)
+                .is_err()
+        );
+        let resumed = source.prepare_cow_relocation(&target, access)?;
+        assert_eq!(resumed.check_abort().is_ok(), stop_after == "0");
+        assert_eq!(resumed.finish()?, next.owner_epoch);
+        target.check_relocation(
+            access.volume,
+            next.owner_epoch,
+            contracts::block::Relocation {
+                source_pool: source.store.id(),
+                bytes: LIVE_CAPACITY,
+                writer_generation: access.attachment.generation,
+            },
+        )?;
+        assert_eq!(
+            source.move_volume_to(&target, access.volume, access.owner_epoch)?,
+            next.owner_epoch
+        );
+        assert!(source.flush(access).is_err());
+        assert!(
+            target
+                .attach(access.volume, next.owner_epoch, access.attachment)
+                .is_err()
+        );
+        target.attach(access.volume, next.owner_epoch, next.attachment)?;
+        let mut output = [0; 4 * SECTOR_BYTES];
+        target.read(next, 0, &mut output)?;
+        assert_eq!(&output[..SECTOR_BYTES], &[5; SECTOR_BYTES]);
+        assert_eq!(
+            &output[SECTOR_BYTES..3 * SECTOR_BYTES],
+            &[0; 2 * SECTOR_BYTES]
+        );
+        assert_eq!(&output[3 * SECTOR_BYTES..], &[6; SECTOR_BYTES]);
+    }
+    Ok(())
+}
+
+#[test]
+fn live_cow_cutover_writes_only_the_delta_to_the_target() -> Result<()> {
+    fn target_bytes(live: bool) -> Result<(u64, u64)> {
+        let dir = tempfile::tempdir()?;
+        let (source, target) = live_owners(dir.path(), true)?;
+        let access = LIVE_ACCESS;
+        let sector = SECTOR_BYTES as u64;
+        source.create_volume(access.volume, access.owner_epoch, LIVE_CAPACITY)?;
+        source.attach(access.volume, access.owner_epoch, access.attachment)?;
+        for index in (0..256).step_by(8) {
+            source.write_and_flush(access, index * sector, &[12; 8 * SECTOR_BYTES])?;
+        }
+        let bytes = || target.store.telemetry().commit.io.write_completed_bytes;
+        let prepared = if live {
+            Some(source.prepare_cow_relocation(&target, access)?)
+        } else {
+            None
+        };
+        source.write_and_flush(access, 8 * sector, &[44; SECTOR_BYTES])?;
+        source.discard(access, 9 * sector, SECTOR_BYTES)?;
+        source.flush(access)?;
+        let before = bytes();
+        let epoch = if let Some(prepared) = prepared {
+            prepared.finish()?
+        } else {
+            source.detach(access.volume, access.owner_epoch, access.attachment)?;
+            source.move_volume_to(&target, access.volume, access.owner_epoch)?
+        };
+        let total = bytes();
+        target.attach(access.volume, epoch, NEXT_ACCESS.attachment)?;
+        let mut data = [0; 2 * SECTOR_BYTES];
+        target.read(NEXT_ACCESS, 8 * sector, &mut data)?;
+        assert_eq!(&data[..SECTOR_BYTES], &[44; SECTOR_BYTES]);
+        assert_eq!(&data[SECTOR_BYTES..], &[0; SECTOR_BYTES]);
+        Ok((total - before, total))
+    }
+
+    let (offline, offline_total) = target_bytes(false)?;
+    let (live, live_total) = target_bytes(true)?;
+    eprintln!(
+        "target Store bytes at cutover: offline={offline}, live={live}; total: offline={offline_total}, live={live_total}",
+    );
+    assert!(
+        live < offline / 4,
+        "the final pre-copy pass is a sparse delta"
+    );
+    Ok(())
+}
+
+#[test]
+fn moved_writer_can_activate_once_and_cannot_reactivate_after_revoke() -> Result<()> {
+    use contracts::block::{BlockAdmin, Relocation};
+
+    for revoke_before_activation in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let (source, target) = live_owners(dir.path(), true)?;
+        let access = LIVE_ACCESS;
+        let next = Access {
+            owner_epoch: NEXT_ACCESS.owner_epoch,
+            ..access
+        };
+        source.create_volume(access.volume, access.owner_epoch, LIVE_CAPACITY)?;
+        source.attach(access.volume, access.owner_epoch, access.attachment)?;
+        source.write_and_flush(access, 0, &[9; SECTOR_BYTES])?;
+        let proof = Relocation {
+            source_pool: source.store.id(),
+            bytes: LIVE_CAPACITY,
+            writer_generation: access.attachment.generation,
+        };
+        let copy = source.prepare_cow_relocation(&target, access)?;
+        assert!(
+            target
+                .activate_relocation(next.volume, next.owner_epoch, proof, next.attachment)
+                .is_err()
+        );
+        copy.finish()?;
+        assert!(source.flush(access).is_err());
+        if !revoke_before_activation {
+            let unrelated = Attachment {
+                writer: [15; 16],
+                ..access.attachment
+            };
+            assert!(
+                target
+                    .activate_relocation(next.volume, next.owner_epoch, proof, unrelated)
+                    .is_err()
+            );
+            target.activate_relocation(next.volume, next.owner_epoch, proof, next.attachment)?;
+            target.activate_relocation(next.volume, next.owner_epoch, proof, next.attachment)?;
+            let mut data = [0; SECTOR_BYTES];
+            target.read(next, 0, &mut data)?;
+            assert_eq!(data, [9; SECTOR_BYTES]);
+        }
+        target.revoke(next.volume, next.owner_epoch, next.attachment)?;
+        drop((source, target));
+        let (_, target) = live_owners(dir.path(), false)?;
+        assert!(
+            target
+                .activate_relocation(next.volume, next.owner_epoch, proof, next.attachment)
+                .is_err()
+        );
+        assert!(target.flush(next).is_err());
+        target.grant(next.volume, next.owner_epoch, NEXT_ACCESS.attachment)?;
+        target.flush(NEXT_ACCESS)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "child entry point for SIGKILL during COW relocation"]
+fn live_cow_crash_child() -> Result<()> {
+    let Some(path) = std::env::var_os("GAMJA_BLOCK_COPY_FIXTURE") else {
+        return Ok(());
+    };
+    let stop_after = std::env::var("GAMJA_BLOCK_COPY_CUT")
+        .unwrap()
+        .parse::<u8>()
+        .unwrap();
+    let access = LIVE_ACCESS;
+    let next = NEXT_ACCESS;
+    let unrelated = Access {
+        volume: VolumeId([6; 16]),
+        ..access
+    };
+    let (source, target) = live_owners(Path::new(&path), true)?;
+    for grant in [access, unrelated] {
+        source.create_volume(grant.volume, grant.owner_epoch, LIVE_CAPACITY)?;
+        source.attach(grant.volume, grant.owner_epoch, grant.attachment)?;
+    }
+    let page = SECTOR_BYTES as u64;
+    source.write_and_flush(access, 0, &[1; 2 * SECTOR_BYTES])?;
+    let stale = source.prepare_cow_at(&target, access, || {
+        std::thread::scope(|threads| {
+            threads
+                .spawn(|| source.write_and_flush(access, 0, &[2; SECTOR_BYTES]))
+                .join()
+                .expect("foreground write completes during pre-copy")
+        })
+    })?;
+    assert!(
+        target
+            .attach(access.volume, next.owner_epoch, next.attachment)
+            .is_err()
+    );
+    source.discard(access, page, SECTOR_BYTES)?;
+    let prepared = source.prepare_cow_relocation(&target, access)?;
+    assert!(stale.finish().is_err());
+    source.write_and_flush(access, 0, &[3; SECTOR_BYTES])?;
+    source.write_and_flush(access, 2 * page, &[4; SECTOR_BYTES])?;
+    let prepared = prepared.catch_up()?;
+    source.write_and_flush(access, 0, &[5; SECTOR_BYTES])?;
+    source.discard(access, 2 * page, SECTOR_BYTES)?;
+    source.write_and_flush(access, 3 * page, &[6; SECTOR_BYTES])?;
+    source.flush(access)?;
+    assert!(
+        target
+            .attach(access.volume, next.owner_epoch, next.attachment)
+            .is_err()
+    );
+    let kill = || -> Result<()> {
+        std::process::Command::new("kill")
+            .args(["-KILL", &std::process::id().to_string()])
+            .status()?;
+        panic!("crash fixture survived SIGKILL");
+    };
+    if stop_after == 0 {
+        return kill();
+    }
+    let mut boundaries = 0;
+    prepared.finish_at(|| {
+        boundaries += 1;
+        assert!(source.write(access, 0, &[9; SECTOR_BYTES]).is_err());
+        assert!(
+            target
+                .attach(access.volume, next.owner_epoch, next.attachment)
+                .is_err()
+        );
+        source.write_and_flush(unrelated, 0, &[7; SECTOR_BYTES])?;
+        if boundaries == stop_after {
+            kill()?;
+        }
+        Ok(())
+    })?;
+    panic!("crash fixture missed the cutover boundary");
+}
+
 #[test]
 fn sector_journal_moves_pending_and_checkpointed_data() -> Result<()> {
     let dir = tempfile::tempdir()?;

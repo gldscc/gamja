@@ -15,7 +15,7 @@ required-features = ["journal-pipeline-experiment"]
 model = { path = "../model" }
 blake3 = "1.8.7"
 getrandom = "0.4"
-rustix = { version="1", features=["fs"] }
+rustix = { version="1", features=["fs", "thread", "time"] }
 
 [dev-dependencies]
 tempfile = "3"

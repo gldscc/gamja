@@ -23,6 +23,59 @@ fn required() -> Vec<(OsString, OsString)> {
 }
 
 #[test]
+fn native_block_can_authenticate_csi_without_a_separate_pool() {
+    let mut env = required();
+    env.extend(pairs(&[
+        ("GAMJA_CONFIG__BLOCK__BIND", "10.1.2.3:19080"),
+        ("GAMJA_CONFIG__BLOCK__SHARD", "2"),
+        ("GAMJA_CONFIG__BLOCK__TOKEN_FILE", "block.token"),
+        (
+            "GAMJA_CONFIG__BLOCK__ADMIN_IDENTITY",
+            "0123456789abcdef0123456789abcdef",
+        ),
+        ("GAMJA_CONFIG__BLOCK__SECURITY__MODE", "mtls"),
+        (
+            "GAMJA_CONFIG__BLOCK__SECURITY__CERTIFICATE_FILE",
+            "owner.pem",
+        ),
+        ("GAMJA_CONFIG__BLOCK__SECURITY__KEY_FILE", "owner.key"),
+        (
+            "GAMJA_CONFIG__BLOCK__SECURITY__CLIENT_CA_FILE",
+            "worker-ca.pem",
+        ),
+    ]));
+    let settings = Settings::check_env_with(env.clone()).unwrap();
+    let plan = settings.pool_plan(&settings.limits().unwrap()).unwrap();
+    assert!(plan.block.is_none());
+    let Some(crate::block_rpc::Security::Mtls {
+        certificate_file, ..
+    }) = settings.block.unwrap().security
+    else {
+        panic!("expected mTLS security");
+    };
+    assert_eq!(
+        certificate_file,
+        std::env::current_dir().unwrap().join("owner.pem")
+    );
+    env.push((
+        "GAMJA_CONFIG__BLOCK__WRITER".into(),
+        "1234567890abcdef1234567890abcdef".into(),
+    ));
+    assert!(
+        Settings::check_env_with(env).is_err(),
+        "plain writer and explicit security conflict"
+    );
+
+    let mut legacy = required();
+    legacy.extend(pairs(&[("GAMJA_CONFIG__BLOCK",
+        r#"{"bind":"127.0.0.1:19080","shard":2,"writer":"1234567890abcdef1234567890abcdef","token_file":"block.token","admin_identity":"0123456789abcdef0123456789abcdef"}"#)]));
+    assert!(
+        Settings::check_env_with(legacy).is_err(),
+        "Block administration requires mTLS"
+    );
+}
+
+#[test]
 fn independent_nfs_pool_reuses_the_node_partition_and_rejects_aliases() {
     let mut env = required();
     env.extend(pairs(&[
@@ -220,7 +273,7 @@ fn env_only_typed_overrides_cover_every_current_settings_field() {
             r#"{"bind":"127.0.0.1:0","buckets":{"shared":7},"work_directory":"/tmp/gamja-spool"}"#,
         ),
         ("GAMJA_CONFIG__NFS", r#"{"bind":"127.0.0.1:0","dataset":7}"#),
-        ("GAMJA_CONFIG__BLOCK", r#"{"bind":"127.0.0.1:0","shard":0,"writer":"0123456789abcdef0123456789abcdef","token_file":"/tmp/block-token","journal_directory":"/tmp/block-journal","sector_dsync":true,"pool":{"devices":["/unformatted/block.img"],"memory_bytes":8388608}}"#),
+        ("GAMJA_CONFIG__BLOCK", r#"{"bind":"127.0.0.1:0","shard":0,"writer":"0123456789abcdef0123456789abcdef","token_file":"/tmp/block-token","journal_directory":"/tmp/block-journal","pool":{"devices":["/unformatted/block.img"],"memory_bytes":8388608}}"#),
         ("GAMJA_CONFIG__LIMITS__MEMORY_BYTES", "33554432"),
         ("GAMJA_CONFIG__STORAGE__COORDINATED_IO", "true"),
         ("GAMJA_CONFIG__STORAGE__JOURNALED_FILE_WRITES", "true"),
@@ -576,9 +629,10 @@ fn small_object_threshold_and_worker_budgets_are_validated_env_controls() {
         ("GAMJA_CONFIG__S3__READ_WORKERS", "1"),
     ]));
     let settings = Settings::check_env_with(env.clone()).unwrap();
+    assert!(!settings.staged_s3_credits());
     let s3 = settings.s3.unwrap();
     assert_eq!((s3.storage_workers, s3.read_workers), (3, 1));
-    assert!(!s3.staged_credits);
+    assert_eq!(s3.staged_credits, None);
     let mut staged = env.clone();
     staged.extend(pairs(&[("GAMJA_CONFIG__S3__STAGED_CREDITS", "true")]));
     assert!(Settings::check_env_with(staged.clone()).is_err());
@@ -586,10 +640,26 @@ fn small_object_threshold_and_worker_budgets_are_validated_env_controls() {
     assert!(
         Settings::check_env_with(staged)
             .unwrap()
-            .s3
-            .unwrap()
-            .staged_credits
+            .staged_s3_credits()
     );
+    let mut mixed = env.clone();
+    mixed.extend(pairs(&[("GAMJA_CONFIG__STORAGE__COORDINATED_IO", "true")]));
+    assert!(
+        !Settings::check_env_with(mixed.clone())
+            .unwrap()
+            .staged_s3_credits()
+    );
+    mixed.extend(pairs(&[
+        ("GAMJA_CONFIG__NFS__BIND", "127.0.0.1:0"),
+        ("GAMJA_CONFIG__NFS__DATASET", "1"),
+    ]));
+    assert!(
+        Settings::check_env_with(mixed.clone())
+            .unwrap()
+            .staged_s3_credits()
+    );
+    mixed.extend(pairs(&[("GAMJA_CONFIG__S3__STAGED_CREDITS", "false")]));
+    assert!(!Settings::check_env_with(mixed).unwrap().staged_s3_credits());
     for value in ["0", "5"] {
         let mut invalid = env.clone();
         invalid

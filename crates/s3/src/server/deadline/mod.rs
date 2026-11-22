@@ -1,6 +1,6 @@
 //! Per-request watchdogs include body/backpressure and transport flush, never connection age.
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
-use model::io::trace::{Stage, Trace};
+use model::io::trace::{RESPONSE_ID_HEADER, Stage, Trace};
 use s3s::Body;
 use std::{
     collections::VecDeque,
@@ -244,7 +244,7 @@ pub(super) struct ResponseBody {
 }
 impl ResponseBody {
     pub(super) fn wrap(
-        response: http::Response<Body>,
+        mut response: http::Response<Body>,
         token: Arc<Token>,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
         timing: Option<SlotTiming>,
@@ -252,6 +252,10 @@ impl ResponseBody {
         if let Some(trace) = &token.trace {
             trace.set_status(u32::from(response.status().as_u16()));
             trace.mark(Stage::ReplyReady);
+            response.headers_mut().insert(
+                RESPONSE_ID_HEADER,
+                http::HeaderValue::from_str(&trace.id().to_string()).expect("numeric trace ID"),
+            );
         }
         response.map(|inner| Self::new(inner, token, permit, timing))
     }

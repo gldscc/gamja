@@ -10,7 +10,7 @@ use model::{Error, Result};
 use std::{ffi::OsString, path::Path};
 
 const USAGE: &str = "Usage:
-  gamja native create-image <NEW-image> <capacity-bytes> [--banked-witnesses|--packed-tree-pages]
+  gamja native create-image <NEW-image> <capacity-bytes> [--banked-witnesses]
   gamja native migrate-manifest-image <INACTIVE-v1-image> <NEW-v2-image>
   gamja native provision-file-journal <config.toml> <existing-dataset>
   gamja native approve-file-overwrite <config.toml> <inode> <offset> <64KiB-file>
@@ -323,5 +323,28 @@ mod tests {
         ] {
             assert!(handoff(&value).is_err());
         }
+    }
+
+    #[test]
+    fn create_image_uses_packed_format_without_the_retired_flag() -> Result<()> {
+        use ::volume::{device::Group, page::PageWrite};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pool.img");
+        let mut args = vec![
+            OsString::from("create-image"),
+            path.as_os_str().to_owned(),
+            OsString::from((64u64 << 20).to_string()),
+        ];
+        args.push(OsString::from("--packed-tree-pages"));
+        assert!(matches!(
+            volume::run(&args),
+            Err(Error::InvalidArgument("unknown Pool image format option"))
+        ));
+        assert!(!path.exists());
+        args.pop();
+        volume::run(&args)?;
+        assert!(Group::open(&[path])?.packed_tree_pages());
+        Ok(())
     }
 }

@@ -9,79 +9,11 @@ use contracts::shard::ReadBody;
 use std::{
     io::{self, Cursor, Read as _},
     net::TcpStream,
-    sync::{Arc, OnceLock, mpsc},
+    sync::{Arc, mpsc},
     thread::{self, JoinHandle},
 };
 
 const COMPOUND_STATUS: std::ops::Range<usize> = 24..28;
-
-/// Execute one already buffered READ ahead of a WRITE on a different inode.
-/// Execution stays serial under the first request's slot, and the extra buffer is charged.
-pub(super) fn before_independent_write(
-    stream: &mut TcpStream,
-    first: &[u8],
-    shared: &Shared,
-) -> io::Result<()> {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    if !*ENABLED.get_or_init(|| {
-        std::env::var_os("GAMJA_NFS_INDEPENDENT_READ_FIRST").is_some_and(|v| v == "1")
-    }) {
-        return Ok(());
-    }
-    let Some(node) = &shared.config.node_credits else {
-        return Ok(());
-    };
-    let Some(write) = super::pair::shape::parse(first, &shared.config) else {
-        return Ok(());
-    };
-    let mut frame = [0; 1536];
-    let Some(size) = ready(stream, &mut frame)? else {
-        return Ok(());
-    };
-    if !can_pass(&write, &frame[4..size], &shared.config) {
-        return Ok(());
-    }
-    let Some(credit) =
-        node.try_reserve_bytes(model::io::Class::Nfs, size + shared.config.max_reply_bytes)
-    else {
-        return Ok(());
-    };
-    let Some(request) = shared.enter()? else {
-        return Ok(());
-    };
-    let trace = super::Trace::begin(model::io::Class::Nfs, super::Operation::Read);
-    let _credit = credit.observe(trace.as_ref());
-    if let Some(trace) = &trace {
-        trace.mark(super::Stage::BytesAdmitted);
-    }
-    stream.read_exact(&mut frame[..size])?;
-    let bytes = &frame[4..size];
-    let read = Read::decode(bytes).map_err(io::Error::other)?;
-    if let Some(trace) = &trace {
-        trace.set_xid(u32::from_be_bytes(bytes[..4].try_into().unwrap()));
-        trace.mark(super::Stage::BodyReady);
-        trace.mark(super::Stage::WorkerStart);
-    }
-    super::request_trace::with_trace(trace.clone(), || {
-        serve(read, stream, shared, request, trace.as_ref(), false)
-    })
-}
-
-fn can_pass(write: &super::pair::shape::Write<'_>, bytes: &[u8], config: &super::Config) -> bool {
-    let Ok(read) = Read::decode(bytes) else {
-        return false;
-    };
-    if write.handle[..8] == read.handle[..8] {
-        return false;
-    }
-    if read.call.xid == write.xid {
-        return false;
-    }
-    let principal = read.call.principal(config.root_squash);
-    principal.uid == write.principal.uid
-        && principal.gid == write.principal.gid
-        && principal.groups == write.principal.groups
-}
 
 pub(super) struct Lane {
     input: Option<mpsc::SyncSender<Reply>>,
@@ -131,7 +63,6 @@ pub(super) fn serve(
     shared: &Shared,
     request: Request<'_>,
     trace: Option<&Arc<super::Trace>>,
-    lookahead: bool,
 ) -> io::Result<()> {
     let mut frame = [0; 1536];
     let mut lane = None;
@@ -140,8 +71,7 @@ pub(super) fn serve(
     let mut second_credit = None;
     // At most two final reply buffers replace the former READ data and XDR copies.
     // The wire limit still applies to each reply. Never wait for a second record.
-    if lookahead
-        && let Some(size) = ready(stream, &mut frame)?
+    if let Some(size) = ready(stream, &mut frame)?
         && let Ok(mut spare) = shared.reader.try_lock()
     {
         if spare.is_none() {
@@ -408,68 +338,5 @@ fn prepare(read: Read<'_>, state: &mut State, shared: &Shared, serving: Result<(
     Reply {
         wire: out.bytes,
         data,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::rpc;
-
-    fn read_call(xid: u32, uid: u32, handle: &[u8]) -> Vec<u8> {
-        let mut auth = Encoder::default();
-        auth.u32(1);
-        auth.opaque(b"test");
-        for word in [uid, 1000, 0] {
-            auth.u32(word);
-        }
-        let mut call = Encoder::default();
-        for word in [xid, 0, 2, 100003, 4, 1, 1] {
-            call.u32(word);
-        }
-        call.opaque(&auth.bytes);
-        call.u32(0);
-        call.opaque(&[]);
-        call.opaque(&[]);
-        for word in [0, 2, 22] {
-            call.u32(word);
-        }
-        call.opaque(handle);
-        call.u32(25);
-        call.fixed(&[0; 16]);
-        call.u64(0);
-        call.u32(65536);
-        call.bytes
-    }
-
-    #[test]
-    fn only_a_complete_different_inode_read_by_the_same_principal_can_pass() {
-        let config = super::super::Config::new(std::path::PathBuf::new());
-        let original = [1; 32];
-        let write = super::super::pair::shape::Write {
-            xid: 1,
-            principal: rpc::Principal {
-                uid: 1000,
-                gid: 1000,
-                groups: Vec::new(),
-            },
-            tag: &[],
-            handle: &original,
-            stateid: StateId {
-                sequence: 0,
-                other: [0; 12],
-            },
-            offset: 0,
-            data: &[],
-            attributes: None,
-        };
-        let distinct = [2; 32];
-        assert!(can_pass(&write, &read_call(2, 1000, &distinct), &config));
-        assert!(!can_pass(&write, &read_call(2, 1000, &original), &config));
-        assert!(!can_pass(&write, &read_call(2, 1001, &distinct), &config));
-        assert!(!can_pass(&write, &read_call(1, 1000, &distinct), &config));
-        let mut incomplete = read_call(2, 1000, &distinct);
-        incomplete.pop();
-        assert!(!can_pass(&write, &incomplete, &config));
     }
 }

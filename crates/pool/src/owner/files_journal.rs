@@ -116,6 +116,8 @@ struct Projection {
     reused_groups: u64,
     // A waiting writer needs at least this much of the live prefix released earlier.
     pressure_at: Option<u64>,
+    // Keep pending approvals intact while the checkpoint lacks an allocatable segment.
+    checkpoint_out_of_space: bool,
 }
 
 #[derive(Clone)]
@@ -144,6 +146,17 @@ impl Projection {
         let changed = self.pressure_at != pressure;
         self.pressure_at = pressure;
         changed
+    }
+
+    fn check_checkpoint_space(&self) -> Result<()> {
+        if self.checkpoint_out_of_space {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "Files checkpoint cannot allocate a segment",
+            )
+            .into());
+        }
+        Ok(())
     }
 }
 
@@ -340,6 +353,7 @@ impl JournalAccess for FilesJournal {
                 if edits <= projection.available_edits() {
                     return Ok(Some(true));
                 }
+                projection.check_checkpoint_space()?;
                 let remaining = timeout.saturating_sub(started.elapsed());
                 if remaining.is_zero() {
                     return Ok(Some(false));
@@ -364,6 +378,16 @@ impl JournalAccess for FilesJournal {
                 waited.as_nanos(),
                 u8::from(matches!(result, Ok(Some(true))))
             );
+        }
+        // Projection capacity and journal append slots are independent. The
+        // projection guard is already released before the advisory slot wait.
+        if matches!(result, Ok(Some(true))) {
+            if let Some(available) = self
+                .store
+                .wait_for_local_journal_capacity(timeout.saturating_sub(started.elapsed()))?
+            {
+                return Ok(Some(available));
+            }
         }
         result
     }
@@ -583,6 +607,7 @@ impl FilesJournal {
         let mut projection = self.projection.lock().map_err(|_| projection_error())?;
         let available = projection.available_edits();
         if edits > available {
+            projection.check_checkpoint_space()?;
             projection.request_checkpoint();
             drop(projection);
             trace_approval_refusal("capacity", edits);
@@ -725,19 +750,28 @@ impl FilesJournal {
         self.replay_after_seal(pool, || {})
     }
 
-    pub(super) fn replay_with_objects(&self, pool: &Pool) -> Result<()> {
-        self.replay_prefix(pool, true, || {})
+    pub(super) fn replay_with_objects(
+        &self,
+        pool: &Pool,
+        selection: crate::ObjectCheckpointSelection,
+    ) -> Result<bool> {
+        self.replay_prefix(pool, Some(selection), || {})
     }
 
     fn replay_after_seal(&self, pool: &Pool, sealed: impl FnOnce()) -> Result<()> {
-        self.replay_prefix(pool, false, sealed)
+        self.replay_prefix(pool, None, sealed).map(|_| ())
     }
 
-    fn replay_prefix(&self, pool: &Pool, join_objects: bool, sealed: impl FnOnce()) -> Result<()> {
+    fn replay_prefix(
+        &self,
+        pool: &Pool,
+        join_objects: Option<crate::ObjectCheckpointSelection>,
+        sealed: impl FnOnce(),
+    ) -> Result<bool> {
         if !self.replay_enabled || !self.shard.has_pending()? {
-            return Ok(());
+            return Ok(false);
         }
-        let files = pool.filesystem(self.binding.dataset, false)?;
+        let files = pool.filesystem_for_checkpoint(self.binding.dataset)?;
         // The installed prefix is sealed independently of append admission.
         let _checkpoint = self.checkpoint.try_lock().map_err(mutation_error)?;
         let _scratch = pool.store.reserve_memory(4096)?;
@@ -745,7 +779,7 @@ impl FilesJournal {
         {
             let projection = self.projection.lock().map_err(|_| projection_error())?;
             if projection.approvals[0].is_none() && self.wake.get().is_some() {
-                return Ok(());
+                return Ok(false);
             }
             prefix.extend(
                 projection
@@ -808,11 +842,7 @@ impl FilesJournal {
             let reuse = &reuse[..count];
             let mut encoded = Vec::with_capacity(count);
             let mut operations = Vec::with_capacity(count);
-            let objects = if join_objects && live_prefix {
-                pool.journal.get()
-            } else {
-                None
-            };
+            let objects = pool.journal.get().zip(join_objects).filter(|_| live_prefix);
             let mut cost = self.shard.checkpoint_cost();
             if objects.is_some() {
                 let (operations, bytes) = files
@@ -863,6 +893,7 @@ impl FilesJournal {
             let plans: Vec<_> = encoded.iter().collect();
             let writer = std::cell::Cell::new(None);
             let prepare = |raw: &mut volume::Transaction<'_>| {
+                Pool::check_files_move_with(self.binding.dataset, |key| raw.get_committed(key))?;
                 if started.is_some() {
                     writer.set(Some((raw.generation(), model::io::trace::monotonic_ns())));
                 }
@@ -902,69 +933,84 @@ impl FilesJournal {
             };
             let prepared = started.map(|_| Instant::now());
             let mut joint = false;
-            self.shard.checkpoint_prefix(
-                prefix[0].approved,
-                prefix.last().unwrap().approved,
-                |cut| {
-                    if let Some(objects) = objects {
-                        use crate::objects::journal::JointFiles;
-                        let result = objects.checkpoint_step_with_files(
-                            JointFiles {
-                                cost,
-                                stage: &|raw| {
-                                    let tx =
-                                        files.adopt_journal_checkpoint(raw).map_err(file_error)?;
-                                    let receipts = tx.with_native(prepare)?;
-                                    files
-                                        .stage_journal_edits(&tx, &writes, receipts, reuse)
-                                        .map_err(file_error)?;
-                                    tx.with_native(cut)?;
-                                    tx.into_staged_native()
+            let result = self.store.observe_files_checkpoint_io(|| {
+                self.shard.checkpoint_prefix(
+                    prefix[0].approved,
+                    prefix.last().unwrap().approved,
+                    |cut| {
+                        if let Some((objects, selection)) = objects {
+                            use crate::objects::journal::JointFiles;
+                            let result = objects.checkpoint_step_with_files(
+                                JointFiles {
+                                    cost,
+                                    selection,
+                                    stage: &|raw| {
+                                        let tx =
+                                            files.adopt_journal_checkpoint(raw).map_err(file_error)?;
+                                        let receipts = tx.with_native(prepare)?;
+                                        files
+                                            .stage_journal_edits(&tx, &writes, receipts, reuse)
+                                            .map_err(file_error)?;
+                                        tx.with_native(cut)?;
+                                        tx.into_staged_native()
+                                    },
                                 },
-                            },
-                            None,
-                        );
-                        match result {
-                            Ok((count, true)) => {
-                                joint = true;
-                                if started.is_some() {
-                                    eprintln!(
-                                        "files_joint_checkpoint objects={count} files_records={}",
-                                        prefix.len()
-                                    );
+                                None,
+                            );
+                            match result {
+                                Ok((count, true)) => {
+                                    joint = true;
+                                    if started.is_some() {
+                                        eprintln!(
+                                            "files_joint_checkpoint objects={count} files_records={} selection={selection:?}",
+                                            prefix.len()
+                                        );
+                                    }
+                                    return Ok(());
                                 }
-                                return Ok(());
+                                Ok((0, false)) => {}
+                                Err(Error::ResourceExhausted(_)) if !pool.store.is_fenced() => {}
+                                Err(error @ Error::ResourceExhausted(_)) => {
+                                    return Err(Error::OutcomeUnknown(format!(
+                                        "joint checkpoint fenced the Store: {error}"
+                                    )));
+                                }
+                                Ok(_) => {
+                                    return Err(Error::OutcomeUnknown(
+                                        "joint checkpoint omitted the Files cut".into(),
+                                    ));
+                                }
+                                Err(error) => return Err(error),
                             }
-                            Ok((0, false)) => {}
-                            Err(Error::ResourceExhausted(_)) if !pool.store.is_fenced() => {}
-                            Err(error @ Error::ResourceExhausted(_)) => {
-                                return Err(Error::OutcomeUnknown(format!(
-                                    "joint checkpoint fenced the Store: {error}"
-                                )));
-                            }
-                            Ok(_) => {
-                                return Err(Error::OutcomeUnknown(
-                                    "joint checkpoint omitted the Files cut".into(),
-                                ));
-                            }
-                            Err(error) => return Err(error),
                         }
-                    }
-                    files
-                        .replay_journal_edits(
-                            &writes,
-                            reuse,
-                            |tx| {
-                                tx.with_native(prepare)
-                                    .map_err(filesystem::model::Error::from)
-                            },
-                            |tx| tx.with_native(cut).map_err(filesystem::model::Error::from),
-                        )
-                        .map_err(file_error)
-                },
-            )?;
+                        files
+                            .replay_journal_edits(
+                                &writes,
+                                reuse,
+                                |tx| {
+                                    tx.with_native(prepare)
+                                        .map_err(filesystem::model::Error::from)
+                                },
+                                |tx| tx.with_native(cut).map_err(filesystem::model::Error::from),
+                            )
+                            .map_err(file_error)
+                    },
+                )
+            });
+            if let Err(error) = result {
+                if error.is_segment_reserve_exhausted()
+                    && let Ok(mut projection) = self.projection.lock()
+                    && !projection.checkpoint_out_of_space
+                {
+                    projection.checkpoint_out_of_space = true;
+                    drop(projection);
+                    self.capacity_changed.notify_all();
+                }
+                return Err(error);
+            }
             let through = prefix.last().unwrap().approved.sequence();
             let mut projection = self.projection.lock().map_err(|_| projection_error())?;
+            projection.checkpoint_out_of_space = false;
             let remove = projection
                 .approvals
                 .iter()
@@ -1007,12 +1053,12 @@ impl FilesJournal {
                 );
             }
             if live_prefix {
-                return Ok(());
+                return Ok(joint);
             }
             prefix.clear();
             read_prefix(&mut prefix)?;
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -2077,6 +2123,18 @@ mod tests {
         };
 
         fill_half()?;
+        journal.projection.lock().unwrap().checkpoint_out_of_space = true;
+        assert_eq!(journal.wait_for_capacity(2, timeout)?, Some(true));
+        for error in [
+            journal.wait_for_capacity(3, timeout).unwrap_err(),
+            journal.admit_approval(3).unwrap_err(),
+        ] {
+            assert!(matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull));
+        }
+        pool.checkpoint_files_journal()?;
+        assert!(!journal.projection.lock().unwrap().checkpoint_out_of_space);
+
+        fill_half()?;
         thread::scope(|threads| -> Result<()> {
             let waiter = threads.spawn(|| files.wait_for_journal_capacity(3, timeout));
             signalled.recv_timeout(timeout).unwrap();
@@ -2412,6 +2470,7 @@ mod tests {
         let pre = pool.store.telemetry();
         pool.checkpoint_files_journal()?;
         let post = pool.store.telemetry();
+        // The admitted writer checks movement guards separately from these body reads.
         assert_eq!(post.reads - pre.reads, 5); // Four approved frames and one canonical body.
         assert_eq!(post.read_bytes - pre.read_bytes, 5 * BLOCK_BYTES as u64);
 
@@ -2781,6 +2840,15 @@ mod tests {
             let stats = pool.store.budget_stats();
             stats.used_bytes - stats.cache_bytes
         };
+        let hold_checkpoint_pressure = || {
+            // Keep 1 MiB free so the 2 MiB writer workspace is denied without
+            // relying on the size of a codec's temporary reservation.
+            let remaining = limits
+                .memory_bytes
+                .checked_sub(usage() + (1 << 20))
+                .expect("fixture leaves 1 MiB before memory pressure");
+            pool.store.reserve_memory(remaining)
+        };
         let before_input = usage();
         let active = thread::scope(|threads| -> Result<_> {
             let (ready, parked) = mpsc::channel();
@@ -2803,6 +2871,15 @@ mod tests {
             parked.recv_timeout(Duration::from_secs(5)).unwrap();
             let input_held = usage();
             assert!(input_held > before_input + s3_body.len());
+            {
+                let _pressure = hold_checkpoint_pressure()?;
+                assert!(matches!(
+                    pool.checkpoint_files_journal(),
+                    Err(Error::ResourceExhausted(message)) if message == "raw store memory budget exhausted"
+                ));
+                assert!(pool.has_pending_files_journal()?);
+                assert_eq!(pool.store.generation()?, generation);
+            }
             pool.checkpoint_files_journal()?;
             assert_eq!(pool.store.generation()?, generation + 1);
             assert_eq!(
@@ -2862,11 +2939,7 @@ mod tests {
             assert_eq!(journal.shard.checkpoint_sequence(view)?, cut + 4);
             Ok(())
         };
-        let remaining = limits
-            .memory_bytes
-            .checked_sub(usage() + (7 << 19))
-            .expect("fixture leaves at least 3.5 MiB before memory pressure");
-        let pressure = pool.store.reserve_memory(remaining)?;
+        let pressure = hold_checkpoint_pressure()?;
         assert!(matches!(
             pool.checkpoint_files_journal(),
             Err(Error::ResourceExhausted(message)) if message == "raw store memory budget exhausted"

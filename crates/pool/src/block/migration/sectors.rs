@@ -3,9 +3,9 @@ use super::*;
 use volume::{Export, journal::CheckpointedPages};
 
 #[derive(PartialEq, Eq)]
-struct Sector {
-    index: u64,
-    page: [u8; SECTOR_BYTES],
+pub(super) struct Sector {
+    pub(super) index: u64,
+    pub(super) page: [u8; SECTOR_BYTES],
 }
 
 enum Rows {
@@ -18,9 +18,25 @@ pub(super) struct Sectors<'a> {
     scope: &'a Scope,
     limit: u64,
     rows: Rows,
+    cold: cold::ReadFrames,
 }
 
 impl<'a> Sectors<'a> {
+    pub(super) fn cow(
+        owner: &'a NativeBlockShard,
+        scope: &'a Scope,
+        bytes: u64,
+        view: volume::Snapshot,
+    ) -> Result<Self> {
+        Ok(Self {
+            owner,
+            scope,
+            limit: bytes / SECTOR_BYTES as u64,
+            rows: Rows::Direct(view.export(Some(scope.key()))?),
+            cold: cold::ReadFrames::default(),
+        })
+    }
+
     pub(super) fn open(owner: &'a NativeBlockShard, scope: &'a Scope, bytes: u64) -> Result<Self> {
         let rows = if let Some(journal) = &owner.journal {
             Rows::Journal(journal.index.checkpointed_pages(scope.key())?)
@@ -31,6 +47,7 @@ impl<'a> Sectors<'a> {
                     owner,
                     scope,
                     limit: bytes / SECTOR_BYTES as u64,
+                    cold: cold::ReadFrames::default(),
                     rows: Rows::Journal(
                         journal
                             .index
@@ -40,17 +57,18 @@ impl<'a> Sectors<'a> {
                     ),
                 });
             }
-            Rows::Direct(owner.store.snapshot()?.export(Some(scope.key()))?)
+            return Self::cow(owner, scope, bytes, owner.store.snapshot()?);
         };
         Ok(Self {
             owner,
             scope,
             limit: bytes / SECTOR_BYTES as u64,
             rows,
+            cold: cold::ReadFrames::default(),
         })
     }
 
-    fn next(&mut self) -> Result<Option<Sector>> {
+    pub(super) fn next(&mut self) -> Result<Option<Sector>> {
         let mut key = [0; SECTOR_KEY_BYTES];
         let mut page = [0; SECTOR_BYTES];
         let len = match &mut self.rows {
@@ -61,16 +79,28 @@ impl<'a> Sectors<'a> {
                 else {
                     return Ok(None);
                 };
-                if row.key() == self.scope.sector(u64::MAX - 1)
-                    || row.key() == self.scope.sector(u64::MAX)
-                {
-                    return Ok(None);
-                }
-                if row.key().len() != key.len() || row.value().len() != page.len() {
+                if row.key().len() != key.len() {
                     return Err(invalid_sector());
                 }
                 key.copy_from_slice(row.key());
-                page.copy_from_slice(row.value());
+                let index =
+                    u64::from_be_bytes(key[SCOPE_BYTES..].try_into().expect("sector key size"));
+                if index & cold::FRAME_FLAG != 0 {
+                    // Frames and move witnesses sort after all logical sectors.
+                    return Ok(None);
+                }
+                if row.value().len() == SECTOR_BYTES {
+                    page.copy_from_slice(row.value());
+                } else {
+                    self.cold.sector(
+                        rows.snapshot(),
+                        self.scope,
+                        index,
+                        self.limit,
+                        row.value(),
+                        &mut page,
+                    )?;
+                }
                 key.len()
             }
             Rows::Journal(rows) => {

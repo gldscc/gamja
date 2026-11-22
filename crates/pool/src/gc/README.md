@@ -8,6 +8,14 @@ Only temporary raw images are used by tests; these APIs never discover devices.
 The conservative indexed sweep traces the current COW tree plus every allocated
 Locator payload. It requires no new metadata tree or logical mark table and can
 recover obsolete COW/unindexed extents when a rewrite lacks scratch headroom.
+
+`repack_indexed` first sweeps, then sizes both a full index rewrite and a rewrite
+that relocates the current root extent. If only the latter fits, it rebuilds the
+tree nodes and copies overflow chains that intersect that extent. Unaffected
+overflow pages stay shared with the old root. The replacement root is witnessed
+before another sweep makes any unreferenced extent reusable. This path still
+requires scratch space for the rebuilt tree and selected chains.
+
 Full collection performs this sweep first, then:
 
 1. Streams all source rows to validate native record shapes, count stages,

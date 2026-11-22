@@ -426,10 +426,15 @@ impl Gateway {
         let request_trace = crate::server::request_trace();
         let mut socket_wait = std::time::Duration::ZERO;
         let mut hash_time = std::time::Duration::ZERO;
-        let batch_charge = prepared
+        let digest_activity = prepared
             .as_ref()
             .filter(|(bytes, _)| *bytes >= md5_batch::WINDOW as u64)
+            .map(|_| self.state.md5_queue.begin_body());
+        let batch_charge = digest_activity
+            .as_ref()
+            .filter(|activity| activity.has_peer())
             .and_then(|_| self.state.config.memory_reserve.as_ref()?(md5_batch::WINDOW).ok());
+        let md5_batched = batch_charge.is_some();
         let mut hashes = BodyHashes::new(headers, wire_digest, batch_charge);
         let known_empty = body
             .as_ref()
@@ -466,7 +471,14 @@ impl Gateway {
                     .map_err(internal)
             })
             .transpose()?;
-        let _spill_slot = if file.is_some() {
+        let mut ingress = super::request::body_ingress();
+        let spilling = file.is_some();
+        // A file write can outlive a single tokio::fs poll. Keep its original
+        // admission order and both leases through the final flush.
+        if spilling && let Some(ingress) = &mut ingress {
+            std::future::poll_fn(|cx| ingress.poll_permit(cx)).await?;
+        }
+        let _spill_slot = if spilling {
             super::request::storage_slot().await?
         } else {
             None
@@ -477,7 +489,12 @@ impl Gateway {
                 let receiving = request_trace
                     .as_ref()
                     .map(|trace| trace.span(model::io::trace::Stage::Receive));
-                let next = body.next().await;
+                let next = if !spilling && let Some(ingress) = &mut ingress {
+                    std::future::poll_fn(|cx| ingress.poll(cx, |cx| body.poll_next_unpin(cx)))
+                        .await?
+                } else {
+                    body.next().await
+                };
                 drop(receiving);
                 if let Some(started) = started {
                     socket_wait += started.elapsed();
@@ -537,17 +554,20 @@ impl Gateway {
             file.flush().await.map_err(internal)?;
         }
         let md5_parallel_bytes = hashes.finish(&mut spool);
+        drop(digest_activity);
         if let Some((_, input)) = prepared {
             let ((put, service), wait, parallel) = input.finish().await?;
             if trace {
                 eprintln!(
-                    "s3_wire prepared bytes={} socket_us={} prepare_us={} hash_us={} prepare_queue_us={} parallel_prepare={} md5_parallel_bytes={}",
+                    "s3_wire prepared request={} bytes={} socket_us={} prepare_us={} hash_us={} prepare_queue_us={} parallel_prepare={} md5_batched={} md5_parallel_bytes={}",
+                    request_trace.as_ref().map_or(0, |trace| trace.id()),
                     spool.bytes,
                     socket_wait.as_micros(),
                     service.as_micros(),
                     hash_time.as_micros(),
                     wait.as_micros(),
                     u8::from(parallel),
+                    u8::from(md5_batched),
                     md5_parallel_bytes
                 );
             }

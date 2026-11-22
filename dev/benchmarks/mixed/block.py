@@ -24,21 +24,26 @@ def error(frame):
 
 
 class Block:
-    def __init__(self, port, token, volume, shard, epoch, writer):
+    def __init__(self, port, token, volume, shard, epoch, writer, trace=False):
         if len(volume) != 16 or len(writer) != 16 or not 1 <= port <= 65535:
             raise ValueError("invalid block benchmark endpoint")
         self.http = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         self.access = struct.pack("<16sIQQ16s", volume, shard, epoch, 1, writer)
         self.headers = {"Authorization": "Bearer " + token, "Content-Type": "application/x-gamja-rpc"}
+        self.trace = trace
+        self.trace_id = None
 
     def close(self):
         self.http.close()
 
     def call(self, command, suffix=b"", read=0):
+        self.trace_id = None
         path = "/v1/block/read" if read else "/v1/block"
         self.http.request("POST", path, REQUEST + bytes([command]) + self.access + suffix, self.headers)
         reply = self.http.getresponse()
         try:
+            if self.trace and (value := reply.getheader("x-gamja-io-trace", "")).isdigit():
+                self.trace_id = int(value)
             data = reply.read(read + 4097)
         finally:
             reply.close()

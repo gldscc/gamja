@@ -46,6 +46,35 @@ The base name and `_FILE` are mutually exclusive even if one is empty. Files mus
 
 ## Optional controls and caps
 
+An embedded Block owner can expose the main Pool to CSI over mTLS. Set the
+controller certificate fingerprint in `block.admin_identity`, then configure
+the server certificate and worker CA under `[block.security]`.
+
+```toml
+[block]
+bind = "10.0.10.12:19080"
+shard = 2
+token_file = "/run/gamja/block-token"
+admin_identity = "0123456789abcdef0123456789abcdef"
+
+[block.security]
+mode = "mtls"
+certificate_file = "/run/gamja/block-owner.crt"
+key_file = "/run/gamja/block-owner.key"
+client_ca_file = "/run/gamja/block-client-ca.crt"
+```
+
+Without `[block.pool]`, Block uses the same Store instance as Files and S3.
+The endpoint uses the existing node credits and Store reservations when
+coordinated I/O is enabled. Existing loopback endpoints use `block.writer`
+instead of `block.security`.
+
+On a stationary CSI lane, `block.journal_directory` may name an absolute
+sector journal directory. Sector writes are acknowledged by the journal and
+materialized in the same Store by checkpointing. CSI can provision, fence
+and delete these volumes. Online lane relocation requires COW on the moving
+source and destination.
+
 An embedded Block owner can use an existing Pool independent of the file and
 object Pool. Enable `storage.coordinated_io` and set:
 
@@ -93,11 +122,18 @@ configuration used for create and attach. The physical file is capped at
 256 MiB. At the end of the file, the writer checkpoints approved records,
 moves live extent references into COW in bounded batches and persists a reuse
 marker before overwriting any slot. This synchronous rollover can increase
-write latency. A new file uses `GJPIPE02` when the Store checkpoint budget
-can fit two keys and their cursor in one transaction. Each slot can hold
-two prepared 4 KiB writes under one approval. Smaller budgets create a
-`GJPIPE01` file. Existing files retain their layout and approval sequence
-when reopened. For rollback, use a binary that supports the file's format.
+write latency. A grouped slot holds up to two 4 KiB writes under one approval.
+With a grouped checkpoint budget and 4 KiB filesystem blocks, new journals
+use `GJPIPE03`. Its two checksummed 512-byte approval copies straddle a
+4 KiB boundary and are written together after the body is durable. When Linux
+reports compatible direct-I/O alignment, approvals on reused slots bypass
+page cache writeback. The first traversal uses buffered I/O to allocate new
+proof blocks. Backends without compatible direct I/O also use buffered writes.
+Buffered writes can write full filesystem blocks. This format can reopen on
+a filesystem with 4 KiB blocks.
+Other filesystem block sizes create `GJPIPE02`. Budgets too small for grouped
+checkpoints create `GJPIPE01`. Existing journals reopen in their original
+format. For binary rollback, use a binary that supports the journal's format.
 
 `block.share_ready_execution` defaults to false and requires
 `block.pipeline_journal` and `storage.coordinated_io`. Set
@@ -108,16 +144,6 @@ The execution slot stays held across an early first ACK until the follower
 finishes. Block intake stays bounded by the existing class launch capacity
 and the configured worker count.
 
-After provisioning a fresh `GJPIPE02` journal, operators can run
-`gamja native block preallocate-journal <block-owner.toml>` while the owner
-is stopped. The command opens the Pool exclusively and requires an existing
-journal bound to the configured shard. A Pool that requires open-time repair
-or a journal with approved records is rejected. The command materializes the
-first body and two approval
-pages of each slot. The optional second body remains sparse. Budget about
-192 MiB on the filesystem for the default journal. The command prints the
-number of bytes initialized and completes before starting the serving process.
-
 For the Files journal binding, run
 `gamja native provision-file-journal <config.toml> <existing-dataset>` with
 the owner stopped. This requires a regular control image and writes the
@@ -127,6 +153,14 @@ validates the Files role while ordinary Files writes keep using COW.
 Back up the sidecar with the Pool images at the same stopped cut.
 The native image-only migration and control-member replacement commands
 cannot relocate this binding.
+
+New segmented S3 and Files journals on filesystems with 4 KiB blocks use
+`GJPACK02`. A mutation up to 396 bytes uses two 512-byte proof copies in
+separate filesystem blocks. Larger mutations use the original two full proof
+pages so inline reuse descriptors and batched records keep their full budget.
+Both sizes share one sequence and checkpoint cursor. The compact ring adds
+65 sparse pages to the publication file. Existing `GJPACK01` files reopen
+with the original full-proof layout.
 
 With the owner stopped, the offline replay pilot can approve one existing
 block with `gamja native approve-file-overwrite <config.toml> <inode> <offset> <64KiB-file>`.
@@ -145,26 +179,6 @@ attachment in one durable journal record. The leader can wait up to a
 request and memory limits are unchanged. If a pair would roll over the
 payload segment, both writes use the ordinary sector path.
 
-`block.sector_dsync` defaults to false. Set
-`GAMJA_CONFIG__BLOCK__SECTOR_DSYNC=true` with `block.journal_directory` to
-use synchronous range writes for single-sector data. This uses the same
-approval format and recovery path. Enable it for a measured workload.
-
-`block.projected_checkpoint` defaults to false and requires
-`block.journal_directory`. Set `GAMJA_CONFIG__BLOCK__PROJECTED_CHECKPOINT=true`
-to checkpoint the complete approved window from the existing latest-key
-projection. The owner starts a checkpoint at its existing batch size of
-up to 32 approvals. If a reopened window or the projected edits exceed the
-batch or Store write budget, the next prefix is checkpointed in journal order.
-The disk format and capacity stay the same.
-
-`storage.background_commit_foreground_grants` controls the Store writer queue
-when coordinated I/O is enabled. Zero selects the original round-robin
-policy. A positive value gives the other classes that many writer grants
-between background grants when both are waiting. Writer capacity stays
-available to a background ticket when no other class is queued. Set this
-field through `GAMJA_CONFIG__STORAGE__BACKGROUND_COMMIT_FOREGROUND_GRANTS`.
-
 `block.background_checkpoint` defaults to false and requires
 `block.journal_directory`. Set `GAMJA_CONFIG__BLOCK__BACKGROUND_CHECKPOINT=true`
 to use a spare existing Block RPC worker for checkpoints. A full approval
@@ -182,13 +196,6 @@ admission if the writer or memory budget is busy. The
 found a p99 improvement at lower offered rates and a regression at the
 higher matched rates.
 
-`block.checkpoint_with_s3` defaults to false and requires the linear journal
-in `block.journal_directory`. Set `GAMJA_CONFIG__BLOCK__CHECKPOINT_WITH_S3=true`
-to let an active native S3 journal checkpoint incorporate one prepared
-Block prefix. It joins only when the S3 transaction has enough remaining
-write budget. Block keeps standalone progress near the end of its
-existing approval window.
-
 `health` defaults to absent; deployment templates configure `health.bind=0.0.0.0:9090`. The main owner implements `/livez` and `/readyz`.
 
 `console` defaults to enabled, `interval_seconds=5`, `history_samples=120`. Interval bounds are 1–60 seconds, history 1–120 samples; `enabled=false` disables sampling/UI attachment without introducing a zero-duration loop.
@@ -197,12 +204,13 @@ Auth session/credential/flow counts are configurable through `auth.max_sessions`
 
 `storage.small_object_threshold_bytes` defaults to 1 MiB and accepts 0 to disable atomic encoding. Up to two concurrent unconditional user PUTs for distinct keys can share a durable publication. It applies to daemon/offline native PUT without changing format or durability. `s3.storage_workers` and `s3.read_workers` default to2 and must each fit1..max_blocking_workers. Semaphore creation and quiescence use those exact counts. These are measured resource policies, not RFC-mandated numbers. See [numeric policy](../../../../../../dev/benchmarks/numeric-policy.md) for protocol/format distinctions and environment examples.
 
-`s3.staged_credits` defaults to false and requires `storage.coordinated_io`.
-Set `GAMJA_CONFIG__S3__STAGED_CREDITS=true` to reserve node bytes during
-non-empty, fixed-length single PUTs within the buffered size limit, then
-acquire a node request slot for storage work. The ingress semaphore uses
-the existing S3 class's simultaneous-start limit. This setting applies
-to the S3 listener.
+`s3.staged_credits` defaults to enabled when coordinated I/O runs S3 with
+Block or NFS. Non-empty, fixed-length single PUTs within the buffered size
+limit reserve node bytes during ingress and acquire a request slot for storage
+work. Active body processing uses the existing S3 class's simultaneous-start
+limit. A body waiting for its next frame yields that turn and retains its
+byte reservation. Set `GAMJA_CONFIG__S3__STAGED_CREDITS=false` to opt out, or explicitly
+enable it on a coordinated S3-only owner.
 
 `s3.remote_whole_reads` defaults to false. Set
 `GAMJA_CONFIG__S3__REMOTE_WHOLE_READS=true` to use a single owner RPC for
@@ -232,12 +240,6 @@ payload bytes or larger descriptors use the existing publication path.
 `commit-metrics` reports `s3_inline_reuse_objects` and
 `s3_inline_reuse_proofs`. Drain pending publications before opening a Pool
 with a binary that predates the inline descriptor format.
-
-With inline reuse enabled, `storage.inline_s3_late_join` checks the head of the
-same shard's existing queue just before submitting a single approval. A
-waiting unconditional PUT for a different key and the same body can join
-after its chunks are verified. The publisher proceeds without waiting for
-another request. Set `GAMJA_CONFIG__STORAGE__INLINE_S3_LATE_JOIN=true` to enable it.
 
 `storage.journaled_file_writes` defaults to false. Set
 `GAMJA_CONFIG__STORAGE__JOURNALED_FILE_WRITES=true` to enable the online Files pilot.
@@ -270,11 +272,17 @@ than one follower, so those counters have different denominators.
 It returns `FILE_SYNC` after journal approval and read visibility. The existing journal worker
 publishes the COW checkpoint independently of the response. Up to four blocks across pending approvals
 can share a checkpoint. The worker starts when the prefix fills, the next group cannot fit,
-or the window of up to 20 ms expires. The pilot returns
+or the window of up to 20 ms expires. When an S3 batch has already reached
+its own checkpoint deadline, it can share the Files root if its entire
+ready batch fits the existing write budget. A budget refusal keeps the
+overdue S3 batch eligible for the next checkpoint. The pilot returns
 `NFS4ERR_DELAY` under contention. When the next RPC record marker indicates a WRITE-sized payload, NFS can use
 the already reserved first-frame buffer and request credit to wait for projection capacity
 before it takes the protocol state or replay locks. The wait uses at most 20 ms of the
-configured NFS connection timeout. Groups that decline journal admission before publication
+configured NFS connection timeout. A Store with local journal admission uses the
+remaining time to wait for a free append slot. A configured node queue applies
+its own admission policy. The capacity checks are advisory and the write still
+acquires its permits through ordinary admission. Groups that decline journal admission before publication
 can use the existing COW path when admitted. Keep the `.files-journal` sidecar with the control image for recovery.
 
 

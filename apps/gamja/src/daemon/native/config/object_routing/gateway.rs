@@ -123,11 +123,12 @@ impl Override {
             activation_digest: self.activation.digest,
         };
         let bytes = serde_json::to_vec(&record).map_err(|e| Error::Backend(Box::new(e)))?;
-        records.apply(&[StateMutation {
-            key,
-            condition,
-            value: Some(bytes),
-        }])?;
+        let publication = placement::PublishedOwner::new(
+            self.activation.pool,
+            self.activation.source_epoch,
+            self.activation.pool,
+        )?;
+        placement::publish_owner(records, key, condition, bytes, publication)?;
         Ok(true)
     }
 
@@ -224,6 +225,7 @@ fn merge_transfers(settings: Option<&mut Settings>, records: &dyn StateStore) ->
                 .load(&key)?
                 .ok_or_else(|| corrupt("object gateway route is missing"))?;
             let record = Record::decode(&key, &bytes)?;
+            record.verify_publication(records, &key, &bytes)?;
             install(&mut effective, &record.scope, &record.target)?;
         }
         let Some(cursor) = page.next_cursor else {
@@ -283,6 +285,18 @@ impl Endpoint {
 }
 
 impl Record {
+    fn verify_publication(&self, records: &dyn StateStore, key: &str, bytes: &[u8]) -> Result<()> {
+        if let Some(witness) =
+            placement::read_publication(&|key| records.load(key), key, Some(bytes))?
+            && (witness.source != self.pool
+                || witness.destination != self.pool
+                || witness.epoch != self.target.epoch)
+        {
+            return Err(corrupt("object route differs from the owner publication"));
+        }
+        Ok(())
+    }
+
     fn decode(key: &str, bytes: &[u8]) -> Result<Self> {
         let invalid = || corrupt("invalid durable object gateway route");
         if bytes.len() > MAX_ATOMIC_STATE_BYTES {

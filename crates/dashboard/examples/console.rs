@@ -1,27 +1,19 @@
-//! Isolated embedded console. Creates a NEW image only, or a temporary image.
+//! Isolated embedded console backed by a temporary image.
 use dashboard::{
     Dashboard, Settings,
     model::Service,
     provider::{NativeProvider, Provider},
 };
 use model::{Error, Result};
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{net::SocketAddr, sync::Arc};
 use volume::Limits;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let mut image: Option<PathBuf> = None;
     let mut bind: SocketAddr = "127.0.0.1:9797".parse().unwrap();
     while let Some(arg) = args.next() {
         match arg.to_str() {
-            Some("--image") => {
-                image = Some(
-                    args.next()
-                        .ok_or(Error::InvalidArgument("--image requires a NEW file path"))?
-                        .into(),
-                )
-            }
             Some("--bind") => {
                 bind = args
                     .next()
@@ -32,7 +24,7 @@ async fn main() -> Result<()> {
             }
             _ => {
                 return Err(Error::InvalidArgument(
-                    "usage: console [--image <NEW file>] [--bind 127.0.0.1:9797]",
+                    "usage: console [--bind 127.0.0.1:9797]",
                 ));
             }
         }
@@ -45,12 +37,8 @@ async fn main() -> Result<()> {
     let password = std::env::var("GAMJA_CONSOLE_PASSWORD").map_err(|_| {
         Error::InvalidArgument("set GAMJA_CONSOLE_PASSWORD for this isolated example")
     })?;
-    let temporary = if image.is_none() {
-        Some(tempfile::tempdir()?)
-    } else {
-        None
-    };
-    let path = image.unwrap_or_else(|| temporary.as_ref().unwrap().path().join("console.image"));
+    let temporary = tempfile::tempdir()?;
+    let path = temporary.path().join("console.image");
     let pool = Arc::new(pool::Pool::create_image(
         &path,
         256 * 1024 * 1024,
@@ -80,7 +68,5 @@ async fn main() -> Result<()> {
     eprintln!("Local: http://{}/console/", listener.local_addr());
     tokio::signal::ctrl_c().await?;
     listener.shutdown().await?;
-    drop(pool);
-    drop(temporary);
     Ok(())
 }

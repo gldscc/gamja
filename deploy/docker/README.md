@@ -28,11 +28,12 @@ loads `GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE`; no password is embedded in YAML,
 both the base password environment variable and its `_FILE` counterpart.
 
 The initializer calls `native create-image` once and refuses an existing file.
-It has no network and never runs automatically on server startup. An absent,
-unknown, truncated or old-format image causes serve to fail instead of formatting
-it. The default one-GiB image is configured by `GAMJA_IMAGE_CAPACITY_BYTES`; changing
-that variable does not resize an existing image. Use an explicit drained grow
-operation for that. `docker compose down` preserves named volumes.
+It has no network and never runs automatically on server startup. Serve opens
+existing Pools in their supported stored format. It rejects missing, truncated,
+or unsupported images without formatting them. `GAMJA_IMAGE_CAPACITY_BYTES`
+sets the initial image capacity, which defaults to one GiB. To resize an existing
+image, drain the owner and grow the Pool explicitly. `docker compose down`
+preserves named volumes.
 
 The image runs as UID 10001 with dropped capabilities and a read-only root
 filesystem. Data and spool are disk-backed named volumes. Runtime/control paths
@@ -57,7 +58,9 @@ Provision `secrets/block-token` with the same permissions as the bootstrap
 password file. `GAMJA_BLOCK_TOKEN_FILE` can select a different host file.
 Initialize the primary image with the base procedure on a fresh deployment.
 With the daemon drained and stopped, initialize the Block image and attach a
-volume. Use a new 32-digit hex volume ID and the writer configured in `.env`.
+volume. In the shell that runs the commands below, set `VOLUME_ID` to a new
+32-digit hex volume ID and `WRITER_ID` to the value of `GAMJA_BLOCK_WRITER` in
+`.env`.
 
 ```sh
 compose_block() { docker compose --env-file .env -f compose.yaml -f compose.block.yaml "$@"; }

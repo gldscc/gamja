@@ -1,7 +1,7 @@
 //! Native S3 publication and bounded recovery projection.
 mod checkpoint;
-pub use checkpoint::CheckpointReadiness;
 pub(crate) use checkpoint::JointFiles;
+pub use checkpoint::{CheckpointReadiness, ObjectCheckpointSelection};
 mod entry;
 mod publish;
 mod ready;
@@ -122,7 +122,6 @@ pub(crate) struct Journal {
     wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
     trace: bool,
     inline_reuse: AtomicBool,
-    inline_late_join: AtomicBool,
     inline_reuse_objects: AtomicU64,
     inline_reuse_proofs: AtomicU64,
     _memory: MemoryLease,
@@ -251,7 +250,6 @@ impl Journal {
             wake: OnceLock::new(),
             trace: std::env::var_os("GAMJA_S3_PUT_TRACE").is_some(),
             inline_reuse: AtomicBool::new(false),
-            inline_late_join: AtomicBool::new(false),
             inline_reuse_objects: AtomicU64::new(0),
             inline_reuse_proofs: AtomicU64::new(0),
             _memory: memory,
@@ -262,13 +260,12 @@ impl Journal {
         self.logs[0].shard.is_segmented()
     }
 
-    pub(crate) fn enable_inline_reuse(&self, late_join: bool) -> Result<()> {
+    pub(crate) fn enable_inline_reuse(&self) -> Result<()> {
         if !self.is_direct() {
             return Err(Error::InvalidArgument(
                 "inline S3 reuse requires a direct journal",
             ));
         }
-        self.inline_late_join.store(late_join, Ordering::Relaxed);
         self.inline_reuse.store(true, Ordering::Relaxed);
         Ok(())
     }

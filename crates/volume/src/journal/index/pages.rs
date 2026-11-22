@@ -67,6 +67,41 @@ impl Index {
     ) -> Result<()> {
         read_page(row, out, |extent, out| self.read(extent, out))
     }
+
+    /// Delete materialized keys in bounded batches without checkpointing pending edits
+    /// to unrelated keys. The caller has already closed admission to these keys.
+    pub fn prune_checkpointed_pages<const N: usize>(&self, keys: &[[u8; N]]) -> Result<()> {
+        let _writer = self.shard.lock_writer()?;
+        let live = self
+            .live
+            .as_ref()
+            .ok_or(Error::InvalidArgument("page pruning requires a live index"))?;
+        {
+            let live = live
+                .read()
+                .map_err(|_| corrupt("live index lock poisoned"))?;
+            for key in keys {
+                self.validate_write_key(key)?;
+                if live.get(key).is_some() {
+                    return Err(Error::Conflict(
+                        "page pruning overlaps a pending approval".into(),
+                    ));
+                }
+            }
+        }
+        self.shard
+            .store
+            .transaction_wait(Duration::from_secs(2), |tx| {
+                for key in keys {
+                    let _memory = self
+                        .shard
+                        .store
+                        .reserve_memory(self.prefix.len() + key.len())?;
+                    tx.delete(&self.base_key(key))?;
+                }
+                Ok(())
+            })
+    }
 }
 
 pub(super) fn read_page(
@@ -79,5 +114,35 @@ pub(super) fn read_page(
         Ok(())
     } else {
         read(Extent::decode(row.value())?, out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pruning_a_base_key_preserves_unrelated_pending_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let group = crate::device::Group::create_image(dir.path().join("pool"), 64 << 20)?;
+        let store = std::sync::Arc::new(crate::Store::new(group, Default::default())?);
+        let index = Index::with_live_projection(Shard::create_segmented(
+            &dir.path().join("pages"),
+            store,
+            4,
+        )?)?;
+
+        index.put(b"retired", &[9; PAGE_BYTES])?;
+        assert!(index.prune_checkpointed_pages(&[*b"retired"]).is_err());
+        assert_eq!(index.checkpoint(1)?, 1);
+        index.put(b"serving", &[11; PAGE_BYTES])?;
+        index.prune_checkpointed_pages(&[*b"retired"])?;
+
+        let mut output = [0; PAGE_BYTES];
+        assert!(!index.read_page_value(b"retired", &mut output)?);
+        assert!(index.read_page_value(b"serving", &mut output)?);
+        assert_eq!(output, [11; PAGE_BYTES]);
+        assert_eq!(index.pending_approvals()?, 1);
+        Ok(())
     }
 }

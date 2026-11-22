@@ -89,14 +89,30 @@ class Persistent:
         if self.connection is not None:
             self.connection.close()
             self.connection = None
-    def call(self, method, path, body, headers, bound):
+    def call(self, method, path, body, headers, bound, *, timing=None, body_pause_ms=0):
         connection = self.connection
         connection.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
         for name, value in headers.items():
             connection.putheader(name, value)
         connection.putheader('Content-Length', str(len(body)))
-        connection.endheaders(body)
+        if body_pause_ms:
+            split = min(64 * 1024, len(body) // 2)
+            data = memoryview(body)
+            connection.endheaders(data[:split])
+            paused = time.monotonic_ns()
+            time.sleep(body_pause_ms / 1000)
+            resumed = time.monotonic_ns()
+            if timing is not None:
+                timing["body_pause_start_ns"] = paused
+                timing["body_pause_end_ns"] = resumed
+            connection.send(data[split:])
+        else:
+            connection.endheaders(body)
+        if timing is not None:
+            timing["body_sent_monotonic_ns"] = time.monotonic_ns()
         response = connection.getresponse()
+        if timing is not None:
+            timing["response_headers_monotonic_ns"] = time.monotonic_ns()
         data = response.read(bound + 1)
         if len(data) > bound:
             raise Failure('response exceeds requested bound')

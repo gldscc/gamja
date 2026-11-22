@@ -15,11 +15,11 @@ python3 dev/benchmarks/transfers/run.py \
   --jwt-file /var/tmp/private/web-identity.jwt \
   --bucket objects --repository test/transfers --namespace transfers \
   --new-output /var/tmp/gamja-transfer-profile-NEW \
-  --bytes 67108864 --concurrency 2 --seed 17 --phase all
+  --bytes 67108864 --concurrency 2 --seed 17
 ```
 
 `--phase basic` runs only concurrent S3 PUT/full GET and registry POST/final PUT/full
-GET. `all` also checks 4 KiB and one-byte ranges, empty objects, slow download
+GET. The default run also checks 4 KiB and one-byte ranges, empty objects, slow download
 cancellation, and interrupted uploads. Registry authentication is Basic role alias
 plus an external OIDC JWT. S3 credentials use the existing e2e JSON fields
 `access_key`, `secret_key`, and `session_token`. Credentials must remain valid for

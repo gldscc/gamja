@@ -3,17 +3,53 @@ use super::*;
 
 const MAGIC: &[u8; 8] = b"GJPIPE01";
 const GROUP_MAGIC: &[u8; 8] = b"GJPIPE02";
+const COMPACT_MAGIC: &[u8; 8] = b"GJPIPE03";
+
+struct PipelineFiles {
+    file: IoFile,
+    proof: ProofIo,
+}
+
+#[derive(Clone)]
+struct PipelineRead {
+    files: Arc<PipelineFiles>,
+    identity: Identity,
+    owner: u64,
+    grouped: bool,
+}
 
 pub struct PipelineShard {
     store: Arc<Store>,
-    file: IoFile,
-    identity: Identity,
-    owner: u64,
+    read: PipelineRead,
     committed: u64,
     checkpoints: Arc<PipelineCheckpoints>,
     reuse_cut: u64,
-    grouped: bool,
     pending: Option<Staged>,
+}
+
+#[cfg(feature = "journal-pipeline-experiment")]
+pub(super) struct PipelineReuseReader {
+    read: PipelineRead,
+    checkpoints: Arc<PipelineCheckpoints>,
+    floor: u64,
+    end: u64,
+}
+
+#[cfg(feature = "journal-pipeline-experiment")]
+impl PipelineReuseReader {
+    pub(super) fn retained_record(&self, sequence: u64) -> Result<Record> {
+        self.checkpoints.healthy()?;
+        self.read
+            .retained_record(&self.checkpoints.store, self.floor, self.end, sequence)
+    }
+
+    pub(super) fn read_payload(&self, extent: Extent, output: &mut Page) -> Result<()> {
+        self.checkpoints.healthy()?;
+        let _view = self.checkpoints.store.admit(Kind::View)?;
+        self.read
+            .check_payload_sequence(extent, self.floor, self.end)?;
+        self.read.read_payload(extent, output)
+    }
 }
 
 pub(super) struct PipelineCheckpoints {
@@ -173,10 +209,12 @@ impl PipelineCheckpoints {
             probe.commit_ns = probe.writer_ns;
         }
         let mut validated = false;
-        let commit = tx.commit_sorted_with_check(&edits[..count], |read| {
-            self.validate(start, read)?;
-            validated = true;
-            Ok(())
+        let commit = JournalPhase::BlockCheckpoint.observe_store(|| {
+            tx.commit_sorted_with_check(&edits[..count], |read| {
+                self.validate(start, read)?;
+                validated = true;
+                Ok(())
+            })
         });
         let result = match commit {
             Err(error) if !validated => Err(error),
@@ -276,6 +314,121 @@ impl ReuseCheck {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PayloadLayout {
+    incarnation: [u8; 16],
+    record_bytes: u64,
+    proof_offset: u64,
+}
+
+impl PayloadLayout {
+    pub(super) fn sequence(&self, extent: Extent) -> Result<u64> {
+        if extent.incarnation != self.incarnation
+            || extent.bytes != HEADER
+            || extent.offset < HEADER
+            || (extent.offset - HEADER) % self.record_bytes >= self.proof_offset
+            || !extent.offset.is_multiple_of(HEADER)
+        {
+            return Err(Error::InvalidArgument(
+                "pipeline extent identity or alignment differs",
+            ));
+        }
+        Ok(1 + (extent.offset - HEADER) / self.record_bytes)
+    }
+}
+
+impl PipelineRead {
+    fn cursor(&self, sequence: u64) -> Result<Cursor> {
+        let tail = sequence
+            .checked_mul(PipelineShard::record_bytes(self.grouped))
+            .and_then(|bytes| bytes.checked_add(HEADER))
+            .filter(|&bytes| bytes <= i64::MAX as u64)
+            .ok_or_else(|| Error::ResourceExhausted("pipeline sequence exhausted".into()))?;
+        Ok(Cursor {
+            sequence,
+            tails: [tail, HEADER],
+        })
+    }
+
+    fn physical_offset(&self, logical: u64) -> u64 {
+        HEADER + (logical - HEADER) % (self.identity.capacity - HEADER)
+    }
+
+    fn read_record_after(&self, sequence: u64, minimum: u64) -> Result<Option<Record>> {
+        let cut = self.cursor(sequence)?;
+        let offset = cut.tails[0] - PipelineShard::record_bytes(self.grouped);
+        let proof = self.physical_offset(offset) + self.proof_offset();
+        let logical = PipelineShard::logical_identity(self.identity);
+        let Some(mut record) =
+            self.files
+                .proof
+                .read(&self.files.file, proof, logical, self.owner, minimum)?
+        else {
+            return Ok(None);
+        };
+        if record.sequence() != sequence
+            || record.offset != offset
+            || (record.bytes != HEADER && record.bytes != self.proof_offset())
+            || record.framed
+        {
+            return Err(corrupt("pipeline approval range or sequence differs"));
+        }
+        record.cut = cut;
+        Ok(Some(record))
+    }
+
+    fn payload_layout(&self) -> PayloadLayout {
+        PayloadLayout {
+            incarnation: self.identity.incarnation,
+            record_bytes: PipelineShard::record_bytes(self.grouped),
+            proof_offset: self.proof_offset(),
+        }
+    }
+
+    fn proof_offset(&self) -> u64 {
+        PipelineShard::max_payload_pages(self.grouped) as u64 * HEADER
+    }
+
+    fn check_payload_sequence(&self, extent: Extent, floor: u64, end: u64) -> Result<u64> {
+        let sequence = self.payload_layout().sequence(extent)?;
+        if !(floor < sequence && sequence <= end) {
+            return Err(Error::InvalidArgument(
+                "pipeline extent is outside the live ring",
+            ));
+        }
+        Ok(sequence)
+    }
+
+    fn read_payload(&self, extent: Extent, output: &mut Page) -> Result<()> {
+        self.files
+            .file
+            .read_exact_at(output, self.physical_offset(extent.offset))?;
+        if *blake3::hash(output).as_bytes() != extent.hash {
+            return Err(corrupt("pipeline payload digest differs"));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "journal-pipeline-experiment")]
+    fn retained_record(
+        &self,
+        store: &Store,
+        floor: u64,
+        end: u64,
+        sequence: u64,
+    ) -> Result<Record> {
+        if !(floor < sequence && sequence <= end) {
+            return Err(Error::InvalidArgument(
+                "pipeline proof is outside the retained checkpoint prefix",
+            ));
+        }
+        let _view = store.admit(Kind::View)?;
+        let _memory = store.reserve_memory(BUFFER_CHARGE)?;
+        self.read_record_after(sequence, floor)?
+            .ok_or_else(|| corrupt("retained pipeline approval is missing"))
+    }
+}
+
 impl PipelineShard {
     #[cfg(feature = "journal-pipeline-experiment")]
     pub(super) const CHECKPOINT_COST: crate::budget::WriteCost = crate::budget::WriteCost {
@@ -284,7 +437,7 @@ impl PipelineShard {
     };
 
     pub fn create(directory: &Path, store: Arc<Store>, shard: u16, records: u64) -> Result<Self> {
-        Self::create_layout(directory, store, shard, records, false)
+        Self::create_layout(directory, store, shard, records, MAGIC)
     }
 
     #[cfg(feature = "journal-pipeline-experiment")]
@@ -294,7 +447,7 @@ impl PipelineShard {
         shard: u16,
         records: u64,
     ) -> Result<Self> {
-        Self::create_layout(directory, store, shard, records, true)
+        Self::create_layout(directory, store, shard, records, GROUP_MAGIC)
     }
 
     /// Use the largest whole-slot file within the byte limit, including its header.
@@ -307,7 +460,13 @@ impl PipelineShard {
         grouped: bool,
     ) -> Result<Self> {
         let records = max_file_bytes.saturating_sub(HEADER) / Self::record_bytes(grouped);
-        Self::create_layout(directory, store, shard, records, grouped)
+        Self::create_layout(
+            directory,
+            store,
+            shard,
+            records,
+            if grouped { COMPACT_MAGIC } else { MAGIC },
+        )
     }
 
     fn create_layout(
@@ -315,8 +474,9 @@ impl PipelineShard {
         store: Arc<Store>,
         shard: u16,
         records: u64,
-        grouped: bool,
+        magic: &[u8; 8],
     ) -> Result<Self> {
+        let grouped = magic != MAGIC;
         let capacity = records
             .checked_mul(Self::record_bytes(grouped))
             .and_then(|bytes| bytes.checked_add(HEADER))
@@ -341,13 +501,21 @@ impl PipelineShard {
         fs::create_dir(directory)?;
         let io_directory = IoFile::new(File::open(directory)?);
         store.attach_journal_io_file(&io_directory)?;
-        let file = open_file(&directory.join("pipeline"), true, &io_directory)?;
+        let path = directory.join("pipeline");
+        let file = open_file(&path, true, &io_directory)?;
         lock(&file)?;
         file.set_len(capacity)?;
-        file.write_all_at(
-            &identity.encode(if grouped { GROUP_MAGIC } else { MAGIC }),
-            0,
-        )?;
+        let magic = if magic == COMPACT_MAGIC && !ProofIo::supports_compact(&file) {
+            GROUP_MAGIC
+        } else {
+            magic
+        };
+        file.write_all_at(&identity.encode(magic), 0)?;
+        let proof = if magic == COMPACT_MAGIC {
+            ProofIo::compact(&path, &file)
+        } else {
+            ProofIo::Full
+        };
         file.sync_all()?;
         io_directory.sync_all()?;
         IoFile::new(File::open(
@@ -365,7 +533,7 @@ impl PipelineShard {
             }
             identity.put_cursor(tx, Cursor::EMPTY)
         })?;
-        Self::new(store, file, identity, 0, 0, grouped)
+        Self::new(store, file, proof, identity, 0, 0, grouped)
     }
 
     pub fn open(directory: &Path, store: Arc<Store>, shard: u16) -> Result<Self> {
@@ -382,11 +550,17 @@ impl PipelineShard {
         let _memory = store.reserve_memory(BUFFER_CHARGE)?;
         let io_directory = IoFile::new(File::open(directory)?);
         store.attach_journal_io_file(&io_directory)?;
-        let file = open_file(&directory.join("pipeline"), false, &io_directory)?;
+        let path = directory.join("pipeline");
+        let file = open_file(&path, false, &io_directory)?;
         lock(&file)?;
         let header = page_at(&file, 0)?;
-        let grouped = &header[..8] == GROUP_MAGIC;
-        let identity = Identity::decode(&header, if grouped { GROUP_MAGIC } else { MAGIC })?;
+        let magic = match &header[..8] {
+            magic if magic == COMPACT_MAGIC => COMPACT_MAGIC,
+            magic if magic == GROUP_MAGIC => GROUP_MAGIC,
+            _ => MAGIC,
+        };
+        let grouped = magic != MAGIC;
+        let identity = Identity::decode(&header, magic)?;
         if identity.pool != store.id()
             || identity.shard != shard
             || !((identity.capacity - HEADER).is_multiple_of(Self::record_bytes(grouped)))
@@ -411,8 +585,26 @@ impl PipelineShard {
             };
             (cut, reuse_cut)
         };
-        let mut journal = Self::new(store, file, identity, cut.sequence, reuse_cut, grouped)?;
-        if journal.cursor(cut.sequence)? != cut
+        let proof = if magic == COMPACT_MAGIC {
+            if !ProofIo::supports_compact(&file) {
+                return Err(Error::InvalidArgument(
+                    "compact pipeline requires 4 KiB filesystem blocks",
+                ));
+            }
+            ProofIo::compact(&path, &file)
+        } else {
+            ProofIo::Full
+        };
+        let mut journal = Self::new(
+            store,
+            file,
+            proof,
+            identity,
+            cut.sequence,
+            reuse_cut,
+            grouped,
+        )?;
+        if journal.read.cursor(cut.sequence)? != cut
             || !(reuse_cut..=journal.cycle_end()).contains(&cut.sequence)
         {
             return Err(corrupt(
@@ -426,14 +618,18 @@ impl PipelineShard {
     fn new(
         store: Arc<Store>,
         file: IoFile,
+        proof: ProofIo,
         identity: Identity,
         checkpointed: u64,
         reuse_cut: u64,
         grouped: bool,
     ) -> Result<Self> {
         let checkpoints = Arc::new(PipelineCheckpoints {
-            _lease: store
-                .reserve_memory(size_of::<PipelineCheckpoints>() + 2 * size_of::<usize>())?,
+            _lease: store.reserve_memory(
+                size_of::<PipelineCheckpoints>()
+                    + size_of::<PipelineFiles>()
+                    + 4 * size_of::<usize>(),
+            )?,
             store: store.clone(),
             identity,
             grouped,
@@ -443,13 +639,15 @@ impl PipelineShard {
         });
         Ok(Self {
             store,
-            file,
-            identity,
-            owner: next_owner()?,
+            read: PipelineRead {
+                files: Arc::new(PipelineFiles { file, proof }),
+                identity,
+                owner: next_owner()?,
+                grouped,
+            },
             committed: checkpointed,
             checkpoints,
             reuse_cut,
-            grouped,
             pending: None,
         })
     }
@@ -459,67 +657,20 @@ impl PipelineShard {
     }
 
     pub(super) fn payload_pages_per_approval(&self) -> usize {
-        Self::max_payload_pages(self.grouped)
+        Self::max_payload_pages(self.read.grouped)
     }
 
     fn record_bytes(grouped: bool) -> u64 {
         (Self::max_payload_pages(grouped) as u64 + 2) * HEADER
     }
 
-    fn proof_offset(&self) -> u64 {
-        self.payload_pages_per_approval() as u64 * HEADER
-    }
-
-    /// Materialize mandatory pages of an empty grouped file before serving requests.
-    /// The optional second body stays sparse.
-    #[cfg(feature = "journal-pipeline-experiment")]
-    pub fn preallocate_empty(&mut self) -> Result<u64> {
-        self.healthy()?;
-        if !self.grouped {
-            return Err(Error::InvalidArgument(
-                "preallocation requires grouped pipeline slots",
-            ));
-        }
-        if self.committed != 0
-            || self.checkpointed_sequence() != 0
-            || self.reuse_cut != 0
-            || self.pending.is_some()
-        {
-            return Err(Error::Conflict("pipeline journal has been used".into()));
-        }
-        static ZEROS: [u8; 3 * PAGE_BYTES] = [0; 3 * PAGE_BYTES];
-        let slots = self.capacity();
-        self.file.write_all_at(&ZEROS[..PAGE_BYTES], HEADER)?;
-        // Adjacent approval pages and the next first-body page share one positional write.
-        for slot in 0..slots {
-            let offset = HEADER + slot * Self::record_bytes(true) + self.proof_offset();
-            let count = if slot + 1 == slots { 2 } else { 3 };
-            self.file
-                .write_all_at(&ZEROS[..count * PAGE_BYTES], offset)?;
-        }
-        self.file.sync_data()?;
-        Ok(slots * ZEROS.len() as u64)
-    }
-
     #[cfg(feature = "journal-pipeline-experiment")]
     pub(super) fn grouped(&self) -> bool {
-        self.grouped
+        self.read.grouped
     }
 
     fn capacity(&self) -> u64 {
-        (self.identity.capacity - HEADER) / Self::record_bytes(self.grouped)
-    }
-
-    fn cursor(&self, sequence: u64) -> Result<Cursor> {
-        let tail = sequence
-            .checked_mul(Self::record_bytes(self.grouped))
-            .and_then(|bytes| bytes.checked_add(HEADER))
-            .filter(|&bytes| bytes <= i64::MAX as u64)
-            .ok_or_else(|| Error::ResourceExhausted("pipeline sequence exhausted".into()))?;
-        Ok(Cursor {
-            sequence,
-            tails: [tail, HEADER],
-        })
+        (self.read.identity.capacity - HEADER) / Self::record_bytes(self.read.grouped)
     }
 
     fn logical_identity(identity: Identity) -> Identity {
@@ -536,10 +687,6 @@ impl PipelineShard {
     ) -> Result<Cursor> {
         let saved = read(&identity.checkpoint_key())?.ok_or_else(|| corrupt(missing))?;
         Self::logical_identity(identity).read_cursor(Some(&saved))
-    }
-
-    fn physical_offset(&self, logical: u64) -> u64 {
-        HEADER + (logical - HEADER) % (self.identity.capacity - HEADER)
     }
 
     fn cycle_end(&self) -> u64 {
@@ -580,15 +727,15 @@ impl PipelineShard {
             ));
         }
         let check = ReuseCheck {
-            identity: self.identity,
-            checkpoint: self.cursor(self.checkpointed_sequence())?,
+            identity: self.read.identity,
+            checkpoint: self.read.cursor(self.checkpointed_sequence())?,
         };
         let mut marker = [0; 24];
-        marker[..16].copy_from_slice(&self.identity.incarnation);
+        marker[..16].copy_from_slice(&self.read.identity.incarnation);
         marker[16..].copy_from_slice(&cut.to_be_bytes());
         commit(
             &self.store,
-            &Self::reuse_key(self.identity),
+            &Self::reuse_key(self.read.identity),
             &marker,
             &check,
         )?;
@@ -608,9 +755,9 @@ impl PipelineShard {
     #[cfg(feature = "journal-pipeline-experiment")]
     pub(super) fn can_stage(&self, count: u64) -> Result<bool> {
         self.healthy()?;
-        let next = self.cursor(self.committed.saturating_add(count))?;
+        let next = self.read.cursor(self.committed.saturating_add(count))?;
         Ok(next.sequence <= self.cycle_end()
-            && (self.grouped || count != 2 || !self.wraps_before(next.sequence)))
+            && (self.read.grouped || count != 2 || !self.wraps_before(next.sequence)))
     }
 
     #[cfg(feature = "journal-pipeline-experiment")]
@@ -635,14 +782,14 @@ impl PipelineShard {
     #[cfg(feature = "journal-pipeline-experiment")]
     pub(super) fn checkpoint_frontiers(&self) -> Result<(Cursor, Cursor)> {
         Ok((
-            self.cursor(self.checkpointed_sequence())?,
-            self.cursor(self.committed)?,
+            self.read.cursor(self.checkpointed_sequence())?,
+            self.read.cursor(self.committed)?,
         ))
     }
 
     #[cfg(feature = "journal-pipeline-experiment")]
     pub(super) fn incarnation(&self) -> [u8; 16] {
-        self.identity.incarnation
+        self.read.identity.incarnation
     }
 
     #[cfg(feature = "journal-pipeline-experiment")]
@@ -661,12 +808,12 @@ impl PipelineShard {
         if sequence > self.cycle_end() {
             return Err(Error::ResourceExhausted("pipeline file is full".into()));
         }
-        if mutation.is_empty() || mutation.len() > MAX_MUTATION_BYTES {
+        if mutation.is_empty() || mutation.len() > self.read.files.proof.mutation_limit() {
             return Err(Error::InvalidArgument(
                 "publication mutation outside page bound",
             ));
         }
-        self.cursor(sequence)
+        self.read.cursor(sequence)
     }
 
     fn prepare(&self, cut: Cursor, pages: &[&Page], mutation: &[u8]) -> Result<Pending> {
@@ -680,9 +827,9 @@ impl PipelineShard {
         }
         Ok(Pending {
             record: Record {
-                owner: self.owner,
-                incarnation: self.identity.incarnation,
-                offset: cut.tails[0] - Self::record_bytes(self.grouped),
+                owner: self.read.owner,
+                incarnation: self.read.identity.incarnation,
+                offset: cut.tails[0] - Self::record_bytes(self.read.grouped),
                 bytes: pages.len() as u64 * HEADER,
                 payload_hash: *hash.finalize().as_bytes(),
                 framed: false,
@@ -705,7 +852,7 @@ impl PipelineShard {
         pages: [&Page; 2],
         mutation: &[u8],
     ) -> Result<PublishedRecord> {
-        if !self.grouped {
+        if !self.read.grouped {
             return Err(Error::InvalidArgument(
                 "pipeline layout has no grouped slot",
             ));
@@ -719,15 +866,20 @@ impl PipelineShard {
             return Err(Error::Conflict("pipeline already has a staged body".into()));
         }
         let cut = self.check_stage(self.committed + 1, mutation)?;
-        let permit = self.store.admit(Kind::Journal)?;
         let body = self.prepare(cut, pages, mutation)?;
-        let result = self.file.observe_journal_phase(JournalPhase::Payload, || {
-            frames::write_durable(
-                &self.file,
-                self.physical_offset(body.record.offset),
-                pages.iter().map(|page| page.as_slice()),
-            )
-        });
+        let permit = self.store.admit(Kind::Journal)?;
+        self.healthy()?;
+        let result = self
+            .read
+            .files
+            .file
+            .observe_journal_phase(JournalPhase::Payload, || {
+                frames::write_durable(
+                    &self.read.files.file,
+                    self.read.physical_offset(body.record.offset),
+                    pages.iter().map(|page| page.as_slice()),
+                )
+            });
         if let Err(error) = result {
             self.checkpoints.fenced.store(true, Ordering::Release);
             return Err(error.into());
@@ -738,7 +890,7 @@ impl PipelineShard {
 
     /// Approve the stable body and make the next body stable in the same range write.
     pub fn advance(&mut self, data: &Page, mutation: &[u8]) -> Result<PublishedRecord> {
-        if self.grouped {
+        if self.read.grouped {
             return Err(Error::InvalidArgument(
                 "grouped pipeline does not stage a following body",
             ));
@@ -784,13 +936,9 @@ impl PipelineShard {
             .pending
             .take()
             .ok_or(Error::InvalidArgument("pipeline has no staged body"))?;
-        let proof = record.encode();
-        let pages = [proof.as_slice(); 2]
-            .into_iter()
-            .chain(next.as_ref().map(|(_, body)| body.as_slice()));
         #[cfg(feature = "journal-pipeline-experiment")]
         if model::io::trace::enabled()
-            && self.grouped
+            && self.read.grouped
             && record.bytes == HEADER
             && let Some(trace) = model::io::trace::current()
         {
@@ -798,21 +946,16 @@ impl PipelineShard {
             trace.mark_block_singleton_proof(
                 next_sequence.is_some_and(|next| next - self.checkpointed_sequence() <= SLOTS),
                 next_sequence.is_some_and(|next| next <= self.cycle_end()),
-                3 * PAGE_BYTES <= self.file.max_transfer(),
+                3 * PAGE_BYTES <= self.read.files.file.max_transfer(),
             );
         }
-        let phase = if next.is_some() {
-            JournalPhase::ProofAndPayload
-        } else {
-            JournalPhase::Proof
-        };
-        let result = self.file.observe_journal_phase(phase, || {
-            frames::write_durable(
-                &self.file,
-                self.physical_offset(record.offset) + self.proof_offset(),
-                pages,
-            )
-        });
+        let result = self.read.files.proof.publish(
+            &self.read.files.file,
+            self.read.physical_offset(record.offset) + self.read.proof_offset(),
+            &record,
+            next.as_ref().map(|(_, body)| *body),
+            record.sequence() > self.capacity(),
+        );
         if let Err(error) = result {
             self.checkpoints.fenced.store(true, Ordering::Release);
             return Err(Error::OutcomeUnknown(format!(
@@ -836,91 +979,59 @@ impl PipelineShard {
         self.healthy()?;
         let _view = self.store.admit(Kind::View)?;
         self.payload_sequence(extent)?;
-        self.file
-            .read_exact_at(output, self.physical_offset(extent.offset))?;
-        if *blake3::hash(output).as_bytes() != extent.hash {
-            return Err(corrupt("pipeline payload digest differs"));
-        }
-        Ok(())
+        self.read.read_payload(extent, output)
     }
 
     pub(super) fn payload_sequence(&self, extent: Extent) -> Result<u64> {
-        if extent.incarnation != self.identity.incarnation
-            || extent.bytes != HEADER
-            || extent.offset < HEADER
-            || (extent.offset - HEADER) % Self::record_bytes(self.grouped) >= self.proof_offset()
-            || !extent.offset.is_multiple_of(HEADER)
-            || extent.offset < self.cursor(self.reuse_cut)?.tails[0]
-            || extent.offset >= self.cursor(self.committed)?.tails[0]
-        {
-            return Err(Error::InvalidArgument(
-                "pipeline extent identity or range differs",
-            ));
+        self.read
+            .check_payload_sequence(extent, self.reuse_cut, self.committed)
+    }
+
+    #[cfg(feature = "journal-pipeline-experiment")]
+    pub(super) fn payload_layout(&self) -> PayloadLayout {
+        self.read.payload_layout()
+    }
+
+    #[cfg(feature = "journal-pipeline-experiment")]
+    pub(super) fn reuse_reader(&self, end: u64) -> PipelineReuseReader {
+        PipelineReuseReader {
+            read: self.read.clone(),
+            checkpoints: self.checkpoints.clone(),
+            floor: self.reuse_cut,
+            end,
         }
-        Ok(1 + (extent.offset - HEADER) / Self::record_bytes(self.grouped))
+    }
+
+    #[cfg(feature = "journal-pipeline-experiment")]
+    pub(super) fn reuse_scan_due(&self) -> bool {
+        self.cycle_end().saturating_sub(self.committed) <= SLOTS * 2
+            && self.checkpointed_sequence() > self.reuse_cut
+    }
+
+    #[cfg(feature = "journal-pipeline-experiment")]
+    pub(super) fn checkpoint_in(&self, snapshot: &crate::Snapshot) -> Result<u64> {
+        Self::read_checkpoint(
+            self.read.identity,
+            |key| snapshot.get(key),
+            "pipeline checkpoint binding disappeared",
+        )
+        .map(|cursor| cursor.sequence)
     }
 
     #[cfg(feature = "journal-pipeline-experiment")]
     pub(super) fn retained_record(&self, sequence: u64) -> Result<Record> {
         self.healthy()?;
-        if !(self.reuse_cut < sequence && sequence <= self.checkpointed_sequence()) {
-            return Err(Error::InvalidArgument(
-                "pipeline proof is outside the retained checkpoint prefix",
-            ));
-        }
-        let _view = self.store.admit(Kind::View)?;
-        let _memory = self.store.reserve_memory(BUFFER_CHARGE)?;
-        self.read_record_after(sequence, self.reuse_cut)?
-            .ok_or_else(|| corrupt("retained pipeline approval is missing"))
+        self.read.retained_record(
+            &self.store,
+            self.reuse_cut,
+            self.checkpointed_sequence(),
+            sequence,
+        )
     }
 
     fn read_record(&self, sequence: u64) -> Result<Option<Record>> {
-        self.read_record_after(sequence, self.checkpointed_sequence())
-    }
-
-    fn read_record_after(&self, sequence: u64, minimum: u64) -> Result<Option<Record>> {
-        let cut = self.cursor(sequence)?;
-        let offset = cut.tails[0] - Self::record_bytes(self.grouped);
-        let proof = self.physical_offset(offset) + self.proof_offset();
-        let mut copies = [[0; PAGE_BYTES]; 2];
-        self.file.read_exact_at(copies.as_flattened_mut(), proof)?;
-        let [a, b] = &copies;
-        let logical = Self::logical_identity(self.identity);
-        let first = Record::decode(a, logical, self.owner)?;
-        // A verified page already proves its byte-for-byte duplicate.
-        let second = if first.is_some() && a == b {
-            None
-        } else {
-            Record::decode(b, logical, self.owner)?
-        };
-        if first.is_none()
-            && second.is_none()
-            && a.iter().any(|&byte| byte != 0)
-            && b.iter().any(|&byte| byte != 0)
-        {
-            return Err(corrupt("both pipeline approval copies are invalid"));
-        }
-        let first = first.filter(|record| record.sequence() > minimum);
-        let second = second.filter(|record| record.sequence() > minimum);
-        if first
-            .as_ref()
-            .zip(second.as_ref())
-            .is_some_and(|(a, b)| a != b)
-        {
-            return Err(corrupt("conflicting pipeline approval copies"));
-        }
-        let Some(mut record) = first.or(second) else {
-            return Ok(None);
-        };
-        if record.sequence() != sequence
-            || record.offset != offset
-            || (record.bytes != HEADER && record.bytes != self.proof_offset())
-            || record.framed
-        {
-            return Err(corrupt("pipeline approval range or sequence differs"));
-        }
-        record.cut = cut;
-        Ok(Some(record))
+        self.read
+            .read_record_after(sequence, self.checkpointed_sequence())
     }
 
     fn recover(&mut self, mut observe: impl FnMut(&Store, u64, &Record)) -> Result<()> {
@@ -937,10 +1048,10 @@ impl PipelineShard {
             if missing || sequence - self.checkpointed_sequence() > SLOTS {
                 return Err(corrupt("pipeline approvals do not form a bounded prefix"));
             }
-            let physical = self.physical_offset(record.offset);
+            let physical = self.read.physical_offset(record.offset);
             let mut hash = blake3::Hasher::new();
             for offset in (0..record.bytes).step_by(PAGE_BYTES) {
-                hash.update(&page_at(&self.file, physical + offset)?);
+                hash.update(&page_at(&self.read.files.file, physical + offset)?);
             }
             if *hash.finalize().as_bytes() != record.payload_hash {
                 return Err(corrupt("approved pipeline body digest differs"));
@@ -1010,18 +1121,18 @@ impl PipelineShard {
             return Ok(Some(0));
         }
         let _memory = self.store.reserve_memory(BUFFER_CHARGE)?;
-        let start = self.cursor(self.checkpointed_sequence())?;
-        let cut = self.cursor(end)?;
+        let start = self.read.cursor(self.checkpointed_sequence())?;
+        let cut = self.read.cursor(end)?;
         let mut probe = CheckpointWriterProbe::start(&self.checkpoints, start, cut, false);
         let mut tx = self.store.begin_write_wait(Duration::from_secs(2))?;
         if let Some(probe) = &mut probe {
             probe.writer_ns = model::io::trace::monotonic_ns();
         }
-        let stage = (|| {
+        let stage = JournalPhase::BlockCheckpoint.observe_store(|| {
             self.checkpoints.validate(start, |key| tx.get(key))?;
             materialize(self, &mut tx, end)?;
-            self.identity.put_cursor(&mut tx, cut)
-        })();
+            self.read.identity.put_cursor(&mut tx, cut)
+        });
         if let Err(error) = stage {
             if allow_budget_decline && matches!(error, Error::ResourceExhausted(_)) {
                 tx.abort()?;
@@ -1034,7 +1145,7 @@ impl PipelineShard {
         if let Some(probe) = &mut probe {
             probe.commit_ns = model::io::trace::monotonic_ns();
         }
-        let commit = tx.commit();
+        let commit = JournalPhase::BlockCheckpoint.observe_store(|| tx.commit());
         let result = self.checkpoints.finish(cut, commit);
         if self.checkpoints.healthy().is_err() {
             self.cancel();

@@ -133,7 +133,7 @@ impl Journal {
             encoded,
             OperationId(log.shard.next_operation_id()?),
         )?;
-        let mut inline = if self.inline_reuse.load(Ordering::Relaxed) {
+        let inline = if self.inline_reuse.load(Ordering::Relaxed) {
             Entry::inline_mutation(target.hash, &descriptor)
         } else {
             None
@@ -155,10 +155,9 @@ impl Journal {
                 .append_frames(&descriptor, encoded.payload_frames())?
         };
         if can_join
-            && (inline.is_none() || self.inline_late_join.load(Ordering::Relaxed))
+            && inline.is_none()
             && let Some(queue) = join
-            && let Some(mut candidate) =
-                queue.take_joinable(target.hash, inline.as_ref().map(|_| encoded.content_hash()))
+            && let Some(mut candidate) = queue.take_joinable(target.hash)
         {
             let prepared = self.prepare_follower(
                 log,
@@ -167,27 +166,10 @@ impl Journal {
             );
             if let Ok((lease, part)) = prepared {
                 let first_bytes = append.payload_bytes() as u32;
-                let combined = if inline.is_some() {
-                    match Entry::inline_pair_mutation([
-                        (target.hash, &descriptor),
-                        (candidate.target().hash, &part.descriptor),
-                    ]) {
-                        Some(mutation) => {
-                            inline = Some(mutation);
-                            Ok(true)
-                        }
-                        None => Ok(false),
-                    }
-                } else {
-                    append.try_join_frames(&part.descriptor, candidate.encoded.payload_frames())
-                };
-                match combined {
+                match append.try_join_frames(&part.descriptor, candidate.encoded.payload_frames()) {
                     Ok(true) => {
                         drop(candidate.slot.take());
-                        if inline.is_none() {
-                            paired_mutation =
-                                Some(Entry::pair(mutation, part.mutation, first_bytes));
-                        }
+                        paired_mutation = Some(Entry::pair(mutation, part.mutation, first_bytes));
                         joined = Some((candidate, part.object, lease));
                     }
                     Ok(false) => queue.put_back(candidate),
@@ -206,7 +188,8 @@ impl Journal {
                 (started, indexed, acquired, ready, append_start, append_end)
             {
                 eprintln!(
-                    "s3_journal put bytes={} encode_us={} shard_wait_us={} pressure_us={} descriptor_us={} append_us={} data_flush_us={} journal_flush_us={}",
+                    "s3_journal put request={} bytes={} encode_us={} shard_wait_us={} pressure_us={} descriptor_us={} append_us={} data_flush_us={} journal_flush_us={}",
+                    model::io::trace::current().map_or(0, |trace| trace.id()),
                     bytes,
                     (index - start).as_micros(),
                     (lock - index).as_micros(),
@@ -232,8 +215,7 @@ impl Journal {
             Ok(()) => {
                 if let Some((candidate, object, _lease)) = joined {
                     if self.trace {
-                        let barriers = if inline.is_some() { 1 } else { 2 };
-                        eprintln!("s3_journal publication count=2 barriers={barriers} late_join=1");
+                        eprintln!("s3_journal publication count=2 barriers=2 late_join=1");
                     }
                     let _ = candidate.reply.send(Ok(object));
                 }
@@ -372,7 +354,7 @@ mod tests {
         let mut pool = crate::Pool::create_image(&path, 512 << 20, limits.clone())?;
         pool.enable_object_journal()?;
         let sidecar = pool.saved_journal_path()?;
-        pool.enable_object_inline_reuse(false)?;
+        pool.enable_object_inline_reuse()?;
         let dataset = DatasetId(7);
         let mut bytes = vec![0; 1 << 20];
         blake3::Hasher::new()

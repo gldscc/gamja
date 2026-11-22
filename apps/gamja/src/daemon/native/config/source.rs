@@ -110,6 +110,9 @@ impl Settings {
         }
         if let Some(block) = &mut settings.block {
             block.token_file = resolve(base, &block.token_file);
+            if let Some(security) = &mut block.security {
+                security.resolve_paths(base);
+            }
             if let Some(directory) = &mut block.journal_directory {
                 *directory = resolve(base, directory);
             }

@@ -1,0 +1,171 @@
+//! Merge immutable row descriptors from two roots of the same address space.
+use super::{
+    Cursor, Tree,
+    node::{Entry, Key, Value},
+    validate_key,
+};
+use crate::{Result, page::PageRead};
+use std::cmp::Ordering;
+
+impl Tree {
+    /// Visit the descendants of a prefix that changed between two pinned roots.
+    /// The prefix key itself is excluded. Addresses must have the same identity across readers.
+    pub(crate) fn visit_prefix_changes<A: PageRead + ?Sized, B: PageRead + ?Sized>(
+        &self,
+        before: &A,
+        next: &Self,
+        after: &B,
+        prefix: &[u8],
+        mut visit: impl FnMut(&[u8], Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        validate_key(prefix)?;
+        if self.root() == next.root() {
+            return Ok(());
+        }
+        let mut old = self.cursor(Some(prefix))?;
+        let mut new = next.cursor(Some(prefix))?;
+        let mut left = prefix_row(&mut old, before, prefix)?;
+        let mut right = prefix_row(&mut new, after, prefix)?;
+        while left.is_some() || right.is_some() {
+            let ordering = match (&left, &right) {
+                (Some((a, _)), Some((b, _))) => a.cmp(b),
+                (Some(_), None) => Ordering::Less,
+                _ => Ordering::Greater,
+            };
+            match ordering {
+                Ordering::Less => {
+                    let (key, _) = left.take().expect("old row precedes new row");
+                    visit(&key, None)?;
+                    left = prefix_row(&mut old, before, prefix)?;
+                }
+                Ordering::Greater => {
+                    let (key, value) = right.take().expect("new row precedes old row");
+                    visit(&key, Some(&value.read(after)?))?;
+                    right = prefix_row(&mut new, after, prefix)?;
+                }
+                Ordering::Equal => {
+                    let (_, old_value) = left.take().expect("matching old row");
+                    let (key, value) = right.take().expect("matching new row");
+                    if old_value != value {
+                        visit(&key, Some(&value.read(after)?))?;
+                    }
+                    old.skip_shared(before, &mut new, after)?;
+                    left = prefix_row(&mut old, before, prefix)?;
+                    right = prefix_row(&mut new, after, prefix)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn prefix_row<R: PageRead + ?Sized>(
+    cursor: &mut Cursor,
+    reader: &R,
+    prefix: &[u8],
+) -> Result<Option<(Vec<u8>, Value)>> {
+    let Some(Entry { key, value }) = cursor.next_entry(reader)? else {
+        return Ok(None);
+    };
+    let key = match key {
+        Key::Inline(bytes) => bytes,
+        external => external.read(reader)?,
+    };
+    Ok(key.starts_with(prefix).then_some((key, value)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Address, Limits, PAGE_BYTES, Store, device::Group};
+    use std::cell::Cell;
+
+    struct Counted<'a> {
+        view: &'a crate::Snapshot,
+        reads: &'a Cell<usize>,
+    }
+
+    impl PageRead for Counted<'_> {
+        fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
+            self.reads.set(self.reads.get() + 1);
+            self.view.read_page(address)
+        }
+    }
+
+    #[test]
+    fn sparse_delta_skips_shared_branch_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(
+            Group::create_image(dir.path().join("delta"), 64 << 20).unwrap(),
+            Limits {
+                cache_bytes: 0,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        let key = |index: u32| {
+            let mut key = *b"data/\0\0\0\0";
+            key[5..].copy_from_slice(&index.to_be_bytes());
+            key
+        };
+        let rows = 16_384;
+        for start in (0..rows).step_by(128) {
+            store
+                .transaction(|tx| {
+                    for index in start..start + 128 {
+                        tx.put(&key(2 * index), &[19; 192])?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let before = store.snapshot().unwrap();
+        let replacement = key(640);
+        let deletion = key(2 * rows - 20);
+        let insertion = key(2 * rows - 19);
+        store
+            .transaction(|tx| {
+                tx.put(&replacement, &[23; PAGE_BYTES])?;
+                tx.delete(&deletion)?;
+                tx.put(&insertion, b"new")?;
+                tx.put(b"other", b"outside the prefix")
+            })
+            .unwrap();
+        let after = store.snapshot().unwrap();
+        let reads = Cell::new(0);
+        let old = Counted {
+            view: &before,
+            reads: &reads,
+        };
+        let new = Counted {
+            view: &after,
+            reads: &reads,
+        };
+        let mut changes = Vec::new();
+        Tree::new(before.root())
+            .visit_prefix_changes(
+                &old,
+                &Tree::new(after.root()),
+                &new,
+                b"data/",
+                |key, value| {
+                    changes.push((key.to_vec(), value.map(<[u8]>::to_vec)));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            changes,
+            [
+                (replacement.to_vec(), Some(vec![23; PAGE_BYTES])),
+                (deletion.to_vec(), None),
+                (insertion.to_vec(), Some(b"new".to_vec())),
+            ]
+        );
+        assert!(
+            reads.get() <= 64,
+            "delta read {} pages for {rows} input rows",
+            reads.get()
+        );
+    }
+}

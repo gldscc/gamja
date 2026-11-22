@@ -604,7 +604,7 @@ fn serve_record(
         if let Some(trace) = trace {
             trace.set_operation(Operation::Read);
         }
-        reads::serve(read, stream, shared, request, trace, true)?;
+        reads::serve(read, stream, shared, request, trace)?;
         return Ok(());
     }
     let digest = *blake3::hash(&bytes).as_bytes();
@@ -617,7 +617,6 @@ fn serve_record(
         drop(request);
         return send_record(stream, &response, trace);
     }
-    reads::before_independent_write(stream, &bytes, shared)?;
     if let Some(completed) =
         batch::dispatch(stream, &bytes, digest, bytes.capacity(), peer, shared)?
     {

@@ -153,14 +153,16 @@ pub(super) fn corrupt(reason: &str) -> Error {
     Error::Corruption(reason.into())
 }
 
-fn seal(mut p: Page) -> Page {
-    let digest = *blake3::hash(&p[..PROOF]).as_bytes();
-    p[PROOF..].copy_from_slice(&digest);
+fn seal<const N: usize>(mut p: [u8; N]) -> [u8; N] {
+    let proof = N - 32;
+    let digest = *blake3::hash(&p[..proof]).as_bytes();
+    p[proof..].copy_from_slice(&digest);
     p
 }
 
-fn valid(p: &Page, magic: &[u8; 8]) -> bool {
-    &p[..8] == magic && blake3::hash(&p[..PROOF]).as_bytes() == &p[PROOF..]
+fn valid(p: &[u8], magic: &[u8; 8]) -> bool {
+    let proof = p.len() - 32;
+    &p[..8] == magic && blake3::hash(&p[..proof]).as_bytes() == &p[proof..]
 }
 
 fn number(p: &[u8], offset: usize) -> u64 {
@@ -258,7 +260,15 @@ impl Identity {
 
 impl Record {
     pub(super) fn encode(&self) -> Page {
-        let mut page = [0; PAGE_BYTES];
+        self.encode_sized()
+    }
+
+    pub(super) const fn mutation_limit(bytes: usize) -> usize {
+        bytes - 32 - MUTATION
+    }
+
+    pub(super) fn encode_sized<const N: usize>(&self) -> [u8; N] {
+        let mut page = [0; N];
         page[..8].copy_from_slice(if self.framed {
             FRAMED_RECORD_MAGIC
         } else {
@@ -274,7 +284,7 @@ impl Record {
         seal(page)
     }
 
-    pub(super) fn decode(p: &Page, identity: Identity, owner: u64) -> Result<Option<Self>> {
+    pub(super) fn decode_sized(p: &[u8], identity: Identity, owner: u64) -> Result<Option<Self>> {
         let framed = &p[..8] == FRAMED_RECORD_MAGIC;
         if !valid(
             p,
@@ -290,7 +300,7 @@ impl Record {
             return Err(corrupt("publication belongs to another shard"));
         }
         let size = u32::from_be_bytes(p[80..84].try_into().unwrap()) as usize;
-        if size == 0 || size > MAX_MUTATION_BYTES {
+        if size == 0 || size > Self::mutation_limit(p.len()) {
             return Err(corrupt("publication mutation exceeds page"));
         }
         let record = Self {
@@ -314,7 +324,7 @@ impl Record {
             || start
                 .checked_add(record.bytes)
                 .is_none_or(|end| end > identity.capacity)
-            || p[MUTATION + size..PROOF].iter().any(|&v| v != 0)
+            || p[MUTATION + size..p.len() - 32].iter().any(|&v| v != 0)
         {
             return Err(corrupt("invalid publication range or sequence"));
         }

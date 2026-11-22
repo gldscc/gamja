@@ -20,6 +20,7 @@ use std::{
 use transport::BlockAdminClient;
 
 pub use crate::protocol::{PublishGrant, check_capabilities, parse_node_id};
+pub use control::{HeldLane, LaneRelocation, LiveRelocation, ResumedLane, RouteChange};
 
 pub struct Controller {
     operations: Serial<Control>,
@@ -30,6 +31,66 @@ impl Controller {
         config: &ControllerConfig,
         failover: Option<Arc<crate::failover::Failover>>,
     ) -> model::Result<Self> {
+        Ok(Self {
+            operations: Serial::new(Self::open_control(config, failover)?),
+        })
+    }
+
+    pub fn rebind(config: &ControllerConfig, change: RouteChange) -> model::Result<()> {
+        Self::open_control(config, None)?.rebind(change)
+    }
+
+    pub fn fence_relocation(
+        config: &ControllerConfig,
+        intent: LiveRelocation,
+    ) -> model::Result<()> {
+        Self::open_control(config, None)?.fence_live(intent)
+    }
+
+    pub fn finish_relocation(
+        config: &ControllerConfig,
+        intent: LiveRelocation,
+    ) -> model::Result<PublishGrant> {
+        Self::open_control(config, None)?.finish_live(intent)
+    }
+
+    pub async fn prepare_lane(
+        &self,
+        request: LaneRelocation,
+        catch_up: bool,
+    ) -> Result<(), tonic::Status> {
+        self.operations
+            .run("a CSI operation is in progress", move |control| {
+                control
+                    .prepare_lane(request, catch_up)
+                    .map_err(rpc::backend_status)
+            })
+            .await
+            .map(tonic::Response::into_inner)
+    }
+
+    pub async fn cut_over_lane(&self, held: HeldLane) -> Result<PublishGrant, tonic::Status> {
+        self.operations
+            .run("a CSI operation is in progress", move |control| {
+                control.cut_over_lane(held).map_err(rpc::backend_status)
+            })
+            .await
+            .map(tonic::Response::into_inner)
+    }
+
+    pub async fn complete_lane(&self, resumed: ResumedLane) -> Result<(), tonic::Status> {
+        self.operations
+            .run("a CSI operation is in progress", move |control| {
+                control.complete_lane(resumed).map_err(rpc::backend_status)
+            })
+            .await
+            .map(tonic::Response::into_inner)
+    }
+
+    fn open_control(
+        config: &ControllerConfig,
+        failover: Option<Arc<crate::failover::Failover>>,
+    ) -> model::Result<Control> {
         let cluster = config::identity(&config.cluster)?;
         let ledger = Ledger::open(&config.state, &cluster)?;
         let tls = OwnerTls::read(&config.credentials)?;
@@ -39,12 +100,9 @@ impl Controller {
         for target in &config.owners {
             let route = &target.route;
             let pool = config::identity(&route.pool)?;
-            if targets.contains_key(&route.shard)
-                || !pools.insert(pool)
-                || !addresses.insert(route.address)
-            {
+            if !pools.insert(pool) || !addresses.insert(route.address) {
                 return Err(Error::InvalidArgument(
-                    "CSI owner routes need distinct shards, Pools and endpoints",
+                    "CSI owner routes need distinct Pools and endpoints",
                 ));
             }
             let admin = Arc::new(BlockAdminClient::with_tls(
@@ -56,28 +114,29 @@ impl Controller {
                 &tls.key,
             )?);
             targets.insert(
-                route.shard,
+                route.pool.clone(),
                 Target {
                     route: route.clone(),
                     capacity: target.capacity_bytes,
+                    node: target.node.clone(),
+                    weight: target.weight,
                     admin,
                 },
             );
         }
         let authority = failover.map(|policy| policy as Arc<dyn DetachAuthority>);
-        Ok(Self {
-            operations: Serial::new(Control::new(
-                ledger,
-                cluster,
-                targets,
-                authority,
-                config
-                    .control_plane
-                    .as_deref()
-                    .map(transport::control::Client::load)
-                    .transpose()?,
-            )?),
-        })
+        Control::new(
+            ledger,
+            cluster,
+            targets,
+            authority,
+            config
+                .control_plane
+                .as_deref()
+                .map(transport::control::Client::load)
+                .transpose()?,
+            config.rendezvous,
+        )
     }
 }
 

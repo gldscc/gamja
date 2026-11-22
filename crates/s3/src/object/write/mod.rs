@@ -54,7 +54,8 @@ pub(crate) async fn put(
     }
     if let Some(receiving) = receiving {
         eprintln!(
-            "s3_wire receive bytes={} verify_us={}",
+            "s3_wire receive request={} bytes={} receive_body_us={}",
+            trace.as_ref().map_or(0, |trace| trace.id()),
             spool.bytes,
             receiving.elapsed().as_micros()
         );

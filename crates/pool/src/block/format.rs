@@ -8,7 +8,8 @@ use volume::Value;
 // Sector bytes are ordinary Volume tree values. The existing tree collector follows
 // their overflow pages, so an opaque physical pointer never escapes the block store.
 pub(super) const PREFIX: &[u8] = b"\x82pool/block/v1/";
-pub(super) const SCOPE_BYTES: usize = PREFIX.len() + 4 + 16;
+const SHARD_PREFIX_BYTES: usize = PREFIX.len() + 4;
+pub(super) const SCOPE_BYTES: usize = SHARD_PREFIX_BYTES + 16;
 pub(super) const SECTOR_KEY_BYTES: usize = SCOPE_BYTES + 8;
 const STATE_BYTES: usize = 8 + 8 + 8 + 16 + 1;
 const JOURNAL: u8 = 0x80;
@@ -19,10 +20,28 @@ impl Scope {
     pub(super) fn new(shard: ShardId, volume: VolumeId) -> Result<Self> {
         volume.validate()?;
         let mut key = [0; SCOPE_BYTES];
-        key[..PREFIX.len()].copy_from_slice(PREFIX);
-        key[PREFIX.len()..PREFIX.len() + 4].copy_from_slice(&shard.0.to_be_bytes());
-        key[PREFIX.len() + 4..].copy_from_slice(&volume.0);
+        key[..SHARD_PREFIX_BYTES].copy_from_slice(&Self::shard_prefix(shard));
+        key[SHARD_PREFIX_BYTES..].copy_from_slice(&volume.0);
         Ok(Self(key))
+    }
+
+    pub(super) fn shard_prefix(shard: ShardId) -> [u8; SHARD_PREFIX_BYTES] {
+        let mut prefix = [0; SHARD_PREFIX_BYTES];
+        prefix[..PREFIX.len()].copy_from_slice(PREFIX);
+        prefix[PREFIX.len()..].copy_from_slice(&shard.0.to_be_bytes());
+        prefix
+    }
+
+    pub(super) fn from_sector_key(key: &[u8]) -> Self {
+        Self(key[..SCOPE_BYTES].try_into().expect("validated sector key"))
+    }
+
+    pub(super) fn volume(&self) -> VolumeId {
+        VolumeId(
+            self.0[SHARD_PREFIX_BYTES..]
+                .try_into()
+                .expect("scope volume"),
+        )
     }
 
     pub(super) fn key(&self) -> &[u8; SCOPE_BYTES] {

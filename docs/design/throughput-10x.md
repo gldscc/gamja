@@ -740,8 +740,8 @@ Block 클라이언트가 결과를 확인하지 못한 시도는 기준 두 건�
 p99 20.29→17.82 ms였다. NFS READ는 136→161건/s,
 WRITE+fsync는 132→155건/s, S3 PUT은 192→214 MiB/s였다.
 Block 전송 중 응답 확인 실패는 각 두 건이었다. 5초 혼합 반복의
-처리량과 지연은 실행 순서에 따라 엇갈려 기본 경로를 그대로 둔다.
-환경변수 `GAMJA_CONFIG__BLOCK__SECTOR_DSYNC=true`로 선택할 수 있다.
+처리량과 지연은 실행 순서에 따라 엇갈렸다. 이 Block 전용 실험 옵션을
+제품에서 제거했으며, 승인된 저널 레코드의 복구 형식은 유지한다.
 
 같은 파일시스템의 단일 스트림 원시 측정에서 4 KiB 일반 쓰기와
 `fdatasync`는 17,871건/s, 4 KiB 동기 범위 쓰기는 15,355건/s였다.
@@ -750,6 +750,10 @@ Block 전송 중 응답 확인 실패는 각 두 건이었다. 5초 혼합 반�
 같은 장치에서 단일 스트림 대표 목표 11,791건/s를 검토할 때
 현재 두 경계의 비용과 비교할 수 있는 수치다. 원시 측정에는
 복구 가능한 레코드 구현, 프로토콜 왕복과 체크포인트가 포함되지 않는다.
+
+본문과 승인 페이지 두 장을 함께 측정한 당시 탐침은 Git
+`3af9db92bd767e22afbe57af1f2700e1427353b7`의
+`dev/benchmarks/common/durable_ceiling.py`에 있다.
 
 [전후 부하, 장치 제출, 원시 장치 상한과 복구 자료](../../dev/verification/2026-11-20-native-sector-dsync.json)
 
@@ -762,6 +766,10 @@ Block 전송 중 응답 확인 실패는 각 두 건이었다. 5초 혼합 반�
 안정화하는 경로를 활성화하지 않는다. 실제 장치와 파일시스템의
 원자 쓰기 단위 및 지원 조건을 확인한 환경에서 별도로 검증해야 한다.
 [Linux ext4 원자 쓰기 조건](https://docs.kernel.org/filesystems/ext4/atomic_writes.html)
+
+당시 [원자 쓰기 측정 기록](../../dev/verification/2026-11-20-native-block-fused-rpc.json)의
+탐침 소스는 Git `3af9db92bd767e22afbe57af1f2700e1427353b7`의
+`dev/benchmarks/common/atomic_write_support.py`에 있다.
 
 Block 클라이언트는 앞선 쓰기가 완료된 뒤 WRITE와 FLUSH를 한
 소유자 요청으로 보낼 수 있다. 소유자는 동일한 검증과 내구성 순서로
@@ -813,12 +821,11 @@ BA에서 324→168건/s와 p99 20.19→52.28 ms, AB에서
 39.32→118.42 ms와 47.57→106.45 ms, S3 PUT p99는
 61.02→139.29 ms와 45.41→96.75 ms였다. COW 커밋 평균은 두 쌍에서
 4.96→10.53 ms와 3.74→4.23 ms였다. 두 실행에서 지연이
-늘었으므로 혼합 프로필의 기본값은 비활성 상태로 둔다.
+늘었으므로 독립 실행 옵션을 제거했다.
 
 장애 주입 뒤 승인 저널을 재생해 최신 덮어쓰기와 삭제를 확인했고,
 다시 체크포인트를 적용해 재개방 뒤에도 같은 값을 읽었다.
-호출자 선택은 `GAMJA_CONFIG__BLOCK__PROJECTED_CHECKPOINT=true`다.
-이 경로도 기존 승인 창과 COW 커밋 한도를 사용한다.
+백그라운드 체크포인트와 단일 worker의 동기 fallback은 이 구현을 공유한다.
 
 [전후 부하, 처리량·꼬리 지연과 재개방 결과](../../dev/verification/2026-11-20-native-projected-checkpoint.json)
 
@@ -933,6 +940,9 @@ COW 루트와 끝 커서를 함께 게시한다. 후속 승인은 저널과 최�
 
 ## 28. COW writer 큐에서 전경 진입 우선
 
+이 절은 제거된 전경 진입 할당 옵션의 실험 기록이다. 당시 설정은
+Git `3af9db92bd767e22afbe57af1f2700e1427353b7`에서 확인할 수 있다.
+
 승인 범위를 고정한 체크포인트는 혼합 부하에서도 백그라운드
 writer에 진입했지만 NFS READ p99가 늘었다. 이전 30초 후보 실행의
 NFS와 S3 체크포인트 writer 진입을 합하면 백그라운드 진입 한
@@ -961,11 +971,15 @@ ABBA 네 실행의 writer 대기는 모두 0건이었으나 처리량은
 클래스 writer 누적 대기는 11.01→10.91초와 11.25→11.90초였고,
 장치 큐 누적 대기는 7.15→7.17초와 7.23→6.80초였다.
 두 지표의 합은 NFS READ의 요청별 p99를 나타내지 않는다.
-혼합 p99 이득이 일관되지 않아 기본값은 0으로 유지한다.
+혼합 p99 이득이 일관되지 않아 전경 진입 할당 옵션을 제거했다. 현재 COW writer
+큐는 클래스별 순환 정책을 사용한다.
 
 [writer 큐, 단독·혼합 부하와 재개방 결과](../../dev/verification/2026-11-20-native-foreground-quota.json)
 
 ## 29. S3와 Block 체크포인트의 COW 커밋 결합
+
+이 절은 제거된 Block·S3 공유 체크포인트 경로의 실험 기록이다.
+당시 설정과 구현은 Git `3af9db92bd767e22afbe57af1f2700e1427353b7`에 있다.
 
 S3는 승인된 객체와 참조 위치를 COW에 반영할 때 저널 커서도 같은
 트랜잭션에 쓴다. 여기에 이미 승인된 Block 범위 하나의 위치와 끝
@@ -984,8 +998,8 @@ Block 소유자나 시작 커서가 달라지면 공유 적용을 거절한다. 
 반영했다. 혼합 전용 점검에서는 73건을 함께 커밋했다. 단독 Block
 시험을 먼저 실행하면 승인 창이 꽉 찰 때 발생하는 다른 문제가
 나타났다. 순차 재생으로 32개 승인을 반영한 뒤 곧바로 새 승인을
-추가하면 33개가 되어 준비 가능한 구간을 건너뛸 수 있었다. 지금은
-순차 재생 바로 뒤에 남은 범위를 준비한다.
+추가하면 33개가 되어 준비 가능한 구간을 건너뛸 수 있었다. 실험에서는
+순차 재생 바로 뒤에 남은 범위를 준비했다.
 
 `GAMJA_CONFIG__BLOCK__CHECKPOINT_WITH_S3=true`인 소유자는
 기존 승인 창에서 네 슬롯을 남긴 시점부터 별도 백그라운드
@@ -1011,8 +1025,8 @@ S3 배치를 유지하고 실제 남은 공간만 쓰는 방식을 비교했다.
 공유 커밋은 428건과 404건, 트랜잭션 예산 때문에 건너뛴 횟수는
 0건과 33건이었다. Block은 400→390건/s, S3 PUT은
 176.7→169.4 MiB/s였다. 한 쌍의 결과를 바탕으로 이번 후보는
-배치 선택 시 Block 공간을 고려하는 방식을 유지한다. 옵션 기본값은
-비활성이다.
+배치 선택 시 Block 공간을 고려하는 방식으로 실험했다. 이후 Block·S3
+공유 체크포인트 옵션과 결합 경로를 제거했다. Files·S3 체크포인트 결합은 유지한다.
 
 [공유 커밋 수, 단독·혼합 부하와 재개방 결과](../../dev/verification/2026-11-20-native-shared-checkpoint.json)
 
@@ -1429,12 +1443,10 @@ n건의 요청이 끊김 없이 준비되었을 때 별도 동기 쓰기 호출�
 공유하는 경우 두 요청당 두 장벽을 사용하는 기존 경로와도
 비교할 필요가 있다.
 
-원시 재현은 게스트의 데이터 파일시스템에서
-`dev/benchmarks/common/durable_pipeline.py <directory>`를
-실행한다. 현재 제품은 본문 파일과 승인 파일을 분리하므로
-같은 범위 쓰기로 합치려면 디스크 배치와 복구 경계를 설계해야
-한다. 이 원시 실험은 범위 쓰기와 readback을 측정한다. 제품
-레이아웃의 장애 복구와 ACK 벤치마크는 별도 검증이다.
+원시 실험은 게스트의 데이터 파일시스템에서 범위 쓰기와 readback을
+측정했다. 당시 탐침은 Git `3af9db92bd767e22afbe57af1f2700e1427353b7`의
+`dev/benchmarks/common/durable_pipeline.py`에 있다. 제품
+레이아웃의 장애 복구와 ACK는 별도로 검증했다.
 
 기록 32,768건씩 ABBA로 실행했다. 분리 패턴의 동기 쓰기는
 65,536회, 파이프라인은 32,769회였다. readback 검증은
@@ -2056,7 +2068,7 @@ Block 저널을 재사용하려면 아직 사용 중인 섹터를 다른
 두 장을 쓴다. 준비된 키 내용이 동일해도 한 번 옮기는
 비용은 8 KiB와 리프 변경이다.
 
-`gamja native create-image <NEW-image> <capacity-bytes> --packed-tree-pages`는
+`gamja native create-image <NEW-image> <capacity-bytes>`는
 승인 뱅크가 있는 새 이미지에서 정확히 4 KiB인 트리 값을
 한 장에 저장한다. 체크섬과 주소는 인증된 리프의 값 기술자에
 속한다. 이 경로의 리프 기술자는 32바이트 커지고, 해당
@@ -2571,6 +2583,9 @@ drain했다. 이 비교에는 그 뒤 추가한 Block의 동일 영속 세대 �
 [공유 Pool 혼합 ABBA](../../dev/verification/2026-11-21-linux-current-block-fused-mixed-abba.json) ·
 [TCP 왕복 원본](../../dev/verification/2026-11-21-linux-block-tcp-roundtrip-paths.json)
 
+원시 TCP 탐침 소스는 Git `3af9db92bd767e22afbe57af1f2700e1427353b7`의
+`dev/benchmarks/common/tcp_roundtrip.py`에 있다.
+
 ## 55. Block 배치가 실행 슬롯 하나를 공유할 때
 
 현행 파이프라인과 결합 WRITE+FLUSH는 양쪽에서 사용했다.
@@ -3051,7 +3066,7 @@ writer 획득 전 구간이 겹쳤는지와 Block 인덱스 보유 구간에 S3�
 발행됐는지를 구분한다. 겹침은 공동 커밋 후보의 상한이며 실제 거래의
 예산 적합성·잠금 획득을 증명하지 않는다. 강제 순환과 장애 재생을 포함한
 Volume 파이프라인 시험 15개에서 계측을 확인했다.
-[체크포인트 분석기](../../dev/benchmarks/mixed/block_checkpoint_census.py)
+당시 분석기 소스는 [측정 기록의 `analyzer_source`](../../dev/verification/2026-11-21-linux-block-s3-checkpoint-census.json)에 보존한다.
 
 ## 64. GJPIPE02와 S3의 writer 준비가 겹치는 빈도
 

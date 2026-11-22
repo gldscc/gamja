@@ -8,7 +8,6 @@ use crate::{
     budget::{MemoryLease, WriteCost},
 };
 use std::{
-    cell::Cell,
     collections::BTreeMap,
     mem::size_of,
     sync::{
@@ -29,7 +28,9 @@ use live::Live;
 use mutation::{DELETE, MAX_KEY, PUT, decode, encode_pair, validate_key};
 pub use pages::CheckpointedPages;
 #[cfg(feature = "journal-pipeline-experiment")]
-pub use pipeline::{PipelineCheckpointPlan, PipelinePageIndex};
+pub use pipeline::{
+    PipelineCheckpointPlan, PipelinePageIndex, PipelineReuseScan, PipelineReuseWindow,
+};
 
 const PREFIX: &[u8] = b"\x81volume/shard-index/";
 type PageWrite<'a> = dyn FnMut(&[u8], Option<&[u8; PAGE_BYTES]>) -> Result<()> + 'a;
@@ -59,14 +60,7 @@ pub struct ProjectedCheckpoint {
     start: Cursor,
     end: Cursor,
     edits: Vec<(live::Key, Option<Extent>)>,
-    cost: WriteCost,
     _memory: MemoryLease,
-}
-
-impl ProjectedCheckpoint {
-    pub fn write_cost(&self) -> WriteCost {
-        self.cost
-    }
 }
 
 impl IndexPage {
@@ -111,12 +105,6 @@ impl Index {
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<PublishedRecord> {
         let (mutation, _memory) = self.encode_mutation(PUT, key)?;
         self.publish(self.shard.append(value)?, &mutation)
-    }
-
-    /// A complete page can use a synchronous range write for the data phase.
-    pub fn put_page(&self, key: &[u8], value: &[u8; PAGE_BYTES]) -> Result<PublishedRecord> {
-        let (mutation, _memory) = self.encode_mutation(PUT, key)?;
-        self.publish(self.shard.append_stable_page(value)?, &mutation)
     }
 
     /// Approve two distinct writes under one sequence and one pair of durability barriers.
@@ -543,7 +531,6 @@ impl Index {
             start,
             end,
             edits,
-            cost,
             _memory: memory,
         }))
     }
@@ -565,56 +552,6 @@ impl Index {
         })?;
         self.prune_projection(plan)?;
         Ok((plan.end.sequence - plan.start.sequence) as usize)
-    }
-
-    /// Attach an approved index prefix to the caller's single COW commit if it fits.
-    /// The callback must return success only after its transaction is durable.
-    pub fn join_projected_checkpoint(
-        &self,
-        plan: &ProjectedCheckpoint,
-        materialize: impl FnOnce(&dyn Fn(&mut Transaction<'_>) -> Result<()>) -> Result<()>,
-    ) -> Result<bool> {
-        let _checkpoint = self.try_checkpoint_gate()?;
-        self.validate_projection(plan)?;
-        let applied = Cell::new(false);
-        materialize(&|tx| {
-            if tx.id() != self.shard.store.id()
-                || self
-                    .shard
-                    .identity
-                    .read_cursor(tx.get(&self.shard.identity.checkpoint_key())?.as_deref())?
-                    != plan.start
-                || applied.get()
-            {
-                return Err(corrupt(
-                    "shared checkpoint is not bound to its original cut",
-                ));
-            }
-            if !(tx.write_cost() + plan.cost).fits(tx.limits().write_limit()) {
-                return Ok(());
-            }
-            self.write_projection(plan, tx)?;
-            self.shard.identity.put_cursor(tx, plan.end)?;
-            applied.set(true);
-            Ok(())
-        })
-        .inspect_err(|error| {
-            if applied.get() && matches!(error, Error::OutcomeUnknown(_)) {
-                self.shard.fenced.store(true, Ordering::Release);
-            }
-        })?;
-        if applied.get() {
-            let installed = self.shard.state().and_then(|mut state| {
-                state.checkpointed = plan.end;
-                drop(state);
-                self.prune_projection(plan)
-            });
-            installed.map_err(|error| {
-                self.shard.fenced.store(true, Ordering::Release);
-                Error::OutcomeUnknown(format!("shared checkpoint reached storage: {error}"))
-            })?;
-        }
-        Ok(applied.get())
     }
 
     fn validate_projection(&self, plan: &ProjectedCheckpoint) -> Result<()> {

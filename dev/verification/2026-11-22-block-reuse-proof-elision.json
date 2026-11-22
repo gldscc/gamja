@@ -1,0 +1,1768 @@
+{
+  "source_head": "3e770046",
+  "source_scope": "Both images used the same working-tree snapshot. Candidate replaced only volume/src/journal/index/pipeline/reuse.rs.",
+  "scope": "Two isolated aarch64 Linux Colima guests, one host physical SSD with owner ext4 and a separate load-generating guest. Native Block 4 KiB WRITE+FLUSH, S3 1 MiB PUT and real Linux NFSv4 64 KiB READ/WRITE+fsync.",
+  "variant": "A records the durable root's live slots in a bitmap and rereads their proofs at rollover. B caches the root's exact locator values for a bounded oldest prefix in up to 192 KiB charged to the existing Store budget. B uses proofs for records outside the cached prefix, at a short boundary batch, or under memory pressure. Live-root matching, body validation and atomic COW reuse-marker commit are shared.",
+  "binary_sha256": {
+    "A": "8857521392fc34a46a219d5c8d48536e61e5ea9049535c6101d7098dce61d1e3",
+    "B": "026b535f524866a183a4c3f53e7e462deac44e7ad8a25458adecc6ad690477b4"
+  },
+  "common": "--seconds 10 --block-workers 2 --s3-workers 4 --nfs-read-workers 2 --nfs-write-workers 2 --block-offered-rate 150 --s3-offered-rate 25 --nfs-read-offered-rate 50 --nfs-write-offered-rate 50 --files-journal --block-rollover-prefill --block-rollover-live-prefix 1024 --block-write-and-flush",
+  "server_env": [
+    "GAMJA_CONFIG__BLOCK__JOURNAL_DIRECTORY=/var/lib/gamja/data/block-journal",
+    "GAMJA_CONFIG__BLOCK__PIPELINE_JOURNAL=true",
+    "GAMJA_CONFIG__BLOCK__BACKGROUND_CHECKPOINT=true"
+  ],
+  "reproduce": {
+    "mixed": "--order ABBA --mixed-only",
+    "alone": "--order BA --standalone block",
+    "diagnostics": "--order AB --mixed-only --stall-trace --stall-host-vm server=PID --stall-host-vm client=PID with GAMJA_IO_REQUEST_TAIL_US=500, GAMJA_S3_PUT_TRACE=1, GAMJA_IO_JOURNAL_PHASE_PROBE=1 and GAMJA_IO_JOINT_COW_PROBE=1",
+    "alone_repeat": "--order AB --standalone block"
+  },
+  "measurement": "Owner 4 vCPUs and 256 MiB server-container limit; existing worker, Store and transfer limits. Successful-request p99. Guest writes per acknowledged payload byte exclude prefill and restart. Device service timings include syscalls and descheduling. Host sampling at approximately 20 ms cannot resolve smaller vCPU stalls.",
+  "scope_limit": "Fixed provided rates, native Block (no CSI/ublk) and no 120 ms S3 upload stall injection.",
+  "untraced": {
+    "mixed-prefix": {
+      "order": "ABBA",
+      "workers": {
+        "block": 2,
+        "s3": 4,
+        "nfs_read": 2,
+        "nfs_write": 2
+      },
+      "seconds_per_cell": 10.0,
+      "offered_rates": {
+        "s3_put": 25,
+        "s3_get": 25,
+        "nfs_read": 50,
+        "nfs_write_flush": 50,
+        "block_write_flush": 150
+      },
+      "images": {
+        "A": "sha256:8ac871ec74226b6f5983bdbd7280188c865c5501cc17f650f328cc2cdc561da5",
+        "B": "sha256:9c8211bdd21c2ab8e370540907c5d3b385c4d339c14cb612cd5cba71290d112f"
+      },
+      "cleanup": {
+        "label": "task=gamja-mixed-rr-mixed-prefix",
+        "failures": [],
+        "task_containers_remaining": 0,
+        "task_volumes_remaining": 0
+      },
+      "cells": [
+        {
+          "image": "A",
+          "prefill": {
+            "acknowledged_writes": 16255,
+            "anchor_offset": 16769024,
+            "live_prefix_pages": 1024,
+            "journal_format": "GJPIPE03",
+            "reuse_counters": [
+              0,
+              1
+            ]
+          },
+          "crash_exit": 137,
+          "recovered": {
+            "block": {
+              "role": "block",
+              "verified_after_reopen": true,
+              "acknowledged": false,
+              "verified_rollover_live_prefix_pages": 1024,
+              "old_cycle_anchor_verified": true
+            },
+            "files": {
+              "role": "files",
+              "verified_after_reopen": true,
+              "acknowledged": false
+            }
+          },
+          "drain_exit": 0,
+          "idle_rss_bytes": 20848640,
+          "load_rss_bytes": 25313280,
+          "load_cgroup_bytes": 268673024,
+          "guest_iops": 1471.7852689413232,
+          "guest_io": {
+            "read_ops": 1660,
+            "read_bytes": 11833344,
+            "write_ops": 12933,
+            "write_bytes": 391620608,
+            "io_ms": 909,
+            "weighted_io_ms": 1617,
+            "flush_ops": 7019,
+            "flush_ms": 515
+          },
+          "guest_write_bytes_per_ack_byte": 1.319821374340852,
+          "pressure_delta_us": {
+            "cgroup": {
+              "memory": {
+                "some": 6498,
+                "full": 6498
+              },
+              "io": {
+                "some": 154142,
+                "full": 153170
+              },
+              "cpu": {
+                "some": 32282,
+                "full": 27362
+              }
+            },
+            "guest": {
+              "memory": {
+                "some": 6170,
+                "full": 6150
+              },
+              "io": {
+                "some": 277826,
+                "full": 265577
+              },
+              "cpu": {
+                "some": 74229,
+                "full": 0
+              }
+            }
+          },
+          "workloads": {
+            "block_write_flush": {
+              "attempts": 1500,
+              "successes": 1498,
+              "attempt_ops_s": 150.0,
+              "success_ops_s": 149.8,
+              "success_bytes": 6135808,
+              "outcomes": {
+                "ok": 1498,
+                "backpressure": 2
+              },
+              "details": {
+                "block error tag 5/journal slots busy": 2
+              },
+              "retries": 0,
+              "p99_ns": 2383707,
+              "pacing": {
+                "offered_rate": 150,
+                "planned": 1500,
+                "attempted": 1500,
+                "missed": 0,
+                "max_lag_ns": 5992268,
+                "first_launch_offset_ns": 62833,
+                "last_launch_offset_ns": 9993766979,
+                "completed_after_deadline": 0,
+                "max_completion_overrun_ns": 0
+              }
+            },
+            "nfs_read": {
+              "attempts": 500,
+              "successes": 500,
+              "attempt_ops_s": 50.0,
+              "success_ops_s": 50.0,
+              "success_bytes": 32768000,
+              "outcomes": {
+                "ok": 500
+              },
+              "details": {},
+              "retries": 0,
+              "p99_ns": 4841627,
+              "pacing": {
+                "offered_rate": 50,
+                "planned": 500,
+                "attempted": 500,
+                "missed": 0,
+                "max_lag_ns": 11386608,
+                "first_launch_offset_ns": 259539,
+                "last_launch_offset_ns": 9980222539,
+                "completed_after_deadline": 0,
+                "max_completion_overrun_ns": 0
+              }
+            },
+            "nfs_write_flush": {
+              "attempts": 498,
+              "successes": 498,
+              "attempt_ops_s": 49.8,
+              "success_ops_s": 49.8,
+              "success_bytes": 32636928,
+              "outcomes": {
+                "ok": 498
+              },
+              "details": {},
+              "retries": 0,
+              "p99_ns": 6234950,
+              "pacing": {
+                "offered_rate": 50,
+                "planned": 500,
+                "attempted": 498,
+                "missed": 2,
+                "max_lag_ns": 11626738,
+                "first_launch_offset_ns": 111332,
+                "last_launch_offset_ns": 9980230373,
+                "completed_after_deadline": 0,
+                "max_completion_overrun_ns": 0
+              }
+            },
+            "s3_put": {
+              "attempts": 250,
+              "successes": 246,
+              "attempt_ops_s": 25.0,
+              "success_ops_s": 24.6,
+              "success_bytes": 257949696,
+              "outcomes": {
+                "ok": 246,
+                "backpressure": 4
+              },
+              "details": {
+                "503/SlowDown": 4
+              },
+              "retries": 0,
+              "p99_ns": 10365333,
+              "pacing": {
+                "offered_rate": 25,
+                "planned": 250,
+                "attempted": 250,
+                "missed": 0,
+                "max_lag_ns": 9723889,
+                "first_launch_offset_ns": 297372,
+                "last_launch_offset_ns": 9964363993,
+                "completed_after_deadline": 0,
+                "max_completion_overrun_ns": 0
+              }
+            }
+          },
+          "nfs_rpc_delta": {
+            "READ": {
+              "requests": 500,
+              "transmissions": 500,
+              "timeouts": 0,
+              "sent_bytes": 94000,
+              "received_bytes": 32798000,
+              "queue_ms": 13,
+              "rtt_ms": 598,
+              "execution_ms": 618
+            },
+            "WRITE": {
+              "requests": 499,
+              "transmissions": 499,
+              "timeouts": 0,
+              "sent_bytes": 32798272,
+              "received_bytes": 33916,
+              "queue_ms": 113,
+              "rtt_ms": 823,
+              "execution_ms": 940
+            },
+            "COMMIT": {
+              "requests": 0,
+              "transmissions": 0,
+              "timeouts": 0,
+              "sent_bytes": 0,
+              "received_bytes": 0,
+              "queue_ms": 0,
+              "rtt_ms": 0,
+              "execution_ms": 0
+            },
+            "RENAME": {
+              "requests": 0,
+              "transmissions": 0,
+              "timeouts": 0,
+              "sent_bytes": 0,
+              "received_bytes": 0,
+              "queue_ms": 0,
+              "rtt_ms": 0,
+              "execution_ms": 0
+            }
+          }
+        },
+        {
+          "image": "B",
+          "prefill": {
+            "acknowledged_writes": 16255,
+            "anchor_offset": 16769024,
+            "live_prefix_pages": 1024,
+            "journal_format": "GJPIPE03",
+            "reuse_counters": [
+              0,
+              1
+            ]
+          },
+          "crash_exit": 137,
+          "recovered": {
+            "block": {
+              "role": "block",
+              "verified_after_reopen": true,
+              "acknowledged": false,
+              "verified_rollover_live_prefix_pages": 1024,
+              "old_cycle_anchor_verified": true
+            },
+            "files": {
+              "role": "files",
+              "verified_after_reopen": true,
+              "acknowledged": false
+            }
+          },
+          "drain_exit": 0,
+          "idle_rss_bytes": 21032960,
+          "load_rss_bytes": 25272320,
+          "load_cgroup_bytes": 268554240,
+          "guest_iops": 1408.020318867084,
+          "guest_io": {
+            "read_ops": 1009,
+            "read_bytes": 4308992,
+            "write_ops": 12946,
+            "write_bytes": 396104704,
+            "io_ms": 878,
+            "weighted_io_ms": 1504,
+            "flush_ops": 7023,
+            "flush_ms": 469
+          },
+          "guest_write_bytes_per_ack_byte": 1.3158071977685557,
+          "pressure_delta_us": {
+            "cgroup": {
+              "memory": {
+                "some": 7061,
+                "full": 7061
+              },
+              "io": {
+                "some": 150321,
+                "full": 148375
+              },
+              "cpu": {
+                "some": 30210,
+                "full": 24366
+              }
+            },
+            "guest": {
+              "memory": {
+                "some": 7027,
+                "full": 7009
+              },
+              "io": {
+                "some": 265695,
+                "full": 253031
+              },
+              "cpu": {
+                "some": 80076,
+                "full": 0
+              }
+            }
+          },
+          "workloads": {
+            "block_write_flush": {
+              "attempts": 1500,
+              "successes": 1495,
+              "attempt_ops_s": 150.0,
+              "success_ops_s": 149.5,
+              "success_bytes": 6123520,
+              "outcomes": {
+                "ok": 1495,
+                "backpressure": 5
+              },
+              "details": {
+                "block error tag 5/journal slots busy": 5
+              },
+              "retries": 0,
+              "p99_ns": 2540829,
+              "pacing": {
+                "offered_rate": 150,
+                "planned": 1500,
+                "attempted": 1500,
+                "missed": 0,
+                "max_lag_ns": 4593947,
+                "first_launch_offset_ns": 53957,
+                "last_launch_offset_ns": 9993669208,
+                "completed_after_deadline": 0,
+                "max_completion_overrun_ns": 0
+              }
+            },
+            "nfs_read": {
+              "attempts": 500,
+              "successes": 500,
+              "attempt_ops_s": 50.0,
+              "success_ops_s": 50.0,
+              "success_bytes": 32768000,
+              "outcomes": {
+                "ok": 500
+              },
+              "details": {},
+              "retries": 0,
+              "p99_ns": 4150268,
+              "pacing": {
+                "offered_rate": 50,
+                "planned": 500,
+                "attempted": 500,
+                "missed": 0,
+                "max_lag_ns": 12059421,
+                "first_launch_offset_ns": 269582,
+                "last_launch_offset_ns": 9980318404,
+                "completed_after_deadline": 0,
+                "max_completion_overrun_ns": 0
+              }
+            },
+            "nfs_write_flush": {
+              "attempts": 500,
+              "successes": 500,
+              "attempt_ops_s": 50.0,
+              "success_ops_s": 50.0,
+              "success_bytes": 32768000,
+              "outcomes": {
+                "ok": 500
+              },
+              "details": {},
+              "retries": 0,
+              "p99_ns": 4348934,
+              "pacing": {
+                "offered_rate": 50,
+                "planned": 500,
+                "attempted": 500,
+                "missed": 0,
+                "max_lag_ns": 13071488,
+                "first_launch_offset_ns": 60625,
+                "last_launch_offset_ns": 9980695985,
+                "completed_after_deadline": 0,
+                "max_completion_overrun_ns": 0
+              }
+            },
+            "s3_put": {
+              "attempts": 250,
+              "successes": 250,
+              "attempt_ops_s": 25.0,
+              "success_ops_s": 25.0,
+              "success_bytes": 262144000,
+              "outcomes": {
+                "ok": 250
+              },
+              "details": {},
+              "retries": 0,
+              "p99_ns": 9556694,
+              "pacing": {
+                "offered_rate": 25,
+                "planned": 250,
+                "attempted": 250,
+                "missed": 0,
+                "max_lag_ns": 10072394,
+                "first_launch_offset_ns": 285207,
+                "last_launch_offset_ns": 9960332804,
+                "completed_after_deadline": 0,
+                "max_completion_overrun_ns": 0
+              }
+            }
+          },
+          "nfs_rpc_delta": {
+            "READ": {
+              "requests": 500,
+              "transmissions": 500,
+              "timeouts": 0,
+              "sent_bytes": 94000,
+              "received_bytes": 32798000,
+              "queue_ms": 13,
+              "rtt_ms": 569,
+              "execution_ms": 589
+            },
+            "WRITE": {
+              "requests": 500,
+              "transmissions": 500,
+              "timeouts": 0,
+              "sent_bytes": 32864000,
+              "received_bytes": 34000,
+              "queue_ms": 9,
+              "rtt_ms": 818,
+              "execution_ms": 831
+            },
+            "COMMIT": {
+              "requests": 0,
+              "transmissions": 0,
+              "timeouts": 0,
+              "sent_bytes": 0,
+              "received_bytes": 0,
+              "queue_ms": 0,
+              "rtt_ms": 0,
+              "execution_ms": 0
+            },
+            "RENAME": {
+              "requests": 0,
+              "transmissions": 0,
+              "timeouts": 0,
+              "sent_bytes": 0,
+              "received_bytes": 0,
+              "queue_ms": 0,
+              "rtt_ms": 0,
+              "execution_ms": 0
+            }
+          }
+        },
+        {
+          "image": "B",
+          "prefill": {
+            "acknowledged_writes": 16255,
+            "anchor_offset": 16769024,
+            "live_prefix_pages": 1024,
+            "journal_format": "GJPIPE03",
+            "reuse_counters": [
+              0,
+              1
+            ]
+          },
+          "crash_exit": 137,
+          "recovered": {
+            "block": {
+              "role": "block",
+              "verified_after_reopen": true,
+              "acknowledged": false,
+              "verified_rollover_live_prefix_pages": 1024,
+              "old_cycle_anchor_verified": true
+            },
+            "files": {
+              "role": "files",
+              "verified_after_reopen": true,
+              "acknowledged": false
+            }
+          },
+          "drain_exit": 0,
+          "idle_rss_bytes": 21135360,
+          "load_rss_bytes": 25567232,
+          "load_cgroup_bytes": 268488704,
+          "guest_iops": 1405.3307467530626,
+          "guest_io": {
+            "read_ops": 999,
+            "read_bytes": 4272128,
+            "write_ops": 12919,
+            "write_bytes": 396502016,
+            "io_ms": 955,
+            "weighted_io_ms": 1599,
+            "flush_ops": 7009,
+            "flush_ms": 486
+          },
+          "guest_write_bytes_per_ack_byte": 1.3217670030176003,
+          "pressure_delta_us": {
+            "cgroup": {
+              "memory": {
+                "some": 6739,
+                "full": 6739
+              },
+              "io": {
+                "some": 171202,
+                "full": 170069
+              },
+              "cpu": {
+                "some": 30927,
+                "full": 24337
+              }
+            },
+            "guest": {
+              "memory": {
+                "some": 6500,
+                "full": 6475
+              },
+              "io": {
+                "some": 283200,
+                "full": 270906
+              },
+              "cpu": {
+                "some": 75980,
+                "full": 0
+              }
+            }
+          },
+          "workloads": {
+            "block_write_flush": {
+              "attempts": 1500,
+              "successes": 1493,
+              "attempt_ops_s": 150.0,
+              "success_ops_s": 149.3,
+              "success_bytes": 6115328,
+              "outcomes": {
+                "ok": 1493,
+                "backpressure": 7
+              },
+              "details": {
+                "block error tag 5/journal slots busy": 7
+              },
+              "retries": 0,
+              "p99_ns": 3263025,
+              "pacing": {
+                "offered_rate": 150,
+                "planned": 1500,
+                "attempted": 1500,
+                "missed": 0,
+                "max_lag_ns": 5664776,
+                "first_launch_offset_ns": 38500,
+                "last_launch_offset_ns": 9994785244,
+                "completed_after_deadline": 0,
+                "max_completion_overrun_ns": 0
+              }
+            },
+            "nfs_read": {
+              "attempts": 500,
+              "successes": 500,
+              "attempt_ops_s": 50.0,
+              "success_ops_s": 50.0,
+              "success_bytes": 32768000,
+              "outcomes": {
+                "ok": 500
+              },
+              "details": {},
+              "retries": 0,
+              "p99_ns": 3909192,
+              "pacing": {
+                "offered_rate": 50,
+                "planned": 500,
+                "attempted": 500,
+                "missed": 0,
+                "max_lag_ns": 11934730,
+                "first_launch_offset_ns": 231249,
+                "last_launch_offset_ns": 9980804380,
+                "completed_after_deadline": 0,
+                "max_completion_overrun_ns": 0
+              }
+            },
+            "nfs_write_flush": {
+              "attempts": 500,
+              "successes": 500,
+              "attempt_ops_s": 50.0,
+              "success_ops_s": 50.0,
+              "success_bytes": 32768000,
+              "outcomes": {
+                "ok": 500
+              },
+              "details": {},
+              "retries": 0,
+              "p99_ns": 4743523,
+              "pacing": {
+                "offered_rate": 50,
+                "planned": 500,
+                "attempted": 500,
+                "missed": 0,
+                "max_lag_ns": 12581741,
+                "first_launch_offset_ns": 120208,
+                "last_launch_offset_ns": 9981660002,
+                "completed_after_deadline": 0,
+                "max_completion_overrun_ns": 0
+              }
+            },
+            "s3_put": {
+              "attempts": 250,
+              "successes": 249,
+              "attempt_ops_s": 25.0,
+              "success_ops_s": 24.9,
+              "success_bytes": 261095424,
+              "outcomes": {
+                "ok": 249,
+                "backpressure": 1
+              },
+              "details": {
+                "503/SlowDown": 1
+              },
+              "retries": 0,
+              "p99_ns": 9839417,
+              "pacing": {
+                "offered_rate": 25,
+                "planned": 250,
+                "attempted": 250,
+                "missed": 0,
+                "max_lag_ns": 10080543,
+                "first_launch_offset_ns": 322999,
+                "last_launch_offset_ns": 9960217877,
+                "completed_after_deadline": 0,
+                "max_completion_overrun_ns": 0
+              }
+            }
+          },
+          "nfs_rpc_delta": {
+            "READ": {
+              "requests": 500,
+              "transmissions": 500,
+              "timeouts": 0,
+              "sent_bytes": 94000,
+              "received_bytes": 32798000,
+              "queue_ms": 13,
+              "rtt_ms": 583,
+              "execution_ms": 603
+            },
+            "WRITE": {
+              "requests": 500,
+              "transmissions": 500,
+              "timeouts": 0,
+              "sent_bytes": 32864000,
+              "received_bytes": 34000,
+              "queue_ms": 12,
+              "rtt_ms": 817,
+              "execution_ms": 832
+            },
+            "COMMIT": {
+              "requests": 0,
+              "transmissions": 0,
+              "timeouts": 0,
+              "sent_bytes": 0,
+              "received_bytes": 0,
+              "queue_ms": 0,
+              "rtt_ms": 0,
+              "execution_ms": 0
+            },
+            "RENAME": {
+              "requests": 0,
+              "transmissions": 0,
+              "timeouts": 0,
+              "sent_bytes": 0,
+              "received_bytes": 0,
+              "queue_ms": 0,
+              "rtt_ms": 0,
+              "execution_ms": 0
+            }
+          }
+        },
+        {
+          "image": "A",
+          "prefill": {
+            "acknowledged_writes": 16255,
+            "anchor_offset": 16769024,
+            "live_prefix_pages": 1024,
+            "journal_format": "GJPIPE03",
+            "reuse_counters": [
+              0,
+              1
+            ]
+          },
+          "crash_exit": 137,
+          "recovered": {
+            "block": {
+              "role": "block",
+              "verified_after_reopen": true,
+              "acknowledged": false,
+              "verified_rollover_live_prefix_pages": 1024,
+              "old_cycle_anchor_verified": true
+            },
+            "files": {
+              "role": "files",
+              "verified_after_reopen": true,
+              "acknowledged": false
+            }
+          },
+          "drain_exit": 0,
+          "idle_rss_bytes": 20803584,
+          "load_rss_bytes": 25133056,
+          "load_cgroup_bytes": 268431360,
+          "guest_iops": 1477.0536122481205,
+          "guest_io": {
+            "read_ops": 1662,
+            "read_bytes": 11853824,
+            "write_ops": 12986,
+            "write_bytes": 392823808,
+            "io_ms": 864,
+            "weighted_io_ms": 1553,
+            "flush_ops": 7044,
+            "flush_ms": 497
+          },
+          "guest_write_bytes_per_ack_byte": 1.3186339887254228,
+          "pressure_delta_us": {
+            "cgroup": {
+              "memory": {
+                "some": 6549,
+                "full": 6532
+              },
+              "io": {
+                "some": 151789,
+                "full": 149215
+              },
+              "cpu": {
+                "some": 32864,
+                "full": 25093
+              }
+            },
+            "guest": {
+              "memory": {
+                "some": 6264,
+                "full": 6213
+              },
+              "io": {
+                "some": 273591,
+                "full": 259638
+              },
+              "cpu": {
+                "some": 70594,
+                "full": 0
+              }
+            }
+          },
+          "workloads": {
+            "block_write_flush": {
+              "attempts": 1500,
+              "successes": 1498,
+              "attempt_ops_s": 150.0,
+              "success_ops_s": 149.8,
+              "success_bytes": 6135808,
+              "outcomes": {
+                "ok": 1498,
+                "backpressure": 2
+              },
+              "details": {
+                "block error tag 5/journal slots busy": 2
+              },
+              "retries": 0,
+              "p99_ns": 2398790,
+              "pacing": {
+                "offered_rate": 150,
+                "planned": 1500,
+                "attempted": 1500,
+                "missed": 0,
+                "max_lag_ns": 5818336,
+                "first_launch_offset_ns": 66249,
+                "last_launch_offset_ns": 9994134952,
+                "completed_after_deadline": 0,
+                "max_completion_overrun_ns": 0
+              }
+            },
+            "nfs_read": {
+              "attempts": 500,
+              "successes": 500,
+              "attempt_ops_s": 50.0,
+              "success_ops_s": 50.0,
+              "success_bytes": 32768000,
+              "outcomes": {
+                "ok": 500
+              },
+              "details": {},
+              "retries": 0,
+              "p99_ns": 4090112,
+              "pacing": {
+                "offered_rate": 50,
+                "planned": 500,
+                "attempted": 500,
+                "missed": 0,
+                "max_lag_ns": 11695359,
+                "first_launch_offset_ns": 1398412,
+                "last_launch_offset_ns": 9980643151,
+                "completed_after_deadline": 0,
+                "max_completion_overrun_ns": 0
+              }
+            },
+            "nfs_write_flush": {
+              "attempts": 500,
+              "successes": 500,
+              "attempt_ops_s": 50.0,
+              "success_ops_s": 50.0,
+              "success_bytes": 32768000,
+              "outcomes": {
+                "ok": 500
+              },
+              "details": {},
+              "retries": 0,
+              "p99_ns": 4352863,
+              "pacing": {
+                "offered_rate": 50,
+                "planned": 500,
+                "attempted": 500,
+                "missed": 0,
+                "max_lag_ns": 11739194,
+                "first_launch_offset_ns": 1254829,
+                "last_launch_offset_ns": 9980458943,
+                "completed_after_deadline": 0,
+                "max_completion_overrun_ns": 0
+              }
+            },
+            "s3_put": {
+              "attempts": 250,
+              "successes": 247,
+              "attempt_ops_s": 25.0,
+              "success_ops_s": 24.7,
+              "success_bytes": 258998272,
+              "outcomes": {
+                "ok": 247,
+                "backpressure": 3
+              },
+              "details": {
+                "503/SlowDown": 3
+              },
+              "retries": 0,
+              "p99_ns": 8757559,
+              "pacing": {
+                "offered_rate": 25,
+                "planned": 250,
+                "attempted": 250,
+                "missed": 0,
+                "max_lag_ns": 9451107,
+                "first_launch_offset_ns": 63625,
+                "last_launch_offset_ns": 9961170997,
+                "completed_after_deadline": 0,
+                "max_completion_overrun_ns": 0
+              }
+            }
+          },
+          "nfs_rpc_delta": {
+            "READ": {
+              "requests": 500,
+              "transmissions": 500,
+              "timeouts": 0,
+              "sent_bytes": 94000,
+              "received_bytes": 32798000,
+              "queue_ms": 12,
+              "rtt_ms": 554,
+              "execution_ms": 573
+            },
+            "WRITE": {
+              "requests": 500,
+              "transmissions": 500,
+              "timeouts": 0,
+              "sent_bytes": 32864000,
+              "received_bytes": 34000,
+              "queue_ms": 9,
+              "rtt_ms": 789,
+              "execution_ms": 802
+            },
+            "COMMIT": {
+              "requests": 0,
+              "transmissions": 0,
+              "timeouts": 0,
+              "sent_bytes": 0,
+              "received_bytes": 0,
+              "queue_ms": 0,
+              "rtt_ms": 0,
+              "execution_ms": 0
+            },
+            "RENAME": {
+              "requests": 0,
+              "transmissions": 0,
+              "timeouts": 0,
+              "sent_bytes": 0,
+              "received_bytes": 0,
+              "queue_ms": 0,
+              "rtt_ms": 0,
+              "execution_ms": 0
+            }
+          }
+        }
+      ]
+    },
+    "alone-prefix": {
+      "order": "BA",
+      "workers": {
+        "block": 2,
+        "s3": 4,
+        "nfs_read": 2,
+        "nfs_write": 2
+      },
+      "seconds_per_cell": 10.0,
+      "offered_rates": {
+        "s3_put": 25,
+        "s3_get": 25,
+        "nfs_read": 50,
+        "nfs_write_flush": 50,
+        "block_write_flush": 150
+      },
+      "images": {
+        "A": "sha256:8ac871ec74226b6f5983bdbd7280188c865c5501cc17f650f328cc2cdc561da5",
+        "B": "sha256:9c8211bdd21c2ab8e370540907c5d3b385c4d339c14cb612cd5cba71290d112f"
+      },
+      "cleanup": {
+        "label": "task=gamja-mixed-rr-alone-prefix",
+        "failures": [],
+        "task_containers_remaining": 0,
+        "task_volumes_remaining": 0
+      },
+      "cells": [
+        {
+          "image": "B",
+          "prefill": {
+            "acknowledged_writes": 16255,
+            "anchor_offset": 16769024,
+            "live_prefix_pages": 1024,
+            "journal_format": "GJPIPE03",
+            "reuse_counters": [
+              0,
+              1
+            ]
+          },
+          "crash_exit": 137,
+          "recovered": {
+            "block": {
+              "role": "block",
+              "verified_after_reopen": true,
+              "acknowledged": false,
+              "verified_rollover_live_prefix_pages": 1024,
+              "old_cycle_anchor_verified": true
+            },
+            "files": {
+              "role": "files",
+              "verified_after_reopen": true,
+              "acknowledged": false
+            }
+          },
+          "drain_exit": 0,
+          "idle_rss_bytes": 21016576,
+          "load_rss_bytes": 21565440,
+          "load_cgroup_bytes": 222031872,
+          "guest_iops": 667.1630263275591,
+          "guest_io": {
+            "read_ops": 0,
+            "read_bytes": 0,
+            "write_ops": 6558,
+            "write_bytes": 22892544,
+            "io_ms": 952,
+            "weighted_io_ms": 1456,
+            "flush_ops": 3391,
+            "flush_ms": 507
+          },
+          "guest_write_bytes_per_ack_byte": 3.726,
+          "pressure_delta_us": {
+            "cgroup": {
+              "memory": {
+                "some": 0,
+                "full": 0
+              },
+              "io": {
+                "some": 481922,
+                "full": 481711
+              },
+              "cpu": {
+                "some": 31538,
+                "full": 31475
+              }
+            },
+            "guest": {
+              "memory": {
+                "some": 0,
+                "full": 0
+              },
+              "io": {
+                "some": 460978,
+                "full": 435646
+              },
+              "cpu": {
+                "some": 46910,
+                "full": 0
+              }
+            }
+          },
+          "workloads": {
+            "block_write_flush": {
+              "attempts": 1500,
+              "successes": 1500,
+              "attempt_ops_s": 150.0,
+              "success_ops_s": 150.0,
+              "success_bytes": 6144000,
+              "outcomes": {
+                "ok": 1500
+              },
+              "details": {},
+              "retries": 0,
+              "p99_ns": 3734058,
+              "pacing": {
+                "offered_rate": 150,
+                "planned": 1500,
+                "attempted": 1500,
+                "missed": 0,
+                "max_lag_ns": 5601404,
+                "first_launch_offset_ns": 48333,
+                "last_launch_offset_ns": 9994807789,
+                "completed_after_deadline": 0,
+                "max_completion_overrun_ns": 0
+              }
+            }
+          }
+        },
+        {
+          "image": "A",
+          "prefill": {
+            "acknowledged_writes": 16255,
+            "anchor_offset": 16769024,
+            "live_prefix_pages": 1024,
+            "journal_format": "GJPIPE03",
+            "reuse_counters": [
+              0,
+              1
+            ]
+          },
+          "crash_exit": 137,
+          "recovered": {
+            "block": {
+              "role": "block",
+              "verified_after_reopen": true,
+              "acknowledged": false,
+              "verified_rollover_live_prefix_pages": 1024,
+              "old_cycle_anchor_verified": true
+            },
+            "files": {
+              "role": "files",
+              "verified_after_reopen": true,
+              "acknowledged": false
+            }
+          },
+          "drain_exit": 0,
+          "idle_rss_bytes": 20905984,
+          "load_rss_bytes": 21393408,
+          "load_cgroup_bytes": 221913088,
+          "guest_iops": 416.5934005627701,
+          "guest_io": {
+            "read_ops": 0,
+            "read_bytes": 0,
+            "write_ops": 4116,
+            "write_bytes": 17761280,
+            "io_ms": 6201,
+            "weighted_io_ms": 12134,
+            "flush_ops": 2174,
+            "flush_ms": 5926
+          },
+          "guest_write_bytes_per_ack_byte": 4.77035203520352,
+          "pressure_delta_us": {
+            "cgroup": {
+              "memory": {
+                "some": 0,
+                "full": 0
+              },
+              "io": {
+                "some": 2505408,
+                "full": 2502468
+              },
+              "cpu": {
+                "some": 17986,
+                "full": 17970
+              }
+            },
+            "guest": {
+              "memory": {
+                "some": 0,
+                "full": 0
+              },
+              "io": {
+                "some": 2510799,
+                "full": 2487956
+              },
+              "cpu": {
+                "some": 29955,
+                "full": 0
+              }
+            }
+          },
+          "workloads": {
+            "block_write_flush": {
+              "attempts": 909,
+              "successes": 909,
+              "attempt_ops_s": 90.9,
+              "success_ops_s": 90.9,
+              "success_bytes": 3723264,
+              "outcomes": {
+                "ok": 909
+              },
+              "details": {},
+              "retries": 0,
+              "p99_ns": 73170397,
+              "pacing": {
+                "offered_rate": 150,
+                "planned": 1500,
+                "attempted": 909,
+                "missed": 591,
+                "max_lag_ns": 6651545,
+                "first_launch_offset_ns": 61041,
+                "last_launch_offset_ns": 9993627652,
+                "completed_after_deadline": 2,
+                "max_completion_overrun_ns": 17846968
+              }
+            }
+          }
+        }
+      ]
+    },
+    "alone-prefix-repeat": {
+      "order": "AB",
+      "workers": {
+        "block": 2,
+        "s3": 4,
+        "nfs_read": 2,
+        "nfs_write": 2
+      },
+      "seconds_per_cell": 10.0,
+      "offered_rates": {
+        "s3_put": 25,
+        "s3_get": 25,
+        "nfs_read": 50,
+        "nfs_write_flush": 50,
+        "block_write_flush": 150
+      },
+      "images": {
+        "A": "sha256:8ac871ec74226b6f5983bdbd7280188c865c5501cc17f650f328cc2cdc561da5",
+        "B": "sha256:9c8211bdd21c2ab8e370540907c5d3b385c4d339c14cb612cd5cba71290d112f"
+      },
+      "cleanup": {
+        "label": "task=gamja-mixed-rr-alone-prefix-repeat",
+        "failures": [],
+        "task_containers_remaining": 0,
+        "task_volumes_remaining": 0
+      },
+      "cells": [
+        {
+          "image": "A",
+          "prefill": {
+            "acknowledged_writes": 16255,
+            "anchor_offset": 16769024,
+            "live_prefix_pages": 1024,
+            "journal_format": "GJPIPE03",
+            "reuse_counters": [
+              0,
+              1
+            ]
+          },
+          "crash_exit": 137,
+          "recovered": {
+            "block": {
+              "role": "block",
+              "verified_after_reopen": true,
+              "acknowledged": false,
+              "verified_rollover_live_prefix_pages": 1024,
+              "old_cycle_anchor_verified": true
+            },
+            "files": {
+              "role": "files",
+              "verified_after_reopen": true,
+              "acknowledged": false
+            }
+          },
+          "drain_exit": 0,
+          "idle_rss_bytes": 20774912,
+          "load_rss_bytes": 21426176,
+          "load_cgroup_bytes": 221437952,
+          "guest_iops": 666.5798978981807,
+          "guest_io": {
+            "read_ops": 0,
+            "read_bytes": 0,
+            "write_ops": 6612,
+            "write_bytes": 23077888,
+            "io_ms": 934,
+            "weighted_io_ms": 1478,
+            "flush_ops": 3419,
+            "flush_ms": 511
+          },
+          "guest_write_bytes_per_ack_byte": 3.7611815754339117,
+          "pressure_delta_us": {
+            "cgroup": {
+              "memory": {
+                "some": 0,
+                "full": 0
+              },
+              "io": {
+                "some": 365267,
+                "full": 365223
+              },
+              "cpu": {
+                "some": 25165,
+                "full": 25157
+              }
+            },
+            "guest": {
+              "memory": {
+                "some": 0,
+                "full": 0
+              },
+              "io": {
+                "some": 397187,
+                "full": 376287
+              },
+              "cpu": {
+                "some": 40520,
+                "full": 0
+              }
+            }
+          },
+          "workloads": {
+            "block_write_flush": {
+              "attempts": 1498,
+              "successes": 1498,
+              "attempt_ops_s": 149.8,
+              "success_ops_s": 149.8,
+              "success_bytes": 6135808,
+              "outcomes": {
+                "ok": 1498
+              },
+              "details": {},
+              "retries": 0,
+              "p99_ns": 3811785,
+              "pacing": {
+                "offered_rate": 150,
+                "planned": 1500,
+                "attempted": 1498,
+                "missed": 2,
+                "max_lag_ns": 5055298,
+                "first_launch_offset_ns": 70000,
+                "last_launch_offset_ns": 9993470749,
+                "completed_after_deadline": 0,
+                "max_completion_overrun_ns": 0
+              }
+            }
+          }
+        },
+        {
+          "image": "B",
+          "prefill": {
+            "acknowledged_writes": 16255,
+            "anchor_offset": 16769024,
+            "live_prefix_pages": 1024,
+            "journal_format": "GJPIPE03",
+            "reuse_counters": [
+              0,
+              1
+            ]
+          },
+          "crash_exit": 137,
+          "recovered": {
+            "block": {
+              "role": "block",
+              "verified_after_reopen": true,
+              "acknowledged": false,
+              "verified_rollover_live_prefix_pages": 1024,
+              "old_cycle_anchor_verified": true
+            },
+            "files": {
+              "role": "files",
+              "verified_after_reopen": true,
+              "acknowledged": false
+            }
+          },
+          "drain_exit": 0,
+          "idle_rss_bytes": 20992000,
+          "load_rss_bytes": 21569536,
+          "load_cgroup_bytes": 221663232,
+          "guest_iops": 666.428756073876,
+          "guest_io": {
+            "read_ops": 0,
+            "read_bytes": 0,
+            "write_ops": 6605,
+            "write_bytes": 22945792,
+            "io_ms": 873,
+            "weighted_io_ms": 1534,
+            "flush_ops": 3414,
+            "flush_ms": 544
+          },
+          "guest_write_bytes_per_ack_byte": 3.7346666666666666,
+          "pressure_delta_us": {
+            "cgroup": {
+              "memory": {
+                "some": 0,
+                "full": 0
+              },
+              "io": {
+                "some": 512555,
+                "full": 512453
+              },
+              "cpu": {
+                "some": 31486,
+                "full": 31464
+              }
+            },
+            "guest": {
+              "memory": {
+                "some": 0,
+                "full": 0
+              },
+              "io": {
+                "some": 470262,
+                "full": 443264
+              },
+              "cpu": {
+                "some": 46285,
+                "full": 0
+              }
+            }
+          },
+          "workloads": {
+            "block_write_flush": {
+              "attempts": 1500,
+              "successes": 1500,
+              "attempt_ops_s": 150.0,
+              "success_ops_s": 150.0,
+              "success_bytes": 6144000,
+              "outcomes": {
+                "ok": 1500
+              },
+              "details": {},
+              "retries": 0,
+              "p99_ns": 3573945,
+              "pacing": {
+                "offered_rate": 150,
+                "planned": 1500,
+                "attempted": 1500,
+                "missed": 0,
+                "max_lag_ns": 5864803,
+                "first_launch_offset_ns": 58417,
+                "last_launch_offset_ns": 9993722668,
+                "completed_after_deadline": 0,
+                "max_completion_overrun_ns": 0
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "diagnostics": {
+    "A": {
+      "grant_count": 43,
+      "moved_pages": 1025,
+      "phase_ns": {
+        "turn_wait": {
+          "count": 43,
+          "sum": 6627,
+          "median": 166,
+          "max": 292
+        },
+        "drain": {
+          "count": 43,
+          "sum": 1245,
+          "median": 41,
+          "max": 83
+        },
+        "scan": {
+          "count": 43,
+          "sum": 3670,
+          "median": 84,
+          "max": 208
+        },
+        "plan": {
+          "count": 43,
+          "sum": 40014584,
+          "median": 914231,
+          "max": 1877961
+        },
+        "root_match": {
+          "count": 43,
+          "sum": 3624133,
+          "median": 77541,
+          "max": 207746
+        },
+        "load": {
+          "count": 43,
+          "sum": 17348055,
+          "median": 376034,
+          "max": 758526
+        },
+        "grant": {
+          "count": 43,
+          "sum": 38073249,
+          "median": 793567,
+          "max": 1648424
+        },
+        "total": {
+          "count": 43,
+          "sum": 99071563,
+          "median": 2173163,
+          "max": 3980043
+        }
+      },
+      "device": {
+        "plan/read": {
+          "calls": 1032,
+          "bytes": 1056768,
+          "queue_ns": 66771,
+          "service_ns": 24288575
+        },
+        "load/read": {
+          "calls": 1025,
+          "bytes": 4198400,
+          "queue_ns": 45740,
+          "service_ns": 2899481
+        },
+        "grant/read": {
+          "calls": 147,
+          "bytes": 602112,
+          "queue_ns": 7210,
+          "service_ns": 115415
+        },
+        "grant/write": {
+          "calls": 687,
+          "bytes": 5443584,
+          "queue_ns": 31112,
+          "service_ns": 1420483
+        },
+        "grant/flush": {
+          "calls": 43,
+          "bytes": 0,
+          "queue_ns": 6294,
+          "service_ns": 15126393
+        },
+        "grant/durable_write": {
+          "calls": 43,
+          "bytes": 352256,
+          "queue_ns": 6624,
+          "service_ns": 3652419
+        }
+      },
+      "hint_entries": [
+        0
+      ],
+      "hint_bytes": [
+        0
+      ],
+      "host_vm_cpu_sampling": {
+        "server": {
+          "samples": 514,
+          "cpu_ns": 6219278500
+        },
+        "client": {
+          "samples": 514,
+          "cpu_ns": 1606760375
+        }
+      },
+      "sampler_gaps": {
+        "server": {
+          "count": 0,
+          "largest": []
+        },
+        "client": {
+          "count": 0,
+          "largest": []
+        },
+        "host": {
+          "count": 0,
+          "largest": []
+        }
+      },
+      "guest_device_totals": {
+        "read_ops": 2242,
+        "read_bytes": 14372864,
+        "write_ops": 12998,
+        "write_bytes": 402788352,
+        "io_ms": 902,
+        "weighted_io_ms": 1521,
+        "flush_ops": 7050,
+        "flush_ms": 512
+      },
+      "slowest_body_request": {
+        "id": 33885,
+        "result": "ok",
+        "client_write_flush_ns": 4255828,
+        "selected_reuse_floor_through": [
+          600,
+          624
+        ],
+        "body_phase_ns": 758526,
+        "device_reads": 24,
+        "device_queue_ns": 1501,
+        "device_service_ns": 122706,
+        "max_read_service_ns": 34999,
+        "commit_writer_wait_ns": 508364,
+        "commit_writer_held_ns": 1004813
+      }
+    },
+    "B": {
+      "grant_count": 43,
+      "moved_pages": 1025,
+      "phase_ns": {
+        "turn_wait": {
+          "count": 43,
+          "sum": 8457,
+          "median": 208,
+          "max": 333
+        },
+        "drain": {
+          "count": 43,
+          "sum": 1170,
+          "median": 41,
+          "max": 125
+        },
+        "scan": {
+          "count": 43,
+          "sum": 3039,
+          "median": 83,
+          "max": 125
+        },
+        "plan": {
+          "count": 43,
+          "sum": 1980216,
+          "median": 2334,
+          "max": 1870925
+        },
+        "root_match": {
+          "count": 43,
+          "sum": 5292488,
+          "median": 107414,
+          "max": 438283
+        },
+        "load": {
+          "count": 43,
+          "sum": 64693342,
+          "median": 1503932,
+          "max": 3244483
+        },
+        "grant": {
+          "count": 43,
+          "sum": 48518540,
+          "median": 858859,
+          "max": 3312982
+        },
+        "total": {
+          "count": 43,
+          "sum": 120497252,
+          "median": 2734700,
+          "max": 5352237
+        }
+      },
+      "device": {
+        "load/read": {
+          "calls": 1025,
+          "bytes": 4198400,
+          "queue_ns": 68414,
+          "service_ns": 45002816
+        },
+        "grant/read": {
+          "calls": 137,
+          "bytes": 561152,
+          "queue_ns": 7209,
+          "service_ns": 121909
+        },
+        "grant/write": {
+          "calls": 687,
+          "bytes": 5443584,
+          "queue_ns": 32727,
+          "service_ns": 1572540
+        },
+        "grant/flush": {
+          "calls": 43,
+          "bytes": 0,
+          "queue_ns": 4877,
+          "service_ns": 22878212
+        },
+        "grant/durable_write": {
+          "calls": 43,
+          "bytes": 352256,
+          "queue_ns": 1005481,
+          "service_ns": 5356822
+        },
+        "plan/read": {
+          "calls": 24,
+          "bytes": 24576,
+          "queue_ns": 2206,
+          "service_ns": 1101941
+        }
+      },
+      "hint_entries": [
+        1025
+      ],
+      "hint_bytes": [
+        196560
+      ],
+      "host_vm_cpu_sampling": {
+        "server": {
+          "samples": 514,
+          "cpu_ns": 6214292833
+        },
+        "client": {
+          "samples": 514,
+          "cpu_ns": 1580751625
+        }
+      },
+      "sampler_gaps": {
+        "server": {
+          "count": 0,
+          "largest": []
+        },
+        "client": {
+          "count": 0,
+          "largest": []
+        },
+        "host": {
+          "count": 0,
+          "largest": []
+        }
+      },
+      "guest_device_totals": {
+        "read_ops": 1021,
+        "read_bytes": 4358144,
+        "write_ops": 12922,
+        "write_bytes": 405422080,
+        "io_ms": 1292,
+        "weighted_io_ms": 2021,
+        "flush_ops": 7009,
+        "flush_ms": 564
+      },
+      "slowest_body_request": {
+        "id": 34599,
+        "result": "ok",
+        "client_write_flush_ns": 4974744,
+        "selected_reuse_floor_through": [
+          984,
+          1008
+        ],
+        "body_phase_ns": 3244483,
+        "device_reads": 24,
+        "device_queue_ns": 2336,
+        "device_service_ns": 2424330,
+        "max_read_service_ns": 280953,
+        "commit_writer_wait_ns": 375,
+        "commit_writer_held_ns": 1174104
+      }
+    }
+  },
+  "discarded_full_window_candidate": {
+    "sha256": "8e36f3d47ab104dd6a8410f6ef8a03741b2954bf5f94685d506fbe96dd44b6f7",
+    "proof_reads": 1032,
+    "reason": "The full live window includes the hot ring ranges and does not fit the bounded hint cache. It used the bitmap fallback throughout."
+  },
+  "decision": "Discard the cache candidate. Mixed guest reads fell, but Block p99 and Block journal-slot backpressure worsened in both B arms. Retain only the opt-in request ID on the existing phase marker.",
+  "diagnostic_interpretation": "The oldest-prefix cache moved the same 1025 pages in 43 grants and removed 1008 proof reads. The freed I/O did not reduce total observed rollover time. Candidate body read time rose inside the granted read call, with no comparable growth in admission queue time. The paired traces show the shift and reduced guest read count, but do not independently assign buffered read-call time to cache misses, device service, or short vCPU stalls.",
+  "standalone_first_pair_caveat": "A missed 591 of 1500 offered slots and had 2.49 seconds of full guest I/O pressure. Treat BA as a device-pressure outlier and compare the AB retest separately. A local compile and tests overlapped part of the run. The guest counters locate I/O pressure without proving its cause.",
+  "discarded_candidate_patch": "--- a/crates/volume/src/journal/index/pipeline/reuse.rs\n+++ b/crates/volume/src/journal/index/pipeline/reuse.rs\n@@ -11,6 +11,8 @@\n const MAX_KEY: usize = PREFIX.len() + 16 + live::KEY_BYTES;\n const MAX_BATCH: usize = 24;\n const FALLBACK_BATCH: usize = 16;\n+const REUSE_HINT_BYTES: usize = 192 * 1024;\n+const REUSE_HINT_INITIAL: usize = 32;\n \n struct Replacement {\n     key: [u8; MAX_KEY],\n@@ -42,6 +44,57 @@\n     records: usize,\n     pages: usize,\n     candidates: Option<[Candidate; MAX_BATCH]>,\n+}\n+\n+impl ReuseBatch {\n+    fn push(&mut self, candidate: Candidate) -> Result<()> {\n+        let candidates = self\n+            .candidates\n+            .get_or_insert_with(|| [candidate; MAX_BATCH]);\n+        let slot = candidates\n+            .get_mut(self.pages)\n+            .ok_or_else(|| corrupt(\"pipeline reuse candidates exceed the page bound\"))?;\n+        *slot = candidate;\n+        self.pages += 1;\n+        Ok(())\n+    }\n+}\n+\n+struct ReuseHint {\n+    sequence: u64,\n+    extent: Extent,\n+    key: [u8; live::KEY_BYTES],\n+    key_len: u8,\n+}\n+\n+struct ReuseHints {\n+    entries: Vec<ReuseHint>,\n+    end: u64,\n+    memory: MemoryLease,\n+}\n+\n+impl ReuseHints {\n+    fn remember(&mut self, hint: ReuseHint) -> bool {\n+        let entries = &mut self.entries;\n+        if entries.len() == entries.capacity() {\n+            let capacity = (entries.len() * 2)\n+                .max(REUSE_HINT_INITIAL)\n+                .min(REUSE_HINT_BYTES / size_of::<ReuseHint>());\n+            let bytes = capacity * size_of::<ReuseHint>();\n+            // Growing the vector can briefly hold both allocations.\n+            if capacity == entries.len()\n+                || self.memory.resize(self.memory.bytes() + bytes).is_err()\n+                || entries.try_reserve_exact(capacity - entries.len()).is_err()\n+            {\n+                return false;\n+            }\n+            self.memory\n+                .resize(bytes)\n+                .expect(\"shrinking reuse hint lease\");\n+        }\n+        entries.push(hint);\n+        true\n+    }\n }\n \n /// Conservative set of live record slots from one checkpointed window.\n@@ -50,11 +103,13 @@\n     first: u64,\n     end: u64,\n     live: Vec<u64>,\n-    _memory: MemoryLease,\n+    hints: Option<ReuseHints>,\n+    bitmap_memory: MemoryLease,\n+    incarnation: [u8; 16],\n }\n \n impl PipelineReuseWindow {\n-    fn new(store: &Store, floor: u64, end: u64) -> Result<Self> {\n+    fn new(store: &Store, incarnation: [u8; 16], floor: u64, end: u64) -> Result<Self> {\n         let words = usize::try_from((end - floor).div_ceil(64)).map_err(|_| {\n             Error::ResourceExhausted(\"pipeline reuse map exceeds address space\".into())\n         })?;\n@@ -70,7 +125,9 @@\n             first: floor + 1,\n             end,\n             live,\n-            _memory: memory,\n+            hints: None,\n+            bitmap_memory: memory,\n+            incarnation,\n         })\n     }\n \n@@ -134,11 +191,30 @@\n                     let extent = Extent::decode(\n                         inline.ok_or_else(|| corrupt(\"invalid external pipeline page\"))?,\n                     )?;\n-                    self.window.mark(self.layout.sequence(extent)?)?;\n+                    let sequence = self.layout.sequence(extent)?;\n+                    self.window.mark(sequence)?;\n+                    if let Some(hints) = &mut self.window.hints\n+                        && sequence <= hints.end\n+                    {\n+                        let key = &key[self.prefix.len()..];\n+                        let mut unscoped = [0; live::KEY_BYTES];\n+                        unscoped[..key.len()].copy_from_slice(key);\n+                        if !hints.remember(ReuseHint {\n+                            sequence,\n+                            extent,\n+                            key: unscoped,\n+                            key_len: key.len() as u8,\n+                        }) {\n+                            self.window.hints = None;\n+                        }\n+                    }\n                 }\n                 Ok(true)\n             },\n         )? {}\n+        if let Some(hints) = &mut self.window.hints {\n+            hints.entries.sort_unstable_by_key(|hint| hint.sequence);\n+        }\n         Ok(self.window)\n     }\n }\n@@ -163,7 +239,9 @@\n \n     pub fn install_reuse_window(&mut self, window: PipelineReuseWindow) {\n         let floor = self.journal.reuse_cut();\n-        if window.first == floor + 1\n+        if window.incarnation == self.journal.incarnation()\n+            && self.store.owns_memory_lease(&window.bitmap_memory)\n+            && window.first == floor + 1\n             && window.end <= self.journal.checkpointed_sequence()\n             && self\n                 .reuse_window\n@@ -182,11 +260,18 @@\n         if end < floor {\n             return Err(corrupt(\"pipeline reuse floor is ahead of the snapshot cut\"));\n         }\n+        let mut window =\n+            PipelineReuseWindow::new(&self.store, self.journal.incarnation(), floor, end)?;\n+        window.hints = self.store.reserve_memory(0).ok().map(|memory| ReuseHints {\n+            entries: Vec::new(),\n+            end: end.min(floor.saturating_add((REUSE_HINT_BYTES / size_of::<ReuseHint>()) as u64)),\n+            memory,\n+        });\n         Ok(PipelineReuseScan {\n             snapshot,\n             prefix: self.prefix,\n             layout: self.journal.payload_layout(),\n-            window: PipelineReuseWindow::new(&self.store, floor, end)?,\n+            window,\n         })\n     }\n \n@@ -230,6 +315,12 @@\n                 \"Store budget cannot materialize a pipeline page\".into(),\n             ));\n         }\n+        let hint_usage = due_ns.map(|_| {\n+            self.reuse_window\n+                .as_ref()\n+                .and_then(|window| window.hints.as_ref())\n+                .map_or((0, 0), |hints| (hints.entries.len(), hints.memory.bytes()))\n+        });\n         let mut timing = due_ns.map(|_| ReuseTiming::default());\n         let (through, count, moved_pages, planned_ns) = crate::device::JournalPhase::BlockRollover\n             .observe_store(|| {\n@@ -240,6 +331,21 @@\n                 let moved_pages = self.materialize_and_grant(plan, batch, &mut timing)?;\n                 Ok::<_, Error>((through, count, moved_pages, planned_ns))\n             })?;\n+        if let Some(window) = &mut self.reuse_window\n+            && window\n+                .hints\n+                .as_ref()\n+                .is_some_and(|hints| hints.end <= through)\n+        {\n+            window.hints = None;\n+        }\n+        if self\n+            .reuse_window\n+            .as_ref()\n+            .is_some_and(|window| window.end == through)\n+        {\n+            self.reuse_window = None;\n+        }\n         self.reuse_status.grants += 1;\n         self.reuse_status.last_start_unix_ns = wall.as_nanos().min(u128::from(u64::MAX)) as u64;\n         self.reuse_status.last_elapsed_ns =\n@@ -251,6 +357,7 @@\n             Some(drained_ns),\n             Some(scan_done_ns),\n             Some(planned_ns),\n+            Some((hint_entries, hint_bytes)),\n             Some(timing),\n         ) = (\n             due_ns,\n@@ -258,11 +365,12 @@\n             drained_ns,\n             scan_done_ns,\n             planned_ns,\n+            hint_usage,\n             timing,\n         ) {\n             let done_ns = model::io::trace::monotonic_ns();\n             eprintln!(\n-                \"block_pipeline_reuse pid={} pool={:032x} incarnation={:032x} floor={floor} through={through} checkpoint={checkpoint} records={count} moved_pages={moved_pages} due_ns={due_ns} turn_ns={turn_ns} drained_ns={drained_ns} scan_done_ns={scan_done_ns} planned_ns={planned_ns} matched_ns={} loaded_ns={} done_ns={done_ns}\",\n+                \"block_pipeline_reuse pid={} pool={:032x} incarnation={:032x} floor={floor} through={through} checkpoint={checkpoint} records={count} moved_pages={moved_pages} hint_entries={hint_entries} hint_bytes={hint_bytes} due_ns={due_ns} turn_ns={turn_ns} drained_ns={drained_ns} scan_done_ns={scan_done_ns} planned_ns={planned_ns} matched_ns={} loaded_ns={} done_ns={done_ns}\",\n                 std::process::id(),\n                 u128::from_be_bytes(self.store.id()),\n                 u128::from_be_bytes(self.journal.incarnation()),\n@@ -285,6 +393,15 @@\n             pages: 0,\n             candidates: None,\n         };\n+        if let Some(hints) = &window.hints {\n+            let start = hints.entries.partition_point(|hint| hint.sequence <= floor);\n+            let remaining = hints.entries.len() - start;\n+            if remaining != 0\n+                && (remaining >= batch || window.retained_after(hints.end).next().is_none())\n+            {\n+                return self.plan_hinted_reuse(window, hints, start, batch, plan);\n+            }\n+        }\n         let mut retained = window.retained_after(floor);\n         while plan.records < MAX_BATCH && plan.pages < batch {\n             let Some(sequence) = retained.next() else {\n@@ -307,22 +424,54 @@\n             for (key, extent) in entries.into_iter().flatten() {\n                 let Some(extent) = extent else { continue };\n                 let (key, key_len) = self.key(key)?;\n-                let candidate = Candidate {\n+                plan.push(Candidate {\n                     key,\n                     key_len,\n                     extent,\n-                };\n-                let candidates = plan\n-                    .candidates\n-                    .get_or_insert_with(|| [candidate; MAX_BATCH]);\n-                let slot = candidates\n-                    .get_mut(plan.pages)\n-                    .ok_or_else(|| corrupt(\"pipeline reuse candidates exceed the page bound\"))?;\n-                *slot = candidate;\n-                plan.pages += 1;\n+                })?;\n             }\n         }\n         plan.through = retained.next().map_or(window.end, |sequence| sequence - 1);\n+        Ok(plan)\n+    }\n+\n+    fn plan_hinted_reuse(\n+        &self,\n+        window: &PipelineReuseWindow,\n+        hints: &ReuseHints,\n+        start: usize,\n+        batch: usize,\n+        mut plan: ReuseBatch,\n+    ) -> Result<ReuseBatch> {\n+        // The durable root already contains these approved references.\n+        // The current root and body digest are checked before reuse.\n+        let mut groups = hints.entries[start..]\n+            .chunk_by(|a, b| a.sequence == b.sequence)\n+            .peekable();\n+        let fallback_start = || window.retained_after(hints.end).next();\n+        while plan.records < MAX_BATCH && plan.pages < batch {\n+            let Some(group) = groups.next() else {\n+                break;\n+            };\n+            if plan.pages != 0 && plan.pages + group.len() > batch {\n+                plan.through = group[0].sequence - 1;\n+                return Ok(plan);\n+            }\n+            plan.records += 1;\n+            for hint in group {\n+                let (key, key_len) = self.key(&hint.key[..usize::from(hint.key_len)])?;\n+                plan.push(Candidate {\n+                    key,\n+                    key_len,\n+                    extent: hint.extent,\n+                })?;\n+            }\n+        }\n+        plan.through = groups\n+            .peek()\n+            .map(|group| group[0].sequence)\n+            .or_else(fallback_start)\n+            .map_or(window.end, |next| next - 1);\n         Ok(plan)\n     }\n \n@@ -518,6 +667,47 @@\n             append(&mut index, &[value], value)?;\n         }\n         assert_eq!(index.checkpoint()?, 32);\n+        let window = index.capture_reuse_scan()?.scan()?;\n+        assert!(window.hints.is_some());\n+        let fast = index.plan_reuse_batch(&window, 0, MAX_BATCH)?;\n+        drop(window);\n+\n+        let scan = index.capture_reuse_scan()?;\n+        let available = store.limits().memory_bytes - store.budget_stats().used_bytes;\n+        let busy =\n+            store.reserve_memory(available - CURSOR_WORKING_BYTES - BACKEND_WORKING_BYTES)?;\n+        let window = scan.scan()?;\n+        assert!(window.hints.is_none());\n+        drop(busy);\n+        let fallback = index.plan_reuse_batch(&window, 0, MAX_BATCH)?;\n+        assert_eq!(\n+            (fast.through, fast.pages),\n+            (fallback.through, fallback.pages)\n+        );\n+        for (fast, fallback) in fast\n+            .candidates\n+            .unwrap()\n+            .iter()\n+            .zip(fallback.candidates.unwrap())\n+        {\n+            assert_eq!(fast.key(), fallback.key());\n+            assert_eq!(fast.extent, fallback.extent);\n+        }\n+        let expected_tail = index.plan_reuse_batch(&window, MAX_BATCH as u64, MAX_BATCH)?;\n+        drop(window);\n+\n+        let mut scan = index.capture_reuse_scan()?;\n+        scan.window.hints.as_mut().unwrap().end = MAX_BATCH as u64 + 1;\n+        let window = scan.scan()?;\n+        assert_eq!(window.hints.as_ref().unwrap().entries.len(), MAX_BATCH + 1);\n+        let head = index.plan_reuse_batch(&window, 0, MAX_BATCH)?;\n+        assert_eq!(head.through, MAX_BATCH as u64);\n+        let tail = index.plan_reuse_batch(&window, head.through, MAX_BATCH)?;\n+        assert_eq!(\n+            (tail.through, tail.pages),\n+            (expected_tail.through, expected_tail.pages)\n+        );\n+        drop(window);\n         assert!(index.reserve_approvals(1)?);\n         assert_eq!(index.journal.reuse_cut(), MAX_BATCH as u64);\n         index.stage(b\"new\", &[33; PAGE_BYTES])?;\n@@ -544,7 +734,7 @@\n         )?;\n         let start = 987;\n         let end = start + 262;\n-        let mut window = PipelineReuseWindow::new(&store, start, end)?;\n+        let mut window = PipelineReuseWindow::new(&store, [0; 16], start, end)?;\n         let marked = [1, 2, 63, 64, 65, 128, 193, 257, 262].map(|offset| start + offset);\n         for slot in marked {\n             window.mark(slot)?;\n@@ -561,7 +751,7 @@\n         }\n         assert!(window.retained_after(u64::MAX).next().is_none());\n         assert!(\n-            PipelineReuseWindow::new(&store, end, end)?\n+            PipelineReuseWindow::new(&store, [0; 16], end, end)?\n                 .retained_after(end)\n                 .next()\n                 .is_none()\n",
+  "retained_trace_link": {
+    "grants": 43,
+    "joined_with_client_and_device": 43,
+    "example_request": 32783,
+    "example_client_write_flush_ns": 2544752,
+    "checks": {
+      "test-final-volume.log": "ok. 83 passed; 0 failed; 0 ignored; 0 measured; 56 filtered out; finished in 14.78s",
+      "test-final-pool.log": "ok. 24 passed; 0 failed; 2 ignored; 0 measured; 91 filtered out; finished in 5.24s",
+      "retained-tests.log": "ok. 83 passed; 0 failed; 0 ignored; 0 measured; 56 filtered out; finished in 15.17s"
+    }
+  },
+  "cleanup": {
+    "labs": [
+      {
+        "label": "task=gamja-mixed-rr-mixed",
+        "failures": [],
+        "task_containers_remaining": 0,
+        "task_volumes_remaining": 0
+      },
+      {
+        "label": "task=gamja-mixed-rr-alone",
+        "failures": [],
+        "task_containers_remaining": 0,
+        "task_volumes_remaining": 0
+      },
+      {
+        "label": "task=gamja-mixed-rr-trace",
+        "failures": [],
+        "task_containers_remaining": 0,
+        "task_volumes_remaining": 0
+      },
+      {
+        "label": "task=gamja-mixed-rr-alone-repeat",
+        "failures": [],
+        "task_containers_remaining": 0,
+        "task_volumes_remaining": 0
+      },
+      {
+        "label": "task=gamja-mixed-rr-trace-prefix",
+        "failures": [],
+        "task_containers_remaining": 0,
+        "task_volumes_remaining": 0
+      },
+      {
+        "label": "task=gamja-mixed-rr-mixed-prefix",
+        "failures": [],
+        "task_containers_remaining": 0,
+        "task_volumes_remaining": 0
+      },
+      {
+        "label": "task=gamja-mixed-rr-alone-prefix",
+        "failures": [],
+        "task_containers_remaining": 0,
+        "task_volumes_remaining": 0
+      },
+      {
+        "label": "task=gamja-mixed-rr-retained-trace",
+        "failures": [],
+        "task_containers_remaining": 0,
+        "task_volumes_remaining": 0
+      },
+      {
+        "label": "task=gamja-mixed-rr-alone-prefix-repeat",
+        "failures": [],
+        "task_containers_remaining": 0,
+        "task_volumes_remaining": 0
+      }
+    ],
+    "temporary_colima_profiles": "both removed with their data disks",
+    "workspace": "temporary images, logs and fixtures removed after extracting diagnostics"
+  }
+}

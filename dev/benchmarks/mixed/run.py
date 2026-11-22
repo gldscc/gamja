@@ -31,13 +31,14 @@ NFS_JOURNAL_INPUT = "activation-64k"
 S3_REPEAT_SOURCE = "repeat-put-corpus-source"
 BLOCK_ROLLOVER_PREFILL = 16_383 - 128  # Leave 128 GJPIPE02 singleton slots unused.
 MAX_PER_THREAD = 65536
-PACED_OPERATIONS = {"block_write_flush", "nfs_read", "nfs_write_flush", "s3_put", "s3_get"}
+PACED_OPERATIONS = {"block_read", "block_write_flush", "nfs_read", "nfs_write_flush", "s3_put", "s3_get"}
 
 
 def fixtures(config, volume=None):
     token = Path(config["block_token_file"]).read_text().strip()
     return Block(config["block_port"], token, bytes.fromhex(volume or config["volume"]),
-                 config["shard"], config["epoch"], bytes.fromhex(config["writer"]))
+                 config["shard"], config["epoch"], bytes.fromhex(config["writer"]),
+                 config.get("stall_trace", False))
 
 
 class TestHttpClient(s3.helper.Client):
@@ -248,7 +249,7 @@ def finish_attempt(row, started, trace):
         row.update(start_monotonic_ns=started, end_monotonic_ns=ended, end_wall_ns=time.time_ns())
 
 
-def nfs_worker(config, name, worker, read):
+def nfs_worker(config, name, worker, read, tail_trigger=None):
     mount = Path(config["nfs_mount"])
     size = config["nfs_bytes"]
     path = mount / ("read-source" if read else f"mixed-{name}-{worker}")
@@ -288,6 +289,8 @@ def nfs_worker(config, name, worker, read):
                 row.update(hot_slot=slot, worker=worker, sequence=sequence)
             if hot or repeat_body is not None:
                 row["repeated_body"] = repeated
+            if trace:
+                row["nfs_offset"] = offset
             mark = time.monotonic_ns()
             try:
                 if read:
@@ -304,6 +307,17 @@ def nfs_worker(config, name, worker, read):
                 row.update(result="backpressure" if e.errno in (errno.EAGAIN, errno.EBUSY) else "error",
                            detail=f"errno={e.errno}")
             finish_attempt(row, mark, trace)
+            if (tail_trigger is not None and row["result"] == "ok"
+                    and row["ns"] >= config["nfs_write_tail_ms"] * 1_000_000):
+                try:
+                    with tail_trigger.open("x") as output:
+                        json.dump({"worker": worker, "sequence": sequence, "offset": offset,
+                                   "start_monotonic_ns": mark, "end_monotonic_ns": mark + row["ns"],
+                                   "end_wall_ns": row.get("end_wall_ns", time.time_ns()),
+                                   "write_ns": row["write_ns"], "flush_ns": row["flush_ns"],
+                                   "ns": row["ns"]}, output)
+                except FileExistsError:
+                    pass
             if read and row["result"] == "ok" and view != payload("nfs-read", 0, sequence % NFS_SLOTS, size):
                 row.update(result="error", detail="read verification")
             sequence = yield (mode, row)
@@ -363,20 +377,24 @@ def block_read_worker(config, worker, corpus):
     client = fixtures(config)
     rng = random.Random(f"{SEED}:block-read:{worker}")
     size = config["block_bytes"]
+    trace = config.get("stall_trace", False)
     try:
         yield ("block_read", None)
         while True:
             offset = rng.randrange(BLOCK_READ_WINDOW // size) * size
-            start = time.perf_counter_ns()
+            start = time.monotonic_ns()
             row = {"kind": "block_read", "now_ns": time.time_ns(), "bytes": size, "result": "ok"}
             try:
                 data = client.read(offset, size)
-                row["ns"] = time.perf_counter_ns() - start
+                finish_attempt(row, start, trace)
                 if data != corpus[offset:offset + size]:
                     row.update(result="error", detail="read verification")
             except (RpcError, OSError, http.client.HTTPException, ValueError) as e:
-                row.update(result="error", detail=type(e).__name__, ns=time.perf_counter_ns() - start)
+                finish_attempt(row, start, trace)
+                row.update(result="error", detail=type(e).__name__)
                 client.close()
+            if client.trace_id is not None:
+                row["server_request"] = client.trace_id
             yield ("block_read", row)
     finally:
         client.close()
@@ -404,19 +422,33 @@ def block_old_cycle_anchor(config):
     return config["block_capacity"] - 2 * size, payload("block-old-cycle-anchor", 0, 0, size)
 
 
+def block_rollover_live_prefix(config):
+    size = config["block_bytes"]
+    start = BLOCK_READ_WINDOW * config["block_workers"]
+    for index in range(config.get("block_rollover_live_prefix", 0)):
+        yield start + index * size, payload("block-rollover-live", 0, index, size)
+
+
 def prefill_block_rollover(config):
     size = config["block_bytes"]
     window = BLOCK_READ_WINDOW * config["block_workers"]
     anchor_at, anchor = block_old_cycle_anchor(config)
     s3.require(config.get("block_rollover_prefill") and size == 4096 and window <= anchor_at,
                "rollover prefill requires disjoint 4 KiB Block fixture ranges")
+    cold_pages = config.get("block_rollover_live_prefix", 0)
+    s3.require(0 <= cold_pages < BLOCK_ROLLOVER_PREFILL - 1 and window + cold_pages * size <= anchor_at,
+               "rollover live prefix overlaps the recovery sentinels")
     client = fixtures(config)
     acknowledged = 0
     try:
         client.write(anchor_at, anchor)
         client.flush()
         acknowledged += 1
-        for sequence in range(BLOCK_ROLLOVER_PREFILL - 1):
+        for offset, data in block_rollover_live_prefix(config):
+            client.write(offset, data)
+            client.flush()
+            acknowledged += 1
+        for sequence in range(BLOCK_ROLLOVER_PREFILL - acknowledged):
             if acknowledged % 2048 == 0:
                 client.close()
             offset = sequence * size % window
@@ -427,7 +459,8 @@ def prefill_block_rollover(config):
         raise RuntimeError(f"Block prefill lost progress after {acknowledged} acknowledged writes") from error
     finally:
         client.close()
-    print(json.dumps({"acknowledged_writes": acknowledged, "anchor_offset": anchor_at}))
+    print(json.dumps({"acknowledged_writes": acknowledged, "anchor_offset": anchor_at,
+                      "live_prefix_pages": cold_pages}))
 
 
 def block_worker(config, name, worker, random_offsets=False, flush_only=False):
@@ -457,14 +490,18 @@ def block_worker(config, name, worker, random_offsets=False, flush_only=False):
             offset = (0 if volumes else worker * window) + slot * size
             row = {"kind": kind, "now_ns": time.time_ns(), "bytes": 0 if flush_only else size, "result": "ok"}
             mark = time.monotonic_ns()
+            stage = "write" if body is not None else "flush"
             try:
                 if body is not None and config.get("block_write_and_flush", False):
                     client.write_and_flush(offset, body)
                 else:
                     if body is not None:
                         client.write(offset, body)
+                        if client.trace_id is not None:
+                            row["server_write_request"] = client.trace_id
                         row["write_ns"] = time.monotonic_ns() - mark
                     flush = time.monotonic_ns()
+                    stage = "flush"
                     client.flush()
                     row["flush_ns"] = time.monotonic_ns() - flush
             except RpcError as e:
@@ -473,6 +510,8 @@ def block_worker(config, name, worker, random_offsets=False, flush_only=False):
             except (OSError, http.client.HTTPException, ValueError) as e:
                 row.update(result="unknown", detail=type(e).__name__)
                 client.close()
+            if client.trace_id is not None:
+                row[f"server_{stage}_request"] = client.trace_id
             finish_attempt(row, mark, trace)
             sequence = yield (kind, row)
     finally:
@@ -496,6 +535,7 @@ def s3_worker(config, name, worker, read=False):
             s3.require(status == 200, f"S3 GET preload HTTP {status}")
         sequence = yield (kind, None)
         while True:
+            prepare_started = time.monotonic_ns() if trace else 0
             body = repeat_body
             if read:
                 body = b""
@@ -510,11 +550,20 @@ def s3_worker(config, name, worker, read=False):
                 key = f"/objects/read-source/{worker}"
             verb = "GET" if read else "PUT"
             headers = s3.signed(client, credentials, verb, key, body)
+            # Stagger pauses over a fixed subset without changing the pacing schedule.
+            body_pause_ms = config.get("s3_body_pause_ms", 0) if not read and sequence % 2 == 0 else 0
             row = {"kind": kind, "now_ns": time.time_ns(), "bytes": size, "result": "ok"}
             mark = time.monotonic_ns()
+            if trace:
+                row["client_prepare_start_ns"] = prepare_started
+                row["client_prepare_end_ns"] = mark
             try:
                 connection.connect()
-                status, data, _ = connection.call(verb, key, body, headers, size if read else 16384)
+                status, data, response_headers = connection.call(
+                    verb, key, body, headers, size if read else 16384,
+                    timing=row if trace or body_pause_ms else None, body_pause_ms=body_pause_ms)
+                if trace and (request_id := response_headers.get("x-gamja-io-trace", "")).isdigit():
+                    row["server_request"] = int(request_id)
                 if status != 200:
                     code = xml_error(data)
                     row.update(result="backpressure" if code == "SlowDown" or status == 429 else "error",
@@ -609,7 +658,9 @@ def run(config, role, label, directory, protocols, seconds):
         if "nfs" in protocols:
             group += [nfs_worker(config, label, i, True) for i in range(config["nfs_read_workers"])]
             if not config.get("nfs_paired_writes"):
-                group += [nfs_worker(config, label, i, False) for i in range(config["nfs_write_workers"])]
+                trigger = directory / "nfs-write-tail.json" if config.get("nfs_write_tail_ms") else None
+                group += [nfs_worker(config, label, i, False, trigger)
+                          for i in range(config["nfs_write_workers"])]
     if not group:
         raise ValueError("empty benchmark group")
 
@@ -806,6 +857,7 @@ def sentinel(config, role, verify):
     journaled = config.get("files_journal", False)
     writes = {"nfs": payload("sentinel", 0, 0, config["nfs_bytes"] if journaled else 4096),
               "s3": payload("sentinel", 1, 0, 65536)}
+    verified_prefix_pages = 0
     if role == "block":
         for index, volume in enumerate(config.get("block_volumes", [config["volume"]])):
             conn = fixtures(config, volume)
@@ -817,6 +869,9 @@ def sentinel(config, role, verify):
                     if config.get("block_rollover_prefill"):
                         anchor_at, anchor = block_old_cycle_anchor(config)
                         assert conn.read(anchor_at, len(anchor)) == anchor, "old-cycle Block anchor differs"
+                        for offset, expected in block_rollover_live_prefix(config):
+                            assert conn.read(offset, len(expected)) == expected, "old-cycle live prefix differs"
+                            verified_prefix_pages += 1
                 elif config.get("block_write_and_flush", False):
                     conn.write_and_flush(at, body)
                 else:
@@ -847,6 +902,8 @@ def sentinel(config, role, verify):
         if journaled and not verify:
             nfs_sentinel(config, writes["nfs"], verify)
     result = {"role": role, "verified_after_reopen": verify, "acknowledged": not verify}
+    if verified_prefix_pages:
+        result["verified_rollover_live_prefix_pages"] = verified_prefix_pages
     if role == "block" and "block_volumes" in config:
         result["volume_count"] = len(config["block_volumes"])
     if role == "block" and verify and config.get("block_rollover_prefill"):
@@ -856,7 +913,8 @@ def sentinel(config, role, verify):
 
 def repeated_put_samples(directory, workers):
     latest = {}
-    with (directory / "files.jsonl").open() as rows:
+    sample_path = directory / "s3.jsonl"
+    with (sample_path if sample_path.is_file() else directory / "files.jsonl").open() as rows:
         for line in rows:
             row = json.loads(line)
             if row["kind"] != "s3_put" or row["result"] != "ok":
@@ -905,7 +963,7 @@ def main():
     parser.add_argument("mode", choices=["prepare", "prefill-block-rollover", "verify-files-seed", "verify-hot-overwrites",
                                         "cell", "credentials", "sentinel-write", "sentinel-verify", *repeat_modes])
     parser.add_argument("--config", required=True, type=Path)
-    parser.add_argument("--role", choices=["files", "block", "paired"], default="files")
+    parser.add_argument("--role", choices=["files", "block", "paired", "s3"], default="files")
     parser.add_argument("--cell")
     parser.add_argument("--directory", type=Path)
     parser.add_argument("--oidc-fixture", type=Path)

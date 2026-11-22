@@ -154,10 +154,14 @@ For COW versus pipeline, pass the same image and supply both values with
 `--candidate-env`. To compare two pipeline revisions, pass the baseline and
 candidate images and supply both values with `--server-env`.
 Each fresh arm acknowledges the same 16,255 singleton writes and FLUSHes
-before measurement. This leaves 128 slots in each `GJPIPE02` arm. The cell
+before measurement. This leaves 128 slots in a grouped pipeline. The cell
 requires one observed reuse per pipeline arm and verifies an untouched
 old-cycle block and the normal sentinels after SIGKILL and reopen. Prefill
 activity falls outside the timed interval.
+Add `--block-rollover-live-prefix 1024` to put 1,024 distinct early-cycle
+payload pages outside the timed write range. These writes count toward the
+same prefill total, and the fixture reads every one after reopen. This
+exercises successive reuse grants while older payloads still need relocation.
 
 The trial writes three durable sentinels through the active protocol
 endpoints, kills the owner with SIGKILL, reopens the same Pool, compares the
@@ -227,6 +231,8 @@ commit domain. Report it separately from the shared-owner ABBA results.
 
 When comparing two software revisions with coordination on in both, pass the
 before image via `--image` and the after image via `--candidate-image`.
+`--banked-baseline` uses Banked witnesses for A. Pass the same Packed-default
+image in both arms to vary only the Pool layout.
 `--candidate-write-and-flush` submits each Block write and its barrier in a
 single owner RPC in B trials. A trials use separate WRITE and FLUSH requests.
 Use the same storage configuration and explicit candidate image for this
@@ -264,6 +270,151 @@ add `--server-env GAMJA_NFS_SPLIT_TRACE=1` to the traced split run.
 The request trace records the last general Store reservation denied on that
 request's traced thread, including the bytes requested and available.
 
+Set `GAMJA_IO_REQUEST_TAIL_US=30000` instead of the live trace to keep up to
+128 recent completed requests in memory. A request lasting at least 30 ms
+emits the retained window and its trigger ID at most once per second.
+Records can be skipped during simultaneous completion. Diagnostic S3 and
+Block HTTP responses expose the same numeric trace ID. With
+`--stall-trace`, the Block driver saves separate IDs for WRITE and FLUSH
+when it sends separate RPCs. NFS carries the RPC XID in its trace record.
+For staged S3 PUT, `ingress_wait_us` times the body gate and `bytes_wait_us`
+times the subsequent shared byte reservation. `journal_queue_us` is
+the separate shared append-slot wait, including a timed-out admission.
+The `shard_writer_wait_us` field measures the shard-local writer mutex.
+Compare it with `journal_queue_us` to separate shard serialization from
+waiting for the shared append budget.
+Request tracing also keeps the two append-slot holders and the most recent
+release per slot. A timeout or wait of at least 2 ms retains the initial and final holders, including
+their request IDs and grant times. Its `eligible` field shows whether the
+request had a free slot and the next turn when it noticed the deadline.
+
+Use `--standalone s3`, `--standalone nfs`, or `--standalone block` to
+measure one protocol with the same server and Pool configuration as the
+mixed cell. The other protocol listeners can still handle recovery sentinels
+outside the measured window.
+An image-only A/B check rejects different tags that resolve to the same
+image ID. Use the same image reference in both arms for an intentional A/A
+run. Build distinct revisions in separate Cargo target directories and
+check their executable hashes before the comparison.
+
+For S3 PUT latency, add `--server-env GAMJA_S3_PUT_TRACE=1` to the request
+and stall probes. The traced response carries a numeric request ID. The
+driver records it with body-send and response-header times, and the lab
+saves the corresponding shard wait, append and durable publication stages
+in `s3-put.log`. Match it to `io_request id` and `journal_durable_phase request`.
+Compare a Files checkpoint's writer interval with the matched request
+before attributing time to shared storage.
+
+For a mixed Block READ or WRITE cell, add `--block-sched-trace` and
+`--server-env GAMJA_IO_JOURNAL_PHASE_PROBE=1` to collect device, ext4 and JBD2
+events in the same bounded guest ring. Run
+`python3 dev/benchmarks/mixed/put_timeline.py CELL_DIRECTORY` to join S3 PUT
+attempts, publication and device grants. The analyzer reports how many of the
+slowest attempts still have detailed owner records and clips tracefs evidence
+to the retained capture window. Device FLUSH overlap matches the phase's
+backing device and JBD2 overlap matches its filesystem device. An ext4 sync
+match also requires the inode and Linux worker thread. Captures without the
+worker thread omit ext4 attribution.
+The same-process software queue is tracked even when its physical backing
+is unknown. The reported durable busy time counts overlapping grants once.
+Grant service time includes time until the submitting thread observes completion.
+
+The cell's device deltas include waits, wakeups and reparks by protocol class.
+A repark records a condition-variable wake followed by another sleep before
+the device grants a slot. The counters use the same before and after control
+snapshots as the durable-service totals and are available with tracing off.
+
+`GAMJA_IO_JOURNAL_PHASE_PROBE=1` also saves Store writer leases in
+`commit-writers.log`. In a traced Block write cell use
+`python3 dev/benchmarks/mixed/commit_timeline.py CELL_DIRECTORY` to join a
+waiting Block request to the earlier leases on its Store. Adding
+`GAMJA_IO_JOINT_COW_PROBE=1` supplies object checkpoint markers for identifying
+the Control leases used by those checkpoints.
+With the guest kernel capture, the writer timeline also reports time before
+the matching ext4 sync and overlap with guest FLUSH and JBD2 intervals.
+Durable operations are aggregated per request before calculating stage
+percentiles.
+For a pipeline owner the same report also shows the first job's ready-to-check
+time, peer check to claim, and claim to proof submission. Only records
+with both timestamps enter a stage's quantiles.
+`block_pipeline_transitions` in the control snapshot counts successful paired
+approvals. With per-request execution credits a worker claims the ready batch
+when it runs. Shared execution credits use the existing bounded peer wait.
+
+The same report joins the wire preparation lines by request ID. Socket time
+includes body polling and verification in the HTTP path. Preparation service,
+channel waits and hashing can overlap, so their totals cannot be added to get
+request latency. The MD5 parallel-byte counter measures how much input actually
+ran in a multi-request digest batch.
+
+`--separate-s3-driver` starts S3 and NFS as separate Python processes
+inside the same client guest. The common gate, offers, worker counts and
+payloads stay the same. Use this when execution of the S3 load generator
+can delay the NFS thread's return from an already completed syscall.
+The NFS packet trace records logical offsets for matching an unambiguous
+XID to the traced client attempt. TCP sequence ranges identify when the
+complete reply arrived, even when the capture keeps only packet prefixes.
+
+`--s3-body-pause-ms 120` delays the remainder of every other PUT after the
+first 64 KiB per worker. It leaves the server and other protocol clients
+running and keeps the normal pacing schedule. For a separate host control
+on a disposable Colima fixture, use `--host-server-pause-ms 40` with
+`--stall-trace` and the verified server VZ PID in `--stall-host-vm`. The
+host controller suspends that VM process once per second during the cell,
+resumes it in a cleanup handler, and records actual intervals in
+`host-pauses.jsonl`. The mixed data disk and all protocol limits stay fixed.
+
+For Block pipeline write attribution, add
+`--server-env GAMJA_IO_JOURNAL_PHASE_PROBE=1` and
+`--server-env GAMJA_IO_JOINT_COW_PROBE=1` to the rollover run. Feed
+`journal-phases.log` to `journal_phases.py` for completed syscall bytes, device
+queue wait and service time per phase. `block_checkpoint` covers writes of the
+cursor and index, including fused fallback writes when present. `block_rollover`
+covers materialization and the reuse marker. Use `block-checkpoints.log` for
+rollover scan and writer timing. A `prepared=1` grant used verified pages
+from the maintenance lane, so its body load is outside the request interval.
+Files journal payload rows can cover only the
+durability call because the body was already submitted. Underlying filesystem
+writes and flushes appear in the guest disk counters.
+
+With `--stall-trace` and the Block rollover fixture, add `--proof-kernel-trace`
+to collect Linux monotonic tracefs events for the Block journal inode, the
+guest data disk and Gamja workers. Align the Linux phase rows using
+`guest_start_ns` and `guest_end_ns`, and join request rows by `request`.
+Use the guest clock envelopes to compare those intervals with host VM CPU.
+Rollover reads with the joint COW probe enabled also report the calling
+thread ID and guest thread CPU time. The kernel diagnostic joins those IDs
+to scheduling and journal page-cache events in the guest PID namespace.
+Run `python3 dev/benchmarks/mixed/rollover_timeline.py CELL_DIRECTORY` to
+compare proof and body reads by request. It attributes device completion
+time only when the full request range and interval match.
+Check the kernel ring's overrun counters before matching events. Guest block
+completion time includes virtualization and does not isolate the physical SSD.
+
+Files checkpoint device rows also include the enclosing COW commit stage.
+The kernel capture includes ext4 sync events for the Pool image and JBD2
+commits on its data partition. Use these with guest flush dispatch/completion
+and the sync caller's scheduler events to separate queue wait, barriers in
+flight and return from the syscall.
+For the final fused Files witness, `commit_timeline.py` reports the
+barrier already active at submission separately from barriers admitted
+during its wait, including those submitted later.
+The same analysis groups Files checkpoints by edit count and matches them
+to the Store writer lease and the first observed payload barrier. Time
+before that barrier includes metadata staging and any I/O in the writer.
+
+Add `--nfs-write-tail-ms 60` to retain kernel events and recent host and
+guest samples only after the first NFS WRITE+fsync taking at least 60 ms.
+The server and client guests keep bounded overwrite rings for each CPU
+until the client posts a trigger. Client NFS status and SUNRPC events
+identify any retry by task and XID. With `GAMJA_NFS_SPLIT_TRACE=1`,
+`commit_timeline.py` matches delay replies to server refusal markers for the
+original XID and follows the client task to its new XID. With
+`GAMJA_IO_JOURNAL_PHASE_PROBE=1`, set
+`GAMJA_IO_JOURNAL_SLOW_US` to log device operations whose queue and service
+time together exceed the chosen threshold. Run release comparisons
+separately with these probes disabled.
+
 Use `--s3-repeat-puts --mixed-only` to measure repeated 1 MiB S3 payloads
 under distinct keys. The lab pre-seeds one pseudorandom body in the same
 bucket, drains and reopens the daemon, and verifies the seed before timing.
@@ -299,6 +450,18 @@ deadline can finish and their results stay in the output.
 Use `--block-reads` to add verified 4 KiB Block READ alone and alongside S3 PUT
 and NFS read/write. The fixture restores the Block read corpus before the read
 cells because the original write cells update that address range.
+For a READ-only comparison use `--standalone block --block-reads` and
+`--mixed-reads-only` in separate runs. Both accept `--block-offered-rate`
+and report the READ launch and missed-slot counts under `pacing.block_read`.
+
+For a separate scheduler diagnostic use `--mixed-reads-only --stall-trace
+--block-sched-trace --server-env GAMJA_IO_REQUEST_TAIL_US=500`. This uses the
+dedicated server guest's PID namespace and a bounded tracefs instance. Run
+`python3 dev/benchmarks/mixed/block_scheduler.py CELL_DIRECTORY` to join
+retained request IDs to the selected worker. Before the request starts, that
+worker can still be executing other work. Guest scheduler states also include
+time during which the host may have stopped a vCPU. Use the host sampler and
+keep this diagnostic outside the untraced comparison.
 
 For the current throughput baseline, add `--coverage`. In addition to S3 PUT
 and NFS READ/WRITE at the original client counts, this runs verified 4 KiB

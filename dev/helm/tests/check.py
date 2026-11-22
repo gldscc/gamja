@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only Helm lint/render checks. Requires helm, Python 3.11+, and Ruby's standard YAML library."""
+"""Read-only Helm lint/render checks and native configuration validation."""
 import json
 import os
 from pathlib import Path
@@ -89,10 +89,7 @@ def check_daemon(docs):
     return cfg
 
 
-def check_with_binary(docs):
-    binary = os.environ.get("GAMJA_BIN")
-    if not binary:
-        return
+def check_with_binary(binary, docs):
     with tempfile.TemporaryDirectory(prefix="gamja-chart-config-") as directory:
         path = Path(directory) / "native.toml"
         path.write_text(one(docs, "ConfigMap")["data"]["native.toml"])
@@ -122,9 +119,13 @@ def check_block_csi():
     assert not any(c.get("securityContext", {}).get("privileged") for c in controller["template"]["spec"]["containers"])
     node = one(docs, "DaemonSet")["spec"]["template"]["spec"]
     assert node["nodeSelector"]["kubernetes.io/os"] == "linux" and not node["automountServiceAccountToken"]
+    assert node["hostNetwork"] and node["dnsPolicy"] == "ClusterFirstWithHostNet"
     assert node["containers"][0]["securityContext"]["privileged"]
     assert any(m.get("mountPropagation") == "Bidirectional" for m in node["containers"][0]["volumeMounts"])
-    tags = tomllib.loads(one(docs, "ConfigMap")["data"]["controller.toml"])["owners"]
+    config = one(docs, "ConfigMap")["data"]
+    assert tomllib.loads(config["node.toml"])["kernel_backend"] is True
+    assert any(m["mountPath"] == "/run/ublksrvd" for m in node["containers"][0]["volumeMounts"])
+    tags = tomllib.loads(config["controller.toml"])["owners"]
     assert [owner["route"]["shard"] for owner in tags] == [1, 2]
     rejected = run(["helm", "template", "csi", str(chart), "-f", str(values),
                     "--set", "controller.stateStorageClass=gamja-block"], ok=False)
@@ -139,7 +140,7 @@ def check_block_csi():
     assert "controller needs clusterId" in render({"blockCsi": {"enabled": True}}, ok=False)
 
 
-def check_storage_control():
+def check_storage_control(binary):
     chart = CHART.with_name("control-plane")
     client = {"namespace": "storage", "podLabels": {"app.kubernetes.io/component": "owner"}}
     values = {"serverSecret": "control-server", "ingressClients": [client]}
@@ -201,7 +202,7 @@ reserved = true
     assert not any(doc["kind"] == "Deployment" for doc in gateway)
     assert config(gateway)["control_plane"] == "/etc/gamja-control-client/client.json"
     assert {v["secret"]["secretName"] for v in pod(gateway)["volumes"] if "secret" in v} == {"control-client"}
-    check_with_binary(gateway)
+    check_with_binary(binary, gateway)
     owner = render({"s3": {"enabled": False},
                     "networkPolicy": {"enabled": True},
                     "objectRouting": {"peerSecret": "owner-peer", "ownerServicePort": 19100,
@@ -226,12 +227,15 @@ key_file = "/etc/gamja-object-peer/tls.key"
         "from": [{"podSelector": {"matchLabels": {"io": "gateway"}}}],
         "ports": [{"port": 19100, "protocol": "TCP"}],
     }]
-    check_with_binary(owner)
+    check_with_binary(binary, owner)
 
 
 def main():
+    binary = os.environ.get("GAMJA_BIN")
+    if not binary:
+        raise SystemExit("Set GAMJA_BIN or use mise run check helm")
     run(["helm", "lint", "--strict", str(CHART)])
-    check_storage_control()
+    check_storage_control(binary)
     default = render()
     assert config(default)["s3"]["stream_buffer_bytes"] == 65536
     assert config(default)["s3"]["stream_buffer_count"] == 2
@@ -242,7 +246,7 @@ def main():
     assert claim["spec"]["accessModes"] == ["ReadWriteOncePod"]
     assert "storageClassName" not in claim["spec"]
     assert pod(default)["volumes"][0]["persistentVolumeClaim"]["claimName"] == claim["metadata"]["name"]
-    check_with_binary(default)
+    check_with_binary(binary, default)
 
     template = render({"storage": {"claimMode": "template", "storageClass": ""}})
     check_daemon(template)
@@ -257,7 +261,7 @@ def main():
     assert pod(members)["containers"][0]["volumeDevices"] == [
         {"name": "data", "devicePath": "/dev/gamja0"}, {"name": "data-1", "devicePath": "/dev/gamja1"}]
     assert not any(doc["kind"] == "PersistentVolumeClaim" for doc in members)
-    check_with_binary(members)
+    check_with_binary(binary, members)
 
     block = {"enabled": True, "existingClaim": "block-filesystem",
              "writer": "a1" * 16, "tokenSecretName": "block-auth", "tokenSecretKey": "rpc-token"}
@@ -278,7 +282,7 @@ def main():
     assert offline["journal_directory"] == cfg["block"]["journal_directory"]
     assert all(port["port"] != 19080 for svc in split if svc["kind"] == "Service"
                for port in svc["spec"].get("ports", []))
-    check_with_binary(split)
+    check_with_binary(binary, split)
     render({"block": block, "storage": {"existingClaim": "block-filesystem"}}, ok=False)
     render({"block": {**block, "memoryBytes": 33554432}}, ok=False)
     render({"block": block, "extraEnv": [
@@ -302,7 +306,7 @@ def main():
     assert next(entry for entry in env if entry["name"] == "GLIBC_TUNABLES")["value"] == "glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=1048576:glibc.malloc.trim_threshold=131072"
     secret = next(entry for entry in env if entry["name"] == "GAMJA_OIDC_CLIENT_SECRET")
     assert secret["valueFrom"]["secretKeyRef"] == {"name": "gamja-oidc", "key": "client-secret"}
-    check_with_binary(production)
+    check_with_binary(binary, production)
 
     ingress_values = {"ingress": {"enabled": True, "className": "nginx", "tlsSecretName": "existing-tls"},
                       "auth": {"trustedProxyCIDRs": ["10.240.10.0/24"]}}
@@ -329,7 +333,7 @@ def main():
     assert any(port["name"] == "registry" for port in next(doc for doc in registry_docs if doc["kind"] == "Service" and not doc["metadata"]["name"].endswith("headless"))["spec"]["ports"])
     assert len(one(registry_docs, "Ingress")["spec"]["rules"]) == 3
     assert {"port": 5000, "protocol": "TCP"} in one(registry_docs,"NetworkPolicy")["spec"]["ingress"][0]["ports"]
-    check_with_binary(registry_docs)
+    check_with_binary(binary, registry_docs)
 
     deny = render({"networkPolicy": {"enabled": True}})
     assert one(deny, "NetworkPolicy")["spec"]["ingress"] == []
@@ -356,7 +360,7 @@ def main():
     image = render({"storage": filesystem})
     assert check_daemon(image)["devices"] == ["/var/lib/gamja/data/pool.img"]
     assert one(image, "PersistentVolumeClaim")["spec"]["volumeMode"] == "Filesystem"
-    check_with_binary(image)
+    check_with_binary(binary, image)
     init = render({**formatting, "storage": filesystem})
     init_container = one(init, "Job")["spec"]["template"]["spec"]["containers"][0]
     assert init_container["args"] == ["native", "create-image", "/var/lib/gamja/data/pool.img", "1073741824"]
@@ -371,7 +375,7 @@ def main():
     assert cfg["expected_pool_id"] == pinned["expectedPoolId"]
     assert cfg["console"]["join_candidates"] == ["/dev/gamja-spare"]
     assert cfg["devices"] == ["/var/lib/gamja/data/pool.img"]
-    check_with_binary(daemon)
+    check_with_binary(binary, daemon)
     inspection = render({"storage": pinned, "daemon":{"enabled":False}, "inspectionJob":{"enabled":True,"operationId":"check1"}})
     assert not any(doc["kind"] in {"StatefulSet", "Service"} for doc in inspection)
     inspect = one(inspection, "Job")["spec"]["template"]["spec"]["containers"][0]
@@ -389,7 +393,7 @@ def main():
     assert cfg["auth"]["bind"] == "127.0.0.1:9400"
     assert cfg["auth"]["allow_insecure_loopback"] is True
     assert all(port["name"] != "auth" for port in one(local, "Service")["spec"]["ports"])
-    check_with_binary(local)
+    check_with_binary(binary, local)
 
     invalid = [
         {"replicaCount": 2}, {"replicaCount": 0}, {"terminationGracePeriodSeconds": 94},

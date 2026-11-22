@@ -16,6 +16,118 @@ const NEW: Attachment = Attachment {
 };
 
 #[test]
+fn sector_provisioning_replays_acknowledgments_and_prunes_only_the_retired_volume() -> Result<()> {
+    use contracts::block::BlockAdmin;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("block.img");
+    let sidecar = directory.path().join("sectors");
+    let shard = ShardId(3);
+    let pool = Pool::create_image(&path, 64 << 20, Limits::default())?;
+    let store = pool.raw_store();
+    let owner = NativeBlockShard::open(store.clone(), shard, JournalChoice::Sector(&sidecar))?;
+    let other = VolumeId([6; 16]);
+    let current = access(shard, OLD);
+    let sibling = Access {
+        volume: other,
+        ..current
+    };
+    for volume in [VOLUME, other] {
+        owner.create(volume, EPOCH, (2 * SECTOR_BYTES) as u64)?;
+        owner.grant(volume, EPOCH, OLD)?;
+    }
+    assert!(owner.import().is_none());
+    let generation = store.generation()?;
+    owner.write_and_flush(current, 0, &[27; SECTOR_BYTES])?;
+    owner.write_and_flush(sibling, 0, &[36; SECTOR_BYTES])?;
+    assert_eq!(
+        store.generation()?,
+        generation,
+        "sector approvals bypass the COW writer"
+    );
+    drop((owner, store, pool));
+
+    let pool = Pool::open(&[path.clone()], Limits::default())?;
+    let owner = NativeBlockShard::open(pool.raw_store(), shard, JournalChoice::Sector(&sidecar))?;
+    let mut page = [0; SECTOR_BYTES];
+    owner.read(current, 0, &mut page)?;
+    assert_eq!(page, [27; SECTOR_BYTES]);
+    owner.revoke(VOLUME, EPOCH, OLD)?;
+    assert!(
+        owner
+            .write_and_flush(current, 0, &[47; SECTOR_BYTES])
+            .is_err()
+    );
+    owner.delete(VOLUME, EPOCH)?;
+    owner.delete(VOLUME, EPOCH)?;
+    assert!(owner.grant(VOLUME, EPOCH, NEW).is_err());
+    assert!(
+        owner
+            .journal
+            .as_ref()
+            .unwrap()
+            .index
+            .checkpointed_pages(Scope::new(shard, VOLUME)?.key())?
+            .next_row(&mut [0; SECTOR_KEY_BYTES])?
+            .is_none()
+    );
+    owner.write_and_flush(sibling, SECTOR_BYTES as u64, &[53; SECTOR_BYTES])?;
+    drop((owner, pool));
+
+    let pool = Pool::open(&[path], Limits::default())?;
+    let owner = NativeBlockShard::open(pool.raw_store(), shard, JournalChoice::Sector(&sidecar))?;
+    owner.read(sibling, 0, &mut page)?;
+    assert_eq!(page, [36; SECTOR_BYTES]);
+    owner.read(sibling, SECTOR_BYTES as u64, &mut page)?;
+    assert_eq!(page, [53; SECTOR_BYTES]);
+    assert!(owner.flush(current).is_err());
+    Ok(())
+}
+
+#[test]
+fn identical_cow_write_reuses_durable_root_only_for_the_current_writer() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("block.img");
+    let shard = ShardId(3);
+    let pool = Pool::create_image_with_packed_tree_pages(&path, 64 << 20, Limits::default())?;
+    let store = pool.raw_store();
+    let owner = NativeBlockShard::new(store.clone(), shard);
+    owner.create_volume(VOLUME, EPOCH, (2 * SECTOR_BYTES) as u64)?;
+    owner.attach(VOLUME, EPOCH, OLD)?;
+    let current = access(shard, OLD);
+    let mut input = [[7; SECTOR_BYTES], [11; SECTOR_BYTES]];
+    owner.write(current, 0, input.as_flattened())?;
+    let generation = store.generation()?;
+    let commits = store.telemetry().commit.device_commit.count;
+    owner.write_and_flush(current, 0, input.as_flattened())?;
+    assert_eq!(store.generation()?, generation);
+    assert_eq!(store.telemetry().commit.device_commit.count, commits);
+
+    input[1].fill(19);
+    owner.write_and_flush(current, 0, input.as_flattened())?;
+    assert_eq!(store.generation()?, generation + 1);
+    assert_eq!(store.telemetry().commit.device_commit.count, commits + 1);
+    owner.detach(VOLUME, EPOCH, OLD)?;
+    owner.attach(VOLUME, EPOCH, NEW)?;
+    let generation = store.generation()?;
+    assert!(matches!(
+        owner.write_and_flush(current, 0, input.as_flattened()),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(store.generation()?, generation);
+    drop((owner, store, pool));
+
+    let pool = Pool::open(&[path], Limits::default())?;
+    let owner = NativeBlockShard::new(pool.raw_store(), shard);
+    let mut output = [[0; SECTOR_BYTES]; 2];
+    owner.read(access(shard, NEW), 0, output.as_flattened_mut())?;
+    assert_eq!(output, input);
+    owner.flush(access(shard, NEW))?;
+    assert!(matches!(owner.flush(current), Err(Error::Unauthorized)));
+    Ok(())
+}
+
+#[test]
 #[cfg(feature = "journal-pipeline-experiment")]
 fn tight_checkpoint_budget_creates_the_single_record_layout() -> Result<()> {
     use std::io::Read;
@@ -78,7 +190,14 @@ fn pipeline_owner_replays_pairs_and_fences_a_reattached_writer() -> Result<()> {
     let mut data = [[0; SECTOR_BYTES]; 2];
     owner.read(access(shard, NEW), 0, data.as_flattened_mut())?;
     assert_eq!(data, [[7; SECTOR_BYTES], [9; SECTOR_BYTES]]);
+    let before = pool.raw_store().telemetry().commit.root_publish.count;
     owner.write_and_flush(access(shard, NEW), 0, &[17; 2 * SECTOR_BYTES])?;
+    assert_eq!(
+        pool.raw_store().telemetry().commit.root_publish.count,
+        before
+    );
+    owner.read(access(shard, NEW), 0, data.as_flattened_mut())?;
+    assert_eq!(data, [[17; SECTOR_BYTES], [17; SECTOR_BYTES]]);
     owner.discard(access(shard, NEW), SECTOR_BYTES as u64, SECTOR_BYTES)?;
     owner.read(access(shard, NEW), 0, data.as_flattened_mut())?;
     assert_eq!(data, [[17; SECTOR_BYTES], [0; SECTOR_BYTES]]);
@@ -280,9 +399,8 @@ fn native_sector_journal_preserves_wide_writes_and_persistent_fencing() -> Resul
     let shard = ShardId(3);
     let old_access = access(shard, OLD);
     let pool = Pool::create_image(&image, 128 << 20, Limits::default())?;
-    let owner = NativeBlockShard::open(pool.raw_store(), shard, choice)?
-        .with_sector_dsync()
-        .with_projected_checkpoint();
+    let owner =
+        NativeBlockShard::open(pool.raw_store(), shard, choice)?.with_projected_checkpoint();
     owner.create_volume(VOLUME, EPOCH, (SECTOR_BYTES * 4) as u64)?;
     owner.attach(VOLUME, EPOCH, OLD)?;
     let cow = NativeBlockShard::new(pool.raw_store(), shard);
@@ -422,7 +540,7 @@ fn full_window_fallback_stages_the_suffix_before_the_next_approval() -> Result<(
     let store = pool.raw_store();
     let owner = NativeBlockShard::new(store.clone(), shard)
         .with_sector_journal(&dir.path().join("sectors"))?
-        .with_checkpoint_with_s3();
+        .with_background_checkpoint();
     owner.create_volume(VOLUME, EPOCH, SECTOR_BYTES as u64)?;
     owner.attach(VOLUME, EPOCH, OLD)?;
     let access = access(shard, OLD);
@@ -434,13 +552,7 @@ fn full_window_fallback_stages_the_suffix_before_the_next_approval() -> Result<(
     }
     owner.write(access, 0, &[65; SECTOR_BYTES])?;
     assert_eq!(journal.index.pending_approvals()?, 33);
-    owner.checkpoint_with_object(|cut| {
-        store.transaction(|tx| {
-            tx.put(b"companion", b"committed")?;
-            cut(tx)
-        })
-    })?;
-    assert_eq!(owner.shared_checkpoint_count(), 1);
+    owner.checkpoint_background()?;
     assert_eq!(journal.index.pending_approvals()?, 1);
     let mut data = [0; SECTOR_BYTES];
     owner.read(access, 0, &mut data)?;
@@ -512,6 +624,110 @@ fn buffered_writes_share_a_commit_and_revalidate_the_durable_fence() -> Result<(
     owner.read(super::tests::access(shard, NEW), 0, &mut data)?;
     assert_eq!(data[..SECTOR_BYTES], [7; SECTOR_BYTES]);
     assert_eq!(data[SECTOR_BYTES..], [9; SECTOR_BYTES]);
+    Ok(())
+}
+
+#[test]
+fn cow_pair_shares_publication_across_volumes_and_checks_both_fences() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("block.img");
+    let pool = Pool::create_image_with_packed_tree_pages(&path, 128 << 20, Limits::default())?;
+    let shard = ShardId(3);
+    let owner = NativeBlockShard::new(pool.raw_store(), shard).with_cross_volume_coalescing();
+    let first = access(shard, OLD);
+    let second = Access {
+        volume: VolumeId([6; 16]),
+        ..access(shard, NEW)
+    };
+    for request in [first, second] {
+        owner.create_volume(request.volume, request.owner_epoch, SECTOR_BYTES as u64)?;
+        owner.attach(request.volume, request.owner_epoch, request.attachment)?;
+    }
+    for request in [first, second] {
+        owner.write(request, 0, &[2; SECTOR_BYTES])?;
+    }
+    let individual_before = owner.store.telemetry().commit;
+    for request in [first, second] {
+        owner.write(request, 0, &[4; SECTOR_BYTES])?;
+    }
+    let individual_after = owner.store.telemetry().commit;
+    let individual_bytes =
+        individual_after.io.write_completed_bytes - individual_before.io.write_completed_bytes;
+    assert_eq!(
+        individual_after.device_commit.count - individual_before.device_commit.count,
+        2
+    );
+    let paired_before = owner.store.telemetry().commit;
+    for stale in [false, true] {
+        let before = owner.store.generation()?;
+        let held = owner.store.begin_write()?;
+        let peer = if stale {
+            Access {
+                attachment: OLD,
+                ..second
+            }
+        } else {
+            second
+        };
+        std::thread::scope(|threads| -> Result<()> {
+            let wait_for = |expected| {
+                let until = std::time::Instant::now() + Duration::from_secs(1);
+                while owner.pairs.as_ref().unwrap().waiting() != expected {
+                    assert!(
+                        std::time::Instant::now() < until,
+                        "cross-volume pair did not form"
+                    );
+                    std::thread::yield_now();
+                }
+            };
+            let leader = threads.spawn(|| {
+                owner.write_buffered(
+                    first,
+                    0,
+                    bytes::Bytes::from(vec![if stale { 13 } else { 7 }; SECTOR_BYTES]),
+                )
+            });
+            wait_for((true, false));
+            let follower = threads.spawn(|| {
+                owner.write_buffered(
+                    peer,
+                    0,
+                    bytes::Bytes::from(vec![if stale { 17 } else { 9 }; SECTOR_BYTES]),
+                )
+            });
+            wait_for((true, true));
+            held.abort()?;
+            leader.join().unwrap()?;
+            if stale {
+                assert!(matches!(follower.join().unwrap(), Err(Error::Unauthorized)));
+            } else {
+                follower.join().unwrap()?;
+            }
+            Ok(())
+        })?;
+        assert_eq!(owner.store.generation()?, before + 1);
+        if !stale {
+            let after = owner.store.telemetry().commit;
+            let paired_bytes =
+                after.io.write_completed_bytes - paired_before.io.write_completed_bytes;
+            assert_eq!(
+                after.device_commit.count - paired_before.device_commit.count,
+                1
+            );
+            assert!(paired_bytes < individual_bytes);
+            eprintln!(
+                "cow_pair_bytes separate={individual_bytes} shared={paired_bytes} separate_commits=2 shared_commits=1"
+            );
+        }
+    }
+    drop((owner, pool));
+    let pool = Pool::open(&[path], Limits::default())?;
+    let owner = NativeBlockShard::new(pool.raw_store(), shard);
+    let mut bytes = [0; SECTOR_BYTES];
+    owner.read(first, 0, &mut bytes)?;
+    assert_eq!(bytes, [13; SECTOR_BYTES]);
+    owner.read(second, 0, &mut bytes)?;
+    assert_eq!(bytes, [9; SECTOR_BYTES]);
     Ok(())
 }
 

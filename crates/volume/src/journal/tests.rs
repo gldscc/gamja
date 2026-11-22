@@ -258,6 +258,47 @@ fn page_segment_reclaim_refuses_pending_approvals_and_keeps_the_open_tail() -> R
 }
 
 #[test]
+fn local_journal_capacity_wait_is_bounded_and_does_not_reserve_a_slot() -> Result<()> {
+    use crate::transaction::Kind;
+
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(
+        Group::create_image(dir.path().join("store"), 64 << 20)?,
+        Limits::default(),
+    )?;
+    let first = store.admit_journal(Kind::Journal)?;
+    let second = store.admit_journal(Kind::Journal)?;
+    assert_eq!(
+        store.wait_for_local_journal_capacity(Duration::from_millis(1))?,
+        Some(false)
+    );
+    assert_eq!(store.activity().journal_waiters, 0);
+    thread::scope(|scope| -> Result<()> {
+        let waiter = scope.spawn(|| store.wait_for_local_journal_capacity(Duration::from_secs(2)));
+        let start = std::time::Instant::now();
+        while store.activity().journal_waiters == 0 {
+            assert!(start.elapsed() < Duration::from_secs(1));
+            thread::yield_now();
+        }
+        drop(first);
+        assert_eq!(waiter.join().unwrap()?, Some(true));
+        Ok(())
+    })?;
+    assert_eq!(store.activity().journal_waiters, 0);
+    assert_eq!(store.activity().journal_appends, 1);
+    let returned = store.admit_journal(Kind::Journal)?;
+    drop((returned, second));
+
+    let node = store.create_node_journal_admission(4, Duration::ZERO)?;
+    store.attach_node_journal_admission(node)?;
+    assert_eq!(
+        store.wait_for_local_journal_capacity(Duration::from_millis(1))?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
 fn partitioned_journal_admission_leaves_one_append_and_no_intake_for_block() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = create_pool(dir.path());
@@ -654,6 +695,88 @@ fn independent_shards_publish_while_the_pool_writer_and_another_append_are_held(
 }
 
 #[test]
+fn payload_hashing_leaves_the_other_node_slot_available() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir()?;
+    let store = create_pool(dir.path());
+    let first = Shard::create(&dir.path().join("first"), store.clone(), 0, 4 << 20)?;
+    let preparing = Shard::create(&dir.path().join("preparing"), store.clone(), 1, 4 << 20)?;
+    let independent = Shard::create(&dir.path().join("independent"), store.clone(), 2, 4 << 20)?;
+    store.attach_node_journal_admission(store.create_node_journal_admission(0, Duration::ZERO)?)?;
+
+    let signaled = AtomicBool::new(false);
+    let (entered, hashing) = mpsc::channel();
+    let (resume, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    thread::scope(|scope| -> Result<()> {
+        let held = first.append(b"held append")?;
+        let worker = scope.spawn(|| {
+            let body = b"data to hash".as_slice();
+            let parts = std::iter::once_with(|| {
+                if !signaled.swap(true, Ordering::Relaxed) {
+                    entered.send(()).unwrap();
+                    released
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(3))
+                        .unwrap();
+                }
+                body
+            });
+            preparing
+                .append_parts_checked(parts, body.len() as u64, false, AppendMode::Buffered)?
+                .publish(b"prepared")
+        });
+        hashing.recv_timeout(Duration::from_secs(2)).unwrap();
+        let slots_during_hash = store.activity().journal_appends;
+        let other = independent
+            .append(b"available slot")
+            .and_then(|append| append.publish(b"independent"));
+        resume.send(()).unwrap();
+        drop(held);
+        let prepared = worker.join().unwrap()?;
+        assert_eq!(slots_during_hash, 1);
+        assert_eq!((other?.sequence(), prepared.sequence()), (1, 1));
+        assert_eq!(store.activity().journal_appends, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_ready_append_rechecks_the_shard_fence_after_waiting_for_a_slot() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = create_pool(dir.path());
+    let shard = Shard::create(&dir.path().join("shard"), store.clone(), 0, 4 << 20)?;
+    store.attach_node_journal_admission(
+        store.create_node_journal_admission(8, Duration::from_secs(2))?,
+    )?;
+    let mut original = [0; 16];
+    let original_len = shard.data.read_at(&mut original, HEADER)?;
+
+    thread::scope(|scope| -> Result<()> {
+        let first = store.admit(Kind::Journal)?;
+        let second = store.admit(Kind::Journal)?;
+        let waiting = scope.spawn(|| shard.append(b"must not appear").map(|_| ()));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while store.activity().journal_waiters == 0 {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        shard.fence();
+        drop(first);
+        assert!(matches!(
+            waiting.join().unwrap(),
+            Err(Error::OutcomeUnknown(_))
+        ));
+        drop(second);
+        let mut observed = [0; 16];
+        assert_eq!(shard.data.read_at(&mut observed, HEADER)?, original_len);
+        assert_eq!(observed, original);
+        Ok(())
+    })
+}
+
+#[test]
 fn checkpoint_writes_only_the_locator_and_keeps_publication_live() {
     let dir = tempfile::tempdir().unwrap();
     let store = create_pool(dir.path());
@@ -999,12 +1122,18 @@ fn one_torn_publication_page_preserves_the_payload_and_missing_payload_fails_clo
 fn proof_only_reads_coalesce_adjacent_copies_with_the_existing_transfer_limit() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = create_pool(dir.path());
-    let mut shard = Shard::create_segmented_with_frame_verifier(
-        &dir.path().join("journal"),
-        store,
-        0,
-        |_, _, _| Ok(()),
-    )?;
+    let path = dir.path().join("journal");
+    let verify: FrameVerifier = |_, _, _| Ok(());
+    let shard = Shard::create_segmented_with_frame_verifier(&path, store.clone(), 0, verify)?;
+    // Keep exercising the original full-copy read path and its old on-disk header.
+    shard.log.set_len(LOG_LENGTH)?;
+    shard
+        .log
+        .write_all_at(&shard.identity.encode(SEGMENTED_LOG_MAGIC), 0)?;
+    shard.log.sync_all()?;
+    drop(shard);
+    drop(store);
+    let mut shard = Shard::open_with_frame_verifier(&path, reopen_pool(dir.path()), 0, verify)?;
     let prior = shard.append_proof_only()?.publish(b"first")?;
     let newest = shard.append_proof_only()?.publish(b"second")?;
     let approved = newest.approved_extent();
@@ -1035,13 +1164,91 @@ fn proof_only_reads_coalesce_adjacent_copies_with_the_existing_transfer_limit() 
     shard.log.write_all_at(&different.encode(), second)?;
     assert!(matches!(
         shard.record(sequence, prior.sequence()),
-        Err(Error::Corruption(message)) if message == "conflicting publication copies"
+        Err(Error::Corruption(message)) if message == "conflicting journal approval copies"
     ));
     shard.log.set_len(second + 1)?;
     assert!(matches!(
         shard.record(sequence, prior.sequence()),
         Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
     ));
+    Ok(())
+}
+
+#[test]
+fn mixed_publication_recovers_either_size_and_ignores_the_reused_slot_occupant() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("journal");
+    let store = create_pool(root);
+    let shard = Shard::create_segmented(&path, store.clone(), 0)?;
+    assert_eq!(&page_at(&shard.log, 0)?[..8], MIXED_LOG_MAGIC);
+    let limit = Record::mutation_limit(proof::COMPACT_BYTES);
+    let small = vec![7; limit];
+    let large = vec![8; limit + 1];
+    let first = shard.append(b"first")?.publish(&small)?;
+    let second = shard.append(b"second")?.publish(&large)?;
+    assert!(
+        ProofIo::Full
+            .read(&shard.log, offsets(1)[0], shard.identity, shard.owner, 0)?
+            .is_none()
+    );
+    assert!(
+        shard
+            .compact_proof
+            .as_ref()
+            .unwrap()
+            .read(
+                &shard.log,
+                compact_offset(2),
+                shard.identity,
+                shard.owner,
+                0,
+            )?
+            .is_none()
+    );
+    assert_eq!(
+        shard.with_approved_mutation(first.approved_extent(), |bytes| Ok(bytes.len()))?,
+        limit
+    );
+    assert_eq!(
+        shard.with_approved_mutation(second.approved_extent(), |bytes| Ok(bytes.len()))?,
+        limit + 1
+    );
+    shard
+        .log
+        .write_all_at(&[0xFD; PAGE_BYTES], compact_offset(1))?;
+    shard.log.write_all_at(&[0xFD; PAGE_BYTES], offsets(2)[1])?;
+    shard.log.sync_all()?;
+    drop(shard.append(b"unapproved")?);
+    drop((first, second, shard, store));
+
+    let store = reopen_pool(root);
+    let shard = Shard::open(&path, store.clone(), 0)?;
+    assert_eq!(shard.try_publication_sequences(), Some((2, 0)));
+    assert_eq!(shard.record(1, 0)?.unwrap().mutation(), small);
+    assert_eq!(shard.record(2, 0)?.unwrap().mutation(), large);
+    for _ in 2..SLOTS {
+        shard.append(b"fill")?.publish(&small)?;
+    }
+    assert_eq!(
+        shard.checkpoint(SLOTS as usize, |_, _| Ok(()))?,
+        SLOTS as usize
+    );
+    let third = shard.append(b"full over compact")?.publish(&large)?;
+    let fourth = shard.append(b"compact over full")?.publish(&small)?;
+    assert_eq!(
+        shard.with_approved_mutation(third.approved_extent(), |bytes| Ok(bytes.len()))?,
+        limit + 1
+    );
+    assert_eq!(
+        shard.with_approved_mutation(fourth.approved_extent(), |bytes| Ok(bytes.len()))?,
+        limit
+    );
+    drop((third, fourth, shard, store));
+    let shard = Shard::open(&path, reopen_pool(root), 0)?;
+    assert_eq!(shard.try_publication_sequences(), Some((SLOTS + 2, SLOTS)));
+    assert_eq!(shard.record(SLOTS + 1, SLOTS)?.unwrap().mutation(), large);
+    assert_eq!(shard.record(SLOTS + 2, SLOTS)?.unwrap().mutation(), small);
     Ok(())
 }
 
@@ -1466,81 +1673,6 @@ fn projected_checkpoint_pins_its_cut_without_blocking_new_approvals() -> Result<
     let mut body = [0; 3];
     index.read(index.get(b"hot")?.unwrap(), &mut body)?;
     assert_eq!(&body, b"new");
-    Ok(())
-}
-
-#[test]
-fn joined_projection_uses_one_root_and_replays_after_a_failed_commit() -> Result<()> {
-    use crate::device::{FaultAction, FaultInjection};
-
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("sector");
-    let store = Arc::new(Store::new(
-        Group::create_image(dir.path().join("pool"), 64 << 20)?,
-        Limits {
-            max_write_operations: 4,
-            ..Limits::default()
-        },
-    )?);
-    let index = Index::with_live_projection(Shard::create_segmented(&path, store.clone(), 0)?)?;
-    index.put(b"sector", b"approved")?;
-    let plan = index.prepare_projected_checkpoint(1)?.unwrap();
-    assert!(!index.join_projected_checkpoint(&plan, |cut| {
-        store.transaction(|tx| {
-            tx.put(b"first", b"ordinary")?;
-            tx.put(b"second", b"ordinary")?;
-            cut(tx)
-        })
-    })?);
-    assert!(store.get(b"second")?.is_some());
-    assert_eq!(index.pending_approvals()?, 1);
-
-    {
-        let mut tx = store.begin_write()?;
-        tx.inject_fault(Some(FaultInjection {
-            event: 1,
-            action: FaultAction::FailBefore,
-        }))?;
-        tx.abort()?;
-    }
-    assert!(matches!(
-        index.join_projected_checkpoint(&plan, |cut| {
-            let mut tx = store.begin_write()?;
-            tx.put(b"shared", b"not committed")?;
-            cut(&mut tx)?;
-            tx.commit()
-                .map(|_| ())
-                .map_err(|error| Error::OutcomeUnknown(error.to_string()))
-        }),
-        Err(Error::OutcomeUnknown(_))
-    ));
-    drop((plan, index, store));
-
-    let store = reopen_pool(dir.path());
-    let index = Index::with_live_projection(Shard::open(&path, store.clone(), 0)?)?;
-    assert!(store.get(b"shared")?.is_none());
-    assert_eq!(index.pending_approvals()?, 1);
-    let plan = index.prepare_projected_checkpoint(1)?.unwrap();
-    let generation = store.generation()?;
-    assert!(index.join_projected_checkpoint(&plan, |cut| {
-        store.transaction(|tx| {
-            tx.put(b"shared", b"committed")?;
-            cut(tx)
-        })
-    })?);
-    assert_eq!(store.generation()?, generation + 1);
-    drop((plan, index, store));
-
-    let store = reopen_pool(dir.path());
-    let index = Index::with_live_projection(Shard::open(&path, store.clone(), 0)?)?;
-    assert_eq!(index.pending_approvals()?, 0);
-    assert_eq!(
-        store.get(b"shared")?.as_deref(),
-        Some(b"committed".as_slice())
-    );
-    let mut body = [0; 8];
-    index.read(index.get(b"sector")?.unwrap(), &mut body)?;
-    assert_eq!(&body, b"approved");
     Ok(())
 }
 
@@ -2114,10 +2246,11 @@ fn stable_sector_without_approval_is_invisible_and_its_offset_can_be_reused() ->
     let store = create_pool(dir.path());
     let shard = Shard::create_segmented(&path, store.clone(), 0)?;
     let old = shard
-        .append_stable_page(&[3; PAGE_BYTES])?
+        .append_single_transfer(&[3; PAGE_BYTES])?
         .publish(b"\x01old")?
         .extent();
-    let staged = shard.append_stable_page(&[5; PAGE_BYTES])?;
+    let staged = shard.append_single_transfer(&[5; PAGE_BYTES])?;
+    assert!(staged.payload_stable);
     let offset = staged.offset;
     drop(staged);
     drop((shard, store));
@@ -2126,7 +2259,7 @@ fn stable_sector_without_approval_is_invisible_and_its_offset_can_be_reused() ->
     let shard = Shard::open(&path, store, 0)?;
     let index = Index::with_live_projection(shard)?;
     assert_eq!(index.pending_approvals()?, 1);
-    let new = index.put_page(b"new", &[7; PAGE_BYTES])?.extent();
+    let new = index.put(b"new", &[7; PAGE_BYTES])?.extent();
     assert_eq!(new.offset, offset);
     let mut page = [0; PAGE_BYTES];
     assert!(index.read_page_value(b"old", &mut page)?);
@@ -2134,6 +2267,27 @@ fn stable_sector_without_approval_is_invisible_and_its_offset_can_be_reused() ->
     assert_eq!(index.get(b"old")?, Some(old));
     assert!(index.read_page_value(b"new", &mut page)?);
     assert_eq!(page, [7; PAGE_BYTES]);
+    Ok(())
+}
+
+#[test]
+fn single_transfer_path_buffers_a_payload_larger_than_the_device_limit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("journal");
+    let store = create_pool(dir.path());
+    let mut shard = Shard::create(&path, store.clone(), 0, 64 * HEADER)?;
+    shard.data.isolate_queue_for_test(PAGE_BYTES)?;
+    let payload = [7; 2 * PAGE_BYTES];
+    let staged = shard.append_single_transfer(&payload)?;
+    assert!(!staged.payload_stable);
+    let extent = staged
+        .publish(b"visible only after the payload barrier")?
+        .extent();
+    drop((shard, store));
+    let reopened = Shard::open(&path, reopen_pool(dir.path()), 0)?;
+    let mut recovered = [0; 2 * PAGE_BYTES];
+    reopened.read_payload(extent, &mut recovered)?;
+    assert_eq!(recovered, payload);
     Ok(())
 }
 

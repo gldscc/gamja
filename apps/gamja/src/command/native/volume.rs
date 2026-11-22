@@ -77,28 +77,15 @@ pub fn run(args: &[OsString]) -> Result<()> {
                 pool::Pool::format_device_if_blank(Path::new(path), ::volume::Limits::default())?;
             println!("{:?}", pool.stats()?);
         }
-        [command, path, capacity, option]
-            if command == "create-image" && option == "--packed-tree-pages" =>
-        {
-            let pool = pool::Pool::create_image_with_packed_tree_pages(
-                Path::new(path),
-                number(capacity)?,
-                ::volume::Limits::default(),
-            )?;
-            println!("{:?}", pool.stats()?);
-        }
-        [command, path, capacity, option]
-            if command == "create-image" && option == "--banked-witnesses" =>
-        {
-            let pool = pool::Pool::create_image_with_banked_witnesses(
-                Path::new(path),
-                number(capacity)?,
-                ::volume::Limits::default(),
-            )?;
-            println!("{:?}", pool.stats()?);
-        }
-        [command, path, capacity] if command == "create-image" => {
-            let pool = pool::Pool::create_image(
+        [command, path, capacity, options @ ..] if command == "create-image" => {
+            let create = match options {
+                [] => pool::Pool::create_image_with_packed_tree_pages,
+                [option] if option == "--banked-witnesses" => {
+                    pool::Pool::create_image_with_banked_witnesses
+                }
+                _ => return Err(Error::InvalidArgument("unknown Pool image format option")),
+            };
+            let pool = create(
                 Path::new(path),
                 number(capacity)?,
                 ::volume::Limits::default(),

@@ -11,7 +11,7 @@ class ObjectOwnersLab(Lab):
     def __init__(self, args):
         super().__init__(args)
         if (args.image != args.candidate_image or args.candidate_env or args.candidate_write_and_flush
-                or args.files_journal or args.smoke or args.coverage or args.nfs_only
+                or args.files_journal or args.coverage or args.nfs_only
                 or args.mixed_reads_only or args.block_reads):
             raise ValueError("object-owner comparison requires one image and the standard S3 or mixed fixture")
         self.cells = {"mixed": lab.CELLS["mixed"]} if args.mixed_only else {"s3": lab.CELLS["s3"]}

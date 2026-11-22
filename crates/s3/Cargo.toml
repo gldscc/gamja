@@ -12,6 +12,7 @@ streaming = { path = "../streaming" }
 s3s = "=0.17.0"
 async-trait = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time"] }
+tokio-util = "0.7"
 hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http = "1"

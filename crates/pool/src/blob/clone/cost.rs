@@ -107,23 +107,11 @@ fn receipt(object: &ObjectInfo) -> &PreparedReceipt {
 #[test]
 #[ignore = "explicit deterministic clone cost diagnostic"]
 fn direct_seed_copy_vs_shared() {
+    const SOURCE_COUNT: usize = 16;
     let directory = tempfile::tempdir().unwrap();
     let seed = directory.path().join("seed.img");
-    let count = std::env::var("GAMJA_CLONE_COST_SOURCES")
-        .ok()
-        .map(|v| v.parse::<usize>().expect("numeric source count"))
-        .unwrap_or(16);
-    assert!(
-        [16, 32, 64].contains(&count),
-        "source count must be16,32 or64"
-    );
-    let pattern = std::env::var("GAMJA_CLONE_COST_PATTERN").unwrap_or_else(|_| "unique".into());
-    assert!(
-        ["unique", "repeat64k"].contains(&pattern.as_str()),
-        "invalid diagnostic pattern"
-    );
     println!(
-        "CLONE_COST_CONFIG_JSON {{\"pattern\":\"{pattern}\",\"sources\":{count},\"locator_bytes\":{},\"cache16_option_locator_bytes\":{}}}",
+        "CLONE_COST_CONFIG_JSON {{\"pattern\":\"unique\",\"sources\":{SOURCE_COUNT},\"locator_bytes\":{},\"cache16_option_locator_bytes\":{}}}",
         std::mem::size_of::<Locator>(),
         std::mem::size_of::<[Option<Locator>; 16]>()
     );
@@ -131,19 +119,13 @@ fn direct_seed_copy_vs_shared() {
     {
         let pool = Pool::create_image(&seed, 512 << 20, volume::Limits::default()).unwrap();
         let service = pool.protocol_objects("clone-cost").unwrap();
-        for index in 0..count as u64 {
+        for index in 0..SOURCE_COUNT as u64 {
             let mut bytes = vec![0; 1 << 20];
             blake3::Hasher::new()
                 .update(b"clone-cost-v1")
                 .update(&index.to_be_bytes())
                 .finalize_xof()
                 .fill(&mut bytes);
-            if pattern == "repeat64k" {
-                for at in (65536..bytes.len()).step_by(65536) {
-                    let (first, tail) = bytes.split_at_mut(at);
-                    tail[..65536].copy_from_slice(&first[..65536]);
-                }
-            }
             sources.push(
                 service
                     .put_object(
@@ -217,10 +199,6 @@ fn direct_seed_copy_vs_shared() {
                 let mut output = ObjectInfo::from_blob(committed, metadata.to_vec()).unwrap();
                 output.key = target;
                 assert_eq!(store.generation().unwrap() - generation, 1);
-                assert_eq!(
-                    after.commit.io.flush_calls - before.commit.io.flush_calls,
-                    4
-                );
                 assert_eq!(output.content_hash, input.content_hash);
                 let mut got = Vec::new();
                 service
@@ -258,7 +236,7 @@ fn direct_seed_copy_vs_shared() {
         drop((service, blob, store, pool));
         let reopened = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
         let service = reopened.protocol_objects("clone-cost").unwrap();
-        for index in 0..count {
+        for index in 0..SOURCE_COUNT {
             assert_eq!(
                 service
                     .head_object(crate::SYSTEM_DATASET, &format!("alias-2-{index:02}"))

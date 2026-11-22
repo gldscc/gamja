@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Explicit HTTPS registry checks; optional Docker CLI pull/load/push. Never manages services/VMs."""
-import argparse,base64,hashlib,http.client,json,os,pathlib,re,ssl,subprocess,time,urllib.parse
+import argparse,base64,http.client,json,os,pathlib,re,ssl,subprocess,time,urllib.parse
 import make_fixture
 MAX_RESPONSE=8*1024*1024
 class Failure(Exception):pass

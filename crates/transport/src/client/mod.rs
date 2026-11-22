@@ -17,6 +17,7 @@ use std::{
     net::SocketAddr,
     time::Duration,
 };
+use ureq::http::{HeaderValue, Uri};
 
 #[derive(Clone)]
 pub struct ClientConfig {
@@ -50,7 +51,8 @@ impl ClientConfig {
 
 #[derive(Clone)]
 pub(crate) struct Connection {
-    config: ClientConfig,
+    max_stream_bytes: u64,
+    authorization: HeaderValue,
     agent: ureq::Agent,
     origin: String,
     object_owner_epoch: Option<ureq::http::HeaderValue>,
@@ -96,6 +98,9 @@ impl Connection {
         authority: Option<ureq::http::uri::Authority>,
     ) -> Result<Self> {
         config.validate()?;
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {}", config.token))
+            .map_err(|_| Error::InvalidArgument("invalid RPC authorization header"))?;
+        authorization.set_sensitive(true);
         let scheme = if tls.is_some() { "https" } else { "http" };
         let authority = authority.map_or_else(
             || config.address.to_string(),
@@ -115,7 +120,8 @@ impl Connection {
         }
         let agent = ureq::Agent::new_with_config(builder.build());
         Ok(Self {
-            config,
+            max_stream_bytes: config.max_stream_bytes,
+            authorization,
             agent,
             origin,
             object_owner_epoch: None,
@@ -135,10 +141,25 @@ impl Connection {
         body: impl ureq::AsSendBody,
         length: Option<usize>,
     ) -> Result<ureq::http::Response<ureq::Body>> {
+        self.post_at(self.endpoint(path)?, body, length)
+    }
+
+    fn endpoint(&self, path: &str) -> Result<Uri> {
+        format!("{}{path}", self.origin)
+            .parse()
+            .map_err(|_| Error::InvalidArgument("invalid RPC endpoint"))
+    }
+
+    fn post_at(
+        &self,
+        endpoint: Uri,
+        body: impl ureq::AsSendBody,
+        length: Option<usize>,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
         let mut request = self
             .agent
-            .post(format!("{}{path}", self.origin))
-            .header("authorization", format!("Bearer {}", self.config.token))
+            .post(endpoint)
+            .header("authorization", self.authorization.clone())
             .header("content-type", "application/x-gamja-rpc");
         if let Some(length) = length {
             request = request.header("content-length", length);
@@ -192,7 +213,7 @@ impl Connection {
         mut input: &[u8],
     ) -> Result<(ureq::http::Response<ureq::Body>, u64, [u8; 32])> {
         let payload_bytes = input.len();
-        if payload_bytes as u64 > self.config.max_stream_bytes {
+        if payload_bytes as u64 > self.max_stream_bytes {
             return Err(Error::ResourceExhausted(
                 "upload exceeds RPC client stream limit".into(),
             ));
@@ -218,7 +239,7 @@ impl Connection {
         input: &mut dyn Read,
         content_length: Option<usize>,
     ) -> Result<(ureq::http::Response<ureq::Body>, u64, [u8; 32])> {
-        let mut limited = wire::input::BoundedInput::new(input, self.config.max_stream_bytes);
+        let mut limited = wire::input::BoundedInput::new(input, self.max_stream_bytes);
         let mut hash = blake3::Hasher::new();
         let response = {
             let hashing = HashingInput {
@@ -235,7 +256,7 @@ impl Connection {
         }
         Ok((
             response?,
-            self.config.max_stream_bytes - limited.remaining,
+            self.max_stream_bytes - limited.remaining,
             *hash.finalize().as_bytes(),
         ))
     }

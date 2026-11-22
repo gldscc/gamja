@@ -1,15 +1,11 @@
 //! Local stage and bind-mount operations with their durable record updates.
 use super::{
-    Device, MAX_TARGETS, MAX_VOLUMES, Record, State,
+    Device, MAX_TARGETS, MAX_VOLUMES, Record, State, device, kernel,
     target::{self, Target},
 };
-use crate::{
-    config::{self, STRIPE_BYTES},
-    credentials::OwnerTls,
-    protocol::PublishGrant,
-};
+use crate::{config, credentials::OwnerTls, protocol::PublishGrant};
 use contracts::{
-    block::{Attachment, VolumeId, VolumeLayout},
+    block::{Attachment, VolumeId},
     routing::{OwnerEpoch, OwnerMap, ShardId},
 };
 use node::{BlockFrontend, BlockRoute};
@@ -24,7 +20,7 @@ use tonic::Status;
 use transport::BlockClient;
 
 impl State {
-    fn record(&self, id: &str) -> Result<PathBuf, Status> {
+    pub(super) fn record(&self, id: &str) -> Result<PathBuf, Status> {
         config::identity(id).map_err(|_| Status::invalid_argument("invalid Block volume ID"))?;
         Ok(self.directory.join(format!("{id}.json")))
     }
@@ -42,13 +38,30 @@ impl State {
         }
         let stage = target::resolve(&self.kubelet, path)?;
         let path = self.record(&id)?;
-        if let Some(record) = Record::load(&path).map_err(status)? {
-            if record.grant != grant || record.stage != stage {
+        let volume = VolumeId(config::identity(&id).map_err(unavailable)?);
+        let existing = Record::load(&path).map_err(status)?;
+        if let Some(record) = &existing {
+            ensure_not_relocating(record)?;
+            if record.grant != grant
+                || record.stage != stage
+                || record
+                    .kernel_writer
+                    .is_some_and(|writer| writer != self.writer)
+            {
                 return Err(Status::failed_precondition(
                     "a different generation is still staged",
                 ));
             }
-            if self.devices.get(&id).is_some_and(Device::running) {
+            if let Some(writer) = record.kernel_writer {
+                if let Some(device) =
+                    kernel::Device::adopt(&self.directory, volume, &grant, writer, record.device)
+                        .map_err(status)?
+                {
+                    self.devices.insert(id, Device::Kernel(device));
+                    return Ok(());
+                }
+            } else if matches!(self.devices.get(&id), Some(Device::Ublk(device)) if device.running())
+            {
                 return Ok(());
             }
             if !record.targets.is_empty() {
@@ -59,24 +72,55 @@ impl State {
         }
         if self.devices.len() >= MAX_VOLUMES && !self.devices.contains_key(&id) {
             return Err(Status::resource_exhausted(
-                "worker ublk device budget reached",
+                "worker Block device budget reached",
             ));
         }
         self.devices.remove(&id);
-        let device = Device::start(self.frontend(&id, &grant)?).map_err(|error| {
-            self.stalled_start = error.kind() == io::ErrorKind::TimedOut;
-            status(error)
-        })?;
+        let use_kernel = existing
+            .as_ref()
+            .map_or(self.kernel_backend, |record| record.kernel_writer.is_some());
+        let kernel_device = if use_kernel {
+            kernel::Device::open(
+                &self.directory,
+                volume,
+                &grant,
+                self.writer,
+                &self.credentials,
+            )
+            .map_err(status)?
+        } else {
+            None
+        };
+        let (device, kernel_writer) = if let Some(device) = kernel_device {
+            (Device::Kernel(device), Some(self.writer))
+        } else {
+            if existing
+                .as_ref()
+                .is_some_and(|record| record.kernel_writer.is_some())
+            {
+                return Err(Status::failed_precondition(
+                    "an existing kernel attachment cannot fall back to ublk",
+                ));
+            }
+            fs::metadata("/dev/ublk-control").map_err(status)?;
+            let device = device::Device::start(self.frontend(&id, &grant)?).map_err(|error| {
+                self.stalled_start = error.kind() == io::ErrorKind::TimedOut;
+                status(error)
+            })?;
+            (Device::Ublk(device), None)
+        };
         let identity = fs::metadata(device.path()).map_err(status)?;
         if !identity.file_type().is_block_device() {
             return Err(Status::failed_precondition(
-                "ublk device node is not a block device",
+                "Block path is not a block device",
             ));
         }
         Record {
             grant,
             stage,
             device: identity.rdev(),
+            kernel_writer,
+            relocation: None,
             targets: Vec::new(),
         }
         .save(&path)
@@ -93,9 +137,9 @@ impl State {
             ));
         }
         let volume = VolumeId(config::identity(id).map_err(unavailable)?);
-        let mut routes = Vec::with_capacity(2);
+        let (layout, map_epoch) = grant.placement(volume).map_err(unavailable)?;
+        let mut routes = Vec::with_capacity(grant.routes.len());
         for route in &grant.routes {
-            route.validate().map_err(unavailable)?;
             let peer = BlockClient::with_tls(
                 tls.client(route.address),
                 &tls.ca,
@@ -111,14 +155,7 @@ impl State {
                 },
             ));
         }
-        let layout = VolumeLayout::new(
-            volume,
-            grant.bytes,
-            STRIPE_BYTES,
-            routes.iter().map(|route| route.0).collect(),
-        )
-        .map_err(unavailable)?;
-        let map = OwnerMap::new(1, routes).map_err(unavailable)?;
+        let map = OwnerMap::new(map_epoch, routes).map_err(unavailable)?;
         BlockFrontend::new(
             layout,
             Arc::new(map),
@@ -144,16 +181,32 @@ impl State {
         let mut record = Record::load(&path)
             .map_err(status)?
             .ok_or_else(|| Status::failed_precondition("stage the Block volume first"))?;
-        if stage != record.stage || grant != record.grant {
+        ensure_not_relocating(&record)?;
+        if stage != record.stage
+            || grant != record.grant
+            || record
+                .kernel_writer
+                .is_some_and(|writer| writer != self.writer)
+        {
             return Err(Status::failed_precondition(
                 "publish context differs from the staged attachment",
             ));
         }
+        if let Some(writer) = record.kernel_writer {
+            let volume = VolumeId(config::identity(id).map_err(unavailable)?);
+            let device =
+                kernel::Device::adopt(&self.directory, volume, &grant, writer, record.device)
+                    .map_err(status)?
+                    .ok_or_else(|| {
+                        Status::failed_precondition("staged kernel Block device is missing")
+                    })?;
+            self.devices.insert(id.to_owned(), Device::Kernel(device));
+        }
         let device = self
             .devices
             .get(id)
-            .filter(|device| device.running())
-            .ok_or_else(|| Status::failed_precondition("local ublk device is unavailable"))?;
+            .filter(|device| !matches!(device, Device::Ublk(device) if !device.running()))
+            .ok_or_else(|| Status::failed_precondition("local Block device is unavailable"))?;
         let owned = record.targets.contains(&target);
         match Target::inspect(&target).map_err(status)? {
             Target::Block(number) => {
@@ -190,6 +243,9 @@ impl State {
     pub(super) fn unpublish(&mut self, id: &str, target: &str) -> Result<(), Status> {
         let path = self.record(id)?;
         let mut record = Record::load(&path).map_err(status)?;
+        if let Some(record) = &record {
+            ensure_not_relocating(record)?;
+        }
         let target = match target::resolve(&self.kubelet, target) {
             Ok(target) => target,
             Err(_)
@@ -249,24 +305,37 @@ impl State {
         let Some(record) = Record::load(&path).map_err(status)? else {
             return Ok(());
         };
+        ensure_not_relocating(&record)?;
         if record.stage != Path::new(stage) || !record.targets.is_empty() {
             return Err(Status::failed_precondition(
                 "unpublish all Block targets before unstaging",
             ));
         }
-        if let Some(device) = self.devices.get_mut(id) {
+        if let Some(writer) = record.kernel_writer {
+            let volume = VolumeId(config::identity(id).map_err(unavailable)?);
+            kernel::detach(&self.directory, volume, &record.grant, writer).map_err(status)?;
+        } else if let Some(Device::Ublk(device)) = self.devices.get_mut(id) {
             device.stop().map_err(status)?;
-            self.devices.remove(id);
         }
+        self.devices.remove(id);
         Record::remove(&path).map_err(status)
     }
+}
+
+fn ensure_not_relocating(record: &Record) -> Result<(), Status> {
+    if record.relocation.is_some() {
+        return Err(Status::failed_precondition(
+            "finish the kernel Block relocation first",
+        ));
+    }
+    Ok(())
 }
 
 fn unavailable(_: impl std::fmt::Display) -> Status {
     Status::unavailable("unable to establish the authenticated Block frontend")
 }
 
-fn status(error: io::Error) -> Status {
+pub(super) fn status(error: io::Error) -> Status {
     match error.kind() {
         io::ErrorKind::PermissionDenied => {
             Status::permission_denied("worker device or mount permission denied")

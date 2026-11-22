@@ -53,7 +53,6 @@ impl Index {
             start,
             end,
             edits,
-            cost,
             _memory: memory,
         }))
     }

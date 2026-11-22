@@ -54,7 +54,7 @@ fn capacity(range: Option<&csi::CapacityRange>) -> Result<u64, Status> {
     Ok(size)
 }
 
-fn backend_status(error: Error) -> Status {
+pub(super) fn backend_status(error: Error) -> Status {
     match error {
         Error::InvalidArgument(reason) => Status::invalid_argument(reason),
         Error::NotFound => Status::not_found("Block resource does not exist"),

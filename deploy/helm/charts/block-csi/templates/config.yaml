@@ -14,6 +14,7 @@ data:
     {{- if .Values.failover.enabled }}
     failover_config = "/etc/gamja-csi/failover.toml"
     {{- end }}
+    rendezvous = {{ .Values.controller.rendezvous }}
     [credentials]
     ca = "/credentials/ca.crt"
     certificate = "/credentials/tls.crt"
@@ -22,6 +23,12 @@ data:
     {{- range .Values.controller.owners }}
     [[owners]]
     capacity_bytes = {{ .capacityBytes | int64 }}
+    {{- if hasKey . "weight" }}
+    weight = {{ .weight | int }}
+    {{- end }}
+    {{- with .node }}
+    node = {{ . | quote }}
+    {{- end }}
     [owners.route]
     pool = {{ .pool | lower | quote }}
     shard = {{ .shard | int }}
@@ -51,6 +58,7 @@ data:
   {{- end }}
   node.toml: |
     socket = "/plugin/csi.sock"
+    kernel_backend = {{ .Values.node.kernelBackend }}
     state_directory = "/state"
     kubelet_root = {{ .Values.node.kubeletRoot | quote }}
     [credentials]

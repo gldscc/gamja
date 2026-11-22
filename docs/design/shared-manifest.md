@@ -57,7 +57,7 @@ Locator(dataset, handle) → generation을 포함한 물리 Address
 
 첫 구현은 header를 `b` family에 뒀지만, 큰 `i` hash index·`l` Locator 영역과 `m/o/s` Manifest/counter/Stage 영역 사이의 COW 경로 비용을 늘렸다. 같은 seed의 복제 대조 진단에서 조회 작업은 줄었어도 최초 clone 쓰기량은 평균33,536→35,328B로 늘었다. header를 `n`으로 옮긴16-source 진단에서는33,024B였다. root/4-sync와 검증은 같다. 큰64-source 진단에서도 copy45,760/45,824B 대비 n-share45,568/45,440B(first/repeat)였다. 이를 전체 HTTP p99 개선으로 해석하지 않는다.
 
-`shared-manifest=2` feature marker는 `n` 배치를 명시한다. 초기 실험의 `shared-manifest=1`/`b` 이미지는 새 reader가 거부한다. 명시적 migration은 원래 v1에서만 수행하고 초기 실험 이미지를 조용히 재해석하지 않는다. 낮은 수준의 COW·transaction 작업 진단은 `pool`의 ignored `direct_seed_copy_vs_shared` probe로 재현하며, 호스트 wall time과 CPU 시간을 혼동하지 않는다.
+`shared-manifest=2` feature marker는 `n` 배치를 명시한다. 초기 실험의 `shared-manifest=1`/`b` 이미지는 새 reader가 거부한다. 명시적 migration은 원래 v1에서만 수행하고 초기 실험 이미지를 조용히 재해석하지 않는다. 낮은 수준의 COW·transaction 작업 진단은 `pool`의 ignored `direct_seed_copy_vs_shared` probe가 생성하는 고유 본문 16개로 재현한다. 호스트 wall time과 CPU 시간은 구분한다.
 
 반복 청크에서는 기존 copy plan이 distinct hash에 대해서만 index를 확인하는 반면 초기 share loop는 같은 handle의 Locator/index를 매번 조회했다. 64KiB 반복 입력 진단에서 평균 transaction 작업 수가 copy33.94에 비해 초기 share42.69로 늘었다. 최종 경로는 writer를 잡은 한 clone 안에서만16-slot direct-mapped Locator cache를 사용한다. payload는1,536B이며 container와 보수적 로컬 여유도 기존4KiB 예약 안임을 정적으로 검사한다. handle이 정확히 일치한 hit만 재사용하고 슬롯 충돌은 miss로 처리한다. loop가 Locator/index를 변경하거나 외부 callback을 호출하지 않으므로 같은 transaction 안의 검증 증거만 재사용한다.
 

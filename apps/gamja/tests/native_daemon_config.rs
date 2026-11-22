@@ -73,9 +73,7 @@ fn spawn_owner_with_stderr(
     handoff: Option<&str>,
     stderr: std::process::Stdio,
 ) -> Owner {
-    let executable = std::env::var_os("GAMJA_TEST_OWNER_EXECUTABLE")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_gamja").into());
-    let mut command = std::process::Command::new(executable);
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_gamja"));
     command
         .args(["native", "serve"])
         .arg(config)
@@ -214,7 +212,10 @@ end="t"
     let remote =
         transport::ObjectClient::with_config(transport::ClientConfig::new(address, token), 7)
             .unwrap();
-    assert_eq!(remote.activation_digest().unwrap(), None);
+    assert_eq!(
+        remote.activation_digest().unwrap(),
+        Some(transport::control::owner_proof(source_pool, 7, 7, "m", Some("t")).unwrap()),
+    );
     let body = b"acknowledged before stopping the owner";
     let accepted = remote
         .put_object_bytes(
@@ -795,35 +796,47 @@ token_file="sibling.token"
     let approval = root.path().join("drain-approval.json");
     let unit = serde_json::json!({"protocol":"s3","resource":"7","shard":1});
     let write_inventory = |source_pool: [u8; 16]| {
-        fs::write(&inventory, serde_json::json!({
-            "revision": 3,
-            "pools":[
-                {"pool":native::control::hex(&source_pool),"node":"origin","capacity_bytes":1024,"unavailable_bytes":0,"protocols":["s3"]},
-                {"pool":"b1000000000000000000000000000000","node":"successor","capacity_bytes":1024,"unavailable_bytes":0,"protocols":["s3"]}
-            ],
-            "units":[{"id":unit,"bytes":128,"current":{"pool":native::control::hex(&source_pool),"epoch":7}}],
-            "drain_nodes":["origin"]
-        }).to_string()).unwrap()
+        let source_pool = native::control::hex(&source_pool);
+        let (request, destination) = (1u128..=4096).find_map(|id| {
+            let destination = format!("{:032x}", id + (1u128 << 120));
+            if destination == source_pool {
+                return None;
+            }
+            let request = serde_json::to_vec(&serde_json::json!({
+                "revision": 3,
+                "pools":[
+                    {"pool":source_pool,"node":"origin","capacity_bytes":1024,"unavailable_bytes":0,"protocols":["s3"]},
+                    {"pool":destination,"node":"successor","capacity_bytes":1024,"unavailable_bytes":0,"protocols":["s3"]}
+                ],
+                "units":[{"id":unit,"bytes":128,"current":{"pool":source_pool,"epoch":7}}],
+                "growth":{"joining_nodes":["successor"],"max_move_bytes":128}
+            })).unwrap();
+            let plan = placement::plan_bytes(&request).unwrap();
+            (!plan.changes.is_empty()).then_some((request, destination))
+        }).expect("select a capacity Pool won by the joining node");
+        fs::write(&inventory, request).unwrap();
+        fs::write(
+            &approval,
+            serde_json::json!({
+                "revision": 3,
+                "retire_s3_endpoints":[{"gateway_socket":gateway_socket, "address":address}],
+                "moves":[{
+                    "id":unit,
+                    "source":{"pool":source_pool,"epoch":7},
+                    "destination":{"pool":destination,"epoch":8},
+                    "target_config":candidate,
+                    "s3":{
+                        "gateway_socket":gateway_socket,
+                        "authorization":authorization,
+                        "source_public_key":public,
+                        "target_address":new_address
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
     };
-    fs::write(
-        &approval,
-        serde_json::json!({
-            "revision": 3,
-            "retire_s3_endpoints":[{"gateway_socket":gateway_socket, "address":address}],
-            "moves":[{
-                "id":unit,
-                "target_config":candidate,
-                "s3":{
-                    "gateway_socket":gateway_socket,
-                    "authorization":authorization,
-                    "source_public_key":public,
-                    "target_address":new_address
-                }
-            }]
-        })
-        .to_string(),
-    )
-    .unwrap();
     let execute = || {
         std::process::Command::new(env!("CARGO_BIN_EXE_gamja"))
             .args(["native", "execute-cold-moves"])
@@ -1255,7 +1268,8 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     let approve = |revision| {
         fs::write(&approval, serde_json::json!({
         "revision": revision,
-        "moves": [{"id":id, "source_config":"current.toml", "target_config":"candidate.toml"}]
+        "moves": [{"id":id, "source":{"pool":from,"epoch":1}, "destination":{"pool":to,"epoch":2},
+                       "source_config":"current.toml", "target_config":"candidate.toml"}]
     }).to_string()).unwrap()
     };
     approve(4);
@@ -1415,43 +1429,15 @@ fn native_files_group_abba() {
 }
 
 #[test]
-#[ignore = "manual loopback NFS partial-prefix pressure benchmark"]
-fn native_files_pressure_bench() {
-    check_native_files_writes(true, true, 3);
-}
-
-#[test]
-#[ignore = "manual loopback NFS same-cut rewrite benchmark"]
-fn native_files_same_cut_bench() {
-    check_native_files_writes(true, true, 2);
-}
-
-#[test]
-#[ignore = "manual loopback NFS and S3 journal contention benchmark"]
-fn native_files_s3_mixed_bench() {
-    let cross_inode = std::env::var_os("GAMJA_TEST_FILES_CROSS_INODE").map(|_| true);
-    check_native_files_workload(
-        true,
-        true,
-        2,
-        cross_inode,
-        Some(external_identity::MixedS3::new()),
-    );
-}
-
-#[test]
 fn native_cross_inode_files_ack_survives_kill() {
-    check_native_files_workload(true, false, 2, Some(true), None);
+    check_native_files_workload(true, false, 2, Some(true));
 }
 
 #[test]
 #[ignore = "manual loopback NFS cross-inode journal and COW comparison"]
 fn native_cross_inode_files_abba() {
     for online in [false, true, true, false] {
-        let mixed = std::env::var_os("GAMJA_TEST_FILES_MIXED_S3")
-            .is_some()
-            .then(external_identity::MixedS3::new);
-        check_native_files_workload(online, true, 2, Some(true), mixed);
+        check_native_files_workload(online, true, 2, Some(true));
     }
 }
 
@@ -1459,7 +1445,7 @@ fn native_cross_inode_files_abba() {
 #[ignore = "manual loopback NFS separate and shared journal proof comparison"]
 fn native_cross_inode_files_shared_approval_abba() {
     for group in [false, true, true, false] {
-        check_native_files_workload(true, true, 2, Some(group), None);
+        check_native_files_workload(true, true, 2, Some(group));
     }
 }
 
@@ -1472,7 +1458,7 @@ fn native_files_pressure_vs_cow_abba() {
 }
 
 fn check_native_files_writes(online: bool, bench: bool, max_blocks: usize) {
-    check_native_files_workload(online, bench, max_blocks, None, None);
+    check_native_files_workload(online, bench, max_blocks, None);
 }
 
 fn check_native_files_workload(
@@ -1480,7 +1466,6 @@ fn check_native_files_workload(
     bench: bool,
     max_blocks: usize,
     cross_inode_groups: Option<bool>,
-    mixed: Option<external_identity::MixedS3>,
 ) {
     use filesystem::{
         BLOCK_BYTES,
@@ -1492,8 +1477,7 @@ fn check_native_files_workload(
     let image = root.path().join("pool.img");
     let limits = volume::Limits::default();
     let dataset = model::DatasetId(7);
-    let capacity = if mixed.is_some() { 1 << 30 } else { 128 << 20 };
-    let pool = pool::Pool::create_image(&image, capacity, limits.clone()).unwrap();
+    let pool = pool::Pool::create_image(&image, 128 << 20, limits.clone()).unwrap();
     let files = pool.filesystem(dataset, true).unwrap();
     let inode = files
         .create_node(1, "persistent", Kind::File, &SetAttributes::default(), None)
@@ -1542,9 +1526,6 @@ fn check_native_files_workload(
             .write_all(format!("cross_inode_write_groups={group}\n").as_bytes())
             .unwrap();
     }
-    if let Some(mixed) = &mixed {
-        mixed.configure(&config);
-    }
     let invoke = |operation: &str, args: &[&std::ffi::OsStr]| {
         let result = std::process::Command::new(env!("CARGO_BIN_EXE_gamja"))
             .args(["native", operation])
@@ -1576,10 +1557,7 @@ fn check_native_files_workload(
     let existing = fs::read_to_string(&config).unwrap();
     fs::write(
         &config,
-        format!(
-            "{existing}\n[storage]\njournaled_file_writes={online}\njournaled_puts={}\n",
-            mixed.is_some()
-        ),
+        format!("{existing}\n[storage]\njournaled_file_writes={online}\njournaled_puts=false\n"),
     )
     .unwrap();
     let socket = root.path().join("run/native.sock");
@@ -1641,7 +1619,11 @@ fn check_native_files_workload(
         assert_eq!(input.u32().unwrap(), 2);
         true
     };
-    let write = |values: &[u8], seeded: bool| {
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut write = |values: &[u8], seeded: bool| {
         let mut delays = 0;
         let mut phase_ns = [0; 4];
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1654,10 +1636,6 @@ fn check_native_files_workload(
             .collect();
         while pending.iter().any(|&value| value) {
             let start = std::time::Instant::now();
-            let mut stream = std::net::TcpStream::connect(address).unwrap();
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .unwrap();
             let mut stream_bytes = Vec::new();
             let mut xids = [None; 3];
             for (index, ops) in writes.iter().enumerate() {
@@ -1691,18 +1669,19 @@ fn check_native_files_workload(
         }
         (delays, phase_ns)
     };
-    let batches = || {
+    let batch_status = || {
         let batches = native::control(&socket, &native::ControlRequest::NfsBatching)
             .unwrap()
             .nfs_batching
             .unwrap();
-        if across_inodes {
+        let committed = if across_inodes {
             batches.cross_inode_groups_committed
         } else {
             batches.groups_committed
-        }
+        };
+        (committed, batches)
     };
-    let mut s3_sentinel = None;
+    let batches = || batch_status().0;
     if bench {
         let seeded = std::env::var_os("GAMJA_TEST_FILES_SEEDED").is_some();
         let stats = || {
@@ -1720,21 +1699,11 @@ fn check_native_files_workload(
         let trace_start = trace
             .as_ref()
             .map(|file| fs::metadata(file).unwrap().len() as usize);
-        let rounds = if mixed.is_some() {
-            std::env::var("GAMJA_TEST_FILES_ROUNDS")
-                .map(|rounds| rounds.parse::<usize>().unwrap())
-                .unwrap_or(64)
-        } else if grouped {
-            64
-        } else {
-            128
-        };
-        assert!((64..=256).contains(&rounds));
+        let rounds = if grouped { 64 } else { 128 };
         let mut samples = vec![0; rounds];
         let mut delays = 0;
         let mut successes = 0;
         let mut phase_samples = [const { Vec::new() }; 4];
-        let s3 = mixed.as_ref().map(|mixed| mixed.start(&status));
         let started = std::time::Instant::now();
         for (i, sample) in samples.iter_mut().enumerate() {
             let attempt = std::time::Instant::now();
@@ -1757,9 +1726,6 @@ fn check_native_files_workload(
             *sample = attempt.elapsed().as_nanos();
         }
         let elapsed = started.elapsed().as_secs_f64();
-        if let Some(s3) = s3 {
-            s3_sentinel = Some(s3.finish(elapsed));
-        }
         let after = stats();
         samples.sort_unstable();
         println!(
@@ -1791,36 +1757,6 @@ fn check_native_files_workload(
                 .get(start..)
                 .and_then(|window| window.rsplit_once('\n'))
                 .map_or("", |(complete, _)| complete);
-            if mixed.is_some() {
-                let cuts = complete
-                    .lines()
-                    .filter(|line| line.starts_with("files_checkpoint "))
-                    .count();
-                let mut batches = [Vec::<usize>::new(), Vec::new()];
-                for line in complete.lines() {
-                    let index = if line.starts_with("files_joint_checkpoint ") {
-                        0
-                    } else if line.starts_with("s3_checkpoint_probe ") && line.contains(" ok=1 ") {
-                        1
-                    } else {
-                        continue;
-                    };
-                    if let Some(count) = line
-                        .split_ascii_whitespace()
-                        .find_map(|field| field.strip_prefix("objects="))
-                    {
-                        batches[index].push(count.parse().unwrap());
-                    }
-                }
-                for (kind, samples) in ["joint", "s3_separate"].into_iter().zip(&batches) {
-                    println!(
-                        "cut={kind} cuts={} objects={} batch_sizes={samples:?}",
-                        samples.len(),
-                        samples.iter().sum::<usize>()
-                    );
-                }
-                println!("files_cuts={cuts}");
-            }
             for line in complete.lines() {
                 let mut fields = line.split_ascii_whitespace();
                 let kind = fields.next().unwrap_or("");
@@ -1876,12 +1812,26 @@ fn check_native_files_workload(
         }
     }
     write(&[21, 24, 27][..max_blocks], false);
-    write(&[22, 25, 28][..max_blocks], false);
+    let expect_group = grouped && cross_inode_groups != Some(false);
+    // A cold TCP connection may make only the first full frame available.
+    // Reuse the connection and require the writes checked after SIGKILL to form a group.
+    let final_values = (0..32)
+        .find_map(|attempt| {
+            let values = [22 + attempt, 25 + attempt, 28 + attempt];
+            let before = batches();
+            write(&values[..max_blocks], false);
+            (!expect_group || batches() > before).then_some(values)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "NFS TCP fixture did not form any group: {:?}",
+                batch_status().1
+            )
+        });
     if cross_inode_groups == Some(false) {
         assert_eq!(batches(), 0);
-    } else if grouped {
-        assert!(batches() > 0, "NFS TCP fixture did not form any group");
     }
+    drop(stream);
     owner.0.kill().unwrap();
     assert!(!owner.0.wait().unwrap().success());
     drop(owner);
@@ -1895,12 +1845,12 @@ fn check_native_files_workload(
             !grouped || across_inodes
         )
         .1,
-        [22; BLOCK_BYTES]
+        [final_values[0]; BLOCK_BYTES]
     );
     if across_inodes {
         assert_eq!(
             read_named_nfs_range(status.nfs.unwrap(), "peer", 0, BLOCK_BYTES as u32, true).1,
-            [25; BLOCK_BYTES]
+            [final_values[1]; BLOCK_BYTES]
         );
     } else if grouped {
         assert_eq!(
@@ -1911,7 +1861,7 @@ fn check_native_files_workload(
                 max_blocks == 2
             )
             .1,
-            [25; BLOCK_BYTES]
+            [final_values[1]; BLOCK_BYTES]
         );
     }
     if max_blocks == 3 {
@@ -1923,25 +1873,17 @@ fn check_native_files_workload(
                 true
             )
             .1,
-            [28; BLOCK_BYTES]
+            [final_values[2]; BLOCK_BYTES]
         );
     }
     let reply = native::control(&socket, &native::ControlRequest::Drain).unwrap();
     assert!(reply.ok, "{:?}", reply.error);
     assert!(owner.0.wait().unwrap().success());
     let pool = pool::Pool::open(&[image], limits).unwrap();
-    if let Some((key, hash)) = s3_sentinel {
-        let objects = pool.user_objects();
-        let object = objects.head_object(model::DatasetId(8), &key).unwrap();
-        let mut body = Vec::new();
-        objects.get_range(&object, 0, 1 << 20, &mut body).unwrap();
-        assert_eq!(body.len(), 1 << 20);
-        assert_eq!(model::ChunkId::from_bytes(&body), hash);
-    }
     let files = pool.filesystem(dataset, false).unwrap();
     let mut readback = [0; BLOCK_BYTES];
     assert_eq!(files.read(inode, 0, &mut readback).unwrap(), BLOCK_BYTES);
-    assert_eq!(readback, [22; BLOCK_BYTES]);
+    assert_eq!(readback, [final_values[0]; BLOCK_BYTES]);
     let snapshot = pool.raw_store().snapshot().unwrap();
     let mut receipt = None;
     pool::roots::visit_live_receipts(&snapshot, &mut |entry| {
@@ -2198,125 +2140,6 @@ mod external_identity {
         principal: String,
     }
 
-    pub(super) struct MixedS3(Idp);
-
-    impl MixedS3 {
-        pub(super) fn new() -> Self {
-            Self(Idp::new())
-        }
-
-        pub(super) fn configure(&self, config: &Path) {
-            let mapping = json!({
-                "role_arn": "arn:aws:iam::123456789012:role/native",
-                "issuer": self.0.issuer,
-                "groups_any": ["operators"],
-                "enabled": true,
-                "policy_json": json!({"Statement": [{
-                    "Effect": "Allow", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::objects/*"
-                }]}).to_string()
-            });
-            fs::write(config.with_file_name("mapping.json"), mapping.to_string()).unwrap();
-            let base = fs::read_to_string(config).unwrap().replace(
-                "[nfs]",
-                &format!("mapping_files=[\"mapping.json\"]\n[auth.oidc]\nissuer={:?}\nclient_id=\"native-console\"\nallowed_algorithms=[\"EdDSA\"]\n[nfs]", self.0.issuer),
-            );
-            fs::write(config, format!("{base}\n[s3]\nbind=\"127.0.0.1:0\"\nwork_directory=\"transient-s3\"\n[s3.buckets]\nobjects=8\n")).unwrap();
-        }
-
-        pub(super) fn start(&self, status: &native::ControlReply) -> MixedWrites {
-            let http = reqwest::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .build()
-                .unwrap();
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            let credentials = runtime.block_on(sts(&http, status.auth.unwrap(), &self.0.token()));
-            let address = status.s3.unwrap();
-            let stop = Arc::new(AtomicBool::new(false));
-            let worker_stop = stop.clone();
-            let task = std::thread::spawn(move || {
-                runtime.block_on(async {
-                    let run = |worker: u64| {
-                        let http = &http;
-                        let credentials = &credentials;
-                        let stop = &worker_stop;
-                        async move {
-                            let mut samples = Vec::new();
-                            let mut failures = std::collections::BTreeMap::new();
-                            let mut sentinel = None;
-                            let mut state = worker + 1;
-                            let mut body = vec![0; 1 << 20];
-                            let mut sequence = 0;
-                            while !stop.load(Ordering::Acquire) {
-                                for word in body.chunks_exact_mut(8) {
-                                    state ^= state << 13;
-                                    state ^= state >> 7;
-                                    state ^= state << 17;
-                                    word.copy_from_slice(&state.to_le_bytes());
-                                }
-                                let key = format!("mixed-{worker}-{sequence}");
-                                let path = format!("/objects/{key}");
-                                let started = std::time::Instant::now();
-                                let reply =
-                                    signed(http, address, credentials, "PUT", &path, &body).await;
-                                if reply.status().is_success() {
-                                    samples.push(started.elapsed());
-                                    if sentinel.is_none() {
-                                        sentinel = Some((key, model::ChunkId::from_bytes(&body)));
-                                    }
-                                } else {
-                                    *failures.entry(reply.status().as_u16()).or_insert(0) += 1;
-                                }
-                                sequence += 1;
-                            }
-                            (samples, failures, sentinel)
-                        }
-                    };
-                    let (first, second) = tokio::join!(run(0), run(1));
-                    let (mut samples, mut failures, sentinel) = first;
-                    samples.extend(second.0);
-                    for (status, count) in second.1 {
-                        *failures.entry(status).or_insert(0) += count;
-                    }
-                    (samples, failures, sentinel.or(second.2))
-                })
-            });
-            MixedWrites { stop, task }
-        }
-    }
-
-    type MixedSamples = (
-        Vec<Duration>,
-        std::collections::BTreeMap<u16, usize>,
-        Option<(String, model::ChunkId)>,
-    );
-
-    pub(super) struct MixedWrites {
-        stop: Arc<AtomicBool>,
-        task: std::thread::JoinHandle<MixedSamples>,
-    }
-
-    impl MixedWrites {
-        pub(super) fn finish(self, elapsed: f64) -> (String, model::ChunkId) {
-            self.stop.store(true, Ordering::Release);
-            let (mut samples, failures, sentinel) = self.task.join().unwrap();
-            samples.sort_unstable();
-            assert!(
-                !samples.is_empty(),
-                "no successful S3 requests: {failures:?}"
-            );
-            let p99 = samples[(samples.len() * 99).div_ceil(100) - 1];
-            println!(
-                "s3_successes={} s3_success_per_s={:.2} s3_p99_ms={:.3} s3_failures={failures:?}",
-                samples.len(),
-                samples.len() as f64 / elapsed,
-                p99.as_secs_f64() * 1000.0
-            );
-            sentinel.unwrap()
-        }
-    }
     fn tag(xml: &str, name: &str) -> String {
         xml.split_once(&format!("<{name}>"))
             .unwrap()

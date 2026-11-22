@@ -8,13 +8,16 @@ to those owners using the route and writer generation issued by the controller.
 ## Prepare the storage owners and workers
 
 1. Prepare at least two independent Gamja Pools and start each with
-   `gamja native block serve <owner.toml>`. Use COW mode for CSI-managed volumes.
+   `gamja native block serve <owner.toml>` or an embedded mTLS Block endpoint.
+   Use COW mode for lanes that will move online. A stationary lane can use
+   an existing sector journal with an absolute `journal_directory`.
    Each owner needs a distinct shard number, an mTLS endpoint with a matching IP
    SAN, a peer token, and the controller certificate's fingerprint in
    `rpc.admin_identity`. Obtain the fingerprint with
    `gamja native block peer-writer controller.crt`.
-2. On the eligible Linux workers, load `ublk_drv` and confirm that
-   `/dev/ublk-control` exists. Place the worker's own `tls.crt` and `tls.key`, the
+2. On eligible Linux workers, load the module from `drivers/block` and verify
+   `/dev/gamja-block-control`. For ublk fallback, load `ublk_drv` and verify
+   `/dev/ublk-control`. Place the worker's own `tls.crt` and `tls.key`, the
    server CA `ca.crt` and the token in `/etc/gamja-block-csi`. Use a different
    leaf certificate per worker. Give the node DaemonSet permission for a
    privileged container and bidirectional kubelet mount propagation.
@@ -40,10 +43,23 @@ key_file = "/run/gamja/tls/server.key"
 client_ca_file = "/run/gamja/tls/ca.crt"
 ```
 
+The standalone owner accepts `coalesce_writes = true` at the top level of its
+configuration. Two ready 4 KiB COW writes can share publication while the
+leader acquires the Store writer. Each volume's attachment is checked
+independently under that writer.
+
 Set a distinct shard and endpoint in the second owner. Read the physical Pool UUID
 with `gamja native inspect-devices <native-config.toml>` while that Pool is offline.
 Use separate capacity budgets for the owners, leaving space for metadata and COW
 rewrites.
+
+The default chart prefers the kernel path. The Node pod uses the worker network
+for its owner sockets and validates the existing grant before adopting a staged
+kernel device. A new attachment falls back to ublk when kernel control or kTLS
+is unavailable. The worker must have `ublk_drv` loaded for this fallback.
+Authentication and owner errors are returned to Kubernetes. Existing
+attachments retain their recorded backend. Set
+`node.kernelBackend=false` to select ublk for new attachments.
 
 ## Install
 
@@ -96,6 +112,34 @@ helm upgrade --install gamja-block ./deploy/helm/charts/block-csi \
 The chart installs one controller with a retained ledger and one node plugin on
 each selected worker. The StorageClass binds after a Pod is scheduled. This chart
 uses the existing storage owners; it can run in a separate namespace from them.
+
+## Move one lane of an attached volume
+
+Use the kernel backend for lane relocation. Configure the destination in the
+controller owner list and as the source Block owner's `rpc.relocation_target`.
+Use the same relocation request throughout. Its TOML has a unique 32-digit hex
+`id`, an `[intent]` with the current CSI node identity and writer generation,
+and `[intent.change]` with the volume handle and exact source and destination
+routes.
+
+Run the following from the `csi` containers. These commands use the existing
+private Unix sockets while Controller and Node keep serving.
+
+| Container | Command |
+| --- | --- |
+| Controller | `gamja-block-csi relocate-lane /socket/csi.sock prepare request.toml` |
+| Controller, optional | `gamja-block-csi relocate-lane /socket/csi.sock catch-up request.toml` |
+| Node holding the device | `gamja-block-csi relocate-lane /plugin/csi.sock hold request.toml > held.json` |
+| Controller | `gamja-block-csi relocate-lane /socket/csi.sock cut-over held.json > grant.json` |
+| Node holding the device | `gamja-block-csi relocate-lane /plugin/csi.sock resume request.toml grant.json > resumed.json` |
+| Controller | `gamja-block-csi relocate-lane /socket/csi.sock complete resumed.json` |
+
+Transfer the generated receipt and grant files between the stated containers.
+The Controller reserves destination capacity during `prepare` and blocks ordinary
+attachment changes until `complete`. A retry of `cut-over` with the same hold
+receipt recovers a partial cutover or returns the same published grant. Continue
+with the same request after an interruption.
+[Kubernetes verification](../../../../dev/verification/2026-11-22-kubernetes-csi-lane-controller.json)
 
 ## Automatic recovery after worker power loss
 
@@ -217,9 +261,37 @@ controller restarts. `Retain` is the default reclaim policy. When explicitly usi
 `Delete`, the controller fences the volume and removes its COW sector records
 before releasing the reservation.
 
-The first worker adapter uses one bounded queue per device. If the node plugin is
-forcefully stopped, workloads may see I/O errors; unpublish and restage before
-reattaching the device. The driver supports single-node writer access, fixed
-two-owner layouts and raw Block. Filesystem mounts, snapshots, expansion,
-transparent ublk recovery and changes to routes belonging to existing PVCs are
-outside this release.
+The worker adapter uses one bounded queue per device. Kernel attachments can
+continue I/O while the CSI Node is stopped. On restart the Node adopts the exact
+staged grant. An ublk attachment may require unpublish and restage after Node
+process loss. The CSI driver supports single-node writer access and raw Block.
+
+### Move a mounted kernel volume
+
+The maintenance commands use an intent TOML with the current CSI `node` and
+`generation`, and a `[change]` table containing `volume`, `[change.source]`, and
+`[change.destination]`. The route tables carry the same fields as the configured
+owners. The destination must be configured with the same shard and its successor
+epoch. Stop CSI Node on the attached worker and stop the CSI controller before
+opening their respective state with the maintenance commands. Keep the workload
+Pod and PVC attached.
+
+1. Run `hold-relocation <node.toml> <intent.toml>` on the attached worker. This
+   freezes the device queue and flushes all active owners.
+2. Run `fence-relocation <controller.toml> <intent.toml>` against the controller
+   ledger. Once fencing succeeds, stop the source and destination Block owners
+   and use `gamja native block move-cow-volume` on the exclusively opened Pools.
+3. Start the owners and capture the JSON from
+   `publish-live-relocation <controller.toml> <intent.toml>`. The controller
+   verifies the destination proof, publishes the new route, and grants the same
+   worker the next writer generation.
+4. Run `resume-relocation <node.toml> <intent.toml> <grant.json>` on the worker.
+   The worker records the successor, replaces the paused device's connections,
+   and resumes the same device. Use the new grant for the existing
+   VolumeAttachment's `gamja.grant` attachment metadata before restoring the
+   CSI controller and Node.
+
+Retry a failed step with the same intent. The controller persists the fencing
+phase and the worker persists its pending grant. During this maintenance path
+the copy runs with the volume queue paused. The workload keeps its PVC and open
+device across the transition.

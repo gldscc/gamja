@@ -86,9 +86,7 @@ impl Group {
         if self.separate_classes() && !self.maintenance {
             let reserve = if class { 1 } else { 2 };
             if self.empty_segment_capacity(length)? <= reserve {
-                return Err(Error::ResourceExhausted(
-                    "emergency collection segment reserve reached; drain/collect or grow".into(),
-                ));
+                return Err(Error::segment_reserve_exhausted());
             }
         }
         let mut order: [usize; format::MAX_DEVICES] = std::array::from_fn(|i| i);

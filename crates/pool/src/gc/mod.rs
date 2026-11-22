@@ -72,7 +72,7 @@ pub fn collect(pool: &Pool, options: Options) -> Result<Stats> {
         collect_with_publish_hook(pool, options, |_| Ok(()))
     })
 }
-fn collect_with_publish_hook(
+pub(crate) fn collect_with_publish_hook(
     pool: &Pool,
     options: Options,
     before_publish: impl FnOnce(&mut volume::device::Group) -> Result<()>,

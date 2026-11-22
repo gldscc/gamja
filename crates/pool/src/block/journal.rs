@@ -1,16 +1,13 @@
 //! Sector approvals and attachment transitions share this owner's gate.
 use super::{
-    Access, NativeBlockShard, SECTOR_BYTES, SECTOR_KEY_BYTES, WRITE_WAIT, checked_end,
+    Access, NativeBlockShard, SECTOR_BYTES, SECTOR_KEY_BYTES, Scope, WRITE_WAIT, checked_end,
     pair::Follower,
 };
 use contracts::routing::ShardId;
 use model::{Error, Result};
 use std::{
     path::Path,
-    sync::{
-        Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError},
     time::Duration,
 };
 use volume::{
@@ -31,12 +28,8 @@ pub(super) struct Journal {
     key_overhead: usize,
     checkpoint_batch: usize,
     supports_pair: bool,
-    pub(super) sector_dsync: bool,
     pub(super) projected_checkpoint: bool,
     pub(super) background_checkpoint: bool,
-    pub(super) checkpoint_with_s3: bool,
-    shared_checkpoints: AtomicU64,
-    shared_checkpoint_budget_skips: AtomicU64,
 }
 
 impl Journal {
@@ -82,12 +75,8 @@ impl Journal {
             // Reopen can encounter a two-key approval even if coalescing is disabled.
             checkpoint_batch: (checkpoint_keys / 2).clamp(1, 32),
             supports_pair: checkpoint_keys >= 2,
-            sector_dsync: false,
             projected_checkpoint: false,
             background_checkpoint: false,
-            checkpoint_with_s3: false,
-            shared_checkpoints: AtomicU64::new(0),
-            shared_checkpoint_budget_skips: AtomicU64::new(0),
         })
     }
 
@@ -174,11 +163,7 @@ impl Journal {
                     ));
                 }
             }
-            if self.sector_dsync {
-                index.put_page(key, page)?;
-            } else {
-                index.put(key, page)?;
-            }
+            index.put(key, page)?;
         } else {
             index.delete(key)?;
         }
@@ -273,6 +258,43 @@ impl Journal {
         Ok(())
     }
 
+    pub(super) fn delete_retired(&self, store: &Store, scope: &Scope) -> Result<()> {
+        let mut rows = {
+            let _request = self.write_gate()?;
+            self.checkpoint_all()?;
+            self.index.checkpointed_pages(scope.key())?
+        };
+        // The retired scope cannot receive new approvals. Its pinned export only
+        // supplies keys, so traffic can continue on other scopes between batches.
+        let limits = store.limits();
+        let count = limits
+            .max_write_operations
+            .min(limits.max_write_bytes / (self.key_overhead + SECTOR_KEY_BYTES))
+            .min(32);
+        if count == 0 {
+            return Err(Error::ResourceExhausted(
+                "no Block retirement batch budget".into(),
+            ));
+        }
+        let _memory = store.reserve_memory(count * SECTOR_KEY_BYTES)?;
+        let mut keys = Vec::with_capacity(count);
+        let mut key = [0; SECTOR_KEY_BYTES];
+        while let Some((len, _row)) = rows.next_row(&mut key)? {
+            if len != key.len() {
+                return Err(Error::Corruption("invalid retired Block sector key".into()));
+            }
+            keys.push(key);
+            if keys.len() == count {
+                self.index.prune_checkpointed_pages(&keys)?;
+                keys.clear();
+            }
+        }
+        if !keys.is_empty() {
+            self.index.prune_checkpointed_pages(&keys)?;
+        }
+        Ok(())
+    }
+
     fn checkpoint(&self) -> Result<usize> {
         let mut checkpoint = self.checkpoint_gate.lock().map_err(|_| broken())?;
         if checkpoint.is_some() {
@@ -328,9 +350,6 @@ impl Journal {
     }
 
     pub(super) fn checkpoint_background(&self) -> Result<()> {
-        if self.checkpoint_with_s3 && self.index.pending_approvals()? < SLOTS - 4 {
-            return Ok(());
-        }
         let mut checkpoint = match self.checkpoint_gate.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::WouldBlock) => return Ok(()),
@@ -350,14 +369,6 @@ impl Journal {
     }
 
     pub(super) fn background_checkpoint_due(&self) -> bool {
-        if self.checkpoint_with_s3
-            && !self
-                .index
-                .pending_approvals()
-                .is_ok_and(|pending| pending >= SLOTS - 4)
-        {
-            return false;
-        }
         match self.checkpoint_gate.try_lock() {
             Ok(checkpoint) => {
                 checkpoint.is_some()
@@ -368,57 +379,6 @@ impl Journal {
             }
             Err(TryLockError::WouldBlock) => true,
             Err(TryLockError::Poisoned(_)) => false,
-        }
-    }
-
-    pub(super) fn shared_checkpoint_count(&self) -> u64 {
-        self.shared_checkpoints.load(Ordering::Relaxed)
-    }
-
-    pub(super) fn shared_checkpoint_budget_skips(&self) -> u64 {
-        self.shared_checkpoint_budget_skips.load(Ordering::Relaxed)
-    }
-
-    pub(super) fn shared_checkpoint_cost(&self) -> volume::budget::WriteCost {
-        if !self.checkpoint_with_s3 {
-            return volume::budget::WriteCost::default();
-        }
-        self.checkpoint_gate
-            .try_lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(ProjectedCheckpoint::write_cost))
-            .unwrap_or_default()
-    }
-
-    pub(super) fn checkpoint_with_object(
-        &self,
-        materialize: impl Fn(&dyn Fn(&mut volume::Transaction<'_>) -> Result<()>) -> Result<()>,
-    ) -> Result<()> {
-        let mut checkpoint = match self.checkpoint_gate.try_lock() {
-            Ok(checkpoint) => checkpoint,
-            Err(TryLockError::WouldBlock) => return materialize(&|_| Ok(())),
-            Err(TryLockError::Poisoned(_)) => return Err(broken()),
-        };
-        let Some(plan) = checkpoint.as_ref() else {
-            drop(checkpoint);
-            return materialize(&|_| Ok(()));
-        };
-        match self.index.join_projected_checkpoint(plan, &materialize) {
-            Ok(true) => {
-                *checkpoint = None;
-                self.shared_checkpoints.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            }
-            Ok(false) => {
-                self.shared_checkpoint_budget_skips
-                    .fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            }
-            Err(Error::ResourceExhausted(_) | Error::Conflict(_)) => {
-                drop(checkpoint);
-                materialize(&|_| Ok(()))
-            }
-            Err(error) => Err(error),
         }
     }
 
@@ -436,14 +396,6 @@ pub(super) fn bind_store(store: &Store, shard: ShardId) -> Result<()> {
         }
         Ok(())
     })
-}
-
-#[cfg(feature = "journal-pipeline-experiment")]
-pub(super) fn require_store_binding(store: &Store, shard: ShardId) -> Result<()> {
-    if !owner_matches(store.get(OWNER_KEY)?.as_deref(), shard)? {
-        return Err(Error::Conflict("Pool has no block journal owner".into()));
-    }
-    Ok(())
 }
 
 fn owner_matches(owner: Option<&[u8]>, shard: ShardId) -> Result<bool> {

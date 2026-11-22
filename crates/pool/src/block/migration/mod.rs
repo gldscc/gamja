@@ -1,8 +1,24 @@
-//! Offline shard movement between exclusively owned Pools.
+//! Shard movement and its durable publication boundary.
 use super::*;
 
+mod live;
 mod sectors;
+mod staging;
+pub use live::CowRelocation;
 use sectors::Sectors;
+
+pub(super) const OUTGOING: u64 = u64::MAX;
+const INCOMING: u64 = OUTGOING - 1;
+const LIVE_COPY: u64 = INCOMING - 1;
+const LIVE_ACTIVATION: u64 = LIVE_COPY - 1;
+
+pub(super) fn revoke_live_activation(tx: &mut Transaction<'_>, scope: &Scope) -> Result<()> {
+    let key = scope.sector(LIVE_ACTIVATION);
+    if matches!(tx.get(&key)?.as_deref(), Some([0] | [1])) {
+        tx.put(&key, &[2])?;
+    }
+    Ok(())
+}
 
 impl NativeBlockShard {
     /// Move sparse sectors after the writer has flushed and detached. Both Pools must be
@@ -14,6 +30,32 @@ impl NativeBlockShard {
         owner_epoch: OwnerEpoch,
     ) -> Result<OwnerEpoch> {
         self.move_volume(destination, volume, owner_epoch, || Ok(()))
+    }
+
+    pub(super) fn check_relocation(
+        &self,
+        volume: VolumeId,
+        epoch: OwnerEpoch,
+        proof: contracts::block::Relocation,
+    ) -> Result<()> {
+        let scope = Scope::new(self.shard, volume)?;
+        let view = self.store.snapshot()?;
+        let state = self.load_state(view.get(scope.key())?)?;
+        let incoming = scope.sector(INCOMING);
+        let carried = state.status == Status::Attached
+            && view.get(&scope.sector(LIVE_ACTIVATION))?.as_deref() == Some(&[1]);
+        if proof.source_pool == self.store.id()
+            || (state.status != Status::Detached && !carried)
+            || state.owner_epoch != epoch
+            || state.bytes != proof.bytes
+            || state.attachment.generation != proof.writer_generation
+            || view.get(&incoming)?.as_deref() != Some(proof.source_pool.as_slice())
+        {
+            return Err(conflict(
+                "destination has no matching completed Block relocation",
+            ));
+        }
+        Ok(())
     }
 
     fn move_volume(
@@ -36,8 +78,8 @@ impl NativeBlockShard {
         );
         let scope = Scope::new(self.shard, volume)?;
         // Logical sector indexes are less than 2^64 / SECTOR_BYTES.
-        let incoming = scope.sector(u64::MAX - 1);
-        let outgoing = scope.sector(u64::MAX);
+        let incoming = scope.sector(INCOMING);
+        let outgoing = scope.sector(OUTGOING);
         let source_id = self.store.id();
         let target_id = destination.store.id();
         let (first, second) = if source_id < target_id {
@@ -88,6 +130,7 @@ impl NativeBlockShard {
                 if target.owner_epoch != successor
                     || target.bytes != source.bytes
                     || tx.get(&incoming)?.as_deref() != Some(&source_id)
+                    || tx.get(&scope.sector(LIVE_COPY))?.is_some()
                 {
                     return Err(conflict("block destination already has a different volume"));
                 }
@@ -142,11 +185,23 @@ impl NativeBlockShard {
             Sectors::open(destination, &scope, source.bytes)?,
         )?;
 
+        self.retire_donor(&scope, owner_epoch, target_id)?;
+        boundary()?;
+        destination.publish_relocation(&scope, successor, source_id, source.attachment, None)?;
+        Ok(successor)
+    }
+
+    fn retire_donor(
+        &self,
+        scope: &Scope,
+        owner_epoch: OwnerEpoch,
+        target_id: [u8; 16],
+    ) -> Result<()> {
         self.store.transaction_wait(WRITE_WAIT, |tx| {
             let mut state = self.load_state(tx.get(scope.key())?)?;
             if state.owner_epoch != owner_epoch
                 || !matches!(state.status, Status::MovingOut | Status::Retired)
-                || tx.get(&outgoing)?.as_deref() != Some(&target_id)
+                || tx.get(&scope.sector(OUTGOING))?.as_deref() != Some(&target_id)
             {
                 return Err(conflict("block source move proof changed"));
             }
@@ -155,21 +210,80 @@ impl NativeBlockShard {
                 tx.put(scope.key(), &state.encode())?;
             }
             Ok(())
-        })?;
-        boundary()?;
-        destination.store.transaction_wait(WRITE_WAIT, |tx| {
-            let mut state = destination.load_state(tx.get(scope.key())?)?;
+        })
+    }
+
+    fn publish_relocation(
+        &self,
+        scope: &Scope,
+        successor: OwnerEpoch,
+        source_id: [u8; 16],
+        attachment: Attachment,
+        live_copy: Option<&[u8]>,
+    ) -> Result<()> {
+        self.store.transaction_wait(WRITE_WAIT, |tx| {
+            let mut state = self.load_state(tx.get(scope.key())?)?;
+            let copy_key = scope.sector(LIVE_COPY);
             if state.owner_epoch != successor
                 || state.status != Status::Staging
-                || tx.get(&incoming)?.as_deref() != Some(&source_id)
+                || tx.get(&scope.sector(INCOMING))?.as_deref() != Some(&source_id)
+                || tx.get(&copy_key)?.as_deref() != live_copy
             {
                 return Err(conflict("block destination move proof changed"));
             }
-            state.attachment = source.attachment;
+            if live_copy.is_some() {
+                tx.delete(&copy_key)?;
+                tx.put(&scope.sector(LIVE_ACTIVATION), &[0])?;
+            }
+            state.attachment = attachment;
             state.status = Status::Detached;
             tx.put(scope.key(), &state.encode())
-        })?;
-        Ok(successor)
+        })
+    }
+
+    pub(super) fn activate_moved_writer(
+        &self,
+        volume: VolumeId,
+        epoch: OwnerEpoch,
+        proof: contracts::block::Relocation,
+        attachment: Attachment,
+    ) -> Result<()> {
+        self.validate_cow_relocation()?;
+        attachment.validate()?;
+        if proof.source_pool == [0; 16]
+            || proof.source_pool == self.store.id()
+            || proof.writer_generation != attachment.generation
+        {
+            return Err(Error::InvalidArgument(
+                "invalid relocated Block writer proof",
+            ));
+        }
+        let scope = Scope::new(self.shard, volume)?;
+        self.store.transaction_wait(WRITE_WAIT, |tx| {
+            let mut state = self.load_state(tx.get(scope.key())?)?;
+            if state.owner_epoch != epoch
+                || state.bytes != proof.bytes
+                || state.attachment != attachment
+                || tx.get(&scope.sector(INCOMING))?.as_deref() != Some(&proof.source_pool)
+            {
+                return Err(conflict(
+                    "relocated Block writer does not match the destination",
+                ));
+            }
+            let activation = scope.sector(LIVE_ACTIVATION);
+            let phase = tx.get(&activation)?;
+            match (state.status, phase.as_deref()) {
+                (Status::Attached, Some([1])) => Ok(()),
+                (Status::Detached, Some([0])) => {
+                    state.status = Status::Attached;
+                    tx.put(&activation, &[1])?;
+                    tx.put(scope.key(), &state.encode())
+                }
+                _ => Err(conflict(
+                    "relocated Block writer is unavailable or was revoked",
+                )),
+            }
+        })
     }
 }
 

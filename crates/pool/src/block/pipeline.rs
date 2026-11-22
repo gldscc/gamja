@@ -18,16 +18,6 @@ use volume::{
 
 const PIPELINE_MAX_FILE_BYTES: u64 = 256 << 20;
 
-pub(crate) fn preallocate_existing_pipeline(
-    store: Arc<Store>,
-    shard: ShardId,
-    path: &Path,
-) -> Result<u64> {
-    validate_path(path)?;
-    journal::require_store_binding(&store, shard)?;
-    PipelineShard::open(path, store, journal::SEGMENTED_BINDING)?.preallocate_empty()
-}
-
 fn validate_path(path: &Path) -> Result<()> {
     if !path.is_absolute() {
         return Err(Error::InvalidArgument(
@@ -89,22 +79,47 @@ impl Journal {
     }
 
     pub(super) fn background_checkpoint_due(&self) -> bool {
-        self.index
-            .try_read()
-            .is_ok_and(|index| index.background_checkpoint_due())
+        self.index.try_read().is_ok_and(|index| {
+            index.background_checkpoint_due() || index.reuse_scan_due() || index.reuse_read_due()
+        })
     }
 
     pub(super) fn checkpoint_background(&self) -> Result<()> {
-        let plan = {
+        let (checkpoint, scan, read) = {
             let index = match self.index.try_read() {
                 Ok(index) => index,
                 Err(TryLockError::WouldBlock) => return Ok(()),
                 Err(TryLockError::Poisoned(_)) => return Err(poisoned()),
             };
-            index.prepare_background_checkpoint()?
+            let checkpoint = index.prepare_background_checkpoint()?;
+            // Finish a pressured checkpoint first. Scan only while there is no
+            // queued checkpoint plan and foreground retains its writer budget.
+            let scan = if checkpoint.is_none() {
+                index.prepare_reuse_scan()?
+            } else {
+                None
+            };
+            let read = if checkpoint.is_none() && scan.is_none() {
+                index.prepare_reuse_read()?
+            } else {
+                None
+            };
+            (checkpoint, scan, read)
         };
-        if let Some(plan) = plan {
+        if let Some(plan) = checkpoint {
             plan.commit()?;
+        }
+        if let Some(scan) = scan {
+            let window = scan.scan()?;
+            if let Ok(mut index) = self.index.try_write() {
+                index.install_reuse_window(window);
+            }
+        }
+        if let Some(read) = read
+            && let Ok(prepared) = read.read()
+            && let Ok(mut index) = self.index.try_write()
+        {
+            index.install_reuse_read(prepared);
         }
         Ok(())
     }
@@ -161,6 +176,21 @@ impl Journal {
                 },
                 |put| put(&key, None),
             );
+        }
+        if self.grouped
+            && bytes == 2 * SECTOR_BYTES
+            && let Some(input) = input
+            && let Some(a) = nonzero_page(&input[..SECTOR_BYTES])
+            && let Some(b) = nonzero_page(&input[SECTOR_BYTES..])
+        {
+            let a_key = scope.sector(first);
+            let b_key = scope.sector(first + 1);
+            return match index.approve_pair([(&a_key, a), (&b_key, b)], || {})? {
+                PairApproval::BothApproved => Ok(()),
+                _ => Err(Error::OutcomeUnknown(
+                    "grouped Block write needs its durable decision".into(),
+                )),
+            };
         }
         let sectors = bytes / SECTOR_BYTES;
         let cost = WriteCost {

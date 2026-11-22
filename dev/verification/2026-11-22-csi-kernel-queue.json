@@ -1,0 +1,1174 @@
+{
+  "source_head": "3e770046",
+  "scope": "Real Kubernetes raw PVC and workload volumeDevice on Linux ublk, from a production Helm CSI node plugin over mTLS to two native Block COW owners. One physical SSD and one VM. No simultaneous S3/NFS clients, independent SSDs, or ublk-free driver.",
+  "environment": "Isolated Colima aarch64 4 vCPUs and 8 GiB, Linux 6.8.0-117, kind v1.37.0 with a controller and two workers, separate per-worker client certificates, standard local ledger PVC. Two mTLS owner containers with existing 256 MiB cgroup limit, 4 configured RPC workers per owner.",
+  "protocol_limits": "One ublk queue at depth 1, max one 128 KiB buffer per device, 4 KiB sector and measured transfer, 64 KiB stripe. No changed queue depths, transport worker limits, authorization or durability boundaries.",
+  "methods": "The Pod issues 4 KiB O_DIRECT operations against the staged block PVC. sync is pwrite plus fsync from the caller. A separate explicit authenticated FLUSH is performed on both owners for durability, since the kernel can optimize fsync for an unconditional write-through device. Threads generate a fixed offered rate and drop elapsed ticks. Guest vdb counters cover all activity in the VM, including Kubernetes. Owner and CSI process RSS are reported separately from client RSS.",
+  "untraced_baseline": {
+    "sync-1": {
+      "mode": "sync",
+      "workers": 1,
+      "offered_ops_s": 350,
+      "scheduled": 2800,
+      "attempts": 2798,
+      "successes": 2798,
+      "missed": 2,
+      "late_completions": 0,
+      "errors": {},
+      "p50_ns": 948781,
+      "p99_ns": 1983937,
+      "max_ns": 7033717,
+      "client_cpu_ns": 141568218,
+      "success_ops_s": 349.75,
+      "requested_bytes": 4096,
+      "monotonic_start_ns": 334190839245,
+      "monotonic_deadline_ns": 342190836845,
+      "vdb_delta": {
+        "reads": 3,
+        "read_bytes": 200704,
+        "writes": 11275,
+        "write_bytes": 34816000,
+        "flushes": 5634,
+        "flush_ms": 599
+      },
+      "rss_before_kib": {
+        "owner_rss_kib": [
+          13020,
+          13044
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8576
+        ]
+      },
+      "rss_after_kib": {
+        "owner_rss_kib": [
+          14112,
+          14120
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8640
+        ]
+      }
+    },
+    "sync-4": {
+      "mode": "sync",
+      "workers": 4,
+      "offered_ops_s": 350,
+      "scheduled": 2800,
+      "attempts": 2800,
+      "successes": 2800,
+      "missed": 0,
+      "late_completions": 0,
+      "errors": {},
+      "p50_ns": 939494,
+      "p99_ns": 2047904,
+      "max_ns": 6582916,
+      "client_cpu_ns": 140712661,
+      "success_ops_s": 350.0,
+      "requested_bytes": 4096,
+      "monotonic_start_ns": 343167755480,
+      "monotonic_deadline_ns": 351167753080,
+      "vdb_delta": {
+        "reads": 0,
+        "read_bytes": 0,
+        "writes": 11272,
+        "write_bytes": 34754560,
+        "flushes": 5633,
+        "flush_ms": 581
+      },
+      "rss_before_kib": {
+        "owner_rss_kib": [
+          14112,
+          14120
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8640
+        ]
+      },
+      "rss_after_kib": {
+        "owner_rss_kib": [
+          14120,
+          14132
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8648
+        ]
+      }
+    },
+    "sync-16": {
+      "mode": "sync",
+      "workers": 16,
+      "offered_ops_s": 350,
+      "scheduled": 2800,
+      "attempts": 2800,
+      "successes": 2800,
+      "missed": 0,
+      "late_completions": 0,
+      "errors": {},
+      "p50_ns": 1045205,
+      "p99_ns": 2296571,
+      "max_ns": 8566434,
+      "client_cpu_ns": 159939990,
+      "success_ops_s": 350.0,
+      "requested_bytes": 4096,
+      "monotonic_start_ns": 352157358438,
+      "monotonic_deadline_ns": 360157356038,
+      "vdb_delta": {
+        "reads": 1,
+        "read_bytes": 98304,
+        "writes": 11308,
+        "write_bytes": 34897920,
+        "flushes": 5648,
+        "flush_ms": 625
+      },
+      "rss_before_kib": {
+        "owner_rss_kib": [
+          14120,
+          14132
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8648
+        ]
+      },
+      "rss_after_kib": {
+        "owner_rss_kib": [
+          14120,
+          14132
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8648
+        ]
+      }
+    },
+    "sync-dense": {
+      "mode": "sync",
+      "workers": 16,
+      "offered_ops_s": 1100,
+      "scheduled": 8800,
+      "attempts": 8798,
+      "successes": 8798,
+      "missed": 2,
+      "late_completions": 0,
+      "errors": {},
+      "p50_ns": 488250,
+      "p99_ns": 2076288,
+      "max_ns": 30967601,
+      "client_cpu_ns": 196560903,
+      "success_ops_s": 1099.75,
+      "requested_bytes": 4096,
+      "monotonic_start_ns": 361216584169,
+      "monotonic_deadline_ns": 369216576169,
+      "vdb_delta": {
+        "reads": 0,
+        "read_bytes": 0,
+        "writes": 35278,
+        "write_bytes": 108568576,
+        "flushes": 17628,
+        "flush_ms": 966
+      },
+      "rss_before_kib": {
+        "owner_rss_kib": [
+          14120,
+          14132
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8648
+        ]
+      },
+      "rss_after_kib": {
+        "owner_rss_kib": [
+          14212,
+          14224
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8648
+        ]
+      }
+    },
+    "read-1": {
+      "mode": "read",
+      "workers": 1,
+      "offered_ops_s": 600,
+      "scheduled": 4800,
+      "attempts": 4798,
+      "successes": 4798,
+      "missed": 2,
+      "late_completions": 0,
+      "errors": {},
+      "p50_ns": 562500,
+      "p99_ns": 1044960,
+      "max_ns": 3385549,
+      "client_cpu_ns": 242955799,
+      "success_ops_s": 599.75,
+      "requested_bytes": 4096,
+      "monotonic_start_ns": 370177225078,
+      "monotonic_deadline_ns": 378177221878,
+      "vdb_delta": {
+        "reads": 1,
+        "read_bytes": 122880,
+        "writes": 96,
+        "write_bytes": 417792,
+        "flushes": 46,
+        "flush_ms": 11
+      },
+      "rss_before_kib": {
+        "owner_rss_kib": [
+          14212,
+          14224
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8648
+        ]
+      },
+      "rss_after_kib": {
+        "owner_rss_kib": [
+          14212,
+          14224
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8648
+        ]
+      }
+    },
+    "read-16": {
+      "mode": "read",
+      "workers": 16,
+      "offered_ops_s": 600,
+      "scheduled": 4800,
+      "attempts": 4800,
+      "successes": 4800,
+      "missed": 0,
+      "late_completions": 0,
+      "errors": {},
+      "p50_ns": 570461,
+      "p99_ns": 1159253,
+      "max_ns": 3244848,
+      "client_cpu_ns": 259970082,
+      "success_ops_s": 600.0,
+      "requested_bytes": 4096,
+      "monotonic_start_ns": 379154261974,
+      "monotonic_deadline_ns": 387154258774,
+      "vdb_delta": {
+        "reads": 0,
+        "read_bytes": 0,
+        "writes": 86,
+        "write_bytes": 376832,
+        "flushes": 40,
+        "flush_ms": 11
+      },
+      "rss_before_kib": {
+        "owner_rss_kib": [
+          14212,
+          14224
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8648
+        ]
+      },
+      "rss_after_kib": {
+        "owner_rss_kib": [
+          14212,
+          14224
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8648
+        ]
+      }
+    },
+    "read-dense": {
+      "mode": "read",
+      "workers": 16,
+      "offered_ops_s": 1800,
+      "scheduled": 14400,
+      "attempts": 14400,
+      "successes": 14400,
+      "missed": 0,
+      "late_completions": 0,
+      "errors": {},
+      "p50_ns": 269210,
+      "p99_ns": 786754,
+      "max_ns": 5103361,
+      "client_cpu_ns": 359742257,
+      "success_ops_s": 1800.0,
+      "requested_bytes": 4096,
+      "monotonic_start_ns": 388139561946,
+      "monotonic_deadline_ns": 396139553946,
+      "vdb_delta": {
+        "reads": 2,
+        "read_bytes": 131072,
+        "writes": 86,
+        "write_bytes": 376832,
+        "flushes": 41,
+        "flush_ms": 9
+      },
+      "rss_before_kib": {
+        "owner_rss_kib": [
+          14212,
+          14224
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8648
+        ]
+      },
+      "rss_after_kib": {
+        "owner_rss_kib": [
+          14216,
+          14224
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8648
+        ]
+      }
+    },
+    "sync-knee": {
+      "mode": "sync",
+      "workers": 16,
+      "offered_ops_s": 2500,
+      "scheduled": 20000,
+      "attempts": 19991,
+      "successes": 19991,
+      "missed": 9,
+      "late_completions": 8,
+      "errors": {},
+      "p50_ns": 409214,
+      "p99_ns": 3354128,
+      "max_ns": 19116948,
+      "client_cpu_ns": 346872226,
+      "success_ops_s": 2498.875,
+      "requested_bytes": 4096,
+      "monotonic_start_ns": 441497897621,
+      "monotonic_deadline_ns": 449497897621,
+      "vdb_delta": {
+        "reads": 37,
+        "read_bytes": 151552,
+        "writes": 79930,
+        "write_bytes": 245706752,
+        "flushes": 39961,
+        "flush_ms": 1659
+      },
+      "rss_before_kib": {
+        "owner_rss_kib": [
+          14216,
+          14224
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8648
+        ]
+      },
+      "rss_after_kib": {
+        "owner_rss_kib": [
+          14232,
+          14244
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8648
+        ]
+      }
+    },
+    "sync-saturated": {
+      "mode": "sync",
+      "workers": 16,
+      "offered_ops_s": 4500,
+      "scheduled": 36000,
+      "attempts": 21720,
+      "successes": 21720,
+      "missed": 14280,
+      "late_completions": 13,
+      "errors": {},
+      "p50_ns": 3583591,
+      "p99_ns": 25080338,
+      "max_ns": 90744382,
+      "client_cpu_ns": 410128025,
+      "success_ops_s": 2715.0,
+      "requested_bytes": 4096,
+      "monotonic_start_ns": 450635321478,
+      "monotonic_deadline_ns": 458635313478,
+      "vdb_delta": {
+        "reads": 1,
+        "read_bytes": 65536,
+        "writes": 86682,
+        "write_bytes": 266452992,
+        "flushes": 43335,
+        "flush_ms": 1882
+      },
+      "rss_before_kib": {
+        "owner_rss_kib": [
+          14232,
+          14244
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8648
+        ]
+      },
+      "rss_after_kib": {
+        "owner_rss_kib": [
+          14232,
+          14244
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8652
+        ]
+      }
+    },
+    "read-saturated": {
+      "mode": "read",
+      "workers": 16,
+      "offered_ops_s": 6000,
+      "scheduled": 48000,
+      "attempts": 47548,
+      "successes": 47548,
+      "missed": 452,
+      "late_completions": 1,
+      "errors": {},
+      "p50_ns": 510549,
+      "p99_ns": 4550022,
+      "max_ns": 21333427,
+      "client_cpu_ns": 1096101632,
+      "success_ops_s": 5943.5,
+      "requested_bytes": 4096,
+      "monotonic_start_ns": 459813927040,
+      "monotonic_deadline_ns": 467813895040,
+      "vdb_delta": {
+        "reads": 24,
+        "read_bytes": 98304,
+        "writes": 101,
+        "write_bytes": 405504,
+        "flushes": 42,
+        "flush_ms": 5
+      },
+      "rss_before_kib": {
+        "owner_rss_kib": [
+          14232,
+          14244
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8652
+        ]
+      },
+      "rss_after_kib": {
+        "owner_rss_kib": [
+          14232,
+          14244
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8872,
+          8652
+        ]
+      }
+    }
+  },
+  "untraced_trace_capable_build": {
+    "after-sync-1": {
+      "mode": "sync",
+      "workers": 1,
+      "offered_ops_s": 350,
+      "scheduled": 2800,
+      "attempts": 2799,
+      "successes": 2799,
+      "missed": 1,
+      "late_completions": 0,
+      "errors": {},
+      "p50_ns": 1298053,
+      "p99_ns": 1938329,
+      "max_ns": 6573267,
+      "client_cpu_ns": 158963628,
+      "success_ops_s": 349.875,
+      "requested_bytes": 4096,
+      "monotonic_start_ns": 1090554154736,
+      "monotonic_deadline_ns": 1098554152336,
+      "vdb_delta": {
+        "reads": 0,
+        "read_bytes": 0,
+        "writes": 11297,
+        "write_bytes": 35418112,
+        "flushes": 5635,
+        "flush_ms": 665
+      },
+      "rss_before_kib": {
+        "owner_rss_kib": [
+          12308,
+          12328
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8924,
+          8560
+        ]
+      },
+      "rss_after_kib": {
+        "owner_rss_kib": [
+          13668,
+          13684
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8924,
+          8560
+        ]
+      }
+    },
+    "after-sync-16": {
+      "mode": "sync",
+      "workers": 16,
+      "offered_ops_s": 350,
+      "scheduled": 2800,
+      "attempts": 2800,
+      "successes": 2800,
+      "missed": 0,
+      "late_completions": 0,
+      "errors": {},
+      "p50_ns": 1274009,
+      "p99_ns": 1943077,
+      "max_ns": 3813070,
+      "client_cpu_ns": 159509070,
+      "success_ops_s": 350.0,
+      "requested_bytes": 4096,
+      "monotonic_start_ns": 1099542495303,
+      "monotonic_deadline_ns": 1107542492903,
+      "vdb_delta": {
+        "reads": 0,
+        "read_bytes": 0,
+        "writes": 11294,
+        "write_bytes": 34754560,
+        "flushes": 5637,
+        "flush_ms": 630
+      },
+      "rss_before_kib": {
+        "owner_rss_kib": [
+          13668,
+          13684
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8924,
+          8560
+        ]
+      },
+      "rss_after_kib": {
+        "owner_rss_kib": [
+          13676,
+          13696
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8924,
+          8552
+        ]
+      }
+    },
+    "after-sync-saturated": {
+      "mode": "sync",
+      "workers": 16,
+      "offered_ops_s": 4500,
+      "scheduled": 36000,
+      "attempts": 31774,
+      "successes": 31774,
+      "missed": 4226,
+      "late_completions": 8,
+      "errors": {},
+      "p50_ns": 2553059,
+      "p99_ns": 11033185,
+      "max_ns": 24218832,
+      "client_cpu_ns": 414235242,
+      "success_ops_s": 3971.75,
+      "requested_bytes": 4096,
+      "monotonic_start_ns": 1108532386347,
+      "monotonic_deadline_ns": 1116532378347,
+      "vdb_delta": {
+        "reads": 0,
+        "read_bytes": 0,
+        "writes": 126328,
+        "write_bytes": 388472832,
+        "flushes": 63116,
+        "flush_ms": 1950
+      },
+      "rss_before_kib": {
+        "owner_rss_kib": [
+          13676,
+          13696
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8924,
+          8552
+        ]
+      },
+      "rss_after_kib": {
+        "owner_rss_kib": [
+          13864,
+          13876
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8924,
+          8552
+        ]
+      }
+    },
+    "after-read-saturated": {
+      "mode": "read",
+      "workers": 16,
+      "offered_ops_s": 6000,
+      "scheduled": 48000,
+      "attempts": 47905,
+      "successes": 47905,
+      "missed": 95,
+      "late_completions": 1,
+      "errors": {},
+      "p50_ns": 140256,
+      "p99_ns": 848241,
+      "max_ns": 25498355,
+      "client_cpu_ns": 614675041,
+      "success_ops_s": 5988.125,
+      "requested_bytes": 4096,
+      "monotonic_start_ns": 1117523879843,
+      "monotonic_deadline_ns": 1125523847843,
+      "vdb_delta": {
+        "reads": 0,
+        "read_bytes": 0,
+        "writes": 208,
+        "write_bytes": 905216,
+        "flushes": 73,
+        "flush_ms": 8
+      },
+      "rss_before_kib": {
+        "owner_rss_kib": [
+          13864,
+          13876
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8924,
+          8552
+        ]
+      },
+      "rss_after_kib": {
+        "owner_rss_kib": [
+          13864,
+          13876
+        ],
+        "csi_processes_on_worker_rss_kib": [
+          8924,
+          8584
+        ]
+      }
+    }
+  },
+  "sampled_untraced_repeat": {
+    "cell": {
+      "mode": "sync",
+      "workers": 16,
+      "offered_ops_s": 4500,
+      "scheduled": 36000,
+      "attempts": 31756,
+      "successes": 31756,
+      "missed": 4244,
+      "late_completions": 10,
+      "errors": {},
+      "p50_ns": 2610381,
+      "p99_ns": 10886992,
+      "max_ns": 24621120,
+      "client_cpu_ns": 418992171,
+      "success_ops_s": 3969.5,
+      "requested_bytes": 4096,
+      "monotonic_start_ns": 1178419471050,
+      "monotonic_deadline_ns": 1186419463050
+    },
+    "host_samples": 400,
+    "guest_samples": 400,
+    "host_gaps": {
+      "count": 0,
+      "largest": []
+    },
+    "guest_gaps": {
+      "count": 0,
+      "largest": []
+    },
+    "host_vm_cpu_ns": 10402837708,
+    "scope": "Untraced sustained write repeat. Wall-clock aligned approximately to the guest. Aggregate VM CPU and sampler gaps do not resolve individual vCPU preemptions."
+  },
+  "diagnostic": {
+    "capture_window_ns": [
+      1017932597000,
+      1018952940000
+    ],
+    "eligible": 3142,
+    "exact_kernel": 3114,
+    "matched": 128,
+    "owner_matched": 128,
+    "timings": {
+      "client_ns": {
+        "count": 128,
+        "p50": 4495348,
+        "p95": 11934884,
+        "p99": 15859370,
+        "max": 21026794
+      },
+      "bio_to_issue_ns": {
+        "count": 128,
+        "p50": 4167000,
+        "p95": 11640000,
+        "p99": 15531000,
+        "max": 20697000
+      },
+      "issue_to_callback_ns": {
+        "count": 128,
+        "p50": 2198,
+        "p95": 6730,
+        "p99": 12266,
+        "max": 12368
+      },
+      "callback_to_completion_ns": {
+        "count": 128,
+        "p50": 314911,
+        "p95": 358083,
+        "p99": 417089,
+        "max": 926145
+      },
+      "completion_to_return_ns": {
+        "count": 128,
+        "p50": 11054,
+        "p95": 28027,
+        "p99": 69275,
+        "max": 76605
+      },
+      "owner_rpc_ns": {
+        "count": 128,
+        "p50": 313000,
+        "p95": 356000,
+        "p99": 415000,
+        "max": 682000
+      }
+    },
+    "owner_timings_us": {
+      "total_us": {
+        "count": 128,
+        "p50": 201,
+        "p95": 228,
+        "p99": 250,
+        "max": 252
+      },
+      "storage_queue_us": {
+        "count": 128,
+        "p50": 8,
+        "p95": 13,
+        "p99": 20,
+        "max": 25
+      },
+      "storage_us": {
+        "count": 128,
+        "p50": 174,
+        "p95": 196,
+        "p99": 205,
+        "max": 223
+      },
+      "commit_queue_us": {
+        "count": 128,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0
+      },
+      "device_us": {
+        "count": 128,
+        "p50": 0,
+        "p95": 0,
+        "p99": 0,
+        "max": 0
+      }
+    },
+    "slowest": [
+      {
+        "client_slot": 9712,
+        "frontend_id": 6731,
+        "owner_shard": 2,
+        "owner": {
+          "id": 3332,
+          "status": 200,
+          "total_us": 190,
+          "storage_queue_us": 7,
+          "storage_us": 169,
+          "commit_queue_us": 0,
+          "device_us": 0
+        },
+        "client_ns": 21026794,
+        "syscall_to_bio_ns": 4350,
+        "bio_to_issue_ns": 20697000,
+        "issue_to_callback_ns": 2511,
+        "callback_to_completion_ns": 312489,
+        "completion_to_return_ns": 10444,
+        "owner_rpc_ns": 310000
+      },
+      {
+        "client_slot": 9858,
+        "frontend_id": 6813,
+        "owner_shard": 1,
+        "owner": {
+          "id": 3387,
+          "status": 200,
+          "total_us": 205,
+          "storage_queue_us": 9,
+          "storage_us": 175,
+          "commit_queue_us": 0,
+          "device_us": 0
+        },
+        "client_ns": 15859370,
+        "syscall_to_bio_ns": 778,
+        "bio_to_issue_ns": 15531000,
+        "issue_to_callback_ns": 2285,
+        "callback_to_completion_ns": 315715,
+        "completion_to_return_ns": 9592,
+        "owner_rpc_ns": 314000
+      },
+      {
+        "client_slot": 9719,
+        "frontend_id": 6713,
+        "owner_shard": 2,
+        "owner": {
+          "id": 3324,
+          "status": 200,
+          "total_us": 197,
+          "storage_queue_us": 7,
+          "storage_us": 169,
+          "commit_queue_us": 0,
+          "device_us": 0
+        },
+        "client_ns": 15054872,
+        "syscall_to_bio_ns": 1636,
+        "bio_to_issue_ns": 14730000,
+        "issue_to_callback_ns": 2554,
+        "callback_to_completion_ns": 311446,
+        "completion_to_return_ns": 9236,
+        "owner_rpc_ns": 309000
+      },
+      {
+        "client_slot": 9804,
+        "frontend_id": 6771,
+        "owner_shard": 1,
+        "owner": {
+          "id": 3366,
+          "status": 200,
+          "total_us": 209,
+          "storage_queue_us": 8,
+          "storage_us": 181,
+          "commit_queue_us": 0,
+          "device_us": 0
+        },
+        "client_ns": 14823986,
+        "syscall_to_bio_ns": 442,
+        "bio_to_issue_ns": 14494000,
+        "issue_to_callback_ns": 2194,
+        "callback_to_completion_ns": 317806,
+        "completion_to_return_ns": 9544,
+        "owner_rpc_ns": 316000
+      },
+      {
+        "client_slot": 9785,
+        "frontend_id": 6763,
+        "owner_shard": 2,
+        "owner": {
+          "id": 3351,
+          "status": 200,
+          "total_us": 204,
+          "storage_queue_us": 10,
+          "storage_us": 174,
+          "commit_queue_us": 0,
+          "device_us": 0
+        },
+        "client_ns": 13168237,
+        "syscall_to_bio_ns": 906,
+        "bio_to_issue_ns": 12835000,
+        "issue_to_callback_ns": 1773,
+        "callback_to_completion_ns": 311227,
+        "completion_to_return_ns": 19331,
+        "owner_rpc_ns": 309000
+      }
+    ]
+  },
+  "first_bounded_diagnostic": {
+    "capture_window_ns": [
+      936985436000,
+      937959471000
+    ],
+    "matched": 126,
+    "owner_matched": 0,
+    "timings": {
+      "client_ns": {
+        "count": 126,
+        "p50": 3770078,
+        "p95": 9945096,
+        "p99": 15558359,
+        "max": 21556625
+      },
+      "bio_to_issue_ns": {
+        "count": 126,
+        "p50": 3411000,
+        "p95": 9637000,
+        "p99": 15279000,
+        "max": 20464000
+      },
+      "issue_to_callback_ns": {
+        "count": 126,
+        "p50": 2167,
+        "p95": 2939,
+        "p99": 7542,
+        "max": 13504
+      },
+      "callback_to_completion_ns": {
+        "count": 126,
+        "p50": 292440,
+        "p95": 385247,
+        "p99": 478724,
+        "max": 1028632
+      },
+      "completion_to_return_ns": {
+        "count": 126,
+        "p50": 11181,
+        "p95": 38778,
+        "p99": 59295,
+        "max": 66400
+      },
+      "owner_rpc_ns": {
+        "count": 126,
+        "p50": 289000,
+        "p95": 383000,
+        "p99": 476000,
+        "max": 800000
+      }
+    },
+    "slowest": [
+      {
+        "client_slot": 9937,
+        "frontend_id": 62273,
+        "owner_shard": 2,
+        "owner": null,
+        "client_ns": 21556625,
+        "syscall_to_bio_ns": 2330,
+        "bio_to_issue_ns": 20464000,
+        "issue_to_callback_ns": 2368,
+        "callback_to_completion_ns": 1028632,
+        "completion_to_return_ns": 59295,
+        "owner_rpc_ns": 800000
+      },
+      {
+        "client_slot": 9906,
+        "frontend_id": 62244,
+        "owner_shard": 2,
+        "owner": null,
+        "client_ns": 15558359,
+        "syscall_to_bio_ns": 751,
+        "bio_to_issue_ns": 15279000,
+        "issue_to_callback_ns": 2772,
+        "callback_to_completion_ns": 257228,
+        "completion_to_return_ns": 18608,
+        "owner_rpc_ns": 255000
+      },
+      {
+        "client_slot": 9850,
+        "frontend_id": 62188,
+        "owner_shard": 2,
+        "owner": null,
+        "client_ns": 12715748,
+        "syscall_to_bio_ns": 1892,
+        "bio_to_issue_ns": 12420000,
+        "issue_to_callback_ns": 1978,
+        "callback_to_completion_ns": 279022,
+        "completion_to_return_ns": 12856,
+        "owner_rpc_ns": 277000
+      },
+      {
+        "client_slot": 9958,
+        "frontend_id": 62263,
+        "owner_shard": 1,
+        "owner": null,
+        "client_ns": 12514662,
+        "syscall_to_bio_ns": 2826,
+        "bio_to_issue_ns": 12191000,
+        "issue_to_callback_ns": 2458,
+        "callback_to_completion_ns": 305542,
+        "completion_to_return_ns": 12836,
+        "owner_rpc_ns": 304000
+      },
+      {
+        "client_slot": 9809,
+        "frontend_id": 62152,
+        "owner_shard": 2,
+        "owner": null,
+        "client_ns": 11349735,
+        "syscall_to_bio_ns": 1105,
+        "bio_to_issue_ns": 11089000,
+        "issue_to_callback_ns": 2002,
+        "callback_to_completion_ns": 246998,
+        "completion_to_return_ns": 10630,
+        "owner_rpc_ns": 245000
+      }
+    ]
+  },
+  "diagnostic_workload": {
+    "mode": "sync",
+    "workers": 16,
+    "offered_ops_s": 4500,
+    "scheduled": 22500,
+    "attempts": 15185,
+    "successes": 15185,
+    "missed": 7315,
+    "late_completions": 13,
+    "errors": {},
+    "p50_ns": 3559761,
+    "p99_ns": 19122858,
+    "max_ns": 42946626,
+    "client_cpu_ns": 233237084,
+    "success_ops_s": 3037.0,
+    "requested_bytes": 4096,
+    "monotonic_start_ns": 1016590257154,
+    "monotonic_deadline_ns": 1021590252154
+  },
+  "diagnostic_method": "Kernel tracefs request/BIO events in a bounded per-CPU overwrite ring, frozen at a successful pwrite+fsync of at least 5 ms after 2.2 s. Match exact sector/length and timing envelope, then link ublk owner-reply ID and shard to the owning service log. Most caller observations lack a retained frontend trace; statistics apply to the matched subset only. Brief owner live telemetry was enabled only in the diagnostic window to join request IDs.",
+  "failure_recovery": {
+    "explicit_owner_probe": {
+      "fence-detached": [
+        {
+          "shard": 1,
+          "generation": 2,
+          "operation": "write",
+          "status": 401
+        },
+        {
+          "shard": 1,
+          "generation": 2,
+          "operation": "flush",
+          "status": 401
+        },
+        {
+          "shard": 2,
+          "generation": 2,
+          "operation": "write",
+          "status": 401
+        },
+        {
+          "shard": 2,
+          "generation": 2,
+          "operation": "flush",
+          "status": 401
+        }
+      ],
+      "fence-after-moved": [
+        {
+          "shard": 1,
+          "generation": 2,
+          "operation": "write",
+          "status": 401
+        },
+        {
+          "shard": 1,
+          "generation": 2,
+          "operation": "flush",
+          "status": 401
+        },
+        {
+          "shard": 2,
+          "generation": 2,
+          "operation": "write",
+          "status": 401
+        },
+        {
+          "shard": 2,
+          "generation": 2,
+          "operation": "flush",
+          "status": 401
+        }
+      ],
+      "recovery-flush-before": [
+        {
+          "shard": 1,
+          "generation": 2,
+          "operation": "flush",
+          "status": 200
+        },
+        {
+          "shard": 2,
+          "generation": 2,
+          "operation": "flush",
+          "status": 200
+        }
+      ],
+      "recovery-flush-after": [
+        {
+          "shard": 1,
+          "generation": 2,
+          "operation": "flush",
+          "status": 200
+        },
+        {
+          "shard": 2,
+          "generation": 2,
+          "operation": "flush",
+          "status": 200
+        }
+      ],
+      "recovery-flush-moved": [
+        {
+          "shard": 1,
+          "generation": 3,
+          "operation": "flush",
+          "status": 200
+        },
+        {
+          "shard": 2,
+          "generation": 3,
+          "operation": "flush",
+          "status": 200
+        }
+      ]
+    },
+    "forced_owner_exit": [
+      137,
+      137
+    ],
+    "verified_marker": {
+      "offset": 54587392,
+      "bytes": 8192,
+      "sha256": "84548d3546ccaa802d276d1d023d04166936cffc00ab2b765e337331b34ed745"
+    },
+    "attachment_generations": [
+      2,
+      3
+    ],
+    "scope": "Both owner processes killed behind the attached worker, then reopened the same backing volumes. The same PVC subsequently moved to a second worker via normal CSI detach/attach, and both owners rejected the previous writer's WRITE and FLUSH."
+  },
+  "decision": "Retain only opt-in ublk sector and guest callback timestamps plus the offline join. The saturated sample's p99 accrues mainly before the kernel issues to the single ublk request. The varied untraced throughputs after rereopening do not prove a speed change from telemetry.",
+  "context_mistake": "A shell alias briefly dropped the explicit kubeconfig on a read-only DaemonSet status lookup, sending API discovery toward the default Kubernetes context. The request timed out, the process was terminated, and subsequent commands used the dedicated kubeconfig and explicit kind context.",
+  "tests": {
+    "linux_block_csi_passed": 6,
+    "linux_block_csi_ignored": 1,
+    "linux_model_passed": 4,
+    "benchmark_python_passed": 23,
+    "actual_csi_volume_io": "Separate Helm and raw PVC fixture in addition to unit tests."
+  },
+  "release_image_ids": {
+    "baseline": "9d6f088499fc",
+    "instrumented": "666bd155a410"
+  },
+  "reproduction": {
+    "steps": "Install the block-csi Helm chart in a three-node Linux kind VM with ublk_drv loaded, mirror ublk sysfs nodes into the two kind workers, install each worker certificate with an IP SAN server certificate, and stage a 64 MiB raw Block PVC. The two 512 MiB COW Pool images belong to separate mTLS owner processes in the same VM. See fixture source excerpts for the raw-I/O and trace commands.",
+    "raw_workload_source": "import errno\nimport hashlib\nimport json\nimport math\nimport mmap\nimport os\nimport sys\nimport threading\nimport time\nfrom collections import Counter\n\nPAGE = 4096\nREGION = 16 * 1024 * 1024\nSENTINEL = 48 * 1024 * 1024 + 60 * 1024\nPATH = \"/dev/gamja-data\"\n\ndef seed():\n    fd = os.open(PATH, os.O_RDWR | os.O_DIRECT)\n    with mmap.mmap(-1, 128 * 1024) as buf:\n        buf[:] = b\"\\x4d\" * len(buf)\n        for offset in range(0, REGION, len(buf)):\n            assert os.pwrite(fd, buf, offset) == len(buf)\n        buf[:PAGE] = b\"\\x27\" * PAGE\n        buf[PAGE:2*PAGE] = b\"\\xa1\" * PAGE\n        assert os.pwrite(fd, bytes_slice(buf, 2*PAGE), SENTINEL) == 2*PAGE\n    os.fsync(fd)\n    os.close(fd)\n    check()\n\ndef bytes_slice(buf, length):\n    return memoryview(buf)[:length]\n\ndef check():\n    fd = os.open(PATH, os.O_RDONLY | os.O_DIRECT)\n    with mmap.mmap(-1, 2*PAGE) as buf:\n        assert os.preadv(fd, [buf], SENTINEL) == 2*PAGE\n        assert buf[:PAGE] == b\"\\x27\" * PAGE\n        assert buf[PAGE:] == b\"\\xa1\" * PAGE\n        print(json.dumps({\"bytes\": len(buf), \"offset\": SENTINEL, \"sha256\": hashlib.sha256(buf).hexdigest()}))\n    os.close(fd)\n\ndef run(mode, workers, rate, seconds, raw):\n    planned = rate*seconds\n    by_worker = [[] for _ in range(workers)]\n    first = time.monotonic_ns() + 400_000_000\n    interval = 10**9 // rate\n    last = first + interval*planned\n    triggered = threading.Event()\n    def work(worker):\n        fd = os.open(PATH, os.O_RDWR | os.O_DIRECT)\n        with mmap.mmap(-1, PAGE) as buf:\n            buf[:] = b\"\\x4d\" * PAGE\n            for slot in range(worker, planned, workers):\n                due = first + slot*interval\n                entered = time.monotonic_ns()\n                if entered > due + interval*workers:\n                    continue\n                if due > entered:\n                    time.sleep((due-entered)/1_000_000_000)\n                address = slot*PAGE % REGION\n                start = time.monotonic_ns()\n                if start >= last:\n                    break\n                result = 0\n                try:\n                    if mode == \"read\":\n                        count = os.preadv(fd, [buf], address)\n                        if buf[0] != 0x4d or buf[-1] != 0x4d:\n                            result = errno.EBADMSG\n                    else:\n                        count = os.pwrite(fd, buf, address)\n                        if mode == \"sync\":\n                            os.fsync(fd)\n                    if count != PAGE:\n                        result = errno.EIO\n                except OSError as e:\n                    result = e.errno or errno.EIO\n                finish = time.monotonic_ns()\n                by_worker[worker].append((slot,address,start,finish,result))\n                if raw and start > first + 2_200_000_000 and finish-start >= 5_000_000 and not triggered.is_set():\n                    triggered.set()\n                    print(json.dumps(dict(kind=\"trigger\", slot=slot, offset=address,\n                                          start_ns=start, end_ns=finish, status=result)), flush=True)\n        os.close(fd)\n\n    cpu = time.process_time_ns()\n    jobs = [threading.Thread(target=work,args=(w,)) for w in range(workers)]\n    for job in jobs: job.start()\n    for job in jobs: job.join()\n    cpu = time.process_time_ns() - cpu\n    observations = sorted(r for rows in by_worker for r in rows)\n    values = sorted(end-start for _,_, start, end, status in observations if status==0)\n    assert values\n    if raw:\n        for slot,offset,start,end,status in observations:\n            print(json.dumps(dict(slot=slot, offset=offset, start_ns=start, end_ns=end, status=status)))\n    print(json.dumps(dict(\n        mode=mode, workers=workers, offered_ops_s=rate, scheduled=planned, attempts=len(observations),\n        successes=len(values), missed=planned-len(observations),\n        late_completions=sum(end>last for _,_,_,end,_ in observations),\n        errors=dict(Counter(status for *_,status in observations if status)),\n        p50_ns=values[math.ceil(.5*len(values))-1],\n        p99_ns=values[math.ceil(.99*len(values))-1],\n        max_ns=values[-1], client_cpu_ns=cpu, success_ops_s=len(values)/seconds,\n        requested_bytes=PAGE, monotonic_start_ns=first, monotonic_deadline_ns=last)))\n\nif sys.argv[1] == \"seed\":\n    seed()\nelif sys.argv[1] == \"check\":\n    check()\nelse:\n    run(sys.argv[1], *(int(x) for x in sys.argv[2:5]), len(sys.argv)>5)\n",
+    "kernel_capture_source": "#!/bin/sh\nset -eu\nroot=/sys/kernel/tracing/instances/gamja-csi-queue\ncase \"$1\" in\n  start)\n    device=$(($2 * 1048576 + $3))\n    data=$(cat /sys/block/vdb/dev)\n    major=${data%:*}\n    minor=${data#*:}\n    backing=$((major * 1048576 + minor))\n    mkdir \"$root\"\n    printf '0\\n' >\"$root/tracing_on\"\n    printf 'mono\\n' >\"$root/trace_clock\"\n    printf '4096\\n' >\"$root/buffer_size_kb\"\n    printf '1\\n' >\"$root/options/overwrite\"\n    for event in block_bio_queue block_rq_insert block_rq_issue block_rq_complete; do\n        printf 'dev == %s || dev == %s\\n' \"$device\" \"$backing\" >\"$root/events/block/$event/filter\"\n        printf '1\\n' >\"$root/events/block/$event/enable\"\n    done\n    printf 'prev_comm ~ \"gamja*\" || next_comm ~ \"gamja*\"\\n' >\"$root/events/sched/sched_switch/filter\"\n    printf '1\\n' >\"$root/events/sched/sched_switch/enable\"\n    printf '1\\n' >\"$root/tracing_on\"\n    ;;\n  stop)\n    printf '0\\n' >\"$root/tracing_on\"\n    cat \"$root/trace\" > \"$2\"\n    for cpu in \"$root\"/per_cpu/cpu*; do\n      printf '%s\\n' \"${cpu##*/}\"\n      cat \"$cpu/stats\"\n    done >\"$2.stats\"\n    rmdir \"$root\"\n    ;;\n  discard) test ! -d \"$root\" || rmdir \"$root\" ;;\n  *) exit 2;;\nesac\n",
+    "fence_probe_source": "import http.client\nimport json\nfrom pathlib import Path\nimport ssl\nimport struct\nimport sys\n\nroot = Path(__file__).parent\nattachments = json.loads(Path(sys.argv[1]).read_text())[\"items\"]\nassert len(attachments)==1\ngrant = json.loads(attachments[0][\"status\"][\"attachmentMetadata\"][\"gamja.grant\"])\nrole, phase = sys.argv[2:]\ncredentials = root/\"tls\"/role\ncontext = ssl.create_default_context(cafile=credentials/\"ca.crt\")\ncontext.load_cert_chain(credentials/\"tls.crt\",credentials/\"tls.key\")\ntoken = (credentials/\"token\").read_text().strip()\nwriter = bytes.fromhex((root/f\"{role}-id\").read_text().strip())\nvolume = bytes.fromhex((root/\"volume-handle\").read_text().strip())\nassert len(volume)==len(writer)==16\nfor route in grant[\"routes\"]:\n    address, port = route[\"address\"].rsplit(\":\",1)\n    for op in ([33] if phase==\"flush\" else [31,33]):\n        body = (b\"GAMJAR01\" + struct.pack(\"<HB\",1,op) + volume\n                + struct.pack(\"<IQQ\",route[\"shard\"],route[\"epoch\"],grant[\"generation\"]) + writer)\n        if op==31:\n            body += struct.pack(\"<QI\",28<<20,4096) + b\"\\xfa\"*4096\n        with_connection = http.client.HTTPSConnection(address,int(port),context=context,timeout=4)\n        try:\n            with_connection.request(\"POST\",\"/v1/block\",body,\n                {\"authorization\":\"Bearer \"+token,\"content-type\":\"application/x-gamja-rpc\"})\n            response=with_connection.getresponse()\n            payload=response.read()\n            assert payload.startswith(b\"GAMJAS01\"), (response.status,payload[:12])\n            print(json.dumps({\"shard\":route[\"shard\"],\"generation\":grant[\"generation\"],\n                              \"operation\":\"write\" if op==31 else \"flush\",\"status\":response.status}))\n            assert (response.status==200) if phase==\"flush\" else (response.status in (401,403,409))\n        finally:\n            with_connection.close()\n"
+  },
+  "cleanup": {
+    "verified": "Raw PVC and PV deleted and VolumeAttachment removed before teardown. Both reopened owners stopped with exit 0. Disposable namespace, kind nodes, owner containers and volumes, Colima VM and data disk deleted.",
+    "workspace": "Temporary kubeconfig, credentials, scripts, raw trace files and snapshots removed."
+  }
+}

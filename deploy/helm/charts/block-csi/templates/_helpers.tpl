@@ -9,12 +9,13 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- $id := "^[0-9a-fA-F]{32}$" -}}
 {{- if or (not (regexMatch $id .Values.controller.clusterId)) (eq .Values.controller.clusterId "00000000000000000000000000000000") (empty .Values.controller.credentialsSecret) }}{{ fail "controller needs clusterId and a credential Secret" }}{{ end -}}
 {{- if or (lt (len .Values.controller.owners) 2) (gt (len .Values.controller.owners) 64) }}{{ fail "configure 2..64 independent COW Block owners" }}{{ end -}}
-{{- $shards := dict -}}{{- $pools := dict -}}{{- $addresses := dict -}}
+{{- $pools := dict -}}{{- $addresses := dict -}}
 {{- range .Values.controller.owners -}}
-{{- $shard := toString .shard -}}
 {{- $pool := lower .pool -}}
-{{- if or (not (regexMatch $id $pool)) (eq $pool "00000000000000000000000000000000") (empty .address) (lt (int64 .epoch) 1) (lt (int64 .capacityBytes) 65536) (lt (int .shard) 0) (gt (int .shard) 65535) (hasKey $shards $shard) (hasKey $pools $pool) (hasKey $addresses .address) }}{{ fail "owners require distinct shards, Pool UUIDs and endpoints with capacity and a nonzero epoch" }}{{ end -}}
-{{- $_ := set $shards $shard true -}}{{- $_ := set $pools $pool true -}}{{- $_ := set $addresses .address true -}}
+{{- if or (not (regexMatch $id $pool)) (eq $pool "00000000000000000000000000000000") (empty .address) (lt (int64 .epoch) 1) (lt (int64 .capacityBytes) 65536) (lt (int .shard) 0) (gt (int .shard) 65535) (hasKey $pools $pool) (hasKey $addresses .address) }}{{ fail "owners require valid shards, distinct Pool UUIDs and endpoints with capacity and a nonzero epoch" }}{{ end -}}
+{{- if and $.Values.controller.rendezvous (empty .node) }}{{ fail "rendezvous owners require a physical node identity" }}{{ end -}}
+{{- if and (hasKey . "weight") (or (lt (int .weight) 1) (gt (int .weight) 32)) }}{{ fail "Block owner weight must be 1..32" }}{{ end -}}
+{{- $_ := set $pools $pool true -}}{{- $_ := set $addresses .address true -}}
 {{- end -}}
 {{- if or (not (hasPrefix "/" .Values.node.kubeletRoot)) (not (hasPrefix "/" .Values.node.credentialsDirectory)) }}{{ fail "worker host paths must be absolute" }}{{ end -}}
 {{- if and (empty .Values.controller.stateClaim) (eq .Values.controller.stateStorageClass .Values.storageClass.name) }}{{ fail "CSI controller state must use an existing independent Filesystem StorageClass" }}{{ end -}}

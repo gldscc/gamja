@@ -71,21 +71,6 @@ class Load(unittest.TestCase):
                 load.apply_environment(argparse.Namespace(), environment)
             self.assertNotIn('private-invalid-value', str(caught.exception))
 
-    def test_normalizer_keeps_error_dominated_and_successful_populations_separate(self):
-        spec = importlib.util.spec_from_file_location('s3_summary', pathlib.Path(__file__).with_name('summarize.py'))
-        summary = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(summary)
-        with tempfile.TemporaryDirectory() as root:
-            raw = pathlib.Path(root) / 'raw.jsonl'
-            observations = [{'case_id': 'cell', 'latency_ns': 1, 'status': 503, 'success': False}] * 99
-            observations.append({'case_id': 'cell', 'latency_ns': 10000, 'status': 200, 'success': True})
-            raw.write_text(''.join(json.dumps(row) + '\n' for row in observations))
-            row = summary.summarize(raw)['rows'][0]
-            self.assertEqual(row['errors'], 99)
-            self.assertEqual(row['http_status_counts']['503'], 99)
-            self.assertEqual(row['latency_all_attempts']['p99_ns'], 1)
-            self.assertEqual(row['latency_successful_only']['p99_ns'], 10000)
-
     def test_corpus_preflight_rejects_missing_objects_before_any_matrix_artifacts(self):
         server = Server(('127.0.0.1', 0), Handler)
         server.objects = {'/objects/test/corpus/' + str(index): load.payload(17, 'corpus-' + str(index), 1024) for index in range(8)}
@@ -144,7 +129,12 @@ class Load(unittest.TestCase):
             self.assertEqual(cell['attempted_api_ops'], sum(cell['http_status_counts'].values()))
             self.assertGreater(cell['http_status_counts'].get('503', 0), 0)
             self.assertTrue(cell['errors'])
-            self.assertEqual(len(raw.getvalue().splitlines()), cell['attempted_api_ops'])
+            observations = [json.loads(row) for row in raw.getvalue().splitlines()]
+            self.assertEqual(len(observations), cell['attempted_api_ops'])
+            self.assertEqual(cell['latency_all_attempts'], load.quantiles([row['latency_ns'] for row in observations]))
+            self.assertEqual(cell['latency_successful_only'], load.quantiles(
+                [row['latency_ns'] for row in observations if row['success']]))
+            self.assertEqual(cell['latency_successful_only']['count'], cell['successful_api_ops'])
             self.assertLessEqual(cell['connection_count'], 4)
             raw = io.StringIO()
             result = load.Cell(args, client, {}, 512, 4, 'range', [], 'range-case', raw).run()

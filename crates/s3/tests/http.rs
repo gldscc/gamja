@@ -4,8 +4,6 @@ mod admission;
 mod deadlines;
 #[path = "http/maintenance.rs"]
 mod maintenance;
-#[path = "http/shared_read_bench.rs"]
-mod shared_read_bench;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},

@@ -13,7 +13,7 @@ def load(path):
         if not line.startswith("journal_durable_phase "):
             continue
         fields = dict(word.split("=", 1) for word in line.split()[1:])
-        row = {key: value if key in ("phase", "class", "op") else int(value)
+        row = {key: value if key in ("phase", "class", "op", "commit_stage") else int(value)
                for key, value in fields.items()}
         if not row["ready_ns"] <= row["granted_ns"] <= row["done_ns"]:
             raise ValueError("journal phase timestamps are out of order")
@@ -51,7 +51,9 @@ def ready_pairs(rows):
 
 
 def summarize(rows):
-    timings = defaultdict(lambda: {"ok": 0, "errors": 0, "queue_ns": 0, "service_ns": 0})
+    timings = defaultdict(lambda: {"ok": 0, "errors": 0, "queue_ns": 0, "service_ns": 0,
+                                  "read_bytes": 0, "write_bytes": 0, "durable_operations": 0,
+                                  "max_queue_ns": 0, "max_service_ns": 0})
     eligible = defaultdict(list)
     for row in rows:
         key = f'{row["class"]}/{row["phase"]}'
@@ -59,7 +61,19 @@ def summarize(rows):
         count["ok" if row["ok"] else "errors"] += 1
         count["queue_ns"] += row["granted_ns"] - row["ready_ns"]
         count["service_ns"] += row["done_ns"] - row["granted_ns"]
-        if row["ok"] and row["class"] in ("block", "s3") and row["domain"] != (1 << 64) - 1:
+        count["max_queue_ns"] = max(count["max_queue_ns"], row["granted_ns"] - row["ready_ns"])
+        count["max_service_ns"] = max(count["max_service_ns"], row["done_ns"] - row["granted_ns"])
+        if row["ok"]:
+            size = row.get("completed_bytes", row["bytes"])
+            if row["op"] == "read":
+                count["read_bytes"] += size
+            if row["op"] in ("write", "durable_write"):
+                count["write_bytes"] += size
+            if row["op"] in ("flush", "durable_write"):
+                count["durable_operations"] += 1
+        if (row["ok"] and row["class"] in ("block", "s3")
+                and row["op"] in ("flush", "durable_write") and row["inode"] != 0
+                and row["domain"] != (1 << 64) - 1):
             eligible[row["pid"], row["domain"], "all"].append(row)
             if row["phase"] in ("payload", "proof"):
                 eligible[row["pid"], row["domain"], row["phase"]].append(row)

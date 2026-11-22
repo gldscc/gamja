@@ -117,8 +117,11 @@ impl ReadyLane {
             let lane = self.clone();
             dispatch(execution, move |credit| {
                 let mut slot = lane.offered.lock().unwrap_or_else(|e| e.into_inner());
-                // Wait at the transport boundary, before acquiring the owner's write gate.
-                if credit.is_ok() {
+                if let Some(trace) = slot.as_ref().and_then(|batch| batch.first.work.trace()) {
+                    trace.mark_block_peer_check();
+                }
+                // A peer can save an execution credit only in shared mode.
+                if matches!(&credit, Ok(Some(_))) {
                     slot = lane
                         .peer_ready
                         .wait_timeout_while(slot, Duration::from_micros(50), |slot| {

@@ -1,5 +1,5 @@
 //! Host-local attachment bookkeeping survives the CSI node process.
-use crate::protocol::PublishGrant;
+use crate::{controller::LiveRelocation, protocol::PublishGrant};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -12,7 +12,21 @@ pub(super) struct Record {
     pub grant: PublishGrant,
     pub stage: PathBuf,
     pub device: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_writer: Option<[u8; 16]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relocation: Option<KernelRelocation>,
     pub targets: Vec<PathBuf>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct KernelRelocation {
+    pub intent: LiveRelocation,
+    pub next: Option<PublishGrant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
 }
 
 impl Record {

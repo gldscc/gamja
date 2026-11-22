@@ -8,13 +8,9 @@ mod store;
 use std::{env, ffi::OsString, fs::File, io, path::Path, process::ExitCode, str::FromStr};
 
 use model::{CommittedObject, DatasetId, Error, OperationId, Result, UploadRequest};
-use storage::{
-    Finalization,
-    config::{Config, MIB},
-};
+use storage::{Finalization, config::Config};
 
 const USAGE: &str = "Usage:
-  gamja check-config
   gamja init <new-directory>
   gamja put <store> <dataset> <operation> <key> <source-file> [expected-generation]
   gamja get <store> <dataset> <key> [offset length]
@@ -81,20 +77,6 @@ fn run() -> Result<()> {
         [command, root] if command == "stats" => maintenance::stats(Path::new(root), &config)?,
         [command, root] if command == "gc" => maintenance::collect(Path::new(root), &config)?,
         [command] if command == "--help" || command == "-h" => println!("{USAGE}"),
-        [command] if command == "check-config" => {
-            config
-                .validate()
-                .map_err(|error| Error::Backend(Box::new(error)))?;
-            println!("Default configuration is valid.");
-            println!(
-                "Historical planned memory: {} MiB; metadata cache cap: {} MiB.",
-                config.memory.total_bytes / MIB,
-                config.memory.metadata_cache_bytes / MIB
-            );
-            println!(
-                "This does not meet or enforce the 30 MB idle target. Structural memory work remains."
-            );
-        }
         [command, root] if command == "init" => {
             store::initialize(Path::new(root), &config)?;
             println!("Initialized v2 store in {}.", Path::new(root).display());

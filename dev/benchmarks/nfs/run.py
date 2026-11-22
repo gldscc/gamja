@@ -359,7 +359,7 @@ def parse_settings(argv=None,environ=None):
     parser.add_argument("--operations", default=None)
     parser.add_argument("--samples", type=int, default=None)
     parser.add_argument("--min-seconds", type=float, default=None)
-    parser.add_argument("--seconds","--max-seconds", type=float, default=None)
+    parser.add_argument("--seconds", type=float, default=None)
     parser.add_argument("--inflight-timeout-seconds",type=float,default=None)
     parser.add_argument("--max-attempts", type=int, default=None)
     parser.add_argument("--max-errors", type=int, default=None)
