@@ -187,7 +187,7 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
             "revision":1,
             "pools":[
                 {"pool":from,"node":"storage","backing_devices":["ssd-source","ssd-member"],"capacity_bytes":2 * capacity,"unavailable_bytes":0,"protocols":["block"],"block_shards":[4]},
-                {"pool":to,"node":"storage","backing_device":"ssd-target","capacity_bytes":capacity,"unavailable_bytes":0,"protocols":["block"],"block_shards":[4]}
+                {"pool":to,"node":"storage","backing_devices":["ssd-target"],"capacity_bytes":capacity,"unavailable_bytes":0,"protocols":["block"],"block_shards":[4]}
             ],
             "units":[{"id":id, "lane":0, "bytes":capacity, "current":{"pool":from,"epoch":1}}],
             "drain_stores":[from]

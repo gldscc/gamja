@@ -26,9 +26,9 @@ Store를 가리키게 한다. 이미 공개된 논리 식별자는 카탈로그 
 기존 `placement::Request::plan`의 논리 단위, 가중치, 이동 바이트 예산,
 라우트 CAS와 영속 이전 증명을 재사용한다. 기존 노드의 SSD 증설·제거는 노드 이름과 별개로 `growth.joining_stores`와
 `drain_stores`로 지정한다. 배치기는 이를 기존 노드 선택자와 함께 Store
-집합으로 해소한다. 다중 SSD Group은 인벤토리의 `backing_devices`에
-모든 물리 장치 ID를 넣고, 독립 SSD는 `backing_device`를 쓴다. Store
-단위 이동과 Block의 SSD 배치 제약은 모든 멤버의 ID를 대조한다.
+집합으로 해소한다. 인벤토리의 `backing_devices`에 Store의 모든 물리 장치
+ID를 넣는다. 독립 SSD Store의 목록에는 ID가 하나만 들어간다. Store 단위
+이동과 Block의 SSD 배치 제약은 모든 멤버의 ID를 대조한다.
 인벤토리의 ID는 운영자가 확인한 물리 식별자로 입력한다. 같은 SSD를 공유하는
 파티션·PVC·장치 별칭은 같은 ID다. [배치 계획](
 ../../crates/placement/src/lib.rs) · [라우트 게시](
@@ -198,3 +198,9 @@ S3 PUT 22.31→50.74 ms였다. 게스트 쓰기 바이트 대비 승인 바이�
 공유 Store와 독립 Store의 대조 근거다. 제공률과 프로토콜 조합을 맞췄으나,
 같은 SSD에서 다른 Store를 사용했고 복수 SSD의 물리 병렬화는 검증 범위
 밖이다.
+
+[커널 PVC와 미사용 Group 멤버의 FLUSH 비교](
+../../dev/verification/2026-11-23-kernel-pvc-group-member-flush.json)에서는
+같은 배치에서 쓰기가 없는 두 멤버의 FLUSH를 생략해 공유 Store의 커밋당
+FLUSH가 3회에서 1회가 됐다. 두 owner를 강제 종료한 뒤 같은 PVC를 다른
+워커에 붙여 데이터를 확인했고, 두 owner 모두 이전 writer를 차단했다.

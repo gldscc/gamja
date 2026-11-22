@@ -1268,7 +1268,7 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
         "revision": 3,
         "pools": [
             {"pool":from, "node":"storage", "backing_devices":["ssd-source","ssd-member"], "capacity_bytes":1024, "unavailable_bytes":0, "protocols":["nfs"]},
-            {"pool":to, "node":"storage", "backing_device":"ssd-target", "capacity_bytes":1024, "unavailable_bytes":0, "protocols":["nfs"]}
+            {"pool":to, "node":"storage", "backing_devices":["ssd-target"], "capacity_bytes":1024, "unavailable_bytes":0, "protocols":["nfs"]}
         ],
         "units":[{"id": id, "bytes": 100, "current": {"pool":from, "epoch":epoch}}],
         "drain_stores":[from],

@@ -58,9 +58,7 @@ struct Unit {
 struct Target {
     pool: String,
     node: String,
-    /// Stable physical device identity supplied by the placement inventory.
-    backing_device: Option<String>,
-    /// Physical members of a Store backed by a Group.
+    /// Stable physical device identities for all members of the Store.
     #[serde(default)]
     backing_devices: Vec<String>,
     capacity_bytes: u64,
@@ -70,15 +68,6 @@ struct Target {
     weight: u8,
     #[serde(default)]
     block_shards: BTreeSet<u32>,
-}
-
-impl Target {
-    fn devices(&self) -> &[String] {
-        self.backing_device
-            .as_ref()
-            .map(std::slice::from_ref)
-            .unwrap_or(&self.backing_devices)
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,12 +183,13 @@ impl Request {
         let mut nodes = BTreeMap::<&str, NodeCapacity>::new();
         for target in &self.pools {
             pool_ids.insert(target.pool.as_str(), pool_id(&target.pool)?);
+            let devices = &target.backing_devices;
             if !valid_id(&target.node)
-                || (target.backing_device.is_some() && !target.backing_devices.is_empty())
-                || target.devices().len() > MAX_POOLS
-                || target.devices().iter().enumerate().any(|(index, device)| {
-                    !valid_id(device) || target.devices()[..index].contains(device)
-                })
+                || devices.len() > MAX_POOLS
+                || devices
+                    .iter()
+                    .enumerate()
+                    .any(|(index, device)| !valid_id(device) || devices[..index].contains(device))
                 || target.capacity_bytes == 0
                 || target.unavailable_bytes > target.capacity_bytes
                 || target.protocols.is_empty()
@@ -494,7 +484,7 @@ mod tests {
         json!({
             "pool":format!("{id:032x}"),
             "node":node,
-            "backing_device":device,
+            "backing_devices":[device],
             "capacity_bytes":1048576,
             "unavailable_bytes":unavailable_bytes,
             "protocols":["s3","nfs","block"],
@@ -524,7 +514,6 @@ mod tests {
             })
             .unwrap();
         let mut group = fixture_store(1, "node-a", "ssd-a1", 0);
-        group["backing_device"] = json!(null);
         group["backing_devices"] = json!(["ssd-a1", "ssd-a0"]);
         let mut inventory = json!({
             "revision":1,
@@ -578,12 +567,11 @@ mod tests {
         assert_eq!(changes[0].target.epoch, 6);
         assert!(changes[0].store_scoped);
 
-        inventory["pools"][2]["backing_device"] = json!(null);
+        inventory["pools"][2]["backing_devices"] = json!([]);
         assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
-        inventory["pools"][2]["backing_device"] = json!("ssd-a1");
+        inventory["pools"][2]["backing_devices"] = json!(["ssd-a1"]);
         assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
-        inventory["pools"][2]["backing_device"] = json!("ssd-a2");
-        inventory["pools"][1]["backing_device"] = json!(null);
+        inventory["pools"][2]["backing_devices"] = json!(["ssd-a2"]);
         inventory["pools"][1]["backing_devices"] = json!(["ssd-b", "ssd-a2"]);
         assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
         inventory["pools"][1]["backing_devices"] = json!(["ssd-b", "ssd-b2"]);
@@ -610,18 +598,17 @@ mod tests {
             |inventory: &serde_json::Value| plan_bytes(&serde_json::to_vec(inventory).unwrap());
         assert_eq!(plan(&inventory)?.changes[0].target.pool, target);
 
-        inventory["pools"][0]["backing_device"] = json!(null);
         inventory["pools"][0]["backing_devices"] = json!(["ssd-a1", "ssd-a2"]);
         assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
-        inventory["pools"][1]["backing_device"] = json!("ssd-a3");
+        inventory["pools"][1]["backing_devices"] = json!(["ssd-a3"]);
         assert_eq!(plan(&inventory)?.changes[0].target.pool, target);
         inventory["pools"][0]["backing_devices"] = json!(["ssd-a1", "ssd-a1"]);
         assert!(matches!(plan(&inventory), Err(Error::InvalidArgument(_))));
         inventory["pools"][0]["backing_devices"] = json!(["ssd-a1", "ssd-a2"]);
 
-        inventory["pools"][1]["backing_device"] = json!("ssd-a1");
+        inventory["pools"][1]["backing_devices"] = json!(["ssd-a1"]);
         assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
-        inventory["pools"][1]["backing_device"] = json!(null);
+        inventory["pools"][1]["backing_devices"] = json!([]);
         assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
         inventory["pools"][0]["backing_devices"] = json!([]);
         assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));

@@ -37,10 +37,9 @@ Block의 64 KiB 스트라이프, S3의 정렬된 키 범위, NFS의 안정적인
 노드를 그대로 두고 저장 장치를 추가할 때는 `growth.joining_stores`에
 인벤토리의 영속 Store UUID를 넣는다. 제거하려는 Store는 `drain_stores`로
 지정한다. 노드 선택자와 Store 선택자는 합집합으로 처리하고, 해소된 증설과
-드레인 집합이 겹치면 요청을 거부한다. 독립 SSD는 `backing_device`에,
-다중 SSD Group은 `backing_devices`에 Store의 물리 장치 ID를 선언한다.
-두 필드는 함께 쓰지 않는다. 같은 노드의 Store 범위 이동에는 양쪽 장치
-목록이 필요하고, 둘 사이에 공통 장치가 없어야 한다.
+드레인 집합이 겹치면 요청을 거부한다. `backing_devices`에 Store의 모든
+물리 장치 ID를 선언한다. 독립 SSD Store에는 ID를 하나 넣는다. 같은 노드의
+Store 범위 이동에는 양쪽 장치 목록이 필요하고, 공통 장치가 없어야 한다.
 Block 스트라이프는 형제 lane의 노드와 모든 물리 장치 예약을 유지한다.
 장치 ID는 인벤토리 입력이며, 실행기는 Store UUID와 epoch를 대조한다.
 

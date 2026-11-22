@@ -29,8 +29,8 @@ pub(super) fn stores<'a>(
 }
 
 pub(super) fn allows_store_move(source: &Target, target: &Target) -> bool {
-    let source_devices = source.devices();
-    let target_devices = target.devices();
+    let source_devices = &source.backing_devices;
+    let target_devices = &target.backing_devices;
     if source.node != target.node && source_devices.is_empty() {
         return true;
     }
@@ -50,7 +50,7 @@ pub(super) struct StripeReservations<'a> {
 impl<'a> StripeReservations<'a> {
     pub(super) fn reserve(&mut self, owner: &'a Target) {
         *self.nodes.entry(&owner.node).or_default() += 1;
-        for device in owner.devices() {
+        for device in &owner.backing_devices {
             *self.devices.entry(device).or_default() += 1;
         }
     }
@@ -68,9 +68,9 @@ impl<'a> StripeReservations<'a> {
             return false;
         }
         self.nodes.get(target.node.as_str()).copied().unwrap_or(0) <= usize::from(same_node)
-            && target.devices().iter().all(|device| {
-                let same_device =
-                    !store_scoped && source.is_some_and(|source| source.devices().contains(device));
+            && target.backing_devices.iter().all(|device| {
+                let same_device = !store_scoped
+                    && source.is_some_and(|source| source.backing_devices.contains(device));
                 self.devices.get(device.as_str()).copied().unwrap_or(0) <= usize::from(same_device)
             })
     }
