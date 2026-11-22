@@ -1174,11 +1174,18 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
             .unwrap();
         native::control::hex(&pool.id())
     });
+    let member = base.join("old-member.img");
+    volume::device::Group::open(std::slice::from_ref(&source))
+        .unwrap()
+        .join_image(&member, 128 << 20)
+        .unwrap();
+    let source_devices = [source, member];
     let current = base.join("current.toml");
     let candidate = base.join("candidate.toml");
     let socket = base.join("run/native.sock");
     let settings = "devices=[\"primary.img\"]\ncontrol_socket=\"run/native.sock\"\n[storage]\ncoordinated_io=true\n[auth]\nbind=\"127.0.0.1:0\"\npublic_origin=\"http://127.0.0.1\"\nallow_insecure_loopback=true\n[nfs]\nbind=\"127.0.0.1:0\"\ndataset=7\ncreate=true\n[nfs.pool]\ndevices=[\"old.img\"]\nmemory_bytes=16777216\n";
-    fs::write(&current, settings).unwrap();
+    let current_settings = settings.replace(r#""old.img""#, r#""old.img", "old-member.img""#);
+    fs::write(&current, current_settings).unwrap();
     fs::write(&candidate, settings.replace("old.img", "new.img")).unwrap();
     let initial_inventory = base.join("initial-inventory.json");
     let initial_approval = base.join("initial-approval.json");
@@ -1220,7 +1227,7 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     wait_ready(&mut owner, &socket);
     drain(&mut owner);
     let dataset = model::DatasetId(7);
-    let pool = pool::Pool::open(&[source.clone()], volume::Limits::default()).unwrap();
+    let pool = pool::Pool::open(&source_devices, volume::Limits::default()).unwrap();
     let files = pool.filesystem(dataset, false).unwrap();
     let inode = files
         .create_node(
@@ -1259,7 +1266,7 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     fs::write(&inventory, serde_json::json!({
         "revision": 3,
         "pools": [
-            {"pool":from, "node":"storage", "backing_device":"ssd-source", "capacity_bytes":1024, "unavailable_bytes":0, "protocols":["nfs"]},
+            {"pool":from, "node":"storage", "backing_devices":["ssd-source","ssd-member"], "capacity_bytes":1024, "unavailable_bytes":0, "protocols":["nfs"]},
             {"pool":to, "node":"storage", "backing_device":"ssd-target", "capacity_bytes":1024, "unavailable_bytes":0, "protocols":["nfs"]}
         ],
         "units":[{"id": id, "bytes": 100, "current": {"pool":from, "epoch":1}}],
@@ -1300,7 +1307,7 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     let after = read_nfs(wait_ready(&mut owner, &socket).nfs.unwrap());
     assert_eq!(after, before);
     drain(&mut owner);
-    let retired = pool::Pool::open(&[source], volume::Limits::default()).unwrap();
+    let retired = pool::Pool::open(&source_devices, volume::Limits::default()).unwrap();
     assert!(retired.filesystem(dataset, false).is_err());
 }
 fn read_nfs_payload(address: std::net::SocketAddr, maximum: u32) -> (Vec<u8>, Vec<u8>) {

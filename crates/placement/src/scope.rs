@@ -69,7 +69,8 @@ impl<'a> StripeReservations<'a> {
         }
         self.nodes.get(target.node.as_str()).copied().unwrap_or(0) <= usize::from(same_node)
             && target.devices().iter().all(|device| {
-                let same_device = source.is_some_and(|source| source.devices().contains(device));
+                let same_device =
+                    !store_scoped && source.is_some_and(|source| source.devices().contains(device));
                 self.devices.get(device.as_str()).copied().unwrap_or(0) <= usize::from(same_device)
             })
     }

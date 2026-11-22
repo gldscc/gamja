@@ -523,10 +523,12 @@ mod tests {
                     })
             })
             .unwrap();
+        let mut group = fixture_store(1, "node-a", "ssd-a1", 0);
+        group["backing_device"] = json!(null);
+        group["backing_devices"] = json!(["ssd-a1", "ssd-a0"]);
         let mut inventory = json!({
             "revision":1,
-            "pools":[fixture_store(1,"node-a","ssd-a1",0),fixture_store(2,"node-a","ssd-a2",0),
-                     fixture_store(3,"node-b","ssd-b",0)],
+            "pools":[group, fixture_store(2,"node-a","ssd-a2",0), fixture_store(3,"node-b","ssd-b",0)],
             "units":[{"id":resource,"bytes":4096,"current":{"pool":source,"epoch":1}}],
             "growth":{"joining_nodes":["node-b"],"joining_stores":[added,completed],"max_move_bytes":4096}
         });

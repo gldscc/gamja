@@ -118,12 +118,20 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
     let target_pool = pool::Pool::create_image(&target, capacity, limits.clone())?;
     let [source_id, target_id] = [source_pool.id(), target_pool.id()];
     let [from, to] = [source_id, target_id].map(|id| format!("{:032x}", u128::from_be_bytes(id)));
-    drop(target_pool);
-    for (config, path, journal) in [
-        (&source_config, &source, &source_journal),
-        (&target_config, &target, &target_journal),
+    drop((source_pool, target_pool));
+    let mut source_devices = vec![source.clone()];
+    if journaled {
+        let member = directory.path().join("source-member.img");
+        volume::device::Group::open(&source_devices)?.join_image(&member, capacity)?;
+        source_devices.push(member);
+    }
+    let target_devices = [target.clone()];
+    for (config, devices, journal) in [
+        (&source_config, source_devices.as_slice(), &source_journal),
+        (&target_config, target_devices.as_slice(), &target_journal),
     ] {
-        let mut settings = format!("shard = 4\ndevices = [{:?}]\n", string(path));
+        let paths: Vec<_> = devices.iter().map(|path| string(path)).collect();
+        let mut settings = format!("shard = 4\ndevices = {paths:?}\n");
         if journaled {
             settings.push_str(&format!("journal_directory = {:?}\n", string(journal)));
         }
@@ -150,6 +158,8 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
         owner_epoch,
         attachment,
     };
+    let source_pool = pool::Pool::open(&source_devices, limits.clone())?;
+    assert_eq!(source_pool.id(), source_id);
     let owner = NativeBlockShard::open(source_pool.raw_store(), shard, mode(&source_journal))?;
     owner.create_volume(volume, owner_epoch, capacity)?;
     owner.attach(volume, owner_epoch, attachment)?;
@@ -176,7 +186,7 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
         fs::write(&inventory, serde_json::json!({
             "revision":1,
             "pools":[
-                {"pool":from,"node":"storage","backing_device":"ssd-source","capacity_bytes":capacity,"unavailable_bytes":0,"protocols":["block"],"block_shards":[4]},
+                {"pool":from,"node":"storage","backing_devices":["ssd-source","ssd-member"],"capacity_bytes":2 * capacity,"unavailable_bytes":0,"protocols":["block"],"block_shards":[4]},
                 {"pool":to,"node":"storage","backing_device":"ssd-target","capacity_bytes":capacity,"unavailable_bytes":0,"protocols":["block"],"block_shards":[4]}
             ],
             "units":[{"id":id, "lane":0, "bytes":capacity, "current":{"pool":from,"epoch":1}}],
@@ -207,18 +217,23 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
         assert_eq!(success(&args).stdout, b"2\n");
     }
     assert_eq!(success(&args).stdout, b"2\n");
-    let retired = pool::Pool::open(&[source], limits.clone())?;
+    let retired = pool::Pool::open(&source_devices, limits.clone())?;
+    assert_eq!(retired.id(), source_id);
     let retired_owner = NativeBlockShard::open(retired.raw_store(), shard, mode(&source_journal))?;
     assert!(retired_owner.flush(access).is_err());
     assert!(retired_owner.write(access, 0, &data).is_err());
-    drop((retired_owner, retired));
-    let target_pool = pool::Pool::open(&[target], limits)?;
-    let owner = NativeBlockShard::open(target_pool.raw_store(), shard, mode(&target_journal))?;
-    let owner_epoch = OwnerEpoch(2);
     let attachment = Attachment {
         generation: 2,
         writer: [2; 16],
     };
+    assert!(matches!(
+        retired_owner.attach(volume, owner_epoch, attachment),
+        Err(model::Error::Conflict(message)) if message == "stale or retired block owner"
+    ));
+    drop((retired_owner, retired));
+    let target_pool = pool::Pool::open(&[target], limits)?;
+    let owner = NativeBlockShard::open(target_pool.raw_store(), shard, mode(&target_journal))?;
+    let owner_epoch = OwnerEpoch(2);
     owner.attach(volume, owner_epoch, attachment)?;
     let mut read = [0; SECTOR_BYTES];
     owner.read(
