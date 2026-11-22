@@ -29,8 +29,12 @@ generation이 필요하다.
 기존 128 KiB 버퍼를 공유한다. 서로 다른 lane의 64 KiB 이하 요청 두 개는
 버퍼를 반씩 사용해 병렬로 진행한다. 더 큰 요청은 전체 버퍼를 사용한다.
 같은 lane을 사용하는 요청은 제출 순서를 유지한다. 전체 FLUSH는 앞선
-요청을 정리한 뒤 모든 활성 lane에서 완료되어야 한다. 응답을 잃은 WRITE는
-재전송하지 않는다.
+요청을 정리한 뒤 모든 활성 lane에서 완료되어야 한다. WRITE 본문 송신을
+시도한 뒤 결과를 확인하지 못하거나 owner가 `OutcomeUnknown`을 반환하면,
+현재 볼륨 grant의 해당 lane을 차단한다. 차단된 lane은 후속 I/O와 FLUSH를
+실패시키며 다른 lane의 독립 요청은 진행한다. 같은 커널 장치를 재연결할
+때는 더 높은 attachment generation의 grant가 owner FLUSH 검증을 통과한
+뒤 상태를 초기화한다.
 유휴 소켓은 기존 owner의 `LIMIT` 요청으로 유지한다. `control.c`는 권한 있는
 관리 프로세스가 전달한 kTLS 소켓을 검증·보존한다. TLS 핸드셰이크와 인증은
 소켓 인계 전에 관리 프로세스가 완료해야 한다. 연결 도구는 `TCP_NODELAY`를
@@ -79,7 +83,9 @@ generation·route와 저장된 장치 번호를 함께 확인해 같은 장치�
 Rust에서 발행한 맵으로 C 주소 계산기를 검사한다. 격리된 Linux 워커에서는
 `dev/benchmarks/block-csi/kernel-map/check-linux.sh`로 커널 모듈의
 map 교체와 기존 pin 보존을 검사할 수 있다. Linux arm64 6.8.0-117에서
-테스트 모듈을 로드해 이를 검증하고 언로드했다.
+테스트 모듈을 로드해 이를 검증하고 언로드했다. 같은 환경에서 모듈을
+로드한 뒤 `sudo python3 dev/benchmarks/block-csi/write_outcome.py <attach-helper>`로
+TLS 테스트 owner의 응답에 따른 WRITE·FLUSH 차단과 grant 교체를 검사할 수 있다.
 
 ## 요청 지연 진단
 

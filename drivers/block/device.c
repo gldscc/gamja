@@ -1,4 +1,5 @@
 #include <linux/atomic.h>
+#include <linux/bitmap.h>
 #include <linux/blk-mq.h>
 #include <linux/blkdev.h>
 #include <linux/err.h>
@@ -41,6 +42,7 @@ struct gm_io {
 struct gm_device {
 	struct gm_map_slot maps;
 	struct gm_connection connection[GM_BLOCK_MAP_MAX_ROUTES];
+	DECLARE_BITMAP(write_uncertain, GM_BLOCK_MAP_MAX_ROUTES);
 	struct gm_io io[GM_IO_SLOTS];
 	struct gendisk *disk;
 	struct mutex lifetime;
@@ -167,7 +169,8 @@ static void gm_keepalive(struct work_struct *work)
 			spin_unlock_irqrestore(&device->dispatch, flags);
 			break;
 		}
-		if (((device->active_lanes | device->held_lane) & BIT_ULL(lane)) || connection->unusable ||
+		if (((device->active_lanes | device->held_lane) & BIT_ULL(lane)) ||
+		    !gm_connection_usable(connection) ||
 		    time_before(jiffies, connection->activity + 5 * HZ)) {
 			spin_unlock_irqrestore(&device->dispatch, flags);
 			continue;
@@ -178,7 +181,7 @@ static void gm_keepalive(struct work_struct *work)
 		spin_unlock_irqrestore(&device->dispatch, flags);
 
 		gm_rpc_call(&io->rpc, connection, map, &map->route[lane], device->token,
-			    GM_BLOCK_LIMIT, 0, NULL, map->max_io_bytes, deadline);
+			    GM_BLOCK_LIMIT, 0, NULL, map->max_io_bytes, deadline, NULL);
 		gm_map_slot_put(map);
 
 		spin_lock_irqsave(&device->dispatch, flags);
@@ -203,7 +206,7 @@ static int gm_import_lane(struct gm_device *device, struct gm_connection *connec
 	if (error)
 		return error;
 	error = gm_rpc_call(&device->io[0].rpc, connection, map, route, token,
-			    GM_BLOCK_LIMIT, 0, NULL, map->max_io_bytes, jiffies + 30 * HZ);
+			    GM_BLOCK_LIMIT, 0, NULL, map->max_io_bytes, jiffies + 30 * HZ, NULL);
 	if (error)
 		gm_connection_release(connection);
 	return error;
@@ -232,18 +235,38 @@ static int gm_buffer_copy(struct request *rq, u8 *buffer, bool into_buffer)
 	return remaining ? -EIO : 0;
 }
 
+/* Dispatch/hold serializes each lane. Only a validated successor grant can
+ * replace its write state, independently of transport availability. */
+static int gm_lane_rpc(struct gm_rpc *rpc, struct gm_connection *connection,
+		       unsigned long *write_uncertain,
+		       const struct gm_block_map *map, u32 index, const char *token,
+		       enum gm_block_op op, u64 offset, void *payload, u32 length,
+		       unsigned long deadline)
+{
+	bool uncertain = false;
+	int error;
+
+	if (write_uncertain && test_bit(index, write_uncertain))
+		return -EIO;
+	error = gm_rpc_call(rpc, connection, map, &map->route[index], token,
+			    op, offset, payload, length, deadline, write_uncertain ? &uncertain : NULL);
+	if (uncertain)
+		set_bit(index, write_uncertain);
+	return error;
+}
+
 static int gm_flush(struct gm_rpc *rpc, const struct gm_block_map *map,
-		    struct gm_connection *connections, const char *token,
+		    struct gm_connection *connections, unsigned long *write_uncertain,
+		    const char *token,
 		    unsigned long deadline)
 {
-	u32 lanes = gm_active_lanes(map);
+	u32 count = gm_active_lanes(map);
 	int failure = 0;
 	u32 i;
 
-	for (i = 0; i < lanes; i++) {
-		int error = gm_rpc_call(rpc, &connections[i], map,
-					&map->route[i], token, GM_BLOCK_FLUSH,
-					0, NULL, 0, deadline);
+	for (i = 0; i < count; i++) {
+		int error = gm_lane_rpc(rpc, &connections[i], write_uncertain, map, i, token,
+				       GM_BLOCK_FLUSH, 0, NULL, 0, deadline);
 		if (!failure && error)
 			failure = error;
 	}
@@ -269,13 +292,14 @@ static int gm_data_io(struct gm_io *io, const struct gm_block_map *map,
 	}
 	while (remaining) {
 		struct gm_block_span span;
-		struct gm_connection *connection;
+		u32 index;
 
 		error = gm_block_map_span(map, position, remaining, &span);
 		if (error)
 			return error;
-		connection = &device->connection[span.route - map->route];
-		error = gm_rpc_call(&io->rpc, connection, map, span.route, device->token,
+		index = span.route - map->route;
+		error = gm_lane_rpc(&io->rpc, &device->connection[index], device->write_uncertain,
+				    map, index, device->token,
 				    op, span.owner_offset, payload, span.len, deadline);
 		if (error)
 			return error;
@@ -315,7 +339,8 @@ static void gm_execute(struct work_struct *work)
 				   deadline);
 		break;
 	case REQ_OP_FLUSH:
-		error = gm_flush(&io->rpc, map, device->connection, device->token, deadline);
+		error = gm_flush(&io->rpc, map, device->connection, device->write_uncertain,
+				 device->token, deadline);
 		break;
 	default:
 		error = -EOPNOTSUPP;
@@ -516,7 +541,7 @@ struct gm_device *gm_device_add(int major, u32 minor, const gm_u8 *image, size_t
 			goto free;
 		device->nr_connections++;
 	}
-	error = gm_flush(&device->io[0].rpc, map, device->connection, token, jiffies + 30 * HZ);
+	error = gm_flush(&device->io[0].rpc, map, device->connection, NULL, token, jiffies + 30 * HZ);
 	if (error)
 		goto free;
 	device->buffer = kvmalloc(GM_BLOCK_QUEUE_BYTES, GFP_KERNEL);
@@ -623,7 +648,8 @@ int gm_device_hold(struct gm_device *device)
 	map = gm_map_slot_get(&device->maps);
 	if (!map)
 		return -ENXIO;
-	error = gm_flush(&device->io[0].rpc, map, device->connection, device->token, jiffies + 30 * HZ);
+	error = gm_flush(&device->io[0].rpc, map, device->connection, device->write_uncertain,
+				 device->token, jiffies + 30 * HZ);
 	gm_map_slot_put(map);
 	return error;
 }
@@ -688,8 +714,9 @@ int gm_device_hold_lane(struct gm_device *device, u32 lane)
 	if (!rpc)
 		return -ENOMEM;
 	map = gm_map_slot_get(&device->maps);
-	error = gm_rpc_call(rpc, &device->connection[lane], map, &map->route[lane],
-			    device->token, GM_BLOCK_FLUSH, 0, NULL, 0, deadline);
+	error = gm_lane_rpc(rpc, &device->connection[lane], device->write_uncertain,
+			    map, lane, device->token,
+			    GM_BLOCK_FLUSH, 0, NULL, 0, deadline);
 	gm_map_slot_put(map);
 	kfree_sensitive(rpc);
 	if (!error)
@@ -742,9 +769,9 @@ int gm_device_rebind_lane(struct gm_device *device, u32 lane, const gm_u8 *image
 	if (error)
 		goto free_rpc;
 	error = gm_rpc_call(rpc, &replacement, candidate, &candidate->route[lane], token,
-			    GM_BLOCK_LIMIT, 0, NULL, candidate->max_io_bytes, deadline);
+			    GM_BLOCK_LIMIT, 0, NULL, candidate->max_io_bytes, deadline, NULL);
 	if (!error)
-		error = gm_rpc_call(rpc, &replacement, candidate, &candidate->route[lane], token,
+		error = gm_lane_rpc(rpc, &replacement, NULL, candidate, lane, token,
 				    GM_BLOCK_FLUSH, 0, NULL, 0, deadline);
 	if (!error)
 		error = gm_map_slot_publish(&device->maps, image, image_len);
@@ -797,7 +824,7 @@ int gm_device_rebind(struct gm_device *device, const gm_u8 *image, size_t image_
 			goto release;
 		imported++;
 	}
-	error = gm_flush(&device->io[0].rpc, candidate, replacement, token, jiffies + 30 * HZ);
+	error = gm_flush(&device->io[0].rpc, candidate, replacement, NULL, token, jiffies + 30 * HZ);
 	if (error)
 		goto release;
 	error = gm_map_slot_reattach(&device->maps, image, image_len);
@@ -807,6 +834,7 @@ int gm_device_rebind(struct gm_device *device, const gm_u8 *image, size_t image_
 		gm_connection_release(&device->connection[i]);
 		device->connection[i] = replacement[i];
 	}
+	bitmap_zero(device->write_uncertain, GM_BLOCK_MAP_MAX_ROUTES);
 	memzero_explicit(device->token, sizeof(device->token));
 	strscpy(device->token, token, sizeof(device->token));
 	goto free_map;
