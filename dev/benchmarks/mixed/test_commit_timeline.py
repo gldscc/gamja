@@ -76,6 +76,32 @@ class CommitTimelineTests(unittest.TestCase):
         self.assertEqual(result["writer_wait_ns"]["count"], 2)
         self.assertEqual([rpc["role"] for rpc in result["slowest_writer_wait"]], ["flush", "write"])
 
+    def test_slowest_block_grants_show_same_domain_competing_durable_coverage(self):
+        attempts = [dict(kind="block_write_flush", result="ok", ns=100-request,
+                         server_write_request=request) for request in range(1, 7)]
+        unknown = (1 << 64) - 1
+        s3 = dict(block_grant(40, 7, 8, 17), **{"class": "s3"})
+        nfs = dict(block_grant(42, 12, 14, 24, op="flush"), **{"class": "nfs"})
+        checkpoint = dict(block_grant(0, 16, 17, 19, phase="files_checkpoint"),
+                          **{"class": "control"})
+        result = block_timeline(attempts, grants=[
+            *(block_grant(request, 10, 20, 30, op="flush") for request in range(1, 7)),
+            dict(block_grant(1, 10, 20, 30), domain=unknown),
+            block_grant(1, 20, 20, 30),
+            block_grant(99, 7, 8, 22),
+            s3, dict(s3, request=41, granted_ns=13, done_ns=18), nfs, checkpoint,
+            dict(s3, request=80, pid=2, done_ns=21),
+            dict(s3, request=81, domain=2, done_ns=21),
+            dict(s3, request=82, domain=unknown, done_ns=21),
+            dict(s3, request=83, op="write", done_ns=21),
+        ])
+        self.assertEqual(len(result["slowest_block_grants"]), 5)
+        self.assertNotIn("device_queue_grants", result["slowest_client"][5]["rpcs"][0])
+        grant, = result["slowest_block_grants"][0]["rpcs"][0]["device_queue_grants"]
+        self.assertEqual((grant["queue_ns"], grant["observed_durable_busy_ns"]), (10, 10))
+        self.assertEqual(grant["observed_durable_overlap_ns"], {"s3": 8, "nfs": 6, "control": 2})
+        self.assertEqual([row["request"] for row in grant["largest_durable_holders"]], [40, 42, 41, 0])
+
     def test_combined_block_rpc_is_counted_once_with_one_or_two_id_fields(self):
         separate_fields = dict(kind="block_write_flush", result="ok", ns=11, server_write_request=7,
                                server_flush_request=7)

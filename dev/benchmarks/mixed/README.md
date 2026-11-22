@@ -346,6 +346,9 @@ unjoined. Adding
 the Control leases used by those checkpoints. The join uses the Store ID and
 lease interval. A marker without a Store ID must match exactly one lease in
 its process.
+For the slowest Block operations, the same report identifies overlapping
+non-Block durable grants from the same process and device queue. The busy
+time is the union of those intervals within the Block grant's wait.
 With `--nfs-wire`, the same analyzer includes the twelve slowest captured
 NFS WRITE RPCs and joins unambiguous XIDs to the owner and its writer leases
 and device grants. Ambiguous XIDs and missing retained records remain visible

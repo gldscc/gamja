@@ -9,7 +9,10 @@ from pathlib import Path
 
 from block_scheduler import timestamp
 from journal_phases import load, records
-from put_timeline import EVENT, checkpoint_writers, durable_queue_wait, kernel_evidence, kernel_intervals, overlap, stats
+from put_timeline import (
+    EVENT, UNKNOWN_DOMAIN, checkpoint_writers, durable_queue_wait, kernel_evidence,
+    kernel_intervals, overlap, stats,
+)
 from request_stages import requests
 
 
@@ -270,6 +273,7 @@ def analyze(folder):
     leases = list(records(writer_log, "commit_writer ", ("store", "class"))) if writer_log.is_file() else []
     by_store, by_request = defaultdict(list), defaultdict(list)
     phases = defaultdict(list)
+    competing_durable = defaultdict(list)
     block_device_phases = Counter()
     block_grants = defaultdict(list)
     block_pids = defaultdict(set)
@@ -284,6 +288,8 @@ def analyze(folder):
                 block_grants[row["pid"], row["request"]].append(row)
         if row["op"] in ("flush", "durable_write"):
             phases[row["pid"], row["class"], row["request"]].append((row["granted_ns"], row["done_ns"]))
+            if row["class"] != "block" and row["domain"] != UNKNOWN_DOMAIN:
+                competing_durable[row["pid"], row["domain"]].append(row)
     checkpoint_log = folder/"s3-checkpoints.log"
     checkpoints = list(records(checkpoint_log, "s3_checkpoint_probe ", ("store",))) if checkpoint_log.is_file() else []
     object_writers = checkpoint_writers(checkpoints, leases)
@@ -370,6 +376,15 @@ def analyze(folder):
             joined.append(logical)
             if len(slowest_block_grants) < 5 and any("phases" in rpc for rpc in rpcs):
                 slowest_block_grants.append(logical)
+                for rpc in rpcs:
+                    rpc["device_queue_grants"] = [
+                        dict(phase=grant["phase"], op=grant["op"], domain=grant["domain"],
+                             ready_ns=grant["ready_ns"], granted_ns=grant["granted_ns"],
+                             queue_ns=grant["granted_ns"] - grant["ready_ns"],
+                             **durable_queue_wait(grant, competing_durable[rpc["pid"], grant["domain"]]))
+                        for grant in block_grants.get((rpc["pid"], rpc["request"]), ())
+                        if grant["domain"] != UNKNOWN_DOMAIN and grant["granted_ns"] > grant["ready_ns"]
+                    ]
     ready_spans = {}
     for begin, end in (
         ("block_ready_ns", "block_peer_check_ns"),
