@@ -193,12 +193,12 @@ def analyze(directory):
              "s3_wire receive ": wire_received}
     detail = directory / "s3-put.log"
     for line in detail.read_text().splitlines() if detail.is_file() else ():
-        for prefix, records in kinds.items():
+        for prefix, detail_rows in kinds.items():
             if line.startswith(prefix):
                 fields = dict(word.split("=", 1) for word in line[len(prefix):].split())
                 request = int(fields.pop("request", "0"))
                 if request:
-                    records[request] = {name: int(number) for name, number in fields.items()}
+                    detail_rows[request] = {name: int(number) for name, number in fields.items()}
                 break
     phases, intervals = defaultdict(list), defaultdict(list)
     for row in load(directory / "journal-phases.log"):

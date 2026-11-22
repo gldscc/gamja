@@ -3,11 +3,28 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from put_timeline import (UNKNOWN_DOMAIN, checkpoint_writer_intervals, durable_queue_wait,
+from put_timeline import (UNKNOWN_DOMAIN, analyze, checkpoint_writer_intervals, durable_queue_wait,
                           kernel_evidence, kernel_intervals, overlap, request_checkpoint_overlap)
 
 
 class PutTimelineTests(unittest.TestCase):
+    def test_analyzes_captured_put_and_checkpoint_logs_together(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cell = Path(temp)
+            (cell/"files.jsonl").write_text(json.dumps(
+                dict(kind="s3_put", result="ok", server_request=7, ns=3000)) + "\n")
+            (cell/"requests.log").write_text(
+                "io_request pid=1 id=7 class=s3 op=put mono_start_ns=1000 total_us=3 body_ready_us=1\n")
+            (cell/"s3-put.log").write_text("s3_wire receive request=7 receive_body_us=1\n")
+            (cell/"s3-checkpoints.log").write_text(
+                "s3_checkpoint_probe pid=1 writer_ns=1500 commit_ns=2800 done_ns=4000\n")
+            (cell/"commit-writers.log").write_text(
+                "commit_writer pid=1 class=control store=store granted_ns=1400 released_ns=3200\n")
+            (cell/"journal-phases.log").touch()
+            result = analyze(cell)
+        self.assertEqual(result["matched_s3_checkpoint_writer_intervals"], 1)
+        self.assertEqual(result["slowest_joined"][0]["s3_checkpoint_writer_overlap_ns"]["request_ns"], 1800)
+
     def test_matches_one_control_lease_and_splits_at_body_ready(self):
         probe = dict(pid=1, writer_ns=1500, commit_ns=2800, done_ns=4500)
         lease = dict(pid=1, granted_ns=1450, released_ns=3100, **{"class": "control"})
