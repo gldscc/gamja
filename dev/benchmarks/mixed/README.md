@@ -46,7 +46,10 @@ python3 dev/benchmarks/mixed/lab.py \
 Use a fresh directory and unique name each run. If another workload already
 binds any fixture port in the server VM, use a clean server VM. To change
 client pressure, set `--block-workers`, `--s3-workers`, `--nfs-read-workers`
-and `--nfs-write-workers`. The native memory and transfer limits and the
+and `--nfs-write-workers`. The container image's Gamja binary SHA-256 is
+written to each comparison summary.
+Use the hashes to verify that a code comparison exercised both builds.
+The native memory and transfer limits and the
 container 256 MiB limit stay fixed. These timings use the driver closed-loop,
 with payload generation/SigV4 calculations before a timed S3 attempt.
 Goodput uses elapsed wall time including client preparation. They show

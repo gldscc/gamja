@@ -156,6 +156,16 @@ class Lab:
     def docker(self, *args, **kwargs):
         return command(self.docker_args(*args), **kwargs).stdout.strip()
 
+    def binary_sha256(self, image):
+        output = self.docker(
+            "run", "--rm", "--network", "none", "--read-only",
+            "--entrypoint", "sha256sum", image, "/usr/local/bin/gamja",
+        )
+        digest, *_ = output.split()
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("invalid Gamja binary checksum")
+        return digest
+
     def guest(self, *args, client=False, **kwargs):
         return command(self.guest_args(*args, client=client), **kwargs).stdout.strip()
 
@@ -1262,9 +1272,14 @@ def main():
         if args.candidate_image is not None else image_id
     if unintended_image_alias(args, image_id, candidate):
         p.error("baseline and candidate tags resolve to the same image; use the same reference for an intentional A/A run")
+    binary_a = lab.binary_sha256(image_id)
+    binary_b = binary_a if candidate == image_id else lab.binary_sha256(candidate)
+    if candidate != image_id and binary_a == binary_b:
+        print("Both images contain the same Gamja binary; only runtime or configuration can differ.", flush=True)
     args.directory.mkdir(parents=True)
     images = {"A": image_id, "B": candidate}
     result = {"image_id": image_id, "images": images, "order": args.order,
+              "binary_sha256": {"A": binary_a, "B": binary_b},
               "seconds_per_cell": args.seconds, "coverage": args.coverage, "block_reads": args.block_reads,
               "mixed_reads_only": args.mixed_reads_only,
               "nfs_only": args.nfs_only,
