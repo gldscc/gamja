@@ -27,9 +27,9 @@ All format fields have explicit byte encoding, version and BLAKE3 checksum. Page
 4. Write witness A and flush; write witness B and flush.
 5. Return the acknowledged generation and invalidate the current snapshot-reader cache.
 
-This sequence applies to direct Group commits and maintenance. Application transactions stage the alternate root before flushing every member, so one barrier covers the candidate root, payload and metadata. Both old witnesses remain intact until that barrier has succeeded. The two witness write/flush pairs then run separately, preserving a valid witness if the other witness page tears.
+This sequence applies to direct Group commits and maintenance. Application transactions stage the alternate root, then synchronize the control member and each member written since its last successful synchronization. This covers the candidate root, payload and metadata before writing new witnesses. The member write flag survives transaction rollback because the device may still be writing submitted pages.
 
-A single-device application commit with no partial page now has six fault-injectable events and three sync calls. Application commits write version 4 roots, which recovery accepts only with a matching witness. Earlier binaries reject acknowledged version 4 roots. Recovery also verifies the highest valid witness before selecting a legacy or maintenance root. A candidate root that reached storage before the first barrier cannot be selected without a new witness.
+With unbanked witnesses, a single-device application commit with no partial page has six fault-injectable events and three sync calls. Application commits write version 4 roots, which recovery accepts only with a matching witness. Earlier binaries reject acknowledged version 4 roots. Recovery also verifies the highest valid witness before selecting a legacy or maintenance root. A candidate root that reached storage before the first barrier cannot be selected without a new witness.
 
 `rollback_uncommitted` restores the last committed tails and drops the pending page. It refuses after an I/O/publication failure. Every write/flush failure fences mutation/new snapshots until drain and reopen; an uncertain root publication returns `OutcomeUnknown`. Cached `root()`/`generation()` are last acknowledged values, not a resolution of an uncertain publication.
 
@@ -49,7 +49,9 @@ Unacknowledged allocations can be discarded after recovery. The allocator consum
 
 `collect_segments` requires zero direct reader pins. It automatically marks current tree/key/value-overflow pages; its trusted typed callback must enumerate **every physical payload reference**. Missing references would violate this API contract. It streams a third reserved scratch bank, retires both superblock slots to the current graph, writes and flushes an inactive free bank, then publishes its selector. No address can be reused before both graph slots and all readers are retired. A crash before selecting the new bank leaks space until another sweep; it does not expose prematurely freed space. Existing witnessed-root rules still forbid acknowledged rollback. This first collector is fully quiescent, not an online latency guarantee.
 
-On groups with at least four complete segments, payload and metadata use separate append cursors. Normal allocation leaves two empty extents for payload and one for metadata emergencies; trusted drained maintenance can use that reserve after its own headroom preflight. Tiny image groups share one cursor and disable the reserve. Full metadata rebuild/sparse payload movement requires additional checked free space and may refuse safely with ResourceExhausted/StorageFull; the fixed control-bank mark-only sweep needs no data-space allocation.
+On groups with at least four complete segments, payload and metadata use separate append cursors. Normal allocation leaves two empty extents so a validated writer revoke can publish from one while preserving the collector's last reserve. This reserves up to one additional 64 MiB extent from ordinary metadata growth. A revoke uses the existing durable root commit and can replace at most two existing, same-sized metadata rows. If one empty extent remains, ordinary metadata cannot use the active cursor, including after reopen. Revoke can still use space in that cursor. When opening a new cursor it also preserves the last full extent if one is available. An old group with one empty extent and a full metadata cursor must collect or grow before it can acknowledge a revoke.
+
+Tiny image groups share one cursor and have no segment reserve. Trusted drained maintenance uses its own headroom preflight. Full metadata rebuild and sparse payload movement require additional free space and may return ResourceExhausted or StorageFull. The fixed control-bank mark-only sweep needs no data-space allocation.
 
 ## Membership and capacity
 
@@ -58,6 +60,12 @@ Changes are local and managed through the upper layer's drain/checkpoint protoco
 `join_image`/`join_device` prepares and flushes a UUID-bearing device header, publishes authoritative membership in the control root, then activates the member. UUID retry is idempotent, acknowledged IDs are never reused, missing members are errors, and extra paths are not implicitly joined. Interrupted preparation can be retried explicitly; committed membership with a torn activation marker is repaired on open.
 
 `grow_image` explicitly extends a test image. `grow_device` re-queries real capacity and adopts additional capacity through a new root. Merely observing a larger device on open does not adopt it. Shrink and removal are refused. Device change and same-device growth are separate operations.
+
+Replacement verifies the allocation bank against the committed member digest
+using the control bytes it will write to the target. Progress counts allocated
+segments from that bitmap and subtracts any partial tail and append cursor
+slack. The copy skips free extents and verifies every target range. Source
+retirement starts only after the verified target has been synced.
 
 ## I/O and memory limits
 

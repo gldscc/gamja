@@ -46,7 +46,10 @@ python3 dev/benchmarks/mixed/lab.py \
 Use a fresh directory and unique name each run. If another workload already
 binds any fixture port in the server VM, use a clean server VM. To change
 client pressure, set `--block-workers`, `--s3-workers`, `--nfs-read-workers`
-and `--nfs-write-workers`. The native memory and transfer limits and the
+and `--nfs-write-workers`. The container image's Gamja binary SHA-256 is
+written to each comparison summary.
+Use the hashes to verify that a code comparison exercised both builds.
+The native memory and transfer limits and the
 container 256 MiB limit stay fixed. These timings use the driver closed-loop,
 with payload generation/SigV4 calculations before a timed S3 attempt.
 Goodput uses elapsed wall time including client preparation. They show
@@ -151,7 +154,12 @@ completed before SIGKILL requires separate evidence.
   guest monotonic time, including file-only cells selected by wall time.
 - Control snapshots include commit phases with per-cell delta counts,
   total time and mean. Available coordination counters identify stage
-  limits, peaks and combined waits. The raw cumulative control maxima
+  limits, peaks and combined waits. `coordination.block_sector_checkpoint`
+  samples the durable and checkpointed Sector sequences together. Their
+  difference is the number of approvals pending at the sample, and progress
+  between samples counts retired approvals. A missing sample cannot establish
+  a zero backlog. These sequences count journal approvals, which can precede
+  client acknowledgement. The raw cumulative control maxima
   describe the lifetime of each native process.
 - Each device interval reports completed operation counts, wait and service
   time by I/O type. On supporting servers it also reports the durable
@@ -166,6 +174,10 @@ completed before SIGKILL requires separate evidence.
   `--candidate-env GAMJA_CONFIG__NFS__CROSS_INODE_WRITE_GROUPS=true` and the
   same image in both arms. A low group count limits causal attribution even
   when a throughput or p99 sample differs.
+- `host_clock_steps_ns` brackets wall and suspend-clock steps between
+  workload start and finish, including in trace-off cells. A positive lower
+  suspend bound indicates a host suspend-clock advance during the cell.
+  Hosts without both clocks report `null` for that bound.
 - Guest IOPS and write bytes come from the existing Linux guest sampler and
   describe its data disk. Cgroup I/O counters remain in the raw samples.
   Guest disk write bytes per successful logical write byte are a sampled
@@ -179,6 +191,13 @@ completed before SIGKILL requires separate evidence.
   establish physical device isolation. A device-isolation comparison needs
   independently identified, provisioned physical devices and repeated
   runs with the same caps and workload.
+
+Use `--idle-group-members 2` to join two additional images to the same
+Group before starting the three protocols. The fixture checks that the
+members share the guest device and records their inode, allocated bytes
+and mtime around the timed cells. It rejects changes to the additional
+members during the observation window. Use the Volume FLUSH counters to
+measure sync calls and the guest device counters to measure completions.
 
 To measure independent commit owners on the same filesystem, run `split.py`
 with the same arguments except `--order` and a fresh directory and name. It
@@ -214,36 +233,77 @@ attribute elapsed time to a specific macOS vCPU thread.
 
 On Darwin, use `--stall-host-vm server=PID --stall-host-vm client=PID` to add
 cumulative CPU from the two identified VM processes. Verify each PID against
-its active VM backing file before the run. The gap records report the previous
+its active VM backing file before the run. For Colima on VZ, use the PID
+holding the VM's data disk instead of the Lima host-agent PID in `vz.pid`.
+For example, use `lsof -t "$HOME/.colima/_lima/_disks/colima-gamja/datadisk"`
+and check the executable with `ps` before passing the PID. A fixture with
+both roles in one VM uses a single `server=PID` argument. The gap records
+report the previous
 collection time, bracketed wall and suspend clock changes, plus whole-VM CPU
 when host samples fall inside the guest gap under the endpoint offset
 envelope. Collect platform power transitions separately. For an awake
-control, use `caffeinate -i` around the lab command only and record that
-condition with the results.
+control on AC power, use `caffeinate -is` around the lab command and verify
+the recorded host suspend-clock bounds. A run using `-i` alone can still
+include maintenance sleep.
+
+For guest checkpoint diagnostics, add `--proof-kernel-trace` to a
+`--mixed-only --files-journal --stall-trace` run. With the journal phase
+probe enabled, the PUT and commit timelines match retained ext4 events by
+device, inode and thread for both the queued request and its largest durable
+queue holders. JBD2 and device FLUSH times describe interval overlap. Keep this
+trace separate from trace-off performance measurements.
 
 For request attribution, make a separate `--mixed-only --order B` run with
 `--server-env GAMJA_IO_REQUEST_TRACE=1`. The `requests.log` timeline starts
 inside the server and includes only requests completed in the measured window.
 Use `request_stages.py` to summarize residence and wait times. On the disposable
-NFS client, `--nfs-wire` needs tcpdump and tshark. It saves reply statuses and
-timing without retaining packet data. For a split memory-pressure diagnostic,
+NFS client, `--nfs-wire` needs tcpdump and tshark. It saves reply statuses
+and the first and last observed TCP bytes of each decoded call and reply
+without retaining packet data. A missing completion timestamp means the
+capture did not cover the full record. For a split memory-pressure diagnostic,
 add `--server-env GAMJA_NFS_SPLIT_TRACE=1` to the traced split run.
 The request trace records the last general Store reservation denied on that
 request's traced thread, including the bytes requested and available.
 
 Set `GAMJA_IO_REQUEST_TAIL_US=30000` instead of the live trace to keep up to
-128 recent completed requests in memory. A request lasting at least 30 ms
-emits the retained window and its trigger ID at most once per second.
+128 recent completed requests and retained peaks. A request lasting at least
+30 ms schedules the window and its trigger ID for background output at most
+once per second. While output is blocked, the recorder keeps the active window
+and its per-class peaks without queuing more captures. A capture still being
+written can be lost when the process is terminated.
 Records can be skipped during simultaneous completion. Diagnostic S3 and
 Block HTTP responses expose the same numeric trace ID. With
 `--stall-trace`, the Block driver saves separate IDs for WRITE and FLUSH
 when it sends separate RPCs. NFS carries the RPC XID in its trace record.
+For a retained NFS write tail, the analyzer also joins sends made by the
+triggering client thread to unique server XIDs using the client kernel trace.
+Sends on other threads and ambiguous server matches remain unjoined.
+With `--proof-kernel-trace`, `--block-flush-tail-ms 8` can freeze the
+rolling scheduler and block trace when a successful Block FLUSH call reaches
+8 ms of guest wall time. Enable `GAMJA_IO_JOURNAL_PHASE_PROBE=1` and set its
+log threshold no higher than the trigger. The marker records the owner
+request ID, I/O timestamps, inode and Linux thread. Queue wait is excluded
+from the trigger. On Darwin, pass the Virtualization process that holds the Colima data disk to
+`--stall-host-vm`. Identify its PID with `lsof -t` on the profile's `datadisk`.
+For a verified server VM the Block FLUSH tail samples host process CPU every
+2 ms and keeps at most 256 observations. The report uses only observations
+whose entire collection interval fits inside the guest FLUSH for all clock
+offsets. Positive CPU time proves some whole-VM execution during that span.
+Individual vCPU, backend and host block-device timing require their own data.
+Capture and ordinary timing runs use separate fixtures.
+
 For staged S3 PUT, `ingress_wait_us` times the body gate and `bytes_wait_us`
 times the subsequent shared byte reservation. `journal_queue_us` is
 the separate shared append-slot wait, including a timed-out admission.
 The `shard_writer_wait_us` field measures the shard-local writer mutex.
 Compare it with `journal_queue_us` to separate shard serialization from
 waiting for the shared append budget.
+For COW, `commit_queue_us` covers writer admission and `group_mutex_wait_us`
+covers the subsequent Group lock. `durable_device_queue_us` and
+`durable_device_us` cover FLUSH and synchronous writes at the common device
+boundary. These are subsets of `device_queue_us` and `device_us`, respectively.
+Device service includes time spent descheduled during the call. Use the guest
+scheduler trace and host samples to attribute that time.
 Request tracing also keeps the two append-slot holders and the most recent
 release per slot. A timeout or wait of at least 2 ms retains the initial and final holders, including
 their request IDs and grant times. Its `eligible` field shows whether the
@@ -265,6 +325,9 @@ saves the corresponding shard wait, append and durable publication stages
 in `s3-put.log`. Match it to `io_request id` and `journal_durable_phase request`.
 Compare a Files checkpoint's writer interval with the matched request
 before attributing time to shared storage.
+With the joint checkpoint and journal phase probes together, the S3 timeline
+matches `s3-checkpoints.log` to the actual Control writer leases. It reports
+overlap before and after body readiness within the same owner process.
 
 For a mixed Block READ or WRITE cell, add `--block-sched-trace` and
 `--server-env GAMJA_IO_JOURNAL_PHASE_PROBE=1` to collect device, ext4 and JBD2
@@ -287,10 +350,22 @@ snapshots as the durable-service totals and are available with tracing off.
 
 `GAMJA_IO_JOURNAL_PHASE_PROBE=1` also saves Store writer leases in
 `commit-writers.log`. In a traced Block write cell use
-`python3 dev/benchmarks/mixed/commit_timeline.py CELL_DIRECTORY` to join a
-waiting Block request to the earlier leases on its Store. Adding
+`python3 dev/benchmarks/mixed/commit_timeline.py CELL_DIRECTORY` to join each
+Block RPC to the earlier leases on its Store. The client operation retains
+separate WRITE and FLUSH RPCs, and a combined RPC is joined once. IDs found
+under more than one process in the cell are counted as ambiguous and left
+unjoined. Adding
 `GAMJA_IO_JOINT_COW_PROBE=1` supplies object checkpoint markers for identifying
-the Control leases used by those checkpoints.
+the Control leases used by those checkpoints. The join uses the Store ID and
+lease interval. A marker without a Store ID must match exactly one lease in
+its process.
+For the slowest Block operations, the same report identifies overlapping
+non-Block durable grants from the same process and device queue. The busy
+time is the union of those intervals within the Block grant's wait.
+With `--nfs-wire`, the same analyzer includes the twelve slowest captured
+NFS WRITE RPCs and joins unambiguous XIDs to the owner and its writer leases
+and device grants. Ambiguous XIDs and missing retained records remain visible
+without a server attribution. RPC RTT and server timings can overlap.
 With the guest kernel capture, the writer timeline also reports time before
 the matching ext4 sync and overlap with guest FLUSH and JBD2 intervals.
 Durable operations are aggregated per request before calculating stage
@@ -329,8 +404,9 @@ The journal phase probe accepts `GAMJA_IO_JOURNAL_SLOW_US` to report device
 operations above a queue-plus-service threshold. Use separate untraced
 runs for release comparisons.
 
-Use `--s3-repeat-puts --mixed-only` to measure repeated 1 MiB S3 payloads
-under distinct keys. The lab pre-seeds one pseudorandom body in the same
+Use `--s3-repeat-puts` with `--mixed-only` or `--standalone s3` to measure
+repeated 1 MiB S3 payloads under distinct keys. The lab pre-seeds one
+pseudorandom body in the same
 bucket, drains and reopens the daemon, and verifies the seed before timing.
 With `--files-journal`, both seeds share the existing restart boundary.
 Timed S3 workers use the seed for every PUT. After SIGKILL, the lab reads

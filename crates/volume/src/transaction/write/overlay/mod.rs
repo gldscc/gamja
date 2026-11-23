@@ -30,6 +30,15 @@ impl Overlay {
     pub fn get(&self, key: &[u8]) -> Option<&Option<Vec<u8>>> {
         self.entries.get(key)
     }
+    pub(super) fn has_prefix(&self, prefix: &[u8]) -> bool {
+        use std::ops::Bound::{Included, Unbounded};
+
+        self.entries
+            .range::<[u8], _>((Included(prefix), Unbounded))
+            .next()
+            .is_some_and(|(key, _)| key.starts_with(prefix))
+    }
+
     pub fn mutations(&self) -> Vec<Mutation<'_>> {
         self.entries
             .iter()

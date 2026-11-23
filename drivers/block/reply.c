@@ -101,7 +101,7 @@ static int gm_line(struct gm_reply *reply, char *line, size_t capacity)
 static int gm_headers(struct gm_reply *reply, int *status)
 {
 	char line[GM_HTTP_LINE_MAX], *value;
-	bool has_length = false;
+	bool has_length = false, seen_owner_request = false;
 	size_t total = 0;
 	int length;
 
@@ -134,6 +134,13 @@ static int gm_headers(struct gm_reply *reply, int *status)
 			if (reply->chunked || strcasecmp(value, "chunked"))
 				return -EPROTO;
 			reply->chunked = true;
+		} else if (reply->trace_owner && !strcasecmp(line, "x-gamja-io-trace")) {
+			/* Optional diagnostics must never change the RPC result. */
+			if (seen_owner_request || !*value ||
+			    value[strspn(value, "0123456789")] ||
+			    kstrtou64(value, 10, &reply->owner_request))
+				reply->owner_request = 0;
+			seen_owner_request = true;
 		}
 	}
 	return -EPROTO;
@@ -227,6 +234,7 @@ static int gm_error_payload(struct gm_reply *reply, u32 length)
 	error = gm_body_end(reply);
 	if (error)
 		return error;
+	reply->error_tag = header[0];
 	return header[0] == 9 ? -EACCES : -EREMOTEIO;
 }
 
@@ -263,6 +271,7 @@ int gm_reply_receive(struct gm_reply *reply, enum gm_block_op op, void *payload,
 	u8 prefix[11];
 	int status, error;
 
+	reply->error_tag = 0;
 	error = gm_headers(reply, &status);
 	if (error)
 		return error;

@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 use volume::{
-    Store,
+    Store, Transaction,
     journal::{Extent, Index, ProjectedCheckpoint, SLOTS, Shard},
 };
 
@@ -39,20 +39,35 @@ impl Journal {
                 "block journal directory must be absolute",
             ));
         }
-        bind_store(&store, shard)?;
-        let shard = match (
+        let bound = validate_owner(&store, shard)?;
+        let binding = match (
             Shard::has_binding(&store, LINEAR_BINDING)?,
             Shard::has_binding(&store, SEGMENTED_BINDING)?,
         ) {
-            (true, false) => Shard::open(path, store.clone(), LINEAR_BINDING)?,
-            (false, true) => Shard::open(path, store.clone(), SEGMENTED_BINDING)?,
-            (false, false) => Shard::create_segmented(path, store.clone(), SEGMENTED_BINDING)?,
+            (true, false) => Some(LINEAR_BINDING),
+            (false, true) => Some(SEGMENTED_BINDING),
+            (false, false) => None,
             (true, true) => {
                 return Err(Error::Corruption("ambiguous block journal binding".into()));
             }
         };
-        let cursor = shard.checkpoint_cost();
-        let index = Index::with_live_projection(shard)?;
+        let journal_shard = if let Some(binding) = binding {
+            let journal = Shard::open(path, store.clone(), binding)?;
+            if !bound {
+                bind_store(&store, shard)?;
+            }
+            journal
+        } else {
+            Shard::create_segmented_with_binding(
+                path,
+                store.clone(),
+                SEGMENTED_BINDING,
+                None,
+                |tx| bind_owner(tx, shard),
+            )?
+        };
+        let cursor = journal_shard.checkpoint_cost();
+        let index = Index::with_live_projection(journal_shard)?;
         index.page_payload_segments_full()?;
         let limits = store.limits();
         let checkpoint_keys = limits
@@ -94,6 +109,21 @@ impl Journal {
 
     fn read_gate(&self) -> Result<RwLockReadGuard<'_, ()>> {
         self.request_gate.read().map_err(|_| broken())
+    }
+
+    pub(super) fn read_relocation_page(
+        &self,
+        value: &[u8],
+        out: &mut [u8; SECTOR_BYTES],
+    ) -> Result<()> {
+        let missing = {
+            let _gate = self.read_gate()?;
+            self.index.read_page_if_resident(value, out)?
+        };
+        if let Some(extent) = missing {
+            return self.index.missing_page(extent);
+        }
+        Ok(())
     }
 
     pub(super) fn read(
@@ -390,12 +420,18 @@ impl Journal {
 }
 
 pub(super) fn bind_store(store: &Store, shard: ShardId) -> Result<()> {
-    store.transaction_wait(WRITE_WAIT, |tx| {
-        if !owner_matches(tx.get(OWNER_KEY)?.as_deref(), shard)? {
-            tx.put(OWNER_KEY, &shard.0.to_be_bytes())?;
-        }
-        Ok(())
-    })
+    store.transaction_wait(WRITE_WAIT, |tx| bind_owner(tx, shard))
+}
+
+pub(super) fn validate_owner(store: &Store, shard: ShardId) -> Result<bool> {
+    owner_matches(store.get(OWNER_KEY)?.as_deref(), shard)
+}
+
+pub(super) fn bind_owner(tx: &mut Transaction<'_>, shard: ShardId) -> Result<()> {
+    if !owner_matches(tx.get_committed(OWNER_KEY)?.as_deref(), shard)? {
+        tx.put(OWNER_KEY, &shard.0.to_be_bytes())?;
+    }
+    Ok(())
 }
 
 fn owner_matches(owner: Option<&[u8]>, shard: ShardId) -> Result<bool> {

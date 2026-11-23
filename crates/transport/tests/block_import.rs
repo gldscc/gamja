@@ -235,6 +235,7 @@ fn block_import_target() -> Result<()> {
     let owner = Arc::new(NativeBlockShard::new(pool.raw_store(), SHARD));
     let mut settings = ServerConfig::loopback(0, TOKEN);
     settings.block_admin = Some(BlockAdminPeer {
+        input_reserved: false,
         identity: peer_writer_identity(&fs::read(path.join("admin.crt"))?)?,
         owner: owner.clone(),
     });

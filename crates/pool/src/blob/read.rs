@@ -721,20 +721,6 @@ impl NativeBlob {
         }
         Ok(())
     }
-    /// Extract packed payload references while streaming a raw metadata export.
-    pub fn payload_reference(key: &[u8], value: &[u8]) -> Result<Option<(volume::Address, usize)>> {
-        if key.starts_with(&keys::kind_prefix(keys::SHARED_MANIFEST)) {
-            keys::decode_shared_manifest_key(key)?;
-            SharedManifest::decode(value)?;
-            return Ok(None);
-        }
-        if !key.starts_with(&keys::kind_prefix(keys::LOCATOR)) {
-            return Ok(None);
-        }
-        let (dataset, handle) = keys::decode_locator(key)?;
-        let location = Locator::decode(dataset, handle, value)?;
-        Ok(Some((location.address, location.stored_bytes as usize)))
-    }
     /// Rewrite a locator after the owner copied its complete encoded payload during safe GC.
     pub fn relocate_locator_record(
         key: &[u8],

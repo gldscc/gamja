@@ -162,7 +162,7 @@ fn files_slot_binding_and_cursor_commit_together_and_reopen() -> Result<()> {
             &dir.path().join("discarded"),
             store.clone(),
             SHARD,
-            verify,
+            Some(verify),
             |tx| {
                 tx.put(BINDING, b"files")?;
                 Err(Error::Conflict("injected binding failure".into()))
@@ -175,9 +175,10 @@ fn files_slot_binding_and_cursor_commit_together_and_reopen() -> Result<()> {
     assert_eq!(store.generation()?, before);
 
     let path = dir.path().join("files");
-    let shard = Shard::create_segmented_with_binding(&path, store.clone(), SHARD, verify, |tx| {
-        tx.put(BINDING, b"files")
-    })?;
+    let shard =
+        Shard::create_segmented_with_binding(&path, store.clone(), SHARD, Some(verify), |tx| {
+            tx.put(BINDING, b"files")
+        })?;
     assert_eq!(store.generation()?, before + 1);
     assert!(matches!(
         shard.checkpoint_sequence(&unbound),
@@ -234,6 +235,36 @@ fn files_slot_binding_and_cursor_commit_together_and_reopen() -> Result<()> {
     let mut observed = [0; 7];
     store.snapshot()?.read_bytes(address, &mut observed)?;
     assert_eq!(&observed, b"content");
+    Ok(())
+}
+
+#[test]
+fn checked_open_follows_the_held_directory_not_a_replacement_path() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let original = root.path().join("journal");
+    let renamed = root.path().join("retained");
+    fs::create_dir(&original)?;
+    fs::write(original.join("payload"), b"approved")?;
+    std::os::unix::fs::symlink("payload", original.join("alias"))?;
+    let mut directory = IoFile::new(File::open(&original)?);
+    directory.restrict_members();
+    fs::rename(&original, &renamed)?;
+    fs::create_dir(&original)?;
+    fs::write(original.join("payload"), b"replaced")?;
+
+    let file = open_file(&original.join("payload"), false, &directory)?;
+    let mut body = [0; 8];
+    file.read_exact_at(&mut body, 0)?;
+    assert_eq!(&body, b"approved");
+    assert!(open_file(&original.join("alias"), false, &directory).is_err());
+    assert!(open_file(&original.join("new"), true, &directory).is_ok());
+    assert!(renamed.join("new").is_file());
+    assert!(!original.join("new").exists());
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        directory.directory_path(&original).canonicalize()?,
+        renamed.canonicalize()?
+    );
     Ok(())
 }
 
@@ -1088,6 +1119,69 @@ fn approved_prefix_checks_the_shard_and_the_current_cut() {
     let mut data = [0; 3];
     reopened.read_payload(extent, &mut data).unwrap();
     assert_eq!(&data, b"two");
+}
+
+#[test]
+fn aborted_typed_checkpoint_cannot_retire_approved_data() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("shard");
+    let store = create_pool(dir.path());
+    let shard = Shard::create(&path, store.clone(), 0, 1 << 20)?;
+    let approval = shard
+        .append(b"approved")?
+        .publish(b"write")?
+        .approved_extent();
+    assert!(matches!(
+        shard.checkpoint_prefix(approval, approval, |cut| {
+            let mut tx = store.begin_write()?;
+            cut(&mut tx)?;
+            tx.abort()
+        }),
+        Err(Error::Corruption(_))
+    ));
+    assert_eq!(shard.checkpoint_sequence(&store.snapshot()?)?, 0);
+    drop(shard);
+    let shard = Shard::open(&path, store, 0)?;
+    let mut extent = None;
+    shard.visit_pending(|record| {
+        extent = Some(record.extent());
+        Ok(())
+    })?;
+    let mut recovered = [0; 8];
+    shard.read_payload(extent.unwrap(), &mut recovered)?;
+    assert_eq!(&recovered, b"approved");
+    Ok(())
+}
+
+#[test]
+fn committed_typed_checkpoint_reports_later_failure_as_uncertain() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("shard");
+    let store = create_pool(dir.path());
+    let shard = Shard::create(&path, store.clone(), 0, 1 << 20)?;
+    let approval = shard
+        .append(b"approved")?
+        .publish(b"write")?
+        .approved_extent();
+    assert!(matches!(
+        shard.checkpoint_prefix(approval, approval, |cut| {
+            store.transaction(|tx| {
+                tx.put(b"visible", b"approved")?;
+                cut(tx)
+            })?;
+            Err(Error::Conflict("caller cleanup failed".into()))
+        }),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(shard.has_pending().is_err());
+    drop(shard);
+    let shard = Shard::open(&path, store.clone(), 0)?;
+    assert!(!shard.has_pending()?);
+    assert_eq!(
+        store.get(b"visible")?.as_deref(),
+        Some(b"approved".as_slice())
+    );
+    Ok(())
 }
 
 #[test]

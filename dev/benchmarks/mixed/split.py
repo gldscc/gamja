@@ -119,12 +119,12 @@ class SplitLab(Lab):
         return files
 
     def observe_args(self, dest, seconds):
-        files = int(self.docker("inspect", "--format", "{{.State.Pid}}", self.server))
+        files, data_path = self.observer_target()
         block = self.block_pid()
         if block is None:
             raise ValueError("split Block owner process disappeared")
         return self.guest_args("sudo", "env", "PYTHONDONTWRITEBYTECODE=1", "python3", SCRIPT, "--observe",
-                               files, block, seconds, dest / "stop-observer")
+                               files, block, seconds, dest / "stop-observer", data_path)
 
     def cell(self, trial, name, protocols):
         result = super().cell(trial, name, protocols)
@@ -187,7 +187,7 @@ class SplitLab(Lab):
                 stop_child(self.block_process)
 
 
-def observe(files_pid, block_pid, seconds, stop_file):
+def observe(files_pid, block_pid, seconds, stop_file, data_path):
     spec = importlib.util.spec_from_file_location("gamja_observer", OBSERVE)
     observer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(observer)
@@ -203,12 +203,14 @@ def observe(files_pid, block_pid, seconds, stop_file):
     swap = int((cgroup / "memory.swap.max").read_text())
     if swap != 0:
         raise ValueError("test expects both processes to share a cgroup with swap disabled")
-    print(json.dumps({"kind": "header", "caps": {"memory_max": memory, "cpu_max_quota_us": quota,
+    disk = observer.disk_for_data_path(data_path)
+    print(json.dumps({"kind": "header", "guest_data_device": observer.disk_identity(disk),
+                      "caps": {"memory_max": memory, "cpu_max_quota_us": quota,
                       "cpu_max_period_us": period, "memory_swap_max": swap}}), flush=True)
     rss_line = re.compile(r"^VmRSS:\s+(\d+)\s+kB$", re.M)
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline and not stop_file.exists():
-        row = observer.sample(files_pid, cgroup)
+        row = observer.sample(files_pid, cgroup, disk)
         rss = rss_line.search((block / "status").read_text())
         if rss is None:
             raise ValueError("missing Block owner RSS")
@@ -220,8 +222,8 @@ def observe(files_pid, block_pid, seconds, stop_file):
 
 def main():
     if sys.argv[1:2] == ["--observe"]:
-        _, _, files, block, seconds, stop = sys.argv
-        observe(int(files), int(block), float(seconds), Path(stop))
+        _, _, files, block, seconds, stop, data_path = sys.argv
+        observe(int(files), int(block), float(seconds), Path(stop), Path(data_path))
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, required=True)

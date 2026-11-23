@@ -365,7 +365,7 @@ impl Gateway {
             .config
             .node_credits
             .as_ref()
-            .filter(|credits| self.state.config.staged_credits || credits.staged())
+            .filter(|_| self.state.config.staged_credits)
             .map(|credits| {
                 Arc::new(Semaphore::new(
                     credits

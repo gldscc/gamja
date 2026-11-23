@@ -1,4 +1,5 @@
 //! Shard-local append and durability. Namespace materialization is a separate COW transaction.
+mod checkpoint;
 #[cfg(test)]
 mod derived;
 mod format;
@@ -20,13 +21,12 @@ pub use segments::is_segment_address;
 pub(crate) use segments::{DEVICES, Segments};
 
 use crate::{
-    Error, PAGE_BYTES, Result, Snapshot, Store, Transaction,
+    Error, PAGE_BYTES, Result, Store, Transaction,
     budget::MemoryLease,
     device::{IoFile, JournalPhase},
     transaction::{Kind, Permit},
 };
 use std::{
-    cell::Cell,
     fs::{self, File, OpenOptions},
     ops::Deref,
     os::unix::fs::DirBuilderExt,
@@ -136,6 +136,19 @@ fn compact_offset(sequence: u64) -> u64 {
 }
 
 fn open_file(path: &Path, create: bool, directory: &IoFile) -> Result<IoFile> {
+    if directory.restricts_members() {
+        use rustix::fs::{Mode, OFlags, openat};
+        let name = path
+            .file_name()
+            .ok_or(Error::InvalidArgument("invalid journal member"))?;
+        let mut flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        if create {
+            flags |= OFlags::CREATE | OFlags::EXCL;
+        }
+        let file = openat(&**directory, name, flags, Mode::from_bits_truncate(0o666))
+            .map_err(std::io::Error::from)?;
+        return IoFile::from_directory(File::from(file), directory);
+    }
     IoFile::from_directory(
         OpenOptions::new()
             .read(true)
@@ -152,13 +165,49 @@ fn lock(file: &File) -> Result<()> {
 }
 
 fn sync_parent(path: &Path) -> Result<()> {
-    IoFile::new(File::open(
-        path.parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )?)
-    .sync_all()?;
+    IoFile::new(File::open(parent_path(path))?).sync_all()?;
     Ok(())
+}
+
+fn parent_path(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn create_directory(directory: &Path, store: &Store) -> Result<(IoFile, Option<IoFile>)> {
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
+
+    let (file, parent) = if store.inner.approved_backings.get().is_some() {
+        let mut parent = IoFile::new(File::open(parent_path(directory))?);
+        store.attach_journal_io_file(&mut parent)?;
+        let name = directory
+            .file_name()
+            .ok_or(Error::InvalidArgument("invalid journal directory"))?;
+        mkdirat(&*parent, name, Mode::from_bits_truncate(0o777)).map_err(std::io::Error::from)?;
+        let file = openat(
+            &*parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        (File::from(file), Some(parent))
+    } else {
+        fs::create_dir(directory)?;
+        (File::open(directory)?, None)
+    };
+    let mut file = IoFile::new(file);
+    store.attach_journal_io_file(&mut file)?;
+    Ok((file, parent))
+}
+
+fn sync_created_parent(path: &Path, parent: Option<IoFile>) -> Result<()> {
+    if let Some(parent) = parent {
+        parent.sync_all()?;
+        return Ok(());
+    }
+    sync_parent(path)
 }
 
 fn next_owner() -> Result<u64> {
@@ -186,9 +235,7 @@ impl Shard {
     }
 
     pub fn create_segmented(directory: &Path, store: Arc<Store>, shard: u16) -> Result<Self> {
-        Self::create_with_payload(directory, store, shard, i64::MAX as u64, true, None, |_| {
-            Ok(())
-        })
+        Self::create_segmented_with_binding(directory, store, shard, None, |_| Ok(()))
     }
 
     pub fn create_segmented_with_frame_verifier(
@@ -197,7 +244,7 @@ impl Shard {
         shard: u16,
         verify: FrameVerifier,
     ) -> Result<Self> {
-        Self::create_segmented_with_binding(directory, store, shard, verify, |_| Ok(()))
+        Self::create_segmented_with_binding(directory, store, shard, Some(verify), |_| Ok(()))
     }
 
     /// Publish application binding records and the zero cursor in one transaction after syncing
@@ -206,18 +253,10 @@ impl Shard {
         directory: &Path,
         store: Arc<Store>,
         shard: u16,
-        verify: FrameVerifier,
+        verify: Option<FrameVerifier>,
         bind: impl FnOnce(&mut Transaction<'_>) -> Result<()>,
     ) -> Result<Self> {
-        Self::create_with_payload(
-            directory,
-            store,
-            shard,
-            i64::MAX as u64,
-            true,
-            Some(verify),
-            bind,
-        )
+        Self::create_with_payload(directory, store, shard, i64::MAX as u64, true, verify, bind)
     }
 
     /// Prepare two private lanes, then publish both zero cursors and the application binding.
@@ -289,7 +328,7 @@ impl Shard {
             ));
         }
         let (instance, directory) = Self::prepare_instance_path(anchor)?;
-        Self::create_segmented_with_binding(&directory, store, shard, verify, |tx| {
+        Self::create_segmented_with_binding(&directory, store, shard, Some(verify), |tx| {
             bind(tx, instance)
         })
     }
@@ -350,7 +389,10 @@ impl Shard {
     ) -> Result<[Self; N]> {
         store.transaction(|tx| {
             for shard in &prepared {
-                if tx.get(&shard.identity.checkpoint_key())?.is_some() {
+                if tx
+                    .get_committed(&shard.identity.checkpoint_key())?
+                    .is_some()
+                {
                     return Err(Error::Conflict(
                         "Pool already has this shard binding".into(),
                     ));
@@ -401,9 +443,7 @@ impl Shard {
                 "Pool already has this shard checkpoint".into(),
             ));
         }
-        fs::create_dir(directory)?;
-        let io_directory = IoFile::new(File::open(directory)?);
-        store.attach_journal_io_file(&io_directory)?;
+        let (io_directory, parent) = create_directory(directory, &store)?;
         let log_path = directory.join("publication");
         let log = open_file(&log_path, true, &io_directory)?;
         lock(&log)?;
@@ -423,7 +463,7 @@ impl Shard {
         let compact_proof = mixed.then(|| ProofIo::compact(&log_path, &log));
         log.sync_all()?;
         io_directory.sync_all()?;
-        sync_parent(directory)?;
+        sync_created_parent(directory, parent)?;
         let zero = Cursor::EMPTY;
         let segments = segmented
             .then(|| Segments::open(directory, identity, io_directory))
@@ -499,11 +539,11 @@ impl Shard {
                 .map_err(std::io::Error::from)?,
             )
         };
-        let io_directory = IoFile::new(directory_file);
-        store.attach_journal_io_file(&io_directory)?;
+        let mut io_directory = IoFile::new(directory_file);
+        store.attach_journal_io_file(&mut io_directory)?;
         let open_member = |name| {
             let path = directory.join(name);
-            if repair {
+            if repair || io_directory.restricts_members() {
                 return open_file(&path, false, &io_directory);
             }
             use rustix::fs::{Mode, OFlags, open};
@@ -840,6 +880,11 @@ impl Shard {
 
     /// Read an already-issued immutable extent into the caller's existing byte budget.
     pub fn read_payload(&self, extent: Extent, out: &mut [u8]) -> Result<()> {
+        self.read_payload_version(extent, out)
+            .map_err(segments::missing_segment)
+    }
+
+    fn read_payload_version(&self, extent: Extent, out: &mut [u8]) -> Result<()> {
         if extent.bytes != out.len() as u64 {
             return Err(Error::InvalidArgument("shard payload length differs"));
         }
@@ -848,7 +893,7 @@ impl Shard {
                 "framed extent requires descriptor verification",
             ));
         }
-        self.read_part(extent, 0, out)?;
+        self.read_part_version(extent, 0, out)?;
         if *blake3::hash(out).as_bytes() != extent.hash {
             return Err(corrupt("published payload digest differs"));
         }
@@ -857,6 +902,11 @@ impl Shard {
 
     /// Read a frame within an immutable published extent. The caller verifies its frame digest.
     pub fn read_part(&self, extent: Extent, offset: u64, out: &mut [u8]) -> Result<()> {
+        self.read_part_version(extent, offset, out)
+            .map_err(segments::missing_segment)
+    }
+
+    fn read_part_version(&self, extent: Extent, offset: u64, out: &mut [u8]) -> Result<()> {
         if extent.incarnation != self.identity.incarnation
             || offset
                 .checked_add(out.len() as u64)
@@ -876,7 +926,7 @@ impl Shard {
         {
             return Err(corrupt("referenced extent has no durable publication"));
         }
-        self.read_at(extent.offset + offset, out)?;
+        self.read_at_version(extent.offset + offset, out)?;
         Ok(())
     }
 
@@ -929,6 +979,11 @@ impl Shard {
     }
 
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<()> {
+        self.read_at_version(offset, output)
+            .map_err(segments::missing_segment)
+    }
+
+    fn read_at_version(&self, offset: u64, output: &mut [u8]) -> Result<()> {
         match &self.segments {
             Some(segments) => segments.read(offset, output),
             None => {
@@ -1039,15 +1094,8 @@ impl Shard {
             tails: [HEADER; 2],
             ..state.committed
         };
-        let marker = self.identity.checkpoint_key();
         self.store
-            .transaction(|tx| {
-                let saved = tx.get(&marker)?;
-                if self.identity.read_cursor(saved.as_deref())? != state.checkpointed {
-                    return Err(corrupt("redo cursor changed"));
-                }
-                self.identity.put_cursor(tx, cursor)
-            })
+            .transaction(|tx| self.stage_checkpoint_cursor(tx, state.checkpointed, cursor))
             .inspect_err(|e| {
                 if matches!(e, Error::OutcomeUnknown(_)) {
                     self.fenced.store(true, Ordering::Release);
@@ -1077,100 +1125,6 @@ impl Shard {
             || self.published_tail.load(Ordering::Acquire),
             |segments| segments.tail(0),
         )
-    }
-
-    /// Commit a caller's ordered prefix and its cut from already approved publications.
-    pub fn checkpoint_prefix(
-        &self,
-        first: ApprovedExtent,
-        last: ApprovedExtent,
-        materialize: impl FnOnce(&dyn Fn(&mut Transaction<'_>) -> Result<()>) -> Result<()>,
-    ) -> Result<()> {
-        let _checkpoint = self
-            .checkpointer
-            .lock()
-            .map_err(|_| corrupt("checkpointer poisoned"))?;
-        let (start, committed) = {
-            let state = self.state()?;
-            #[cfg(test)]
-            if state.derived.is_some() {
-                return Err(Error::Conflict(
-                    "derived checkpoint requires certification".into(),
-                ));
-            }
-            (state.checkpointed, state.committed)
-        };
-        let cursor = self.validate_prefix(start, committed, first, last)?;
-        let applied = Cell::new(false);
-        materialize(&|tx| {
-            self.stage_checkpoint_cursor(tx, start, cursor)?;
-            applied.set(true);
-            Ok(())
-        })
-        .inspect_err(|e| {
-            if matches!(e, Error::OutcomeUnknown(_)) {
-                self.fenced.store(true, Ordering::Release);
-            }
-        })?;
-        if !applied.get() {
-            self.fenced.store(true, Ordering::Release);
-            return Err(corrupt("typed checkpoint did not write the durable cursor"));
-        }
-        self.state()?.checkpointed = cursor;
-        Ok(())
-    }
-
-    fn validate_prefix(
-        &self,
-        start: Cursor,
-        committed: Cursor,
-        first: ApprovedExtent,
-        last: ApprovedExtent,
-    ) -> Result<Cursor> {
-        let cursor = last.cut;
-        if first.owner != self.owner
-            || last.owner != self.owner
-            || first.extent.incarnation != self.identity.incarnation
-            || last.extent.incarnation != self.identity.incarnation
-            || start.sequence.checked_add(1) != Some(first.sequence())
-            || last.sequence() > committed.sequence
-            || last
-                .sequence()
-                .checked_sub(first.sequence())
-                .is_none_or(|distance| distance >= SLOTS)
-            || self.advance(start, first.extent)? != first.cut
-            || (0..2).any(|i| !(first.cut.tails[i]..=committed.tails[i]).contains(&cursor.tails[i]))
-            || (first.sequence() == last.sequence() && first != last)
-        {
-            return Err(corrupt("checkpoint does not cover the pending prefix"));
-        }
-        Ok(cursor)
-    }
-
-    fn stage_checkpoint_cursor(
-        &self,
-        tx: &mut Transaction<'_>,
-        start: Cursor,
-        cursor: Cursor,
-    ) -> Result<()> {
-        let saved = tx.get(&self.identity.checkpoint_key())?;
-        if tx.id() != self.store.id() || self.identity.read_cursor(saved.as_deref())? != start {
-            return Err(corrupt("typed checkpoint is bound to a different root"));
-        }
-        self.identity.put_cursor(tx, cursor)
-    }
-
-    /// The checkpoint sequence recorded in this exact admitted root.
-    pub fn checkpoint_sequence(&self, snapshot: &Snapshot) -> Result<u64> {
-        if !snapshot.belongs_to(&self.store) {
-            return Err(Error::InvalidArgument(
-                "journal snapshot belongs to another store",
-            ));
-        }
-        let value = snapshot
-            .get(&self.identity.checkpoint_key())?
-            .ok_or_else(|| corrupt("shard checkpoint missing from snapshot"))?;
-        Ok(self.identity.read_cursor(Some(&value))?.sequence)
     }
 
     /// Visit the uncheckpointed publication prefix without materializing it in RAM.
@@ -1241,131 +1195,6 @@ impl Shard {
                 visit(&record)?;
             }
         }
-        Ok(())
-    }
-
-    /// Apply at most `maximum` decisions and move the cut in the same durable COW transaction.
-    /// Payload already resides in the shard; the callback materializes references and metadata.
-    pub fn checkpoint(
-        &self,
-        maximum: usize,
-        apply: impl FnMut(&mut Transaction<'_>, &Record) -> Result<()>,
-    ) -> Result<usize> {
-        self.checkpoint_through(maximum, u64::MAX, apply)
-    }
-
-    fn checkpoint_through(
-        &self,
-        maximum: usize,
-        through: u64,
-        mut apply: impl FnMut(&mut Transaction<'_>, &Record) -> Result<()>,
-    ) -> Result<usize> {
-        self.validate_checkpoint_maximum(maximum)?;
-        let _memory = self.store.reserve_memory(BUFFER_CHARGE)?;
-        let _checkpoint = self
-            .checkpointer
-            .try_lock()
-            .map_err(|_| Error::ResourceExhausted("shard checkpoint is busy".into()))?;
-        let (start, end) = self.checkpoint_range(maximum, through)?;
-        if start.sequence >= end {
-            return Ok(0);
-        }
-        self.commit_checkpoint(start, Duration::from_secs(2), |tx| {
-            self.walk_checkpoint(start, end, |record| apply(tx, record))
-        })?;
-        Ok((end - start.sequence) as usize)
-    }
-
-    /// The caller pins the checkpoint gate until the range is read.
-    fn checkpoint_range(&self, maximum: usize, through: u64) -> Result<(Cursor, u64)> {
-        let state = self.state()?;
-        #[cfg(test)]
-        if state.derived.is_some() {
-            return Err(Error::Conflict(
-                "derived checkpoint requires certification".into(),
-            ));
-        }
-        let start = state.checkpointed;
-        let end = state
-            .committed
-            .sequence
-            .min(through)
-            .min(start.sequence.saturating_add(maximum as u64));
-        Ok((start, end))
-    }
-
-    fn walk_checkpoint(
-        &self,
-        start: Cursor,
-        end: u64,
-        mut visit: impl FnMut(&Record) -> Result<()>,
-    ) -> Result<Cursor> {
-        let mut cursor = start;
-        for sequence in start.sequence + 1..=end {
-            let mut record = self
-                .record(sequence, start.sequence)?
-                .ok_or_else(|| corrupt("checkpoint publication missing"))?;
-            cursor = self.advance(cursor, record.extent())?;
-            record.cut = cursor;
-            visit(&record)?;
-        }
-        Ok(cursor)
-    }
-
-    fn validate_checkpoint_maximum(&self, maximum: usize) -> Result<()> {
-        if maximum == 0
-            || maximum as u64 > SLOTS
-            || maximum >= self.store.limits().max_write_operations
-        {
-            return Err(Error::InvalidArgument(
-                "checkpoint batch outside Store limits",
-            ));
-        }
-        Ok(())
-    }
-
-    fn commit_checkpoint(
-        &self,
-        start: Cursor,
-        writer_wait: Duration,
-        materialize: impl FnOnce(&mut Transaction<'_>) -> Result<Cursor>,
-    ) -> Result<()> {
-        let tx = self.begin_checkpoint_write(writer_wait)?;
-        self.commit_checkpoint_in(start, tx, materialize)
-    }
-
-    fn begin_checkpoint_write(&self, writer_wait: Duration) -> Result<Transaction<'_>> {
-        if writer_wait.is_zero() {
-            self.store.begin_write()
-        } else {
-            self.store.begin_write_wait(writer_wait)
-        }
-    }
-
-    fn commit_checkpoint_in(
-        &self,
-        start: Cursor,
-        mut tx: Transaction<'_>,
-        materialize: impl FnOnce(&mut Transaction<'_>) -> Result<Cursor>,
-    ) -> Result<()> {
-        let marker = self.identity.checkpoint_key();
-        let saved = tx
-            .get(&marker)?
-            .ok_or_else(|| corrupt("shard checkpoint binding disappeared"))?;
-        if self.identity.read_cursor(Some(&saved))? != start {
-            return Err(corrupt("durable checkpoint and shard cut disagree"));
-        }
-        let cursor = materialize(&mut tx)?;
-        self.identity.put_cursor(&mut tx, cursor)?;
-        if let Err(e) = tx.commit() {
-            // Store fences any failed publication or rollback. A resource
-            // refusal before publication with successful rollback leaves the cut live.
-            if !matches!(e, Error::ResourceExhausted(_)) || self.store.is_fenced() {
-                self.fenced.store(true, Ordering::Release);
-            }
-            return Err(e);
-        }
-        self.state()?.checkpointed = cursor;
         Ok(())
     }
 

@@ -12,4 +12,3 @@ class Fixture(unittest.TestCase):
    with tarfile.open(root/'one/docker-archive.tar')as archive:
     manifest=json.load(archive.extractfile('manifest.json'))[0];config=json.load(archive.extractfile(manifest['Config']));self.assertEqual(config['rootfs']['diff_ids'],[first['diff_id']]);self.assertEqual(archive.extractfile(manifest['Layers'][0]).read(),raw)
    with self.assertRaises(FileExistsError):fixture.create(root/'one')
-if __name__=='__main__':unittest.main()

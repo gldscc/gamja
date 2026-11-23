@@ -10,6 +10,7 @@ pub(super) fn dispatch(
     command: u8,
     import: RelocationImport,
     mut d: Decoder<'_>,
+    input_reserved: bool,
 ) -> Result<Vec<u8>> {
     let mut response = Encoder::response();
     match command {
@@ -58,7 +59,11 @@ pub(super) fn dispatch(
                 changes.push(RelocationChange { index, data });
             }
             d.finish()?;
-            target.import_batch(import, revision, sequence, &changes)?;
+            if input_reserved {
+                target.import_reserved_batch(import, revision, sequence, &changes)?;
+            } else {
+                target.import_batch(import, revision, sequence, &changes)?;
+            }
         }
         block::CHECK_IMPORT | block::PUBLISH_IMPORT => {
             let revision = d.u64()?;

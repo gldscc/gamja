@@ -4,7 +4,7 @@ use contracts::block::{
     BlockImport, MAX_RELOCATION_SECTORS, RelocationChange, RelocationImport, RelocationRow,
     RelocationTicket,
 };
-use volume::Export;
+use volume::{Export, tree::Mutation};
 
 const RECORD_BYTES: usize = 48;
 
@@ -67,10 +67,10 @@ impl NativeBlockShard {
 
     fn import_limit(&self) -> usize {
         let limits = self.store.limits();
-        let batch = limits.max_write_operations.saturating_sub(1).min(
-            limits
-                .max_write_bytes
-                .saturating_sub(SECTOR_KEY_BYTES + RECORD_BYTES)
+        // The writer checks State, INCOMING, and LIVE_COPY before replacing LIVE_COPY.
+        let progress_bytes = SCOPE_BYTES + 3 * SECTOR_KEY_BYTES + RECORD_BYTES;
+        let batch = limits.max_write_operations.saturating_sub(4).min(
+            limits.max_write_bytes.saturating_sub(progress_bytes)
                 / (SECTOR_KEY_BYTES + SECTOR_BYTES),
         );
         batch
@@ -94,6 +94,94 @@ impl NativeBlockShard {
             return Err(conflict("Block destination does not match this import"));
         }
         Progress::load(get(&scope.sector(LIVE_COPY))?)
+    }
+
+    fn commit_import_batch(
+        &self,
+        import: RelocationImport,
+        revision: u64,
+        sequence: u64,
+        changes: &[RelocationChange<'_>],
+        input_reserved: bool,
+    ) -> Result<()> {
+        let scope = self.import_scope(import)?;
+        if revision == 0
+            || sequence == 0
+            || changes.is_empty()
+            || changes.len() > self.import_limit()
+            || changes
+                .windows(2)
+                .any(|pair| pair[0].index >= pair[1].index)
+            || changes
+                .last()
+                .is_some_and(|change| change.index >= import.bytes / SECTOR_BYTES as u64)
+        {
+            return Err(Error::InvalidArgument("invalid Block import batch"));
+        }
+        let mut digest = blake3::Hasher::new();
+        let mut body_bytes = 0;
+        for change in changes {
+            digest.update(&change.index.to_be_bytes());
+            digest.update(&[u8::from(change.data.is_some())]);
+            if let Some(data) = change.data {
+                digest.update(data);
+                if !input_reserved {
+                    body_bytes += data.len();
+                }
+            }
+        }
+        let digest = *digest.finalize().as_bytes();
+        // Charge borrowed bodies and descriptors without copying the sectors into the overlay.
+        let _memory = self.store.reserve_memory(
+            body_bytes
+                + (changes.len() + 1) * (SECTOR_KEY_BYTES + size_of::<Mutation<'_>>())
+                + RECORD_BYTES,
+        )?;
+        let progress_key = scope.sector(LIVE_COPY);
+        let progress = Progress {
+            revision,
+            sequence,
+            digest,
+        }
+        .encode();
+        let keys: Vec<_> = changes
+            .iter()
+            .map(|change| scope.sector(change.index))
+            .collect();
+        let mut edits = Vec::with_capacity(changes.len() + 1);
+        edits.extend(keys.iter().zip(changes).map(|(key, change)| Mutation {
+            key,
+            value: change.data.map(<[u8; SECTOR_BYTES]>::as_slice),
+        }));
+        edits.push(Mutation {
+            key: &progress_key,
+            value: Some(&progress),
+        });
+
+        self.store
+            .begin_write_wait(WRITE_WAIT)?
+            .commit_sorted_if(&edits, |get| {
+                let prior = self.import_progress(&scope, import, get)?;
+                if prior.revision == revision
+                    && prior.sequence == sequence
+                    && prior.digest == digest
+                {
+                    return Ok(false);
+                }
+                prior.expect(revision, sequence - 1)?;
+                Ok(true)
+            })?;
+        let view = self.store.snapshot()?;
+        self.import_progress(&scope, import, |key| view.get(key))?
+            .expect(revision, sequence)?;
+        for change in changes {
+            if view.get(&scope.sector(change.index))?.as_deref()
+                != change.data.map(<[u8; SECTOR_BYTES]>::as_slice)
+            {
+                return Err(Error::Corruption("Block import readback differs".into()));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -220,63 +308,17 @@ impl BlockImport for NativeBlockShard {
         sequence: u64,
         changes: &[RelocationChange<'_>],
     ) -> Result<()> {
-        let scope = self.import_scope(import)?;
-        if revision == 0
-            || sequence == 0
-            || changes.is_empty()
-            || changes.len() > self.import_limit()
-            || changes
-                .windows(2)
-                .any(|pair| pair[0].index >= pair[1].index)
-            || changes
-                .last()
-                .is_some_and(|change| change.index >= import.bytes / SECTOR_BYTES as u64)
-        {
-            return Err(Error::InvalidArgument("invalid Block import batch"));
-        }
-        let mut digest = blake3::Hasher::new();
-        for change in changes {
-            digest.update(&change.index.to_be_bytes());
-            digest.update(&[u8::from(change.data.is_some())]);
-            if let Some(data) = change.data {
-                digest.update(data);
-            }
-        }
-        let digest = *digest.finalize().as_bytes();
-        self.store.transaction_wait(WRITE_WAIT, |tx| {
-            let prior = self.import_progress(&scope, import, |key| tx.get(key))?;
-            if prior.revision == revision && prior.sequence == sequence && prior.digest == digest {
-                return Ok(());
-            }
-            prior.expect(revision, sequence - 1)?;
-            for change in changes {
-                let key = scope.sector(change.index);
-                match change.data {
-                    Some(data) => tx.put_if_changed(&key, data)?,
-                    None => tx.delete(&key)?,
-                }
-            }
-            tx.put(
-                &scope.sector(LIVE_COPY),
-                &Progress {
-                    revision,
-                    sequence,
-                    digest,
-                }
-                .encode(),
-            )
-        })?;
-        let view = self.store.snapshot()?;
-        self.import_progress(&scope, import, |key| view.get(key))?
-            .expect(revision, sequence)?;
-        for change in changes {
-            if view.get(&scope.sector(change.index))?.as_deref()
-                != change.data.map(<[u8; SECTOR_BYTES]>::as_slice)
-            {
-                return Err(Error::Corruption("Block import readback differs".into()));
-            }
-        }
-        Ok(())
+        self.commit_import_batch(import, revision, sequence, changes, false)
+    }
+
+    fn import_reserved_batch(
+        &self,
+        import: RelocationImport,
+        revision: u64,
+        sequence: u64,
+        changes: &[RelocationChange<'_>],
+    ) -> Result<()> {
+        self.commit_import_batch(import, revision, sequence, changes, true)
     }
 
     fn check_import(&self, import: RelocationImport, revision: u64, sequence: u64) -> Result<()> {

@@ -194,7 +194,7 @@ class Endpoint:
             sent += len(block)
         return sent
     def request(self, operation, worker, method, target, expected, fixture=None, extras=None,
-                expected_bytes=None, expected_sha=None):
+                expected_bytes=None, expected_sha=None, expected_content_range=None):
         target = self.target(target)
         fields = self.headers(method, target, fixture.sha256 if fixture else EMPTY_SHA, extras)
         # Payload generation and upload SHA256 are already complete before this timer.
@@ -208,6 +208,10 @@ class Endpoint:
                 response = connection.getresponse()
                 status = response.status
                 require(status == expected, 'unexpected HTTP status=' + str(status))
+                result = {key.lower(): value for key, value in response.getheaders()}
+                if expected_content_range is not None:
+                    require(result.get('content-range') == expected_content_range,
+                            'response Content-Range differs')
                 digest, received = hashlib.sha256(), 0
                 while True:
                     block = response.read(self.buffer_bytes)
@@ -221,7 +225,6 @@ class Endpoint:
                     require(received == expected_bytes, 'response byte length differs')
                 if expected_sha is not None:
                     require(digest.hexdigest() == expected_sha, 'response SHA256 differs')
-                result = {key.lower(): value for key, value in response.getheaders()}
                 return result, {'status': status, 'sent_bytes': fixture.size if fixture else 0,
                                 'received_bytes': received, 'sha256_verified': expected_sha is not None}
             except Exception as error:
@@ -292,10 +295,12 @@ def probe(args, recorder, fixtures, s3, registry):
     fixture = fixtures[0]
     def get_range(endpoint, target, count, operation='get-range'):
         offset = min(12345, fixture.size - count)
+        end = offset + count - 1
         checksum = range_digest(fixture, offset, count)
         endpoint.request(operation, 0, 'GET', target, 206,
-            extras={'range': 'bytes=' + str(offset) + '-' + str(offset + count - 1)},
-            expected_bytes=count, expected_sha=checksum)
+            extras={'range': f'bytes={offset}-{end}'},
+            expected_bytes=count, expected_sha=checksum,
+            expected_content_range=f'bytes {offset}-{end}/{fixture.size}')
     for endpoint, target in [(s3, paths[0]), (registry, blobs[0])]:
         recorder.phase(endpoint.name + '-ranges', [lambda: [get_range(endpoint, target, count) for count in (4096, 1)]])
         def slow_probe():

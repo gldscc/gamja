@@ -54,6 +54,97 @@ impl Store {
             }
         }
     }
+    /// A bounded typed mark on an idle Store. A concurrent terminal drain is never reopened.
+    /// A generation is swept at most once until an ordinary commit changes it again.
+    pub fn try_collect_segments(
+        &self,
+        mark_time: Duration,
+        visit: impl FnOnce(
+            &super::Snapshot,
+            &mut dyn FnMut(crate::Address, usize) -> Result<()>,
+            &dyn Fn() -> Result<()>,
+        ) -> Result<()>,
+    ) -> Result<Option<crate::device::CollectionStats>> {
+        let mut admission = self.inner.admission.lock().map_err(|_| lock_error())?;
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        if admission.is_closed() || !admission.is_idle() {
+            return Ok(None);
+        }
+        let last = admission.last_capacity_sweep;
+        admission.collecting = true;
+        admission.writers = 1;
+        drop(admission);
+
+        let _permit = Permit::new(self.inner.clone(), Kind::Collection);
+        let _working = reserve_working(&self.inner)?;
+        let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
+        let generation = group.generation();
+        if last == Some(generation) {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        group.require_certified()?;
+        let deadline = Instant::now()
+            .checked_add(mark_time)
+            .ok_or(Error::InvalidArgument("mark deadline overflow"))?;
+        let expired = std::cell::Cell::new(false);
+        let check = || {
+            if Instant::now() >= deadline {
+                expired.set(true);
+                Err(Error::ResourceExhausted(
+                    "capacity collection mark timed out".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+
+        self.inner.retire_published_reader()?;
+        self.inner.cache.clear();
+        let attempt = catch_unwind(AssertUnwindSafe(|| {
+            group.collect_segments_checked(
+                |reader, mark| {
+                    let source = super::Snapshot::from_reader(self.inner.clone(), reader.clone())?;
+                    visit(&source, mark, &check)
+                },
+                &check,
+            )
+        }));
+        let (result, remember) = match attempt {
+            Ok(Ok(stats)) => {
+                self.inner.finish_online_commit(&group, Ok(()))?;
+                (Ok(Some(stats)), Some(stats.generation))
+            }
+            Ok(Err(error @ Error::ResourceExhausted(_)))
+                if !group.is_fenced() && group.generation() == generation =>
+            {
+                // Scratch writes never selected a new free bank. The original view is valid.
+                self.inner.finish_online_commit(&group, Ok(()))?;
+                (Err(error), expired.get().then_some(generation))
+            }
+            Ok(Err(error)) => {
+                self.inner.fenced.store(true, Ordering::Release);
+                (Err(error), None)
+            }
+            Err(payload) => {
+                self.inner.fenced.store(true, Ordering::Release);
+                drop(group);
+                resume_unwind(payload)
+            }
+        };
+        if let Some(generation) = remember {
+            drop(group);
+            self.inner
+                .admission
+                .lock()
+                .map_err(|_| lock_error())?
+                .last_capacity_sweep = Some(generation);
+        }
+        result
+    }
+
     /// Trusted geometry maintenance only, after a successful drain. Never reclaims/reuses pages.
     /// The owner ID and application root must remain unchanged; admission stays closed afterward.
     pub fn drained_maintenance<T>(
@@ -225,5 +316,104 @@ impl Store {
                 Err(error)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Limits,
+        device::{FaultAction, FaultInjection, Group},
+    };
+
+    #[test]
+    fn capacity_sweep_is_local_and_deduplicated_at_the_published_generation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::new(
+            Group::create_image(directory.path().join("source.img"), 32 << 20)?,
+            Limits::default(),
+        )?;
+        let other = Store::new(
+            Group::create_image(directory.path().join("other.img"), 32 << 20)?,
+            Limits::default(),
+        )?;
+        store.transaction(|tx| tx.put(b"key", b"acknowledged"))?;
+        let view = store.snapshot()?;
+        assert!(
+            store
+                .try_collect_segments(Duration::from_secs(2), |_, _, _| unreachable!())?
+                .is_none()
+        );
+        drop(view);
+
+        let sweep = store
+            .try_collect_segments(Duration::from_secs(2), |_, _, _| {
+                assert!(matches!(store.snapshot(), Err(Error::ResourceExhausted(_))));
+                other.transaction(|tx| tx.put(b"other", b"uninterrupted"))
+            })?
+            .unwrap();
+        assert_eq!(store.generation()?, sweep.generation);
+        assert_eq!(store.get(b"key")?.unwrap().as_ref(), b"acknowledged");
+        assert_eq!(other.get(b"other")?.unwrap().as_ref(), b"uninterrupted");
+        assert!(
+            store
+                .try_collect_segments(Duration::from_secs(2), |_, _, _| unreachable!())?
+                .is_none()
+        );
+
+        store.transaction(|tx| tx.put(b"new", b"value"))?;
+        assert!(
+            store
+                .try_collect_segments(Duration::from_secs(2), |_, _, _| {
+                    assert!(matches!(
+                        store.drain(Duration::ZERO),
+                        Err(Error::ResourceExhausted(_))
+                    ));
+                    Ok(())
+                })?
+                .is_some()
+        );
+        assert!(store.is_draining());
+        assert!(matches!(store.snapshot(), Err(Error::ResourceExhausted(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn capacity_sweep_timeout_republishes_but_scratch_io_failure_fences() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("source.img");
+        let store = Store::new(Group::create_image(&path, 32 << 20)?, Limits::default())?;
+        store.transaction(|tx| tx.put(b"key", b"acknowledged"))?;
+        let generation = store.generation()?;
+        assert!(matches!(
+            store.try_collect_segments(Duration::ZERO, |_, _, _| unreachable!()),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert_eq!(store.generation()?, generation);
+        assert_eq!(store.get(b"key")?.unwrap().as_ref(), b"acknowledged");
+        assert!(
+            store
+                .try_collect_segments(Duration::from_secs(2), |_, _, _| unreachable!())?
+                .is_none()
+        );
+
+        store.transaction(|tx| tx.put(b"new", b"value"))?;
+        let mut writer = store.begin_write()?;
+        writer.inject_fault(Some(FaultInjection {
+            event: 1,
+            action: FaultAction::FailBefore,
+        }))?;
+        writer.abort()?;
+        assert!(matches!(
+            store.try_collect_segments(Duration::from_secs(2), |_, _, _| unreachable!()),
+            Err(Error::Io(_))
+        ));
+        assert!(store.is_fenced());
+        drop(store);
+        let reopened = Store::new(Group::open(&[path])?, Limits::default())?;
+        assert_eq!(reopened.get(b"key")?.unwrap().as_ref(), b"acknowledged");
+        assert_eq!(reopened.get(b"new")?.unwrap().as_ref(), b"value");
+        Ok(())
     }
 }

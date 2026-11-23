@@ -4,12 +4,14 @@
 #include <linux/in6.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/string.h>
 #include <linux/xarray.h>
 #include <net/tcp.h>
 #include <net/tls.h>
 
 #include "rpc.h"
+#include "trace.h"
 
 #define GM_ACCESS_BYTES 63
 #define GM_RANGE_BYTES 75
@@ -73,6 +75,7 @@ int gm_connection_import(struct gm_connection *connection, int fd,
 	error = xa_insert(&gm_imported_sockets, (unsigned long)sk, xa_mk_value(1), GFP_KERNEL);
 	if (error)
 		goto fail;
+	connection->unusable = false;
 	connection->socket = socket;
 	return 0;
 fail:
@@ -89,8 +92,17 @@ void gm_connection_release(struct gm_connection *connection)
 	}
 }
 
+bool gm_connection_usable(const struct gm_connection *connection)
+{
+	struct socket *socket = connection->socket;
+	struct sock *sk = socket ? socket->sk : NULL;
+
+	return sk && !READ_ONCE(connection->unusable) &&
+	       READ_ONCE(sk->sk_state) == TCP_ESTABLISHED;
+}
+
 static int gm_send(struct socket *socket, const void *input, size_t length,
-		   unsigned long deadline, bool more)
+		   unsigned long deadline, bool more, bool *attempted)
 {
 	while (length) {
 		struct msghdr msg = { .msg_flags = MSG_NOSIGNAL | (more ? MSG_MORE : 0) };
@@ -100,6 +112,8 @@ static int gm_send(struct socket *socket, const void *input, size_t length,
 		if (time_after_eq(jiffies, deadline))
 			return -ETIMEDOUT;
 		WRITE_ONCE(socket->sk->sk_sndtimeo, max_t(long, 1, (long)(deadline - jiffies)));
+		if (attempted)
+			*attempted = true;
 		sent = kernel_sendmsg(socket, &msg, &bytes, 1, length);
 		if (sent <= 0)
 			return sent ? sent : -ECONNRESET;
@@ -112,17 +126,29 @@ static int gm_send(struct socket *socket, const void *input, size_t length,
 int gm_rpc_call(struct gm_rpc *rpc, struct gm_connection *connection,
 		const struct gm_block_map *map, const struct gm_block_route *route,
 		const char *token, enum gm_block_op op, u64 offset, void *payload,
-		u32 length, unsigned long deadline)
+		u32 length, unsigned long deadline, bool *write_uncertain)
 {
 	struct socket *socket = connection->socket;
 	u8 request[GM_RANGE_BYTES] = "GAMJAR01\1\0";
 	bool write = op == GM_BLOCK_WRITE || op == GM_BLOCK_WRITE_FUA;
+	bool body_attempted = false;
 	u32 framing = op == GM_BLOCK_LIMIT ? 11 :
 		      op == GM_BLOCK_FLUSH ? GM_ACCESS_BYTES : GM_RANGE_BYTES;
+	bool traced = rpc->trace_cookie && trace_gamja_block_owner_rpc_enabled();
+	u64 started = traced ? ktime_get_ns() : 0;
+	u64 owner_request = 0;
+	u8 error_tag = 0;
 	int header, error;
 
-	if (connection->unusable)
-		return -ENOTCONN;
+	if (time_after_eq(jiffies, deadline)) {
+		error = -ETIMEDOUT;
+		goto traced_result;
+	}
+	if (!gm_connection_usable(connection)) {
+		WRITE_ONCE(connection->unusable, true);
+		error = -ENOTCONN;
+		goto traced_result;
+	}
 	request[10] = op;
 	memcpy(request + 11, map->volume, 16);
 	put_unaligned_le32(route->shard, request + 27);
@@ -135,13 +161,15 @@ int gm_rpc_call(struct gm_rpc *rpc, struct gm_connection *connection,
 		"POST /v1/block%s HTTP/1.1\r\nHost: gamja\r\nAuthorization: Bearer %s\r\n"
 		"Content-Type: application/x-gamja-rpc\r\nContent-Length: %u\r\n\r\n",
 		op == GM_BLOCK_READ ? "/read" : "", token, framing + (write ? length : 0));
-	if (header >= sizeof(rpc->request_header))
-		return -EMSGSIZE;
-	error = gm_send(socket, rpc->request_header, header, deadline, true);
+	if (header >= sizeof(rpc->request_header)) {
+		error = -EMSGSIZE;
+		goto traced_result;
+	}
+	error = gm_send(socket, rpc->request_header, header, deadline, true, NULL);
 	if (!error)
-		error = gm_send(socket, request, framing, deadline, write);
+		error = gm_send(socket, request, framing, deadline, write, NULL);
 	if (!error && write)
-		error = gm_send(socket, payload, length, deadline, false);
+		error = gm_send(socket, payload, length, deadline, false, &body_attempted);
 	if (!error) {
 		struct gm_reply *reply = &rpc->reply;
 
@@ -152,14 +180,30 @@ int gm_rpc_call(struct gm_rpc *rpc, struct gm_connection *connection,
 		reply->end = 0;
 		reply->chunked = false;
 		reply->final = false;
+		reply->trace_owner = traced;
+		if (traced)
+			reply->owner_request = 0;
 		error = gm_reply_receive(reply, op, payload, length);
+		error_tag = reply->error_tag;
+		if (traced)
+			owner_request = reply->owner_request;
 	}
-	if (error && error != -EACCES && error != -EREMOTEIO) {
-		/* A request may have committed before the connection failed. */
-		connection->unusable = true;
+	if (write_uncertain && write && (error_tag == GM_RPC_OUTCOME_UNKNOWN ||
+					 (body_attempted && error && !error_tag)))
+		*write_uncertain = true;
+	if (error && !error_tag) {
+		WRITE_ONCE(connection->unusable, true);
 		kernel_sock_shutdown(socket, SHUT_RDWR);
 	} else {
 		connection->activity = jiffies;
+	}
+traced_result:
+	if (traced) {
+		u32 span = rpc->trace_span++;
+
+		trace_gamja_block_owner_rpc(rpc->trace_cookie, span, route, op,
+					   offset, length, owner_request, started,
+					   ktime_get_ns() - started, error);
 	}
 	return error;
 }

@@ -11,12 +11,13 @@ mod scope;
 mod selection;
 
 pub use cold::{ColdConfig, ColdStats};
-pub use migration::CowRelocation;
+pub use migration::{CowRelocation, RelocationAdmin};
 pub use selection::JournalChoice;
 
 use contracts::{
     block::{
-        Access, Attachment, BlockOwner, MAX_BLOCK_IO_BYTES, SECTOR_BYTES, VolumeId, checked_end,
+        Access, Attachment, BlockOwner, BufferedSectorWrite, MAX_BLOCK_IO_BYTES,
+        ReadySectorPairing, SECTOR_BYTES, VolumeId, checked_end,
     },
     routing::{OwnerEpoch, ShardId},
 };
@@ -30,6 +31,11 @@ use std::{
 use volume::{Store, Transaction, Value};
 
 const WRITE_WAIT: Duration = Duration::from_secs(2);
+
+enum WriterTransition {
+    Attach,
+    Revoke,
+}
 
 pub(crate) fn has_owner_records(store: &Store) -> Result<bool> {
     let page = store.scan(Some(format::PREFIX), 1)?;
@@ -55,6 +61,7 @@ pub struct NativeBlockShard {
     pairs: Option<pair::Lane>,
     journal: Option<journal::Journal>,
     cold: Option<cold::Runtime>,
+    standalone_attachment_recovery: bool,
 }
 
 impl NativeBlockShard {
@@ -66,6 +73,7 @@ impl NativeBlockShard {
             pairs: None,
             journal: None,
             cold: None,
+            standalone_attachment_recovery: false,
         }
     }
 
@@ -86,6 +94,13 @@ impl NativeBlockShard {
         }
         self.cold = Some(cold::Runtime::new(&self, config)?);
         Ok(self)
+    }
+
+    /// The standalone COW server has no concurrent Files or object frontends on this
+    /// Store. Its existing background worker may reclaim space after a refused grant.
+    pub fn with_standalone_attachment_recovery(mut self) -> Self {
+        self.standalone_attachment_recovery = !self.uses_journal();
+        self
     }
 
     pub fn cold_stats(&self) -> Option<ColdStats> {
@@ -162,6 +177,10 @@ impl NativeBlockShard {
         self
     }
 
+    pub fn try_sector_publication_sequences(&self) -> Option<(u64, u64)> {
+        self.journal.as_ref()?.index.try_publication_sequences()
+    }
+
     pub fn ordered_checkpoint_preparations(&self) -> u64 {
         self.journal
             .as_ref()
@@ -233,20 +252,25 @@ impl NativeBlockShard {
         attachment: Attachment,
     ) -> Result<()> {
         attachment.validate()?;
-        self.change_state(volume, owner_epoch, |state, scope, tx| {
-            if state.status == Status::Attached && state.attachment == attachment {
-                return Ok(false);
-            }
-            if state.status == Status::Attached
-                || attachment.generation <= state.attachment.generation
-            {
-                return Err(Error::Conflict("block attachment is live or stale".into()));
-            }
-            state.status = Status::Attached;
-            state.attachment = attachment;
-            migration::revoke_live_activation(tx, scope)?;
-            Ok(true)
-        })
+        self.change_state(
+            volume,
+            owner_epoch,
+            WriterTransition::Attach,
+            |state, scope, tx| {
+                if state.status == Status::Attached && state.attachment == attachment {
+                    return Ok(false);
+                }
+                if state.status == Status::Attached
+                    || attachment.generation <= state.attachment.generation
+                {
+                    return Err(Error::Conflict("block attachment is live or stale".into()));
+                }
+                state.status = Status::Attached;
+                state.attachment = attachment;
+                migration::revoke_live_activation(tx, scope)?;
+                Ok(true)
+            },
+        )
     }
 
     /// The fence and all writes share the same durable writer boundary.
@@ -257,17 +281,22 @@ impl NativeBlockShard {
         attachment: Attachment,
     ) -> Result<()> {
         attachment.validate()?;
-        self.change_state(volume, owner_epoch, |state, scope, tx| {
-            if state.attachment != attachment {
-                return Err(Error::Unauthorized);
-            }
-            migration::revoke_live_activation(tx, scope)?;
-            if state.status == Status::Detached {
-                return Ok(false);
-            }
-            state.status = Status::Detached;
-            Ok(true)
-        })
+        self.change_state(
+            volume,
+            owner_epoch,
+            WriterTransition::Revoke,
+            |state, scope, tx| {
+                if state.attachment != attachment {
+                    return Err(Error::Unauthorized);
+                }
+                migration::revoke_live_activation(tx, scope)?;
+                if state.status == Status::Detached {
+                    return Ok(false);
+                }
+                state.status = Status::Detached;
+                Ok(true)
+            },
+        )
     }
 
     /// Permanently revoke this local owner after detaching its writer.
@@ -302,18 +331,25 @@ impl NativeBlockShard {
         &self,
         volume: VolumeId,
         owner_epoch: OwnerEpoch,
+        transition: WriterTransition,
         update: impl FnOnce(&mut State, &Scope, &mut Transaction<'_>) -> Result<bool>,
     ) -> Result<()> {
         let scope = Scope::new(self.shard, volume)?;
         let _gate = self.admin_gate()?;
-        self.store.transaction_wait(WRITE_WAIT, |tx| {
+        let change = |tx: &mut Transaction<'_>| {
             let mut state = self.load_state(tx.get(scope.key())?)?;
             state.check_owner(owner_epoch)?;
             if update(&mut state, &scope, tx)? {
                 tx.put(scope.key(), &state.encode())?;
             }
             Ok(())
-        })
+        };
+        match transition {
+            WriterTransition::Attach => self.store.transaction_wait(WRITE_WAIT, change),
+            WriterTransition::Revoke => self
+                .store
+                .transaction_writer_revocation_wait(WRITE_WAIT, change),
+        }
     }
 
     fn access_scope(&self, access: Access) -> Result<Scope> {
@@ -394,6 +430,34 @@ impl BlockOwner for NativeBlockShard {
 
     fn coalesces_sector_writes(&self) -> bool {
         self.pairs.is_some()
+    }
+
+    fn ready_sector_pairing(&self) -> ReadySectorPairing {
+        if self.journal.is_none()
+            && self
+                .pairs
+                .as_ref()
+                .is_some_and(pair::Lane::same_volume_only)
+        {
+            ReadySectorPairing::AtWriter
+        } else {
+            ReadySectorPairing::Disabled
+        }
+    }
+
+    fn write_and_claim_ready_peer(
+        &self,
+        first: BufferedSectorWrite,
+        take: &mut dyn FnMut() -> Option<BufferedSectorWrite>,
+    ) -> (Result<()>, Option<Result<()>>) {
+        let scope = if self.ready_sector_pairing() == ReadySectorPairing::AtWriter {
+            self.access_scope(first.access)
+        } else {
+            Err(Error::InvalidArgument(
+                "Block owner does not pair sectors at writer acquisition",
+            ))
+        };
+        pair::write_cow_offered(self, scope, first, take)
     }
 
     fn write_buffered(&self, access: Access, offset: u64, input: bytes::Bytes) -> Result<()> {

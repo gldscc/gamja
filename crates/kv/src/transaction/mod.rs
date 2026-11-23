@@ -21,6 +21,14 @@ pub(crate) struct ReadContext {
     pub namespace: Vec<u8>,
 }
 
+/// The base of a typed native read and the memory charged for its retained result.
+pub struct NativeReadStamp<'db> {
+    database: &'db Database,
+    generation: u64,
+    root: Option<volume::Address>,
+    _memory: volume::budget::MemoryLease,
+}
+
 pub struct WriteTransaction<'db> {
     pub(crate) inner: WriteBackend<'db>,
 }
@@ -76,6 +84,29 @@ impl Database {
             })),
         })
     }
+    /// Retain the base identity and budget for a prepared value without retaining its read view.
+    pub fn native_read_stamp(
+        &self,
+        read: &ReadTransaction,
+        retained_bytes: usize,
+    ) -> Option<NativeReadStamp<'_>> {
+        let Backend::Raw { store, namespace } = &self.inner else {
+            return None;
+        };
+        let ReadBackend::Raw(view) = &read.inner else {
+            return None;
+        };
+        if !view.snapshot.belongs_to(store) || &view.namespace != namespace {
+            return None;
+        }
+        Some(NativeReadStamp {
+            database: self,
+            generation: view.snapshot.generation(),
+            root: view.snapshot.root(),
+            _memory: view.snapshot.reserve_memory(retained_bytes).ok()?,
+        })
+    }
+
     pub fn begin_read(&self) -> Result<ReadTransaction> {
         let inner = match &self.inner {
             Backend::File(database) => {
@@ -187,6 +218,26 @@ impl<'db> WriteTransaction<'db> {
             }
         }
     }
+    /// Reuse a prepared read only while this namespace still sees that immutable base.
+    pub fn can_reuse_native_read(&self, stamp: &NativeReadStamp<'_>) -> bool {
+        let (WriteBackend::Raw(writer), Backend::Raw { store, namespace }) =
+            (&self.inner, &stamp.database.inner)
+        else {
+            return false;
+        };
+        let (Ok(transaction), Ok(tables)) =
+            (writer.transaction.try_borrow(), writer.tables.try_borrow())
+        else {
+            return false;
+        };
+        &writer.namespace == namespace
+            && transaction.belongs_to(store)
+            && transaction.generation() == stamp.generation
+            && transaction.root() == stamp.root
+            && !tables.iter().any(|table| table.dirty)
+            && !transaction.has_pending_prefix(namespace)
+    }
+
     pub fn set_durability(&mut self, durability: Durability) -> Result<()> {
         match &mut self.inner {
             WriteBackend::File(transaction) => {

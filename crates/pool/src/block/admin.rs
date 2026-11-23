@@ -6,7 +6,7 @@ impl NativeBlockShard {
     pub fn validate_cow_relocation(&self) -> Result<()> {
         if self.uses_journal() {
             return Err(Error::InvalidArgument(
-                "online Block relocation requires a COW owner",
+                "online Block relocation requires a COW destination",
             ));
         }
         Ok(())
@@ -63,6 +63,24 @@ impl BlockAdmin for NativeBlockShard {
     fn grant(&self, volume: VolumeId, epoch: OwnerEpoch, attachment: Attachment) -> Result<()> {
         self.attach(volume, epoch, attachment)
     }
+    fn supports_attachment_capacity_recovery(&self) -> bool {
+        self.standalone_attachment_recovery
+    }
+    fn recover_attachment_capacity(&self) -> Result<()> {
+        if self.standalone_attachment_recovery {
+            let started = std::time::Instant::now();
+            if let Some(stats) = crate::gc::try_sweep_indexed(&self.store, WRITE_WAIT)? {
+                eprintln!(
+                    "block_attachment_capacity_sweep shard={} generation={} reusable_segments={} elapsed_us={}",
+                    self.shard.0,
+                    stats.generation,
+                    stats.free_segments,
+                    started.elapsed().as_micros()
+                );
+            }
+        }
+        Ok(())
+    }
     fn revoke(&self, volume: VolumeId, epoch: OwnerEpoch, attachment: Attachment) -> Result<()> {
         // An attach may have stopped before recording a grant on this shard.
         let scope = Scope::new(self.shard, volume)?;
@@ -71,19 +89,24 @@ impl BlockAdmin for NativeBlockShard {
         if state.status == Status::Detached && state.attachment.generation < attachment.generation {
             // Persist the fence even if the grant was never observed. A delayed grant
             // arriving after this revoke must not make the generation usable.
-            return self.change_state(volume, epoch, |state, scope, tx| {
-                if state.status != Status::Detached
-                    || state.attachment.generation >= attachment.generation
-                {
-                    return Err(Error::Conflict(
-                        "Block attachment advanced during revoke".into(),
-                    ));
-                }
-                attachment.validate()?;
-                state.attachment = attachment;
-                super::migration::revoke_live_activation(tx, scope)?;
-                Ok(true)
-            });
+            return self.change_state(
+                volume,
+                epoch,
+                WriterTransition::Revoke,
+                |state, scope, tx| {
+                    if state.status != Status::Detached
+                        || state.attachment.generation >= attachment.generation
+                    {
+                        return Err(Error::Conflict(
+                            "Block attachment advanced during revoke".into(),
+                        ));
+                    }
+                    attachment.validate()?;
+                    state.attachment = attachment;
+                    super::migration::revoke_live_activation(tx, scope)?;
+                    Ok(true)
+                },
+            );
         }
         self.detach(volume, epoch, attachment)
     }

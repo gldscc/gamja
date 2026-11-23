@@ -24,32 +24,13 @@ use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 pub(super) struct Work {
     _worker: OwnedSemaphorePermit,
     credit: Option<contracts::admission::Credit>,
-    execution: Option<contracts::admission::Credit>,
-    staged: bool,
     memory: Vec<Box<dyn Send + Sync>>,
     bytes: usize,
     class: Class,
     pub(super) trace: Option<Arc<Trace>>,
-    deadline: tokio::time::Instant,
 }
 
 impl Work {
-    pub(super) async fn start(&mut self, state: &ServerState) -> Result<()> {
-        if let Some(ticket) = self.execution_ticket(state) {
-            self.execution = Some(ticket.acquire().await?);
-        }
-        Ok(())
-    }
-
-    fn execution_ticket(&self, state: &ServerState) -> Option<ExecutionTicket> {
-        self.staged.then(|| ExecutionTicket {
-            credits: state.config.node_credits.as_ref().unwrap().clone(),
-            class: self.class,
-            deadline: self.deadline,
-            trace: self.trace.clone(),
-        })
-    }
-
     pub(super) fn extend(&mut self, state: &ServerState, bytes: usize) -> Result<()> {
         let delta = bytes.saturating_sub(self.bytes);
         if delta == 0 {
@@ -66,28 +47,6 @@ impl Work {
     }
 }
 
-pub(super) struct ExecutionTicket {
-    credits: Arc<contracts::admission::Credits>,
-    class: Class,
-    deadline: tokio::time::Instant,
-    trace: Option<Arc<Trace>>,
-}
-
-impl ExecutionTicket {
-    pub(super) async fn acquire(self) -> Result<contracts::admission::Credit> {
-        let waiting = self.trace.as_ref().map(|trace| trace.span(Stage::SlotWait));
-        let credit = self
-            .credits
-            .acquire_async(self.class, 0, self.deadline)
-            .await?;
-        drop(waiting);
-        if let Some(trace) = &self.trace {
-            trace.mark(Stage::Admitted);
-        }
-        Ok(credit.observe(self.trace.as_ref()))
-    }
-}
-
 pub(super) async fn admit(state: &ServerState, bytes: usize) -> Result<Work> {
     let class = match &state.backend {
         Backend::Block(..) => Class::Block,
@@ -96,28 +55,18 @@ pub(super) async fn admit(state: &ServerState, bytes: usize) -> Result<Work> {
     };
     let trace = Trace::begin(class, Operation::Other);
     let deadline = tokio::time::Instant::now() + state.config.request_timeout;
-    let staged = state
-        .config
-        .node_credits
-        .as_ref()
-        .is_some_and(|node| node.staged())
-        && class == Class::Block;
     let credit = match &state.config.node_credits {
         Some(credits) => Some(
-            if staged {
-                credits.reserve_bytes_async(class, bytes, deadline).await?
-            } else {
-                credits.acquire_async(class, bytes, deadline).await?
-            }
-            .observe(trace.as_ref()),
+            credits
+                .acquire_async(class, bytes, deadline)
+                .await?
+                .observe(trace.as_ref()),
         ),
         None => None,
     };
     if let Some(trace) = &trace {
         trace.mark(Stage::BytesAdmitted);
-        if !staged {
-            trace.mark(Stage::Admitted);
-        }
+        trace.mark(Stage::Admitted);
     }
     let worker = state
         .workers
@@ -133,13 +82,10 @@ pub(super) async fn admit(state: &ServerState, bytes: usize) -> Result<Work> {
     Ok(Work {
         _worker: worker,
         credit,
-        execution: None,
-        staged,
         memory: memory.into_iter().collect(),
         bytes,
         class,
         trace,
-        deadline,
     })
 }
 
@@ -181,20 +127,28 @@ impl PreparedMessage {
         self.permit.trace.as_ref()
     }
 
-    pub(super) fn execute<T>(&mut self, dispatch: impl FnOnce() -> T) -> T {
+    pub(super) fn observe_worker_start(&mut self) {
         let first = self.queued.take().is_some();
         if let Some(trace) = self.trace()
             && first
         {
             trace.mark(Stage::WorkerStart);
         }
+    }
+
+    pub(super) fn observe_worker_done(&self) {
+        if let Some(trace) = self.trace() {
+            trace.mark(Stage::WorkerDone);
+        }
+    }
+
+    pub(super) fn execute<T>(&mut self, dispatch: impl FnOnce() -> T) -> T {
+        self.observe_worker_start();
         let result = trace::with_trace(self.permit.trace.clone(), || {
             let _storage = self.trace().map(|trace| trace.span(Stage::Storage));
             model::io::with_class(self.permit.class, dispatch)
         });
-        if let Some(trace) = self.trace() {
-            trace.mark(Stage::WorkerDone);
-        }
+        self.observe_worker_done();
         result
     }
 }
@@ -213,9 +167,7 @@ pub(super) async fn prepare_message(
     if let Some(trace) = &permit.trace {
         trace.mark(Stage::BodyReady);
     }
-    let mut prepared = PreparedMessage::new(permit);
-    prepared.permit.start(state).await?;
-    Ok((prepared, bytes))
+    Ok((PreparedMessage::new(permit), bytes))
 }
 
 pub(super) async fn run_message(
@@ -350,10 +302,9 @@ pub(super) fn single_frame_stream(
 const STREAM_FRAMES: usize = 2;
 
 fn spawn_stream(
-    mut permit: Work,
+    permit: Work,
     read: impl FnOnce(&Arc<Work>) -> Option<(mpsc::Sender<Bytes>, Result<()>)> + Send + 'static,
 ) -> Arc<Work> {
-    let execution = permit.execution.take();
     let permit = Arc::new(permit);
     let executing = permit.clone();
     let queued = permit
@@ -383,7 +334,6 @@ fn spawn_stream(
             trace.mark(Stage::WorkerDone);
             trace.mark(Stage::ReplyReady);
         }
-        drop(execution);
         if let Some((sender, result)) = result {
             let _ = sender.blocking_send(wire::stream::terminal(result));
         }

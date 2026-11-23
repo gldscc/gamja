@@ -193,6 +193,31 @@ fn read_object(pool: &Pool, object: &model::ObjectInfo) -> Vec<u8> {
 }
 
 #[test]
+fn indexed_sweep_rejects_malformed_reference_rows_before_publishing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (kind, suffix, bytes) in [
+        (native::LOCATOR, 0, 1),
+        (native::SHARED_MANIFEST, 0, 1),
+        (native::LOCATOR, 16, volume::PAGE_BYTES),
+        (native::SHARED_MANIFEST, 24, volume::PAGE_BYTES),
+    ] {
+        let image = dir
+            .path()
+            .join(format!("{}-{suffix}.img", char::from(kind)));
+        let pool = Pool::create_image(image, 256 << 20, volume::Limits::default())?;
+        let mut key = native::kind_prefix(kind).to_vec();
+        key.resize(key.len() + suffix, 1);
+        pool.raw_store()
+            .transaction(|tx| tx.put(&key, &vec![1; bytes]))?;
+        pool.drain(Duration::from_secs(2))?;
+        let before = pool.raw_store().generation()?;
+        assert!(matches!(sweep_indexed(&pool), Err(Error::Corruption(_))));
+        assert_eq!(pool.raw_store().generation()?, before);
+    }
+    Ok(())
+}
+
+#[test]
 fn raw_index_repack_preserves_external_payload_and_opaque_rows() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let image = dir.path().join("image");

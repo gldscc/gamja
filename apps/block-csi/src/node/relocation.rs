@@ -103,9 +103,7 @@ fn verify_successor(
     } else {
         previous.generation.checked_add(1)
     };
-    if intent.change.source.shard != intent.change.destination.shard
-        || intent.change.source.pool == intent.change.destination.pool
-        || intent.change.source.epoch.checked_add(1) != Some(intent.change.destination.epoch)
+    if !crate::protocol::is_route_successor(&intent.change.source, &intent.change.destination)
         || previous.generation != intent.generation
         || generation != Some(next.generation)
         || previous.bytes != next.bytes

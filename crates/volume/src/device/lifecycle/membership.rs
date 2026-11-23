@@ -127,11 +127,13 @@ impl Group {
         }
         let capacity = physical.capacity;
         let index = self.devices.len();
+        self.metadata_headroom = None;
         self.devices.push(Device {
             physical,
             header: header.clone(),
             capacity,
             tail: format::DATA_START,
+            needs_flush: false,
             cache: Mutex::new(HeaderEntries::default()),
             bank: 0,
             bank_digest: [1; 32],
@@ -187,6 +189,7 @@ impl Group {
         if capacity == self.devices[index].capacity {
             return Ok(self.generation());
         }
+        self.devices[index].needs_flush = true;
         if let Err(error) = self.devices[index].physical.file.set_len(capacity) {
             self.poisoned = true;
             return Err(error.into());
@@ -196,6 +199,7 @@ impl Group {
             return Err(error);
         }
         self.devices[index].capacity = capacity;
+        self.metadata_headroom = None;
         self.commit(self.root())
     }
     /// Re-query real capacity. Larger CSI/block geometry is adopted only by an explicit commit.
@@ -221,6 +225,7 @@ impl Group {
             return Ok(self.generation());
         }
         self.devices[index].capacity = capacity;
+        self.metadata_headroom = None;
         self.commit(self.root())
     }
     pub fn remove_device(&mut self, id: u32) -> Result<()> {

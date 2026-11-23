@@ -34,7 +34,7 @@ pub fn plan_placement(inventory: &Path) -> Result<String> {
 }
 
 pub fn move_files_pool(current: &Path, candidate: &Path) -> Result<()> {
-    move_files_pool_checked(current, candidate, None)
+    move_files_pool_checked(current, candidate, None, None)
 }
 
 pub(crate) fn provision_files_pool(
@@ -71,7 +71,8 @@ pub(crate) fn provision_files_pool(
 pub(crate) fn move_files_pool_checked(
     current: &Path,
     candidate: &Path,
-    expected: Option<(DatasetId, [[u8; 16]; 2])>,
+    expected: Option<(DatasetId, placement::PublishedOwner)>,
+    backing: Option<[&BTreeSet<String>; 2]>,
 ) -> Result<()> {
     let current = Settings::read(current)?;
     let candidate = Settings::read(candidate)?;
@@ -84,11 +85,16 @@ pub(crate) fn move_files_pool_checked(
     );
     if candidate.nfs.as_ref().map(|nfs| nfs.dataset) != Some(dataset.0)
         || candidate.storage.journaled_file_writes
-        || current.member_devices()? != candidate.member_devices()?
         || current.control_socket != candidate.control_socket
     {
         return Err(Error::InvalidArgument(
-            "Files move requires the same cold COW export and primary Pool",
+            "Files move requires the same cold COW export and control socket",
+        ));
+    }
+    let primary_devices = current.member_devices()?;
+    if primary_devices != candidate.member_devices()? {
+        return Err(Error::InvalidArgument(
+            "Files move requires the same primary Pool",
         ));
     }
     if control::load_handoff(&current.control_socket)?.is_some() {
@@ -104,15 +110,24 @@ pub(crate) fn move_files_pool_checked(
     let target = new.nfs.ok_or(Error::InvalidArgument(
         "candidate has no independent Files Pool",
     ))?;
-    let primary = pool::Pool::open(&current.member_devices()?, old.files)?;
-    let source = pool::Pool::open(source.devices, source.limits)?;
-    let target = pool::Pool::open(target.devices, target.limits)?;
-    if expected.is_some_and(|(id, pools)| id != dataset || pools != [source.id(), target.id()]) {
+    let primary = pool::Pool::open(&primary_devices, old.files)?;
+    let [source_backing, target_backing] = backing.map_or([None; 2], |devices| devices.map(Some));
+    let source = pool::Pool::open_for_store_move(source.devices, source.limits, source_backing)?;
+    let target = pool::Pool::open_for_store_move(target.devices, target.limits, target_backing)?;
+    if expected.is_some_and(|(id, owner)| {
+        id != dataset || owner.source != source.id() || owner.destination != target.id()
+    }) {
         return Err(Error::Conflict(
             "Files move does not match the planned dataset or Pools".into(),
         ));
     }
-    nfs_exports::placement::move_owner(&primary, &source, &target, dataset)
+    nfs_exports::placement::move_owner(
+        &primary,
+        &source,
+        &target,
+        dataset,
+        expected.map(|(_, owner)| owner),
+    )
 }
 pub(crate) fn files_journal_target(
     settings: &Settings,
@@ -880,8 +895,12 @@ async fn serve(
             )
         })
         .transpose()?;
-    let block_metrics = block.as_ref().map(|(_, owner)| Arc::downgrade(owner));
-    let block_owner = block.map(|(server, _)| server);
+    let (block_owner, block_metrics, block_relocation) = match block {
+        Some((server, owner, relocation)) => {
+            (Some(server), Some(Arc::downgrade(&owner)), relocation)
+        }
+        None => (None, None, None),
+    };
     let mut journals = tokio::task::JoinSet::new();
     let primary_journal = lifecycle::start_journal(
         pool.clone(),
@@ -989,6 +1008,9 @@ async fn serve(
     loop {
         tokio::select! {
             _ = async { owner_watch.as_mut().expect("owner health watcher").tick().await }, if owner_watch.is_some() => {
+                if let Some(relocation) = &block_relocation {
+                    relocation.expire_idle();
+                }
                 if [&object_owner, &block_owner].iter().any(|owner| owner.as_ref().is_some_and(transport::ServerHandle::is_finished)) {
                     capture(&mut failure, Err(Error::ResourceExhausted("native owner RPC stopped".into())));
                     break;
@@ -1167,6 +1189,9 @@ async fn serve(
     }
     let _ = stop.send(true);
     let auth_stopping = tokio::spawn(auth_server.shutdown());
+    if let Some(relocation) = &block_relocation {
+        relocation.begin_drain();
+    }
     let owners_stopping = [object_owner, block_owner]
         .map(|owner| owner.map(|owner| tokio::task::spawn_blocking(move || owner.shutdown())));
     // Shutdown is sequential and awaited: cancellation never claims a blocking backend stopped.
@@ -1284,6 +1309,12 @@ async fn serve(
                 )),
             ),
         }
+    }
+    if let Some(relocation) = block_relocation {
+        capture(
+            &mut failure,
+            crate::block_rpc::quiesce_relocation(&relocation, deadline).await,
+        );
     }
     capture(&mut failure, authority.quiesce(remaining(deadline)).await);
     drop(authority);

@@ -47,10 +47,6 @@ impl<'a> Read<'a> {
     }
 }
 
-pub(super) fn uncached_read(bytes: &[u8]) -> bool {
-    Read::decode(bytes).is_ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,6 +116,7 @@ mod tests {
 
     #[test]
     fn only_complete_exact_shape_is_uncached() {
+        let uncached_read = |bytes: &[u8]| Read::decode(bytes).is_ok();
         let valid = call(0, 2, 25, false);
         assert!(uncached_read(&valid));
         for length in 0..valid.len() {

@@ -1,0 +1,32 @@
+{
+  "implementation": "e383b113",
+  "baseline": "389f8807",
+  "scope": "Offline Store-move journal backing and owner binding. Test files and a Linux VM share one host SSD.",
+  "checks": {
+    "linux": {
+      "command": "cargo test --locked --offline -p volume -p pool --features journal-pipeline-experiment --lib -- --skip checkpoint_reuses_canonical_body_and_still_checks_later_frames",
+      "result": "Passed in the arm64 Linux guest using the Rust image pinned in deploy/docker/server/Dockerfile. Covered a replaced directory path, Sector owner and cursor publication, tight three-operation Pipeline creation, and journal recovery.",
+      "physical_backing_proof": false
+    },
+    "host": {
+      "commands": [
+        "cargo test --locked --offline -p gamja --test native_cli",
+        "cargo test --locked --offline -p gamja --test native_daemon_config cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content"
+      ],
+      "passed": 7
+    }
+  },
+  "existing_files_counter_failure": {
+    "command": "cargo test --locked --offline -p pool --lib checkpoint_reuses_canonical_body_and_still_checks_later_frames",
+    "expected_reads": 7,
+    "baseline_reads": 16,
+    "candidate_reads": 16,
+    "probe": "In a disposable archive of the baseline, enable the Store device queue before the tested foreground approval. Snapshot Store telemetry and the sum of DeviceIoStats.by_op[IoOp::Read].operations immediately around prepare_journal_replay. Capture the whole checkpoint logical delta before its assertion. This is a diagnostic cache-warm test, with no inference about SSD media reads.",
+    "inode_preparation_logical_reads": 9,
+    "inode_preparation_logical_read_bytes": 224,
+    "inode_preparation_positional_reads": 0,
+    "checkpoint_logical_read_bytes": 327978
+  },
+  "cleanup": "Removed the disposable source and build directories. The test container used a read-only checkout and was removed on exit. Restored the pre-existing gamja VM to stopped and verified its temporary Docker context was removed.",
+  "unverified": ["Independent physical SSDs and full device-removal authorization", "Live mixed S3, NFS and Kubernetes PVC migration at matched offered load"]
+}

@@ -3,7 +3,7 @@ use crate::{Pool, blob::gc as native};
 use model::{Error, Result};
 use volume::{
     PAGE_BYTES, SEGMENT_BYTES,
-    tree::{BulkBuilder, BulkEstimate, Tree},
+    tree::{BulkBuilder, BulkEstimate},
 };
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Stats {
@@ -90,17 +90,14 @@ pub fn remove(
         drop(source);
         session.group().commit(tree.root())?;
         stats.generation = session.group().finish_remove_device(device, |reader| {
-            let mut cursor = Tree::new(reader.root()).cursor(None)?;
-            while let Some((key, value)) = cursor.next(reader)? {
-                if let Some((a, _)) = crate::blob::NativeBlob::payload_reference(&key, &value)?
-                    && a.device == device
-                {
+            crate::blob::references::visit(reader, reader.root(), &mut |address, _| {
+                if address.device == device {
                     return Err(Error::Corruption(
                         "payload still references retiring device".into(),
                     ));
                 }
-            }
-            Ok(())
+                Ok(())
+            })
         })?;
         Ok(stats)
     })

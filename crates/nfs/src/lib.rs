@@ -2,6 +2,7 @@
 #[cfg(test)]
 extern crate self as nfs;
 pub mod filesystem;
+mod replay_log;
 pub mod rpc;
 pub mod server;
 pub mod state;

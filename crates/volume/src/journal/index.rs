@@ -84,6 +84,10 @@ impl Index {
         }
     }
 
+    pub fn try_publication_sequences(&self) -> Option<(u64, u64)> {
+        self.shard.try_publication_sequences()
+    }
+
     pub fn ordered_checkpoint_preparations(&self) -> u64 {
         self.ordered_checkpoint_preparations.load(Ordering::Relaxed)
     }

@@ -328,6 +328,12 @@ end="t"
         String::from_utf8_lossy(&result.stderr)
     );
     assert_eq!(source_generation(), before);
+    let prepared: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(prepared["version"], 2);
+    let chosen_store: [u8; 16] = serde_json::from_value(prepared["copy_id"].clone()).unwrap();
+    let logical_pool: [u8; 16] =
+        serde_json::from_value(prepared["source"]["pool"].clone()).unwrap();
+    assert_ne!(chosen_store, logical_pool);
     let prepared_receipt = root.path().join("prepared.json");
     fs::write(&prepared_receipt, result.stdout).unwrap();
     assert!(
@@ -349,6 +355,8 @@ end="t"
     {
         let pool =
             pool::Pool::open(&[destination.join("pool.img")], volume::Limits::default()).unwrap();
+        assert_eq!(pool.id(), logical_pool);
+        assert_eq!(pool.object_store_instance().unwrap(), chosen_store);
         let objects = pool.user_objects();
         assert_eq!(
             objects.head_object(model::DatasetId(7), "omega").unwrap(),
@@ -1165,11 +1173,18 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
             .unwrap();
         native::control::hex(&pool.id())
     });
+    let member = base.join("old-member.img");
+    volume::device::Group::open(std::slice::from_ref(&source))
+        .unwrap()
+        .join_image(&member, 128 << 20)
+        .unwrap();
+    let source_devices = [source, member];
     let current = base.join("current.toml");
     let candidate = base.join("candidate.toml");
     let socket = base.join("run/native.sock");
     let settings = "devices=[\"primary.img\"]\ncontrol_socket=\"run/native.sock\"\n[storage]\ncoordinated_io=true\n[auth]\nbind=\"127.0.0.1:0\"\npublic_origin=\"http://127.0.0.1\"\nallow_insecure_loopback=true\n[nfs]\nbind=\"127.0.0.1:0\"\ndataset=7\ncreate=true\n[nfs.pool]\ndevices=[\"old.img\"]\nmemory_bytes=16777216\n";
-    fs::write(&current, settings).unwrap();
+    let current_settings = settings.replace(r#""old.img""#, r#""old.img", "old-member.img""#);
+    fs::write(&current, current_settings).unwrap();
     fs::write(&candidate, settings.replace("old.img", "new.img")).unwrap();
     let initial_inventory = base.join("initial-inventory.json");
     let initial_approval = base.join("initial-approval.json");
@@ -1211,7 +1226,7 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     wait_ready(&mut owner, &socket);
     drain(&mut owner);
     let dataset = model::DatasetId(7);
-    let pool = pool::Pool::open(&[source.clone()], volume::Limits::default()).unwrap();
+    let pool = pool::Pool::open(&source_devices, volume::Limits::default()).unwrap();
     let files = pool.filesystem(dataset, false).unwrap();
     let inode = files
         .create_node(
@@ -1247,33 +1262,83 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     let inventory = base.join("inventory.json");
     let approval = base.join("approval.json");
     let id = serde_json::json!({"protocol":"nfs", "resource":"7", "shard":0});
-    fs::write(&inventory, serde_json::json!({
+    let describe = |epoch, store_scoped: bool| {
+        let target_node = if store_scoped {
+            "storage"
+        } else {
+            "destination"
+        };
+        fs::write(&inventory, serde_json::json!({
         "revision": 3,
         "pools": [
-            {"pool":from, "node":"source", "capacity_bytes":1024, "unavailable_bytes":0, "protocols":["nfs"]},
-            {"pool":to, "node":"target", "capacity_bytes":1024, "unavailable_bytes":0, "protocols":["nfs"]}
+            {"pool":from, "node":"storage", "backing_devices":["ssd-source","ssd-member"], "capacity_bytes":1024, "unavailable_bytes":0, "protocols":["nfs"]},
+            {"pool":to, "node":target_node, "backing_devices":["ssd-target"], "capacity_bytes":1024, "unavailable_bytes":0, "protocols":["nfs"]}
         ],
-        "units":[{"id": id, "bytes": 100, "current": {"pool":from, "epoch":1}}],
-        "drain_nodes":["source"],
-    }).to_string()).unwrap();
+        "units":[{"id": id, "bytes": 100, "current": {"pool":from, "epoch":epoch}}],
+        "drain_stores":if store_scoped { vec![from.as_str()] } else { vec![] },
+        "drain_nodes":if store_scoped { vec![] } else { vec!["storage"] },
+    }).to_string()).unwrap()
+    };
     let execute = || {
         std::process::Command::new(env!("CARGO_BIN_EXE_gamja"))
-            .args(["native", "execute-cold-moves"])
+            .args(["native", "execute-placement"])
             .arg(&inventory)
             .arg(&approval)
             .output()
             .unwrap()
     };
-    let approve = |revision| {
+    let approve = |revision, epoch, store_scoped| {
         fs::write(&approval, serde_json::json!({
         "revision": revision,
-        "moves": [{"id":id, "source":{"pool":from,"epoch":1}, "destination":{"pool":to,"epoch":2},
+            "backing_devices": if store_scoped {
+                serde_json::json!({(&from): ["ssd-source", "ssd-member"], (&to): ["ssd-target"]})
+            } else { serde_json::json!({}) },
+        "moves": [{"id":id, "source":{"pool":from,"epoch":epoch}, "destination":{"pool":to,"epoch":epoch + 1},
                        "source_config":"current.toml", "target_config":"candidate.toml"}]
     }).to_string()).unwrap()
     };
-    approve(4);
+    let generations = || {
+        let limits = volume::Limits::default();
+        [
+            pool::Pool::open(&[base.join("primary.img")], limits.clone())
+                .unwrap()
+                .raw_store()
+                .generation()
+                .unwrap(),
+            pool::Pool::open(&source_devices, limits.clone())
+                .unwrap()
+                .raw_store()
+                .generation()
+                .unwrap(),
+            pool::Pool::open(&[base.join("new.img")], limits)
+                .unwrap()
+                .raw_store()
+                .generation()
+                .unwrap(),
+        ]
+    };
+    describe(1, true);
+    approve(4, 1, true);
     assert!(!execute().status.success());
-    approve(3);
+    let before_move = generations();
+    approve(3, 1, true);
+    let rejected = execute();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("opened Store backing devices"));
+    assert_eq!(generations(), before_move);
+
+    describe(2, false);
+    approve(3, 2, false);
+    let rejected = execute();
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr)
+            .contains("Files move epoch differs from the durable owner epoch")
+    );
+    assert_eq!(generations(), before_move);
+
+    describe(1, false);
+    approve(3, 1, false);
     let applied = execute();
     assert!(
         applied.status.success(),
@@ -1282,7 +1347,18 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     );
     let outcome: serde_json::Value = serde_json::from_slice(&applied.stdout).unwrap();
     assert_eq!(outcome["destination_pool"], to);
+    let after_move = generations();
+    assert!(execute().status.success());
+    describe(2, false);
+    approve(3, 2, false);
+    let rejected = execute();
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr)
+            .contains("Files move differs from the durable owner publication")
+    );
     apply();
+    assert_eq!(generations(), after_move);
     assert_owner_start_rejected(
         &current,
         "Files Pool placement does not match its durable binding",
@@ -1291,7 +1367,7 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     let after = read_nfs(wait_ready(&mut owner, &socket).nfs.unwrap());
     assert_eq!(after, before);
     drain(&mut owner);
-    let retired = pool::Pool::open(&[source], volume::Limits::default()).unwrap();
+    let retired = pool::Pool::open(&source_devices, volume::Limits::default()).unwrap();
     assert!(retired.filesystem(dataset, false).is_err());
 }
 fn read_nfs_payload(address: std::net::SocketAddr, maximum: u32) -> (Vec<u8>, Vec<u8>) {

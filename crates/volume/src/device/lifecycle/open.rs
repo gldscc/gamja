@@ -112,6 +112,7 @@ impl Group {
                 header: header.clone(),
                 capacity,
                 tail: format::DATA_START,
+                needs_flush: false,
                 cache: Mutex::new(HeaderEntries::default()),
                 bank: 0,
                 bank_digest: [1; 32],
@@ -132,6 +133,8 @@ impl Group {
             reader: Mutex::new(None),
             pins: Arc::new(AtomicUsize::new(0)),
             maintenance: false,
+            writer_revocation: false,
+            metadata_headroom: None,
             excluded: None,
             scratch_serial: Arc::new(AtomicU64::new(1)),
         };
@@ -204,6 +207,7 @@ impl Group {
             devices.push(Device {
                 capacity: physical.capacity,
                 tail: format::DATA_START,
+                needs_flush: false,
                 physical,
                 header,
                 cache: Mutex::new(HeaderEntries::default()),
@@ -268,6 +272,8 @@ impl Group {
             reader: Mutex::new(None),
             pins: Arc::new(AtomicUsize::new(0)),
             maintenance: false,
+            writer_revocation: false,
+            metadata_headroom: None,
             excluded: None,
             scratch_serial: Arc::new(AtomicU64::new(1)),
         };

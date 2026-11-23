@@ -180,7 +180,12 @@ fn freeze_cancel_and_planned_restore_discard_only_the_advisory_hint() {
     config.lease = state.lease;
     config.max_clients = state.max_clients;
     config.max_states = state.max_states;
-    let token = state.freeze_snapshot(&Default::default(), &config).unwrap();
+    let token = state
+        .freeze_snapshot(
+            &crate::replay_log::ReplayLog::new(config.max_replay_bytes),
+            &config,
+        )
+        .unwrap();
     assert!(state.next_expiry.is_none());
     assert_eq!(state.ensure_serving(), Err(NfsError(DELAY)));
     state.cancel_handoff().unwrap();
@@ -191,7 +196,12 @@ fn freeze_cancel_and_planned_restore_discard_only_the_advisory_hint() {
     );
     state.expire_if_due(&fs).unwrap();
     assert_eq!(state.expiry_scans, 2);
-    let second = state.freeze_snapshot(&Default::default(), &config).unwrap();
+    let second = state
+        .freeze_snapshot(
+            &crate::replay_log::ReplayLog::new(config.max_replay_bytes),
+            &config,
+        )
+        .unwrap();
     assert_ne!(token, second);
     drop(state);
     let (mut restored, _) = State::restore(
@@ -455,7 +465,10 @@ fn write_pins_protect_only_active_clients_and_restore_due_or_renewed_deadlines()
     let config = crate::server::Config::new(dir.path());
     assert_eq!(
         state
-            .freeze_snapshot(&std::collections::VecDeque::new(), &config)
+            .freeze_snapshot(
+                &crate::replay_log::ReplayLog::new(config.max_replay_bytes),
+                &config
+            )
             .unwrap_err(),
         NfsError(DELAY)
     );

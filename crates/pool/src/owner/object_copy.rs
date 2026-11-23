@@ -20,7 +20,22 @@ use std::{
 };
 use volume::{Limits, device::Group};
 
+const STORE_INSTANCE_KEY: &[u8] = b"\x80pool/object-store-instance";
+
 impl Pool {
+    /// The local Store incarnation remains stable across restarts and sidecar rebases.
+    pub fn object_store_instance(&self) -> Result<[u8; 16]> {
+        let Some(bytes) = self.store.get(STORE_INSTANCE_KEY)? else {
+            return Ok(self.id());
+        };
+        let invalid = || Error::Corruption("invalid object Store instance".into());
+        let instance = <[u8; 16]>::try_from(bytes.as_slice()).map_err(|_| invalid())?;
+        if instance == [0; 16] || instance == self.id() {
+            return Err(invalid());
+        }
+        Ok(instance)
+    }
+
     /// Acquire a stopped, checkpointed direct S3 owner without replay or repair.
     pub fn open_for_object_owner_copy(paths: &[PathBuf], limits: Limits) -> Result<Self> {
         Self::open_checkpointed_object_owner(paths, limits, Group::open_without_repair)
@@ -148,6 +163,16 @@ impl Pool {
         let staged = destination.path.join(".pool.stage");
         let sidecar = destination.path.join("s3-journal");
         let limits = self.store.limits().clone();
+        let mut instance = [0; 16];
+        getrandom::fill(&mut instance).map_err(|error| Error::Backend(Box::new(error)))?;
+        if instance == [0; 16]
+            || instance == self.id()
+            || instance == self.object_store_instance()?
+        {
+            return Err(Error::ResourceExhausted(
+                "invalid new object Store instance".into(),
+            ));
+        }
         {
             let _memory = self.store.reserve_memory(WORKING_BYTES)?;
             let mut copier = SparseCopy::new();
@@ -175,6 +200,7 @@ impl Pool {
                         "copied object journal directory differs".into(),
                     ));
                 }
+                tx.put(STORE_INSTANCE_KEY, &instance)?;
                 tx.put(JOURNAL_PATH, sidecar.as_os_str().as_bytes())
             })?;
         }

@@ -35,13 +35,14 @@ Observer/merge examples (substitute the actual PID, paths and cgroup device):
 
 ```sh
 python3 dev/benchmarks/common/observe.py --pid HOST_PID \
+  --data-path /path/to/pool-data-on-guest \
   --interval .1 --duration 3600 > /tmp/gamja-server-samples.jsonl
 python3 dev/benchmarks/common/merge.py --results /tmp/protocol-result.json \
   --samples /tmp/gamja-server-samples.jsonl --device MAJOR:MINOR \
   --output /tmp/protocol-merged.json
 ```
 
-Client and observer realtime clocks must be aligned and their offset recorded; monotonic clocks are local to each process. The merger brackets case boundaries with approximately 100 ms samples, so counter windows include a small boundary margin. NFS close/verification and corpus setup are separate windows, not silently charged to the main API interval.
+Client and observer realtime clocks must be aligned and their offset recorded; monotonic clocks are local to each process. The merger brackets case boundaries with approximately 100 ms samples, so counter windows include a small boundary margin. NFS close/verification and corpus setup are separate windows, not silently charged to the main API interval. If samples do not bracket a case, the output marks the server window as incomplete and reports the uncovered time at each end.
 
 The CSV exporter for the fixed [November 14 profiles](../verification/2026-11-14-load-raw-manifest.json) is available at Git revision `3af9db92bd767e22afbe57af1f2700e1427353b7` under `dev/benchmarks/common/export_csv.py`.
 
@@ -49,7 +50,7 @@ The CSV exporter for the fixed [November 14 profiles](../verification/2026-11-14
 
 - **API IOPS** counts client attempts and successful calls separately. Report both rates and all HTTP/errno/error classes. One API operation can issue many storage transactions or NFS RPCs; API calls are not block-device I/O operations.
 - **NFS RPC counters** come from client mountstats. A one-MiB call can split into multiple 64 KiB READ/WRITE RPCs, and buffered calls can coalesce. READ/WRITE/COMMIT, retransmissions and cumulative queue/RTT/execute counters are separate from API latency.
-- **Cgroup block I/O** comes from the selected `io.stat` device. **Guest `vdb` I/O/flush counters** cover the VM's data disk, including filesystem/journal and other deployment activity such as the proxy. Process `read_bytes`/`write_bytes` and syscall counters are another population. None is physical host NVMe IOPS, NAND write amplification or an isolated hardware limit.
+- **Cgroup block I/O** comes from the selected `io.stat` device. **Guest data-disk I/O and flush counters** cover the block device backing `--data-path`, including the filesystem journal and other activity on that device. The observer records its device identity. Process `read_bytes`/`write_bytes` and syscall counters have a separate scope. Physical host NVMe IOPS and NAND write amplification require host-device measurements.
 - A standalone `gamja native block serve` owner with `GAMJA_IO_BLOCK_COMMIT_SUMMARY=1` prints its cumulative Store commit and I/O counters once after the listener stops and before Pool drain. Use a fresh owner per trial. These counters include all work since startup and exclude any drain work. Treat them separately from guest device deltas and timed request counts.
 - The [raw CSI workload](block-csi/raw_io.py) reports `missed_busy` when the same worker's preceding WRITE+fsync covered the arrival cutoff, `missed_dispatch` for other skipped arrivals, and `missed_deadline` for slots discarded on exit at the end of the window. These sum to `missed`; none is a server rejection. `late_starts` counts requests issued past the arrival cutoff. In a separate diagnostic run, `--tail-ms` emits at most one event with up to 16 preceding syscall timelines from the triggering worker. Use the offset and guest monotonic timestamps for trace correlation; the dispatch counter alone cannot identify host scheduler delays.
 - **Main RSS** is the explicit process's resident bytes. Keep anonymous/file-backed components and high-water marks distinct. **Cgroup memory** additionally charges other container processes, kernel/socket memory and file cache. A near-limit cache charge is not the same as a main-process heap leak; no OOM event alone does not prove a memory bound.

@@ -15,7 +15,7 @@ def verify_target(pid, profile):
     pids = subprocess.check_output(["lsof", "-t", str(backing)], text=True).splitlines()
     process = subprocess.check_output(["ps", "-p", str(pid), "-o", "comm="], text=True)
     if str(pid) not in pids or "com.apple.Virtualization.VirtualMachine.xpc/" not in process:
-        raise ValueError("pause target must be the VZ process holding the selected Colima data disk")
+        raise ValueError("expected the VZ process holding the selected Colima data disk")
 
 
 def stop(*_):

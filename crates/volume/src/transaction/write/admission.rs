@@ -1,22 +1,23 @@
 use super::super::{Admission, Kind, Permit, Store, fenced, lock_error, reserve_working};
 use super::Transaction;
 use crate::{Error, Result, device::Group, telemetry::Stage, tree::Tree};
+use model::io::trace::{self, Stage as RequestStage};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{MutexGuard, atomic::Ordering},
     time::{Duration, Instant},
 };
-fn trace_admission() -> Option<model::io::trace::Span> {
-    use model::io::trace::{self, Stage};
+
+fn trace_wait(stage: RequestStage) -> Option<trace::Span> {
     if trace::enabled() {
-        trace::current().map(|trace| trace.span(Stage::CommitQueue))
+        trace::current().map(|trace| trace.span(stage))
     } else {
         None
     }
 }
 impl Store {
     pub fn begin_write(&self) -> Result<Transaction<'_>> {
-        let trace = trace_admission();
+        let trace = trace_wait(RequestStage::CommitQueue);
         let permit = self
             .inner
             .metrics
@@ -27,7 +28,7 @@ impl Store {
     }
 
     pub fn begin_write_wait(&self, timeout: Duration) -> Result<Transaction<'_>> {
-        let trace = trace_admission();
+        let trace = trace_wait(RequestStage::CommitQueue);
         let queued = super::super::queue::probe::now();
         let mut permit = self
             .inner
@@ -57,7 +58,7 @@ impl Store {
         if self.is_fenced() {
             return Err(fenced());
         }
-        if admission.draining {
+        if admission.is_closed() {
             return Err(Error::ResourceExhausted("raw store is draining".to_owned()));
         }
         if admission.writers == 0 {
@@ -73,7 +74,7 @@ impl Store {
         }
         admission.waiters += 1;
         loop {
-            let error = if admission.draining {
+            let error = if admission.is_closed() {
                 Some(Error::ResourceExhausted("raw store is draining".to_owned()))
             } else if self.is_fenced() {
                 Some(fenced())
@@ -123,7 +124,7 @@ impl Store {
             .saturating_sub(admission.journal_waiters);
         let immediately = admission.writers == 0 && waiting == 0;
         let fenced_before_admission = self.is_fenced();
-        let draining = admission.draining;
+        let draining = admission.is_closed();
         let queue = admission.queue.as_mut().expect("commit queue enabled");
         if fenced_before_admission || draining {
             queue.deny(class);
@@ -141,7 +142,7 @@ impl Store {
             let began = Instant::now();
             admission.waiters += 1;
             let result = loop {
-                if admission.draining {
+                if admission.is_closed() {
                     break Err(Error::ResourceExhausted("raw store is draining".to_owned()));
                 }
                 if self.is_fenced() {
@@ -208,6 +209,7 @@ impl Store {
             .metrics
             .commit
             .measure(Stage::GroupMutexWait, || {
+                let _wait = trace_wait(RequestStage::GroupMutexWait);
                 self.inner.group.lock().map_err(|_| lock_error())
             })?;
         if group.is_fenced() {
@@ -227,6 +229,7 @@ impl Store {
             dirty: false,
             failed: false,
             closed: false,
+            checkpoint: None,
             _working: working,
             _permit: permit,
         })
@@ -236,7 +239,7 @@ impl Store {
         &self,
         operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        Self::finish_transaction(self.begin_write()?, operation)
+        Self::finish_transaction(self.begin_write()?, operation, Transaction::commit)
     }
 
     /// Waits for bounded writer admission, then runs the callback exactly once.
@@ -246,16 +249,36 @@ impl Store {
         timeout: Duration,
         operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        Self::finish_transaction(self.begin_write_wait(timeout)?, operation)
+        Self::finish_transaction(
+            self.begin_write_wait(timeout)?,
+            operation,
+            Transaction::commit,
+        )
     }
 
-    fn finish_transaction<T>(
-        mut transaction: Transaction<'_>,
+    /// Commit an authorized writer revocation using the same writer and durable root
+    /// publication. Only bounded, same-sized replacements of existing rows may use
+    /// the reserve. No payload pages or checkpoint can be staged by this operation.
+    pub fn transaction_writer_revocation_wait<T>(
+        &self,
+        timeout: Duration,
         operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        Self::finish_transaction(
+            self.begin_write_wait(timeout)?,
+            operation,
+            Transaction::commit_writer_revocation,
+        )
+    }
+
+    fn finish_transaction<'a, T>(
+        mut transaction: Transaction<'a>,
+        operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
+        commit: impl FnOnce(Transaction<'a>) -> Result<u64>,
     ) -> Result<T> {
         match catch_unwind(AssertUnwindSafe(|| operation(&mut transaction))) {
             Ok(Ok(result)) => {
-                transaction.commit()?;
+                commit(transaction)?;
                 Ok(result)
             }
             Ok(Err(error)) => {

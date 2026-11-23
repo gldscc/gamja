@@ -1,6 +1,6 @@
 //! Fence and publish owner moves under the exclusive CSI ledger lock.
 use super::*;
-use crate::controller::ledger::LanePhase;
+use crate::{controller::ledger::LanePhase, protocol::is_route_successor};
 use contracts::block::{Access, Relocation, RelocationAction, RelocationRequest, RelocationState};
 use model::Result;
 use serde::Deserialize;
@@ -47,10 +47,7 @@ impl RouteChange {
     fn validate(&self) -> Result<()> {
         self.source.validate()?;
         self.destination.validate()?;
-        if self.source.shard != self.destination.shard
-            || self.source.pool == self.destination.pool
-            || self.source.epoch.checked_add(1) != Some(self.destination.epoch)
-        {
+        if !is_route_successor(&self.source, &self.destination) {
             return Err(Error::InvalidArgument(
                 "Block relocation requires the same shard and its exact successor epoch",
             ));

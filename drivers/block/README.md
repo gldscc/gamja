@@ -29,11 +29,16 @@ generation이 필요하다.
 기존 128 KiB 버퍼를 공유한다. 서로 다른 lane의 64 KiB 이하 요청 두 개는
 버퍼를 반씩 사용해 병렬로 진행한다. 더 큰 요청은 전체 버퍼를 사용한다.
 같은 lane을 사용하는 요청은 제출 순서를 유지한다. 전체 FLUSH는 앞선
-요청을 정리한 뒤 모든 활성 lane에서 완료되어야 한다. 응답을 잃은 WRITE는
-재전송하지 않는다.
+요청을 정리한 뒤 모든 활성 lane에서 완료되어야 한다. WRITE 본문 송신을
+시도한 뒤 결과를 확인하지 못하거나 owner가 `OutcomeUnknown`을 반환하면,
+현재 볼륨 grant의 해당 lane을 차단한다. 차단된 lane은 후속 I/O와 FLUSH를
+실패시키며 다른 lane의 독립 요청은 진행한다. 같은 커널 장치를 재연결할
+때는 더 높은 attachment generation의 grant가 owner FLUSH 검증을 통과한
+뒤 상태를 초기화한다.
 유휴 소켓은 기존 owner의 `LIMIT` 요청으로 유지한다. `control.c`는 권한 있는
 관리 프로세스가 전달한 kTLS 소켓을 검증·보존한다. TLS 핸드셰이크와 인증은
-소켓 인계 전에 관리 프로세스가 완료해야 한다.
+소켓 인계 전에 관리 프로세스가 완료해야 한다. 연결 도구는 `TCP_NODELAY`를
+설정해 WRITE의 남은 TLS 조각이 앞선 조각의 지연 ACK를 기다리지 않게 한다.
 [Linux TLS handshake](https://docs.kernel.org/networking/tls-handshake.html) · [Linux blk-mq](https://docs.kernel.org/block/blk-mq.html)
 
 워커의 writer 권한을 교체할 때는 볼륨 큐를 멈추고, 이전 writer를 영속
@@ -78,4 +83,27 @@ generation·route와 저장된 장치 번호를 함께 확인해 같은 장치�
 Rust에서 발행한 맵으로 C 주소 계산기를 검사한다. 격리된 Linux 워커에서는
 `dev/benchmarks/block-csi/kernel-map/check-linux.sh`로 커널 모듈의
 map 교체와 기존 pin 보존을 검사할 수 있다. Linux arm64 6.8.0-117에서
-테스트 모듈을 로드해 이를 검증하고 언로드했다.
+테스트 모듈을 로드해 이를 검증하고 언로드했다. 같은 환경에서 모듈을
+로드한 뒤 `sudo python3 dev/benchmarks/block-csi/write_outcome.py <attach-helper>`로
+TLS 테스트 owner의 응답에 따른 WRITE·FLUSH 차단과 grant 교체를 검사할 수 있다.
+
+## 요청 지연 진단
+
+`gamja_block:gamja_block_request`는 요청 하나의 큐 대기, 워크큐 스케줄링,
+실행, 완료 준비 시간을 기록한다. `gamja_block:gamja_block_owner_rpc`는
+같은 요청 번호로 각 shard RPC의 순번, Pool ID, epoch, 소요 시간과 owner가
+보낸 `x-gamja-io-trace` 값을 기록한다. 여러 stripe를 지나는 요청과
+여러 lane에 보내는 FLUSH에는 RPC 기록이 여러 개 붙을 수 있다.
+
+두 이벤트는 기본 비활성이다. 활성화한 요청에서만 추적 번호를 발급하고,
+owner RPC 이벤트가 활성일 때만 응답 ID를 파싱한다. ID가 없거나 중복 또는
+오류가 있으면 응답 자체의 성공·실패는 기존과 같고 진단 ID는 0이다.
+
+격리된 tracefs 인스턴스에서 두 이벤트를 켜고 요청 이벤트의
+`snapshot:1 if elapsed_ns > 50000000` 트리거를 사용하면 50 ms를 넘긴 첫
+요청의 직전 링을 보존할 수 있다. 캡처별로 Pool owner 로그를 분리하고
+`dev/benchmarks/block-csi/request_timing.py`에 snapshot, `--owner <pool>=<log>`,
+`--wall-offset-ns <min> <max>`를 넘겨 연결한다. 같은 캡처에서 커널 단조
+시각과 owner 벽시계 사이의 오프셋 범위를 측정해야 한다. 수집기는 RPC
+생존 구간 밖의 로그를 제외하고, 구간 안에서 중복되는 ID를 모호한 연결로
+보고한다. owner가 재시작하기 전과 후의 로그는 프로세스별로 분리한다.
