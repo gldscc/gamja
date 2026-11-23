@@ -5,11 +5,12 @@ use super::{
     format::{FORMAT_KEY, PoolFormat},
 };
 use filesystem::{
-    ApprovedBatch, ApprovedBlockEdit, ApprovedPayload, ApprovedView, BLOCK_BYTES, JournalAccess,
+    ApprovedBatch, ApprovedEdit, ApprovedPayload, ApprovedView, BLOCK_BYTES, JournalAccess,
     JournalApproval, JournalGroupApproval, MAX_JOURNAL_OVERWRITES,
 };
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
 use std::{
+    io::Write,
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
@@ -243,13 +244,25 @@ pub(super) struct RawBlock {
 }
 
 impl ApprovedPayload for RawBlock {
-    fn read(&self, snapshot: &Snapshot, output: &mut [u8; BLOCK_BYTES]) -> Result<()> {
-        snapshot.read_bytes(self.address, output)?;
-        if ChunkId::from_bytes(output) != self.hash {
+    fn copy_range(
+        &self,
+        snapshot: &Snapshot,
+        offset: u64,
+        length: u64,
+        output: &mut dyn Write,
+    ) -> Result<()> {
+        let mut block = [0; BLOCK_BYTES];
+        snapshot.read_bytes(self.address, &mut block)?;
+        if ChunkId::from_bytes(&block) != self.hash {
             return Err(Error::Corruption(
                 "approved Files payload digest differs".into(),
             ));
         }
+        let end = offset
+            .checked_add(length)
+            .filter(|end| *end <= BLOCK_BYTES as u64)
+            .ok_or_else(|| Error::Corruption("approved Files read exceeds payload".into()))?;
+        output.write_all(&block[offset as usize..end as usize])?;
         Ok(())
     }
 }
@@ -261,14 +274,15 @@ struct ExistingBlock {
 }
 
 impl ApprovedPayload for ExistingBlock {
-    fn read(&self, snapshot: &Snapshot, output: &mut [u8; BLOCK_BYTES]) -> Result<()> {
-        self.blob.read_range_at(
-            snapshot,
-            &self.receipt,
-            0,
-            BLOCK_BYTES as u64,
-            &mut std::io::Cursor::new(output.as_mut_slice()),
-        )
+    fn copy_range(
+        &self,
+        snapshot: &Snapshot,
+        offset: u64,
+        length: u64,
+        output: &mut dyn Write,
+    ) -> Result<()> {
+        self.blob
+            .read_range_at(snapshot, &self.receipt, offset, length, output)
     }
 
     fn reused_receipt(&self) -> Option<&PreparedReceipt> {
@@ -716,10 +730,7 @@ impl FilesJournal {
                             _memory: memory,
                         })
                     };
-                Ok(ApprovedBlockEdit {
-                    edit: edit.write.edit,
-                    payload,
-                })
+                Ok(ApprovedEdit::block(edit.write.edit, payload))
             })
             .collect::<Result<ApprovedBatch>>()?;
         let mut projection = self.projection.lock().map_err(|_| projection_error())?;

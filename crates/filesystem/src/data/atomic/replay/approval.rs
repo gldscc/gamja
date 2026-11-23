@@ -1,6 +1,7 @@
 //! Prepare bounded Files overwrites under journal admission.
 use super::*;
 use crate::data::read::block_receipt;
+use std::ops::Range;
 
 fn full_journal_block(offset: u64, input: &[u8]) -> Option<(&[u8; BLOCK_BYTES], u64)> {
     let end = offset.checked_add(BLOCK_BYTES as u64)?;
@@ -42,7 +43,10 @@ fn reused_blocks(
             .into_iter()
             .flat_map(ApprovedView::iter)
             .filter(|entry| {
-                entry.edit.inode == overwrite.inode && entry.edit.offset == overwrite.offset
+                let range = entry.range();
+                entry.inode() == overwrite.inode
+                    && range.start < overwrite.offset + BLOCK_BYTES as u64
+                    && range.end > overwrite.offset
             })
             .try_fold(None, |previous, entry| {
                 let current = entry.payload.reused_receipt()?;
@@ -348,15 +352,11 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         timestamp: Time,
         check: impl FnOnce(&Attributes) -> Result<()>,
     ) -> Result<JournalBlockEdit> {
-        let tx = self.database.begin_read_at(snapshot).map_err(backend)?;
-        let (node, _) = self.projected_node_at(&tx, inode, pending)?;
-        check(&node.attrs)?;
-        if !eligible_inode(&tx, &node.attrs)? {
-            return Err(Error::Conflict);
-        }
         let end = offset
             .checked_add(BLOCK_BYTES as u64)
             .ok_or(Error::Invalid)?;
+        let (node, write) =
+            self.describe_write(snapshot, pending, inode, offset..end, timestamp, check)?;
         let kind = if end <= node.attrs.size {
             JournalEditKind::Overwrite
         } else if offset == node.attrs.size {
@@ -365,15 +365,62 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return Err(Error::Invalid);
         };
         let edit = JournalBlockEdit {
-            kind,
             inode,
-            generation: node.attrs.generation,
+            generation: write.generation,
             offset,
-            predecessor_change: node.attrs.change,
+            predecessor_change: write.predecessor_change,
             timestamp,
+            kind,
         };
         edit.validate(&node)?;
         Ok(edit)
+    }
+
+    /// Authorize an exact byte range against the inode version selected for approval.
+    pub fn describe_approved_write(
+        &self,
+        snapshot: kv::Snapshot,
+        pending: Option<ApprovedView>,
+        inode: u64,
+        range: Range<u64>,
+        timestamp: Time,
+        check: impl FnOnce(&Attributes) -> Result<()>,
+    ) -> Result<ApprovedWrite> {
+        let (node, edit) =
+            self.describe_write(snapshot, pending, inode, range, timestamp, check)?;
+        edit.validate(&node)?;
+        Ok(edit)
+    }
+
+    fn describe_write(
+        &self,
+        snapshot: kv::Snapshot,
+        pending: Option<ApprovedView>,
+        inode: u64,
+        range: Range<u64>,
+        timestamp: Time,
+        check: impl FnOnce(&Attributes) -> Result<()>,
+    ) -> Result<(Node, ApprovedWrite)> {
+        let bytes = range
+            .end
+            .checked_sub(range.start)
+            .and_then(|bytes| u32::try_from(bytes).ok())
+            .ok_or(Error::Invalid)?;
+        let tx = self.database.begin_read_at(snapshot).map_err(backend)?;
+        let (node, _) = self.projected_node_at(&tx, inode, pending)?;
+        check(&node.attrs)?;
+        if !eligible_inode(&tx, &node.attrs)? {
+            return Err(Error::Conflict);
+        }
+        let edit = ApprovedWrite {
+            inode,
+            generation: node.attrs.generation,
+            offset: range.start,
+            bytes,
+            predecessor_change: node.attrs.change,
+            timestamp,
+        };
+        Ok((node, edit))
     }
 
     /// Embedded offline owner only: the Pool gate excludes other writers until approval.

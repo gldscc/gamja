@@ -10,7 +10,7 @@ mod store;
 mod trees;
 
 pub use data::atomic::{
-    ApprovedBatch, ApprovedBlockEdit, ApprovedPayload, ApprovedView, AtomicBlockPlan,
+    ApprovedBatch, ApprovedEdit, ApprovedPayload, ApprovedView, ApprovedWrite, AtomicBlockPlan,
     AtomicBlockWriter, JournalAccess, JournalApproval, JournalBlockEdit, JournalEditKind,
     JournalGroupApproval, MAX_JOURNAL_OVERWRITES, PreparedBatch, PreparedGroupError,
     PreparedJournalReplay, journal_edit_survives,

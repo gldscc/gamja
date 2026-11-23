@@ -8,18 +8,13 @@ use std::{
 };
 
 mod approval;
+mod extent;
+pub use extent::{ApprovedEdit, ApprovedWrite};
 #[cfg(test)]
 mod tests;
 
-/// One admitted journal block and its immutable payload, held until its read body drops.
-#[derive(Clone)]
-pub struct ApprovedBlockEdit {
-    pub edit: JournalBlockEdit,
-    pub payload: Arc<dyn ApprovedPayload>,
-}
-
 /// The edits in one approval record, in approval order.
-pub type ApprovedBatch = Arc<[ApprovedBlockEdit]>;
+pub type ApprovedBatch = Arc<[ApprovedEdit]>;
 pub const MAX_JOURNAL_OVERWRITES: usize = 4;
 
 /// References to the approval records newer than the captured root's cut, in approval order.
@@ -57,7 +52,7 @@ impl ApprovedView {
         })
     }
 
-    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &ApprovedBlockEdit> {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &ApprovedEdit> {
         self.batches
             .iter()
             .flatten()
@@ -67,7 +62,13 @@ impl ApprovedView {
 }
 
 pub trait ApprovedPayload: Send + Sync {
-    fn read(&self, snapshot: &kv::Snapshot, output: &mut [u8; BLOCK_BYTES]) -> ::model::Result<()>;
+    fn copy_range(
+        &self,
+        snapshot: &kv::Snapshot,
+        offset: u64,
+        length: u64,
+        output: &mut dyn std::io::Write,
+    ) -> ::model::Result<()>;
 
     /// A proof that retains this exact durable block receipt.
     fn reused_receipt(&self) -> Option<&PreparedReceipt> {
@@ -135,26 +136,24 @@ pub struct JournalBlockEdit {
 }
 
 impl JournalBlockEdit {
-    fn validate(self, node: &Node) -> Result<u64> {
-        if self.inode != node.attrs.inode
-            || self.generation != node.attrs.generation
-            || self.predecessor_change != node.attrs.change
-        {
-            return Err(Error::Stale);
+    fn as_write(self) -> ApprovedWrite {
+        ApprovedWrite {
+            inode: self.inode,
+            generation: self.generation,
+            predecessor_change: self.predecessor_change,
+            timestamp: self.timestamp,
+            offset: self.offset,
+            bytes: BLOCK_BYTES as u32,
         }
-        let end = self
-            .offset
-            .checked_add(BLOCK_BYTES as u64)
-            .filter(|&end| end <= i64::MAX as u64)
-            .ok_or(Error::Invalid)?;
+    }
+
+    fn validate(self, node: &Node) -> Result<u64> {
+        let end = self.as_write().validate(node)?;
         let valid_position = match self.kind {
             JournalEditKind::Overwrite => end <= node.attrs.size,
             JournalEditKind::AppendAtEof => self.offset == node.attrs.size,
         };
-        if node.attrs.kind != Kind::File
-            || node.attrs.nlink == 0
-            || node.attrs.change == u64::MAX
-            || self.timestamp.nanos >= 1_000_000_000
+        if end > i64::MAX as u64
             || !self.offset.is_multiple_of(BLOCK_BYTES as u64)
             || !valid_position
         {
@@ -166,13 +165,7 @@ impl JournalBlockEdit {
     /// Apply the approved state to a local inode version and return its block number.
     pub(crate) fn project(self, node: &mut Node) -> Result<u64> {
         let end = self.validate(node)?;
-        if self.kind == JournalEditKind::AppendAtEof {
-            node.attrs.size = end;
-        }
-        node.attrs.change += 1;
-        node.data_change = node.attrs.change;
-        node.attrs.mtime = self.timestamp;
-        node.attrs.ctime = self.timestamp;
+        self.as_write().apply(node, end);
         Ok(self.offset / BLOCK_BYTES as u64)
     }
 }

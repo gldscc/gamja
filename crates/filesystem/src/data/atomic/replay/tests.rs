@@ -6,8 +6,14 @@ use std::sync::{Mutex, RwLock};
 struct Payload(u8);
 
 impl ApprovedPayload for Payload {
-    fn read(&self, _: &kv::Snapshot, output: &mut [u8; BLOCK_BYTES]) -> ::model::Result<()> {
-        output.fill(self.0);
+    fn copy_range(
+        &self,
+        _: &kv::Snapshot,
+        _: u64,
+        length: u64,
+        output: &mut dyn std::io::Write,
+    ) -> ::model::Result<()> {
+        output.write_all(&vec![self.0; length as usize])?;
         Ok(())
     }
 }
@@ -50,6 +56,104 @@ fn exact_eof_edit_project_advances_only_the_expected_size() {
     assert_eq!(node.attrs.mtime, edit.timestamp);
     assert_eq!(node.attrs.ctime, edit.timestamp);
     assert!(matches!(edit.project(&mut node), Err(Error::Stale)));
+}
+
+#[test]
+fn projected_range_writes_preserve_holes_and_unshadowed_bytes() {
+    struct ExactPayload(&'static [u8]);
+    impl ApprovedPayload for ExactPayload {
+        fn copy_range(
+            &self,
+            _: &kv::Snapshot,
+            offset: u64,
+            length: u64,
+            output: &mut dyn std::io::Write,
+        ) -> ::model::Result<()> {
+            output.write_all(&self.0[offset as usize..(offset + length) as usize])?;
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (store, files) = native_files(dir.path());
+    let inode = files
+        .create_node(
+            files.root(),
+            "sparse",
+            Kind::File,
+            &SetAttributes::default(),
+            None,
+        )
+        .unwrap();
+    let file = files.getattr(inode).unwrap();
+    let origin = BLOCK_BYTES as u64 - 3;
+    let edit = |offset, bytes: &'static [u8], step| {
+        ApprovedEdit::write(
+            ApprovedWrite {
+                inode: file.inode,
+                generation: file.generation,
+                predecessor_change: file.change + step,
+                timestamp: Time {
+                    seconds: step as i64,
+                    nanos: 0,
+                },
+                offset,
+                bytes: bytes.len() as u32,
+            },
+            Arc::new(ExactPayload(bytes)),
+        )
+        .unwrap()
+    };
+    let first_two = Arc::new([
+        edit(origin, &[1, 2, 3, 4, 5, 6], 0),
+        edit(origin + 2, &[7, 8], 1),
+    ]);
+    let pending = ApprovedView::new([Some(first_two.clone()), None, None, None]);
+    let timestamp = Time {
+        seconds: 3,
+        nanos: 0,
+    };
+    let last = files
+        .describe_approved_write(
+            store.snapshot().unwrap(),
+            pending,
+            file.inode,
+            origin + 8..origin + 9,
+            timestamp,
+            |attrs| {
+                assert_eq!(attrs.size, origin + 6);
+                assert_eq!(attrs.change, file.change + 2);
+                Ok(())
+            },
+        )
+        .unwrap();
+    let journal = Journal {
+        store,
+        pending: ApprovedView::new([
+            Some(first_two),
+            Some(Arc::new([ApprovedEdit::write(
+                last,
+                Arc::new(ExactPayload(&[9])),
+            )
+            .unwrap()])),
+            None,
+            None,
+        ])
+        .unwrap(),
+        gate: RwLock::new(()),
+        prepared: Mutex::new(Vec::new()),
+    };
+    let files = files.with_journal(Arc::new(journal)).with_native_reads(
+        |_, _, _, _, _, _| unreachable!("the original file is a hole"),
+        |_, _, _| unreachable!("the original file is a hole"),
+        |_, _, _, _, _, _| unreachable!("the original file is a hole"),
+    );
+    let (attrs, body) = files.pin_file(file.inode).unwrap();
+    assert_eq!(attrs.size, origin + 9);
+    assert_eq!(attrs.change, file.change + 3);
+    assert_eq!(attrs.mtime.seconds, 3);
+    let mut output = Vec::new();
+    body.unwrap().copy(origin - 1, 10, &mut output).unwrap();
+    assert_eq!(output, [0, 1, 2, 7, 8, 5, 6, 0, 0, 9]);
 }
 
 struct Journal {
@@ -511,19 +615,21 @@ fn mixed_inode_approvals_project_in_order_and_read_the_latest_block() {
     let (store, files) = native_files(dir.path());
     let first = create_file(&files, "first");
     let second = create_file(&files, "second");
-    let edit = |attrs: &Attributes, block, step, fill| ApprovedBlockEdit {
-        edit: JournalBlockEdit {
-            kind: JournalEditKind::Overwrite,
-            inode: attrs.inode,
-            generation: attrs.generation,
-            offset: block * BLOCK_BYTES as u64,
-            predecessor_change: attrs.change + step,
-            timestamp: Time {
-                seconds: i64::from(fill),
-                nanos: 0,
+    let edit = |attrs: &Attributes, block, step, fill| {
+        ApprovedEdit::block(
+            JournalBlockEdit {
+                kind: JournalEditKind::Overwrite,
+                inode: attrs.inode,
+                generation: attrs.generation,
+                offset: block * BLOCK_BYTES as u64,
+                predecessor_change: attrs.change + step,
+                timestamp: Time {
+                    seconds: i64::from(fill),
+                    nanos: 0,
+                },
             },
-        },
-        payload: Arc::new(Payload(fill)),
+            Arc::new(Payload(fill)),
+        )
     };
     let journal = Arc::new(Journal {
         store: store.clone(),

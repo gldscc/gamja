@@ -12,7 +12,7 @@ use contracts::{BlobPort, NamespacePort};
 use model::PreparedReceipt;
 pub use prepare::{PreparedBatch, PreparedGroupError};
 pub use replay::{
-    ApprovedBatch, ApprovedBlockEdit, ApprovedPayload, ApprovedView, JournalAccess,
+    ApprovedBatch, ApprovedEdit, ApprovedPayload, ApprovedView, ApprovedWrite, JournalAccess,
     JournalApproval, JournalBlockEdit, JournalEditKind, JournalGroupApproval,
     MAX_JOURNAL_OVERWRITES, PreparedJournalReplay, journal_edit_survives,
 };

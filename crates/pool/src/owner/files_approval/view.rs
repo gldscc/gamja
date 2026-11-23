@@ -1,7 +1,7 @@
 //! Bounded Files read projection and snapshot-relative checkpoint visibility.
 use super::super::files_journal::RawBlock;
 use super::{Files, corrupt, decode, file_error};
-use filesystem::{ApprovedBatch, ApprovedBlockEdit, ApprovedView, BLOCK_BYTES, model::Attributes};
+use filesystem::{ApprovedBatch, ApprovedEdit, ApprovedView, BLOCK_BYTES, model::Attributes};
 use model::{DatasetId, Error, Result};
 use std::sync::{Arc, Mutex};
 use volume::{
@@ -77,10 +77,7 @@ impl View {
             sequence: record.sequence(),
             incarnation: payload.incarnation(),
             reader: payload.checkpoint_reader(),
-            batch: Arc::new([ApprovedBlockEdit {
-                edit,
-                payload: Arc::new(raw),
-            }]),
+            batch: Arc::new([ApprovedEdit::block(edit, Arc::new(raw))]),
         };
         let slot = payload.lane() * SLOTS as usize + ((record.sequence() - 1) % SLOTS) as usize;
         let mut slots = self.slots.lock().map_err(|_| poisoned())?;
@@ -187,7 +184,7 @@ impl View {
 }
 
 pub(super) fn reserve_block(store: &Store) -> Result<MemoryLease> {
-    store.reserve_memory(size_of::<RawBlock>() + size_of::<ApprovedBlockEdit>() + 128)
+    store.reserve_memory(size_of::<RawBlock>() + size_of::<ApprovedEdit>() + 128)
 }
 
 fn exhausted() -> Error {

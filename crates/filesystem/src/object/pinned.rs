@@ -273,11 +273,10 @@ pub(crate) fn project_pending_node(
     };
     let inode = node.attrs.inode;
     let mut matched = false;
-    for pending in view.iter().filter(|edit| edit.edit.inode == inode) {
+    for pending in view.iter().filter(|edit| edit.inode() == inode) {
         pending
-            .edit
             .project(node)
-            .map_err(|_| corrupt("approved file block edit disagrees with selected root"))?;
+            .map_err(|_| corrupt("approved file edit disagrees with selected root"))?;
         matched = true;
     }
     Ok(matched)
@@ -397,33 +396,37 @@ impl<B> Body<B> {
     }
     fn copy_range(&self, offset: u64, length: u64, output: &mut dyn Write) -> ::model::Result<()> {
         let end = self.end(offset, length)?;
+        let Some(view) = &self.pending else {
+            return self.copy_cow(offset, end, output);
+        };
         let mut position = offset;
-        if let Some(view) = &self.pending {
-            while position < end {
-                let Some(pending) = view
-                    .iter()
-                    .rev() // A tied offset keeps the newest approval.
-                    .filter(|edit| {
-                        let block = edit.edit.offset;
-                        edit.edit.inode == self.inode
-                            && block < end
-                            && block + BLOCK_BYTES as u64 > position
-                    })
-                    .min_by_key(|edit| edit.edit.offset)
-                else {
+        while position < end {
+            let mut through = end;
+            let mut selected = None;
+            // A newer edit with a later start shadows only the suffix of an older edit.
+            for edit in view.iter().rev().filter(|edit| edit.inode() == self.inode) {
+                let range = edit.range();
+                if range.start > position {
+                    through = through.min(range.start);
+                } else if range.end > position {
+                    through = through.min(range.end);
+                    selected = Some((edit, range.start));
                     break;
-                };
-                let block = pending.edit.offset;
-                let start = position.max(block);
-                let stop = end.min(block + BLOCK_BYTES as u64);
-                self.copy_cow(position, start, output)?;
-                let mut bytes = [0; BLOCK_BYTES];
-                pending.payload.read(self.snapshot()?, &mut bytes)?;
-                output.write_all(&bytes[(start - block) as usize..(stop - block) as usize])?;
-                position = stop;
+                }
             }
+            if let Some((edit, start)) = selected {
+                edit.payload.copy_range(
+                    self.snapshot()?,
+                    position - start,
+                    through - position,
+                    output,
+                )?;
+            } else {
+                self.copy_cow(position, through, output)?;
+            }
+            position = through;
         }
-        self.copy_cow(position, end, output)
+        Ok(())
     }
 }
 
