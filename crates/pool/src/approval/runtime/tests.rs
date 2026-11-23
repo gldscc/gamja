@@ -79,6 +79,7 @@ fn server_workers_settle_mixed_jobs_and_wait_for_preparing_block_before_flush() 
         FILES,
         inode,
         0,
+        BLOCK_BYTES,
         credits.acquire(Class::Nfs, 1, BLOCK_BYTES)?,
     )?;
     let mut commit = runtime.commit_file(FILES, inode, 0, 0)?;
@@ -249,6 +250,90 @@ fn uncertain_publication_completes_waiters_without_dispatching_them() -> Result<
         Err(Error::OutcomeUnknown(_))
     ));
     Ok(())
+}
+
+#[test]
+fn files_range_replay_and_checkpoint_preserve_partial_blocks() -> Result<()> {
+    const DATASET: DatasetId = DatasetId(7);
+    const TRANSFER: usize = 1024 * 1024;
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("pool")];
+    let limits = Limits::default();
+    let pool = Pool::create_image(&paths[0], 128 << 20, limits.clone())?;
+    let files = pool.filesystem(DATASET, true)?;
+    let inode = files
+        .create_node(
+            files.root(),
+            "file",
+            Kind::File,
+            &SetAttributes::default(),
+            None,
+        )
+        .map_err(|error| Error::Backend(Box::new(error)))?;
+    drop((files, pool));
+    Pool::bind_shared_approval(&paths, limits.clone())?;
+
+    let runtime = Runtime::open(&paths, limits.clone())?;
+    let credits = Credits::new(
+        1,
+        limits.memory_bytes,
+        limits.max_transfer_bytes,
+        [false, false, true],
+    )?;
+    for (offset, body) in [
+        (3, Bytes::from_static(&[1; TRANSFER])),
+        (4, Bytes::from_static(b"yz")),
+        (4, Bytes::from_static(b"yz")),
+        (2 * TRANSFER as u64 + 3, Bytes::from_static(&[2; TRANSFER])),
+    ] {
+        let bytes = body.len();
+        let completion = runtime
+            .admit_file(
+                DATASET,
+                inode,
+                offset,
+                bytes,
+                credits.acquire(Class::Nfs, 1, bytes)?,
+            )?
+            .submit(body, |_| Ok(()))?;
+        assert!(runtime.dispatch(Duration::ZERO)?);
+        assert!(matches!(wait(completion)?, Outcome::Complete));
+    }
+    drop(runtime);
+
+    let check = |runtime: &Runtime| -> Result<()> {
+        let mut head = [99; 8];
+        let bytes = runtime.read_file(DATASET, inode, 0, &mut head, |attrs| {
+            assert_eq!(attrs.size, 3 * TRANSFER as u64 + 3);
+            Ok(())
+        })?;
+        assert_eq!(bytes, head.len());
+        assert_eq!(head, [0, 0, 0, 1, b'y', b'z', 1, 1]);
+        let mut tail = [99; 4];
+        assert_eq!(
+            runtime.read_file(DATASET, inode, 3 * TRANSFER as u64, &mut tail, |_| Ok(()))?,
+            3
+        );
+        assert_eq!(tail, [2, 2, 2, 99]);
+        let mut gap = [99; 4];
+        assert_eq!(
+            runtime.read_file(DATASET, inode, TRANSFER as u64, &mut gap, |_| Ok(()))?,
+            4
+        );
+        assert_eq!(gap, [1, 1, 1, 0]);
+        Ok(())
+    };
+    let runtime = Runtime::open(&paths, limits.clone())?;
+    check(&runtime)?;
+    assert_eq!(runtime.checkpoint(4)?, 3);
+    drop(runtime);
+    let runtime = Runtime::open(&paths, limits.clone())?;
+    check(&runtime)?;
+    assert_eq!(runtime.checkpoint(4)?, 1);
+    check(&runtime)?;
+    drop(runtime);
+    let runtime = Runtime::open(&paths, limits)?;
+    check(&runtime)
 }
 
 fn wait(mut completion: Completion) -> Result<Outcome> {

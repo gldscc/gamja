@@ -13,7 +13,7 @@ pub use data::atomic::{
     ApprovedBatch, ApprovedEdit, ApprovedPayload, ApprovedView, ApprovedWrite, AtomicBlockPlan,
     AtomicBlockWriter, JournalAccess, JournalApproval, JournalBlockEdit, JournalEditKind,
     JournalGroupApproval, MAX_JOURNAL_OVERWRITES, PreparedBatch, PreparedGroupError,
-    PreparedJournalReplay, journal_edit_survives,
+    PreparedJournalReplay, WriteFragment, WriteSource, journal_edit_survives,
 };
 pub use format::BLOCK_BYTES;
 pub use object::{NativeListing, NativeListingNode, PinnedFile, PinnedObject};

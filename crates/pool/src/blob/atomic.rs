@@ -94,6 +94,41 @@ impl EncodedBlob {
     }
 }
 impl NativeBlob {
+    pub(crate) fn encode_checkpoint_block(
+        &self,
+        dataset: DatasetId,
+        bytes: Vec<u8>,
+        mut memory: MemoryLease,
+    ) -> Result<EncodedBlob> {
+        let logical = filesystem::BLOCK_BYTES;
+        if bytes.len() != logical {
+            return Err(Error::InvalidArgument("invalid materialized Files block"));
+        }
+        memory.resize(bytes.capacity() + size_of::<EncodedBlob>() + size_of::<Chunk>() + 512)?;
+        let hash = ChunkId::from_bytes(&bytes);
+        Ok(EncodedBlob {
+            store_id: self.store().id(),
+            dataset,
+            hash,
+            logical: logical as u64,
+            chunks: vec![Chunk {
+                hash,
+                logical: logical as u32,
+                payload: Some(Payload::Owned {
+                    codec: ::blob::compression::RAW,
+                    bytes,
+                }),
+                journal: None,
+                verified: None,
+            }],
+            backing_bytes: 0,
+            body_backing: None,
+            deferred: None,
+            _verified_view: None,
+            _memory: memory,
+        })
+    }
+
     /// Encode trusted small data before acquiring the Store writer. Retained payload remains budget-leased.
     pub fn encode_small(&self, dataset: DatasetId, bytes: &[u8]) -> Result<EncodedBlob> {
         self.encode_small_with_context(dataset, SmallInput::Borrowed(bytes), &mut None)

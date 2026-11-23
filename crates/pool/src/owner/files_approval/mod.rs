@@ -1,10 +1,11 @@
 //! Files publication and typed checkpoint staging through Store-wide approvals.
+mod range;
 mod view;
 
 use super::{
     Files, Pool,
     files_journal::file_error,
-    files_write::{EDIT_BYTES, FileWrite, decode_edit, encode_edit},
+    files_write::{EDIT_BYTES, FileWrite, decode_edit},
 };
 use crate::approval::{Footprint, Resource};
 use bytes::Bytes;
@@ -15,7 +16,6 @@ use filesystem::{
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
 use std::sync::Arc;
 pub use view::View;
-use view::reserve_block;
 use volume::{
     Transaction,
     budget::WriteCost,
@@ -49,23 +49,20 @@ pub struct Request {
     dataset: DatasetId,
     inode: u64,
     offset: u64,
+    bytes: usize,
 }
 
 impl Request {
-    pub fn new(dataset: DatasetId, inode: u64, offset: u64) -> Result<Self> {
-        if dataset == crate::SYSTEM_DATASET
-            || inode == 0
-            || !offset.is_multiple_of(BLOCK_BYTES as u64)
-            || offset
-                .checked_add(BLOCK_BYTES as u64)
-                .is_none_or(|end| end > i64::MAX as u64)
-        {
-            return Err(Error::InvalidArgument("invalid aligned Files approval"));
+    pub fn new(dataset: DatasetId, inode: u64, offset: u64, bytes: usize) -> Result<Self> {
+        if dataset == crate::SYSTEM_DATASET || inode == 0 {
+            return Err(Error::InvalidArgument("invalid Files approval inode"));
         }
+        range::check_range(offset, bytes)?;
         Ok(Self {
             dataset,
             inode,
             offset,
+            bytes,
         })
     }
 
@@ -75,22 +72,34 @@ impl Request {
             Access {
                 resource: Resource::FilesData(self.dataset.0, self.inode),
                 start: self.offset,
-                end: self.offset + BLOCK_BYTES as u64,
+                end: self.offset + self.bytes as u64,
                 write: true,
             },
         ])
     }
 
-    /// The ingress caller retains its existing byte credit for this owned block.
+    /// The ingress caller retains its existing byte credit for this payload.
     pub fn prepare(self, body: Bytes) -> Result<Mutation> {
-        if body.len() != BLOCK_BYTES {
+        if body.len() != self.bytes {
             return Err(Error::InvalidArgument(
-                "Files body differs from admitted block size",
+                "Files body differs from admitted range",
             ));
+        }
+        let mut hashes = [ChunkId([0; 32]); range::FRAGMENTS];
+        let first = (BLOCK_BYTES - (self.offset % BLOCK_BYTES as u64) as usize).min(body.len());
+        if first < body.len() {
+            hashes[0] = ChunkId::from_bytes(&body[..first]);
+            for (hash, block) in hashes[1..]
+                .iter_mut()
+                .zip(body[first..].chunks(BLOCK_BYTES))
+            {
+                *hash = ChunkId::from_bytes(block);
+            }
         }
         Ok(Mutation {
             request: self,
             body,
+            hashes,
         })
     }
 }
@@ -98,6 +107,7 @@ impl Request {
 pub struct Mutation {
     request: Request,
     body: Bytes,
+    hashes: [ChunkId; range::FRAGMENTS],
 }
 
 impl Mutation {
@@ -127,49 +137,35 @@ impl Mutation {
             let (snapshot, pending) = view.capture(request.dataset, request.inode)?;
             Pool::check_files_move_with(request.dataset, |key| snapshot.get(key))?;
             files
-                .describe_approved_block(
+                .describe_approved_write(
                     snapshot,
                     pending,
                     request.inode,
-                    request.offset,
+                    request.offset..request.offset + request.bytes as u64,
                     now,
                     &check,
                 )
                 .map_err(file_error)
         };
         let edit = describe()?;
-        let hash = ChunkId([0; 32]);
-        let raw_frame = [crate::blob::journal::Frame::raw(hash, BLOCK_BYTES as u32)];
-        // Named receipt IDs come from the durable lane sequence. Use a placeholder
-        // here because preflight only needs the maximum encoded key and value sizes.
-        let receipt = PreparedReceipt {
-            dataset_id: request.dataset,
-            operation_id: OperationId(1),
-            content_hash: hash,
-            logical_bytes: BLOCK_BYTES as u64,
-        };
-        let (operations, bytes) = files
-            .journal_checkpoint_cost(&[(edit, receipt.clone())], &[])
-            .map_err(file_error)?;
-        let cost = WriteCost {
-            operations: operations + 3,
-            bytes: bytes + 256,
-        } + crate::blob::journal::checkpoint_cost(&receipt, &raw_frame)
-            + crate::blob::journal::checkpoint_counter_cost(request.dataset);
+        let fragments = range::count(request.offset, request.bytes);
+        let cost = range::checkpoint_cost(files, edit)?;
         if !cost.fits(pool.store.limits().write_limit()) {
             return Err(Error::ResourceExhausted(
                 "Files approval does not fit a checkpoint".into(),
             ));
         }
-        let memory = reserve_block(&pool.store)?;
-        let mut encoded = [0; Decision::HEADER_BYTES + MUTATION_BYTES];
-        let descriptor = &mut encoded[Decision::HEADER_BYTES..];
-        descriptor[..4].copy_from_slice(KIND);
-        descriptor[4..12].copy_from_slice(&request.dataset.0.to_be_bytes());
-        descriptor[12] = u8::from(edit.kind == JournalEditKind::AppendAtEof);
-        encode_edit(edit, &mut descriptor[13..]);
+        let memory = view::reserve_range(&pool.store)?;
+        let mut encoded = [0; Decision::HEADER_BYTES + range::MAX_DESCRIPTOR];
+        let encoded = &mut encoded[..Decision::HEADER_BYTES + range::descriptor_bytes(fragments)];
+        range::encode(
+            request.dataset,
+            edit,
+            &self.hashes[..range::stored_hashes(fragments)],
+            &mut encoded[Decision::HEADER_BYTES..],
+        );
         publication.approve(
-            &mut encoded,
+            encoded,
             |lane| lane.append_single_transfer(&self.body),
             || {
                 if describe()? != edit {
@@ -186,16 +182,24 @@ impl Mutation {
 }
 
 pub fn matches(decision: &Decision<'_>) -> bool {
-    decision.mutation.starts_with(KIND)
+    decision.mutation.starts_with(KIND) || is_range(decision)
+}
+
+fn is_range(decision: &Decision<'_>) -> bool {
+    decision.mutation.starts_with(range::KIND)
 }
 
 pub(crate) fn dataset(decision: &Decision<'_>) -> Result<DatasetId> {
-    if !matches(decision) || decision.mutation.len() != MUTATION_BYTES {
+    if !matches(decision) || decision.mutation.len() < 12 {
         return Err(corrupt());
     }
-    Ok(DatasetId(u64::from_be_bytes(
+    let dataset = DatasetId(u64::from_be_bytes(
         decision.mutation[4..12].try_into().unwrap(),
-    )))
+    ));
+    if dataset == crate::SYSTEM_DATASET {
+        return Err(corrupt());
+    }
+    Ok(dataset)
 }
 
 fn decode(
@@ -243,12 +247,21 @@ pub fn checkpoint<'store>(
     payload: Payload<'_>,
     record: &Record,
     decision: Decision<'_>,
-) -> Result<Transaction<'store>> {
-    let (edit, receipt) = decode(&payload, record, &decision)?;
-    if receipt.dataset_id != files.dataset_id() || !payload.belongs_to(&pool.store) {
+) -> Result<(Transaction<'store>, bool)> {
+    let dataset = dataset(&decision)?;
+    if dataset != files.dataset_id() || !payload.belongs_to(&pool.store) {
         return Err(corrupt());
     }
-    Pool::check_files_move_with(receipt.dataset_id, |key| tx.get_committed(key))?;
+    Pool::check_files_move_with(dataset, |key| tx.get_committed(key))?;
+    if is_range(&decision) {
+        let (edit, hashes) = range::decode(record, decision.mutation, decision.epoch)?;
+        if !(tx.write_cost() + range::checkpoint_cost(files, edit)?).fits(tx.limits().write_limit())
+        {
+            return Ok((tx, false));
+        }
+        return range::checkpoint(tx, pool, files, payload, edit, hashes).map(|tx| (tx, true));
+    }
+    let (edit, receipt) = decode(&payload, record, &decision)?;
     let frame = [crate::blob::journal::Frame::raw(
         receipt.content_hash,
         BLOCK_BYTES as u32,
@@ -263,10 +276,13 @@ pub fn checkpoint<'store>(
         pool.blob
             .prepare_files_encoded_in(raw, &[&encoded], &[operation], None)
     })?;
+    if receipts.as_slice() != std::slice::from_ref(&receipt) {
+        return Err(corrupt());
+    }
     files
-        .stage_journal_edits(&writer, &[(edit, receipt)], receipts, &[], None)
+        .stage_approved_block(&writer, edit, receipt)
         .map_err(file_error)?;
-    writer.into_staged_native()
+    writer.into_staged_native().map(|tx| (tx, true))
 }
 
 fn corrupt() -> Error {

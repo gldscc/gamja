@@ -96,7 +96,7 @@ impl ProjectionReader<'_> {
 }
 
 fn needs_verification(
-    tx: &Transaction<'_>,
+    tx: &mut Transaction<'_>,
     chunk: &Chunk,
     location: Locator,
     projection: Option<&mut ProjectionReader<'_>>,
@@ -114,6 +114,23 @@ fn needs_verification(
     // A persisted dedup reference has no body of its own. The caller already checked
     // the chosen locator against its full hash and length in the transaction.
     if chunk.payload.is_none() && chunk.journal.is_none() {
+        return Ok(false);
+    }
+    if let ProjectionReader::Writer(store, scratch) = reader
+        && !volume::journal::is_segment_address(location.address)
+        && tx.has_pending_prefix(&keys::locator(location.dataset_id, location.handle))
+    {
+        let bytes = comparison_bytes(chunk, location);
+        match scratch {
+            Some(lease) if lease.bytes() < bytes => lease.resize(bytes)?,
+            Some(_) => {}
+            None => *scratch = Some(store.reserve_memory(bytes)?),
+        }
+        chunk.verify_contents_reusing(
+            &mut |address, output| tx.read_bytes(address, output),
+            location,
+            canonical,
+        )?;
         return Ok(false);
     }
     reader.with_bytes(tx, comparison_bytes(chunk, location), |read| {

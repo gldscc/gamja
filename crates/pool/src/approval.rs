@@ -144,7 +144,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                     ));
                 }
                 if block::approval::matches(&decision) {
-                    block::approval::checkpoint(tx, payload, record, decision)
+                    block::approval::checkpoint(tx, payload, record, decision).map(|tx| (tx, true))
                 } else if files_approval::matches(&decision) {
                     let dataset = files_approval::dataset(&decision)?;
                     let index = files
@@ -157,6 +157,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                     files_approval::checkpoint(tx, pool, &files[index].1, payload, record, decision)
                 } else if object_approval::matches(&decision) {
                     object_approval::checkpoint(tx, pool, payload, record, decision)
+                        .map(|tx| (tx, true))
                 } else {
                     Err(unknown_decision())
                 }

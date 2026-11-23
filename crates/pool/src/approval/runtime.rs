@@ -104,9 +104,10 @@ impl Runtime {
         dataset: DatasetId,
         inode: u64,
         offset: u64,
+        bytes: usize,
         credit: Credit,
     ) -> Result<FileWrite<'_>> {
-        let request = files::Request::new(dataset, inode, offset)?;
+        let request = files::Request::new(dataset, inode, offset, bytes)?;
         let pending = self.admit(request.footprint(), Some(credit), 0)?;
         let files = self.bound.pool.filesystem(dataset, false)?;
         Ok(FileWrite {

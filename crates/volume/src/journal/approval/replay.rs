@@ -150,7 +150,7 @@ impl ApprovalJournal {
     /// The caller publishes the replayed view only after recovery succeeds.
     pub fn recover(
         lanes: [Shard; 2],
-        apply: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
+        mut apply: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
     ) -> Result<Self> {
         if !Arc::ptr_eq(&lanes[0].store, &lanes[1].store)
             || lanes[0].identity.shard == lanes[1].identity.shard
@@ -177,7 +177,10 @@ impl ApprovalJournal {
         }
         drop(snapshot);
         let _memory = lanes[0].store.reserve_memory(lanes.len() * BUFFER_CHARGE)?;
-        let (_, last_replayed, _) = merge(&mut streams, usize::MAX, apply)?;
+        let (_, last_replayed, _) =
+            merge(&mut streams, usize::MAX, |payload, record, decision| {
+                apply(payload, record, decision).map(|()| true)
+            })?;
         Ok(Self {
             lanes,
             active: AtomicU8::new(0),
@@ -202,7 +205,9 @@ impl ApprovalJournal {
         self.checkpoint_prepared(
             maximum,
             |_| Ok(()),
-            |_, tx, payload, record, decision| apply(tx, payload, record, decision),
+            |_, tx, payload, record, decision| {
+                apply(tx, payload, record, decision).map(|tx| (tx, true))
+            },
             retire,
         )
     }
@@ -218,7 +223,7 @@ impl ApprovalJournal {
             Payload<'_>,
             &Record,
             Decision<'_>,
-        ) -> Result<Transaction<'store>>,
+        ) -> Result<(Transaction<'store>, bool)>,
         retire: impl FnOnce(&Checkpoint) -> Result<()>,
     ) -> Result<Checkpoint> {
         self.healthy()?;
@@ -258,9 +263,15 @@ impl ApprovalJournal {
         let mut writer = Some(store.begin_write()?);
         let (count, last_order, ends) = merge(&mut streams, maximum, |lane, record, decision| {
             let tx = writer.take().expect("checkpoint owns its writer");
-            writer = Some(apply(&context, tx, lane, record, decision)?);
-            Ok(())
+            let (tx, applied) = apply(&context, tx, lane, record, decision)?;
+            writer = Some(tx);
+            Ok(applied)
         })?;
+        if count == 0 {
+            return Err(Error::ResourceExhausted(
+                "first approval does not fit a checkpoint".into(),
+            ));
+        }
         let mut tx = writer.expect("checkpoint owns its writer");
         for (index, shard) in self.lanes.iter().enumerate() {
             shard.stage_checkpoint_cursor(&mut tx, starts[index], ends[index])?;
@@ -493,7 +504,7 @@ impl<'a> Replay<'a> {
 fn merge(
     streams: &mut [Replay<'_>; 2],
     maximum: usize,
-    mut apply: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
+    mut apply: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<bool>,
 ) -> Result<(usize, u64, [Cursor; 2])> {
     let mut ends = streams.each_ref().map(|stream| stream.cursor);
     let mut heads = [streams[0].read()?, streams[1].read()?];
@@ -510,14 +521,17 @@ fn merge(
                 "Store approval order repeated or reversed".into(),
             ));
         }
-        last_order = decision.order;
+        let order = decision.order;
         let payload = Payload {
             lane,
             shard: streams[lane].shard,
             extent: record.extent(),
             sequence: record.sequence(),
         };
-        apply(payload, &record, decision)?;
+        if !apply(payload, &record, decision)? {
+            break;
+        }
+        last_order = order;
         ends[lane] = record.cut;
         drop(record);
         count += 1;

@@ -9,7 +9,7 @@ use std::{
 
 mod approval;
 mod extent;
-pub use extent::{ApprovedEdit, ApprovedWrite};
+pub use extent::{ApprovedEdit, ApprovedWrite, WriteFragment, WriteSource};
 #[cfg(test)]
 mod tests;
 

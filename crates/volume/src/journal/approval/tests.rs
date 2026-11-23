@@ -475,7 +475,7 @@ fn full_proof_ring_leaves_the_other_lane_available() -> Result<()> {
                     // Preflight can open participants that need the Store writer.
                     journal.store().begin_write()?.abort()
                 },
-                |_, tx, _, _, _| Ok(tx),
+                |_, tx, _, _, _| Ok((tx, true)),
                 |_| {
                     let (lane, during_retirement) = journal.approve(
                         1,

@@ -280,12 +280,15 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         self.checkpoint_prepared(
             maximum,
             |_| Ok(()),
-            |_, tx, payload, record, decision| apply(tx, payload, record, decision),
+            |_, tx, payload, record, decision| {
+                apply(tx, payload, record, decision).map(|tx| (tx, true))
+            },
             retire,
         )
     }
 
-    /// Capture prerequisites for these visible lane prefixes before entering COW.
+    /// Capture prerequisites before entering COW. Returning `false` with the
+    /// unchanged transaction commits the preceding records and leaves this one pending.
     pub fn checkpoint_prepared<'store, C>(
         &'store self,
         maximum: usize,
@@ -296,7 +299,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
             Payload<'_>,
             &Record,
             Decision<'_>,
-        ) -> Result<Transaction<'store>>,
+        ) -> Result<(Transaction<'store>, bool)>,
         retire: impl FnOnce(&Checkpoint) -> Result<()>,
     ) -> Result<Checkpoint> {
         let result = self

@@ -1,6 +1,6 @@
 //! Bounded Files read projection and snapshot-relative checkpoint visibility.
 use super::super::files_journal::RawBlock;
-use super::{Files, corrupt, decode, file_error};
+use super::{Files, corrupt, dataset, decode, file_error, is_range, range};
 use filesystem::{ApprovedBatch, ApprovedEdit, ApprovedView, BLOCK_BYTES, model::Attributes};
 use model::{DatasetId, Error, Result};
 use std::sync::{Arc, Mutex};
@@ -51,7 +51,12 @@ impl View {
         record: &Record,
         decision: Decision<'_>,
     ) -> Result<()> {
-        self.install(payload, record, decision, reserve_block(&self.store)?)
+        let memory = if is_range(&decision) {
+            reserve_range(&self.store)?
+        } else {
+            reserve_block(&self.store)?
+        };
+        self.install(payload, record, decision, memory)
     }
 
     pub(super) fn install(
@@ -64,20 +69,31 @@ impl View {
         if !payload.belongs_to(&self.store) {
             return Err(corrupt());
         }
-        let (edit, receipt) = decode(&payload, record, &decision)?;
-        let raw = RawBlock {
-            address: payload.segment_address(0, BLOCK_BYTES)?,
-            hash: receipt.content_hash,
-            _memory: memory,
+        let dataset = dataset(&decision)?;
+        let (inode, edit) = if is_range(&decision) {
+            let (edit, hashes) = range::decode(record, decision.mutation, decision.epoch)?;
+            let body = range::RangeBody::new(edit, &payload, hashes, memory)?;
+            (
+                edit.inode,
+                ApprovedEdit::write(edit, Arc::new(body)).map_err(file_error)?,
+            )
+        } else {
+            let (edit, receipt) = decode(&payload, record, &decision)?;
+            let raw = RawBlock {
+                address: payload.segment_address(0, BLOCK_BYTES)?,
+                hash: receipt.content_hash,
+                _memory: memory,
+            };
+            (edit.inode, ApprovedEdit::block(edit, Arc::new(raw)))
         };
         let installed = Installed {
-            dataset: receipt.dataset_id,
-            inode: edit.inode,
+            dataset,
+            inode,
             order: decision.order,
             sequence: record.sequence(),
             incarnation: payload.incarnation(),
             reader: payload.checkpoint_reader(),
-            batch: Arc::new([ApprovedEdit::block(edit, Arc::new(raw))]),
+            batch: Arc::new([edit]),
         };
         let slot = payload.lane() * SLOTS as usize + ((record.sequence() - 1) % SLOTS) as usize;
         let mut slots = self.slots.lock().map_err(|_| poisoned())?;
@@ -185,6 +201,10 @@ impl View {
 
 pub(super) fn reserve_block(store: &Store) -> Result<MemoryLease> {
     store.reserve_memory(size_of::<RawBlock>() + size_of::<ApprovedEdit>() + 128)
+}
+
+pub(super) fn reserve_range(store: &Store) -> Result<MemoryLease> {
+    store.reserve_memory(size_of::<range::RangeBody>() + size_of::<ApprovedEdit>() + 128)
 }
 
 fn exhausted() -> Error {

@@ -78,17 +78,17 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
     let files_view = &shared.files;
     let block_view = &shared.block;
     let s3_view = &shared.objects;
-    let overwrite = Request::new(DATASET, inode, 0)?;
+    let overwrite = Request::new(DATASET, inode, 0, BLOCK_BYTES)?;
     let overwrite_receipt = executor.register(overwrite.footprint())?;
     executor.prepared(
         overwrite_receipt,
         Command::Files(overwrite.prepare(Bytes::from_static(&[4; BLOCK_BYTES]))?),
     )?;
-    let append = Request::new(DATASET, inode, BLOCK_BYTES as u64)?;
+    let append = Request::new(DATASET, inode, BLOCK_BYTES as u64 - 3, BLOCK_BYTES + 3)?;
     let append_receipt = executor.register(append.footprint())?;
     executor.prepared(
         append_receipt,
-        Command::Files(append.prepare(Bytes::from_static(&[5; BLOCK_BYTES]))?),
+        Command::Files(append.prepare(Bytes::from_static(&[5; BLOCK_BYTES + 3]))?),
     )?;
     let block_write = block::Request::new(BLOCK, 0, SECTOR_BYTES)?;
     let block_receipt = executor.register(block_write.footprint())?;
@@ -201,8 +201,11 @@ fn check_files(view: &View, files: &Files, inode: u64) -> Result<()> {
         view.read(files, inode, 0, &mut output, |_| Ok(()))?,
         output.len()
     );
-    assert_eq!(output[..BLOCK_BYTES], [4; BLOCK_BYTES]);
-    assert_eq!(output[BLOCK_BYTES..], [5; BLOCK_BYTES]);
+    let mismatch = output
+        .iter()
+        .enumerate()
+        .position(|(offset, byte)| *byte != if offset < BLOCK_BYTES - 3 { 4 } else { 5 });
+    assert_eq!(mismatch, None, "mixed Files WRITE contents differ");
     Ok(())
 }
 

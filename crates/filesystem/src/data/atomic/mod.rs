@@ -14,7 +14,8 @@ pub use prepare::{PreparedBatch, PreparedGroupError};
 pub use replay::{
     ApprovedBatch, ApprovedEdit, ApprovedPayload, ApprovedView, ApprovedWrite, JournalAccess,
     JournalApproval, JournalBlockEdit, JournalEditKind, JournalGroupApproval,
-    MAX_JOURNAL_OVERWRITES, PreparedJournalReplay, journal_edit_survives,
+    MAX_JOURNAL_OVERWRITES, PreparedJournalReplay, WriteFragment, WriteSource,
+    journal_edit_survives,
 };
 use std::{borrow::Cow, sync::Arc};
 

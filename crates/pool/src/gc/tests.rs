@@ -701,7 +701,7 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
         .dispatch(Duration::ZERO, dispatch_object)?
         .expect("new S3 approval")
         .1?;
-    let write = files::Request::new(dataset, inode, 0)?;
+    let write = files::Request::new(dataset, inode, 0, BLOCK_BYTES)?;
     let receipt = executor.register(write.footprint())?;
     executor.prepared(
         receipt,
