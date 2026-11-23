@@ -26,6 +26,12 @@ pub const MAX_JOURNAL_OVERWRITES: usize = 4;
 #[derive(Clone)]
 pub struct ApprovedView {
     batches: [Option<ApprovedBatch>; MAX_JOURNAL_OVERWRITES],
+    shared: Option<Arc<SharedBatches>>,
+}
+
+struct SharedBatches {
+    batches: Vec<ApprovedBatch>,
+    _memory: kv::MemoryLease,
 }
 
 impl ApprovedView {
@@ -34,11 +40,29 @@ impl ApprovedView {
             .iter()
             .flatten()
             .any(|batch| !batch.is_empty())
-            .then_some(Self { batches })
+            .then_some(Self {
+                batches,
+                shared: None,
+            })
+    }
+
+    /// The shared projection charges the owned list to its Store budget.
+    pub fn budgeted(batches: Vec<ApprovedBatch>, memory: kv::MemoryLease) -> Option<Self> {
+        (!batches.is_empty()).then(|| Self {
+            batches: std::array::from_fn(|_| None),
+            shared: Some(Arc::new(SharedBatches {
+                batches,
+                _memory: memory,
+            })),
+        })
     }
 
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &ApprovedBlockEdit> {
-        self.batches.iter().flatten().flat_map(|batch| batch.iter())
+        self.batches
+            .iter()
+            .flatten()
+            .chain(self.shared.iter().flat_map(|shared| shared.batches.iter()))
+            .flat_map(|batch| batch.iter())
     }
 }
 

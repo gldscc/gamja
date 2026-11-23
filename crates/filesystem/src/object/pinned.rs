@@ -75,6 +75,22 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         Ok((node, pending.filter(|_| matched)))
     }
 
+    /// Read the file state supplied by the shared approval owner.
+    pub fn read_approved_at(
+        &self,
+        snapshot: kv::Snapshot,
+        pending: Option<ApprovedView>,
+        inode: u64,
+        offset: u64,
+        output: &mut [u8],
+        check: impl FnOnce(&Attributes) -> Result<()>,
+    ) -> Result<usize> {
+        let transaction = self.database.begin_read_at(snapshot).map_err(backend)?;
+        let (node, pending) = self.projected_node_at(&transaction, inode, pending)?;
+        check(&node.attrs)?;
+        self.read_projected(transaction, node, pending, offset, output)
+    }
+
     pub(crate) fn read_projected(
         &self,
         transaction: kv::ReadTransaction,

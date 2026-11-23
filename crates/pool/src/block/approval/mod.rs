@@ -2,9 +2,10 @@
 mod record;
 
 use super::{
-    Access, BlockOwner, MAX_BLOCK_IO_BYTES, NativeBlockShard, SECTOR_BYTES, SECTOR_KEY_BYTES,
-    Scope, VolumeId, checked_end, cold,
+    Access, MAX_BLOCK_IO_BYTES, NativeBlockShard, SECTOR_BYTES, SECTOR_KEY_BYTES, Scope, VolumeId,
+    checked_end, cold,
 };
+use crate::approval::{Footprint, Resource};
 use bytes::Bytes;
 use model::{Error, Result};
 use record::{Entry, MAX_SECTORS, REFERENCE_BYTES, Range, SectorReference};
@@ -14,7 +15,7 @@ use volume::{
     budget::{MemoryLease, WriteCost},
     journal::{
         Record, SLOTS,
-        approval::{Access as Footprint, Checkpoint, Decision, Payload, Publication},
+        approval::{Access as RangeAccess, Checkpoint, Decision, Payload, Publication},
     },
 };
 
@@ -27,20 +28,17 @@ pub fn matches(decision: &Decision<'_>) -> bool {
 const LANES: usize = 2;
 const WINDOW: usize = LANES * SLOTS as usize;
 
-/// Offsets are compact LBAs in the addressed shard's logical volume.
-pub type Resource = (u32, [u8; 16]);
-
-pub fn barrier(access: Access) -> Footprint<Resource> {
-    Footprint {
+pub fn barrier(access: Access) -> Footprint {
+    Footprint::Single([RangeAccess {
         resource: resource(access),
         start: 0,
         end: u64::MAX,
         write: true,
-    }
+    }])
 }
 
 fn resource(access: Access) -> Resource {
-    (access.shard.0, access.volume.0)
+    Resource::Block(access.shard.0, access.volume.0)
 }
 
 /// A logical range can be admitted as soon as the request header is available.
@@ -68,13 +66,13 @@ impl Request {
         Ok(Self { access, span })
     }
 
-    pub fn footprint(&self) -> Footprint<Resource> {
-        Footprint {
+    pub fn footprint(&self) -> Footprint {
+        Footprint::Single([RangeAccess {
             resource: resource(self.access),
             start: self.span.first,
             end: self.span.end(),
             write: true,
-        }
+        }])
     }
 
     /// Encode integrity proofs before acquiring a physical approval lane.
@@ -319,13 +317,14 @@ impl View {
 
 /// Materialize the approved range using canonical payload addresses. Both
 /// lane cursors and these edits advance in the executor's same transaction.
-pub fn checkpoint(
-    tx: &mut Transaction<'_>,
+pub fn checkpoint<'store>(
+    mut tx: Transaction<'store>,
     payload: Payload<'_>,
     record: &Record,
     decision: Decision<'_>,
-) -> Result<()> {
-    Entry::decode(&payload, record, decision)?.checkpoint(tx)
+) -> Result<Transaction<'store>> {
+    Entry::decode(&payload, record, decision)?.checkpoint(&mut tx)?;
+    Ok(tx)
 }
 
 fn poisoned() -> Error {

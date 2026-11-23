@@ -338,6 +338,44 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             .map(|approved| approved.then_some(BLOCK_BYTES))
     }
 
+    /// Describe an aligned write against the shared owner's captured read view.
+    pub fn describe_approved_block(
+        &self,
+        snapshot: kv::Snapshot,
+        pending: Option<ApprovedView>,
+        inode: u64,
+        offset: u64,
+        timestamp: Time,
+        check: impl FnOnce(&Attributes) -> Result<()>,
+    ) -> Result<JournalBlockEdit> {
+        let tx = self.database.begin_read_at(snapshot).map_err(backend)?;
+        let (node, _) = self.projected_node_at(&tx, inode, pending)?;
+        check(&node.attrs)?;
+        if !eligible_inode(&tx, &node.attrs)? {
+            return Err(Error::Conflict);
+        }
+        let end = offset
+            .checked_add(BLOCK_BYTES as u64)
+            .ok_or(Error::Invalid)?;
+        let kind = if end <= node.attrs.size {
+            JournalEditKind::Overwrite
+        } else if offset == node.attrs.size {
+            JournalEditKind::AppendAtEof
+        } else {
+            return Err(Error::Invalid);
+        };
+        let edit = JournalBlockEdit {
+            kind,
+            inode,
+            generation: node.attrs.generation,
+            offset,
+            predecessor_change: node.attrs.change,
+            timestamp,
+        };
+        edit.validate(&node)?;
+        Ok(edit)
+    }
+
     /// Embedded offline owner only: the Pool gate excludes other writers until approval.
     pub fn describe_journal_overwrite(&self, inode: u64, offset: u64) -> Result<JournalBlockEdit> {
         let tx = self.database.begin_read().map_err(backend)?;

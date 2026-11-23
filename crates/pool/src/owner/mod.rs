@@ -11,6 +11,7 @@ use std::{
 };
 use volume::{Limits, Store, device::Group};
 
+pub mod files_approval;
 mod files_journal;
 mod files_move;
 mod files_write;

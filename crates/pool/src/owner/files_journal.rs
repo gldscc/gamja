@@ -210,10 +210,10 @@ pub(super) fn open_bound(pool: &Pool, format: PoolFormat) -> Result<Option<Arc<F
     })))
 }
 
-struct RawBlock {
-    address: Address,
-    hash: ChunkId,
-    _memory: MemoryLease,
+pub(super) struct RawBlock {
+    pub(super) address: Address,
+    pub(super) hash: ChunkId,
+    pub(super) _memory: MemoryLease,
 }
 
 impl ApprovedPayload for RawBlock {
@@ -1093,7 +1093,7 @@ impl FilesJournal {
     }
 }
 
-fn file_error(error: filesystem::model::Error) -> Error {
+pub(super) fn file_error(error: filesystem::model::Error) -> Error {
     match error {
         filesystem::model::Error::Storage(error) => error,
         error => Error::Backend(Box::new(error)),

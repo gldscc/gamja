@@ -1,5 +1,5 @@
 //! One durable decision order across the Store's independent physical append lanes.
-use crate::journal::format::Cursor;
+use crate::journal::format::{Cursor, Identity};
 use crate::journal::{
     Append, BUFFER_CHARGE, Extent, MAX_MUTATION_BYTES, PublishedRecord, Record, SLOTS, Shard,
 };
@@ -40,6 +40,7 @@ pub struct Payload<'a> {
     lane: usize,
     shard: &'a Shard,
     extent: Extent,
+    sequence: u64,
 }
 
 impl Payload<'_> {
@@ -55,6 +56,14 @@ impl Payload<'_> {
         std::ptr::eq(&*self.shard.store, store)
     }
 
+    pub fn checkpoint_reader(&self) -> LaneCheckpoint {
+        LaneCheckpoint(self.shard.identity)
+    }
+
+    pub fn operation_id(&self, part: u8) -> u128 {
+        self.shard.operation_id(self.sequence, part)
+    }
+
     pub fn read(&self, output: &mut [u8]) -> Result<()> {
         self.shard.read_payload(self.extent, output)
     }
@@ -67,6 +76,22 @@ impl Payload<'_> {
     /// Resolve an immutable reference without copying the payload into the COW tree.
     pub fn segment_address(&self, offset: u64, bytes: usize) -> Result<crate::Address> {
         self.shard.segment_address(self.extent, offset, bytes)
+    }
+}
+
+/// Resolves a lane's cut from the reader's exact immutable COW snapshot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LaneCheckpoint(Identity);
+
+impl LaneCheckpoint {
+    pub fn sequence(self, store: &crate::Store, snapshot: &crate::Snapshot) -> Result<u64> {
+        if self.0.pool != store.id() || !snapshot.belongs_to(store) {
+            return Err(Error::InvalidArgument(
+                "approval checkpoint belongs to another Store",
+            ));
+        }
+        let key = self.0.checkpoint_key();
+        Ok(self.0.read_cursor(snapshot.get(&key)?.as_deref())?.sequence)
     }
 }
 
@@ -164,10 +189,15 @@ impl ApprovalJournal {
 
     /// Materialize a bounded prefix of the visible decision order and advance both
     /// lane cursors in the same background Store transaction.
-    pub fn checkpoint(
-        &self,
+    pub fn checkpoint<'store>(
+        &'store self,
         maximum: usize,
-        mut apply: impl FnMut(&mut Transaction<'_>, Payload<'_>, &Record, Decision<'_>) -> Result<()>,
+        mut apply: impl FnMut(
+            Transaction<'store>,
+            Payload<'_>,
+            &Record,
+            Decision<'_>,
+        ) -> Result<Transaction<'store>>,
         retire: impl FnOnce(&Checkpoint) -> Result<()>,
     ) -> Result<Checkpoint> {
         self.healthy()?;
@@ -203,10 +233,13 @@ impl ApprovalJournal {
             return Ok(self.checkpoint_result(starts, 0));
         }
         let _memory = store.reserve_memory(self.lanes.len() * BUFFER_CHARGE)?;
-        let mut tx = store.begin_write()?;
+        let mut writer = Some(store.begin_write()?);
         let (count, last_order, ends) = merge(&mut streams, maximum, |lane, record, decision| {
-            apply(&mut tx, lane, record, decision)
+            let tx = writer.take().expect("checkpoint owns its writer");
+            writer = Some(apply(tx, lane, record, decision)?);
+            Ok(())
         })?;
+        let mut tx = writer.expect("checkpoint owns its writer");
         for (index, shard) in self.lanes.iter().enumerate() {
             shard.stage_checkpoint_cursor(&mut tx, starts[index], ends[index])?;
         }
@@ -360,6 +393,7 @@ impl Lane<'_> {
                 lane: self.index,
                 shard,
                 extent: published.extent(),
+                sequence: published.sequence(),
             },
             &published,
         )
@@ -439,6 +473,7 @@ fn merge(
             lane,
             shard: streams[lane].shard,
             extent: record.extent(),
+            sequence: record.sequence(),
         };
         apply(payload, &record, decision)?;
         ends[lane] = record.cut;

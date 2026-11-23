@@ -92,3 +92,14 @@ Pool의 Block 코덱은 한 요청의 LBA 범위와 섹터 검증값을 한 결�
 COW writer가 열린 상태에서 쓰기를 승인하고, writer 교체 뒤 오래된 승인
 요청을 거부한 후, DISCARD가 승인된 프로세스에 SIGKILL을 보내 재생을 검증한다.
 이 시험은 Block 코덱을 공통 실행기에 연결하며 서버 기본 경로 전환은 별도다.
+
+Pool의 Files 코덱은 정렬된 64 KiB 덮어쓰기와 EOF append를 파일 범위와
+inode 변경으로 접수한다. 같은 inode의 바이트 범위가 떨어져 있어도
+`change`와 타임스탬프를 함께 갱신하므로 이 결정들은 순서가 필요하다.
+다른 inode와 Block 범위는 독립적이다. 읽기는 캡처한 루트의 레인별
+체크포인트를 확인한 뒤 그보다 새 결정만 inode와 본문에 투영한다.
+Files 체크포인트는 공통 writer를 잠시 typed namespace에 넘겨 기존 Blob
+참조와 inode 변경을 스테이징하고 같은 writer를 돌려준다.
+`mise exec -- cargo test --locked --offline -p pool --lib files_approval`은
+같은 Store에서 최종 검증을 멈춘 Files 결정과 독립 Block 승인, 혼합
+체크포인트, EOF append 승인 뒤 SIGKILL과 데이터·크기 복구를 확인한다.

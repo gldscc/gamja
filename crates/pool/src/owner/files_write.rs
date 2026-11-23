@@ -43,6 +43,7 @@ const EOF_APPEND_MAGIC: &[u8; 8] = b"GJFW0006";
 const REUSE_BYTES: usize = MUTATION_BYTES + 16 + 32;
 const MUTATION_BYTES: usize = 68;
 const WRITE_BYTES: usize = MUTATION_BYTES - MAGIC.len();
+pub(super) const EDIT_BYTES: usize = WRITE_BYTES - 16;
 const GROUP_EDIT_BYTES: usize = WRITE_BYTES + 32;
 const REUSE_GROUP_EDIT_BYTES: usize = GROUP_EDIT_BYTES + 16;
 const MAX_GROUP_WRITES: usize = 4;
@@ -114,12 +115,7 @@ impl FileWrite {
             JournalEditKind::AppendAtEof => EOF_APPEND_MAGIC,
         };
         bytes[..8].copy_from_slice(magic);
-        bytes[8..16].copy_from_slice(&edit.inode.to_be_bytes());
-        bytes[16..24].copy_from_slice(&edit.generation.to_be_bytes());
-        bytes[24..32].copy_from_slice(&edit.offset.to_be_bytes());
-        bytes[32..40].copy_from_slice(&edit.predecessor_change.to_be_bytes());
-        bytes[40..48].copy_from_slice(&edit.timestamp.seconds.to_be_bytes());
-        bytes[48..52].copy_from_slice(&edit.timestamp.nanos.to_be_bytes());
+        encode_edit(edit, &mut bytes[8..52]);
         bytes[52..68].copy_from_slice(&self.operation.0.to_be_bytes());
         Ok(bytes)
     }
@@ -150,20 +146,35 @@ pub(super) fn decode(record: &Record) -> Result<ApprovedWrite> {
     })
 }
 
+pub(super) fn encode_edit(edit: JournalBlockEdit, out: &mut [u8]) {
+    out[0..8].copy_from_slice(&edit.inode.to_be_bytes());
+    out[8..16].copy_from_slice(&edit.generation.to_be_bytes());
+    out[16..24].copy_from_slice(&edit.offset.to_be_bytes());
+    out[24..32].copy_from_slice(&edit.predecessor_change.to_be_bytes());
+    out[32..40].copy_from_slice(&edit.timestamp.seconds.to_be_bytes());
+    out[40..44].copy_from_slice(&edit.timestamp.nanos.to_be_bytes());
+}
+
+pub(super) fn decode_edit(bytes: &[u8], kind: JournalEditKind) -> JournalBlockEdit {
+    JournalBlockEdit {
+        kind,
+        inode: u64::from_be_bytes(bytes[0..8].try_into().unwrap()),
+        generation: u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
+        offset: u64::from_be_bytes(bytes[16..24].try_into().unwrap()),
+        predecessor_change: u64::from_be_bytes(bytes[24..32].try_into().unwrap()),
+        timestamp: Time {
+            seconds: i64::from_be_bytes(bytes[32..40].try_into().unwrap()),
+            nanos: u32::from_be_bytes(bytes[40..44].try_into().unwrap()),
+        },
+    }
+}
+
 fn decode_write(bytes: &[u8], kind: JournalEditKind) -> Result<FileWrite> {
     let write = FileWrite {
-        edit: JournalBlockEdit {
-            kind,
-            inode: u64::from_be_bytes(bytes[0..8].try_into().unwrap()),
-            generation: u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
-            offset: u64::from_be_bytes(bytes[16..24].try_into().unwrap()),
-            predecessor_change: u64::from_be_bytes(bytes[24..32].try_into().unwrap()),
-            timestamp: Time {
-                seconds: i64::from_be_bytes(bytes[32..40].try_into().unwrap()),
-                nanos: u32::from_be_bytes(bytes[40..44].try_into().unwrap()),
-            },
-        },
-        operation: OperationId(u128::from_be_bytes(bytes[44..60].try_into().unwrap())),
+        edit: decode_edit(bytes, kind),
+        operation: OperationId(u128::from_be_bytes(
+            bytes[EDIT_BYTES..WRITE_BYTES].try_into().unwrap(),
+        )),
     };
     if !write.valid() {
         return Err(corrupt());

@@ -199,10 +199,15 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         Ok(Some((receipt, outcome)))
     }
 
-    pub fn checkpoint(
-        &self,
+    pub fn checkpoint<'store>(
+        &'store self,
         maximum: usize,
-        apply: impl FnMut(&mut Transaction<'_>, Payload<'_>, &Record, Decision<'_>) -> Result<()>,
+        apply: impl FnMut(
+            Transaction<'store>,
+            Payload<'_>,
+            &Record,
+            Decision<'_>,
+        ) -> Result<Transaction<'store>>,
         retire: impl FnOnce(&Checkpoint) -> Result<()>,
     ) -> Result<Checkpoint> {
         let result = self.journal.checkpoint(maximum, apply, retire);

@@ -305,7 +305,7 @@ fn checkpoint_excludes_a_blocked_projection_and_replays_its_lower_order() -> Res
 
             let aborted = journal.checkpoint(
                 1,
-                |tx, _, _, decision| {
+                |mut tx, _, _, decision| {
                     tx.put(b"visible-peer", decision.mutation)?;
                     Err(Error::Conflict("interrupt checkpoint".into()))
                 },
@@ -317,9 +317,10 @@ fn checkpoint_excludes_a_blocked_projection_and_replays_its_lower_order() -> Res
                 journal
                     .checkpoint(
                         1,
-                        |tx, lane, _, decision| {
+                        |mut tx, lane, _, decision| {
                             assert_eq!((lane.lane(), decision.order), (1, 2));
-                            tx.put(b"visible-peer", decision.mutation)
+                            tx.put(b"visible-peer", decision.mutation)?;
+                            Ok(tx)
                         },
                         |_| Ok(())
                     )?
@@ -392,7 +393,10 @@ fn checkpoint_io_failure_recovers_both_lane_cursors_and_edits_together() -> Resu
         tx.abort()?;
         let result = journal.checkpoint(
             2,
-            |tx, lane, _, decision| tx.put(&key(lane.lane()), &decision.order.to_be_bytes()),
+            |mut tx, lane, _, decision| {
+                tx.put(&key(lane.lane()), &decision.order.to_be_bytes())?;
+                Ok(tx)
+            },
             |_| Ok(()),
         );
         let events = store.inner.group.lock().unwrap().io_events();
@@ -466,7 +470,7 @@ fn full_proof_ring_leaves_the_other_lane_available() -> Result<()> {
         journal
             .checkpoint(
                 1,
-                |_, _, _, _| Ok(()),
+                |tx, _, _, _| Ok(tx),
                 |_| {
                     let (lane, during_retirement) = journal.approve(
                         1,
@@ -515,9 +519,10 @@ fn checkpoint_retains_a_canonical_payload_reference_across_reopen() -> Result<()
         journal
             .checkpoint(
                 1,
-                |tx, payload, _, _| {
+                |mut tx, payload, _, _| {
                     let address = payload.segment_address(0, body.len())?;
-                    tx.put(b"sector", &address.encode())
+                    tx.put(b"sector", &address.encode())?;
+                    Ok(tx)
                 },
                 |_| Ok(())
             )?

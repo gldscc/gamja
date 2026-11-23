@@ -1,4 +1,5 @@
 use super::*;
+use contracts::block::BlockOwner;
 use contracts::{
     block::Attachment,
     routing::{OwnerEpoch, ShardId},
@@ -59,7 +60,7 @@ fn approve_block_writes(dir: &Path, acknowledged: impl FnOnce() -> Result<()>) -
     let executor = Executor::<_, _, 4>::new(journal)?;
     let view = View::new(store.clone())?;
     let submit = |request: Request, body: Option<Bytes>| -> Result<()> {
-        let receipt = executor.register([request.footprint()])?;
+        let receipt = executor.register(request.footprint())?;
         executor.prepared(receipt, request.prepare(&owner, body)?)?;
         let (actual, result) = executor
             .dispatch(Duration::ZERO, |_, work| match work {
@@ -89,7 +90,7 @@ fn approve_block_writes(dir: &Path, acknowledged: impl FnOnce() -> Result<()>) -
     owner.read(access, 0, &mut read)?;
     assert_eq!(read[SECTOR_BYTES..], [19; 2 * SECTOR_BYTES]);
     let stale = Request::new(access, 2 * SECTOR_BYTES as u64, SECTOR_BYTES)?;
-    let receipt = executor.register([stale.footprint()])?;
+    let receipt = executor.register(stale.footprint())?;
     executor.prepared(
         receipt,
         stale.prepare(&owner, Some(Bytes::from_static(&[91; SECTOR_BYTES])))?,
@@ -177,7 +178,7 @@ fn block_range_recovers_acknowledged_discard_after_sigkill() -> Result<()> {
     assert_eq!(read[SECTOR_BYTES..2 * SECTOR_BYTES], [0; SECTOR_BYTES]);
     assert_eq!(read[2 * SECTOR_BYTES..], [19; SECTOR_BYTES]);
 
-    let executor = Executor::<[Footprint<Resource>; 1], Mutation, 4>::new(journal)?;
+    let executor = Executor::<Footprint, Mutation, 4>::new(journal)?;
     let cut = executor.checkpoint(1, checkpoint, |cut| view.retire(cut))?;
     assert_eq!(cut.count(), 1);
     owner.read(access, 0, &mut read)?;
