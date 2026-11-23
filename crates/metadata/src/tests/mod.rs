@@ -322,15 +322,10 @@ fn publication_mapping_replays_original_after_overwrite_unlink_and_reopen() -> R
 }
 
 #[test]
-fn publication_feature_upgrade_preserves_old_rows_and_rejects_unknown_feature() -> Result<()> {
+fn publication_schema_rejects_missing_and_unknown_feature() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("metadata");
-    let upload = request(7, 3, "old", 0);
-    {
-        let store = MetadataStore::create(&path, CACHE)?;
-        store.begin_upload(&upload)?;
-        store.commit_upload(&upload, &receipt(&upload, b"old"))?;
-    }
+    drop(MetadataStore::create(&path, CACHE)?);
     {
         let database = Database::open(&path).map_err(backend)?;
         let tx = database.begin_write().map_err(backend)?;
@@ -340,13 +335,10 @@ fn publication_feature_upgrade_preserves_old_rows_and_rejects_unknown_feature() 
             .map_err(backend)?;
         tx.commit().map_err(backend)?;
     }
-    {
-        let store = MetadataStore::open(&path, CACHE)?;
-        assert_eq!(
-            store.head(DatasetId(7), "old")?.receipt.content_hash,
-            ChunkId::from_bytes(b"old")
-        );
-    }
+    assert!(matches!(
+        MetadataStore::open(&path, CACHE),
+        Err(Error::Corruption(_))
+    ));
     {
         let database = Database::open(&path).map_err(backend)?;
         let tx = database.begin_write().map_err(backend)?;
@@ -548,9 +540,10 @@ fn abort_outbox_and_required_feature_survive_reopen_and_reject_corruption() -> R
             .map_err(backend)?;
         tx.commit().map_err(backend)?;
     }
-    assert!(
-        matches!(MetadataStore::open(&path,CACHE),Err(Error::Corruption(message)) if message.contains("offline migration"))
-    );
+    assert!(matches!(
+        MetadataStore::open(&path, CACHE),
+        Err(Error::Corruption(_))
+    ));
     Ok(())
 }
 

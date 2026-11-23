@@ -147,30 +147,6 @@ impl Frame {
         self.codec == compression::RAW
     }
 
-    pub(crate) fn verify_stored(
-        self,
-        mut at: u64,
-        scratch: &mut [u8; volume::PAGE_BYTES],
-        read: &mut dyn FnMut(u64, &mut [u8]) -> Result<()>,
-    ) -> Result<()> {
-        if self.codec == DEDUP {
-            return Ok(());
-        }
-        let mut digest = blake3::Hasher::new();
-        let mut remaining = self.stored as usize;
-        while remaining != 0 {
-            let bytes = remaining.min(scratch.len());
-            read(at, &mut scratch[..bytes])?;
-            digest.update(&scratch[..bytes]);
-            remaining -= bytes;
-            at += bytes as u64;
-        }
-        if digest.finalize().as_bytes() != &self.checksum.0 {
-            return Err(corrupt("encoded Native S3 journal frame digest differs"));
-        }
-        Ok(())
-    }
-
     pub(crate) fn fetch(
         self,
         offset: u64,
@@ -308,9 +284,7 @@ impl NativeBlob {
             hash: receipt.content_hash,
             logical: receipt.logical_bytes,
             chunks,
-            backing_bytes: 0,
             body_backing: None,
-            deferred: None,
             _verified_view: None,
             _memory: memory,
         })
@@ -363,7 +337,7 @@ mod tests {
         let payload = [7; 64 * 1024];
         let receipt = PreparedReceipt {
             dataset_id: DatasetId(3),
-            operation_id: model::OperationId(journal.next_operation_id()?),
+            operation_id: model::OperationId(1),
             content_hash: ChunkId::from_bytes(&payload),
             logical_bytes: payload.len() as u64,
         };
@@ -395,7 +369,7 @@ mod tests {
         );
         let receipts =
             blob.prepare_named_encoded_in(&mut tx, &[&encoded], Some(&[receipt.operation_id]))?;
-        assert_eq!(receipts, [receipt.clone()]);
+        assert_eq!(receipts.as_slice(), std::slice::from_ref(&receipt));
         assert_eq!(tx.write_cost(), probe + expected);
         assert_eq!(tx.appended_bytes(), 0);
         tx.commit()?;

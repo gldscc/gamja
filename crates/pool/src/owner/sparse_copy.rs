@@ -40,7 +40,7 @@ impl SparseCopy {
                 let readback = &mut self.readback[..size];
                 output.read_exact(readback)?;
                 if buffer != readback {
-                    return Err(Error::Corruption("migration copy readback differs".into()));
+                    return Err(Error::Corruption("image copy readback differs".into()));
                 }
             }
             offset += size as u64;

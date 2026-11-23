@@ -10,10 +10,7 @@ use model::{Error, Result};
 use std::{ffi::OsString, path::Path};
 
 const USAGE: &str = "Usage:
-  gamja native create-image <NEW-image> <capacity-bytes> [--banked-witnesses]
-  gamja native migrate-manifest-image <INACTIVE-v1-image> <NEW-v2-image>
-  gamja native provision-file-journal <config.toml> <existing-dataset>
-  gamja native approve-file-overwrite <config.toml> <inode> <offset> <64KiB-file>
+  gamja native create-image <NEW-image> <capacity-bytes>
   gamja native freeze-object-owner <config.toml> <expected-epoch>
   gamja native prepare-object-owner-copy <config.toml> <expected-epoch> <NEW-directory>
   gamja native transfer-object-owner <frozen-source.toml> <prepared-destination.toml>
@@ -326,25 +323,20 @@ mod tests {
     }
 
     #[test]
-    fn create_image_uses_packed_format_without_the_retired_flag() -> Result<()> {
-        use ::volume::{device::Group, page::PageWrite};
-
+    fn create_image_creates_canonical_pool_and_rejects_extra_format_flags() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("pool.img");
         let mut args = vec![
             OsString::from("create-image"),
             path.as_os_str().to_owned(),
             OsString::from((64u64 << 20).to_string()),
+            OsString::from("--banked-witnesses"),
         ];
-        args.push(OsString::from("--packed-tree-pages"));
-        assert!(matches!(
-            volume::run(&args),
-            Err(Error::InvalidArgument("unknown Pool image format option"))
-        ));
+        assert!(matches!(volume::run(&args), Err(Error::InvalidArgument(_))));
         assert!(!path.exists());
         args.pop();
         volume::run(&args)?;
-        assert!(Group::open(&[path])?.packed_tree_pages());
+        drop(pool::Pool::open(&[path], ::volume::Limits::default())?);
         Ok(())
     }
 

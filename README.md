@@ -1,6 +1,6 @@
 # Gamja
 
-Rust로 구현하는 범용 S3·NFS·OCI 레지스트리 저장소. 디스크 상주 인덱스, 제한된 작업 버퍼, 청크 중복 제거·압축으로 데이터가 커져도 전체 청크 목록을 RAM에 올리지 않는 구조를 사용한다.
+Rust로 구현하는 범용 S3·NFS·WebDAV·OCI 레지스트리·Block 저장소. 디스크 상주 인덱스, 제한된 작업 버퍼, 청크 중복 제거·압축으로 데이터가 커져도 전체 청크 목록을 RAM에 올리지 않는 구조를 사용한다.
 
 기본 실행은 **저장 엔진을 내장한 메인 프로세스 하나**다. 외장 Storage Agent, 에이전트 등록, 원격 디바이스 소유권 계층은 만들지 않는다. 유지보수와 소유자 교체는 요청 수용 중단 → 실제 작업 종료 대기 → checkpoint → 디바이스 소유권 해제 순서의 drain으로 관리한다.
 
@@ -32,18 +32,21 @@ NFS 상태까지 계획적으로 넘길 때는 `control ... handoff` 응답의 t
 
 | 영역 | 현재 구현 |
 | --- | --- |
-| Native 저장소 | 명시적 raw/image 초기화, 로컬 복수 디바이스, 안정된 UUID/ID, checked COW tree, 영속 root·witness, 제한된 트랜잭션·캐시·read view |
-| 데이터 | FastCDC 16/64/256 KiB, BLAKE3, tenant 단위 정확한 중복 확인, Zstd/raw fallback, 짧은 청크 handle, Manifest 범위 조회 |
+| Native 저장소 | 명시적 raw/image 초기화, 단일 온디스크 포맷(`gamja-native-pool`, packed tree page·banked witness·witnessed root), 로컬 복수 디바이스, 안정된 UUID/ID, checked COW tree, 제한된 트랜잭션·캐시·read view, 공통 Store 승인 엔진(`volume::journal::approval`·`pool::approval`) |
+| 데이터 | FastCDC 16/64/256 KiB, BLAKE3, tenant 단위 정확한 중복 확인, Zstd/raw fallback, 짧은 청크 handle, 공유 불변 Manifest 범위 조회 |
 | 파일 | stable inode, directory·hardlink·symlink, sparse 범위 변경, truncate, 원자적 rename, 전체 업로드 base + 64 KiB 수정 블록 |
 | S3 | SigV4, 주요 object API·range·copy·list, multipart, 체크섬, 원자적 속성·조건부 공개, 재시작 가능한 multipart 상태 |
 | NFS | 실제 NFSv4.0 TCP/RPC, OPEN·lock·재전송·lease/grace, FILE_SYNC, 계획적 상태 동결·복원 |
+| WebDAV | 인증 HTTP 리스너의 `/dav/SHARE/`, OIDC Bearer·단기 자격 증명·세션 인증, NFS와 동일 파일시스템 공유, 영속 lock·조건부 게시·사용자 속성 |
 | OCI Registry | Distribution v1.1.1 대상 push/pull·resumable upload·SHA-256·manifest/index/tag·mount·referrers·삭제, 별도 OIDC repository 권한 |
+| Block·CSI | 독립 COW Block owner(`block::cold` 유휴 구간 불변 Zstd 압축 포함), `apps/block-csi` Controller·Node(Redfish 전원 장애 복구·온라인 lane 이전), `drivers/block` Linux 커널 `blk-mq`/kTLS 경로 및 `ublk` fallback |
+| 배치·제어면 | `crates/placement` 용량·가중치 기반 배치 계산, `apps/control-plane` 독립 토폴로지 제어면(데이터 I/O 경로와 분리) |
 | 인증 | 외부 OIDC claim→RBAC 역할·리소스 범위, 일반 사용자/관리자 대시보드, 제한된 수명의 S3 STS 자격 증명, 로컬 admin 하나의 초기화·복구 API |
 | 복구·GC | 결정 outbox, 디스크 기반 생존 표시, drain 후 세그먼트 재사용·제한된 재배치, 실제 subprocess 종료와 I/O 오류·torn-write 시험 |
 
-Native 모드는 Namespace·파일·청크·인증·NFS·multipart·registry의 영속 상태를 같은 raw COW root에 둔다. HTTP spool은 승인 전의 임시 작업 공간이고 영속 multipart/registry part는 Pool에 저장한다. 일반 모듈 RPC 어댑터는 남겨 두지만 native 실행에서 원격 저장 에이전트로 사용하지 않는다.
+Native 모드는 Namespace·파일·청크·인증·NFS·WebDAV lock·multipart·registry의 영속 상태를 같은 raw COW root에 둔다. 미출시 단계이므로 구버전 포맷 호환이나 자동 마이그레이션 경로 없이 단일 표준 온디스크 포맷만 유지하며, 형식이 맞지 않는 저장소는 명시적으로 거부한다. Block은 독립 COW Pool 또는 공통 승인 경로로 운영한다. HTTP spool은 승인 전의 임시 작업 공간이고 영속 multipart/registry part는 Pool에 저장한다. 일반 모듈 RPC 어댑터는 남겨 두지만 native 실행에서 원격 저장 에이전트로 사용하지 않는다.
 
-이것은 운영 적합성이나 전체 S3/RFC 호환성 인증을 뜻하지 않는다. NFSv4.1/GSS, 전체 AWS IAM, 온라인 GC의 p99 보장, 실제 NVMe 전원 장애·CSI 검증은 남아 있다. GC는 `native gc <config>`와 `native gc-physical <config>`로 drain 후 실행한다. 주소 재사용과 OS 이미지 크기 축소는 다르며, 온라인 GC·실제 장치 검증은 [로드맵](docs/roadmap.md)에 구분한다.
+이것은 운영 적합성이나 전체 S3/RFC 호환성 인증을 뜻하지 않는다. NFSv4.1/GSS, 전체 AWS IAM, 온라인 GC의 p99 보장, 실제 NVMe 전원 장애·장기 운영 검증은 남아 있다. GC는 `native gc <config>`와 `native gc-physical <config>`로 drain 후 실행한다. 주소 재사용과 OS 이미지 크기 축소는 다르며, 온라인 GC·실제 장치 검증은 [로드맵](docs/roadmap.md)에 구분한다.
 
 ## 메모리·성능 검증
 
@@ -89,7 +92,8 @@ mise run check all
 ## 문서
 
 - [사용자 데이터 인터페이스](crates/dashboard/DATA.md): NFS·S3 파일 작업, 레지스트리 웹 관리, 권한·전송 한도
-
+- [WebDAV](crates/webdav/README.md): `/dav/SHARE/` 인증·일관성·한도
+- [Linux Block 커널 경로](drivers/block/README.md) · [Block CSI 차트](deploy/helm/charts/block-csi/README.md): `blk-mq`/kTLS 데이터 경로, 온라인 lane 이전, Redfish 장애 복구
 - [아키텍처](docs/architecture.md): 저장·커밋·소유권·drain
 - [코드베이스](docs/codebase.md): 폴더 책임과 의존 방향
 - [로드맵](docs/roadmap.md): 구현 상태와 남은 검증

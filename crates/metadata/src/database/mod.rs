@@ -4,7 +4,6 @@ use model::Result;
 use std::{fs::OpenOptions, path::Path};
 pub struct MetadataStore {
     pub(crate) database: Database,
-    pub(crate) outbox_enabled: bool,
     pub(crate) allocator: Option<std::sync::Arc<dyn contracts::OperationAllocator>>,
 }
 
@@ -33,29 +32,31 @@ impl MetadataStore {
         transaction
             .set_durability(Durability::Immediate)
             .map_err(backend)?;
-        transaction
-            .open_table(SYSTEM)
-            .map_err(backend)?
-            .insert("schema_version", SCHEMA_VERSION)
-            .map_err(backend)?;
+        {
+            let mut system = transaction.open_table(SYSTEM).map_err(backend)?;
+            system
+                .insert("schema_version", SCHEMA_VERSION)
+                .map_err(backend)?;
+            system
+                .insert("decision_outbox_version", 1)
+                .map_err(backend)?;
+            system
+                .insert("object_publication_version", 1)
+                .map_err(backend)?;
+        }
         transaction.open_table(OPERATIONS).map_err(backend)?;
         transaction.open_table(OBJECTS).map_err(backend)?;
         transaction
             .open_table(crate::outbox::OUTBOX)
             .map_err(backend)?;
         transaction
-            .open_table(SYSTEM)
-            .map_err(backend)?
-            .insert("decision_outbox_version", 1)
+            .open_table(crate::namespace::publication::PUBLICATIONS)
             .map_err(backend)?;
         transaction.commit().map_err(unknown_commit)?;
-        let store = Self {
+        Ok(Self {
             database,
-            outbox_enabled: true,
             allocator: None,
-        };
-        store.ensure_publication_schema(true)?;
-        Ok(store)
+        })
     }
 
     /// Does not create a missing store or migrate an unknown schema.
@@ -69,17 +70,8 @@ impl MetadataStore {
     }
 
     pub fn open_database(database: Database) -> Result<Self> {
-        Self::open_database_mode(database, true)
-    }
-
-    pub fn open_database_without_repair(database: Database) -> Result<Self> {
-        Self::open_database_mode(database, false)
-    }
-
-    fn open_database_mode(database: Database, repair: bool) -> Result<Self> {
-        let mut store = Self {
+        let store = Self {
             database,
-            outbox_enabled: false,
             allocator: None,
         };
         if store.schema_version()? != SCHEMA_VERSION {
@@ -89,9 +81,9 @@ impl MetadataStore {
             let transaction = store.database.begin_read().map_err(backend)?;
             transaction.open_table(OPERATIONS).map_err(backend)?;
             transaction.open_table(OBJECTS).map_err(backend)?;
+            crate::outbox::verify_schema(&transaction)?;
+            crate::namespace::publication::verify_schema(&transaction)?;
         }
-        store.outbox_enabled = crate::outbox::feature_enabled(&store.database)?;
-        store.ensure_publication_schema(repair)?;
         Ok(store)
     }
 

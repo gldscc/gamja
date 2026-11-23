@@ -36,7 +36,6 @@ pub struct Node {
     pub target: String,
     pub opens: usize,
 }
-type AdvisoryWriteWait = dyn Fn(u64, Duration) + Send + Sync;
 pub struct MemoryFs {
     export_id: [u8; 16],
     pub nodes: Arc<Mutex<BTreeMap<u64, Node>>>,
@@ -46,7 +45,6 @@ pub struct MemoryFs {
     pub prepare_calls: AtomicUsize,
     pub prepared_publications: Arc<AtomicUsize>,
     pub write_gate: Mutex<Option<Arc<WriteGate>>>,
-    pub single_write_wait: Mutex<Option<Box<AdvisoryWriteWait>>>,
     pub read_gate: Mutex<Option<Arc<WriteGate>>>,
     pub read_calls: AtomicUsize,
     pub read_pressure_at: AtomicUsize,
@@ -64,7 +62,6 @@ pub struct MemoryFs {
     pub batch_lost_result: AtomicBool,
     pub batch_invalid_counts: AtomicBool,
     pub batch_decline: AtomicBool,
-    pub journal_group_outcome: Mutex<Option<Result<Vec<usize>>>>,
     pub buffers: Arc<BufferBudget>,
     pub getattr_calls: AtomicUsize,
     pub fsid_calls: AtomicUsize,
@@ -204,7 +201,6 @@ impl MemoryFs {
             prepare_calls: AtomicUsize::new(0),
             prepared_publications: Arc::new(AtomicUsize::new(0)),
             write_gate: Mutex::new(None),
-            single_write_wait: Mutex::new(None),
             read_gate: Mutex::new(None),
             read_calls: AtomicUsize::new(0),
             read_pressure_at: AtomicUsize::new(0),
@@ -222,7 +218,6 @@ impl MemoryFs {
             batch_lost_result: AtomicBool::new(false),
             batch_invalid_counts: AtomicBool::new(false),
             batch_decline: AtomicBool::new(false),
-            journal_group_outcome: Mutex::new(None),
             buffers: Arc::new(BufferBudget::default()),
             getattr_calls: AtomicUsize::new(0),
             fsid_calls: AtomicUsize::new(0),
@@ -507,11 +502,6 @@ impl FileSystem for MemoryFs {
             bytes,
         })))
     }
-    fn wait_for_single_write_capacity(&self, inode: u64, timeout: Duration) {
-        if let Some(wait) = self.single_write_wait.lock().unwrap().as_ref() {
-            wait(inode, timeout);
-        }
-    }
     fn prepare_write_batch(
         &self,
         inode: u64,
@@ -566,19 +556,6 @@ impl FileSystem for MemoryFs {
                 _lease: lease,
             }) as Box<dyn nfs::PreparedWriteBatch>
         }))
-    }
-    fn write_journal_group_checked(
-        &self,
-        inode: u64,
-        _: &[(u64, &[u8])],
-        check: &dyn Fn(&Attributes) -> Result<()>,
-    ) -> Option<Result<Vec<usize>>> {
-        let outcome = self.journal_group_outcome.lock().unwrap().take()?;
-        Some(
-            self.getattr(inode)
-                .and_then(|attrs| check(&attrs))
-                .and(outcome),
-        )
     }
 
     fn write_batch(&self, inode: u64, writes: &[(u64, &[u8])]) -> Option<Result<Vec<usize>>> {

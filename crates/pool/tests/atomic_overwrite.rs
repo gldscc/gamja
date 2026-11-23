@@ -201,12 +201,12 @@ fn four_block_root_failures_fence_and_reopen_all_blocks_together() {
         .raw_store()
         .maintenance(|session| Ok(session.group().io_events()))
         .unwrap()
-        - 7;
+        - 5;
     drop(pool);
     for (event, action, witness_started) in [
-        (events - 5, FaultAction::FailBefore, false),
-        (events - 4, FaultAction::FailAfter, false),
-        (events - 3, FaultAction::FailAfter, true),
+        (events - 4, FaultAction::FailBefore, false),
+        (events - 3, FaultAction::FailAfter, false),
+        (events - 2, FaultAction::FailAfter, true),
         (events, FaultAction::FailAfter, true),
     ] {
         let path = dir.path().join(format!("fault-{event}.img"));
@@ -385,7 +385,12 @@ fn prepared_write_group_checks_each_inode_and_shares_one_durable_cut() {
     assert_eq!(fs.publish_prepared(prepared).unwrap(), vec![BLOCK; 2]);
     assert_eq!(store.generation().unwrap(), generation + 1);
     let grouped = store.telemetry().commit.io.flush_calls - before;
-    assert_eq!((separate, grouped), (6, 3));
+    let expected = if cfg!(target_os = "linux") {
+        (2, 1)
+    } else {
+        (4, 2)
+    };
+    assert_eq!((separate, grouped), expected);
     assert_eq!(fs.lookup(1, "renamed").unwrap(), inodes[0]);
     assert_eq!(inodes.map(|inode| read(&fs, inode)), update);
     drop(fs);

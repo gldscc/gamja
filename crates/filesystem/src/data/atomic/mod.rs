@@ -12,10 +12,8 @@ use contracts::{BlobPort, NamespacePort};
 use model::PreparedReceipt;
 pub use prepare::{PreparedBatch, PreparedGroupError};
 pub use replay::{
-    ApprovedBatch, ApprovedEdit, ApprovedPayload, ApprovedView, ApprovedWrite, JournalAccess,
-    JournalApproval, JournalBlockEdit, JournalEditKind, JournalGroupApproval,
-    MAX_JOURNAL_OVERWRITES, PreparedJournalReplay, WriteFragment, WriteSource,
-    journal_edit_survives,
+    ApprovedBatch, ApprovedEdit, ApprovedPayload, ApprovedView, ApprovedWrite, WriteFragment,
+    WriteSource,
 };
 use std::{borrow::Cow, sync::Arc};
 
@@ -88,7 +86,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             .checked_add(input.len() as u64)
             .ok_or(Error::Invalid)?;
         let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
-        let _admission = self.admit_cow()?;
         let _inode = self.locks[inode as usize % 64]
             .write()
             .map_err(|_| Error::Resource)?;

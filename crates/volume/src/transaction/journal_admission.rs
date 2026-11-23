@@ -26,12 +26,11 @@ pub struct NodeJournalAdmission {
 
 enum Fairness {
     Immediate { _memory: MemoryLease },
-    Queued(CommitQueue),
+    Queued(Box<CommitQueue>),
 }
 
 struct State {
     appends: usize,
-    intakes: usize,
     waiters: usize,
     fairness: Fairness,
     history: Option<Box<trace::History>>,
@@ -47,102 +46,91 @@ impl State {
 }
 
 impl NodeJournalAdmission {
-    fn admit(self: &Arc<Self>, store: &Store, kind: Kind) -> Result<NodeJournalPermit> {
+    fn admit(self: &Arc<Self>, store: &Store) -> Result<NodeJournalPermit> {
         let class = model::io::current();
         let mut state = self.state.lock().map_err(|_| lock_error())?;
-        let mut traced_slot = None;
         let mut capture = None;
-        if matches!(kind, Kind::Intake) {
-            if state.intakes == SLOTS {
-                return Err(Error::ResourceExhausted(
-                    "node shard intake limit reached".into(),
-                ));
+        if state.appends < SLOTS && state.waiters == 0 {
+            if let Some(queue) = state.queue() {
+                queue.start(class);
             }
-            state.intakes += 1;
         } else {
-            if state.appends < SLOTS && state.waiters == 0 {
-                if let Some(queue) = state.queue() {
-                    queue.start(class);
+            let waiting = state.waiters;
+            let queue = state
+                .queue()
+                .ok_or_else(|| Error::ResourceExhausted("shard append limit reached".into()))?;
+            let waiter = store.register_journal_waiter()?;
+            let ticket = queue.push(
+                class,
+                waiting,
+                self.max_waiters,
+                "journal append waiter limit reached",
+            )?;
+            state.waiters += 1;
+            let initial = state.history.as_ref().map(|history| history.snapshot());
+            let start = Instant::now();
+            let deadline = start + self.timeout;
+            let mut expired = false;
+            let result = loop {
+                // Only the requesting owner can cancel its wait.
+                if let Err(error) = store.journal_state() {
+                    break Err(error);
                 }
-            } else {
-                let waiting = state.waiters;
-                let queue = state
-                    .queue()
-                    .ok_or_else(|| Error::ResourceExhausted("shard append limit reached".into()))?;
-                let waiter = store.register_journal_waiter()?;
-                let ticket = queue.push(
-                    class,
-                    waiting,
-                    self.max_waiters,
-                    "journal append waiter limit reached",
-                )?;
-                state.waiters += 1;
-                let initial = state.history.as_ref().map(|history| history.snapshot());
-                let start = Instant::now();
-                let deadline = start + self.timeout;
-                let mut expired = false;
-                let result = loop {
-                    // Only the requesting owner can cancel its wait.
-                    if let Err(error) = store.journal_state() {
-                        break Err(error);
-                    }
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        expired = true;
-                        break Err(Error::ResourceExhausted(
-                            "journal append wait timed out".into(),
-                        ));
-                    }
-                    if state.appends < SLOTS && state.queue().unwrap().is_next(ticket) {
-                        break Ok(());
-                    }
-                    state = self
-                        .changed
-                        .wait_timeout(state, remaining)
-                        .unwrap_or_else(|error| error.into_inner())
-                        .0;
-                };
-                state.waiters -= 1;
-                let waited = start.elapsed();
-                if let Some(initial) = initial
-                    && (expired || waited >= Duration::from_millis(2))
-                {
-                    let eligible = state.appends < SLOTS && state.queue().unwrap().is_next(ticket);
-                    capture = state
-                        .history
-                        .as_mut()
-                        .unwrap()
-                        .capture(initial, expired)
-                        .map(|capture| capture.for_waiter(class, waited, eligible, result.is_ok()));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    expired = true;
+                    break Err(Error::ResourceExhausted(
+                        "journal append wait timed out".into(),
+                    ));
                 }
-                state
-                    .queue()
+                if state.appends < SLOTS && state.queue().unwrap().is_next(ticket) {
+                    break Ok(());
+                }
+                state = self
+                    .changed
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|error| error.into_inner())
+                    .0;
+            };
+            state.waiters -= 1;
+            let waited = start.elapsed();
+            if let Some(initial) = initial
+                && (expired || waited >= Duration::from_millis(2))
+            {
+                let eligible = state.appends < SLOTS && state.queue().unwrap().is_next(ticket);
+                capture = state
+                    .history
+                    .as_mut()
                     .unwrap()
-                    .finish(ticket, waited, result.is_ok());
-                drop(waiter);
-                self.changed.notify_all();
-                if model::io::trace::enabled()
-                    && let Some(trace) = model::io::trace::current()
-                {
-                    trace.elapsed(model::io::trace::Stage::JournalQueue, waited);
-                }
-                if let Err(error) = result {
-                    drop(state);
-                    if let Some(capture) = capture {
-                        capture.emit();
-                    }
-                    return Err(error);
-                }
+                    .capture(initial, expired)
+                    .map(|capture| capture.for_waiter(class, waited, eligible, result.is_ok()));
             }
-            state.appends += 1;
-            traced_slot = state
-                .history
-                .as_mut()
-                .map(|history| history.start(class, capture));
+            state
+                .queue()
+                .unwrap()
+                .finish(ticket, waited, result.is_ok());
+            drop(waiter);
+            self.changed.notify_all();
+            if model::io::trace::enabled()
+                && let Some(trace) = model::io::trace::current()
+            {
+                trace.elapsed(model::io::trace::Stage::JournalQueue, waited);
+            }
+            if let Err(error) = result {
+                drop(state);
+                if let Some(capture) = capture {
+                    capture.emit();
+                }
+                return Err(error);
+            }
         }
+        state.appends += 1;
+        let traced_slot = state
+            .history
+            .as_mut()
+            .map(|history| history.start(class, capture));
         Ok(NodeJournalPermit {
             node: self.clone(),
-            kind,
             traced_slot,
         })
     }
@@ -163,7 +151,6 @@ impl NodeJournalAdmission {
 
 pub(super) struct NodeJournalPermit {
     node: Arc<NodeJournalAdmission>,
-    kind: Kind,
     traced_slot: Option<u8>,
 }
 
@@ -174,18 +161,14 @@ impl Drop for NodeJournalPermit {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if matches!(self.kind, Kind::Intake) {
-            state.intakes -= 1;
-        } else {
-            let capture = self
-                .traced_slot
-                .and_then(|slot| state.history.as_mut().unwrap().release(slot));
-            state.appends -= 1;
-            self.node.changed.notify_all();
-            drop(state);
-            if let Some(capture) = capture {
-                capture.emit();
-            }
+        let capture = self
+            .traced_slot
+            .and_then(|slot| state.history.as_mut().unwrap().release(slot));
+        state.appends -= 1;
+        self.node.changed.notify_all();
+        drop(state);
+        if let Some(capture) = capture {
+            capture.emit();
         }
     }
 }
@@ -228,18 +211,25 @@ impl Store {
         } else {
             0
         };
+        let queue_bytes = if timeout.is_zero() {
+            0
+        } else {
+            size_of::<CommitQueue>()
+        };
         let memory = self.reserve_memory(
-            size_of::<NodeJournalAdmission>() + 2 * size_of::<usize>() + history_bytes,
+            size_of::<NodeJournalAdmission>()
+                + queue_bytes
+                + 2 * size_of::<usize>()
+                + history_bytes,
         )?;
         let fairness = if timeout.is_zero() {
             Fairness::Immediate { _memory: memory }
         } else {
-            Fairness::Queued(CommitQueue::new(memory))
+            Fairness::Queued(Box::new(CommitQueue::new(memory)))
         };
         Ok(Arc::new(NodeJournalAdmission {
             state: Mutex::new(State {
                 appends: 0,
-                intakes: 0,
                 waiters: 0,
                 fairness,
                 history: tracing.then(|| Box::new(trace::History::default())),
@@ -253,7 +243,7 @@ impl Store {
     /// Bind before serving this owner.
     pub fn attach_node_journal_admission(&self, node: Arc<NodeJournalAdmission>) -> Result<()> {
         let state = self.journal_state()?;
-        if state.journal_appends != 0 || state.journal_intakes != 0 || state.journal_waiters != 0 {
+        if state.journal_appends != 0 || state.journal_waiters != 0 {
             return Err(Error::Conflict("journal admission already in use".into()));
         }
         self.inner
@@ -263,38 +253,34 @@ impl Store {
     }
 
     /// Limit journal actors in a partitioned node without growing the two-slot envelope.
-    pub fn limit_journal_slots(&self, appends: usize, intakes: usize) -> Result<()> {
-        if !(1..=SLOTS).contains(&appends) || intakes > SLOTS {
+    pub fn limit_journal_slots(&self, appends: usize) -> Result<()> {
+        if !(1..=SLOTS).contains(&appends) {
             return Err(Error::InvalidArgument("invalid journal slot limits"));
         }
         let mut state = self.journal_state()?;
-        if state.journal_appends != 0
-            || state.journal_intakes != 0
-            || state.journal_waiters != 0
-            || state.journal_slots.is_some()
+        if state.journal_appends != 0 || state.journal_waiters != 0 || state.journal_slots.is_some()
         {
             return Err(Error::Conflict("journal slot limits already in use".into()));
         }
-        state.journal_slots = Some((appends, intakes));
+        state.journal_slots = Some(appends);
         Ok(())
     }
 
-    pub(crate) fn admit_journal(&self, kind: Kind) -> Result<Permit> {
+    pub(crate) fn admit_journal(&self) -> Result<Permit> {
         let mut local = self.journal_state()?;
         let Some(node) = self.inner.node_journal_admission.get() else {
-            local.reserve_journal(kind)?;
-            return Ok(Permit::new(self.inner.clone(), kind));
+            local.reserve_journal()?;
+            return Ok(Permit::new(self.inner.clone(), Kind::Journal));
         };
         // A stricter owner-local cap still rejects independently of the node queue.
-        if matches!(kind, Kind::Intake) || local.journal_slots.is_some_and(|slots| slots.0 < SLOTS)
-        {
-            local.check_journal_capacity(kind)?;
+        if local.journal_slots.is_some_and(|slots| slots < SLOTS) {
+            local.check_journal_capacity()?;
         }
         drop(local);
 
-        let shared = node.admit(self, kind)?;
-        self.journal_state()?.reserve_journal(kind)?;
-        let mut permit = Permit::new(self.inner.clone(), kind);
+        let shared = node.admit(self)?;
+        self.journal_state()?.reserve_journal()?;
+        let mut permit = Permit::new(self.inner.clone(), Kind::Journal);
         permit.shared = Some(shared);
         Ok(permit)
     }
@@ -307,7 +293,7 @@ impl Store {
         }
         let start = Instant::now();
         let state = self.journal_state()?;
-        if state.check_journal_capacity(Kind::Journal).is_ok() {
+        if state.check_journal_capacity().is_ok() {
             return Ok(Some(true));
         }
         let mut state = state;
@@ -318,7 +304,7 @@ impl Store {
             let mut state = state;
             loop {
                 self.check_journal_state(&state)?;
-                if state.check_journal_capacity(Kind::Journal).is_ok() {
+                if state.check_journal_capacity().is_ok() {
                     return Ok(Some(true));
                 }
                 let remaining = timeout.saturating_sub(start.elapsed());
@@ -389,15 +375,9 @@ impl Store {
 }
 
 impl Admission {
-    fn check_journal_capacity(&self, kind: Kind) -> Result<()> {
-        let (appends, intakes) = self.journal_slots.unwrap_or((SLOTS, SLOTS));
-        if matches!(kind, Kind::Intake) {
-            if self.journal_intakes >= intakes {
-                return Err(Error::ResourceExhausted(
-                    "shard intake limit reached".into(),
-                ));
-            }
-        } else if self.journal_appends >= appends {
+    fn check_journal_capacity(&self) -> Result<()> {
+        let appends = self.journal_slots.unwrap_or(SLOTS);
+        if self.journal_appends >= appends {
             return Err(Error::ResourceExhausted(
                 "shard append limit reached".into(),
             ));
@@ -405,13 +385,9 @@ impl Admission {
         Ok(())
     }
 
-    fn reserve_journal(&mut self, kind: Kind) -> Result<()> {
-        self.check_journal_capacity(kind)?;
-        if matches!(kind, Kind::Intake) {
-            self.journal_intakes += 1;
-        } else {
-            self.journal_appends += 1;
-        }
+    fn reserve_journal(&mut self) -> Result<()> {
+        self.check_journal_capacity()?;
+        self.journal_appends += 1;
         Ok(())
     }
 }

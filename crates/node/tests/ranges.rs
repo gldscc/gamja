@@ -117,8 +117,7 @@ fn routes_conditional_writes_to_independent_pools_and_keeps_an_open_read_pinned(
 }
 
 #[test]
-fn independent_journaled_ranges_acknowledge_and_checkpoint_while_peer_writer_is_held()
--> model::Result<()> {
+fn independent_ranges_commit_while_peer_writer_is_held() -> model::Result<()> {
     use std::{sync::mpsc, thread, time::Duration};
 
     let directory = tempfile::tempdir()?;
@@ -128,11 +127,7 @@ fn independent_journaled_ranges_acknowledge_and_checkpoint_while_peer_writer_is_
         memory_bytes: 16 << 20,
         ..Default::default()
     };
-    let create = |path: &std::path::Path| {
-        let mut pool = pool::Pool::create_image(path, 128 << 20, limits.clone())?;
-        pool.enable_object_journal()?;
-        Ok::<_, Error>(pool)
-    };
+    let create = |path: &std::path::Path| pool::Pool::create_image(path, 128 << 20, limits.clone());
     let left = create(&left_path)?;
     let right = create(&right_path)?;
     let left_store = left.raw_store();
@@ -168,7 +163,7 @@ fn independent_journaled_ranges_acknowledge_and_checkpoint_while_peer_writer_is_
         ObjectCondition::Missing,
         b"left",
     )?;
-    assert_eq!(left_store.generation()?, left_generation);
+    assert_eq!(left_store.generation()?, left_generation + 1);
 
     let mut left_writer = left_store.begin_write()?;
     left_writer.put(b"uncommitted-left-only", b"discard")?;
@@ -202,21 +197,19 @@ fn independent_journaled_ranges_acknowledge_and_checkpoint_while_peer_writer_is_
                     ),
                     Err(Error::Conflict(_))
                 ));
-                assert_eq!(right_store.generation()?, right_generation);
-                assert!(matches!(
-                    right.metadata().head(DATASET, "p/m"),
-                    Err(Error::NotFound)
-                ));
-                assert_eq!(right.checkpoint_object_journal()?, 2);
-                assert_eq!(right_store.generation()?, right_generation + 1);
+                assert_eq!(right_store.generation()?, right_generation + 2);
+                assert_eq!(
+                    right.metadata().head(DATASET, "p/m")?.generation,
+                    updated.generation
+                );
                 let tail = routed.put_object_bytes(
                     DATASET,
                     "p/z",
                     tail_body,
                     ObjectCondition::Missing,
-                    b"unprojected",
+                    b"tail",
                 )?;
-                assert_eq!(right_store.generation()?, right_generation + 1);
+                assert_eq!(right_store.generation()?, right_generation + 3);
                 Ok((updated, tail))
             })();
             send.send(result).unwrap();
@@ -224,24 +217,24 @@ fn independent_journaled_ranges_acknowledge_and_checkpoint_while_peer_writer_is_
         let result = receive.recv_timeout(Duration::from_secs(5));
         left_writer.abort()?;
         worker.join().unwrap();
-        result.expect("right ACKs and checkpoint complete while left writer is held")
+        result.expect("right commits complete while left writer is held")
     })?;
-    assert_eq!(left_store.generation()?, left_generation);
+    assert_eq!(left_store.generation()?, left_generation + 1);
     assert!(left_store.get(b"uncommitted-left-only")?.is_none());
-    assert!(matches!(
-        left.metadata().head(DATASET, "p/a"),
-        Err(Error::NotFound)
-    ));
-    assert!(matches!(
-        right.metadata().head(DATASET, "p/z"),
-        Err(Error::NotFound)
-    ));
+    assert_eq!(
+        left.metadata().head(DATASET, "p/a")?.generation,
+        left_ack.generation
+    );
+    assert_eq!(
+        right.metadata().head(DATASET, "p/z")?.generation,
+        tail_ack.generation
+    );
     drop((routed, left_store, right_store, left, right));
 
     let left = pool::Pool::open(&[left_path], limits.clone())?;
     let right = pool::Pool::open(&[right_path], limits)?;
     assert_eq!(left.raw_store().generation()?, left_generation + 1);
-    assert_eq!(right.raw_store().generation()?, right_generation + 2);
+    assert_eq!(right.raw_store().generation()?, right_generation + 3);
     let routed = route(&left, &right)?;
     for (info, body) in [
         (&left_ack, &left_body),

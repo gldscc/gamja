@@ -8,9 +8,8 @@ to those owners using the route and writer generation issued by the controller.
 ## Prepare the storage owners and workers
 
 1. Prepare at least two independent Gamja Pools and start each with
-   `gamja native block serve <owner.toml>` or an embedded mTLS Block endpoint.
-   Use COW mode for lanes that will move online. A stationary lane can use
-   an existing sector journal with an absolute `journal_directory`.
+   `gamja native block serve <owner.toml>` or an embedded mTLS Block endpoint
+   using COW mode.
    Each owner needs a distinct shard number, an mTLS endpoint with a matching IP
    SAN, a peer token, and the controller certificate's fingerprint in
    `rpc.admin_identity`. Obtain the fingerprint with
@@ -115,8 +114,7 @@ uses the existing storage owners; it can run in a separate namespace from them.
 
 ## Move one lane of an attached volume
 
-Use the kernel backend for lane relocation. The source can use COW or the
-Sector journal, and the destination uses COW. Add the exact successor to the
+Use the kernel backend for lane relocation between COW Block owners. Add the exact successor to the
 controller owner list and configure the source's relocation target under
 `[block.relocation_target]` for an embedded owner or `[rpc.relocation_target]`
 for a standalone owner. Preserve the controller ledger when updating its owner

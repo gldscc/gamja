@@ -1,5 +1,5 @@
 //! Authoritative body roots from one immutable owner snapshot. No new Store admission or recovery.
-use crate::owner::format::{FORMAT_KEY, PoolFormat};
+use crate::owner::format::{self, FORMAT_KEY};
 use model::{DatasetId, Error, PreparedReceipt, Result};
 
 use crate::filesystem::{CATALOGUE, namespace, read_registration};
@@ -25,7 +25,7 @@ pub fn visit_live_receipts(
     source: &volume::Snapshot,
     emit: &mut dyn FnMut(RootReference) -> Result<()>,
 ) -> Result<()> {
-    PoolFormat::read(source.get(FORMAT_KEY)?.as_deref())?;
+    format::check(source.get(FORMAT_KEY)?.as_deref())?;
     visit_protocol_receipts(source, emit)?;
     for namespace in [b"metadata".as_slice(), b"system_metadata".as_slice()] {
         let transaction = kv::Database::read_from_snapshot(source.try_clone()?, namespace)?;

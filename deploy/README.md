@@ -2,7 +2,7 @@
 
 Gamja의 컨테이너 빌드·Docker Compose·Kubernetes Helm 구성을 이 디렉터리에서 관리한다. 현재 `embedded` 배치 단위는 **내장 Pool을 소유하는 메인 하나**이며 외장 Storage Agent나 다중 writer를 배포하지 않는다. [멀티노드 설계](../docs/design/multinode-architecture.md)의 gateway/storage/control role·join·복제·배포는 아직 미구현이다. 새 설계의 role/환경변수를 현재 Compose/Helm이 지원한다고 간주하지 않는다.
 
-불변 Manifest 공유 버전은 새 Blob schema를 사용하며 기존 v1 저장소를 자동으로 변경하지 않는다. 단일 이미지의 전환은 drain 후 `gamja native migrate-manifest-image OLD-v1.img NEW-v2.img`로 수행한다. 원본과 이전 바이너리를 보존하고 검증된 복사본으로만 설정을 전환한다. 코드만 이전 버전으로 돌려도 새 형식을 읽을 수 있는 것은 아니다. 다중 멤버·raw Block PVC의 변환은 현재 명령 범위 밖이며 init/Helm의 재포맷으로 우회하지 않는다. [형식·전환 조건](../docs/design/shared-manifest.md)을 따른다.
+저장소는 단일 온디스크 포맷(packed tree page·banked witness·witnessed root·공유 불변 Manifest·`gamja-native-pool`)만 사용하며 구버전 형식 호환이나 오프라인 포맷 변환 명령을 두지 않는다. 형식이 맞지 않는 기존 볼륨은 시작 시 거부하며 init/Helm의 재포맷으로 덮어쓰지 않는다.
 
 | 경로 | 책임 |
 | --- | --- |
@@ -39,7 +39,7 @@ Secret은 일반 설정 값에 넣지 않는다. `auth.bootstrap_admin_password_
 ## Docker Compose
 
 [Compose 문서](docker/README.md)의 절차로 `.env.example`을 복사하고, 비밀번호 파일을 준비한 뒤 명시적으로 이미지를 초기화한다.
-Block 데이터와 저널을 별도 Pool에 배치하려면 [Compose의 Block 오버레이](docker/README.md#independent-block-pool) 또는 [Helm의 Block 설정](helm/README.md#independent-block-pool)을 사용한다. 두 구성 모두 Block에 기존 노드 메모리 예산의 일부를 배정하고 동일 장치의 I/O 제어를 공유한다.
+Block 데이터를 별도 Pool에 배치하려면 [Compose의 Block 오버레이](docker/README.md#independent-block-pool) 또는 [Helm의 Block 설정](helm/README.md#independent-block-pool)을 사용한다. 두 구성 모두 Block에 기존 노드 메모리 예산의 일부를 배정하고 동일 장치의 I/O 제어를 공유한다.
 
 ```sh
 cd deploy/docker

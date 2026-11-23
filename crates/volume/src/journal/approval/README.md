@@ -116,33 +116,11 @@ Blob 작업 ID를 포함한다. 체크포인트는 같은 버전과 Blob 위치�
 
 ## Pool 시작과 내구 바인딩
 
-`Pool::bind_shared_approval`은 오프라인 Base 이미지와 기존 분할형 S3·Files
-저널을 준비한다. 이전에 승인된 쓰기와 Blob outbox를 먼저 체크포인트한다.
-새 인스턴스 번호, 두 레인의 초기 커서, 보존할 본문 레인과 Pool 포맷을
-하나의 COW 루트에 기록한다. 실패한 인스턴스는 재시도에서 재사용하지
-않는다. 이미 바인딩된 Pool은 새 승인 레인과 보존한 본문 위치를 정확히
+`Pool::create`와 공유 승인 초기화는 새 인스턴스 번호, 두 승인 레인의 초기
+커서, Pool 포맷을 하나의 COW 루트에 기록한다. 실패한 인스턴스는 재시도에서
+재사용하지 않는다. 이미 바인딩된 Pool은 승인 레인의 신원과 커서를 정확히
 검증하고, 파일이 사라지면 운영자 복구 전까지 열기를 거부한다.
-`Pool::open_shared`가 재생한 실행기와 Pool을 한 소유 객체에 담으며,
-보존된 레인은 불변 본문 주소를 읽기 위한 용도로 연다. 기존 서버 열기와
-이미지 전용 복사는 이 포맷을 차단한다.
-
-`mise exec -- cargo test --locked --offline -p pool --lib approval`은
-포맷 게시 실패·재시도, 누락된 레인, 기존 바인딩 보존과 기존 Block·Files·S3
-데이터를 포함한 혼합 복구를 실행한다. `--lib shared_approval`은
-기존 S3·Files 승인 재생과 동일 본문을 사용하는 조건부 PUT의 재시작
-복구를 실행한다.
-
-기존 Block 저널의 첫 전환에는 설정된 경로를
-`Pool::bind_shared_approval_with_block`에 전달한다. 이전 상태와 원본
-경로를 영속화해 기존 열기를 차단하고, 재시도 시 기록된 경로를 사용한다.
-기존 승인을 체크포인트한 뒤 섹터 복사와 이전 인덱스 제거를 한
-트랜잭션에 기록한다. 페이지를 모두 옮긴 뒤 볼륨 ID와 writer 세대를
-유지한 채 인덱스 바인딩을 교체한다. 이전 중인 Block 볼륨은 기존
-포맷에서 먼저 이동을 마쳐야 한다. 선형 S3는 기존 승인을 체크포인트하고
-redo 레인을 비운 뒤 전환한다. 분할형 S3로 이전한 Pool에 빈 선형 커서
-쌍이 남아 있어도 같은 절차로 교체한다. 두 커서를 새 인스턴스와 같은
-COW 트랜잭션에서 교체하므로 게시 실패 시에는 기존 S3 포맷과 커서가
-유지된다. raw backing과 서버 기본 경로 조합은 별도 전환이 필요하다.
+`Pool::open_shared`가 재생한 실행기와 Pool을 한 소유 객체에 담는다.
 
 공통 체크포인트는 두 레인의 가시 구간을 확정한 뒤 그 구간의 Files
 네임스페이스를 Store writer 획득 전에 연다. 열린 핸들만 writer에
@@ -153,15 +131,10 @@ COW 트랜잭션에서 교체하므로 게시 실패 시에는 기존 S3 포맷�
 Pool에서는 남은 승인을 먼저 체크포인트하고, 실행기가 비어 있고 Store
 admission이 닫힌 뒤에만 회수한다. Blob 도달성에 더해 Block의 내구 섹터
 참조로 세그먼트를 표시한다. Blob relocator는 Block 참조를 바꿀 수 없으므로
-해당 세그먼트를 건너뛴다. 새 루트를 게시한 뒤에만 참조 없는 승인 및
-보존된 이전 세그먼트를 제거한다.
+해당 세그먼트를 건너뛴다. 새 루트를 게시한 뒤에만 참조 없는 승인 세그먼트를
+제거한다.
 
-`mise exec -- cargo test --locked --offline -p pool --lib shared_gc_preserves`
-는 미체크포인트 승인과 준비 중인 작업이 GC를 막고, Block·Files·S3가
-공유하는 세그먼트가 살아 있는 동안 참조 없는 다른 레인만 회수되는지
-확인한다.
-
-`pool::approval::Runtime`은 v6 Pool을 단독 소유하고 서버가 제공하는
+`pool::approval::Runtime`은 Pool을 단독 소유하고 서버가 제공하는
 제한된 워커에서 Block·Files·S3 승인 요청을 실행한다. 접수 시 충돌
 순서를 기록하며 제출된 본문은 기존 크레딧 안에서 유지한다. 게시와
 실행기 슬롯 정리가 끝나면 승인 결과를 전달한다. Block FLUSH와 writer
@@ -170,31 +143,17 @@ admission이 닫힌 뒤에만 회수한다. Blob 도달성에 더해 Block의 �
 진행한다. `approval_queue_us`는 제출 이후 실행기 대기이고 장치와 저널
 슬롯 대기는 기존 계측에서 확인한다.
 
-`mise exec -- cargo test --locked --offline -p transport --lib block_rpc_reads_shared_approval_writes_after_restart`
-는 기존 Block RPC 서버에 새 실행기를 연결해 쓰기·DISCARD·FLUSH와
-체크포인트 전 재시작 복구를 확인한다. 서버의 기본 Pool 열기와 NFS·S3
-네트워크 진입점 전환은 아직 남아 있다.
-
 Files 읽기 뷰는 같은 inode의 승인 레코드를 순서대로 적용해 크기와
 변경 세대를 구한다. 본문을 읽을 때 각 위치를 덮는 가장 최근 기록을
 선택하고, 더 최근 쓰기가 뒤에서 시작하면 그 경계까지만 현재 기록을
 읽는다. 덮는 기록이 없는 구간은 선택한 COW 루트에서 읽고 sparse
 구간은 0으로 반환한다. 전체 파일이나 겹친 쓰기의 본문을 메모리에
-합치지 않는다. `projected_range_writes_preserve_holes_and_unshadowed_bytes`
-는 기존 EOF 밖에서 시작해 64 KiB 경계를 건너는 부분 쓰기와 중첩
-갱신을 확인한다.
+합치지 않는다.
 
-Files `NFS2` 승인은 최대 1 MiB WRITE 한 건을 한 레코드로 기록하고
+Files 범위 승인은 최대 1 MiB WRITE 한 건을 한 레코드로 기록하고
 실제 요청 바이트만 저널에 쓴다. 단일 조각은 기존 저널 본문 해시를
 재사용한다. 여러 조각은 블록 경계마다 해시를 기록하므로 부분 읽기도
 검증할 수 있다. 체크포인트는 완전히 덮인 블록을 저널 주소로 참조하고,
 최대 두 경계 블록만 기존 데이터와 합성한다. 같은 체크포인트에서 앞서
 합성한 블록은 해당 트랜잭션에서 읽어 다음 결정에 반영한다. 남은 쓰기
 예산에 다음 범위가 들어가지 않으면 직전까지의 레코드만 게시한다.
-
-`mise exec -- cargo test --locked --offline -p pool --lib files_range_replay_and_checkpoint_preserve_partial_blocks`
-는 비정렬 1 MiB, 연속 덮어쓰기, sparse 구간, 체크포인트 전후 재개방과
-비용에 따른 접두사 분리를 확인한다. 혼합 승인 SIGKILL 시험에도 블록
-경계를 넘는 Files WRITE가 포함된다. `NFS1`은 이 개발 포맷으로 먼저
-기록된 승인 복구에 사용한다. Native NFS의 네트워크 진입점 전환은
-별도 검증이 남아 있다.

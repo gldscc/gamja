@@ -44,12 +44,6 @@ pub fn visit_snapshot_receipts(
 ) -> Result<()> {
     let system = tx.open_table(SYSTEM)?;
     export_identity_in(&system, dataset).map_err(decode_error)?;
-    if system
-        .get("object_publication_version")?
-        .is_some_and(|v| v.value() != 1)
-    {
-        return Err(corrupt("unsupported filesystem publication feature"));
-    }
     let nodes = tx.open_table(NODES)?;
     let mut count = 0u64;
     let mut root = false;

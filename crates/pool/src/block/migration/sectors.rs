@@ -1,6 +1,6 @@
-//! Copy logical sectors. Journal references always resolve on their originating Pool.
+//! Copy logical sectors from a COW Block owner snapshot.
 use super::*;
-use volume::{Export, journal::CheckpointedPages};
+use volume::Export;
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Sector {
@@ -8,129 +8,63 @@ pub(super) struct Sector {
     pub(super) page: [u8; SECTOR_BYTES],
 }
 
-enum Rows {
-    Direct(Export),
-    Journal(CheckpointedPages),
-    Checkpoint(CheckpointedPages),
-}
-
 pub(super) struct Sectors<'a> {
     owner: &'a NativeBlockShard,
     scope: &'a Scope,
     limit: u64,
-    rows: Rows,
+    rows: Export,
     cold: cold::ReadFrames,
 }
 
 impl<'a> Sectors<'a> {
-    pub(super) fn cow(
-        owner: &'a NativeBlockShard,
-        scope: &'a Scope,
-        bytes: u64,
-        view: volume::Snapshot,
-    ) -> Result<Self> {
-        Ok(Self {
-            owner,
-            scope,
-            limit: bytes / SECTOR_BYTES as u64,
-            rows: Rows::Direct(view.export(Some(scope.key()))?),
-            cold: cold::ReadFrames::default(),
-        })
-    }
-
     pub(super) fn at(
         owner: &'a NativeBlockShard,
         scope: &'a Scope,
         bytes: u64,
         view: volume::Snapshot,
     ) -> Result<Self> {
-        let Some(journal) = &owner.journal else {
-            return Self::cow(owner, scope, bytes, view);
-        };
         Ok(Self {
             owner,
             scope,
             limit: bytes / SECTOR_BYTES as u64,
-            rows: Rows::Checkpoint(journal.index.checkpointed_pages_at(view, scope.key())?),
+            rows: view.export(Some(scope.key()))?,
             cold: cold::ReadFrames::default(),
         })
     }
 
     pub(super) fn open(owner: &'a NativeBlockShard, scope: &'a Scope, bytes: u64) -> Result<Self> {
-        let rows = if let Some(journal) = &owner.journal {
-            Rows::Journal(journal.index.checkpointed_pages(scope.key())?)
-        } else {
-            return Self::cow(owner, scope, bytes, owner.store.snapshot()?);
-        };
-        Ok(Self {
-            owner,
-            scope,
-            limit: bytes / SECTOR_BYTES as u64,
-            rows,
-            cold: cold::ReadFrames::default(),
-        })
+        Self::at(owner, scope, bytes, owner.store.snapshot()?)
     }
 
     pub(super) fn next(&mut self) -> Result<Option<Sector>> {
-        let mut key = [0; SECTOR_KEY_BYTES];
-        let mut page = [0; SECTOR_BYTES];
-        let len = match &mut self.rows {
-            Rows::Direct(rows) => {
-                let Some(row) = rows
-                    .next_row()?
-                    .filter(|row| row.key().starts_with(self.scope.key()))
-                else {
-                    return Ok(None);
-                };
-                if row.key().len() != key.len() {
-                    return Err(invalid_sector());
-                }
-                key.copy_from_slice(row.key());
-                let index =
-                    u64::from_be_bytes(key[SCOPE_BYTES..].try_into().expect("sector key size"));
-                if index & cold::FRAME_FLAG != 0 {
-                    // Frames and move witnesses sort after all logical sectors.
-                    return Ok(None);
-                }
-                if row.value().len() == SECTOR_BYTES {
-                    page.copy_from_slice(row.value());
-                } else {
-                    self.cold.sector(
-                        rows.snapshot(),
-                        self.scope,
-                        index,
-                        self.limit,
-                        row.value(),
-                        &mut page,
-                    )?;
-                }
-                key.len()
-            }
-            Rows::Checkpoint(rows) => {
-                let journal = self.owner.journal.as_ref().expect("checkpoint source");
-                let Some((len, row)) = rows.next_row(&mut key)? else {
-                    return Ok(None);
-                };
-                journal.read_relocation_page(row.value(), &mut page)?;
-                len
-            }
-            Rows::Journal(rows) => {
-                let Some((len, row)) = rows.next_row(&mut key)? else {
-                    return Ok(None);
-                };
-                if let Some(journal) = &self.owner.journal {
-                    journal.index.read_checkpointed_page(&row, &mut page)?;
-                }
-
-                len
-            }
+        let Some(row) = self
+            .rows
+            .next_row()?
+            .filter(|row| row.key().starts_with(self.scope.key()))
+        else {
+            return Ok(None);
         };
-        if len != SECTOR_KEY_BYTES {
-            return Err(invalid_sector());
-        }
+        let key: &[u8; SECTOR_KEY_BYTES] = row.key().try_into().map_err(|_| invalid_sector())?;
         let index = u64::from_be_bytes(key[SCOPE_BYTES..].try_into().expect("sector key size"));
+        if index & cold::FRAME_FLAG != 0 {
+            // Frames and move witnesses sort after all logical sectors.
+            return Ok(None);
+        }
         if index >= self.limit {
             return Err(invalid_sector());
+        }
+        let mut page = [0; SECTOR_BYTES];
+        if row.value().len() == SECTOR_BYTES {
+            page.copy_from_slice(row.value());
+        } else {
+            self.cold.sector(
+                self.rows.snapshot(),
+                self.scope,
+                index,
+                self.limit,
+                row.value(),
+                &mut page,
+            )?;
         }
         Ok(Some(Sector { index, page }))
     }
@@ -138,14 +72,6 @@ impl<'a> Sectors<'a> {
     pub(super) fn has_data(&mut self) -> Result<bool> {
         Ok(self.next()?.is_some())
     }
-}
-
-pub(super) fn checkpoint(owner: &NativeBlockShard) -> Result<()> {
-    if let Some(journal) = &owner.journal {
-        journal.checkpoint_all()?;
-    }
-
-    Ok(())
 }
 
 pub(super) fn copy(
@@ -193,15 +119,6 @@ pub(super) fn copy(
 }
 
 fn put_batch(owner: &NativeBlockShard, scope: &Scope, batch: &[Sector]) -> Result<()> {
-    if let Some(journal) = &owner.journal {
-        return journal.index.update_checkpointed_pages(|put| {
-            for sector in batch {
-                put(&scope.sector(sector.index), Some(&sector.page))?;
-            }
-            Ok(())
-        });
-    }
-
     owner.store.transaction_wait(WRITE_WAIT, |tx| {
         for sector in batch {
             tx.put(&scope.sector(sector.index), &sector.page)?;

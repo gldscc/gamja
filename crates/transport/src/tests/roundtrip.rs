@@ -170,7 +170,7 @@ fn block_rpc_reads_shared_approval_writes_after_restart() -> Result<()> {
             writer: [7; 16],
         },
     };
-    let owner = pool.block_owner(access.shard, pool::block::JournalChoice::Direct)?;
+    let owner = pool.block_owner(access.shard);
     owner.create_volume(access.volume, access.owner_epoch, (2 * SECTOR_BYTES) as u64)?;
     owner.attach(access.volume, access.owner_epoch, access.attachment)?;
     drop((owner, pool));

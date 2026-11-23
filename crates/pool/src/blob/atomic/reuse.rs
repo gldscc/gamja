@@ -112,7 +112,8 @@ fn verify_raw_run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blob::{NativeBlob, ingest::Ingest, read};
+    use crate::blob::{NativeBlob, read};
+    use bytes::Bytes;
     use model::DatasetId;
     use std::os::unix::fs::FileExt;
     use std::sync::Arc;
@@ -135,19 +136,16 @@ mod tests {
             .update(b"bounded raw reuse run")
             .finalize_xof()
             .fill(&mut body);
-        let seed = blob.encode_small(dataset, &body)?;
+        let frozen = Bytes::from(body);
+        let seed = blob.encode_frozen_small(dataset, &frozen)?;
+        let mut separate = blob.encode_frozen_small(dataset, &frozen)?;
+        let mut grouped = blob.encode_frozen_small(dataset, &frozen)?;
+        let mut mismatch = blob.encode_frozen_small(dataset, &frozen)?;
+        let mut incoming = blob.encode_frozen_small(dataset, &frozen)?;
         store.transaction(|transaction| {
             blob.prepare_encoded_in(transaction, &seed)?;
             Ok(())
         })?;
-        let stream = || {
-            let mut ingest = Ingest::new(blob.clone(), dataset, body.len())?;
-            ingest.feed(&body)?;
-            ingest.finish()
-        };
-        let mut separate = stream()?;
-        let mut grouped = stream()?;
-        let mut mismatch = stream()?;
         let snapshot = store.snapshot()?;
         let locations = read::lookup_batch(&snapshot, dataset, &grouped.chunks)?;
         let before = store.telemetry().reads;
@@ -226,7 +224,6 @@ mod tests {
             Err(Error::Corruption(reason)) if reason == "hash collision on concurrent native insertion"
         ));
 
-        let mut incoming = stream()?;
         let byte = incoming.chunks[start + 1]
             .payload
             .as_ref()

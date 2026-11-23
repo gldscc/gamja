@@ -145,8 +145,8 @@ fn reopening_merges_both_lanes_and_discards_an_unpublished_body() -> Result<()> 
     let store = create_pool(directory.path());
     let journal = ApprovalJournal::recover(
         [
-            Shard::create(&paths[0], store.clone(), 0, 4 << 20)?,
-            Shard::create(&paths[1], store.clone(), 1, 4 << 20)?,
+            Shard::create_segmented(&paths[0], store.clone(), 0)?,
+            Shard::create_segmented(&paths[1], store.clone(), 1)?,
         ],
         |_, _, _| unreachable!("new journal is empty"),
     )?;
@@ -197,7 +197,7 @@ fn reopening_merges_both_lanes_and_discards_an_unpublished_body() -> Result<()> 
     checkpoint_writer.abort()?;
     drop((journal, store));
 
-    let payload = paths[0].join("payload");
+    let payload = paths[0].join("payload-0000000000000000");
     assert!(payload.metadata()?.len() > crate::PAGE_BYTES as u64);
     let store = reopen_pool(directory.path());
     let open_lanes = |store: &std::sync::Arc<crate::Store>| -> Result<[Shard; 2]> {
@@ -266,8 +266,8 @@ fn checkpoint_excludes_a_blocked_projection_and_replays_its_lower_order() -> Res
     let store = create_pool(directory.path());
     let journal = ApprovalJournal::recover(
         [
-            Shard::create(&paths[0], store.clone(), 0, 4 << 20)?,
-            Shard::create(&paths[1], store.clone(), 1, 4 << 20)?,
+            Shard::create_segmented(&paths[0], store.clone(), 0)?,
+            Shard::create_segmented(&paths[1], store.clone(), 1)?,
         ],
         |_, _, _| unreachable!("new journal is empty"),
     )?;
@@ -372,8 +372,8 @@ fn checkpoint_io_failure_recovers_both_lane_cursors_and_edits_together() -> Resu
         let store = create_pool(directory.path());
         let journal = ApprovalJournal::recover(
             [
-                Shard::create(&paths[0], store.clone(), 0, 4 << 20)?,
-                Shard::create(&paths[1], store.clone(), 1, 4 << 20)?,
+                Shard::create_segmented(&paths[0], store.clone(), 0)?,
+                Shard::create_segmented(&paths[1], store.clone(), 1)?,
             ],
             |_, _, _| unreachable!("new journal is empty"),
         )?;
@@ -452,8 +452,8 @@ fn full_proof_ring_leaves_the_other_lane_available() -> Result<()> {
     let store = create_pool(directory.path());
     let journal = ApprovalJournal::recover(
         [
-            Shard::create(&directory.path().join("a"), store.clone(), 0, 4 << 20)?,
-            Shard::create(&directory.path().join("b"), store, 1, 4 << 20)?,
+            Shard::create_segmented(&directory.path().join("a"), store.clone(), 0)?,
+            Shard::create_segmented(&directory.path().join("b"), store, 1)?,
         ],
         |_, _, _| unreachable!("new journal is empty"),
     )?;

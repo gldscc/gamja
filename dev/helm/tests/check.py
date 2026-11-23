@@ -279,7 +279,6 @@ def main():
     assert cfg["block"]["token_file"] == mounts["block-token"]["mountPath"] + "/token"
     offline = tomllib.loads(one(split, "ConfigMap")["data"]["block-owner.toml"])
     assert offline["devices"] == cfg["block"]["pool"]["devices"]
-    assert offline["journal_directory"] == cfg["block"]["journal_directory"]
     assert all(port["port"] != 19080 for svc in split if svc["kind"] == "Service"
                for port in svc["spec"].get("ports", []))
     check_with_binary(binary, split)

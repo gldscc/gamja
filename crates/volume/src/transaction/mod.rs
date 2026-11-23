@@ -75,8 +75,7 @@ pub(crate) struct Admission {
     last_capacity_sweep: Option<u64>,
     pub writers: usize,
     pub journal_appends: usize,
-    pub journal_intakes: usize,
-    journal_slots: Option<(usize, usize)>,
+    journal_slots: Option<usize>,
     pub views: usize,
     pub waiters: usize,
     queue: Option<Box<queue::CommitQueue>>,
@@ -90,7 +89,6 @@ impl Admission {
     fn is_idle(&self) -> bool {
         self.writers == 0
             && self.journal_appends == 0
-            && self.journal_intakes == 0
             && self.views == 0
             && self.waiters == 0
             && self.journal_waiters == 0
@@ -100,7 +98,6 @@ impl Admission {
 pub(crate) enum Kind {
     Writer,
     Journal,
-    Intake,
     View,
     Collection,
 }
@@ -139,7 +136,6 @@ impl Drop for AdmissionLease {
         match self.kind {
             Kind::Writer => admission.writers -= 1,
             Kind::Journal => admission.journal_appends -= 1,
-            Kind::Intake => admission.journal_intakes -= 1,
             Kind::View => admission.views -= 1,
             Kind::Collection => {
                 admission.collecting = false;
@@ -321,8 +317,8 @@ impl Store {
     }
 
     pub(crate) fn admit(&self, kind: Kind) -> Result<Permit> {
-        if matches!(kind, Kind::Journal | Kind::Intake) {
-            return self.admit_journal(kind);
+        if matches!(kind, Kind::Journal) {
+            return self.admit_journal();
         }
         if self.is_fenced() {
             return Err(fenced());
@@ -355,7 +351,7 @@ impl Store {
                 }
                 admission.writers = 1;
             }
-            Kind::Journal | Kind::Intake | Kind::Collection => unreachable!("separate admission"),
+            Kind::Journal | Kind::Collection => unreachable!("separate admission"),
             Kind::View => {
                 if admission.views >= self.limits().max_read_views {
                     return Err(Error::ResourceExhausted(

@@ -29,8 +29,8 @@ both the base password environment variable and its `_FILE` counterpart.
 
 The initializer calls `native create-image` once and refuses an existing file.
 It has no network and never runs automatically on server startup. Serve opens
-existing Pools in their supported stored format. It rejects missing, truncated,
-or unsupported images without formatting them. `GAMJA_IMAGE_CAPACITY_BYTES`
+existing Pools using the single canonical on-disk format and rejects missing,
+truncated, or incompatible images without formatting them. `GAMJA_IMAGE_CAPACITY_BYTES`
 sets the initial image capacity, which defaults to one GiB. To resize an existing
 image, drain the owner and grow the Pool explicitly. `docker compose down`
 preserves named volumes.
@@ -47,7 +47,7 @@ are deployment bounds, separate from the requested-memory Store budget.
 
 ## Independent Block Pool
 
-Use `compose.block.yaml` to place Block data and its sector journal in their own named
+Use `compose.block.yaml` to place Block data in its own named
 volume. The embedded Block endpoint listens on `127.0.0.1:19080` inside the
 owner container. The overlay enables shared device admission and takes its
 Block memory share from the existing node budget. Two Docker named volumes

@@ -57,7 +57,7 @@ fn native_nfs_single_tcp_read_bench() {
             None,
         )
         .unwrap();
-    for (index, block) in dense.chunks_exact(BLOCK_BYTES).enumerate() {
+    for (index, block) in dense.as_chunks::<BLOCK_BYTES>().0.iter().enumerate() {
         assert_eq!(
             files
                 .write(overlay, (index * BLOCK_BYTES) as u64, block)

@@ -61,23 +61,6 @@ impl ObjectStoreMetrics {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct S3JournalLaneStatus {
-    pub durable_proof_sequence: u64,
-    pub checkpointed_proof_sequence: u64,
-    pub pending_objects: usize,
-}
-
-impl From<pool::S3JournalLaneProgress> for S3JournalLaneStatus {
-    fn from(progress: pool::S3JournalLaneProgress) -> Self {
-        Self {
-            durable_proof_sequence: progress.durable_proof_sequence,
-            checkpointed_proof_sequence: progress.checkpointed_proof_sequence,
-            pending_objects: progress.pending_objects,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CommitMetricsStatus {
     pub phases: Vec<PhaseSummary>,
     pub histogram_phase: CommitMetricPhase,
@@ -96,16 +79,6 @@ pub struct CommitMetricsStatus {
     pub block_store: Option<Box<CommitMetricsStatus>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nfs_store: Option<Box<CommitMetricsStatus>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub files_reused_approvals: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub files_reused_groups: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub s3_inline_reuse_objects: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub s3_inline_reuse_proofs: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub s3_journal_lanes: Option<[Option<S3JournalLaneStatus>; 2]>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub object_stores: std::collections::BTreeMap<u32, ObjectStoreMetrics>,
 }
@@ -160,11 +133,6 @@ impl CommitMetricsStatus {
             coordination: None,
             block_store: None,
             nfs_store: None,
-            files_reused_approvals: None,
-            files_reused_groups: None,
-            s3_inline_reuse_objects: None,
-            s3_inline_reuse_proofs: None,
-            s3_journal_lanes: None,
             object_stores: Default::default(),
         }
     }
@@ -221,8 +189,6 @@ impl CommitMetricsStatus {
                 "durable_by_class":durable})
         }).collect::<Vec<_>>();
         let cold = block_owner.and_then(pool::block::NativeBlockShard::cold_stats);
-        let sector =
-            block_owner.and_then(pool::block::NativeBlockShard::try_sector_publication_sequences);
         self.coordination = Some(json!({
             "class_order": Class::ALL.map(Class::name),
             "device_op_order": IoOp::ALL.map(IoOp::name),
@@ -233,11 +199,6 @@ impl CommitMetricsStatus {
             "journal":queue(store.journal_queue_stats()),
             "block_cold_frames_published":cold.map(|stats| stats.frames_published),
             "block_cold_frames_reclaimed":cold.map(|stats| stats.frames_reclaimed),
-            "block_ordered_checkpoint_preparations":block_owner.map(pool::block::NativeBlockShard::ordered_checkpoint_preparations),
-            "block_sector_checkpoint":sector.map(|(durable_sequence, checkpointed_sequence)| json!({
-                "durable_sequence":durable_sequence,
-                "checkpointed_sequence":checkpointed_sequence,
-            })),
             "device":devices,
             "pool_id":super::hex(&store.id()),
             "memory":{"limit_bytes":limits.memory_bytes,
@@ -272,13 +233,6 @@ mod tests {
         status.flush_errors = u64::MAX;
         status.data_flush_calls = u64::MAX;
         status.all_flush_calls = u64::MAX;
-        status.s3_journal_lanes = Some(std::array::from_fn(|_| {
-            Some(S3JournalLaneStatus {
-                durable_proof_sequence: u64::MAX,
-                checkpointed_proof_sequence: u64::MAX,
-                pending_objects: usize::MAX,
-            })
-        }));
         let reply = super::super::ControlReply {
             ok: true,
             phase: "serving".into(),

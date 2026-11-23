@@ -1,14 +1,13 @@
-use crate::{format::*, model::*};
+use crate::{format::*, model::*, object::ledger::OBJECT_OPERATIONS};
 use ::model::{CommittedObject, DatasetId, OperationDecision, PreparedReceipt};
 use contracts::{BlobPort, NamespacePort};
 use kv::{Database, Durability, backends::FileBackend};
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
-    ops::{Deref, DerefMut},
     path::Path,
     sync::{
-        Arc, Mutex, RwLock, RwLockReadGuard,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -28,49 +27,11 @@ pub struct FileSystem<M, B> {
     pub(crate) inode_limit: std::sync::atomic::AtomicU64,
     pub(crate) atomic_writer: Option<Arc<dyn crate::AtomicBlockWriter>>,
     pub(crate) native_reads: Option<crate::object::NativeReads<B>>,
-    pub(crate) journal: Option<Arc<dyn crate::JournalAccess>>,
-}
-
-pub(crate) struct FilesWrite<'a> {
-    tx: kv::WriteTransaction<'a>,
-    _admission: Option<RwLockReadGuard<'a, ()>>,
-}
-
-impl<'a> Deref for FilesWrite<'a> {
-    type Target = kv::WriteTransaction<'a>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.tx
-    }
-}
-
-impl DerefMut for FilesWrite<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.tx
-    }
-}
-
-impl FilesWrite<'_> {
-    pub(crate) fn commit(self) -> kv::Result<()> {
-        self.tx.commit()
-    }
 }
 
 impl<M, B> FileSystem<M, B> {
-    pub(crate) fn admit_cow(&self) -> Result<Option<RwLockReadGuard<'_, ()>>> {
-        self.journal
-            .as_ref()
-            .map(|journal| journal.admit_cow().map_err(Error::from))
-            .transpose()
-    }
-
-    pub(crate) fn begin_write(&self) -> Result<FilesWrite<'_>> {
-        let admission = self.admit_cow()?;
-        let tx = self.database.begin_write().map_err(backend)?;
-        Ok(FilesWrite {
-            tx,
-            _admission: admission,
-        })
+    pub(crate) fn begin_write(&self) -> Result<kv::WriteTransaction<'_>> {
+        self.database.begin_write().map_err(backend)
     }
 }
 
@@ -230,11 +191,16 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             tx.open_table(OBJECT_META).map_err(backend)?;
             tx.open_table(PREPARING).map_err(backend)?;
             tx.open_table(TRUNCATES).map_err(backend)?;
+            tx.open_table(PROPERTIES).map_err(backend)?;
+            tx.open_table(TREE_OWNERS).map_err(backend)?;
+            tx.open_table(TREE_STAGES).map_err(backend)?;
+            tx.open_table(RETIRED_TREES).map_err(backend)?;
+            tx.open_table(OBJECT_OPERATIONS).map_err(backend)?;
         }
         publish(&tx)?;
         tx.commit().map_err(uncertain)?;
         let export_identity = read_export_identity(&database, dataset)?;
-        let fs = Self {
+        Ok(Self {
             database,
             allocator,
             blob,
@@ -249,12 +215,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             inode_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
             atomic_writer: None,
             native_reads: None,
-            journal: None,
-        };
-        fs.ensure_properties()?;
-        fs.ensure_trees()?;
-        fs.ensure_object_publications()?;
-        Ok(fs)
+        })
     }
 
     pub fn open(
@@ -292,6 +253,11 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             tx.open_table(OBJECT_META).map_err(backend)?;
             tx.open_table(PREPARING).map_err(backend)?;
             tx.open_table(TRUNCATES).map_err(backend)?;
+            tx.open_table(PROPERTIES).map_err(backend)?;
+            tx.open_table(TREE_OWNERS).map_err(backend)?;
+            tx.open_table(TREE_STAGES).map_err(backend)?;
+            tx.open_table(RETIRED_TREES).map_err(backend)?;
+            tx.open_table(OBJECT_OPERATIONS).map_err(backend)?;
             id
         };
         let fs = Self {
@@ -309,11 +275,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             inode_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
             atomic_writer: None,
             native_reads: None,
-            journal: None,
         };
-        fs.ensure_properties()?;
-        fs.ensure_trees()?;
-        fs.ensure_object_publications()?;
         fs.reconcile()?;
         Ok(fs)
     }
@@ -384,9 +346,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         self.dataset
     }
     pub fn getattr(&self, inode: u64) -> Result<Attributes> {
-        let (tx, pending) = self.capture_file_read()?;
-        let (node, _) = self.projected_node_at(&tx, inode, pending)?;
-        Ok(node.attrs)
+        Ok(self.node(inode)?.attrs)
     }
     pub fn parent(&self, inode: u64) -> Result<u64> {
         let node = self.node(inode)?;
@@ -423,7 +383,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 
     pub fn reconcile(&self) -> Result<usize> {
         let _recovery = self.recovery.try_write().map_err(|_| Error::Resource)?;
-        let _admission = self.admit_cow()?;
         self.recover_intents()?;
         self.recover_truncates()?;
         self.recover_stages()?;

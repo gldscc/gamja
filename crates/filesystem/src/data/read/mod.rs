@@ -78,9 +78,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let _inode = self.locks[inode as usize % 64]
             .read()
             .map_err(|_| Error::Resource)?;
-        let (tx, pending) = self.capture_file_read()?;
-        let (node, pending) = self.projected_node_at(&tx, inode, pending)?;
-        self.read_projected(tx, node, pending, offset, output)
+        let tx = self.database.begin_read().map_err(backend)?;
+        let node = self.node_at(&tx, inode)?;
+        self.read_from_snapshot(tx, node, offset, output)
     }
     pub(crate) fn read_from_snapshot(
         &self,

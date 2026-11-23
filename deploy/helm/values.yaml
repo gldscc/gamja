@@ -115,7 +115,7 @@ nfs:
 
 block:
   enabled: false
-  existingClaim: "" # Existing filesystem PVC for the independent Pool image and journal.
+  existingClaim: "" # Existing filesystem PVC for the independent Block Pool image.
   memoryBytes: 8388608 # Share of native.limits.memory_bytes.
   writer: ""
   tokenSecretName: ""

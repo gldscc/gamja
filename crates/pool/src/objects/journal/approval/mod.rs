@@ -5,7 +5,7 @@ pub use view::View;
 use super::{
     check_condition,
     entry::{self, DESCRIPTOR_MEMORY, Entry, MUTATION_BYTES, encode_descriptor, key_hash},
-    publish::validate_key,
+    validate_key,
 };
 use crate::{
     Pool,
@@ -107,7 +107,6 @@ impl Mutation {
         if !publication.belongs_to(&pool.store)
             || !view.belongs_to(pool)
             || target.store != pool.store.id()
-            || pool.has_object_journal()
         {
             return Err(Error::Conflict(
                 "S3 request requires this Store's shared approval view".into(),

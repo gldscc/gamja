@@ -539,48 +539,6 @@ fn prepared_shared_stage_pins_body_without_namespace_and_aborted_alias_does_not(
 }
 
 #[test]
-fn sparse_direct_segment_remains_until_gc_publishes_a_replacement_root() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("sparse");
-    let limits = volume::Limits::default();
-    let mut pool = Pool::create_image(&path, 512 << 20, limits.clone())?;
-    pool.enable_object_journal()?;
-    let objects = pool.user_objects();
-    let dataset = model::DatasetId(3);
-    let mut old = vec![0; 1 << 20];
-    blake3::Hasher::new()
-        .update(b"obsolete journal segment")
-        .finalize_xof()
-        .fill(&mut old);
-    objects.put_object_bytes(dataset, "key", &old, model::ObjectCondition::Missing, &[])?;
-    let latest =
-        objects.put_object_bytes(dataset, "key", b"live", model::ObjectCondition::Any, &[])?;
-    drop(objects);
-    pool.drain(std::time::Duration::from_secs(5))?;
-    let failed = collect_with_publish_hook(&pool, Default::default(), |_| {
-        Err(Error::InvalidArgument("injected before root publication"))
-    });
-    assert!(matches!(
-        failed,
-        Err(Error::InvalidArgument("injected before root publication"))
-    ));
-    drop(pool);
-    let pool = Pool::open_for_maintenance(std::slice::from_ref(&path), limits.clone())?;
-    let stats = collect(&pool, Default::default())?;
-    assert_eq!(stats.copied_chunks, 1);
-    assert_eq!(stats.copied_bytes, 4);
-    assert_eq!(stats.reclaimed_journal_segments, 1);
-    drop(pool);
-    let reopened = Pool::open(&[path], limits)?;
-    let objects = reopened.user_objects();
-    assert_eq!(objects.head_object(dataset, "key")?, latest);
-    let mut actual = Vec::new();
-    objects.get_range(&latest, 0, latest.size, &mut actual)?;
-    assert_eq!(actual, b"live");
-    Ok(())
-}
-
-#[test]
 fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()> {
     use crate::{
         approval::Footprint,
@@ -601,8 +559,8 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
 
     enum Command {
         Block(block::Mutation),
-        Files(files::Mutation),
-        Object(objects::Mutation),
+        Files(Box<files::Mutation>),
+        Object(Box<objects::Mutation>),
     }
 
     let dir = tempfile::tempdir()?;
@@ -654,7 +612,10 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
     let prepare_s3 = |condition, body: &Bytes| -> Result<(Footprint, Command)> {
         let request = objects::Request::new(pool, bucket, "replace".into(), condition, vec![])?;
         let footprint = request.footprint();
-        Ok((footprint, Command::Object(request.prepare(pool, body)?)))
+        Ok((
+            footprint,
+            Command::Object(Box::new(request.prepare(pool, body)?)),
+        ))
     };
     let dispatch_object = |_, work: Work<'_, Command>| {
         let Work::Mutation(Command::Object(mutation), publication) = work else {
@@ -705,7 +666,9 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
     let receipt = executor.register(write.footprint())?;
     executor.prepared(
         receipt,
-        Command::Files(write.prepare(Bytes::from_static(&[3; BLOCK_BYTES]))?),
+        Command::Files(Box::new(
+            write.prepare(Bytes::from_static(&[3; BLOCK_BYTES]))?,
+        )),
     )?;
     executor
         .dispatch(Duration::ZERO, |_, work| {

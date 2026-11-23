@@ -12,7 +12,7 @@ These figures describe incremental cloning while source and target coexist. Afte
 
 An aborted original cannot delete canonical blocks protected by an independent header. Header-owned operation IDs cannot be reused while the original Stage is absent. The collector traces live shared bodies independently, retains Prepared roots, and reclaims header/blocks/payload after the final reference disappears. Input/source hashing and integrity requirements are unchanged.
 
-Normal initialize/open reject the legacy v1 schema and never upgrade automatically. Explicit migration validates an independently copied image before atomically changing its Blob schema. The original image and old reader are preserved; ordinary reads do not reinterpret unknown formats. No in-place migration or compatibility downgrade is implied.
+Normal initialize/open require the current schema and reject any unrecognized schema value.
 
 ## Streaming preparation
 
@@ -39,12 +39,6 @@ without a codec reservation.
 Prefer `prepare_many_encoded_in(tx, &[&EncodedBlob])` when publishing multiple blocks: up to 32 blobs, 2 MiB total logical bytes and 128 chunks. It appends all batch payload before any index COW pages, preventing per-compressed-chunk page padding. The transaction's configured operation/byte/appended-page limits still apply and may reject a large pathological batch. Cross-pool IDs are rejected before mutation. A dedup change since encoding returns Conflict before payload append; re-encode outside the writer and retry the complete atomic operation.
 
 Internal operation IDs use the reserved high-bit counter and check existing stage IDs before allocation. Explicit CLI IDs occupying the same range are skipped with a bounded collision search. A failed/uncommitted transaction may reuse its private tentative ID later; no valid external receipt existed for it.
-
-Files checkpoint prefixes containing repeated single-frame bodies can verify
-each approved frame against canonical bytes under a snapshot before entering
-the writer. The bounded proofs borrow the input frames. The writer still
-resolves the index through its current overlay and validates the full Locator.
-It reuses a body proof only for the original input with the same Locator.
 
 ## Read path and memory
 

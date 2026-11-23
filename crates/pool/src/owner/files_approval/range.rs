@@ -16,6 +16,7 @@ pub(super) fn check_range(offset: u64, bytes: usize) -> Result<u64> {
     }
     offset
         .checked_add(bytes as u64)
+        .filter(|&end| end <= i64::MAX as u64)
         .ok_or(Error::InvalidArgument("Files WRITE overflow"))
 }
 
@@ -60,7 +61,7 @@ pub(super) fn decode<'a>(
     bytes: &'a [u8],
     epoch: u64,
 ) -> Result<(ApprovedWrite, Hashes<'a>)> {
-    if record.is_framed() || bytes.len() < HEADER {
+    if bytes.len() < HEADER || !bytes.starts_with(KIND) {
         return Err(corrupt());
     }
     let read64 = |at| u64::from_be_bytes(bytes[at..at + 8].try_into().unwrap());
@@ -188,19 +189,8 @@ pub(super) fn checkpoint_cost(files: &Files, edit: ApprovedWrite) -> Result<Writ
         logical_bytes: BLOCK_BYTES as u64,
     };
     let fragments = count(edit.offset, edit.bytes as usize);
-    let placeholder = (
-        JournalBlockEdit {
-            inode: edit.inode,
-            generation: edit.generation,
-            offset: 0,
-            predecessor_change: edit.predecessor_change,
-            timestamp: edit.timestamp,
-            kind: JournalEditKind::Overwrite,
-        },
-        receipt.clone(),
-    );
     let (operations, bytes) = files
-        .journal_checkpoint_cost(&[placeholder], &[])
+        .approved_write_checkpoint_cost(edit)
         .map_err(file_error)?;
     let per_block = crate::blob::journal::checkpoint_cost(&receipt, &raw_frame)
         + crate::blob::journal::checkpoint_counter_cost(files.dataset_id());
@@ -313,9 +303,9 @@ fn stage_fragment(
         receipt.content_hash = encoded.content_hash();
         encoded
     };
-    let prepared =
-        pool.blob
-            .prepare_files_encoded_in(tx, &[&encoded], &[receipt.operation_id], None)?;
+    let prepared = pool
+        .blob
+        .prepare_files_encoded_in(tx, &[&encoded], &[receipt.operation_id])?;
     if prepared.as_slice() != std::slice::from_ref(&receipt) {
         return Err(corrupt());
     }

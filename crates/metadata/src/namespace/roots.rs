@@ -59,7 +59,8 @@ pub fn visit_snapshot_receipts(
     if system
         .get("object_publication_version")
         .map_err(backend)?
-        .is_some_and(|value| value.value() != 1)
+        .map(|value| value.value())
+        != Some(1)
     {
         return Err(corrupt("unsupported metadata publication feature"));
     }

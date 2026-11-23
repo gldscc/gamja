@@ -36,9 +36,9 @@ const BLOCK: BlockAccess = BlockAccess {
 };
 
 enum Command {
-    Files(Mutation),
+    Files(Box<Mutation>),
     Block(block::Mutation),
-    S3(s3::Mutation),
+    S3(Box<s3::Mutation>),
 }
 
 fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Result<()> {
@@ -82,13 +82,17 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
     let overwrite_receipt = executor.register(overwrite.footprint())?;
     executor.prepared(
         overwrite_receipt,
-        Command::Files(overwrite.prepare(Bytes::from_static(&[4; BLOCK_BYTES]))?),
+        Command::Files(Box::new(
+            overwrite.prepare(Bytes::from_static(&[4; BLOCK_BYTES]))?,
+        )),
     )?;
     let append = Request::new(DATASET, inode, BLOCK_BYTES as u64 - 3, BLOCK_BYTES + 3)?;
     let append_receipt = executor.register(append.footprint())?;
     executor.prepared(
         append_receipt,
-        Command::Files(append.prepare(Bytes::from_static(&[5; BLOCK_BYTES + 3]))?),
+        Command::Files(Box::new(
+            append.prepare(Bytes::from_static(&[5; BLOCK_BYTES + 3]))?,
+        )),
     )?;
     let block_write = block::Request::new(BLOCK, 0, SECTOR_BYTES)?;
     let block_receipt = executor.register(block_write.footprint())?;
@@ -102,7 +106,9 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
     let put_receipt = executor.register(put.footprint())?;
     executor.prepared(
         put_receipt,
-        Command::S3(put.prepare(pool, &Bytes::from_static(&[9; 64 * 1024]))?),
+        Command::S3(Box::new(
+            put.prepare(pool, &Bytes::from_static(&[9; 64 * 1024]))?,
+        )),
     )?;
     let writer = pool.store.begin_write()?;
     thread::scope(|scope| -> Result<()> {
@@ -173,7 +179,9 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
     let put_receipt = executor.register(put.footprint())?;
     executor.prepared(
         put_receipt,
-        Command::S3(put.prepare(pool, &Bytes::from_static(&[10; 64 * 1024]))?),
+        Command::S3(Box::new(
+            put.prepare(pool, &Bytes::from_static(&[10; 64 * 1024]))?,
+        )),
     )?;
     let (receipt, result) = executor
         .dispatch(Duration::ZERO, |_, work| {
@@ -285,5 +293,24 @@ fn one_store_checkpoints_block_files_and_s3_and_replays_pending_decisions_after_
     let mut actual = Vec::new();
     assert_eq!(s3_view.copy(pool, BUCKET, KEY, &mut actual)?, object);
     assert_eq!(actual, object_bytes);
+    Ok(())
+}
+
+#[test]
+fn request_rejects_range_exceeding_i64_max() -> Result<()> {
+    let limit = i64::MAX as u64;
+    Request::new(DATASET, 1, limit - 4, 4)?;
+    for (offset, bytes) in [
+        (0, 0),
+        (limit - 4, 5),
+        (limit, 1),
+        (u64::MAX, 1),
+        (0, filesystem::ApprovedWrite::MAX_BYTES + 1),
+    ] {
+        assert!(matches!(
+            Request::new(DATASET, 1, offset, bytes),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
     Ok(())
 }

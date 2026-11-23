@@ -2,18 +2,14 @@
 mod range;
 mod view;
 
-use super::{
-    Files, Pool,
-    files_journal::file_error,
-    files_write::{EDIT_BYTES, FileWrite, decode_edit},
-};
+use super::{Files, Pool};
 use crate::approval::{Footprint, Resource};
 use bytes::Bytes;
 use filesystem::{
-    BLOCK_BYTES, JournalBlockEdit, JournalEditKind,
+    BLOCK_BYTES,
     model::{Attributes, Time},
 };
-use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
+use model::{ChunkId, DatasetId, Error, OperationId, Result};
 use std::sync::Arc;
 pub use view::View;
 use volume::{
@@ -25,8 +21,12 @@ use volume::{
     },
 };
 
-const KIND: &[u8; 4] = b"NFS1";
-const MUTATION_BYTES: usize = 13 + EDIT_BYTES;
+pub(super) fn file_error(error: filesystem::model::Error) -> Error {
+    match error {
+        filesystem::model::Error::Storage(error) => error,
+        error => Error::Backend(Box::new(error)),
+    }
+}
 
 pub(crate) fn commit_barrier(dataset: DatasetId, inode: u64) -> Footprint {
     Footprint::Single([inode_access(dataset, inode, false)])
@@ -123,10 +123,6 @@ impl Mutation {
         if request.dataset != files.dataset_id()
             || !publication.belongs_to(&pool.store)
             || !Arc::ptr_eq(&view.store, &pool.store)
-            || pool
-                .files_journal
-                .as_ref()
-                .is_some_and(|journal| journal.dataset() == request.dataset)
         {
             return Err(Error::Conflict(
                 "Files request requires this Store's shared approval view".into(),
@@ -182,10 +178,6 @@ impl Mutation {
 }
 
 pub fn matches(decision: &Decision<'_>) -> bool {
-    decision.mutation.starts_with(KIND) || is_range(decision)
-}
-
-fn is_range(decision: &Decision<'_>) -> bool {
     decision.mutation.starts_with(range::KIND)
 }
 
@@ -202,44 +194,6 @@ pub(crate) fn dataset(decision: &Decision<'_>) -> Result<DatasetId> {
     Ok(dataset)
 }
 
-fn decode(
-    payload: &Payload<'_>,
-    record: &Record,
-    decision: &Decision<'_>,
-) -> Result<(JournalBlockEdit, PreparedReceipt)> {
-    let bytes = decision.mutation;
-    if bytes.len() != MUTATION_BYTES
-        || !matches(decision)
-        || record.is_framed()
-        || record.payload_bytes() != BLOCK_BYTES as u64
-    {
-        return Err(corrupt());
-    }
-    let dataset = dataset(decision)?;
-    let kind = match bytes[12] {
-        0 => JournalEditKind::Overwrite,
-        1 => JournalEditKind::AppendAtEof,
-        _ => return Err(corrupt()),
-    };
-    let edit = decode_edit(&bytes[13..], kind);
-    let operation = OperationId(payload.operation_id(0));
-    if dataset == crate::SYSTEM_DATASET
-        || edit.generation != decision.epoch
-        || (FileWrite { edit, operation }).validate().is_err()
-    {
-        return Err(corrupt());
-    }
-    Ok((
-        edit,
-        PreparedReceipt {
-            dataset_id: dataset,
-            operation_id: operation,
-            content_hash: ChunkId(record.extent().hash()),
-            logical_bytes: BLOCK_BYTES as u64,
-        },
-    ))
-}
-
 pub fn checkpoint<'store>(
     tx: Transaction<'store>,
     pool: &Pool,
@@ -253,36 +207,11 @@ pub fn checkpoint<'store>(
         return Err(corrupt());
     }
     Pool::check_files_move_with(dataset, |key| tx.get_committed(key))?;
-    if is_range(&decision) {
-        let (edit, hashes) = range::decode(record, decision.mutation, decision.epoch)?;
-        if !(tx.write_cost() + range::checkpoint_cost(files, edit)?).fits(tx.limits().write_limit())
-        {
-            return Ok((tx, false));
-        }
-        return range::checkpoint(tx, pool, files, payload, edit, hashes).map(|tx| (tx, true));
+    let (edit, hashes) = range::decode(record, decision.mutation, decision.epoch)?;
+    if !(tx.write_cost() + range::checkpoint_cost(files, edit)?).fits(tx.limits().write_limit()) {
+        return Ok((tx, false));
     }
-    let (edit, receipt) = decode(&payload, record, &decision)?;
-    let frame = [crate::blob::journal::Frame::raw(
-        receipt.content_hash,
-        BLOCK_BYTES as u32,
-    )];
-    let resolve = |offset, bytes| payload.segment_address(offset, bytes);
-    let encoded =
-        pool.blob
-            .restore_encoded(&receipt, &frame, |_, _| Err(corrupt()), Some(&resolve))?;
-    let operation = receipt.operation_id;
-    let writer = files.adopt_journal_checkpoint(tx).map_err(file_error)?;
-    let receipts = writer.with_native(|raw| {
-        pool.blob
-            .prepare_files_encoded_in(raw, &[&encoded], &[operation], None)
-    })?;
-    if receipts.as_slice() != std::slice::from_ref(&receipt) {
-        return Err(corrupt());
-    }
-    files
-        .stage_approved_block(&writer, edit, receipt)
-        .map_err(file_error)?;
-    writer.into_staged_native().map(|tx| (tx, true))
+    range::checkpoint(tx, pool, files, payload, edit, hashes).map(|tx| (tx, true))
 }
 
 fn corrupt() -> Error {

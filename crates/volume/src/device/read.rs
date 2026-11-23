@@ -16,10 +16,6 @@ impl Group {
     }
     pub fn snapshot_reader(&self) -> Result<SnapshotReader> {
         self.healthy()?;
-        #[cfg(test)]
-        if let Some(reader) = &self.derived {
-            return Ok(reader.clone());
-        }
         let mut cached = self
             .reader
             .lock()
@@ -250,10 +246,6 @@ impl PageRead for Group {
 impl PageWrite for Group {
     fn append_page(&mut self, page: &[u8; PAGE_BYTES]) -> Result<Address> {
         Group::append_page(self, page)
-    }
-
-    fn packed_tree_pages(&self) -> bool {
-        self.devices[0].header.packed_tree_pages
     }
 }
 impl PageRead for SnapshotReader {

@@ -146,7 +146,6 @@ data:
     shard = 0
     writer = {{ .Values.block.writer | toJson }}
     token_file = "/etc/gamja-block-token/token"
-    journal_directory = "/var/lib/gamja/block/journal"
 
     [block.pool]
     devices = ["/var/lib/gamja/block/pool.img"]
@@ -154,6 +153,5 @@ data:
   block-owner.toml: |
     devices = ["/var/lib/gamja/block/pool.img"]
     shard = 0
-    journal_directory = "/var/lib/gamja/block/journal"
     {{- end }}
 {{- end }}

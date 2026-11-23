@@ -16,7 +16,6 @@ use std::{
 pub(crate) enum JournalPhase {
     Payload,
     Proof,
-    ProofAndPayload,
     FilesCheckpoint,
     NfsRead,
     Durable,
@@ -27,7 +26,6 @@ impl JournalPhase {
         match self {
             Self::Payload => "payload",
             Self::Proof => "proof",
-            Self::ProofAndPayload => "proof_and_payload",
             Self::FilesCheckpoint => "files_checkpoint",
             Self::NfsRead => "nfs_read",
             Self::Durable => "durable",

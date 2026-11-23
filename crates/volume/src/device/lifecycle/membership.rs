@@ -109,8 +109,6 @@ impl Group {
                 id,
                 control: false,
                 replacement: false,
-                banked_witnesses: false,
-                packed_tree_pages: false,
                 initial_capacity: physical.capacity,
             }
         } else {

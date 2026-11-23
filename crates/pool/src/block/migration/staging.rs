@@ -52,7 +52,6 @@ impl Progress {
 
 impl NativeBlockShard {
     fn import_scope(&self, import: RelocationImport) -> Result<Scope> {
-        self.validate_cow_relocation()?;
         if import.source_pool == self.store.id()
             || import.source_pool == [0; 16]
             || import.epoch.0 < 2
@@ -229,7 +228,7 @@ impl BlockImport for NativeBlockShard {
                         "Block destination has missing or unowned staging data",
                     ));
                 }
-                let mut state = State::new(import.epoch, import.bytes, false);
+                let mut state = State::new(import.epoch, import.bytes);
                 state.status = Status::Staging;
                 state.attachment = import.attachment;
                 tx.put(&scope.sector(INCOMING), &import.source_pool)?;

@@ -22,7 +22,6 @@ services:
       GAMJA_CONFIG__BLOCK__SHARD: '0'
       GAMJA_CONFIG__BLOCK__WRITER: "${GAMJA_BLOCK_WRITER:-}"
       GAMJA_CONFIG__BLOCK__TOKEN_FILE: /run/secrets/block_token
-      GAMJA_CONFIG__BLOCK__JOURNAL_DIRECTORY: /var/lib/gamja/block/journal
       GAMJA_CONFIG__BLOCK__POOL__DEVICES: '["/var/lib/gamja/block/pool.img"]'
       GAMJA_CONFIG__BLOCK__POOL__MEMORY_BYTES: "${GAMJA_BLOCK_POOL_MEMORY_BYTES:-8388608}"
     secrets:

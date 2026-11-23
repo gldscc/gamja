@@ -39,8 +39,10 @@ impl Range {
         out[32..36].copy_from_slice(&(self.count as u32).to_be_bytes());
         if let Some(input) = input {
             for (sector, slot) in input
-                .chunks_exact(SECTOR_BYTES)
-                .zip(out[RANGE_BYTES..].chunks_exact_mut(DIGEST_BYTES))
+                .as_chunks::<SECTOR_BYTES>()
+                .0
+                .iter()
+                .zip(out[RANGE_BYTES..].as_chunks_mut::<DIGEST_BYTES>().0)
             {
                 slot.copy_from_slice(&digest(sector));
             }
@@ -91,7 +93,7 @@ impl Entry {
             return Err(corrupt());
         };
         let mut digests = [[0; DIGEST_BYTES]; MAX_SECTORS];
-        for (digest, stored) in digests.iter_mut().zip(tail.chunks_exact(DIGEST_BYTES)) {
+        for (digest, stored) in digests.iter_mut().zip(tail.as_chunks::<DIGEST_BYTES>().0) {
             digest.copy_from_slice(stored);
         }
         Ok(Self {

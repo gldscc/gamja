@@ -116,7 +116,7 @@ fn store_collection_requires_drain_and_marks_tree_overflow_pages() {
 
 #[test]
 fn reuse_commit_failure_never_clobbers_acknowledged_live_extents() {
-    for event in 1..=7 {
+    for event in 1..=5 {
         let (_dir, path, mut group) = image();
         let dead = group
             .append_bytes(&vec![4; (SEGMENT_BYTES - PAGE_BYTES as u64) as usize])
@@ -170,7 +170,7 @@ fn allocator_bank_corruption_and_old_format_are_rejected_without_formatting() {
     file.seek(SeekFrom::Start(0)).unwrap();
     let mut before = [0; PAGE_BYTES];
     file.read_exact(&mut before).unwrap();
-    before[..8].copy_from_slice(b"GAMJAV01");
+    before[..8].copy_from_slice(b"GAMJAV00");
     file.seek(SeekFrom::Start(0)).unwrap();
     file.write_all(&before).unwrap();
     file.sync_all().unwrap();

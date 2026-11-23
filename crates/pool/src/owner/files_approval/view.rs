@@ -1,7 +1,6 @@
 //! Bounded Files read projection and snapshot-relative checkpoint visibility.
-use super::super::files_journal::RawBlock;
-use super::{Files, corrupt, dataset, decode, file_error, is_range, range};
-use filesystem::{ApprovedBatch, ApprovedEdit, ApprovedView, BLOCK_BYTES, model::Attributes};
+use super::{Files, corrupt, dataset, file_error, range};
+use filesystem::{ApprovedBatch, ApprovedEdit, ApprovedView, model::Attributes};
 use model::{DatasetId, Error, Result};
 use std::sync::{Arc, Mutex};
 use volume::{
@@ -51,11 +50,7 @@ impl View {
         record: &Record,
         decision: Decision<'_>,
     ) -> Result<()> {
-        let memory = if is_range(&decision) {
-            reserve_range(&self.store)?
-        } else {
-            reserve_block(&self.store)?
-        };
+        let memory = reserve_range(&self.store)?;
         self.install(payload, record, decision, memory)
     }
 
@@ -70,22 +65,10 @@ impl View {
             return Err(corrupt());
         }
         let dataset = dataset(&decision)?;
-        let (inode, edit) = if is_range(&decision) {
-            let (edit, hashes) = range::decode(record, decision.mutation, decision.epoch)?;
-            let body = range::RangeBody::new(edit, &payload, hashes, memory)?;
-            (
-                edit.inode,
-                ApprovedEdit::write(edit, Arc::new(body)).map_err(file_error)?,
-            )
-        } else {
-            let (edit, receipt) = decode(&payload, record, &decision)?;
-            let raw = RawBlock {
-                address: payload.segment_address(0, BLOCK_BYTES)?,
-                hash: receipt.content_hash,
-                _memory: memory,
-            };
-            (edit.inode, ApprovedEdit::block(edit, Arc::new(raw)))
-        };
+        let (edit, hashes) = range::decode(record, decision.mutation, decision.epoch)?;
+        let body = range::RangeBody::new(edit, &payload, hashes, memory)?;
+        let inode = edit.inode;
+        let edit = ApprovedEdit::write(edit, Arc::new(body)).map_err(file_error)?;
         let installed = Installed {
             dataset,
             inode,
@@ -197,10 +180,6 @@ impl View {
             .read_approved_at(snapshot, pending, inode, offset, output, check)
             .map_err(file_error)
     }
-}
-
-pub(super) fn reserve_block(store: &Store) -> Result<MemoryLease> {
-    store.reserve_memory(size_of::<RawBlock>() + size_of::<ApprovedEdit>() + 128)
 }
 
 pub(super) fn reserve_range(store: &Store) -> Result<MemoryLease> {

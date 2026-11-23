@@ -16,80 +16,11 @@ const NEW: Attachment = Attachment {
 };
 
 #[test]
-fn sector_provisioning_replays_acknowledgments_and_prunes_only_the_retired_volume() -> Result<()> {
-    use contracts::block::BlockAdmin;
-
-    let directory = tempfile::tempdir()?;
-    let path = directory.path().join("block.img");
-    let sidecar = directory.path().join("sectors");
-    let shard = ShardId(3);
-    let pool = Pool::create_image(&path, 64 << 20, Limits::default())?;
-    let store = pool.raw_store();
-    let owner = NativeBlockShard::open(store.clone(), shard, JournalChoice::Sector(&sidecar))?;
-    let other = VolumeId([6; 16]);
-    let current = access(shard, OLD);
-    let sibling = Access {
-        volume: other,
-        ..current
-    };
-    for volume in [VOLUME, other] {
-        owner.create(volume, EPOCH, (2 * SECTOR_BYTES) as u64)?;
-        owner.grant(volume, EPOCH, OLD)?;
-    }
-    assert!(owner.import().is_none());
-    let generation = store.generation()?;
-    owner.write_and_flush(current, 0, &[27; SECTOR_BYTES])?;
-    owner.write_and_flush(sibling, 0, &[36; SECTOR_BYTES])?;
-    assert_eq!(
-        store.generation()?,
-        generation,
-        "sector approvals bypass the COW writer"
-    );
-    drop((owner, store, pool));
-
-    let pool = Pool::open(&[path.clone()], Limits::default())?;
-    let owner = NativeBlockShard::open(pool.raw_store(), shard, JournalChoice::Sector(&sidecar))?;
-    let mut page = [0; SECTOR_BYTES];
-    owner.read(current, 0, &mut page)?;
-    assert_eq!(page, [27; SECTOR_BYTES]);
-    owner.revoke(VOLUME, EPOCH, OLD)?;
-    assert!(
-        owner
-            .write_and_flush(current, 0, &[47; SECTOR_BYTES])
-            .is_err()
-    );
-    owner.delete(VOLUME, EPOCH)?;
-    owner.delete(VOLUME, EPOCH)?;
-    assert!(owner.grant(VOLUME, EPOCH, NEW).is_err());
-    assert!(
-        owner
-            .journal
-            .as_ref()
-            .unwrap()
-            .index
-            .checkpointed_pages(Scope::new(shard, VOLUME)?.key())?
-            .next_row(&mut [0; SECTOR_KEY_BYTES])?
-            .is_none()
-    );
-    owner.write_and_flush(sibling, SECTOR_BYTES as u64, &[53; SECTOR_BYTES])?;
-    drop((owner, pool));
-
-    let pool = Pool::open(&[path], Limits::default())?;
-    let owner = NativeBlockShard::open(pool.raw_store(), shard, JournalChoice::Sector(&sidecar))?;
-    owner.read(sibling, 0, &mut page)?;
-    assert_eq!(page, [36; SECTOR_BYTES]);
-    owner.read(sibling, SECTOR_BYTES as u64, &mut page)?;
-    assert_eq!(page, [53; SECTOR_BYTES]);
-    assert!(owner.flush(current).is_err());
-    Ok(())
-}
-
-#[test]
 fn identical_cow_write_reuses_durable_root_only_for_the_current_writer() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("block.img");
     let shard = ShardId(3);
-    let pool = Pool::create_image_with_packed_tree_pages(&path, 64 << 20, Limits::default())?;
+    let pool = Pool::create_image(&path, 64 << 20, Limits::default())?;
     let store = pool.raw_store();
     let owner = NativeBlockShard::new(store.clone(), shard);
     owner.create_volume(VOLUME, EPOCH, (2 * SECTOR_BYTES) as u64)?;
@@ -128,201 +59,6 @@ fn identical_cow_write_reuses_durable_root_only_for_the_current_writer() -> Resu
 }
 
 #[test]
-fn failed_journal_open_leaves_owner_and_cursor_unbound() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let pool = Pool::create_image(directory.path().join("pool"), 32 << 20, Limits::default())?;
-    let store = pool.raw_store();
-    let path = directory.path().join("journal");
-    let shard = ShardId(7);
-    std::fs::write(&path, b"occupied")?;
-    let before = store.generation()?;
-    assert!(NativeBlockShard::open(store.clone(), shard, JournalChoice::Sector(&path)).is_err());
-    assert_eq!(store.generation()?, before);
-    assert!(!journal::validate_owner(&store, shard)?);
-    assert!(!volume::journal::Shard::has_binding(
-        &store,
-        journal::SEGMENTED_BINDING
-    )?);
-    std::fs::remove_file(&path)?;
-    let _owner = NativeBlockShard::open(store.clone(), shard, JournalChoice::Sector(&path))?;
-    assert!(journal::validate_owner(&store, shard)?);
-    assert!(volume::journal::Shard::has_binding(
-        &store,
-        journal::SEGMENTED_BINDING
-    )?);
-    assert_eq!(store.generation()?, before + 1);
-    Ok(())
-}
-
-#[test]
-fn native_sector_journal_preserves_wide_writes_and_persistent_fencing() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let image = dir.path().join("pool");
-    let journal = dir.path().join("sector-journal");
-    let choice = JournalChoice::select(Some(&journal));
-    let shard = ShardId(3);
-    let old_access = access(shard, OLD);
-    let pool = Pool::create_image(&image, 128 << 20, Limits::default())?;
-    let owner =
-        NativeBlockShard::open(pool.raw_store(), shard, choice)?.with_projected_checkpoint();
-    owner.create_volume(VOLUME, EPOCH, (SECTOR_BYTES * 4) as u64)?;
-    owner.attach(VOLUME, EPOCH, OLD)?;
-    let cow = NativeBlockShard::new(pool.raw_store(), shard);
-    assert!(cow.flush(old_access).is_err());
-    assert!(cow.write(old_access, 0, &[99; SECTOR_BYTES]).is_err());
-    owner.write(old_access, 0, &[3; SECTOR_BYTES * 2])?;
-
-    let generation = pool.raw_store().generation()?;
-    owner.write(old_access, 0, &[7; SECTOR_BYTES])?;
-    assert_eq!(pool.raw_store().generation()?, generation);
-    owner.discard(old_access, SECTOR_BYTES as u64, SECTOR_BYTES)?;
-    for value in 1..=96 {
-        owner.write(
-            old_access,
-            (SECTOR_BYTES * 2) as u64,
-            &[value; SECTOR_BYTES],
-        )?;
-        if value == 30 {
-            assert_eq!(
-                owner.journal.as_ref().unwrap().index.pending_approvals()?,
-                32
-            );
-            assert_eq!(pool.raw_store().generation()?, generation);
-        }
-        if value == 31 {
-            assert_eq!(
-                owner.journal.as_ref().unwrap().index.pending_approvals()?,
-                1
-            );
-            assert_eq!(pool.raw_store().generation()?, generation + 1);
-        }
-    }
-    assert!(pool.raw_store().generation()? > generation);
-    owner.flush(old_access)?;
-    drop((cow, owner));
-    pool.drain(Duration::from_secs(2))?;
-    assert!(crate::gc::repack_indexed(&pool)?.free_segments > 0);
-    drop(pool);
-
-    let pool = Pool::open(&[image], Limits::default())?;
-    let missing_journal = dir.path().join("missing");
-    assert!(
-        NativeBlockShard::open(
-            pool.raw_store(),
-            shard,
-            JournalChoice::Sector(&missing_journal)
-        )
-        .is_err()
-    );
-    let owner = NativeBlockShard::open(pool.raw_store(), shard, choice)?;
-    owner.detach(VOLUME, EPOCH, OLD)?;
-    assert!(owner.flush(old_access).is_err());
-    assert!(owner.write(old_access, 0, &[99; SECTOR_BYTES]).is_err());
-    owner.attach(VOLUME, EPOCH, NEW)?;
-    let mut observed = [[0; SECTOR_BYTES]; 3];
-    owner.read(access(shard, NEW), 0, observed.as_flattened_mut())?;
-    assert_eq!(
-        observed,
-        [[7; SECTOR_BYTES], [0; SECTOR_BYTES], [96; SECTOR_BYTES]]
-    );
-
-    owner.write(access(shard, NEW), 0, &[11; SECTOR_BYTES * 2])?;
-    owner.discard(
-        access(shard, NEW),
-        (SECTOR_BYTES * 2) as u64,
-        SECTOR_BYTES * 2,
-    )?;
-    owner.read(access(shard, NEW), 0, observed.as_flattened_mut())?;
-    assert_eq!(
-        observed,
-        [[11; SECTOR_BYTES], [11; SECTOR_BYTES], [0; SECTOR_BYTES]]
-    );
-    Ok(())
-}
-
-#[test]
-fn background_checkpoint_keeps_a_prefix_after_the_live_window_grows() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let pool = Pool::create_image(dir.path().join("pool"), 128 << 20, Limits::default())?;
-    let shard = ShardId(3);
-    let owner = NativeBlockShard::new(pool.raw_store(), shard)
-        .with_sector_journal(&dir.path().join("sectors"))?
-        .with_background_checkpoint();
-    owner.create_volume(VOLUME, EPOCH, SECTOR_BYTES as u64)?;
-    owner.attach(VOLUME, EPOCH, OLD)?;
-    let access = access(shard, OLD);
-    for value in 1..=40 {
-        owner.write(access, 0, &[value; SECTOR_BYTES])?;
-    }
-    let request = owner.admin_gate()?;
-    assert!(owner.background_checkpoint_due());
-    assert_eq!(owner.try_sector_publication_sequences(), Some((40, 0)));
-    owner.checkpoint_background()?;
-    assert!(!owner.background_checkpoint_due());
-    assert_eq!(owner.try_sector_publication_sequences(), Some((40, 28)));
-    drop(request);
-    owner.flush(access)?;
-    let mut data = [0; SECTOR_BYTES];
-    owner.read(access, 0, &mut data)?;
-    assert_eq!(data, [40; SECTOR_BYTES]);
-    Ok(())
-}
-
-#[test]
-fn background_checkpoint_recovers_when_pending_window_outgrows_staging() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let pool = Pool::create_image(dir.path().join("pool"), 128 << 20, Limits::default())?;
-    let shard = ShardId(3);
-    let owner = NativeBlockShard::new(pool.raw_store(), shard)
-        .with_sector_journal(&dir.path().join("sectors"))?
-        .with_background_checkpoint();
-    owner.create_volume(VOLUME, EPOCH, SECTOR_BYTES as u64)?;
-    owner.attach(VOLUME, EPOCH, OLD)?;
-    let access = access(shard, OLD);
-    let key = owner.access_scope(access)?.sector(0);
-    let index = &owner.journal.as_ref().unwrap().index;
-    for value in 1..=40 {
-        index.put(&key, &[value; SECTOR_BYTES])?;
-    }
-    assert!(owner.background_checkpoint_due());
-    owner.checkpoint_background()?;
-    assert_eq!(index.pending_approvals()?, 8);
-    assert!(!owner.background_checkpoint_due());
-    let mut body = [0; SECTOR_BYTES];
-    owner.read(access, 0, &mut body)?;
-    assert_eq!(body, [40; SECTOR_BYTES]);
-    Ok(())
-}
-
-#[test]
-fn full_window_fallback_stages_the_suffix_before_the_next_approval() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let pool = Pool::create_image(dir.path().join("pool"), 128 << 20, Limits::default())?;
-    let shard = ShardId(3);
-    let store = pool.raw_store();
-    let owner = NativeBlockShard::new(store.clone(), shard)
-        .with_sector_journal(&dir.path().join("sectors"))?
-        .with_background_checkpoint();
-    owner.create_volume(VOLUME, EPOCH, SECTOR_BYTES as u64)?;
-    owner.attach(VOLUME, EPOCH, OLD)?;
-    let access = access(shard, OLD);
-    let key = owner.access_scope(access)?.sector(0);
-    let journal = owner.journal.as_ref().unwrap();
-    // Restore a full window without an in-memory prepared cut.
-    for value in 1..=volume::journal::SLOTS as u8 {
-        journal.index.put(&key, &[value; SECTOR_BYTES])?;
-    }
-    owner.write(access, 0, &[65; SECTOR_BYTES])?;
-    assert_eq!(journal.index.pending_approvals()?, 33);
-    owner.checkpoint_background()?;
-    assert_eq!(journal.index.pending_approvals()?, 1);
-    let mut data = [0; SECTOR_BYTES];
-    owner.read(access, 0, &mut data)?;
-    assert_eq!(data, [65; SECTOR_BYTES]);
-    Ok(())
-}
-
-#[test]
 fn cow_peer_claim_waits_for_the_writer_and_recovers_both_sectors() -> Result<()> {
     use std::{os::unix::process::ExitStatusExt, process::Command};
 
@@ -339,7 +75,7 @@ fn cow_peer_claim_waits_for_the_writer_and_recovers_both_sectors() -> Result<()>
     assert_eq!(status.signal(), Some(9));
 
     let shard = ShardId(3);
-    let pool = Pool::open(&[path.clone()], Limits::default())?;
+    let pool = Pool::open(std::slice::from_ref(&path), Limits::default())?;
     let owner = NativeBlockShard::new(pool.raw_store(), shard).with_coalesced_writes();
     let mut read = [[0; SECTOR_BYTES]; 2];
     owner.read(access(shard, OLD), 0, read.as_flattened_mut())?;
@@ -517,7 +253,7 @@ fn buffered_writes_share_a_commit_and_revalidate_the_durable_fence() -> Result<(
 fn cow_pair_shares_publication_across_volumes_and_checks_both_fences() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("block.img");
-    let pool = Pool::create_image_with_packed_tree_pages(&path, 128 << 20, Limits::default())?;
+    let pool = Pool::create_image(&path, 128 << 20, Limits::default())?;
     let shard = ShardId(3);
     let owner = NativeBlockShard::new(pool.raw_store(), shard).with_cross_volume_coalescing();
     let first = access(shard, OLD);
@@ -617,81 +353,6 @@ fn cow_pair_shares_publication_across_volumes_and_checks_both_fences() -> Result
     Ok(())
 }
 
-#[test]
-fn buffered_sector_pair_shares_one_approval_and_reopens_both_writes() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("pool");
-    let journal = dir.path().join("sector-journal");
-    let limits = Limits {
-        max_write_operations: 4,
-        ..Limits::default()
-    };
-    let shard = ShardId(3);
-    let pool = Pool::create_image(&path, 128 << 20, Limits::default())?;
-    let owner = NativeBlockShard::new(pool.raw_store(), shard).with_sector_journal(&journal)?;
-    owner.create_volume(VOLUME, EPOCH, (2 * SECTOR_BYTES) as u64)?;
-    owner.attach(VOLUME, EPOCH, OLD)?;
-    drop((owner, pool));
-
-    let pool = Pool::open(std::slice::from_ref(&path), limits.clone())?;
-    let owner = NativeBlockShard::new(pool.raw_store(), shard)
-        .with_sector_journal(&journal)?
-        .with_coalesced_writes();
-    let old = access(shard, OLD);
-    let gate = owner.admin_gate()?;
-    std::thread::scope(|threads| -> Result<()> {
-        let lane = owner.pairs.as_ref().unwrap();
-        let wait_for = |expected| {
-            let until = std::time::Instant::now() + Duration::from_secs(1);
-            while lane.waiting() != expected {
-                assert!(std::time::Instant::now() < until);
-                std::thread::yield_now();
-            }
-        };
-        let left = threads.spawn(|| owner.write_buffered(old, 0, vec![7; SECTOR_BYTES].into()));
-        wait_for((true, false));
-        let right = threads
-            .spawn(|| owner.write_buffered(old, SECTOR_BYTES as u64, vec![9; SECTOR_BYTES].into()));
-        wait_for((true, true));
-        drop(gate);
-        left.join().unwrap()?;
-        right.join().unwrap()
-    })?;
-    assert_eq!(
-        owner.journal.as_ref().unwrap().index.pending_approvals()?,
-        1
-    );
-    owner.flush(old)?;
-    drop((owner, pool));
-
-    let pool = Pool::open(&[path], limits)?;
-    let owner = NativeBlockShard::new(pool.raw_store(), shard).with_sector_journal(&journal)?;
-    owner.detach(VOLUME, EPOCH, OLD)?;
-    assert!(owner.flush(old).is_err());
-    assert!(matches!(
-        owner.write_buffered(old, 0, vec![99; SECTOR_BYTES].into()),
-        Err(Error::Unauthorized)
-    ));
-    owner.attach(VOLUME, EPOCH, NEW)?;
-    let mut data = [[0; SECTOR_BYTES]; 2];
-    owner.read(access(shard, NEW), 0, data.as_flattened_mut())?;
-    assert_eq!(data, [[7; SECTOR_BYTES], [9; SECTOR_BYTES]]);
-    {
-        let _gate = owner.admin_gate()?;
-        let index = &owner.journal.as_ref().unwrap().index;
-        let scope = owner.access_scope(access(shard, NEW))?;
-        index.put_pair([
-            (&scope.sector(0), &[17; SECTOR_BYTES]),
-            (&scope.sector(1), &[19; SECTOR_BYTES]),
-        ])?;
-        assert_eq!(index.pending_approvals()?, 2);
-    }
-    owner.reclaim_sector_segments()?;
-    owner.read(access(shard, NEW), 0, data.as_flattened_mut())?;
-    assert_eq!(data, [[17; SECTOR_BYTES], [19; SECTOR_BYTES]]);
-    Ok(())
-}
-
 fn access(shard: ShardId, attachment: Attachment) -> Access {
     Access {
         volume: VOLUME,
@@ -710,11 +371,7 @@ fn create(path: &Path, shard: ShardId, layout: &VolumeLayout) -> Result<NativeBl
 }
 
 #[test]
-fn journal_reuses_scope_only_at_the_same_root_and_fences_a_reattached_writer() -> Result<()> {
-    check_journal_scope_cache()
-}
-
-fn check_journal_scope_cache() -> Result<()> {
+fn scope_cache_reuses_fence_only_at_the_same_root_and_fences_a_reattached_writer() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let limits = Limits {
         cache_bytes: 0,
@@ -724,55 +381,57 @@ fn check_journal_scope_cache() -> Result<()> {
     let pool = Pool::create_image(dir.path().join("block.img"), 128 << 20, limits)?;
     let store = pool.raw_store();
     let shard = ShardId(3);
-    let path = dir.path().join("journal");
-    let journal = JournalChoice::select(Some(&path));
-    let owner = NativeBlockShard::open(store.clone(), shard, journal)?;
+    let owner = NativeBlockShard::new(store.clone(), shard);
     owner.create_volume(VOLUME, EPOCH, SECTOR_BYTES as u64)?;
     owner.attach(VOLUME, EPOCH, OLD)?;
     let old = access(shard, OLD);
     let other = VolumeId([6; 16]);
     owner.create_volume(other, EPOCH, SECTOR_BYTES as u64)?;
     owner.attach(other, EPOCH, NEW)?;
-    owner.flush(old)?;
+
+    owner.checked_journal_scope(old)?;
     assert!(matches!(
-        owner.flush(Access {
+        owner.checked_journal_scope(Access {
             volume: other,
             ..old
         }),
         Err(Error::Unauthorized)
     ));
     let reads = store.telemetry().reads;
-    owner.write_and_flush(old, 0, &[5; SECTOR_BYTES])?;
-    owner.write_and_flush(old, 0, &[7; SECTOR_BYTES])?;
+    owner.checked_journal_scope(old)?;
+    owner.checked_journal_scope(old)?;
     assert_eq!(store.telemetry().reads, reads + 1);
 
     store.transaction(|tx| tx.put(b"unrelated", b"new root"))?;
     let reads = store.telemetry().reads;
-    owner.flush(old)?;
+    owner.checked_journal_scope(old)?;
     assert_eq!(store.telemetry().reads, reads + 1);
-    owner.flush(old)?;
+    owner.checked_journal_scope(old)?;
     assert_eq!(store.telemetry().reads, reads + 1);
 
     let remaining = store.limits().memory_bytes - store.budget_stats().used_bytes;
     let held = store.reserve_memory(remaining - SECTOR_BYTES)?;
     assert!(matches!(store.snapshot(), Err(Error::ResourceExhausted(_))));
-    owner.flush(old)?;
+    owner.checked_journal_scope(old)?;
     assert_eq!(store.telemetry().reads, reads + 1);
     drop(held);
 
     let view = store.snapshot()?;
     assert!(matches!(
-        owner.flush(old),
+        owner.checked_journal_scope(old),
         Err(Error::ResourceExhausted(message)) if message == "raw read-view limit reached"
     ));
     drop(view);
 
     let writer = store.begin_write()?;
     std::thread::scope(|threads| {
-        let (sent, flushed) = std::sync::mpsc::channel();
+        let (sent, checked) = std::sync::mpsc::channel();
         let owner = &owner;
-        threads.spawn(move || sent.send(owner.flush(old)).unwrap());
-        let result = flushed.recv_timeout(std::time::Duration::from_secs(2));
+        threads.spawn(move || {
+            sent.send(owner.checked_journal_scope(old).map(|_| ()))
+                .unwrap()
+        });
+        let result = checked.recv_timeout(std::time::Duration::from_secs(2));
         drop(writer);
         result.expect("cached fence must not wait for the unrelated writer")
     })?;
@@ -780,13 +439,10 @@ fn check_journal_scope_cache() -> Result<()> {
     owner.detach(VOLUME, EPOCH, OLD)?;
     owner.attach(VOLUME, EPOCH, NEW)?;
     assert!(matches!(
-        owner.write_and_flush(old, 0, &[9; SECTOR_BYTES]),
+        owner.checked_journal_scope(old),
         Err(Error::Unauthorized)
     ));
-    assert!(matches!(owner.flush(old), Err(Error::Unauthorized)));
-    let mut output = [0; SECTOR_BYTES];
-    owner.read(access(shard, NEW), 0, &mut output)?;
-    assert_eq!(output, [7; SECTOR_BYTES]);
+    owner.checked_journal_scope(access(shard, NEW))?;
     Ok(())
 }
 
@@ -958,11 +614,7 @@ fn fill_block_metadata(path: &Path) -> Result<()> {
     use volume::{PAGE_BYTES, SEGMENT_BYTES, device::Group};
 
     let shard = ShardId(3);
-    let pool = Pool::create_image_with_packed_tree_pages(
-        path,
-        (512 << 10) + 4 * SEGMENT_BYTES,
-        Limits::default(),
-    )?;
+    let pool = Pool::create_image(path, (512 << 10) + 4 * SEGMENT_BYTES, Limits::default())?;
     let owner = NativeBlockShard::new(pool.raw_store(), shard);
     owner.create_volume(VOLUME, EPOCH, (2 * SECTOR_BYTES) as u64)?;
     owner.create_volume(VolumeId([6; 16]), EPOCH, SECTOR_BYTES as u64)?;
@@ -1090,7 +742,7 @@ fn block_revoke_can_publish_after_normal_metadata_reserve_is_reached() -> Result
 }
 
 #[test]
-fn block_revoke_on_legacy_full_group_does_not_spend_the_collection_extent() -> Result<()> {
+fn block_revoke_on_full_group_does_not_spend_the_collection_extent() -> Result<()> {
     use volume::{PAGE_BYTES, SEGMENT_BYTES};
 
     let directory = tempfile::tempdir()?;
@@ -1099,7 +751,7 @@ fn block_revoke_on_legacy_full_group_does_not_spend_the_collection_extent() -> R
     let current = access(shard, OLD);
     fill_block_metadata(&path)?;
 
-    // Recreate the old allocator's geometry: one empty extent and a full metadata cursor.
+    // Recreate a full metadata cursor leaving only one empty collection extent.
     let pool = Pool::open(std::slice::from_ref(&path), Limits::default())?;
     let store = pool.raw_store();
     store.drain(WRITE_WAIT)?;

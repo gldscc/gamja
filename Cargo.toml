@@ -22,6 +22,8 @@ members = [
     "crates/auth",
     "crates/webdav",
     "crates/dashboard",
+    "crates/registry",
+    "crates/streaming",
 ]
 default-members = ["apps/gamja"]
 resolver = "3"

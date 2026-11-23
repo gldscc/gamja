@@ -291,8 +291,7 @@ mod tests {
         let limits = Limits::default();
         let prior = owner(4);
         let next = owner(5);
-        let mut source = pool::Pool::create_image(&source_path, 16 << 20, limits.clone())?;
-        source.enable_object_journal()?;
+        let source = pool::Pool::create_image(&source_path, 16 << 20, limits.clone())?;
         validate_bindings(Some(&prior), &source, &BTreeMap::new())?;
         let seal = freeze_source(&prior, &source, 4)?;
         let copy = |path: &Path| {
@@ -395,8 +394,7 @@ mod tests {
         let paths = std::slice::from_ref(&image);
         let limits = Limits::default();
         let prior = owner(4);
-        let mut source = pool::Pool::create_image(&image, 16 << 20, limits.clone())?;
-        source.enable_object_journal()?;
+        let source = pool::Pool::create_image(&image, 16 << 20, limits.clone())?;
         validate_bindings(Some(&prior), &source, &BTreeMap::new())?;
         let frozen = freeze_source(&prior, &source, 4)?;
         let mut prepared = None;
@@ -426,7 +424,7 @@ mod tests {
         fs::copy(seed, &image)?;
 
         let source = pool::Pool::open_for_object_owner_transfer(paths, limits.clone())?;
-        // A legacy witness pair writes and syncs each copy in order.
+        // Fault injection uses the sequential witness path, so last - 1 stops before witness B.
         inject(&source, last - 1)?;
         assert!(matches!(
             claim(&prior, &source, &receipt, true),

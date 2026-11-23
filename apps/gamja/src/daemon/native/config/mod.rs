@@ -125,14 +125,6 @@ pub struct Storage {
     #[serde(default = "small_threshold")]
     pub small_object_threshold_bytes: usize,
     #[serde(default)]
-    pub journaled_puts: bool,
-    #[serde(default)]
-    pub inline_s3_reuse_descriptors: bool,
-    #[serde(default)]
-    pub journaled_file_writes: bool,
-    #[serde(default)]
-    pub reuse_files_overwrite_payload: bool,
-    #[serde(default)]
     pub coordinated_io: bool,
     #[serde(default)]
     pub journal_wait_ms: u64,
@@ -141,10 +133,6 @@ impl Default for Storage {
     fn default() -> Self {
         Self {
             small_object_threshold_bytes: small_threshold(),
-            journaled_puts: false,
-            inline_s3_reuse_descriptors: false,
-            journaled_file_writes: false,
-            reuse_files_overwrite_payload: false,
             coordinated_io: false,
             journal_wait_ms: 0,
         }

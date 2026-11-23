@@ -116,9 +116,6 @@ impl Settings {
             if let Some(target) = &mut block.relocation_target {
                 target.resolve_paths(base);
             }
-            if let Some(directory) = &mut block.journal_directory {
-                *directory = resolve(base, directory);
-            }
         }
         let block_pool = settings
             .block

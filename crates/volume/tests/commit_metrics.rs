@@ -12,7 +12,7 @@ fn observed_once(timing: &TimingCounters) {
 }
 
 #[test]
-fn one_app_commit_has_three_barriers_and_noop_has_no_device_commit() {
+fn one_app_commit_records_banked_barriers_and_noop_has_no_device_commit() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::new(
         Group::create_image(directory.path().join("metrics"), 32 << 20).unwrap(),
@@ -34,7 +34,6 @@ fn one_app_commit_has_three_barriers_and_noop_has_no_device_commit() {
         &first.pending_write,
         &first.payload_flush,
         &first.root_publish,
-        &first.witness_a,
         &first.witness_b,
         &first.device_commit,
         &first.transaction_commit,
@@ -42,15 +41,20 @@ fn one_app_commit_has_three_barriers_and_noop_has_no_device_commit() {
         observed_once(timing);
         assert_eq!(timing.errors, 0);
     }
-    assert_eq!(first.io.flush_calls, 3);
     assert_eq!(first.io.flush_errors, 0);
     if cfg!(target_os = "linux") {
-        assert_eq!(first.io.data_flush_calls, 3);
+        // Banked Linux images combine both witness copies into one durable range write.
+        assert_eq!(first.witness_a.count, 0);
+        assert_eq!(first.io.flush_calls, 1);
+        assert_eq!(first.io.data_flush_calls, 1);
         assert_eq!(first.io.all_flush_calls, 0);
     } else {
-        assert_eq!(first.io.all_flush_calls, 3);
+        observed_once(&first.witness_a);
+        assert_eq!(first.witness_a.errors, 0);
+        assert_eq!(first.io.flush_calls, 2);
+        assert_eq!(first.io.all_flush_calls, 2);
     }
-    assert!(first.io.write_calls >= 4);
+    assert!(first.io.write_calls >= 3);
     assert_eq!(
         first.io.write_requested_bytes,
         first.io.write_completed_bytes
@@ -103,7 +107,7 @@ fn busy_and_timeout_admission_are_errors_without_group_mutex_samples() {
 
 #[test]
 fn faulted_barriers_record_only_reached_stages_and_preserve_fencing() {
-    for event in 1..=6 {
+    for event in 1..=5 {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("fault");
         let store = Store::new(
@@ -128,13 +132,10 @@ fn faulted_barriers_record_only_reached_stages_and_preserve_fencing() {
         assert_eq!(counters.payload_flush.count, u64::from(event >= 2));
         assert_eq!(counters.payload_flush.errors, u64::from(event == 2));
         assert_eq!(counters.witness_a.count, u64::from(event >= 3));
-        assert_eq!(
-            counters.witness_a.errors,
-            u64::from((3..=4).contains(&event))
-        );
-        assert_eq!(counters.witness_b.count, u64::from(event >= 5));
-        assert_eq!(counters.witness_b.errors, u64::from(event >= 5));
-        assert_eq!(counters.io.flush_calls, ((event - 1) / 2) as u64);
+        assert_eq!(counters.witness_a.errors, u64::from(event == 3));
+        assert_eq!(counters.witness_b.count, u64::from(event >= 4));
+        assert_eq!(counters.witness_b.errors, u64::from(event >= 4));
+        assert_eq!(counters.io.flush_calls, u64::from(event >= 3));
         assert_eq!(counters.io.flush_errors, 0); // FailBefore never invokes the sync API.
         drop(store);
         let reopened = Store::new(Group::open(&[path]).unwrap(), Limits::default()).unwrap();

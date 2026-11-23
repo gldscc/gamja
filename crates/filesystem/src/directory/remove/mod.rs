@@ -16,7 +16,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         name: &str,
         condition: Option<EntryCondition>,
     ) -> Result<()> {
-        let _admission = self.admit_cow()?;
         let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
         let inode = match self.lookup(parent, name) {
             Ok(inode) => inode,

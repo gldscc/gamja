@@ -75,9 +75,7 @@ pub(crate) fn collect_with_publish_hook(
     options: Options,
     before_publish: impl FnOnce(&mut volume::device::Group) -> Result<()>,
 ) -> Result<Stats> {
-    collect_marked(pool, options, before_publish, |maintenance, keep| {
-        pool.reclaim_journal_segments(maintenance, keep)
-    })
+    collect_marked(pool, options, before_publish, |_, _| Ok(0))
 }
 
 pub(crate) fn collect_shared<F, D, const SLOTS: usize>(
@@ -118,16 +116,6 @@ fn collect_marked(
     ) -> Result<u64>,
 ) -> Result<Stats> {
     validate_options(options)?;
-    if pool.has_pending_object_journal()? {
-        return Err(Error::Conflict(
-            "logical GC requires all S3 journal publications to be checkpointed".into(),
-        ));
-    }
-    if pool.has_pending_files_journal()? {
-        return Err(Error::Conflict(
-            "logical GC requires the Files journal to be checkpointed".into(),
-        ));
-    }
     sweep_indexed(pool)?;
     pool.raw_store().maintenance(|session| {
         let _memory = session.reserve_memory(6 * 1024 * 1024)?;

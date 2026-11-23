@@ -44,6 +44,7 @@ impl ApprovedWrite {
         }
         self.offset
             .checked_add(u64::from(self.bytes))
+            .filter(|&end| end <= i64::MAX as u64)
             .ok_or(Error::Invalid)
     }
 
@@ -107,32 +108,10 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         &self,
         tx: &kv::WriteTransaction<'_>,
         write: ApprovedWrite,
-        materialize: impl FnMut(WriteFragment, Option<WriteSource>) -> Result<PreparedReceipt>,
-    ) -> Result<()> {
-        let node = replay_node(tx, write.inode)?;
-        let end = write.validate(&node)?;
-        self.stage_write(tx, write, node, end, materialize)
-    }
-
-    pub fn stage_approved_block(
-        &self,
-        tx: &kv::WriteTransaction<'_>,
-        block: JournalBlockEdit,
-        receipt: PreparedReceipt,
-    ) -> Result<()> {
-        let node = replay_node(tx, block.inode)?;
-        let end = block.validate(&node)?;
-        self.stage_write(tx, block.as_write(), node, end, |_, _| Ok(receipt.clone()))
-    }
-
-    fn stage_write(
-        &self,
-        tx: &kv::WriteTransaction<'_>,
-        write: ApprovedWrite,
-        mut node: Node,
-        end: u64,
         mut materialize: impl FnMut(WriteFragment, Option<WriteSource>) -> Result<PreparedReceipt>,
     ) -> Result<()> {
+        let mut node = replay_node(tx, write.inode)?;
+        let end = write.validate(&node)?;
         for fragment in write.fragments()? {
             let key = block_key(write.inode, fragment.block);
             let source = if fragment.is_full() {
@@ -184,53 +163,31 @@ fn write_source(
     }))
 }
 
-#[derive(Clone, Copy)]
-enum Edit {
-    Block(JournalBlockEdit),
-    Write(ApprovedWrite),
-}
-
-/// An approved edit and its pinned immutable payload.
+/// An approved write and its pinned immutable payload.
 #[derive(Clone)]
 pub struct ApprovedEdit {
-    edit: Edit,
+    write: ApprovedWrite,
     pub(crate) payload: Arc<dyn ApprovedPayload>,
 }
 
 impl ApprovedEdit {
-    pub fn block(edit: JournalBlockEdit, payload: Arc<dyn ApprovedPayload>) -> Self {
-        Self {
-            edit: Edit::Block(edit),
-            payload,
-        }
-    }
-
     pub fn write(edit: ApprovedWrite, payload: Arc<dyn ApprovedPayload>) -> Result<Self> {
         edit.end()?;
         Ok(Self {
-            edit: Edit::Write(edit),
+            write: edit,
             payload,
         })
     }
 
     pub(crate) fn inode(&self) -> u64 {
-        match self.edit {
-            Edit::Block(edit) => edit.inode,
-            Edit::Write(edit) => edit.inode,
-        }
+        self.write.inode
     }
 
     pub(crate) fn range(&self) -> Range<u64> {
-        match self.edit {
-            Edit::Block(edit) => edit.offset..edit.offset.saturating_add(BLOCK_BYTES as u64),
-            Edit::Write(edit) => edit.offset..edit.offset + u64::from(edit.bytes),
-        }
+        self.write.offset..self.write.offset + u64::from(self.write.bytes)
     }
 
     pub(crate) fn project(&self, node: &mut Node) -> Result<()> {
-        match self.edit {
-            Edit::Block(edit) => edit.project(node).map(|_| ()),
-            Edit::Write(edit) => edit.project(node),
-        }
+        self.write.project(node)
     }
 }

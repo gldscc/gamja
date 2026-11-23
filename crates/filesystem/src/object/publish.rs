@@ -47,7 +47,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     ) -> Result<super::StageOutcome> {
         let (publication, properties) = extra;
         let (parent, name) = target;
-        let _admission = self.admit_cow()?;
         let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
         let mut tx = self.begin_write()?;
         tx.set_durability(Durability::Immediate).map_err(backend)?;

@@ -9,8 +9,6 @@ mod backend {
 mod block_rpc;
 #[path = "native/control_plane.rs"]
 mod control_plane;
-#[path = "native/files_eof.rs"]
-mod files_eof;
 #[allow(dead_code, unused_imports)]
 #[path = "../src/daemon/native/mod.rs"]
 mod native;
@@ -167,8 +165,6 @@ fn native_object_owner_freeze_blocks_restart_and_offline_mutations() {
     let settings = format!(
         r#"devices=["pool.img"]
 control_socket="run/native.sock"
-[storage]
-journaled_puts=true
 [auth]
 bind="127.0.0.1:0"
 public_origin="http://127.0.0.1"
@@ -342,16 +338,6 @@ end="t"
     );
     let copy = root.path().join("prepared.toml");
     fs::write(&copy, settings.replace("pool.img", "prepared/pool.img")).unwrap();
-    let sidecar = root.path().join("pool.img.s3-journal");
-    let hidden_sidecar = root.path().join("source-sidecar-away");
-    fs::rename(&sidecar, &hidden_sidecar).unwrap();
-    let incomplete = root.path().join("incomplete");
-    let missing = native_action(
-        "prepare-object-owner-copy",
-        &[config.as_os_str(), OsStr::new("7"), incomplete.as_os_str()],
-    );
-    assert!(!missing.status.success());
-    assert!(!incomplete.join("pool.img").exists());
     {
         let pool =
             pool::Pool::open(&[destination.join("pool.img")], volume::Limits::default()).unwrap();
@@ -381,7 +367,6 @@ end="t"
         );
     }
     assert_owner_start_rejected(&copy, "object owner is durably frozen");
-    fs::rename(&hidden_sidecar, &sidecar).unwrap();
     assert_owner_start_rejected(&config, "object owner is durably frozen");
 
     let alternate = root.path().join("alternate");
@@ -456,7 +441,6 @@ end="t"
     fs::write(&authorization, result.stdout).unwrap();
     let hidden_image = root.path().join("source-image-away");
     fs::rename(&image, &hidden_image).unwrap();
-    fs::rename(&sidecar, &hidden_sidecar).unwrap();
     let activate = |config: &std::path::Path| {
         std::process::Command::new(env!("CARGO_BIN_EXE_gamja"))
             .args(["native", "activate-object-owner-transfer"])
@@ -470,10 +454,6 @@ end="t"
         .to_public_key_pem(LineEnding::LF)
         .unwrap();
     fs::write(&public, wrong_public).unwrap();
-    assert!(
-        !activate(&copy).status.success(),
-        "the old sidecar path must be unavailable"
-    );
     for _ in 0..2 {
         let rebased = std::process::Command::new(env!("CARGO_BIN_EXE_gamja"))
             .args(["native", "rebase-object-owner-copy"])
@@ -950,7 +930,6 @@ token_file="sibling.token"
     );
     assert!(owner.0.wait().unwrap().success());
     fs::rename(hidden_image, image).unwrap();
-    fs::rename(hidden_sidecar, sidecar).unwrap();
     assert_owner_start_rejected(&config, "object owner is durably frozen");
 }
 
@@ -1469,518 +1448,6 @@ fn nfs_reply(stream: &mut std::net::TcpStream, xid: u32) -> Vec<u8> {
 
 #[test]
 fn native_daemon_raw_image_listeners_control_handoff_and_exclusive_owner() {
-    check_native_daemon_raw_image(false);
-}
-
-#[test]
-fn native_daemon_opens_a_provisioned_files_journal_binding() {
-    check_native_daemon_raw_image(true);
-}
-
-#[test]
-fn native_files_overwrite_replays_and_online_ack_survives_kill() {
-    check_native_files_writes(true, false, 1);
-}
-
-#[test]
-fn native_grouped_files_ack_survives_kill() {
-    check_native_files_writes(true, false, 2);
-}
-
-#[test]
-#[ignore = "manual loopback NFS journal benchmark"]
-fn native_files_write_abba() {
-    for online in [false, true, true, false] {
-        check_native_files_writes(online, true, 1);
-    }
-}
-
-#[test]
-#[ignore = "manual loopback NFS grouped journal benchmark"]
-fn native_files_group_abba() {
-    for online in [false, true, true, false] {
-        check_native_files_writes(online, true, 2);
-    }
-}
-
-#[test]
-fn native_cross_inode_files_ack_survives_kill() {
-    check_native_files_workload(true, false, 2, Some(true));
-}
-
-#[test]
-#[ignore = "manual loopback NFS cross-inode journal and COW comparison"]
-fn native_cross_inode_files_abba() {
-    for online in [false, true, true, false] {
-        check_native_files_workload(online, true, 2, Some(true));
-    }
-}
-
-#[test]
-#[ignore = "manual loopback NFS separate and shared journal proof comparison"]
-fn native_cross_inode_files_shared_approval_abba() {
-    for group in [false, true, true, false] {
-        check_native_files_workload(true, true, 2, Some(group));
-    }
-}
-
-#[test]
-#[ignore = "manual loopback NFS COW versus journal under partial-prefix pressure"]
-fn native_files_pressure_vs_cow_abba() {
-    for online in [false, true, true, false] {
-        check_native_files_writes(online, true, 3);
-    }
-}
-
-fn check_native_files_writes(online: bool, bench: bool, max_blocks: usize) {
-    check_native_files_workload(online, bench, max_blocks, None);
-}
-
-fn check_native_files_workload(
-    online: bool,
-    bench: bool,
-    max_blocks: usize,
-    cross_inode_groups: Option<bool>,
-) {
-    use filesystem::{
-        BLOCK_BYTES,
-        model::{Kind, SetAttributes},
-    };
-    use std::io::Write;
-    let across_inodes = cross_inode_groups.is_some();
-    let root = tempfile::tempdir().unwrap();
-    let image = root.path().join("pool.img");
-    let limits = volume::Limits::default();
-    let dataset = model::DatasetId(7);
-    let pool = pool::Pool::create_image(&image, 128 << 20, limits.clone()).unwrap();
-    let files = pool.filesystem(dataset, true).unwrap();
-    let inode = files
-        .create_node(1, "persistent", Kind::File, &SetAttributes::default(), None)
-        .unwrap();
-    let peer = across_inodes.then(|| {
-        files
-            .create_node(1, "peer", Kind::File, &SetAttributes::default(), None)
-            .unwrap()
-    });
-    files.write(inode, 0, &[3; BLOCK_BYTES]).unwrap();
-    let grouped = max_blocks > 1;
-    for index in 1..max_blocks {
-        files
-            .write(
-                peer.unwrap_or(inode),
-                if across_inodes {
-                    0
-                } else {
-                    (index * BLOCK_BYTES) as u64
-                },
-                &[4; BLOCK_BYTES],
-            )
-            .unwrap();
-    }
-    for inode in std::iter::once(inode).chain(peer) {
-        files
-            .setattr(
-                inode,
-                &SetAttributes {
-                    uid: Some(1000),
-                    gid: Some(1000),
-                    mode: Some(0o600),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
-    drop((files, pool));
-    let config = root.path().join("owner.toml");
-    fs::write(&config, "devices=[\"pool.img\"]\ncontrol_socket=\"run/native.sock\"\n[auth]\nbind=\"127.0.0.1:0\"\npublic_origin=\"http://127.0.0.1\"\nallow_insecure_loopback=true\nbootstrap_admin_password_env=\"GAMJA_NATIVE_ADMIN_PASSWORD\"\n[nfs]\nbind=\"127.0.0.1:0\"\ndataset=7\nroot_squash=true\n").unwrap();
-    if let Some(group) = cross_inode_groups {
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&config)
-            .unwrap()
-            .write_all(format!("cross_inode_write_groups={group}\n").as_bytes())
-            .unwrap();
-    }
-    let invoke = |operation: &str, args: &[&std::ffi::OsStr]| {
-        let result = std::process::Command::new(env!("CARGO_BIN_EXE_gamja"))
-            .args(["native", operation])
-            .arg(&config)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        result.stdout
-    };
-    invoke("provision-file-journal", &[std::ffi::OsStr::new("7")]);
-    let input = root.path().join("block");
-    let body = [19; BLOCK_BYTES];
-    fs::write(&input, body).unwrap();
-    let inode_id = inode.to_string();
-    let receipt = invoke(
-        "approve-file-overwrite",
-        &[
-            std::ffi::OsStr::new(&inode_id),
-            std::ffi::OsStr::new("0"),
-            input.as_os_str(),
-        ],
-    );
-    assert_eq!(receipt, b"Files overwrite approved.\n");
-    let existing = fs::read_to_string(&config).unwrap();
-    fs::write(
-        &config,
-        format!("{existing}\n[storage]\njournaled_file_writes={online}\njournaled_puts=false\n"),
-    )
-    .unwrap();
-    let socket = root.path().join("run/native.sock");
-    let trace = (bench && model::io::trace::joint_cow_probe_enabled())
-        .then(|| root.path().join("files-trace.log"));
-    let mut owner = if let Some(log) = &trace {
-        spawn_owner_with_stderr(&config, None, fs::File::create(log).unwrap().into())
-    } else {
-        spawn_owner(&config, None)
-    };
-    let status = wait_ready(&mut owner, &socket);
-    let address = status.nfs.unwrap();
-    let (handle, from_nfs) =
-        read_nfs_range(address, 0, BLOCK_BYTES as u32, !grouped || across_inodes);
-    assert_eq!(from_nfs, body);
-    let peer_handle = across_inodes.then(|| {
-        let (handle, data) = read_named_nfs_range(address, "peer", 0, BLOCK_BYTES as u32, true);
-        assert_eq!(data, [4; BLOCK_BYTES]);
-        handle
-    });
-
-    let operations = |value: u8, offset: u64, seeded| {
-        let mut ops = nfs::wire::Encoder::default();
-        ops.u32(22);
-        ops.opaque(if offset != 0 {
-            peer_handle.as_ref().unwrap_or(&handle)
-        } else {
-            &handle
-        });
-        ops.u32(38);
-        ops.fixed(&[0; 16]);
-        ops.u64(if across_inodes { 0 } else { offset });
-        ops.u32(2);
-        let mut payload = [value; BLOCK_BYTES];
-        if seeded {
-            let mut state = (offset << 8) | u64::from(value) | (1 << 32);
-            for byte in &mut payload {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                *byte = state as u8;
-            }
-        }
-        ops.opaque(&payload);
-        ops.bytes
-    };
-    let approved = |response: &[u8]| {
-        let mut input = nfs::wire::Decoder::new(response);
-        let status = input.u32().unwrap();
-        if status == nfs::wire::DELAY {
-            return false;
-        }
-        assert_eq!(status, 0);
-        input.opaque(1024).unwrap();
-        assert_eq!(input.u32().unwrap(), 2);
-        assert_eq!((input.u32().unwrap(), input.u32().unwrap()), (22, 0));
-        assert_eq!((input.u32().unwrap(), input.u32().unwrap()), (38, 0));
-        assert_eq!(input.u32().unwrap(), BLOCK_BYTES as u32);
-        assert_eq!(input.u32().unwrap(), 2);
-        true
-    };
-    let mut stream = std::net::TcpStream::connect(address).unwrap();
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
-    let mut write = |values: &[u8], seeded: bool| {
-        let mut delays = 0;
-        let mut phase_ns = [0; 4];
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut pending = [false; 3];
-        pending[..values.len()].fill(true);
-        let writes: Vec<_> = values
-            .iter()
-            .enumerate()
-            .map(|(index, value)| operations(*value, (index * BLOCK_BYTES) as u64, seeded))
-            .collect();
-        while pending.iter().any(|&value| value) {
-            let start = std::time::Instant::now();
-            let mut stream_bytes = Vec::new();
-            let mut xids = [None; 3];
-            for (index, ops) in writes.iter().enumerate() {
-                if pending[index] {
-                    let (xid, rpc) = nfs_request(ops, 2);
-                    nfs::rpc::write_record(&mut stream_bytes, &rpc).unwrap();
-                    xids[index] = Some(xid);
-                }
-            }
-            let submitted = std::time::Instant::now();
-            phase_ns[0] += (submitted - start).as_nanos();
-            stream.write_all(&stream_bytes).unwrap();
-            for (index, xid) in xids.into_iter().enumerate() {
-                if let Some(xid) = xid {
-                    pending[index] = !approved(&nfs_reply(&mut stream, xid));
-                    delays += usize::from(pending[index]);
-                }
-            }
-            let replied = std::time::Instant::now();
-            if pending.iter().any(|&value| value) {
-                phase_ns[1] += (replied - submitted).as_nanos();
-                assert!(
-                    std::time::Instant::now() < until,
-                    "Files checkpoint made no progress"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(2));
-                phase_ns[2] += replied.elapsed().as_nanos();
-            } else {
-                phase_ns[3] = (replied - submitted).as_nanos();
-            }
-        }
-        (delays, phase_ns)
-    };
-    let batch_status = || {
-        let batches = native::control(&socket, &native::ControlRequest::NfsBatching)
-            .unwrap()
-            .nfs_batching
-            .unwrap();
-        let committed = if across_inodes {
-            batches.cross_inode_groups_committed
-        } else {
-            batches.groups_committed
-        };
-        (committed, batches)
-    };
-    let batches = || batch_status().0;
-    if bench {
-        let seeded = std::env::var_os("GAMJA_TEST_FILES_SEEDED").is_some();
-        let stats = || {
-            native::control(
-                &socket,
-                &native::ControlRequest::CommitMetrics {
-                    phase: Default::default(),
-                },
-            )
-            .unwrap()
-            .commit_metrics
-            .unwrap()
-        };
-        let before = stats();
-        let trace_start = trace
-            .as_ref()
-            .map(|file| fs::metadata(file).unwrap().len() as usize);
-        let rounds = if grouped { 64 } else { 128 };
-        let mut samples = vec![0; rounds];
-        let mut delays = 0;
-        let mut successes = 0;
-        let mut phase_samples = [const { Vec::new() }; 4];
-        let started = std::time::Instant::now();
-        for (i, sample) in samples.iter_mut().enumerate() {
-            let attempt = std::time::Instant::now();
-            let values = [
-                (i as u8).wrapping_add(100),
-                (i as u8).wrapping_add(170),
-                (i as u8).wrapping_add(200),
-            ];
-            let width = if max_blocks == 3 {
-                2 + i % 2
-            } else {
-                max_blocks
-            };
-            let (rejected, phase_ns) = write(&values[..width], seeded);
-            delays += rejected;
-            for (samples, nanos) in phase_samples.iter_mut().zip(phase_ns) {
-                samples.push(nanos);
-            }
-            successes += width;
-            *sample = attempt.elapsed().as_nanos();
-        }
-        let elapsed = started.elapsed().as_secs_f64();
-        let after = stats();
-        samples.sort_unstable();
-        println!(
-            "online={online} cross_inode_groups={cross_inode_groups:?} seeded={seeded} max_blocks={max_blocks} successes={successes} success_per_s={:.2} operation_p50_ms={:.3} operation_p99_ms={:.3} delays={delays} groups={} volume_flush_calls={} volume_write_bytes={}",
-            successes as f64 / elapsed,
-            samples[samples.len() / 2 - 1] as f64 / 1e6,
-            samples[(samples.len() * 99).div_ceil(100) - 1] as f64 / 1e6,
-            batches(),
-            after.flush_calls - before.flush_calls,
-            after.write_completed_bytes - before.write_completed_bytes
-        );
-        for (name, samples) in ["round_setup", "retried_rtt", "retry_sleep", "final_ack_rtt"]
-            .into_iter()
-            .zip(&mut phase_samples)
-        {
-            samples.sort_unstable();
-            println!(
-                "phase={name} p50_ms={:.3} p99_ms={:.3}",
-                samples[samples.len() / 2 - 1] as f64 / 1e6,
-                samples[(samples.len() * 99).div_ceil(100) - 1] as f64 / 1e6
-            );
-        }
-        if let (Some(file), Some(start)) = (trace, trace_start) {
-            let log = fs::read_to_string(file).unwrap();
-            let mut phases = std::collections::BTreeMap::<_, Vec<u128>>::new();
-            let mut refusals = std::collections::BTreeMap::<_, (usize, usize)>::new();
-            let mut capacity_wakes = [0usize; 2];
-            let complete = log
-                .get(start..)
-                .and_then(|window| window.rsplit_once('\n'))
-                .map_or("", |(complete, _)| complete);
-            for line in complete.lines() {
-                let mut fields = line.split_ascii_whitespace();
-                let kind = fields.next().unwrap_or("");
-                if kind == "files_admission_refusal" {
-                    let reason = fields.next().unwrap().strip_prefix("reason=").unwrap();
-                    let edits = fields.next().unwrap().strip_prefix("edits=").unwrap();
-                    let (groups, writes) = refusals.entry(reason).or_default();
-                    *groups += 1;
-                    *writes += edits.parse::<usize>().unwrap();
-                    continue;
-                }
-                if !matches!(
-                    kind,
-                    "files_approval"
-                        | "files_checkpoint"
-                        | "files_s3_preempt"
-                        | "files_capacity_wait"
-                ) {
-                    continue;
-                }
-                for (name, value) in fields.filter_map(|field| field.split_once('=')) {
-                    if kind == "files_capacity_wait" && name == "ready" {
-                        capacity_wakes[value.parse::<usize>().unwrap()] += 1;
-                    }
-                    if name.ends_with("_ns") {
-                        phases
-                            .entry((kind, name))
-                            .or_default()
-                            .push(value.parse().unwrap());
-                    }
-                }
-            }
-            for (reason, (groups, writes)) in refusals {
-                println!(
-                    "files_admission_refusal reason={reason} requests={groups} edits={writes}"
-                );
-            }
-            if capacity_wakes != [0; 2] {
-                println!(
-                    "files_capacity_wait ready={} timed_out={}",
-                    capacity_wakes[1], capacity_wakes[0]
-                );
-            }
-            for ((kind, name), values) in &mut phases {
-                values.sort_unstable();
-                println!(
-                    "server={kind} phase={name} rows={} p50_ms={:.3} p99_ms={:.3}",
-                    values.len(),
-                    values[(values.len() - 1) / 2] as f64 / 1e6,
-                    values[(values.len() * 99).div_ceil(100) - 1] as f64 / 1e6
-                );
-            }
-        }
-    }
-    write(&[21, 24, 27][..max_blocks], false);
-    let expect_group = grouped && cross_inode_groups != Some(false);
-    // A cold TCP connection may make only the first full frame available.
-    // Reuse the connection and require the writes checked after SIGKILL to form a group.
-    let final_values = (0..32)
-        .find_map(|attempt| {
-            let values = [22 + attempt, 25 + attempt, 28 + attempt];
-            let before = batches();
-            write(&values[..max_blocks], false);
-            (!expect_group || batches() > before).then_some(values)
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "NFS TCP fixture did not form any group: {:?}",
-                batch_status().1
-            )
-        });
-    if cross_inode_groups == Some(false) {
-        assert_eq!(batches(), 0);
-    }
-    drop(stream);
-    owner.0.kill().unwrap();
-    assert!(!owner.0.wait().unwrap().success());
-    drop(owner);
-    let mut owner = spawn_owner(&config, None);
-    let status = wait_ready(&mut owner, &socket);
-    assert_eq!(
-        read_nfs_range(
-            status.nfs.unwrap(),
-            0,
-            BLOCK_BYTES as u32,
-            !grouped || across_inodes
-        )
-        .1,
-        [final_values[0]; BLOCK_BYTES]
-    );
-    if across_inodes {
-        assert_eq!(
-            read_named_nfs_range(status.nfs.unwrap(), "peer", 0, BLOCK_BYTES as u32, true).1,
-            [final_values[1]; BLOCK_BYTES]
-        );
-    } else if grouped {
-        assert_eq!(
-            read_nfs_range(
-                status.nfs.unwrap(),
-                BLOCK_BYTES as u64,
-                BLOCK_BYTES as u32,
-                max_blocks == 2
-            )
-            .1,
-            [final_values[1]; BLOCK_BYTES]
-        );
-    }
-    if max_blocks == 3 {
-        assert_eq!(
-            read_nfs_range(
-                status.nfs.unwrap(),
-                (2 * BLOCK_BYTES) as u64,
-                BLOCK_BYTES as u32,
-                true
-            )
-            .1,
-            [final_values[2]; BLOCK_BYTES]
-        );
-    }
-    let reply = native::control(&socket, &native::ControlRequest::Drain).unwrap();
-    assert!(reply.ok, "{:?}", reply.error);
-    assert!(owner.0.wait().unwrap().success());
-    let pool = pool::Pool::open(&[image], limits).unwrap();
-    let files = pool.filesystem(dataset, false).unwrap();
-    let mut readback = [0; BLOCK_BYTES];
-    assert_eq!(files.read(inode, 0, &mut readback).unwrap(), BLOCK_BYTES);
-    assert_eq!(readback, [final_values[0]; BLOCK_BYTES]);
-    let snapshot = pool.raw_store().snapshot().unwrap();
-    let mut receipt = None;
-    pool::roots::visit_live_receipts(&snapshot, &mut |entry| {
-        if entry.receipt.dataset_id == dataset
-            && entry.receipt.content_hash == model::ChunkId::from_bytes(&readback)
-        {
-            receipt = Some(entry.receipt);
-        }
-        Ok(())
-    })
-    .unwrap();
-    drop(snapshot);
-    let blob = pool.blob();
-    let mut manifest = blob.manifest(&receipt.unwrap()).unwrap();
-    let chunk = manifest.next_chunk().unwrap().unwrap();
-    assert_eq!(
-        manifest.locator(chunk.handle).unwrap().address.device == u32::MAX - 5,
-        online
-    );
-}
-
-fn check_native_daemon_raw_image(provision: bool) {
     use contracts::ObjectService;
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
@@ -2017,23 +1484,6 @@ fn check_native_daemon_raw_image(provision: bool) {
     let config = root.path().join("native.toml");
     let socket = root.path().join("run/native.sock");
     fs::write(&config,"devices=[\"pool.img\"]\ncontrol_socket=\"run/native.sock\"\ndrain_timeout_seconds=10\n[auth]\nbind=\"127.0.0.1:0\"\npublic_origin=\"http://127.0.0.1:33333\"\nallow_insecure_loopback=true\nbootstrap_admin_password_env=\"GAMJA_NATIVE_ADMIN_PASSWORD\"\n[s3]\nbind=\"127.0.0.1:0\"\nwork_directory=\"transient-s3\"\nmax_object_bytes=1048576\nmax_spool_bytes=4194304\nrequest_timeout_seconds=2\n[s3.buckets]\nshared=7\n[nfs]\nbind=\"127.0.0.1:0\"\ndataset=7\nlease_seconds=2\nroot_squash=true\n").unwrap();
-    if provision {
-        let mut body = fs::read_to_string(&config).unwrap();
-        body.push_str("\n[storage]\njournaled_puts=true\n");
-        fs::write(&config, body).unwrap();
-        let result = std::process::Command::new(env!("CARGO_BIN_EXE_gamja"))
-            .args(["native", "provision-file-journal"])
-            .arg(&config)
-            .arg("7")
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert!(root.path().join("pool.img.files-journal").is_dir());
-    }
     let mut owner = spawn_owner(&config, None);
     let status = wait_ready(&mut owner, &socket);
     if let Ok(sample) = std::process::Command::new("ps")
@@ -2349,37 +1799,12 @@ mod external_identity {
         ))
     }
     #[test]
-    fn embedded_s3_ranges_keep_their_acknowledged_data_across_sigkill() {
-        check_embedded_s3(EmbeddedS3::Journaled);
-    }
-
-    #[test]
     fn embedded_cow_s3_preserves_local_routes_and_recovers_acked_objects() {
-        check_embedded_s3(EmbeddedS3::Cow);
-    }
-
-    #[test]
-    fn embedded_s3_existing_journal_runs_with_its_enable_flag_off() {
-        check_embedded_s3(EmbeddedS3::ExistingJournal);
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum EmbeddedS3 {
-        Journaled,
-        Cow,
-        ExistingJournal,
-    }
-
-    fn check_embedded_s3(mode: EmbeddedS3) {
         let idp = Idp::new();
         let root = tempfile::tempdir().unwrap();
         let images = ["primary.img", "objects.img"].map(|name| root.path().join(name));
-        for (index, image) in images.iter().enumerate() {
-            let mut pool =
-                pool::Pool::create_image(image, 256 << 20, volume::Limits::default()).unwrap();
-            if mode == EmbeddedS3::ExistingJournal && index == 1 {
-                pool.enable_object_journal().unwrap();
-            }
+        for image in &images {
+            pool::Pool::create_image(image, 256 << 20, volume::Limits::default()).unwrap();
         }
         fs::write(
             root.path().join("mapping.json"),
@@ -2404,7 +1829,6 @@ mod external_identity {
 control_socket="run/native.sock"
 max_blocking_workers=4
 [storage]
-journaled_puts={}
 coordinated_io=true
 journal_wait_ms=8
 [auth]
@@ -2436,7 +1860,6 @@ shard=0
 start="m"
 shard=1
 "#,
-                mode == EmbeddedS3::Journaled,
                 idp.issuer,
             ),
         )
@@ -2448,17 +1871,6 @@ shard=1
             .unwrap();
         let body = [vec![29; 1 << 20], vec![167; 1 << 20]];
         let keys = ["alpha", "omega"];
-        if mode == EmbeddedS3::ExistingJournal {
-            let invalid = root.path().join("no-checkpoint-worker.toml");
-            let without_slot = fs::read_to_string(&config)
-                .unwrap()
-                .replace("max_blocking_workers=4", "max_blocking_workers=2");
-            fs::write(&invalid, without_slot).unwrap();
-            assert_owner_start_rejected(
-                &invalid,
-                "Native journals need one blocking slot for checkpoint progress",
-            );
-        }
         let mut owner = spawn_owner(&config, None);
         let status = wait_ready(&mut owner, &socket);
         let metrics = || {
@@ -2472,7 +1884,6 @@ shard=1
             .commit_metrics
             .unwrap()
         };
-        let commits_before = metrics().object_stores[&1].commits;
         runtime.block_on(async {
             let http = reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
@@ -2495,16 +1906,6 @@ shard=1
                 assert_eq!(code, 200, "{}", reply.text().await.unwrap());
             }
         });
-        if mode == EmbeddedS3::ExistingJournal {
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            while metrics().object_stores[&1].commits == commits_before {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "embedded journal stopped projecting"
-                );
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
         let metrics = metrics();
         assert_eq!(
             metrics.coordination.unwrap()["memory"]["limit_bytes"],
@@ -2572,11 +1973,6 @@ shard=1
         assert!(owner.0.wait().unwrap().success());
         for (index, image) in images.into_iter().enumerate() {
             let pool = pool::Pool::open(&[image], volume::Limits::default()).unwrap();
-            assert_eq!(
-                pool.has_object_journal(),
-                mode == EmbeddedS3::Journaled
-                    || (index == 1 && mode == EmbeddedS3::ExistingJournal)
-            );
             let objects = pool.user_objects();
             let expected = objects
                 .head_object(model::DatasetId(7), keys[index])
@@ -2910,19 +2306,6 @@ shard=1
             let primary = pool::Pool::open(&[image], volume::Limits::default()).unwrap();
             assert!(!primary.contains_filesystem(model::DatasetId(7)).unwrap());
             drop(primary);
-            let result = std::process::Command::new(env!("CARGO_BIN_EXE_gamja"))
-                .args(["native", "provision-file-journal"])
-                .arg(&config)
-                .arg("7")
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            assert!(root.path().join("files.img.files-journal").is_dir());
-            assert!(!root.path().join("pool.img.files-journal").exists());
             let old = fs::read_to_string(&config).unwrap();
             let without_owner = root.path().join("without-owner.toml");
             fs::write(&without_owner, old.split("[nfs.pool]").next().unwrap()).unwrap();

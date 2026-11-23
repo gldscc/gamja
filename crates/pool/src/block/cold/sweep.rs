@@ -85,12 +85,10 @@ impl Sweep {
 
     /// One bounded frame or cursor step. Busy foreground writers keep priority.
     pub(super) fn step(&mut self, owner: &NativeBlockShard, heat: &Heat) -> Result<()> {
-        if self
+        if let Some(candidate) = self
             .pending
-            .front()
-            .is_some_and(|candidate| candidate.observed.elapsed() >= self.config.min_age)
+            .pop_front_if(|candidate| candidate.observed.elapsed() >= self.config.min_age)
         {
-            let candidate = self.pending.pop_front().expect("candidate is due");
             if self.convert(owner, candidate, heat)? {
                 self.stats.frames_published += 1;
             }
@@ -120,7 +118,7 @@ impl Sweep {
             return Ok(());
         }
         let state = crate::block::load(view.get(scope.key())?)?;
-        if state.journal || !matches!(state.status, Status::Detached | Status::Attached) {
+        if !matches!(state.status, Status::Detached | Status::Attached) {
             self.after.copy_from_slice(&scope.sector(u64::MAX));
             return Ok(());
         }

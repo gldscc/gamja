@@ -95,7 +95,7 @@ fn paired_publication_acknowledges_one_root_and_recovers_both_objects_together()
     let final_flush = store
         .maintenance(|access| Ok(access.group().io_events()))
         .unwrap()
-        - 7;
+        - 5;
 
     let path = dir.path().join("fault.img");
     let pool = create(&path);

@@ -157,24 +157,17 @@ fn pending_retry_does_not_overwrite_an_active_target_header() -> volume::Result<
     Ok(())
 }
 
-fn execute(fault: Option<FaultInjection>, header_version: u8) -> usize {
+fn execute(fault: Option<FaultInjection>) -> usize {
     let d = tempfile::tempdir().unwrap();
     let a = d.path().join("source");
     let b = d.path().join("target");
-    let group = match header_version {
-        2 => Group::create_image(&a, 128 << 20),
-        3 => Group::create_image_with_banked_witnesses(&a, 128 << 20),
-        4 => Group::create_image_with_packed_tree_pages(&a, 128 << 20),
-        _ => unreachable!(),
-    };
+    let group = Group::create_image(&a, 128 << 20);
     let store = Store::new(group.unwrap(), Limits::default()).unwrap();
     let packed_value = [9; volume::PAGE_BYTES];
     store
         .transaction(|tx| {
             tx.put(b"key", b"acknowledged")?;
-            if header_version == 4 {
-                tx.put(b"packed", &packed_value)?;
-            }
+            tx.put(b"packed", &packed_value)?;
             Ok(())
         })
         .unwrap();
@@ -198,9 +191,7 @@ fn execute(fault: Option<FaultInjection>, header_version: u8) -> usize {
         }
         &b
     };
-    let header = DeviceHeader::decode(&page(active, 0)).unwrap();
-    assert_eq!(header.banked_witnesses, header_version >= 3);
-    assert_eq!(header.packed_tree_pages, header_version == 4);
+    let _header = DeviceHeader::decode(&page(active, 0)).unwrap();
     let reopened = Store::new(
         Group::open(std::slice::from_ref(active)).unwrap(),
         Limits::default(),
@@ -210,12 +201,10 @@ fn execute(fault: Option<FaultInjection>, header_version: u8) -> usize {
         reopened.get(b"key").unwrap().unwrap().as_slice(),
         b"acknowledged"
     );
-    if header_version == 4 {
-        assert_eq!(
-            reopened.get(b"packed").unwrap().unwrap().as_slice(),
-            &packed_value
-        );
-    }
+    assert_eq!(
+        reopened.get(b"packed").unwrap().unwrap().as_slice(),
+        &packed_value
+    );
     if active == &b {
         assert!(Group::open(&[a]).is_err());
     }
@@ -223,22 +212,18 @@ fn execute(fault: Option<FaultInjection>, header_version: u8) -> usize {
 }
 #[test]
 fn control_replacement_fences_source_and_preserves_data() {
-    for version in [2, 3, 4] {
-        assert!(execute(None, version) > 0);
-    }
+    assert!(execute(None) > 0);
 }
 #[test]
 fn every_replacement_write_flush_and_torn_header_recovers_an_acknowledged_root() {
-    for version in [2, 3, 4] {
-        let count = execute(None, version);
-        for action in [
-            FaultAction::FailBefore,
-            FaultAction::FailAfter,
-            FaultAction::Tear { bytes: 17 },
-        ] {
-            for event in 1..=count {
-                execute(Some(FaultInjection { event, action }), version);
-            }
+    let count = execute(None);
+    for action in [
+        FaultAction::FailBefore,
+        FaultAction::FailAfter,
+        FaultAction::Tear { bytes: 17 },
+    ] {
+        for event in 1..=count {
+            execute(Some(FaultInjection { event, action }));
         }
     }
 }

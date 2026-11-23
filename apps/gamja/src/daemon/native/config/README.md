@@ -69,19 +69,14 @@ The endpoint uses the existing node credits and Store reservations when
 coordinated I/O is enabled. Existing loopback endpoints use `block.writer`
 instead of `block.security`.
 
-On a stationary CSI lane, `block.journal_directory` may name an absolute
-sector journal directory. Sector writes are acknowledged by the journal and
-materialized in the same Store by checkpointing. CSI can provision, fence
-and delete these volumes.
-
-Online lane relocation supports COW and Sector journal sources with a COW
+Online lane relocation supports COW sources with a COW
 destination. Set `[block.relocation_target]` for an embedded Block source or
 `[rpc.relocation_target]` for standalone `native block serve`. The target entry
 takes `address`, `pool`, `token_file`, `ca_file`, `certificate_file`, and
 `key_file`. Its client certificate must match the destination's
 `admin_identity`. The source uses its inbound `admin_identity` to authenticate
 the CSI controller and requires at least two configured Block RPC workers. The
-source checkpoints approved sectors before each copy pass and persists its
+source checkpoints before each copy pass and persists its
 writer fence before taking the final view. Data transfer runs outside the
 source request gate. After an interrupted copy, retrying CatchUp reconciles a
 fresh source checkpoint with the existing staged destination. Drain closes
@@ -100,77 +95,33 @@ The Block owner receives this share of the node's Store memory. The main
 Pool receives the remainder. Cache, read views, write waiters and retained
 result budgets are apportioned in the same ratio. The listeners share the
 existing node request credits. The Pools share the original two append slots
-so the main Pool can use both while Block is idle. The main Pool also retains
-the two intake slots. Pools on the same backing
+so the main Pool can use both while Block is idle. Pools on the same backing
 device share the original device queue. Configure Block volume creation
 and attachment against the dedicated Pool's devices. The daemon drains both
 Pools after stopping their request paths. A split placement requires distinct
-Pool identities and an independent Block checkpoint policy.
+Pool identities.
 Environment overlays use `GAMJA_CONFIG__BLOCK__POOL__DEVICES` as a JSON
 array and `GAMJA_CONFIG__BLOCK__POOL__MEMORY_BYTES` as an integer.
 
 Set `[nfs.pool]` with `devices` and `memory_bytes` under an existing `[nfs]`
 configuration to give the root Files dataset its own Pool. NFS and any S3
 bucket with the same dataset ID read and write that Files dataset. The Files
-Pool holds NFS state and the optional Files journal for that root. The main
+Pool holds NFS state for that root. The main
 Pool still holds the catalog, authentication, and separately managed shares.
 The memory share comes out of the existing node budget and admission and
 device queue limits are shared. Both Pools are drained during shutdown.
 
 Enrollment requires distinct, empty homes for the selected dataset, with
 `nfs.create=true` for initial creation. After enrollment, use the same Pool
-pair for restart and offline Files journal commands. An existing filesystem
-requires an explicit migration before a different placement can serve it.
-The Files journal's existing provisioning, replay and memory requirements
-apply to the effective Files Pool, including when memory is split.
+pair for restart and offline Files move commands.
 Environment overlays use `GAMJA_CONFIG__NFS__POOL__DEVICES` as a JSON array
 and `GAMJA_CONFIG__NFS__POOL__MEMORY_BYTES` as an integer.
-
-For the Files journal binding, run
-`gamja native provision-file-journal <config.toml> <existing-dataset>` with
-the owner stopped. This requires a regular control image and writes the
-`<control-image>.files-journal` sidecar. The dataset must already exist.
-The binding can coexist with direct S3 journaling. This format reserves and
-validates the Files role while ordinary Files writes keep using COW.
-Back up the sidecar with the Pool images at the same stopped cut.
-The native image-only migration and control-member replacement commands
-cannot relocate this binding.
-
-New segmented S3 and Files journals on filesystems with 4 KiB blocks use
-`GJPACK02`. A mutation up to 396 bytes uses two 512-byte proof copies in
-separate filesystem blocks. Larger mutations use the original two full proof
-pages so inline reuse descriptors and batched records keep their full budget.
-Both sizes share one sequence and checkpoint cursor. The compact ring adds
-65 sparse pages to the publication file. Existing `GJPACK01` files reopen
-with the original full-proof layout.
-
-With the owner stopped, the offline replay pilot can approve one existing
-block with `gamja native approve-file-overwrite <config.toml> <inode> <offset> <64KiB-file>`.
-It uses the bound dataset and requires a linked regular file, a 64 KiB
-aligned offset wholly within the current size, and the standard native
-replay budget. First approval activates the replay format. Startup
-publishes pending overwrites and their journal cursor before exporting
-Files. Projected locators can continue to refer to the sidecar, so retain it
-with the Pool even after a clean drain. Ordinary NFS writes use COW.
 
 `block.coalesce_writes` defaults to false and is available through
 `GAMJA_CONFIG__BLOCK__COALESCE_WRITES`. For direct COW, same-volume 4 KiB
 `WRITE_AND_FLUSH` requests can share one commit. The second request waits for
 its reply asynchronously, and the first owner worker takes it after acquiring
 the Store writer. Both requests retain their normal admission reservations.
-
-With `block.journal_directory` configured, the owner can approve two ready
-nonzero 4 KiB writes for the same attachment in one durable journal record.
-The leader can wait up to 50 µs for a compatible second write within the
-worker, request and memory limits. If a pair would roll over the payload
-segment, both writes use the ordinary sector path.
-
-`block.background_checkpoint` defaults to false and requires
-`block.journal_directory`. Set `GAMJA_CONFIG__BLOCK__BACKGROUND_CHECKPOINT=true`
-to use a spare existing Block RPC worker for checkpoints. A full approval
-window can still checkpoint inline. The server joins any active job
-before closing its owner runtime. An owner configured with one RPC worker
-uses inline checkpoints.
 
 `health` defaults to absent; deployment templates configure `health.bind=0.0.0.0:9090`. The main owner implements `/livez` and `/readyz`.
 
@@ -188,74 +139,11 @@ limit. A body waiting for its next frame yields that turn and retains its
 byte reservation. Set `GAMJA_CONFIG__S3__STAGED_CREDITS=false` to opt out, or explicitly
 enable it on a coordinated S3-only owner.
 
-`storage.journaled_puts` defaults to false. Set `GAMJA_CONFIG__STORAGE__JOURNALED_PUTS=true` to
-enable the format on a Pool with a regular control image. Preserve the journal at the recorded
-absolute path on the persistent data volume, including when replacing the control member. This directory contains canonical payload segments and must be included in Pool backups. Startup
-fails if an enabled Pool cannot open both bound shards. For a running S3 endpoint the existing
-blocking-worker budget must leave capacity for its checkpoint task. Once enabled, the Pool
-opens the journals on all subsequent starts.
-
-`commit-metrics` reports `s3_journal_lanes` for the primary Pool when its
-journal is open. Each lane reports the latest durable proof sequence, the
-checkpointed sequence and the count of live objects still awaiting a
-checkpoint. Lanes are sampled independently. A `null` lane means a busy or
-unavailable sample, and the field is omitted for Pools without a journal.
-
-Optional `storage.inline_s3_reuse_descriptors` places a bounded publication
-descriptor inside the approval proof when every chunk has a verified reusable
-source. Set `GAMJA_CONFIG__STORAGE__INLINE_S3_REUSE_DESCRIPTORS=true` on a
-direct-journal owner. A compatible pair can share one proof. PUTs with new
-payload bytes or larger descriptors use the existing publication path.
-`commit-metrics` reports `s3_inline_reuse_objects` and
-`s3_inline_reuse_proofs`. Drain pending publications before opening a Pool
-with a binary that predates the inline descriptor format.
-
-`storage.journaled_file_writes` defaults to false. Set
-`GAMJA_CONFIG__STORAGE__JOURNALED_FILE_WRITES=true` to enable the online Files pilot.
-Use an existing Files binding in the replay format established by `approve-file-overwrite`.
-Startup requires at least 24 MiB of Store memory for the Files Pool, the standard
-replay write budget, and a blocking slot for checkpoints. With the default
-32 MiB node Store budget, an 8 MiB `[block.pool]` leaves 24 MiB for Files and S3.
-The pilot accepts aligned 64 KiB NFS overwrites within a linked regular file,
-and a single aligned 64 KiB write at the file's current end. Ready write groups
-use the existing overwrite path.
-Online NFS preflight checks projection space and the Files mutation gate
-before taking an execution credit, within the existing journal admission
-deadline. Actual approval reacquires the gate and validates the current state.
-Optional `storage.reuse_files_overwrite_payload` enables the proof-only path
-for overwrites that exactly match existing durable blocks.
-Set `GAMJA_CONFIG__STORAGE__REUSE_FILES_OVERWRITE_PAYLOAD=true` to test it.
-The check compares the bytes after a fingerprint match. The inode change and
-timestamps still advance. Pending proofs for the same block can share its
-durable receipt when all retain that exact receipt. In a group, the journal
-records bodies only for edits that need new data. A group that reuses all its
-blocks advances the approval without writing or synchronizing a payload file.
-A pending body write still requires the ordinary path for that block.
-`commit-metrics` reports reused edits and fully reused groups separately.
-Older binaries reject pending reuse records from the extended format during replay.
-One approval record can contain an ordinary write or a ready batch of two to four disjoint blocks.
-Set `GAMJA_CONFIG__NFS__CROSS_INODE_WRITE_GROUPS=true` to include eligible writes to multiple
-inodes on the same owner. Every inode in the group is checked before approval.
 `gamja native control <socket> nfs-batching` reports cumulative decisions at
 the first look-ahead and each follower preview. Compare before-and-after
 snapshots to distinguish missing markers, short bodies, buffer or credit
 refusals, and incompatible request or state. One leader can preview more
 than one follower, so those counters have different denominators.
-It returns `FILE_SYNC` after journal approval and read visibility. The existing journal worker
-publishes the COW checkpoint independently of the response. Up to four blocks across pending approvals
-can share a checkpoint. The worker starts when the prefix fills, the next group cannot fit,
-or the window of up to 20 ms expires. When an S3 batch has already reached
-its own checkpoint deadline, it can share the Files root if its entire
-ready batch fits the existing write budget. A budget refusal keeps the
-overdue S3 batch eligible for the next checkpoint. The pilot returns
-`NFS4ERR_DELAY` under contention. When the next RPC record marker indicates a WRITE-sized payload, NFS can use
-the already reserved first-frame buffer and request credit to wait for projection capacity
-before it takes the protocol state or replay locks. The wait uses at most 20 ms of the
-configured NFS connection timeout. A Store with local journal admission uses the
-remaining time to wait for a free append slot. A configured node queue applies
-its own admission policy. The capacity checks are advisory and the write still
-acquires its permits through ordinary admission. Groups that decline journal admission before publication
-can use the existing COW path when admitted. Keep the `.files-journal` sidecar with the control image for recovery.
 
 
 ## Static S3 owner ranges
@@ -265,12 +153,6 @@ already formatted Pool. The gateway calls that owner directly in-process.
 Coordinated I/O is required. Each owner publishes to its own Pool, whose
 memory share comes from the configured node total. Request credits, blocking
 workers and journal submission capacity remain node-wide.
-
-An owner without a journal uses ordinary COW writes. Set `journaled_puts`
-to enable journals on the configured Pools. An owner with an existing journal
-opens it and uses its own checkpoint task even after the setting is turned off.
-The node's existing blocking-worker budget must leave a spare slot when any
-of its S3 owners uses a journal.
 
 ```toml
 devices = ["primary.img"]
@@ -324,11 +206,10 @@ bound Pools.
 
 `gamja native prepare-object-owner-copy <config.toml> <expected-epoch>
 <NEW-directory>` prepares a frozen dedicated owner that uses one regular
-image and the direct S3 journal. It copies the image and sidecar, binds the
-copied image to the new sidecar, and verifies the payloads before publishing
-`pool.img` in the destination directory. The source retains its freeze and
-the prepared copy also rejects serve startup. This operation does not
-advance the routing epoch.
+image. It copies the image, stamps a fresh store instance identity, and
+verifies the payloads before publishing `pool.img` in the destination directory.
+The source retains its freeze and the prepared copy also rejects serve startup.
+This operation does not advance the routing epoch.
 
 `gamja native transfer-object-owner <frozen-source.toml>
 <prepared-destination.toml>` locks both stopped images. Keep the same dataset
@@ -345,8 +226,7 @@ For separate hosts, retain the JSON output of `prepare-object-owner-copy` as
 `prepared.json` and move the prepared directory to the destination. If its
 absolute path changed, point the destination config at the moved `pool.img`
 and run `gamja native rebase-object-owner-copy destination.toml` before
-activation. The original sidecar path must be absent on the destination host.
-Provision an Ed25519 PKCS#8 PEM private
+activation. Provision an Ed25519 PKCS#8 PEM private
 key on the source with mode `0600`. Set `transfer_public_key_file` in the
 destination `[object_routing.owner]` to the matching public PEM, provisioned
 independently of the authorization file. The equivalent environment override

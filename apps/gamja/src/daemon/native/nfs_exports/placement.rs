@@ -144,7 +144,8 @@ fn check_bindings(
 }
 
 /// Validate the exact already-enrolled pair without creating roles or opening file data.
-pub(crate) fn verify(primary: &Pool, target: &Pool, dataset: DatasetId) -> Result<()> {
+#[cfg(test)]
+fn verify(primary: &Pool, target: &Pool, dataset: DatasetId) -> Result<()> {
     let primary_records = Records::open(primary)?;
     verify_enrolled(primary, &primary_records, target, dataset)
 }
@@ -284,8 +285,7 @@ pub(crate) fn bind(
             "Files Pool placement cannot move an existing filesystem",
         ));
     }
-    // Serving opens settle S3 approvals before reaching this check. Read the ordinary
-    // namespace directly without entering a journal barrier or the shared Files adapter.
+    // Read the ordinary object namespace directly without entering the shared Files adapter.
     for pool in [primary, target] {
         if !pool
             .objects()

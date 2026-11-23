@@ -9,7 +9,7 @@ use contracts::{
     routing::{OwnerEpoch, ShardId},
 };
 use model::{Error, Result};
-use pool::block::{JournalChoice, NativeBlockShard, RelocationAdmin};
+use pool::block::{NativeBlockShard, RelocationAdmin};
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
@@ -36,11 +36,9 @@ const USAGE: &str = "Usage:
   gamja native block move-cow-volume <source.toml> <target.toml> <volume-32hex> <owner-epoch>
   gamja native block move-volume <source.toml> <target.toml> <volume-32hex> <owner-epoch>
   gamja native block relocate-cow <client.toml> <prepare|catch-up|finish|status|abort> <id-32hex> <volume-32hex> <owner-epoch> <generation> <writer-32hex> <target-pool-32hex>
-  gamja native block reclaim <config.toml>
   gamja native block peer-writer <client-certificate.pem>
 
-The configuration contains devices and shard. Optional journal_directory selects a sector
-journal for newly created volumes and is required again when opening those volumes.
+The configuration contains devices and shard.
 To serve, add [rpc] with bind and token_file.
 [rpc.security] uses mode = \"mtls\" with certificate_file, key_file and client_ca_file,
 or mode = \"loopback\" with writer restricted to a loopback bind.
@@ -55,7 +53,6 @@ const BLOCK_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 struct Config {
     devices: Vec<PathBuf>,
     shard: u32,
-    journal_directory: Option<PathBuf>,
     #[serde(default)]
     coalesce_writes: bool,
     rpc: Option<Rpc>,
@@ -89,13 +86,10 @@ impl Config {
             ));
         }
         if let Some(cold) = &cfg.cold {
-            cold.resolve(cfg.journal_choice())?;
+            cold.resolve()?;
         }
         let canonical = path.canonicalize()?;
         let base = canonical.parent().unwrap_or(Path::new("/"));
-        if let Some(directory) = &mut cfg.journal_directory {
-            *directory = base.join(&*directory);
-        }
         if let Some(rpc) = &mut cfg.rpc {
             rpc.security
                 .validate(rpc.bind, rpc.admin_identity.as_deref())?;
@@ -112,14 +106,9 @@ impl Config {
     }
 
     fn open(&self) -> Result<(pool::Pool, NativeBlockShard)> {
-        let journal = self.journal_choice();
         let pool = pool::Pool::open(&self.devices, volume::Limits::default())?;
-        let shard = pool.block_owner(ShardId(self.shard), journal)?;
+        let shard = pool.block_owner(ShardId(self.shard));
         Ok((pool, shard))
-    }
-
-    fn journal_choice(&self) -> JournalChoice<'_> {
-        JournalChoice::select(self.journal_directory.as_deref())
     }
 }
 
@@ -161,10 +150,6 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
         [] => println!("{USAGE}"),
         [cmd] if cmd == "--help" || cmd == "help" => println!("{USAGE}"),
         [cmd, config] if cmd == "serve" => serve(Config::read(Path::new(config))?)?,
-        [cmd, config] if cmd == "reclaim" => {
-            let (_pool, owner) = Config::read(Path::new(config))?.open()?;
-            println!("{}", owner.reclaim_sector_segments()?);
-        }
         [cmd, config, volume, epoch, bytes] if cmd == "create-volume" => {
             let volume = VolumeId(identity(text(volume)?)?);
             let epoch = OwnerEpoch(number(epoch)?);
@@ -199,14 +184,6 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
             let epoch = OwnerEpoch(number(epoch)?);
             let source = Config::read(Path::new(source))?;
             let target = Config::read(Path::new(target))?;
-            if cmd == "move-cow-volume"
-                && (!matches!(source.journal_choice(), JournalChoice::Direct)
-                    || !matches!(target.journal_choice(), JournalChoice::Direct))
-            {
-                return Err(Error::InvalidArgument(
-                    "move-cow-volume requires COW configurations",
-                ));
-            }
             let successor = move_between(source, target, volume, epoch, None, None)?;
             println!("{}", successor.0);
         }
@@ -237,7 +214,7 @@ fn serve(config: Config) -> Result<()> {
                 "Cold Block storage requires at least two RPC workers",
             ));
         }
-        owner = owner.with_cold_storage(cold.resolve(config.journal_choice())?)?;
+        owner = owner.with_cold_storage(cold.resolve()?)?;
     }
     if config.coalesce_writes {
         owner = owner.with_cross_volume_coalescing();
@@ -353,8 +330,6 @@ fn move_between(
             "block move requires the same shard ID",
         ));
     }
-    let source_journal = source.journal_choice();
-    let target_journal = target.journal_choice();
     let [source_backing, target_backing] = backing.map_or([None; 2], |devices| devices.map(Some));
     let source_pool = pool::Pool::open_for_store_move(
         &source.devices,
@@ -371,8 +346,8 @@ fn move_between(
             "Block move does not match the planned Pools".into(),
         ));
     }
-    let source = source_pool.block_owner(ShardId(source.shard), source_journal)?;
-    let target = target_pool.block_owner(ShardId(target.shard), target_journal)?;
+    let source = source_pool.block_owner(ShardId(source.shard));
+    let target = target_pool.block_owner(ShardId(target.shard));
     source.move_volume_to(&target, volume, epoch)
 }
 

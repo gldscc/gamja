@@ -535,7 +535,7 @@ fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_
     let events = tx
         .maintenance(|session| Ok(session.group().io_events()))
         .unwrap()
-        - 7;
+        - 5;
     drop(tx);
     drop(pool);
     for event in 1..=events {

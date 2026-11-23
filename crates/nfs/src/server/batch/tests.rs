@@ -205,24 +205,6 @@ fn four_complete_records_publish_once_stop_at_cap_and_release_raw_before_sender(
 }
 
 #[test]
-fn journal_group_error_never_reenters_the_cow_or_single_write_path() {
-    let fixture = fixture();
-    fixture.fs.prepare_enabled.store(true, Ordering::Relaxed);
-    *fixture.fs.journal_group_outcome.lock().unwrap() = Some(Err(NfsError(IO)));
-    let bytes = first(&call(&fixture, 0), &fixture);
-    let mut incoming = Incoming::new([call(&fixture, 1)]);
-    let replies = run(&fixture, bytes, &mut incoming);
-
-    assert_eq!(incoming.consumed, 1);
-    assert_eq!(replies.len(), 2);
-    assert!(replies.iter().all(|reply| decode(reply).status == IO));
-    assert!(fixture.fs.journal_group_outcome.lock().unwrap().is_none());
-    assert_eq!(fixture.fs.prepare_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(fixture.fs.batch_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(fixture.fs.write_calls.load(Ordering::Relaxed), 0);
-}
-
-#[test]
 fn cross_inode_group_returns_member_results_and_never_splits_an_uncertain_commit() {
     for (reject, lost, expected) in [
         (false, false, [OK, OK]),

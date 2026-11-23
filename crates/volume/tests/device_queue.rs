@@ -67,17 +67,15 @@ fn queue_shares_backing_and_reopens_acknowledged_volume_and_journal_data() {
         b"acknowledged"
     );
     assert!(store.get(b"unpublished root").unwrap().is_none());
-    let mut approvals = 0;
-    journal
-        .visit_pending(|record| {
-            approvals += 1;
-            assert_eq!(record.sequence(), 1);
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(approvals, 1);
+    assert!(journal.has_pending().unwrap());
     let mut recovered = [0; PAGE_BYTES + 512];
     journal.read_payload(extent, &mut recovered).unwrap();
     assert_eq!(recovered[..PAGE_BYTES], [7; PAGE_BYTES]);
     assert_eq!(recovered[PAGE_BYTES..], [9; 512]);
+    let next = journal
+        .append(b"after-reopen")
+        .unwrap()
+        .publish(b"next")
+        .unwrap();
+    assert_eq!(next.sequence(), 2);
 }

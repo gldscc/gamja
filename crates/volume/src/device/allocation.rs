@@ -162,7 +162,7 @@ impl Group {
                 continue;
             }
             let generation = self
-                .visible_generation()
+                .generation()
                 .checked_add(1)
                 .ok_or_else(|| Error::ResourceExhausted("segment generations exhausted".into()))?;
             let p = format::segment(&d.header, candidate, generation);

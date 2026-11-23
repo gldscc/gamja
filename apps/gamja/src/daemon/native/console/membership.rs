@@ -228,7 +228,10 @@ mod tests {
         })?;
         assert_eq!(reads, candidates.len());
         assert_eq!(selected, [control.clone(), first.clone(), second.clone()]);
-        assert_eq!(resolve(&[control.clone()], &candidates)?, selected);
+        assert_eq!(
+            resolve(std::slice::from_ref(&control), &candidates)?,
+            selected
+        );
         assert_eq!(Group::open(&selected)?.generation(), generation);
 
         let alias = directory.path().join("first-alias.img");
@@ -271,7 +274,7 @@ mod tests {
         fs::remove_file(&a)?;
         recover(&configured, &candidates)?;
         let members = resolve(&configured, &candidates)?;
-        assert_eq!(members, [b.clone()]);
+        assert_eq!(members, std::slice::from_ref(&b));
 
         let second = Store::new(Group::open(&members)?, limits.clone())?;
         replace(second, &c)?;
@@ -311,12 +314,11 @@ mod tests {
     fn membership_discovery_uses_volume_witness_authority() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("control.img");
-        drop(Group::create_image_with_banked_witnesses(&path, 1 << 20)?);
+        drop(Group::create_image(&path, 1 << 20)?);
         let header = header(&path).expect("formatted control");
         let committed = Group::inspect_authoritative_root(&path, &header)?;
         let mut staged = committed.clone();
         staged.generation += 1;
-        staged.requires_witness = true;
         let mut absent = staged.members[0].clone();
         absent.id = staged.next_device;
         absent.uuid[0] ^= 1;

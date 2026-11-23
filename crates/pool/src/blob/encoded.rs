@@ -37,11 +37,6 @@ impl Context {
         Ok(())
     }
 
-    pub(super) fn release_workspace(&mut self) {
-        self.codec = None;
-        self.memory = None;
-    }
-
     pub(super) fn encode<'a>(&'a mut self, raw: &'a [u8]) -> Result<(u8, &'a [u8])> {
         debug_assert!(self.memory.is_some());
         if self.codec.is_none() {
@@ -191,18 +186,6 @@ impl Chunk {
         })
     }
 
-    pub(super) fn encode_deferred(&mut self, compressor: &mut Context) -> Result<()> {
-        if let Some(payload) = &mut self.payload {
-            let (codec, bytes) = compressor.encode(payload.as_slice())?;
-            if codec == compression::ZSTD {
-                *payload = Payload::Owned {
-                    codec,
-                    bytes: bytes.to_vec(),
-                };
-            }
-        }
-        Ok(())
-    }
     pub fn verify(&mut self, snapshot: &Snapshot, location: Locator) -> Result<()> {
         self.verify_contents(snapshot, location)?;
         self.mark_verified(location);

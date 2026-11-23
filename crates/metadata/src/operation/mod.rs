@@ -6,7 +6,7 @@ use model::*;
 use std::ops::Bound;
 impl MetadataPort for MetadataStore {
     fn decision_outbox(&self) -> Option<&dyn contracts::DecisionOutbox> {
-        self.outbox_enabled.then_some(self)
+        Some(self)
     }
 
     fn begin_upload(&self, request: &UploadRequest) -> Result<()> {
@@ -30,10 +30,10 @@ impl MetadataPort for MetadataStore {
                 if matches!(record.outcome, Outcome::Aborted) {
                     return Err(conflict("operation was already aborted"));
                 }
-                crate::outbox::admit_upload(&transaction, request, self.outbox_enabled)?;
+                crate::outbox::admit_upload(&transaction, request)?;
                 return Ok(());
             }
-            crate::outbox::admit_upload(&transaction, request, self.outbox_enabled)?;
+            crate::outbox::admit_upload(&transaction, request)?;
             let bytes = OperationRecord::pending(request.clone()).encode();
             table
                 .insert(key.as_slice(), bytes.as_slice())
@@ -72,13 +72,13 @@ impl MetadataPort for MetadataStore {
             };
             if !matches!(record.outcome, Outcome::Pending) {
                 let decision = record.decision()?;
-                crate::outbox::enqueue(&transaction, &record, self.outbox_enabled)?;
+                crate::outbox::enqueue(&transaction, &record)?;
                 drop(table);
                 transaction.commit().map_err(unknown_commit)?;
                 return Ok(decision);
             }
             record.outcome = Outcome::Aborted;
-            crate::outbox::enqueue(&transaction, &record, self.outbox_enabled)?;
+            crate::outbox::enqueue(&transaction, &record)?;
             let bytes = record.encode();
             table
                 .insert(key.as_slice(), bytes.as_slice())
@@ -182,7 +182,7 @@ impl MetadataStore {
                         return Err(conflict("operation was committed with different content"));
                     }
                     let object = record.committed_object()?;
-                    crate::outbox::enqueue(&transaction, &record, self.outbox_enabled)?;
+                    crate::outbox::enqueue(&transaction, &record)?;
                     drop(operations);
                     transaction.commit().map_err(unknown_commit)?;
                     return Ok(object);
@@ -224,7 +224,7 @@ impl MetadataStore {
                 receipt: receipt.clone(),
             };
             record.application_metadata = metadata.to_vec();
-            crate::outbox::enqueue(&transaction, &record, self.outbox_enabled)?;
+            crate::outbox::enqueue(&transaction, &record)?;
             let bytes = record.encode();
             objects
                 .insert(namespace_key.as_slice(), bytes.as_slice())

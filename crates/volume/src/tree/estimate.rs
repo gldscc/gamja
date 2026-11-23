@@ -22,10 +22,12 @@ impl BulkEstimate {
         };
         let value = if value_len <= INLINE {
             value_len
+        } else if value_len == PAGE_BYTES {
+            self.overflow_pages = self.overflow_pages.checked_add(1).ok_or_else(exhausted)?;
+            Address::ENCODED_BYTES + 32
         } else {
             self.add_overflow(value_len)?;
-            // Account for the larger descriptor even when estimating a legacy rewrite.
-            Address::ENCODED_BYTES + if value_len == PAGE_BYTES { 32 } else { 0 }
+            Address::ENCODED_BYTES
         };
         self.add_encoded(3 + key + 5 + value, 0)
     }

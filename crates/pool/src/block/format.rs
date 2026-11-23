@@ -12,7 +12,6 @@ const SHARD_PREFIX_BYTES: usize = PREFIX.len() + 4;
 pub(super) const SCOPE_BYTES: usize = SHARD_PREFIX_BYTES + 16;
 pub(super) const SECTOR_KEY_BYTES: usize = SCOPE_BYTES + 8;
 const STATE_BYTES: usize = 8 + 8 + 8 + 16 + 1;
-const JOURNAL: u8 = 0x80;
 
 pub(super) struct Scope([u8; SCOPE_BYTES]);
 
@@ -72,11 +71,10 @@ pub(super) struct State {
     pub bytes: u64,
     pub attachment: Attachment,
     pub status: Status,
-    pub journal: bool,
 }
 
 impl State {
-    pub(super) fn new(owner_epoch: OwnerEpoch, bytes: u64, journal: bool) -> Self {
+    pub(super) fn new(owner_epoch: OwnerEpoch, bytes: u64) -> Self {
         Self {
             owner_epoch,
             bytes,
@@ -85,7 +83,6 @@ impl State {
                 writer: [0; 16],
             },
             status: Status::Detached,
-            journal,
         }
     }
 
@@ -95,7 +92,7 @@ impl State {
         value[8..16].copy_from_slice(&self.bytes.to_be_bytes());
         value[16..24].copy_from_slice(&self.attachment.generation.to_be_bytes());
         value[24..40].copy_from_slice(&self.attachment.writer);
-        value[40] = self.status as u8 | if self.journal { JOURNAL } else { 0 };
+        value[40] = self.status as u8;
         value
     }
 
@@ -103,7 +100,7 @@ impl State {
         if value.len() != STATE_BYTES {
             return Err(corruption());
         }
-        let status = match value[40] & !JOURNAL {
+        let status = match value[40] {
             0 => Status::Detached,
             1 => Status::Attached,
             2 => Status::Retired,
@@ -128,7 +125,6 @@ impl State {
             bytes,
             attachment: Attachment { generation, writer },
             status,
-            journal: value[40] & JOURNAL != 0,
         })
     }
 

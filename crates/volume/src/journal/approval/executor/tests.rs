@@ -43,8 +43,8 @@ fn saturated_lanes_keep_mutations_queued_and_flush_waits_for_projection() -> Res
     let store = create_pool(directory.path());
     let journal = ApprovalJournal::recover(
         [
-            Shard::create(&a, store.clone(), 0, 4 << 20)?,
-            Shard::create(&b, store.clone(), 1, 4 << 20)?,
+            Shard::create_segmented(&a, store.clone(), 0)?,
+            Shard::create_segmented(&b, store.clone(), 1)?,
         ],
         |_, _, _| unreachable!("new journal is empty"),
     )?;
@@ -181,8 +181,8 @@ fn epoch_is_checked_after_staging_and_uncertain_projection_fences_successors() -
     let store = create_pool(directory.path());
     let journal = ApprovalJournal::recover(
         [
-            Shard::create(&a, store.clone(), 0, 4 << 20)?,
-            Shard::create(&b, store.clone(), 1, 4 << 20)?,
+            Shard::create_segmented(&a, store.clone(), 0)?,
+            Shard::create_segmented(&b, store.clone(), 1)?,
         ],
         |_, _, _| unreachable!("new journal is empty"),
     )?;

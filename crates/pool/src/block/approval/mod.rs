@@ -224,7 +224,7 @@ impl View {
     }
 
     fn check_owner(&self, owner: &NativeBlockShard) -> Result<()> {
-        if !Arc::ptr_eq(&self.store, &owner.store) || owner.uses_journal() || owner.cold.is_some() {
+        if !Arc::ptr_eq(&self.store, &owner.store) || owner.cold.is_some() {
             return Err(Error::Conflict(
                 "Block approval view requires this Store's unbound Block owner".into(),
             ));

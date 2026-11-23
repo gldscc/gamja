@@ -10,9 +10,9 @@ Each named `TimingCounters` has `count`, `errors`, `total_ns`, `max_ns`, and `hi
 | group_mutex_wait | writer's Group mutex acquisition after working-memory reservation; excludes reads, maintenance and the callback |
 | overlay_apply | apply_overlay including scratch reservation, tree COW and page writes; also counts an empty overlay |
 | pending_write | commit-time pending payload page and two-page metadata buffer drain; these buffers can also have been drained during overlay/callback |
-| payload_flush | every member's pre-publication sync, serially |
-| root_publish | alternate root write and its sync |
-| witness_a / witness_b | corresponding witness write and sync; same serial order as before |
+| payload_flush | every member's pre-witness sync (covering staged root, payload, and metadata), serially |
+| root_publish | alternate root write |
+| witness_a / witness_b | banked witness copy A write and witness copy B write + shared sync (or one durable two-page write on Linux image app commits) |
 | device_commit | complete physical Group commit, including root verification/encoding, the above device stages and cache invalidation |
 | transaction_commit | complete Transaction::commit, including overlay, device commit/rollback, guard cleanup; excludes admission and caller's transaction callback |
 

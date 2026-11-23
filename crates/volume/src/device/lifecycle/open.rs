@@ -21,27 +21,7 @@ impl Repair {
 
 impl Group {
     pub fn create_image(path: impl AsRef<Path>, capacity: u64) -> Result<Self> {
-        Self::initialize(
-            Physical::create_image(path.as_ref(), capacity)?,
-            false,
-            false,
-        )
-    }
-    pub fn create_image_with_banked_witnesses(
-        path: impl AsRef<Path>,
-        capacity: u64,
-    ) -> Result<Self> {
-        Self::initialize(
-            Physical::create_image(path.as_ref(), capacity)?,
-            true,
-            false,
-        )
-    }
-    pub fn create_image_with_packed_tree_pages(
-        path: impl AsRef<Path>,
-        capacity: u64,
-    ) -> Result<Self> {
-        Self::initialize(Physical::create_image(path.as_ref(), capacity)?, true, true)
+        Self::initialize(Physical::create_image(path.as_ref(), capacity)?)
     }
     /// Destructive, explicit formatting of an existing Linux block device, never called by open.
     pub fn format_raw(path: impl AsRef<Path>) -> Result<Self> {
@@ -51,7 +31,7 @@ impl Group {
                 "format_raw requires a Linux block device; use create_image for images",
             ));
         }
-        Self::initialize(physical, true, true)
+        Self::initialize(physical)
     }
     /// Deployment initialization guard, checked while exclusive ownership is held.
     pub fn format_raw_if_blank(path: impl AsRef<Path>) -> Result<Self> {
@@ -65,13 +45,9 @@ impl Group {
     }
     fn initialize_if_blank(physical: Physical) -> Result<Self> {
         physical.require_blank()?;
-        Self::initialize(physical, true, true)
+        Self::initialize(physical)
     }
-    fn initialize(
-        physical: Physical,
-        banked_witnesses: bool,
-        packed_tree_pages: bool,
-    ) -> Result<Self> {
+    fn initialize(physical: Physical) -> Result<Self> {
         let group = uuid()?;
         let control = uuid()?;
         let header = DeviceHeader {
@@ -80,8 +56,6 @@ impl Group {
             id: 0,
             control: true,
             replacement: false,
-            banked_witnesses,
-            packed_tree_pages,
             initial_capacity: physical.capacity,
         };
         let capacity = physical.capacity;
@@ -102,7 +76,6 @@ impl Group {
             generation: 1,
             next_device: 1,
             app_root: None,
-            requires_witness: false,
             members: vec![member],
         };
         let mut result = Self {
@@ -122,8 +95,6 @@ impl Group {
                 inventory: Arc::new(crate::space::BankCache::default()),
             }],
             committed,
-            #[cfg(test)]
-            derived: None,
             root_slot: 0,
             pending: None,
             metadata_pair: None,
@@ -261,8 +232,6 @@ impl Group {
             commit_metrics: None,
             devices,
             committed,
-            #[cfg(test)]
-            derived: None,
             root_slot,
             pending: None,
             metadata_pair: None,
@@ -281,15 +250,12 @@ impl Group {
             result.verify_bank(i)?;
         }
         if !a || !b {
+            debug_assert!(a || b, "selected root must have at least one valid witness");
             repair.apply_required(|| {
-                if a != b {
-                    // Leave the sole valid witness intact if repair is interrupted.
-                    let page = witness.encode();
-                    result.write_page(0, if a { offsets[1] } else { offsets[0] }, &page)?;
-                    result.flush(0)
-                } else {
-                    result.write_witness_pair(&witness, root_slot, false)
-                }
+                // Leave the sole valid witness intact if repair is interrupted.
+                let page = witness.encode();
+                result.write_page(0, if a { offsets[1] } else { offsets[0] }, &page)?;
+                result.flush(0)
             })?;
         }
         for i in 0..result.devices.len() {
@@ -355,7 +321,7 @@ mod tests {
         let source = directory.path().join("source.img");
         let target = directory.path().join("target.img");
         let capacity = 64 << 20;
-        let mut group = Group::create_image_with_banked_witnesses(&source, capacity)?;
+        let mut group = Group::create_image(&source, capacity)?;
         group.maintenance = true;
         group.replace_device(0, &target, Some(capacity), |_, _| Ok(()))?;
         drop(group);
@@ -411,7 +377,7 @@ mod tests {
         let source = directory.path().join("source.img");
         let target = directory.path().join("target.img");
         let capacity = 64 << 20;
-        let mut group = Group::create_image_with_banked_witnesses(&source, capacity)?;
+        let mut group = Group::create_image(&source, capacity)?;
         group.maintenance = true;
         group.replace_device(0, &target, Some(capacity), |_, _| Ok(()))?;
         drop(group);
@@ -472,7 +438,7 @@ mod tests {
         let source = directory.path().join("source.img");
         let target = directory.path().join("target.img");
         let capacity = 64 << 20;
-        let mut group = Group::create_image_with_banked_witnesses(&source, capacity)?;
+        let mut group = Group::create_image(&source, capacity)?;
         let original = group.append_page(&[3; PAGE_BYTES])?;
         group.commit_app_data(Some(original))?;
         group.maintenance = true;
@@ -486,8 +452,8 @@ mod tests {
         group.commit_app_data(Some(newest))?;
         let expected_root = group.committed.clone();
         let header = group.devices[0].header.clone();
-        let [damaged, surviving] = header.witness_offsets(group.root_slot);
-        let previous = header.witness_offsets(1 - group.root_slot);
+        let [damaged, surviving] = format::WITNESS_BANKS[group.root_slot];
+        let previous = format::WITNESS_BANKS[1 - group.root_slot];
         drop(group);
 
         let file = std::fs::OpenOptions::new()
@@ -548,7 +514,7 @@ mod tests {
         for commits in 1..=2 {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("banked.img");
-            let mut group = Group::create_image_with_banked_witnesses(&path, 1 << 20)?;
+            let mut group = Group::create_image(&path, 1 << 20)?;
             for value in 1..=commits {
                 let root = group.append_page(&[value; PAGE_BYTES])?;
                 group.commit_app_data(Some(root))?;
@@ -558,8 +524,8 @@ mod tests {
             let generation = group.generation();
             let root = group.root().unwrap();
             let header = group.devices[0].header.clone();
-            let [latest, _] = header.witness_offsets(slot);
-            let [opposite, _] = header.witness_offsets(1 - slot);
+            let [latest, _] = format::WITNESS_BANKS[slot];
+            let [opposite, _] = format::WITNESS_BANKS[1 - slot];
             drop(group);
 
             let file = std::fs::OpenOptions::new()
@@ -641,47 +607,41 @@ mod tests {
 
     #[test]
     fn opening_without_repair_leaves_recoverable_device_pages_unchanged() -> Result<()> {
-        for banked in [false, true] {
-            let directory = tempfile::tempdir()?;
-            let path = directory.path().join("pool.img");
-            let mut group = if banked {
-                Group::create_image_with_banked_witnesses(&path, 64 << 20)?
-            } else {
-                Group::create_image(&path, 64 << 20)?
-            };
-            let root = group.append_page(&[7; PAGE_BYTES])?;
-            group.commit_app_data(Some(root))?;
-            assert_eq!(group.root_slot, 1);
-            drop(group);
-            let paths = std::slice::from_ref(&path);
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)?;
-            let zero = [0; PAGE_BYTES];
-            let mut page = zero;
-            let [first, second] = format::WITNESS_BANKS[usize::from(banked)];
-            for offset in [first, second, format::ACTIVATION_OFFSET] {
-                file.write_all_at(&zero, offset)?;
-                file.sync_all()?;
-                assert!(matches!(
-                    Group::open_without_repair(paths),
-                    Err(Error::Conflict(_))
-                ));
-                let inspected = Group::open_image_for_inspection(&path)?;
-                assert_eq!(inspected.root(), Some(root));
-                assert_eq!(inspected.io_events(), 0);
-                drop(inspected);
-                file.read_exact_at(&mut page, offset)?;
-                assert!(page == zero);
-                let repaired = Group::open(paths)?;
-                assert_eq!(repaired.root(), Some(root));
-                assert_eq!(repaired.events, 2, "repair must write and sync one page");
-                file.read_exact_at(&mut page, offset)?;
-                assert!(page != zero);
-                drop(repaired);
-                drop(Group::open_without_repair(paths)?);
-            }
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("pool.img");
+        let mut group = Group::create_image(&path, 64 << 20)?;
+        let root = group.append_page(&[7; PAGE_BYTES])?;
+        group.commit_app_data(Some(root))?;
+        assert_eq!(group.root_slot, 1);
+        drop(group);
+        let paths = std::slice::from_ref(&path);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        let zero = [0; PAGE_BYTES];
+        let mut page = zero;
+        let [first, second] = format::WITNESS_BANKS[1];
+        for offset in [first, second, format::ACTIVATION_OFFSET] {
+            file.write_all_at(&zero, offset)?;
+            file.sync_all()?;
+            assert!(matches!(
+                Group::open_without_repair(paths),
+                Err(Error::Conflict(_))
+            ));
+            let inspected = Group::open_image_for_inspection(&path)?;
+            assert_eq!(inspected.root(), Some(root));
+            assert_eq!(inspected.io_events(), 0);
+            drop(inspected);
+            file.read_exact_at(&mut page, offset)?;
+            assert!(page == zero);
+            let repaired = Group::open(paths)?;
+            assert_eq!(repaired.root(), Some(root));
+            assert_eq!(repaired.events, 2, "repair must write and sync one page");
+            file.read_exact_at(&mut page, offset)?;
+            assert!(page != zero);
+            drop(repaired);
+            drop(Group::open_without_repair(paths)?);
         }
         Ok(())
     }

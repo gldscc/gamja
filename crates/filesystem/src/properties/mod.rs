@@ -94,29 +94,6 @@ pub(crate) fn copy_in(tx: &WriteTransaction, from: u64, to: u64) -> Result<()> {
     Ok(())
 }
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
-    pub(crate) fn ensure_properties(&self) -> Result<()> {
-        {
-            let tx = self.database.begin_read().map_err(backend)?;
-            if tx
-                .open_table(SYSTEM)
-                .map_err(backend)?
-                .get("properties_version")
-                .map_err(backend)?
-                .map(|v| v.value())
-                == Some(1)
-            {
-                return Ok(());
-            }
-        }
-        let mut tx = self.begin_write()?;
-        tx.set_durability(Durability::Immediate).map_err(backend)?;
-        tx.open_table(PROPERTIES).map_err(backend)?;
-        tx.open_table(SYSTEM)
-            .map_err(backend)?
-            .insert("properties_version", 1)
-            .map_err(backend)?;
-        tx.commit().map_err(uncertain)
-    }
     pub fn file_properties(&self, inode: u64) -> Result<Vec<FileProperty>> {
         let tx = self.database.begin_read().map_err(backend)?;
         let node = tx

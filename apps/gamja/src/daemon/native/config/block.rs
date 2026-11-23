@@ -2,7 +2,7 @@ use super::PoolPlacement;
 use crate::block_rpc::{self, RelocationPeer, Security, loopback_writer};
 use contracts::{admission::Credits, routing::ShardId};
 use model::{Error, Result};
-use pool::block::{JournalChoice, NativeBlockShard, RelocationAdmin};
+use pool::block::{NativeBlockShard, RelocationAdmin};
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -22,9 +22,6 @@ pub struct Block {
     pub relocation_target: Option<RelocationPeer>,
     #[serde(default)]
     pub coalesce_writes: bool,
-    #[serde(default)]
-    pub background_checkpoint: bool,
-    pub journal_directory: Option<PathBuf>,
     pub cold: Option<crate::block_rpc::ColdSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool: Option<PoolPlacement>,
@@ -52,14 +49,8 @@ impl Block {
                 workers,
             )?;
         }
-        let journal = self.journal_choice();
         if let Some(cold) = &self.cold {
-            cold.resolve(journal)?;
-        }
-        if self.background_checkpoint && self.journal_directory.is_none() {
-            return Err(Error::InvalidArgument(
-                "background checkpoint requires the block journal",
-            ));
+            cold.resolve()?;
         }
         Ok(())
     }
@@ -83,22 +74,14 @@ impl Block {
             }));
         }
         config.node_credits = credits;
-        let journal = self.journal_choice();
-        let mut owner = pool.block_owner(ShardId(self.shard), journal)?;
-        if !matches!(journal, JournalChoice::Direct) && self.background_checkpoint {
-            if workers > 1 {
-                owner = owner.with_background_checkpoint();
-            } else {
-                owner = owner.with_projected_checkpoint();
-            }
-        }
+        let mut owner = pool.block_owner(ShardId(self.shard));
         if let Some(cold) = &self.cold {
             if workers < 2 {
                 return Err(Error::InvalidArgument(
                     "Cold Block storage requires at least two RPC workers",
                 ));
             }
-            owner = owner.with_cold_storage(cold.resolve(journal)?)?;
+            owner = owner.with_cold_storage(cold.resolve()?)?;
         }
         if self.coalesce_writes {
             owner = owner.with_coalesced_writes();
@@ -120,9 +103,5 @@ impl Block {
             transport::start_block(config, owner.clone(), loopback_writer(self.bind, writer)?)?
         };
         Ok((server, owner, relocation))
-    }
-
-    fn journal_choice(&self) -> JournalChoice<'_> {
-        JournalChoice::select(self.journal_directory.as_deref())
     }
 }

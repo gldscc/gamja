@@ -4,17 +4,12 @@ mod admin;
 pub mod approval;
 mod cold;
 mod format;
-mod journal;
-pub(crate) mod journal_migration;
 mod migration;
 mod pair;
-
 mod scope;
-mod selection;
 
 pub use cold::{ColdConfig, ColdStats};
 pub use migration::{CowRelocation, RelocationAdmin};
-pub use selection::JournalChoice;
 
 use contracts::{
     block::{
@@ -25,11 +20,7 @@ use contracts::{
 };
 use format::{SCOPE_BYTES, SECTOR_KEY_BYTES, Scope, State, Status, load};
 use model::{Error, Result};
-use std::{
-    path::Path,
-    sync::{Arc, RwLockWriteGuard},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use volume::{Store, Transaction, Value};
 
 const WRITE_WAIT: Duration = Duration::from_secs(2);
@@ -41,21 +32,10 @@ enum WriterTransition {
 
 pub(crate) fn has_owner_records(store: &Store) -> Result<bool> {
     let page = store.scan(Some(format::PREFIX), 1)?;
-    if page
+    Ok(page
         .entries
         .first()
-        .is_some_and(|(key, _)| key.starts_with(format::PREFIX))
-    {
-        return Ok(true);
-    }
-    has_legacy_journal(store)
-}
-
-pub(crate) fn has_legacy_journal(store: &Store) -> Result<bool> {
-    Ok(
-        volume::journal::Shard::has_binding(store, journal::LINEAR_BINDING)?
-            || volume::journal::Shard::has_binding(store, journal::SEGMENTED_BINDING)?,
-    )
+        .is_some_and(|(key, _)| key.starts_with(format::PREFIX)))
 }
 
 /// Provisioning and attachment methods are for the trusted control plane.
@@ -65,7 +45,6 @@ pub struct NativeBlockShard {
     shard: ShardId,
     scope_cache: scope::ScopeCache,
     pairs: Option<pair::Lane>,
-    journal: Option<journal::Journal>,
     cold: Option<cold::Runtime>,
     standalone_attachment_recovery: bool,
 }
@@ -77,27 +56,12 @@ impl NativeBlockShard {
             shard,
             scope_cache: scope::ScopeCache::default(),
             pairs: None,
-            journal: None,
             cold: None,
             standalone_attachment_recovery: false,
         }
     }
 
-    /// Open the owner against the same durable backend for provisioning and serving.
-    pub fn open(store: Arc<Store>, shard: ShardId, journal: JournalChoice<'_>) -> Result<Self> {
-        let owner = Self::new(store, shard);
-        match journal {
-            JournalChoice::Direct => Ok(owner),
-            JournalChoice::Sector(path) => owner.with_sector_journal(path),
-        }
-    }
-
     pub fn with_cold_storage(mut self, config: ColdConfig) -> Result<Self> {
-        if self.uses_journal() {
-            return Err(Error::InvalidArgument(
-                "Cold Block storage requires a direct COW owner",
-            ));
-        }
         self.cold = Some(cold::Runtime::new(&self, config)?);
         Ok(self)
     }
@@ -105,7 +69,7 @@ impl NativeBlockShard {
     /// The standalone COW server has no concurrent Files or object frontends on this
     /// Store. Its existing background worker may reclaim space after a refused grant.
     pub fn with_standalone_attachment_recovery(mut self) -> Self {
-        self.standalone_attachment_recovery = !self.uses_journal();
+        self.standalone_attachment_recovery = true;
         self
     }
 
@@ -126,13 +90,8 @@ impl NativeBlockShard {
             operations: 3,
             bytes: SCOPE_BYTES + 2 * (SECTOR_KEY_BYTES + SECTOR_BYTES),
         };
-        if self.journal.as_ref().map_or_else(
-            || cost.fits(self.store.limits().write_limit()),
-            journal::Journal::supports_pair,
-        ) && self.max_io_bytes() >= SECTOR_BYTES
-        {
+        if cost.fits(self.store.limits().write_limit()) && self.max_io_bytes() >= SECTOR_BYTES {
             let cross_volume = cross_volume
-                && self.journal.is_none()
                 && (volume::budget::WriteCost {
                     operations: 4,
                     bytes: 2 * (SCOPE_BYTES + SECTOR_KEY_BYTES + SECTOR_BYTES),
@@ -143,78 +102,8 @@ impl NativeBlockShard {
         self
     }
 
-    pub fn with_sector_journal(mut self, path: &Path) -> Result<Self> {
-        if self.uses_journal() {
-            return Err(Error::InvalidArgument(
-                "block journal is already configured",
-            ));
-        }
-        if self.cold.is_some() {
-            return Err(Error::InvalidArgument(
-                "Cold Block storage requires a direct COW owner",
-            ));
-        }
-        self.journal = Some(journal::Journal::open(
-            self.store.clone(),
-            self.shard,
-            path,
-        )?);
-        self.pairs = None;
-        Ok(self)
-    }
-
-    fn uses_journal(&self) -> bool {
-        self.journal.is_some()
-    }
-
-    pub fn with_projected_checkpoint(mut self) -> Self {
-        if let Some(journal) = &mut self.journal {
-            journal.projected_checkpoint = true;
-        }
-        self
-    }
-
-    pub fn with_background_checkpoint(mut self) -> Self {
-        if let Some(journal) = &mut self.journal {
-            journal.projected_checkpoint = true;
-            journal.background_checkpoint = true;
-        }
-
-        self
-    }
-
-    pub fn try_sector_publication_sequences(&self) -> Option<(u64, u64)> {
-        self.journal.as_ref()?.index.try_publication_sequences()
-    }
-
-    pub fn ordered_checkpoint_preparations(&self) -> u64 {
-        self.journal
-            .as_ref()
-            .map_or(0, |journal| journal.index.ordered_checkpoint_preparations())
-    }
-
-    fn admin_gate(&self) -> Result<Option<RwLockWriteGuard<'_, ()>>> {
-        self.journal
-            .as_ref()
-            .map(journal::Journal::write_gate)
-            .transpose()
-    }
-
-    pub fn reclaim_sector_segments(&self) -> Result<u64> {
-        self.journal
-            .as_ref()
-            .ok_or(Error::InvalidArgument("block journal is disabled"))?
-            .reclaim()
-    }
-
     fn load_state(&self, value: Option<Value>) -> Result<State> {
-        let state = load(value)?;
-        if state.journal != self.uses_journal() {
-            return Err(Error::Conflict(
-                "block volume requires its original storage mode".into(),
-            ));
-        }
-        Ok(state)
+        load(value)
     }
 
     /// Register logical capacity on this owner. Physical reservation belongs to the caller.
@@ -230,7 +119,6 @@ impl NativeBlockShard {
             ));
         }
         let scope = Scope::new(self.shard, volume)?;
-        let _gate = self.admin_gate()?;
         self.store.transaction_wait(WRITE_WAIT, |tx| {
             if let Some(value) = tx.get(scope.key())? {
                 let state = self.load_state(Some(value))?;
@@ -243,10 +131,7 @@ impl NativeBlockShard {
                     ))
                 };
             }
-            tx.put(
-                scope.key(),
-                &State::new(owner_epoch, bytes, self.uses_journal()).encode(),
-            )
+            tx.put(scope.key(), &State::new(owner_epoch, bytes).encode())
         })
     }
 
@@ -312,7 +197,6 @@ impl NativeBlockShard {
     }
 
     fn retire(&self, scope: &Scope, owner_epoch: OwnerEpoch, deleting: bool) -> Result<()> {
-        let _gate = self.admin_gate()?;
         self.store.transaction_wait(WRITE_WAIT, |tx| {
             let mut state = self.load_state(tx.get(scope.key())?)?;
             if deleting && tx.get(&scope.sector(migration::OUTGOING))?.is_some() {
@@ -341,7 +225,6 @@ impl NativeBlockShard {
         update: impl FnOnce(&mut State, &Scope, &mut Transaction<'_>) -> Result<bool>,
     ) -> Result<()> {
         let scope = Scope::new(self.shard, volume)?;
-        let _gate = self.admin_gate()?;
         let change = |tx: &mut Transaction<'_>| {
             let mut state = self.load_state(tx.get(scope.key())?)?;
             state.check_owner(owner_epoch)?;
@@ -406,32 +289,14 @@ impl BlockOwner for NativeBlockShard {
     }
 
     fn has_background_checkpoint(&self) -> bool {
-        if self.cold.is_some() {
-            return true;
-        }
-
-        self.journal
-            .as_ref()
-            .is_some_and(|journal| journal.background_checkpoint)
+        self.cold.is_some()
     }
 
     fn checkpoint_background(&self) -> Result<()> {
         if let Some(cold) = &self.cold {
             return model::io::with_class(model::io::Class::Background, || cold.step(self));
         }
-
-        if let Some(journal) = &self.journal
-            && journal.background_checkpoint
-        {
-            journal.checkpoint_background()?;
-        }
         Ok(())
-    }
-
-    fn background_checkpoint_due(&self) -> bool {
-        self.journal.as_ref().is_some_and(|journal| {
-            journal.background_checkpoint && journal.background_checkpoint_due()
-        })
     }
 
     fn coalesces_sector_writes(&self) -> bool {
@@ -439,11 +304,10 @@ impl BlockOwner for NativeBlockShard {
     }
 
     fn ready_sector_pairing(&self) -> ReadySectorPairing {
-        if self.journal.is_none()
-            && self
-                .pairs
-                .as_ref()
-                .is_some_and(pair::Lane::same_volume_only)
+        if self
+            .pairs
+            .as_ref()
+            .is_some_and(pair::Lane::same_volume_only)
         {
             ReadySectorPairing::AtWriter
         } else {
@@ -490,23 +354,14 @@ impl BlockOwner for NativeBlockShard {
 
     fn max_io_bytes(&self) -> usize {
         let limits = self.store.limits();
-        let key_overhead = self
-            .journal
-            .as_ref()
-            .map_or(0, journal::Journal::key_overhead);
-
         let transaction_sectors = limits.max_write_operations.saturating_sub(1).min(
-            limits.max_write_bytes.saturating_sub(SCOPE_BYTES)
-                / (SECTOR_BYTES + SECTOR_KEY_BYTES + key_overhead),
+            limits.max_write_bytes.saturating_sub(SCOPE_BYTES) / (SECTOR_BYTES + SECTOR_KEY_BYTES),
         );
         (limits.max_transfer_bytes.min(MAX_BLOCK_IO_BYTES) / SECTOR_BYTES).min(transaction_sectors)
             * SECTOR_BYTES
     }
 
     fn read(&self, access: Access, offset: u64, output: &mut [u8]) -> Result<()> {
-        if let Some(journal) = &self.journal {
-            return journal.read(self, access, offset, output);
-        }
         let scope = self.access_scope(access)?;
         self.check_transfer(output.len())?;
         let view = self.store.snapshot()?;
@@ -536,9 +391,6 @@ impl BlockOwner for NativeBlockShard {
     }
 
     fn write(&self, access: Access, offset: u64, input: &[u8]) -> Result<()> {
-        if let Some(journal) = &self.journal {
-            return journal.mutate(self, access, offset, input.len(), Some(input));
-        }
         self.mutate(access, offset, input.len(), |scope, tx| {
             for (index, sector) in input.as_chunks::<SECTOR_BYTES>().0.iter().enumerate() {
                 let key = scope.sector(offset / SECTOR_BYTES as u64 + index as u64);
@@ -549,9 +401,6 @@ impl BlockOwner for NativeBlockShard {
     }
 
     fn discard(&self, access: Access, offset: u64, bytes: usize) -> Result<()> {
-        if let Some(journal) = &self.journal {
-            return journal.mutate(self, access, offset, bytes, None);
-        }
         self.mutate(access, offset, bytes, |scope, tx| {
             let first = offset / SECTOR_BYTES as u64;
             for sector in first..first + (bytes / SECTOR_BYTES) as u64 {
@@ -562,9 +411,6 @@ impl BlockOwner for NativeBlockShard {
     }
 
     fn flush(&self, access: Access) -> Result<()> {
-        if let Some(journal) = &self.journal {
-            return journal.flush(self, access);
-        }
         let scope = self.access_scope(access)?;
         // Callers finish earlier shard requests first. Their durable commits precede this view.
         let view = self.store.snapshot()?;

@@ -146,7 +146,7 @@ pub(crate) fn decode_node(mut b: &[u8]) -> Result<Node> {
         Ok(v.try_into().unwrap())
     }
     let version = take::<1>(&mut b)?[0];
-    if version != 1 && version != 2 && version != 3 {
+    if version != 3 {
         return Err(corrupt("unknown inode format"));
     }
     let inode = u64::from_be_bytes(take(&mut b)?);
@@ -181,26 +181,18 @@ pub(crate) fn decode_node(mut b: &[u8]) -> Result<Node> {
         return Err(corrupt("invalid verifier flag"));
     }
     let exclusive_verifier = if present == 1 { Some(verifier) } else { None };
-    let data_change = if version >= 2 {
-        u64::from_be_bytes(take(&mut b)?)
-    } else {
-        change
-    };
-    let (base, base_visible) = if version >= 3 {
-        match take::<1>(&mut b)?[0] {
-            0 => (None, 0),
-            1 => {
-                let base = decode_receipt(&take::<64>(&mut b)?)?;
-                let visible = u64::from_be_bytes(take(&mut b)?);
-                if kind != Kind::File || visible > base.logical_bytes {
-                    return Err(corrupt("invalid base extent"));
-                }
-                (Some(base), visible)
+    let data_change = u64::from_be_bytes(take(&mut b)?);
+    let (base, base_visible) = match take::<1>(&mut b)?[0] {
+        0 => (None, 0),
+        1 => {
+            let base = decode_receipt(&take::<64>(&mut b)?)?;
+            let visible = u64::from_be_bytes(take(&mut b)?);
+            if kind != Kind::File || visible > base.logical_bytes {
+                return Err(corrupt("invalid base extent"));
             }
-            _ => return Err(corrupt("invalid base flag")),
+            (Some(base), visible)
         }
-    } else {
-        (None, 0)
+        _ => return Err(corrupt("invalid base flag")),
     };
     let len = u32::from_be_bytes(take(&mut b)?) as usize;
     if len > 4096 || len != b.len() || inode == 0 || generation == 0 {

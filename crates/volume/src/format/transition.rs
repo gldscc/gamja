@@ -3,7 +3,7 @@ use super::*;
 use std::path::Path;
 pub const INTENT_OFFSET: u64 = 6 * PAGE_BYTES as u64;
 pub const TARGET_OFFSET: u64 = 7 * PAGE_BYTES as u64;
-const MAGIC: &[u8; 8] = b"GAMJAM02";
+const MAGIC: &[u8; 8] = b"GAMJAM01";
 const SOURCE_AT: usize = 138;
 const MAX_SOURCE_BYTES: usize = 2048;
 
@@ -45,8 +45,6 @@ impl Record {
         put32(&mut p, 16, self.header.id);
         p[20] = u8::from(self.header.control);
         p[21] = u8::from(self.header.replacement);
-        p[22] = u8::from(self.header.banked_witnesses);
-        p[23] = u8::from(self.header.packed_tree_pages);
         p[24..40].copy_from_slice(&self.header.group);
         p[40..56].copy_from_slice(&self.header.uuid);
         p[56..72].copy_from_slice(&self.nonce);
@@ -72,6 +70,7 @@ impl Record {
         }
         let extension = SOURCE_AT + length;
         let anchor: [u8; 32] = p[extension..extension + 32].try_into().unwrap();
+        zero(&p[22..24])?;
         zero(&p[extension + anchor.len()..CHECKSUM_OFFSET])?;
         let r = Self {
             source: std::str::from_utf8(&p[SOURCE_AT..extension])
@@ -85,8 +84,6 @@ impl Record {
                 id: get32(p, 16),
                 control: p[20] == 1,
                 replacement: p[21] == 1,
-                banked_witnesses: p[22] == 1,
-                packed_tree_pages: p[23] == 1,
                 initial_capacity: get64(p, 96),
             },
             nonce: p[56..72].try_into().unwrap(),
@@ -97,8 +94,6 @@ impl Record {
         };
         if p[20] > 1
             || p[21] > 1
-            || p[22] > 1
-            || p[23] > p[22]
             || r.generation == 0
             || r.nonce == [0; 16]
             || r.root_digest == [0; 32]
@@ -188,8 +183,6 @@ mod tests {
                 id: 0,
                 control: true,
                 replacement: false,
-                banked_witnesses: true,
-                packed_tree_pages: false,
                 initial_capacity: capacity,
             },
             nonce: [3; 16],

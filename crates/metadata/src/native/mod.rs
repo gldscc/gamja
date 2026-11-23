@@ -14,13 +14,6 @@ pub struct NativeObjectTarget<'a> {
     pub metadata: &'a [u8],
 }
 
-#[derive(Default)]
-pub struct NativeCheckpointObservation {
-    pub writer_ns: u64,
-    pub commit_ns: u64,
-    pub budget: Option<(volume::budget::WriteCost, volume::budget::WriteCost)>,
-}
-
 impl MetadataStore {
     /// Registry cost once per checkpoint, plus the namespace and receipt row cost.
     pub fn checkpoint_object_cost(
@@ -167,61 +160,6 @@ impl MetadataStore {
         tx.commit()
             .map_err(|error| Error::OutcomeUnknown(error.to_string()))?;
         Ok([first, second])
-    }
-
-    /// Project an authorized journal prefix and its cut into the same durable root.
-    pub fn checkpoint_native_objects(
-        &self,
-        owner: [u8; 16],
-        objects: &[&ObjectInfo],
-        prepare: impl FnOnce(&mut volume::Transaction<'_>) -> Result<Vec<PreparedReceipt>>,
-        checkpoint: &dyn Fn(&mut volume::Transaction<'_>) -> Result<()>,
-        observation: Option<&mut NativeCheckpointObservation>,
-    ) -> Result<()> {
-        self.checkpoint_native_objects_inner(owner, objects, prepare, checkpoint, None, observation)
-    }
-
-    /// Stage both namespace prefixes before one durable raw transaction commit.
-    pub fn checkpoint_native_objects_with_files(
-        &self,
-        owner: [u8; 16],
-        objects: &[&ObjectInfo],
-        prepare: impl FnOnce(&mut volume::Transaction<'_>) -> Result<Vec<PreparedReceipt>>,
-        checkpoint: &dyn Fn(&mut volume::Transaction<'_>) -> Result<()>,
-        files: &dyn for<'tx> Fn(volume::Transaction<'tx>) -> Result<volume::Transaction<'tx>>,
-    ) -> Result<()> {
-        self.checkpoint_native_objects_inner(owner, objects, prepare, checkpoint, Some(files), None)
-    }
-
-    fn checkpoint_native_objects_inner(
-        &self,
-        owner: [u8; 16],
-        objects: &[&ObjectInfo],
-        prepare: impl FnOnce(&mut volume::Transaction<'_>) -> Result<Vec<PreparedReceipt>>,
-        checkpoint: &dyn Fn(&mut volume::Transaction<'_>) -> Result<()>,
-        files: Option<
-            &dyn for<'tx> Fn(volume::Transaction<'tx>) -> Result<volume::Transaction<'tx>>,
-        >,
-        mut observation: Option<&mut NativeCheckpointObservation>,
-    ) -> Result<()> {
-        self.check_native_owner(owner)?;
-        let tx = self.database.begin_write().map_err(backend)?;
-        if let Some(observation) = observation.as_deref_mut() {
-            observation.writer_ns = model::io::trace::monotonic_ns();
-        }
-        self.stage_native_objects_in(&tx, objects, prepare)?;
-        tx.with_native(checkpoint)?;
-        if let Some(files) = files {
-            return files(tx.into_staged_native()?)?
-                .commit()
-                .map(|_| ())
-                .map_err(unknown_commit);
-        }
-        if let Some(observation) = observation {
-            observation.budget = tx.native_commit_budget().ok();
-            observation.commit_ns = model::io::trace::monotonic_ns();
-        }
-        tx.commit().map_err(unknown_commit)
     }
 
     /// Materialize already-approved objects in the shared checkpoint writer.

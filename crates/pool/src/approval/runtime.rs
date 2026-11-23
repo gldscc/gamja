@@ -34,16 +34,16 @@ type EpochCheck = Box<dyn FnOnce() -> Result<u64> + Send>;
 
 pub enum Outcome {
     Complete,
-    Object(ObjectInfo),
+    Object(Box<ObjectInfo>),
 }
 
 enum Action {
     Block(Arc<block::NativeBlockShard>, block::approval::Mutation),
     Flush(Arc<block::NativeBlockShard>, Access),
     Control(Arc<block::NativeBlockShard>, VolumeId, OwnerEpoch, Control),
-    Files(Arc<Files>, files::Mutation, FileCheck),
+    Files(Arc<Files>, Box<files::Mutation>, FileCheck),
     FileCommit(Arc<Files>, u64, u64, u32),
-    Put(s3::Mutation, EpochCheck),
+    Put(Box<s3::Mutation>, EpochCheck),
 }
 
 enum Control {
@@ -230,7 +230,7 @@ impl Runtime {
                             (Action::Put(mutation, epoch), Some(publication)) => {
                                 return mutation
                                     .approve(pool, &shared.objects, publication, epoch)
-                                    .map(Outcome::Object);
+                                    .map(|object| Outcome::Object(Box::new(object)));
                             }
                             (Action::Flush(owner, access), None) => {
                                 block::approval::validate_barrier(&owner, &shared.block, access)?;
@@ -404,7 +404,11 @@ impl FileWrite<'_> {
     ) -> Result<Completion> {
         let validator_bytes = size_of_val(&check);
         self.pending.submit(
-            Action::Files(self.files, self.request.prepare(body)?, Box::new(check)),
+            Action::Files(
+                self.files,
+                Box::new(self.request.prepare(body)?),
+                Box::new(check),
+            ),
             validator_bytes,
         )
     }
@@ -425,8 +429,10 @@ impl Put<'_> {
             .request
             .prepare(&self.pending.runtime.bound.pool, body)?;
         let validator_bytes = size_of_val(&epoch);
-        self.pending
-            .submit(Action::Put(mutation, Box::new(epoch)), validator_bytes)
+        self.pending.submit(
+            Action::Put(Box::new(mutation), Box::new(epoch)),
+            validator_bytes,
+        )
     }
 }
 

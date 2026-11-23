@@ -7,15 +7,6 @@ use crate::{
 };
 use std::sync::atomic::Ordering;
 
-#[cfg(test)]
-mod derived_tests;
-
-enum Publication {
-    Durable,
-    #[cfg(test)]
-    Replayable,
-}
-
 impl Transaction<'_> {
     fn apply_mutations(&mut self, borrowed: Option<&[Mutation<'_>]>) -> Result<()> {
         let count = borrowed.map_or_else(|| self.overlay.len(), <[_]>::len);
@@ -48,14 +39,13 @@ impl Transaction<'_> {
         Ok(())
     }
     pub fn commit(self) -> Result<u64> {
-        self.commit_batch(None, Publication::Durable)
+        self.commit_batch(None)
     }
 
     pub(super) fn commit_writer_revocation(mut self) -> Result<u64> {
         if self.overlay.len() > 2
             || self.logical_bytes > crate::PAGE_BYTES
             || self.appended_bytes != 0
-            || self.checkpoint.is_some()
         {
             return Err(Error::InvalidArgument(
                 "writer revocation requires bounded metadata edits",
@@ -78,12 +68,6 @@ impl Transaction<'_> {
         }
         self.group.writer_revocation(true);
         self.commit()
-    }
-
-    /// Test-only staging of metadata already accepted by another durable journal.
-    #[cfg(test)]
-    pub(crate) fn derive_replayable(self) -> Result<u64> {
-        self.commit_batch(None, Publication::Replayable)
     }
 
     /// Check a fresh writer's committed base and apply the reserved, sorted edits
@@ -119,26 +103,14 @@ impl Transaction<'_> {
         cost.check(self.limits().write_limit())?;
         self.operations = cost.operations;
         self.logical_bytes = cost.bytes;
-        self.commit_batch(Some(mutations), Publication::Durable)
+        self.commit_batch(Some(mutations))
     }
 
-    fn commit_batch(
-        mut self,
-        borrowed: Option<&[Mutation<'_>]>,
-        publication: Publication,
-    ) -> Result<u64> {
+    fn commit_batch(self, borrowed: Option<&[Mutation<'_>]>) -> Result<u64> {
         let started = std::time::Instant::now();
         let inner = self.inner;
         let bytes = self.logical_bytes as u64;
-        let checkpoint = self.checkpoint.take();
-        let durable = matches!(publication, Publication::Durable);
-        let result = self.commit_measured(borrowed, publication);
-        if result.is_ok()
-            && durable
-            && let Some(checkpoint) = checkpoint
-        {
-            checkpoint.committed.store(true, Ordering::Release);
-        }
+        let result = self.commit_measured(borrowed);
         let elapsed = started.elapsed();
         inner
             .metrics
@@ -152,20 +124,12 @@ impl Transaction<'_> {
         );
         result
     }
-    fn commit_measured(
-        mut self,
-        borrowed: Option<&[Mutation<'_>]>,
-        publication: Publication,
-    ) -> Result<u64> {
+    fn commit_measured(mut self, borrowed: Option<&[Mutation<'_>]>) -> Result<u64> {
         if self.failed {
             self.rollback()?;
             return Err(Error::Conflict(
                 "failed raw transaction cannot commit".into(),
             ));
-        }
-        #[cfg(test)]
-        if matches!(publication, Publication::Replayable) {
-            self.group.require_certified()?;
         }
         let inner = self.inner;
         if let Err(error) = inner
@@ -189,11 +153,7 @@ impl Transaction<'_> {
             return Ok(self.group.generation());
         }
         self.closed = true;
-        let result = match publication {
-            Publication::Durable => self.group.commit_app_data(self.tree.root()),
-            #[cfg(test)]
-            Publication::Replayable => self.group.derive_replayable_root(self.tree.root()),
-        };
+        let result = self.group.commit_app_data(self.tree.root());
         self.inner.finish_online_commit(&self.group, result)
     }
 
