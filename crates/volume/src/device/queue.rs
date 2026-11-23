@@ -465,9 +465,8 @@ impl DeviceQueue {
             #[cfg(not(target_os = "linux"))]
             let tid = 0;
 
-            let thread_cpu_ns = 0;
             eprintln!(
-                "journal_durable_phase pid={} class={} phase={} op={} domain={domain} dev={dev} inode={inode} ready_ns={ready_ns} granted_ns={granted_ns} done_ns={done_ns} guest_start_ns={guest_start_ns} guest_end_ns={guest_end_ns} tid={tid} thread_cpu_ns={thread_cpu_ns} request={request} bytes={bytes} completed_bytes={completed_bytes} commit_stage={commit_stage:?} ok={}",
+                "journal_durable_phase pid={} class={} phase={} op={} domain={domain} dev={dev} inode={inode} ready_ns={ready_ns} granted_ns={granted_ns} done_ns={done_ns} guest_start_ns={guest_start_ns} guest_end_ns={guest_end_ns} tid={tid} request={request} bytes={bytes} completed_bytes={completed_bytes} commit_stage={commit_stage:?} ok={}",
                 std::process::id(),
                 class.name(),
                 trace.phase.name(),
