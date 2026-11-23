@@ -6,7 +6,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
     match args {
         [command, configuration, dataset, key, source] if command == "put" => {
             let settings = native::Settings::read(Path::new(configuration))?;
-            let pool = pool::Pool::open(&settings.member_devices()?, settings.limits()?)?;
+            let pool = pool::OfflinePool::open(&settings.member_devices()?, settings.limits()?)?;
             native::reject_offline_object_mutation(&pool)?;
             let object = pool
                 .user_objects_with_threshold(settings.storage.small_object_threshold_bytes)?

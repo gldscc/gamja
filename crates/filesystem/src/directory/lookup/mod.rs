@@ -22,6 +22,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         after: Option<&str>,
         limit: usize,
     ) -> Result<DirectoryPage> {
+        self.require_approval_healthy()?;
         if limit == 0 || limit > 128 || after.is_some_and(|s| s.len() > 255 || s.contains('/')) {
             return Err(Error::Invalid);
         }
@@ -60,6 +61,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         Ok(DirectoryPage { entries, eof })
     }
     pub fn lookup(&self, parent: u64, name: &str) -> Result<u64> {
+        self.require_approval_healthy()?;
         let tx = self.database.begin_read().map_err(backend)?;
         self.lookup_at(&tx, parent, name)
     }
@@ -92,6 +94,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         Ok(u64::from_be_bytes(b[..8].try_into().unwrap()))
     }
     pub fn readdir(&self, inode: u64, after: u64, limit: usize) -> Result<DirectoryPage> {
+        self.require_approval_healthy()?;
         if limit == 0 || limit > 128 {
             return Err(Error::Invalid);
         }

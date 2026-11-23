@@ -150,73 +150,93 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         {
             return Err(Error::Invalid.into());
         }
-        prepared.plan.refresh()?;
-        let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
         let count = prepared.counts.len();
-        let targets = &prepared.targets[..count];
-        let mut stripes = targets
+        if count == 0 || count > MAX_BATCH_BLOCKS {
+            return Err(Error::Invalid.into());
+        }
+        let first_inode = prepared.targets[0].inode;
+        let scope = if prepared.targets[..count]
             .iter()
-            .fold(0u64, |mask, t| mask | 1 << (t.inode % 64));
-        let mut guards = [const { None }; MAX_BATCH_BLOCKS];
-        for guard in &mut guards {
-            if stripes == 0 {
-                break;
-            }
-            *guard = Some(
-                self.locks[stripes.trailing_zeros() as usize]
-                    .write()
-                    .map_err(|_| Error::Resource)?,
-            );
-            stripes &= stripes - 1;
-        }
-        let first_targets = || {
-            targets.iter().enumerate().filter_map(|(i, t)| {
-                (!targets[..i].iter().any(|old| old.inode == t.inode)).then_some(t)
-            })
-        };
-        for t in first_targets() {
-            self.finish_truncate(t.inode)?;
-        }
-        let transaction = self.begin_write()?;
+            .all(|target| target.inode == first_inode)
         {
-            let stages = transaction.open_table(STAGES).map_err(backend)?;
-            for t in first_targets() {
-                let reject = |error| PreparedGroupError::Rejected {
-                    inode: t.inode,
-                    error,
-                };
-                let node = node_in(&transaction, t.inode).map_err(|error| match error {
-                    Error::NotFound | Error::Stale => reject(Error::Stale),
-                    error => error.into(),
-                })?;
-                if node.attrs.generation != t.generation
-                    || stages.get(t.inode).map_err(backend)?.is_some()
-                    || crate::trees::private_in(&transaction, &node)?
-                {
-                    return Err(reject(Error::Stale));
-                }
-                if node.attrs.kind != Kind::File {
-                    return Err(reject(Error::Invalid));
-                }
-                check(t.inode, &node.attrs).map_err(reject)?;
-            }
-        }
-        self.install_atomic_blocks(
-            &transaction,
-            prepared.plan.as_ref(),
-            targets.iter().map(|target| (target.inode, target.offset)),
-            &prepared.hashes[..count],
-        )?;
-        for t in first_targets() {
-            // Rebase on authoritative attributes and change only the explicit full blocks.
-            let mut node = node_in(&transaction, t.inode)?;
-            for write in targets.iter().filter(|write| write.inode == t.inode) {
-                node.attrs.size = node.attrs.size.max(write.offset + BLOCK_BYTES as u64);
-                node.touch(true)?;
-            }
-            save_node(&transaction, &node)?;
-        }
-        transaction.commit().map_err(uncertain)?;
-        Ok(prepared.counts)
+            crate::CowBarrierScope::Inode(first_inode)
+        } else {
+            crate::CowBarrierScope::Dataset
+        };
+        self.with_cow_barrier(scope, || {
+            Ok(
+                (|| -> std::result::Result<Vec<usize>, PreparedGroupError> {
+                    prepared.plan.refresh()?;
+                    let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
+                    let targets = &prepared.targets[..count];
+                    let mut stripes = targets
+                        .iter()
+                        .fold(0u64, |mask, t| mask | 1 << (t.inode % 64));
+                    let mut guards = [const { None }; MAX_BATCH_BLOCKS];
+                    for guard in &mut guards {
+                        if stripes == 0 {
+                            break;
+                        }
+                        *guard = Some(
+                            self.locks[stripes.trailing_zeros() as usize]
+                                .write()
+                                .map_err(|_| Error::Resource)?,
+                        );
+                        stripes &= stripes - 1;
+                    }
+                    let first_targets = || {
+                        targets.iter().enumerate().filter_map(|(i, t)| {
+                            (!targets[..i].iter().any(|old| old.inode == t.inode)).then_some(t)
+                        })
+                    };
+                    for t in first_targets() {
+                        self.finish_truncate(t.inode)?;
+                    }
+                    let transaction = self.begin_write()?;
+                    {
+                        let stages = transaction.open_table(STAGES).map_err(backend)?;
+                        for t in first_targets() {
+                            let reject = |error| PreparedGroupError::Rejected {
+                                inode: t.inode,
+                                error,
+                            };
+                            let node =
+                                node_in(&transaction, t.inode).map_err(|error| match error {
+                                    Error::NotFound | Error::Stale => reject(Error::Stale),
+                                    error => error.into(),
+                                })?;
+                            if node.attrs.generation != t.generation
+                                || stages.get(t.inode).map_err(backend)?.is_some()
+                                || crate::trees::private_in(&transaction, &node)?
+                            {
+                                return Err(reject(Error::Stale));
+                            }
+                            if node.attrs.kind != Kind::File {
+                                return Err(reject(Error::Invalid));
+                            }
+                            check(t.inode, &node.attrs).map_err(reject)?;
+                        }
+                    }
+                    self.install_atomic_blocks(
+                        &transaction,
+                        prepared.plan.as_ref(),
+                        targets.iter().map(|target| (target.inode, target.offset)),
+                        &prepared.hashes[..count],
+                    )?;
+                    for t in first_targets() {
+                        // Rebase on authoritative attributes and change only the explicit full blocks.
+                        let mut node = node_in(&transaction, t.inode)?;
+                        for write in targets.iter().filter(|write| write.inode == t.inode) {
+                            node.attrs.size =
+                                node.attrs.size.max(write.offset + BLOCK_BYTES as u64);
+                            node.touch(true)?;
+                        }
+                        save_node(&transaction, &node)?;
+                    }
+                    transaction.commit().map_err(uncertain)?;
+                    Ok(prepared.counts)
+                })(),
+            )
+        })?
     }
 }

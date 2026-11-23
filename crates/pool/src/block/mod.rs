@@ -20,7 +20,13 @@ use contracts::{
 };
 use format::{SCOPE_BYTES, SECTOR_KEY_BYTES, Scope, State, Status, load};
 use model::{Error, Result};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use volume::{Store, Transaction, Value};
 
 const WRITE_WAIT: Duration = Duration::from_secs(2);
@@ -46,7 +52,7 @@ pub struct NativeBlockShard {
     scope_cache: scope::ScopeCache,
     pairs: Option<pair::Lane>,
     cold: Option<cold::Runtime>,
-    standalone_attachment_recovery: bool,
+    standalone_attachment_recovery: AtomicBool,
 }
 
 impl NativeBlockShard {
@@ -57,7 +63,7 @@ impl NativeBlockShard {
             scope_cache: scope::ScopeCache::default(),
             pairs: None,
             cold: None,
-            standalone_attachment_recovery: false,
+            standalone_attachment_recovery: AtomicBool::new(false),
         }
     }
 
@@ -68,9 +74,14 @@ impl NativeBlockShard {
 
     /// The standalone COW server has no concurrent Files or object frontends on this
     /// Store. Its existing background worker may reclaim space after a refused grant.
-    pub fn with_standalone_attachment_recovery(mut self) -> Self {
-        self.standalone_attachment_recovery = true;
+    pub fn with_standalone_attachment_recovery(self) -> Self {
+        self.enable_standalone_attachment_recovery();
         self
+    }
+
+    pub(crate) fn enable_standalone_attachment_recovery(&self) {
+        self.standalone_attachment_recovery
+            .store(true, Ordering::Release);
     }
 
     pub fn cold_stats(&self) -> Option<ColdStats> {
@@ -258,9 +269,15 @@ impl NativeBlockShard {
         Ok(())
     }
 
-    fn record_access(&self, access: Access, offset: u64, bytes: usize) {
+    pub(crate) fn record_access(&self, access: Access, offset: u64, bytes: usize) {
         if let Some(cold) = &self.cold {
             cold.access(access.volume, offset, bytes);
+        }
+    }
+
+    pub(crate) fn record_read_access(&self, access: Access, offset: u64, bytes: usize) {
+        if let Some(cold) = &self.cold {
+            cold.read_access(access.volume, offset, bytes);
         }
     }
 

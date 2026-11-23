@@ -14,6 +14,7 @@ pub use config::Settings;
 use contracts::routing::ShardId;
 pub use control::{ControlReply, ControlRequest, control};
 pub use control::{ObjectBucketEnrollment, ObjectRouteChange, ObjectRouteExpectation};
+pub(crate) use lifecycle::ApprovalWorkers;
 use model::{DatasetId, Error, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -55,8 +56,8 @@ pub(crate) fn provision_files_pool(
     let allocation = plan.nfs.ok_or(Error::InvalidArgument(
         "planned Files owner needs an independent Pool",
     ))?;
-    let primary = pool::Pool::open(&settings.member_devices()?, plan.files)?;
-    let owner = pool::Pool::open(allocation.devices, allocation.limits)?;
+    let primary = pool::OfflinePool::open(&settings.member_devices()?, plan.files)?;
+    let owner = pool::OfflinePool::open(allocation.devices, allocation.limits)?;
     if owner.id() != expected || primary.id() == owner.id() {
         return Err(Error::Conflict(
             "Files config does not match the planned independent Pool".into(),
@@ -109,10 +110,12 @@ pub(crate) fn move_files_pool_checked(
     let target = new.nfs.ok_or(Error::InvalidArgument(
         "candidate has no independent Files Pool",
     ))?;
-    let primary = pool::Pool::open(&primary_devices, old.files)?;
+    let primary = pool::OfflinePool::open(&primary_devices, old.files)?;
     let [source_backing, target_backing] = backing.map_or([None; 2], |devices| devices.map(Some));
-    let source = pool::Pool::open_for_store_move(source.devices, source.limits, source_backing)?;
-    let target = pool::Pool::open_for_store_move(target.devices, target.limits, target_backing)?;
+    let source =
+        pool::OfflinePool::open_for_store_move(source.devices, source.limits, source_backing)?;
+    let target =
+        pool::OfflinePool::open_for_store_move(target.devices, target.limits, target_backing)?;
     if expected.is_some_and(|(id, owner)| {
         id != dataset || owner.source != source.id() || owner.destination != target.id()
     }) {
@@ -284,15 +287,26 @@ fn run_settings(
     console::recover_members(&settings)?;
     let node_limits = settings.limits()?;
     let plan = settings.pool_plan(&node_limits)?;
-    let pool = pool::Pool::open(&console::members(&settings)?, plan.files)?;
-    config::object_routing::ensure_unfrozen(&pool)?;
+    let bind_primary_shared = settings.s3.is_some()
+        || settings.nfs.is_some()
+        || settings.block.is_some()
+        || settings
+            .object_routing
+            .as_ref()
+            .is_some_and(config::object_routing::Settings::has_datasets);
+    let pool = pool::approval::Owner::open_for_serving(
+        &console::members(&settings)?,
+        plan.files,
+        bind_primary_shared,
+    )?;
+    config::object_routing::ensure_unfrozen(pool.pool())?;
     let block_pool = plan
         .block
-        .map(|block| pool::Pool::open(block.devices, block.limits))
+        .map(|block| pool::approval::Owner::open_for_serving(block.devices, block.limits, true))
         .transpose()?;
     let nfs_pool = plan
         .nfs
-        .map(|files| pool::Pool::open(files.devices, files.limits))
+        .map(|files| pool::approval::Owner::open_for_serving(files.devices, files.limits, true))
         .transpose()?;
     let mut identities = BTreeSet::from([pool.id()]);
     for owner in block_pool.iter().chain(nfs_pool.iter()) {
@@ -303,13 +317,14 @@ fn run_settings(
         }
     }
     if let Some(owner) = &block_pool {
-        nfs_exports::placement::ensure_unbound_target(owner)?;
+        nfs_exports::placement::ensure_unbound_target(owner.pool())?;
     }
     let mut object_pools = BTreeMap::new();
     for (shard, allocation) in plan.objects {
-        let owner = pool::Pool::open(allocation.devices, allocation.limits)?;
-        config::object_routing::ensure_unfrozen(&owner)?;
-        nfs_exports::placement::ensure_unbound_target(&owner)?;
+        let owner =
+            pool::approval::Owner::open_for_serving(allocation.devices, allocation.limits, true)?;
+        config::object_routing::ensure_unfrozen(owner.pool())?;
+        nfs_exports::placement::ensure_unbound_target(owner.pool())?;
         if !identities.insert(owner.id()) {
             return Err(Error::Conflict(
                 "embedded Pools must have distinct identities".into(),
@@ -319,27 +334,39 @@ fn run_settings(
             .object_routing
             .as_ref()
             .expect("embedded S3 placement")
-            .validate_embedded_filesystems(&owner)?;
+            .validate_embedded_filesystems(owner.pool())?;
         object_pools.insert(shard, owner);
     }
-    object_gateway::restore(&mut settings, &pool)?;
+    object_gateway::restore(&mut settings, pool.pool())?;
     if let Some(owner) = &nfs_pool {
         let nfs = settings.nfs.as_ref().expect("configured Files placement");
         let dataset = DatasetId(nfs.dataset);
-        catalog::Catalog::validate_root_dataset(&pool, dataset)?;
+        catalog::Catalog::validate_root_dataset(pool.pool(), dataset)?;
         if !nfs.create && !owner.contains_filesystem(dataset)? {
             return Err(Error::NotFound);
         }
+        for participant in [&pool, owner] {
+            if !participant
+                .user_objects()
+                .list_objects(dataset, "", None, 1)?
+                .objects
+                .is_empty()
+            {
+                return Err(Error::Conflict(
+                    "Files Pool dataset already contains ordinary S3 objects".into(),
+                ));
+            }
+        }
     }
     nfs_exports::placement::bind(
-        &pool,
-        nfs_pool.as_ref(),
+        pool.pool(),
+        nfs_pool.as_ref().map(pool::approval::Owner::pool),
         settings
             .nfs
             .as_ref()
             .map(|config| DatasetId(config.dataset)),
     )?;
-    operation::recover_journal(&settings, &pool)?;
+    operation::recover_journal(&settings, pool.pool())?;
     if operation::read(&settings.control_socket)?
         .is_some_and(|r| r.group != control::hex(&pool.id()))
     {
@@ -398,7 +425,7 @@ fn run_settings(
         )
         .map_err(|e| Error::Backend(Box::new(e)))?;
     }
-    let mut auth_config = settings.auth.build(&pool)?;
+    let mut auth_config = settings.auth.build(pool.pool())?;
     auth_config.s3_endpoint = settings.s3_origin();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -431,10 +458,10 @@ fn run_settings(
 }
 
 struct OwnerPools {
-    primary: pool::Pool,
-    block: Option<pool::Pool>,
-    nfs: Option<pool::Pool>,
-    objects: BTreeMap<ShardId, pool::Pool>,
+    primary: pool::approval::Owner,
+    block: Option<pool::approval::Owner>,
+    nfs: Option<pool::approval::Owner>,
+    objects: BTreeMap<ShardId, pool::approval::Owner>,
 }
 
 async fn serve(
@@ -452,17 +479,12 @@ async fn serve(
         objects: object_pools,
     } = pools;
     let pool = Arc::new(pool);
-    let nfs_pool = nfs_pool.map(Arc::new);
-    let files_owner = nfs_pool.as_ref().unwrap_or(&pool);
-    let object_pools: BTreeMap<_, _> = object_pools
-        .into_iter()
-        .map(|(shard, owner)| (shard, Arc::new(owner)))
-        .collect();
+    let files_owner = nfs_pool.as_ref().unwrap_or(pool.as_ref());
     let owners = || {
         std::iter::once(pool.as_ref())
             .chain(block_pool.as_ref())
-            .chain(nfs_pool.iter().map(Arc::as_ref))
-            .chain(object_pools.values().map(Arc::as_ref))
+            .chain(nfs_pool.as_ref())
+            .chain(object_pools.values())
     };
     if let Some(block) = &block_pool {
         block.raw_store().limit_journal_slots(1)?;
@@ -500,6 +522,21 @@ async fn serve(
         )?)
     } else {
         None
+    };
+    let mut approval_workers = {
+        let mut specs = Vec::new();
+        specs.push((pool.as_ref(), settings.max_blocking_workers));
+        if let Some(block) = &block_pool {
+            // Partitioned block_pool caps its local journal slots to 1.
+            specs.push((block, 1));
+        }
+        if let Some(nfs) = &nfs_pool {
+            specs.push((nfs, settings.max_blocking_workers));
+        }
+        for owner in object_pools.values() {
+            specs.push((owner, settings.max_blocking_workers));
+        }
+        lifecycle::ApprovalWorkers::start(&specs)?
     };
     let catalog = catalog::Catalog::open(pool.clone(), settings, files.clone())?;
     auth_config.containers = Some(catalog.clone());
@@ -543,15 +580,21 @@ async fn serve(
         .collect::<Result<BTreeMap<_, _>>>()?;
     let routed_objects = match (&settings.object_routing, &local_objects) {
         (Some(placement), Some(local)) => {
-            placement.build_routes_with_embedded(settings, &pool, local, &embedded_objects)?
+            placement.build_routes_with_embedded(settings, pool.pool(), local, &embedded_objects)?
         }
         _ => Default::default(),
     };
+    drop(embedded_objects);
+    let embedded_pool_refs: BTreeMap<_, _> = object_pools
+        .iter()
+        .map(|(&shard, owner)| (shard, owner.pool()))
+        .collect();
     config::object_routing::validate_bindings(
         settings.object_routing.as_ref(),
-        &pool,
-        &object_pools,
+        pool.pool(),
+        &embedded_pool_refs,
     )?;
+    drop(embedded_pool_refs);
     catalog.install_object_ranges(routed_objects);
     let mut gateway_publisher = object_gateway::Publisher::new(settings, pool.id());
     let routes = if settings.s3.is_some() {
@@ -608,7 +651,8 @@ async fn serve(
         auth_config.user_files = Some(Arc::new(console::containers::Dynamic {
             catalog: catalog.clone(),
             kind: contracts::containers::Kind::Share,
-            objects: pool.user_objects(),
+            objects: pool
+                .user_objects_with_threshold(settings.storage.small_object_threshold_bytes)?,
             host: nfs.public_host.clone().unwrap_or_else(|| {
                 auth_config
                     .public_origin
@@ -660,7 +704,9 @@ async fn serve(
                 Arc::new(catalog::objects::Objects {
                     catalog: catalog.clone(),
                     inner: Arc::new(backend::Routes {
-                        ordinary: pool.user_objects(),
+                        ordinary: pool.user_objects_with_threshold(
+                            settings.storage.small_object_threshold_bytes,
+                        )?,
                         shared,
                     }),
                 })
@@ -690,7 +736,7 @@ async fn serve(
     let authority = auth::Authority::new(pool.protocol_records("identity")?, auth_config).await?;
     let mut gateway = if let (Some(s3), Some(routes)) = (&settings.s3, routes) {
         let provider = Arc::new(backend::Credentials(authority.clone()));
-        let mut config = s3.build(&pool, provider)?;
+        let mut config = s3.build(pool.pool(), provider)?;
         config.staged_credits = settings.staged_s3_credits();
         config.bucket_directory = Some(catalog.clone());
         config.node_credits = credits.clone();
@@ -704,7 +750,7 @@ async fn serve(
         Some(::registry::Gateway::new(
             backend::local_owner(pool.protocol_objects("registry")?),
             pool.protocol_records("registry")?,
-            config.build(&pool),
+            config.build(pool.pool()),
             authorization,
         )?)
     } else {
@@ -811,7 +857,7 @@ async fn serve(
             None
         };
     let object_owner = match (&settings.object_routing, local_objects) {
-        (Some(placement), Some(local)) => placement.start_owner(settings, local, &pool)?,
+        (Some(placement), Some(local)) => placement.start_owner(settings, local, pool.pool())?,
         _ => None,
     };
     let block = settings
@@ -819,25 +865,27 @@ async fn serve(
         .as_ref()
         .map(|block| {
             block.start(
-                block_pool.as_ref().unwrap_or(&pool),
+                block_pool.as_ref().unwrap_or(pool.as_ref()),
                 settings.max_blocking_workers,
                 credits.clone(),
             )
         })
         .transpose()?;
-    let (block_owner, block_metrics, block_relocation) = match block {
+    let (block_owner, block_handle, block_metrics, block_relocation) = match block {
         Some((server, owner, relocation)) => {
-            (Some(server), Some(Arc::downgrade(&owner)), relocation)
+            let weak = Arc::downgrade(&owner);
+            (Some(server), Some(owner), Some(weak), relocation)
         }
-        None => (None, None, None),
+        None => (None, None, None, None),
     };
     for (name, owner) in [("object", &object_owner), ("block", &block_owner)] {
         if let Some(owner) = owner {
             eprintln!("Native {name} owner RPC listening on {}", owner.address());
         }
     }
-    let mut owner_watch = (object_owner.is_some() || block_owner.is_some())
-        .then(|| tokio::time::interval(Duration::from_secs(1)));
+    let mut owner_watch =
+        (object_owner.is_some() || block_owner.is_some() || approval_workers.is_active())
+            .then(|| tokio::time::interval(Duration::from_secs(1)));
     let maintenance = lifecycle::Maintenance::start(
         authority.clone(),
         files.clone(),
@@ -857,7 +905,7 @@ async fn serve(
         nfs_address,
         registry_address
     );
-    let recovered = operation::ready(settings, &pool)?;
+    let recovered = operation::ready(settings, pool.pool())?;
     if control::handoff_path(&settings.control_socket).exists()
         && operation::read(&settings.control_socket)?.is_some()
     {
@@ -908,6 +956,10 @@ async fn serve(
                 }
                 if [&object_owner, &block_owner].iter().any(|owner| owner.as_ref().is_some_and(transport::ServerHandle::is_finished)) {
                     capture(&mut failure, Err(Error::ResourceExhausted("native owner RPC stopped".into())));
+                    break;
+                }
+                if approval_workers.has_failed() {
+                    capture(&mut failure, Err(Error::OutcomeUnknown("shared approval worker stopped; reopen the Store".into())));
                     break;
                 }
             },
@@ -975,11 +1027,41 @@ async fn serve(
                             _ => None,
                         };
                         let credits = metrics_phase.and(credits.clone());
-                        let block_metrics = metrics_phase.and(block_metrics.as_ref().and_then(|owner| owner.upgrade()));
-                        let block_store = metrics_phase.and(block_pool.as_ref().map(pool::Pool::raw_store));
-                        let nfs_store = metrics_phase.and(nfs_pool.as_ref().map(|owner| owner.raw_store()));
+                        let block_cold = metrics_phase.and_then(|_| {
+                            block_metrics
+                                .as_ref()
+                                .and_then(std::sync::Weak::upgrade)
+                                .and_then(|owner| owner.cold_stats())
+                        });
+                        let primary_pending = metrics_phase.and_then(|_| {
+                            pool.runtime()
+                                .and_then(|runtime| runtime.pending_status().ok())
+                        });
+                        let block_store = metrics_phase.and_then(|_| {
+                            block_pool.as_ref().map(|owner| {
+                                (
+                                    owner.raw_store(),
+                                    owner
+                                        .runtime()
+                                        .and_then(|runtime| runtime.pending_status().ok()),
+                                )
+                            })
+                        });
+                        let nfs_store = metrics_phase.and_then(|_| {
+                            nfs_pool.as_ref().map(|owner| {
+                                (
+                                    owner.raw_store(),
+                                    owner
+                                        .runtime()
+                                        .and_then(|runtime| runtime.pending_status().ok()),
+                                )
+                            })
+                        });
                         let object_stores: Vec<_> = if metrics_phase.is_some() {
-                            object_pools.iter().map(|(shard, owner)| (shard.0, owner.clone())).collect()
+                            object_pools
+                                .iter()
+                                .map(|(shard, owner)| (shard.0, owner.raw_store()))
+                                .collect()
                         } else {
                             Vec::new()
                         };
@@ -989,32 +1071,32 @@ async fn serve(
                                 metrics.record_coordination(
                                     &store,
                                     credits.as_deref(),
-                                    block_metrics.as_deref(),
+                                    block_cold,
+                                    primary_pending,
                                 )?;
-                                if let Some(block_store) = &block_store {
+                                if let Some((block_store, pending)) = &block_store {
                                     let mut block = control::CommitMetricsStatus::snapshot(block_store.telemetry().commit, phase);
-                                    block.record_coordination(block_store, None, None)?;
+                                    block.record_coordination(block_store, None, None, *pending)?;
                                     metrics.block_store = Some(Box::new(block));
                                 }
-                                if let Some(nfs_store) = &nfs_store {
+                                if let Some((nfs_store, pending)) = &nfs_store {
                                     let mut files = control::CommitMetricsStatus::snapshot(nfs_store.telemetry().commit, phase);
-                                    files.record_coordination(nfs_store, None, None)?;
+                                    files.record_coordination(nfs_store, None, None, *pending)?;
                                     metrics.nfs_store = Some(Box::new(files));
                                 }
-                                for (shard, owner) in &object_stores {
-                                    let object_store = owner.raw_store();
-                                    metrics.object_stores.insert(*shard, control::ObjectStoreMetrics::snapshot(&object_store));
+                                for (shard, object_store) in &object_stores {
+                                    metrics.object_stores.insert(*shard, control::ObjectStoreMetrics::snapshot(object_store));
                                 }
                                 Ok::<_, Error>(metrics)
                             }).transpose()?;
                             Ok::<_, Error>((store.generation()?, metrics))
                         }).await.map_err(|_|Error::ResourceExhausted("status worker failed".into()))??;
                         let reply = ControlReply { ok:true, phase:"serving".into(), group:control::hex(&pool.id()), generation,
-                            handoff_token:None,error:None,s3:s3_address,nfs:nfs_address,registry:registry_address,auth:Some(auth_address),nfs_pairing:if matches!(request,ControlRequest::NfsPairing){nfs.as_ref().map(|server|server.pair_stats().into())}else{None},nfs_batching:if matches!(request,ControlRequest::NfsBatching){nfs.as_ref().map(|server|server.batch_stats().into())}else{None},commit_metrics,frame_reads:if matches!(request,ControlRequest::FrameReads){Some(pool.blob().frame_read_stats().into())}else{None} };
+                            handoff_token:None,error:None,s3:s3_address,nfs:nfs_address,registry:registry_address,auth:Some(auth_address),nfs_pairing:if matches!(request,ControlRequest::NfsPairing){nfs.as_ref().map(|server|server.pair_stats().into())}else{None},nfs_batching:if matches!(request,ControlRequest::NfsBatching){nfs.as_ref().map(|server|server.batch_stats().into())}else{None},commit_metrics,frame_reads:if matches!(request,ControlRequest::FrameReads){Some(pool.pool().blob().frame_read_stats().into())}else{None} };
                         let _ = command.reply.send(reply);
                     },
                     request @ (ControlRequest::Restart|ControlRequest::ReplaceDevice{..}|ControlRequest::RemoveDevice{..}) => {
-                        match operation::begin(settings,&pool,request) {
+                        match operation::begin(settings, pool.pool(), request) {
                             Ok(record)=>operation_record=Some(record),
                             Err(error)=>{let _=command.reply.send(ControlReply{ok:false,phase:"rejected".into(),group:control::hex(&pool.id()),generation:0,handoff_token:None,error:Some(error.to_string()),s3:s3_address,nfs:nfs_address,registry:registry_address,auth:Some(auth_address),nfs_pairing:None,nfs_batching:None,commit_metrics:None,frame_reads:None});continue;}
                         }
@@ -1174,9 +1256,21 @@ async fn serve(
         );
     }
     capture(&mut failure, authority.quiesce(remaining(deadline)).await);
+    drop(block_metrics);
+    drop(block_handle);
+    drop(console);
     drop(authority);
     drop(files);
     drop(catalog);
+    match tokio::task::spawn_blocking(move || approval_workers.shutdown()).await {
+        Ok(result) => capture(&mut failure, result),
+        Err(_) => capture(
+            &mut failure,
+            Err(Error::ResourceExhausted(
+                "shared approval worker shutdown failed".into(),
+            )),
+        ),
+    }
     let group = control::hex(&pool.id());
     let maintenance_allowed = failure.is_none();
     let maintenance_settings = settings.console.clone();
@@ -1185,21 +1279,26 @@ async fn serve(
     let drained = tokio::task::spawn_blocking(move || {
         let mut owner_failure = None;
         for owner in block_pool
-            .iter()
-            .chain(nfs_pool.iter().map(Arc::as_ref))
-            .chain(object_pools.values().map(Arc::as_ref))
+            .into_iter()
+            .chain(nfs_pool)
+            .chain(object_pools.into_values())
         {
             capture(
                 &mut owner_failure,
-                owner.drain(remaining(deadline)).map(|_| ()),
+                owner.drain_for_maintenance(remaining(deadline)).map(|_| ()),
             );
         }
+        let primary_store = pool.raw_store();
         let result = (|| {
-            let generation = pool.drain(remaining(deadline))?;
+            let drained =
+                pool::approval::Owner::drain_arc_for_maintenance(pool, remaining(deadline))?;
+            let generation = drained.generation();
             if let Some(error) = owner_failure {
+                drop(drained);
                 return Err(error);
             }
             if Instant::now() > deadline {
+                drop(drained);
                 return Err(Error::ResourceExhausted(
                     "owner drain deadline exceeded".into(),
                 ));
@@ -1212,22 +1311,28 @@ async fn serve(
                     operation::execute(
                         &maintenance_settings,
                         &maintenance_socket,
-                        &pool,
+                        drained.pool(),
                         &mut record,
                     )?;
-                    pool.raw_store().generation()
+                    drained.pool().raw_store().generation()
                 })();
                 if let Err(error) = &result {
                     record.phase = "failed".into();
                     record.error = Some(error.to_string().chars().take(512).collect());
                     let _ = operation::write(&maintenance_socket, &record);
                 }
+                drop(drained);
                 return result;
             }
+            drop(drained);
             Ok(generation)
         })();
-        let fallback = pool.raw_store().generation();
-        drop(pool);
+        let fallback = if result.is_err() {
+            primary_store.generation()
+        } else {
+            Ok(0)
+        };
+        drop(primary_store);
         (result, fallback)
     })
     .await;

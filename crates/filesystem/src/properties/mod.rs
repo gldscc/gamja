@@ -95,6 +95,7 @@ pub(crate) fn copy_in(tx: &WriteTransaction, from: u64, to: u64) -> Result<()> {
 }
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn file_properties(&self, inode: u64) -> Result<Vec<FileProperty>> {
+        self.require_approval_healthy()?;
         let tx = self.database.begin_read().map_err(backend)?;
         let node = tx
             .open_table(NODES)
@@ -124,50 +125,52 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if changes.len() > 64 {
             return Err(Error::Resource);
         }
-        let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
-        let mut tx = self.begin_write()?;
-        tx.set_durability(Durability::Immediate).map_err(backend)?;
-        let inode = if parent == self.root() && name == "." {
-            parent
-        } else {
-            entry(&tx, parent, name)?.ok_or(Error::NotFound)?.0
-        };
-        let mut node = node_in(&tx, inode)?;
-        crate::object::check_condition(condition, Some(&node))?;
-        let old = tx
-            .open_table(PROPERTIES)
-            .map_err(backend)?
-            .get(inode)
-            .map_err(backend)?
-            .map(|v| v.value().to_vec());
-        let mut props = BTreeMap::new();
-        for p in old.map(|v| decode(&v)).transpose()?.unwrap_or_default() {
-            props.insert((p.namespace.clone(), p.name.clone()), p);
-        }
-        for (set, p) in changes {
-            if *set {
-                props.insert((p.namespace.clone(), p.name.clone()), p.clone());
+        self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
+            let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
+            let mut tx = self.begin_write()?;
+            tx.set_durability(Durability::Immediate).map_err(backend)?;
+            let inode = if parent == self.root() && name == "." {
+                parent
             } else {
-                props.remove(&(p.namespace.clone(), p.name.clone()));
+                entry(&tx, parent, name)?.ok_or(Error::NotFound)?.0
+            };
+            let mut node = node_in(&tx, inode)?;
+            crate::object::check_condition(condition, Some(&node))?;
+            let old = tx
+                .open_table(PROPERTIES)
+                .map_err(backend)?
+                .get(inode)
+                .map_err(backend)?
+                .map(|v| v.value().to_vec());
+            let mut props = BTreeMap::new();
+            for p in old.map(|v| decode(&v)).transpose()?.unwrap_or_default() {
+                props.insert((p.namespace.clone(), p.name.clone()), p);
             }
-        }
-        let props = props.into_values().collect::<Vec<_>>();
-        let bytes = encode(&props)?;
-        if props.is_empty() {
-            tx.open_table(PROPERTIES)
-                .map_err(backend)?
-                .remove(inode)
-                .map_err(backend)?;
-        } else {
-            tx.open_table(PROPERTIES)
-                .map_err(backend)?
-                .insert(inode, bytes.as_slice())
-                .map_err(backend)?;
-        }
-        node.touch(false)?;
-        save_node(&tx, &node)?;
-        tx.commit().map_err(uncertain)?;
-        Ok(node.attrs)
+            for (set, p) in changes {
+                if *set {
+                    props.insert((p.namespace.clone(), p.name.clone()), p.clone());
+                } else {
+                    props.remove(&(p.namespace.clone(), p.name.clone()));
+                }
+            }
+            let props = props.into_values().collect::<Vec<_>>();
+            let bytes = encode(&props)?;
+            if props.is_empty() {
+                tx.open_table(PROPERTIES)
+                    .map_err(backend)?
+                    .remove(inode)
+                    .map_err(backend)?;
+            } else {
+                tx.open_table(PROPERTIES)
+                    .map_err(backend)?
+                    .insert(inode, bytes.as_slice())
+                    .map_err(backend)?;
+            }
+            node.touch(false)?;
+            save_node(&tx, &node)?;
+            tx.commit().map_err(uncertain)?;
+            Ok(node.attrs)
+        })
     }
 }
 
@@ -189,23 +192,25 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             epoch,
             ..
         } = edit;
-        let _ns = self.namespace.lock().map_err(|_| Error::Resource)?;
-        let mut tx = self.begin_write()?;
-        tx.set_durability(Durability::Immediate).map_err(backend)?;
-        if crate::trees::epoch_in(&tx)? != epoch {
-            return Err(Error::Conflict);
-        }
-        let src = node_in(&tx, entry(&tx, from, source)?.ok_or(Error::NotFound)?.0)?;
-        let mut dst = node_in(&tx, entry(&tx, to, target)?.ok_or(Error::NotFound)?.0)?;
-        crate::object::check_condition(sc, Some(&src))?;
-        crate::object::check_condition(tc, Some(&dst))?;
-        if src.attrs.kind != Kind::Directory || dst.attrs.kind != Kind::Directory {
-            return Err(Error::NotDirectory);
-        }
-        copy_in(&tx, src.attrs.inode, dst.attrs.inode)?;
-        dst.touch(false)?;
-        save_node(&tx, &dst)?;
-        tx.commit().map_err(uncertain)?;
-        Ok(dst.attrs)
+        self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
+            let _ns = self.namespace.lock().map_err(|_| Error::Resource)?;
+            let mut tx = self.begin_write()?;
+            tx.set_durability(Durability::Immediate).map_err(backend)?;
+            if crate::trees::epoch_in(&tx)? != epoch {
+                return Err(Error::Conflict);
+            }
+            let src = node_in(&tx, entry(&tx, from, source)?.ok_or(Error::NotFound)?.0)?;
+            let mut dst = node_in(&tx, entry(&tx, to, target)?.ok_or(Error::NotFound)?.0)?;
+            crate::object::check_condition(sc, Some(&src))?;
+            crate::object::check_condition(tc, Some(&dst))?;
+            if src.attrs.kind != Kind::Directory || dst.attrs.kind != Kind::Directory {
+                return Err(Error::NotDirectory);
+            }
+            copy_in(&tx, src.attrs.inode, dst.attrs.inode)?;
+            dst.touch(false)?;
+            save_node(&tx, &dst)?;
+            tx.commit().map_err(uncertain)?;
+            Ok(dst.attrs)
+        })
     }
 }

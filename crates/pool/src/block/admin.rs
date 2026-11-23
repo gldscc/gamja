@@ -52,10 +52,10 @@ impl BlockAdmin for NativeBlockShard {
         self.attach(volume, epoch, attachment)
     }
     fn supports_attachment_capacity_recovery(&self) -> bool {
-        self.standalone_attachment_recovery
+        self.standalone_attachment_recovery.load(Ordering::Acquire)
     }
     fn recover_attachment_capacity(&self) -> Result<()> {
-        if self.standalone_attachment_recovery {
+        if self.standalone_attachment_recovery.load(Ordering::Acquire) {
             let started = std::time::Instant::now();
             if let Some(stats) = crate::gc::try_sweep_indexed(&self.store, WRITE_WAIT)? {
                 eprintln!(

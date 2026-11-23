@@ -274,6 +274,18 @@ impl<
     fn write(&self, i: u64, o: u64, b: &[u8]) -> nfs::Result<usize> {
         self.inner.write(i, o, b).map_err(|e| io_error("write", e))
     }
+    fn write_checked(
+        &self,
+        inode: u64,
+        generation: u64,
+        _change: u64,
+        offset: u64,
+        input: &[u8],
+    ) -> nfs::Result<usize> {
+        self.inner
+            .write_checked(inode, generation, offset, input)
+            .map_err(|e| io_error("write_checked", e))
+    }
     fn write_pair(
         &self,
         inode: u64,

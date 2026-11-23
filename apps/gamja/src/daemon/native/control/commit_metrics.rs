@@ -141,7 +141,8 @@ impl CommitMetricsStatus {
         &mut self,
         store: &volume::Store,
         credits: Option<&contracts::admission::Credits>,
-        block_owner: Option<&pool::block::NativeBlockShard>,
+        block_cold: Option<pool::block::ColdStats>,
+        approval_pending: Option<pool::approval::PendingStatus>,
     ) -> model::Result<()> {
         use model::io::Class;
         use serde_json::json;
@@ -188,7 +189,6 @@ impl CommitMetricsStatus {
                 "by_class":d.by_class.map(counters),"by_op":d.by_op.map(counters),
                 "durable_by_class":durable})
         }).collect::<Vec<_>>();
-        let cold = block_owner.and_then(pool::block::NativeBlockShard::cold_stats);
         self.coordination = Some(json!({
             "class_order": Class::ALL.map(Class::name),
             "device_op_order": IoOp::ALL.map(IoOp::name),
@@ -197,8 +197,13 @@ impl CommitMetricsStatus {
             "node": credits.map(contracts::admission::Credits::stats),
             "commit":queue(store.commit_queue_stats()),
             "journal":queue(store.journal_queue_stats()),
-            "block_cold_frames_published":cold.map(|stats| stats.frames_published),
-            "block_cold_frames_reclaimed":cold.map(|stats| stats.frames_reclaimed),
+            "block_cold_frames_published":block_cold.map(|stats| stats.frames_published),
+            "block_cold_frames_reclaimed":block_cold.map(|stats| stats.frames_reclaimed),
+            "approval_pending":approval_pending.map(|status| json!({
+                "lanes": status.lanes,
+                "total": status.total,
+                "max_lane": status.max_lane,
+            })),
             "device":devices,
             "pool_id":super::hex(&store.id()),
             "memory":{"limit_bytes":limits.memory_bytes,

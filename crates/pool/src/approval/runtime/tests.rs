@@ -336,6 +336,70 @@ fn files_range_replay_and_checkpoint_preserve_partial_blocks() -> Result<()> {
     check(&runtime)
 }
 
+#[test]
+fn write_and_flush_orders_behind_prior_write_on_disjoint_range() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("pool")];
+    let limits = Limits::default();
+    let pool = Pool::create_image(&paths[0], 64 << 20, limits.clone())?;
+    let access = Access {
+        shard: ShardId(3),
+        volume: VolumeId([33; 16]),
+        owner_epoch: OwnerEpoch(1),
+        attachment: Attachment {
+            generation: 1,
+            writer: [34; 16],
+        },
+    };
+    let native = block::NativeBlockShard::new(pool.raw_store(), access.shard);
+    native.create_volume(access.volume, access.owner_epoch, (2 * SECTOR_BYTES) as u64)?;
+    native.attach(access.volume, access.owner_epoch, access.attachment)?;
+    drop((native, pool));
+    Pool::bind_shared_approval(&paths, limits.clone())?;
+
+    let runtime = Runtime::open(&paths, limits.clone())?;
+    let owner = runtime.block_owner(access.shard);
+    let credits = Credits::new(2, limits.memory_bytes, limits.max_transfer_bytes, [true; 3])?;
+    // Admit sector 0 (still preparing!) before submitting write_and_flush on sector 1.
+    let prior = owner.admit_write(
+        access,
+        0,
+        SECTOR_BYTES,
+        credits.acquire(Class::Block, 1, SECTOR_BYTES)?,
+    )?;
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    thread::scope(|scope| -> Result<()> {
+        let rt = &runtime;
+        let owner_ref = &owner;
+        let flush_write = scope.spawn(move || {
+            let res = owner_ref.write_and_flush(access, SECTOR_BYTES as u64, &[9; SECTOR_BYTES]);
+            let _ = done_tx.send(res);
+        });
+        // Give write_and_flush time to register its volume barrier behind `prior`.
+        thread::sleep(Duration::from_millis(30));
+        // Dispatching must NOT execute write_and_flush while sector 0 is still preparing!
+        assert!(!rt.dispatch(Duration::from_millis(20))?);
+        assert!(done_rx.try_recv().is_err());
+
+        // Now submit sector 0 and dispatch both in order (1 round-trip each -> 2 pending records).
+        let prior_done = prior.submit(Bytes::from_static(&[7; SECTOR_BYTES]))?;
+        assert!(rt.dispatch(Duration::from_millis(100))?);
+        assert!(matches!(wait(prior_done)?, Outcome::Complete));
+        assert!(rt.dispatch(Duration::from_millis(100))?);
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("write_and_flush completed")?;
+        flush_write.join().expect("thread panicked");
+        Ok(())
+    })?;
+    assert_eq!(runtime.pending_status()?.total, 2);
+    let mut out = [0; 2 * SECTOR_BYTES];
+    owner.read(access, 0, &mut out)?;
+    assert_eq!(&out[..SECTOR_BYTES], &[7; SECTOR_BYTES]);
+    assert_eq!(&out[SECTOR_BYTES..], &[9; SECTOR_BYTES]);
+    Ok(())
+}
+
 fn wait(mut completion: Completion) -> Result<Outcome> {
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {

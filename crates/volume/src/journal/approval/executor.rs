@@ -1,7 +1,7 @@
 //! Bounded dispatch from admission through durable publication and projection.
 use super::{
-    Access, ApprovalJournal, Checkpoint, Decision, Payload, Receipt, Schedule, check_footprint,
-    replay::Lane,
+    Access, ApprovalJournal, Checkpoint, Decision, Payload, PendingStatus, Receipt, Schedule,
+    check_footprint, replay::Lane,
 };
 use crate::{
     Error, Result, Transaction,
@@ -13,6 +13,8 @@ use std::{
     sync::{Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
+
+const BARRIER_POLL: Duration = Duration::from_millis(50);
 
 /// One worker owns a dispatched command until its outcome is settled.
 pub enum Work<'a, D> {
@@ -56,12 +58,42 @@ impl Publication<'_> {
     }
 }
 
+/// An inline barrier that holds its registered footprint until dropped without
+/// occupying a physical approval lane or dispatch worker.
+pub struct BarrierGuard<'a, F, D, const SLOTS: usize> {
+    executor: &'a Executor<F, D, SLOTS>,
+    receipt: Receipt,
+}
+
+impl<F, D, const SLOTS: usize> BarrierGuard<'_, F, D, SLOTS> {
+    pub fn receipt(&self) -> Receipt {
+        self.receipt
+    }
+}
+
+impl<F, D, const SLOTS: usize> Drop for BarrierGuard<'_, F, D, SLOTS> {
+    fn drop(&mut self) {
+        let mut schedule = match self.executor.schedule.lock() {
+            Ok(schedule) => schedule,
+            Err(poisoned) => {
+                self.executor.journal.fence();
+                poisoned.into_inner()
+            }
+        };
+        let footprint = schedule.finish(self.receipt);
+        self.executor.notify_all();
+        drop(schedule);
+        drop(footprint);
+    }
+}
+
 /// Fixed worker storage is charged to the Store. Deep footprint and payload
 /// storage remains covered by the ingress request credits carried by F and D.
 pub struct Executor<F, D, const SLOTS: usize> {
     journal: ApprovalJournal,
     schedule: Mutex<Schedule<F, D, SLOTS>>,
     changed: Condvar,
+    barrier_changed: Condvar,
     _memory: MemoryLease,
 }
 
@@ -75,6 +107,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
             journal,
             schedule: Mutex::new(schedule),
             changed: Condvar::new(),
+            barrier_changed: Condvar::new(),
             _memory: memory,
         })
     }
@@ -92,6 +125,43 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
             ));
         }
         schedule.register_canonical(footprint)
+    }
+
+    /// Register a canonical footprint and wait inline until all conflicting
+    /// predecessors settle, then hold the footprint until the guard drops.
+    pub fn enter_barrier<R: Ord>(&self, footprint: F) -> Result<BarrierGuard<'_, F, D, SLOTS>>
+    where
+        F: AsRef<[Access<R>]>,
+    {
+        check_footprint(footprint.as_ref())?;
+        let mut schedule = self.lock()?;
+        self.journal.healthy()?;
+        if schedule.closed || self.journal.store().is_draining() {
+            return Err(Error::ResourceExhausted(
+                "approval Store admission is closed".into(),
+            ));
+        }
+        let receipt = schedule.register_barrier_waiting(footprint)?;
+        loop {
+            if let Err(error) = self.journal.healthy() {
+                let canceled = schedule.cancel(receipt);
+                self.notify_all();
+                drop(schedule);
+                drop(canceled);
+                return Err(error);
+            }
+            if schedule.try_activate_barrier(receipt)? {
+                return Ok(BarrierGuard {
+                    executor: self,
+                    receipt,
+                });
+            }
+            schedule = self
+                .barrier_changed
+                .wait_timeout(schedule, BARRIER_POLL)
+                .map_err(|_| self.poisoned())?
+                .0;
+        }
     }
 
     pub fn prepared(&self, receipt: Receipt, decision: D) -> Result<()> {
@@ -114,7 +184,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
     pub fn cancel(&self, receipt: Receipt) -> Result<(F, Option<D>)> {
         let mut schedule = self.lock()?;
         let canceled = schedule.cancel(receipt)?;
-        self.changed.notify_all();
+        self.notify_all();
         Ok(canceled)
     }
 
@@ -122,7 +192,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
     pub fn close_admission(&self) -> Result<()> {
         let mut schedule = self.lock()?;
         schedule.closed = true;
-        self.changed.notify_all();
+        self.notify_all();
         Ok(())
     }
 
@@ -133,6 +203,10 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
 
     pub fn require_healthy(&self) -> Result<()> {
         self.journal.healthy()
+    }
+
+    pub fn pending_status(&self) -> Result<PendingStatus> {
+        self.journal.pending_status()
     }
 
     /// A fenced owner cannot execute more work. Return commands that never
@@ -152,7 +226,10 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
                 let Some(entry) = &schedule.entries[index] else {
                     continue;
                 };
-                if matches!(entry.phase, super::Phase::Running) {
+                if matches!(
+                    entry.phase,
+                    super::Phase::Running | super::Phase::BarrierWaiting
+                ) {
                     continue;
                 }
                 let receipt = entry.receipt;
@@ -162,7 +239,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
                         .expect("registered undispatched receipt"),
                 );
             }
-            self.changed.notify_all();
+            self.notify_all();
         }
         for (_, decision) in pending.into_iter().flatten() {
             if let Some(decision) = decision {
@@ -260,7 +337,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         // Release the lane and signal waiters with the same schedule lock.
         drop(lane);
         unsettled.armed = false;
-        self.changed.notify_all();
+        self.notify_all();
         drop(schedule);
         drop(footprint);
         Ok(Some((receipt, outcome)))
@@ -306,7 +383,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
             .journal
             .checkpoint_prepared(maximum, prepare, apply, retire);
         let _schedule = self.lock()?;
-        self.changed.notify_all();
+        self.notify_all();
         result
     }
 
@@ -340,9 +417,14 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         self.schedule.lock().map_err(|_| self.poisoned())
     }
 
+    fn notify_all(&self) {
+        self.changed.notify_all();
+        self.barrier_changed.notify_all();
+    }
+
     fn poisoned(&self) -> Error {
         self.journal.fence();
-        self.changed.notify_all();
+        self.notify_all();
         Error::OutcomeUnknown("approval executor lost its schedule; reopen the Store".into())
     }
 }
@@ -364,7 +446,7 @@ impl<F, D, const SLOTS: usize> Drop for Unsettled<'_, F, D, SLOTS> {
             self.executor.journal.fence();
             schedule.closed = true;
             let footprint = schedule.finish(self.receipt);
-            self.executor.changed.notify_all();
+            self.executor.notify_all();
             drop(schedule);
             drop(footprint);
         }

@@ -1,10 +1,13 @@
 //! Request ownership and worker handoff for the shared approval Store.
-use super::Footprint;
+use super::{Footprint, ObjectKey, Resource};
 use crate::{Files, Pool, SharedPool, block, files_approval as files, object_approval as s3};
 use bytes::Bytes;
 use contracts::{
     admission::Credit,
-    block::{Access, Attachment, BlockAdmin, BlockOwner, VolumeId},
+    block::{
+        Access, Attachment, BlockAdmin, BlockImport, BlockOwner, Relocation, RelocationChange,
+        RelocationImport, RelocationRow, RelocationTicket, VolumeId,
+    },
     routing::{OwnerEpoch, ShardId},
 };
 use filesystem::model::Attributes;
@@ -16,16 +19,17 @@ use model::{
     },
 };
 use std::{
+    ops::Deref,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
 use tokio::sync::oneshot;
 use volume::{
     Limits,
     budget::MemoryLease,
-    journal::approval::{Receipt, Work},
+    journal::approval::{BarrierGuard, PendingStatus, Receipt, Work},
 };
 
 const SLOTS: usize = 64;
@@ -37,16 +41,16 @@ pub enum Outcome {
     Object(Box<ObjectInfo>),
 }
 
-enum Action {
+pub(super) enum Action {
     Block(Arc<block::NativeBlockShard>, block::approval::Mutation),
     Flush(Arc<block::NativeBlockShard>, Access),
     Control(Arc<block::NativeBlockShard>, VolumeId, OwnerEpoch, Control),
-    Files(Arc<Files>, Box<files::Mutation>, FileCheck),
+    Files(Arc<Files>, Box<files::Mutation>, FileCheck, bool),
     FileCommit(Arc<Files>, u64, u64, u32),
     Put(Box<s3::Mutation>, EpochCheck),
 }
 
-enum Control {
+pub(super) enum Control {
     Create(u64),
     Grant(Attachment),
     Revoke(Attachment),
@@ -70,23 +74,252 @@ struct Reply {
     _memory: MemoryLease,
 }
 
-struct Job {
+pub(crate) struct Job {
     action: Action,
     trace: Option<Arc<Trace>>,
     queued: Option<Span>,
     reply: Reply,
 }
 
+/// Guard keeping a drained bound Pool and its journal segment readers alive
+/// until offline maintenance (`replace_device` / `evacuation::remove`) finishes.
+pub struct DrainedShared {
+    bound: SharedPool<Job, SLOTS>,
+    generation: u64,
+}
+
+impl DrainedShared {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn pool(&self) -> &Pool {
+        &self.bound.pool
+    }
+}
+
+impl Deref for DrainedShared {
+    type Target = Pool;
+
+    fn deref(&self) -> &Pool {
+        &self.bound.pool
+    }
+}
+
 /// The server supplies its bounded mutation workers and checkpoint worker.
 pub struct Runtime {
-    bound: SharedPool<Job, SLOTS>,
+    pub(crate) bound: SharedPool<Job, SLOTS>,
+    checkpoint_signal: Mutex<bool>,
+    checkpoint_wakeup: Condvar,
 }
 
 impl Runtime {
     pub fn open(paths: &[PathBuf], limits: Limits) -> Result<Arc<Self>> {
-        Ok(Arc::new(Self {
-            bound: Pool::open_shared(paths, limits)?,
-        }))
+        Self::from_shared_pool(Pool::open_shared(paths, limits)?)
+    }
+
+    pub(crate) fn from_shared_pool(bound: SharedPool<Job, SLOTS>) -> Result<Arc<Self>> {
+        let has_recovered_pending = !bound.shared.executor.pending_status()?.is_empty();
+        let runtime = Arc::new(Self {
+            bound,
+            checkpoint_signal: Mutex::new(has_recovered_pending),
+            checkpoint_wakeup: Condvar::new(),
+        });
+        super::files::install_files_approval(&runtime)?;
+        Ok(runtime)
+    }
+
+    pub fn pool(&self) -> &Pool {
+        &self.bound.pool
+    }
+
+    pub fn require_healthy(&self) -> Result<()> {
+        self.bound.shared.executor.require_healthy()
+    }
+
+    pub fn pending_status(&self) -> Result<PendingStatus> {
+        self.bound.shared.executor.pending_status()
+    }
+
+    pub fn checkpoint_batch_limit(&self) -> usize {
+        crate::owner::checkpoint_batch_limit(&self.bound.pool.store)
+    }
+
+    pub fn notify_checkpoint(&self) {
+        let mut wake = self
+            .checkpoint_signal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *wake = true;
+        self.checkpoint_wakeup.notify_all();
+    }
+
+    pub fn wait_checkpoint(&self, timeout: Duration) -> bool {
+        let mut wake = self
+            .checkpoint_signal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if std::mem::take(&mut *wake) {
+            return true;
+        }
+        if self
+            .bound
+            .shared
+            .executor
+            .pending_status()
+            .is_ok_and(|status| status.max_occupied() >= status.max_lane / 2)
+            || self
+                .bound
+                .shared
+                .executor
+                .is_closed_and_idle()
+                .unwrap_or(true)
+        {
+            return true;
+        }
+        let (mut wake, _) = self
+            .checkpoint_wakeup
+            .wait_timeout(wake, timeout)
+            .unwrap_or_else(|error| error.into_inner());
+        std::mem::take(&mut *wake)
+    }
+
+    fn maybe_notify_checkpoint(&self) {
+        if self
+            .bound
+            .shared
+            .executor
+            .pending_status()
+            .is_ok_and(|status| status.max_occupied() >= status.max_lane / 2)
+        {
+            self.notify_checkpoint();
+        }
+    }
+
+    pub(crate) fn enter_barrier(
+        &self,
+        footprint: Footprint,
+    ) -> Result<BarrierGuard<'_, Footprint, Job, SLOTS>> {
+        self.bound.shared.executor.enter_barrier(footprint)
+    }
+
+    pub(crate) fn object_footprint(&self, dataset: DatasetId, key: &str) -> Result<Footprint> {
+        crate::objects::journal::validate_key(key)?;
+        if dataset == crate::SYSTEM_DATASET {
+            return Err(Error::InvalidArgument(
+                "dataset is reserved for protocol state",
+            ));
+        }
+        Ok(Footprint::Single([volume::journal::approval::Access {
+            resource: Resource::Object(
+                dataset.0,
+                ObjectKey::new(&self.bound.pool.store, key.to_owned())?,
+            ),
+            start: 0,
+            end: 1,
+            write: true,
+        }]))
+    }
+
+    pub(crate) fn object_pair_footprint(
+        &self,
+        dataset: DatasetId,
+        first: &str,
+        second: &str,
+    ) -> Result<Footprint> {
+        crate::objects::journal::validate_key(first)?;
+        crate::objects::journal::validate_key(second)?;
+        if dataset == crate::SYSTEM_DATASET {
+            return Err(Error::InvalidArgument(
+                "dataset is reserved for protocol state",
+            ));
+        }
+        let a = volume::journal::approval::Access {
+            resource: Resource::Object(
+                dataset.0,
+                ObjectKey::new(&self.bound.pool.store, first.to_owned())?,
+            ),
+            start: 0,
+            end: 1,
+            write: true,
+        };
+        let b = volume::journal::approval::Access {
+            resource: Resource::Object(
+                dataset.0,
+                ObjectKey::new(&self.bound.pool.store, second.to_owned())?,
+            ),
+            start: 0,
+            end: 1,
+            write: true,
+        };
+        Ok(Footprint::two(a, b))
+    }
+
+    /// Retry-safe checkpoint settle for COW barriers running under live traffic.
+    pub fn settle_pending(&self, has_pending: impl FnMut() -> Result<bool>) -> Result<()> {
+        self.settle_pending_inner(has_pending, None)
+    }
+
+    pub(crate) fn settle_pending_bounded(
+        &self,
+        has_pending: impl FnMut() -> Result<bool>,
+        max_records: usize,
+    ) -> Result<()> {
+        self.settle_pending_inner(has_pending, Some(max_records))
+    }
+
+    fn settle_pending_inner(
+        &self,
+        mut has_pending: impl FnMut() -> Result<bool>,
+        max_records: Option<usize>,
+    ) -> Result<()> {
+        const MAX_BUSY_RETRIES: usize = 2000;
+        const MAX_EMPTY_RETRIES: usize = 50;
+        let batch = self.checkpoint_batch_limit();
+        let mut busy_retries = 0usize;
+        let mut empty_retries = 0usize;
+        let mut settled = 0usize;
+        while has_pending()? {
+            if max_records.is_some_and(|limit| settled >= limit) {
+                break;
+            }
+            self.require_healthy()?;
+            if self.bound.pool.store.is_draining() {
+                return Err(Error::ResourceExhausted("raw store is draining".into()));
+            }
+            match self.checkpoint(batch) {
+                Ok(0) => {
+                    empty_retries += 1;
+                    if empty_retries > MAX_EMPTY_RETRIES {
+                        return Err(Error::Corruption(
+                            "pending approval has no checkpointable journal record".into(),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(count) => {
+                    settled = settled.saturating_add(count);
+                    busy_retries = 0;
+                    empty_retries = 0;
+                }
+                Err(Error::ResourceExhausted(message))
+                    if is_retryable_checkpoint_contention(&message) =>
+                {
+                    busy_retries += 1;
+                    if busy_retries > MAX_BUSY_RETRIES {
+                        return Err(Error::ResourceExhausted(message));
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn filesystem(&self, dataset: DatasetId, create: bool) -> Result<Arc<Files>> {
+        self.require_healthy()?;
+        self.bound.pool.filesystem(dataset, create)
     }
 
     pub fn block_owner(self: &Arc<Self>, shard: ShardId) -> Block {
@@ -125,7 +358,7 @@ impl Runtime {
         offset: u64,
         count: u32,
     ) -> Result<Completion> {
-        let pending = self.admit(files::commit_barrier(dataset, inode), None, 0)?;
+        let pending = self.admit(files::commit_barrier(dataset, inode)?, None, 0)?;
         let files = self.bound.pool.filesystem(dataset, false)?;
         pending.submit(Action::FileCommit(files, inode, offset, count), 0)
     }
@@ -138,8 +371,20 @@ impl Runtime {
         metadata: Vec<u8>,
         credit: Credit,
     ) -> Result<Put<'_>> {
+        self.admit_put_internal(dataset, key, condition, metadata, Some(credit), 0)
+    }
+
+    pub(crate) fn admit_put_internal(
+        &self,
+        dataset: DatasetId,
+        key: String,
+        condition: ObjectCondition,
+        metadata: Vec<u8>,
+        credit: Option<Credit>,
+        copied_bytes: usize,
+    ) -> Result<Put<'_>> {
         let request = s3::Request::new(&self.bound.pool, dataset, key, condition, metadata)?;
-        let pending = self.admit(request.footprint(), Some(credit), 0)?;
+        let pending = self.admit(request.footprint(), credit, copied_bytes)?;
         Ok(Put { pending, request })
     }
 
@@ -180,7 +425,7 @@ impl Runtime {
             .copy(&self.bound.pool, dataset, key, output)
     }
 
-    fn admit(
+    pub(super) fn admit(
         &self,
         footprint: Footprint,
         credit: Option<Credit>,
@@ -218,13 +463,17 @@ impl Runtime {
                             (Action::Block(owner, mutation), Some(publication)) => {
                                 mutation.approve(&owner, &shared.block, publication)?;
                             }
-                            (Action::Files(files, mutation, check), Some(publication)) => {
-                                mutation.approve(
+                            (
+                                Action::Files(files, mutation, check, allow_fallback),
+                                Some(publication),
+                            ) => {
+                                mutation.approve_with_fallback(
                                     pool,
                                     &files,
                                     &shared.files,
                                     publication,
                                     check,
+                                    allow_fallback,
                                 )?;
                             }
                             (Action::Put(mutation, epoch), Some(publication)) => {
@@ -238,21 +487,22 @@ impl Runtime {
                             (Action::FileCommit(files, inode, offset, count), None) => {
                                 files::validate_commit(&files, inode, offset, count)?;
                             }
-                            (Action::Control(owner, volume, epoch, control), None) => {
-                                match control {
-                                    Control::Create(bytes) => owner.create(volume, epoch, bytes)?,
-                                    Control::Grant(attachment) => owner.grant(volume, epoch, attachment)?,
-                                    Control::Revoke(attachment) => owner.revoke(volume, epoch, attachment)?,
-                                    Control::Delete => {
-                                        while shared.block.has_pending_volume(owner.shard(), volume)? {
-                                            if self.checkpoint(1)? == 0 {
-                                                return Err(Error::Corruption("retired Block volume has no checkpointable approval".into()));
-                                            }
-                                        }
-                                        owner.delete(volume, epoch)?;
-                                    }
+                            (Action::Control(owner, volume, epoch, control), None) => match control
+                            {
+                                Control::Create(bytes) => owner.create(volume, epoch, bytes)?,
+                                Control::Grant(attachment) => {
+                                    owner.grant(volume, epoch, attachment)?
                                 }
-                            }
+                                Control::Revoke(attachment) => {
+                                    owner.revoke(volume, epoch, attachment)?
+                                }
+                                Control::Delete => {
+                                    self.settle_pending(|| {
+                                        shared.block.has_pending_volume(owner.shard(), volume)
+                                    })?;
+                                    owner.delete(volume, epoch)?;
+                                }
+                            },
                             _ => {
                                 return Err(Error::Corruption(
                                     "approval command and reservation differ".into(),
@@ -272,10 +522,15 @@ impl Runtime {
                 }
                 if uncertain {
                     self.reject_fenced();
+                } else {
+                    self.maybe_notify_checkpoint();
                 }
                 return Ok(true);
             }
-            Ok(Ok(None)) => return Ok(false),
+            Ok(Ok(None)) => {
+                self.maybe_notify_checkpoint();
+                return Ok(false);
+            }
             Ok(Err(error)) => error,
             Err(panic) => {
                 self.reject_fenced();
@@ -292,6 +547,7 @@ impl Runtime {
                 "request did not reach approval before its Store was fenced".into(),
             )));
         });
+        self.notify_checkpoint();
     }
 
     pub fn checkpoint(&self, maximum: usize) -> Result<usize> {
@@ -301,7 +557,9 @@ impl Runtime {
     }
 
     pub fn close_admission(&self) -> Result<()> {
-        self.bound.shared.executor.close_admission()
+        let result = self.bound.shared.executor.close_admission();
+        self.notify_checkpoint();
+        result
     }
 
     pub fn is_closed_and_idle(&self) -> Result<bool> {
@@ -309,19 +567,42 @@ impl Runtime {
     }
 
     /// The server closes ingress and joins the worker set before calling drain.
-    pub fn drain(mut self, timeout: Duration) -> Result<u64> {
+    /// Keeps the drained `Pool` and journal segments open for offline maintenance.
+    pub fn drain_into_maintenance(mut self, timeout: Duration) -> Result<DrainedShared> {
         self.bound.shared.executor.require_healthy()?;
         if !self.is_closed_and_idle()? {
             return Err(Error::Conflict(
                 "approval workers must settle before draining".into(),
             ));
         }
-        while self.checkpoint(1)? != 0 {}
-        self.bound.shared.executor.drain(timeout)
+        let batch = self.checkpoint_batch_limit();
+        while self.checkpoint(batch)? != 0 {}
+        let generation = self.bound.shared.executor.drain(timeout)?;
+        Ok(DrainedShared {
+            bound: self.bound,
+            generation,
+        })
+    }
+
+    /// The server closes ingress and joins the worker set before calling drain.
+    pub fn drain(self, timeout: Duration) -> Result<u64> {
+        Ok(self.drain_into_maintenance(timeout)?.generation())
     }
 }
 
-struct Pending<'a> {
+fn is_retryable_checkpoint_contention(message: &str) -> bool {
+    matches!(
+        message,
+        "approval checkpoint is busy"
+            | "approval checkpoint cut changed"
+            | "raw writer is busy"
+            | "raw writer wait timed out"
+            | "raw writer waiter limit reached"
+            | "writer admission ticket exhausted"
+    )
+}
+
+pub(super) struct Pending<'a> {
     runtime: &'a Runtime,
     receipt: Option<Receipt>,
     trace: Option<Arc<Trace>>,
@@ -330,7 +611,7 @@ struct Pending<'a> {
 }
 
 impl Pending<'_> {
-    fn submit(mut self, action: Action, validator_bytes: usize) -> Result<Completion> {
+    pub(super) fn submit(mut self, action: Action, validator_bytes: usize) -> Result<Completion> {
         let (sender, receiver) = oneshot::channel();
         let mut memory = self.memory.take().expect("pending request has memory");
         memory.resize(memory.bytes().saturating_add(validator_bytes))?;
@@ -376,11 +657,24 @@ impl Completion {
         self.0.await.map_err(|_| result_lost())?
     }
 
-    fn blocking_wait(self) -> Result<()> {
-        match self.0.blocking_recv().map_err(|_| result_lost())?? {
+    pub(crate) fn blocking_wait_raw(self) -> Result<Outcome> {
+        self.0.blocking_recv().map_err(|_| result_lost())?
+    }
+
+    pub(crate) fn blocking_wait(self) -> Result<()> {
+        match self.blocking_wait_raw()? {
             Outcome::Complete => Ok(()),
             Outcome::Object(_) => Err(Error::Corruption(
-                "unexpected S3 response for Block request".into(),
+                "unexpected S3 response for non-object request".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn blocking_wait_object(self) -> Result<ObjectInfo> {
+        match self.blocking_wait_raw()? {
+            Outcome::Object(object) => Ok(*object),
+            Outcome::Complete => Err(Error::Corruption(
+                "unexpected non-object response for S3 request".into(),
             )),
         }
     }
@@ -408,6 +702,7 @@ impl FileWrite<'_> {
                 self.files,
                 Box::new(self.request.prepare(body)?),
                 Box::new(check),
+                false,
             ),
             validator_bytes,
         )
@@ -455,6 +750,45 @@ impl BlockWrite<'_> {
 }
 
 impl Block {
+    pub fn with_cold_storage(self, config: block::ColdConfig) -> Result<Self> {
+        let owner = Arc::try_unwrap(self.owner)
+            .map_err(|_| Error::Conflict("Block owner is already shared".into()))?;
+        Ok(Self {
+            runtime: self.runtime,
+            owner: Arc::new(owner.with_cold_storage(config)?),
+        })
+    }
+
+    pub fn cold_stats(&self) -> Option<block::ColdStats> {
+        self.owner.cold_stats()
+    }
+
+    pub fn with_standalone_attachment_recovery(self) -> Self {
+        self.owner.enable_standalone_attachment_recovery();
+        self
+    }
+
+    pub(crate) fn native(&self) -> &Arc<block::NativeBlockShard> {
+        &self.owner
+    }
+
+    pub(crate) fn runtime(&self) -> &Arc<Runtime> {
+        &self.runtime
+    }
+
+    pub fn prepare_owned_cow_relocation(
+        self: &Arc<Self>,
+        target: Arc<dyn BlockImport>,
+        access: Access,
+    ) -> Result<block::CowRelocation<'static>> {
+        block::CowRelocation::prepare_shared(
+            self.owner.clone(),
+            self.runtime.clone(),
+            target,
+            access,
+        )
+    }
+
     pub fn admit_write(
         &self,
         access: Access,
@@ -487,6 +821,19 @@ impl BlockOwner for Block {
         self.owner.max_io_bytes()
     }
 
+    fn has_background_checkpoint(&self) -> bool {
+        self.owner.has_background_checkpoint()
+    }
+
+    fn background_checkpoint_interval(&self) -> Option<Duration> {
+        self.owner.background_checkpoint_interval()
+    }
+
+    fn checkpoint_background(&self) -> Result<()> {
+        self.runtime.require_healthy()?;
+        self.owner.checkpoint_background()
+    }
+
     fn read(&self, access: Access, offset: u64, output: &mut [u8]) -> Result<()> {
         self.runtime.bound.shared.executor.require_healthy()?;
         self.runtime
@@ -506,6 +853,26 @@ impl BlockOwner for Block {
     fn write_buffered(&self, access: Access, offset: u64, input: Bytes) -> Result<()> {
         let request = block::approval::Request::new(access, offset, input.len())?;
         let pending = self.runtime.admit(request.footprint(), None, 0)?;
+        self.submit(pending, request, Some(input))?.blocking_wait()
+    }
+
+    /// Single durable round-trip using a volume-wide footprint so any earlier
+    /// in-flight writes on other ranges of this volume settle before this write
+    /// is published and acknowledged.
+    fn write_and_flush(&self, access: Access, offset: u64, input: &[u8]) -> Result<()> {
+        let request = block::approval::Request::new(access, offset, input.len())?;
+        let pending = self
+            .runtime
+            .admit(block::approval::barrier(access), None, input.len())?;
+        self.submit(pending, request, Some(Bytes::copy_from_slice(input)))?
+            .blocking_wait()
+    }
+
+    fn write_buffered_and_flush(&self, access: Access, offset: u64, input: Bytes) -> Result<()> {
+        let request = block::approval::Request::new(access, offset, input.len())?;
+        let pending = self
+            .runtime
+            .admit(block::approval::barrier(access), None, 0)?;
         self.submit(pending, request, Some(input))?.blocking_wait()
     }
 
@@ -548,6 +915,19 @@ impl BlockAdmin for Block {
         self.owner.pool_id()
     }
 
+    fn import(&self) -> Option<&dyn BlockImport> {
+        Some(self)
+    }
+
+    fn supports_attachment_capacity_recovery(&self) -> bool {
+        self.owner.supports_attachment_capacity_recovery()
+    }
+
+    fn recover_attachment_capacity(&self) -> Result<()> {
+        self.runtime.require_healthy()?;
+        self.owner.recover_attachment_capacity()
+    }
+
     fn create(&self, volume: VolumeId, epoch: OwnerEpoch, bytes: u64) -> Result<()> {
         self.control(volume, epoch, Control::Create(bytes))
     }
@@ -562,6 +942,103 @@ impl BlockAdmin for Block {
 
     fn delete(&self, volume: VolumeId, epoch: OwnerEpoch) -> Result<()> {
         self.control(volume, epoch, Control::Delete)
+    }
+
+    fn verify_relocation(
+        &self,
+        volume: VolumeId,
+        epoch: OwnerEpoch,
+        proof: Relocation,
+    ) -> Result<()> {
+        self.runtime.require_healthy()?;
+        self.owner.verify_relocation(volume, epoch, proof)
+    }
+
+    fn activate_relocation(
+        &self,
+        volume: VolumeId,
+        epoch: OwnerEpoch,
+        proof: Relocation,
+        attachment: Attachment,
+    ) -> Result<()> {
+        self.runtime.require_healthy()?;
+        let _barrier = self
+            .runtime
+            .enter_barrier(block::approval::volume_barrier(self.owner.shard(), volume))?;
+        self.owner
+            .activate_relocation(volume, epoch, proof, attachment)
+    }
+}
+
+impl BlockImport for Block {
+    fn begin_import(&self, import: RelocationImport, resume: bool) -> Result<RelocationTicket> {
+        self.runtime.require_healthy()?;
+        let shard = self.owner.shard();
+        let _barrier = self
+            .runtime
+            .enter_barrier(block::approval::volume_barrier(shard, import.volume))?;
+        self.runtime.settle_pending(|| {
+            self.runtime
+                .bound
+                .shared
+                .block
+                .has_pending_volume(shard, import.volume)
+        })?;
+        self.owner.begin_import(import, resume)
+    }
+
+    fn import_rows(
+        &self,
+        import: RelocationImport,
+        revision: u64,
+        after: Option<u64>,
+    ) -> Result<Vec<RelocationRow>> {
+        self.runtime.require_healthy()?;
+        self.owner.import_rows(import, revision, after)
+    }
+
+    fn import_batch(
+        &self,
+        import: RelocationImport,
+        revision: u64,
+        sequence: u64,
+        changes: &[RelocationChange<'_>],
+    ) -> Result<()> {
+        self.runtime.require_healthy()?;
+        self.owner.import_batch(import, revision, sequence, changes)
+    }
+
+    fn import_reserved_batch(
+        &self,
+        import: RelocationImport,
+        revision: u64,
+        sequence: u64,
+        changes: &[RelocationChange<'_>],
+    ) -> Result<()> {
+        self.runtime.require_healthy()?;
+        self.owner
+            .import_reserved_batch(import, revision, sequence, changes)
+    }
+
+    fn check_import(&self, import: RelocationImport, revision: u64, sequence: u64) -> Result<()> {
+        self.runtime.require_healthy()?;
+        self.owner.check_import(import, revision, sequence)
+    }
+
+    fn publish_import(&self, import: RelocationImport, revision: u64, sequence: u64) -> Result<()> {
+        self.runtime.require_healthy()?;
+        let shard = self.owner.shard();
+        let _barrier = self
+            .runtime
+            .enter_barrier(block::approval::volume_barrier(shard, import.volume))?;
+        self.runtime.settle_pending(|| {
+            self.runtime
+                .bound
+                .shared
+                .block
+                .has_pending_volume(shard, import.volume)
+        })?;
+        self.owner.publish_import(import, revision, sequence)
     }
 }
 

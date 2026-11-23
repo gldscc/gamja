@@ -197,95 +197,99 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let (publication, properties) = extra;
         validate_application_metadata(metadata)?;
         name_key(parent, name)?;
+        self.require_approval_healthy()?;
         self.stages_active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 if n < 4 { Some(n + 1) } else { None }
             })
             .map_err(|_| Error::Resource)?;
         let _permit = Permit(&self.stages_active);
-        let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
-        let inode = self.begin_stage()?;
-        let hash = if let Some(writer) = &self.atomic_writer {
-            let prepared = (|| {
-                let operation = self.allocator.allocate_operation(self.dataset)?;
-                let intent = operation_key(self.dataset, operation);
-                let mut tx = self.begin_write()?;
-                tx.set_durability(Durability::Immediate).map_err(backend)?;
-                Self::admit_intent(&tx)?;
-                tx.open_table(PREPARING)
-                    .map_err(backend)?
-                    .insert(intent.as_slice(), block_key(inode, u64::MAX).as_slice())
-                    .map_err(backend)?;
-                tx.commit().map_err(uncertain)?;
-                Ok((operation, intent))
-            })();
-            let (operation, intent) = match prepared {
-                Ok(intent) => intent,
-                Err(error) => {
-                    let _ = self.abandon_stage(inode);
-                    return Err(error);
-                }
-            };
-            let receipt = match writer.prepare_stream(self.dataset, operation, input) {
-                Ok(receipt) => receipt,
-                Err(error) => {
+        let (inode, hash) = {
+            let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
+            let inode = self.begin_stage()?;
+            let hash = if let Some(writer) = &self.atomic_writer {
+                let prepared = (|| {
+                    let operation = self.allocator.allocate_operation(self.dataset)?;
+                    let intent = operation_key(self.dataset, operation);
+                    let mut tx = self.begin_write()?;
+                    tx.set_durability(Durability::Immediate).map_err(backend)?;
+                    Self::admit_intent(&tx)?;
+                    tx.open_table(PREPARING)
+                        .map_err(backend)?
+                        .insert(intent.as_slice(), block_key(inode, u64::MAX).as_slice())
+                        .map_err(backend)?;
+                    tx.commit().map_err(uncertain)?;
+                    Ok((operation, intent))
+                })();
+                let (operation, intent) = match prepared {
+                    Ok(intent) => intent,
+                    Err(error) => {
+                        let _ = self.abandon_stage(inode);
+                        return Err(error);
+                    }
+                };
+                let receipt = match writer.prepare_stream(self.dataset, operation, input) {
+                    Ok(receipt) => receipt,
+                    Err(error) => {
+                        let _ = self.abort_intent(&intent);
+                        let _ = self.abandon_stage(inode);
+                        return Err(error);
+                    }
+                };
+                if receipt.dataset_id != self.dataset || receipt.operation_id != operation {
                     let _ = self.abort_intent(&intent);
                     let _ = self.abandon_stage(inode);
+                    return Err(corrupt("Blob returned a mismatched base extent"));
+                }
+                let tx = self.begin_write()?;
+                let mut node = crate::directory::common::node_in(&tx, inode)?;
+                node.attrs.size = receipt.logical_bytes;
+                node.base_visible = receipt.logical_bytes;
+                node.base = Some(receipt.clone());
+                node.touch(true)?;
+                save_node(&tx, &node)?;
+                tx.open_table(PREPARING)
+                    .map_err(backend)?
+                    .remove(intent.as_slice())
+                    .map_err(backend)?;
+                tx.open_table(DECISIONS)
+                    .map_err(backend)?
+                    .insert(intent.as_slice(), encode_receipt(&receipt).as_slice())
+                    .map_err(backend)?;
+                tx.commit().map_err(uncertain)?;
+                let _ = self.finalize(&receipt);
+                receipt.content_hash
+            } else {
+                let mut hash = blake3::Hasher::new();
+                let mut offset = 0u64;
+                let mut buffer = [0u8; BLOCK_BYTES];
+                let staged = (|| -> Result<()> {
+                    loop {
+                        let mut length = 0;
+                        while length < buffer.len() {
+                            match input.read(&mut buffer[length..]) {
+                                Ok(0) => break,
+                                Ok(n) => length += n,
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+                        if length == 0 {
+                            break;
+                        }
+                        self.write_internal(inode, offset, &buffer[..length], true)?;
+                        hash.update(&buffer[..length]);
+                        offset = offset.checked_add(length as u64).ok_or(Error::Invalid)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = staged {
+                    let _ = self.abandon_stage(inode);
                     return Err(error);
                 }
+                ChunkId(*hash.finalize().as_bytes())
             };
-            if receipt.dataset_id != self.dataset || receipt.operation_id != operation {
-                let _ = self.abort_intent(&intent);
-                let _ = self.abandon_stage(inode);
-                return Err(corrupt("Blob returned a mismatched base extent"));
-            }
-            let tx = self.begin_write()?;
-            let mut node = crate::directory::common::node_in(&tx, inode)?;
-            node.attrs.size = receipt.logical_bytes;
-            node.base_visible = receipt.logical_bytes;
-            node.base = Some(receipt.clone());
-            node.touch(true)?;
-            save_node(&tx, &node)?;
-            tx.open_table(PREPARING)
-                .map_err(backend)?
-                .remove(intent.as_slice())
-                .map_err(backend)?;
-            tx.open_table(DECISIONS)
-                .map_err(backend)?
-                .insert(intent.as_slice(), encode_receipt(&receipt).as_slice())
-                .map_err(backend)?;
-            tx.commit().map_err(uncertain)?;
-            let _ = self.finalize(&receipt);
-            receipt.content_hash
-        } else {
-            let mut hash = blake3::Hasher::new();
-            let mut offset = 0u64;
-            let mut buffer = [0u8; BLOCK_BYTES];
-            let staged = (|| -> Result<()> {
-                loop {
-                    let mut length = 0;
-                    while length < buffer.len() {
-                        match input.read(&mut buffer[length..]) {
-                            Ok(0) => break,
-                            Ok(n) => length += n,
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(e) => return Err(e.into()),
-                        }
-                    }
-                    if length == 0 {
-                        break;
-                    }
-                    self.write_internal(inode, offset, &buffer[..length], true)?;
-                    hash.update(&buffer[..length]);
-                    offset = offset.checked_add(length as u64).ok_or(Error::Invalid)?;
-                }
-                Ok(())
-            })();
-            if let Err(error) = staged {
-                let _ = self.abandon_stage(inode);
-                return Err(error);
-            }
-            ChunkId(*hash.finalize().as_bytes())
+            (inode, hash)
         };
         match self.publish_stage(
             inode,
@@ -296,14 +300,18 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             (publication, properties),
         ) {
             Ok(outcome) => {
-                if matches!(outcome, super::StageOutcome::Replay(_)) {
+                if matches!(outcome, super::StageOutcome::Replay(_))
+                    && let Ok(_recovery) = self.recovery.read()
+                {
                     let _ = self.abandon_stage(inode);
                 }
                 Ok(outcome)
             }
             Err(error @ Error::Storage(::model::Error::OutcomeUnknown(_))) => Err(error),
             Err(error) => {
-                let _ = self.abandon_stage(inode);
+                if let Ok(_recovery) = self.recovery.read() {
+                    let _ = self.abandon_stage(inode);
+                }
                 Err(error)
             }
         }

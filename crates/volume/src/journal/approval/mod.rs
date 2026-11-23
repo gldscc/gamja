@@ -1,8 +1,8 @@
 //! Orders in-flight Store approvals by their complete logical footprints.
 mod executor;
 mod replay;
-pub use executor::{Executor, Publication, Work};
-pub use replay::{ApprovalJournal, Checkpoint, Decision, LaneCheckpoint, Payload};
+pub use executor::{BarrierGuard, Executor, Publication, Work};
+pub use replay::{ApprovalJournal, Checkpoint, Decision, LaneCheckpoint, Payload, PendingStatus};
 
 use crate::{Error, Result};
 use std::cmp::Ordering;
@@ -30,6 +30,7 @@ impl Receipt {
 enum Phase<D> {
     Preparing,
     Prepared(D),
+    BarrierWaiting,
     Running,
 }
 
@@ -118,6 +119,30 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
         self.active |= bit;
         self.sequence = sequence;
         Ok(receipt)
+    }
+
+    fn register_barrier_waiting<R: Ord>(&mut self, footprint: F) -> Result<Receipt>
+    where
+        F: AsRef<[Access<R>]>,
+    {
+        let receipt = self.register_canonical(footprint)?;
+        let entry = self.entry(receipt).expect("just registered approval slot");
+        entry.phase = Phase::BarrierWaiting;
+        Ok(receipt)
+    }
+
+    fn try_activate_barrier(&mut self, receipt: Receipt) -> Result<bool> {
+        let entry = self.entry(receipt)?;
+        if !matches!(entry.phase, Phase::BarrierWaiting) {
+            return Err(Error::Conflict(
+                "approval receipt is not a waiting barrier".into(),
+            ));
+        }
+        if entry.before != 0 {
+            return Ok(false);
+        }
+        entry.phase = Phase::Running;
+        Ok(true)
     }
 
     /// The body is ready. Conflicting predecessors still have to settle.

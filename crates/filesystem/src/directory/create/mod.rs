@@ -12,6 +12,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         attributes: &SetAttributes,
         verifier: Option<[u8; 8]>,
     ) -> Result<u64> {
+        self.require_approval_healthy()?;
         name_key(parent, name)?;
         if attributes
             .symlink_target

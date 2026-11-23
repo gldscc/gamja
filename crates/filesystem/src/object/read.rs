@@ -1,8 +1,4 @@
-use crate::{
-    FileSystem,
-    format::{backend, validate_base_receipt},
-    model::*,
-};
+use crate::{FileSystem, format::validate_base_receipt, model::*};
 use ::model::DatasetId;
 use contracts::{BlobPort, NamespacePort};
 
@@ -18,10 +14,10 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let _inode = self.locks[inode as usize % 64]
             .write()
             .map_err(|_| Error::Resource)?;
-        let tx = self.database.begin_read().map_err(backend)?;
-        let node = self.node_at(&tx, inode)?;
+        let (tx, pending) = self.read_transaction_for_inode(inode)?;
+        let (node, pending) = self.projected_node_at(&tx, inode, pending)?;
         node.check_version(generation, change)?;
-        self.read_from_snapshot(tx, node, offset, output)
+        self.read_projected(tx, node, pending, offset, output)
     }
 }
 
@@ -45,6 +41,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         length: u64,
         sink: &mut dyn contracts::frames::FrameSink,
     ) -> Result<bool> {
+        self.require_approval_healthy()?;
         let Some(source) = self.blob.verified_frames() else {
             return Ok(false);
         };
@@ -52,14 +49,17 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             let _inode = self.locks[inode as usize % 64]
                 .write()
                 .map_err(|_| Error::Resource)?;
-            let transaction = self.database.begin_read().map_err(backend)?;
-            let node = self.node_at(&transaction, inode)?;
+            let (transaction, pending) = self.read_transaction_for_inode(inode)?;
+            let (node, pending) = self.projected_node_at(&transaction, inode, pending)?;
             node.check_version(generation, change)?;
             if node.attrs.kind != Kind::File
                 || node.attrs.size != size
                 || offset.checked_add(length).is_none_or(|end| end > size)
             {
                 return Err(Error::Invalid);
+            }
+            if pending.is_some() {
+                return Ok(false);
             }
             whole_base(&transaction, &node, self.dataset)?
         };

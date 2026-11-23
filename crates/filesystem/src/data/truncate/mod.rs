@@ -10,37 +10,39 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         {
             return Err(Error::Invalid);
         }
-        let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
-        let _inode = self.locks[inode as usize % 64]
-            .write()
-            .map_err(|_| Error::Resource)?;
-        self.finish_truncate(inode)?;
-        let node = self.node(inode)?;
-        if attributes.size.is_some() && node.attrs.kind != Kind::File {
-            return Err(Error::Invalid);
-        }
-        let mut prepared = Vec::new();
-        let mut truncate = None;
-        if let Some(size) = attributes.size
-            && size < node.attrs.size
-        {
-            truncate = Some(size.div_ceil(BLOCK_BYTES as u64));
-            if size % BLOCK_BYTES as u64 != 0 {
-                let block = size / BLOCK_BYTES as u64;
-                let mut buffer = [0; BLOCK_BYTES];
-                self.load_block(inode, block, &mut buffer)?;
-                buffer[(size % BLOCK_BYTES as u64) as usize..].fill(0);
-                prepared.push((block, self.prepare_block(inode, block, &buffer)?));
+        self.with_cow_barrier(crate::CowBarrierScope::Inode(inode), || {
+            let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
+            let _inode = self.locks[inode as usize % 64]
+                .write()
+                .map_err(|_| Error::Resource)?;
+            self.finish_truncate(inode)?;
+            let node = self.node(inode)?;
+            if attributes.size.is_some() && node.attrs.kind != Kind::File {
+                return Err(Error::Invalid);
             }
-        }
-        self.publish_blocks(
-            inode,
-            &prepared,
-            attributes.size,
-            Some(attributes),
-            truncate,
-        )?;
-        self.finish_truncate(inode)
+            let mut prepared = Vec::new();
+            let mut truncate = None;
+            if let Some(size) = attributes.size
+                && size < node.attrs.size
+            {
+                truncate = Some(size.div_ceil(BLOCK_BYTES as u64));
+                if size % BLOCK_BYTES as u64 != 0 {
+                    let block = size / BLOCK_BYTES as u64;
+                    let mut buffer = [0; BLOCK_BYTES];
+                    self.load_block(inode, block, &mut buffer)?;
+                    buffer[(size % BLOCK_BYTES as u64) as usize..].fill(0);
+                    prepared.push((block, self.prepare_block(inode, block, &buffer)?));
+                }
+            }
+            self.publish_blocks(
+                inode,
+                &prepared,
+                attributes.size,
+                Some(attributes),
+                truncate,
+            )?;
+            self.finish_truncate(inode)
+        })
     }
 
     pub(crate) fn finish_truncate(&self, inode: u64) -> Result<()> {

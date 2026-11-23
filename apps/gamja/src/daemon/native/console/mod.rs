@@ -77,7 +77,7 @@ use std::{
 pub struct Observer(Weak<NativeProvider>);
 pub async fn attach(
     config: &mut auth::Config,
-    pool: &Arc<pool::Pool>,
+    owner: &Arc<pool::approval::Owner>,
     settings: &super::config::Console,
     commands: tokio::sync::mpsc::Sender<super::control::Command>,
     handoff: bool,
@@ -86,14 +86,14 @@ pub async fn attach(
     if !settings.enabled {
         return Ok(Observer(Weak::new()));
     }
-    let store = pool.raw_store();
+    let store = owner.raw_store();
     config.console_group = Some(super::control::hex(&store.id()));
     let weak_store = Arc::downgrade(&store);
     let provider = Arc::new(NativeProvider::new(store, Vec::new())?);
     provider.set_manager(Arc::new(management::Native {
         store: weak_store,
-        blob: Arc::downgrade(&pool.blob()),
-        pool: Arc::downgrade(pool),
+        blob: Arc::downgrade(&owner.pool().blob()),
+        owner: Arc::downgrade(owner),
         commands,
         candidates: settings.join_candidates.clone(),
         handoff,

@@ -158,7 +158,15 @@ impl SectorReference {
     }
 
     pub fn read(self, view: &volume::Snapshot, out: &mut [u8]) -> Result<()> {
-        view.read_bytes(self.address, out)?;
+        self.read_with(|address, bytes| view.read_bytes(address, bytes), out)
+    }
+
+    pub fn read_with(
+        self,
+        read: impl FnOnce(Address, &mut [u8]) -> Result<()>,
+        out: &mut [u8],
+    ) -> Result<()> {
+        read(self.address, out)?;
         if self.digest != digest(out) {
             return Err(corrupt());
         }

@@ -1,6 +1,11 @@
 //! Logical conflict resources carried by the Pool's shared Store executor.
+mod files;
+mod objects;
+mod owner;
 mod runtime;
-pub use runtime::{Block, BlockWrite, Completion, FileWrite, Outcome, Put, Runtime};
+pub use owner::{DrainedOwner, Owner};
+pub use runtime::{Block, BlockWrite, Completion, DrainedShared, FileWrite, Outcome, Put, Runtime};
+pub use volume::journal::approval::PendingStatus;
 
 use crate::{Files, Pool, block, files_approval, object_approval};
 use model::{DatasetId, Error, Result};
@@ -17,7 +22,7 @@ use volume::{
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Resource {
     Block(u32, [u8; 16]),
-    FilesInode(u64, u64),
+    FilesInode(u64),
     FilesData(u64, u64),
     Object(u64, ObjectKey),
 }
@@ -65,13 +70,39 @@ impl Ord for ObjectKey {
 pub enum Footprint {
     Single([Access<Resource>; 1]),
     InodeAndData([Access<Resource>; 2]),
+    Two([Access<Resource>; 2]),
+}
+
+impl Footprint {
+    /// Build a canonically ordered footprint for two resource accesses,
+    /// collapsing identical or overlapping ranges on the same resource.
+    pub fn two(a: Access<Resource>, b: Access<Resource>) -> Self {
+        match a.resource.cmp(&b.resource) {
+            Ordering::Less => Self::Two([a, b]),
+            Ordering::Greater => Self::Two([b, a]),
+            Ordering::Equal => {
+                if a.end <= b.start {
+                    Self::Two([a, b])
+                } else if b.end <= a.start {
+                    Self::Two([b, a])
+                } else {
+                    Self::Single([Access {
+                        resource: a.resource,
+                        start: a.start.min(b.start),
+                        end: a.end.max(b.end),
+                        write: a.write || b.write,
+                    }])
+                }
+            }
+        }
+    }
 }
 
 impl AsRef<[Access<Resource>]> for Footprint {
     fn as_ref(&self) -> &[Access<Resource>] {
         match self {
             Self::Single(range) => range,
-            Self::InodeAndData(ranges) => ranges,
+            Self::InodeAndData(ranges) | Self::Two(ranges) => ranges,
         }
     }
 }
@@ -144,7 +175,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                     ));
                 }
                 if block::approval::matches(&decision) {
-                    block::approval::checkpoint(tx, payload, record, decision).map(|tx| (tx, true))
+                    block::approval::checkpoint(tx, payload, record, decision)
                 } else if files_approval::matches(&decision) {
                     let dataset = files_approval::dataset(&decision)?;
                     let index = files
@@ -157,7 +188,6 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                     files_approval::checkpoint(tx, pool, &files[index].1, payload, record, decision)
                 } else if object_approval::matches(&decision) {
                     object_approval::checkpoint(tx, pool, payload, record, decision)
-                        .map(|tx| (tx, true))
                 } else {
                     Err(unknown_decision())
                 }

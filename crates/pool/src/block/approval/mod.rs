@@ -124,11 +124,7 @@ impl Request {
                 "Block body length differs from admitted range",
             ));
         }
-        let cost = WriteCost {
-            operations: self.span.count + 3,
-            // Two cursor keys/values and the paired order key/value use fewer than 256 bytes.
-            bytes: self.span.count * (SECTOR_KEY_BYTES + REFERENCE_BYTES) + 256,
-        };
+        let cost = range_checkpoint_cost(self.span.count);
         if !cost.fits(owner.store.limits().write_limit()) {
             return Err(Error::ResourceExhausted(
                 "Block approval does not fit a checkpoint".into(),
@@ -184,6 +180,7 @@ impl Mutation {
             },
             |payload, record| view.project(payload, record, Decision::decode(record)?),
         )?;
+        owner.record_access(self.request.access, offset, bytes);
         Ok(())
     }
 }
@@ -224,9 +221,9 @@ impl View {
     }
 
     fn check_owner(&self, owner: &NativeBlockShard) -> Result<()> {
-        if !Arc::ptr_eq(&self.store, &owner.store) || owner.cold.is_some() {
+        if !Arc::ptr_eq(&self.store, &owner.store) {
             return Err(Error::Conflict(
-                "Block approval view requires this Store's unbound Block owner".into(),
+                "Block approval view requires this Store's Block owner".into(),
             ));
         }
         Ok(())
@@ -329,6 +326,7 @@ impl View {
         let state = owner.load_state(snapshot.get(scope.key())?)?;
         state.check_access(access)?;
         checked_end(state.bytes, offset, output.len())?;
+        owner.record_read_access(access, offset, output.len());
         let capacity = state.bytes / SECTOR_BYTES as u64;
         let mut cold = cold::ReadFrames::default();
         for (index, sector) in output
@@ -360,16 +358,31 @@ impl View {
     }
 }
 
+fn range_checkpoint_cost(sectors: usize) -> WriteCost {
+    WriteCost {
+        operations: sectors + 3,
+        // Two cursor keys/values and the paired order key/value use fewer than 256 bytes.
+        bytes: sectors * (SECTOR_KEY_BYTES + REFERENCE_BYTES) + 256,
+    }
+}
+
 /// Materialize the approved range using canonical payload addresses. Both
 /// lane cursors and these edits advance in the executor's same transaction.
+/// Returns `Ok((tx, false))` without mutating `tx` when the next record would
+/// exceed the transaction write budget, allowing clean batch splits.
 pub fn checkpoint<'store>(
     mut tx: Transaction<'store>,
     payload: Payload<'_>,
     record: &Record,
     decision: Decision<'_>,
-) -> Result<Transaction<'store>> {
-    Entry::decode(&payload, record, decision)?.checkpoint(&mut tx)?;
-    Ok(tx)
+) -> Result<(Transaction<'store>, bool)> {
+    let entry = Entry::decode(&payload, record, decision)?;
+    if !(tx.write_cost() + range_checkpoint_cost(entry.span.count)).fits(tx.limits().write_limit())
+    {
+        return Ok((tx, false));
+    }
+    entry.checkpoint(&mut tx)?;
+    Ok((tx, true))
 }
 
 fn poisoned() -> Error {

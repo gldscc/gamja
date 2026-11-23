@@ -1,8 +1,8 @@
 //! Shared composition and lifecycle for native Block relocation.
-use super::{Security, identity, read_pem, settings};
-use contracts::{block::BlockAdmin, routing::ShardId};
+use super::{BlockHandle, Security, identity, read_pem, settings};
+use contracts::routing::ShardId;
 use model::{Error, Result};
-use pool::block::{NativeBlockShard, RelocationAdmin};
+use pool::block::RelocationAdmin;
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -66,7 +66,7 @@ impl RelocationPeer {
 
 pub(crate) fn configure_admin(
     config: &mut ServerConfig,
-    owner: &Arc<NativeBlockShard>,
+    owner: &BlockHandle,
     admin: Option<&str>,
     target: Option<&RelocationPeer>,
 ) -> Result<Option<Arc<RelocationAdmin>>> {
@@ -80,8 +80,12 @@ pub(crate) fn configure_admin(
     };
     let source = target
         .map(|target| {
-            let client = target.connect(owner.shard())?;
-            RelocationAdmin::new(owner.clone(), Arc::new(client)).map(Arc::new)
+            let client = Arc::new(target.connect(owner.shard())?);
+            match owner {
+                BlockHandle::Direct(direct) => RelocationAdmin::new(direct.clone(), client),
+                BlockHandle::Shared(shared) => RelocationAdmin::new_shared(shared.clone(), client),
+            }
+            .map(Arc::new)
         })
         .transpose()?;
     config.block_admin = Some(BlockAdminPeer {
@@ -89,7 +93,7 @@ pub(crate) fn configure_admin(
         identity: identity(admin)?,
         owner: match &source {
             Some(source) => source.clone(),
-            None => owner.clone(),
+            None => owner.block_admin(),
         },
     });
     Ok(source)

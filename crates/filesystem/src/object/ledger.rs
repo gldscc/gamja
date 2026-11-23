@@ -78,6 +78,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         &self,
         request: &PublicationRequest,
     ) -> Result<Option<ObjectInfo>> {
+        self.require_approval_healthy()?;
         request.validate()?;
         if request.dataset_id != self.dataset {
             return Err(Error::Invalid);
@@ -96,6 +97,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         &self,
         request: &PublicationRequest,
     ) -> Result<Option<ObjectInfo>> {
+        self.require_approval_healthy()?;
         request.validate()?;
         if request.dataset_id != self.dataset {
             return Err(Error::Invalid);

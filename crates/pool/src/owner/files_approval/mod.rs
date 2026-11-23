@@ -21,6 +21,17 @@ use volume::{
     },
 };
 
+#[derive(Debug)]
+pub(crate) struct ApprovedWriteFallback;
+
+impl std::fmt::Display for ApprovedWriteFallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Files inode requires COW write fallback")
+    }
+}
+
+impl std::error::Error for ApprovedWriteFallback {}
+
 pub(super) fn file_error(error: filesystem::model::Error) -> Error {
     match error {
         filesystem::model::Error::Storage(error) => error,
@@ -28,21 +39,57 @@ pub(super) fn file_error(error: filesystem::model::Error) -> Error {
     }
 }
 
-pub(crate) fn commit_barrier(dataset: DatasetId, inode: u64) -> Footprint {
-    Footprint::Single([inode_access(dataset, inode, false)])
+pub(crate) fn unbox_file_error(error: Error) -> filesystem::model::Error {
+    match error {
+        Error::Backend(inner) => match inner.downcast::<filesystem::model::Error>() {
+            Ok(fs_error) => *fs_error,
+            Err(inner) => filesystem::model::Error::Storage(Error::Backend(inner)),
+        },
+        other => filesystem::model::Error::Storage(other),
+    }
+}
+
+pub(crate) fn commit_barrier(dataset: DatasetId, inode: u64) -> Result<Footprint> {
+    Ok(Footprint::Single([inode_access(dataset, inode, false)?]))
+}
+
+pub(crate) fn inode_cow_barrier(dataset: DatasetId, inode: u64) -> Result<Footprint> {
+    Ok(Footprint::InodeAndData([
+        inode_access(dataset, inode, true)?,
+        Access {
+            resource: Resource::FilesData(dataset.0, inode),
+            start: 0,
+            end: u64::MAX,
+            write: true,
+        },
+    ]))
+}
+
+pub(crate) fn dataset_cow_barrier(dataset: DatasetId) -> Footprint {
+    Footprint::Single([Access {
+        resource: Resource::FilesInode(dataset.0),
+        start: 0,
+        end: u64::MAX,
+        write: true,
+    }])
 }
 
 pub(crate) fn validate_commit(files: &Files, inode: u64, offset: u64, count: u32) -> Result<()> {
-    files.commit(inode, offset, count).map_err(file_error)
+    files
+        .validate_commit(inode, offset, count)
+        .map_err(file_error)
 }
 
-fn inode_access(dataset: DatasetId, inode: u64, write: bool) -> Access<Resource> {
-    Access {
-        resource: Resource::FilesInode(dataset.0, inode),
-        start: 0,
-        end: 1,
-        write,
+fn inode_access(dataset: DatasetId, inode: u64, write: bool) -> Result<Access<Resource>> {
+    if dataset == crate::SYSTEM_DATASET || inode == 0 || inode == u64::MAX {
+        return Err(Error::InvalidArgument("invalid Files approval inode"));
     }
+    Ok(Access {
+        resource: Resource::FilesInode(dataset.0),
+        start: inode,
+        end: inode + 1,
+        write,
+    })
 }
 
 pub struct Request {
@@ -54,7 +101,7 @@ pub struct Request {
 
 impl Request {
     pub fn new(dataset: DatasetId, inode: u64, offset: u64, bytes: usize) -> Result<Self> {
-        if dataset == crate::SYSTEM_DATASET || inode == 0 {
+        if dataset == crate::SYSTEM_DATASET || inode == 0 || inode == u64::MAX {
             return Err(Error::InvalidArgument("invalid Files approval inode"));
         }
         range::check_range(offset, bytes)?;
@@ -68,7 +115,12 @@ impl Request {
 
     pub fn footprint(&self) -> Footprint {
         Footprint::InodeAndData([
-            inode_access(self.dataset, self.inode, true),
+            Access {
+                resource: Resource::FilesInode(self.dataset.0),
+                start: self.inode,
+                end: self.inode + 1,
+                write: true,
+            },
             Access {
                 resource: Resource::FilesData(self.dataset.0, self.inode),
                 start: self.offset,
@@ -119,6 +171,18 @@ impl Mutation {
         publication: Publication<'_>,
         check: impl Fn(&Attributes) -> filesystem::model::Result<()>,
     ) -> Result<()> {
+        self.approve_with_fallback(pool, files, view, publication, check, false)
+    }
+
+    pub(crate) fn approve_with_fallback(
+        self,
+        pool: &Pool,
+        files: &Files,
+        view: &View,
+        publication: Publication<'_>,
+        check: impl Fn(&Attributes) -> filesystem::model::Result<()>,
+        allow_fallback: bool,
+    ) -> Result<()> {
         let request = &self.request;
         if request.dataset != files.dataset_id()
             || !publication.belongs_to(&pool.store)
@@ -132,16 +196,24 @@ impl Mutation {
         let describe = || {
             let (snapshot, pending) = view.capture(request.dataset, request.inode)?;
             Pool::check_files_move_with(request.dataset, |key| snapshot.get(key))?;
-            files
-                .describe_approved_write(
-                    snapshot,
-                    pending,
-                    request.inode,
-                    request.offset..request.offset + request.bytes as u64,
-                    now,
-                    &check,
-                )
-                .map_err(file_error)
+            let range = request.offset..request.offset + request.bytes as u64;
+            if allow_fallback {
+                files
+                    .describe_approved_write_or_fallback(
+                        snapshot,
+                        pending,
+                        request.inode,
+                        range,
+                        now,
+                        &check,
+                    )
+                    .map_err(file_error)?
+                    .ok_or_else(|| Error::Backend(Box::new(ApprovedWriteFallback)))
+            } else {
+                files
+                    .describe_approved_write(snapshot, pending, request.inode, range, now, &check)
+                    .map_err(file_error)
+            }
         };
         let edit = describe()?;
         let fragments = range::count(request.offset, request.bytes);

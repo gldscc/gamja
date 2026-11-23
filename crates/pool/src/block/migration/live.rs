@@ -10,6 +10,7 @@ use volume::{Snapshot, budget::MemoryLease};
 pub struct CowRelocation<'a> {
     source: Owner<'a, NativeBlockShard>,
     target: Owner<'a, dyn BlockImport + 'a>,
+    runtime: Option<Arc<crate::approval::Runtime>>,
     access: Access,
     scope: Scope,
     import: RelocationImport,
@@ -53,6 +54,7 @@ impl NativeBlockShard {
         CowRelocation::prepare(
             Owner::Shared(self.clone()),
             Owner::Shared(target),
+            None,
             access,
             || Ok(()),
         )
@@ -97,6 +99,7 @@ impl NativeBlockShard {
         CowRelocation::prepare(
             Owner::Borrowed(self),
             Owner::Borrowed(target),
+            None,
             access,
             boundary,
         )
@@ -104,14 +107,44 @@ impl NativeBlockShard {
 }
 
 impl<'a> CowRelocation<'a> {
+    pub(crate) fn prepare_shared(
+        source: Arc<NativeBlockShard>,
+        runtime: Arc<crate::approval::Runtime>,
+        target: Arc<dyn BlockImport>,
+        access: Access,
+    ) -> Result<CowRelocation<'static>> {
+        CowRelocation::prepare(
+            Owner::Shared(source),
+            Owner::Shared(target),
+            Some(runtime),
+            access,
+            || Ok(()),
+        )
+    }
+
     fn prepare(
         owner: Owner<'a, NativeBlockShard>,
         target: Owner<'a, dyn BlockImport + 'a>,
+        runtime: Option<Arc<crate::approval::Runtime>>,
         access: Access,
         boundary: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
         let successor = owner.relocation_epoch(&*target, access.owner_epoch)?;
         let scope = owner.access_scope(access)?;
+        if let Some(runtime) = &runtime {
+            runtime.require_healthy()?;
+            let shard = owner.shard();
+            runtime.settle_pending_bounded(
+                || {
+                    runtime
+                        .bound
+                        .shared
+                        .block
+                        .has_pending_volume(shard, access.volume)
+                },
+                2 * volume::journal::SLOTS as usize,
+            )?;
+        }
         let baseline = owner.store.snapshot()?;
         let source = owner.load_state(baseline.get(scope.key())?)?;
         let outgoing = baseline.get(&scope.sector(OUTGOING))?;
@@ -130,6 +163,7 @@ impl<'a> CowRelocation<'a> {
         let mut relocation = CowRelocation {
             source: owner,
             target,
+            runtime,
             access,
             scope,
             import,
@@ -167,6 +201,9 @@ fn check_source(
 impl CowRelocation<'_> {
     /// Once the source is fenced, the prepared copy can only be resumed or completed.
     pub fn check_abort(&self) -> Result<()> {
+        if let Some(runtime) = &self.runtime {
+            runtime.require_healthy()?;
+        }
         let view = self.source.store.snapshot()?;
         let state = self.source.load_state(view.get(self.scope.key())?)?;
         if !matches!(state.status, Status::Attached | Status::Detached) {
@@ -179,6 +216,15 @@ impl CowRelocation<'_> {
 
     /// A failed pass consumes the handle. A new preparation reconciles committed staging data.
     pub fn catch_up(mut self) -> Result<Self> {
+        if let Some(runtime) = &self.runtime {
+            runtime.require_healthy()?;
+            let shard = self.access.shard;
+            let volume = self.access.volume;
+            runtime.settle_pending_bounded(
+                || runtime.bound.shared.block.has_pending_volume(shard, volume),
+                2 * volume::journal::SLOTS as usize,
+            )?;
+        }
         let view = self.source.store.snapshot()?;
         let source = self.source.load_state(view.get(self.scope.key())?)?;
         let outgoing = view.get(&self.scope.sector(OUTGOING))?;
@@ -205,18 +251,38 @@ impl CowRelocation<'_> {
         self.check_import()?;
         let key = self.scope.sector(OUTGOING);
         let dest = self.target.pool_id();
-        self.source.store.transaction_wait(WRITE_WAIT, |tx| {
-            let mut state = self.source.load_state(tx.get(self.scope.key())?)?;
-            let outgoing = tx.get(&key)?;
-            check_source(state, self.access, outgoing.as_deref(), &dest)?;
-            if outgoing.is_none() {
-                state.status = Status::MovingOut;
-                tx.put(&key, &dest)?;
-                tx.put(self.scope.key(), &state.encode())?;
-            }
-            Ok(())
-        })?;
-        let final_view = self.source.store.snapshot()?;
+        let final_view = {
+            let _barrier = match &self.runtime {
+                Some(runtime) => {
+                    runtime.require_healthy()?;
+                    let guard = runtime.enter_barrier(crate::block::approval::volume_barrier(
+                        self.access.shard,
+                        self.access.volume,
+                    ))?;
+                    runtime.settle_pending(|| {
+                        runtime
+                            .bound
+                            .shared
+                            .block
+                            .has_pending_volume(self.access.shard, self.access.volume)
+                    })?;
+                    Some(guard)
+                }
+                None => None,
+            };
+            self.source.store.transaction_wait(WRITE_WAIT, |tx| {
+                let mut state = self.source.load_state(tx.get(self.scope.key())?)?;
+                let outgoing = tx.get(&key)?;
+                check_source(state, self.access, outgoing.as_deref(), &dest)?;
+                if outgoing.is_none() {
+                    state.status = Status::MovingOut;
+                    tx.put(&key, &dest)?;
+                    tx.put(self.scope.key(), &state.encode())?;
+                }
+                Ok(())
+            })?;
+            self.source.store.snapshot()?
+        };
         boundary()?;
         self.apply_delta(&final_view)?;
         self.source

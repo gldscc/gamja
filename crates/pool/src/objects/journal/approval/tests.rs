@@ -113,9 +113,10 @@ fn exact_key_orders_conditions_without_holding_another_key_and_recovers() -> Res
     assert_ne!(original.version, updated.version);
     assert_eq!(updated.generation, 2);
 
-    let cut = executor.checkpoint(
+    let cut = executor.checkpoint_prepared(
         2,
-        |tx, payload, record, decision| checkpoint(tx, &pool, payload, record, decision),
+        |_| Ok(()),
+        |_, tx, payload, record, decision| checkpoint(tx, &pool, payload, record, decision),
         |cut| view.retire(cut),
     )?;
     assert_eq!(cut.count(), 2);
@@ -140,9 +141,10 @@ fn exact_key_orders_conditions_without_holding_another_key_and_recovers() -> Res
     );
     assert_eq!(body, vec![33; 64 * 1024]);
 
-    let cut = executor.checkpoint(
+    let cut = executor.checkpoint_prepared(
         1,
-        |tx, payload, record, decision| checkpoint(tx, &pool, payload, record, decision),
+        |_| Ok(()),
+        |_, tx, payload, record, decision| checkpoint(tx, &pool, payload, record, decision),
         |cut| view.retire(cut),
     )?;
     assert_eq!(cut.count(), 1);

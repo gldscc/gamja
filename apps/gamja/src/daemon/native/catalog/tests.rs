@@ -20,6 +20,10 @@ fn create(kind: Kind, name: &str) -> Create {
         mode: None,
     }
 }
+fn direct(pool: Arc<pool::Pool>) -> Arc<pool::approval::Owner> {
+    Arc::new(pool::approval::Owner::Direct(pool))
+}
+
 #[test]
 fn tombstones_incarnations_and_independent_nfs_handles_survive_reopen() {
     let dir = tempfile::tempdir().unwrap();
@@ -27,7 +31,7 @@ fn tombstones_incarnations_and_independent_nfs_handles_survive_reopen() {
     let s = settings(&path);
     let p = Arc::new(pool::Pool::create_image(&path, 64 << 20, volume::Limits::default()).unwrap());
     let legacy = p.filesystem(DatasetId(2), true).unwrap();
-    let catalog = Catalog::open(p.clone(), &s, Some(legacy.clone())).unwrap();
+    let catalog = Catalog::open(direct(p.clone()), &s, Some(legacy.clone())).unwrap();
     let a = catalog.create(create(Kind::Share, "team-one")).unwrap();
     let b = catalog.create(create(Kind::Share, "team-two")).unwrap();
     assert_ne!(a.dataset, b.dataset);
@@ -64,7 +68,7 @@ fn tombstones_incarnations_and_independent_nfs_handles_survive_reopen() {
     drop(p);
     let p = Arc::new(pool::Pool::open(&[path], volume::Limits::default()).unwrap());
     let legacy = p.filesystem(DatasetId(2), false).unwrap();
-    let catalog = Catalog::open(p, &s, Some(legacy.clone())).unwrap();
+    let catalog = Catalog::open(direct(p), &s, Some(legacy.clone())).unwrap();
     assert!(catalog.bucket("seed").is_err());
     assert_eq!(catalog.share("team-one").unwrap().dataset, newer.dataset);
     let exports = super::super::nfs_exports::Exports::new(catalog, legacy).unwrap();
@@ -78,7 +82,7 @@ fn admission_nonempty_buckets_and_mountpoint_collisions_prevent_deletion_or_alia
     let s = settings(&path);
     let p = Arc::new(pool::Pool::create_image(&path, 64 << 20, volume::Limits::default()).unwrap());
     let legacy = p.filesystem(DatasetId(2), true).unwrap();
-    let catalog = Catalog::open(p.clone(), &s, Some(legacy.clone())).unwrap();
+    let catalog = Catalog::open(direct(p.clone()), &s, Some(legacy.clone())).unwrap();
     let b = catalog.create(create(Kind::Bucket, "test-data")).unwrap();
     let lease = catalog.enter(DatasetId(b.dataset)).unwrap();
     assert!(catalog.delete(b.kind, &b.name, b.revision).is_err());
@@ -136,7 +140,7 @@ fn drain_preserves_unlinked_managed_inodes_until_successor_restores_open_state()
     let s = settings(&path);
     let p = Arc::new(pool::Pool::create_image(&path, 64 << 20, volume::Limits::default()).unwrap());
     let legacy = p.filesystem(DatasetId(2), true).unwrap();
-    let catalog = Catalog::open(p.clone(), &s, Some(legacy.clone())).unwrap();
+    let catalog = Catalog::open(direct(p.clone()), &s, Some(legacy.clone())).unwrap();
     let share = catalog.create(create(Kind::Share, "managed")).unwrap();
     let fs = catalog.filesystem(&share).unwrap();
     fs.resume_reclamation();
@@ -158,7 +162,7 @@ fn drain_preserves_unlinked_managed_inodes_until_successor_restores_open_state()
     drop(p);
     let p = Arc::new(pool::Pool::open(&[path], volume::Limits::default()).unwrap());
     let legacy = p.filesystem(DatasetId(2), false).unwrap();
-    let catalog = Catalog::open(p, &s, Some(legacy.clone())).unwrap();
+    let catalog = Catalog::open(direct(p), &s, Some(legacy.clone())).unwrap();
     let exports = super::super::nfs_exports::Exports::new(catalog.clone(), legacy).unwrap();
     exports.open(inode).unwrap();
     catalog.filesystem(&share).unwrap().resume_reclamation();
@@ -183,7 +187,7 @@ fn dataset_alias_indexes_survive_individual_delete_and_reopen() {
         let pool =
             Arc::new(pool::Pool::create_image(&path, 64 << 20, volume::Limits::default()).unwrap());
         let legacy = pool.filesystem(DatasetId(2), true).unwrap();
-        let catalog = Catalog::open(pool, &settings, Some(legacy)).unwrap();
+        let catalog = Catalog::open(direct(pool), &settings, Some(legacy)).unwrap();
         let aliases = catalog.containers(Kind::Bucket).unwrap();
         let first = aliases.iter().find(|c| c.name == "alias-one").unwrap();
         let ordinary = aliases.iter().find(|c| c.name == "ordinary").unwrap();
@@ -214,7 +218,7 @@ fn dataset_alias_indexes_survive_individual_delete_and_reopen() {
     let pool =
         Arc::new(pool::Pool::open(std::slice::from_ref(&path), volume::Limits::default()).unwrap());
     let legacy = pool.filesystem(DatasetId(2), false).unwrap();
-    let catalog = Catalog::open(pool, &settings, Some(legacy)).unwrap();
+    let catalog = Catalog::open(direct(pool), &settings, Some(legacy)).unwrap();
     assert!(catalog.bucket("alias-one").is_err());
     assert_eq!(catalog.bucket("alias-two").unwrap(), DatasetId(2));
     assert!(catalog.bucket("ordinary").is_err());
@@ -243,7 +247,7 @@ fn uncertain_gateway_publication_fences_only_the_selected_dataset() {
         .insert("ordinary".into(), 3);
     let pool =
         Arc::new(pool::Pool::create_image(&image, 64 << 20, volume::Limits::default()).unwrap());
-    let catalog = Catalog::open(pool.clone(), &settings, None).unwrap();
+    let catalog = Catalog::open(direct(pool.clone()), &settings, None).unwrap();
     let old = test_range(DatasetId(1), 1, pool.user_objects());
     let next = test_range(DatasetId(1), 2, pool.user_objects());
     catalog.install_object_ranges(BTreeMap::from([(DatasetId(1), old.clone())]));
@@ -300,7 +304,7 @@ fn buffered_local_put_reserves_only_its_owner_and_respects_catalog_poison() -> R
     let primary = Arc::new(pool::Pool::create_image(&image, 64 << 20, limits.clone())?);
     let owner = pool::Pool::create_image(&owner_image, 64 << 20, limits.clone())?;
     let owner_store = owner.raw_store();
-    let catalog = Catalog::open(primary.clone(), &settings, None)?;
+    let catalog = Catalog::open(direct(primary.clone()), &settings, None)?;
     let dataset = DatasetId(1);
     let route = test_range(dataset, 1, owner.user_objects());
     catalog.install_object_ranges(BTreeMap::from([(dataset, route.clone())]));
@@ -390,7 +394,7 @@ fn admitted_object_range_view_preserves_files_routes_and_container_admission() {
     let pool =
         Arc::new(pool::Pool::create_image(&path, 64 << 20, volume::Limits::default()).unwrap());
     let legacy = pool.filesystem(DatasetId(2), true).unwrap();
-    let catalog = Catalog::open(pool.clone(), &settings, Some(legacy)).unwrap();
+    let catalog = Catalog::open(direct(pool.clone()), &settings, Some(legacy)).unwrap();
     let share = catalog.create(create(Kind::Share, "share-range")).unwrap();
     let managed = catalog
         .enter_route(DatasetId(share.dataset))
@@ -475,7 +479,7 @@ fn bucket_deletion_checks_routed_objects_and_propagates_unavailable_owner() {
         volume::Limits::default(),
     )
     .unwrap();
-    let catalog = Catalog::open(primary.clone(), &settings(&primary_path), None).unwrap();
+    let catalog = Catalog::open(direct(primary.clone()), &settings(&primary_path), None).unwrap();
     let bucket = catalog.container(Kind::Bucket, "seed").unwrap();
     let dataset = DatasetId(bucket.dataset);
     let service = owner.user_objects();
@@ -532,7 +536,7 @@ fn dynamic_route_reuses_cached_arc_and_admission_serializes_retire() {
     let pool =
         Arc::new(pool::Pool::create_image(&path, 64 << 20, volume::Limits::default()).unwrap());
     let legacy = pool.filesystem(DatasetId(2), true).unwrap();
-    let catalog = Catalog::open(pool, &settings, Some(legacy)).unwrap();
+    let catalog = Catalog::open(direct(pool), &settings, Some(legacy)).unwrap();
     let share = catalog.create(create(Kind::Share, "route-cache")).unwrap();
     let AdmittedRoute { lease, route, .. } = catalog.enter_route(DatasetId(share.dataset)).unwrap();
     let route = route.unwrap();
@@ -584,7 +588,7 @@ fn nfs_slot_lease_keeps_close_stale_and_read_only_ordering() {
     let pool =
         Arc::new(pool::Pool::create_image(&path, 64 << 20, volume::Limits::default()).unwrap());
     let legacy = pool.filesystem(DatasetId(2), true).unwrap();
-    let catalog = Catalog::open(pool, &settings, Some(legacy.clone())).unwrap();
+    let catalog = Catalog::open(direct(pool), &settings, Some(legacy.clone())).unwrap();
     let mut request = create(Kind::Share, "readonly");
     request.read_only = true;
     let share = catalog.create(request).unwrap();
@@ -665,7 +669,7 @@ fn indexed_active_limit_stops_creation_before_persistent_mutation() {
     let pool =
         Arc::new(pool::Pool::create_image(&path, 64 << 20, volume::Limits::default()).unwrap());
     let legacy = pool.filesystem(DatasetId(2), true).unwrap();
-    let catalog = Catalog::open(pool.clone(), &settings, Some(legacy)).unwrap();
+    let catalog = Catalog::open(direct(pool.clone()), &settings, Some(legacy)).unwrap();
     let mut active = catalog.active.write().unwrap();
     for n in 1..MAX_ACTIVE {
         let c = Container {
@@ -700,7 +704,7 @@ fn reopen_rejects_inconsistent_active_primary_and_unsupported_share_identity() {
                 pool::Pool::create_image(&path, 64 << 20, volume::Limits::default()).unwrap(),
             );
             let legacy = pool.filesystem(DatasetId(2), true).unwrap();
-            let catalog = Catalog::open(pool.clone(), &settings, Some(legacy)).unwrap();
+            let catalog = Catalog::open(direct(pool.clone()), &settings, Some(legacy)).unwrap();
             let primary = key(Kind::Share, "dataset-2");
             let bytes = catalog.records.load(&primary).unwrap().unwrap();
             let mut record: Record = decode(&bytes).unwrap();
@@ -727,7 +731,7 @@ fn reopen_rejects_inconsistent_active_primary_and_unsupported_share_identity() {
         );
         let legacy = pool.filesystem(DatasetId(2), false).unwrap();
         assert!(matches!(
-            Catalog::open(pool, &settings, Some(legacy)),
+            Catalog::open(direct(pool), &settings, Some(legacy)),
             Err(Error::Corruption(_))
         ));
     }

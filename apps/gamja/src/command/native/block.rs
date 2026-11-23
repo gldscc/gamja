@@ -1,7 +1,8 @@
 //! Explicit offline block provisioning and a separate durable owner endpoint.
 
 use crate::{
-    block_rpc::{self, RelocationPeer, Security, identity, read_pem},
+    block_rpc::{self, BlockHandle, RelocationPeer, Security, identity, read_pem},
+    daemon::native::ApprovalWorkers,
     number, text,
 };
 use contracts::{
@@ -105,18 +106,15 @@ impl Config {
         Ok(cfg)
     }
 
-    fn open(&self) -> Result<(pool::Pool, NativeBlockShard)> {
-        let pool = pool::Pool::open(&self.devices, volume::Limits::default())?;
+    fn open(&self) -> Result<(pool::OfflinePool, NativeBlockShard)> {
+        let pool = pool::OfflinePool::open(&self.devices, volume::Limits::default())?;
         let shard = pool.block_owner(ShardId(self.shard));
         Ok((pool, shard))
     }
 }
 
 impl Rpc {
-    fn start(
-        &self,
-        owner: Arc<NativeBlockShard>,
-    ) -> Result<(ServerHandle, Option<Arc<RelocationAdmin>>)> {
+    fn start(&self, owner: &BlockHandle) -> Result<(ServerHandle, Option<Arc<RelocationAdmin>>)> {
         let mut settings = crate::block_rpc::settings(self.bind, &self.token_file)?;
         if let Some(max) = self.max_connections {
             settings.max_connections = max;
@@ -136,11 +134,11 @@ impl Rpc {
         }
         let source_admin = block_rpc::configure_admin(
             &mut settings,
-            &owner,
+            owner,
             self.admin_identity.as_deref(),
             self.relocation_target.as_ref(),
         )?;
-        let server = self.security.start(settings, owner)?;
+        let server = self.security.start(settings, owner.block_owner())?;
         Ok((server, source_admin))
     }
 }
@@ -207,27 +205,35 @@ fn serve(config: Config) -> Result<()> {
     let rpc = config.rpc.as_ref().ok_or(Error::InvalidArgument(
         "block serving requires rpc configuration",
     ))?;
-    let (pool, mut owner) = config.open()?;
-    if let Some(cold) = &config.cold {
-        if rpc.max_workers.is_some_and(|workers| workers < 2) {
-            return Err(Error::InvalidArgument(
-                "Cold Block storage requires at least two RPC workers",
-            ));
+    let cold = match &config.cold {
+        Some(cold) => {
+            if rpc.max_workers.is_some_and(|workers| workers < 2) {
+                return Err(Error::InvalidArgument(
+                    "Cold Block storage requires at least two RPC workers",
+                ));
+            }
+            Some(cold.resolve()?)
         }
-        owner = owner.with_cold_storage(cold.resolve()?)?;
-    }
-    if config.coalesce_writes {
-        owner = owner.with_cross_volume_coalescing();
-    }
-    if rpc.max_workers.is_none_or(|workers| workers >= 2) {
-        owner = owner.with_standalone_attachment_recovery();
-    }
+        None => None,
+    };
+    let owner =
+        pool::approval::Owner::open_for_serving(&config.devices, volume::Limits::default(), true)?;
+    let handle = BlockHandle::open(
+        &owner,
+        ShardId(config.shard),
+        cold,
+        config.coalesce_writes,
+        true,
+        rpc.max_workers.is_none_or(|workers| workers >= 2),
+    )?;
+    let mut approval_workers = ApprovalWorkers::start(&[(&owner, rpc.max_workers.unwrap_or(2))])?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async move {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let (server, source_admin) = rpc.start(Arc::new(owner))?;
+        let (server, source_admin) = rpc.start(&handle)?;
+        drop(handle);
         println!("Block owner shard {} listening on {}", config.shard, server.address());
         let mut poll = tokio::time::interval(Duration::from_secs(1));
         let signal = loop {
@@ -241,6 +247,9 @@ fn serve(config: Config) -> Result<()> {
                     if server.is_finished() {
                         break Err(Error::ResourceExhausted("block owner listener stopped unexpectedly".into()));
                     }
+                    if approval_workers.has_failed() {
+                        break Err(Error::OutcomeUnknown("shared approval worker stopped; reopen the Store".into()));
+                    }
                 }
             }
         };
@@ -253,8 +262,9 @@ fn serve(config: Config) -> Result<()> {
             Some(source) => block_rpc::quiesce_relocation(&source, deadline).await,
             None => Ok(()),
         };
+        let workers_stopped = approval_workers.shutdown();
         if std::env::var_os("GAMJA_IO_BLOCK_COMMIT_SUMMARY").is_some_and(|value| value == "1") {
-            let commit = pool.raw_store().telemetry().commit;
+            let commit = owner.raw_store().telemetry().commit;
             eprintln!(
                 "block_owner_commit_summary shard={} device_commits={} root_publishes={} witness_pairs={} write_calls={} write_completed_bytes={} flush_calls={}",
                 config.shard,
@@ -266,8 +276,14 @@ fn serve(config: Config) -> Result<()> {
                 commit.io.flush_calls,
             );
         }
-        let drained = pool.drain(deadline.saturating_duration_since(Instant::now()));
-        signal.and(stopped).and(relocation).and(drained.map(|_| ()))?;
+        let drained = owner
+            .drain_for_maintenance(deadline.saturating_duration_since(Instant::now()))
+            .map(|_| ());
+        signal
+            .and(stopped)
+            .and(relocation)
+            .and(workers_stopped)
+            .and(drained)?;
         if Instant::now() > deadline {
             return Err(Error::ResourceExhausted("Block owner drain deadline exceeded".into()));
         }
@@ -331,12 +347,12 @@ fn move_between(
         ));
     }
     let [source_backing, target_backing] = backing.map_or([None; 2], |devices| devices.map(Some));
-    let source_pool = pool::Pool::open_for_store_move(
+    let source_pool = pool::OfflinePool::open_for_store_move(
         &source.devices,
         volume::Limits::default(),
         source_backing,
     )?;
-    let target_pool = pool::Pool::open_for_store_move(
+    let target_pool = pool::OfflinePool::open_for_store_move(
         &target.devices,
         volume::Limits::default(),
         target_backing,

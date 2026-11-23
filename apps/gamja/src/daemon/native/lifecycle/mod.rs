@@ -1,5 +1,8 @@
 //! Incremental maintenance; stop waits actual blocking work rather than aborting its future.
 
+mod approval;
+pub(crate) use approval::ApprovalWorkers;
+
 use contracts::containers::{Directory, Kind};
 use model::{Error, Result};
 use std::{

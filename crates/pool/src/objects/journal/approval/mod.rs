@@ -147,15 +147,7 @@ impl Mutation {
             .iter()
             .map(Frame::decode)
             .collect::<Result<Vec<_>>>()?;
-        let (registry, object_cost) = pool.metadata.checkpoint_object_cost(&object)?;
-        let cost = registry
-            + object_cost
-            + journal::checkpoint_cost(&receipt, &frames)
-            + journal::checkpoint_counter_cost(target.dataset)
-            + WriteCost {
-                operations: 3,
-                bytes: 256,
-            };
+        let cost = checkpoint_cost(pool, &object, &receipt, &frames)?;
         if !cost.fits(pool.store.limits().write_limit()) {
             return Err(Error::ResourceExhausted(
                 "S3 approval does not fit a checkpoint".into(),
@@ -179,13 +171,30 @@ pub fn matches(decision: &Decision<'_>) -> bool {
     decision.mutation.starts_with(b"OBJ2")
 }
 
+fn checkpoint_cost(
+    pool: &Pool,
+    object: &ObjectInfo,
+    receipt: &PreparedReceipt,
+    frames: &[Frame],
+) -> Result<WriteCost> {
+    let (registry, object_cost) = pool.metadata.checkpoint_object_cost(object)?;
+    Ok(registry
+        + object_cost
+        + journal::checkpoint_cost(receipt, frames)
+        + journal::checkpoint_counter_cost(object.dataset_id)
+        + WriteCost {
+            operations: 3,
+            bytes: 256,
+        })
+}
+
 pub fn checkpoint<'store>(
     tx: Transaction<'store>,
     pool: &Pool,
     payload: Payload<'_>,
     record: &Record,
     decision: Decision<'_>,
-) -> Result<Transaction<'store>> {
+) -> Result<(Transaction<'store>, bool)> {
     if !payload.belongs_to(&pool.store) {
         return Err(entry::corrupt(
             "S3 checkpoint received proof from another Store",
@@ -195,6 +204,10 @@ pub fn checkpoint<'store>(
     let ObjectReference::Blob(receipt) = &description.object.reference else {
         return Err(entry::corrupt("S3 approval has no Blob receipt"));
     };
+    let cost = checkpoint_cost(pool, &description.object, receipt, &description.frames)?;
+    if !(tx.write_cost() + cost).fits(tx.limits().write_limit()) {
+        return Ok((tx, false));
+    }
     let address = |offset, bytes| payload.segment_address(entry.body_offset() + offset, bytes);
     let encoded = pool.blob.restore_encoded(
         receipt,
@@ -207,6 +220,7 @@ pub fn checkpoint<'store>(
             pool.blob
                 .prepare_named_encoded_in(raw, &[&encoded], Some(&[receipt.operation_id]))
         })
+        .map(|tx| (tx, true))
 }
 
 fn describe(

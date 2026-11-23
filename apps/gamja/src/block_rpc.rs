@@ -2,6 +2,10 @@
 mod relocation;
 pub(crate) use relocation::{RelocationPeer, configure_admin, quiesce_relocation};
 
+use contracts::{
+    block::{BlockAdmin, BlockOwner},
+    routing::ShardId,
+};
 use model::{Error, Result};
 use std::{
     fs::File,
@@ -12,6 +16,80 @@ use std::{
 };
 use transport::ServerConfig;
 use zeroize::Zeroizing;
+
+pub(crate) enum BlockHandle {
+    Direct(Arc<pool::block::NativeBlockShard>),
+    Shared(Arc<pool::approval::Block>),
+}
+
+impl BlockHandle {
+    pub(crate) fn open(
+        owner: &pool::approval::Owner,
+        shard: ShardId,
+        cold: Option<pool::block::ColdConfig>,
+        coalesce_writes: bool,
+        cross_volume_coalescing: bool,
+        standalone_attachment_recovery: bool,
+    ) -> Result<Self> {
+        match owner {
+            pool::approval::Owner::Direct(pool) => {
+                let mut block = pool.block_owner(shard);
+                if let Some(config) = cold {
+                    block = block.with_cold_storage(config)?;
+                }
+                if coalesce_writes {
+                    block = if cross_volume_coalescing {
+                        block.with_cross_volume_coalescing()
+                    } else {
+                        block.with_coalesced_writes()
+                    };
+                }
+                if standalone_attachment_recovery {
+                    block = block.with_standalone_attachment_recovery();
+                }
+                Ok(Self::Direct(Arc::new(block)))
+            }
+            pool::approval::Owner::Shared(runtime) => {
+                let mut block = runtime.block_owner(shard);
+                if let Some(config) = cold {
+                    block = block.with_cold_storage(config)?;
+                }
+                if standalone_attachment_recovery {
+                    block = block.with_standalone_attachment_recovery();
+                }
+                Ok(Self::Shared(Arc::new(block)))
+            }
+        }
+    }
+
+    pub(crate) fn shard(&self) -> ShardId {
+        match self {
+            Self::Direct(owner) => owner.shard(),
+            Self::Shared(owner) => owner.shard(),
+        }
+    }
+
+    pub(crate) fn block_owner(&self) -> Arc<dyn BlockOwner> {
+        match self {
+            Self::Direct(owner) => owner.clone(),
+            Self::Shared(owner) => owner.clone(),
+        }
+    }
+
+    pub(crate) fn block_admin(&self) -> Arc<dyn BlockAdmin> {
+        match self {
+            Self::Direct(owner) => owner.clone(),
+            Self::Shared(owner) => owner.clone(),
+        }
+    }
+
+    pub(crate) fn cold_stats(&self) -> Option<pool::block::ColdStats> {
+        match self {
+            Self::Direct(owner) => owner.cold_stats(),
+            Self::Shared(owner) => owner.cold_stats(),
+        }
+    }
+}
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
@@ -67,7 +145,7 @@ impl Security {
     pub(crate) fn start(
         &self,
         settings: ServerConfig,
-        owner: Arc<pool::block::NativeBlockShard>,
+        owner: Arc<dyn BlockOwner>,
     ) -> Result<transport::ServerHandle> {
         match self {
             Self::Loopback { writer } => {

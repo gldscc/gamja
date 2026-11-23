@@ -710,7 +710,14 @@ token_file="sibling.token"
             std::thread::sleep(Duration::from_millis(5));
         }
         drop(stalled);
-        let pool = pool::Pool::open(
+        assert!(
+            pool::Pool::open(
+                &[root.path().join("gateway.img")],
+                volume::Limits::default(),
+            )
+            .is_err()
+        );
+        let pool = pool::OfflinePool::open(
             &[root.path().join("gateway.img")],
             volume::Limits::default(),
         )
@@ -1205,7 +1212,8 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     wait_ready(&mut owner, &socket);
     drain(&mut owner);
     let dataset = model::DatasetId(7);
-    let pool = pool::Pool::open(&source_devices, volume::Limits::default()).unwrap();
+    assert!(pool::Pool::open(&source_devices, volume::Limits::default()).is_err());
+    let pool = pool::OfflinePool::open(&source_devices, volume::Limits::default()).unwrap();
     let files = pool.filesystem(dataset, false).unwrap();
     let inode = files
         .create_node(
@@ -1279,17 +1287,17 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     let generations = || {
         let limits = volume::Limits::default();
         [
-            pool::Pool::open(&[base.join("primary.img")], limits.clone())
+            pool::OfflinePool::open(&[base.join("primary.img")], limits.clone())
                 .unwrap()
                 .raw_store()
                 .generation()
                 .unwrap(),
-            pool::Pool::open(&source_devices, limits.clone())
+            pool::OfflinePool::open(&source_devices, limits.clone())
                 .unwrap()
                 .raw_store()
                 .generation()
                 .unwrap(),
-            pool::Pool::open(&[base.join("new.img")], limits)
+            pool::OfflinePool::open(&[base.join("new.img")], limits)
                 .unwrap()
                 .raw_store()
                 .generation()
@@ -1346,7 +1354,8 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     let after = read_nfs(wait_ready(&mut owner, &socket).nfs.unwrap());
     assert_eq!(after, before);
     drain(&mut owner);
-    let retired = pool::Pool::open(&source_devices, volume::Limits::default()).unwrap();
+    assert!(pool::Pool::open(&source_devices, volume::Limits::default()).is_err());
+    let retired = pool::OfflinePool::open(&source_devices, volume::Limits::default()).unwrap();
     assert!(retired.filesystem(dataset, false).is_err());
 }
 fn read_nfs_payload(address: std::net::SocketAddr, maximum: u32) -> (Vec<u8>, Vec<u8>) {
@@ -1531,8 +1540,9 @@ fn native_daemon_raw_image_listeners_control_handoff_and_exclusive_owner() {
     assert!(reply.ok, "{:?}", reply.error);
     assert_eq!(reply.handoff_token.as_ref().unwrap().len(), 128);
     assert!(owner.0.wait().unwrap().success());
+    assert!(pool::Pool::open(std::slice::from_ref(&image), volume::Limits::default()).is_err());
     let reopened =
-        pool::Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
+        pool::OfflinePool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
     assert_eq!(reopened.id(), group);
     drop(reopened);
     let mut successor = spawn_owner(&config, reply.handoff_token.as_deref());
@@ -1972,7 +1982,10 @@ shard=1
         assert!(reply.ok, "{:?}", reply.error);
         assert!(owner.0.wait().unwrap().success());
         for (index, image) in images.into_iter().enumerate() {
-            let pool = pool::Pool::open(&[image], volume::Limits::default()).unwrap();
+            assert!(
+                pool::Pool::open(std::slice::from_ref(&image), volume::Limits::default()).is_err()
+            );
+            let pool = pool::OfflinePool::open(&[image], volume::Limits::default()).unwrap();
             let objects = pool.user_objects();
             let expected = objects
                 .head_object(model::DatasetId(7), keys[index])
@@ -2028,7 +2041,16 @@ shard=1
         } else {
             image.clone()
         };
-        let pool = pool::Pool::open(&[files_image], volume::Limits::default()).unwrap();
+        if embedded {
+            assert!(
+                pool::Pool::open(
+                    std::slice::from_ref(&files_image),
+                    volume::Limits::default()
+                )
+                .is_err()
+            );
+        }
+        let pool = pool::OfflinePool::open(&[files_image], volume::Limits::default()).unwrap();
         let files = pool.filesystem(model::DatasetId(7), true).unwrap();
         let objects = objects::FileObjects::new(files.clone()).unwrap();
         objects
@@ -2303,7 +2325,10 @@ shard=1
             assert!(owner.0.wait().unwrap().success());
         });
         if embedded {
-            let primary = pool::Pool::open(&[image], volume::Limits::default()).unwrap();
+            assert!(
+                pool::Pool::open(std::slice::from_ref(&image), volume::Limits::default()).is_err()
+            );
+            let primary = pool::OfflinePool::open(&[image], volume::Limits::default()).unwrap();
             assert!(!primary.contains_filesystem(model::DatasetId(7)).unwrap());
             drop(primary);
             let old = fs::read_to_string(&config).unwrap();

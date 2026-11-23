@@ -95,6 +95,27 @@ impl LaneCheckpoint {
     }
 }
 
+/// Uncheckpointed approval occupancy across the Store's two physical lanes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PendingStatus {
+    /// Number of uncheckpointed durable records currently queued in each lane.
+    pub lanes: [usize; 2],
+    /// Total uncheckpointed durable records across both lanes.
+    pub total: usize,
+    /// Maximum uncheckpointed records per lane before checkpointing is required.
+    pub max_lane: usize,
+}
+
+impl PendingStatus {
+    pub fn is_empty(self) -> bool {
+        self.total == 0
+    }
+
+    pub fn max_occupied(self) -> usize {
+        self.lanes[0].max(self.lanes[1])
+    }
+}
+
 /// The durable prefixes included in one successful checkpoint transaction.
 pub struct Checkpoint {
     store: [u8; 16],
@@ -344,6 +365,32 @@ impl ApprovalJournal {
             }
         }
         Ok(())
+    }
+
+    /// Report uncheckpointed record occupancy for each physical lane.
+    pub fn pending_status(&self) -> Result<PendingStatus> {
+        self.healthy()?;
+        let mut lanes = [0usize; 2];
+        for (slot, shard) in lanes.iter_mut().zip(&self.lanes) {
+            let state = shard.state()?;
+            let pending = state
+                .committed
+                .sequence
+                .checked_sub(state.checkpointed.sequence)
+                .ok_or_else(|| {
+                    Error::Corruption(
+                        "approval checkpoint sequence exceeds committed sequence".into(),
+                    )
+                })?;
+            *slot = usize::try_from(pending).map_err(|_| {
+                Error::Corruption("approval pending count exceeds platform width".into())
+            })?;
+        }
+        Ok(PendingStatus {
+            lanes,
+            total: lanes[0] + lanes[1],
+            max_lane: SLOTS as usize,
+        })
     }
 
     pub fn belongs_to(&self, store: &crate::Store) -> bool {

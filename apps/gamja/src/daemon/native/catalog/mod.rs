@@ -30,7 +30,7 @@ pub(super) struct SlotLease {
 }
 
 pub(super) struct Catalog {
-    pool: Arc<pool::Pool>,
+    pool: Arc<pool::approval::Owner>,
     records: Arc<dyn StateStore>,
     objects: Arc<dyn ObjectService>,
     active: RwLock<Active>,
@@ -62,7 +62,7 @@ impl Catalog {
     }
 
     pub fn open(
-        pool: Arc<pool::Pool>,
+        pool: Arc<pool::approval::Owner>,
         settings: &super::Settings,
         legacy: Option<Arc<pool::Files>>,
     ) -> Result<Arc<Self>> {
@@ -87,8 +87,10 @@ impl Catalog {
                 records.save("control", &encode(&control)?)?;
             }
         }
+        let objects =
+            pool.user_objects_with_threshold(settings.storage.small_object_threshold_bytes)?;
         let this = Arc::new(Self {
-            objects: pool.user_objects(),
+            objects,
             pool,
             records: records.clone(),
             active: RwLock::new(Active::default()),

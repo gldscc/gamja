@@ -85,7 +85,12 @@ fn approve_block_writes(dir: &Path, acknowledged: impl FnOnce() -> Result<()>) -
     assert_eq!(read[SECTOR_BYTES..], [19; 2 * SECTOR_BYTES]);
     writer.abort()?;
 
-    let cut = executor.checkpoint(1, checkpoint, |cut| view.retire(cut))?;
+    let cut = executor.checkpoint_prepared(
+        1,
+        |_| Ok(()),
+        |_, tx, payload, record, decision| checkpoint(tx, payload, record, decision),
+        |cut| view.retire(cut),
+    )?;
     assert_eq!(cut.count(), 1);
     owner.read(access, 0, &mut read)?;
     assert_eq!(read[SECTOR_BYTES..], [19; 2 * SECTOR_BYTES]);
@@ -179,7 +184,12 @@ fn block_range_recovers_acknowledged_discard_after_sigkill() -> Result<()> {
     assert_eq!(read[2 * SECTOR_BYTES..], [19; SECTOR_BYTES]);
 
     let executor = Executor::<Footprint, Mutation, 4>::new(journal)?;
-    let cut = executor.checkpoint(1, checkpoint, |cut| view.retire(cut))?;
+    let cut = executor.checkpoint_prepared(
+        1,
+        |_| Ok(()),
+        |_, tx, payload, record, decision| checkpoint(tx, payload, record, decision),
+        |cut| view.retire(cut),
+    )?;
     assert_eq!(cut.count(), 1);
     owner.read(access, 0, &mut read)?;
     assert_eq!(read[SECTOR_BYTES..2 * SECTOR_BYTES], [0; SECTOR_BYTES]);
