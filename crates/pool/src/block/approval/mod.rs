@@ -7,6 +7,7 @@ use super::{
 };
 use crate::approval::{Footprint, Resource};
 use bytes::Bytes;
+use contracts::routing::ShardId;
 use model::{Error, Result};
 use record::{Entry, MAX_SECTORS, REFERENCE_BYTES, Range, SectorReference};
 use std::sync::{Arc, Mutex};
@@ -52,12 +53,26 @@ pub(crate) fn checkpointed_reference(key: &[u8], value: &[u8]) -> Result<Option<
 }
 
 pub fn barrier(access: Access) -> Footprint {
+    volume_barrier(access.shard, access.volume)
+}
+
+pub(crate) fn volume_barrier(shard: ShardId, volume: VolumeId) -> Footprint {
     Footprint::Single([RangeAccess {
-        resource: resource(access),
+        resource: Resource::Block(shard.0, volume.0),
         start: 0,
         end: u64::MAX,
         write: true,
     }])
+}
+
+pub(crate) fn validate_barrier(
+    owner: &NativeBlockShard,
+    view: &View,
+    access: Access,
+) -> Result<()> {
+    view.check_owner(owner)?;
+    owner.checked_journal_scope(access)?;
+    Ok(())
 }
 
 fn resource(access: Access) -> Resource {
@@ -215,6 +230,13 @@ impl View {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn has_pending_volume(&self, shard: ShardId, volume: VolumeId) -> Result<bool> {
+        let entries = self.entries.lock().map_err(|_| poisoned())?;
+        Ok(entries.iter().flatten().any(|published| {
+            published.entry.span.shard == shard && published.entry.span.volume == volume
+        }))
     }
 
     pub fn project(

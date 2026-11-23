@@ -1,4 +1,7 @@
 //! Logical conflict resources carried by the Pool's shared Store executor.
+mod runtime;
+pub use runtime::{Block, BlockWrite, Completion, FileWrite, Outcome, Put, Runtime};
+
 use crate::{Files, Pool, block, files_approval, object_approval};
 use model::{DatasetId, Error, Result};
 use std::{cmp::Ordering, sync::Arc};

@@ -160,3 +160,16 @@ admission이 닫힌 뒤에만 회수한다. Blob 도달성에 더해 Block의 �
 는 미체크포인트 승인과 준비 중인 작업이 GC를 막고, Block·Files·S3가
 공유하는 세그먼트가 살아 있는 동안 참조 없는 다른 레인만 회수되는지
 확인한다.
+
+`pool::approval::Runtime`은 v6 Pool을 단독 소유하고 서버가 제공하는
+제한된 워커에서 Block·Files·S3 승인 요청을 실행한다. 접수 시 충돌
+순서를 기록하며 제출된 본문은 기존 크레딧 안에서 유지한다. 게시와
+실행기 슬롯 정리가 끝나면 승인 결과를 전달한다. Block FLUSH와 writer
+변경은 같은 볼륨의 접수 순서를 따르고, 체크포인트는 별도 호출로
+진행한다. `approval_queue_us`는 제출 이후 실행기 대기이고 장치와 저널
+슬롯 대기는 기존 계측에서 확인한다.
+
+`mise exec -- cargo test --locked --offline -p transport --lib block_rpc_reads_shared_approval_writes_after_restart`
+는 기존 Block RPC 서버에 새 실행기를 연결해 쓰기·DISCARD·FLUSH와
+체크포인트 전 재시작 복구를 확인한다. 서버의 기본 Pool 열기와 NFS·S3
+네트워크 진입점 전환은 아직 남아 있다.

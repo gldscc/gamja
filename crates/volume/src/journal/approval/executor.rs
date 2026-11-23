@@ -86,7 +86,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         check_footprint(footprint.as_ref())?;
         let mut schedule = self.lock()?;
         self.journal.healthy()?;
-        if self.journal.store().is_draining() {
+        if schedule.closed || self.journal.store().is_draining() {
             return Err(Error::ResourceExhausted(
                 "approval Store admission is closed".into(),
             ));
@@ -118,6 +118,59 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         Ok(canceled)
     }
 
+    /// Fence new receipts while allowing already admitted bodies to settle.
+    pub fn close_admission(&self) -> Result<()> {
+        let mut schedule = self.lock()?;
+        schedule.closed = true;
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    pub fn is_closed_and_idle(&self) -> Result<bool> {
+        let schedule = self.lock()?;
+        Ok(schedule.closed && schedule.active == 0)
+    }
+
+    pub fn require_healthy(&self) -> Result<()> {
+        self.journal.healthy()
+    }
+
+    /// A fenced owner cannot execute more work. Return commands that never
+    /// reached a lane so the server can complete their waiting clients.
+    pub fn reject_undispatched(&self, mut reject: impl FnMut(D)) {
+        let mut pending: [Option<(F, Option<D>)>; SLOTS] = std::array::from_fn(|_| None);
+        {
+            let mut schedule = self
+                .schedule
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if self.journal.healthy().is_ok() {
+                return;
+            }
+            schedule.closed = true;
+            for (index, destination) in pending.iter_mut().enumerate() {
+                let Some(entry) = &schedule.entries[index] else {
+                    continue;
+                };
+                if matches!(entry.phase, super::Phase::Running) {
+                    continue;
+                }
+                let receipt = entry.receipt;
+                *destination = Some(
+                    schedule
+                        .cancel(receipt)
+                        .expect("registered undispatched receipt"),
+                );
+            }
+            self.changed.notify_all();
+        }
+        for (_, decision) in pending.into_iter().flatten() {
+            if let Some(decision) = decision {
+                reject(decision);
+            }
+        }
+    }
+
     /// Called by a bounded background worker. The callback runs without the
     /// schedule lock. Deliver the returned result to the requester after this
     /// function returns, when its footprint has been settled.
@@ -131,6 +184,9 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
             let mut schedule = self.lock()?;
             loop {
                 self.journal.healthy()?;
+                if schedule.closed && schedule.active == 0 {
+                    return Ok(None);
+                }
                 if schedule.ready != 0 {
                     let lane = if schedule.ready & !schedule.barriers != 0 {
                         match self.journal.claim_lane() {
