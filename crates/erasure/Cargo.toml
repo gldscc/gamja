@@ -1,0 +1,12 @@
+[package]
+name = "erasure"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+blake3 = "1.8.7"
+model = { path = "../model" }
+
+[lints.rust]
+unsafe_code = "deny"
