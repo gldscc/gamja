@@ -1,18 +1,6 @@
-//! Shared I/O outcomes and synchronous ownership tags.
-use crate::Error;
+//! Shared synchronous I/O ownership tags.
 use std::cell::Cell;
 pub mod trace;
-
-#[derive(Debug)]
-pub enum PairApproval {
-    /// The owner declined both writes before publication.
-    Declined,
-    BothApproved,
-    /// The first ACK is durable. The second error may carry an uncertain outcome.
-    FirstApproved {
-        second_error: Error,
-    },
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(usize)]

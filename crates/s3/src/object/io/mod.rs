@@ -21,7 +21,6 @@ impl Gateway {
         &self,
         dataset: DatasetId,
         key: String,
-        whole: bool,
     ) -> S3Result<(OpenedRead, ObjectMeta)> {
         let permit = self.acquire_worker(true).await?;
         let storage = self.state.storage.clone();
@@ -31,13 +30,9 @@ impl Gateway {
                 key: &key,
                 expected_version: None,
             };
-            let read = if whole {
-                contracts::shard::read_whole(&storage, request)
-            } else {
-                contracts::shard::read(&storage, request)
-            }
-            .inspect_err(|error| read_failure("s3_read_select", 0, 0, error))
-            .map_err(storage_error)?;
+            let read = contracts::shard::read(&storage, request)
+                .inspect_err(|error| read_failure("s3_read_select", 0, 0, error))
+                .map_err(storage_error)?;
             let meta = read_meta(&read.object)?;
             Ok((OpenedRead { read, permit }, meta))
         })

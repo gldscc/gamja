@@ -323,23 +323,6 @@ fn cow_and_sector_journal_exchange_logical_sectors() -> Result<()> {
     )
 }
 
-#[cfg(feature = "journal-pipeline-experiment")]
-#[test]
-fn pipeline_and_sector_journals_exchange_logical_sectors() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    exercise_move(
-        dir.path(),
-        JournalChoice::Pipeline(&dir.path().join("source-journal")),
-        JournalChoice::Sector(&dir.path().join("target-journal")),
-    )?;
-    let dir = tempfile::tempdir()?;
-    exercise_move(
-        dir.path(),
-        JournalChoice::Sector(&dir.path().join("source-journal")),
-        JournalChoice::Pipeline(&dir.path().join("target-journal")),
-    )
-}
-
 fn exercise_move(
     dir: &Path,
     source_mode: JournalChoice<'_>,

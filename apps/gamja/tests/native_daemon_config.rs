@@ -583,7 +583,6 @@ allowed_algorithms=["EdDSA"]
 bind="127.0.0.1:0"
 work_directory="transient-s3"
 request_timeout_seconds=20
-remote_whole_reads=true
 [s3.buckets]
 objects=7
 [object_routing]

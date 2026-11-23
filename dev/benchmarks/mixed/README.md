@@ -59,15 +59,6 @@ Use `--mixed-reads-only` to run Block READ, S3 PUT and NFS together directly
 after corpus provisioning. This keeps prior writes from other measured
 cells out of each trial's initial Pool state.
 
-To measure Block approval sharing across volumes, use `--mixed-only`,
-`--block-volume-per-worker` and `--block-write-and-flush` with two Block
-workers and matching GJPIPE02 settings in both images. The fixture attaches
-two volumes to one owner. Each worker writes its own volume's 4 MiB window,
-and the recovery probe checks a distinct acknowledged marker on each volume.
-Use `control.before.coordination.block_pipeline_transitions` and its
-after value to count paired approvals. Keep the same two-volume fixture in
-both arms and retain the single-volume comparison separately.
-
 Use `--files-journal --mixed-only` for the same three protocols with NFS
 writes restricted to pre-existing 64 KiB blocks. The first owner start seeds
 one 4 MiB write file per worker and a separate activation file and sentinel.
@@ -76,14 +67,6 @@ overwrite to activate replay for dataset 1. It then starts the owner on the
 same Pool, verifies that overwrite, and measures the normal mixed cell.
 Every timed NFS write stays in the pre-seeded range and uses `O_DIRECT`
 and `fsync`. The normal memory, request and transfer limits apply.
-
-Add `--embedded-block-pool` for the single-daemon placement comparison.
-Use the same image in both arms and enable the Block pipeline and journal
-directory with `--server-env` in both. A shares one 32 MiB Store. B uses
-a 24 MiB Files Store and an 8 MiB Block Store on the same guest filesystem.
-The fixture verifies runtime Pool identities, budgets, node credits, cgroup
-caps and Linux device queue. It skips local recovery administrator bootstrap
-in both arms and still uses the same OIDC fixture and protocol sentinels.
 
 Run `object_owners.py --mixed-only` with matching `--image` and
 `--candidate-image` to compare one shared 32 MiB Store with a dedicated
@@ -140,28 +123,6 @@ guest. For a paired observation, use `--nfs-only` in place of `--mixed-only`
 to omit timed S3 and Block traffic while keeping both services configured
 under the same node credits. Their recovery sentinels still run outside the
 timed cell.
-
-For a forced Block rollover comparison, build each image with
-`journal-pipeline-experiment`. Use `--files-journal --mixed-only
---block-rollover-prefill` and set both environment values in each pipeline arm.
-
-```text
-GAMJA_CONFIG__BLOCK__JOURNAL_DIRECTORY=/var/lib/gamja/data/block-journal
-GAMJA_CONFIG__BLOCK__PIPELINE_JOURNAL=true
-```
-
-For COW versus pipeline, pass the same image and supply both values with
-`--candidate-env`. To compare two pipeline revisions, pass the baseline and
-candidate images and supply both values with `--server-env`.
-Each fresh arm acknowledges the same 16,255 singleton writes and FLUSHes
-before measurement. This leaves 128 slots in a grouped pipeline. The cell
-requires one observed reuse per pipeline arm and verifies an untouched
-old-cycle block and the normal sentinels after SIGKILL and reopen. Prefill
-activity falls outside the timed interval.
-Add `--block-rollover-live-prefix 1024` to put 1,024 distinct early-cycle
-payload pages outside the timed write range. These writes count toward the
-same prefill total, and the fixture reads every one after reopen. This
-exercises successive reuse grants while older payloads still need relocation.
 
 The trial writes three durable sentinels through the active protocol
 endpoints, kills the owner with SIGKILL, reopens the same Pool, compares the
@@ -334,13 +295,6 @@ With the guest kernel capture, the writer timeline also reports time before
 the matching ext4 sync and overlap with guest FLUSH and JBD2 intervals.
 Durable operations are aggregated per request before calculating stage
 percentiles.
-For a pipeline owner the same report also shows the first job's ready-to-check
-time, peer check to claim, and claim to proof submission. Only records
-with both timestamps enter a stage's quantiles.
-`block_pipeline_transitions` in the control snapshot counts successful paired
-approvals. With per-request execution credits a worker claims the ready batch
-when it runs. Shared execution credits use the existing bounded peer wait.
-
 The same report joins the wire preparation lines by request ID. Socket time
 includes body polling and verification in the HTTP path. Preparation service,
 channel waits and hashing can overlap, so their totals cannot be added to get
@@ -364,38 +318,6 @@ host controller suspends that VM process once per second during the cell,
 resumes it in a cleanup handler, and records actual intervals in
 `host-pauses.jsonl`. The mixed data disk and all protocol limits stay fixed.
 
-For Block pipeline write attribution, add
-`--server-env GAMJA_IO_JOURNAL_PHASE_PROBE=1` and
-`--server-env GAMJA_IO_JOINT_COW_PROBE=1` to the rollover run. Feed
-`journal-phases.log` to `journal_phases.py` for completed syscall bytes, device
-queue wait and service time per phase. `block_checkpoint` covers writes of the
-cursor and index, including fused fallback writes when present. `block_rollover`
-covers materialization and the reuse marker. Use `block-checkpoints.log` for
-rollover scan and writer timing. A `prepared=1` grant used verified pages
-from the maintenance lane, so its body load is outside the request interval.
-Files journal payload rows can cover only the
-durability call because the body was already submitted. Underlying filesystem
-writes and flushes appear in the guest disk counters.
-
-With `--stall-trace` and the Block rollover fixture, add `--proof-kernel-trace`
-to collect Linux monotonic tracefs events for the Block journal inode, the
-guest data disk and Gamja workers. Align the Linux phase rows using
-`guest_start_ns` and `guest_end_ns`, and join request rows by `request`.
-Use the guest clock envelopes to compare those intervals with host VM CPU.
-Rollover reads with the joint COW probe enabled also report the calling
-thread ID and guest thread CPU time. The kernel diagnostic joins those IDs
-to scheduling and journal page-cache events in the guest PID namespace.
-Run `python3 dev/benchmarks/mixed/rollover_timeline.py CELL_DIRECTORY` to
-compare proof and body reads by request. It attributes device completion
-time only when the full request range and interval match.
-Check the kernel ring's overrun counters before matching events. Guest block
-completion time includes virtualization and does not isolate the physical SSD.
-
-Files checkpoint device rows also include the enclosing COW commit stage.
-The kernel capture includes ext4 sync events for the Pool image and JBD2
-commits on its data partition. Use these with guest flush dispatch/completion
-and the sync caller's scheduler events to separate queue wait, barriers in
-flight and return from the syscall.
 For the final fused Files witness, `commit_timeline.py` reports the
 barrier already active at submission separately from barriers admitted
 during its wait, including those submitted later.
@@ -403,17 +325,9 @@ The same analysis groups Files checkpoints by edit count and matches them
 to the Store writer lease and the first observed payload barrier. Time
 before that barrier includes metadata staging and any I/O in the writer.
 
-Add `--nfs-write-tail-ms 60` to retain kernel events and recent host and
-guest samples only after the first NFS WRITE+fsync taking at least 60 ms.
-The server and client guests keep bounded overwrite rings for each CPU
-until the client posts a trigger. Client NFS status and SUNRPC events
-identify any retry by task and XID. With `GAMJA_NFS_SPLIT_TRACE=1`,
-`commit_timeline.py` matches delay replies to server refusal markers for the
-original XID and follows the client task to its new XID. With
-`GAMJA_IO_JOURNAL_PHASE_PROBE=1`, set
-`GAMJA_IO_JOURNAL_SLOW_US` to log device operations whose queue and service
-time together exceed the chosen threshold. Run release comparisons
-separately with these probes disabled.
+The journal phase probe accepts `GAMJA_IO_JOURNAL_SLOW_US` to report device
+operations above a queue-plus-service threshold. Use separate untraced
+runs for release comparisons.
 
 Use `--s3-repeat-puts --mixed-only` to measure repeated 1 MiB S3 payloads
 under distinct keys. The lab pre-seeds one pseudorandom body in the same

@@ -20,10 +20,6 @@ pub(crate) enum JournalPhase {
     FilesCheckpoint,
     NfsRead,
     Durable,
-    #[cfg(any(test, feature = "journal-pipeline-experiment"))]
-    BlockCheckpoint,
-    #[cfg(feature = "journal-pipeline-experiment")]
-    BlockRollover,
 }
 
 impl JournalPhase {
@@ -35,10 +31,6 @@ impl JournalPhase {
             Self::FilesCheckpoint => "files_checkpoint",
             Self::NfsRead => "nfs_read",
             Self::Durable => "durable",
-            #[cfg(any(test, feature = "journal-pipeline-experiment"))]
-            Self::BlockCheckpoint => "block_checkpoint",
-            #[cfg(feature = "journal-pipeline-experiment")]
-            Self::BlockRollover => "block_rollover",
         }
     }
 
@@ -119,14 +111,6 @@ fn journal_guest_clock_ns() -> u64 {
     {
         0
     }
-}
-
-#[cfg(all(target_os = "linux", feature = "journal-pipeline-experiment"))]
-fn rollover_read_cpu_ns() -> u64 {
-    use rustix::time::{ClockId, clock_gettime};
-
-    let now = clock_gettime(ClockId::ThreadCPUTime);
-    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -452,14 +436,9 @@ impl DeviceQueue {
             completed: None,
         };
         let guest_start_ns = journal_trace.map(|_| journal_guest_clock_ns()).unwrap_or(0);
-        #[cfg(all(target_os = "linux", feature = "journal-pipeline-experiment"))]
-        let cpu_start = journal_trace
-            .filter(|(trace, _)| matches!(trace.phase, JournalPhase::BlockRollover))
-            .filter(|_| matches!(op, IoOp::Read) && owner::trace::joint_cow_probe_enabled())
-            .map(|_| rollover_read_cpu_ns());
+
         let result = io();
-        #[cfg(all(target_os = "linux", feature = "journal-pipeline-experiment"))]
-        let cpu_end = cpu_start.map(|start| rollover_read_cpu_ns().saturating_sub(start));
+
         permit.completed = result.as_ref().ok().copied();
         if let Some(((trace, ready_ns), granted_ns)) = journal_trace.zip(granted_ns) {
             let guest_end_ns = journal_guest_clock_ns();
@@ -485,12 +464,9 @@ impl DeviceQueue {
             let tid = rustix::thread::gettid().as_raw_pid();
             #[cfg(not(target_os = "linux"))]
             let tid = 0;
-            #[cfg(all(target_os = "linux", feature = "journal-pipeline-experiment"))]
-            let thread_cpu_ns = cpu_end.unwrap_or(0);
-            #[cfg(not(all(target_os = "linux", feature = "journal-pipeline-experiment")))]
-            let thread_cpu_ns = 0;
+
             eprintln!(
-                "journal_durable_phase pid={} class={} phase={} op={} domain={domain} dev={dev} inode={inode} ready_ns={ready_ns} granted_ns={granted_ns} done_ns={done_ns} guest_start_ns={guest_start_ns} guest_end_ns={guest_end_ns} tid={tid} thread_cpu_ns={thread_cpu_ns} request={request} bytes={bytes} completed_bytes={completed_bytes} commit_stage={commit_stage:?} ok={}",
+                "journal_durable_phase pid={} class={} phase={} op={} domain={domain} dev={dev} inode={inode} ready_ns={ready_ns} granted_ns={granted_ns} done_ns={done_ns} guest_start_ns={guest_start_ns} guest_end_ns={guest_end_ns} tid={tid} request={request} bytes={bytes} completed_bytes={completed_bytes} commit_stage={commit_stage:?} ok={}",
                 std::process::id(),
                 class.name(),
                 trace.phase.name(),
@@ -850,35 +826,6 @@ impl Store {
         JournalPhase::FilesCheckpoint.observe_store(work)
     }
 
-    /// Sample only the raw Pool members. The observations are not I/O permits.
-    #[cfg(feature = "journal-pipeline-experiment")]
-    pub(crate) fn try_member_durable_pressure(
-        &self,
-    ) -> std::result::Result<(bool, bool), &'static str> {
-        let group = self
-            .inner
-            .group
-            .try_lock()
-            .map_err(|_| "group_unavailable")?;
-        let mut active = false;
-        let mut waiting = false;
-        for device in &group.devices {
-            let queue = &device.physical.file.queue;
-            if queue.limits.get().is_none() {
-                return Err("queue_disabled");
-            }
-            let state = queue.state.try_lock().map_err(|_| "queue_unavailable")?;
-            active |= state.flushes != 0;
-            waiting |= state.waiting[FILES_FLUSH] != 0
-                || Class::ALL.iter().any(|&class| {
-                    let lane = class as usize * IoOp::ALL.len();
-                    state.waiting[lane + IoOp::Flush as usize] != 0
-                        || state.waiting[lane + IoOp::DurableWrite as usize] != 0
-                });
-        }
-        Ok((active, waiting))
-    }
-
     /// Opt in before serving or configuring a different group on the same backing.
     pub fn enable_device_queue(&self) -> Result<()> {
         self.enable_device_queue_with_limits(self.limits())
@@ -956,68 +903,6 @@ mod tests {
         state.advance(FILES_FLUSH);
         assert_eq!(state.turn(limits), Some(block));
         assert!(!state.files_flush_yielded);
-    }
-
-    #[cfg(feature = "journal-pipeline-experiment")]
-    #[test]
-    fn pressure_samples_member_durable_work_without_waiting_or_counting_sidecars() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let path = temp.path().join("member");
-        let mut group = Group::create_image(&path, 64 << 20)?;
-        let mut member = IoFile::new(File::open(&path)?);
-        member.isolate_queue_for_test(crate::PAGE_BYTES)?;
-        let member = Arc::new(member);
-        group.devices[0].physical.file = member.clone();
-        let store = Store::new(group, crate::Limits::default())?;
-        let mut sidecar = IoFile::new(File::create(temp.path().join("journal"))?);
-        sidecar.isolate_queue_for_test(crate::PAGE_BYTES)?;
-        sidecar.queued(IoOp::Flush, 0, || {
-            assert_eq!(store.try_member_durable_pressure(), Ok((false, false)));
-            Ok(0)
-        })?;
-
-        {
-            let _group = store.inner.group.lock().unwrap();
-            assert_eq!(
-                store.try_member_durable_pressure(),
-                Err("group_unavailable")
-            );
-        }
-        {
-            let _state = member.queue.state.lock().unwrap();
-            assert_eq!(
-                store.try_member_durable_pressure(),
-                Err("queue_unavailable")
-            );
-        }
-        let timeout = Duration::from_secs(5);
-        thread::scope(|scope| {
-            let (entered_tx, entered) = mpsc::channel();
-            let (release, release_rx) = mpsc::channel();
-            let file = &member;
-            let active = scope.spawn(move || {
-                file.queued(IoOp::Flush, 0, || {
-                    entered_tx.send(()).unwrap();
-                    release_rx.recv_timeout(timeout).unwrap();
-                    Ok(0)
-                })
-            });
-            entered.recv_timeout(timeout).unwrap();
-            assert_eq!(store.try_member_durable_pressure(), Ok((true, false)));
-            let waiter = scope.spawn(|| member.queued(IoOp::DurableWrite, 1, || Ok(1)));
-            let started = Instant::now();
-            while member.queue.stats().unwrap().waiters == 0 {
-                assert!(started.elapsed() < timeout);
-                thread::yield_now();
-            }
-            assert_eq!(store.try_member_durable_pressure(), Ok((true, true)));
-            release.send(()).unwrap();
-            active.join().unwrap()?;
-            waiter.join().unwrap()?;
-            Ok::<(), Error>(())
-        })?;
-        assert_eq!(store.try_member_durable_pressure(), Ok((false, false)));
-        Ok(())
     }
 
     #[test]

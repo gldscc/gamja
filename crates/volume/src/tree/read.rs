@@ -76,36 +76,7 @@ impl Cursor {
         }
         result
     }
-    /// Visit matching leaf entries without loading their overflow values.
-    #[cfg(feature = "journal-pipeline-experiment")]
-    pub(crate) fn visit_prefix_value_headers<R: PageRead + ?Sized>(
-        &mut self,
-        reader: &R,
-        prefix: &[u8],
-        mut visit: impl FnMut(&[u8], usize, Option<&[u8]>) -> Result<bool>,
-    ) -> Result<bool> {
-        for _ in 0..MAX_SCAN {
-            let Some(entry) = self.next_entry(reader)? else {
-                return Ok(true);
-            };
-            let key = match entry.key {
-                Key::Inline(bytes) => bytes,
-                external => external.read(reader)?,
-            };
-            if !key.starts_with(prefix) {
-                return Ok(true);
-            }
-            let more = match entry.value {
-                Value::Inline(bytes) => visit(&key, bytes.len(), Some(&bytes))?,
-                Value::External { length, .. } => visit(&key, length, None)?,
-                Value::Packed { .. } => visit(&key, crate::PAGE_BYTES, None)?,
-            };
-            if !more {
-                return Ok(false);
-            }
-        }
-        Ok(false)
-    }
+
     fn initialize<R: PageRead + ?Sized>(&mut self, reader: &R) -> Result<()> {
         self.initialized = true;
         let Some(root) = self.root else {
@@ -403,74 +374,6 @@ impl Tree {
                 }
             }
         }
-        Ok(())
-    }
-}
-
-#[cfg(all(test, feature = "journal-pipeline-experiment"))]
-mod projection_tests {
-    use super::*;
-    use crate::{PAGE_BYTES, device::Group};
-    use std::cell::Cell;
-
-    #[test]
-    fn prefix_projection_resumes_without_reading_overflow_bodies() -> Result<()> {
-        struct ReadCounter<'a>(&'a Group, Cell<usize>);
-        impl PageRead for ReadCounter<'_> {
-            fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
-                let page = self.0.read_page(address)?;
-                if super::super::codec::decode(&page)?.kind == super::super::codec::VALUE_BLOB {
-                    self.1.set(self.1.get() + 1);
-                }
-                Ok(page)
-            }
-        }
-        let dir = tempfile::tempdir()?;
-        let mut disk = Group::create_image(dir.path().join("tree"), 32 << 20)?;
-        let mut tree = Tree::empty();
-        for number in 0..=MAX_SCAN {
-            let key = [b'p', number as u8];
-            let value = &[number as u8; PAGE_BYTES];
-            tree = tree.insert(&mut disk, &key, value)?;
-        }
-        tree = tree.insert(&mut disk, b"p\xff", b"extent")?;
-        tree = tree.insert(&mut disk, b"q", b"outside")?;
-        let reader = ReadCounter(&disk, Cell::new(0));
-        let mut after = [b'p', 0];
-        assert!(!tree.cursor(Some(b"p"))?.visit_prefix_value_headers(
-            &reader,
-            b"p",
-            |key, length, inline| {
-                assert_eq!((length, inline), (PAGE_BYTES, None));
-                after.copy_from_slice(key);
-                Ok(true)
-            }
-        )?);
-        assert_eq!(after[1] as usize, MAX_SCAN - 1);
-        let mut seen = 0;
-        assert!(tree.cursor(Some(&after))?.visit_prefix_value_headers(
-            &reader,
-            b"p",
-            |key, length, inline| {
-                if seen == 0 {
-                    assert_eq!(
-                        (key, length, inline),
-                        (&[b'p', MAX_SCAN as u8][..], PAGE_BYTES, None)
-                    );
-                } else {
-                    assert_eq!(
-                        (key, length, inline),
-                        (&b"p\xff"[..], 6, Some(&b"extent"[..]))
-                    );
-                }
-                seen += 1;
-                Ok(true)
-            }
-        )?);
-        assert_eq!(seen, 2);
-        assert_eq!(reader.1.get(), 0);
-        assert_eq!(tree.get(&reader, b"p\0")?.unwrap().len(), PAGE_BYTES);
-        assert_eq!(reader.1.get(), 2);
         Ok(())
     }
 }

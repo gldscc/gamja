@@ -41,22 +41,6 @@ impl<'a> Sectors<'a> {
         let rows = if let Some(journal) = &owner.journal {
             Rows::Journal(journal.index.checkpointed_pages(scope.key())?)
         } else {
-            #[cfg(feature = "journal-pipeline-experiment")]
-            if let Some(journal) = &owner.pipeline {
-                return Ok(Self {
-                    owner,
-                    scope,
-                    limit: bytes / SECTOR_BYTES as u64,
-                    cold: cold::ReadFrames::default(),
-                    rows: Rows::Journal(
-                        journal
-                            .index
-                            .read()
-                            .map_err(|_| pipeline::poisoned())?
-                            .checkpointed_pages(scope.key())?,
-                    ),
-                });
-            }
             return Self::cow(owner, scope, bytes, owner.store.snapshot()?);
         };
         Ok(Self {
@@ -110,14 +94,7 @@ impl<'a> Sectors<'a> {
                 if let Some(journal) = &self.owner.journal {
                     journal.index.read_checkpointed_page(&row, &mut page)?;
                 }
-                #[cfg(feature = "journal-pipeline-experiment")]
-                if let Some(journal) = &self.owner.pipeline {
-                    journal
-                        .index
-                        .read()
-                        .map_err(|_| pipeline::poisoned())?
-                        .read_checkpointed_page(&row, &mut page)?;
-                }
+
                 len
             }
         };
@@ -140,20 +117,7 @@ pub(super) fn checkpoint(owner: &NativeBlockShard) -> Result<()> {
     if let Some(journal) = &owner.journal {
         journal.checkpoint_all()?;
     }
-    #[cfg(feature = "journal-pipeline-experiment")]
-    if let Some(journal) = &owner.pipeline {
-        journal
-            .index
-            .write()
-            .map_err(|_| pipeline::poisoned())?
-            .update_pages(
-                volume::budget::WriteCost {
-                    operations: 0,
-                    bytes: 0,
-                },
-                |_| Ok(()),
-            )?;
-    }
+
     Ok(())
 }
 
@@ -210,26 +174,7 @@ fn put_batch(owner: &NativeBlockShard, scope: &Scope, batch: &[Sector]) -> Resul
             Ok(())
         });
     }
-    #[cfg(feature = "journal-pipeline-experiment")]
-    if let Some(journal) = &owner.pipeline {
-        let cost = volume::budget::WriteCost {
-            operations: batch.len(),
-            bytes: batch.len()
-                * (volume::journal::PipelinePageIndex::key_overhead()
-                    + SECTOR_KEY_BYTES
-                    + SECTOR_BYTES),
-        };
-        return journal
-            .index
-            .write()
-            .map_err(|_| pipeline::poisoned())?
-            .update_pages(cost, |put| {
-                for sector in batch {
-                    put(&scope.sector(sector.index), Some(&sector.page))?;
-                }
-                Ok(())
-            });
-    }
+
     owner.store.transaction_wait(WRITE_WAIT, |tx| {
         for sector in batch {
             tx.put(&scope.sector(sector.index), &sector.page)?;

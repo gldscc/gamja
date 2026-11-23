@@ -131,35 +131,6 @@ fn verify(object: ObjectInfo, dataset: DatasetId, key: &str) -> Result<ObjectInf
 }
 
 impl ObjectService for ObjectClient {
-    fn open_whole_read(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-    ) -> Option<Result<contracts::shard::ReadReply>> {
-        Some((|| {
-            let request = request(wire::READ_WHOLE_OBJECT, dataset, key)?.finish()?;
-            let response = self.connection.post("/v1/objects/read", request)?;
-            if !response.status().is_success() {
-                return self
-                    .connection
-                    .decode_with_limit(response, wire::MAX_ERROR_REPLY, |_| {
-                        Err(Error::Corruption(
-                            "unexpected successful error response".into(),
-                        ))
-                    });
-            }
-            let mut reader = response.into_body().into_reader();
-            let object = verify(wire::stream::read_object_prefix(&mut reader)?, dataset, key)?;
-            if object.size > self.connection.max_stream_bytes {
-                return Err(Error::InvalidArgument("object exceeds RPC stream limit"));
-            }
-            let body = Box::new(WholeRead {
-                reader,
-                length: object.size,
-            });
-            Ok(contracts::shard::ReadReply { object, body })
-        })())
-    }
     fn publication(&self) -> Option<&dyn ObjectPublication> {
         Some(self)
     }
@@ -300,39 +271,6 @@ impl ObjectService for ObjectClient {
         let mut e = request(wire::RENAME, dataset, source)?;
         e.string(destination)?;
         self.connection.message("/v1/objects", e, |_| Ok(()))
-    }
-}
-
-struct WholeRead {
-    reader: ureq::BodyReader<'static>,
-    length: u64,
-}
-impl WholeRead {
-    fn check_range(&self, offset: u64, length: u64) -> Result<()> {
-        if offset != 0 || length != self.length {
-            return Err(Error::InvalidArgument(
-                "whole RPC read requires complete range",
-            ));
-        }
-        Ok(())
-    }
-}
-impl contracts::shard::ReadBody for WholeRead {
-    fn copy(mut self: Box<Self>, offset: u64, length: u64, output: &mut dyn Write) -> Result<()> {
-        self.check_range(offset, length)?;
-        wire::stream::decode(&mut self.reader, length, output)
-    }
-    fn supports_frames(&self) -> bool {
-        self.length != 0
-    }
-    fn frames(
-        mut self: Box<Self>,
-        offset: u64,
-        length: u64,
-        sink: &mut dyn contracts::frames::FrameSink,
-    ) -> Result<()> {
-        self.check_range(offset, length)?;
-        wire::stream::decode_frames(&mut self.reader, length, sink)
     }
 }
 

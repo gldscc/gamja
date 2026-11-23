@@ -21,16 +21,11 @@ mod live;
 mod mutation;
 mod ordered;
 mod pages;
-#[cfg(feature = "journal-pipeline-experiment")]
-mod pipeline;
+
 mod reclaim;
 use live::Live;
 use mutation::{DELETE, MAX_KEY, PUT, decode, encode_pair, validate_key};
 pub use pages::CheckpointedPages;
-#[cfg(feature = "journal-pipeline-experiment")]
-pub use pipeline::{
-    PipelineCheckpointPlan, PipelinePageIndex, PipelineReuseScan, PipelineReuseWindow,
-};
 
 const PREFIX: &[u8] = b"\x81volume/shard-index/";
 type PageWrite<'a> = dyn FnMut(&[u8], Option<&[u8; PAGE_BYTES]>) -> Result<()> + 'a;

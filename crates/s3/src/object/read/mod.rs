@@ -18,13 +18,7 @@ pub(crate) async fn get(
     {
         return Err(s3s::s3_error!(NotImplemented));
     }
-    let whole = gateway.state.config.remote_whole_reads
-        && req.input.range.is_none()
-        && req.input.if_match.is_none()
-        && req.input.if_none_match.is_none();
-    let (opened, meta) = gateway
-        .open_with_meta(dataset, req.input.key, whole)
-        .await?;
+    let (opened, meta) = gateway.open_with_meta(dataset, req.input.key).await?;
     let etag = ETag::Strong(meta.etag);
     if req
         .input

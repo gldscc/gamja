@@ -324,8 +324,6 @@ pub struct S3 {
     pub max_active_requests: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_credits: Option<bool>,
-    #[serde(default)]
-    pub remote_whole_reads: bool,
     #[serde(default = "s3_workers")]
     pub storage_workers: usize,
     #[serde(default = "s3_workers")]
@@ -646,11 +644,6 @@ impl Settings {
         }
         if let Some(block) = &self.block {
             block.validate()?;
-            if block.share_ready_execution && !self.storage.coordinated_io {
-                return Err(Error::InvalidArgument(
-                    "share_ready_execution requires coordinated I/O",
-                ));
-            }
         }
         if let Some(registry) = &self.registry {
             registry.validate(self)?;
@@ -829,7 +822,6 @@ impl S3 {
         });
         config.max_connections = self.max_connections;
         config.max_active_requests = self.max_active_requests;
-        config.remote_whole_reads = self.remote_whole_reads;
         config.storage_workers = self.storage_workers;
         config.read_workers = self.read_workers;
         config.stream_buffer_bytes = self.stream_buffer_bytes;

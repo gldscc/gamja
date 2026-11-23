@@ -4,7 +4,6 @@ mod block;
 mod limits;
 mod metadata;
 mod objects;
-mod response_chunk;
 mod work;
 
 use crate::wire;
@@ -36,7 +35,6 @@ pub struct ServerConfig {
     pub max_stream_bytes: u64,
     pub request_timeout: Duration,
     pub node_credits: Option<Arc<contracts::admission::Credits>>,
-    pub share_ready_execution: bool,
     pub memory_reserve: Option<Arc<MemoryReserve>>,
     /// Durable ownership proof exposed by the Objects listener's authenticated probe.
     pub object_activation_digest: Option<[u8; 32]>,
@@ -57,7 +55,6 @@ impl ServerConfig {
             max_stream_bytes: 64 * 1024 * 1024 * 1024,
             request_timeout: Duration::from_secs(30),
             node_credits: None,
-            share_ready_execution: false,
             memory_reserve: None,
             object_activation_digest: None,
             block_admin: None,
@@ -94,11 +91,8 @@ struct ServerState {
     workers: Arc<Semaphore>,
     backend: Backend,
     block_checkpoint: Option<Arc<Notify>>,
-    block_ready: Option<Arc<block::ReadyLane>>,
-    block_intake: Option<Arc<Semaphore>>,
 }
-use response_chunk::ResponseChunk;
-type ResponseBody = UnsyncBoxBody<ResponseChunk, Infallible>;
+type ResponseBody = UnsyncBoxBody<Bytes, Infallible>;
 
 pub struct ServerHandle {
     address: SocketAddr,
@@ -225,13 +219,6 @@ fn start(
             "Block administration requires an explicitly authorized mTLS peer",
         ));
     }
-    let accepts_ready_pairs =
-        matches!(&backend, Backend::Block(owner, _) if owner.accepts_ready_sector_pairs());
-    if config.share_ready_execution && (!accepts_ready_pairs || config.node_credits.is_none()) {
-        return Err(Error::InvalidArgument(
-            "shared Block execution requires a ready owner and node credits",
-        ));
-    }
     let authorization = auth::Authorization::new(&config.token)?;
     let listener = TcpListener::bind(config.bind)?;
     listener.set_nonblocking(true)?;
@@ -251,26 +238,12 @@ fn start(
     let block_checkpoint =
         matches!(&backend, Backend::Block(owner, _) if owner.has_background_checkpoint())
             .then(|| Arc::new(Notify::new()));
-    let block_ready = accepts_ready_pairs.then(|| Arc::new(block::ReadyLane::default()));
-    let block_intake = if config.share_ready_execution {
-        let launches = config
-            .node_credits
-            .as_ref()
-            .unwrap()
-            .class_launch_capacity(model::io::Class::Block)
-            .min(config.max_workers);
-        Some(Arc::new(Semaphore::new(launches)))
-    } else {
-        None
-    };
     let state = Arc::new(ServerState {
         workers: Arc::new(Semaphore::new(config.max_workers)),
         config,
         authorization,
         backend,
         block_checkpoint,
-        block_ready,
-        block_intake,
     });
     let (stop, mut stopped) = oneshot::channel();
     let thread = thread::Builder::new()
@@ -476,7 +449,7 @@ async fn handle(request: Request<Incoming>, state: Arc<ServerState>) -> Response
     }
 }
 fn response(status: u16, bytes: impl Into<Bytes>) -> Response<ResponseBody> {
-    let mut response = Response::new(Full::new(ResponseChunk::from(bytes.into())).boxed_unsync());
+    let mut response = Response::new(Full::new(bytes.into()).boxed_unsync());
     *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
     response.headers_mut().insert(
         hyper::header::CONTENT_TYPE,

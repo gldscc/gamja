@@ -252,18 +252,6 @@ impl ObjectService for RangeObjects {
             )
         }))
     }
-    fn open_whole_read(&self, dataset: DatasetId, key: &str) -> Option<Result<ReadReply>> {
-        Some(self.route(dataset, key).and_then(|owner| {
-            shard::read_whole(
-                owner,
-                ReadRequest {
-                    dataset,
-                    key,
-                    expected_version: None,
-                },
-            )
-        }))
-    }
 
     fn verified_frames(&self, object: &ObjectInfo) -> Option<&dyn VerifiedFrameSource> {
         self.route(object.dataset_id, &object.key)

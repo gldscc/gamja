@@ -56,8 +56,6 @@ struct Config {
     shard: u32,
     journal_directory: Option<PathBuf>,
     #[serde(default)]
-    pipeline_journal: bool,
-    #[serde(default)]
     coalesce_writes: bool,
     rpc: Option<Rpc>,
     cold: Option<crate::block_rpc::ColdSettings>,
@@ -90,9 +88,7 @@ impl Config {
             ));
         }
         if let Some(cold) = &cfg.cold {
-            cold.resolve(cfg.journal_choice()?)?;
-        } else {
-            cfg.journal_choice()?;
+            cold.resolve(cfg.journal_choice())?;
         }
         if let Some(pathname) = &mut cfg.journal_directory
             && !pathname.is_absolute()
@@ -108,14 +104,14 @@ impl Config {
     }
 
     fn open(&self) -> Result<(pool::Pool, NativeBlockShard)> {
-        let journal = self.journal_choice()?;
+        let journal = self.journal_choice();
         let pool = pool::Pool::open(&self.devices, volume::Limits::default())?;
         let shard = pool.block_owner(ShardId(self.shard), journal)?;
         Ok((pool, shard))
     }
 
-    fn journal_choice(&self) -> Result<JournalChoice<'_>> {
-        JournalChoice::select(self.journal_directory.as_deref(), self.pipeline_journal)
+    fn journal_choice(&self) -> JournalChoice<'_> {
+        JournalChoice::select(self.journal_directory.as_deref())
     }
 }
 
@@ -152,7 +148,6 @@ impl Rpc {
             None
         };
         if let Some(admin) = &self.admin_identity {
-            owner.validate_provisioning()?;
             settings.block_admin = Some(transport::BlockAdminPeer {
                 identity: identity(admin)?,
                 owner: match &source_admin {
@@ -210,8 +205,8 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
             let source = Config::read(Path::new(source))?;
             let target = Config::read(Path::new(target))?;
             if cmd == "move-cow-volume"
-                && (!matches!(source.journal_choice()?, JournalChoice::Direct)
-                    || !matches!(target.journal_choice()?, JournalChoice::Direct))
+                && (!matches!(source.journal_choice(), JournalChoice::Direct)
+                    || !matches!(target.journal_choice(), JournalChoice::Direct))
             {
                 return Err(Error::InvalidArgument(
                     "move-cow-volume requires COW configurations",
@@ -247,7 +242,7 @@ fn serve(config: Config) -> Result<()> {
                 "Cold Block storage requires at least two RPC workers",
             ));
         }
-        owner = owner.with_cold_storage(cold.resolve(config.journal_choice()?)?)?;
+        owner = owner.with_cold_storage(cold.resolve(config.journal_choice())?)?;
     }
     if config.coalesce_writes {
         owner = owner.with_cross_volume_coalescing();

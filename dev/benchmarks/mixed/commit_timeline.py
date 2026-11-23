@@ -203,7 +203,7 @@ def analyze(folder):
                 block_grants[row["request"]].append(row)
         if row["op"] in ("flush", "durable_write"):
             phases[row["pid"], row["class"], row["request"]].append((row["granted_ns"], row["done_ns"]))
-    checkpoint_log = folder/"block-checkpoints.log"
+    checkpoint_log = folder/"s3-checkpoints.log"
     checkpoints = list(records(checkpoint_log, "s3_checkpoint_probe ")) if checkpoint_log.is_file() else []
     files_log = folder/"files-journal.log"
     files_checkpoints = list(records(files_log, "files_checkpoint ", ("pool",))) if files_log.is_file() else []
@@ -283,16 +283,6 @@ def analyze(folder):
         for stage, totals in combined.items():
             for key, value in totals.items():
                 phase_totals[stage][key].append(value)
-    ready_spans = {}
-    for begin, end in (
-        ("block_ready_ns", "block_peer_check_ns"),
-        ("block_peer_check_ns", "block_claimed_ns"),
-        ("block_claimed_ns", "block_proof_submit_ns"),
-    ):
-        values = [row[end] - row[begin] for row in retained
-                  if 0 < row.get(begin, 0) <= row.get(end, 0)]
-        if values:
-            ready_spans[f"{begin.removesuffix('_ns')}_to_{end.removesuffix('_ns')}"] = stats(values)
     return dict(joined=len(joined), block_successes=sum(row["result"] == "ok" for row in attempts),
                 block_writer_leases=sum(row["class"] == "block" for row in leases),
                 retained_owner_stage_us={
@@ -308,7 +298,6 @@ def analyze(folder):
                                        for name,stages in kernel_by_phase.items()},
                 block_kernel_trace_window_ns=kernel[3],
                 slowest_block_grants=slowest_block_grants,
-                ready_spans_ns=ready_spans,
                 files_witness_admission=files_witness_admission(device_rows),
                 files_checkpoint_holds=files_checkpoint_holds(files_checkpoints, leases, device_rows),
                 nfs_delay_tail=nfs_delay_tail(folder),

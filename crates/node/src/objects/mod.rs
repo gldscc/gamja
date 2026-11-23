@@ -32,16 +32,7 @@ impl ObjectService for LocalObjects {
             expected_version: None,
         }))
     }
-    fn open_whole_read(&self, dataset: DatasetId, key: &str) -> Option<Result<ReadReply>> {
-        Some(contracts::shard::read_whole(
-            &self.owner.objects,
-            ReadRequest {
-                dataset,
-                key,
-                expected_version: None,
-            },
-        ))
-    }
+
     fn cloning(&self) -> Option<&dyn ObjectCloning> {
         self.owner.objects.cloning()
     }

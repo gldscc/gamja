@@ -144,14 +144,14 @@ fn gateway() -> (tempfile::TempDir, Arc<Backend>, Gateway) {
 async fn read_admission_precedes_open_and_header_failures_drop_snapshot_before_permit() {
     let (_dir, backend, gateway) = gateway();
     let (first, _) = gateway
-        .open_with_meta(DatasetId(7), "one".into(), false)
+        .open_with_meta(DatasetId(7), "one".into())
         .await
         .unwrap();
     let (second, _) = gateway
-        .open_with_meta(DatasetId(7), "two".into(), false)
+        .open_with_meta(DatasetId(7), "two".into())
         .await
         .unwrap();
-    let third = gateway.open_with_meta(DatasetId(7), "three".into(), false);
+    let third = gateway.open_with_meta(DatasetId(7), "three".into());
     tokio::pin!(third);
     assert!(futures_util::poll!(&mut third).is_pending());
     assert_eq!(backend.opens.load(Ordering::SeqCst), 2);
@@ -163,7 +163,7 @@ async fn read_admission_precedes_open_and_header_failures_drop_snapshot_before_p
     backend.bad_meta.store(true, Ordering::SeqCst);
     assert!(
         gateway
-            .open_with_meta(DatasetId(7), "bad".into(), false)
+            .open_with_meta(DatasetId(7), "bad".into())
             .await
             .is_err()
     );
@@ -175,7 +175,7 @@ async fn terminal_copy_error_withholds_last_frame_and_cancel_drains_actual_body(
     let (_dir, backend, gateway) = gateway();
     backend.late.store(true, Ordering::SeqCst);
     let (read, _) = gateway
-        .open_with_meta(DatasetId(7), "late".into(), false)
+        .open_with_meta(DatasetId(7), "late".into())
         .await
         .unwrap();
     let mut stream = gateway.stream_read_body(read, 0, 1).unwrap();
@@ -183,7 +183,7 @@ async fn terminal_copy_error_withholds_last_frame_and_cancel_drains_actual_body(
     drop(stream);
     backend.late.store(false, Ordering::SeqCst);
     let (read, _) = gateway
-        .open_with_meta(DatasetId(7), "cancel".into(), false)
+        .open_with_meta(DatasetId(7), "cancel".into())
         .await
         .unwrap();
     let stream = gateway

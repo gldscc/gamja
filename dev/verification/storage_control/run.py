@@ -252,7 +252,6 @@ allowed_algorithms=["EdDSA"]
 [s3]
 bind="0.0.0.0:9000"
 work_directory="/data/s3"
-remote_whole_reads=true
 [s3.buckets]
 objects=1
 [object_routing]

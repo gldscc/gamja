@@ -3,7 +3,7 @@ use crate::{
     Error, Result,
     budget::Class,
     telemetry::Stage,
-    tree::{self, Mutation, Tree},
+    tree::{self, Tree},
 };
 use std::sync::atomic::Ordering;
 
@@ -17,8 +17,8 @@ enum Publication {
 }
 
 impl Transaction<'_> {
-    fn apply_mutations(&mut self, borrowed: Option<&[Mutation<'_>]>) -> Result<()> {
-        let count = borrowed.map_or_else(|| self.overlay.len(), <[_]>::len);
+    fn apply_mutations(&mut self) -> Result<()> {
+        let count = self.overlay.len();
         if count == 0 {
             return Ok(());
         }
@@ -26,14 +26,7 @@ impl Transaction<'_> {
             .checked_sub(tree::WORKING_BYTES)
             .ok_or_else(crate::budget::exhausted)?;
         let _scratch = self.inner.reserve(additional, Class::General)?;
-        let own;
-        let mutations = match borrowed {
-            Some(mutations) => mutations,
-            None => {
-                own = self.overlay.mutations();
-                &own
-            }
-        };
+        let mutations = self.overlay.mutations();
         let committed = self.group.snapshot_reader()?;
         let mut writer = Writer {
             group: &mut self.group,
@@ -42,69 +35,26 @@ impl Transaction<'_> {
             appended: &mut self.appended_bytes,
             limit: self.inner.budget.limits().max_write_bytes,
         };
-        let updated = self.tree.apply_batch(&mut writer, mutations)?;
+        let updated = self.tree.apply_batch(&mut writer, &mutations)?;
         self.dirty |= updated.root() != self.tree.root();
         self.tree = updated;
         Ok(())
     }
     pub fn commit(self) -> Result<u64> {
-        self.commit_batch(None, Publication::Durable)
+        self.commit_batch(Publication::Durable)
     }
 
     /// Test-only staging of metadata already accepted by another durable journal.
     #[cfg(test)]
     pub(crate) fn derive_replayable(self) -> Result<u64> {
-        self.commit_batch(None, Publication::Replayable)
+        self.commit_batch(Publication::Replayable)
     }
 
-    /// The owner holds the input's Store reservation until this fresh writer finishes.
-    #[cfg(feature = "journal-pipeline-experiment")]
-    pub(crate) fn commit_sorted(self, mutations: &[Mutation<'_>]) -> Result<u64> {
-        self.commit_sorted_with_check(mutations, |_| Ok(()))
-    }
-
-    /// Check the committed base under the same writer before applying borrowed edits.
-    #[cfg(feature = "journal-pipeline-experiment")]
-    pub(crate) fn commit_sorted_with_check(
-        mut self,
-        mutations: &[Mutation<'_>],
-        check: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<Option<crate::Value>>) -> Result<()>,
-    ) -> Result<u64> {
-        if self.operations != 0 {
-            return Err(Error::Conflict(
-                "sorted commit requires a fresh writer".into(),
-            ));
-        }
-        check(&mut |key| self.get(key))?;
-        let bytes = mutations
-            .iter()
-            .try_fold(self.logical_bytes, |sum, mutation| {
-                sum.checked_add(mutation.key.len())
-                    .and_then(|n| n.checked_add(mutation.value.map_or(0, <[u8]>::len)))
-                    .ok_or_else(crate::budget::exhausted)
-            })?;
-        let cost = crate::budget::WriteCost {
-            operations: self
-                .operations
-                .checked_add(mutations.len())
-                .ok_or_else(crate::budget::exhausted)?,
-            bytes,
-        };
-        cost.check(self.limits().write_limit())?;
-        self.operations = cost.operations;
-        self.logical_bytes = cost.bytes;
-        self.commit_batch(Some(mutations), Publication::Durable)
-    }
-
-    fn commit_batch(
-        self,
-        borrowed: Option<&[Mutation<'_>]>,
-        publication: Publication,
-    ) -> Result<u64> {
+    fn commit_batch(self, publication: Publication) -> Result<u64> {
         let started = std::time::Instant::now();
         let inner = self.inner;
         let bytes = self.logical_bytes as u64;
-        let result = self.commit_measured(borrowed, publication);
+        let result = self.commit_measured(publication);
         let elapsed = started.elapsed();
         inner
             .metrics
@@ -118,11 +68,7 @@ impl Transaction<'_> {
         );
         result
     }
-    fn commit_measured(
-        mut self,
-        borrowed: Option<&[Mutation<'_>]>,
-        publication: Publication,
-    ) -> Result<u64> {
+    fn commit_measured(mut self, publication: Publication) -> Result<u64> {
         if self.failed {
             self.rollback()?;
             return Err(Error::Conflict(
@@ -137,7 +83,7 @@ impl Transaction<'_> {
         if let Err(error) = inner
             .metrics
             .commit
-            .measure(Stage::OverlayApply, || self.apply_mutations(borrowed))
+            .measure(Stage::OverlayApply, || self.apply_mutations())
         {
             let fence = matches!(
                 error,

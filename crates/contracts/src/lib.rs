@@ -39,10 +39,7 @@ pub trait ObjectService: Send + Sync {
     fn open_read(&self, _dataset: DatasetId, _key: &str) -> Option<Result<shard::ReadReply>> {
         None
     }
-    /// The caller intends to consume the entire selected object without conditions.
-    fn open_whole_read(&self, _dataset: DatasetId, _key: &str) -> Option<Result<shard::ReadReply>> {
-        None
-    }
+
     fn shard(&self) -> Option<&dyn shard::ShardService> {
         None
     }

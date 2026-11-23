@@ -120,19 +120,6 @@ pub fn read(
     }
 }
 
-pub fn read_whole(
-    objects: &std::sync::Arc<dyn crate::ObjectService>,
-    request: ReadRequest<'_>,
-) -> Result<ReadReply> {
-    if request.expected_version.is_none()
-        && let Some(reply) = objects.open_whole_read(request.dataset, request.key)
-    {
-        validate_reply(reply?, request)
-    } else {
-        read(objects, request)
-    }
-}
-
 struct LegacyBody {
     objects: std::sync::Arc<dyn crate::ObjectService>,
     object: ObjectInfo,

@@ -4,7 +4,7 @@
 
 ## 현재 구현
 
-- S3는 시작 시 주입한 정적 배치에 대해 독립 owner에 키 범위를 나누고 원격 owner에 직접 인증 RPC를 전송한다. `LIST`는 범위별 정렬과 논리 cursor를 유지한다. `s3.remote_whole_reads`를 켜면 조건 없는 전체 GET에서 owner RPC 한 번으로 선택한 버전의 메타데이터와 본문을 전송한다. 기본값과 Range·조건부 GET은 메타데이터를 조회한 뒤 같은 버전으로 읽는 경로를 사용한다. 온라인 epoch 교체, 전체 페이지의 다중 owner read stamp, 원자적 교차 owner rename은 이후 계약이다. [범위 구현](../../crates/node/src/objects/ranges.rs) · [전체 읽기 RPC](../../crates/transport/src/client/objects.rs) · [네이티브 배치 설정](../../apps/gamja/src/daemon/native/config/README.md#static-s3-owner-ranges)
+- S3는 시작 시 주입한 정적 배치에 대해 독립 owner에 키 범위를 나누고 원격 owner에 직접 인증 RPC를 전송한다. `LIST`는 범위별 정렬과 논리 cursor를 유지한다. 전체 GET·Range·조건부 GET은 메타데이터를 조회한 뒤 같은 버전으로 읽는다. 온라인 epoch 교체, 전체 페이지의 다중 owner read stamp, 원자적 교차 owner rename은 이후 계약이다. [범위 구현](../../crates/node/src/objects/ranges.rs) · [네이티브 배치 설정](../../apps/gamja/src/daemon/native/config/README.md#static-s3-owner-ranges)
 - 같은 프로세스에서도 버킷 범위를 내장 Pool에 직접 연결할 수 있다. 각 Pool은 자기 저널, COW 루트, 백그라운드 체크포인트와 재시작 복구를 운영한다. 노드의 append·intake 및 대기자 예산은 어느 Store의 fence나 drain에도 종속되지 않는다. 같은 backing 장치에서는 종전 장치 큐를 공유한다. 서로 다른 장치나 노드에 배치해도 동일한 범위 계약을 사용한다. [노드 저널 입장](../../crates/volume/src/transaction/journal_admission.rs) · [내장 owner 실행](../../apps/gamja/src/daemon/native/mod.rs)
 - NFS는 기존 Catalog export와 정적 다중 owner 마운트가 같은 inode 라우팅과 요청 수명 어댑터를 사용한다. 본문이 하나의 불변 base에 있는 READ는 권한 검증의 속성과 본문을 같은 COW 루트에 고정한 뒤 전역 NFS 상태 락을 풀고 I/O한다. overlay와 sparse 파일은 기존 경로를 사용한다. 서로 다른 파일시스템의 교차 mount rename과 link는 기존 `XDEV` 경계를 적용한다. 하나의 공유 파일시스템을 여러 원격 owner에 배치하는 데이터 전송·트랜잭션은 후속 범위다. [NFS owner 라우팅](../../crates/nfs/src/filesystem/routing/mod.rs) · [NFS READ](../../crates/nfs/src/server/reads.rs)
 

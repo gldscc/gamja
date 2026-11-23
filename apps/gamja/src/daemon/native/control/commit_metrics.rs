@@ -221,7 +221,6 @@ impl CommitMetricsStatus {
                 "durable_by_class":durable})
         }).collect::<Vec<_>>();
         let cold = block_owner.and_then(pool::block::NativeBlockShard::cold_stats);
-        let reuse = block_owner.and_then(pool::block::NativeBlockShard::pipeline_reuse_status);
         self.coordination = Some(json!({
             "class_order": Class::ALL.map(Class::name),
             "device_op_order": IoOp::ALL.map(IoOp::name),
@@ -233,16 +232,6 @@ impl CommitMetricsStatus {
             "block_cold_frames_published":cold.map(|stats| stats.frames_published),
             "block_cold_frames_reclaimed":cold.map(|stats| stats.frames_reclaimed),
             "block_ordered_checkpoint_preparations":block_owner.map(pool::block::NativeBlockShard::ordered_checkpoint_preparations),
-            "block_pipeline_transitions":block_owner.map(pool::block::NativeBlockShard::pipeline_transitions),
-            "block_pipeline_reuses":reuse.map(|status| status.cycles),
-            "block_pipeline_prepared_reuse_windows":reuse.map(|status| status.prepared_windows),
-            "block_pipeline_reuse":reuse.map(|status| json!({
-                "retired_through":status.retired_through,
-                "grants_since_open":status.grants,
-                "last_start_unix_ns":status.last_start_unix_ns,
-                "last_elapsed_ns":status.last_elapsed_ns,
-                "last_moved_pages":status.last_moved_pages,
-            })),
             "device":devices,
             "pool_id":super::hex(&store.id()),
             "memory":{"limit_bytes":limits.memory_bytes,

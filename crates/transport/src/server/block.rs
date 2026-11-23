@@ -6,9 +6,7 @@ use model::io::trace::{self, Operation, Stage};
 use model::{Error, Result};
 use std::sync::Arc;
 
-mod ready;
 mod staging;
-pub(super) use ready::ReadyLane;
 
 pub(super) fn start_checkpoint(state: &ServerState) -> Option<tokio::task::JoinHandle<Result<()>>> {
     let super::Backend::Block(owner, _) = &state.backend else {
@@ -186,7 +184,6 @@ pub(super) async fn call(
         .min(block::WIRE_LIMIT)
         .min(state.config.max_stream_bytes.min(usize::MAX as u64) as usize);
     let checkpoint = state.block_checkpoint.clone();
-    let ready_owner = state.block_ready.as_ref().map(|_| owner.clone());
     let dispatch = move |bytes: Vec<u8>| {
         let (command, mut d) = Decoder::request(&bytes)?;
         if trace::enabled()
@@ -240,34 +237,10 @@ pub(super) async fn call(
         let wake = checkpoint.filter(|_| owner.background_checkpoint_due());
         response.finish().map(|bytes| (bytes, wake))
     };
-    let share = state.config.share_ready_execution;
-    let (mut prepared, bytes) = match work::prepare_message(request.into_body(), state, share).await
-    {
+    let (prepared, bytes) = match work::prepare_message(request.into_body(), state).await {
         Ok(message) => message,
         Err(error) => return reply_error(error),
     };
-    if let (Some(lane), Some(owner)) = (&state.block_ready, ready_owner) {
-        match ready_sector(&bytes, writer, maximum) {
-            Ok(Some(sector)) => {
-                let execution = share.then(|| prepared.execution_ticket(state).unwrap());
-                return lane
-                    .submit(
-                        owner,
-                        state.block_checkpoint.clone(),
-                        prepared,
-                        bytes,
-                        sector,
-                        execution,
-                    )
-                    .await;
-            }
-            Ok(None) => {}
-            Err(error) => return work::observed_reply(reply_error(error), prepared.trace()),
-        }
-    }
-    if share && let Err(error) = prepared.start(state).await {
-        return work::observed_reply(reply_error(error), prepared.trace());
-    }
     work::run_message_then(
         prepared,
         move || dispatch(bytes),
@@ -280,27 +253,6 @@ pub(super) async fn call(
         },
     )
     .await
-}
-
-fn ready_sector(
-    bytes: &[u8],
-    writer: [u8; 16],
-    maximum: usize,
-) -> Result<Option<(contracts::block::Access, u64)>> {
-    let (command, mut d) = Decoder::request(bytes)?;
-    if command != block::WRITE_AND_FLUSH {
-        return Ok(None);
-    }
-    let access = authorize(&mut d, writer)?;
-    let offset = d.u64()?;
-    let length = d.u32()? as usize;
-    if length != SECTOR_BYTES {
-        return Ok(None);
-    }
-    block::bounds(offset, length, maximum)?;
-    d.take(length)?;
-    d.finish()?;
-    Ok(Some((access, offset)))
 }
 
 pub(super) async fn read(
