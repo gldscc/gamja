@@ -5,7 +5,6 @@
 pub mod address;
 #[forbid(unsafe_code)]
 pub mod budget;
-#[forbid(unsafe_code)]
 pub mod device;
 #[forbid(unsafe_code)]
 pub mod format;

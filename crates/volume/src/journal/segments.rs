@@ -1,6 +1,6 @@
 //! Canonical shard payload. Segment ordinals and offsets are never recycled.
 use super::{Identity, corrupt, format::HEADER, open_file, page_at};
-use crate::device::{DeviceIoStats, IoFile, IoLimits};
+use crate::device::{AlignedPage, DeviceIoStats, IoFile, IoLimits};
 use crate::format::FIRST_JOURNAL_DEVICE;
 pub(crate) use crate::format::JOURNAL_DEVICE_SLOTS as DEVICES;
 use crate::{Address, Error, PAGE_BYTES, Result, SEGMENT_BYTES, Store};
@@ -128,7 +128,8 @@ impl Segments {
                 let temp = self.directory.join(TEMPORARY_NAME);
                 remove_if_present(&temp)?;
                 let file = open_file(&temp, true, &self.sync)?;
-                file.write_all_at(&self.header(segment), 0)?;
+                let header = AlignedPage::from_array(self.header(segment));
+                file.write_all_at(header.as_slice(), 0)?;
                 file.sync_data()?;
                 fs::rename(temp, path)?;
                 self.sync.sync_all()?;

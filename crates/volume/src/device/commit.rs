@@ -96,10 +96,66 @@ impl Group {
             group.write_page(0, format::ROOT_OFFSETS[slot], &bytes)
         })?;
         self.measure(Stage::PayloadFlush, |group| {
+            let mut dirty = [0usize; format::MAX_DEVICES];
+            let mut dirty_len = 0usize;
             for index in 0..group.devices.len() {
                 if !app_data || group.devices[index].needs_flush {
-                    group.flush_with_mode(index, app_data)?;
+                    dirty[dirty_len] = index;
+                    dirty_len += 1;
                 }
+            }
+            if group.fault.is_none() && dirty_len > 1 {
+                group.events += dirty_len;
+                let mut ops: Vec<DirectOp<'_>> = Vec::with_capacity(dirty_len);
+                let mut modes = [false; format::MAX_DEVICES];
+                for (pos, &index) in dirty[..dirty_len].iter().enumerate() {
+                    let physical = &group.devices[index].physical;
+                    let data_only = cfg!(target_os = "linux") && physical.image && app_data;
+                    modes[pos] = data_only;
+                    ops.push(DirectOp::Fsync {
+                        file: &physical.file,
+                        datasync: data_only,
+                        link: false,
+                    });
+                }
+                let mut batch_res = None;
+                let submit_err = group.devices[dirty[0]]
+                    .physical
+                    .file
+                    .queued(IoOp::Flush, 0, || {
+                        let res = direct_io::submit_batch(&mut ops)?;
+                        let first_err = (0..res.len()).find_map(|i| res.result(i).err());
+                        batch_res = Some(res);
+                        if let Some(err) = first_err {
+                            Err(err)
+                        } else {
+                            Ok(0)
+                        }
+                    })
+                    .err();
+                if let Some(res) = batch_res {
+                    for (pos, &index) in dirty[..dirty_len].iter().enumerate() {
+                        let failed = res.result(pos).is_err();
+                        if let Some(metrics) = &group.commit_metrics {
+                            metrics.flush(modes[pos], failed);
+                        }
+                        if !failed {
+                            group.devices[index].needs_flush = false;
+                        }
+                    }
+                } else if let Some(metrics) = &group.commit_metrics {
+                    for &data_only in &modes[..dirty_len] {
+                        metrics.flush(data_only, true);
+                    }
+                }
+                if let Some(err) = submit_err {
+                    group.poisoned = true;
+                    return Err(Error::from(err));
+                }
+                return Ok(());
+            }
+            for &index in &dirty[..dirty_len] {
+                group.flush_with_mode(index, app_data)?;
             }
             Ok(())
         })?;

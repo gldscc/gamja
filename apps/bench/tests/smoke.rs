@@ -121,7 +121,7 @@ fn native_image_executes_real_workload_reopens_and_reports_sparse_volume_counter
     assert!(reopened["generation"].as_u64().unwrap() >= before["generation"].as_u64().unwrap());
     assert_eq!(before["devices"][0]["image"], true);
     assert_eq!(before["devices"][0]["capacity"], capacity);
-    assert_eq!(before["buffered_io"], true);
+    assert_eq!(before["buffered_io"], cfg!(not(target_os = "linux")));
     assert_eq!(before["fenced"], false);
     let memory = &before["requested_memory"];
     assert!(memory["used_bytes"].as_u64().unwrap() <= memory["peak_bytes"].as_u64().unwrap());

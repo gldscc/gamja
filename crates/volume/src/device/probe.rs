@@ -1,5 +1,5 @@
 //! Bounded, observational media fingerprinting. A zero prefix grants no write authority.
-use super::{IoFile, io};
+use super::{AlignedPage, IoFile, direct_io, io};
 use crate::format::transition::{Phase, Record, TARGET_OFFSET};
 use crate::{PAGE_BYTES, Result, format::DeviceHeader};
 use std::{fs, io::ErrorKind, path::Path};
@@ -14,11 +14,10 @@ pub enum DeviceProbe {
 }
 
 pub fn inspect_device(path: &Path) -> Result<DeviceProbe> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
+    direct_io::verify_io_backend()?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        use std::os::unix::fs::FileTypeExt;
         let metadata = match fs::metadata(path) {
             Ok(value) => value,
             Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -35,9 +34,8 @@ pub fn inspect_device(path: &Path) -> Result<DeviceProbe> {
         {
             return Ok(DeviceProbe::Unsupported);
         }
-        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
     }
-    let file = IoFile::new(options.open(path)?);
+    let file = IoFile::new(direct_io::open_device_file(path, false, false, false)?);
     let metadata = file.metadata()?;
     let raw = {
         #[cfg(target_os = "linux")]
@@ -58,8 +56,8 @@ pub fn inspect_device(path: &Path) -> Result<DeviceProbe> {
             DeviceProbe::Unsupported
         });
     }
-    let mut page = [0; PAGE_BYTES];
-    io::read(&file, 0, &mut page)?;
+    let mut page = AlignedPage::zeroed();
+    io::read(&file, 0, page.as_mut_slice())?;
     if let Ok(header) = DeviceHeader::decode(&page) {
         return Ok(DeviceProbe::Header(header));
     }
@@ -70,7 +68,7 @@ pub fn inspect_device(path: &Path) -> Result<DeviceProbe> {
         return Ok(DeviceProbe::Nonblank);
     }
     if raw || metadata.len() >= TARGET_OFFSET + PAGE_BYTES as u64 {
-        io::read(&file, TARGET_OFFSET, &mut page)?;
+        io::read(&file, TARGET_OFFSET, page.as_mut_slice())?;
         if let Ok(proof) = Record::decode(&page) {
             return Ok(DeviceProbe::Transition(proof.phase));
         }

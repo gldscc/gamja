@@ -3,47 +3,95 @@ use super::{
     Identity, IoFile, JournalPhase, PAGE_BYTES, Page, Record, Result, SLOTS, corrupt, frames,
     offsets, proof_slot,
 };
+use crate::device::{AlignedBuf, AlignedPair, DirectOp, IoOp, direct_io};
 use std::io;
 
-static ZERO_SLOT: [[u8; PAGE_BYTES]; 2] = [[0; PAGE_BYTES]; 2];
+static ZERO_SLOT: AlignedPair = AlignedPair::zeroed();
+
+/// Encode 1..=SLOTS records into contiguous 8 KiB dual-copy slots inside `out`.
+pub(super) fn encode_batch_into(records: &[Record], out: &mut [u8]) {
+    debug_assert_eq!(out.len(), records.len() * 2 * PAGE_BYTES);
+    for (idx, record) in records.iter().enumerate() {
+        let encoded = record.encode();
+        let base = idx * 2 * PAGE_BYTES;
+        out[base..base + PAGE_BYTES].copy_from_slice(&encoded);
+        out[base + PAGE_BYTES..base + 2 * PAGE_BYTES].copy_from_slice(&encoded);
+    }
+}
 
 /// Persist 1..=SLOTS contiguous proof records (two 4 KiB copies each) with exactly one
-/// durability barrier for the entire batch, handling ring wrap cleanly.
+/// durability barrier for the entire batch, handling ring wrap cleanly via `direct_io::submit_batch`.
 pub(super) fn publish_batch(file: &IoFile, records: &[Record]) -> io::Result<()> {
     debug_assert!(!records.is_empty() && records.len() <= SLOTS as usize);
-    let mut pages = Vec::with_capacity(records.len());
-    for record in records {
-        pages.push(record.encode());
-    }
+    let total_bytes = records.len() * 2 * PAGE_BYTES;
+    let mut buf =
+        AlignedBuf::new_zeroed(total_bytes, None).map_err(|e| io::Error::other(e.to_string()))?;
+    encode_batch_into(records, buf.as_mut_slice());
+
     let start_slot = proof_slot(records[0].sequence()) as usize;
     let first_run = records.len().min(SLOTS as usize - start_slot);
     let second_run = records.len() - first_run;
-    let total_bytes = records.len() * 2 * PAGE_BYTES;
+    let first_bytes = first_run * 2 * PAGE_BYTES;
+    let second_bytes = second_run * 2 * PAGE_BYTES;
+    let at0 = offsets(records[0].sequence())[0];
 
-    let slices = |range: std::ops::Range<usize>| {
-        pages[range]
-            .iter()
-            .flat_map(|page| [page.as_slice(), page.as_slice()])
-    };
-
-    if second_run == 0 && total_bytes <= file.max_transfer() {
-        let at = offsets(records[0].sequence())[0];
-        return file.observe_journal_phase(JournalPhase::Proof, || {
-            frames::write_durable(file, at, slices(0..first_run))
-        });
+    if total_bytes <= file.max_transfer() {
+        return file
+            .observe_journal_phase(JournalPhase::Proof, || {
+                file.queued(IoOp::DurableWrite, total_bytes, || {
+                    if second_run == 0 {
+                        let mut ops = [
+                            DirectOp::Write {
+                                file,
+                                offset: at0,
+                                buf: buf.as_slice(),
+                                link: true,
+                            },
+                            DirectOp::Fsync {
+                                file,
+                                datasync: true,
+                                link: false,
+                            },
+                        ];
+                        let res = direct_io::submit_batch(&mut ops)?;
+                        res.check_exact(0, total_bytes)?;
+                        res.result(1)?;
+                    } else {
+                        let at1 = offsets(records[first_run].sequence())[0];
+                        let mut ops = [
+                            DirectOp::Write {
+                                file,
+                                offset: at0,
+                                buf: &buf.as_slice()[..first_bytes],
+                                link: true,
+                            },
+                            DirectOp::Write {
+                                file,
+                                offset: at1,
+                                buf: &buf.as_slice()[first_bytes..],
+                                link: true,
+                            },
+                            DirectOp::Fsync {
+                                file,
+                                datasync: true,
+                                link: false,
+                            },
+                        ];
+                        let res = direct_io::submit_batch(&mut ops)?;
+                        res.check_exact(0, first_bytes)?;
+                        res.check_exact(1, second_bytes)?;
+                        res.result(2)?;
+                    }
+                    Ok(total_bytes)
+                })
+            })
+            .map(|_| ());
     }
 
-    frames::write(
-        file,
-        offsets(records[0].sequence())[0],
-        slices(0..first_run),
-    )?;
+    frames::write(file, at0, std::iter::once(&buf.as_slice()[..first_bytes]))?;
     if second_run != 0 {
-        frames::write(
-            file,
-            offsets(records[first_run].sequence())[0],
-            slices(first_run..records.len()),
-        )?;
+        let at1 = offsets(records[first_run].sequence())[0];
+        frames::write(file, at1, std::iter::once(&buf.as_slice()[first_bytes..]))?;
     }
     file.observe_journal_phase(JournalPhase::Proof, || file.sync_data())
 }
@@ -54,13 +102,14 @@ pub(super) fn read(
     identity: Identity,
     minimum: u64,
 ) -> Result<Option<Record>> {
-    let mut copies = [[0; PAGE_BYTES]; 2];
-    file.read_exact_at(copies.as_flattened_mut(), at)?;
-    decode(&copies[0], &copies[1], identity, minimum)
+    let mut copies = AlignedPair::zeroed();
+    file.read_exact_at(copies.as_mut_slice(), at)?;
+    let (a, b) = copies.split_pages();
+    decode(a, b, identity, minimum)
 }
 
 pub(super) fn clear_slot(file: &IoFile, at: u64) -> io::Result<()> {
-    frames::write(file, at, std::iter::once(ZERO_SLOT.as_flattened()))
+    frames::write(file, at, std::iter::once(ZERO_SLOT.as_slice()))
 }
 
 fn decode(a: &Page, b: &Page, identity: Identity, minimum: u64) -> Result<Option<Record>> {

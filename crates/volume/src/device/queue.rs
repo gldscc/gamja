@@ -765,19 +765,17 @@ impl IoFile {
 
     #[cfg(unix)]
     pub fn read_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<usize> {
-        use std::os::unix::fs::FileExt;
         let len = bytes.len().min(self.max_transfer());
         self.queued(IoOp::Read, len, || {
-            self.file.read_at(&mut bytes[..len], offset)
+            super::direct_io::read_at(self, offset, &mut bytes[..len])
         })
     }
 
     #[cfg(unix)]
     pub fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<usize> {
-        use std::os::unix::fs::FileExt;
         let len = bytes.len().min(self.max_transfer());
         self.queued(IoOp::Write, len, || {
-            self.file.write_at(&bytes[..len], offset)
+            super::direct_io::write_at(self, offset, &bytes[..len])
         })
     }
 
@@ -818,13 +816,17 @@ impl IoFile {
     }
 
     pub fn sync_all(&self) -> io::Result<()> {
-        self.queued(IoOp::Flush, 0, || self.file.sync_all().map(|()| 0))
-            .map(|_| ())
+        self.queued(IoOp::Flush, 0, || {
+            super::direct_io::sync_file(self, false).map(|()| 0)
+        })
+        .map(|_| ())
     }
 
     pub fn sync_data(&self) -> io::Result<()> {
-        self.queued(IoOp::Flush, 0, || self.file.sync_data().map(|()| 0))
-            .map(|_| ())
+        self.queued(IoOp::Flush, 0, || {
+            super::direct_io::sync_file(self, true).map(|()| 0)
+        })
+        .map(|_| ())
     }
 
     pub fn set_len(&self, len: u64) -> io::Result<()> {

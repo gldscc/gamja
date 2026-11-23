@@ -1,10 +1,10 @@
-//! Safe positional buffered I/O. Raw Linux geometry uses rustix's checked ioctl wrappers.
-use super::IoFile;
+//! Physical device lifecycle and I/O wrappers delegating to `direct_io`.
+use super::{AlignedBuf, IoFile, IoOp, direct_io};
 use crate::{Error, PAGE_BYTES, Result, format};
 #[cfg(target_os = "linux")]
 use std::io::{Seek, SeekFrom};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -23,6 +23,10 @@ pub(crate) fn read_syscalls() -> usize {
 pub(super) fn write_syscalls() -> usize {
     WRITE_SYSCALLS.with(std::cell::Cell::get)
 }
+pub(super) fn record_write_syscall() {
+    #[cfg(all(test, unix))]
+    WRITE_SYSCALLS.with(|calls| calls.set(calls.get() + 1));
+}
 
 pub(super) struct Physical {
     pub file: Arc<IoFile>,
@@ -39,7 +43,7 @@ impl Physical {
     }
 
     pub(super) fn require_blank_except(&self, known_page: Option<u64>) -> Result<()> {
-        let mut bytes = [0; 64 * 1024];
+        let mut bytes = AlignedBuf::new_zeroed(64 * 1024, None)?;
         let mut offset = 0;
         while offset < self.capacity {
             if known_page == Some(offset) {
@@ -68,16 +72,13 @@ impl Physical {
         Ok(geometry(&self.file)?.1)
     }
     pub fn create_image(path: &Path, capacity: u64) -> Result<Self> {
+        direct_io::verify_io_backend()?;
         if !format::capacity_valid(capacity) {
             return Err(Error::InvalidArgument(
                 "image capacity must be page-aligned and contain header plus payload",
             ));
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path)?;
+        let file = direct_io::open_device_file(path, true, true, false)?;
         lock(&file)?;
         file.set_len(capacity)?;
         Ok(Self {
@@ -98,6 +99,7 @@ impl Physical {
     }
 
     fn open_with_access(path: &Path, writable: bool) -> Result<Self> {
+        direct_io::verify_io_backend()?;
         let metadata = fs::metadata(path)?;
         if !metadata.is_file() && !is_block(&metadata) {
             return Err(Error::InvalidArgument(
@@ -109,18 +111,8 @@ impl Physical {
                 "image inspection requires a regular file",
             ));
         }
-        let mut options = OpenOptions::new();
-        options.read(true).write(writable);
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-            let mut flags = rustix::fs::OFlags::NONBLOCK;
-            if metadata.file_type().is_block_device() {
-                flags |= rustix::fs::OFlags::EXCL;
-            }
-            options.custom_flags(flags.bits() as i32);
-        }
-        let file = options.open(path)?;
+        let block_excl = is_block(&metadata);
+        let file = direct_io::open_device_file(path, writable, false, block_excl)?;
         lock(&file)?;
         let (image, capacity, logical_sector, physical_sector) = geometry(&file)?;
         if image != metadata.is_file() {
@@ -288,6 +280,13 @@ pub(super) fn write(file: &IoFile, mut offset: u64, mut input: &[u8]) -> Result<
             "positional raw I/O requires a supported Unix target",
         ))
     }
+}
+pub(super) fn tear_write(file: &IoFile, offset: u64, partial: &[u8]) -> Result<()> {
+    record_write_syscall();
+    file.queued(IoOp::Write, partial.len(), || {
+        direct_io::tear_write(file, offset, partial).map(|()| partial.len())
+    })?;
+    Ok(())
 }
 pub(super) fn parent_sync(path: &Path) -> Result<()> {
     IoFile::new(File::open(

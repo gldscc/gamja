@@ -82,8 +82,13 @@ impl Group {
         let result = if matches!(action, Some(FaultAction::FailBefore)) {
             Err(injected())
         } else if let Some(FaultAction::Tear { bytes }) = action {
-            self.write_measured(index, offset, &page[..bytes])
-                .and_then(|_| Err(injected()))
+            let device = &mut self.devices[index];
+            device.needs_flush = true;
+            let tear = io::tear_write(&device.physical.file, offset, &page[..bytes]);
+            if let Some(metrics) = &self.commit_metrics {
+                metrics.write(bytes, tear.is_err());
+            }
+            tear.and_then(|_| Err(injected()))
         } else {
             self.write_measured(index, offset, page).and_then(|_| {
                 if matches!(action, Some(FaultAction::FailAfter)) {
@@ -162,25 +167,45 @@ impl Group {
         let page = witness.encode();
         let [first, second] = format::WITNESS_BANKS[slot];
         let physical = &self.devices[0].physical;
-        if cfg!(target_os = "linux")
-            && app_data
-            && physical.image
-            && self.fault.is_none()
-            && physical.file.max_transfer() >= 2 * PAGE_BYTES
-        {
-            return self.measure(Stage::WitnessB, |group| {
+        if self.fault.is_none() && physical.file.max_transfer() >= 2 * PAGE_BYTES {
+            let pair = AlignedPair::from_pair(&page);
+            let data_only = cfg!(target_os = "linux") && physical.image && app_data;
+            let result = self.measure(Stage::WitnessB, |group| {
                 // Preserve the logical event count used by the injected page path.
                 group.events += 3;
-                let result = super::frame_io::write_durable(
-                    &group.devices[0].physical.file,
-                    first,
-                    [page.as_slice(); 2].into_iter(),
-                );
+                let file = &group.devices[0].physical.file;
+                let result = file.queued(IoOp::DurableWrite, 2 * PAGE_BYTES, || {
+                    io::record_write_syscall();
+                    let mut ops = [
+                        DirectOp::Write {
+                            file,
+                            offset: first,
+                            buf: pair.as_slice(),
+                            link: true,
+                        },
+                        DirectOp::Fsync {
+                            file,
+                            datasync: data_only,
+                            link: false,
+                        },
+                    ];
+                    let res = direct_io::submit_batch(&mut ops)?;
+                    res.check_exact(0, 2 * PAGE_BYTES)?;
+                    res.result(1)?;
+                    Ok(2 * PAGE_BYTES)
+                });
                 if let Some(metrics) = &group.commit_metrics {
                     metrics.write(2 * PAGE_BYTES, result.is_err());
+                    metrics.flush(data_only, result.is_err());
                 }
-                result.map_err(Error::from)
+                result.map(|_| ()).map_err(Error::from)
             });
+            if result.is_ok() {
+                self.devices[0].needs_flush = false;
+            } else {
+                self.poisoned = true;
+            }
+            return result;
         }
         self.measure(Stage::WitnessA, |group| group.write_page(0, first, &page))?;
         self.measure(Stage::WitnessB, |group| {

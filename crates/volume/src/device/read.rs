@@ -81,7 +81,7 @@ impl Group {
                 })
                 .collect(),
             append_only: false,
-            buffered_io: true,
+            buffered_io: cfg!(not(target_os = "linux")),
             fenced: self.poisoned,
         }
     }
@@ -238,9 +238,9 @@ impl PageRead for Group {
         if !(address.offset as usize).is_multiple_of(PAGE_BYTES) {
             return Err(Error::Corruption("unaligned metadata page".into()));
         }
-        let mut page = [0; PAGE_BYTES];
-        self.read_at(address, &mut page)?;
-        Ok(page)
+        let mut page = AlignedPage::zeroed();
+        self.read_at(address, page.as_mut_slice())?;
+        Ok(page.into_inner())
     }
 }
 impl PageWrite for Group {
@@ -253,9 +253,9 @@ impl PageRead for SnapshotReader {
         if !(address.offset as usize).is_multiple_of(PAGE_BYTES) {
             return Err(Error::Corruption("unaligned snapshot page".into()));
         }
-        let mut page = [0; PAGE_BYTES];
-        self.read_at(address, &mut page)?;
-        Ok(page)
+        let mut page = AlignedPage::zeroed();
+        self.read_at(address, page.as_mut_slice())?;
+        Ok(page.into_inner())
     }
 }
 
@@ -350,8 +350,8 @@ pub(super) fn check_header(access: &Access<'_>, address: Address) -> Result<()> 
         .checked_mul(SEGMENT_BYTES)
         .and_then(|n| n.checked_add(format::DATA_START))
         .ok_or(Error::InvalidArgument("segment offset overflow"))?;
-    let mut page = [0; PAGE_BYTES];
-    io::read(access.file, base, &mut page)?;
+    let mut page = AlignedPage::zeroed();
+    io::read(access.file, base, page.as_mut_slice())?;
     format::check_segment(&page, access.header, address.segment, address.generation)?;
     lock_cache()?.insert(identity);
     Ok(())

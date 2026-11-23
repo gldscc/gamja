@@ -28,7 +28,7 @@ impl Group {
                     device: index,
                     offset: at,
                     used: 0,
-                    bytes: [0; PAGE_BYTES],
+                    bytes: AlignedPage::zeroed(),
                 });
             }
             let pending = self.pending.as_mut().unwrap();

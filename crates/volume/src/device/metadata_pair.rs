@@ -2,7 +2,7 @@
 use super::*;
 pub(super) const BYTES: usize = 2 * PAGE_BYTES;
 pub(super) struct MetadataPair {
-    pub bytes: Box<[u8; BYTES]>,
+    pub bytes: Box<AlignedPair>,
     pub device: usize,
     pub offset: u64,
     pub used: usize,
@@ -11,7 +11,7 @@ impl Group {
     /// Caller holds a Store-lifetime General lease for exactly BYTES payload storage.
     pub(crate) fn enable_metadata_pair(&mut self) {
         self.metadata_pair = Some(MetadataPair {
-            bytes: Box::new([0; BYTES]),
+            bytes: Box::new(AlignedPair::zeroed()),
             device: 0,
             offset: 0,
             used: 0,

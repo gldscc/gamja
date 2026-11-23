@@ -13,11 +13,11 @@ pub(crate) use segments::{DEVICES, Segments};
 use crate::{
     Error, PAGE_BYTES, Result, Store, Transaction,
     budget::MemoryLease,
-    device::{IoFile, JournalPhase},
+    device::{AlignedPage, AlignedPool, DirectOp, IoFile, IoOp, JournalPhase, direct_io},
     transaction::{Kind, Permit},
 };
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     ops::Deref,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
@@ -55,6 +55,7 @@ pub struct Shard {
     fenced: AtomicBool,
     payload_barriers: AtomicU64,
     proof_barriers: AtomicU64,
+    aligned_pool: AlignedPool,
     store: Arc<Store>,
     #[cfg(test)]
     fail_proof_write: AtomicBool,
@@ -93,9 +94,9 @@ impl Deref for PublishedRecord {
 }
 
 fn page_at(file: &IoFile, offset: u64) -> Result<Page> {
-    let mut page = [0; PAGE_BYTES];
-    file.read_exact_at(&mut page, offset)?;
-    Ok(page)
+    let mut page = AlignedPage::zeroed();
+    file.read_exact_at(page.as_mut_slice(), offset)?;
+    Ok(page.into_inner())
 }
 
 fn offsets(sequence: u64) -> [u64; 2] {
@@ -108,27 +109,7 @@ fn proof_slot(sequence: u64) -> u64 {
 }
 
 fn open_file(path: &Path, create: bool, directory: &IoFile) -> Result<IoFile> {
-    if directory.restricts_members() {
-        use rustix::fs::{Mode, OFlags, openat};
-        let name = path
-            .file_name()
-            .ok_or(Error::InvalidArgument("invalid journal member"))?;
-        let mut flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        if create {
-            flags |= OFlags::CREATE | OFlags::EXCL;
-        }
-        let file = openat(&**directory, name, flags, Mode::from_bits_truncate(0o666))
-            .map_err(std::io::Error::from)?;
-        return IoFile::from_directory(File::from(file), directory);
-    }
-    IoFile::from_directory(
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(create)
-            .open(path)?,
-        directory,
-    )
+    direct_io::open_journal_file(path, create, directory)
 }
 
 fn lock(file: &File) -> Result<()> {
@@ -314,6 +295,7 @@ impl Shard {
     }
 
     fn prepare_payload(directory: &Path, store: Arc<Store>, shard: u16) -> Result<Self> {
+        direct_io::verify_io_backend()?;
         if !Segments::supports_shard(shard) {
             return Err(Error::InvalidArgument(
                 "journal shard has no segment address space",
@@ -359,6 +341,7 @@ impl Shard {
             fenced: AtomicBool::new(false),
             payload_barriers: AtomicU64::new(0),
             proof_barriers: AtomicU64::new(0),
+            aligned_pool: AlignedPool::new(2, 2 * 1024 * 1024),
             store,
             #[cfg(test)]
             fail_proof_write: AtomicBool::new(false),
@@ -367,6 +350,7 @@ impl Shard {
 
     /// Reopen with the checkpoint cursor selected by the Pool's own durable COW root.
     pub fn open(directory: &Path, store: Arc<Store>, shard: u16) -> Result<Self> {
+        direct_io::verify_io_backend()?;
         let _memory = store.reserve_memory(BUFFER_CHARGE)?;
         let mut io_directory = IoFile::new(File::open(directory)?);
         store.attach_journal_io_file(&mut io_directory)?;
@@ -398,6 +382,7 @@ impl Shard {
             fenced: AtomicBool::new(false),
             payload_barriers: AtomicU64::new(0),
             proof_barriers: AtomicU64::new(0),
+            aligned_pool: AlignedPool::new(2, 2 * 1024 * 1024),
             store,
             #[cfg(test)]
             fail_proof_write: AtomicBool::new(false),
@@ -660,81 +645,297 @@ impl Shard {
             }
         }
 
-        let mut pos = 0usize;
-        while pos < non_empty_len {
-            let first_idx = non_empty[pos];
-            let first_offset = planned[first_idx].0;
-            let seg_ordinal = first_offset / crate::SEGMENT_BYTES;
-            let mut end_pos = pos + 1;
-            let mut group_padded = planned[first_idx].1;
-            while end_pos < non_empty_len {
-                let next_idx = non_empty[end_pos];
-                let (next_offset, next_padded) = planned[next_idx];
-                if next_offset / crate::SEGMENT_BYTES != seg_ordinal {
-                    break;
-                }
-                debug_assert_eq!(next_offset, first_offset + group_padded);
-                group_padded += next_padded;
-                end_pos += 1;
+        // Fused single-syscall linked batch hot path:
+        // [WRITE(payload)|LINK -> FSYNC(payload, DATASYNC)|LINK -> WRITE(proof...)|LINK -> FSYNC(proof, DATASYNC)]
+        let single_segment = non_empty_len > 0 && {
+            let first_seg = planned[non_empty[0]].0 / crate::SEGMENT_BYTES;
+            non_empty[1..non_empty_len]
+                .iter()
+                .all(|&idx| planned[idx].0 / crate::SEGMENT_BYTES == first_seg)
+        };
+        let fail_injected = {
+            #[cfg(test)]
+            {
+                self.fail_proof_write.load(Ordering::Acquire)
             }
-            let group_indices = &non_empty[pos..end_pos];
-            let stage_result: Result<()> = (|| {
-                let segment = self.segments.append_file(first_offset)?;
-                let at = first_offset % crate::SEGMENT_BYTES;
-                let slices = group_indices.iter().flat_map(|&idx| {
-                    let pad = (planned[idx].1 - sizes[idx]) as usize;
-                    let item = &items[idx];
-                    std::iter::once(item.descriptor)
-                        .chain(item.frames.iter().copied())
-                        .chain(std::iter::once(&ZERO_PAGE[..pad]))
-                });
-                if group_padded <= segment.max_transfer() as u64 {
-                    segment.observe_journal_phase(JournalPhase::Payload, || {
-                        frames::write_durable(&segment, at, slices)
-                    })?;
-                } else {
-                    frames::write(&segment, at, slices)?;
-                    segment.observe_journal_phase(JournalPhase::Payload, || segment.sync_data())?;
-                }
-                self.payload_barriers.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            })();
-            if let Err(error) = stage_result {
-                self.fenced.store(true, Ordering::Release);
-                return Err(error);
+            #[cfg(not(test))]
+            {
+                false
             }
-            pos = end_pos;
-        }
-
-        // Stamp global decision orders and epochs before signing proofs.
-        stamp(items)?;
-        self.healthy()?;
-
-        let batch_start = cursor.sequence + 1;
-        let batch_len = count as u16;
+        };
+        let mut stamp = Some(stamp);
         let mut records = Vec::with_capacity(count);
         let mut running_cut = cursor;
-        for (idx, item) in items.iter().enumerate() {
-            let mut record = Record {
-                incarnation: self.identity.incarnation,
-                offset: planned[idx].0,
-                bytes: sizes[idx],
-                payload_hash: hashes[idx],
-                mutation: item.encoded.to_vec(),
-                batch_start,
-                batch_len,
-                cut: Cursor::EMPTY,
+        let mut fused_done = false;
+
+        if single_segment && !fail_injected {
+            let first_idx = non_empty[0];
+            let first_offset = planned[first_idx].0;
+            let last_idx = non_empty[non_empty_len - 1];
+            let group_padded = (planned[last_idx].0 + planned[last_idx].1 - first_offset) as usize;
+            let proof_bytes = count * 2 * PAGE_BYTES;
+            let segment = match self.segments.append_file(first_offset) {
+                Ok(segment) => segment,
+                Err(error) => {
+                    self.fenced.store(true, Ordering::Release);
+                    return Err(error);
+                }
             };
-            running_cut = self.advance(running_cut, record.extent())?;
-            record.cut = running_cut;
-            records.push(record);
+            let max_transfer = segment.max_transfer().min(self.log.max_transfer());
+            if let Some(total_bytes) = group_padded.checked_add(proof_bytes)
+                && total_bytes <= max_transfer
+                && let Ok(mut payload_buf) = self.aligned_pool.checkout(&self.store, group_padded)
+            {
+                match self.aligned_pool.checkout(&self.store, proof_bytes) {
+                    Ok(mut proof_buf) => {
+                        let mut dst = 0usize;
+                        for &idx in &non_empty[..non_empty_len] {
+                            let item = &items[idx];
+                            if !item.descriptor.is_empty() {
+                                let end = dst + item.descriptor.len();
+                                payload_buf[dst..end].copy_from_slice(item.descriptor);
+                                dst = end;
+                            }
+                            for frame in item.frames {
+                                let end = dst + frame.len();
+                                payload_buf[dst..end].copy_from_slice(frame);
+                                dst = end;
+                            }
+                            let pad = (planned[idx].1 - sizes[idx]) as usize;
+                            if pad != 0 {
+                                payload_buf[dst..dst + pad].fill(0);
+                                dst += pad;
+                            }
+                        }
+                        debug_assert_eq!(dst, group_padded);
+
+                        if let Err(error) = (stamp.take().expect("stamp invoked once"))(items)
+                            .and_then(|()| self.healthy())
+                        {
+                            self.aligned_pool.checkin(payload_buf);
+                            self.aligned_pool.checkin(proof_buf);
+                            return Err(error);
+                        }
+                        let batch_start = cursor.sequence + 1;
+                        let batch_len = count as u16;
+                        for (idx, item) in items.iter().enumerate() {
+                            let mut record = Record {
+                                incarnation: self.identity.incarnation,
+                                offset: planned[idx].0,
+                                bytes: sizes[idx],
+                                payload_hash: hashes[idx],
+                                mutation: item.encoded.to_vec(),
+                                batch_start,
+                                batch_len,
+                                cut: Cursor::EMPTY,
+                            };
+                            match self.advance(running_cut, record.extent()) {
+                                Ok(cut) => {
+                                    running_cut = cut;
+                                    record.cut = cut;
+                                    records.push(record);
+                                }
+                                Err(error) => {
+                                    self.aligned_pool.checkin(payload_buf);
+                                    self.aligned_pool.checkin(proof_buf);
+                                    return Err(error);
+                                }
+                            }
+                        }
+                        proof::encode_batch_into(&records, proof_buf.as_mut_slice());
+
+                        let seg_at = first_offset % crate::SEGMENT_BYTES;
+                        let start_slot = proof_slot(records[0].sequence()) as usize;
+                        let first_run = count.min(SLOTS as usize - start_slot);
+                        let second_run = count - first_run;
+                        let first_bytes = first_run * 2 * PAGE_BYTES;
+                        let second_bytes = second_run * 2 * PAGE_BYTES;
+                        let at0 = offsets(records[0].sequence())[0];
+
+                        let mut batch_res = None;
+                        let submit_result =
+                            self.log.observe_journal_phase(JournalPhase::Proof, || {
+                                self.log.queued(IoOp::DurableWrite, total_bytes, || {
+                                    let res = if second_run == 0 {
+                                        let mut ops = [
+                                            DirectOp::Write {
+                                                file: &segment,
+                                                offset: seg_at,
+                                                buf: payload_buf.as_slice(),
+                                                link: true,
+                                            },
+                                            DirectOp::Fsync {
+                                                file: &segment,
+                                                datasync: true,
+                                                link: true,
+                                            },
+                                            DirectOp::Write {
+                                                file: &self.log,
+                                                offset: at0,
+                                                buf: proof_buf.as_slice(),
+                                                link: true,
+                                            },
+                                            DirectOp::Fsync {
+                                                file: &self.log,
+                                                datasync: true,
+                                                link: false,
+                                            },
+                                        ];
+                                        direct_io::submit_batch(&mut ops)?
+                                    } else {
+                                        let at1 = offsets(records[first_run].sequence())[0];
+                                        let mut ops = [
+                                            DirectOp::Write {
+                                                file: &segment,
+                                                offset: seg_at,
+                                                buf: payload_buf.as_slice(),
+                                                link: true,
+                                            },
+                                            DirectOp::Fsync {
+                                                file: &segment,
+                                                datasync: true,
+                                                link: true,
+                                            },
+                                            DirectOp::Write {
+                                                file: &self.log,
+                                                offset: at0,
+                                                buf: &proof_buf.as_slice()[..first_bytes],
+                                                link: true,
+                                            },
+                                            DirectOp::Write {
+                                                file: &self.log,
+                                                offset: at1,
+                                                buf: &proof_buf.as_slice()[first_bytes..],
+                                                link: true,
+                                            },
+                                            DirectOp::Fsync {
+                                                file: &self.log,
+                                                datasync: true,
+                                                link: false,
+                                            },
+                                        ];
+                                        direct_io::submit_batch(&mut ops)?
+                                    };
+                                    let check = (|| -> std::io::Result<()> {
+                                        res.check_exact(0, group_padded)?;
+                                        res.result(1)?;
+                                        if second_run == 0 {
+                                            res.check_exact(2, proof_bytes)?;
+                                            res.result(3)?;
+                                        } else {
+                                            res.check_exact(2, first_bytes)?;
+                                            res.check_exact(3, second_bytes)?;
+                                            res.result(4)?;
+                                        }
+                                        Ok(())
+                                    })();
+                                    batch_res = Some(res);
+                                    check.map(|()| total_bytes)
+                                })
+                            });
+                        self.aligned_pool.checkin(payload_buf);
+                        self.aligned_pool.checkin(proof_buf);
+
+                        if let Err(io_err) = submit_result {
+                            self.fenced.store(true, Ordering::Release);
+                            let pre_proof = batch_res.as_ref().is_none_or(|res| {
+                                res.check_exact(0, group_padded).is_err() || res.result(1).is_err()
+                            });
+                            if pre_proof {
+                                return Err(Error::Io(io_err));
+                            }
+                            self.payload_barriers.fetch_add(1, Ordering::Relaxed);
+                            return Err(Error::OutcomeUnknown(format!(
+                                "shard publication may have reached storage: {io_err}"
+                            )));
+                        }
+                        self.payload_barriers.fetch_add(1, Ordering::Relaxed);
+                        self.proof_barriers.fetch_add(1, Ordering::Relaxed);
+                        fused_done = true;
+                    }
+                    Err(_) => {
+                        self.aligned_pool.checkin(payload_buf);
+                    }
+                }
+            }
         }
 
-        if let Err(e) = self.write_approval_batch(&records) {
-            self.fenced.store(true, Ordering::Release);
-            return Err(Error::OutcomeUnknown(format!(
-                "shard publication may have reached storage: {e}"
-            )));
+        if !fused_done {
+            let mut pos = 0usize;
+            while pos < non_empty_len {
+                let first_idx = non_empty[pos];
+                let first_offset = planned[first_idx].0;
+                let seg_ordinal = first_offset / crate::SEGMENT_BYTES;
+                let mut end_pos = pos + 1;
+                let mut group_padded = planned[first_idx].1;
+                while end_pos < non_empty_len {
+                    let next_idx = non_empty[end_pos];
+                    let (next_offset, next_padded) = planned[next_idx];
+                    if next_offset / crate::SEGMENT_BYTES != seg_ordinal {
+                        break;
+                    }
+                    debug_assert_eq!(next_offset, first_offset + group_padded);
+                    group_padded += next_padded;
+                    end_pos += 1;
+                }
+                let group_indices = &non_empty[pos..end_pos];
+                let stage_result: Result<()> = (|| {
+                    let segment = self.segments.append_file(first_offset)?;
+                    let at = first_offset % crate::SEGMENT_BYTES;
+                    let slices = group_indices.iter().flat_map(|&idx| {
+                        let pad = (planned[idx].1 - sizes[idx]) as usize;
+                        let item = &items[idx];
+                        std::iter::once(item.descriptor)
+                            .chain(item.frames.iter().copied())
+                            .chain(std::iter::once(&ZERO_PAGE[..pad]))
+                    });
+                    if group_padded <= segment.max_transfer() as u64 {
+                        segment.observe_journal_phase(JournalPhase::Payload, || {
+                            frames::write_durable(&segment, at, slices)
+                        })?;
+                    } else {
+                        frames::write(&segment, at, slices)?;
+                        segment
+                            .observe_journal_phase(JournalPhase::Payload, || segment.sync_data())?;
+                    }
+                    self.payload_barriers.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                })();
+                if let Err(error) = stage_result {
+                    self.fenced.store(true, Ordering::Release);
+                    return Err(error);
+                }
+                pos = end_pos;
+            }
+
+            // Stamp global decision orders and epochs before signing proofs.
+            (stamp.take().expect("stamp invoked once"))(items)?;
+            self.healthy()?;
+
+            let batch_start = cursor.sequence + 1;
+            let batch_len = count as u16;
+            for (idx, item) in items.iter().enumerate() {
+                let mut record = Record {
+                    incarnation: self.identity.incarnation,
+                    offset: planned[idx].0,
+                    bytes: sizes[idx],
+                    payload_hash: hashes[idx],
+                    mutation: item.encoded.to_vec(),
+                    batch_start,
+                    batch_len,
+                    cut: Cursor::EMPTY,
+                };
+                running_cut = self.advance(running_cut, record.extent())?;
+                record.cut = running_cut;
+                records.push(record);
+            }
+
+            if let Err(e) = self.write_approval_batch(&records) {
+                self.fenced.store(true, Ordering::Release);
+                return Err(Error::OutcomeUnknown(format!(
+                    "shard publication may have reached storage: {e}"
+                )));
+            }
         }
 
         let mut state = self.state().map_err(|error| {
