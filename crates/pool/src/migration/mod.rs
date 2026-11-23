@@ -25,7 +25,10 @@ pub fn manifest_image(source: &Path, destination: &Path, limits: Limits) -> Resu
                 "image-only migration cannot copy a Files journal binding",
             ));
         }
-        if format == PoolFormat::SharedApproval {
+        if matches!(
+            format,
+            PoolFormat::SharedApproval | PoolFormat::MigratingBlockApproval
+        ) {
             return Err(Error::InvalidArgument(
                 "image-only migration cannot copy a shared approval binding",
             ));

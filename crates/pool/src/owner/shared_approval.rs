@@ -3,9 +3,16 @@ use super::{
     Pool, files_journal,
     format::{FORMAT_KEY, PoolFormat},
 };
-use crate::{approval::Shared, block};
+use crate::{
+    approval::Shared,
+    block::{self, journal_migration::LegacyIndex},
+};
 use model::{Error, Result};
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsStr,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
 use volume::{
     Limits, Store,
     device::Group,
@@ -13,6 +20,7 @@ use volume::{
 };
 
 const BINDING: &[u8] = b"\x80pool/shared-approval-instance";
+const BLOCK_INTENT: &[u8] = b"\x80pool/shared-block-migration";
 const SHARDS: [u16; 2] = [0, 1];
 const SIDECAR_SUFFIX: &str = ".store-approval";
 
@@ -45,6 +53,39 @@ impl Binding {
     }
 }
 
+struct BlockIntent {
+    source: PoolFormat,
+    path: PathBuf,
+}
+
+impl BlockIntent {
+    fn encode(&self) -> Vec<u8> {
+        let source = self.source.encoded();
+        let mut encoded = Vec::with_capacity(1 + source.len() + self.path.as_os_str().len());
+        encoded.push(source.len() as u8);
+        encoded.extend_from_slice(source);
+        encoded.extend_from_slice(self.path.as_os_str().as_bytes());
+        encoded
+    }
+
+    fn decode(value: &[u8]) -> Result<Self> {
+        let (&len, rest) = value.split_first().ok_or_else(invalid_binding)?;
+        let (source, path) = rest
+            .split_at_checked(usize::from(len))
+            .ok_or_else(invalid_binding)?;
+        let source = PoolFormat::read(Some(source))?;
+        let path = PathBuf::from(OsStr::from_bytes(path));
+        if matches!(
+            source,
+            PoolFormat::SharedApproval | PoolFormat::MigratingBlockApproval
+        ) || !path.is_absolute()
+        {
+            return Err(invalid_binding());
+        }
+        Ok(Self { source, path })
+    }
+}
+
 /// Owns the bound backend and its recovered execution state together.
 pub struct SharedPool<D, const SLOTS: usize> {
     pub(crate) pool: Pool,
@@ -63,17 +104,34 @@ impl<D, const SLOTS: usize> SharedPool<D, SLOTS> {
 
 impl Pool {
     pub(super) fn require_legacy_open(format: PoolFormat) -> Result<()> {
-        if format == PoolFormat::SharedApproval {
-            return Err(Error::Conflict(
+        match format {
+            PoolFormat::SharedApproval => Err(Error::Conflict(
                 "Pool requires its bound shared approval journal".into(),
-            ));
+            )),
+            PoolFormat::MigratingBlockApproval => Err(Error::Conflict(
+                "Pool requires completion of its Block journal migration".into(),
+            )),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Settle segmented S3 and Files approvals before publishing the new lanes.
     /// The Group owner lock excludes another writer for the format change.
     pub fn bind_shared_approval(paths: &[PathBuf], limits: Limits) -> Result<()> {
+        Self::bind_shared(paths, limits, None)
+    }
+
+    /// Move the configured legacy Block journal before the shared cutover.
+    /// A previously fenced attempt resumes using its committed source path.
+    pub fn bind_shared_approval_with_block(
+        paths: &[PathBuf],
+        limits: Limits,
+        journal: &Path,
+    ) -> Result<()> {
+        Self::bind_shared(paths, limits, Some(journal))
+    }
+
+    fn bind_shared(paths: &[PathBuf], limits: Limits, block_path: Option<&Path>) -> Result<()> {
         let (store, format) = Self::open_store(Group::open(paths)?, limits)?;
         if format == PoolFormat::SharedApproval {
             // Previous publication may have returned OutcomeUnknown. Reopen
@@ -84,24 +142,86 @@ impl Pool {
             pool.open_shared_lanes(binding)?;
             return Ok(());
         }
-        if format.s3_journal() == Some(false)
-            || block::has_legacy_journal(&store)?
-            || store.get(BINDING)?.is_some()
-            || Shard::has_binding(&store, SHARDS[0])?
-            || Shard::has_binding(&store, SHARDS[1])?
+        let pool = Self::from_open_store(store)?;
+        pool.bind_offline(format, block_path)
+    }
+
+    fn bind_offline(mut self, format: PoolFormat, block_path: Option<&Path>) -> Result<()> {
+        let saved = self.store.get(BLOCK_INTENT)?;
+        let resume = if format == PoolFormat::MigratingBlockApproval {
+            Some(BlockIntent::decode(&saved.ok_or_else(invalid_binding)?)?)
+        } else {
+            if saved.is_some() {
+                return Err(invalid_binding());
+            }
+            None
+        };
+        let source = resume.as_ref().map_or(format, |intent| intent.source);
+        if source.s3_journal() == Some(false)
+            || self.store.get(BINDING)?.is_some()
+            || Shard::has_binding(&self.store, SHARDS[0])?
+            || Shard::has_binding(&self.store, SHARDS[1])?
         {
             return Err(Error::Conflict(
                 "legacy journal bindings require migration before shared approval".into(),
             ));
         }
 
-        let mut pool = Self::from_open_store(store)?;
-        pool.restore_legacy_journals(format, true)?;
-        pool.reconcile_publication_outbox()?;
-        pool.bind_settled_to_shared(format)
+        let legacy = if let Some(intent) = resume {
+            if let Some(path) = block_path
+                && path.canonicalize()? != intent.path
+            {
+                return Err(Error::Conflict(
+                    "Block migration source differs from its binding".into(),
+                ));
+            }
+            Some(LegacyIndex::open(self.store.clone(), &intent.path)?)
+        } else if block::has_legacy_journal(&self.store)? {
+            let path = block_path.ok_or_else(|| {
+                Error::Conflict("existing Block journal requires its configured path".into())
+            })?;
+            Some(self.start_block_migration(source, path)?)
+        } else {
+            if block_path.is_some() {
+                return Err(Error::InvalidArgument(
+                    "Pool has no legacy Block journal to migrate",
+                ));
+            }
+            None
+        };
+
+        if let Some(legacy) = &legacy {
+            legacy.move_pages(&self.store)?;
+        }
+        self.restore_legacy_journals(source, true)?;
+        self.reconcile_publication_outbox()?;
+        self.bind_settled_to_shared(source, legacy.as_ref())
     }
 
-    fn bind_settled_to_shared(&self, format: PoolFormat) -> Result<()> {
+    fn start_block_migration(&self, source: PoolFormat, path: &Path) -> Result<LegacyIndex> {
+        // Validate the destination address space before fencing the old owner.
+        self.shared_anchor()?;
+        let path = path.canonicalize()?;
+        let legacy = LegacyIndex::open(self.store.clone(), &path)?;
+        legacy.validate_source(&self.store)?;
+        let record = BlockIntent { source, path };
+        self.store.transaction(|tx| {
+            if PoolFormat::read(tx.get(FORMAT_KEY)?.as_deref())? != source
+                || tx.get(BLOCK_INTENT)?.is_some()
+            {
+                return Err(Error::Conflict("Block migration format changed".into()));
+            }
+            tx.put(BLOCK_INTENT, &record.encode())?;
+            tx.put(FORMAT_KEY, PoolFormat::MigratingBlockApproval.encoded())
+        })?;
+        Ok(legacy)
+    }
+
+    fn bind_settled_to_shared(
+        &self,
+        format: PoolFormat,
+        block: Option<&LegacyIndex>,
+    ) -> Result<()> {
         if self.has_pending_files_journal()?
             || self
                 .journal
@@ -112,6 +232,11 @@ impl Pool {
                 "legacy approvals must be checkpointed before binding shared approval".into(),
             ));
         }
+        let expected = if block.is_some() {
+            PoolFormat::MigratingBlockApproval
+        } else {
+            format
+        };
         let anchor = self.shared_anchor()?;
         Shard::create_segmented_pair_with_binding(
             &anchor,
@@ -120,7 +245,7 @@ impl Pool {
             unframed_only,
             |tx, directory| {
                 let instance = instance_id(directory)?;
-                if PoolFormat::read(tx.get(FORMAT_KEY)?.as_deref())? != format
+                if PoolFormat::read(tx.get(FORMAT_KEY)?.as_deref())? != expected
                     || tx.get(BINDING)?.is_some()
                 {
                     return Err(Error::Conflict("shared approval binding changed".into()));
@@ -130,6 +255,10 @@ impl Pool {
                     retain_s3: format.s3_journal() == Some(true),
                     retain_files: format.files_bound(),
                 };
+                if let Some(block) = block {
+                    block.retire(tx)?;
+                    tx.delete(BLOCK_INTENT)?;
+                }
                 tx.put(BINDING, &binding.encode())?;
                 tx.put(FORMAT_KEY, PoolFormat::SharedApproval.encoded())
             },
@@ -220,9 +349,13 @@ mod tests {
     use volume::device::{FaultAction, FaultInjection};
 
     #[test]
-    fn binds_after_replaying_legacy_s3_and_files_and_preserves_their_locations() -> Result<()> {
+    fn binds_after_replaying_mixed_legacy_approvals() -> Result<()> {
         use crate::object_approval as s3;
         use bytes::Bytes;
+        use contracts::{
+            block::{Access, Attachment, BlockOwner, SECTOR_BYTES, VolumeId},
+            routing::{OwnerEpoch, ShardId},
+        };
         use filesystem::{
             BLOCK_BYTES,
             model::{Kind, SetAttributes},
@@ -234,6 +367,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("pool");
         let paths = [path.clone()];
+        let block_path = dir.path().join("legacy-block");
         let limits = Limits::default();
         let dataset = DatasetId(18);
         let bucket = DatasetId(27);
@@ -252,7 +386,21 @@ mod tests {
         files
             .write(inode, 0, &[1; BLOCK_BYTES])
             .map_err(files_journal::file_error)?;
-        drop((files, pool));
+        let access = Access {
+            shard: ShardId(1),
+            volume: VolumeId([4; 16]),
+            owner_epoch: OwnerEpoch(2),
+            attachment: Attachment {
+                generation: 3,
+                writer: [6; 16],
+            },
+        };
+        let block = block::NativeBlockShard::new(pool.raw_store(), access.shard)
+            .with_sector_journal(&block_path)?;
+        block.create_volume(access.volume, access.owner_epoch, SECTOR_BYTES as u64)?;
+        block.attach(access.volume, access.owner_epoch, access.attachment)?;
+        block.write(access, 0, &[11; SECTOR_BYTES])?;
+        drop((block, files, pool));
 
         Pool::provision_files_journal(&paths, limits.clone(), dataset)?;
         let replacement = [7; BLOCK_BYTES];
@@ -279,7 +427,8 @@ mod tests {
         let legacy_objects = pool.saved_journal_path()?;
         drop(pool);
 
-        Pool::bind_shared_approval(&paths, limits.clone())?;
+        Pool::bind_shared_approval_with_block(&paths, limits.clone(), &block_path)?;
+        std::fs::rename(&block_path, dir.path().join("retired-block"))?;
         let bound = Pool::open_shared::<s3::Mutation, 4>(&paths, limits.clone())?;
         let pool = &bound.pool;
         assert_eq!(bound.id(), original_id);
@@ -287,6 +436,11 @@ mod tests {
         assert!(pool.files_journal.is_none());
         let flags = pool.shared_binding()?;
         assert!(flags.retain_s3 && flags.retain_files);
+        assert!(!block::has_legacy_journal(&pool.store)?);
+        let owner = block::NativeBlockShard::new(pool.raw_store(), access.shard);
+        let mut sector = [0; SECTOR_BYTES];
+        bound.shared.block.read(&owner, access, 0, &mut sector)?;
+        assert_eq!(sector, [11; SECTOR_BYTES]);
         let mut object_body = Vec::new();
         assert_eq!(
             bound
@@ -329,7 +483,7 @@ mod tests {
         assert_eq!(processed, receipt);
         let updated = result?;
         assert_eq!(updated.generation, object.generation + 1);
-        drop((files, bound));
+        drop((owner, files, bound));
 
         let bound = Pool::open_shared::<(), 4>(&paths, limits.clone())?;
         object_body.clear();
@@ -378,6 +532,113 @@ mod tests {
     }
 
     #[test]
+    fn resumes_block_approval_after_fault_in_partial_index_transfer() -> Result<()> {
+        use contracts::{
+            block::{Access, Attachment, BlockOwner, SECTOR_BYTES, VolumeId},
+            routing::{OwnerEpoch, ShardId},
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pool");
+        let paths = [path.clone()];
+        let journal_path = dir.path().join("block-legacy");
+        let limits = Limits::default();
+        let pool = Pool::create_image(path, 64 << 20, limits.clone())?;
+        let id = pool.id();
+        let access = Access {
+            volume: VolumeId([5; 16]),
+            shard: ShardId(2),
+            owner_epoch: OwnerEpoch(7),
+            attachment: Attachment {
+                generation: 9,
+                writer: [3; 16],
+            },
+        };
+        let owner = block::NativeBlockShard::new(pool.raw_store(), access.shard)
+            .with_sector_journal(&journal_path)?;
+        owner.create_volume(access.volume, access.owner_epoch, (4 * SECTOR_BYTES) as u64)?;
+        owner.attach(access.volume, access.owner_epoch, access.attachment)?;
+        owner.write(access, 0, &[13; 3 * SECTOR_BYTES])?;
+        owner.discard(access, SECTOR_BYTES as u64, SECTOR_BYTES)?;
+        owner.write(access, 2 * SECTOR_BYTES as u64, &[31; SECTOR_BYTES])?;
+        drop((owner, pool));
+
+        let pool = Pool::open(&paths, limits.clone())?;
+        let legacy = pool.start_block_migration(PoolFormat::Base, &journal_path)?;
+        assert_eq!(legacy.move_first_page(&pool.store)?, 1);
+        let mut writer = pool.store.begin_write()?;
+        writer.inject_fault(Some(FaultInjection {
+            event: 1,
+            action: FaultAction::FailBefore,
+        }))?;
+        writer.abort()?;
+        assert!(legacy.move_first_page(&pool.store).is_err());
+        drop((legacy, pool));
+
+        assert!(matches!(
+            Pool::open(&paths, limits.clone()),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            Pool::open_for_inspection(&paths, limits.clone()),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            Pool::bind_shared_approval_with_block(&paths, limits.clone(), dir.path()),
+            Err(Error::Conflict(_))
+        ));
+        let (store, format) = Pool::open_store(Group::open(&paths)?, limits.clone())?;
+        assert_eq!(format, PoolFormat::MigratingBlockApproval);
+        let pool = Pool::from_open_store(store)?;
+        let legacy = LegacyIndex::open(pool.store.clone(), &journal_path)?;
+        legacy.move_pages(&pool.store)?;
+        let mut writer = pool.store.begin_write()?;
+        writer.inject_fault(Some(FaultInjection {
+            event: 1,
+            action: FaultAction::FailBefore,
+        }))?;
+        writer.abort()?;
+        assert!(
+            pool.bind_settled_to_shared(PoolFormat::Base, Some(&legacy))
+                .is_err()
+        );
+        drop((legacy, pool));
+
+        // Resume using the path in the committed intent.
+        Pool::bind_shared_approval(&paths, limits.clone())?;
+        std::fs::rename(&journal_path, dir.path().join("retired"))?;
+        let bound = Pool::open_shared::<(), 4>(&paths, limits)?;
+        assert_eq!(bound.id(), id);
+        assert!(!block::has_legacy_journal(&bound.pool.store)?);
+        assert!(bound.pool.store.get(BLOCK_INTENT)?.is_none());
+        let owner = block::NativeBlockShard::new(bound.pool.raw_store(), access.shard);
+        let mut sectors = [0; 4 * SECTOR_BYTES];
+        bound.shared.block.read(&owner, access, 0, &mut sectors)?;
+        assert_eq!(sectors[..SECTOR_BYTES], [13; SECTOR_BYTES]);
+        assert_eq!(sectors[SECTOR_BYTES..2 * SECTOR_BYTES], [0; SECTOR_BYTES]);
+        assert_eq!(
+            sectors[2 * SECTOR_BYTES..3 * SECTOR_BYTES],
+            [31; SECTOR_BYTES]
+        );
+        assert_eq!(sectors[3 * SECTOR_BYTES..], [0; SECTOR_BYTES]);
+        assert!(matches!(
+            bound.shared.block.read(
+                &owner,
+                Access {
+                    attachment: Attachment {
+                        generation: 8,
+                        writer: [3; 16]
+                    },
+                    ..access
+                },
+                0,
+                &mut sectors
+            ),
+            Err(Error::Unauthorized)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn failed_format_publication_after_legacy_checkpoint_preserves_approved_object() -> Result<()> {
         use model::{DatasetId, ObjectCondition};
 
@@ -397,7 +658,7 @@ mod tests {
         )?;
         assert!(pool.journal.get().unwrap().has_pending()?);
         assert!(matches!(
-            pool.bind_settled_to_shared(PoolFormat::DirectS3),
+            pool.bind_settled_to_shared(PoolFormat::DirectS3, None),
             Err(Error::Conflict(_))
         ));
         drop(pool);
@@ -410,7 +671,10 @@ mod tests {
             action: FaultAction::FailBefore,
         }))?;
         writer.abort()?;
-        assert!(pool.bind_settled_to_shared(PoolFormat::DirectS3).is_err());
+        assert!(
+            pool.bind_settled_to_shared(PoolFormat::DirectS3, None)
+                .is_err()
+        );
         drop(pool);
 
         let pool = Pool::open(&paths, limits.clone())?;
@@ -446,7 +710,7 @@ mod tests {
             action: FaultAction::FailBefore,
         }))?;
         writer.abort()?;
-        assert!(pool.bind_settled_to_shared(PoolFormat::Base).is_err());
+        assert!(pool.bind_settled_to_shared(PoolFormat::Base, None).is_err());
         drop(pool);
 
         let orphan = std::fs::read_dir(&anchor)?

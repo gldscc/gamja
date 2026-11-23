@@ -62,6 +62,48 @@ fn scoped_prefix(
 }
 
 impl Index {
+    /// Relocate a sealed key in the caller's exclusive offline transaction.
+    pub fn stage_remove_checkpointed_page(
+        &self,
+        tx: &mut crate::Transaction<'_>,
+        key: &[u8],
+    ) -> Result<()> {
+        if !tx.belongs_to(&self.shard.store) || self.pending_approvals()? != 0 {
+            return Err(Error::Conflict(
+                "page relocation requires a sealed source index".into(),
+            ));
+        }
+        self.validate_write_key(key)?;
+        tx.delete(&self.base_key(key))
+    }
+
+    /// Remove the journal binding only after all its checkpointed pages moved.
+    pub fn stage_retire_empty_index(&self, tx: &mut crate::Transaction<'_>) -> Result<()> {
+        if !tx.belongs_to(&self.shard.store) || self.pending_approvals()? != 0 {
+            return Err(Error::Conflict(
+                "index retirement requires a sealed source index".into(),
+            ));
+        }
+        let page = tx.scan(Some(&self.prefix), 1)?;
+        if page
+            .entries
+            .first()
+            .is_some_and(|(key, _)| key.starts_with(&self.prefix))
+        {
+            return Err(Error::Conflict(
+                "checkpointed index still contains pages".into(),
+            ));
+        }
+        let key = self.shard.identity.checkpoint_key();
+        let marker = tx
+            .get_committed(&key)?
+            .ok_or_else(|| corrupt("missing source index checkpoint"))?;
+        if self.shard.identity.read_cursor(Some(&marker))? != self.shard.state()?.checkpointed {
+            return Err(corrupt("source index checkpoint changed before retirement"));
+        }
+        tx.delete(&key)
+    }
+
     /// The caller must prevent journal writes and reuse while consuming this export.
     pub fn checkpointed_pages(&self, scope: &[u8]) -> Result<CheckpointedPages> {
         if self.pending_approvals()? != 0 {

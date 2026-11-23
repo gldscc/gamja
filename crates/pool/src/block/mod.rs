@@ -5,6 +5,7 @@ pub mod approval;
 mod cold;
 mod format;
 mod journal;
+pub(crate) mod journal_migration;
 mod migration;
 mod pair;
 

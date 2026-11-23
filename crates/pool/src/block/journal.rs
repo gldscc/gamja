@@ -18,7 +18,7 @@ use volume::{
 pub(super) const LINEAR_BINDING: u16 = u16::MAX;
 // S3's original and direct journals own 0 through 3.
 pub(super) const SEGMENTED_BINDING: u16 = 4;
-const OWNER_KEY: &[u8] = b"\x80pool/block-sector-journal-owner";
+pub(super) const OWNER_KEY: &[u8] = b"\x80pool/block-sector-journal-owner";
 const BACKGROUND_WRITER_WAIT: Duration = Duration::from_millis(5);
 
 pub(super) struct Journal {
