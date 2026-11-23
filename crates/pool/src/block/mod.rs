@@ -33,6 +33,11 @@ use volume::{Store, Transaction, Value};
 
 const WRITE_WAIT: Duration = Duration::from_secs(2);
 
+enum WriterTransition {
+    Attach,
+    Revoke,
+}
+
 pub(crate) fn has_owner_records(store: &Store) -> Result<bool> {
     let page = store.scan(Some(format::PREFIX), 1)?;
     if page
@@ -311,20 +316,25 @@ impl NativeBlockShard {
         attachment: Attachment,
     ) -> Result<()> {
         attachment.validate()?;
-        self.change_state(volume, owner_epoch, |state, scope, tx| {
-            if state.status == Status::Attached && state.attachment == attachment {
-                return Ok(false);
-            }
-            if state.status == Status::Attached
-                || attachment.generation <= state.attachment.generation
-            {
-                return Err(Error::Conflict("block attachment is live or stale".into()));
-            }
-            state.status = Status::Attached;
-            state.attachment = attachment;
-            migration::revoke_live_activation(tx, scope)?;
-            Ok(true)
-        })
+        self.change_state(
+            volume,
+            owner_epoch,
+            WriterTransition::Attach,
+            |state, scope, tx| {
+                if state.status == Status::Attached && state.attachment == attachment {
+                    return Ok(false);
+                }
+                if state.status == Status::Attached
+                    || attachment.generation <= state.attachment.generation
+                {
+                    return Err(Error::Conflict("block attachment is live or stale".into()));
+                }
+                state.status = Status::Attached;
+                state.attachment = attachment;
+                migration::revoke_live_activation(tx, scope)?;
+                Ok(true)
+            },
+        )
     }
 
     /// The fence and all writes share the same durable writer boundary.
@@ -335,17 +345,22 @@ impl NativeBlockShard {
         attachment: Attachment,
     ) -> Result<()> {
         attachment.validate()?;
-        self.change_state(volume, owner_epoch, |state, scope, tx| {
-            if state.attachment != attachment {
-                return Err(Error::Unauthorized);
-            }
-            migration::revoke_live_activation(tx, scope)?;
-            if state.status == Status::Detached {
-                return Ok(false);
-            }
-            state.status = Status::Detached;
-            Ok(true)
-        })
+        self.change_state(
+            volume,
+            owner_epoch,
+            WriterTransition::Revoke,
+            |state, scope, tx| {
+                if state.attachment != attachment {
+                    return Err(Error::Unauthorized);
+                }
+                migration::revoke_live_activation(tx, scope)?;
+                if state.status == Status::Detached {
+                    return Ok(false);
+                }
+                state.status = Status::Detached;
+                Ok(true)
+            },
+        )
     }
 
     /// Permanently revoke this local owner after detaching its writer.
@@ -380,18 +395,25 @@ impl NativeBlockShard {
         &self,
         volume: VolumeId,
         owner_epoch: OwnerEpoch,
+        transition: WriterTransition,
         update: impl FnOnce(&mut State, &Scope, &mut Transaction<'_>) -> Result<bool>,
     ) -> Result<()> {
         let scope = Scope::new(self.shard, volume)?;
         let _gate = self.admin_gate()?;
-        self.store.transaction_wait(WRITE_WAIT, |tx| {
+        let change = |tx: &mut Transaction<'_>| {
             let mut state = self.load_state(tx.get(scope.key())?)?;
             state.check_owner(owner_epoch)?;
             if update(&mut state, &scope, tx)? {
                 tx.put(scope.key(), &state.encode())?;
             }
             Ok(())
-        })
+        };
+        match transition {
+            WriterTransition::Attach => self.store.transaction_wait(WRITE_WAIT, change),
+            WriterTransition::Revoke => self
+                .store
+                .transaction_writer_revocation_wait(WRITE_WAIT, change),
+        }
     }
 
     fn access_scope(&self, access: Access) -> Result<Scope> {

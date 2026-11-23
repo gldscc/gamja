@@ -51,7 +51,12 @@ impl Group {
                 "append must fit in one segment payload",
             ));
         }
-        let class = metadata && (self.separate_classes() || self.maintenance);
+        let separated_metadata = metadata && !self.maintenance && self.separate_classes();
+        let class = metadata && (separated_metadata || self.maintenance);
+        let revoking = metadata && self.writer_revocation;
+        if separated_metadata && !revoking && !self.has_metadata_headroom()? {
+            return Err(Error::segment_reserve_exhausted());
+        }
         // Complete the old buffered page before switching segment/class, so cursor bounds are stable.
         if metadata {
             self.flush_pending()?;
@@ -83,10 +88,15 @@ impl Group {
         }
         self.flush_pending()?;
         self.flush_metadata_pair()?;
-        if self.separate_classes() && !self.maintenance {
-            let reserve = if class { 1 } else { 2 };
-            if self.empty_segment_capacity(length)? <= reserve {
+        let mut preserve_last_full_extent = false;
+        if !self.maintenance && (separated_metadata || (!metadata && self.separate_classes())) {
+            let reserve = if revoking { 1 } else { 2 };
+            if self.count_empty_extents(length, reserve + 1)? <= reserve {
                 return Err(Error::segment_reserve_exhausted());
+            }
+            if revoking {
+                preserve_last_full_extent =
+                    self.count_empty_extents(SEGMENT_BYTES as usize - PAGE_BYTES, 2)? == 1;
             }
         }
         let mut order: [usize; format::MAX_DEVICES] = std::array::from_fn(|i| i);
@@ -106,7 +116,7 @@ impl Group {
                     .then_with(|| a.header.id.cmp(&b.header.id))
             });
         }
-        for &i in order.iter() {
+        'members: for &i in order.iter() {
             let d = &self.devices[i];
             if Some(d.header.id) == self.excluded {
                 continue;
@@ -126,6 +136,11 @@ impl Group {
                         if base + PAGE_BYTES as u64 + length as u64
                             <= d.capacity.min(base + SEGMENT_BYTES)
                         {
+                            // Advancing free_cursor past a skipped free extent loses it
+                            // from the durable free inventory, even if it was never used.
+                            if preserve_last_full_extent && base + SEGMENT_BYTES <= d.capacity {
+                                continue 'members;
+                            }
                             free = Some(segment);
                             break;
                         }
@@ -139,6 +154,7 @@ impl Group {
             let candidate = free.unwrap_or(high);
             let base = format::DATA_START + candidate * SEGMENT_BYTES;
             if candidate >= format::MAX_SEGMENTS
+                || (preserve_last_full_extent && base + SEGMENT_BYTES <= d.capacity)
                 || base
                     .checked_add(PAGE_BYTES as u64 + length as u64)
                     .is_none_or(|end| end > d.capacity || end > base + SEGMENT_BYTES)
@@ -172,7 +188,11 @@ impl Group {
                 .lock()
                 .map_err(|_| Error::Corruption("segment cache poisoned".into()))?
                 .insert((candidate, generation));
+            self.metadata_headroom = None;
             return Ok((i, base + PAGE_BYTES as u64));
+        }
+        if preserve_last_full_extent {
+            return Err(Error::segment_reserve_exhausted());
         }
         Err(std::io::Error::new(
             std::io::ErrorKind::StorageFull,
@@ -214,8 +234,23 @@ impl Group {
             }
         }
     }
+    // A revoke can open the penultimate extent. Even after reopen, ordinary writes
+    // cannot borrow that cursor while only the collector's reserve remains.
+    fn has_metadata_headroom(&mut self) -> Result<bool> {
+        if let Some(ready) = self.metadata_headroom {
+            return Ok(ready);
+        }
+        let ready = self.count_empty_extents(PAGE_BYTES, 2)? == 2;
+        self.metadata_headroom = Some(ready);
+        Ok(ready)
+    }
+
     /// Empty extents available for a bounded allocation, excluding live append cursors.
     pub fn empty_segment_capacity(&self, length: usize) -> Result<u64> {
+        self.count_empty_extents(length, u64::MAX)
+    }
+
+    fn count_empty_extents(&self, length: usize, cap: u64) -> Result<u64> {
         if length == 0 || length as u64 > SEGMENT_BYTES - PAGE_BYTES as u64 {
             return Err(Error::InvalidArgument("invalid capacity query size"));
         }
@@ -235,6 +270,9 @@ impl Group {
             {
                 total += 1;
             }
+            if total >= cap {
+                return Ok(cap);
+            }
             let mut segment = d.free_cursor;
             while segment < high {
                 let page = (segment / space::BITS_PER_PAGE) as usize;
@@ -249,6 +287,9 @@ impl Group {
                             <= d.capacity.min(base + SEGMENT_BYTES)
                         {
                             total += 1;
+                            if total >= cap {
+                                return Ok(cap);
+                            }
                         }
                     }
                     segment += 1;
@@ -348,10 +389,112 @@ impl Group {
         }
         Some(*hash.finalize().as_bytes())
     }
+    pub(crate) fn writer_revocation(&mut self, enabled: bool) {
+        self.writer_revocation = enabled;
+    }
+
     pub(crate) fn maintenance_mode(&mut self, value: bool) {
+        self.metadata_headroom = None;
         self.maintenance = value;
         if !value {
             self.excluded = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_revocation_does_not_skip_the_last_full_reusable_extent() -> Result<()> {
+        use std::collections::BTreeMap;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("group.img");
+        let mut group = Group::create_image(
+            &path,
+            format::DATA_START + 4 * SEGMENT_BYTES + 2 * PAGE_BYTES as u64,
+        )?;
+        let mut live = BTreeMap::new();
+        loop {
+            match group.append_page(&[0; PAGE_BYTES]) {
+                Ok(addr) => {
+                    live.entry(addr.segment).or_insert(addr);
+                }
+                Err(error) if error.is_segment_reserve_exhausted() => break,
+                Err(error) => return Err(error),
+            }
+        }
+        assert_eq!(live.len(), 3);
+        group.maintenance_mode(true);
+        group.append_page(&[0; PAGE_BYTES])?;
+        group.maintenance_mode(false);
+        group.commit(None)?;
+        assert_eq!(
+            group
+                .collect_segments(|_, mark| {
+                    for address in live.values() {
+                        mark(*address, PAGE_BYTES)?;
+                    }
+                    Ok(())
+                })?
+                .free_segments,
+            1
+        );
+        assert_eq!(group.empty_segment_capacity(PAGE_BYTES)?, 2);
+
+        group.writer_revocation(true);
+        assert!(
+            group
+                .append_page(&[0; PAGE_BYTES])
+                .unwrap_err()
+                .is_segment_reserve_exhausted()
+        );
+        group.writer_revocation(false);
+        drop(group);
+
+        let reopened = Group::open(&[path])?;
+        assert_eq!(reopened.empty_segment_capacity(PAGE_BYTES)?, 2);
+        assert_eq!(
+            reopened.empty_segment_capacity(SEGMENT_BYTES as usize - PAGE_BYTES)?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn writer_revocation_uses_partial_member_without_spending_last_full_extent() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("control.img");
+        let mut group = Group::create_image(&path, format::DATA_START + 4 * SEGMENT_BYTES)?;
+        let partial = group.join_image(directory.path().join("partial.img"), 16 << 20)?;
+
+        loop {
+            match group.append_page(&[0; PAGE_BYTES]) {
+                Ok(_) => {}
+                Err(error) if error.is_segment_reserve_exhausted() => break,
+                Err(error) => return Err(error),
+            }
+        }
+        assert_eq!(group.empty_segment_capacity(PAGE_BYTES)?, 2);
+        assert_eq!(
+            group.empty_segment_capacity(SEGMENT_BYTES as usize - PAGE_BYTES)?,
+            1
+        );
+        group.writer_revocation(true);
+        assert_eq!(group.append_page(&[0; PAGE_BYTES])?.device, partial);
+        group.writer_revocation(false);
+        assert_eq!(
+            group.empty_segment_capacity(SEGMENT_BYTES as usize - PAGE_BYTES)?,
+            1
+        );
+        assert!(
+            group
+                .append_page(&[0; PAGE_BYTES])
+                .unwrap_err()
+                .is_segment_reserve_exhausted()
+        );
+        Ok(())
     }
 }

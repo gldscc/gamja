@@ -133,6 +133,8 @@ impl Group {
             reader: Mutex::new(None),
             pins: Arc::new(AtomicUsize::new(0)),
             maintenance: false,
+            writer_revocation: false,
+            metadata_headroom: None,
             excluded: None,
             scratch_serial: Arc::new(AtomicU64::new(1)),
         };
@@ -270,6 +272,8 @@ impl Group {
             reader: Mutex::new(None),
             pins: Arc::new(AtomicUsize::new(0)),
             maintenance: false,
+            writer_revocation: false,
+            metadata_headroom: None,
             excluded: None,
             scratch_serial: Arc::new(AtomicU64::new(1)),
         };

@@ -126,6 +126,7 @@ impl Group {
             self.devices[i].bank_digest = *digest.finalize().as_bytes();
             self.devices[i].free_cursor = 0;
         }
+        self.metadata_headroom = None;
         stats.generation = self.commit(self.root())?;
         Ok(stats)
     }

@@ -95,19 +95,24 @@ impl BlockAdmin for NativeBlockShard {
         if state.status == Status::Detached && state.attachment.generation < attachment.generation {
             // Persist the fence even if the grant was never observed. A delayed grant
             // arriving after this revoke must not make the generation usable.
-            return self.change_state(volume, epoch, |state, scope, tx| {
-                if state.status != Status::Detached
-                    || state.attachment.generation >= attachment.generation
-                {
-                    return Err(Error::Conflict(
-                        "Block attachment advanced during revoke".into(),
-                    ));
-                }
-                attachment.validate()?;
-                state.attachment = attachment;
-                super::migration::revoke_live_activation(tx, scope)?;
-                Ok(true)
-            });
+            return self.change_state(
+                volume,
+                epoch,
+                WriterTransition::Revoke,
+                |state, scope, tx| {
+                    if state.status != Status::Detached
+                        || state.attachment.generation >= attachment.generation
+                    {
+                        return Err(Error::Conflict(
+                            "Block attachment advanced during revoke".into(),
+                        ));
+                    }
+                    attachment.validate()?;
+                    state.attachment = attachment;
+                    super::migration::revoke_live_activation(tx, scope)?;
+                    Ok(true)
+                },
+            );
         }
         self.detach(volume, epoch, attachment)
     }

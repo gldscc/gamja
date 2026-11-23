@@ -51,6 +51,35 @@ impl Transaction<'_> {
         self.commit_batch(None, Publication::Durable)
     }
 
+    pub(super) fn commit_writer_revocation(mut self) -> Result<u64> {
+        if self.overlay.len() > 2
+            || self.logical_bytes > crate::PAGE_BYTES
+            || self.appended_bytes != 0
+            || self.checkpoint.is_some()
+        {
+            return Err(Error::InvalidArgument(
+                "writer revocation requires bounded metadata edits",
+            ));
+        }
+        for mutation in self.overlay.mutations() {
+            let Some(value) = mutation.value else {
+                return Err(Error::InvalidArgument(
+                    "writer revocation must replace existing metadata",
+                ));
+            };
+            if self
+                .get_committed(mutation.key)?
+                .is_none_or(|old| old.len() != value.len())
+            {
+                return Err(Error::InvalidArgument(
+                    "writer revocation must replace existing metadata at the same size",
+                ));
+            }
+        }
+        self.group.writer_revocation(true);
+        self.commit()
+    }
+
     /// Test-only staging of metadata already accepted by another durable journal.
     #[cfg(test)]
     pub(crate) fn derive_replayable(self) -> Result<u64> {
@@ -206,6 +235,7 @@ impl Transaction<'_> {
 }
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
+        self.group.writer_revocation(false);
         let _ = self.rollback();
         if std::thread::panicking() {
             self.inner.fenced.store(true, Ordering::Release);

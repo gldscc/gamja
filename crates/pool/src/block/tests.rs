@@ -1236,3 +1236,227 @@ fn stripes_survive_reopen_and_the_expired_writer_cannot_overwrite_them() -> Resu
     );
     Ok(())
 }
+
+fn fill_block_metadata(path: &Path) -> Result<()> {
+    use volume::{PAGE_BYTES, SEGMENT_BYTES, device::Group};
+
+    let shard = ShardId(3);
+    let pool = Pool::create_image_with_packed_tree_pages(
+        path,
+        (512 << 10) + 4 * SEGMENT_BYTES,
+        Limits::default(),
+    )?;
+    let owner = NativeBlockShard::new(pool.raw_store(), shard);
+    owner.create_volume(VOLUME, EPOCH, (2 * SECTOR_BYTES) as u64)?;
+    owner.create_volume(VolumeId([6; 16]), EPOCH, SECTOR_BYTES as u64)?;
+    owner.attach(VOLUME, EPOCH, OLD)?;
+    owner.write_and_flush(access(shard, OLD), 0, &[7; SECTOR_BYTES])?;
+    drop((owner, pool));
+
+    // Fill the ordinary metadata allocation without replacing the acknowledged tree.
+    let mut group = Group::open(&[path.to_path_buf()])?;
+    let root = group.root();
+    loop {
+        match group.append_page(&[0; PAGE_BYTES]) {
+            Ok(_) => {}
+            Err(error) if error.is_segment_reserve_exhausted() => break,
+            Err(error) => return Err(error),
+        }
+    }
+    assert_eq!(group.empty_segment_capacity(PAGE_BYTES)?, 2);
+    group.commit(root)?;
+    Ok(())
+}
+
+#[test]
+fn block_revoke_can_publish_after_normal_metadata_reserve_is_reached() -> Result<()> {
+    use contracts::block::BlockAdmin;
+    use volume::{PAGE_BYTES, SEGMENT_BYTES, device::Group};
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("block.img");
+    let shard = ShardId(3);
+    let current = access(shard, OLD);
+    let absent = VolumeId([6; 16]);
+    fill_block_metadata(&path)?;
+
+    let pool = Pool::open(std::slice::from_ref(&path), Limits::default())?;
+    let store = pool.raw_store();
+    let owner = NativeBlockShard::new(store.clone(), shard);
+    let generation = store.generation()?;
+    assert!(matches!(
+        owner.detach(VOLUME, EPOCH, NEW),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        owner.detach(VOLUME, OwnerEpoch(EPOCH.0 + 1), OLD),
+        Err(Error::Conflict(_))
+    ));
+    let full = owner
+        .write_and_flush(current, 0, &[8; SECTOR_BYTES])
+        .unwrap_err();
+    assert!(full.is_segment_reserve_exhausted(), "{full}");
+    assert_eq!(store.generation()?, generation);
+    owner.detach(VOLUME, EPOCH, OLD)?;
+    assert_eq!(store.generation()?, generation + 1);
+    // Ordinary writes cannot borrow remaining pages of the new fence cursor.
+    assert!(
+        store
+            .transaction(|tx| tx.put(b"ordinary", b"value"))
+            .unwrap_err()
+            .is_segment_reserve_exhausted()
+    );
+    drop((owner, store, pool));
+
+    let group = Group::open(std::slice::from_ref(&path))?;
+    assert_eq!(
+        group.empty_segment_capacity(SEGMENT_BYTES as usize - PAGE_BYTES)?,
+        1
+    );
+    drop(group);
+    let pool = Pool::open(std::slice::from_ref(&path), Limits::default())?;
+    let store = pool.raw_store();
+    let owner = NativeBlockShard::new(store.clone(), shard);
+    let generation = store.generation()?;
+    assert!(matches!(owner.flush(current), Err(Error::Unauthorized)));
+    assert!(matches!(
+        owner.write_and_flush(current, 0, &[9; SECTOR_BYTES]),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(
+        store
+            .get(&Scope::new(shard, VOLUME)?.sector(0))?
+            .unwrap()
+            .as_ref(),
+        &[7; SECTOR_BYTES]
+    );
+    assert!(
+        store
+            .transaction(|tx| tx.put(b"ordinary-after-reopen", b"value"))
+            .unwrap_err()
+            .is_segment_reserve_exhausted()
+    );
+    owner.detach(VOLUME, EPOCH, OLD)?;
+    assert_eq!(store.generation()?, generation);
+    // Revoke must also fence a grant that arrived at other owners but not this one.
+    owner.revoke(absent, EPOCH, NEW)?;
+    assert!(matches!(
+        owner.grant(absent, EPOCH, NEW),
+        Err(Error::Conflict(_))
+    ));
+    drop((owner, store, pool));
+    let mut group = Group::open(std::slice::from_ref(&path))?;
+    assert_eq!(
+        group.empty_segment_capacity(SEGMENT_BYTES as usize - PAGE_BYTES)?,
+        1
+    );
+    // Populate the ordinary headroom cache before exercising reclamation.
+    assert!(
+        group
+            .append_page(&[0; PAGE_BYTES])
+            .unwrap_err()
+            .is_segment_reserve_exhausted()
+    );
+    assert!(group.collect_segments(|_, _| Ok(()))?.free_segments >= 1);
+    group.append_page(&[0; PAGE_BYTES])?;
+    group.rollback_uncommitted()?;
+    drop(group);
+
+    let pool = Pool::open(&[path], Limits::default())?;
+    let owner = NativeBlockShard::new(pool.raw_store(), shard);
+    owner.attach(VOLUME, EPOCH, NEW)?;
+    let mut page = [0; SECTOR_BYTES];
+    owner.read(access(shard, NEW), 0, &mut page)?;
+    assert_eq!(page, [7; SECTOR_BYTES]);
+    assert!(matches!(owner.flush(current), Err(Error::Unauthorized)));
+    Ok(())
+}
+
+#[test]
+fn block_revoke_on_legacy_full_group_does_not_spend_the_collection_extent() -> Result<()> {
+    use volume::{PAGE_BYTES, SEGMENT_BYTES};
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("block.img");
+    let shard = ShardId(3);
+    let current = access(shard, OLD);
+    fill_block_metadata(&path)?;
+
+    // Recreate the old allocator's geometry: one empty extent and a full metadata cursor.
+    let pool = Pool::open(std::slice::from_ref(&path), Limits::default())?;
+    let store = pool.raw_store();
+    store.drain(WRITE_WAIT)?;
+    store.maintenance(|session| {
+        let group = session.group();
+        let root = group.root();
+        for _ in 0..(SEGMENT_BYTES as usize / PAGE_BYTES - 1) {
+            group.append_page(&[0; PAGE_BYTES])?;
+        }
+        assert_eq!(group.empty_segment_capacity(PAGE_BYTES)?, 1);
+        group.commit(root)?;
+        Ok(())
+    })?;
+    drop((store, pool));
+
+    for _ in 0..2 {
+        let pool = Pool::open(std::slice::from_ref(&path), Limits::default())?;
+        let store = pool.raw_store();
+        let owner = NativeBlockShard::new(store.clone(), shard);
+        let before = store.generation()?;
+        assert!(
+            owner
+                .detach(VOLUME, EPOCH, OLD)
+                .unwrap_err()
+                .is_segment_reserve_exhausted()
+        );
+        assert_eq!(store.generation()?, before);
+        // An unsuccessful revoke must leave this exact writer and its acknowledged data intact.
+        let mut page = [0; SECTOR_BYTES];
+        owner.read(current, 0, &mut page)?;
+        assert_eq!(page, [7; SECTOR_BYTES]);
+    }
+    Ok(())
+}
+
+#[test]
+fn block_revoke_does_not_acknowledge_a_failed_reserve_write() -> Result<()> {
+    use volume::device::{FaultAction, FaultInjection};
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("block.img");
+    let shard = ShardId(3);
+    let current = access(shard, OLD);
+    fill_block_metadata(&path)?;
+
+    let pool = Pool::open(std::slice::from_ref(&path), Limits::default())?;
+    let store = pool.raw_store();
+    let owner = NativeBlockShard::new(store.clone(), shard);
+    let generation = store.generation()?;
+    let failure = owner.change_state(VOLUME, EPOCH, WriterTransition::Revoke, |state, _, tx| {
+        assert_eq!(state.attachment, OLD);
+        state.status = Status::Detached;
+        // The first write opens the revocation extent at the ordinary reserve boundary.
+        tx.inject_fault(Some(FaultInjection {
+            event: 1,
+            action: FaultAction::FailBefore,
+        }))?;
+        Ok(true)
+    });
+    assert!(
+        matches!(failure, Err(Error::Io(_) | Error::OutcomeUnknown(_))),
+        "{failure:?}"
+    );
+    assert!(store.is_fenced());
+    drop((owner, store, pool));
+
+    let pool = Pool::open(&[path], Limits::default())?;
+    let store = pool.raw_store();
+    let owner = NativeBlockShard::new(store.clone(), shard);
+    assert_eq!(store.generation()?, generation);
+    let mut page = [0; SECTOR_BYTES];
+    owner.read(current, 0, &mut page)?;
+    assert_eq!(page, [7; SECTOR_BYTES]);
+    owner.detach(VOLUME, EPOCH, OLD)?;
+    assert!(matches!(owner.flush(current), Err(Error::Unauthorized)));
+    Ok(())
+}

@@ -205,6 +205,13 @@ impl Group {
         }
         // Rollback discards reachability, while submitted writes still need a flush.
         for (device, member) in self.devices.iter_mut().zip(&base.members) {
+            if device.free_cursor != member.free_cursor
+                || (device.tail - format::DATA_START).div_ceil(SEGMENT_BYTES)
+                    != (member.tail - format::DATA_START).div_ceil(SEGMENT_BYTES)
+                || device.bank != member.bank
+            {
+                self.metadata_headroom = None;
+            }
             device.restore_committed(member);
         }
         Ok(())

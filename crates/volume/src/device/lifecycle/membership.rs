@@ -127,6 +127,7 @@ impl Group {
         }
         let capacity = physical.capacity;
         let index = self.devices.len();
+        self.metadata_headroom = None;
         self.devices.push(Device {
             physical,
             header: header.clone(),
@@ -198,6 +199,7 @@ impl Group {
             return Err(error);
         }
         self.devices[index].capacity = capacity;
+        self.metadata_headroom = None;
         self.commit(self.root())
     }
     /// Re-query real capacity. Larger CSI/block geometry is adopted only by an explicit commit.
@@ -223,6 +225,7 @@ impl Group {
             return Ok(self.generation());
         }
         self.devices[index].capacity = capacity;
+        self.metadata_headroom = None;
         self.commit(self.root())
     }
     pub fn remove_device(&mut self, id: u32) -> Result<()> {

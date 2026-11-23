@@ -147,6 +147,8 @@ pub struct Group {
     reader: Mutex<Option<SnapshotReader>>,
     pins: Arc<AtomicUsize>,
     maintenance: bool,
+    writer_revocation: bool,
+    metadata_headroom: Option<bool>,
     excluded: Option<u32>,
     scratch_serial: Arc<AtomicU64>,
 }

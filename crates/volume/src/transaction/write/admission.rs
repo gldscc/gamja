@@ -237,7 +237,7 @@ impl Store {
         &self,
         operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        Self::finish_transaction(self.begin_write()?, operation)
+        Self::finish_transaction(self.begin_write()?, operation, Transaction::commit)
     }
 
     /// Waits for bounded writer admission, then runs the callback exactly once.
@@ -247,16 +247,36 @@ impl Store {
         timeout: Duration,
         operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        Self::finish_transaction(self.begin_write_wait(timeout)?, operation)
+        Self::finish_transaction(
+            self.begin_write_wait(timeout)?,
+            operation,
+            Transaction::commit,
+        )
     }
 
-    fn finish_transaction<T>(
-        mut transaction: Transaction<'_>,
+    /// Commit an authorized writer revocation using the same writer and durable root
+    /// publication. Only bounded, same-sized replacements of existing rows may use
+    /// the reserve. No payload pages or checkpoint can be staged by this operation.
+    pub fn transaction_writer_revocation_wait<T>(
+        &self,
+        timeout: Duration,
         operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        Self::finish_transaction(
+            self.begin_write_wait(timeout)?,
+            operation,
+            Transaction::commit_writer_revocation,
+        )
+    }
+
+    fn finish_transaction<'a, T>(
+        mut transaction: Transaction<'a>,
+        operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
+        commit: impl FnOnce(Transaction<'a>) -> Result<u64>,
     ) -> Result<T> {
         match catch_unwind(AssertUnwindSafe(|| operation(&mut transaction))) {
             Ok(Ok(result)) => {
-                transaction.commit()?;
+                commit(transaction)?;
                 Ok(result)
             }
             Ok(Err(error)) => {
