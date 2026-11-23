@@ -189,6 +189,11 @@ impl Pool {
         if let Some(approved) = approved {
             store.approve_backings(approved)?;
         }
+        Self::open_legacy_roles(store, format, mode)
+    }
+
+    fn open_legacy_roles(store: Arc<Store>, format: PoolFormat, mode: OpenMode) -> Result<Self> {
+        Self::require_legacy_open(format)?;
         let mut pool = Self::from_open_store(store)?;
         pool.restore_legacy_journals(format, mode != OpenMode::PhysicalMaintenance)?;
         if mode == OpenMode::Serve {

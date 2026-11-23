@@ -579,3 +579,194 @@ fn sparse_direct_segment_remains_until_gc_publishes_a_replacement_root() -> Resu
     assert_eq!(actual, b"live");
     Ok(())
 }
+
+#[test]
+fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()> {
+    use crate::{
+        approval::Footprint,
+        block::{NativeBlockShard, approval as block},
+        files_approval as files, object_approval as objects,
+    };
+    use bytes::Bytes;
+    use contracts::{
+        block::{Access, Attachment, SECTOR_BYTES, VolumeId},
+        routing::{OwnerEpoch, ShardId},
+    };
+    use filesystem::{
+        BLOCK_BYTES,
+        model::{Kind, SetAttributes},
+    };
+    use std::{sync::mpsc, thread};
+    use volume::journal::approval::Work;
+
+    enum Command {
+        Block(block::Mutation),
+        Files(files::Mutation),
+        Object(objects::Mutation),
+    }
+
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("pool.img")];
+    let limits = volume::Limits::default();
+    let dataset = DatasetId(11);
+    let bucket = DatasetId(12);
+    let access = Access {
+        shard: ShardId(1),
+        volume: VolumeId([5; 16]),
+        owner_epoch: OwnerEpoch(1),
+        attachment: Attachment {
+            generation: 1,
+            writer: [6; 16],
+        },
+    };
+    let pool = Pool::create_image(&paths[0], 512 << 20, limits.clone())?;
+    let files = pool.filesystem(dataset, true)?;
+    let inode = files
+        .create_node(
+            files.root(),
+            "file",
+            Kind::File,
+            &SetAttributes::default(),
+            None,
+        )
+        .map_err(|error| Error::Backend(Box::new(error)))?;
+    let block_owner = NativeBlockShard::new(pool.raw_store(), access.shard);
+    block_owner.create_volume(access.volume, access.owner_epoch, SECTOR_BYTES as u64)?;
+    block_owner.attach(access.volume, access.owner_epoch, access.attachment)?;
+    drop((files, block_owner, pool));
+    Pool::bind_shared_approval(&paths, limits.clone())?;
+
+    let mut bound = Pool::open_shared::<Command, 4>(&paths, limits.clone())?;
+    let pool = &bound.pool;
+    let shared = &bound.shared;
+    let executor = &shared.executor;
+    let files = pool.filesystem(dataset, false)?;
+    let block_owner = NativeBlockShard::new(pool.raw_store(), access.shard);
+    let block_write = block::Request::new(access, 0, SECTOR_BYTES)?;
+    let receipt = executor.register(block_write.footprint())?;
+    executor.prepared(
+        receipt,
+        Command::Block(
+            block_write.prepare(&block_owner, Some(Bytes::from_static(&[7; SECTOR_BYTES])))?,
+        ),
+    )?;
+
+    let prepare_s3 = |condition, body: &Bytes| -> Result<(Footprint, Command)> {
+        let request = objects::Request::new(pool, bucket, "replace".into(), condition, vec![])?;
+        let footprint = request.footprint();
+        Ok((footprint, Command::Object(request.prepare(pool, body)?)))
+    };
+    let dispatch_object = |_, work: Work<'_, Command>| {
+        let Work::Mutation(Command::Object(mutation), publication) = work else {
+            unreachable!()
+        };
+        mutation.approve(pool, &shared.objects, publication, || Ok(1))
+    };
+
+    let obsolete = thread::scope(|scope| -> Result<_> {
+        let (ready, held) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let block_owner = &block_owner;
+        let first = scope.spawn(move || {
+            executor.dispatch(Duration::ZERO, |_, work| {
+                let Work::Mutation(Command::Block(mutation), publication) = work else {
+                    unreachable!()
+                };
+                mutation.approve(block_owner, &shared.block, publication)?;
+                ready.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(())
+            })
+        });
+        held.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (footprint, old) = prepare_s3(
+            ObjectCondition::Missing,
+            &Bytes::from_static(&[2; 64 * 1024]),
+        )?;
+        let receipt = executor.register(footprint)?;
+        executor.prepared(receipt, old)?;
+        let result = executor.dispatch(Duration::ZERO, dispatch_object);
+        release.send(()).unwrap();
+        first.join().unwrap()?.expect("Block approval").1?;
+        result?.expect("S3 approval on the other lane").1
+    })?;
+
+    let (footprint, new) = prepare_s3(
+        ObjectCondition::Version(obsolete.version),
+        &Bytes::from_static(b"new"),
+    )?;
+    let receipt = executor.register(footprint)?;
+    executor.prepared(receipt, new)?;
+    let current = executor
+        .dispatch(Duration::ZERO, dispatch_object)?
+        .expect("new S3 approval")
+        .1?;
+    let write = files::Request::new(dataset, inode, 0)?;
+    let receipt = executor.register(write.footprint())?;
+    executor.prepared(
+        receipt,
+        Command::Files(write.prepare(Bytes::from_static(&[3; BLOCK_BYTES]))?),
+    )?;
+    executor
+        .dispatch(Duration::ZERO, |_, work| {
+            let Work::Mutation(Command::Files(mutation), publication) = work else {
+                unreachable!()
+            };
+            mutation.approve(pool, &files, &shared.files, publication, |_| Ok(()))
+        })?
+        .expect("Files approval")
+        .1?;
+    drop((block_owner, files));
+
+    let options = Options {
+        relocate_below_percent: 100,
+        ..Options::default()
+    };
+    assert!(matches!(
+        bound.collect(options, Duration::from_secs(2)),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(bound.checkpoint(4)?.count(), 4);
+    let pending = bound.shared.executor.register(block::barrier(access))?;
+    assert!(matches!(
+        bound.collect(options, Duration::from_secs(2)),
+        Err(Error::Conflict(_))
+    ));
+    bound.shared.executor.cancel(pending)?;
+    let stats = bound.collect(options, Duration::from_secs(2))?;
+    assert_eq!(stats.reclaimed_journal_segments, 1);
+    assert_eq!(stats.copied_chunks, 0);
+    assert!(stats.pruned_locators > 0);
+    assert!(matches!(
+        bound.shared.executor.register(block::barrier(access)),
+        Err(Error::ResourceExhausted(_))
+    ));
+    drop(bound);
+
+    let bound = Pool::open_shared::<Command, 4>(&paths, limits)?;
+    let pool = &bound.pool;
+    let owner = NativeBlockShard::new(pool.raw_store(), access.shard);
+    let mut sector = [0; SECTOR_BYTES];
+    bound.shared.block.read(&owner, access, 0, &mut sector)?;
+    assert_eq!(sector, [7; SECTOR_BYTES]);
+    let files = pool.filesystem(dataset, false)?;
+    let mut data = [0; BLOCK_BYTES];
+    assert_eq!(
+        bound
+            .shared
+            .files
+            .read(&files, inode, 0, &mut data, |_| Ok(()))?,
+        BLOCK_BYTES
+    );
+    assert_eq!(data, [3; BLOCK_BYTES]);
+    let mut data = Vec::new();
+    assert_eq!(
+        bound
+            .shared
+            .objects
+            .copy(pool, bucket, "replace", &mut data)?,
+        current
+    );
+    assert_eq!(data, b"new");
+    Ok(())
+}

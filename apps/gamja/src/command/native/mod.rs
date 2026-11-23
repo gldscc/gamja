@@ -347,4 +347,27 @@ mod tests {
         assert!(Group::open(&[path])?.packed_tree_pages());
         Ok(())
     }
+
+    #[test]
+    fn native_gc_reopens_the_shared_approval_format() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = [dir.path().join("pool.img")];
+        let limits = ::volume::Limits::default();
+        let pool = pool::Pool::create_image(&paths[0], 256 << 20, limits.clone())?;
+        let id = pool.id();
+        drop(pool);
+        pool::Pool::bind_shared_approval(&paths, limits.clone())?;
+        let settings = dir.path().join("native.toml");
+        std::fs::write(
+            &settings,
+            concat!(
+                "devices=[\"pool.img\"]\ncontrol_socket=\"run/native.sock\"\n",
+                "[auth]\nbind=\"127.0.0.1:0\"\npublic_origin=\"http://127.0.0.1\"\n",
+                "allow_insecure_loopback=true\n",
+            ),
+        )?;
+        volume::run(&[OsString::from("gc"), settings.into_os_string()])?;
+        assert_eq!(pool::Pool::open_shared::<(), 1>(&paths, limits)?.id(), id);
+        Ok(())
+    }
 }

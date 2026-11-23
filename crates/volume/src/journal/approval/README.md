@@ -148,3 +148,15 @@ COW 트랜잭션에서 교체하므로 게시 실패 시에는 기존 S3 포맷�
 네임스페이스를 Store writer 획득 전에 연다. 열린 핸들만 writer에
 넘기므로 네임스페이스 등록 락과 Store writer 락의 순서가 뒤집히지
 않는다. 이 준비 중에 승인된 새 기록은 다음 체크포인트에서 처리한다.
+
+`gamja native gc`는 영속 포맷을 읽어 오프라인 Pool을 연다. 공통 승인
+Pool에서는 남은 승인을 먼저 체크포인트하고, 실행기가 비어 있고 Store
+admission이 닫힌 뒤에만 회수한다. Blob 도달성에 더해 Block의 내구 섹터
+참조로 세그먼트를 표시한다. Blob relocator는 Block 참조를 바꿀 수 없으므로
+해당 세그먼트를 건너뛴다. 새 루트를 게시한 뒤에만 참조 없는 승인 및
+보존된 이전 세그먼트를 제거한다.
+
+`mise exec -- cargo test --locked --offline -p pool --lib shared_gc_preserves`
+는 미체크포인트 승인과 준비 중인 작업이 GC를 막고, Block·Files·S3가
+공유하는 세그먼트가 살아 있는 동안 참조 없는 다른 레인만 회수되는지
+확인한다.

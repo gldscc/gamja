@@ -27,6 +27,29 @@ pub fn matches(decision: &Decision<'_>) -> bool {
 }
 const LANES: usize = 2;
 const WINDOW: usize = LANES * SLOTS as usize;
+pub(crate) const ROOT_PREFIX: &[u8] = super::format::PREFIX;
+
+pub(crate) fn checkpointed_reference(key: &[u8], value: &[u8]) -> Result<Option<volume::Address>> {
+    if key.len() != SECTOR_KEY_BYTES || !key.starts_with(ROOT_PREFIX) {
+        return Ok(None);
+    }
+    let Some(reference) = SectorReference::decode(value)? else {
+        return Ok(None);
+    };
+    let index = u64::from_be_bytes(
+        key[super::SCOPE_BYTES..]
+            .try_into()
+            .expect("sector key size"),
+    );
+    if index >= u64::MAX / SECTOR_BYTES as u64
+        || !volume::journal::is_segment_address(reference.address)
+    {
+        return Err(Error::Corruption(
+            "invalid checkpointed Block approval reference".into(),
+        ));
+    }
+    Ok(Some(reference.address))
+}
 
 pub fn barrier(access: Access) -> Footprint {
     Footprint::Single([RangeAccess {

@@ -325,6 +325,32 @@ impl Store {
     }
 }
 
+impl crate::Maintenance<'_> {
+    /// The drained approval owner has checked that every registered payload
+    /// space is settled. Historical spaces were registered checkpointed.
+    pub(in crate::journal) fn reclaim_journal_payloads(
+        &self,
+        store: &Store,
+        keep: &mut dyn FnMut(Address) -> Result<bool>,
+    ) -> Result<u64> {
+        if !self.belongs_to(store) {
+            return Err(Error::Conflict(
+                "journal reclamation belongs to another Store".into(),
+            ));
+        }
+        let mut removed = 0;
+        for segments in store
+            .inner
+            .journal_segments
+            .iter()
+            .filter_map(|slot| slot.get())
+        {
+            removed += segments.reclaim(keep)?;
+        }
+        Ok(removed)
+    }
+}
+
 impl crate::transaction::Inner {
     pub(crate) fn journal_segment_bytes(&self, address: Address) -> Result<u64> {
         self.journal_segments

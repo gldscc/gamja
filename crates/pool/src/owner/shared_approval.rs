@@ -1,6 +1,6 @@
 //! Durable, exclusive binding of the common approval journal to a Pool root.
 use super::{
-    Pool, files_journal,
+    OpenMode, Pool, files_journal,
     format::{FORMAT_KEY, PoolFormat},
 };
 use crate::{
@@ -99,6 +99,15 @@ impl<D, const SLOTS: usize> SharedPool<D, SLOTS> {
 
     pub fn checkpoint(&self, maximum: usize) -> Result<Checkpoint> {
         self.shared.checkpoint(&self.pool, maximum)
+    }
+
+    /// Collect a checkpointed Pool. Its approval admission stays closed until reopen.
+    pub fn collect(
+        &mut self,
+        options: crate::gc::Options,
+        timeout: std::time::Duration,
+    ) -> Result<crate::gc::Stats> {
+        crate::gc::collect_shared(&self.pool, &mut self.shared.executor, options, timeout)
     }
 }
 
@@ -300,6 +309,32 @@ impl Pool {
                 "Pool has no shared approval binding".into(),
             ));
         }
+        Self::open_bound_shared(store)
+    }
+
+    /// Reopen the offline owner named by the durable format, settle pending
+    /// approvals, then run logical GC under the same exclusive Group lock.
+    pub fn collect_offline(
+        paths: &[PathBuf],
+        limits: Limits,
+        options: crate::gc::Options,
+        timeout: std::time::Duration,
+    ) -> Result<crate::gc::Stats> {
+        crate::gc::validate_options(options)?;
+        let (store, format) = Self::open_store(Group::open(paths)?, limits)?;
+        if format == PoolFormat::SharedApproval {
+            let mut bound = Self::open_bound_shared::<(), 1>(store)?;
+            while bound.checkpoint(1)?.count() != 0 {}
+            return bound.collect(options, timeout);
+        }
+        let pool = Self::open_legacy_roles(store, format, OpenMode::LogicalMaintenance)?;
+        pool.drain(timeout)?;
+        crate::gc::collect(&pool, options)
+    }
+
+    fn open_bound_shared<D, const SLOTS: usize>(
+        store: std::sync::Arc<Store>,
+    ) -> Result<SharedPool<D, SLOTS>> {
         let pool = Self::from_open_store(store)?;
         let binding = pool.shared_binding()?;
         pool.attach_retained_payload(binding)?;
@@ -394,7 +429,7 @@ mod tests {
         let limits = Limits::default();
         let dataset = DatasetId(18);
         let bucket = DatasetId(27);
-        let mut pool = Pool::create_image(path, 96 << 20, limits.clone())?;
+        let mut pool = Pool::create_image(path, 512 << 20, limits.clone())?;
         pool.enable_object_journal()?;
         let files = pool.filesystem(dataset, true)?;
         let inode = files
@@ -518,8 +553,36 @@ mod tests {
             updated
         );
         assert_eq!(object_body, body);
-        assert_eq!(bound.checkpoint(1)?.count(), 1);
         drop(bound);
+        let options = crate::gc::Options {
+            relocate_below_percent: 0,
+            ..Default::default()
+        };
+        assert!(
+            Pool::collect_offline(&paths, limits.clone(), options, Duration::from_secs(2))?
+                .retired_operations
+                > 0
+        );
+
+        let bound = Pool::open_shared::<(), 4>(&paths, limits.clone())?;
+        object_body.clear();
+        assert_eq!(
+            bound
+                .shared
+                .objects
+                .copy(&bound.pool, bucket, "legacy", &mut object_body)?,
+            updated
+        );
+        assert_eq!(object_body, body);
+        let files = bound.pool.filesystem(dataset, false)?;
+        assert_eq!(
+            files
+                .read(inode, 0, &mut actual)
+                .map_err(files_journal::file_error)?,
+            BLOCK_BYTES
+        );
+        assert_eq!(actual, replacement);
+        drop((files, bound));
 
         std::fs::rename(
             &legacy_objects,

@@ -50,6 +50,7 @@ struct Survey {
     stages: u64,
     shared_manifests: u64,
     locators: u64,
+    block_references: u64,
     estimate: BulkEstimate,
 }
 fn add(target: &mut u64, value: u64) -> Result<()> {
@@ -74,12 +75,49 @@ pub(crate) fn collect_with_publish_hook(
     options: Options,
     before_publish: impl FnOnce(&mut volume::device::Group) -> Result<()>,
 ) -> Result<Stats> {
+    collect_marked(pool, options, before_publish, |maintenance, keep| {
+        pool.reclaim_journal_segments(maintenance, keep)
+    })
+}
+
+pub(crate) fn collect_shared<F, D, const SLOTS: usize>(
+    pool: &Pool,
+    executor: &mut volume::journal::approval::Executor<F, D, SLOTS>,
+    options: Options,
+    timeout: std::time::Duration,
+) -> Result<Stats> {
+    validate_options(options)?;
+    executor.drain(timeout)?;
+    model::io::with_class(model::io::Class::Background, || {
+        collect_marked(
+            pool,
+            options,
+            |_| Ok(()),
+            |maintenance, keep| executor.reclaim_segments(maintenance, keep),
+        )
+    })
+}
+
+pub(crate) fn validate_options(options: Options) -> Result<()> {
     if options.max_mark_pages == 0
         || options.max_probes == 0
         || options.relocate_below_percent > 100
     {
         return Err(Error::InvalidArgument("invalid GC limits"));
     }
+    Ok(())
+}
+
+fn collect_marked(
+    pool: &Pool,
+    options: Options,
+    before_publish: impl FnOnce(&mut volume::device::Group) -> Result<()>,
+    reclaim: impl FnOnce(
+        &volume::Maintenance<'_>,
+        &mut dyn FnMut(volume::Address) -> Result<bool>,
+    ) -> Result<u64>,
+) -> Result<Stats> {
+    validate_options(options)?;
     if pool.has_pending_object_journal()? {
         return Err(Error::Conflict(
             "logical GC requires all S3 journal publications to be checkpointed".into(),
@@ -100,6 +138,7 @@ pub(crate) fn collect_with_publish_hook(
             .checked_mul(3)
             .and_then(|count| count.checked_add(survey.stages))
             .and_then(|count| count.checked_add(survey.shared_manifests))
+            .and_then(|count| count.checked_add(survey.block_references))
             .ok_or(Error::InvalidArgument("GC mark bound overflow"))?;
         let pages = mark::Marks::pages_for(maximum)?;
         if pages > options.max_mark_pages {
@@ -132,7 +171,16 @@ pub(crate) fn collect_with_publish_hook(
             ..Default::default()
         };
         trace::roots(&source, &mut marks, session.group(), &mut stats)?;
-        let relocation = trace::candidate(&source, &marks, options.relocate_below_percent)?;
+        let has_block_references = survey.block_references != 0;
+        if has_block_references {
+            trace::block_segments(&source, &mut marks, session.group())?;
+        }
+        let relocation = trace::candidate(
+            &source,
+            &marks,
+            options.relocate_below_percent,
+            has_block_references,
+        )?;
         let copy_bound = relocation.as_ref().map_or(0, |plan| plan.copy_bound);
         let candidate = relocation.map(|plan| plan.address);
         // Scratch gets its own extents. No temporary mark page may share a final tree extent.
@@ -160,13 +208,15 @@ pub(crate) fn collect_with_publish_hook(
         drop(source);
         before_publish(session.group())?;
         stats.published_generation = session.group().commit(root.root())?;
-        stats.reclaimed_journal_segments =
-            pool.reclaim_journal_segments(session, &mut |address| {
-                if candidate.is_some_and(|chosen| trace::same_segment(chosen, address)) {
-                    return Ok(false);
-                }
-                Ok(marks.get(&mark::segment(address))?.is_some())
-            })?;
+        stats.reclaimed_journal_segments = reclaim(session, &mut |address| {
+            if has_block_references && marks.get(&mark::pinned_block_segment(address))?.is_some() {
+                return Ok(true);
+            }
+            if candidate.is_some_and(|chosen| trace::same_segment(chosen, address)) {
+                return Ok(false);
+            }
+            Ok(marks.get(&mark::segment(address))?.is_some())
+        })?;
         drop(marks);
         stats.physical = session
             .group()
@@ -180,6 +230,9 @@ fn survey(source: &Snapshot) -> Result<Survey> {
     while let Some(row) = rows.next_row()? {
         add(&mut survey.rows, 1)?;
         survey.estimate.add(row.key().len(), row.value().len())?;
+        if crate::block::approval::checkpointed_reference(row.key(), row.value())?.is_some() {
+            add(&mut survey.block_references, 1)?;
+        }
         if let Some(kind) = row
             .key()
             .strip_prefix(native::PREFIX)

@@ -123,9 +123,16 @@ pub fn run(args: &[OsString]) -> Result<()> {
             if let Some(percent) = rest.get(1) {
                 options.relocate_below_percent = number(percent)?;
             }
-            let pool = open_maintenance(configuration)?;
-            pool.drain(Duration::from_secs(60))?;
-            println!("{:?}", pool::gc::collect(&pool, options)?);
+            let settings = native::Settings::read(Path::new(configuration))?;
+            println!(
+                "{:?}",
+                pool::Pool::collect_offline(
+                    &settings.recovered_members()?,
+                    settings.limits()?,
+                    options,
+                    Duration::from_secs(60),
+                )?
+            );
         }
         [command, configuration, path, capacity] if command == "join-image" => {
             let pool = open_physical(configuration)?;

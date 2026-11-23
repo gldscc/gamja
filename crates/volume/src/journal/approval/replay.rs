@@ -323,6 +323,18 @@ impl ApprovalJournal {
         Ok(())
     }
 
+    pub(super) fn require_checkpointed(&self) -> Result<()> {
+        self.healthy()?;
+        for lane in &self.lanes {
+            if lane.has_pending()? {
+                return Err(Error::Conflict(
+                    "shared GC requires checkpointed approval lanes".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn belongs_to(&self, store: &crate::Store) -> bool {
         std::ptr::eq(self.store(), store)
     }

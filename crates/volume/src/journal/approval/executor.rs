@@ -86,6 +86,11 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         check_footprint(footprint.as_ref())?;
         let mut schedule = self.lock()?;
         self.journal.healthy()?;
+        if self.journal.store().is_draining() {
+            return Err(Error::ResourceExhausted(
+                "approval Store admission is closed".into(),
+            ));
+        }
         schedule.register_canonical(footprint)
     }
 
@@ -243,6 +248,32 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         let _schedule = self.lock()?;
         self.changed.notify_all();
         result
+    }
+
+    /// An exclusively borrowed executor cannot admit work while its Store is
+    /// draining. Refuse to abandon queued, preparing, or uncheckpointed work.
+    pub fn drain(&mut self, timeout: Duration) -> Result<u64> {
+        self.require_checkpointed_idle()?;
+        self.journal.store().drain(timeout)
+    }
+
+    /// Reclaim registered shared and historical payload spaces after the GC root commits.
+    pub fn reclaim_segments(
+        &self,
+        maintenance: &crate::Maintenance<'_>,
+        keep: &mut dyn FnMut(crate::Address) -> Result<bool>,
+    ) -> Result<u64> {
+        self.require_checkpointed_idle()?;
+        maintenance.reclaim_journal_payloads(self.journal.store(), keep)
+    }
+
+    fn require_checkpointed_idle(&self) -> Result<()> {
+        if self.lock()?.active != 0 {
+            return Err(Error::Conflict(
+                "shared GC requires an idle approval executor".into(),
+            ));
+        }
+        self.journal.require_checkpointed()
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Schedule<F, D, SLOTS>>> {
