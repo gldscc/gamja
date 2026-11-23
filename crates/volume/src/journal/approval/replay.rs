@@ -1,9 +1,11 @@
 //! One durable decision order across the Store's independent physical append lanes.
 use crate::journal::format::Cursor;
-use crate::journal::{Append, BUFFER_CHARGE, MAX_MUTATION_BYTES, PublishedRecord, Record, Shard};
-use crate::{Error, Result};
+use crate::journal::{
+    Append, BUFFER_CHARGE, MAX_MUTATION_BYTES, PublishedRecord, Record, SLOTS, Shard,
+};
+use crate::{Error, Result, Transaction};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU8, AtomicU64, Ordering},
 };
 
@@ -16,6 +18,8 @@ pub struct ApprovalJournal {
     lanes: [Shard; 2],
     active: AtomicU8,
     order: AtomicU64,
+    visible: [AtomicU64; 2],
+    checkpoint: Mutex<()>,
 }
 
 struct Lane<'a> {
@@ -57,13 +61,11 @@ impl<'a> Decision<'a> {
 }
 
 impl ApprovalJournal {
-    /// The caller opens both shards from the same durable checkpoint before
-    /// accepting I/O. The checkpoint's high order may exceed some pending
-    /// orders when earlier independent transactions finished out of order.
+    /// Opens the exact pair of lanes and derives the next order from durable state.
+    /// The caller publishes the replayed view only after recovery succeeds.
     pub fn recover(
         lanes: [Shard; 2],
-        checkpoint_order: u64,
-        mut apply: impl FnMut(usize, &Record, Decision<'_>) -> Result<()>,
+        apply: impl FnMut(usize, &Record, Decision<'_>) -> Result<()>,
     ) -> Result<Self> {
         if !Arc::ptr_eq(&lanes[0].store, &lanes[1].store)
             || lanes[0].identity.shard == lanes[1].identity.shard
@@ -72,27 +74,107 @@ impl ApprovalJournal {
                 "approval lanes must be distinct in one Store",
             ));
         }
-        let _memory = lanes[0].store.reserve_memory(lanes.len() * BUFFER_CHARGE)?;
-        let mut streams = [Replay::new(&lanes[0])?, Replay::new(&lanes[1])?];
-        let mut heads = [streams[0].read()?, streams[1].read()?];
-        let mut last_replayed = 0;
-        while let Some(lane) = next_lane(&heads)? {
-            let record = heads[lane].take().expect("selected approval record");
-            let decision = Decision::decode(&record)?;
-            if decision.order <= last_replayed {
-                return Err(Error::Corruption(
-                    "Store approval order repeated or reversed".into(),
-                ));
-            }
-            last_replayed = decision.order;
-            apply(lane, &record, decision)?;
-            heads[lane] = streams[lane].read()?;
+        let snapshot = lanes[0].store.snapshot()?;
+        let visible = [
+            lanes[0].state()?.committed.sequence,
+            lanes[1].state()?.committed.sequence,
+        ];
+        let mut streams = [
+            Replay::new(&lanes[0], visible[0])?,
+            Replay::new(&lanes[1], visible[1])?,
+        ];
+        let key = checkpoint_key(&lanes);
+        let checkpoint_order = decode_checkpoint_order(snapshot.get(&key)?.as_deref())?;
+        if checkpoint_order == 0 && streams.iter().any(|stream| stream.cursor.sequence != 0) {
+            return Err(Error::Corruption(
+                "approval checkpoint is missing its order".into(),
+            ));
         }
+        drop(snapshot);
+        let _memory = lanes[0].store.reserve_memory(lanes.len() * BUFFER_CHARGE)?;
+        let (_, last_replayed, _) = merge(&mut streams, usize::MAX, apply)?;
         Ok(Self {
             lanes,
             active: AtomicU8::new(0),
             order: AtomicU64::new(checkpoint_order.max(last_replayed)),
+            visible: visible.map(AtomicU64::new),
+            checkpoint: Mutex::new(()),
         })
+    }
+
+    /// Materialize a bounded prefix of the visible decision order and advance both
+    /// lane cursors in the same background Store transaction.
+    pub fn checkpoint(
+        &self,
+        maximum: usize,
+        mut apply: impl FnMut(&mut Transaction<'_>, usize, &Record, Decision<'_>) -> Result<()>,
+    ) -> Result<usize> {
+        let store = &self.lanes[0].store;
+        if maximum == 0 || maximum.saturating_add(3) > store.limits().max_write_operations {
+            return Err(Error::InvalidArgument(
+                "approval checkpoint batch outside Store limits",
+            ));
+        }
+        let _checkpoint = self
+            .checkpoint
+            .try_lock()
+            .map_err(|_| Error::ResourceExhausted("approval checkpoint is busy".into()))?;
+        // Each frontier is monotone. Two equal observations describe one common
+        // instant, so the cut cannot contain a dependent without its predecessor.
+        let read_cut = || {
+            self.visible
+                .each_ref()
+                .map(|lane| lane.load(Ordering::SeqCst))
+        };
+        let visible = read_cut();
+        if visible != read_cut() {
+            return Err(Error::ResourceExhausted(
+                "approval checkpoint cut changed".into(),
+            ));
+        }
+        let mut streams = [
+            Replay::new(&self.lanes[0], visible[0])?,
+            Replay::new(&self.lanes[1], visible[1])?,
+        ];
+        let starts = streams.each_ref().map(|stream| stream.cursor);
+        if starts.each_ref().map(|cursor| cursor.sequence) == visible {
+            return Ok(0);
+        }
+        let _memory = store.reserve_memory(self.lanes.len() * BUFFER_CHARGE)?;
+        let mut tx = store.begin_write()?;
+        let (count, last_order, ends) = merge(&mut streams, maximum, |lane, record, decision| {
+            apply(&mut tx, lane, record, decision)
+        })?;
+        for (index, shard) in self.lanes.iter().enumerate() {
+            shard.stage_checkpoint_cursor(&mut tx, starts[index], ends[index])?;
+        }
+        let key = checkpoint_key(&self.lanes);
+        let previous_order = decode_checkpoint_order(tx.get(&key)?.as_deref())?;
+        tx.put(&key, &previous_order.max(last_order).to_be_bytes())?;
+        if let Err(error) = tx.commit() {
+            if store.is_fenced() || matches!(error, Error::OutcomeUnknown(_)) {
+                self.fence();
+            }
+            return Err(error);
+        }
+        for (shard, end) in self.lanes.iter().zip(ends) {
+            match shard.state() {
+                Ok(mut state) => state.checkpointed = end,
+                Err(error) => {
+                    self.fence();
+                    return Err(Error::OutcomeUnknown(format!(
+                        "approval checkpoint committed but needs recovery: {error}"
+                    )));
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    fn fence(&self) {
+        for lane in &self.lanes {
+            lane.fence();
+        }
     }
 
     /// `encoded` is caller-owned budgeted scratch. Its first HEADER_BYTES are
@@ -103,11 +185,15 @@ impl ApprovalJournal {
         epoch: u64,
         encoded: &mut [u8],
         stage: impl for<'a> FnOnce(&'a Shard) -> Result<Append<'a>>,
+        project: impl FnOnce(usize, &Record) -> Result<()>,
     ) -> Result<(usize, PublishedRecord)> {
         if !(HEADER + 1..=MAX_MUTATION_BYTES).contains(&encoded.len()) {
             return Err(Error::InvalidArgument(
                 "approval decision outside proof size bound",
             ));
+        }
+        for shard in &self.lanes {
+            shard.healthy()?;
         }
         let lane = self.claim_lane()?;
         let shard = &self.lanes[lane.index];
@@ -129,22 +215,46 @@ impl ApprovalJournal {
         encoded[..4].copy_from_slice(MAGIC);
         encoded[4..12].copy_from_slice(&order.to_be_bytes());
         encoded[12..HEADER].copy_from_slice(&epoch.to_be_bytes());
-        Ok((lane.index, append.publish(encoded)?))
+        let published = append.publish(encoded).inspect_err(|error| {
+            if matches!(error, Error::OutcomeUnknown(_)) {
+                self.fence();
+            }
+        })?;
+        project(lane.index, &published).map_err(|error| {
+            self.fence();
+            Error::OutcomeUnknown(format!(
+                "approval is durable but needs projection replay: {error}"
+            ))
+        })?;
+        // The lane guard keeps projection contiguous within this lane.
+        self.visible[lane.index].store(published.sequence(), Ordering::SeqCst);
+        Ok((lane.index, published))
     }
 
     fn claim_lane(&self) -> Result<Lane<'_>> {
-        let mask = (1 << self.lanes.len()) - 1;
-        let previous = self
-            .active
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                let available = !current & mask;
-                (available != 0).then(|| current | (1 << available.trailing_zeros()))
-            })
-            .map_err(|_| Error::ResourceExhausted("Store approval lanes are busy".into()))?;
-        Ok(Lane {
-            active: &self.active,
-            index: (!previous & mask).trailing_zeros() as usize,
-        })
+        let mut candidates = (1 << self.lanes.len()) - 1;
+        while candidates != 0 {
+            let previous = self
+                .active
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    let available = !current & candidates;
+                    (available != 0).then(|| current | (1 << available.trailing_zeros()))
+                })
+                .map_err(|_| Error::ResourceExhausted("Store approval lanes are busy".into()))?;
+            let index = (!previous & candidates).trailing_zeros() as usize;
+            let lane = Lane {
+                active: &self.active,
+                index,
+            };
+            let state = self.lanes[index].state()?;
+            if state.committed.sequence - state.checkpointed.sequence < SLOTS {
+                return Ok(lane);
+            }
+            candidates &= !(1 << index);
+        }
+        Err(Error::ResourceExhausted(
+            "Store approval lanes need checkpoint space".into(),
+        ))
     }
 }
 
@@ -156,13 +266,18 @@ struct Replay<'a> {
 }
 
 impl<'a> Replay<'a> {
-    fn new(shard: &'a Shard) -> Result<Self> {
+    fn new(shard: &'a Shard, end: u64) -> Result<Self> {
         let state = shard.state()?;
+        if !(state.checkpointed.sequence..=state.committed.sequence).contains(&end) {
+            return Err(Error::Corruption(
+                "approval cut outside durable prefix".into(),
+            ));
+        }
         Ok(Self {
             shard,
             checkpoint: state.checkpointed.sequence,
             cursor: state.checkpointed,
-            end: state.committed.sequence,
+            end,
         })
     }
 
@@ -180,6 +295,64 @@ impl<'a> Replay<'a> {
         record.cut = self.cursor;
         Ok(Some(record))
     }
+}
+
+fn merge(
+    streams: &mut [Replay<'_>; 2],
+    maximum: usize,
+    mut apply: impl FnMut(usize, &Record, Decision<'_>) -> Result<()>,
+) -> Result<(usize, u64, [Cursor; 2])> {
+    let mut ends = streams.each_ref().map(|stream| stream.cursor);
+    let mut heads = [streams[0].read()?, streams[1].read()?];
+    let mut count = 0;
+    let mut last_order = 0;
+    while count < maximum {
+        let Some(lane) = next_lane(&heads)? else {
+            break;
+        };
+        let record = heads[lane].take().expect("selected approval record");
+        let decision = Decision::decode(&record)?;
+        if decision.order <= last_order {
+            return Err(Error::Corruption(
+                "Store approval order repeated or reversed".into(),
+            ));
+        }
+        last_order = decision.order;
+        apply(lane, &record, decision)?;
+        ends[lane] = record.cut;
+        drop(record);
+        count += 1;
+        if count < maximum {
+            heads[lane] = streams[lane].read()?;
+        }
+    }
+    Ok((count, last_order, ends))
+}
+
+fn checkpoint_key(lanes: &[Shard; 2]) -> [u8; 32] {
+    let mut key = *b"\x80volume/approval-checkpoint/\x00\x00\x00\x00";
+    let mut ids = lanes.each_ref().map(|lane| lane.identity.shard);
+    ids.sort_unstable();
+    key[28..30].copy_from_slice(&ids[0].to_be_bytes());
+    key[30..].copy_from_slice(&ids[1].to_be_bytes());
+    key
+}
+
+fn decode_checkpoint_order(value: Option<&[u8]>) -> Result<u64> {
+    let Some(value) = value else {
+        return Ok(0);
+    };
+    let order = u64::from_be_bytes(
+        value
+            .try_into()
+            .map_err(|_| Error::Corruption("invalid approval checkpoint order".into()))?,
+    );
+    if order == 0 {
+        return Err(Error::Corruption(
+            "invalid approval checkpoint order".into(),
+        ));
+    }
+    Ok(order)
 }
 
 fn next_lane(heads: &[Option<Record>; 2]) -> Result<Option<usize>> {

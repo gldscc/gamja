@@ -148,7 +148,6 @@ fn reopening_merges_both_lanes_and_discards_an_unpublished_body() -> Result<()> 
             Shard::create(&paths[0], store.clone(), 0, 4 << 20)?,
             Shard::create(&paths[1], store.clone(), 1, 4 << 20)?,
         ],
-        0,
         |_, _, _| unreachable!("new journal is empty"),
     )?;
 
@@ -158,23 +157,36 @@ fn reopening_merges_both_lanes_and_discards_an_unpublished_body() -> Result<()> 
         let (resume, released) = mpsc::channel();
         let journal_ref = &journal;
         let slow = scope.spawn(move || {
-            journal_ref.approve(7, &mut edit(0), |shard| {
-                let _append = shard.append(b"unpublished")?;
-                staged.send(()).unwrap();
-                released.recv_timeout(Duration::from_secs(3)).unwrap();
-                Err(Error::Conflict("abandon staged append".into()))
-            })
+            journal_ref.approve(
+                7,
+                &mut edit(0),
+                |shard| {
+                    let _append = shard.append(b"unpublished")?;
+                    staged.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(3)).unwrap();
+                    Err(Error::Conflict("abandon staged append".into()))
+                },
+                |_, _| Ok(()),
+            )
         });
         ready.recv_timeout(Duration::from_secs(3)).unwrap();
-        let first = journal.approve(7, &mut edit(1), |shard| {
-            assert!(matches!(
-                journal.approve(7, &mut edit(0), |_| panic!(
-                    "both approval lanes are occupied"
-                )),
-                Err(Error::ResourceExhausted(_))
-            ));
-            shard.append(b"first")
-        });
+        let first = journal.approve(
+            7,
+            &mut edit(1),
+            |shard| {
+                assert!(matches!(
+                    journal.approve(
+                        7,
+                        &mut edit(0),
+                        |_| panic!("both approval lanes are occupied"),
+                        |_, _| Ok(())
+                    ),
+                    Err(Error::ResourceExhausted(_))
+                ));
+                shard.append(b"first")
+            },
+            |_, _| Ok(()),
+        );
         resume.send(()).unwrap();
         assert!(matches!(slow.join().unwrap(), Err(Error::Conflict(_))));
         let (lane, first) = first?;
@@ -195,19 +207,29 @@ fn reopening_merges_both_lanes_and_discards_an_unpublished_body() -> Result<()> 
         ])
     };
     let mut first_orders = Vec::new();
-    let journal = ApprovalJournal::recover(open_lanes(&store)?, 0, |lane, _, decision| {
+    let journal = ApprovalJournal::recover(open_lanes(&store)?, |lane, _, decision| {
         first_orders.push((lane, decision.order));
         Ok(())
     })?;
     assert_eq!(first_orders, [(1, 1)]);
     assert_eq!(payload.metadata()?.len(), crate::PAGE_BYTES as u64);
-    journal.approve(8, &mut edit(2), |shard| shard.append(b"second"))?;
-    journal.approve(8, &mut edit(3), |shard| shard.append(b"third"))?;
+    journal.approve(
+        8,
+        &mut edit(2),
+        |shard| shard.append(b"second"),
+        |_, _| Ok(()),
+    )?;
+    journal.approve(
+        8,
+        &mut edit(3),
+        |shard| shard.append(b"third"),
+        |_, _| Ok(()),
+    )?;
     drop((journal, store));
 
     let store = reopen_pool(directory.path());
     let mut recovered = Vec::new();
-    let journal = ApprovalJournal::recover(open_lanes(&store)?, 0, |lane, record, decision| {
+    let journal = ApprovalJournal::recover(open_lanes(&store)?, |lane, record, decision| {
         recovered.push((
             lane,
             record.sequence(),
@@ -221,7 +243,216 @@ fn reopening_merges_both_lanes_and_discards_an_unpublished_body() -> Result<()> 
         recovered,
         [(1, 1, 1, 7, 1), (0, 1, 2, 8, 2), (0, 2, 3, 8, 3)]
     );
-    let (_, fourth) = journal.approve(8, &mut edit(4), |shard| shard.append(b"fourth"))?;
+    let (_, fourth) = journal.approve(
+        8,
+        &mut edit(4),
+        |shard| shard.append(b"fourth"),
+        |_, _| Ok(()),
+    )?;
     assert_eq!(Decision::decode(&fourth)?.order, 4);
+    Ok(())
+}
+
+#[test]
+fn checkpoint_excludes_a_blocked_projection_and_replays_its_lower_order() -> Result<()> {
+    use crate::journal::{
+        Shard,
+        tests::{create_pool, reopen_pool},
+    };
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let directory = tempfile::tempdir()?;
+    let paths = [directory.path().join("a"), directory.path().join("b")];
+    let store = create_pool(directory.path());
+    let journal = ApprovalJournal::recover(
+        [
+            Shard::create(&paths[0], store.clone(), 0, 4 << 20)?,
+            Shard::create(&paths[1], store.clone(), 1, 4 << 20)?,
+        ],
+        |_, _, _| unreachable!("new journal is empty"),
+    )?;
+
+    thread::scope(|scope| -> Result<()> {
+        let (started, projecting) = mpsc::channel();
+        let (resume, released) = mpsc::channel();
+        let journal = &journal;
+        let slow = scope.spawn(move || {
+            let mut first = [0; Decision::HEADER_BYTES + 1];
+            first[Decision::HEADER_BYTES] = b'a';
+            journal.approve(
+                1,
+                &mut first,
+                |shard| shard.append(b"first"),
+                |_, _| {
+                    started.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(3)).unwrap();
+                    Ok(())
+                },
+            )
+        });
+        projecting.recv_timeout(Duration::from_secs(3)).unwrap();
+        let result = (|| -> Result<()> {
+            let mut second = [0; Decision::HEADER_BYTES + 1];
+            second[Decision::HEADER_BYTES] = b'b';
+            let (lane, peer) = journal.approve(
+                1,
+                &mut second,
+                |shard| shard.append(b"second"),
+                |_, _| Ok(()),
+            )?;
+            assert_eq!(lane, 1);
+            assert_eq!(Decision::decode(&peer)?.order, 2);
+
+            let aborted = journal.checkpoint(1, |tx, _, _, decision| {
+                tx.put(b"visible-peer", decision.mutation)?;
+                Err(Error::Conflict("interrupt checkpoint".into()))
+            });
+            assert!(matches!(aborted, Err(Error::Conflict(_))));
+            assert!(store.get(b"visible-peer")?.is_none());
+            assert_eq!(
+                journal.checkpoint(1, |tx, lane, _, decision| {
+                    assert_eq!((lane, decision.order), (1, 2));
+                    tx.put(b"visible-peer", decision.mutation)
+                })?,
+                1
+            );
+            Ok(())
+        })();
+        resume.send(()).unwrap();
+        slow.join().unwrap()?;
+        result
+    })?;
+    drop((journal, store));
+
+    let store = reopen_pool(directory.path());
+    let lanes = [
+        Shard::open(&paths[0], store.clone(), 0)?,
+        Shard::open(&paths[1], store.clone(), 1)?,
+    ];
+    assert_eq!(
+        store.get(b"visible-peer")?.as_deref(),
+        Some(b"b".as_slice())
+    );
+    let mut replayed = Vec::new();
+    let journal = ApprovalJournal::recover(lanes, |lane, _, decision| {
+        replayed.push((lane, decision.order, decision.mutation[0]));
+        Ok(())
+    })?;
+    assert_eq!(replayed, [(0, 1, b'a')]);
+    let mut third = [0; Decision::HEADER_BYTES + 1];
+    let (_, record) =
+        journal.approve(1, &mut third, |shard| shard.append(b"third"), |_, _| Ok(()))?;
+    assert_eq!(Decision::decode(&record)?.order, 3);
+    Ok(())
+}
+
+#[test]
+fn checkpoint_io_failure_recovers_both_lane_cursors_and_edits_together() -> Result<()> {
+    use crate::device::{FaultAction, FaultInjection};
+    use crate::journal::{
+        Shard,
+        tests::{create_pool, reopen_pool},
+    };
+
+    let key = |lane| [b'k', lane as u8];
+    let run = |fault: Option<FaultInjection>| -> Result<usize> {
+        let directory = tempfile::tempdir()?;
+        let paths = [directory.path().join("a"), directory.path().join("b")];
+        let store = create_pool(directory.path());
+        let journal = ApprovalJournal::recover(
+            [
+                Shard::create(&paths[0], store.clone(), 0, 4 << 20)?,
+                Shard::create(&paths[1], store.clone(), 1, 4 << 20)?,
+            ],
+            |_, _, _| unreachable!("new journal is empty"),
+        )?;
+        let mut first = [0; Decision::HEADER_BYTES + 1];
+        journal.approve(
+            1,
+            &mut first,
+            |shard| shard.append(b"a"),
+            |_, _| {
+                let mut second = [0; Decision::HEADER_BYTES + 1];
+                journal.approve(1, &mut second, |shard| shard.append(b"b"), |_, _| Ok(()))?;
+                Ok(())
+            },
+        )?;
+        let mut tx = store.begin_write()?;
+        tx.inject_fault(fault)?;
+        tx.abort()?;
+        let result = journal.checkpoint(2, |tx, lane, _, decision| {
+            tx.put(&key(lane), &decision.order.to_be_bytes())
+        });
+        let events = store.inner.group.lock().unwrap().io_events();
+        if fault.is_none() {
+            assert_eq!(result?, 2);
+        } else {
+            assert!(result.is_err());
+        }
+        drop((journal, store));
+
+        let store = reopen_pool(directory.path());
+        let lanes = [
+            Shard::open(&paths[0], store.clone(), 0)?,
+            Shard::open(&paths[1], store.clone(), 1)?,
+        ];
+        let mut replayed = Vec::new();
+        ApprovalJournal::recover(lanes, |lane, _, decision| {
+            replayed.push((lane, decision.order));
+            Ok(())
+        })?;
+        let snapshot = store.snapshot()?;
+        let materialized = [snapshot.get(&key(0))?, snapshot.get(&key(1))?];
+        match materialized {
+            [None, None] => assert_eq!(replayed, [(0, 1), (1, 2)]),
+            [Some(first), Some(second)] => {
+                assert_eq!(&*first, &1u64.to_be_bytes());
+                assert_eq!(&*second, &2u64.to_be_bytes());
+                assert!(replayed.is_empty());
+            }
+            _ => panic!("the checkpoint published just one lane"),
+        }
+        Ok(events)
+    };
+
+    let events = run(None)?;
+    assert!(events > 1);
+    run(Some(FaultInjection {
+        event: 1,
+        action: FaultAction::FailBefore,
+    }))?;
+    run(Some(FaultInjection {
+        event: events,
+        action: FaultAction::FailAfter,
+    }))?;
+    Ok(())
+}
+
+#[test]
+fn full_proof_ring_leaves_the_other_lane_available() -> Result<()> {
+    use crate::journal::{SLOTS, Shard, tests::create_pool};
+
+    let directory = tempfile::tempdir()?;
+    let store = create_pool(directory.path());
+    let journal = ApprovalJournal::recover(
+        [
+            Shard::create(&directory.path().join("a"), store.clone(), 0, 4 << 20)?,
+            Shard::create(&directory.path().join("b"), store, 1, 4 << 20)?,
+        ],
+        |_, _, _| unreachable!("new journal is empty"),
+    )?;
+    let mut decision = [0; Decision::HEADER_BYTES + 1];
+    for sequence in 1..=SLOTS {
+        let (lane, record) =
+            journal.approve(1, &mut decision, |shard| shard.append(b"a"), |_, _| Ok(()))?;
+        assert_eq!((lane, record.sequence()), (0, sequence));
+    }
+    let (lane, record) =
+        journal.approve(1, &mut decision, |shard| shard.append(b"b"), |_, _| Ok(()))?;
+    assert_eq!((lane, record.sequence()), (1, 1));
+    assert_eq!(journal.checkpoint(1, |_, _, _, _| Ok(()))?, 1);
+    let (lane, record) =
+        journal.approve(1, &mut decision, |shard| shard.append(b"c"), |_, _| Ok(()))?;
+    assert_eq!((lane, record.sequence()), (0, SLOTS + 1));
     Ok(())
 }
