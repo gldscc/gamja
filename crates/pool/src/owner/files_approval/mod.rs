@@ -28,6 +28,23 @@ use volume::{
 const KIND: &[u8; 4] = b"NFS1";
 const MUTATION_BYTES: usize = 13 + EDIT_BYTES;
 
+pub(crate) fn commit_barrier(dataset: DatasetId, inode: u64) -> Footprint {
+    Footprint::Single([inode_access(dataset, inode, false)])
+}
+
+pub(crate) fn validate_commit(files: &Files, inode: u64, offset: u64, count: u32) -> Result<()> {
+    files.commit(inode, offset, count).map_err(file_error)
+}
+
+fn inode_access(dataset: DatasetId, inode: u64, write: bool) -> Access<Resource> {
+    Access {
+        resource: Resource::FilesInode(dataset.0, inode),
+        start: 0,
+        end: 1,
+        write,
+    }
+}
+
 pub struct Request {
     dataset: DatasetId,
     inode: u64,
@@ -54,12 +71,7 @@ impl Request {
 
     pub fn footprint(&self) -> Footprint {
         Footprint::InodeAndData([
-            Access {
-                resource: Resource::FilesInode(self.dataset.0, self.inode),
-                start: 0,
-                end: 1,
-                write: true,
-            },
+            inode_access(self.dataset, self.inode, true),
             Access {
                 resource: Resource::FilesData(self.dataset.0, self.inode),
                 start: self.offset,

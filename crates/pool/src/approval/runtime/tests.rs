@@ -75,17 +75,13 @@ fn server_workers_settle_mixed_jobs_and_wait_for_preparing_block_before_flush() 
         },
         ..access
     };
-    let file = runtime
-        .admit_file(
-            FILES,
-            inode,
-            0,
-            credits.acquire(Class::Nfs, 1, BLOCK_BYTES)?,
-        )?
-        .submit(Bytes::from_static(&[4; BLOCK_BYTES]), |_| {
-            assert_eq!(model::io::current(), Class::Nfs);
-            Ok(())
-        })?;
+    let file = runtime.admit_file(
+        FILES,
+        inode,
+        0,
+        credits.acquire(Class::Nfs, 1, BLOCK_BYTES)?,
+    )?;
+    let mut commit = runtime.commit_file(FILES, inode, 0, 0)?;
     let put = runtime
         .admit_put(
             BUCKET,
@@ -113,11 +109,20 @@ fn server_workers_settle_mixed_jobs_and_wait_for_preparing_block_before_flush() 
         };
         let first = scope.spawn(worker);
         let second = scope.spawn(worker);
-        assert!(matches!(wait(file)?, Outcome::Complete));
         let Outcome::Object(info) = wait(put)? else {
             unreachable!()
         };
         assert_eq!(info.application_metadata, [7]);
+        assert!(matches!(
+            commit.0.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let written = file.submit(Bytes::from_static(&[4; BLOCK_BYTES]), |_| {
+            assert_eq!(model::io::current(), Class::Nfs);
+            Ok(())
+        })?;
+        assert!(matches!(wait(written)?, Outcome::Complete));
+        assert!(matches!(wait(commit)?, Outcome::Complete));
 
         let mut flush = flush;
         assert!(matches!(
@@ -139,10 +144,7 @@ fn server_workers_settle_mixed_jobs_and_wait_for_preparing_block_before_flush() 
             next_access.owner_epoch,
             next_access.attachment,
         )?;
-        assert!(matches!(
-            owner.flush(access),
-            Err(Error::Unauthorized) | Err(Error::Conflict(_))
-        ));
+        assert!(matches!(owner.flush(access), Err(Error::Unauthorized)));
 
         // An ingress cancel before body preparation removes its dependency edges.
         let canceled = runtime.admit_put(
@@ -171,18 +173,15 @@ fn server_workers_settle_mixed_jobs_and_wait_for_preparing_block_before_flush() 
         second.join().unwrap()?;
         Ok(())
     })?;
-    drop(owner);
-    Arc::try_unwrap(runtime)
-        .ok()
-        .expect("worker handles are closed")
-        .drain(Duration::from_secs(3))?;
+    // Keep the last approvals in the journal when reopening with a new writer.
+    drop((owner, runtime));
 
     let runtime = Runtime::open(&paths, limits)?;
     let mut bytes = [0; SECTOR_BYTES];
     let owner = runtime.block_owner(access.shard);
     assert!(matches!(
         owner.read(access, 0, &mut bytes),
-        Err(Error::Unauthorized) | Err(Error::Conflict(_))
+        Err(Error::Unauthorized)
     ));
     owner.read(next_access, 0, &mut bytes)?;
     assert_eq!(bytes, [3; SECTOR_BYTES]);
@@ -200,6 +199,12 @@ fn server_workers_settle_mixed_jobs_and_wait_for_preparing_block_before_flush() 
         [8]
     );
     assert_eq!(object, b"current");
+    drop(owner);
+    runtime.close_admission()?;
+    Arc::try_unwrap(runtime)
+        .ok()
+        .expect("worker handles are closed")
+        .drain(Duration::from_secs(3))?;
     Ok(())
 }
 
@@ -238,6 +243,7 @@ fn uncertain_publication_completes_waiters_without_dispatching_them() -> Result<
     assert!(runtime.dispatch(Duration::ZERO)?);
     assert!(matches!(wait(first), Err(Error::OutcomeUnknown(_))));
     assert!(matches!(wait(queued), Err(Error::Conflict(_))));
+    assert!(runtime.is_closed_and_idle()?);
     assert!(matches!(
         runtime.head_object(dataset, "key"),
         Err(Error::OutcomeUnknown(_))

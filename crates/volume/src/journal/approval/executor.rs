@@ -217,6 +217,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
 
         let mut unsettled = Unsettled {
             executor: self,
+            receipt,
             armed: true,
         };
         let mutation = lane.is_some();
@@ -345,19 +346,24 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
 
 struct Unsettled<'a, F, D, const SLOTS: usize> {
     executor: &'a Executor<F, D, SLOTS>,
+    receipt: Receipt,
     armed: bool,
 }
 
 impl<F, D, const SLOTS: usize> Drop for Unsettled<'_, F, D, SLOTS> {
     fn drop(&mut self) {
         if self.armed {
-            let _schedule = self
+            let mut schedule = self
                 .executor
                 .schedule
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             self.executor.journal.fence();
+            schedule.closed = true;
+            let footprint = schedule.finish(self.receipt);
             self.executor.changed.notify_all();
+            drop(schedule);
+            drop(footprint);
         }
     }
 }

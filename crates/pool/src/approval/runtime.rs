@@ -42,6 +42,7 @@ enum Action {
     Flush(Arc<block::NativeBlockShard>, Access),
     Control(Arc<block::NativeBlockShard>, VolumeId, OwnerEpoch, Control),
     Files(Arc<Files>, files::Mutation, FileCheck),
+    FileCommit(Arc<Files>, u64, u64, u32),
     Put(s3::Mutation, EpochCheck),
 }
 
@@ -57,7 +58,7 @@ impl Action {
         match self {
             Self::Block(..) | Self::Flush(..) => Class::Block,
             Self::Control(..) => Class::Control,
-            Self::Files(..) => Class::Nfs,
+            Self::Files(..) | Self::FileCommit(..) => Class::Nfs,
             Self::Put(..) => Class::S3,
         }
     }
@@ -113,6 +114,19 @@ impl Runtime {
             request,
             files,
         })
+    }
+
+    /// Prior file writes already persisted their proofs by the time this runs.
+    pub fn commit_file(
+        &self,
+        dataset: DatasetId,
+        inode: u64,
+        offset: u64,
+        count: u32,
+    ) -> Result<Completion> {
+        let pending = self.admit(files::commit_barrier(dataset, inode), None, 0)?;
+        let files = self.bound.pool.filesystem(dataset, false)?;
+        pending.submit(Action::FileCommit(files, inode, offset, count), 0)
     }
 
     pub fn admit_put(
@@ -220,6 +234,9 @@ impl Runtime {
                             (Action::Flush(owner, access), None) => {
                                 block::approval::validate_barrier(&owner, &shared.block, access)?;
                             }
+                            (Action::FileCommit(files, inode, offset, count), None) => {
+                                files::validate_commit(&files, inode, offset, count)?;
+                            }
                             (Action::Control(owner, volume, epoch, control), None) => {
                                 match control {
                                     Control::Create(bytes) => owner.create(volume, epoch, bytes)?,
@@ -292,6 +309,7 @@ impl Runtime {
 
     /// The server closes ingress and joins the worker set before calling drain.
     pub fn drain(mut self, timeout: Duration) -> Result<u64> {
+        self.bound.shared.executor.require_healthy()?;
         if !self.is_closed_and_idle()? {
             return Err(Error::Conflict(
                 "approval workers must settle before draining".into(),
@@ -329,7 +347,10 @@ impl Pending<'_> {
         };
         let executor = &self.runtime.bound.shared.executor;
         let receipt = self.receipt.expect("pending request has receipt");
-        if matches!(envelope.action, Action::Flush(..) | Action::Control(..)) {
+        if matches!(
+            envelope.action,
+            Action::Flush(..) | Action::Control(..) | Action::FileCommit(..)
+        ) {
             executor.barrier(receipt, envelope)?;
         } else {
             executor.prepared(receipt, envelope)?;
