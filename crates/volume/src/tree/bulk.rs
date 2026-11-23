@@ -80,7 +80,10 @@ impl BulkBuilder {
         entry: Entry,
     ) -> Result<()> {
         let size = entry.size();
-        if self.leaf_bytes + size > codec::BODY_BYTES && !self.leaf.is_empty() {
+        if !self.leaf.is_empty()
+            && codec::leaf_encoded_bytes(self.leaf.len() + 1, self.leaf_bytes + size)
+                > codec::BODY_BYTES
+        {
             self.flush_leaf(writer)?;
         }
         self.leaf_bytes += size;

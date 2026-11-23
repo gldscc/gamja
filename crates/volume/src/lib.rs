@@ -1,12 +1,23 @@
 //! Raw block volume foundations: explicit format, bounded pages, COW roots and recovery.
+#![deny(unsafe_code)]
+
+#[forbid(unsafe_code)]
 pub mod address;
+#[forbid(unsafe_code)]
 pub mod budget;
+#[forbid(unsafe_code)]
 pub mod device;
+#[forbid(unsafe_code)]
 pub mod format;
+#[forbid(unsafe_code)]
 pub mod journal;
+#[forbid(unsafe_code)]
 pub mod page;
+#[forbid(unsafe_code)]
 pub mod space;
+#[forbid(unsafe_code)]
 pub mod telemetry;
+#[forbid(unsafe_code)]
 pub mod transaction;
 pub mod tree;
 

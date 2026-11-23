@@ -1,55 +1,77 @@
 use crate::{Address, PAGE_BYTES, Result};
 
-/// Immutable checksum/envelope-verified bytes, not a parsed node or an address authorization.
-/// Node fields, ordering, parent bounds and physical read identity remain caller checks.
+/// Immutable checksum/envelope-verified bytes, plus cached leaf structural verification
+/// when all leaf keys are inline. Parent bounds and physical read identity remain caller checks.
+#[derive(Clone, Copy)]
+struct PageProof {
+    header: crate::tree::codec::Header,
+    inline_leaf_verified: bool,
+}
+
+fn verify_proof(bytes: &[u8; PAGE_BYTES]) -> Result<PageProof> {
+    let header = crate::tree::codec::decode(bytes)?;
+    let inline_leaf_verified = if header.kind == crate::tree::codec::LEAF {
+        crate::tree::node::verify_leaf_structure(bytes, header)?
+    } else {
+        false
+    };
+    Ok(PageProof {
+        header,
+        inline_leaf_verified,
+    })
+}
+
 #[derive(Clone)]
 pub struct VerifiedPage {
     bytes: [u8; PAGE_BYTES],
-    header: crate::tree::codec::Header,
+    proof: PageProof,
 }
 impl VerifiedPage {
     pub fn new(bytes: [u8; PAGE_BYTES]) -> Result<Self> {
-        let header = crate::tree::codec::decode(&bytes)?;
-        Ok(Self { bytes, header })
+        let proof = verify_proof(&bytes)?;
+        Ok(Self { bytes, proof })
     }
     pub fn bytes(&self) -> &[u8; PAGE_BYTES] {
         &self.bytes
     }
     pub(crate) fn header(&self) -> crate::tree::codec::Header {
-        self.header
+        self.proof.header
+    }
+    pub(crate) fn inline_leaf_verified(&self) -> bool {
+        self.proof.inline_leaf_verified
     }
 }
 
 /// The proof cannot be detached from, or supplied for different, mutable page bytes.
 pub(crate) struct MemoizedPage {
     bytes: [u8; PAGE_BYTES],
-    header: std::sync::Mutex<Option<crate::tree::codec::Header>>,
+    proof: std::sync::Mutex<Option<PageProof>>,
 }
 impl MemoizedPage {
     pub(crate) fn new(bytes: [u8; PAGE_BYTES]) -> Self {
         Self {
             bytes,
-            header: std::sync::Mutex::new(None),
+            proof: std::sync::Mutex::new(None),
         }
     }
     pub(crate) fn bytes(&self) -> &[u8; PAGE_BYTES] {
         &self.bytes
     }
     pub(crate) fn verified(&self) -> Result<VerifiedPage> {
-        let mut proof = self
-            .header
+        let mut slot = self
+            .proof
             .lock()
             .map_err(|_| crate::Error::Corruption("page proof lock poisoned".into()))?;
-        let header = if let Some(header) = *proof {
-            header
+        let proof = if let Some(proof) = *slot {
+            proof
         } else {
-            let header = crate::tree::codec::decode(&self.bytes)?;
-            *proof = Some(header);
-            header
+            let proof = verify_proof(&self.bytes)?;
+            *slot = Some(proof);
+            proof
         };
         Ok(VerifiedPage {
             bytes: self.bytes,
-            header,
+            proof,
         })
     }
 }

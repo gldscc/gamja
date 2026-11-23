@@ -2,10 +2,30 @@ use crate::{Address, Error, PAGE_BYTES, Result, SEGMENT_BYTES};
 
 pub(super) const HEADER_BYTES: usize = 64;
 pub(super) const BODY_BYTES: usize = PAGE_BYTES - HEADER_BYTES;
-pub(super) const LEAF: u8 = 1;
+pub(super) const MAGIC: &[u8; 8] = b"GAMJAT02";
+pub(super) const VERSION: u16 = 2;
+pub(crate) const LEAF: u8 = 1;
 pub(super) const BRANCH: u8 = 2;
 pub(super) const KEY_BLOB: u8 = 3;
 pub(super) const VALUE_BLOB: u8 = 4;
+pub(super) const LEAF_MAX_ENTRIES: usize = 364;
+pub(super) const BRANCH_MAX_CHILDREN: usize = BODY_BYTES / (3 + Address::ENCODED_BYTES);
+
+pub(super) const fn leaf_tags_len(count: usize) -> usize {
+    count.next_multiple_of(32)
+}
+
+pub(super) const fn leaf_encoded_bytes(count: usize, kv_bytes: usize) -> usize {
+    if count == 0 {
+        0
+    } else {
+        leaf_tags_len(count) + 2 * count + kv_bytes
+    }
+}
+
+const _: () = assert!(leaf_encoded_bytes(LEAF_MAX_ENTRIES, 8 * LEAF_MAX_ENTRIES) <= BODY_BYTES);
+const _: () =
+    assert!(leaf_encoded_bytes(LEAF_MAX_ENTRIES + 1, 8 * (LEAF_MAX_ENTRIES + 1)) > BODY_BYTES);
 
 pub(super) fn corrupt(message: &str) -> Error {
     Error::Corruption(message.into())
@@ -31,8 +51,8 @@ pub(super) fn encode(header: Header, payload: &[u8]) -> Result<[u8; PAGE_BYTES]>
         return Err(corrupt("tree page encoding exceeds bounds"));
     }
     let mut page = [0; PAGE_BYTES];
-    page[..8].copy_from_slice(b"GAMJAT01");
-    page[8..10].copy_from_slice(&1u16.to_le_bytes());
+    page[..8].copy_from_slice(MAGIC);
+    page[8..10].copy_from_slice(&VERSION.to_le_bytes());
     page[10] = header.kind;
     page[11] = header.level;
     page[12..14].copy_from_slice(&(header.count as u16).to_le_bytes());
@@ -45,7 +65,7 @@ pub(super) fn encode(header: Header, payload: &[u8]) -> Result<[u8; PAGE_BYTES]>
     Ok(page)
 }
 pub(crate) fn decode(page: &[u8; PAGE_BYTES]) -> Result<Header> {
-    if &page[..8] != b"GAMJAT01" || page[8..10] != 1u16.to_le_bytes() {
+    if &page[..8] != MAGIC || page[8..10] != VERSION.to_le_bytes() {
         return Err(corrupt("unsupported tree page format"));
     }
     #[cfg(test)]
@@ -69,12 +89,17 @@ pub(crate) fn decode(page: &[u8; PAGE_BYTES]) -> Result<Header> {
         return Err(corrupt("invalid tree page bounds/padding"));
     }
     let valid_shape = match header.kind {
-        LEAF => header.level == 0 && header.count > 0 && header.count <= BODY_BYTES / 8,
+        LEAF => {
+            header.level == 0
+                && header.count > 0
+                && header.count <= LEAF_MAX_ENTRIES
+                && header.used >= leaf_encoded_bytes(header.count, 8 * header.count)
+        }
         BRANCH => {
             header.level > 0
                 && usize::from(header.level) < super::MAX_DEPTH
                 && header.count > 0
-                && header.count <= BODY_BYTES / (3 + Address::ENCODED_BYTES)
+                && header.count <= BRANCH_MAX_CHILDREN
         }
         KEY_BLOB | VALUE_BLOB => header.level == 0 && header.count == 0,
         _ => false,

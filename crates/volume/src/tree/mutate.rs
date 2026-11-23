@@ -147,7 +147,7 @@ fn emit<W: PageWrite + ?Sized>(writer: &mut W, node: Node) -> Result<Vec<Child>>
     }
     match node {
         Node::Leaf(mut entries) => {
-            let split = split(entries.iter().map(Entry::size))?;
+            let split = leaf_split(entries.iter().map(Entry::size))?;
             let right = entries.split_off(split);
             Ok(vec![
                 Node::Leaf(entries).write(writer)?,
@@ -174,7 +174,10 @@ fn emit<W: PageWrite + ?Sized>(writer: &mut W, node: Node) -> Result<Vec<Child>>
 fn split(sizes: impl Iterator<Item = usize> + Clone) -> Result<usize> {
     balanced_split(sizes).ok_or_else(|| corrupt("tree node cannot split within page bounds"))
 }
-pub(super) fn balanced_split(sizes: impl Iterator<Item = usize> + Clone) -> Option<usize> {
+fn leaf_split(sizes: impl Iterator<Item = usize> + Clone) -> Result<usize> {
+    balanced_leaf_split(sizes).ok_or_else(|| corrupt("tree leaf cannot split within page bounds"))
+}
+fn balanced_split(sizes: impl Iterator<Item = usize> + Clone) -> Option<usize> {
     let total: usize = sizes.clone().sum();
     let count = sizes.clone().count();
     let mut left = 0usize;
@@ -189,6 +192,30 @@ pub(super) fn balanced_split(sizes: impl Iterator<Item = usize> + Clone) -> Opti
             let distance = left.abs_diff(right);
             if best.is_none_or(|(_, best_distance)| distance < best_distance) {
                 best = Some((index + 1, distance));
+            }
+        }
+    }
+    best.map(|(index, _)| index)
+}
+pub(super) fn balanced_leaf_split(sizes: impl Iterator<Item = usize> + Clone) -> Option<usize> {
+    let total_kv: usize = sizes.clone().sum();
+    let count = sizes.clone().count();
+    let mut left_kv = 0usize;
+    let mut best = None;
+    for (index, size) in sizes.enumerate() {
+        left_kv += size;
+        let left_count = index + 1;
+        if left_count == count {
+            break;
+        }
+        let right_count = count - left_count;
+        let right_kv = total_kv - left_kv;
+        let left_bytes = codec::leaf_encoded_bytes(left_count, left_kv);
+        let right_bytes = codec::leaf_encoded_bytes(right_count, right_kv);
+        if left_bytes <= codec::BODY_BYTES && right_bytes <= codec::BODY_BYTES {
+            let distance = left_bytes.abs_diff(right_bytes);
+            if best.is_none_or(|(_, best_distance)| distance < best_distance) {
+                best = Some((left_count, distance));
             }
         }
     }

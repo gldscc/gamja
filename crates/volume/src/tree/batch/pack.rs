@@ -1,6 +1,6 @@
 use super::super::{
     codec::{self, Decoder, Header},
-    mutate::balanced_split,
+    mutate::balanced_leaf_split,
     node::{Child, Entry, Key, KeyRef, Node},
 };
 use crate::{Result, page::PageWrite};
@@ -151,22 +151,25 @@ pub(super) fn leaves<W: PageWrite + ?Sized>(
     entries: Vec<Entry>,
     balance: bool,
 ) -> Result<Vec<Child>> {
-    let total: usize = entries.iter().map(Entry::size).sum();
-    if total <= codec::BODY_BYTES {
-        return if entries.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Ok(vec![Node::Leaf(entries).write(writer)?])
-        };
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let total_kv: usize = entries.iter().map(Entry::size).sum();
+    if codec::leaf_encoded_bytes(entries.len(), total_kv) <= codec::BODY_BYTES {
+        return Ok(vec![Node::Leaf(entries).write(writer)?]);
     }
     let mut ends = Vec::new();
-    let mut used = 0;
+    let mut count = 0usize;
+    let mut kv_used = 0usize;
     for (index, entry) in entries.iter().enumerate() {
-        if used + entry.size() > codec::BODY_BYTES && used != 0 {
+        let size = entry.size();
+        if count != 0 && codec::leaf_encoded_bytes(count + 1, kv_used + size) > codec::BODY_BYTES {
             ends.push(index);
-            used = 0;
+            count = 0;
+            kv_used = 0;
         }
-        used += entry.size();
+        count += 1;
+        kv_used += size;
     }
     ends.push(entries.len());
     if balance && ends.len() >= 2 {
@@ -175,7 +178,7 @@ pub(super) fn leaves<W: PageWrite + ?Sized>(
         } else {
             0
         };
-        let split = balanced_split(entries[start..].iter().map(Entry::size))
+        let split = balanced_leaf_split(entries[start..].iter().map(Entry::size))
             .ok_or_else(|| codec::corrupt("leaf tail cannot split within bounds"))?;
         let index = ends.len() - 2;
         ends[index] = start + split;

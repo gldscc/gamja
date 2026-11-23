@@ -1,20 +1,33 @@
 //! Immutable copy-on-write B+Tree with bounded page paths and explicit overflow values.
 //! Updates only append pages; callers publish the returned root in their volume transaction.
 
+#[forbid(unsafe_code)]
 mod batch;
+#[forbid(unsafe_code)]
 mod bulk;
+#[forbid(unsafe_code)]
 mod delta;
 pub use bulk::BulkBuilder;
+#[forbid(unsafe_code)]
 mod estimate;
 pub use estimate::BulkEstimate;
+#[forbid(unsafe_code)]
 pub(crate) mod codec;
+#[forbid(unsafe_code)]
 mod mutate;
-mod node;
+#[forbid(unsafe_code)]
+pub(crate) mod node;
+#[forbid(unsafe_code)]
 mod overflow;
+#[forbid(unsafe_code)]
 mod path;
+#[forbid(unsafe_code)]
 mod point;
+#[forbid(unsafe_code)]
 mod read;
+#[forbid(unsafe_code)]
 mod relocate;
+mod simd;
 
 use crate::{Address, Error, Result};
 pub use batch::Mutation;
