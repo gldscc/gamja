@@ -35,9 +35,19 @@ generation이 필요하다.
 실패시키며 다른 lane의 독립 요청은 진행한다. 같은 커널 장치를 재연결할
 때는 더 높은 attachment generation의 grant가 owner FLUSH 검증을 통과한
 뒤 상태를 초기화한다.
-유휴 소켓은 기존 owner의 `LIMIT` 요청으로 유지한다. `control.c`는 권한 있는
-관리 프로세스가 전달한 kTLS 소켓을 검증·보존한다. TLS 핸드셰이크와 인증은
-소켓 인계 전에 관리 프로세스가 완료해야 한다. 연결 도구는 `TCP_NODELAY`를
+같은 네트워크 네임스페이스와 인증 범위에서 같은 owner를 사용하는 PVC는
+`peer.c`가 보존하는 kTLS 채널을 공유한다. 관리 헬퍼는 실제 로드한 인증서·신뢰
+저장소·토큰 범위를 기준으로 peer를 찾아 lease FD를 얻는다. 같은 키에서 한 헬퍼만
+새 소켓을 설치할 수 있다. TLS 인증과 핸드셰이크는 소켓 인계 전에 완료하며, 새
+PVC는 자신의 grant로 owner FLUSH를 통과해야 한다. 기존 장치 복구는 같은 peer를
+확인해 끊긴 소켓을 갱신한다. 장치의 맵과 WRITE 불확실성에는 손대지 않는다.
+
+peer는 볼륨 하나에 채널 하나를 사용하고 둘 이상의 볼륨이 연결됐을 때만
+채널을 최대 두 개까지 연다. 추가 연결을 거절당하면 살아 있는 채널을 유지한다.
+볼륨 하나가 남으면 진행 중인 요청을 마친 채널에서 여분의 연결을 닫는다.
+채널마다 한 HTTP 교환을 진행하며, 비어 있는 채널을 사용한다. 채널 대기도
+I/O 마감 시간에 포함된다. 이미 활동이 있거나 교환 중인 채널의 유휴 `LIMIT`
+요청은 건너뛴다. 일반 요청은 캐시한 peer 참조로 owner에 바로 보낸다. 연결 도구는 `TCP_NODELAY`를
 설정해 WRITE의 남은 TLS 조각이 앞선 조각의 지연 ACK를 기다리지 않게 한다.
 [Linux TLS handshake](https://docs.kernel.org/networking/tls-handshake.html) · [Linux blk-mq](https://docs.kernel.org/block/blk-mq.html)
 
@@ -91,7 +101,7 @@ TLS 테스트 owner의 응답에 따른 WRITE·FLUSH 차단과 grant 교체를 �
 
 `gamja_block:gamja_block_request`는 요청 하나의 큐 대기, 워크큐 스케줄링,
 실행, 완료 준비 시간을 기록한다. `gamja_block:gamja_block_owner_rpc`는
-같은 요청 번호로 각 shard RPC의 순번, Pool ID, epoch, 소요 시간과 owner가
+같은 요청 번호로 각 shard RPC의 순번, Pool ID, epoch, 채널 대기, 소요 시간과 owner가
 보낸 `x-gamja-io-trace` 값을 기록한다. 여러 stripe를 지나는 요청과
 여러 lane에 보내는 FLUSH에는 RPC 기록이 여러 개 붙을 수 있다.
 

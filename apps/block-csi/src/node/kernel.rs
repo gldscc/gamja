@@ -123,13 +123,29 @@ impl Device {
         grant: &PublishGrant,
         writer: [u8; 16],
         rdev: u64,
+        credentials: Option<&Credentials>,
     ) -> io::Result<Option<Self>> {
         let map = map_file(root, volume, grant, writer)?;
-        let output = Command::new(HELPER).arg("find").arg(map.path()).output()?;
+        let mut command = Command::new(HELPER);
+        let action = if credentials.is_some() {
+            "recover"
+        } else {
+            "find"
+        };
+        command.arg(action).arg(map.path());
+        if let Some(credentials) = credentials {
+            command.args([
+                &credentials.token,
+                &credentials.ca,
+                &credentials.certificate,
+                &credentials.key,
+            ]);
+        }
+        let output = command.output()?;
         if output.status.code() == Some(3) {
             return Ok(None);
         }
-        let device = Self::from_output("find", output)?;
+        let device = Self::from_output(action, output)?;
         let metadata = fs::metadata(&device.path)?;
         if !metadata.file_type().is_block_device() || metadata.rdev() != rdev {
             return Err(io::Error::other(
