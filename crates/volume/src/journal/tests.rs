@@ -710,7 +710,7 @@ fn independent_shards_publish_while_the_pool_writer_and_another_append_are_held(
             .unwrap();
     });
     let result = done.recv_timeout(Duration::from_secs(3));
-    drop(held);
+    held.publish(b"object a").unwrap();
     transaction.abort().unwrap();
     worker.join().unwrap();
 
@@ -723,6 +723,21 @@ fn independent_shards_publish_while_the_pool_writer_and_another_append_are_held(
     b.read_payload(published.extent(), &mut read).unwrap();
     assert!(read.iter().all(|&v| v == 5));
     assert!(store.budget_stats().peak_bytes <= store.limits().memory_bytes);
+
+    drop((published, a, b, store));
+    let store = reopen_pool(dir.path());
+    let a = Shard::open(&dir.path().join("a"), store.clone(), 0).unwrap();
+    let b = Shard::open(&dir.path().join("b"), store, 1).unwrap();
+    let a_record = a.record(1, 0).unwrap().unwrap();
+    let b_record = b.record(1, 0).unwrap().unwrap();
+    assert_eq!(a_record.mutation(), b"object a");
+    assert_eq!(b_record.mutation(), b"object b");
+    let mut a_body = [0; b"still preparing".len()];
+    a.read_payload(a_record.extent(), &mut a_body).unwrap();
+    assert_eq!(&a_body, b"still preparing");
+    read.fill(0);
+    b.read_payload(b_record.extent(), &mut read).unwrap();
+    assert!(read.iter().all(|&v| v == 5));
 }
 
 #[test]
@@ -793,6 +808,7 @@ fn a_ready_append_rechecks_the_shard_fence_after_waiting_for_a_slot() -> Result<
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
+        let writer_reserved_before_slot = shard.writer.try_lock().is_err();
         shard.fence();
         drop(first);
         assert!(matches!(
@@ -803,6 +819,7 @@ fn a_ready_append_rechecks_the_shard_fence_after_waiting_for_a_slot() -> Result<
         let mut observed = [0; 16];
         assert_eq!(shard.data.read_at(&mut observed, HEADER)?, original_len);
         assert_eq!(observed, original);
+        assert!(writer_reserved_before_slot);
         Ok(())
     })
 }
@@ -2027,11 +2044,12 @@ fn drain_waits_for_admitted_publications_and_closes_new_append_admission() {
     let store = create_pool(dir.path());
     let a = Shard::create(&dir.path().join("a"), store.clone(), 0, 1 << 20).unwrap();
     let b = Shard::create(&dir.path().join("b"), store.clone(), 1, 1 << 20).unwrap();
+    let c = Shard::create(&dir.path().join("c"), store.clone(), 2, 1 << 20).unwrap();
     let first = a.append(b"a").unwrap();
     let second = b.append(b"b").unwrap();
     assert_eq!(store.activity().journal_appends, 2);
     assert!(matches!(
-        a.append(b"no additional worker"),
+        c.append(b"no additional worker"),
         Err(Error::ResourceExhausted(_))
     ));
     assert!(matches!(
@@ -2047,9 +2065,7 @@ fn drain_waits_for_admitted_publications_and_closes_new_append_admission() {
         b.append(b"closed"),
         Err(Error::ResourceExhausted(_))
     ));
-    drop(a);
-    drop(b);
-    drop(store);
+    drop((a, b, c, store));
 
     let store = reopen_pool(dir.path());
     for (path, id, key) in [("a", 0, b"first".as_slice()), ("b", 1, b"second")] {

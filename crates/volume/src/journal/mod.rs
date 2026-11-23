@@ -81,6 +81,8 @@ pub struct Shard {
 pub struct Append<'a> {
     shard: &'a Shard,
     cursor: Cursor,
+    // Return shared capacity before admitting the next writer on this shard.
+    _permit: Permit,
     _writer: MutexGuard<'a, ()>,
     offset: u64,
     segment: Option<Arc<IoFile>>,
@@ -90,7 +92,6 @@ pub struct Append<'a> {
     joinable: bool,
     payload_stable: bool,
     reply_memory: MemoryLease,
-    _permit: Permit,
     _memory: MemoryLease,
     _intake: Option<intake::IntakeLease>,
 }
@@ -801,18 +802,7 @@ impl Shard {
             }
             *hash.finalize().as_bytes()
         };
-        // Only ordered append work needs a node slot.
-        let permit = self.store.admit(Kind::Journal)?;
-        let writer = self.lock_writer()?;
-        let cursor = {
-            let state = self.state()?;
-            if state.committed.sequence - state.checkpointed.sequence >= SLOTS {
-                return Err(Error::ResourceExhausted(
-                    "shard journal needs a checkpoint".into(),
-                ));
-            }
-            state.committed
-        };
+        let (permit, writer, cursor) = self.admit_append()?;
         cursor.sequence.checked_add(1).ok_or_else(|| {
             Error::ResourceExhausted("shard publication sequence exhausted".into())
         })?;
@@ -1118,6 +1108,20 @@ impl Shard {
         self.writer
             .lock()
             .map_err(|_| corrupt("shard writer lock poisoned"))
+    }
+
+    fn admit_append(&self) -> Result<(Permit, MutexGuard<'_, ()>, Cursor)> {
+        // Same-shard waiters must not occupy either shared append slot.
+        let writer = self.lock_writer()?;
+        let permit = self.store.admit(Kind::Journal)?;
+        // Admission may have waited while the shard was fenced.
+        let state = self.state()?;
+        if state.committed.sequence - state.checkpointed.sequence >= SLOTS {
+            return Err(Error::ResourceExhausted(
+                "shard journal needs a checkpoint".into(),
+            ));
+        }
+        Ok((permit, writer, state.committed))
     }
 
     pub fn committed_payload_tail(&self) -> u64 {
