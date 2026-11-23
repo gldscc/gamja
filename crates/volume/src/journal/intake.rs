@@ -1,7 +1,7 @@
 //! An unpublished intake owns a physical tail independently of the approval writer.
 use super::{
     Append, BUFFER_CHARGE, INTAKE_BIT, Kind, MAX_MUTATION_BYTES, MemoryLease, Permit,
-    PublishedRecord, Segments, Shard, Store, corrupt, frames,
+    PublishedRecord, SLOTS, Segments, Shard, Store, corrupt, frames,
 };
 use crate::{Error, Result, SEGMENT_BYTES};
 use std::sync::{Arc, atomic::Ordering};
@@ -106,7 +106,17 @@ impl Shard {
         let reply_memory = self
             .store
             .reserve_memory(MAX_MUTATION_BYTES + size_of::<PublishedRecord>())?;
-        let (permit, writer, cursor) = self.admit_append()?;
+        let permit = self.store.admit(Kind::Journal)?;
+        let writer = self.lock_writer()?;
+        let cursor = {
+            let state = self.state()?;
+            if state.committed.sequence - state.checkpointed.sequence >= SLOTS {
+                return Err(Error::ResourceExhausted(
+                    "shard journal needs a checkpoint".into(),
+                ));
+            }
+            state.committed
+        };
         if cursor.tails[1] != intake.reserved_tail {
             return Err(corrupt(
                 "intake tail changed while its owner held the reservation",
