@@ -19,9 +19,15 @@ use volume::{Limits, Store, device::Group};
 /// Multi-member groups require a separate coordinated migration and are rejected by Group::open.
 pub fn manifest_image(source: &Path, destination: &Path, limits: Limits) -> Result<()> {
     Store::inspect_owned_image(source, limits.clone(), |snapshot, metadata, input| {
-        if PoolFormat::read(snapshot.get(FORMAT_KEY)?.as_deref())?.files_bound() {
+        let format = PoolFormat::read(snapshot.get(FORMAT_KEY)?.as_deref())?;
+        if format.files_bound() {
             return Err(Error::InvalidArgument(
                 "image-only migration cannot copy a Files journal binding",
+            ));
+        }
+        if format == PoolFormat::SharedApproval {
+            return Err(Error::InvalidArgument(
+                "image-only migration cannot copy a shared approval binding",
             ));
         }
         let mut output = OpenOptions::new()

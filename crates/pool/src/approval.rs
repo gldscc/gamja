@@ -82,16 +82,7 @@ pub struct Shared<D, const SLOTS: usize> {
 }
 
 impl<D, const SLOTS: usize> Shared<D, SLOTS> {
-    pub fn recover(pool: &Pool, lanes: [Shard; 2]) -> Result<Self> {
-        use crate::owner::format::{FORMAT_KEY, PoolFormat};
-
-        if PoolFormat::read(pool.store.get(FORMAT_KEY)?.as_deref())? != PoolFormat::Base
-            || block::has_legacy_journal(&pool.store)?
-        {
-            return Err(Error::Conflict(
-                "legacy journal bindings require migration before shared approval".into(),
-            ));
-        }
+    pub(crate) fn recover(pool: &Pool, lanes: [Shard; 2]) -> Result<Self> {
         let block = block::approval::View::new(pool.store.clone())?;
         let files = files_approval::View::new(pool.store.clone())?;
         let objects = object_approval::View::new(pool.store.clone())?;
@@ -119,17 +110,31 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
         })
     }
 
-    /// The resolver provides already-open Files namespaces. It runs under the
-    /// checkpoint writer and must not create a namespace or open another writer.
-    pub fn checkpoint(
-        &self,
-        pool: &Pool,
-        maximum: usize,
-        mut files: impl FnMut(DatasetId) -> Result<Arc<Files>>,
-    ) -> Result<Checkpoint> {
-        self.executor.checkpoint(
+    /// Resolve Files namespaces before COW. A blocked registry lookup must
+    /// never hold the Store writer while a namespace creator waits for it.
+    pub fn checkpoint(&self, pool: &Pool, maximum: usize) -> Result<Checkpoint> {
+        self.executor.checkpoint_prepared(
             maximum,
-            |tx, payload, record, decision| {
+            |through| {
+                let datasets = self.files.checkpoint_datasets(through)?;
+                let count = datasets.iter().flatten().count();
+                let memory = pool
+                    .store
+                    .reserve_memory(count * size_of::<(DatasetId, Arc<Files>)>())?;
+                let mut files = Vec::new();
+                files.try_reserve_exact(count).map_err(|_| {
+                    Error::ResourceExhausted(
+                        "approval checkpoint namespace allocation failed".into(),
+                    )
+                })?;
+                for dataset in datasets.into_iter().flatten() {
+                    if files.last().is_none_or(|(prior, _)| *prior != dataset) {
+                        files.push((dataset, pool.filesystem_for_checkpoint(dataset)?));
+                    }
+                }
+                Ok((files, memory))
+            },
+            |(files, _memory), tx, payload, record, decision| {
                 if !payload.belongs_to(&pool.store) {
                     return Err(Error::Conflict(
                         "approval checkpoint belongs to another Pool".into(),
@@ -138,8 +143,15 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                 if block::approval::matches(&decision) {
                     block::approval::checkpoint(tx, payload, record, decision)
                 } else if files_approval::matches(&decision) {
-                    let files = files(files_approval::dataset(&decision)?)?;
-                    files_approval::checkpoint(tx, pool, &files, payload, record, decision)
+                    let dataset = files_approval::dataset(&decision)?;
+                    let index = files
+                        .binary_search_by_key(&dataset.0, |(dataset, _)| dataset.0)
+                        .map_err(|_| {
+                            Error::Corruption(
+                                "Files decision is outside the prepared checkpoint".into(),
+                            )
+                        })?;
+                    files_approval::checkpoint(tx, pool, &files[index].1, payload, record, decision)
                 } else if object_approval::matches(&decision) {
                     object_approval::checkpoint(tx, pool, payload, record, decision)
                 } else {

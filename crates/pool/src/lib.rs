@@ -15,5 +15,5 @@ pub use objects::journal::{
     CheckpointReadiness, ObjectCheckpointSelection, S3JournalLaneProgress,
     approval as object_approval,
 };
-pub use owner::{Files, Objects, Pool, files_approval};
+pub use owner::{Files, Objects, Pool, SharedPool, files_approval};
 pub use protocol::SYSTEM_DATASET;

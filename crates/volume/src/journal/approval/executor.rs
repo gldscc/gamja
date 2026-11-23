@@ -207,7 +207,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
     pub fn checkpoint<'store>(
         &'store self,
         maximum: usize,
-        apply: impl FnMut(
+        mut apply: impl FnMut(
             Transaction<'store>,
             Payload<'_>,
             &Record,
@@ -215,7 +215,31 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         ) -> Result<Transaction<'store>>,
         retire: impl FnOnce(&Checkpoint) -> Result<()>,
     ) -> Result<Checkpoint> {
-        let result = self.journal.checkpoint(maximum, apply, retire);
+        self.checkpoint_prepared(
+            maximum,
+            |_| Ok(()),
+            |_, tx, payload, record, decision| apply(tx, payload, record, decision),
+            retire,
+        )
+    }
+
+    /// Capture prerequisites for these visible lane prefixes before entering COW.
+    pub fn checkpoint_prepared<'store, C>(
+        &'store self,
+        maximum: usize,
+        prepare: impl FnOnce([u64; 2]) -> Result<C>,
+        apply: impl FnMut(
+            &C,
+            Transaction<'store>,
+            Payload<'_>,
+            &Record,
+            Decision<'_>,
+        ) -> Result<Transaction<'store>>,
+        retire: impl FnOnce(&Checkpoint) -> Result<()>,
+    ) -> Result<Checkpoint> {
+        let result = self
+            .journal
+            .checkpoint_prepared(maximum, prepare, apply, retire);
         let _schedule = self.lock()?;
         self.changed.notify_all();
         result

@@ -17,7 +17,9 @@ mod files_move;
 mod files_write;
 pub(crate) mod format;
 mod object_copy;
+mod shared_approval;
 use format::{FORMAT_KEY, PoolFormat};
+pub use shared_approval::SharedPool;
 
 pub type Files = filesystem::FileSystem<MetadataStore, NativeBlob>;
 pub type Objects = storage::Storage<Arc<MetadataStore>, Arc<NativeBlob>>;
@@ -119,7 +121,8 @@ impl Pool {
 
     /// Read committed Pool metadata before an offline operation without applying recovery.
     pub fn open_for_inspection(paths: &[PathBuf], limits: Limits) -> Result<Self> {
-        let (store, _) = Self::open_store(Group::open_without_repair(paths)?, limits)?;
+        let (store, format) = Self::open_store(Group::open_without_repair(paths)?, limits)?;
+        Self::require_legacy_open(format)?;
         Self::from_open_store(store)
     }
 
@@ -182,6 +185,7 @@ impl Pool {
         approved: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<Self> {
         let (store, format) = Self::open_store(Group::open(paths)?, limits)?;
+        Self::require_legacy_open(format)?;
         if let Some(approved) = approved {
             store.approve_backings(approved)?;
         }
@@ -194,27 +198,32 @@ impl Pool {
                 journal.barrier(|| Ok(()))?;
             }
         }
-        let system = storage::Storage::new(pool.system_metadata.clone(), pool.blob.clone());
         if mode == OpenMode::Serve {
-            for role in [pool.objects.as_ref(), &system] {
-                let mut recovered = 0usize;
-                loop {
-                    let batch = role.reconcile_outbox(contracts::MAX_DECISION_BATCH)?;
-                    if batch.scanned == 0 {
-                        break;
-                    }
-                    recovered = recovered.checked_add(batch.scanned).ok_or_else(|| {
-                        Error::Corruption("decision outbox recovery count overflow".into())
-                    })?;
-                    if recovered > contracts::MAX_DECISION_OUTBOX {
-                        return Err(Error::Corruption(
-                            "decision outbox recovery exceeded capacity".into(),
-                        ));
-                    }
+            pool.reconcile_publication_outbox()?;
+        }
+        Ok(pool)
+    }
+
+    fn reconcile_publication_outbox(&self) -> Result<()> {
+        let system = storage::Storage::new(self.system_metadata.clone(), self.blob.clone());
+        for role in [self.objects.as_ref(), &system] {
+            let mut recovered = 0usize;
+            loop {
+                let batch = role.reconcile_outbox(contracts::MAX_DECISION_BATCH)?;
+                if batch.scanned == 0 {
+                    break;
+                }
+                recovered = recovered.checked_add(batch.scanned).ok_or_else(|| {
+                    Error::Corruption("decision outbox recovery count overflow".into())
+                })?;
+                if recovered > contracts::MAX_DECISION_OUTBOX {
+                    return Err(Error::Corruption(
+                        "decision outbox recovery exceeded capacity".into(),
+                    ));
                 }
             }
         }
-        Ok(pool)
+        Ok(())
     }
 
     fn load_object_journal(&self, format: PoolFormat) -> Result<()> {
@@ -245,6 +254,7 @@ impl Pool {
             journal
         } else {
             let previous = PoolFormat::read(self.store.get(FORMAT_KEY)?.as_deref())?;
+            Self::require_legacy_open(previous)?;
             if previous.s3_journal().is_some() || self.store.get(JOURNAL_PATH)?.is_some() {
                 return Err(Error::Conflict(
                     "Pool already has a saved S3 journal".into(),
@@ -726,7 +736,7 @@ impl Pool {
     }
 
     /// A live checkpoint checks the move fence inside its admitted writer.
-    fn filesystem_for_checkpoint(&self, dataset: DatasetId) -> Result<Arc<Files>> {
+    pub(crate) fn filesystem_for_checkpoint(&self, dataset: DatasetId) -> Result<Arc<Files>> {
         let cached = self
             .files
             .lock()

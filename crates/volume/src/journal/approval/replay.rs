@@ -187,12 +187,33 @@ impl ApprovalJournal {
         })
     }
 
-    /// Materialize a bounded prefix of the visible decision order and advance both
-    /// lane cursors in the same background Store transaction.
-    pub fn checkpoint<'store>(
+    #[cfg(test)]
+    pub(super) fn checkpoint<'store>(
         &'store self,
         maximum: usize,
         mut apply: impl FnMut(
+            Transaction<'store>,
+            Payload<'_>,
+            &Record,
+            Decision<'_>,
+        ) -> Result<Transaction<'store>>,
+        retire: impl FnOnce(&Checkpoint) -> Result<()>,
+    ) -> Result<Checkpoint> {
+        self.checkpoint_prepared(
+            maximum,
+            |_| Ok(()),
+            |_, tx, payload, record, decision| apply(tx, payload, record, decision),
+            retire,
+        )
+    }
+
+    /// Prepare against the captured lane prefixes before taking the Store writer.
+    pub(super) fn checkpoint_prepared<'store, C>(
+        &'store self,
+        maximum: usize,
+        prepare: impl FnOnce([u64; 2]) -> Result<C>,
+        mut apply: impl FnMut(
+            &C,
             Transaction<'store>,
             Payload<'_>,
             &Record,
@@ -233,10 +254,11 @@ impl ApprovalJournal {
             return Ok(self.checkpoint_result(starts, 0));
         }
         let _memory = store.reserve_memory(self.lanes.len() * BUFFER_CHARGE)?;
+        let context = prepare(visible)?;
         let mut writer = Some(store.begin_write()?);
         let (count, last_order, ends) = merge(&mut streams, maximum, |lane, record, decision| {
             let tx = writer.take().expect("checkpoint owns its writer");
-            writer = Some(apply(tx, lane, record, decision)?);
+            writer = Some(apply(&context, tx, lane, record, decision)?);
             Ok(())
         })?;
         let mut tx = writer.expect("checkpoint owns its writer");

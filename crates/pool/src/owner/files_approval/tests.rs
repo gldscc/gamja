@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    approval::Shared,
     block::{NativeBlockShard, approval as block},
     object_approval as s3,
 };
@@ -20,10 +19,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use volume::{
-    Limits,
-    journal::{Shard, approval::Work},
-};
+use volume::{Limits, journal::approval::Work};
 
 const DATASET: DatasetId = DatasetId(23);
 const BUCKET: DatasetId = DatasetId(24);
@@ -47,8 +43,6 @@ enum Command {
 
 fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Result<()> {
     let image = dir.join("group");
-    let a = dir.join("lane-a");
-    let b = dir.join("lane-b");
     let pool = Pool::create_image(&image, 128 << 20, Limits::default())?;
     let files = pool.filesystem(DATASET, true)?;
     let inode = files
@@ -66,13 +60,20 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
     let block_owner = NativeBlockShard::new(pool.store.clone(), SHARD);
     block_owner.create_volume(BLOCK.volume, BLOCK.owner_epoch, SECTOR_BYTES as u64)?;
     block_owner.attach(BLOCK.volume, BLOCK.owner_epoch, BLOCK.attachment)?;
-    let shared = Shared::<Command, 4>::recover(
-        &pool,
-        [
-            Shard::create_segmented(&a, pool.store.clone(), 0)?,
-            Shard::create_segmented(&b, pool.store.clone(), 1)?,
-        ],
+    pool.user_objects().put_object_bytes(
+        BUCKET,
+        "before-binding",
+        b"existing object",
+        ObjectCondition::Missing,
+        &[3],
     )?;
+    drop((block_owner, files, pool));
+    Pool::bind_shared_approval(std::slice::from_ref(&image), Limits::default())?;
+    let bound = Pool::open_shared::<Command, 4>(std::slice::from_ref(&image), Limits::default())?;
+    let pool = &bound.pool;
+    let shared = &bound.shared;
+    let files = pool.filesystem(DATASET, false)?;
+    let block_owner = NativeBlockShard::new(pool.store.clone(), SHARD);
     let executor = &shared.executor;
     let files_view = &shared.files;
     let block_view = &shared.block;
@@ -97,17 +98,16 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
             block_write.prepare(&block_owner, Some(Bytes::from_static(&[7; SECTOR_BYTES])))?,
         ),
     )?;
-    let put = s3::Request::new(&pool, BUCKET, KEY.into(), ObjectCondition::Missing, vec![9])?;
+    let put = s3::Request::new(pool, BUCKET, KEY.into(), ObjectCondition::Missing, vec![9])?;
     let put_receipt = executor.register(put.footprint())?;
     executor.prepared(
         put_receipt,
-        Command::S3(put.prepare(&pool, &Bytes::from_static(&[9; 64 * 1024]))?),
+        Command::S3(put.prepare(pool, &Bytes::from_static(&[9; 64 * 1024]))?),
     )?;
     let writer = pool.store.begin_write()?;
     thread::scope(|scope| -> Result<()> {
         let (rechecking, staged) = mpsc::channel();
         let (resume, released) = mpsc::channel();
-        let pool = &pool;
         let files = &files;
         let blocked = scope.spawn(move || {
             executor.dispatch(Duration::ZERO, |receipt, work| {
@@ -162,9 +162,9 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
     })?;
     writer.abort()?;
 
-    let old = s3_view.head(&pool, BUCKET, KEY)?;
+    let old = s3_view.head(pool, BUCKET, KEY)?;
     let put = s3::Request::new(
-        &pool,
+        pool,
         BUCKET,
         KEY.into(),
         ObjectCondition::Version(old.version),
@@ -173,29 +173,26 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
     let put_receipt = executor.register(put.footprint())?;
     executor.prepared(
         put_receipt,
-        Command::S3(put.prepare(&pool, &Bytes::from_static(&[10; 64 * 1024]))?),
+        Command::S3(put.prepare(pool, &Bytes::from_static(&[10; 64 * 1024]))?),
     )?;
     let (receipt, result) = executor
         .dispatch(Duration::ZERO, |_, work| {
             let Work::Mutation(Command::S3(mutation), publication) = work else {
                 unreachable!()
             };
-            mutation.approve(&pool, s3_view, publication, || Ok(11))
+            mutation.approve(pool, s3_view, publication, || Ok(11))
         })?
         .expect("S3 update");
     assert_eq!(receipt, put_receipt);
     assert_eq!(result?.generation, 2);
 
-    let cut = shared.checkpoint(&pool, 3, |dataset| resolve_files(dataset, &files))?;
+    drop(files);
+    let cut = bound.checkpoint(3)?;
     assert_eq!(cut.count(), 3);
+    let files = pool.filesystem(DATASET, false)?;
     check_files(files_view, &files, inode)?;
-    assert_eq!(s3_view.head(&pool, BUCKET, KEY)?.generation, 2);
+    assert_eq!(s3_view.head(pool, BUCKET, KEY)?.generation, 2);
     acknowledged(inode)
-}
-
-fn resolve_files(dataset: DatasetId, files: &Arc<Files>) -> Result<Arc<Files>> {
-    assert_eq!(dataset, files.dataset_id());
-    Ok(files.clone())
 }
 
 fn check_files(view: &View, files: &Files, inode: u64) -> Result<()> {
@@ -251,17 +248,14 @@ fn one_store_checkpoints_block_files_and_s3_and_replays_pending_decisions_after_
     assert_eq!(child.wait()?.signal(), Some(9));
     let inode = u64::from_be_bytes(fs::read(marker)?.try_into().expect("inode marker"));
     let image = dir.path().join("group");
-    let a = dir.path().join("lane-a");
-    let b = dir.path().join("lane-b");
-    let pool = Pool::open(&[image], Limits::default())?;
+    assert!(matches!(
+        Pool::open(std::slice::from_ref(&image), Limits::default()),
+        Err(Error::Conflict(_))
+    ));
+    let bound = Pool::open_shared::<Command, 4>(&[image], Limits::default())?;
+    let pool = &bound.pool;
+    let shared = &bound.shared;
     let files = pool.filesystem(DATASET, false)?;
-    let shared = Shared::<Command, 4>::recover(
-        &pool,
-        [
-            Shard::open(&a, pool.store.clone(), 0)?,
-            Shard::open(&b, pool.store.clone(), 1)?,
-        ],
-    )?;
     let files_view = &shared.files;
     let s3_view = &shared.objects;
     let mut block_data = [0; SECTOR_BYTES];
@@ -269,12 +263,16 @@ fn one_store_checkpoints_block_files_and_s3_and_replays_pending_decisions_after_
     assert_eq!(block_data, [7; SECTOR_BYTES]);
     check_files(files_view, &files, inode)?;
     let mut object_bytes = Vec::new();
-    let object = s3_view.copy(&pool, BUCKET, KEY, &mut object_bytes)?;
+    let object = s3_view.copy(pool, BUCKET, KEY, &mut object_bytes)?;
     assert_eq!(object.application_metadata, [10]);
     assert_eq!(object.generation, 2);
     assert_eq!(object_bytes, vec![10; 64 * 1024]);
+    let mut existing = Vec::new();
+    let original = s3_view.copy(pool, BUCKET, "before-binding", &mut existing)?;
+    assert_eq!(existing, b"existing object");
+    assert_eq!(original.application_metadata, [3]);
 
-    let cut = shared.checkpoint(&pool, 2, |dataset| resolve_files(dataset, &files))?;
+    let cut = bound.checkpoint(2)?;
     assert_eq!(cut.count(), 2);
     assert_eq!(
         files.getattr(inode).map_err(file_error)?.size,
@@ -282,7 +280,7 @@ fn one_store_checkpoints_block_files_and_s3_and_replays_pending_decisions_after_
     );
     check_files(files_view, &files, inode)?;
     let mut actual = Vec::new();
-    assert_eq!(s3_view.copy(&pool, BUCKET, KEY, &mut actual)?, object);
+    assert_eq!(s3_view.copy(pool, BUCKET, KEY, &mut actual)?, object);
     assert_eq!(actual, object_bytes);
     Ok(())
 }

@@ -468,9 +468,14 @@ fn full_proof_ring_leaves_the_other_lane_available() -> Result<()> {
     assert_eq!((lane, record.sequence()), (1, 1));
     assert_eq!(
         journal
-            .checkpoint(
+            .checkpoint_prepared(
                 1,
-                |tx, _, _, _| Ok(tx),
+                |through| {
+                    assert_eq!(through, [SLOTS, 1]);
+                    // Preflight can open participants that need the Store writer.
+                    journal.store().begin_write()?.abort()
+                },
+                |_, tx, _, _, _| Ok(tx),
                 |_| {
                     let (lane, during_retirement) = journal.approve(
                         1,

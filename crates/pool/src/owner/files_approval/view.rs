@@ -88,6 +88,20 @@ impl View {
         Ok(())
     }
 
+    /// Enumerate the Files namespaces in the captured visible prefixes.
+    pub(crate) fn checkpoint_datasets(
+        &self,
+        through: [u64; LANES],
+    ) -> Result<[Option<DatasetId>; WINDOW]> {
+        let slots = self.slots.lock().map_err(|_| poisoned())?;
+        let mut datasets = std::array::from_fn(|index| {
+            let record = slots[index].as_ref()?;
+            (record.sequence <= through[index / SLOTS as usize]).then_some(record.dataset)
+        });
+        datasets.sort_unstable_by_key(|dataset| dataset.map(|dataset| dataset.0));
+        Ok(datasets)
+    }
+
     pub fn retire(&self, checkpoint: &Checkpoint) -> Result<()> {
         if !checkpoint.belongs_to(&self.store) {
             return Err(corrupt());

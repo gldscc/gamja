@@ -11,6 +11,7 @@ pub(crate) enum PoolFormat {
     DirectS3AndFilesBound,
     FilesReplay,
     DirectS3AndFilesReplay,
+    SharedApproval,
 }
 
 impl PoolFormat {
@@ -23,6 +24,7 @@ impl PoolFormat {
             Self::DirectS3AndFilesBound,
             Self::FilesReplay,
             Self::DirectS3AndFilesReplay,
+            Self::SharedApproval,
         ]
         .into_iter()
         .find(|format| bytes == Some(format.encoded()))
@@ -38,6 +40,7 @@ impl PoolFormat {
             Self::DirectS3AndFilesBound => b"gamja-native-pool/v4-s3-files-bound",
             Self::FilesReplay => b"gamja-native-pool/v5-files-replay",
             Self::DirectS3AndFilesReplay => b"gamja-native-pool/v5-s3-files-replay",
+            Self::SharedApproval => b"gamja-native-pool/v6-shared-approval",
         }
     }
 
@@ -57,7 +60,7 @@ impl PoolFormat {
 
     pub(super) fn s3_journal(self) -> Option<bool> {
         match self {
-            Self::Base | Self::FilesBound | Self::FilesReplay => None,
+            Self::Base | Self::FilesBound | Self::FilesReplay | Self::SharedApproval => None,
             Self::LegacyS3 => Some(false),
             Self::DirectS3 | Self::DirectS3AndFilesBound | Self::DirectS3AndFilesReplay => {
                 Some(true)
@@ -80,6 +83,9 @@ impl PoolFormat {
             Self::LegacyS3 => Err(Error::InvalidArgument(
                 "Files binding requires direct S3 or a Pool without an S3 journal",
             )),
+            Self::SharedApproval => Err(Error::Conflict(
+                "shared approval Pool cannot install a legacy Files journal".into(),
+            )),
             Self::FilesBound
             | Self::DirectS3AndFilesBound
             | Self::FilesReplay
@@ -94,7 +100,7 @@ impl PoolFormat {
             Self::FilesBound => Ok(Some(Self::FilesReplay)),
             Self::DirectS3AndFilesBound => Ok(Some(Self::DirectS3AndFilesReplay)),
             Self::FilesReplay | Self::DirectS3AndFilesReplay => Ok(None),
-            Self::Base | Self::LegacyS3 | Self::DirectS3 => {
+            Self::Base | Self::LegacyS3 | Self::DirectS3 | Self::SharedApproval => {
                 Err(Error::InvalidArgument("Files journal binding is required"))
             }
         }
@@ -108,7 +114,7 @@ mod tests {
 
     #[test]
     fn existing_format_bytes_and_journal_transitions() -> Result<()> {
-        let cases: [(PoolFormat, &[u8]); 7] = [
+        let cases: [(PoolFormat, &[u8]); 8] = [
             (Base, b"gamja-native-pool/v1"),
             (LegacyS3, b"gamja-native-pool/v2-s3-journal"),
             (DirectS3, b"gamja-native-pool/v3-s3-journal"),
@@ -122,6 +128,7 @@ mod tests {
                 DirectS3AndFilesReplay,
                 b"gamja-native-pool/v5-s3-files-replay",
             ),
+            (SharedApproval, b"gamja-native-pool/v6-shared-approval"),
         ];
         for (format, bytes) in cases {
             assert_eq!(format.encoded(), bytes);
