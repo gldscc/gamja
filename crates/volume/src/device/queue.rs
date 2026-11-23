@@ -367,6 +367,14 @@ impl DeviceQueue {
         io: impl FnOnce() -> io::Result<usize>,
     ) -> io::Result<usize> {
         let Some(&limits) = self.limits.get() else {
+            if owner::trace::enabled()
+                && let Some(trace) = owner::trace::current()
+            {
+                let start = Instant::now();
+                let result = io();
+                record_request_device(&trace, op, Duration::ZERO, start.elapsed());
+                return result;
+            }
             return io();
         };
         // A caller must split a transfer before admission, including vectored writes.
@@ -544,6 +552,16 @@ impl DeviceQueue {
     }
 }
 
+fn record_request_device(trace: &owner::trace::Trace, op: IoOp, wait: Duration, service: Duration) {
+    use owner::trace::Stage;
+    trace.elapsed(Stage::DeviceQueue, wait);
+    trace.elapsed(Stage::Device, service);
+    if op.flush() {
+        trace.elapsed(Stage::DurableDeviceQueue, wait);
+        trace.elapsed(Stage::DurableDevice, service);
+    }
+}
+
 struct Submit<'a> {
     queue: &'a DeviceQueue,
     class: Class,
@@ -563,8 +581,7 @@ impl Drop for Submit<'_> {
         if owner::trace::enabled()
             && let Some(trace) = owner::trace::current()
         {
-            trace.elapsed(owner::trace::Stage::DeviceQueue, self.wait);
-            trace.elapsed(owner::trace::Stage::Device, elapsed);
+            record_request_device(&trace, self.op, self.wait, elapsed);
         }
         let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
         state.inflight -= 1;

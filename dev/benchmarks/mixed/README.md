@@ -323,6 +323,12 @@ the separate shared append-slot wait, including a timed-out admission.
 The `shard_writer_wait_us` field measures the shard-local writer mutex.
 Compare it with `journal_queue_us` to separate shard serialization from
 waiting for the shared append budget.
+For COW, `commit_queue_us` covers writer admission and `group_mutex_wait_us`
+covers the subsequent Group lock. `durable_device_queue_us` and
+`durable_device_us` cover FLUSH and synchronous writes at the common device
+boundary. These are subsets of `device_queue_us` and `device_us`, respectively.
+Device service includes time spent descheduled during the call. Use the guest
+scheduler trace and host samples to attribute that time.
 Request tracing also keeps the two append-slot holders and the most recent
 release per slot. A timeout or wait of at least 2 ms retains the initial and final holders, including
 their request IDs and grant times. Its `eligible` field shows whether the

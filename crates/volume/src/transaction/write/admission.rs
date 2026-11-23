@@ -1,22 +1,23 @@
 use super::super::{Admission, Kind, Permit, Store, fenced, lock_error, reserve_working};
 use super::Transaction;
 use crate::{Error, Result, device::Group, telemetry::Stage, tree::Tree};
+use model::io::trace::{self, Stage as RequestStage};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{MutexGuard, atomic::Ordering},
     time::{Duration, Instant},
 };
-fn trace_admission() -> Option<model::io::trace::Span> {
-    use model::io::trace::{self, Stage};
+
+fn trace_wait(stage: RequestStage) -> Option<trace::Span> {
     if trace::enabled() {
-        trace::current().map(|trace| trace.span(Stage::CommitQueue))
+        trace::current().map(|trace| trace.span(stage))
     } else {
         None
     }
 }
 impl Store {
     pub fn begin_write(&self) -> Result<Transaction<'_>> {
-        let trace = trace_admission();
+        let trace = trace_wait(RequestStage::CommitQueue);
         let permit = self
             .inner
             .metrics
@@ -27,7 +28,7 @@ impl Store {
     }
 
     pub fn begin_write_wait(&self, timeout: Duration) -> Result<Transaction<'_>> {
-        let trace = trace_admission();
+        let trace = trace_wait(RequestStage::CommitQueue);
         let queued = super::super::queue::probe::now();
         let mut permit = self
             .inner
@@ -208,6 +209,7 @@ impl Store {
             .metrics
             .commit
             .measure(Stage::GroupMutexWait, || {
+                let _wait = trace_wait(RequestStage::GroupMutexWait);
                 self.inner.group.lock().map_err(|_| lock_error())
             })?;
         if group.is_fenced() {

@@ -13,7 +13,7 @@ from put_timeline import (
     EVENT, UNKNOWN_DOMAIN, checkpoint_writers, durable_queue_wait, kernel_evidence,
     kernel_capture, overlap, stats,
 )
-from request_stages import requests
+from request_stages import STORAGE_DEVICE_FIELDS, requests
 
 
 def preceding(waiter, leases):
@@ -104,7 +104,7 @@ def nfs_write_timeline(wire, owner, device_rows, stores, kernel, scheduler=None,
             "pid", "id", "wall_ns", "total_us", "body_ready_us", "reply_ready_us", "reply_sent_us",
             "receive_us", "storage_queue_us", "storage_us",
             "slot_wait_us", "nfs_state_wait_us", "commit_queue_us", "journal_queue_us",
-            "device_queue_us", "device_us", "send_us",
+            *STORAGE_DEVICE_FIELDS, "send_us",
         ) if key in row}
         result["device_grants"] = [
             dict(phase=grant["phase"], op=grant["op"], queue_ns=grant["granted_ns"]-grant["ready_ns"],
@@ -170,7 +170,7 @@ def nfs_delay_tail(folder):
                 requests_by_xid[row["xid"]][row["pid"], row["id"]] = {
                     field: row[field] for field in (
                         "pid", "id", "op", "status", "total_us", "storage_queue_us", "storage_us",
-                        "journal_queue_us", "commit_queue_us", "device_queue_us", "device_us",
+                        "journal_queue_us", "commit_queue_us", *STORAGE_DEVICE_FIELDS,
                         "slot_wait_us", "nfs_state_wait_us"
                     ) if field in row
                 }
@@ -416,7 +416,7 @@ def analyze(folder):
             if tail := owner.get(identity):
                 rpc["owner_us"] = {key: tail[key] for key in (
                     "total_us", "storage_queue_us", "storage_us", "commit_queue_us",
-                    "device_queue_us", "device_us",
+                    *STORAGE_DEVICE_FIELDS,
                 ) if key in tail}
             if candidates := by_request.get(identity):
                 writer = block_writer_detail(candidates, by_store, phases)
@@ -471,9 +471,10 @@ def analyze(folder):
                 ambiguous_block_rpc_ids=sorted(ambiguous_rpcs),
                 block_writer_leases=sum(row["class"] == "block" for row in leases),
                 retained_owner_stage_us={
-                    field: stats([row[field] for row in retained])
-                    for field in ("commit_queue_us", "device_queue_us", "device_us")
-                } if retained else {},
+                    field: stats(values)
+                    for field in ("commit_queue_us", *STORAGE_DEVICE_FIELDS)
+                    if (values := [row[field] for row in retained if field in row])
+                },
                 block_device_phases=dict(block_device_phases),
                 block_grants_by_phase={name:{k:stats(values) for k,values in stages.items()}
                                        for name,stages in by_phase.items()},

@@ -56,6 +56,16 @@ class CommitTimelineTests(unittest.TestCase):
             (folder / "proof-kernel.stats.json").write_text("{}")
             self.assertEqual(analyze(folder)["nfs_writes"]["writes"], 1)
 
+    def test_retained_request_reports_the_store_lock_and_durable_device_times(self):
+        owner = {"class": "block", "pid": 1, "id": 54, "op": "write", "total_us": 300,
+                 "group_mutex_wait_us": 25, "device_queue_us": 100, "device_us": 120,
+                 "durable_device_queue_us": 90, "durable_device_us": 110}
+        timeline = block_timeline([dict(kind="block_write_flush", result="ok", ns=350000,
+                                       server_request=54)], owners=[owner])
+        self.assertEqual(timeline["retained_owner_stage_us"]["group_mutex_wait_us"]["max"], 25)
+        self.assertEqual(timeline["retained_owner_stage_us"]["durable_device_queue_us"]["max"], 90)
+        self.assertEqual(timeline["retained_owner_stage_us"]["durable_device_us"]["max"], 110)
+
     def test_durable_syscalls_join_the_guest_rendering_by_thread(self):
         lines = [
             "nfs-client-7 [002] ...1. 286.658756: sys_pwritev2(fd: 3, vlen: 2)",

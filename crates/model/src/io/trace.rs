@@ -52,9 +52,12 @@ pub enum Stage {
     ShardWriterWait,
     OwnerRpc,
     PutHashYield,
+    GroupMutexWait,
+    DurableDeviceQueue,
+    DurableDevice,
 }
 
-const PHASES: usize = Stage::PutHashYield as usize + 1;
+const PHASES: usize = Stage::DurableDevice as usize + 1;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 pub const RESPONSE_ID_HEADER: &str = "x-gamja-io-trace";
 
@@ -439,7 +442,7 @@ impl std::fmt::Display for Record {
         let denial = self.denial;
         write!(
             formatter,
-            "io_request pid={} id={} class={} op={op} xid={} status={} wall_ns={} total_us={} admitted_us={} bytes_admitted_us={} body_ready_us={} worker_start_us={} worker_done_us={} reply_ready_us={} reply_sent_us={} slot_released_us={} bytes_released_us={} storage_queue_us={} storage_us={} receive_us={} send_us={} slot_wait_us={} slot_held_us={} commit_queue_us={} device_queue_us={} device_us={} denied_memory_bytes={} available_memory_bytes={} block_ready_ns={} block_claimed_ns={} block_peer_check_ns={} block_proof_submit_ns={} block_proof_flags={} nfs_state_wait_us={} nfs_state_held_us={} nfs_read_body_us={} mono_start_ns={} nfs_body_ready_ns={} nfs_replay_claim_ns={} nfs_write_auth_ns={} http_admitted_us={} journal_queue_us={} ingress_wait_us={} bytes_wait_us={} shard_writer_wait_us={} owner_rpc_us={} owner_reply_count={} first_owner_shard={} first_owner_id={} last_owner_shard={} last_owner_id={} blocking_submitted_ns={} blocking_started_ns={} blocking_worker_tid={} put_hash_yield_us={} ublk_sector={} ublk_sectors={} ublk_callback_ns={}",
+            "io_request pid={} id={} class={} op={op} xid={} status={} wall_ns={} total_us={} admitted_us={} bytes_admitted_us={} body_ready_us={} worker_start_us={} worker_done_us={} reply_ready_us={} reply_sent_us={} slot_released_us={} bytes_released_us={} storage_queue_us={} storage_us={} receive_us={} send_us={} slot_wait_us={} slot_held_us={} commit_queue_us={} device_queue_us={} device_us={} denied_memory_bytes={} available_memory_bytes={} block_ready_ns={} block_claimed_ns={} block_peer_check_ns={} block_proof_submit_ns={} block_proof_flags={} nfs_state_wait_us={} nfs_state_held_us={} nfs_read_body_us={} mono_start_ns={} nfs_body_ready_ns={} nfs_replay_claim_ns={} nfs_write_auth_ns={} http_admitted_us={} journal_queue_us={} ingress_wait_us={} bytes_wait_us={} shard_writer_wait_us={} owner_rpc_us={} owner_reply_count={} first_owner_shard={} first_owner_id={} last_owner_shard={} last_owner_id={} blocking_submitted_ns={} blocking_started_ns={} blocking_worker_tid={} put_hash_yield_us={} ublk_sector={} ublk_sectors={} ublk_callback_ns={} group_mutex_wait_us={} durable_device_queue_us={} durable_device_us={}",
             std::process::id(),
             self.id,
             self.class.name(),
@@ -497,6 +500,9 @@ impl std::fmt::Display for Record {
             self.ublk_sector,
             self.ublk_sectors,
             self.ublk_callback_ns,
+            time(Stage::GroupMutexWait),
+            time(Stage::DurableDeviceQueue),
+            time(Stage::DurableDevice),
         )
     }
 }

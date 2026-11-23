@@ -8,7 +8,7 @@ import re
 
 from block_scheduler import retained_window, timestamp
 from journal_phases import load, records
-from request_stages import percentile, requests
+from request_stages import STORAGE_DEVICE_FIELDS, percentile, requests
 
 EVENT = re.compile(r"-(\d+)\s+\[\d+\].*? (\d+)\.(\d+): (\w+): (.*)")
 SYNC = re.compile(r"dev (\d+,\d+) ino (\d+)")
@@ -247,7 +247,8 @@ def analyze(directory):
     mark_names = ("total", "http_admitted", "bytes_admitted", "body_ready", "worker_start", "worker_done",
                   "reply_ready", "reply_sent", "receive", "ingress_wait", "bytes_wait", "slot_wait",
                   "storage_queue", "storage", "journal_queue", "commit_queue",
-                  "shard_writer_wait", "device_queue", "device", "put_hash_yield")
+                  "shard_writer_wait", "put_hash_yield",
+                  *(field.removesuffix("_us") for field in STORAGE_DEVICE_FIELDS))
     for attempt in successes:
         request = attempt.get("server_request")
         if request not in by_id and request not in publications and request not in phases and request not in wire_received:
