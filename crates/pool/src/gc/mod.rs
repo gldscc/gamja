@@ -267,12 +267,30 @@ pub fn sweep_indexed(pool: &Pool) -> Result<volume::device::CollectionStats> {
         .collect_segments(|source, emit| visit_group_payloads(source, source.root(), emit))
 }
 
+pub(crate) fn try_sweep_indexed(
+    store: &volume::Store,
+    mark_time: std::time::Duration,
+) -> Result<Option<volume::device::CollectionStats>> {
+    store.try_collect_segments(mark_time, |source, emit, check| {
+        visit_group_payloads_checked(source, source.root(), check, emit)
+    })
+}
+
 fn visit_group_payloads(
     reader: &impl volume::page::PageRead,
     root: Option<volume::Address>,
     emit: &mut dyn FnMut(volume::Address, usize) -> Result<()>,
 ) -> Result<()> {
-    crate::blob::references::visit(reader, root, &mut |address, bytes| {
+    visit_group_payloads_checked(reader, root, &|| Ok(()), emit)
+}
+
+fn visit_group_payloads_checked(
+    reader: &impl volume::page::PageRead,
+    root: Option<volume::Address>,
+    check: &dyn Fn() -> Result<()>,
+    emit: &mut dyn FnMut(volume::Address, usize) -> Result<()>,
+) -> Result<()> {
+    crate::blob::references::visit_checked(reader, root, check, &mut |address, bytes| {
         if !volume::journal::is_segment_address(address) {
             emit(address, bytes)?;
         }

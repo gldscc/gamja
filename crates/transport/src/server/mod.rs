@@ -106,6 +106,7 @@ struct ServerState {
     workers: Arc<Semaphore>,
     backend: Backend,
     block_checkpoint: Option<Arc<Notify>>,
+    attachment_recovery: Option<Arc<Notify>>,
     block_ready: Option<Arc<block::ReadyLane>>,
     block_intake: Option<Arc<Semaphore>>,
 }
@@ -269,6 +270,11 @@ fn start(
     let block_checkpoint =
         matches!(&backend, Backend::Block(owner, _) if owner.has_background_checkpoint())
             .then(|| Arc::new(Notify::new()));
+    let attachment_recovery = config
+        .block_admin
+        .as_ref()
+        .is_some_and(|admin| admin.owner.supports_attachment_capacity_recovery())
+        .then(|| Arc::new(Notify::new()));
     let block_ready =
         (pairing != ReadySectorPairing::Disabled).then(|| Arc::new(block::ReadyLane::new(pairing)));
     let block_intake = if config.share_ready_execution {
@@ -288,6 +294,7 @@ fn start(
         authorization,
         backend,
         block_checkpoint,
+        attachment_recovery,
         block_ready,
         block_intake,
     });
@@ -299,7 +306,7 @@ fn start(
             let listener = tokio::net::TcpListener::from_std(listener)?;
             let connections = Arc::new(Semaphore::new(state.config.max_connections));
             let mut tasks = tokio::task::JoinSet::new();
-            let mut checkpoint = None;
+            let mut background = None;
             let mut checkpoint_timer = checkpoint_interval.map(|period| {
                 let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
                 timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -309,16 +316,20 @@ fn start(
                 tokio::select! {
                     _ = &mut stopped => break Ok(()),
                     _ = async { state.block_checkpoint.as_ref().unwrap().notified().await },
-                        if state.block_checkpoint.is_some() && checkpoint.is_none() => {
-                            checkpoint = block::start_checkpoint(&state);
+                        if state.block_checkpoint.is_some() && background.is_none() => {
+                            background = block::start_checkpoint(&state);
                         }
                     _ = async { checkpoint_timer.as_mut().unwrap().tick().await },
-                        if checkpoint_timer.is_some() && checkpoint.is_none() => {
-                            checkpoint = block::start_checkpoint(&state);
+                        if checkpoint_timer.is_some() && background.is_none() => {
+                            background = block::start_checkpoint(&state);
                         }
-                    done = async { checkpoint.as_mut().unwrap().await }, if checkpoint.is_some() => {
-                        checkpoint = None;
-                        if let Err(error) = block::checkpoint_result(done) {
+                    _ = async { state.attachment_recovery.as_ref().unwrap().notified().await },
+                        if state.attachment_recovery.is_some() && background.is_none() => {
+                            background = block::start_attachment_recovery(&state);
+                        }
+                    done = async { background.as_mut().unwrap().await }, if background.is_some() => {
+                        background = None;
+                        if let Err(error) = block::background_result(done) {
                             break Err(error);
                         }
                     }
@@ -353,8 +364,8 @@ fn start(
             };
             tasks.abort_all();
             while tasks.join_next().await.is_some() {}
-            if let Some(job) = checkpoint {
-                let completed = block::checkpoint_result(job.await);
+            if let Some(job) = background {
+                let completed = block::background_result(job.await);
                 result.and(completed)
             } else {
                 result

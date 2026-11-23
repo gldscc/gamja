@@ -107,6 +107,7 @@ async fn writer_offer_accepts_an_admitted_peer_after_the_leader_starts() -> Resu
         workers: Arc::new(Semaphore::new(2)),
         backend: Backend::Block(owner.clone(), Some(writer)),
         block_checkpoint: None,
+        attachment_recovery: None,
         block_ready: None,
         block_intake: None,
     };
@@ -218,6 +219,7 @@ async fn declined_cross_volume_pair_falls_back_with_each_original_access() -> Re
         workers: Arc::new(Semaphore::new(2)),
         backend: Backend::Block(owner.clone(), Some(writer)),
         block_checkpoint: None,
+        attachment_recovery: None,
         block_ready: None,
         block_intake: Some(Arc::new(Semaphore::new(
             credits.class_launch_capacity(Class::Block),
@@ -299,6 +301,7 @@ async fn staged_pair_keeps_one_execution_slot_after_the_first_reply() -> Result<
         workers: Arc::new(Semaphore::new(2)),
         backend: Backend::Block(owner.clone(), Some(writer)),
         block_checkpoint: None,
+        attachment_recovery: None,
         block_ready: None,
         block_intake: Some(intake.clone()),
     };

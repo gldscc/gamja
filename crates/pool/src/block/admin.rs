@@ -86,6 +86,24 @@ impl BlockAdmin for NativeBlockShard {
         self.validate_provisioning()?;
         self.attach(volume, epoch, attachment)
     }
+    fn supports_attachment_capacity_recovery(&self) -> bool {
+        self.standalone_attachment_recovery
+    }
+    fn recover_attachment_capacity(&self) -> Result<()> {
+        if self.standalone_attachment_recovery {
+            let started = std::time::Instant::now();
+            if let Some(stats) = crate::gc::try_sweep_indexed(&self.store, WRITE_WAIT)? {
+                eprintln!(
+                    "block_attachment_capacity_sweep shard={} generation={} reusable_segments={} elapsed_us={}",
+                    self.shard.0,
+                    stats.generation,
+                    stats.free_segments,
+                    started.elapsed().as_micros()
+                );
+            }
+        }
+        Ok(())
+    }
     fn revoke(&self, volume: VolumeId, epoch: OwnerEpoch, attachment: Attachment) -> Result<()> {
         self.validate_provisioning()?;
         // An attach may have stopped before recording a grant on this shard.

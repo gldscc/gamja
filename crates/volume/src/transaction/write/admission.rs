@@ -57,7 +57,7 @@ impl Store {
         if self.is_fenced() {
             return Err(fenced());
         }
-        if admission.draining {
+        if admission.is_closed() {
             return Err(Error::ResourceExhausted("raw store is draining".to_owned()));
         }
         if admission.writers == 0 {
@@ -73,7 +73,7 @@ impl Store {
         }
         admission.waiters += 1;
         loop {
-            let error = if admission.draining {
+            let error = if admission.is_closed() {
                 Some(Error::ResourceExhausted("raw store is draining".to_owned()))
             } else if self.is_fenced() {
                 Some(fenced())
@@ -123,7 +123,7 @@ impl Store {
             .saturating_sub(admission.journal_waiters);
         let immediately = admission.writers == 0 && waiting == 0;
         let fenced_before_admission = self.is_fenced();
-        let draining = admission.draining;
+        let draining = admission.is_closed();
         let queue = admission.queue.as_mut().expect("commit queue enabled");
         if fenced_before_admission || draining {
             queue.deny(class);
@@ -141,7 +141,7 @@ impl Store {
             let began = Instant::now();
             admission.waiters += 1;
             let result = loop {
-                if admission.draining {
+                if admission.is_closed() {
                     break Err(Error::ResourceExhausted("raw store is draining".to_owned()));
                 }
                 if self.is_fenced() {

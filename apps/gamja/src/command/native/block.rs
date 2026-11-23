@@ -246,6 +246,9 @@ fn serve(config: Config) -> Result<()> {
     if config.coalesce_writes {
         owner = owner.with_cross_volume_coalescing();
     }
+    if rpc.max_workers.is_none_or(|workers| workers >= 2) {
+        owner = owner.with_standalone_attachment_recovery();
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

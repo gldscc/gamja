@@ -172,7 +172,7 @@ impl Store {
         if self.is_fenced() {
             return Err(fenced());
         }
-        if admission.draining {
+        if admission.is_closed() {
             return Err(Error::ResourceExhausted("raw store is draining".into()));
         }
         if admission.queue.is_some() {

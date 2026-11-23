@@ -168,6 +168,13 @@ pub trait BlockAdmin: Send + Sync {
     fn create(&self, volume: VolumeId, epoch: OwnerEpoch, bytes: u64) -> Result<()>;
     fn grant(&self, volume: VolumeId, epoch: OwnerEpoch, attachment: Attachment) -> Result<()>;
     fn revoke(&self, volume: VolumeId, epoch: OwnerEpoch, attachment: Attachment) -> Result<()>;
+    fn supports_attachment_capacity_recovery(&self) -> bool {
+        false
+    }
+    /// Low-priority owner-local work after an authenticated grant hit the segment reserve.
+    fn recover_attachment_capacity(&self) -> Result<()> {
+        Ok(())
+    }
     fn delete(&self, volume: VolumeId, epoch: OwnerEpoch) -> Result<()>;
     fn import(&self) -> Option<&dyn BlockImport> {
         None

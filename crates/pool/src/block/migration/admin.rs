@@ -189,6 +189,12 @@ impl BlockAdmin for RelocationAdmin {
     fn grant(&self, volume: VolumeId, epoch: OwnerEpoch, attachment: Attachment) -> Result<()> {
         self.owner.grant(volume, epoch, attachment)
     }
+    fn supports_attachment_capacity_recovery(&self) -> bool {
+        self.owner.supports_attachment_capacity_recovery()
+    }
+    fn recover_attachment_capacity(&self) -> Result<()> {
+        self.owner.recover_attachment_capacity()
+    }
     fn revoke(&self, volume: VolumeId, epoch: OwnerEpoch, attachment: Attachment) -> Result<()> {
         self.owner.revoke(volume, epoch, attachment)
     }

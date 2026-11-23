@@ -62,6 +62,7 @@ pub struct NativeBlockShard {
     pairs: Option<pair::Lane>,
     journal: Option<journal::Journal>,
     cold: Option<cold::Runtime>,
+    standalone_attachment_recovery: bool,
     #[cfg(feature = "journal-pipeline-experiment")]
     pipeline: Option<pipeline::Journal>,
 }
@@ -75,6 +76,7 @@ impl NativeBlockShard {
             pairs: None,
             journal: None,
             cold: None,
+            standalone_attachment_recovery: false,
             #[cfg(feature = "journal-pipeline-experiment")]
             pipeline: None,
         }
@@ -99,6 +101,13 @@ impl NativeBlockShard {
         }
         self.cold = Some(cold::Runtime::new(&self, config)?);
         Ok(self)
+    }
+
+    /// The standalone COW server has no concurrent Files or object frontends on this
+    /// Store. Its existing background worker may reclaim space after a refused grant.
+    pub fn with_standalone_attachment_recovery(mut self) -> Self {
+        self.standalone_attachment_recovery = !self.uses_journal();
+        self
     }
 
     pub fn cold_stats(&self) -> Option<ColdStats> {
