@@ -86,6 +86,7 @@ impl Control {
         &self,
         request: &LaneRelocation,
     ) -> Result<(Volume, usize, RelocationRequest)> {
+        request.validate()?;
         let intent = &request.intent;
         let change = &intent.change;
         let id = config::identity(&request.id)?;

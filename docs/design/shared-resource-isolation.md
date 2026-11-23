@@ -13,7 +13,7 @@
 
 현재 Volume 기본 32 MiB는 **Store가 추적하는 메모리 한도**다. 기본 COW writer 한 개와 저널 append 두 개도 Store 범위다. 현재 S3·NFS·owner RPC admission은 각자의 한도를 사용하며, 블록 RPC에는 Store 밖에서 잡는 요청·응답 버퍼도 있다. 공통 노드 예산에는 이런 사용량을 합산한다. [Volume 메모리 한도](../../crates/volume/src/budget/mod.rs) · [Store admission](../../crates/volume/src/transaction/mod.rs) · [커밋](../../crates/volume/src/device/commit.rs) · [RPC admission](../../crates/transport/src/server/work.rs) · [블록 RPC](../../crates/transport/src/server/block.rs)
 
-노드 cap을 B_node로 둔다. 서버의 필수 상주 상태, allocator 여유, 커널 소켓·페이지 캐시·TLS, ublk와 I/O 버퍼를 먼저 반영하고 나머지에서 Store의 cache·본문·큐·결과 크레딧을 발급한다. Store에 청구한 버퍼는 해당 하위 예산에 포함한다. 여러 프로세스의 하위 한도 합과 별도 커널 여유는 B_node 안에 들어야 한다. 노드 계측과 Store 장부를 각각 대조한다. 대형 맵과 유휴 Pool은 필요한 부분만 제한적으로 캐시한다. Pool 수가 늘어도 전담 스레드나 고정 본문 버퍼를 Pool마다 생성할 필요는 없다. 공유 캐시의 퇴출·cold read도 프로토콜 간 간섭으로 측정한다.
+노드 cap을 B_node로 둔다. 서버의 필수 상주 상태, allocator 여유, 커널 소켓·페이지 캐시·TLS, 커널 블록 드라이버(`blk-mq`/kTLS)와 I/O 버퍼를 먼저 반영하고 나머지에서 Store의 cache·본문·큐·결과 크레딧을 발급한다. Store에 청구한 버퍼는 해당 하위 예산에 포함한다. 여러 프로세스의 하위 한도 합과 별도 커널 여유는 B_node 안에 들어야 한다. 노드 계측과 Store 장부를 각각 대조한다. 대형 맵과 유휴 Pool은 필요한 부분만 제한적으로 캐시한다. Pool 수가 늘어도 전담 스레드나 고정 본문 버퍼를 Pool마다 생성할 필요는 없다. 공유 캐시의 퇴출·cold read도 프로토콜 간 간섭으로 측정한다.
 
 ## 본문을 받기 전 접수
 
@@ -21,7 +21,7 @@
 
 | 진입점 | 접수 시 요구하는 크레딧 |
 |---|---|
-| 블록 | ublk 큐와 tag의 호스트 메모리를 반영한다. 길이·정렬·조각 수를 검증하고 요청 또는 다음 bounded 범위의 바이트·요청 크레딧을 얻은 뒤 큰 버퍼를 가져오거나 할당한다. 각 샤드 조각을 같은 부모 요청 예산 안에서 처리한다. |
+| 블록 | 커널 블록 드라이버(`blk-mq`) 큐와 tag의 호스트 메모리를 반영한다. 길이·정렬·조각 수를 검증하고 요청 또는 다음 bounded 범위의 바이트·요청 크레딧을 얻은 뒤 큰 버퍼를 가져오거나 할당한다. 각 샤드 조각을 같은 부모 요청 예산 안에서 처리한다. |
 | S3 | 인증 뒤 요청 크레딧을 받고 선언 길이 상한을 검증한다. 메모리에 유지하는 작은 PUT은 보유할 크기를 전부 청구한다. 큰 객체는 다음 프레임 창과 실제 동시 사본만 청구한다. 여유가 없으면 다음 본문 프레임의 읽기를 멈춘다. |
 | NFS | RPC record 표식과 bounded 헤더로 프레임 상한을 확인하고 실제 record를 받기 전에 청구한다. WRITE 입력과 READ 응답을 각각 센다. 접수 압력이 높으면 읽기를 제한한다. 해당 단계에서 요청 순서와 재전송 규칙을 보존할 수 있을 때 NFS 지연 상태를 반환한다. |
 

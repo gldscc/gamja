@@ -154,8 +154,8 @@ int main(int argc, char **argv)
 	}
 	control = open("/dev/gamja-block-control", O_RDWR | O_CLOEXEC);
 	if (control < 0) {
-		if (errno == ENOENT || errno == ENODEV || errno == ENXIO)
-			return strcmp(action, "open") ? 3 : 4;
+		if (strcmp(action, "open") && (errno == ENOENT || errno == ENODEV || errno == ENXIO))
+			return 3;
 		perror("open Gamja control");
 		return 1;
 	}

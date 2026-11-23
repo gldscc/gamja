@@ -1,23 +1,17 @@
 //! Local stage and bind-mount operations with their durable record updates.
 use super::{
-    Device, MAX_TARGETS, MAX_VOLUMES, Record, State, device, kernel,
+    MAX_TARGETS, MAX_VOLUMES, Record, State, kernel,
     target::{self, Target},
 };
-use crate::{config, credentials::OwnerTls, protocol::PublishGrant};
-use contracts::{
-    block::{Attachment, VolumeId},
-    routing::{OwnerEpoch, OwnerMap, ShardId},
-};
-use node::{BlockFrontend, BlockRoute};
+use crate::{config, protocol::PublishGrant};
+use contracts::block::VolumeId;
 use std::{
     fs::{self, File},
     io,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
-    sync::Arc,
 };
 use tonic::Status;
-use transport::BlockClient;
 
 impl State {
     pub(super) fn record(&self, id: &str) -> Result<PathBuf, Status> {
@@ -31,37 +25,31 @@ impl State {
         path: &str,
         grant: PublishGrant,
     ) -> Result<(), Status> {
-        if self.stalled_start {
-            return Err(Status::failed_precondition(
-                "an ublk startup timed out; restart the node plugin before staging another volume",
-            ));
-        }
         let stage = target::resolve(&self.kubelet, path)?;
         let path = self.record(&id)?;
-        let volume = VolumeId(config::identity(&id).map_err(unavailable)?);
+        let volume = VolumeId(
+            config::identity(&id)
+                .map_err(|_| Status::invalid_argument("invalid Block volume ID"))?,
+        );
         let existing = Record::load(&path).map_err(status)?;
         if let Some(record) = &existing {
             ensure_not_relocating(record)?;
-            if record.grant != grant
-                || record.stage != stage
-                || record
-                    .kernel_writer
-                    .is_some_and(|writer| writer != self.writer)
+            if record.grant != grant || record.stage != stage || record.kernel_writer != self.writer
             {
                 return Err(Status::failed_precondition(
                     "a different generation is still staged",
                 ));
             }
-            if let Some(writer) = record.kernel_writer {
-                if let Some(device) =
-                    kernel::Device::adopt(&self.directory, volume, &grant, writer, record.device)
-                        .map_err(status)?
-                {
-                    self.devices.insert(id, Device::Kernel(device));
-                    return Ok(());
-                }
-            } else if matches!(self.devices.get(&id), Some(Device::Ublk(device)) if device.running())
+            if let Some(device) = kernel::Device::adopt(
+                &self.directory,
+                volume,
+                &grant,
+                record.kernel_writer,
+                record.device,
+            )
+            .map_err(status)?
             {
+                self.devices.insert(id, device);
                 return Ok(());
             }
             if !record.targets.is_empty() {
@@ -76,39 +64,14 @@ impl State {
             ));
         }
         self.devices.remove(&id);
-        let use_kernel = existing
-            .as_ref()
-            .map_or(self.kernel_backend, |record| record.kernel_writer.is_some());
-        let kernel_device = if use_kernel {
-            kernel::Device::open(
-                &self.directory,
-                volume,
-                &grant,
-                self.writer,
-                &self.credentials,
-            )
-            .map_err(status)?
-        } else {
-            None
-        };
-        let (device, kernel_writer) = if let Some(device) = kernel_device {
-            (Device::Kernel(device), Some(self.writer))
-        } else {
-            if existing
-                .as_ref()
-                .is_some_and(|record| record.kernel_writer.is_some())
-            {
-                return Err(Status::failed_precondition(
-                    "an existing kernel attachment cannot fall back to ublk",
-                ));
-            }
-            fs::metadata("/dev/ublk-control").map_err(status)?;
-            let device = device::Device::start(self.frontend(&id, &grant)?).map_err(|error| {
-                self.stalled_start = error.kind() == io::ErrorKind::TimedOut;
-                status(error)
-            })?;
-            (Device::Ublk(device), None)
-        };
+        let device = kernel::Device::open(
+            &self.directory,
+            volume,
+            &grant,
+            self.writer,
+            &self.credentials,
+        )
+        .map_err(status)?;
         let identity = fs::metadata(device.path()).map_err(status)?;
         if !identity.file_type().is_block_device() {
             return Err(Status::failed_precondition(
@@ -119,7 +82,7 @@ impl State {
             grant,
             stage,
             device: identity.rdev(),
-            kernel_writer,
+            kernel_writer: self.writer,
             relocation: None,
             targets: Vec::new(),
         }
@@ -127,45 +90,6 @@ impl State {
         .map_err(status)?;
         self.devices.insert(id, device);
         Ok(())
-    }
-
-    fn frontend(&self, id: &str, grant: &PublishGrant) -> Result<Arc<BlockFrontend>, Status> {
-        let tls = OwnerTls::read(&self.credentials).map_err(unavailable)?;
-        if transport::peer_writer_identity(&tls.certificate).map_err(unavailable)? != self.writer {
-            return Err(Status::failed_precondition(
-                "CSI node certificate changed; restart the node plugin",
-            ));
-        }
-        let volume = VolumeId(config::identity(id).map_err(unavailable)?);
-        let (layout, map_epoch) = grant.placement(volume).map_err(unavailable)?;
-        let mut routes = Vec::with_capacity(grant.routes.len());
-        for route in &grant.routes {
-            let peer = BlockClient::with_tls(
-                tls.client(route.address),
-                &tls.ca,
-                &tls.certificate,
-                &tls.key,
-            )
-            .map_err(unavailable)?;
-            routes.push((
-                ShardId(route.shard),
-                BlockRoute {
-                    owner_epoch: OwnerEpoch(route.epoch),
-                    owner: Arc::new(peer),
-                },
-            ));
-        }
-        let map = OwnerMap::new(map_epoch, routes).map_err(unavailable)?;
-        BlockFrontend::new(
-            layout,
-            Arc::new(map),
-            Attachment {
-                generation: grant.generation,
-                writer: self.writer,
-            },
-        )
-        .map(Arc::new)
-        .map_err(unavailable)
     }
 
     pub(super) fn publish(
@@ -182,31 +106,26 @@ impl State {
             .map_err(status)?
             .ok_or_else(|| Status::failed_precondition("stage the Block volume first"))?;
         ensure_not_relocating(&record)?;
-        if stage != record.stage
-            || grant != record.grant
-            || record
-                .kernel_writer
-                .is_some_and(|writer| writer != self.writer)
-        {
+        if stage != record.stage || grant != record.grant || record.kernel_writer != self.writer {
             return Err(Status::failed_precondition(
                 "publish context differs from the staged attachment",
             ));
         }
-        if let Some(writer) = record.kernel_writer {
-            let volume = VolumeId(config::identity(id).map_err(unavailable)?);
-            let device =
-                kernel::Device::adopt(&self.directory, volume, &grant, writer, record.device)
-                    .map_err(status)?
-                    .ok_or_else(|| {
-                        Status::failed_precondition("staged kernel Block device is missing")
-                    })?;
-            self.devices.insert(id.to_owned(), Device::Kernel(device));
-        }
-        let device = self
-            .devices
-            .get(id)
-            .filter(|device| !matches!(device, Device::Ublk(device) if !device.running()))
-            .ok_or_else(|| Status::failed_precondition("local Block device is unavailable"))?;
+        let volume = VolumeId(
+            config::identity(id)
+                .map_err(|_| Status::invalid_argument("invalid Block volume ID"))?,
+        );
+        let device = kernel::Device::adopt(
+            &self.directory,
+            volume,
+            &grant,
+            record.kernel_writer,
+            record.device,
+        )
+        .map_err(status)?
+        .ok_or_else(|| Status::failed_precondition("staged kernel Block device is missing"))?;
+        let device_path = device.path().to_owned();
+        self.devices.insert(id.to_owned(), device);
         let owned = record.targets.contains(&target);
         match Target::inspect(&target).map_err(status)? {
             Target::Block(number) => {
@@ -237,7 +156,7 @@ impl State {
             record.targets.push(target.clone());
             record.save(&path).map_err(status)?;
         }
-        rustix::mount::mount_bind(device.path(), &target).map_err(|error| status(error.into()))
+        rustix::mount::mount_bind(&device_path, &target).map_err(|error| status(error.into()))
     }
 
     pub(super) fn unpublish(&mut self, id: &str, target: &str) -> Result<(), Status> {
@@ -311,12 +230,12 @@ impl State {
                 "unpublish all Block targets before unstaging",
             ));
         }
-        if let Some(writer) = record.kernel_writer {
-            let volume = VolumeId(config::identity(id).map_err(unavailable)?);
-            kernel::detach(&self.directory, volume, &record.grant, writer).map_err(status)?;
-        } else if let Some(Device::Ublk(device)) = self.devices.get_mut(id) {
-            device.stop().map_err(status)?;
-        }
+        let volume = VolumeId(
+            config::identity(id)
+                .map_err(|_| Status::invalid_argument("invalid Block volume ID"))?,
+        );
+        kernel::detach(&self.directory, volume, &record.grant, record.kernel_writer)
+            .map_err(status)?;
         self.devices.remove(id);
         Record::remove(&path).map_err(status)
     }
@@ -329,10 +248,6 @@ fn ensure_not_relocating(record: &Record) -> Result<(), Status> {
         ));
     }
     Ok(())
-}
-
-fn unavailable(_: impl std::fmt::Display) -> Status {
-    Status::unavailable("unable to establish the authenticated Block frontend")
 }
 
 pub(super) fn status(error: io::Error) -> Status {

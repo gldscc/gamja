@@ -64,10 +64,9 @@ Kubernetes에서 소켓의 네트워크 경로는 CSI Pod보다 오래 유지되
 시험에서는 CSI Node를 워커 네트워크에 두었다. Pod 네트워크에 연결한 소켓은
 커널이 참조를 보존해도 Pod 삭제 때 owner에 도달할 수 없었다.
 
-CSI는 기본적으로 커널 경로를 먼저 사용한다. 커널 제어 장치가 없거나
-인증된 소켓에서 kTLS를 사용할 수 없으면 새 attachment에 ublk를 사용한다.
-`node.kernelBackend=false`는 처음부터 ublk를 선택한다. 배포 이미지의
-`gamja-kernel-attach`가 커널 연결을 설정한다. CSI Node 재시작 시 커널의 볼륨·writer·
+CSI는 Linux 커널 블록 경로(`/dev/gamja-block-control`, `/dev/gamja{minor}`)만
+단일 경로로 사용한다. 커널 제어 장치나 kTLS를 사용할 수 없으면 즉시 실패한다(fail-closed).
+배포 이미지의 `gamja-kernel-attach`가 커널 연결을 설정한다. CSI Node 재시작 시 커널의 볼륨·writer·
 generation·route와 저장된 장치 번호를 함께 확인해 같은 장치를 인수한다. 해제도
 현재 커널 맵이 저장된 grant와 일치할 때만 수행한다.
 
@@ -76,7 +75,7 @@ generation·route와 저장된 장치 번호를 함께 확인해 같은 장치�
 열린 장치와 승인 데이터를 보존하고 이전 writer를 차단했다.
 [커널 I/O 검증](../../dev/verification/2026-11-22-kernel-block-direct-io.json) ·
 [PVC 이전 검증](../../dev/verification/2026-11-22-mounted-csi-relocation-and-lane-stall.json) ·
-[lane 병렬 실행과 ublk fallback 검증](../../dev/verification/2026-11-22-kernel-block-shard-dispatch.json) ·
+[lane 병렬 실행 검증](../../dev/verification/2026-11-22-kernel-block-shard-dispatch.json) ·
 [이동 lane 정지와 CSI Node 재개 검증](../../dev/verification/2026-11-22-kernel-lane-relocation.json)
 
 `tests::kernel_decoder_matches_published_placement_and_relocated_lane`은

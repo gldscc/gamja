@@ -12,8 +12,7 @@ pub(super) struct Record {
     pub grant: PublishGrant,
     pub stage: PathBuf,
     pub device: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kernel_writer: Option<[u8; 16]>,
+    pub kernel_writer: [u8; 16],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relocation: Option<KernelRelocation>,
     pub targets: Vec<PathBuf>,

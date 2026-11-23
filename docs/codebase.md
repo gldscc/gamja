@@ -12,7 +12,7 @@
 | `apps/gamja/src/daemon/native/control/` | 로컬 Unix 관리 소켓 |
 | `apps/gamja/src/daemon/native/lifecycle/` | maintenance의 시작·종료 |
 | `apps/gamja/src/backend/nfs/` | 공통 FileSystem → NFS backend 변환 |
-| `apps/block-csi/` | Block CSI Controller·Node(`block.gamja.io`), Redfish 전원 장애 복구, 온라인 lane 이전, 커널 맵 발행 및 ublk fallback |
+| `apps/block-csi/` | Block CSI Controller·Node(`block.gamja.io`), Redfish 전원 장애 복구, 온라인 lane 이전, 커널 맵 발행 및 장치 수명 관리 |
 | `apps/control-plane/` | 독립 배치·토폴로지 제어면 바이너리(데이터 I/O 경로에서 조회하지 않음) |
 | `apps/bench/` | 재현 가능한 reference benchmark와 결과 파일 |
 | `crates/model/` | ID·receipt·객체 version·요청/결정·오류 |

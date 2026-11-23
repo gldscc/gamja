@@ -15,10 +15,8 @@ spec:
         app.kubernetes.io/component: node
     spec:
       automountServiceAccountToken: false
-      {{- if .Values.node.kernelBackend }}
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
-      {{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -47,7 +45,6 @@ spec:
             - {name: credentials, mountPath: /credentials, readOnly: true}
             - {name: plugin, mountPath: /plugin}
             - {name: state, mountPath: /state}
-            - {name: ublk-runtime, mountPath: /run/ublksrvd}
             - {name: devices, mountPath: /dev}
             - name: kubelet
               mountPath: {{ .Values.node.kubeletRoot | quote }}
@@ -73,7 +70,5 @@ spec:
           hostPath: {path: {{ printf "%s/plugins_registry" .Values.node.kubeletRoot | quote }}, type: DirectoryOrCreate}
         - name: kubelet
           hostPath: {path: {{ .Values.node.kubeletRoot | quote }}, type: Directory}
-        - name: ublk-runtime
-          emptyDir: {sizeLimit: 4Mi}
         - name: devices
           hostPath: {path: /dev, type: Directory}

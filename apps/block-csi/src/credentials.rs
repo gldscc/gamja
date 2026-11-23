@@ -1,4 +1,4 @@
-//! Bounded TLS inputs shared by the controller and the node's owner clients.
+//! Bounded TLS inputs for the controller's owner clients.
 use crate::config::{Credentials, read_file};
 use model::{Error, Result};
 use std::{net::SocketAddr, time::Duration};

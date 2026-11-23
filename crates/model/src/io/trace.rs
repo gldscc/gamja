@@ -50,7 +50,6 @@ pub enum Stage {
     IngressWait,
     BytesWait,
     ShardWriterWait,
-    OwnerRpc,
     PutHashYield,
     GroupMutexWait,
     DurableDeviceQueue,
@@ -178,13 +177,6 @@ fn guest_monotonic_ns() -> u64 {
     now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
-#[derive(Default)]
-struct UblkRequest {
-    sector: AtomicU64,
-    sectors: AtomicU32,
-    callback_ns: AtomicU64,
-}
-
 pub struct Trace {
     class: Class,
     id: u64,
@@ -201,17 +193,9 @@ pub struct Trace {
     owner_replies: OwnerReplies,
     nfs_write: NfsWrite,
     blocking: BlockingHandoff,
-    ublk: UblkRequest,
 }
 
 impl Trace {
-    #[cfg(target_os = "linux")]
-    pub fn record_ublk_request(&self, sector: u64, sectors: u32) {
-        self.ublk.sector.store(sector, Relaxed);
-        self.ublk.sectors.store(sectors, Relaxed);
-        self.ublk.callback_ns.store(guest_monotonic_ns(), Relaxed);
-    }
-
     pub fn begin(class: Class, operation: Operation) -> Option<Arc<Self>> {
         enabled().then(|| {
             let start = Instant::now();
@@ -233,7 +217,6 @@ impl Trace {
                 owner_replies: OwnerReplies::default(),
                 nfs_write: NfsWrite::default(),
                 blocking: BlockingHandoff::default(),
-                ublk: UblkRequest::default(),
                 memory_denial: 0.into(),
             })
         })
@@ -369,9 +352,6 @@ impl Drop for Trace {
             blocking_submitted_ns: self.blocking.submitted_ns.load(Relaxed),
             blocking_started_ns: self.blocking.started_ns.load(Relaxed),
             blocking_worker_tid: self.blocking.worker_tid.load(Relaxed),
-            ublk_sector: self.ublk.sector.load(Relaxed),
-            ublk_sectors: self.ublk.sectors.load(Relaxed),
-            ublk_callback_ns: self.ublk.callback_ns.load(Relaxed),
         };
         if let Mode::Tail(threshold) = mode() {
             tail::record(record, threshold);
@@ -407,9 +387,6 @@ struct Record {
     blocking_submitted_ns: u64,
     blocking_started_ns: u64,
     blocking_worker_tid: u32,
-    ublk_sector: u64,
-    ublk_sectors: u32,
-    ublk_callback_ns: u64,
 }
 
 impl std::fmt::Display for Record {
@@ -420,7 +397,7 @@ impl std::fmt::Display for Record {
         let denial = self.denial;
         write!(
             formatter,
-            "io_request pid={} id={} class={} op={op} xid={} status={} wall_ns={} total_us={} admitted_us={} bytes_admitted_us={} body_ready_us={} worker_start_us={} worker_done_us={} reply_ready_us={} reply_sent_us={} slot_released_us={} bytes_released_us={} storage_queue_us={} storage_us={} receive_us={} send_us={} slot_wait_us={} slot_held_us={} commit_queue_us={} device_queue_us={} device_us={} denied_memory_bytes={} available_memory_bytes={} block_ready_ns={} block_claimed_ns={} nfs_state_wait_us={} nfs_state_held_us={} nfs_read_body_us={} mono_start_ns={} nfs_body_ready_ns={} nfs_replay_claim_ns={} nfs_write_auth_ns={} http_admitted_us={} journal_queue_us={} ingress_wait_us={} bytes_wait_us={} shard_writer_wait_us={} owner_rpc_us={} owner_reply_count={} first_owner_shard={} first_owner_id={} last_owner_shard={} last_owner_id={} blocking_submitted_ns={} blocking_started_ns={} blocking_worker_tid={} put_hash_yield_us={} ublk_sector={} ublk_sectors={} ublk_callback_ns={} group_mutex_wait_us={} durable_device_queue_us={} durable_device_us={} approval_queue_us={}",
+            "io_request pid={} id={} class={} op={op} xid={} status={} wall_ns={} total_us={} admitted_us={} bytes_admitted_us={} body_ready_us={} worker_start_us={} worker_done_us={} reply_ready_us={} reply_sent_us={} slot_released_us={} bytes_released_us={} storage_queue_us={} storage_us={} receive_us={} send_us={} slot_wait_us={} slot_held_us={} commit_queue_us={} device_queue_us={} device_us={} denied_memory_bytes={} available_memory_bytes={} block_ready_ns={} block_claimed_ns={} nfs_state_wait_us={} nfs_state_held_us={} nfs_read_body_us={} mono_start_ns={} nfs_body_ready_ns={} nfs_replay_claim_ns={} nfs_write_auth_ns={} http_admitted_us={} journal_queue_us={} ingress_wait_us={} bytes_wait_us={} shard_writer_wait_us={} owner_reply_count={} first_owner_shard={} first_owner_id={} last_owner_shard={} last_owner_id={} blocking_submitted_ns={} blocking_started_ns={} blocking_worker_tid={} put_hash_yield_us={} group_mutex_wait_us={} durable_device_queue_us={} durable_device_us={} approval_queue_us={}",
             std::process::id(),
             self.id,
             self.class.name(),
@@ -462,7 +439,6 @@ impl std::fmt::Display for Record {
             time(Stage::IngressWait),
             time(Stage::BytesWait),
             time(Stage::ShardWriterWait),
-            time(Stage::OwnerRpc),
             self.owner_reply_count,
             self.first_owner_shard,
             self.first_owner_id,
@@ -472,9 +448,6 @@ impl std::fmt::Display for Record {
             self.blocking_started_ns,
             self.blocking_worker_tid,
             time(Stage::PutHashYield),
-            self.ublk_sector,
-            self.ublk_sectors,
-            self.ublk_callback_ns,
             time(Stage::GroupMutexWait),
             time(Stage::DurableDeviceQueue),
             time(Stage::DurableDevice),
