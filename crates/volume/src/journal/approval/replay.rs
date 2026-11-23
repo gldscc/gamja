@@ -266,7 +266,7 @@ impl ApprovalJournal {
 
 impl Lane<'_> {
     pub(super) fn approve(
-        self,
+        &self,
         encoded: &mut [u8],
         stage: impl for<'a> FnOnce(&'a Shard) -> Result<Append<'a>>,
         validate_epoch: impl FnOnce() -> Result<u64>,

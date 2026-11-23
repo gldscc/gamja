@@ -21,7 +21,7 @@ pub enum Work<'a, D> {
 
 /// A single-use reservation for one physical approval stream.
 pub struct Publication<'a> {
-    lane: Lane<'a>,
+    lane: &'a Lane<'a>,
     visible: &'a Cell<bool>,
     journal: &'a ApprovalJournal,
 }
@@ -150,7 +150,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         };
         let mutation = lane.is_some();
         let visible = Cell::new(false);
-        let work = match lane {
+        let work = match lane.as_ref() {
             Some(lane) => Work::Mutation(
                 decision,
                 Publication {
@@ -185,6 +185,8 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         }
         let mut schedule = self.lock()?;
         let footprint = schedule.finish(receipt)?;
+        // Release the lane and signal waiters with the same schedule lock.
+        drop(lane);
         unsettled.armed = false;
         self.changed.notify_all();
         drop(schedule);

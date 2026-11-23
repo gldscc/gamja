@@ -84,21 +84,18 @@ fn saturated_lanes_keep_mutations_queued_and_flush_waits_for_projection() -> Res
             .recv_timeout(Duration::from_secs(3))
             .unwrap();
 
-        let (peer_started, peer_projecting) = mpsc::channel();
+        let (peer_published, peer_settling) = mpsc::channel();
         let (peer_resume, peer_release) = mpsc::channel();
         let second = scope.spawn(move || {
             executor.dispatch(Duration::ZERO, |receipt, work| {
                 assert_eq!(receipt, peer);
-                approve(work, || {
-                    peer_started.send(()).unwrap();
-                    peer_release.recv_timeout(Duration::from_secs(3)).unwrap();
-                    Ok(())
-                })
+                let order = approve(work, || Ok(()))?;
+                peer_published.send(()).unwrap();
+                peer_release.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(order)
             })
         });
-        peer_projecting
-            .recv_timeout(Duration::from_secs(3))
-            .unwrap();
+        peer_settling.recv_timeout(Duration::from_secs(3)).unwrap();
 
         let object = executor.register(range(Resource::Object(5, "key"), 0, 1))?;
         executor.prepared(object, b'c')?;
