@@ -269,6 +269,30 @@ impl Shard {
         verify: FrameVerifier,
         bind: impl FnOnce(&mut Transaction<'_>, &Path) -> Result<()>,
     ) -> Result<[Self; 2]> {
+        Self::create_segmented_pair(anchor, store, shards, verify, false, bind)
+    }
+
+    /// Replace a retired pair of offline redo bindings. A canonical payload
+    /// cursor is monotone, so an empty cursor cannot name retained payload.
+    /// The caller must have stopped legacy publishers and checkpointed them.
+    pub fn replace_empty_redo_pair(
+        anchor: &Path,
+        store: Arc<Store>,
+        shards: [u16; 2],
+        verify: FrameVerifier,
+        bind: impl FnOnce(&mut Transaction<'_>, &Path) -> Result<()>,
+    ) -> Result<[Self; 2]> {
+        Self::create_segmented_pair(anchor, store, shards, verify, true, bind)
+    }
+
+    fn create_segmented_pair(
+        anchor: &Path,
+        store: Arc<Store>,
+        shards: [u16; 2],
+        verify: FrameVerifier,
+        replace_redo: bool,
+        bind: impl FnOnce(&mut Transaction<'_>, &Path) -> Result<()>,
+    ) -> Result<[Self; 2]> {
         if !anchor.is_absolute()
             || shards[0] == shards[1]
             || !shards.into_iter().all(Segments::supports_shard)
@@ -276,18 +300,35 @@ impl Shard {
             return Err(Error::InvalidArgument("invalid segmented journal pair"));
         }
         let snapshot = store.snapshot()?;
-        for shard in shards {
-            if snapshot
-                .get(&Identity::checkpoint_key_for(shard))?
+        let mut expected = [None, None];
+        for (lane, shard) in shards.into_iter().enumerate() {
+            let binding = snapshot.get(&Identity::checkpoint_key_for(shard))?;
+            if store.inner.journal_segments[usize::from(shard)]
+                .get()
                 .is_some()
-                || store.inner.journal_segments[usize::from(shard)]
-                    .get()
-                    .is_some()
             {
+                return Err(Error::Conflict(
+                    "Pool already has this shard address space".into(),
+                ));
+            }
+            if replace_redo {
+                let Some(marker) = binding.as_deref() else {
+                    return Err(Error::Conflict("legacy redo pair is incomplete".into()));
+                };
+                if marker.len() != 32
+                    || marker[..16] == [0; 16]
+                    || marker[24..32] != HEADER.to_be_bytes()
+                {
+                    return Err(Error::Conflict(
+                        "replacement requires an empty redo cursor".into(),
+                    ));
+                }
+            } else if binding.is_some() {
                 return Err(Error::Conflict(
                     "Pool already has this shard binding".into(),
                 ));
             }
+            expected[lane] = binding;
         }
         drop(snapshot);
 
@@ -307,7 +348,7 @@ impl Shard {
                 Some(verify),
             )
         };
-        Self::bind_prepared([prepare(0)?, prepare(1)?], &store, |tx| {
+        Self::bind_prepared([prepare(0)?, prepare(1)?], &store, expected, |tx| {
             bind(tx, &directory)
         })
     }
@@ -371,6 +412,11 @@ impl Shard {
         frame_verifier: Option<FrameVerifier>,
         bind: impl FnOnce(&mut Transaction<'_>) -> Result<()>,
     ) -> Result<Self> {
+        if Self::has_binding(&store, shard)? {
+            return Err(Error::Conflict(
+                "Pool already has this shard checkpoint".into(),
+            ));
+        }
         let prepared = Self::prepare_payload(
             directory,
             store.clone(),
@@ -379,23 +425,22 @@ impl Shard {
             segmented,
             frame_verifier,
         )?;
-        let [shard] = Self::bind_prepared([prepared], &store, bind)?;
+        let [shard] = Self::bind_prepared([prepared], &store, [None], bind)?;
         Ok(shard)
     }
 
     fn bind_prepared<const N: usize>(
         prepared: [Self; N],
         store: &Store,
+        expected: [Option<crate::Value>; N],
         bind: impl FnOnce(&mut Transaction<'_>) -> Result<()>,
     ) -> Result<[Self; N]> {
         store.transaction(|tx| {
-            for shard in &prepared {
-                if tx
-                    .get_committed(&shard.identity.checkpoint_key())?
-                    .is_some()
-                {
+            for (shard, expected) in prepared.iter().zip(expected.iter()) {
+                let current = tx.get_committed(&shard.identity.checkpoint_key())?;
+                if current.as_deref() != expected.as_deref() {
                     return Err(Error::Conflict(
-                        "Pool already has this shard binding".into(),
+                        "Pool shard binding changed before publication".into(),
                     ));
                 }
             }
@@ -439,11 +484,6 @@ impl Shard {
             shard,
             capacity,
         };
-        if store.get(&identity.checkpoint_key())?.is_some() {
-            return Err(Error::Conflict(
-                "Pool already has this shard checkpoint".into(),
-            ));
-        }
         let (io_directory, parent) = create_directory(directory, &store)?;
         let log_path = directory.join("publication");
         let log = open_file(&log_path, true, &io_directory)?;

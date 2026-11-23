@@ -157,10 +157,14 @@ impl Pool {
             None
         };
         let source = resume.as_ref().map_or(format, |intent| intent.source);
-        if source.s3_journal() == Some(false)
-            || self.store.get(BINDING)?.is_some()
-            || Shard::has_binding(&self.store, SHARDS[0])?
-            || Shard::has_binding(&self.store, SHARDS[1])?
+        let redo = [
+            Shard::has_binding(&self.store, SHARDS[0])?,
+            Shard::has_binding(&self.store, SHARDS[1])?,
+        ];
+        if self.store.get(BINDING)?.is_some()
+            || redo[0] != redo[1]
+            || (source.s3_journal().is_none() && redo[0])
+            || (source.s3_journal() == Some(false) && !redo[0])
         {
             return Err(Error::Conflict(
                 "legacy journal bindings require migration before shared approval".into(),
@@ -194,6 +198,10 @@ impl Pool {
             legacy.move_pages(&self.store)?;
         }
         self.restore_legacy_journals(source, true)?;
+        if source.s3_journal() == Some(false) {
+            let journal = self.journal.get().ok_or_else(invalid_binding)?;
+            journal.barrier(|| journal.recycle())?;
+        }
         self.reconcile_publication_outbox()?;
         self.bind_settled_to_shared(source, legacy.as_ref())
     }
@@ -238,31 +246,46 @@ impl Pool {
             format
         };
         let anchor = self.shared_anchor()?;
-        Shard::create_segmented_pair_with_binding(
-            &anchor,
-            self.store.clone(),
-            SHARDS,
-            unframed_only,
-            |tx, directory| {
-                let instance = instance_id(directory)?;
-                if PoolFormat::read(tx.get(FORMAT_KEY)?.as_deref())? != expected
-                    || tx.get(BINDING)?.is_some()
-                {
-                    return Err(Error::Conflict("shared approval binding changed".into()));
-                }
-                let binding = Binding {
-                    instance,
-                    retain_s3: format.s3_journal() == Some(true),
-                    retain_files: format.files_bound(),
-                };
-                if let Some(block) = block {
-                    block.retire(tx)?;
-                    tx.delete(BLOCK_INTENT)?;
-                }
-                tx.put(BINDING, &binding.encode())?;
-                tx.put(FORMAT_KEY, PoolFormat::SharedApproval.encoded())
-            },
-        )?;
+        let replace_redo = format.s3_journal() == Some(false)
+            || (format.s3_journal() == Some(true)
+                && (Shard::has_binding(&self.store, SHARDS[0])?
+                    || Shard::has_binding(&self.store, SHARDS[1])?));
+        let bind = |tx: &mut volume::Transaction<'_>, directory: &Path| {
+            let instance = instance_id(directory)?;
+            if PoolFormat::read(tx.get(FORMAT_KEY)?.as_deref())? != expected
+                || tx.get(BINDING)?.is_some()
+            {
+                return Err(Error::Conflict("shared approval binding changed".into()));
+            }
+            let binding = Binding {
+                instance,
+                retain_s3: format.s3_journal() == Some(true),
+                retain_files: format.files_bound(),
+            };
+            if let Some(block) = block {
+                block.retire(tx)?;
+                tx.delete(BLOCK_INTENT)?;
+            }
+            tx.put(BINDING, &binding.encode())?;
+            tx.put(FORMAT_KEY, PoolFormat::SharedApproval.encoded())
+        };
+        if replace_redo {
+            Shard::replace_empty_redo_pair(
+                &anchor,
+                self.store.clone(),
+                SHARDS,
+                unframed_only,
+                bind,
+            )?;
+        } else {
+            Shard::create_segmented_pair_with_binding(
+                &anchor,
+                self.store.clone(),
+                SHARDS,
+                unframed_only,
+                bind,
+            )?;
+        }
         Ok(())
     }
 
@@ -635,6 +658,113 @@ mod tests {
             ),
             Err(Error::Unauthorized)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn reuses_legacy_linear_s3_lanes_after_checkpoint_or_interrupted_upgrade() -> Result<()> {
+        use model::{DatasetId, ObjectCondition};
+
+        let limits = Limits::default();
+        let bucket = DatasetId(27);
+        for upgrade_to_direct in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let paths = [dir.path().join("pool")];
+            let pool = Pool::create_image(&paths[0], 96 << 20, limits.clone())?;
+            let source = dir.path().join("linear");
+            std::fs::create_dir(&source)?;
+            for (lane, shard) in SHARDS.into_iter().enumerate() {
+                Shard::create(
+                    &source.join(lane.to_string()),
+                    pool.store.clone(),
+                    shard,
+                    64 << 20,
+                )?;
+            }
+            pool.store
+                .transaction(|tx| Pool::bind_object_journal(tx, &source, PoolFormat::LegacyS3))?;
+            let id = pool.id();
+            drop(pool);
+
+            let mut pool = Pool::open(&paths, limits.clone())?;
+            let body = [17; 64 * 1024];
+            let original = pool.user_objects().put_object_bytes(
+                bucket,
+                "linear",
+                &body,
+                ObjectCondition::Missing,
+                &[1],
+            )?;
+            assert!(pool.journal.get().unwrap().has_pending()?);
+            let direct = if upgrade_to_direct {
+                pool.enable_object_journal()?;
+                let object = pool.user_objects().put_object_bytes(
+                    bucket,
+                    "direct",
+                    b"retained direct segment",
+                    ObjectCondition::Missing,
+                    &[2],
+                )?;
+                pool.checkpoint()?;
+                let mut writer = pool.store.begin_write()?;
+                writer.inject_fault(Some(FaultInjection {
+                    event: 1,
+                    action: FaultAction::FailBefore,
+                }))?;
+                writer.abort()?;
+                assert!(
+                    pool.bind_settled_to_shared(PoolFormat::DirectS3, None)
+                        .is_err()
+                );
+                drop(pool);
+                pool = Pool::open(&paths, limits.clone())?;
+                assert_eq!(pool.user_objects().head_object(bucket, "linear")?, original);
+                assert_eq!(pool.user_objects().head_object(bucket, "direct")?, object);
+                assert!(pool.store.get(BINDING)?.is_none());
+                Some(object)
+            } else {
+                // An active v2 Pool still owns its uncheckpointed decision.
+                assert!(matches!(
+                    pool.bind_settled_to_shared(PoolFormat::LegacyS3, None),
+                    Err(Error::Conflict(_))
+                ));
+                None
+            };
+            drop(pool);
+
+            Pool::bind_shared_approval(&paths, limits.clone())?;
+            // The common lanes have new identities. The historical linear files
+            // are unnecessary even when the direct sibling still has live data.
+            for lane in 0..2 {
+                std::fs::rename(
+                    source.join(lane.to_string()),
+                    source.join(format!("retired-{lane}")),
+                )?;
+            }
+            let bound = Pool::open_shared::<(), 4>(&paths, limits.clone())?;
+            assert_eq!(bound.id(), id);
+            assert!(!bound.pool.has_object_journal());
+            let mut output = Vec::new();
+            assert_eq!(
+                bound
+                    .shared
+                    .objects
+                    .copy(&bound.pool, bucket, "linear", &mut output)?,
+                original
+            );
+            assert_eq!(output, body);
+            if let Some(direct) = direct {
+                output.clear();
+                assert_eq!(
+                    bound
+                        .shared
+                        .objects
+                        .copy(&bound.pool, bucket, "direct", &mut output)?,
+                    direct
+                );
+                assert_eq!(output, b"retained direct segment");
+            }
+        }
         Ok(())
     }
 
