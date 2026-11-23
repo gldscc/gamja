@@ -378,18 +378,30 @@ def analyze(folder):
             owner[row["pid"], row["id"]] = row
     wire_log = folder/"nfs-wire.json"
     proof = folder/"proof-kernel.log"
+    flush_marker = folder / "block-flush-tail.json"
+    flush = json.loads(flush_marker.read_text()) if flush_marker.is_file() else None
+    have_wire = wire_log.is_file()
     scheduler = syscalls = None
-    if wire_log.is_file() and proof.is_file():
-        tids = {row["tid"] for row in device_rows if row["class"] == "nfs" and row.get("tid")}
+    if (have_wire or flush) and proof.is_file():
+        tids = set()
+        if have_wire:
+            tids.update(row["tid"] for row in device_rows if row["class"] == "nfs" and row.get("tid"))
+        if flush:
+            tids.add(flush["tid"])
         with proof.open() as stream:
             states, window = timeline(stream, tids)
         ring = json.loads(proof.with_suffix(".stats.json").read_text())
         scheduler = states, retained_window(window, ring)
         with proof.open() as stream:
-            syscalls = durable_syscalls(stream, kernel[3])
+            syscalls = durable_syscalls(stream, scheduler[1])
     nfs_writes = (nfs_write_timeline(json.loads(wire_log.read_text()), traced, device_rows, by_store, kernel,
                                     scheduler, syscalls)
-                  if wire_log.is_file() else None)
+                  if have_wire else None)
+    flush_tail = None
+    if flush:
+        flush_tail = dict(grant=flush, service=device_service(flush, scheduler, syscalls),
+                          kernel=kernel_evidence(flush, kernel),
+                          scheduler_window_ns=scheduler[1] if scheduler is not None else None)
     joined, writer_rpcs = [], []
     ambiguous_rpcs = set()
     active_at_enqueue = defaultdict(int)
@@ -488,6 +500,7 @@ def analyze(folder):
                 files_witness_admission=files_witness_admission(device_rows),
                 files_checkpoint_holds=files_checkpoint_holds(files_checkpoints, leases, device_rows),
                 nfs_delay_tail=nfs_delay_tail(folder),
+                block_flush_tail=flush_tail,
                 nfs_writes=nfs_writes,
                 raw_writer_leases=len(leases), checkpoint_markers=len(checkpoints),
                 successful_checkpoints_by_objects=dict(Counter(row["objects"] for row in checkpoints if row["ok"])),

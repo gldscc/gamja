@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run paired real-protocol trials on two existing Linux Colima guests."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
 import os
@@ -14,6 +15,8 @@ from tempfile import TemporaryDirectory
 import time
 
 import stalls
+from host_pause import verify_target as verify_vm_process
+from journal_phases import watch_block_flush
 
 ROOT = Path(__file__).resolve().parents[3]
 DRIVER = ROOT / "dev/benchmarks/mixed/run.py"
@@ -505,7 +508,12 @@ lease_seconds = {LEASE_SECONDS}
     def cell(self, trial, name, protocols):
         dest = trial / name
         dest.mkdir()
-        trigger = dest / "nfs-write-tail.json" if getattr(self.args, "nfs_write_tail_ms", 0) else None
+        flush_tail_ms = self.args.block_flush_tail_ms
+        trigger = None
+        if flush_tail_ms:
+            trigger = dest / "block-flush-tail.json"
+        elif self.args.nfs_write_tail_ms:
+            trigger = dest / "nfs-write-tail.json"
         roles = ["block"] if any(p.startswith("block") for p in protocols) else []
         split_s3 = getattr(self.args, "separate_s3_driver", False) and "s3" in protocols
         files_protocols = tuple(p for p in protocols if not split_s3 or p != "s3")
@@ -596,11 +604,12 @@ lease_seconds = {LEASE_SECONDS}
                 if trigger is not None:
                     kernel_watch = launch(self.guest_args(*kernel, "watch", trigger),
                                           dest / "kernel-freeze.log")
-                    client_kernel = (*kernel[:-1], self.tag + "-client")
-                    self.guest(*client_kernel, "start-client", client=True)
-                    stack.callback(self.guest, *client_kernel, "discard", client=True)
-                    client_kernel_watch = launch(self.guest_args(*client_kernel, "watch", trigger, client=True),
-                                                 dest / "client-kernel-freeze.log")
+                    if self.args.nfs_write_tail_ms:
+                        client_kernel = (*kernel[:-1], self.tag + "-client")
+                        self.guest(*client_kernel, "start-client", client=True)
+                        stack.callback(self.guest, *client_kernel, "discard", client=True)
+                        client_kernel_watch = launch(self.guest_args(*client_kernel, "watch", trigger, client=True),
+                                                     dest / "client-kernel-freeze.log")
             elif getattr(self.args, "block_sched_trace", False):
                 kernel = ("sudo", "python3", PROOF_KERNEL, self.tag)
                 backing = ()
@@ -620,6 +629,16 @@ lease_seconds = {LEASE_SECONDS}
                     if pause_child.poll() is not None or time.monotonic() >= until:
                         raise RuntimeError(f"host pause readiness failed in {path}")
                     time.sleep(.01)
+            follower = flush_watch = None
+            if flush_tail_ms:
+                executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+                follower = stack.enter_context(subprocess.Popen(
+                    self.docker_args("logs", "--follow", "--tail", "0", self.server),
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                ))
+                stack.callback(stop_child, follower)
+                flush_watch = executor.submit(watch_block_flush, follower.stdout, dest / "go",
+                                              trigger, flush_tail_ms * 1_000_000)
             host_start = stalls.sample_clocks()
             local_start = host_start["wall_ns"]
             (dest / "go").touch()
@@ -631,6 +650,9 @@ lease_seconds = {LEASE_SECONDS}
                     raise RuntimeError(f"workload failed in {dest}/{role}.log")
             host_finish = stalls.sample_clocks()
             local_finish = host_finish["wall_ns"]
+            if flush_watch is not None:
+                stop_child(follower)
+                flush_watch.result()
             captured_tail = trigger is not None and trigger.is_file()
             if pause_child is not None and pause_child.wait(timeout=2):
                 raise RuntimeError("host pause controller failed")
@@ -649,7 +671,8 @@ lease_seconds = {LEASE_SECONDS}
                         self.guest(*client_kernel, "stop", dest / "client-kernel.log", client=True)
                 else:
                     self.guest(*kernel, "discard")
-                    self.guest(*client_kernel, "discard", client=True)
+                    if client_kernel is not None:
+                        self.guest(*client_kernel, "discard", client=True)
             if obs.wait(timeout=5):
                 raise RuntimeError(f"observer failed in {dest}/server.jsonl")
             for path, child in sampled.values():
@@ -764,7 +787,8 @@ lease_seconds = {LEASE_SECONDS}
                     side: value["block_store"] for side, value in metrics.items()
                 })
             if trigger is not None:
-                outcome["nfs_write_tail"] = json.loads(trigger.read_text()) if captured_tail else None
+                key = "block_flush_tail" if flush_tail_ms else "nfs_write_tail"
+                outcome[key] = json.loads(trigger.read_text()) if captured_tail else None
             if trace and retain:
                 after_clocks = clock_probes()
                 bounds = {guest: stalls.clock_envelope(before, after_clocks[guest])
@@ -1230,8 +1254,11 @@ def main():
                    help="pause midway through every other S3 PUT body per worker")
     p.add_argument("--separate-s3-driver", action="store_true",
                    help="run S3 and NFS load in separate processes on the same client VM")
-    p.add_argument("--nfs-write-tail-ms", type=int, default=0,
-                   help="retain rolling traces only after the first NFS WRITE plus FLUSH above this threshold")
+    tail = p.add_mutually_exclusive_group()
+    tail.add_argument("--nfs-write-tail-ms", type=int, default=0,
+                      help="retain rolling traces after an NFS WRITE plus FLUSH exceeds this threshold")
+    tail.add_argument("--block-flush-tail-ms", type=int, default=0,
+                      help="retain rolling traces after a Block device FLUSH exceeds this threshold")
     p.add_argument("--proof-kernel-trace", action="store_true",
                    help="trace guest durability and scheduling for Block rollover, Files mixed load or standalone NFS")
     p.add_argument("--embedded-block-pool", action="store_true",
@@ -1241,6 +1268,10 @@ def main():
     if args.nfs_write_tail_ms and (args.nfs_write_tail_ms < 1 or not args.proof_kernel_trace
                                    or args.nfs_paired_writes or args.host_server_pause_ms):
         p.error("--nfs-write-tail-ms requires a kernel trace and ordinary NFS writes without a host pause")
+    if args.block_flush_tail_ms and (args.block_flush_tail_ms < 1 or not args.proof_kernel_trace
+                                     or not (args.mixed_only or args.standalone == "block")
+                                     or "GAMJA_IO_JOURNAL_PHASE_PROBE=1" not in args.server_env):
+        p.error("--block-flush-tail-ms requires proof-kernel trace and the journal phase probe on a Block workload")
     if args.separate_s3_driver and (not args.mixed_only or args.coverage or args.block_reads):
         p.error("--separate-s3-driver requires the standard mixed cell")
     if not 0 <= args.s3_body_pause_ms <= 250 or not 0 <= args.host_server_pause_ms <= 250:
@@ -1291,6 +1322,12 @@ def main():
             p.error(str(error))
         if len(dict(processes)) != len(processes) or len({pid for _, pid in processes}) != len(processes):
             p.error("--stall-host-vm requires a distinct role and PID for each VM")
+        for role, pid in processes:
+            profile = args.server_profile if role == "server" else args.client_profile
+            try:
+                verify_vm_process(pid, profile)
+            except (OSError, subprocess.CalledProcessError, ValueError) as error:
+                p.error(f"--stall-host-vm {role}={pid}: {error}")
     paired_nfs_only = args.nfs_only and args.nfs_paired_writes and args.nfs_paired_observation
     if args.files_journal and (not (args.mixed_only or args.standalone or paired_nfs_only)
                                or args.coverage or args.block_reads):

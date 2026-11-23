@@ -19,8 +19,29 @@ def records(path, prefix, labels=()):
     with path.open() as source:
         for line in source:
             if line.startswith(prefix):
-                fields = dict(word.split("=", 1) for word in line[len(prefix):].split())
-                yield {k: v if k in labels else int(v) for k, v in fields.items()}
+                yield fields(line[len(prefix):], labels)
+
+
+def fields(line, labels):
+    pairs = (word.split("=", 1) for word in line.split())
+    return {name: value if name in labels else int(value) for name, value in pairs}
+
+
+def watch_block_flush(lines, start, marker, minimum_ns):
+    """Publish one completed Block FLUSH, after the workload starts."""
+    prefix = "journal_durable_phase "
+    for line in lines:
+        if not line.startswith(prefix) or not start.is_file():
+            continue
+        row = fields(line[len(prefix):], ("class", "phase", "op", "commit_stage"))
+        if row["class"] != "block" or row["op"] != "flush" or not row["ok"] or not row["request"]:
+            continue
+        begin, end = row["guest_start_ns"], row["guest_end_ns"]
+        if begin > 0 and end - begin >= minimum_ns:
+            pending = marker.with_suffix(".tmp")
+            pending.write_text(json.dumps(row) + "\n")
+            pending.replace(marker)
+            return
 
 
 def ready_pairs(rows):

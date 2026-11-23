@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from journal_phases import watch_block_flush
 from commit_timeline import (
     analyze,
     device_service,
@@ -65,6 +66,27 @@ class CommitTimelineTests(unittest.TestCase):
         self.assertEqual(timeline["retained_owner_stage_us"]["group_mutex_wait_us"]["max"], 25)
         self.assertEqual(timeline["retained_owner_stage_us"]["durable_device_queue_us"]["max"], 90)
         self.assertEqual(timeline["retained_owner_stage_us"]["durable_device_us"]["max"], 110)
+
+    def test_block_flush_trigger_uses_service_time_and_the_first_qualifying_request(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            armed, marker = root / "go", root / "block-flush-tail.json"
+
+            def event(request, kind, start, finish):
+                return (f"journal_durable_phase class={kind} op=flush ok=1 request={request} "
+                        f"guest_start_ns={start} guest_end_ns={finish} ready_ns=1\n")
+
+            def lines():
+                yield event(1, "block", 10, 500)
+                armed.touch()
+                yield event(2, "nfs", 10, 500)
+                yield event(3, "block", 1000, 1049)
+                yield event(4, "block", 1000, 1050)
+                yield event(5, "block", 1000, 2000)
+
+            watch_block_flush(lines(), armed, marker, 50)
+            self.assertEqual(json.loads(marker.read_text())["request"], 4)
+            self.assertFalse(marker.with_suffix(".tmp").exists())
 
     def test_durable_syscalls_join_the_guest_rendering_by_thread(self):
         lines = [

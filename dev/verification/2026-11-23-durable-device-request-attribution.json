@@ -333,6 +333,7 @@
     "All mixed and standalone adjacent pairs reverse the direction of the p99 delta between the two ordered repeats. These samples do not establish a stable p99 regression or improvement."
   ],
   "limits": [
+    "Host VM CPU samples in both diagnostics were gathered from the Colima limactl launcher. The PID in vz.pid was not the Virtualization process holding the data disk. Discard the sampled_host CPU totals for VM attribution. Guest tracefs and request timestamps use their original guest clocks.",
     "Durable device timing is a subset of device timing. Device call wall time can include guest descheduling.",
     "The rolling NFS client capture had no unambiguous direct-call XID for its trigger. In-kernel retry counts for the untraced runs remain unverified.",
     "Host sampling can identify large aligned gaps. It cannot exclude sub-sample host preemption or attribute prior device backpressure to the host.",

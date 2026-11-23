@@ -317,6 +317,15 @@ when it sends separate RPCs. NFS carries the RPC XID in its trace record.
 For a retained NFS write tail, the analyzer also joins sends made by the
 triggering client thread to unique server XIDs using the client kernel trace.
 Sends on other threads and ambiguous server matches remain unjoined.
+With `--proof-kernel-trace`, `--block-flush-tail-ms 8` can freeze the
+rolling scheduler and block trace when a successful Block FLUSH call reaches
+8 ms of guest wall time. Enable `GAMJA_IO_JOURNAL_PHASE_PROBE=1` and set its
+log threshold no higher than the trigger. The marker records the owner
+request ID, I/O timestamps, inode and Linux thread. Queue wait is excluded
+from the trigger. On Darwin, pass the Virtualization process that holds the Colima data disk to
+`--stall-host-vm`. Identify its PID with `lsof -t` on the profile's `datadisk`.
+Capture and ordinary timing runs use separate fixtures.
+
 For staged S3 PUT, `ingress_wait_us` times the body gate and `bytes_wait_us`
 times the subsequent shared byte reservation. `journal_queue_us` is
 the separate shared append-slot wait, including a timed-out admission.
