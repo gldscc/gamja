@@ -1,6 +1,7 @@
 //! A durable Volume-backed block owner. Bind independent shards to independent stores.
 
 mod admin;
+pub mod approval;
 mod cold;
 mod format;
 mod journal;

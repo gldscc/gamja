@@ -1,6 +1,7 @@
 //! Bounded dispatch from admission through durable publication and projection.
 use super::{
-    Access, ApprovalJournal, Decision, Payload, Receipt, Schedule, check_footprint, replay::Lane,
+    Access, ApprovalJournal, Checkpoint, Decision, Payload, Receipt, Schedule, check_footprint,
+    replay::Lane,
 };
 use crate::{
     Error, Result, Transaction,
@@ -27,6 +28,10 @@ pub struct Publication<'a> {
 }
 
 impl Publication<'_> {
+    pub fn belongs_to(&self, store: &crate::Store) -> bool {
+        std::ptr::eq(self.journal.store(), store)
+    }
+
     /// The epoch check runs after staging and immediately before signing the
     /// decision. The request's footprint must cover any transition that can
     /// invalidate its epoch.
@@ -198,8 +203,9 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         &self,
         maximum: usize,
         apply: impl FnMut(&mut Transaction<'_>, Payload<'_>, &Record, Decision<'_>) -> Result<()>,
-    ) -> Result<usize> {
-        let result = self.journal.checkpoint(maximum, apply);
+        retire: impl FnOnce(&Checkpoint) -> Result<()>,
+    ) -> Result<Checkpoint> {
+        let result = self.journal.checkpoint(maximum, apply, retire);
         let _schedule = self.lock()?;
         self.changed.notify_all();
         result

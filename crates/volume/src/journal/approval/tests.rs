@@ -303,17 +303,27 @@ fn checkpoint_excludes_a_blocked_projection_and_replays_its_lower_order() -> Res
             assert_eq!(lane, 1);
             assert_eq!(Decision::decode(&peer)?.order, 2);
 
-            let aborted = journal.checkpoint(1, |tx, _, _, decision| {
-                tx.put(b"visible-peer", decision.mutation)?;
-                Err(Error::Conflict("interrupt checkpoint".into()))
-            });
+            let aborted = journal.checkpoint(
+                1,
+                |tx, _, _, decision| {
+                    tx.put(b"visible-peer", decision.mutation)?;
+                    Err(Error::Conflict("interrupt checkpoint".into()))
+                },
+                |_| unreachable!("failed checkpoint cannot retire"),
+            );
             assert!(matches!(aborted, Err(Error::Conflict(_))));
             assert!(store.get(b"visible-peer")?.is_none());
             assert_eq!(
-                journal.checkpoint(1, |tx, lane, _, decision| {
-                    assert_eq!((lane.lane(), decision.order), (1, 2));
-                    tx.put(b"visible-peer", decision.mutation)
-                })?,
+                journal
+                    .checkpoint(
+                        1,
+                        |tx, lane, _, decision| {
+                            assert_eq!((lane.lane(), decision.order), (1, 2));
+                            tx.put(b"visible-peer", decision.mutation)
+                        },
+                        |_| Ok(())
+                    )?
+                    .count(),
                 1
             );
             Ok(())
@@ -380,12 +390,14 @@ fn checkpoint_io_failure_recovers_both_lane_cursors_and_edits_together() -> Resu
         let mut tx = store.begin_write()?;
         tx.inject_fault(fault)?;
         tx.abort()?;
-        let result = journal.checkpoint(2, |tx, lane, _, decision| {
-            tx.put(&key(lane.lane()), &decision.order.to_be_bytes())
-        });
+        let result = journal.checkpoint(
+            2,
+            |tx, lane, _, decision| tx.put(&key(lane.lane()), &decision.order.to_be_bytes()),
+            |_| Ok(()),
+        );
         let events = store.inner.group.lock().unwrap().io_events();
         if fault.is_none() {
-            assert_eq!(result?, 2);
+            assert_eq!(result?.count(), 2);
         } else {
             assert!(result.is_err());
         }
@@ -450,7 +462,25 @@ fn full_proof_ring_leaves_the_other_lane_available() -> Result<()> {
     let (lane, record) =
         journal.approve(1, &mut decision, |shard| shard.append(b"b"), |_, _| Ok(()))?;
     assert_eq!((lane, record.sequence()), (1, 1));
-    assert_eq!(journal.checkpoint(1, |_, _, _, _| Ok(()))?, 1);
+    assert_eq!(
+        journal
+            .checkpoint(
+                1,
+                |_, _, _, _| Ok(()),
+                |_| {
+                    let (lane, during_retirement) = journal.approve(
+                        1,
+                        &mut decision,
+                        |shard| shard.append(b"other lane while the cut retires"),
+                        |_, _| Ok(()),
+                    )?;
+                    assert_eq!((lane, during_retirement.sequence()), (1, 2));
+                    Ok(())
+                },
+            )?
+            .count(),
+        1
+    );
     let (lane, record) =
         journal.approve(1, &mut decision, |shard| shard.append(b"c"), |_, _| Ok(()))?;
     assert_eq!((lane, record.sequence()), (0, SLOTS + 1));
@@ -482,10 +512,16 @@ fn checkpoint_retains_a_canonical_payload_reference_across_reopen() -> Result<()
     journal.approve(1, &mut decision, |shard| shard.append(&body), |_, _| Ok(()))?;
 
     assert_eq!(
-        journal.checkpoint(1, |tx, payload, _, _| {
-            let address = payload.segment_address(0, body.len())?;
-            tx.put(b"sector", &address.encode())
-        })?,
+        journal
+            .checkpoint(
+                1,
+                |tx, payload, _, _| {
+                    let address = payload.segment_address(0, body.len())?;
+                    tx.put(b"sector", &address.encode())
+                },
+                |_| Ok(())
+            )?
+            .count(),
         1
     );
     drop((journal, store));

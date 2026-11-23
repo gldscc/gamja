@@ -2,7 +2,7 @@
 mod executor;
 mod replay;
 pub use executor::{Executor, Publication, Work};
-pub use replay::{ApprovalJournal, Decision, Payload};
+pub use replay::{ApprovalJournal, Checkpoint, Decision, Payload};
 
 use crate::{Error, Result};
 use std::cmp::Ordering;

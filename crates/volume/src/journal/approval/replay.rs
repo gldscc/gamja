@@ -47,6 +47,14 @@ impl Payload<'_> {
         self.lane
     }
 
+    pub fn incarnation(&self) -> [u8; 16] {
+        self.shard.identity.incarnation
+    }
+
+    pub fn belongs_to(&self, store: &crate::Store) -> bool {
+        std::ptr::eq(&*self.shard.store, store)
+    }
+
     pub fn read(&self, output: &mut [u8]) -> Result<()> {
         self.shard.read_payload(self.extent, output)
     }
@@ -59,6 +67,29 @@ impl Payload<'_> {
     /// Resolve an immutable reference without copying the payload into the COW tree.
     pub fn segment_address(&self, offset: u64, bytes: usize) -> Result<crate::Address> {
         self.shard.segment_address(self.extent, offset, bytes)
+    }
+}
+
+/// The durable prefixes included in one successful checkpoint transaction.
+pub struct Checkpoint {
+    store: [u8; 16],
+    lanes: [([u8; 16], u64); 2],
+    count: usize,
+}
+
+impl Checkpoint {
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    pub fn belongs_to(&self, store: &crate::Store) -> bool {
+        self.store == store.id()
+    }
+
+    pub fn includes(&self, lane: usize, incarnation: [u8; 16], sequence: u64) -> bool {
+        self.lanes
+            .get(lane)
+            .is_some_and(|&(saved, through)| incarnation == saved && sequence <= through)
     }
 }
 
@@ -137,7 +168,8 @@ impl ApprovalJournal {
         &self,
         maximum: usize,
         mut apply: impl FnMut(&mut Transaction<'_>, Payload<'_>, &Record, Decision<'_>) -> Result<()>,
-    ) -> Result<usize> {
+        retire: impl FnOnce(&Checkpoint) -> Result<()>,
+    ) -> Result<Checkpoint> {
         self.healthy()?;
         let store = &self.lanes[0].store;
         if maximum == 0 || maximum.saturating_add(3) > store.limits().max_write_operations {
@@ -168,7 +200,7 @@ impl ApprovalJournal {
         ];
         let starts = streams.each_ref().map(|stream| stream.cursor);
         if starts.each_ref().map(|cursor| cursor.sequence) == visible {
-            return Ok(0);
+            return Ok(self.checkpoint_result(starts, 0));
         }
         let _memory = store.reserve_memory(self.lanes.len() * BUFFER_CHARGE)?;
         let mut tx = store.begin_write()?;
@@ -187,6 +219,15 @@ impl ApprovalJournal {
             }
             return Err(error);
         }
+        let cut = self.checkpoint_result(ends, count);
+        // The root is durable, but neither proof ring may reuse the committed
+        // slots until the caller has retired both sides of the read view.
+        if let Err(error) = retire(&cut) {
+            self.fence();
+            return Err(Error::OutcomeUnknown(format!(
+                "approval checkpoint committed but projection retirement failed: {error}"
+            )));
+        }
         for (shard, end) in self.lanes.iter().zip(ends) {
             match shard.state() {
                 Ok(mut state) => state.checkpointed = end,
@@ -198,7 +239,17 @@ impl ApprovalJournal {
                 }
             }
         }
-        Ok(count)
+        Ok(cut)
+    }
+
+    fn checkpoint_result(&self, ends: [Cursor; 2], count: usize) -> Checkpoint {
+        Checkpoint {
+            store: self.store().id(),
+            lanes: std::array::from_fn(|lane| {
+                (self.lanes[lane].identity.incarnation, ends[lane].sequence)
+            }),
+            count,
+        }
     }
 
     pub(super) fn fence(&self) {
