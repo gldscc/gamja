@@ -562,6 +562,8 @@ lease_seconds = {LEASE_SECONDS}
             if {"nfs", "nfs-rename"}.intersection(protocols) and self.args.nfs_wire:
                 capture = self.capture_nfs(stack, dest)
             sampled = {}
+            fast_flush_host = flush_tail_ms and any(arg.startswith("server=") for arg in self.args.stall_host_vm)
+            host_interval_ns = stalls.FLUSH_HOST_INTERVAL_NS if fast_flush_host else stalls.INTERVAL_NS
             trace = getattr(self.args, "stall_trace", False)
             if trace:
                 before_clocks = clock_probes()
@@ -575,6 +577,8 @@ lease_seconds = {LEASE_SECONDS}
                     if guest == "host":
                         command_args += tuple(arg for process in self.args.stall_host_vm
                                               for arg in ("--vm-process", process))
+                        if fast_flush_host:
+                            command_args += ("--flush-host-cadence",)
                     elif guest == "server" and data_device is not None:
                         command_args += ("--disk", data_device["major_minor"])
                     args = (sys.executable, *command_args[1:]) if guest == "host" else self.guest_args(
@@ -797,7 +801,12 @@ lease_seconds = {LEASE_SECONDS}
                 paired_guest = "client" if getattr(self.args, "nfs_paired_remote", False) else "server"
                 outcome["stall_trace"] = dict(before_clocks=before_clocks, after_clocks=after_clocks,
                                              bounds=bounds, sample_interval_ns=stalls.INTERVAL_NS,
+                                             host_sample_interval_ns=host_interval_ns,
                                              **stalls.shared_stall(dest, bounds, grant, paired_guest=paired_guest))
+                if fast_flush_host and (flush := outcome.get("block_flush_tail")):
+                    outcome["stall_trace"]["host_cpu_during_flush"] = stalls.host_cpu_during(
+                        stalls.read_rows(dest / "host-stall.jsonl"), bounds["server"],
+                        flush["guest_start_ns"], flush["guest_end_ns"])
             return outcome
 
     def trial(self, number, variant, coordinated):

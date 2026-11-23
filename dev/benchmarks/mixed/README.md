@@ -324,6 +324,11 @@ log threshold no higher than the trigger. The marker records the owner
 request ID, I/O timestamps, inode and Linux thread. Queue wait is excluded
 from the trigger. On Darwin, pass the Virtualization process that holds the Colima data disk to
 `--stall-host-vm`. Identify its PID with `lsof -t` on the profile's `datadisk`.
+For a verified server VM the Block FLUSH tail samples host process CPU every
+2 ms and keeps at most 256 observations. The report uses only observations
+whose entire collection interval fits inside the guest FLUSH for all clock
+offsets. Positive CPU time proves some whole-VM execution during that span.
+Individual vCPU, backend and host block-device timing require their own data.
 Capture and ordinary timing runs use separate fixtures.
 
 For staged S3 PUT, `ingress_wait_us` times the body gate and `bytes_wait_us`
