@@ -1,4 +1,7 @@
 //! Orders in-flight Store approvals by their complete logical footprints.
+mod replay;
+pub use replay::{ApprovalJournal, Decision};
+
 use crate::{Error, Result};
 use std::cmp::Ordering;
 

@@ -673,7 +673,7 @@ fn parked_intake_excludes_maintenance_without_using_an_append_slot() -> Result<(
     Ok(())
 }
 
-fn create_pool(root: &Path) -> Arc<Store> {
+pub(super) fn create_pool(root: &Path) -> Arc<Store> {
     Arc::new(
         Store::new(
             Group::create_image(root.join("pool"), 64 << 20).unwrap(),
@@ -683,7 +683,7 @@ fn create_pool(root: &Path) -> Arc<Store> {
     )
 }
 
-fn reopen_pool(root: &Path) -> Arc<Store> {
+pub(super) fn reopen_pool(root: &Path) -> Arc<Store> {
     Arc::new(
         Store::new(
             Group::open(&[root.join("pool")]).unwrap(),
