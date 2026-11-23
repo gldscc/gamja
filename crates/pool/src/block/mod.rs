@@ -6,8 +6,7 @@ mod format;
 mod journal;
 mod migration;
 mod pair;
-#[cfg(feature = "journal-pipeline-experiment")]
-mod pipeline;
+
 mod scope;
 mod selection;
 
@@ -17,13 +16,12 @@ pub use selection::JournalChoice;
 
 use contracts::{
     block::{
-        Access, Attachment, BlockOwner, MAX_BLOCK_IO_BYTES, ReadySectorWrite, SECTOR_BYTES,
-        VolumeId, checked_end,
+        Access, Attachment, BlockOwner, MAX_BLOCK_IO_BYTES, SECTOR_BYTES, VolumeId, checked_end,
     },
     routing::{OwnerEpoch, ShardId},
 };
 use format::{SCOPE_BYTES, SECTOR_KEY_BYTES, Scope, State, Status, load};
-use model::{Error, Result, io::PairApproval};
+use model::{Error, Result};
 use std::{
     path::Path,
     sync::{Arc, RwLockWriteGuard},
@@ -57,8 +55,6 @@ pub struct NativeBlockShard {
     pairs: Option<pair::Lane>,
     journal: Option<journal::Journal>,
     cold: Option<cold::Runtime>,
-    #[cfg(feature = "journal-pipeline-experiment")]
-    pipeline: Option<pipeline::Journal>,
 }
 
 impl NativeBlockShard {
@@ -70,8 +66,6 @@ impl NativeBlockShard {
             pairs: None,
             journal: None,
             cold: None,
-            #[cfg(feature = "journal-pipeline-experiment")]
-            pipeline: None,
         }
     }
 
@@ -81,8 +75,6 @@ impl NativeBlockShard {
         match journal {
             JournalChoice::Direct => Ok(owner),
             JournalChoice::Sector(path) => owner.with_sector_journal(path),
-            #[cfg(feature = "journal-pipeline-experiment")]
-            JournalChoice::Pipeline(path) => owner.with_pipeline_journal(path),
         }
     }
 
@@ -109,10 +101,6 @@ impl NativeBlockShard {
     }
 
     fn coalesce_ready_writes(mut self, cross_volume: bool) -> Self {
-        #[cfg(feature = "journal-pipeline-experiment")]
-        if self.pipeline.is_some() {
-            return self;
-        }
         let cost = volume::budget::WriteCost {
             operations: 3,
             bytes: SCOPE_BYTES + 2 * (SECTOR_KEY_BYTES + SECTOR_BYTES),
@@ -154,40 +142,7 @@ impl NativeBlockShard {
         Ok(self)
     }
 
-    pub fn with_pipeline_journal(self, path: &Path) -> Result<Self> {
-        if self.cold.is_some() {
-            return Err(Error::InvalidArgument(
-                "Cold Block storage requires a direct COW owner",
-            ));
-        }
-        #[cfg(feature = "journal-pipeline-experiment")]
-        {
-            let mut owner = self;
-            if owner.uses_journal() {
-                return Err(Error::InvalidArgument(
-                    "block journal is already configured",
-                ));
-            }
-            owner.pipeline = Some(pipeline::Journal::open(
-                owner.store.clone(),
-                owner.shard,
-                path,
-            )?);
-            owner.pairs = None;
-            Ok(owner)
-        }
-        #[cfg(not(feature = "journal-pipeline-experiment"))]
-        {
-            let _ = path;
-            Err(Error::InvalidArgument(selection::PIPELINE_FEATURE_REQUIRED))
-        }
-    }
-
     fn uses_journal(&self) -> bool {
-        #[cfg(feature = "journal-pipeline-experiment")]
-        if self.pipeline.is_some() {
-            return true;
-        }
         self.journal.is_some()
     }
 
@@ -203,10 +158,7 @@ impl NativeBlockShard {
             journal.projected_checkpoint = true;
             journal.background_checkpoint = true;
         }
-        #[cfg(feature = "journal-pipeline-experiment")]
-        if let Some(journal) = &mut self.pipeline {
-            journal.background_checkpoint = journal.uses_grouped_approvals();
-        }
+
         self
     }
 
@@ -216,27 +168,7 @@ impl NativeBlockShard {
             .map_or(0, |journal| journal.index.ordered_checkpoint_preparations())
     }
 
-    pub fn pipeline_transitions(&self) -> u64 {
-        #[cfg(feature = "journal-pipeline-experiment")]
-        if let Some(journal) = &self.pipeline {
-            return journal.transitions();
-        }
-        0
-    }
-
-    pub fn pipeline_reuse_status(&self) -> Option<volume::journal::PipelineReuseStatus> {
-        #[cfg(feature = "journal-pipeline-experiment")]
-        if let Some(journal) = &self.pipeline {
-            return journal.reuse_status();
-        }
-        None
-    }
-
     fn admin_gate(&self) -> Result<Option<RwLockWriteGuard<'_, ()>>> {
-        #[cfg(feature = "journal-pipeline-experiment")]
-        if let Some(journal) = &self.pipeline {
-            return journal.write_gate().map(Some);
-        }
         self.journal
             .as_ref()
             .map(journal::Journal::write_gate)
@@ -244,12 +176,6 @@ impl NativeBlockShard {
     }
 
     pub fn reclaim_sector_segments(&self) -> Result<u64> {
-        #[cfg(feature = "journal-pipeline-experiment")]
-        if self.pipeline.is_some() {
-            return Err(Error::InvalidArgument(
-                "pipeline journal reuses the file at the cycle boundary",
-            ));
-        }
         self.journal
             .as_ref()
             .ok_or(Error::InvalidArgument("block journal is disabled"))?
@@ -441,10 +367,7 @@ impl BlockOwner for NativeBlockShard {
         if self.cold.is_some() {
             return true;
         }
-        #[cfg(feature = "journal-pipeline-experiment")]
-        if let Some(journal) = &self.pipeline {
-            return journal.background_checkpoint;
-        }
+
         self.journal
             .as_ref()
             .is_some_and(|journal| journal.background_checkpoint)
@@ -454,14 +377,7 @@ impl BlockOwner for NativeBlockShard {
         if let Some(cold) = &self.cold {
             return model::io::with_class(model::io::Class::Background, || cold.step(self));
         }
-        #[cfg(feature = "journal-pipeline-experiment")]
-        if let Some(journal) = &self.pipeline {
-            return if journal.background_checkpoint {
-                journal.checkpoint_background()
-            } else {
-                Ok(())
-            };
-        }
+
         if let Some(journal) = &self.journal
             && journal.background_checkpoint
         {
@@ -471,10 +387,6 @@ impl BlockOwner for NativeBlockShard {
     }
 
     fn background_checkpoint_due(&self) -> bool {
-        #[cfg(feature = "journal-pipeline-experiment")]
-        if let Some(journal) = &self.pipeline {
-            return journal.background_checkpoint && journal.background_checkpoint_due();
-        }
         self.journal.as_ref().is_some_and(|journal| {
             journal.background_checkpoint && journal.background_checkpoint_due()
         })
@@ -482,35 +394,6 @@ impl BlockOwner for NativeBlockShard {
 
     fn coalesces_sector_writes(&self) -> bool {
         self.pairs.is_some()
-    }
-
-    fn accepts_ready_sector_pairs(&self) -> bool {
-        #[cfg(feature = "journal-pipeline-experiment")]
-        if self.pipeline.is_some() {
-            return true;
-        }
-        false
-    }
-
-    fn accepts_cross_volume_ready_pairs(&self) -> bool {
-        #[cfg(feature = "journal-pipeline-experiment")]
-        if let Some(journal) = &self.pipeline {
-            return journal.uses_grouped_approvals();
-        }
-        false
-    }
-
-    fn try_write_ready_pair(
-        &self,
-        pair: [ReadySectorWrite<'_>; 2],
-        first_done: &mut dyn FnMut(),
-    ) -> Result<PairApproval> {
-        #[cfg(feature = "journal-pipeline-experiment")]
-        if let Some(journal) = &self.pipeline {
-            return journal.pair(self, pair, first_done);
-        }
-        let _ = (pair, first_done);
-        Ok(PairApproval::Declined)
     }
 
     fn write_buffered(&self, access: Access, offset: u64, input: bytes::Bytes) -> Result<()> {
@@ -541,12 +424,7 @@ impl BlockOwner for NativeBlockShard {
             .journal
             .as_ref()
             .map_or(0, journal::Journal::key_overhead);
-        #[cfg(feature = "journal-pipeline-experiment")]
-        let key_overhead = if self.pipeline.is_some() {
-            volume::journal::PipelinePageIndex::key_overhead()
-        } else {
-            key_overhead
-        };
+
         let transaction_sectors = limits.max_write_operations.saturating_sub(1).min(
             limits.max_write_bytes.saturating_sub(SCOPE_BYTES)
                 / (SECTOR_BYTES + SECTOR_KEY_BYTES + key_overhead),
@@ -556,10 +434,6 @@ impl BlockOwner for NativeBlockShard {
     }
 
     fn read(&self, access: Access, offset: u64, output: &mut [u8]) -> Result<()> {
-        #[cfg(feature = "journal-pipeline-experiment")]
-        if let Some(journal) = &self.pipeline {
-            return journal.read(self, access, offset, output);
-        }
         if let Some(journal) = &self.journal {
             return journal.read(self, access, offset, output);
         }
@@ -592,10 +466,6 @@ impl BlockOwner for NativeBlockShard {
     }
 
     fn write(&self, access: Access, offset: u64, input: &[u8]) -> Result<()> {
-        #[cfg(feature = "journal-pipeline-experiment")]
-        if let Some(journal) = &self.pipeline {
-            return journal.mutate(self, access, offset, input.len(), Some(input));
-        }
         if let Some(journal) = &self.journal {
             return journal.mutate(self, access, offset, input.len(), Some(input));
         }
@@ -609,10 +479,6 @@ impl BlockOwner for NativeBlockShard {
     }
 
     fn discard(&self, access: Access, offset: u64, bytes: usize) -> Result<()> {
-        #[cfg(feature = "journal-pipeline-experiment")]
-        if let Some(journal) = &self.pipeline {
-            return journal.mutate(self, access, offset, bytes, None);
-        }
         if let Some(journal) = &self.journal {
             return journal.mutate(self, access, offset, bytes, None);
         }
@@ -626,10 +492,6 @@ impl BlockOwner for NativeBlockShard {
     }
 
     fn flush(&self, access: Access) -> Result<()> {
-        #[cfg(feature = "journal-pipeline-experiment")]
-        if let Some(journal) = &self.pipeline {
-            return journal.flush(self, access);
-        }
         if let Some(journal) = &self.journal {
             return journal.flush(self, access);
         }

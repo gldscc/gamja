@@ -5,36 +5,19 @@ mod format;
 use crate::device::frame_io as frames;
 mod index;
 mod intake;
-#[cfg(any(test, feature = "journal-pipeline-experiment"))]
-mod pipeline;
+
 mod proof;
 mod segments;
 
 pub use format::{ApprovedExtent, Extent, MAX_MUTATION_BYTES, Record};
 use format::{Cursor, HEADER, INTAKE_BIT, Identity, Page, corrupt, lane};
 pub use index::{CheckpointedPages, Index, IndexPage, ProjectedCheckpoint};
-#[cfg(feature = "journal-pipeline-experiment")]
-pub use index::{
-    PipelineCheckpointPlan, PipelinePageIndex, PipelineReuseScan, PipelineReuseWindow,
-};
+
 pub use intake::{Intake, SealedIntake};
-#[cfg(any(test, feature = "journal-pipeline-experiment"))]
-pub use pipeline::PipelineShard;
+
 use proof::ProofIo;
 pub use segments::is_segment_address;
 pub(crate) use segments::{DEVICES, Segments};
-
-/// A durable reuse frontier and a cold, per-owner report of completed grants.
-#[derive(Clone, Copy, Default)]
-pub struct PipelineReuseStatus {
-    pub cycles: u64,
-    pub grants: u64,
-    pub prepared_windows: u64,
-    pub retired_through: u64,
-    pub last_start_unix_ns: u64,
-    pub last_elapsed_ns: u64,
-    pub last_moved_pages: usize,
-}
 
 use crate::{
     Error, PAGE_BYTES, Result, Snapshot, Store, Transaction,

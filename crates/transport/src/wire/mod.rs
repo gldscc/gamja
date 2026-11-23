@@ -51,7 +51,6 @@ pub(crate) const RANGE: u8 = 21;
 pub(crate) const APPLY: u8 = 22;
 pub(crate) const WRITE_OBJECT: u8 = 23;
 pub(crate) const WRITE_OBJECT_ONCE: u8 = 24;
-pub(crate) const READ_WHOLE_OBJECT: u8 = 25;
 pub(crate) const MAX_OBJECT_WRITE_HEADER: usize = MAX_STRING + MAX_METADATA + 256;
 pub(crate) const MAX_WIRE_OBJECT_BATCH: usize =
     (MAX_MESSAGE - MAX_STRING - 64) / (model::MAX_PUBLICATION_RESULT_BYTES + 4);

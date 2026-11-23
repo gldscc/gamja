@@ -114,36 +114,6 @@ apply to the effective Files Pool, including when memory is split.
 Environment overlays use `GAMJA_CONFIG__NFS__POOL__DEVICES` as a JSON array
 and `GAMJA_CONFIG__NFS__POOL__MEMORY_BYTES` as an integer.
 
-The experimental `block.pipeline_journal` setting requires a build with
-`journal-pipeline-experiment` and a dedicated `block.journal_directory`.
-Set `GAMJA_CONFIG__BLOCK__PIPELINE_JOURNAL=true` for the embedded owner,
-and set `pipeline_journal = true` in the corresponding offline block
-configuration used for create and attach. The physical file is capped at
-256 MiB. At the end of the file, the writer checkpoints approved records,
-moves live extent references into COW in bounded batches and persists a reuse
-marker before overwriting any slot. This synchronous rollover can increase
-write latency. A grouped slot holds up to two 4 KiB writes under one approval.
-With a grouped checkpoint budget and 4 KiB filesystem blocks, new journals
-use `GJPIPE03`. Its two checksummed 512-byte approval copies straddle a
-4 KiB boundary and are written together after the body is durable. When Linux
-reports compatible direct-I/O alignment, approvals on reused slots bypass
-page cache writeback. The first traversal uses buffered I/O to allocate new
-proof blocks. Backends without compatible direct I/O also use buffered writes.
-Buffered writes can write full filesystem blocks. This format can reopen on
-a filesystem with 4 KiB blocks.
-Other filesystem block sizes create `GJPIPE02`. Budgets too small for grouped
-checkpoints create `GJPIPE01`. Existing journals reopen in their original
-format. For binary rollback, use a binary that supports the journal's format.
-
-`block.share_ready_execution` defaults to false and requires
-`block.pipeline_journal` and `storage.coordinated_io`. Set
-`GAMJA_CONFIG__BLOCK__SHARE_READY_EXECUTION=true` to reserve bytes before
-reading a Block write body and acquire one node execution slot for a ready
-batch. The two writes each retain their own memory and worker reservation.
-The execution slot stays held across an early first ACK until the follower
-finishes. Block intake stays bounded by the existing class launch capacity
-and the configured worker count.
-
 For the Files journal binding, run
 `gamja native provision-file-journal <config.toml> <existing-dataset>` with
 the owner stopped. This requires a regular control image and writes the
@@ -186,16 +156,6 @@ window can still checkpoint inline. The server joins any active job
 before closing its owner runtime. An owner configured with one RPC worker
 uses inline checkpoints.
 
-The linear journal uses one projected prefix and waits up to 5 ms per
-attempt in the existing Store writer queue. GJPIPE02 begins preparing a
-bounded prefix four approvals before its checkpoint batch limit, usually at
-60 of 64 approvals. It tries Store writer admission after releasing the
-Block request and index locks and leaves progress to existing foreground
-admission if the writer or memory budget is busy. The
-[matched Linux comparison](../../../../../../docs/design/throughput-10x.md#67-높은-발행률과-포화에서의-백그라운드-체크포인트)
-found a p99 improvement at lower offered rates and a regression at the
-higher matched rates.
-
 `health` defaults to absent; deployment templates configure `health.bind=0.0.0.0:9090`. The main owner implements `/livez` and `/readyz`.
 
 `console` defaults to enabled, `interval_seconds=5`, `history_samples=120`. Interval bounds are 1–60 seconds, history 1–120 samples; `enabled=false` disables sampling/UI attachment without introducing a zero-duration loop.
@@ -211,13 +171,6 @@ work. Active body processing uses the existing S3 class's simultaneous-start
 limit. A body waiting for its next frame yields that turn and retains its
 byte reservation. Set `GAMJA_CONFIG__S3__STAGED_CREDITS=false` to opt out, or explicitly
 enable it on a coordinated S3-only owner.
-
-`s3.remote_whole_reads` defaults to false. Set
-`GAMJA_CONFIG__S3__REMOTE_WHOLE_READS=true` to use a single owner RPC for
-unconditional whole-object GETs on remote owner routes. The owner selects
-the object once and returns its metadata and body from that view. Range
-and conditional GETs use the existing path. A three-guest 1 MiB mTLS
-comparison measured lower p99 and lower throughput with this option.
 
 `storage.journaled_puts` defaults to false. Set `GAMJA_CONFIG__STORAGE__JOURNALED_PUTS=true` to
 enable the format on a Pool with a regular control image. Preserve the journal at the recorded

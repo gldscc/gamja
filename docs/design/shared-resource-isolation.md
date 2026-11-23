@@ -146,7 +146,6 @@ Linux에서 backing device를 식별할 수 없으면 공통 장치로 취급한
 
 `s3.staged_credits`는 길이가 알려진 일반 S3 PUT에서 수신 버퍼를 바이트
 크레딧으로 예약하고 저장 작업이 실행될 때 요청 크레딧을 발급한다.
-Block의 `share_ready_execution`은 ready pair에 별도로 이 입장 방식을 적용한다.
 개별 프로토콜의 기존 동시 요청 제한과 Store 예약은 그대로 적용한다.
 S3는 검증과 영속 게시가 끝난 뒤 응답한다. Block FLUSH는
 호출자가 선행 요청의 완료를 기다린다는 계약에 따라 이미 영속화된 읽기 뷰에서

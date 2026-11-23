@@ -125,20 +125,7 @@ impl ObjectService for Objects {
             contracts::shard::open_local,
         ))
     }
-    fn open_whole_read(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-    ) -> Option<Result<contracts::shard::ReadReply>> {
-        Some(self.open(
-            contracts::shard::ReadRequest {
-                dataset,
-                key,
-                expected_version: None,
-            },
-            contracts::shard::read_whole,
-        ))
-    }
+
     fn verified_frames(
         &self,
         _object: &ObjectInfo,

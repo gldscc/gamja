@@ -125,112 +125,6 @@ fn independent_nfs_pool_reuses_the_node_partition_and_rejects_aliases() {
     assert!(Settings::check_env_with(env).is_err());
 }
 
-#[cfg(feature = "journal-pipeline-experiment")]
-#[test]
-fn pipeline_background_checkpoint_runs_at_idle_and_keeps_flush_fence_and_reopen() -> Result<()> {
-    use contracts::{
-        block::{Access, Attachment, BlockOwner, SECTOR_BYTES, VolumeId},
-        routing::{OwnerEpoch, ShardId},
-    };
-    use std::time::{Duration, Instant};
-    use transport::{BlockClient, ClientConfig};
-
-    let temp = tempfile::tempdir()?;
-    let image = temp.path().join("block.img");
-    let journal = temp.path().join("journal");
-    let token_file = temp.path().join("token");
-    let token = "loopback-pipeline-checkpoint-test-token";
-    std::fs::write(&token_file, token)?;
-    let mut env = required();
-    env.push((
-        "GAMJA_CONFIG__BLOCK".into(),
-        serde_json::json!({
-            "bind": "127.0.0.1:0",
-            "shard": 3,
-            "writer": "09090909090909090909090909090909",
-            "token_file": token_file,
-            "journal_directory": journal,
-            "pipeline_journal": true,
-            "background_checkpoint": true
-        })
-        .to_string()
-        .into(),
-    ));
-    let settings = Settings::check_env_with(env)?;
-    let config = settings.block.unwrap();
-    let pool = pool::Pool::create_image(&image, 128 << 20, volume::Limits::default())?;
-    let (server, owner) = config.start(&pool, 2, None)?;
-    assert!(owner.has_background_checkpoint());
-    let old = Access {
-        volume: VolumeId([8; 16]),
-        shard: ShardId(config.shard),
-        owner_epoch: OwnerEpoch(1),
-        attachment: Attachment {
-            generation: 1,
-            writer: [9; 16],
-        },
-    };
-    owner.create_volume(old.volume, old.owner_epoch, (64 * SECTOR_BYTES) as u64)?;
-    owner.attach(old.volume, old.owner_epoch, old.attachment)?;
-    let client = BlockClient::with_config(ClientConfig::new(server.address(), token))?;
-    let store = pool.raw_store();
-    let generation = store.generation()?;
-    // One synchronous caller offers no peer, so each nonzero sector needs its own approval.
-    const BACKGROUND_WATERMARK: usize = 60;
-    for sector in 0..BACKGROUND_WATERMARK {
-        if sector + 1 == BACKGROUND_WATERMARK {
-            assert_eq!(store.generation()?, generation);
-        }
-        client.write_and_flush(
-            old,
-            (sector * SECTOR_BYTES) as u64,
-            &[sector as u8 + 1; SECTOR_BYTES],
-        )?;
-    }
-    assert_eq!(owner.pipeline_transitions(), 0);
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while store.generation()? == generation {
-        assert!(
-            Instant::now() < deadline,
-            "idle owner missed its checkpoint wake"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    client.flush(old)?;
-    owner.detach(old.volume, old.owner_epoch, old.attachment)?;
-    assert!(matches!(client.flush(old), Err(Error::Unauthorized)));
-    let new = Access {
-        attachment: Attachment {
-            generation: 2,
-            ..old.attachment
-        },
-        ..old
-    };
-    owner.attach(new.volume, new.owner_epoch, new.attachment)?;
-    client.write_and_flush(new, 0, &[91; SECTOR_BYTES])?;
-    client.flush(new)?;
-    drop(client);
-    server.shutdown()?;
-    drop((owner, store));
-    pool.drain(Duration::from_secs(3))?;
-    drop(pool);
-
-    let reopened = pool::Pool::open(&[image], volume::Limits::default())?;
-    let owner = pool::block::NativeBlockShard::new(reopened.raw_store(), new.shard)
-        .with_pipeline_journal(&journal)?;
-    assert!(matches!(owner.flush(old), Err(Error::Unauthorized)));
-    let mut sector = [0; SECTOR_BYTES];
-    for index in 0..BACKGROUND_WATERMARK {
-        owner.read(new, (index * SECTOR_BYTES) as u64, &mut sector)?;
-        assert_eq!(
-            sector,
-            [if index == 0 { 91 } else { index as u8 + 1 }; SECTOR_BYTES]
-        );
-    }
-    Ok(())
-}
-
 #[test]
 fn every_listener_pair_rejects_conflicting_ports_before_device_open() {
     let s3 = r#"{"bind":"0.0.0.0:9500","buckets":{"files":1},"work_directory":"/tmp/spool"}"#;
@@ -978,4 +872,30 @@ fn web_upload_spool_is_separate_and_quota_includes_part_replacement() {
         "1099511627776",
     )]));
     assert!(Settings::check_env_with(env).is_err());
+}
+
+#[test]
+fn removed_storage_options_are_rejected_before_devices_open() {
+    let mut base = required();
+    base.extend(pairs(&[
+        (
+            "GAMJA_CONFIG__BLOCK",
+            r#"{"bind":"127.0.0.1:19080","shard":2,"writer":"1234567890abcdef1234567890abcdef","token_file":"block.token","journal_directory":"/tmp/sector-journal"}"#,
+        ),
+        (
+            "GAMJA_CONFIG__S3",
+            r#"{"bind":"127.0.0.1:19000","buckets":{"files":1},"work_directory":"/tmp/spool"}"#,
+        ),
+    ]));
+    assert!(Settings::check_env_with(base.clone()).is_ok());
+
+    for key in [
+        "GAMJA_CONFIG__BLOCK__PIPELINE_JOURNAL",
+        "GAMJA_CONFIG__BLOCK__SHARE_READY_EXECUTION",
+        "GAMJA_CONFIG__S3__REMOTE_WHOLE_READS",
+    ] {
+        let mut config = base.clone();
+        config.extend(pairs(&[(key, "true")]));
+        assert!(Settings::check_env_with(config).is_err(), "{key}");
+    }
 }

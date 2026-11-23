@@ -152,7 +152,6 @@ allowed_algorithms=["EdDSA"]
 [s3]
 bind="127.0.0.1:0"
 work_directory="s3-work"
-remote_whole_reads=true
 [s3.buckets]
 distributed=23
 [nfs]

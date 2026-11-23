@@ -254,7 +254,7 @@ def align_gap_cpu(gaps, origin, bounds, host):
                 gap["aligned_host_interval_ns"] = host_times[end] - host_times[begin]
 
 
-def shared_stall(dest, clock_bounds, grant=None, *, paired_guest="server"):
+def shared_stall(dest, clock_bounds, *, paired_guest="server"):
     attempts = []
     roles = [("block", "server"), ("files", "client")]
     if (dest / "s3.jsonl").is_file():
@@ -313,15 +313,6 @@ def shared_stall(dest, clock_bounds, grant=None, *, paired_guest="server"):
                       samples[guest][0]["monotonic_ns"], bounds, samples["host"])
     result["guest_cpu_ticks_per_second"] = {guest: rows[0]["cpu_tick_hz"] for guest, rows in samples.items()
                                             if guest != "host"}
-    if grant and grant["grants_since_open"]:
-        result["last_grant"] = {key: grant[key] for key in ("retired_through", "grants_since_open",
-                                                           "last_elapsed_ns", "last_moved_pages")}
-        low, high = clock_bounds["server"]["monotonic_ns"]
-        wall_offsets = [row["wall_ns"] - row["monotonic_ns"] for row in samples["server"]]
-        start = grant["last_start_unix_ns"]
-        grant_start = (start - max(wall_offsets) - high, start - min(wall_offsets) - low)
-        origin = samples["host"][0]["monotonic_ns"]
-        result["last_grant"]["start_since_host_sampler_ns"] = [stamp - origin for stamp in grant_start]
     if best[0] < LONG_NS:
         return result
 
@@ -358,8 +349,6 @@ def shared_stall(dest, clock_bounds, grant=None, *, paired_guest="server"):
                      disk={k: v if k == "in_flight" else v - base["disk"][k]
                            for k, v in row.get("disk", {}).items()}) for row in selected
             ]
-    if "last_grant" in result:
-        result["last_grant"]["start_range_ns"] = [stamp - origin for stamp in grant_start]
     return result
 
 

@@ -22,10 +22,6 @@ pub struct Block {
     pub coalesce_writes: bool,
     #[serde(default)]
     pub background_checkpoint: bool,
-    #[serde(default)]
-    pub pipeline_journal: bool,
-    #[serde(default)]
-    pub share_ready_execution: bool,
     pub journal_directory: Option<PathBuf>,
     pub cold: Option<crate::block_rpc::ColdSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,19 +43,9 @@ impl Block {
                 ));
             }
         }
-        let journal = self.journal_choice()?;
+        let journal = self.journal_choice();
         if let Some(cold) = &self.cold {
             cold.resolve(journal)?;
-        }
-        if self.share_ready_execution && !self.pipeline_journal {
-            return Err(Error::InvalidArgument(
-                "share_ready_execution requires pipeline_journal",
-            ));
-        }
-        if self.pipeline_journal && self.coalesce_writes {
-            return Err(Error::InvalidArgument(
-                "pipeline_journal requires its own journal directory and policy",
-            ));
         }
         if self.background_checkpoint && self.journal_directory.is_none() {
             return Err(Error::InvalidArgument(
@@ -84,8 +70,7 @@ impl Block {
             }));
         }
         config.node_credits = credits;
-        config.share_ready_execution = self.share_ready_execution;
-        let journal = self.journal_choice()?;
+        let journal = self.journal_choice();
         let mut owner = pool.block_owner(ShardId(self.shard), journal)?;
         if !matches!(journal, JournalChoice::Direct) && self.background_checkpoint {
             if workers > 1 {
@@ -107,7 +92,6 @@ impl Block {
         }
         let owner = Arc::new(owner);
         if let Some(admin) = &self.admin_identity {
-            owner.validate_provisioning()?;
             config.block_admin = Some(transport::BlockAdminPeer {
                 identity: identity(admin)?,
                 owner: owner.clone(),
@@ -125,7 +109,7 @@ impl Block {
         Ok((server, owner))
     }
 
-    fn journal_choice(&self) -> Result<JournalChoice<'_>> {
-        JournalChoice::select(self.journal_directory.as_deref(), self.pipeline_journal)
+    fn journal_choice(&self) -> JournalChoice<'_> {
+        JournalChoice::select(self.journal_directory.as_deref())
     }
 }

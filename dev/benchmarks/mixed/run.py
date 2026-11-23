@@ -29,7 +29,6 @@ NFS_SLOTS = 64
 NFS_JOURNAL_BOOTSTRAP = "files-journal-bootstrap"
 NFS_JOURNAL_INPUT = "activation-64k"
 S3_REPEAT_SOURCE = "repeat-put-corpus-source"
-BLOCK_ROLLOVER_PREFILL = 16_383 - 128  # Leave 128 GJPIPE02 singleton slots unused.
 MAX_PER_THREAD = 65536
 PACED_OPERATIONS = {"block_read", "block_write_flush", "nfs_read", "nfs_write_flush", "s3_put", "s3_get"}
 
@@ -249,7 +248,7 @@ def finish_attempt(row, started, trace):
         row.update(start_monotonic_ns=started, end_monotonic_ns=ended, end_wall_ns=time.time_ns())
 
 
-def nfs_worker(config, name, worker, read, tail_trigger=None):
+def nfs_worker(config, name, worker, read):
     mount = Path(config["nfs_mount"])
     size = config["nfs_bytes"]
     path = mount / ("read-source" if read else f"mixed-{name}-{worker}")
@@ -307,17 +306,6 @@ def nfs_worker(config, name, worker, read, tail_trigger=None):
                 row.update(result="backpressure" if e.errno in (errno.EAGAIN, errno.EBUSY) else "error",
                            detail=f"errno={e.errno}")
             finish_attempt(row, mark, trace)
-            if (tail_trigger is not None and row["result"] == "ok"
-                    and row["ns"] >= config["nfs_write_tail_ms"] * 1_000_000):
-                try:
-                    with tail_trigger.open("x") as output:
-                        json.dump({"worker": worker, "sequence": sequence, "offset": offset,
-                                   "start_monotonic_ns": mark, "end_monotonic_ns": mark + row["ns"],
-                                   "end_wall_ns": row.get("end_wall_ns", time.time_ns()),
-                                   "write_ns": row["write_ns"], "flush_ns": row["flush_ns"],
-                                   "ns": row["ns"]}, output)
-                except FileExistsError:
-                    pass
             if read and row["result"] == "ok" and view != payload("nfs-read", 0, sequence % NFS_SLOTS, size):
                 row.update(result="error", detail="read verification")
             sequence = yield (mode, row)
@@ -415,52 +403,6 @@ def nfs_rename_worker(config, worker):
             row.update(result="error", detail=f"errno={e.errno}")
         row["ns"] = time.perf_counter_ns() - start
         yield ("nfs_rename", row)
-
-
-def block_old_cycle_anchor(config):
-    size = config["block_bytes"]
-    return config["block_capacity"] - 2 * size, payload("block-old-cycle-anchor", 0, 0, size)
-
-
-def block_rollover_live_prefix(config):
-    size = config["block_bytes"]
-    start = BLOCK_READ_WINDOW * config["block_workers"]
-    for index in range(config.get("block_rollover_live_prefix", 0)):
-        yield start + index * size, payload("block-rollover-live", 0, index, size)
-
-
-def prefill_block_rollover(config):
-    size = config["block_bytes"]
-    window = BLOCK_READ_WINDOW * config["block_workers"]
-    anchor_at, anchor = block_old_cycle_anchor(config)
-    s3.require(config.get("block_rollover_prefill") and size == 4096 and window <= anchor_at,
-               "rollover prefill requires disjoint 4 KiB Block fixture ranges")
-    cold_pages = config.get("block_rollover_live_prefix", 0)
-    s3.require(0 <= cold_pages < BLOCK_ROLLOVER_PREFILL - 1 and window + cold_pages * size <= anchor_at,
-               "rollover live prefix overlaps the recovery sentinels")
-    client = fixtures(config)
-    acknowledged = 0
-    try:
-        client.write(anchor_at, anchor)
-        client.flush()
-        acknowledged += 1
-        for offset, data in block_rollover_live_prefix(config):
-            client.write(offset, data)
-            client.flush()
-            acknowledged += 1
-        for sequence in range(BLOCK_ROLLOVER_PREFILL - acknowledged):
-            if acknowledged % 2048 == 0:
-                client.close()
-            offset = sequence * size % window
-            client.write(offset, payload("block-rollover-prefill", 0, sequence, size))
-            client.flush()
-            acknowledged += 1
-    except (OSError, http.client.HTTPException, RpcError) as error:
-        raise RuntimeError(f"Block prefill lost progress after {acknowledged} acknowledged writes") from error
-    finally:
-        client.close()
-    print(json.dumps({"acknowledged_writes": acknowledged, "anchor_offset": anchor_at,
-                      "live_prefix_pages": cold_pages}))
 
 
 def block_worker(config, name, worker, random_offsets=False, flush_only=False):
@@ -658,8 +600,7 @@ def run(config, role, label, directory, protocols, seconds):
         if "nfs" in protocols:
             group += [nfs_worker(config, label, i, True) for i in range(config["nfs_read_workers"])]
             if not config.get("nfs_paired_writes"):
-                trigger = directory / "nfs-write-tail.json" if config.get("nfs_write_tail_ms") else None
-                group += [nfs_worker(config, label, i, False, trigger)
+                group += [nfs_worker(config, label, i, False)
                           for i in range(config["nfs_write_workers"])]
     if not group:
         raise ValueError("empty benchmark group")
@@ -857,7 +798,6 @@ def sentinel(config, role, verify):
     journaled = config.get("files_journal", False)
     writes = {"nfs": payload("sentinel", 0, 0, config["nfs_bytes"] if journaled else 4096),
               "s3": payload("sentinel", 1, 0, 65536)}
-    verified_prefix_pages = 0
     if role == "block":
         for index, volume in enumerate(config.get("block_volumes", [config["volume"]])):
             conn = fixtures(config, volume)
@@ -866,12 +806,6 @@ def sentinel(config, role, verify):
                 at = config["block_capacity"] - len(body)
                 if verify:
                     assert conn.read(at, len(body)) == body, f"Block sentinel {index} differs"
-                    if config.get("block_rollover_prefill"):
-                        anchor_at, anchor = block_old_cycle_anchor(config)
-                        assert conn.read(anchor_at, len(anchor)) == anchor, "old-cycle Block anchor differs"
-                        for offset, expected in block_rollover_live_prefix(config):
-                            assert conn.read(offset, len(expected)) == expected, "old-cycle live prefix differs"
-                            verified_prefix_pages += 1
                 elif config.get("block_write_and_flush", False):
                     conn.write_and_flush(at, body)
                 else:
@@ -902,12 +836,8 @@ def sentinel(config, role, verify):
         if journaled and not verify:
             nfs_sentinel(config, writes["nfs"], verify)
     result = {"role": role, "verified_after_reopen": verify, "acknowledged": not verify}
-    if verified_prefix_pages:
-        result["verified_rollover_live_prefix_pages"] = verified_prefix_pages
     if role == "block" and "block_volumes" in config:
         result["volume_count"] = len(config["block_volumes"])
-    if role == "block" and verify and config.get("block_rollover_prefill"):
-        result["old_cycle_anchor_verified"] = True
     print(json.dumps(result))
 
 
@@ -960,7 +890,7 @@ def repeated_put_fixture(config, mode, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     repeat_modes = ("prepare-s3-repeat", "verify-s3-repeat-seed", "verify-s3-repeat-acks")
-    parser.add_argument("mode", choices=["prepare", "prefill-block-rollover", "verify-files-seed", "verify-hot-overwrites",
+    parser.add_argument("mode", choices=["prepare", "verify-files-seed", "verify-hot-overwrites",
                                         "cell", "credentials", "sentinel-write", "sentinel-verify", *repeat_modes])
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--role", choices=["files", "block", "paired", "s3"], default="files")
@@ -976,10 +906,6 @@ def main():
             prepare_block(cfg)
         else:
             prepare_nfs(cfg, args.directory)
-    elif args.mode == "prefill-block-rollover":
-        if args.role != "block":
-            parser.error("rollover prefill requires the Block role")
-        prefill_block_rollover(cfg)
     elif args.mode == "verify-files-seed":
         verify_files_seed(cfg)
     elif args.mode == "verify-hot-overwrites":

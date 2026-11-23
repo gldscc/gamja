@@ -24,7 +24,6 @@ DATA = "/var/lib/gamja/data"
 MIB = 1 << 20
 POOL_IMAGE_BYTES = 16 << 30
 BLOCK_JOURNAL_ENV = f"GAMJA_CONFIG__BLOCK__JOURNAL_DIRECTORY={DATA}/block-journal"
-BLOCK_PIPELINE_ENV = "GAMJA_CONFIG__BLOCK__PIPELINE_JOURNAL=true"
 DISABLE_FILES_JOURNAL = "GAMJA_CONFIG__STORAGE__JOURNALED_FILE_WRITES=false"
 SOCKET = "/run/gamja/control/native.sock"
 VOLUME = "0102030405060708090a0b0c0d0e0f10"
@@ -66,44 +65,7 @@ def unintended_image_alias(args, image_id, candidate_id):
             and args.candidate_image != args.image
             and image_id == candidate_id
             and not (args.candidate_env or args.candidate_write_and_flush
-                     or args.banked_baseline or args.embedded_block_pool))
-
-
-def validate_block_placement(snapshot, embedded):
-    files = snapshot["coordination"]
-    block_store = snapshot.get("block_store")
-    if bool(block_store) != embedded or files["block_pipeline_reuses"] is None:
-        raise ValueError("expected the configured Block pipeline placement")
-    if not re.fullmatch(r"[0-9a-f]{32}", files["pool_id"]):
-        raise ValueError("expected the Files Pool identity")
-    if (files["node"]["max_requests"], files["node"]["max_bytes"]) != (4, 32 * MIB):
-        raise ValueError("expected one node credit budget of four requests and 32 MiB")
-
-    def limits(coordinator):
-        budget = coordinator["memory"]
-        return tuple(budget[key] for key in ("limit_bytes", "cache_limit_bytes", "max_read_views",
-                                             "max_write_waiters", "max_result_bytes"))
-
-    def queue(coordinator):
-        device, = coordinator["device"]
-        domain = device["domain"]
-        if not re.fullmatch(r"\d+:\d+", domain):
-            raise ValueError("Block placement needs a known Linux backing domain")
-        return tuple(device[key] for key in ("domain", "max_inflight", "max_inflight_bytes", "max_transfer_bytes"))
-
-    original_queue = queue(files)
-    if not embedded:
-        if limits(files) != (32 * MIB, 2 * MIB, 16, 16, 16 * MIB):
-            raise ValueError("shared Pool limits differ")
-        return
-    block = block_store["coordination"]
-    if (not re.fullmatch(r"[0-9a-f]{32}", block["pool_id"])
-            or files["pool_id"] == block["pool_id"] or block["node"] is not None):
-        raise ValueError("expected distinct Files/Block Pools with one node credit budget")
-    if limits(files) != (24 * MIB, 3 * MIB // 2, 12, 12, 12 * MIB) or limits(block) != (8 * MIB, MIB // 2, 4, 4, 4 * MIB):
-        raise ValueError("split Pool limits differ")
-    if queue(block) != original_queue:
-        raise ValueError("Files and Block Pools must share one Linux device queue")
+                     or args.banked_baseline))
 
 
 def command(args, check=True, timeout=35):
@@ -141,8 +103,6 @@ class Lab:
         self.claimed = False
         self.server_env = args.server_env
         self.files_journal = getattr(args, "files_journal", False)
-        self.compare_block_placement = getattr(args, "embedded_block_pool", False)
-        self.embedded_block = False
         self.banked = False
         self.block_volumes = (VOLUME, PEER_VOLUME) if getattr(args, "block_volume_per_worker", False) else (VOLUME,)
 
@@ -210,13 +170,8 @@ class Lab:
                 client["nfs_hot_overwrites"] = True
             if getattr(self.args, "nfs_paired_writes", False):
                 client.update(nfs_paired_writes=True, nfs_server=self.guest_address, nfs_port=PORTS["nfs"])
-        if getattr(self.args, "block_rollover_prefill", False):
-            client["block_rollover_prefill"] = True
-            client["block_rollover_live_prefix"] = getattr(self.args, "block_rollover_live_prefix", 0)
         if pause := getattr(self.args, "s3_body_pause_ms", 0):
             client["s3_body_pause_ms"] = pause
-        if tail := getattr(self.args, "nfs_write_tail_ms", 0):
-            client["nfs_write_tail_ms"] = tail
         if getattr(self.args, "block_offered_rate", 0):
             client["block_offered_rate"] = self.args.block_offered_rate
         if rates := fixed_offered_rates(self.args):
@@ -236,9 +191,7 @@ writer = "{WRITER}"
 token_file = "/test-secrets/block"
 """
         journal = f"journaled_file_writes = {str(online_files).lower()}\n" if self.files_journal else ""
-        bootstrap = "" if self.compare_block_placement else 'bootstrap_admin_password_env = "GAMJA_ADMIN_BOOTSTRAP_PASSWORD"\n'
-        if self.embedded_block:
-            block += f'\n[block.pool]\ndevices = ["{DATA}/block.img"]\nmemory_bytes = {8 * MIB}\n'
+        bootstrap = 'bootstrap_admin_password_env = "GAMJA_ADMIN_BOOTSTRAP_PASSWORD"\n'
         peers = [self.client_address]
         if (getattr(self.args, "nfs_paired_writes", False)
                 and not getattr(self.args, "nfs_paired_remote", False)):
@@ -314,23 +267,17 @@ lease_seconds = {LEASE_SECONDS}
         data_root = self.docker("volume", "inspect", "--format", "{{.Mountpoint}}", volume)
         self.guest("sudo", "chown", "10001:10001", data_root)
         self.guest("sudo", "install", "-d", "-o", 10001, "-g", 10001, data_root + "/spool")
-        owner = self.directory / f"{volume}-block.toml" if self.compare_block_placement else self.owner
-        block_device = DATA + ("/block.img" if self.embedded_block else "/pool.img")
+        owner = self.owner
+        block_device = DATA + "/pool.img"
         if provision_block:
             journal = f'journal_directory = "{DATA}/block-journal"\n' if BLOCK_JOURNAL_ENV in self.server_env else ""
-            if BLOCK_PIPELINE_ENV in self.server_env:
-                journal += "pipeline_journal = true\n"
             config = f'devices = ["{block_device}"]\nshard = 0\n{journal}'
             owner.write_text(config)
-            if self.compare_block_placement and self.guest("cat", owner) != config.strip():
-                raise RuntimeError("guest Block provisioning configuration differs")
         common = ("run", "--rm", "--network", "none", "--label", self.label, "-v", f"{volume}:{DATA}",
                   "--mount", f"type=bind,source={owner},target=/etc/gamja/owner.toml,readonly",
                   self.args.image, "native")
         layout = ("--banked-witnesses",) if self.banked else ()
         self.docker(*common, "create-image", DATA + "/pool.img", self.pool_image_bytes, *layout)
-        if self.embedded_block:
-            self.docker(*common, "create-image", block_device, POOL_IMAGE_BYTES, *layout)
         if provision_block:
             for block_volume in self.block_volumes:
                 self.docker(*common, "block", "create-volume", "/etc/gamja/owner.toml", block_volume, 1, CAPACITY)
@@ -339,8 +286,7 @@ lease_seconds = {LEASE_SECONDS}
     def start(self, volume):
         self.docker("run", "-d", "--name", self.server, "--label", self.label, "--network", "host",
                     *(("--pid", "host") if (
-                        getattr(self.args, "block_sched_trace", False) or
-                        getattr(self.args, "proof_kernel_trace", False)) else ()),
+                        getattr(self.args, "block_sched_trace", False)) else ()),
                     "--cpus", 4, "--memory", "256m", "--memory-swap", "256m", "--pids-limit", 64,
                     "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
                     "-v", f"{volume}:{DATA}", "--mount",
@@ -428,8 +374,6 @@ lease_seconds = {LEASE_SECONDS}
         snapshot = json.loads(self.control("commit-metrics").stdout)["commit_metrics"]
         if "coordination" not in snapshot:
             raise ValueError("same-image comparison requires coordination telemetry")
-        if self.compare_block_placement:
-            validate_block_placement(snapshot, self.embedded_block)
         return snapshot
 
     def observe_args(self, dest, seconds):
@@ -467,7 +411,6 @@ lease_seconds = {LEASE_SECONDS}
     def cell(self, trial, name, protocols):
         dest = trial / name
         dest.mkdir()
-        trigger = dest / "nfs-write-tail.json" if getattr(self.args, "nfs_write_tail_ms", 0) else None
         roles = ["block"] if any(p.startswith("block") for p in protocols) else []
         split_s3 = getattr(self.args, "separate_s3_driver", False) and "s3" in protocols
         files_protocols = tuple(p for p in protocols if not split_s3 or p != "s3")
@@ -524,8 +467,6 @@ lease_seconds = {LEASE_SECONDS}
                 for guest in (*before_clocks, "host"):
                     mode = "host-timer" if guest == "host" else "sample"
                     command_args = ("python3", STALLS, mode, "--seconds", self.args.seconds + 40)
-                    if trigger is not None:
-                        command_args += ("--trigger-file", trigger)
                     if guest == "host":
                         command_args += tuple(arg for process in self.args.stall_host_vm
                                               for arg in ("--vm-process", process))
@@ -538,26 +479,7 @@ lease_seconds = {LEASE_SECONDS}
                         raise RuntimeError(f"stall sampler readiness failed in {dest}")
                     time.sleep(.01)
             kernel = None
-            kernel_watch = None
-            client_kernel_watch = None
-            if getattr(self.args, "proof_kernel_trace", False):
-                inode = self.docker("exec", self.server, "stat", "-c", "%i",
-                                    f"{DATA}/block-journal/pipeline").strip()
-                pool_inode = self.docker("exec", self.server, "stat", "-c", "%i",
-                                         f"{DATA}/pool.img").strip()
-                major, minor = map(int, self.guest("cat", "/sys/block/vdb/dev").strip().split(":"))
-                kernel = ("sudo", "python3", PROOF_KERNEL, self.tag)
-                rolling = ("--rolling",) if trigger is not None else ()
-                self.guest(*kernel, "start", inode, (major << 20) | minor, pool_inode, *rolling)
-                stack.callback(self.guest, *kernel, "discard")
-                if trigger is not None:
-                    kernel_watch = launch(self.guest_args(*kernel, "watch", trigger),
-                                          dest / "kernel-freeze.log")
-                    self.guest(*kernel, "start-client", client=True)
-                    stack.callback(self.guest, *kernel, "discard", client=True)
-                    client_kernel_watch = launch(self.guest_args(*kernel, "watch", trigger, client=True),
-                                                 dest / "client-kernel-freeze.log")
-            elif getattr(self.args, "block_sched_trace", False):
+            if getattr(self.args, "block_sched_trace", False):
                 kernel = ("sudo", "python3", PROOF_KERNEL, self.tag)
                 backing = ()
                 if "GAMJA_IO_JOURNAL_PHASE_PROBE=1" in self.server_env:
@@ -585,32 +507,18 @@ lease_seconds = {LEASE_SECONDS}
                 if proc.wait(timeout=self.args.seconds + 30):
                     raise RuntimeError(f"workload failed in {dest}/{role}.log")
             local_finish = time.time_ns()
-            captured_tail = trigger is not None and trigger.is_file()
             if pause_child is not None and pause_child.wait(timeout=2):
                 raise RuntimeError("host pause controller failed")
             (dest / "stop-observer").touch()
             for _, child in sampled.values():
                 child.stdin.close()
             if kernel is not None:
-                if trigger is None or captured_tail:
-                    if kernel_watch is not None and kernel_watch.wait(timeout=4):
-                        raise RuntimeError("kernel tail watcher failed")
-                    filename = "block-scheduler.log" if getattr(self.args, "block_sched_trace", False) else "proof-kernel.log"
-                    self.guest(*kernel, "stop", dest / filename)
-                    if client_kernel_watch is not None:
-                        if client_kernel_watch.wait(timeout=4):
-                            raise RuntimeError("client kernel tail watcher failed")
-                        self.guest(*kernel, "stop", dest / "client-kernel.log", client=True)
-                else:
-                    self.guest(*kernel, "discard")
-                    self.guest(*kernel, "discard", client=True)
+                self.guest(*kernel, "stop", dest / "block-scheduler.log")
             if obs.wait(timeout=5):
                 raise RuntimeError(f"observer failed in {dest}/server.jsonl")
             for path, child in sampled.values():
                 if child.wait(timeout=5):
                     raise RuntimeError(f"stall sampler failed in {path}")
-                if trigger is not None and not captured_tail:
-                    path.unlink()
             if capture is not None:
                 self.save_nfs_replies(capture, dest, local_start, local_finish)
             result = {role: json.loads((dest / f"{role}.json").read_text()) for role in roles}
@@ -651,8 +559,7 @@ lease_seconds = {LEASE_SECONDS}
             files_probe = self.files_journal and "GAMJA_IO_JOINT_COW_PROBE=1" in self.server_env
             journal_probe = "GAMJA_IO_JOURNAL_PHASE_PROBE=1" in self.server_env
             s3_probe = "GAMJA_S3_PUT_TRACE=1" in self.server_env
-            retain = trigger is None or captured_tail
-            if retain and (requests or files_probe or journal_probe or s3_probe):
+            if requests or joint_probe or journal_probe or s3_probe:
                 since, until = (f"{stamp // 10**9}.{stamp % 10**9:09d}"
                                 for stamp in (local_start, local_finish))
                 logs = command(self.docker_args("logs", "--since", since, "--until", until, self.server))
@@ -670,56 +577,33 @@ lease_seconds = {LEASE_SECONDS}
                         line + "\n" for line in lines if line.startswith("journal_durable_phase ")))
                     (dest / "commit-writers.log").write_text("".join(
                         line + "\n" for line in lines if line.startswith("commit_writer ")))
+                if joint_probe:
+                    (dest / "s3-checkpoints.log").write_text("".join(
+                        line + "\n" for line in lines
+                        if line.startswith(("s3_checkpoint_dispatch_probe ", "s3_checkpoint_probe "))))
                 if files_probe:
                     (dest / "files-journal.log").write_text("".join(
                         line + "\n" for line in lines if line.startswith((
                             "files_approval ", "files_checkpoint ", "files_joint_checkpoint ",
                             "files_admission_refusal ", "files_s3_preempt ", "files_capacity_wait ",
                         ))))
-            if retain and "block" in result and "GAMJA_IO_JOINT_COW_PROBE=1" in self.server_env:
-                block = result["block"]
-                begin = block["start_wall_ns"]
-                end = begin + round(block["seconds"] * 10**9)
-                since, until = (f"{stamp // 10**9}.{stamp % 10**9:09d}"
-                                for stamp in (begin, end))
-                logs = command(self.docker_args("logs", "--since", since, "--until", until, self.server))
-                prefixes = (
-                    "block_pipeline_checkpoint ", "block_pipeline_checkpoint_writer ",
-                    "block_pipeline_reuse ", "s3_checkpoint_dispatch_probe ", "s3_checkpoint_probe ",
-                )
-                lines = (logs.stdout + "\n" + logs.stderr).splitlines()
-                (dest / "block-checkpoints.log").write_text("".join(
-                    line + "\n" for line in lines if line.startswith(prefixes)))
-                (dest / "block-pressure.log").write_text("".join(
-                    line + "\n" for line in lines
-                    if line.startswith("block_pipeline_checkpoint_pressure ")
-                    or (line.startswith("block_pipeline_checkpoint_writer ")
-                        and " background=1 " in line)))
             devices = device_deltas(metrics, final_start_ns - initial_end_ns,
                                     final_end_ns - initial_start_ns)
             outcome = dict(roles=result, server=stats, control=metrics, commit_stage_deltas=stages,
                            device_stage_deltas=devices, nfs_batch_deltas=nfs_batches)
             if collect_nfs_batches and getattr(self.args, "nfs_paired_writes", False):
                 outcome["nfs_batch_counters_before_after"] = {"before": before_nfs, "after": after_nfs}
-            if self.embedded_block:
-                outcome["block_commit_stage_deltas"] = commit_deltas({
-                    side: value["block_store"] for side, value in metrics.items()
-                })
-            if trigger is not None:
-                outcome["nfs_write_tail"] = json.loads(trigger.read_text()) if captured_tail else None
-            if trace and retain:
+            if trace:
                 after_clocks = clock_probes()
                 bounds = {guest: stalls.clock_envelope(before, after_clocks[guest])
                           for guest, before in before_clocks.items()}
-                grant = final["coordination"].get("block_pipeline_reuse")
                 paired_guest = "client" if getattr(self.args, "nfs_paired_remote", False) else "server"
                 outcome["stall_trace"] = dict(before_clocks=before_clocks, after_clocks=after_clocks,
                                              bounds=bounds, sample_interval_ns=stalls.INTERVAL_NS,
-                                             **stalls.shared_stall(dest, bounds, grant, paired_guest=paired_guest))
+                                             **stalls.shared_stall(dest, bounds, paired_guest=paired_guest))
             return outcome
 
     def trial(self, number, variant, coordinated):
-        self.embedded_block = self.compare_block_placement and variant == "B"
         self.banked = getattr(self.args, "banked_baseline", False) and variant == "A"
         trial = self.directory / f"{number}-{variant}"
         trial.mkdir()
@@ -747,36 +631,6 @@ lease_seconds = {LEASE_SECONDS}
             repeat_seed.update(reopened)
         if self.args.coverage:
             command(self.driver_args("prepare", "block"))
-        placement = None
-        if self.compare_block_placement:
-            paths = (DATA + "/pool.img", DATA + ("/block.img" if self.embedded_block else "/pool.img"),
-                     DATA + "/block-journal/pipeline")
-            files, block, journal = [line.split(":") for line in self.docker(
-                "exec", self.server, "stat", "-c", "%d:%i", *paths).splitlines()]
-            if len({files[0], block[0], journal[0]}) != 1 or (files[1] != block[1]) != self.embedded_block:
-                raise RuntimeError("Block placement differs from the expected single filesystem backing")
-            memory, swap, quota, period = map(int, self.docker("exec", self.server, "cat",
-                "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.swap.max", "/sys/fs/cgroup/cpu.max").split())
-            if (memory, swap, quota) != (256 * MIB, 0, 4 * period):
-                raise RuntimeError("Block placement fixture cgroup limits differ")
-            placement = {"block_pool_embedded": self.embedded_block, "one_filesystem_device": True,
-                         "distinct_pool_image_inodes": files[1] != block[1], "memory_max": memory,
-                         "swap_max": swap, "cpu_quota": quota, "cpu_period": period}
-        prefill = None
-        if getattr(self.args, "block_rollover_prefill", False):
-            magic = None
-            if BLOCK_PIPELINE_ENV in self.server_env:
-                magic = self.docker("exec", self.server, "head", "-c", "8", f"{DATA}/block-journal/pipeline")
-                if magic not in ("GJPIPE02", "GJPIPE03"):
-                    raise RuntimeError("rollover prefill requires the grouped Block layout")
-            try:
-                prefill = json.loads(command(self.driver_args("prefill-block-rollover", "block"), timeout=150).stdout)
-                if magic is not None:
-                    prefill["journal_format"] = magic
-            except (RuntimeError, subprocess.TimeoutExpired) as error:
-                state = self.docker("inspect", "--format", "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}",
-                                    self.server)
-                raise RuntimeError(f"Block prefill failed (owner state, exit, OOM: {state})") from error
         idle_path = trial / "idle.jsonl"
         with idle_path.open("w") as output:
             command(self.guest_args("true"))
@@ -804,12 +658,8 @@ lease_seconds = {LEASE_SECONDS}
                      if name in (mixed, "mixed-reads")}
         res = dict(variant=variant, coordinated_io=coordinated, evidence="paired",
                    idle=aggregate_sampling(idle_path), cells={})
-        if placement is not None:
-            res["block_placement"] = placement
         if repeat_seed is not None:
             res["s3_repeat_seed"] = repeat_seed
-        if prefill is not None:
-            res["block_rollover_prefill"] = prefill
         if self.files_journal:
             res["files_journal_seed"] = prepared
             journal_before = self.files_journal_digest()
@@ -827,14 +677,6 @@ lease_seconds = {LEASE_SECONDS}
                         or (grouped * 2 < successful and not observation)):
                     write_json(trial / "summary.json", res)
                     raise RuntimeError(f"paired NFS fixture grouped {grouped} of {successful} successful writes")
-            if prefill is not None:
-                metrics = res["cells"][cell]["control"]
-                reuses = [metrics[side]["coordination"].get("block_pipeline_reuses")
-                          for side in ("before", "after")]
-                expected = [0, 1] if BLOCK_PIPELINE_ENV in self.server_env else [None, None]
-                if reuses != expected:
-                    raise RuntimeError(f"expected Block reuse counters {expected}, got {reuses}")
-                res["block_rollover_prefill"]["reuse_counters"] = reuses
             print(f"{trial.name} {cell} complete", flush=True)
             write_json(trial / "summary.json", res)
         if self.files_journal:
@@ -844,19 +686,7 @@ lease_seconds = {LEASE_SECONDS}
             if changed != expected_change:
                 raise RuntimeError("Files publication changed unexpectedly or no journal approvals occurred")
             res["files_journal"] = {"expected_online": expected_online, "publication_changed": changed}
-        if BLOCK_PIPELINE_ENV in self.server_env:
-            pipeline = f"{DATA}/block-journal/pipeline"
-            allocated, block_size, logical = map(int, self.docker(
-                "exec", self.server, "stat", "-c", "%b %B %s", pipeline
-            ).split())
-            magic = self.docker("exec", self.server, "head", "-c", "8", pipeline)
-            if magic not in ("GJPIPE01", "GJPIPE02", "GJPIPE03"):
-                raise RuntimeError("unexpected Block pipeline format")
-            res["block_journal_format"] = magic
-            res["block_journal_payload_bytes"] = allocated * block_size
-            res["block_journal_address_bytes"] = logical
-            res["block_journal_segments"] = 1
-        elif BLOCK_JOURNAL_ENV in self.server_env:
+        if BLOCK_JOURNAL_ENV in self.server_env:
             sizes = self.docker("exec", self.server, "find", f"{DATA}/block-journal",
                                 "-name", "payload-*", "-type", "f", "-printf", "%s\n")
             res["block_journal_payload_bytes"] = (sum(map(int, sizes.splitlines())) if sizes else
@@ -888,15 +718,6 @@ lease_seconds = {LEASE_SECONDS}
         if getattr(self.args, "nfs_hot_overwrites", False):
             res["nfs_hot_recovery"] = json.loads(command(self.driver_args(
                 "verify-hot-overwrites", "files", "--cell", "mixed", "--directory", trial / "mixed")).stdout)
-        if placement is not None:
-            def ids(snapshot):
-                stores = (snapshot, snapshot["block_store"]) if self.embedded_block else (snapshot,)
-                return [store["coordination"]["pool_id"] for store in stores]
-
-            before = res["cells"]["mixed"]["control"]["before"]
-            if ids(self.metrics()) != ids(before):
-                raise RuntimeError("Pool identities changed across Block placement restart")
-            placement["pool_ids_verified_after_reopen"] = True
         res["drain_exit"] = self.drain()
         write_json(trial / "summary.json", res)
         self.docker("rm", self.server)
@@ -1072,7 +893,7 @@ def bench_env(value):
         r"GAMJA_CONFIG__STORAGE__JOURNAL_WAIT_MS=[0-9]+", value
     ):
         return value
-    if not re.fullmatch(r"GAMJA_(?:IO|NFS)_[A-Z0-9_]+=[0-9]+|GAMJA_CONFIG__BLOCK__(?:COALESCE_WRITES|BACKGROUND_CHECKPOINT|PIPELINE_JOURNAL)=(?:true|false)", value):
+    if not re.fullmatch(r"GAMJA_(?:IO|NFS)_[A-Z0-9_]+=[0-9]+|GAMJA_CONFIG__BLOCK__(?:COALESCE_WRITES|BACKGROUND_CHECKPOINT)=(?:true|false)", value):
         raise argparse.ArgumentTypeError("unsupported benchmark server setting")
     return value
 
@@ -1142,10 +963,6 @@ def main():
                    help="record a paired workload even if few RPCs actually group")
     p.add_argument("--nfs-paired-remote", action="store_true",
                    help="send the paired NFS writes from the separate Linux client guest")
-    p.add_argument("--block-rollover-prefill", action="store_true",
-                   help="prefill both arms and leave 128 slots before a grouped Block rollover")
-    p.add_argument("--block-rollover-live-prefix", type=int, default=0, metavar="PAGES",
-                   help="keep this many early-cycle payload pages live beyond the timed write range")
     p.add_argument("--banked-baseline", action="store_true",
                    help="format trial A with Banked witnesses instead of the image default")
     p.add_argument("--stall-trace", action="store_true",
@@ -1160,17 +977,8 @@ def main():
                    help="pause midway through every other S3 PUT body per worker")
     p.add_argument("--separate-s3-driver", action="store_true",
                    help="run S3 and NFS load in separate processes on the same client VM")
-    p.add_argument("--nfs-write-tail-ms", type=int, default=0,
-                   help="retain rolling traces only after the first NFS WRITE plus FLUSH above this threshold")
-    p.add_argument("--proof-kernel-trace", action="store_true",
-                   help="trace the Block proof inode, guest disk requests and guest scheduler")
-    p.add_argument("--embedded-block-pool", action="store_true",
-                   help="compare one shared 32 MiB Pool with an embedded 8 MiB Block Pool")
     diagnostic_args(p)
     args = p.parse_args()
-    if args.nfs_write_tail_ms and (args.nfs_write_tail_ms < 1 or not args.proof_kernel_trace
-                                   or args.nfs_paired_writes or args.host_server_pause_ms):
-        p.error("--nfs-write-tail-ms requires a kernel trace and ordinary NFS writes without a host pause")
     if args.separate_s3_driver and (not args.mixed_only or args.coverage or args.block_reads):
         p.error("--separate-s3-driver requires the standard mixed cell")
     if not 0 <= args.s3_body_pause_ms <= 250 or not 0 <= args.host_server_pause_ms <= 250:
@@ -1180,17 +988,13 @@ def main():
         p.error("host pauses require --stall-trace and an identified server VZ PID")
     if args.host_server_pause_ms and args.s3_body_pause_ms:
         p.error("measure host and body-only pauses in separate cells")
-    if args.proof_kernel_trace and (not args.stall_trace or not args.block_rollover_prefill
-                                    or BLOCK_PIPELINE_ENV not in args.server_env):
-        p.error("--proof-kernel-trace requires --stall-trace and a Block pipeline rollover in both arms")
     if args.block_sched_trace and not (args.stall_trace and (args.mixed_reads_only or args.mixed_only) and
             any(value.startswith("GAMJA_IO_REQUEST_TAIL_US=") for value in args.server_env)):
         p.error("--block-sched-trace requires a mixed cell, --stall-trace and a request tail threshold")
     if args.banked_baseline and args.candidate_image is None:
         p.error("--banked-baseline requires --candidate-image to keep I/O coordination enabled in both arms")
-    if args.block_volume_per_worker and (not args.mixed_only or args.block_workers != 2
-            or args.block_rollover_prefill):
-        p.error("--block-volume-per-worker requires a two-worker mixed write cell without rollover prefill")
+    if args.block_volume_per_worker and (not args.mixed_only or args.block_workers != 2):
+        p.error("--block-volume-per-worker requires a two-worker mixed write cell")
     if args.block_offered_rate < 0 or (args.block_offered_rate and args.nfs_only):
         p.error("--block-offered-rate requires a nonnegative rate and a Block workload")
     if min(args.s3_offered_rate, args.nfs_read_offered_rate, args.nfs_write_offered_rate) < 0:
@@ -1235,22 +1039,6 @@ def main():
         p.error("--nfs-paired-observation requires --nfs-paired-writes")
     if args.nfs_paired_remote and not args.nfs_paired_writes:
         p.error("--nfs-paired-remote requires --nfs-paired-writes")
-    cold_prefix_max = max(0, (CAPACITY - 4 * MIB * args.block_workers) // 4096 - 2)
-    if not 0 <= args.block_rollover_live_prefix <= cold_prefix_max or (
-            args.block_rollover_live_prefix and not args.block_rollover_prefill):
-        p.error("--block-rollover-live-prefix requires a prefill and a disjoint range before the sentinels")
-    if args.block_rollover_prefill:
-        pipeline = {BLOCK_PIPELINE_ENV, BLOCK_JOURNAL_ENV}
-        baseline = pipeline.intersection(args.server_env)
-        candidate = baseline.union(pipeline.intersection(args.candidate_env))
-        if (not args.files_journal or args.candidate_image is None or args.standalone in ("s3", "nfs")
-                or baseline not in (set(), pipeline) or candidate != pipeline):
-            p.error("--block-rollover-prefill requires Files mixed A/B with a Block pipeline in B or both arms")
-    if args.embedded_block_pool and (not args.files_journal or args.candidate_env
-            or args.candidate_write_and_flush or args.candidate_image not in (None, args.image)
-            or not {BLOCK_PIPELINE_ENV, BLOCK_JOURNAL_ENV}.issubset(args.server_env)
-            or DISABLE_FILES_JOURNAL in args.server_env):
-        p.error("--embedded-block-pool requires one image, online Files and the same Block pipeline in both arms")
     lab = Lab(args)
     image_id = lab.docker("image", "inspect", "--format", "{{.Id}}", args.image)
     candidate = lab.docker("image", "inspect", "--format", "{{.Id}}", args.candidate_image) \
@@ -1292,9 +1080,6 @@ def main():
         result["nfs_paired_writes"] = True
         result["nfs_paired_observation"] = args.nfs_paired_observation
         result["nfs_paired_writer_guest"] = "client" if args.nfs_paired_remote else "server"
-    if args.embedded_block_pool:
-        result["embedded_block_pool_comparison"] = {"total_store_bytes": 32 * MIB, "embedded_block_bytes": 8 * MIB,
-                                                   "same_device": True, "local_admin_bootstrap": False}
     try:
         lab.fixture()
         for i, variant in enumerate(args.order, 1):
@@ -1304,7 +1089,7 @@ def main():
             client["block_write_and_flush"] = args.block_write_and_flush or (
                 args.candidate_write_and_flush and variant == "B")
             write_json(lab.config, client)
-            coordinated = args.candidate_image is not None or args.embedded_block_pool or variant == "B"
+            coordinated = args.candidate_image is not None or variant == "B"
             result["trials"].append(lab.trial(i, variant, coordinated))
             write_json(args.directory / "summary.json", result)
     finally:

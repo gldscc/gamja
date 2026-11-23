@@ -91,8 +91,6 @@ pub struct Config {
     /// Preserve the native reservation's identity when publishing a verified buffered PUT.
     pub put_memory_reserve: Option<Arc<PutMemoryReserve>>,
     pub node_credits: Option<Arc<contracts::admission::Credits>>,
-    /// Allow the remote owner to stream metadata and a whole object in one RPC.
-    pub remote_whole_reads: bool,
     /// Reserve bytes on ingress and acquire a node request slot for storage work.
     pub staged_credits: bool,
     pub max_object_bytes: u64,
@@ -121,7 +119,6 @@ impl Config {
             memory_reserve: None,
             put_memory_reserve: None,
             node_credits: None,
-            remote_whole_reads: false,
             staged_credits: false,
             max_object_bytes: 5 * 1024 * 1024 * 1024,
             max_spool_bytes: 16 * 1024 * 1024 * 1024,

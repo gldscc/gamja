@@ -1,5 +1,5 @@
 //! The bounded blocking handoff used by the owner protocols.
-use super::{Backend, ResponseBody, ResponseChunk, ServerState, limits, reply_error, response};
+use super::{Backend, ResponseBody, ServerState, limits, reply_error, response};
 use crate::wire;
 use bytes::Bytes;
 use http_body_util::{BodyExt, StreamBody};
@@ -21,12 +21,8 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 
-mod whole;
-pub(super) use whole::open_stream;
-
 pub(super) struct Work {
     _worker: OwnedSemaphorePermit,
-    _intake: Option<OwnedSemaphorePermit>,
     credit: Option<contracts::admission::Credit>,
     execution: Option<contracts::admission::Credit>,
     staged: bool,
@@ -93,10 +89,6 @@ impl ExecutionTicket {
 }
 
 pub(super) async fn admit(state: &ServerState, bytes: usize) -> Result<Work> {
-    admit_message(state, bytes, false).await
-}
-
-async fn admit_message(state: &ServerState, bytes: usize, defer_execution: bool) -> Result<Work> {
     let class = match &state.backend {
         Backend::Block(..) => Class::Block,
         Backend::Objects(..) => Class::S3,
@@ -104,23 +96,11 @@ async fn admit_message(state: &ServerState, bytes: usize, defer_execution: bool)
     };
     let trace = Trace::begin(class, Operation::Other);
     let deadline = tokio::time::Instant::now() + state.config.request_timeout;
-    // Keep the strict class launch bound even if an intake holds only byte credits.
-    let intake = if let Some(intake) = &state.block_intake {
-        Some(
-            tokio::time::timeout_at(deadline, intake.clone().acquire_owned())
-                .await
-                .ok()
-                .and_then(std::result::Result::ok)
-                .ok_or_else(|| Error::ResourceExhausted("Block intake is busy".into()))?,
-        )
-    } else {
-        None
-    };
     let staged = state
         .config
         .node_credits
         .as_ref()
-        .is_some_and(|node| node.staged() || defer_execution)
+        .is_some_and(|node| node.staged())
         && class == Class::Block;
     let credit = match &state.config.node_credits {
         Some(credits) => Some(
@@ -152,7 +132,6 @@ async fn admit_message(state: &ServerState, bytes: usize, defer_execution: bool)
         .transpose()?;
     Ok(Work {
         _worker: worker,
-        _intake: intake,
         credit,
         execution: None,
         staged,
@@ -177,7 +156,7 @@ pub(super) async fn owned_message(
     state: &ServerState,
     dispatch: impl FnOnce(Vec<u8>) -> Result<Vec<u8>> + Send + 'static,
 ) -> Response<ResponseBody> {
-    let (prepared, bytes) = match prepare_message(body, state, false).await {
+    let (prepared, bytes) = match prepare_message(body, state).await {
         Ok(message) => message,
         Err(error) => return reply_error(error),
     };
@@ -202,18 +181,6 @@ impl PreparedMessage {
         self.permit.trace.as_ref()
     }
 
-    pub(super) async fn start(&mut self, state: &ServerState) -> Result<()> {
-        self.permit.start(state).await
-    }
-
-    pub(super) fn execution_ticket(&self, state: &ServerState) -> Option<ExecutionTicket> {
-        self.permit.execution_ticket(state)
-    }
-
-    pub(super) fn expired(&self) -> bool {
-        tokio::time::Instant::now() >= self.permit.deadline
-    }
-
     pub(super) fn execute<T>(&mut self, dispatch: impl FnOnce() -> T) -> T {
         let first = self.queued.take().is_some();
         if let Some(trace) = self.trace()
@@ -235,22 +202,19 @@ impl PreparedMessage {
 pub(super) async fn prepare_message(
     body: Incoming,
     state: &ServerState,
-    defer_execution: bool,
 ) -> Result<(PreparedMessage, Vec<u8>)> {
     let charged = body
         .size_hint()
         .upper()
         .unwrap_or(wire::MAX_MESSAGE as u64)
         .min(wire::MAX_MESSAGE as u64) as usize;
-    let permit = admit_message(state, charged, defer_execution).await?;
+    let permit = admit(state, charged).await?;
     let bytes = limits::body(body, wire::MAX_MESSAGE, state.config.request_timeout).await?;
     if let Some(trace) = &permit.trace {
         trace.mark(Stage::BodyReady);
     }
     let mut prepared = PreparedMessage::new(permit);
-    if !defer_execution {
-        prepared.start(state).await?;
-    }
+    prepared.permit.start(state).await?;
     Ok((prepared, bytes))
 }
 
@@ -346,7 +310,7 @@ pub(super) fn stream(
 ) -> Response<ResponseBody> {
     let (sender, receiver) = mpsc::channel(STREAM_FRAMES);
     let permit = spawn_stream(permit, move |_| {
-        copy_stream(sender, None, length, |output| read(output))
+        copy_stream(sender, length, |output| read(output))
     });
     stream_response(permit, ReceiverStream::new(receiver))
 }
@@ -369,7 +333,7 @@ pub(super) fn single_frame_stream(
 ) -> Response<ResponseBody> {
     let (sender, receiver) = mpsc::channel(STREAM_FRAMES);
     let permit = spawn_stream(permit, move |work| {
-        copy_stream(sender, None, length as u64, |output| {
+        copy_stream(sender, length as u64, |output| {
             let bytes = wire::stream::fill_frame(length, read)?;
             // Hyper may retain the frame past the lifetime of the response body.
             output.send_frame(Bytes::from_owner(RetainedFrame {
@@ -385,18 +349,9 @@ pub(super) fn single_frame_stream(
 
 const STREAM_FRAMES: usize = 2;
 
-enum StreamFinish {
-    Copy(mpsc::Sender<Bytes>, Result<()>),
-    Owned(
-        streaming::FrameWriter,
-        streaming::ProducerCompletion,
-        Result<()>,
-    ),
-}
-
 fn spawn_stream(
     mut permit: Work,
-    read: impl FnOnce(&Arc<Work>) -> Option<StreamFinish> + Send + 'static,
+    read: impl FnOnce(&Arc<Work>) -> Option<(mpsc::Sender<Bytes>, Result<()>)> + Send + 'static,
 ) -> Arc<Work> {
     let execution = permit.execution.take();
     let permit = Arc::new(permit);
@@ -423,25 +378,14 @@ fn spawn_stream(
             model::io::with_class(executing.class, || read(&executing))
         });
         if let Some(trace) = &executing.trace {
-            let ok = match &result {
-                Some(StreamFinish::Copy(_, result) | StreamFinish::Owned(_, _, result)) => {
-                    result.is_ok()
-                }
-                None => false,
-            };
+            let ok = result.as_ref().is_some_and(|(_, result)| result.is_ok());
             trace.set_status(if ok { 200 } else { 500 });
             trace.mark(Stage::WorkerDone);
             trace.mark(Stage::ReplyReady);
         }
         drop(execution);
-        match result {
-            Some(StreamFinish::Copy(sender, result)) => {
-                let _ = sender.blocking_send(wire::stream::terminal(result));
-            }
-            Some(StreamFinish::Owned(writer, _producer, result)) => {
-                writer.finish(result.map_err(io::Error::other));
-            }
-            None => {}
+        if let Some((sender, result)) = result {
+            let _ = sender.blocking_send(wire::stream::terminal(result));
         }
     });
     permit
@@ -449,13 +393,10 @@ fn spawn_stream(
 
 fn copy_stream(
     sender: mpsc::Sender<Bytes>,
-    prefix: Option<Bytes>,
     length: u64,
     read: impl FnOnce(&mut Output<'_>) -> Result<()>,
-) -> Option<StreamFinish> {
-    if prefix.is_some_and(|prefix| sender.blocking_send(prefix).is_err())
-        || sender.blocking_send(wire::stream::prefix()).is_err()
-    {
+) -> Option<(mpsc::Sender<Bytes>, Result<()>)> {
+    if sender.blocking_send(wire::stream::prefix()).is_err() {
         return None;
     }
     let mut output = Output {
@@ -471,17 +412,17 @@ fn copy_stream(
             ))
         }
     });
-    Some(StreamFinish::Copy(sender, result))
+    Some((sender, result))
 }
 
-fn stream_response<T: Into<ResponseChunk> + Send + 'static>(
+fn stream_response(
     permit: Arc<Work>,
-    stream: impl Stream<Item = T> + Send + 'static,
+    stream: impl Stream<Item = Bytes> + Send + 'static,
 ) -> Response<ResponseBody> {
     let trace = permit.trace.clone();
     let stream = stream.map(move |bytes| {
         let _hold = &permit;
-        Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(bytes.into()))
+        Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(bytes))
     });
     let mut response = Response::new(StreamBody::new(stream).boxed_unsync());
     response.headers_mut().insert(

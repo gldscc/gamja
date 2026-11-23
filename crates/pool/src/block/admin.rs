@@ -3,16 +3,6 @@ use super::*;
 use contracts::block::BlockAdmin;
 
 impl NativeBlockShard {
-    pub fn validate_provisioning(&self) -> Result<()> {
-        #[cfg(feature = "journal-pipeline-experiment")]
-        if self.pipeline.is_some() {
-            return Err(Error::InvalidArgument(
-                "remote Block provisioning requires a COW or sector journal owner",
-            ));
-        }
-        Ok(())
-    }
-
     pub fn validate_cow_relocation(&self) -> Result<()> {
         if self.uses_journal() {
             return Err(Error::InvalidArgument(
@@ -23,7 +13,6 @@ impl NativeBlockShard {
     }
 
     fn delete_volume(&self, volume: VolumeId, epoch: OwnerEpoch) -> Result<()> {
-        self.validate_provisioning()?;
         let scope = Scope::new(self.shard, volume)?;
         if self.store.get(scope.key())?.is_none() {
             return Ok(());
@@ -69,15 +58,12 @@ impl BlockAdmin for NativeBlockShard {
         (!self.uses_journal()).then_some(self)
     }
     fn create(&self, volume: VolumeId, epoch: OwnerEpoch, bytes: u64) -> Result<()> {
-        self.validate_provisioning()?;
         self.create_volume(volume, epoch, bytes)
     }
     fn grant(&self, volume: VolumeId, epoch: OwnerEpoch, attachment: Attachment) -> Result<()> {
-        self.validate_provisioning()?;
         self.attach(volume, epoch, attachment)
     }
     fn revoke(&self, volume: VolumeId, epoch: OwnerEpoch, attachment: Attachment) -> Result<()> {
-        self.validate_provisioning()?;
         // An attach may have stopped before recording a grant on this shard.
         let scope = Scope::new(self.shard, volume)?;
         let state = self.load_state(self.store.get(scope.key())?)?;
@@ -107,7 +93,6 @@ impl BlockAdmin for NativeBlockShard {
         epoch: OwnerEpoch,
         proof: contracts::block::Relocation,
     ) -> Result<()> {
-        self.validate_provisioning()?;
         self.check_relocation(volume, epoch, proof)
     }
 

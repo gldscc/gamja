@@ -183,43 +183,21 @@ pub(super) async fn read(
     };
     let parsed = (|| {
         let (command, mut d) = Decoder::request(&bytes)?;
+        if command != wire::RANGE {
+            return Err(Error::InvalidArgument("invalid object range command"));
+        }
         let (dataset, key) = (d.dataset()?, d.string()?);
-        let range = match command {
-            wire::RANGE => {
-                let version = ObjectVersion(d.take(32)?.try_into().unwrap());
-                let (offset, length) = (d.u64()?, d.u64()?);
-                if length > state.config.max_stream_bytes || offset.checked_add(length).is_none() {
-                    return Err(Error::InvalidArgument("invalid object range"));
-                }
-                Some((version, offset, length))
-            }
-            wire::READ_WHOLE_OBJECT => None,
-            _ => return Err(Error::InvalidArgument("invalid object range command")),
-        };
+        let version = ObjectVersion(d.take(32)?.try_into().unwrap());
+        let (offset, length) = (d.u64()?, d.u64()?);
+        if length > state.config.max_stream_bytes || offset.checked_add(length).is_none() {
+            return Err(Error::InvalidArgument("invalid object range"));
+        }
         d.finish()?;
-        Ok((dataset, key, range))
+        Ok((dataset, key, version, offset, length))
     })();
-    let (dataset, key, range) = match parsed {
+    let (dataset, key, version, offset, length) = match parsed {
         Ok(range) => range,
         Err(e) => return reply_error(e),
-    };
-    let Some((version, offset, length)) = range else {
-        let maximum = state.config.max_stream_bytes;
-        return work::open_stream(permit, move || {
-            let reply = contracts::shard::read(
-                &service,
-                ReadRequest {
-                    dataset,
-                    key: &key,
-                    expected_version: None,
-                },
-            )?;
-            if reply.object.size > maximum {
-                return Err(Error::InvalidArgument("object exceeds RPC stream limit"));
-            }
-            Ok((wire::stream::object_prefix(&reply.object)?, reply))
-        })
-        .await;
     };
     work::stream(permit, length, move |output| {
         let reply = contracts::shard::read(

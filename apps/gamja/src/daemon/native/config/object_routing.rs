@@ -1732,29 +1732,6 @@ mod tests {
             .unwrap();
         assert_eq!(bytes, b"right");
 
-        let store = remote.raw_store();
-        let headroom = (2 << 20) + (512 << 10);
-        let pressure = store
-            .reserve_memory(
-                store.limits().memory_bytes - store.budget_stats().used_bytes - headroom,
-            )
-            .unwrap();
-        let direct = remote
-            .user_objects()
-            .open_read(dataset, "mango")
-            .unwrap()
-            .unwrap();
-        assert_eq!(direct.object, object);
-        drop(direct);
-        let whole = || objects.open_whole_read(dataset, "mango").unwrap();
-        assert!(matches!(whole(), Err(Error::ResourceExhausted(_))));
-        drop(pressure);
-        let opened = whole().unwrap();
-        assert_eq!(opened.object, object);
-        bytes.clear();
-        opened.body.copy(0, object.size, &mut bytes).unwrap();
-        assert_eq!(bytes, b"right");
-
         let mut updated_layout = layout(server.address(), &token_file);
         updated_layout["epoch"] = json!(2);
         for range in updated_layout["datasets"][0]["ranges"]
@@ -1821,7 +1798,7 @@ mod tests {
                 &[],
             )
             .unwrap();
-        let local_read = objects.open_whole_read(dataset, "berry").unwrap().unwrap();
+        let local_read = objects.open_read(dataset, "berry").unwrap().unwrap();
         assert_eq!(local_read.object, local_object);
         bytes.clear();
         local_read

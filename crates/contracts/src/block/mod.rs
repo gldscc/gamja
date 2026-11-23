@@ -5,7 +5,7 @@ mod layout;
 pub use layout::{BlockSpan, Segments, VolumeLayout, stripe_lane_bytes};
 
 use crate::routing::{OwnerEpoch, ShardId};
-use model::{Error, Result, io::PairApproval};
+use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 pub const SECTOR_BYTES: usize = 4096;
@@ -49,13 +49,6 @@ pub struct Access {
     pub attachment: Attachment,
 }
 
-#[derive(Clone, Copy)]
-pub struct ReadySectorWrite<'a> {
-    pub access: Access,
-    pub offset: u64,
-    pub bytes: &'a [u8],
-}
-
 /// A shard's offsets are in its compact logical space.
 /// WRITE and DISCARD complete only after the data and its references are durable.
 /// The caller must finish all preceding shard requests before issuing FLUSH.
@@ -76,24 +69,6 @@ pub trait BlockOwner: Send + Sync {
 
     fn coalesces_sector_writes(&self) -> bool {
         false
-    }
-
-    fn accepts_ready_sector_pairs(&self) -> bool {
-        false
-    }
-
-    fn accepts_cross_volume_ready_pairs(&self) -> bool {
-        false
-    }
-
-    /// Approve two already-ready sectors. Invoke first_done once after the first
-    /// record is durable and visible. An outer error reports no confirmed ACK.
-    fn try_write_ready_pair(
-        &self,
-        _: [ReadySectorWrite<'_>; 2],
-        _: &mut dyn FnMut(),
-    ) -> Result<PairApproval> {
-        Ok(PairApproval::Declined)
     }
 
     fn has_background_checkpoint(&self) -> bool {

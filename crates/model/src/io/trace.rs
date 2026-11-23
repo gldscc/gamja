@@ -59,15 +59,6 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 pub const RESPONSE_ID_HEADER: &str = "x-gamja-io-trace";
 
 #[derive(Default)]
-struct BlockApproval {
-    ready_ns: AtomicU64,
-    claimed_ns: AtomicU64,
-    peer_check_ns: AtomicU64,
-    proof_submit_ns: AtomicU64,
-    proof_flags: AtomicU8,
-}
-
-#[derive(Default)]
 struct OwnerReplies {
     count: AtomicU32,
     first_shard: AtomicU32,
@@ -196,7 +187,6 @@ pub struct Trace {
     memory_denial: AtomicU64,
     marks: [AtomicU64; PHASES],
     times: [AtomicU64; PHASES],
-    block_approval: BlockApproval,
     owner_replies: OwnerReplies,
     nfs_write: NfsWrite,
     blocking: BlockingHandoff,
@@ -228,7 +218,6 @@ impl Trace {
                 monotonic_start_ns: monotonic_at(start),
                 marks: Default::default(),
                 times: Default::default(),
-                block_approval: BlockApproval::default(),
                 owner_replies: OwnerReplies::default(),
                 nfs_write: NfsWrite::default(),
                 blocking: BlockingHandoff::default(),
@@ -291,36 +280,6 @@ impl Trace {
         self.nfs_write.authorized_ns.store(monotonic_ns(), Relaxed);
     }
 
-    pub fn mark_block_ready(&self, dispatched: bool) {
-        let ready = monotonic_ns();
-        self.block_approval.ready_ns.store(ready, Relaxed);
-        if dispatched {
-            self.block_approval.claimed_ns.store(ready, Relaxed);
-        }
-    }
-
-    pub fn mark_block_peer_check(&self) {
-        self.block_approval
-            .peer_check_ns
-            .store(monotonic_ns(), Relaxed);
-    }
-
-    pub fn mark_block_claimed(&self) {
-        if self.block_approval.ready_ns.load(Relaxed) != 0 {
-            self.block_approval
-                .claimed_ns
-                .store(monotonic_ns(), Relaxed);
-        }
-    }
-
-    pub fn mark_block_singleton_proof(&self, room: bool, same_cycle: bool, fits_transfer: bool) {
-        // Preserve each eligibility reason independently in the diagnostic row.
-        let flags = u8::from(room) | (u8::from(same_cycle) << 1) | (u8::from(fits_transfer) << 2);
-        self.block_approval.proof_flags.store(flags, Relaxed);
-        self.block_approval
-            .proof_submit_ns
-            .store(monotonic_ns(), Relaxed);
-    }
     pub fn span(self: &Arc<Self>, stage: Stage) -> Span {
         Span {
             trace: self.clone(),
@@ -369,11 +328,6 @@ impl Drop for Trace {
                 .each_ref()
                 .map(|mark| mark.load(Relaxed).saturating_sub(1)),
             times: self.times.each_ref().map(|time| time.load(Relaxed) / 1000),
-            block_ready_ns: self.block_approval.ready_ns.load(Relaxed),
-            block_claimed_ns: self.block_approval.claimed_ns.load(Relaxed),
-            block_peer_check_ns: self.block_approval.peer_check_ns.load(Relaxed),
-            block_proof_submit_ns: self.block_approval.proof_submit_ns.load(Relaxed),
-            block_proof_flags: self.block_approval.proof_flags.load(Relaxed),
             owner_reply_count: self.owner_replies.count.load(Relaxed),
             first_owner_shard: self.owner_replies.first_shard.load(Relaxed),
             first_owner_id: self.owner_replies.first_id.load(Relaxed),
@@ -410,11 +364,6 @@ struct Record {
     denial: u64,
     marks: [u64; PHASES],
     times: [u64; PHASES],
-    block_ready_ns: u64,
-    block_claimed_ns: u64,
-    block_peer_check_ns: u64,
-    block_proof_submit_ns: u64,
-    block_proof_flags: u8,
     owner_reply_count: u32,
     first_owner_shard: u32,
     first_owner_id: u64,
@@ -439,7 +388,7 @@ impl std::fmt::Display for Record {
         let denial = self.denial;
         write!(
             formatter,
-            "io_request pid={} id={} class={} op={op} xid={} status={} wall_ns={} total_us={} admitted_us={} bytes_admitted_us={} body_ready_us={} worker_start_us={} worker_done_us={} reply_ready_us={} reply_sent_us={} slot_released_us={} bytes_released_us={} storage_queue_us={} storage_us={} receive_us={} send_us={} slot_wait_us={} slot_held_us={} commit_queue_us={} device_queue_us={} device_us={} denied_memory_bytes={} available_memory_bytes={} block_ready_ns={} block_claimed_ns={} block_peer_check_ns={} block_proof_submit_ns={} block_proof_flags={} nfs_state_wait_us={} nfs_state_held_us={} nfs_read_body_us={} mono_start_ns={} nfs_body_ready_ns={} nfs_replay_claim_ns={} nfs_write_auth_ns={} http_admitted_us={} journal_queue_us={} ingress_wait_us={} bytes_wait_us={} shard_writer_wait_us={} owner_rpc_us={} owner_reply_count={} first_owner_shard={} first_owner_id={} last_owner_shard={} last_owner_id={} blocking_submitted_ns={} blocking_started_ns={} blocking_worker_tid={} put_hash_yield_us={} ublk_sector={} ublk_sectors={} ublk_callback_ns={}",
+            "io_request pid={} id={} class={} op={op} xid={} status={} wall_ns={} total_us={} admitted_us={} bytes_admitted_us={} body_ready_us={} worker_start_us={} worker_done_us={} reply_ready_us={} reply_sent_us={} slot_released_us={} bytes_released_us={} storage_queue_us={} storage_us={} receive_us={} send_us={} slot_wait_us={} slot_held_us={} commit_queue_us={} device_queue_us={} device_us={} denied_memory_bytes={} available_memory_bytes={} nfs_state_wait_us={} nfs_state_held_us={} nfs_read_body_us={} mono_start_ns={} nfs_body_ready_ns={} nfs_replay_claim_ns={} nfs_write_auth_ns={} http_admitted_us={} journal_queue_us={} ingress_wait_us={} bytes_wait_us={} shard_writer_wait_us={} owner_rpc_us={} owner_reply_count={} first_owner_shard={} first_owner_id={} last_owner_shard={} last_owner_id={} blocking_submitted_ns={} blocking_started_ns={} blocking_worker_tid={} put_hash_yield_us={} ublk_sector={} ublk_sectors={} ublk_callback_ns={}",
             std::process::id(),
             self.id,
             self.class.name(),
@@ -467,11 +416,6 @@ impl std::fmt::Display for Record {
             time(Stage::Device),
             denial >> 32,
             denial as u32,
-            self.block_ready_ns,
-            self.block_claimed_ns,
-            self.block_peer_check_ns,
-            self.block_proof_submit_ns,
-            self.block_proof_flags,
             time(Stage::NfsStateWait),
             time(Stage::NfsStateHeld),
             time(Stage::NfsReadBody),

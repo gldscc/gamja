@@ -46,13 +46,7 @@ pub(super) fn kind(path: &[String]) -> Option<Kind> {
         ["block", "cold"] => Object,
         ["block", "cold", "adaptive"] => Bool,
         ["block", "cold", "frame_bytes" | "min_idle_seconds"] => Number,
-        [
-            "block",
-            "coalesce_writes"
-            | "background_checkpoint"
-            | "pipeline_journal"
-            | "share_ready_execution",
-        ] => Bool,
+        ["block", "coalesce_writes" | "background_checkpoint"] => Bool,
         ["object_routing", "epoch"] => Number,
         ["object_routing", "datasets" | "pools"] => Array,
         ["object_routing", "owner"] => Object,
@@ -116,7 +110,7 @@ pub(super) fn kind(path: &[String]) -> Option<Kind> {
         ] => Number,
         ["s3", "bind" | "work_directory"] => String,
         ["s3", "buckets"] => Object,
-        ["s3", "staged_credits" | "remote_whole_reads"] => Bool,
+        ["s3", "staged_credits"] => Bool,
         [
             "s3",
             "max_connections"

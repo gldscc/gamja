@@ -108,240 +108,6 @@ fn one_bucket_uses_two_direct_owner_connections() {
 }
 
 #[test]
-fn whole_object_route_opens_once_and_keeps_that_version_through_body() -> model::Result<()> {
-    use contracts::shard::{ReadBody, ReadReply, ReadRequest, read_whole};
-    use model::{ObjectInfo, ObjectPage};
-    use std::{
-        io::{Read, Write},
-        sync::{
-            Mutex,
-            atomic::{AtomicUsize, Ordering},
-            mpsc,
-        },
-        time::{Duration, Instant},
-    };
-
-    type Pause = (mpsc::Sender<()>, mpsc::Receiver<()>, bool);
-
-    struct Observed {
-        inner: Arc<dyn ObjectService>,
-        heads: AtomicUsize,
-        opens: AtomicUsize,
-        next: Mutex<Option<Pause>>,
-    }
-    struct Paused {
-        body: Box<dyn ReadBody>,
-        pause: Pause,
-    }
-    impl Paused {
-        fn wait(&self) -> model::Result<()> {
-            let (started, resume, _) = &self.pause;
-            started.send(()).unwrap();
-            resume
-                .recv_timeout(Duration::from_secs(5))
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?;
-            Ok(())
-        }
-    }
-    impl ReadBody for Paused {
-        fn copy(
-            self: Box<Self>,
-            offset: u64,
-            length: u64,
-            out: &mut dyn Write,
-        ) -> model::Result<()> {
-            assert!(!self.pause.2);
-            self.wait()?;
-            self.body.copy(offset, length, out)
-        }
-        fn supports_frames(&self) -> bool {
-            self.pause.2
-        }
-        fn frames(
-            self: Box<Self>,
-            offset: u64,
-            length: u64,
-            sink: &mut dyn contracts::frames::FrameSink,
-        ) -> model::Result<()> {
-            assert!(self.body.supports_frames());
-            self.wait()?;
-            self.body.frames(offset, length, sink)
-        }
-    }
-    impl ObjectService for Observed {
-        fn open_read(&self, dataset: DatasetId, key: &str) -> Option<model::Result<ReadReply>> {
-            self.opens.fetch_add(1, Ordering::Relaxed);
-            self.inner.open_read(dataset, key).map(|opened| {
-                let mut opened = opened?;
-                if let Some(pause) = self.next.lock().unwrap().take() {
-                    opened.body = Box::new(Paused {
-                        body: opened.body,
-                        pause,
-                    });
-                }
-                Ok(opened)
-            })
-        }
-        fn head_object(&self, dataset: DatasetId, key: &str) -> model::Result<ObjectInfo> {
-            self.heads.fetch_add(1, Ordering::Relaxed);
-            self.inner.head_object(dataset, key)
-        }
-        fn put_object(
-            &self,
-            d: DatasetId,
-            k: &str,
-            i: &mut dyn Read,
-            c: ObjectCondition,
-            m: &[u8],
-        ) -> model::Result<ObjectInfo> {
-            self.inner.put_object(d, k, i, c, m)
-        }
-        fn get_range(
-            &self,
-            o: &ObjectInfo,
-            from: u64,
-            len: u64,
-            out: &mut dyn Write,
-        ) -> model::Result<()> {
-            self.inner.get_range(o, from, len, out)
-        }
-        fn delete_object(&self, d: DatasetId, k: &str, c: ObjectCondition) -> model::Result<()> {
-            self.inner.delete_object(d, k, c)
-        }
-        fn list_objects(
-            &self,
-            d: DatasetId,
-            p: &str,
-            a: Option<&str>,
-            l: usize,
-        ) -> model::Result<ObjectPage> {
-            self.inner.list_objects(d, p, a, l)
-        }
-        fn rename_object(&self, d: DatasetId, s: &str, t: &str) -> model::Result<()> {
-            self.inner.rename_object(d, s, t)
-        }
-    }
-
-    let work = tempfile::tempdir()?;
-    let pool = create_pool(&work.path().join("owner"));
-    let owner = pool.user_objects();
-    let store = pool.raw_store();
-    let dataset = DatasetId(7);
-    let key = "whole";
-    let payload = vec![0x17; 1 << 20];
-    let original =
-        owner.put_object_bytes(dataset, key, &payload, ObjectCondition::Missing, b"first")?;
-    let (resume, paused) = mpsc::channel();
-    let (started, running) = mpsc::channel();
-    let observed = Arc::new(Observed {
-        inner: owner.clone(),
-        heads: AtomicUsize::new(0),
-        opens: AtomicUsize::new(0),
-        next: Mutex::new(Some((started, paused, false))),
-    });
-    let mut limits = ServerConfig::loopback(0, TOKEN);
-    limits.max_workers = 1;
-    let listener = start_objects(limits, observed.clone(), 2)?;
-    let config = ClientConfig::new(listener.address(), TOKEN);
-    let client = Arc::new(ObjectClient::with_config(config.clone(), 2)?);
-    let owner_range = Arc::new(RangeObjects::scoped_owner(
-        2,
-        dataset,
-        String::new(),
-        None,
-        client.clone(),
-    )?);
-    let route: Arc<dyn ObjectService> = Arc::new(node::LocalObjects::new(Arc::new(
-        node::Owner::new(owner_range),
-    )));
-    let open = |key| {
-        read_whole(
-            &route,
-            ReadRequest {
-                dataset,
-                key,
-                expected_version: None,
-            },
-        )
-    };
-
-    let selected = open(key)?;
-    running.recv_timeout(Duration::from_secs(3)).unwrap();
-    assert_eq!(selected.object, original);
-    assert_eq!(
-        (
-            observed.heads.load(Ordering::Relaxed),
-            observed.opens.load(Ordering::Relaxed)
-        ),
-        (0, 1)
-    );
-    assert_eq!(store.activity().read_views, 1);
-    assert!(matches!(
-        client.head_object(dataset, key),
-        Err(Error::ResourceExhausted(_))
-    ));
-    owner.put_object_bytes(
-        dataset,
-        key,
-        &vec![0xa1; 8 << 20],
-        ObjectCondition::Version(original.version),
-        b"second",
-    )?;
-    resume.send(()).unwrap();
-    let mut out = Vec::new();
-    selected.body.copy(0, original.size, &mut out)?;
-    assert_eq!(out, payload);
-
-    let (resume, paused) = mpsc::channel();
-    let (started, running) = mpsc::channel();
-    *observed.next.lock().unwrap() = Some((started, paused, true));
-    let canceled = open(key)?;
-    running.recv_timeout(Duration::from_secs(3)).unwrap();
-    assert_eq!(canceled.object.size, 8 << 20);
-    assert_eq!(store.activity().read_views, 1);
-    drop(canceled);
-    resume.send(()).unwrap();
-    let until = Instant::now() + Duration::from_secs(3);
-    loop {
-        match open("missing") {
-            Err(Error::NotFound) => break,
-            Err(Error::ResourceExhausted(_)) if Instant::now() < until => {
-                std::thread::sleep(Duration::from_millis(2))
-            }
-            Err(error) => panic!("owner read worker not returned: {error}"),
-            Ok(_) => panic!("missing object returned a body"),
-        }
-    }
-    assert_eq!(store.activity().read_views, 0);
-    assert_eq!(
-        (
-            observed.heads.load(Ordering::Relaxed),
-            observed.opens.load(Ordering::Relaxed)
-        ),
-        (0, 3)
-    );
-    let stale = ObjectClient::with_config(config, 1)?;
-    assert!(matches!(
-        stale.open_whole_read(dataset, key),
-        Some(Err(Error::Conflict(_)))
-    ));
-    let wrong = ObjectClient::with_config(
-        ClientConfig::new(
-            listener.address(),
-            "wrong-authorization-token-for-loopback-tests",
-        ),
-        2,
-    )?;
-    assert!(matches!(
-        wrong.open_whole_read(dataset, key),
-        Some(Err(Error::Unauthorized))
-    ));
-    assert_eq!(observed.opens.load(Ordering::Relaxed), 3);
-    listener.shutdown()?;
-    Ok(())
-}
-
-#[test]
 fn one_volume_routes_to_two_durable_owners_and_fences_wrong_writers() {
     let work = tempfile::tempdir().unwrap();
     let ids = [ShardId(7), ShardId(11)];
@@ -440,7 +206,6 @@ fn combined_block_rpc_reports_uncertainty_if_flush_fails_after_write() {
         wrote: AtomicBool,
         fail_flush: AtomicBool,
         buffered: bool,
-        ready: bool,
     }
     impl BlockOwner for FailsAfterWrite {
         fn read(&self, _: Access, _: u64, _: &mut [u8]) -> model::Result<()> {
@@ -464,9 +229,6 @@ fn combined_block_rpc_reports_uncertainty_if_flush_fails_after_write() {
         fn coalesces_sector_writes(&self) -> bool {
             self.buffered
         }
-        fn accepts_ready_sector_pairs(&self) -> bool {
-            self.ready
-        }
     }
     let writer = [8; 16];
     let access = Access {
@@ -478,12 +240,11 @@ fn combined_block_rpc_reports_uncertainty_if_flush_fails_after_write() {
             writer,
         },
     };
-    for (buffered, ready) in [(false, false), (true, false), (false, true)] {
+    for buffered in [false, true] {
         let owner = Arc::new(FailsAfterWrite {
             wrote: AtomicBool::new(false),
             fail_flush: AtomicBool::new(true),
             buffered,
-            ready,
         });
         let charged = Arc::new(AtomicUsize::new(0));
         let mut config = ServerConfig::loopback(0, TOKEN);
@@ -504,24 +265,16 @@ fn combined_block_rpc_reports_uncertainty_if_flush_fails_after_write() {
         ));
         assert!(owner.wrote.load(Ordering::Relaxed));
         assert_eq!(charged.load(Ordering::Relaxed), SECTOR_BYTES + 75);
-        if ready {
-            owner.fail_flush.store(false, Ordering::Relaxed);
-            client
-                .write_and_flush(access, 0, &[9; SECTOR_BYTES])
-                .unwrap();
-        }
+        owner.fail_flush.store(false, Ordering::Relaxed);
+        client
+            .write_and_flush(access, 0, &[9; SECTOR_BYTES])
+            .unwrap();
         listener.shutdown().unwrap();
     }
 }
 
 #[test]
 fn block_checkpoint_uses_a_spare_worker_and_shutdown_joins_it() {
-    for ready in [false, true] {
-        check_block_checkpoint_with_two_workers(ready);
-    }
-}
-
-fn check_block_checkpoint_with_two_workers(ready: bool) {
     use contracts::block::Access;
     use std::sync::{
         Mutex,
@@ -531,7 +284,6 @@ fn check_block_checkpoint_with_two_workers(ready: bool) {
     use std::time::Duration;
 
     struct Checkpoint {
-        ready_lane: bool,
         ready: AtomicBool,
         entered: mpsc::Sender<()>,
         released: Mutex<mpsc::Receiver<()>>,
@@ -550,9 +302,7 @@ fn check_block_checkpoint_with_two_workers(ready: bool) {
         fn flush(&self, _: Access) -> model::Result<()> {
             Ok(())
         }
-        fn accepts_ready_sector_pairs(&self) -> bool {
-            self.ready_lane
-        }
+
         fn has_background_checkpoint(&self) -> bool {
             true
         }
@@ -572,7 +322,6 @@ fn check_block_checkpoint_with_two_workers(ready: bool) {
     let (entered, started) = mpsc::channel();
     let (release, released) = mpsc::channel();
     let owner = Arc::new(Checkpoint {
-        ready_lane: ready,
         ready: AtomicBool::new(false),
         entered,
         released: Mutex::new(released),
@@ -591,13 +340,9 @@ fn check_block_checkpoint_with_two_workers(ready: bool) {
             writer,
         },
     };
-    if ready {
-        client
-            .write_and_flush(access, 0, &[1; SECTOR_BYTES])
-            .unwrap();
-    } else {
-        client.write(access, 0, &[1; SECTOR_BYTES]).unwrap();
-    }
+    client
+        .write_and_flush(access, 0, &[1; SECTOR_BYTES])
+        .unwrap();
     started.recv_timeout(Duration::from_secs(1)).unwrap();
     client.flush(access).unwrap();
     let (stopped, finish) = mpsc::channel();

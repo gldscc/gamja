@@ -1,6 +1,5 @@
 use super::{Decoder, Encoder, FRAME_BYTES, MAX_ERROR, STREAM_MAGIC, VERSION};
 use bytes::Bytes;
-use contracts::frames::{CopyWriter, FrameSink};
 use model::io::trace::{read_failure, read_io_failure};
 use model::{Error, Result};
 use std::io::{Read, Write};
@@ -12,25 +11,6 @@ pub(crate) fn prefix() -> Bytes {
     Bytes::from(b)
 }
 
-pub(crate) fn object_prefix(object: &model::ObjectInfo) -> Result<Bytes> {
-    let metadata = model::encode_publication_result(object)?;
-    let mut bytes = Vec::with_capacity(4 + metadata.len());
-    bytes.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
-    bytes.extend(metadata);
-    Ok(Bytes::from(bytes))
-}
-
-pub(crate) fn read_object_prefix(reader: &mut dyn Read) -> Result<model::ObjectInfo> {
-    let mut size = [0; 4];
-    read_exact(reader, &mut size)?;
-    let size = u32::from_le_bytes(size) as usize;
-    if size > model::MAX_PUBLICATION_RESULT_BYTES {
-        return Err(Error::Corruption("RPC read metadata exceeds limit".into()));
-    }
-    let mut bytes = vec![0; size];
-    read_exact(reader, &mut bytes)?;
-    model::decode_publication_result(&bytes)
-}
 pub(crate) fn data(payload: &[u8]) -> Bytes {
     let mut b = Vec::with_capacity(payload.len() + 5);
     b.extend_from_slice(&data_header(payload.len()));
@@ -84,28 +64,6 @@ pub(crate) fn decode(reader: &mut dyn Read, expected: u64, output: &mut dyn Writ
             received,
         )?;
         output.write_all(&buffer[..length])?;
-        Ok(())
-    })
-}
-
-pub(crate) fn decode_frames(
-    reader: &mut dyn Read,
-    expected: u64,
-    sink: &mut dyn FrameSink,
-) -> Result<()> {
-    let mut fallback = None;
-    decode_stream(reader, expected, |reader, length, received| {
-        let read_payload = |reader: &mut dyn Read, bytes: &mut [u8]| {
-            read_stream_exact(reader, bytes, "rpc_frame_payload", expected, received)
-        };
-        if let Some(result) = sink.try_fill_frame(length, &mut |bytes| read_payload(reader, bytes))
-        {
-            return result;
-        }
-        // A small output frame must not expose any part of a truncated owner frame.
-        let buffer = fallback.get_or_insert_with(|| vec![0; FRAME_BYTES]);
-        read_payload(reader, &mut buffer[..length])?;
-        CopyWriter(sink).write_all(&buffer[..length])?;
         Ok(())
     })
 }
@@ -189,9 +147,6 @@ fn read_stream_exact(
     })
 }
 
-fn read_exact(reader: &mut dyn Read, bytes: &mut [u8]) -> Result<()> {
-    reader.read_exact(bytes).map_err(incomplete)
-}
 fn incomplete(error: std::io::Error) -> Error {
     Error::OutcomeUnknown(format!("RPC stream incomplete: {}", error.kind()))
 }
