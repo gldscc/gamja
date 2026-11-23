@@ -1,4 +1,5 @@
 //! Shard-local append and durability. Namespace materialization is a separate COW transaction.
+pub mod approval;
 mod checkpoint;
 #[cfg(test)]
 mod derived;
