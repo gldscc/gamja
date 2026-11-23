@@ -159,7 +159,6 @@ impl State {
             &record.grant,
             self.writer,
             record.device,
-            None,
         )
         .map_err(status)?
         .is_none()
@@ -264,8 +263,7 @@ impl State {
                     volume,
                     &record.grant,
                     self.writer,
-                    record.device,
-                    None,
+                    record.device
                 ),
                 Ok(Some(_))
             ) {
@@ -282,18 +280,13 @@ impl State {
             }
             // A previous invocation may have changed the kernel map before saving the record.
             // Confirm the exact successor on the recorded device before writing or resuming.
-            kernel::Device::adopt(
-                &self.directory,
-                volume,
-                &grant,
-                self.writer,
-                record.device,
-                None,
-            )
-            .map_err(status)?
-            .ok_or_else(|| {
-                Status::failed_precondition("kernel Block device did not adopt the successor grant")
-            })?;
+            kernel::Device::adopt(&self.directory, volume, &grant, self.writer, record.device)
+                .map_err(status)?
+                .ok_or_else(|| {
+                    Status::failed_precondition(
+                        "kernel Block device did not adopt the successor grant",
+                    )
+                })?;
             record.grant = grant;
             record.save(&path).map_err(status)?;
         }
@@ -303,7 +296,6 @@ impl State {
             &record.grant,
             self.writer,
             record.device,
-            None,
         )
         .map_err(status)?
         .ok_or_else(|| Status::failed_precondition("rebound kernel Block device is missing"))?;

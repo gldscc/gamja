@@ -53,15 +53,9 @@ impl State {
                 ));
             }
             if let Some(writer) = record.kernel_writer {
-                if let Some(device) = kernel::Device::adopt(
-                    &self.directory,
-                    volume,
-                    &grant,
-                    writer,
-                    record.device,
-                    Some(&self.credentials),
-                )
-                .map_err(status)?
+                if let Some(device) =
+                    kernel::Device::adopt(&self.directory, volume, &grant, writer, record.device)
+                        .map_err(status)?
                 {
                     self.devices.insert(id, Device::Kernel(device));
                     return Ok(());
@@ -200,16 +194,12 @@ impl State {
         }
         if let Some(writer) = record.kernel_writer {
             let volume = VolumeId(config::identity(id).map_err(unavailable)?);
-            let device = kernel::Device::adopt(
-                &self.directory,
-                volume,
-                &grant,
-                writer,
-                record.device,
-                Some(&self.credentials),
-            )
-            .map_err(status)?
-            .ok_or_else(|| Status::failed_precondition("staged kernel Block device is missing"))?;
+            let device =
+                kernel::Device::adopt(&self.directory, volume, &grant, writer, record.device)
+                    .map_err(status)?
+                    .ok_or_else(|| {
+                        Status::failed_precondition("staged kernel Block device is missing")
+                    })?;
             self.devices.insert(id.to_owned(), Device::Kernel(device));
         }
         let device = self
