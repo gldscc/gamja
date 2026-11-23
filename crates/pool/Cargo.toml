@@ -16,6 +16,7 @@ storage = { path = "../storage" }
 objects = { path = "../objects" }
 blake3 = "1.8.7"
 bytes = "1"
+getrandom = "0.4"
 rustix = { version = "1", features = ["fs"] }
 tokio = { version = "1", features = ["sync", "macros"] }
 

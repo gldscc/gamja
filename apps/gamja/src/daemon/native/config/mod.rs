@@ -643,7 +643,7 @@ impl Settings {
             return Err(Error::InvalidArgument("invalid native NFS limits"));
         }
         if let Some(block) = &self.block {
-            block.validate()?;
+            block.validate(self.max_blocking_workers)?;
         }
         if let Some(registry) = &self.registry {
             registry.validate(self)?;

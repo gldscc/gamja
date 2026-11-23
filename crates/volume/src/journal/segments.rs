@@ -49,7 +49,7 @@ impl Segments {
         }
         Ok(Self {
             identity,
-            directory: directory.to_owned(),
+            directory: sync.directory_path(directory).into_owned(),
             sync,
             tails: std::array::from_fn(|_| AtomicU64::new(HEADER)),
             cached: Default::default(),
@@ -129,9 +129,6 @@ impl Segments {
                 fs::rename(temp, path)?;
                 self.sync.sync_all()?;
                 file
-            }
-            Err(Error::Io(e)) if e.kind() == ErrorKind::NotFound => {
-                return Err(corrupt("published journal segment is missing"));
             }
             Err(e) => return Err(e),
         };
@@ -251,7 +248,11 @@ impl Segments {
         if self.address(address.segment, address.offset) != address {
             return Err(corrupt("journal locator belongs to another segment"));
         }
-        let length = self.file(address.segment, false)?.metadata()?.len();
+        let length = self
+            .file(address.segment, false)
+            .map_err(missing_segment)?
+            .metadata()?
+            .len();
         if !(HEADER..=SEGMENT_BYTES).contains(&length) || u64::from(address.offset) >= length {
             return Err(corrupt("journal segment bounds differ"));
         }
@@ -338,5 +339,14 @@ impl crate::transaction::Inner {
             .get()
             .ok_or_else(|| corrupt("journal segment address space is unbound"))?
             .read_address(address, output)
+    }
+}
+
+pub(super) fn missing_segment(error: Error) -> Error {
+    match &error {
+        Error::Io(cause) if cause.kind() == ErrorKind::NotFound => {
+            corrupt("published journal segment is missing")
+        }
+        _ => error,
     }
 }

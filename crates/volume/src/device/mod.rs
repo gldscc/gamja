@@ -4,6 +4,7 @@ mod allocation;
 mod scratch;
 pub(crate) use scratch::scratch_read;
 mod append;
+mod backing;
 mod commit;
 pub(crate) mod frame_io;
 mod gc;
@@ -80,6 +81,7 @@ struct Device {
     header: DeviceHeader,
     capacity: u64,
     tail: u64,
+    needs_flush: bool,
     cache: HeaderCache,
     bank: u8,
     bank_digest: [u8; 32],
@@ -145,6 +147,8 @@ pub struct Group {
     reader: Mutex<Option<SnapshotReader>>,
     pins: Arc<AtomicUsize>,
     maintenance: bool,
+    writer_revocation: bool,
+    metadata_headroom: Option<bool>,
     excluded: Option<u32>,
     scratch_serial: Arc<AtomicU64>,
 }

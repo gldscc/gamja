@@ -204,7 +204,7 @@ impl Drop for LocalWaiter<'_> {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         admission.journal_waiters -= 1;
-        if admission.draining {
+        if admission.is_closed() {
             self.store.inner.changed.notify_all();
         }
     }
@@ -344,7 +344,7 @@ impl Store {
         if self.is_fenced() {
             return Err(fenced());
         }
-        if state.draining {
+        if state.is_closed() {
             return Err(Error::ResourceExhausted("raw store is draining".into()));
         }
         Ok(())

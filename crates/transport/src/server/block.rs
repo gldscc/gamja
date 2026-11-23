@@ -6,30 +6,44 @@ use model::io::trace::{self, Operation, Stage};
 use model::{Error, Result};
 use std::sync::Arc;
 
+mod ready;
 mod staging;
+pub(super) use ready::ReadyLane;
 
 pub(super) fn start_checkpoint(state: &ServerState) -> Option<tokio::task::JoinHandle<Result<()>>> {
     let super::Backend::Block(owner, _) = &state.backend else {
         return None;
     };
+    let owner = owner.clone();
+    start_background(state, move || owner.checkpoint_background())
+}
+
+pub(super) fn start_attachment_recovery(
+    state: &ServerState,
+) -> Option<tokio::task::JoinHandle<Result<()>>> {
+    let admin = state.config.block_admin.as_ref()?.owner.clone();
+    start_background(state, move || admin.recover_attachment_capacity())
+}
+
+fn start_background(
+    state: &ServerState,
+    operation: impl FnOnce() -> Result<()> + Send + 'static,
+) -> Option<tokio::task::JoinHandle<Result<()>>> {
     // A background job leaves capacity for a new foreground request.
     let permit = state.workers.clone().try_acquire_owned().ok()?;
     if state.workers.available_permits() == 0 {
         return None;
     }
-    let owner = owner.clone();
     Some(tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        model::io::with_class(model::io::Class::Background, || {
-            owner.checkpoint_background()
-        })
+        model::io::with_class(model::io::Class::Background, operation)
     }))
 }
 
-pub(super) fn checkpoint_result(
+pub(super) fn background_result(
     job: std::result::Result<Result<()>, tokio::task::JoinError>,
 ) -> Result<()> {
-    match job.map_err(|_| Error::OutcomeUnknown("Block checkpoint worker stopped".into()))? {
+    match job.map_err(|_| Error::OutcomeUnknown("Block background worker stopped".into()))? {
         Err(Error::ResourceExhausted(_) | Error::Conflict(_)) => Ok(()),
         result => result,
     }
@@ -64,109 +78,148 @@ pub(super) async fn admin(
     }) else {
         return reply_error(Error::Unauthorized);
     };
+    let input_reserved = admin.input_reserved;
     let admin = admin.owner.clone();
-    work::message(request.into_body(), state, move |bytes| {
-        let (command, mut decoder) = Decoder::request(bytes)?;
-        let volume = contracts::block::VolumeId(decoder.take(16)?.try_into().unwrap());
-        volume.validate()?;
-        let shard = contracts::routing::ShardId(decoder.u32()?);
-        let epoch = contracts::routing::OwnerEpoch(decoder.u64()?);
-        let pool: [u8; 16] = decoder.take(16)?.try_into().unwrap();
-        if epoch.0 == 0 || shard != admin.shard() || pool != admin.pool_id() {
+    let Some(recovery_wake) = state.attachment_recovery.clone() else {
+        return work::message(request.into_body(), state, move |bytes| {
+            dispatch_admin(admin.as_ref(), bytes, input_reserved, &mut false)
+        })
+        .await;
+    };
+    let (prepared, bytes) = match work::prepare_message(request.into_body(), state).await {
+        Ok(message) => message,
+        Err(error) => return reply_error(error),
+    };
+    work::run_message_then(
+        prepared,
+        move || {
+            let mut recovery = false;
+            let reply = dispatch_admin(admin.as_ref(), &bytes, input_reserved, &mut recovery);
+            Ok((reply, recovery))
+        },
+        move |result| {
+            let (reply, recovery) = result?;
+            if recovery {
+                recovery_wake.notify_one();
+            }
+            reply
+        },
+    )
+    .await
+}
+
+fn dispatch_admin(
+    admin: &dyn contracts::block::BlockAdmin,
+    bytes: &[u8],
+    input_reserved: bool,
+    recovery: &mut bool,
+) -> Result<Vec<u8>> {
+    let (command, mut decoder) = Decoder::request(bytes)?;
+    let volume = contracts::block::VolumeId(decoder.take(16)?.try_into().unwrap());
+    volume.validate()?;
+    let shard = contracts::routing::ShardId(decoder.u32()?);
+    let epoch = contracts::routing::OwnerEpoch(decoder.u64()?);
+    let pool: [u8; 16] = decoder.take(16)?.try_into().unwrap();
+    if epoch.0 == 0 || shard != admin.shard() || pool != admin.pool_id() {
+        return Err(Error::InvalidArgument(
+            "Block administration scope does not match owner",
+        ));
+    }
+    match command {
+        block::RELOCATE => {
+            let action = block::decode_action(&mut decoder)?;
+            let id = decoder.take(16)?.try_into().unwrap();
+            let target_pool = decoder.take(16)?.try_into().unwrap();
+            let attachment = contracts::block::Attachment {
+                generation: decoder.u64()?,
+                writer: decoder.take(16)?.try_into().unwrap(),
+            };
+            attachment.validate()?;
+            decoder.finish()?;
+            let request = contracts::block::RelocationRequest {
+                id,
+                target_pool,
+                source: contracts::block::Access {
+                    volume,
+                    shard,
+                    owner_epoch: epoch,
+                    attachment,
+                },
+            };
+            let result = model::io::with_class(model::io::Class::Background, || {
+                admin.relocate(request, action)
+            })?;
+            let mut response = Encoder::response();
+            block::encode_state(&mut response, result);
+            return response.finish();
+        }
+        block::BEGIN_IMPORT
+        | block::IMPORT_ROWS
+        | block::IMPORT_BATCH
+        | block::CHECK_IMPORT
+        | block::PUBLISH_IMPORT => {
+            let import = block::decode_import(&mut decoder, volume, epoch)?;
+            let target = admin.import().ok_or(Error::InvalidArgument(
+                "owner does not support Block import",
+            ))?;
+            return model::io::with_class(model::io::Class::Background, || {
+                staging::dispatch(target, command, import, decoder, input_reserved)
+            });
+        }
+        block::CREATE => {
+            let capacity = decoder.u64()?;
+            decoder.finish()?;
+            admin.create(volume, epoch, capacity)?;
+        }
+        block::GRANT | block::REVOKE => {
+            let attachment = contracts::block::Attachment {
+                generation: decoder.u64()?,
+                writer: decoder.take(16)?.try_into().unwrap(),
+            };
+            attachment.validate()?;
+            decoder.finish()?;
+            if command == block::GRANT {
+                let result = admin.grant(volume, epoch, attachment);
+                if result
+                    .as_ref()
+                    .is_err_and(|error| error.is_segment_reserve_exhausted())
+                {
+                    *recovery = true;
+                }
+                result?;
+            } else {
+                admin.revoke(volume, epoch, attachment)?;
+            }
+        }
+        block::VERIFY_RELOCATION | block::ACTIVATE_RELOCATION => {
+            let proof = contracts::block::Relocation {
+                source_pool: decoder.take(16)?.try_into().unwrap(),
+                bytes: decoder.u64()?,
+                writer_generation: decoder.u64()?,
+            };
+            if command == block::ACTIVATE_RELOCATION {
+                let attachment = contracts::block::Attachment {
+                    generation: proof.writer_generation,
+                    writer: decoder.take(16)?.try_into().unwrap(),
+                };
+                decoder.finish()?;
+                admin.activate_relocation(volume, epoch, proof, attachment)?;
+            } else {
+                decoder.finish()?;
+                admin.verify_relocation(volume, epoch, proof)?;
+            }
+        }
+        block::DELETE => {
+            decoder.finish()?;
+            admin.delete(volume, epoch)?;
+        }
+        _ => {
             return Err(Error::InvalidArgument(
-                "Block administration scope does not match owner",
+                "unknown Block administration command",
             ));
         }
-        match command {
-            block::RELOCATE => {
-                let action = block::decode_action(&mut decoder)?;
-                let id = decoder.take(16)?.try_into().unwrap();
-                let target_pool = decoder.take(16)?.try_into().unwrap();
-                let attachment = contracts::block::Attachment {
-                    generation: decoder.u64()?,
-                    writer: decoder.take(16)?.try_into().unwrap(),
-                };
-                attachment.validate()?;
-                decoder.finish()?;
-                let request = contracts::block::RelocationRequest {
-                    id,
-                    target_pool,
-                    source: contracts::block::Access {
-                        volume,
-                        shard,
-                        owner_epoch: epoch,
-                        attachment,
-                    },
-                };
-                let result = model::io::with_class(model::io::Class::Background, || {
-                    admin.relocate(request, action)
-                })?;
-                let mut response = Encoder::response();
-                block::encode_state(&mut response, result);
-                return response.finish();
-            }
-            block::BEGIN_IMPORT
-            | block::IMPORT_ROWS
-            | block::IMPORT_BATCH
-            | block::CHECK_IMPORT
-            | block::PUBLISH_IMPORT => {
-                let import = block::decode_import(&mut decoder, volume, epoch)?;
-                let target = admin.import().ok_or(Error::InvalidArgument(
-                    "owner does not support Block import",
-                ))?;
-                return model::io::with_class(model::io::Class::Background, || {
-                    staging::dispatch(target, command, import, decoder)
-                });
-            }
-            block::CREATE => {
-                let capacity = decoder.u64()?;
-                decoder.finish()?;
-                admin.create(volume, epoch, capacity)?;
-            }
-            block::GRANT | block::REVOKE => {
-                let attachment = contracts::block::Attachment {
-                    generation: decoder.u64()?,
-                    writer: decoder.take(16)?.try_into().unwrap(),
-                };
-                attachment.validate()?;
-                decoder.finish()?;
-                if command == block::GRANT {
-                    admin.grant(volume, epoch, attachment)?;
-                } else {
-                    admin.revoke(volume, epoch, attachment)?;
-                }
-            }
-            block::VERIFY_RELOCATION | block::ACTIVATE_RELOCATION => {
-                let proof = contracts::block::Relocation {
-                    source_pool: decoder.take(16)?.try_into().unwrap(),
-                    bytes: decoder.u64()?,
-                    writer_generation: decoder.u64()?,
-                };
-                if command == block::ACTIVATE_RELOCATION {
-                    let attachment = contracts::block::Attachment {
-                        generation: proof.writer_generation,
-                        writer: decoder.take(16)?.try_into().unwrap(),
-                    };
-                    decoder.finish()?;
-                    admin.activate_relocation(volume, epoch, proof, attachment)?;
-                } else {
-                    decoder.finish()?;
-                    admin.verify_relocation(volume, epoch, proof)?;
-                }
-            }
-            block::DELETE => {
-                decoder.finish()?;
-                admin.delete(volume, epoch)?;
-            }
-            _ => {
-                return Err(Error::InvalidArgument(
-                    "unknown Block administration command",
-                ));
-            }
-        }
-        Encoder::response().finish()
-    })
-    .await
+    }
+    Encoder::response().finish()
 }
 
 pub(super) async fn call(
@@ -184,6 +237,7 @@ pub(super) async fn call(
         .min(block::WIRE_LIMIT)
         .min(state.config.max_stream_bytes.min(usize::MAX as u64) as usize);
     let checkpoint = state.block_checkpoint.clone();
+    let ready_owner = state.block_ready.as_ref().map(|_| owner.clone());
     let dispatch = move |bytes: Vec<u8>| {
         let (command, mut d) = Decoder::request(&bytes)?;
         if trace::enabled()
@@ -241,6 +295,23 @@ pub(super) async fn call(
         Ok(message) => message,
         Err(error) => return reply_error(error),
     };
+    if let (Some(lane), Some(owner)) = (&state.block_ready, ready_owner) {
+        match ready_sector(&bytes, writer, maximum) {
+            Ok(Some(sector)) => {
+                return lane
+                    .submit(
+                        owner,
+                        state.block_checkpoint.clone(),
+                        prepared,
+                        bytes,
+                        sector,
+                    )
+                    .await;
+            }
+            Ok(None) => {}
+            Err(error) => return work::observed_reply(reply_error(error), prepared.trace()),
+        }
+    }
     work::run_message_then(
         prepared,
         move || dispatch(bytes),
@@ -305,9 +376,6 @@ pub(super) async fn read(
     if let Err(error) = permit.extend(state, length + framed + 128) {
         return reply_error(error);
     }
-    if let Err(error) = permit.start(state).await {
-        return reply_error(error);
-    }
     if length <= crate::wire::FRAME_BYTES {
         return work::single_frame_stream(permit, length, move |output| {
             owner.read(access, offset, output)
@@ -319,4 +387,25 @@ pub(super) async fn read(
         output.write_all(&bytes)?;
         Ok(())
     })
+}
+
+fn ready_sector(
+    bytes: &[u8],
+    writer: [u8; 16],
+    maximum: usize,
+) -> Result<Option<(contracts::block::Access, u64)>> {
+    let (command, mut d) = Decoder::request(bytes)?;
+    if command != block::WRITE_AND_FLUSH {
+        return Ok(None);
+    }
+    let access = authorize(&mut d, writer)?;
+    let offset = d.u64()?;
+    let length = d.u32()? as usize;
+    if length != SECTOR_BYTES {
+        return Ok(None);
+    }
+    block::bounds(offset, length, maximum)?;
+    d.take(length)?;
+    d.finish()?;
+    Ok(Some((access, offset)))
 }

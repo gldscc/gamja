@@ -1,16 +1,14 @@
 //! The bounded completed replay store and its separate new-execution domain.
-use super::super::Replay;
+use crate::replay_log::ReplayLog;
 use std::{
-    collections::VecDeque,
     io,
     net::IpAddr,
     sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 pub(in crate::server) struct Cache {
-    completed: Mutex<VecDeque<Replay>>,
+    completed: Mutex<ReplayLog>,
     execution: RwLock<()>,
-    max_bytes: usize,
 }
 
 pub(in crate::server) struct Execution<'a, Guard> {
@@ -19,17 +17,17 @@ pub(in crate::server) struct Execution<'a, Guard> {
 }
 
 impl Cache {
-    pub fn new(completed: VecDeque<Replay>, max_bytes: usize) -> Self {
+    pub fn new(completed: ReplayLog) -> Self {
         Self {
             completed: Mutex::new(completed),
             execution: RwLock::new(()),
-            max_bytes,
         }
     }
 
     pub fn lookup(&self, peer: IpAddr, digest: [u8; 32]) -> io::Result<Option<Vec<u8>>> {
         Ok(self
             .completed()?
+            .entries()
             .iter()
             .find(|r| r.peer == peer && r.digest == digest)
             .map(|r| r.response.clone()))
@@ -38,6 +36,7 @@ impl Cache {
     pub fn contains(&self, peer: IpAddr, digests: &[[u8; 32]]) -> io::Result<bool> {
         Ok(self
             .completed()?
+            .entries()
             .iter()
             .any(|r| r.peer == peer && digests.contains(&r.digest)))
     }
@@ -58,15 +57,12 @@ impl Cache {
         })
     }
 
-    pub fn snapshot<T>(
-        &self,
-        read: impl FnOnce(&VecDeque<Replay>) -> io::Result<T>,
-    ) -> io::Result<T> {
+    pub fn snapshot<T>(&self, read: impl FnOnce(&ReplayLog) -> io::Result<T>) -> io::Result<T> {
         let current = self.completed()?;
         read(&current)
     }
 
-    fn completed(&self) -> io::Result<MutexGuard<'_, VecDeque<Replay>>> {
+    fn completed(&self) -> io::Result<MutexGuard<'_, ReplayLog>> {
         let completed = self.completed.lock().map_err(|_| unavailable())?;
         if self.execution.is_poisoned() {
             return Err(unavailable());
@@ -96,20 +92,7 @@ impl<Guard> Execution<'_, Guard> {
     ) -> io::Result<()> {
         let mut completed = self.cache.completed()?;
         for (digest, response) in replies {
-            while !completed.is_empty()
-                && (completed.len() >= 128
-                    || completed.iter().map(|r| r.response.len()).sum::<usize>() + response.len()
-                        > self.cache.max_bytes)
-            {
-                completed.pop_front();
-            }
-            if response.len() <= self.cache.max_bytes {
-                completed.push_back(Replay {
-                    peer,
-                    digest,
-                    response: response.to_vec(),
-                });
-            }
+            completed.remember(peer, digest, response);
         }
         Ok(())
     }

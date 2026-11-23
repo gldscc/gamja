@@ -1,0 +1,71 @@
+{
+  "scope": "Real Linux Gamja raw block devices, kTLS and userspace TLS server fixture, aarch64 Linux 6.8.0-117-generic. Nine concurrent two-shard attachments from one worker. The two logical owner routes terminate at the same loopback fixture. No Kubernetes PVC, physical media, or mixed S3/NFS measurement.",
+  "trial_commit": "c00139f465a8d19c0833614deadc05d604880b54",
+  "rollback_commit": "aa9cdd8abcf3c82d4db17dc4992ecb6c48e3109c",
+  "source": {
+    "baseline_helper": "bd5171f6",
+    "baseline_helper_sha256": "c33dd169465346d921516732acab2790d06a79c567670e2aa7909ea9834b1e16",
+    "module_for_both_arms_sha256": "b6c260a0348c6be79f0fed5710802c8edd3355a524f557ca25d03addd7ed3a4b",
+    "shared_helper_sha256": "5c4b7bee7b1de51a6677a9f11a133806a75055bc88cfc9f83f84b8299bced176"
+  },
+  "method": [
+    "Use dev/benchmarks/block-csi/shared_owner.py from the trial commit. With the trial module loaded and the baseline helper use --count-only, and repeat with the trial helper and no fixture flag.",
+    "Open all nine block devices concurrently. Count accepted TLS sessions, write distinguishable 4 KiB payloads and read them back by volume. Hold one WRITE reply on shard 0 in the fixture. Concurrently submit a different volume's WRITE on that route and another volume's WRITE on shard 1.",
+    "Capture a separate trial against the shared helper using the module's gamja_block_owner_rpc and gamja_block_request events. The held-channel follower is uniquely identified by the successful shard-0 WRITE at owner offset 4096. The scripted hold is at least 60 ms in the shared-channel run, while the earlier helper's follower is allowed to finish while the first request is still held.",
+    "Force the shared TCP session closed after the first volume's WRITE body reaches the fixture. Recover that peer through another unchanged volume grant and verify both the first volume's persistent in-device write fence and its sibling's successful I/O."
+  ],
+  "baseline_untraced": {
+    "independent_owner_write_ms": 0.124572,
+    "same_channel_delayed_write_ms": 0.094324,
+    "sessions_for_nine_attachments": 18
+  },
+  "shared_untraced": {
+    "grant_fence_survives_reconnect": true,
+    "independent_owner_write_ms": 0.266308,
+    "initializer_reclaimed": true,
+    "other_realm_rejected": true,
+    "same_channel_delayed_write_ms": 70.547392,
+    "sessions_after_reconnect": 3,
+    "sessions_for_nine_attachments": 2,
+    "sibling_io_after_detach": true,
+    "stale_grant_isolated": true
+  },
+  "shared_trace": {
+    "spans": 27,
+    "held_peer_follower": {
+      "cookie": 48,
+      "shard": 0,
+      "op": 31,
+      "offset": 4096,
+      "elapsed_ns": 66756026,
+      "channel_wait_ns": 66620373,
+      "error": 0
+    }
+  },
+  "shared_trace_client": {
+    "grant_fence_survives_reconnect": true,
+    "independent_owner_write_ms": 0.218771,
+    "initializer_reclaimed": true,
+    "other_realm_rejected": true,
+    "same_channel_delayed_write_ms": 66.792273,
+    "sessions_after_reconnect": 3,
+    "sessions_for_nine_attachments": 2,
+    "sibling_io_after_detach": true,
+    "stale_grant_isolated": true
+  },
+  "write_outcome_regression": {
+    "known_rejection_flush": "passed",
+    "unknown_write_fence": "passed",
+    "new_generation_owner_authorization": "passed",
+    "dropped_reply_no_retry": "passed",
+    "unrelated_lane": "passed"
+  },
+  "csi_unit_tests": {
+    "command": "mise run test block-csi",
+    "passed": 9,
+    "failed": 0
+  },
+  "decision": "Restore the earlier default. One shared session per owner reduces the measured session count from 18 to 2 but forces an otherwise independent volume to wait on that owner's outstanding exchange. The traced channel accounts for nearly the entire delayed WRITE. Keep the peer identity, one-initializer, grant independence/uncertainty, and lease work in the trial commit for comparison with multiple bounded channels per owner and channel-aware dispatch.",
+  "follow_up_verification": "Exercise multiple volumes per owner against the production server in Kubernetes at equal owner session, worker, memory and queue limits. Compare single and mixed protocol p99, goodput and write amplification, preserve FLUSH, old-writer fencing and crash recovery, and verify idle and fault behavior including control-plane and CSI process loss.",
+  "cleanup": "Removed test devices, TLS credentials, guest trace instance, both loaded modules, builder containers and builder image. Restored the test Colima profile to Stopped."
+}

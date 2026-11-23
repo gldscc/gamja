@@ -40,6 +40,12 @@ Prefer `prepare_many_encoded_in(tx, &[&EncodedBlob])` when publishing multiple b
 
 Internal operation IDs use the reserved high-bit counter and check existing stage IDs before allocation. Explicit CLI IDs occupying the same range are skipped with a bounded collision search. A failed/uncommitted transaction may reuse its private tentative ID later; no valid external receipt existed for it.
 
+Files checkpoint prefixes containing repeated single-frame bodies can verify
+each approved frame against canonical bytes under a snapshot before entering
+the writer. The bounded proofs borrow the input frames. The writer still
+resolves the index through its current overlay and validates the full Locator.
+It reuses a body proof only for the original input with the same Locator.
+
 ## Read path and memory
 
 A range seek uses reverse B+Tree lookup of the logical start, then streams Manifest blocks and resolves only overlapping handles. Each affected chunk's bounds, codec, decoded length and digest are checked. Full-object reads additionally verify the final stream hash and Manifest terminal chunk count. Corruption in an unrelated chunk does not force a small range to decode that chunk.

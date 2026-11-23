@@ -7,8 +7,8 @@ from pathlib import Path
 import re
 
 from block_scheduler import retained_window, timestamp
-from journal_phases import load
-from request_stages import percentile, requests
+from journal_phases import load, records
+from request_stages import STORAGE_DEVICE_FIELDS, percentile, requests
 
 EVENT = re.compile(r"-(\d+)\s+\[\d+\].*? (\d+)\.(\d+): (\w+): (.*)")
 SYNC = re.compile(r"dev (\d+,\d+) ino (\d+)")
@@ -88,6 +88,14 @@ def kernel_intervals(path):
     return syncs, flushes, commits, capture
 
 
+def kernel_capture(directory):
+    for name in ("proof-kernel.log", "block-scheduler.log"):
+        path = directory / name
+        if path.is_file():
+            return kernel_intervals(path)
+    return {}, {}, {}, (None, None)
+
+
 def overlap(interval, others):
     """Duration covered by the union, clipped to interval."""
     start, end = interval
@@ -127,7 +135,7 @@ def kernel_evidence(phase, kernel):
     return evidence
 
 
-def durable_queue_wait(phase, grants):
+def durable_queue_wait(phase, grants, kernel=None):
     queued = phase["ready_ns"], phase["granted_ns"]
     by_class = defaultdict(list)
     competing = []
@@ -136,18 +144,65 @@ def durable_queue_wait(phase, grants):
         end = min(queued[1], holder["done_ns"])
         if end > begin:
             by_class[holder["class"]].append((begin, end))
-            competing.append(dict(overlap_ns=end - begin, **{
-                key: holder[key] for key in ("class", "phase", "op", "request")}))
+            competing.append((end - begin, holder))
+    largest = []
+    for duration, holder in sorted(competing, key=lambda row: row[0], reverse=True)[:4]:
+        detail = dict(overlap_ns=duration, **{
+            key: holder[key] for key in ("class", "phase", "op", "request")})
+        if kernel is not None and (evidence := kernel_evidence(holder, kernel)):
+            detail["kernel"] = evidence
+        largest.append(detail)
     return dict(
         observed_durable_overlap_ns={kind: overlap(queued, spans) for kind, spans in by_class.items()},
         observed_durable_busy_ns=overlap(queued, [span for spans in by_class.values() for span in spans]),
-        largest_durable_holders=sorted(competing, key=lambda row: row["overlap_ns"], reverse=True)[:4],
+        largest_durable_holders=largest,
     )
 
 
 def stats(values):
     return {"count": len(values), **{name: percentile(values, p)
                                      for name, p in (("p50", .5), ("p95", .95), ("p99", .99), ("max", 1))}}
+
+
+def checkpoint_writers(probes, leases):
+    """Attribute each successful checkpoint to at most one Store writer."""
+    by_process = defaultdict(lambda: defaultdict(list))
+    for lease in leases:
+        if lease["class"] == "control":
+            by_process[lease["pid"]][lease.get("store")].append(lease)
+    matched = set()
+    for probe in probes:
+        if not probe.get("ok", 1) or not 0 < probe["writer_ns"] <= probe["commit_ns"] <= probe["done_ns"]:
+            continue
+        stores = by_process.get(probe["pid"], {})
+        rows = (stores.get(probe["store"], ()) if "store" in probe
+                else (row for leases in stores.values() for row in leases))
+        candidates = [row for row in rows
+                      if row["granted_ns"] <= probe["writer_ns"] <= probe["commit_ns"]
+                      <= row["released_ns"] <= probe["done_ns"]]
+        if len(candidates) == 1:
+            row, = candidates
+            matched.add((row["pid"], row.get("store"), row["granted_ns"], row["released_ns"]))
+    return matched
+
+
+def checkpoint_writer_intervals(probes, leases):
+    intervals = defaultdict(set)
+    for pid, _, begin, end in checkpoint_writers(probes, leases):
+        intervals[pid].add((begin, end))
+    return intervals
+
+
+def request_checkpoint_overlap(owner, holds):
+    if not owner or not (start := owner.get("mono_start_ns", 0)):
+        return None
+    end = start + owner["total_us"] * 1000
+    result = {"request_ns": overlap((start, end), holds)}
+    if 0 < owner.get("body_ready_us", 0) <= owner["total_us"]:
+        body = start + owner["body_ready_us"] * 1000
+        result.update(before_body_ready_ns=overlap((start, body), holds),
+                      after_body_ready_ns=overlap((body, end), holds))
+    return result
 
 
 def analyze(directory):
@@ -164,12 +219,12 @@ def analyze(directory):
              "s3_wire receive ": wire_received}
     detail = directory / "s3-put.log"
     for line in detail.read_text().splitlines() if detail.is_file() else ():
-        for prefix, records in kinds.items():
+        for prefix, detail_rows in kinds.items():
             if line.startswith(prefix):
                 fields = dict(word.split("=", 1) for word in line[len(prefix):].split())
                 request = int(fields.pop("request", "0"))
                 if request:
-                    records[request] = {name: int(number) for name, number in fields.items()}
+                    detail_rows[request] = {name: int(number) for name, number in fields.items()}
                 break
     phases, intervals = defaultdict(list), defaultdict(list)
     for row in load(directory / "journal-phases.log"):
@@ -178,13 +233,22 @@ def analyze(directory):
             intervals[row["pid"], row["domain"]].append(row)
         if row["class"] == "s3" and row["request"]:
             phases[row["request"]].append(row)
-    kernel_log = directory / "block-scheduler.log"
-    kernel = kernel_intervals(kernel_log) if kernel_log.is_file() else ({}, {}, {}, (None, None))
+    kernel = kernel_capture(directory)
+    checkpoint_log = directory / "s3-checkpoints.log"
+    lease_log = directory / "commit-writers.log"
+    holds = None
+    if checkpoint_log.is_file() and lease_log.is_file():
+        holds = checkpoint_writer_intervals(
+            records(checkpoint_log, "s3_checkpoint_probe ", ("store",)),
+            records(lease_log, "commit_writer ", ("class", "store")),
+        )
 
     joined = []
-    mark_names = ("http_admitted", "bytes_admitted", "body_ready", "worker_start", "worker_done",
-                  "reply_ready", "receive", "ingress_wait", "bytes_wait", "slot_wait",
-                  "storage_queue", "storage", "shard_writer_wait", "device_queue", "device", "put_hash_yield")
+    mark_names = ("total", "http_admitted", "bytes_admitted", "body_ready", "worker_start", "worker_done",
+                  "reply_ready", "reply_sent", "receive", "ingress_wait", "bytes_wait", "slot_wait",
+                  "storage_queue", "storage", "journal_queue", "commit_queue",
+                  "shard_writer_wait", "put_hash_yield",
+                  *(field.removesuffix("_us") for field in STORAGE_DEVICE_FIELDS))
     for attempt in successes:
         request = attempt.get("server_request")
         if request not in by_id and request not in publications and request not in phases and request not in wire_received:
@@ -198,7 +262,7 @@ def analyze(directory):
                              queue_ns=queued[1] - queued[0],
                              grant_service_ns=phase["done_ns"] - phase["granted_ns"],
                              syscall_ns=end-start if start else None,
-                             **durable_queue_wait(phase, intervals[phase["pid"], phase["domain"]]),
+                             **durable_queue_wait(phase, intervals[phase["pid"], phase["domain"]], kernel),
                              **kernel_evidence(phase, kernel)))
         sent, headers = (attempt.get(name) for name in
                          ("body_sent_monotonic_ns", "response_headers_monotonic_ns"))
@@ -210,7 +274,9 @@ def analyze(directory):
                            owner_us={name: owner[name + "_us"] for name in mark_names
                                      if name + "_us" in owner} if owner else None,
                            wire={**wire_prepared.get(request, {}), **wire_received.get(request, {})},
-                           publication=publications.get(request), device_phases=rows))
+                           publication=publications.get(request), device_phases=rows,
+                           s3_checkpoint_writer_overlap_ns=request_checkpoint_overlap(owner, holds[owner["pid"]])
+                           if holds is not None and owner and owner["pid"] in holds else None))
 
     retained = [row["owner_us"] for row in joined if row["owner_us"] is not None]
     stages = {name: stats(values) for name in mark_names
@@ -226,6 +292,7 @@ def analyze(directory):
             wire_metrics[stage].append(value)
     selected = sorted(successes, key=lambda x: x["ns"], reverse=True)[:12]
     return dict(attempts=len(attempts), successful=len(successes), joined=len(joined),
+                matched_s3_checkpoint_writer_intervals=sum(map(len, holds.values())) if holds is not None else None,
                 joined_with_owner_tail=len(retained),
                 joined_with_phase=sum(bool(row["device_phases"]) for row in joined),
                 slowest_12_covered=sum(row.get("server_request") in trace_ids for row in selected),

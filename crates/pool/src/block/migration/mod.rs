@@ -1,9 +1,12 @@
 //! Shard movement and its durable publication boundary.
 use super::*;
+use contracts::block::{BlockAdmin, BlockRouteOwner};
 
+mod admin;
 mod live;
 mod sectors;
 mod staging;
+pub use admin::RelocationAdmin;
 pub use live::CowRelocation;
 use sectors::Sectors;
 
@@ -21,6 +24,16 @@ pub(super) fn revoke_live_activation(tx: &mut Transaction<'_>, scope: &Scope) ->
 }
 
 impl NativeBlockShard {
+    fn relocation_epoch(&self, target: &dyn BlockAdmin, epoch: OwnerEpoch) -> Result<OwnerEpoch> {
+        BlockRouteOwner {
+            shard: self.shard,
+            pool: self.store.id(),
+            epoch,
+        }
+        .relocate_to(target.shard(), target.pool_id())
+        .map(|target| target.epoch)
+    }
+
     /// Move sparse sectors after the writer has flushed and detached. Both Pools must be
     /// exclusively open. An interruption can only be retried with the same two Pools.
     pub fn move_volume_to(
@@ -65,17 +78,7 @@ impl NativeBlockShard {
         owner_epoch: OwnerEpoch,
         mut boundary: impl FnMut() -> Result<()>,
     ) -> Result<OwnerEpoch> {
-        if self.shard != destination.shard || self.store.id() == destination.store.id() {
-            return Err(Error::InvalidArgument(
-                "block move requires distinct Pools with the same shard ID",
-            ));
-        }
-        let successor = OwnerEpoch(
-            owner_epoch
-                .0
-                .checked_add(1)
-                .ok_or(Error::InvalidArgument("block owner epoch cannot advance"))?,
-        );
+        let successor = self.relocation_epoch(destination, owner_epoch)?;
         let scope = Scope::new(self.shard, volume)?;
         // Logical sector indexes are less than 2^64 / SECTOR_BYTES.
         let incoming = scope.sector(INCOMING);

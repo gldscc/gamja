@@ -113,6 +113,14 @@ fn journal_guest_clock_ns() -> u64 {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn journal_thread_cpu_ns() -> u64 {
+    use rustix::time::{ClockId, clock_gettime};
+
+    let now = clock_gettime(ClockId::ThreadCPUTime);
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IoDomain {
     LinuxBlock {
@@ -351,6 +359,14 @@ impl DeviceQueue {
         io: impl FnOnce() -> io::Result<usize>,
     ) -> io::Result<usize> {
         let Some(&limits) = self.limits.get() else {
+            if owner::trace::enabled()
+                && let Some(trace) = owner::trace::current()
+            {
+                let start = Instant::now();
+                let result = io();
+                record_request_device(&trace, op, Duration::ZERO, start.elapsed());
+                return result;
+            }
             return io();
         };
         // A caller must split a transfer before admission, including vectored writes.
@@ -436,9 +452,13 @@ impl DeviceQueue {
             completed: None,
         };
         let guest_start_ns = journal_trace.map(|_| journal_guest_clock_ns()).unwrap_or(0);
-
+        #[cfg(target_os = "linux")]
+        let cpu_start = journal_trace
+            .filter(|_| op.flush())
+            .map(|_| journal_thread_cpu_ns());
         let result = io();
-
+        #[cfg(target_os = "linux")]
+        let cpu_end = cpu_start.map(|start| journal_thread_cpu_ns().saturating_sub(start));
         permit.completed = result.as_ref().ok().copied();
         if let Some(((trace, ready_ns), granted_ns)) = journal_trace.zip(granted_ns) {
             let guest_end_ns = journal_guest_clock_ns();
@@ -464,9 +484,12 @@ impl DeviceQueue {
             let tid = rustix::thread::gettid().as_raw_pid();
             #[cfg(not(target_os = "linux"))]
             let tid = 0;
-
+            #[cfg(target_os = "linux")]
+            let thread_cpu_ns = cpu_end.unwrap_or(0);
+            #[cfg(not(target_os = "linux"))]
+            let thread_cpu_ns = 0;
             eprintln!(
-                "journal_durable_phase pid={} class={} phase={} op={} domain={domain} dev={dev} inode={inode} ready_ns={ready_ns} granted_ns={granted_ns} done_ns={done_ns} guest_start_ns={guest_start_ns} guest_end_ns={guest_end_ns} tid={tid} request={request} bytes={bytes} completed_bytes={completed_bytes} commit_stage={commit_stage:?} ok={}",
+                "journal_durable_phase pid={} class={} phase={} op={} domain={domain} dev={dev} inode={inode} ready_ns={ready_ns} granted_ns={granted_ns} done_ns={done_ns} guest_start_ns={guest_start_ns} guest_end_ns={guest_end_ns} tid={tid} thread_cpu_ns={thread_cpu_ns} request={request} bytes={bytes} completed_bytes={completed_bytes} commit_stage={commit_stage:?} ok={}",
                 std::process::id(),
                 class.name(),
                 trace.phase.name(),
@@ -511,6 +534,16 @@ impl DeviceQueue {
     }
 }
 
+fn record_request_device(trace: &owner::trace::Trace, op: IoOp, wait: Duration, service: Duration) {
+    use owner::trace::Stage;
+    trace.elapsed(Stage::DeviceQueue, wait);
+    trace.elapsed(Stage::Device, service);
+    if op.flush() {
+        trace.elapsed(Stage::DurableDeviceQueue, wait);
+        trace.elapsed(Stage::DurableDevice, service);
+    }
+}
+
 struct Submit<'a> {
     queue: &'a DeviceQueue,
     class: Class,
@@ -530,8 +563,7 @@ impl Drop for Submit<'_> {
         if owner::trace::enabled()
             && let Some(trace) = owner::trace::current()
         {
-            trace.elapsed(owner::trace::Stage::DeviceQueue, self.wait);
-            trace.elapsed(owner::trace::Stage::Device, elapsed);
+            record_request_device(&trace, self.op, self.wait, elapsed);
         }
         let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
         state.inflight -= 1;
@@ -579,31 +611,16 @@ fn backing_id(file: &File) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 fn domain(dev: Option<u64>) -> IoDomain {
-    fn linux_backing(dev: u64) -> Option<IoDomain> {
-        let major = rustix::fs::major(dev);
-        let minor = rustix::fs::minor(dev);
-        let mut path = std::fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")).ok()?;
-        if path.join("partition").is_file() {
-            path.pop();
-        }
-        // Loop, DM/MD and filesystems without a block identity may share other backing.
-        if path.starts_with("/sys/devices/virtual") {
-            return None;
-        }
-        let dev = std::fs::read_to_string(path.join("dev")).ok()?;
-        let (major, minor) = dev.trim().split_once(':')?;
-        Some(IoDomain::LinuxBlock {
-            major: major.parse().ok()?,
-            minor: minor.parse().ok()?,
-        })
-    }
-    dev.and_then(linux_backing).unwrap_or(IoDomain::Unknown)
+    super::backing::linux_device(dev)
+        .map(|device| device.domain)
+        .unwrap_or(IoDomain::Unknown)
 }
 
 /// Persistent handle with optional shared queue admission. Activation is visible to cached clones.
 pub(crate) struct IoFile {
     file: File,
     queue: Arc<DeviceQueue>,
+    restrict_members: bool,
     #[cfg(target_os = "linux")]
     backing_id: Option<u64>,
 }
@@ -635,6 +652,7 @@ impl IoFile {
         Self {
             file,
             queue,
+            restrict_members: false,
             #[cfg(target_os = "linux")]
             backing_id,
         }
@@ -642,7 +660,20 @@ impl IoFile {
 
     pub fn from_directory(file: File, directory: &Self) -> Result<Self> {
         #[cfg(target_os = "linux")]
-        let backing_id = backing_id(&file);
+        let backing_id = if directory.restrict_members {
+            use std::os::unix::fs::MetadataExt;
+
+            let metadata = file.metadata()?;
+            let device = Some(metadata.dev());
+            if device != directory.backing_id || !metadata.is_file() {
+                return Err(Error::Conflict(
+                    "journal member differs from its approved directory backing".into(),
+                ));
+            }
+            device
+        } else {
+            backing_id(&file)
+        };
         #[cfg(target_os = "linux")]
         let queue = if backing_id.is_some() && backing_id == directory.backing_id {
             directory.queue.clone()
@@ -658,9 +689,43 @@ impl IoFile {
         Ok(Self {
             file,
             queue,
+            restrict_members: directory.restrict_members,
             #[cfg(target_os = "linux")]
             backing_id,
         })
+    }
+
+    pub(crate) fn restricts_members(&self) -> bool {
+        self.restrict_members
+    }
+
+    pub(crate) fn restrict_members(&mut self) {
+        self.restrict_members = true;
+    }
+
+    pub(crate) fn directory_path<'a>(
+        &self,
+        configured: &'a std::path::Path,
+    ) -> std::borrow::Cow<'a, std::path::Path> {
+        #[cfg(target_os = "linux")]
+        if self.restrict_members {
+            use std::os::fd::AsRawFd;
+            return std::borrow::Cow::Owned(
+                format!("/proc/self/fd/{}", self.file.as_raw_fd()).into(),
+            );
+        }
+        std::borrow::Cow::Borrowed(configured)
+    }
+
+    pub(super) fn stable_backing_id(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            let device = super::backing::linux_device(self.backing_id)?;
+            if device.domain == self.queue.domain {
+                return device.stable_id();
+            }
+        }
+        None
     }
 
     pub fn enable_queue(&self, limits: IoLimits) -> Result<()> {
@@ -848,7 +913,19 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn attach_journal_io_file(&self, file: &IoFile) -> Result<()> {
+    pub(crate) fn attach_journal_io_file(&self, file: &mut IoFile) -> Result<()> {
+        if let Some(expected) = self.inner.approved_backings.get() {
+            if !file.metadata()?.is_dir()
+                || !file
+                    .stable_backing_id()
+                    .is_some_and(|id| expected.contains(&id))
+            {
+                return Err(Error::Conflict(
+                    "journal directory is outside the approved Store backing devices".into(),
+                ));
+            }
+            file.restrict_members();
+        }
         let limits = self
             .inner
             .group

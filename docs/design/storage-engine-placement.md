@@ -11,6 +11,9 @@ S3, NFS, CSI는 같은 Pool 저장 엔진 위의 프로토콜 어댑터다. 객�
 
 Block의 64 KiB 스트라이프, S3의 정렬된 키 범위, NFS의 안정적인 파일핸들은 유지한다. 기존 데이터를 다시 해시해서 단번에 경로를 바꾸면 읽기가 새 owner로 잘못 갈 수 있다. 배치 결과는 목표 위치이며, 실제 라우팅은 이관이 끝났다는 증거를 적용한 뒤 바뀐다.
 
+논리 Pool 아래에 SSD별 Store를 배치하는 구성과 물리 장치 비교 조건은
+[논리 Pool과 SSD별 Store](logical-pool-local-stores.md)에 정의한다.
+
 ## 합류 계획
 
 `control-plane plan <inventory.json>`과 `gamja native plan-placement <inventory.json>`은 같은 계획기를 호출한다. 기존 인벤토리에 `growth`를 주면 노드 추가 계획을 생성한다.
@@ -29,6 +32,33 @@ Block의 64 KiB 스트라이프, S3의 정렬된 키 범위, NFS의 안정적인
 - Block 인벤토리의 `lane`은 볼륨 안의 고정 스트라이프 순서다. `id.shard`는 owner 엔진에서 사용되는 기존 논리 샤드 번호다. 합류 Pool의 `block_shards`에 같은 번호가 있어야 이전 대상이 되며, 한 볼륨의 두 레인은 서로 다른 노드로 배치한다. CSI의 `controller.rendezvous`를 켜면 새 볼륨에도 같은 가중치와 레인 키를 사용한다. 이 모드에서는 각 CSI 대상의 `node`를 명시해야 하며, 같은 물리 노드의 Pool을 두 레인에 함께 선택할 수 없다.
 - NFS의 현재 이전 단위는 독립 Files dataset 또는 export다. S3 범위와 Block 레인도 각 타입의 이전 계약에 따라 수행한다. 다른 프로토콜이 같은 장치에서 실행되더라도 배치기는 장치 I/O나 durable commit 순서를 공유 락으로 직렬화하지 않는다.
 
+### 같은 노드의 Store 증설과 드레인
+
+노드를 그대로 두고 저장 장치를 추가할 때는 `growth.joining_stores`에
+인벤토리의 영속 Store UUID를 넣는다. 제거하려는 Store는 `drain_stores`로
+지정한다. 노드 선택자와 Store 선택자는 합집합으로 처리하고, 해소된 증설과
+드레인 집합이 겹치면 요청을 거부한다. `backing_devices`에 Store의 모든
+Group 멤버 장치 ID를 선언한다. 독립 SSD Store에는 ID를 하나 넣는다. Store 범위
+이동에는 양쪽 장치 목록이 필요하고, 공통 장치가 없어야 한다.
+Block 스트라이프는 형제 lane의 노드와 모든 물리 장치 예약을 유지한다.
+로컬 Block·Files Store 이전을 실행할 때는 `gamja native info`의
+`kernel_backing_devices`에 관측된 WWID 기반 ID를 인벤토리에 사용한다.
+실행기는 Store UUID와 epoch를 대조하고, 이전에 사용할 Group 멤버
+핸들에서 양쪽 장치 집합을 다시 확인한다. 하나라도 확인할 수 없거나,
+승인과 다르거나, 양쪽에 공통 장치가 있으면 이전을 거부한다.
+외부 저널은 승인된 Group 장치 집합에 속해야 한다. 커서 재생이나 복구
+전에 실제 저널 디렉터리를 확인하고 파일은 해당 디렉터리를 기준으로
+연다. 세그먼트가 다른 파일시스템에 있으면 개방을 거부한다. 새 Block
+저널의 owner 바인딩과 초기 커서는 같은 트랜잭션으로 영속화한다.
+
+Store 범위의 이전은 정확한 원본·목적지 Store UUID와 epoch를 승인에 담는다.
+Block 목적지는 해당 shard를 선언해야 한다. 전용 S3 owner의 새 복제본은
+별도 Store 인스턴스 ID를 영속화한다. 서명된 이전 기록은 그 ID와 논리 owner를
+함께 고정하고, 목적지는 활성화와 재시작에서 자기 기록과 대조한다.
+Store 단위 자동 배치에 연결하려면 목적지 이미지와 저널이 승인된 물리
+장치에 있는지 검증해야 한다. 실행기는 이 확인이 필요한 기존 S3 범위의
+Store 단위 게시를 거부한다.
+
 ## 실행과 게시
 
 `gamja native execute-placement <inventory.json> <approval.json>`은 승인된 계획의 항목만 실행한다. `growth`를 쓴 승인 항목에는 기존 설정 파일과 함께 아래 값을 포함한다. 인벤토리 revision, 목록, source와 successor가 모두 일치해야 한다.
@@ -39,6 +69,13 @@ Block의 64 KiB 스트라이프, S3의 정렬된 키 범위, NFS의 안정적인
   "destination": {"pool": "02000000000000000000000000000000", "epoch": 8}
 }
 ```
+
+Store 범위 이전의 승인 파일 최상위에는 `plan-placement` 출력의
+`backing_devices` 맵을 넣는다. 각 키는 Store UUID이고 값은 기대하는
+Group 멤버 장치 ID 배열이다. 같은 revision에서도 목록이 바뀌면 다시
+승인해야 한다. 커널 WWID 대조는 두 Store와 이전 중 그 Store에서 여는
+저널을 대상으로 한다. 장치 제거 전에는 실물 SSD 매핑과 같은 장치를 쓰는
+다른 Store 및 제어 Pool을 별도로 확인한다.
 
 S3는 원본 owner를 차단한 뒤 복사본을 검증하고 서명된 활성화 증거를 사용한다. 대상 서비스 주소도 게이트웨이가 검증한다. 서명은 이전되는 논리 Pool의 정체성을 보존한다. 인벤토리의 물리 노드 및 용량 Pool 귀속은 운영자가 공급하는 배치 정보다.
 
@@ -52,7 +89,10 @@ gamja-block-csi publish-relocation /path/controller.toml /path/move.toml
 
 Files는 기존 콜드 이전을 사용한다. NFS export는 drain과 재개방을 거쳐 바인딩을 넘기며 inode와 파일핸들은 유지한다.
 
-현재 노드 발견부터 원격 복사, 컨트롤러 drain과 새 라우트 게시까지 무인으로 이어지는 reconciler, 열린 CSI 볼륨의 실시간 이관, 단일 NFS namespace의 다중 원격 owner 이전은 남아 있다. 이 단계의 계획기를 사용하려면 관리 경로에서 합류 인벤토리와 실제 이전 작업의 승인·증거를 공급해야 한다.
+열린 CSI 볼륨은 이동 lane만 보류한 채 COW 대상으로 전환할 수 있다.
+[Sector 원본의 실제 커널 PVC 검증](../../dev/verification/2026-11-23-kernel-csi-sector-relocation-mixed.json)을 참고한다.
+노드 발견부터 원격 복사, 컨트롤러 drain과 새 라우트 게시까지 무인으로
+이어지는 reconciler와 단일 NFS namespace의 다중 원격 owner 이전은 남아 있다. 이 단계의 계획기를 사용하려면 관리 경로에서 합류 인벤토리와 실제 이전 작업의 승인·증거를 공급해야 한다.
 
 ## 공통 Pool 혼합 부하
 

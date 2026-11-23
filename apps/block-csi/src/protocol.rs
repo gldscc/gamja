@@ -4,8 +4,8 @@ use crate::{
     csi,
 };
 use contracts::{
-    block::{VolumeId, VolumeLayout},
-    routing::ShardId,
+    block::{BlockRouteOwner, VolumeId, VolumeLayout},
+    routing::{OwnerEpoch, ShardId},
 };
 use model::Error;
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,22 @@ use std::collections::HashMap;
 use tonic::Status;
 
 const GRANT_KEY: &str = "gamja.grant";
+
+pub(crate) fn is_route_successor(source: &Route, next: &Route) -> bool {
+    fn owner(route: &Route) -> model::Result<BlockRouteOwner> {
+        Ok(BlockRouteOwner {
+            shard: ShardId(route.shard),
+            pool: config::identity(&route.pool)?,
+            epoch: OwnerEpoch(route.epoch),
+        })
+    }
+    let (Ok(source), Ok(next)) = (owner(source), owner(next)) else {
+        return false;
+    };
+    source
+        .relocate_to(next.shard, next.pool)
+        .is_ok_and(|expected| expected == next)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +83,24 @@ impl PublishGrant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relocation_uses_pool_identity_instead_of_its_hex_spelling() {
+        let source = Route {
+            shard: 7,
+            epoch: 2,
+            pool: "ab".repeat(16),
+            address: ([127, 0, 0, 1], 2000).into(),
+        };
+        let mut next = source.clone();
+        next.epoch = 3;
+        next.pool = source.pool.to_uppercase();
+        assert!(!is_route_successor(&source, &next));
+        next.pool = "ac".repeat(16);
+        assert!(is_route_successor(&source, &next));
+        next.shard += 1;
+        assert!(!is_route_successor(&source, &next));
+    }
 
     #[test]
     fn placement_preserves_lane_order_and_advances_for_any_relocated_lane() {

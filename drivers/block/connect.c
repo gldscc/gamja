@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <stdio.h>
@@ -42,11 +43,17 @@ static int connect_lane(SSL_CTX *context, const struct gm_block_route *route)
 		.sin6_scope_id = route->scope, .sin6_flowinfo = htonl(route->flow),
 	};
 	char name[INET6_ADDRSTRLEN];
+	const int nodelay = 1;
 	int fd = socket(family, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	SSL *ssl = SSL_new(context);
 
 	if (fd < 0 || !ssl || !inet_ntop(family, route->address, name, sizeof(name)))
 		goto fail;
+	/* Do not hold a WRITE's remaining TLS bytes behind the peer's delayed ACK. */
+	if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay))) {
+		perror("set Block owner TCP_NODELAY");
+		goto fail;
+	}
 	memcpy(&address4.sin_addr, route->address, 4);
 	memcpy(&address6.sin6_addr, route->address, 16);
 	if (connect(fd, family == AF_INET ? (struct sockaddr *)&address4 : (struct sockaddr *)&address6,

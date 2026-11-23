@@ -1,3 +1,7 @@
+#[path = "block_rpc/relocation.rs"]
+mod relocation;
+pub(crate) use relocation::{RelocationPeer, configure_admin, quiesce_relocation};
+
 use model::{Error, Result};
 use std::{
     fs::File,

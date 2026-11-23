@@ -128,7 +128,14 @@ impl Override {
             self.activation.source_epoch,
             self.activation.pool,
         )?;
-        placement::publish_owner(records, key, condition, bytes, publication)?;
+        placement::publish_owner(
+            records,
+            key,
+            condition,
+            StateCondition::Any,
+            bytes,
+            publication,
+        )?;
         Ok(true)
     }
 

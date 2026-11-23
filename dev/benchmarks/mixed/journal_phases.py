@@ -9,15 +9,39 @@ import sys
 
 
 def load(path):
-    for line in path.read_text().splitlines():
-        if not line.startswith("journal_durable_phase "):
-            continue
-        fields = dict(word.split("=", 1) for word in line.split()[1:])
-        row = {key: value if key in ("phase", "class", "op", "commit_stage") else int(value)
-               for key, value in fields.items()}
+    for row in records(path, "journal_durable_phase ", ("phase", "class", "op", "commit_stage")):
         if not row["ready_ns"] <= row["granted_ns"] <= row["done_ns"]:
             raise ValueError("journal phase timestamps are out of order")
         yield row
+
+
+def records(path, prefix, labels=()):
+    with path.open() as source:
+        for line in source:
+            if line.startswith(prefix):
+                yield fields(line[len(prefix):], labels)
+
+
+def fields(line, labels):
+    pairs = (word.split("=", 1) for word in line.split())
+    return {name: value if name in labels else int(value) for name, value in pairs}
+
+
+def watch_block_flush(lines, start, marker, minimum_ns):
+    """Publish one completed Block FLUSH, after the workload starts."""
+    prefix = "journal_durable_phase "
+    for line in lines:
+        if not line.startswith(prefix) or not start.is_file():
+            continue
+        row = fields(line[len(prefix):], ("class", "phase", "op", "commit_stage"))
+        if row["class"] != "block" or row["op"] != "flush" or not row["ok"] or not row["request"]:
+            continue
+        begin, end = row["guest_start_ns"], row["guest_end_ns"]
+        if begin > 0 and end - begin >= minimum_ns:
+            pending = marker.with_suffix(".tmp")
+            pending.write_text(json.dumps(row) + "\n")
+            pending.replace(marker)
+            return
 
 
 def ready_pairs(rows):

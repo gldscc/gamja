@@ -1,0 +1,3224 @@
+{
+  "shared_authority_commit": "1a845ccb",
+  "previous_measured_bottleneck": "2026-11-23-shared-csi-cow-root-contraction.json",
+  "environment": "Darwin arm64, two standalone native daemon processes embedded endpoints on the same host filesystem; the source native Pool serves Block Sector, NFS and S3; the destination is a fresh COW Pool. Local protocol clients, OIDC, and mTLS.",
+  "limits": "Existing default Store limits, four node execution credits, four workers, 1 MiB transfer, S3 four active requests. No capacity changes.",
+  "procedure": [
+    "Initialize two 256 MiB images on the same filesystem. On the source native daemon configure S3 journaling, NFS dataset 7, Sector Block, coordinated I/O and block.relocation_target pointed at the destination mTLS endpoint.",
+    "Use a disposable loopback OIDC issuer for SigV4 sessions, an mTLS client grant for the Block data path, and AUTH_SYS only on a loopback NFSv4.0 connection. Seed 2 MiB of the volume, seed a 64 KiB shared file through S3, then start the clocks.",
+    "Offer S3 1 MiB PUT 8/s, NFS 64 KiB READ 40/s, NFS 64 KiB FILE_SYNC WRITE 24/s, Block 4 KiB WRITE+FLUSH 60/s for four seconds. Each operation has one client loop. Skipped slots are excluded from server rejection and there are no automatic retries. Compare no in-window relocation and real Prepare started at +750 ms (ABBA and BAAB). Repeat each protocol alone.",
+    "After the timed window, drain the source with a prepared relocation. Restart and invoke CatchUp with the same request, Finish it, and SIGKILL both native owners. Reopen the images, verify published epoch, exercise the old writer, then reattach and read the new target. Reopen and verify the last accepted S3 and NFS data.",
+    "For the admission experiment offer the same live Prepare in both arms, starting at +750 ms. Use the same limits and target images with the baseline binary and the Background-candidate binary. Alternate ABBA and BAAB. Enable request-tail probes only in independent diagnostic cells."
+  ],
+  "metric_scope": {
+    "p99": "Nearest-rank successful client latency. Summary reports the median of per-cell percentiles. S3 has 32 offered requests per cell, so p99 is generally the maximum.",
+    "device": "Engine counters include tracked read, write and flush calls and are not physical device IOPS. Counters cover the timed request interval including target pre-copy when active. Extra writes and FLUSH at final cutover are outside this window.",
+    "disk_bytes": "When present, Darwin per-process disk I/O accounting covers both owners over the sample window. Device media amplification and other host processes are outside that scope.",
+    "memory": "Per-owner RSS snapshots after each timed workload, with the local client excluded. These are not peak RSS or host-wide measurements.",
+    "platform": "This is an actual protocol/native-admin run on Darwin. Mounted Linux CSI PVC and Linux device counters remain untested for this change."
+  },
+  "mixed_summary": {
+    "False": {
+      "median_p99_ms": {
+        "block": 20.075,
+        "nfs_write": 29.367,
+        "nfs_read": 20.716,
+        "s3_put": 43.34
+      },
+      "median_success_ops_s": {
+        "block": 59.75,
+        "nfs_write": 24.0,
+        "nfs_read": 40.0,
+        "s3_put": 8.0
+      },
+      "source_rss_samples_mib": [
+        26.44,
+        26.05,
+        27.88,
+        26.38
+      ],
+      "median_source_flush_queue_ms": 766.461,
+      "median_total_tracked_operations_per_offered_second": 1054.0,
+      "median_engine_write_bytes_per_ack_byte": 1.0187
+    },
+    "True": {
+      "median_p99_ms": {
+        "block": 24.958,
+        "nfs_write": 36.115,
+        "nfs_read": 20.137,
+        "s3_put": 41.966
+      },
+      "median_success_ops_s": {
+        "block": 59.5,
+        "nfs_write": 24.0,
+        "nfs_read": 40.0,
+        "s3_put": 8.0
+      },
+      "source_rss_samples_mib": [
+        27.39,
+        28.89,
+        28.12,
+        28.83
+      ],
+      "median_source_flush_queue_ms": 927.007,
+      "median_total_tracked_operations_per_offered_second": 1446.375,
+      "median_engine_write_bytes_per_ack_byte": 1.0807
+    }
+  },
+  "mixed_trials": [
+    {
+      "precopy_during_load": false,
+      "prepare_ns": null,
+      "finish_ns": 32210917,
+      "rss_sample_bytes": [
+        27721728,
+        14204928
+      ],
+      "ops": {
+        "block": {
+          "offered": 240,
+          "outcomes": {
+            "0": 240
+          },
+          "success": 240,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 21750917,
+          "last": 239
+        },
+        "nfs_write": {
+          "offered": 96,
+          "outcomes": {
+            "0": 96
+          },
+          "success": 96,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 27965125,
+          "last": 95
+        },
+        "nfs_read": {
+          "offered": 160,
+          "outcomes": {
+            "0": 160
+          },
+          "success": 160,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 21250542,
+          "last": 159
+        },
+        "s3_put": {
+          "offered": 32,
+          "outcomes": {
+            "200": 32
+          },
+          "success": 32,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 45758709,
+          "last": 31
+        }
+      },
+      "source_device": {
+        "unknown": {
+          "read": {
+            "operations": 1713,
+            "completed_bytes": 6275855,
+            "wait_ns": 221153,
+            "service_ns": 13693039
+          },
+          "write": {
+            "operations": 1682,
+            "completed_bytes": 41600635,
+            "wait_ns": 543047,
+            "service_ns": 408752214
+          },
+          "flush": {
+            "operations": 822,
+            "completed_bytes": 0,
+            "wait_ns": 774678093,
+            "service_ns": 2886350207
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "target_device": {
+        "unknown": {
+          "read": {
+            "operations": 1,
+            "completed_bytes": 4096,
+            "wait_ns": 125,
+            "service_ns": 4084
+          },
+          "write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          },
+          "flush": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "primary_pool": "b439852076854aa92d4a325b3bef4247",
+      "prepared_drain": true,
+      "crash_and_recovered": true,
+      "old_writer_denied": true,
+      "aggregate_process_disk_bytes": null,
+      "node_class_accepted_delta": {
+        "block": 240,
+        "s3": 32,
+        "nfs": 256,
+        "background": 0,
+        "control": 0,
+        "other": 0
+      }
+    },
+    {
+      "precopy_during_load": true,
+      "prepare_ns": 564473208,
+      "finish_ns": 31980333,
+      "rss_sample_bytes": [
+        28721152,
+        17907712
+      ],
+      "ops": {
+        "block": {
+          "offered": 240,
+          "outcomes": {
+            "0": 239
+          },
+          "success": 239,
+          "missed_busy": 1,
+          "missed_dispatch": 0,
+          "p99_ns": 25145041,
+          "last": 239,
+          "prepare_overlap_success": 33,
+          "prepare_overlap_p99_ns": 26092166
+        },
+        "nfs_write": {
+          "offered": 96,
+          "outcomes": {
+            "0": 96
+          },
+          "success": 96,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 35047583,
+          "last": 95,
+          "prepare_overlap_success": 14,
+          "prepare_overlap_p99_ns": 35047583
+        },
+        "nfs_read": {
+          "offered": 160,
+          "outcomes": {
+            "0": 160
+          },
+          "success": 160,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 23503500,
+          "last": 159,
+          "prepare_overlap_success": 22,
+          "prepare_overlap_p99_ns": 32010416
+        },
+        "s3_put": {
+          "offered": 32,
+          "outcomes": {
+            "200": 32
+          },
+          "success": 32,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 42270292,
+          "last": 31,
+          "prepare_overlap_success": 5,
+          "prepare_overlap_p99_ns": 29965750
+        }
+      },
+      "source_device": {
+        "unknown": {
+          "read": {
+            "operations": 2294,
+            "completed_bytes": 8655631,
+            "wait_ns": 257718,
+            "service_ns": 28810451
+          },
+          "write": {
+            "operations": 1678,
+            "completed_bytes": 41579131,
+            "wait_ns": 908283,
+            "service_ns": 475256674
+          },
+          "flush": {
+            "operations": 820,
+            "completed_bytes": 0,
+            "wait_ns": 779457661,
+            "service_ns": 3106351790
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "target_device": {
+        "unknown": {
+          "read": {
+            "operations": 633,
+            "completed_bytes": 2592768,
+            "wait_ns": 17805,
+            "service_ns": 802929
+          },
+          "write": {
+            "operations": 345,
+            "completed_bytes": 2531328,
+            "wait_ns": 12952,
+            "service_ns": 101643373
+          },
+          "flush": {
+            "operations": 36,
+            "completed_bytes": 0,
+            "wait_ns": 2706,
+            "service_ns": 209902710
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "primary_pool": "46d7de27b9431030a500b3dd103b6288",
+      "prepared_drain": true,
+      "crash_and_recovered": true,
+      "old_writer_denied": true,
+      "aggregate_process_disk_bytes": null,
+      "node_class_accepted_delta": {
+        "block": 240,
+        "s3": 32,
+        "nfs": 256,
+        "background": 0,
+        "control": 0,
+        "other": 0
+      }
+    },
+    {
+      "precopy_during_load": true,
+      "prepare_ns": 499189333,
+      "finish_ns": 30745000,
+      "rss_sample_bytes": [
+        30294016,
+        18153472
+      ],
+      "ops": {
+        "block": {
+          "offered": 240,
+          "outcomes": {
+            "0": 239
+          },
+          "success": 239,
+          "missed_busy": 1,
+          "missed_dispatch": 0,
+          "p99_ns": 22756333,
+          "last": 239,
+          "prepare_overlap_success": 31,
+          "prepare_overlap_p99_ns": 22882666
+        },
+        "nfs_write": {
+          "offered": 96,
+          "outcomes": {
+            "0": 96
+          },
+          "success": 96,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 26981250,
+          "last": 95,
+          "prepare_overlap_success": 13,
+          "prepare_overlap_p99_ns": 26981250
+        },
+        "nfs_read": {
+          "offered": 160,
+          "outcomes": {
+            "0": 160
+          },
+          "success": 160,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 13270916,
+          "last": 159,
+          "prepare_overlap_success": 20,
+          "prepare_overlap_p99_ns": 14446625
+        },
+        "s3_put": {
+          "offered": 32,
+          "outcomes": {
+            "200": 32
+          },
+          "success": 32,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 41265208,
+          "last": 31,
+          "prepare_overlap_success": 4,
+          "prepare_overlap_p99_ns": 31250583
+        }
+      },
+      "source_device": {
+        "unknown": {
+          "read": {
+            "operations": 2293,
+            "completed_bytes": 8651535,
+            "wait_ns": 307314,
+            "service_ns": 22941171
+          },
+          "write": {
+            "operations": 1684,
+            "completed_bytes": 41607803,
+            "wait_ns": 1019519,
+            "service_ns": 486758445
+          },
+          "flush": {
+            "operations": 820,
+            "completed_bytes": 0,
+            "wait_ns": 927058209,
+            "service_ns": 3127705165
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "target_device": {
+        "unknown": {
+          "read": {
+            "operations": 633,
+            "completed_bytes": 2592768,
+            "wait_ns": 17076,
+            "service_ns": 738339
+          },
+          "write": {
+            "operations": 345,
+            "completed_bytes": 2531328,
+            "wait_ns": 11229,
+            "service_ns": 100430988
+          },
+          "flush": {
+            "operations": 36,
+            "completed_bytes": 0,
+            "wait_ns": 2588,
+            "service_ns": 210957579
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "primary_pool": "a586a8c58b06ad4b2083ecd2a7eaf96a",
+      "prepared_drain": true,
+      "crash_and_recovered": true,
+      "old_writer_denied": true,
+      "aggregate_process_disk_bytes": null,
+      "node_class_accepted_delta": {
+        "block": 240,
+        "s3": 32,
+        "nfs": 256,
+        "background": 0,
+        "control": 0,
+        "other": 0
+      }
+    },
+    {
+      "precopy_during_load": false,
+      "prepare_ns": null,
+      "finish_ns": 33370000,
+      "rss_sample_bytes": [
+        27312128,
+        14204928
+      ],
+      "ops": {
+        "block": {
+          "offered": 240,
+          "outcomes": {
+            "0": 239
+          },
+          "success": 239,
+          "missed_busy": 1,
+          "missed_dispatch": 0,
+          "p99_ns": 18398292,
+          "last": 239
+        },
+        "nfs_write": {
+          "offered": 96,
+          "outcomes": {
+            "0": 96
+          },
+          "success": 96,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 30261792,
+          "last": 95
+        },
+        "nfs_read": {
+          "offered": 160,
+          "outcomes": {
+            "0": 160
+          },
+          "success": 160,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 16952333,
+          "last": 159
+        },
+        "s3_put": {
+          "offered": 32,
+          "outcomes": {
+            "200": 32
+          },
+          "success": 32,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 34503458,
+          "last": 31
+        }
+      },
+      "source_device": {
+        "unknown": {
+          "read": {
+            "operations": 1744,
+            "completed_bytes": 6402831,
+            "wait_ns": 229188,
+            "service_ns": 18258162
+          },
+          "write": {
+            "operations": 1682,
+            "completed_bytes": 41607803,
+            "wait_ns": 1062881,
+            "service_ns": 419760636
+          },
+          "flush": {
+            "operations": 820,
+            "completed_bytes": 0,
+            "wait_ns": 758243218,
+            "service_ns": 2969836905
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "target_device": {
+        "unknown": {
+          "read": {
+            "operations": 1,
+            "completed_bytes": 4096,
+            "wait_ns": 167,
+            "service_ns": 3916
+          },
+          "write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          },
+          "flush": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "primary_pool": "45bcf7f8e83adc2dd5243ba093fce18c",
+      "prepared_drain": true,
+      "crash_and_recovered": true,
+      "old_writer_denied": true,
+      "aggregate_process_disk_bytes": null,
+      "node_class_accepted_delta": {
+        "block": 239,
+        "s3": 32,
+        "nfs": 256,
+        "background": 0,
+        "control": 0,
+        "other": 0
+      }
+    },
+    {
+      "precopy_during_load": true,
+      "prepare_ns": 742750833,
+      "finish_ns": 67997791,
+      "rss_sample_bytes": [
+        29491200,
+        18350080
+      ],
+      "ops": {
+        "block": {
+          "offered": 240,
+          "outcomes": {
+            "0": 227
+          },
+          "success": 227,
+          "missed_busy": 13,
+          "missed_dispatch": 0,
+          "p99_ns": 31910083,
+          "last": 239,
+          "prepare_overlap_success": 36,
+          "prepare_overlap_p99_ns": 39168458
+        },
+        "nfs_write": {
+          "offered": 96,
+          "outcomes": {
+            "0": 96
+          },
+          "success": 96,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 46088792,
+          "last": 95,
+          "prepare_overlap_success": 18,
+          "prepare_overlap_p99_ns": 46088792
+        },
+        "nfs_read": {
+          "offered": 160,
+          "outcomes": {
+            "0": 160
+          },
+          "success": 160,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 27668542,
+          "last": 159,
+          "prepare_overlap_success": 30,
+          "prepare_overlap_p99_ns": 34688333
+        },
+        "s3_put": {
+          "offered": 32,
+          "outcomes": {
+            "200": 32
+          },
+          "success": 32,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 73842041,
+          "last": 31,
+          "prepare_overlap_success": 6,
+          "prepare_overlap_p99_ns": 73259750
+        }
+      },
+      "source_device": {
+        "unknown": {
+          "read": {
+            "operations": 2256,
+            "completed_bytes": 8499983,
+            "wait_ns": 1825619,
+            "service_ns": 42811495
+          },
+          "write": {
+            "operations": 1655,
+            "completed_bytes": 41513595,
+            "wait_ns": 5370440,
+            "service_ns": 625975018
+          },
+          "flush": {
+            "operations": 796,
+            "completed_bytes": 0,
+            "wait_ns": 1561706402,
+            "service_ns": 3576614618
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "target_device": {
+        "unknown": {
+          "read": {
+            "operations": 633,
+            "completed_bytes": 2592768,
+            "wait_ns": 78710,
+            "service_ns": 3084671
+          },
+          "write": {
+            "operations": 345,
+            "completed_bytes": 2531328,
+            "wait_ns": 46049,
+            "service_ns": 135484831
+          },
+          "flush": {
+            "operations": 36,
+            "completed_bytes": 0,
+            "wait_ns": 7085,
+            "service_ns": 272000457
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "primary_pool": "b06dbee32005ed19878c124b1fe5dea7",
+      "prepared_drain": true,
+      "crash_and_recovered": true,
+      "old_writer_denied": true,
+      "aggregate_process_disk_bytes": {
+        "disk_read_bytes": 163840,
+        "disk_write_bytes": 57081856
+      },
+      "node_class_accepted_delta": {
+        "block": 228,
+        "s3": 32,
+        "nfs": 256,
+        "background": 0,
+        "control": 0,
+        "other": 0
+      }
+    },
+    {
+      "precopy_during_load": false,
+      "prepare_ns": null,
+      "finish_ns": 31876083,
+      "rss_sample_bytes": [
+        29229056,
+        14254080
+      ],
+      "ops": {
+        "block": {
+          "offered": 240,
+          "outcomes": {
+            "0": 236
+          },
+          "success": 236,
+          "missed_busy": 4,
+          "missed_dispatch": 0,
+          "p99_ns": 26266166,
+          "last": 239
+        },
+        "nfs_write": {
+          "offered": 96,
+          "outcomes": {
+            "0": 96
+          },
+          "success": 96,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 43472375,
+          "last": 95
+        },
+        "nfs_read": {
+          "offered": 160,
+          "outcomes": {
+            "0": 160
+          },
+          "success": 160,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 27145209,
+          "last": 159
+        },
+        "s3_put": {
+          "offered": 32,
+          "outcomes": {
+            "200": 32
+          },
+          "success": 32,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 61329416,
+          "last": 31
+        }
+      },
+      "source_device": {
+        "unknown": {
+          "read": {
+            "operations": 1717,
+            "completed_bytes": 6292239,
+            "wait_ns": 924212,
+            "service_ns": 17392412
+          },
+          "write": {
+            "operations": 1672,
+            "completed_bytes": 41551483,
+            "wait_ns": 2982674,
+            "service_ns": 524715945
+          },
+          "flush": {
+            "operations": 814,
+            "completed_bytes": 0,
+            "wait_ns": 1230593729,
+            "service_ns": 3274461970
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "target_device": {
+        "unknown": {
+          "read": {
+            "operations": 1,
+            "completed_bytes": 4096,
+            "wait_ns": 84,
+            "service_ns": 7166
+          },
+          "write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          },
+          "flush": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "primary_pool": "c2f96e4004cf757b144910d063fc6070",
+      "prepared_drain": true,
+      "crash_and_recovered": true,
+      "old_writer_denied": true,
+      "aggregate_process_disk_bytes": {
+        "disk_read_bytes": 163840,
+        "disk_write_bytes": 54149120
+      },
+      "node_class_accepted_delta": {
+        "block": 236,
+        "s3": 32,
+        "nfs": 256,
+        "background": 0,
+        "control": 0,
+        "other": 0
+      }
+    },
+    {
+      "precopy_during_load": false,
+      "prepare_ns": null,
+      "finish_ns": 29910917,
+      "rss_sample_bytes": [
+        27656192,
+        14237696
+      ],
+      "ops": {
+        "block": {
+          "offered": 240,
+          "outcomes": {
+            "0": 239
+          },
+          "success": 239,
+          "missed_busy": 1,
+          "missed_dispatch": 0,
+          "p99_ns": 18133833,
+          "last": 239
+        },
+        "nfs_write": {
+          "offered": 96,
+          "outcomes": {
+            "0": 96
+          },
+          "success": 96,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 28471583,
+          "last": 95
+        },
+        "nfs_read": {
+          "offered": 160,
+          "outcomes": {
+            "0": 160
+          },
+          "success": 160,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 20180709,
+          "last": 159
+        },
+        "s3_put": {
+          "offered": 32,
+          "outcomes": {
+            "200": 32
+          },
+          "success": 32,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 40921500,
+          "last": 31
+        }
+      },
+      "source_device": {
+        "unknown": {
+          "read": {
+            "operations": 1715,
+            "completed_bytes": 6284047,
+            "wait_ns": 192546,
+            "service_ns": 30525441
+          },
+          "write": {
+            "operations": 1678,
+            "completed_bytes": 41583227,
+            "wait_ns": 596462,
+            "service_ns": 442763679
+          },
+          "flush": {
+            "operations": 820,
+            "completed_bytes": 0,
+            "wait_ns": 718060224,
+            "service_ns": 2802465324
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "target_device": {
+        "unknown": {
+          "read": {
+            "operations": 1,
+            "completed_bytes": 4096,
+            "wait_ns": 125,
+            "service_ns": 3292
+          },
+          "write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          },
+          "flush": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "primary_pool": "780bbd930c2869e87e101274a03d4b58",
+      "prepared_drain": true,
+      "crash_and_recovered": true,
+      "old_writer_denied": true,
+      "aggregate_process_disk_bytes": {
+        "disk_read_bytes": 167936,
+        "disk_write_bytes": 54091776
+      },
+      "node_class_accepted_delta": {
+        "block": 239,
+        "s3": 32,
+        "nfs": 256,
+        "background": 0,
+        "control": 0,
+        "other": 0
+      }
+    },
+    {
+      "precopy_during_load": true,
+      "prepare_ns": 560226333,
+      "finish_ns": 30743375,
+      "rss_sample_bytes": [
+        30228480,
+        17956864
+      ],
+      "ops": {
+        "block": {
+          "offered": 240,
+          "outcomes": {
+            "0": 237
+          },
+          "success": 237,
+          "missed_busy": 3,
+          "missed_dispatch": 0,
+          "p99_ns": 24770833,
+          "last": 239,
+          "prepare_overlap_success": 32,
+          "prepare_overlap_p99_ns": 32944750
+        },
+        "nfs_write": {
+          "offered": 96,
+          "outcomes": {
+            "0": 96
+          },
+          "success": 96,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 37182250,
+          "last": 95,
+          "prepare_overlap_success": 14,
+          "prepare_overlap_p99_ns": 37182250
+        },
+        "nfs_read": {
+          "offered": 160,
+          "outcomes": {
+            "0": 160
+          },
+          "success": 160,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 16769958,
+          "last": 159,
+          "prepare_overlap_success": 23,
+          "prepare_overlap_p99_ns": 16582708
+        },
+        "s3_put": {
+          "offered": 32,
+          "outcomes": {
+            "200": 32
+          },
+          "success": 32,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 41661084,
+          "last": 31,
+          "prepare_overlap_success": 5,
+          "prepare_overlap_p99_ns": 39245541
+        }
+      },
+      "source_device": {
+        "unknown": {
+          "read": {
+            "operations": 2255,
+            "completed_bytes": 8495887,
+            "wait_ns": 537695,
+            "service_ns": 24925260
+          },
+          "write": {
+            "operations": 1680,
+            "completed_bytes": 41589371,
+            "wait_ns": 710763,
+            "service_ns": 443671238
+          },
+          "flush": {
+            "operations": 816,
+            "completed_bytes": 0,
+            "wait_ns": 926955443,
+            "service_ns": 2907482368
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "target_device": {
+        "unknown": {
+          "read": {
+            "operations": 633,
+            "completed_bytes": 2592768,
+            "wait_ns": 18501,
+            "service_ns": 925464
+          },
+          "write": {
+            "operations": 345,
+            "completed_bytes": 2531328,
+            "wait_ns": 12744,
+            "service_ns": 82841999
+          },
+          "flush": {
+            "operations": 36,
+            "completed_bytes": 0,
+            "wait_ns": 3044,
+            "service_ns": 224188207
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "primary_pool": "1c35162ec0a3b109456f0cc2c2dea13e",
+      "prepared_drain": true,
+      "crash_and_recovered": true,
+      "old_writer_denied": true,
+      "aggregate_process_disk_bytes": {
+        "disk_read_bytes": 184320,
+        "disk_write_bytes": 57155584
+      },
+      "node_class_accepted_delta": {
+        "block": 238,
+        "s3": 32,
+        "nfs": 256,
+        "background": 0,
+        "control": 0,
+        "other": 0
+      }
+    }
+  ],
+  "standalone_trials": [
+    {
+      "precopy_during_load": false,
+      "prepare_ns": null,
+      "finish_ns": 30992041,
+      "rss_sample_bytes": [
+        27869184,
+        14172160
+      ],
+      "ops": {
+        "s3_put": {
+          "offered": 32,
+          "outcomes": {
+            "200": 32
+          },
+          "success": 32,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 26542125,
+          "last": 31
+        }
+      },
+      "source_device": {
+        "unknown": {
+          "read": {
+            "operations": 464,
+            "completed_bytes": 1818816,
+            "wait_ns": 31218,
+            "service_ns": 1505706
+          },
+          "write": {
+            "operations": 404,
+            "completed_bytes": 35706491,
+            "wait_ns": 48156,
+            "service_ns": 19808077
+          },
+          "flush": {
+            "operations": 130,
+            "completed_bytes": 0,
+            "wait_ns": 24295,
+            "service_ns": 521687834
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "target_device": {
+        "unknown": {
+          "read": {
+            "operations": 1,
+            "completed_bytes": 4096,
+            "wait_ns": 84,
+            "service_ns": 2166
+          },
+          "write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          },
+          "flush": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "primary_pool": "a6f4300ca05b3cb098771f40fdc70529",
+      "prepared_drain": true,
+      "crash_and_recovered": true,
+      "old_writer_denied": true,
+      "aggregate_process_disk_bytes": {
+        "disk_read_bytes": 163840,
+        "disk_write_bytes": 37797888
+      },
+      "node_class_accepted_delta": {
+        "block": 0,
+        "s3": 32,
+        "nfs": 0,
+        "background": 0,
+        "control": 0,
+        "other": 0
+      }
+    },
+    {
+      "precopy_during_load": true,
+      "prepare_ns": 258327833,
+      "finish_ns": 33014917,
+      "rss_sample_bytes": [
+        29556736,
+        17891328
+      ],
+      "ops": {
+        "s3_put": {
+          "offered": 32,
+          "outcomes": {
+            "200": 32
+          },
+          "success": 32,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 26175000,
+          "last": 31,
+          "prepare_overlap_success": 3,
+          "prepare_overlap_p99_ns": 22218333
+        }
+      },
+      "source_device": {
+        "unknown": {
+          "read": {
+            "operations": 998,
+            "completed_bytes": 4006080,
+            "wait_ns": 65229,
+            "service_ns": 2693298
+          },
+          "write": {
+            "operations": 411,
+            "completed_bytes": 35743355,
+            "wait_ns": 46928,
+            "service_ns": 27434076
+          },
+          "flush": {
+            "operations": 132,
+            "completed_bytes": 0,
+            "wait_ns": 6028577,
+            "service_ns": 485718254
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "target_device": {
+        "unknown": {
+          "read": {
+            "operations": 633,
+            "completed_bytes": 2592768,
+            "wait_ns": 43962,
+            "service_ns": 1683543
+          },
+          "write": {
+            "operations": 345,
+            "completed_bytes": 2531328,
+            "wait_ns": 16993,
+            "service_ns": 20205163
+          },
+          "flush": {
+            "operations": 36,
+            "completed_bytes": 0,
+            "wait_ns": 2834,
+            "service_ns": 140425582
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "primary_pool": "45de05db6cc331568b65733ac2f7e681",
+      "prepared_drain": true,
+      "crash_and_recovered": true,
+      "old_writer_denied": true,
+      "aggregate_process_disk_bytes": {
+        "disk_read_bytes": 163840,
+        "disk_write_bytes": 41123840
+      },
+      "node_class_accepted_delta": {
+        "block": 1,
+        "s3": 32,
+        "nfs": 0,
+        "background": 0,
+        "control": 0,
+        "other": 0
+      }
+    },
+    {
+      "precopy_during_load": false,
+      "prepare_ns": null,
+      "finish_ns": 33089625,
+      "rss_sample_bytes": [
+        24510464,
+        14237696
+      ],
+      "ops": {
+        "nfs_write": {
+          "offered": 96,
+          "outcomes": {
+            "0": 96
+          },
+          "success": 96,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 14552500,
+          "last": 95
+        },
+        "nfs_read": {
+          "offered": 160,
+          "outcomes": {
+            "0": 160
+          },
+          "success": 160,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 10114500,
+          "last": 159
+        }
+      },
+      "source_device": {
+        "unknown": {
+          "read": {
+            "operations": 924,
+            "completed_bytes": 3128468,
+            "wait_ns": 75462,
+            "service_ns": 3816336
+          },
+          "write": {
+            "operations": 644,
+            "completed_bytes": 3543040,
+            "wait_ns": 57830,
+            "service_ns": 23624455
+          },
+          "flush": {
+            "operations": 192,
+            "completed_bytes": 0,
+            "wait_ns": 27167,
+            "service_ns": 804212296
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "target_device": {
+        "unknown": {
+          "read": {
+            "operations": 1,
+            "completed_bytes": 4096,
+            "wait_ns": 333,
+            "service_ns": 7167
+          },
+          "write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          },
+          "flush": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "primary_pool": "464c67bd2e8b56baf708b816534a4e2f",
+      "prepared_drain": true,
+      "crash_and_recovered": true,
+      "old_writer_denied": true,
+      "aggregate_process_disk_bytes": {
+        "disk_read_bytes": 0,
+        "disk_write_bytes": 6668288
+      },
+      "node_class_accepted_delta": {
+        "block": 0,
+        "s3": 0,
+        "nfs": 256,
+        "background": 0,
+        "control": 0,
+        "other": 0
+      }
+    },
+    {
+      "precopy_during_load": true,
+      "prepare_ns": 272495167,
+      "finish_ns": 33071208,
+      "rss_sample_bytes": [
+        26050560,
+        17924096
+      ],
+      "ops": {
+        "nfs_write": {
+          "offered": 96,
+          "outcomes": {
+            "0": 96
+          },
+          "success": 96,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 14443542,
+          "last": 95,
+          "prepare_overlap_success": 7,
+          "prepare_overlap_p99_ns": 14443542
+        },
+        "nfs_read": {
+          "offered": 160,
+          "outcomes": {
+            "0": 160
+          },
+          "success": 160,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 10730500,
+          "last": 159,
+          "prepare_overlap_success": 12,
+          "prepare_overlap_p99_ns": 14141375
+        }
+      },
+      "source_device": {
+        "unknown": {
+          "read": {
+            "operations": 1462,
+            "completed_bytes": 5332116,
+            "wait_ns": 101244,
+            "service_ns": 4447950
+          },
+          "write": {
+            "operations": 649,
+            "completed_bytes": 3567616,
+            "wait_ns": 51087,
+            "service_ns": 24297243
+          },
+          "flush": {
+            "operations": 194,
+            "completed_bytes": 0,
+            "wait_ns": 25995,
+            "service_ns": 787898294
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "target_device": {
+        "unknown": {
+          "read": {
+            "operations": 633,
+            "completed_bytes": 2592768,
+            "wait_ns": 41463,
+            "service_ns": 1594872
+          },
+          "write": {
+            "operations": 345,
+            "completed_bytes": 2531328,
+            "wait_ns": 17292,
+            "service_ns": 26476083
+          },
+          "flush": {
+            "operations": 36,
+            "completed_bytes": 0,
+            "wait_ns": 2791,
+            "service_ns": 160750793
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "primary_pool": "b28453197afc8d4ffbc33569edbbbdaf",
+      "prepared_drain": true,
+      "crash_and_recovered": true,
+      "old_writer_denied": true,
+      "aggregate_process_disk_bytes": {
+        "disk_read_bytes": 4096,
+        "disk_write_bytes": 9863168
+      },
+      "node_class_accepted_delta": {
+        "block": 1,
+        "s3": 0,
+        "nfs": 256,
+        "background": 0,
+        "control": 0,
+        "other": 0
+      }
+    },
+    {
+      "precopy_during_load": false,
+      "prepare_ns": null,
+      "finish_ns": 32127666,
+      "rss_sample_bytes": [
+        22740992,
+        14254080
+      ],
+      "ops": {
+        "block": {
+          "offered": 240,
+          "outcomes": {
+            "0": 240
+          },
+          "success": 240,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 10171042,
+          "last": 239
+        }
+      },
+      "source_device": {
+        "unknown": {
+          "read": {
+            "operations": 77,
+            "completed_bytes": 315392,
+            "wait_ns": 7040,
+            "service_ns": 323584
+          },
+          "write": {
+            "operations": 520,
+            "completed_bytes": 1425408,
+            "wait_ns": 68036,
+            "service_ns": 24917973
+          },
+          "flush": {
+            "operations": 496,
+            "completed_bytes": 0,
+            "wait_ns": 6968304,
+            "service_ns": 1924654299
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "target_device": {
+        "unknown": {
+          "read": {
+            "operations": 1,
+            "completed_bytes": 4096,
+            "wait_ns": 167,
+            "service_ns": 8958
+          },
+          "write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          },
+          "flush": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "primary_pool": "1c5807ef5869e72961a91af4f9af7f95",
+      "prepared_drain": true,
+      "crash_and_recovered": true,
+      "old_writer_denied": true,
+      "aggregate_process_disk_bytes": {
+        "disk_read_bytes": 0,
+        "disk_write_bytes": 8982528
+      },
+      "node_class_accepted_delta": {
+        "block": 240,
+        "s3": 0,
+        "nfs": 0,
+        "background": 0,
+        "control": 0,
+        "other": 0
+      }
+    },
+    {
+      "precopy_during_load": true,
+      "prepare_ns": 375540959,
+      "finish_ns": 30932291,
+      "rss_sample_bytes": [
+        24739840,
+        18022400
+      ],
+      "ops": {
+        "block": {
+          "offered": 240,
+          "outcomes": {
+            "0": 240
+          },
+          "success": 240,
+          "missed_busy": 0,
+          "missed_dispatch": 0,
+          "p99_ns": 13145417,
+          "last": 239,
+          "prepare_overlap_success": 23,
+          "prepare_overlap_p99_ns": 15488667
+        }
+      },
+      "source_device": {
+        "unknown": {
+          "read": {
+            "operations": 606,
+            "completed_bytes": 2482176,
+            "wait_ns": 51123,
+            "service_ns": 2032254
+          },
+          "write": {
+            "operations": 520,
+            "completed_bytes": 1425408,
+            "wait_ns": 69245,
+            "service_ns": 48431091
+          },
+          "flush": {
+            "operations": 496,
+            "completed_bytes": 0,
+            "wait_ns": 57364,
+            "service_ns": 1937899376
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "target_device": {
+        "unknown": {
+          "read": {
+            "operations": 633,
+            "completed_bytes": 2592768,
+            "wait_ns": 48328,
+            "service_ns": 1906450
+          },
+          "write": {
+            "operations": 345,
+            "completed_bytes": 2531328,
+            "wait_ns": 22298,
+            "service_ns": 49129459
+          },
+          "flush": {
+            "operations": 36,
+            "completed_bytes": 0,
+            "wait_ns": 4376,
+            "service_ns": 165304456
+          },
+          "durable_write": {
+            "operations": 0,
+            "completed_bytes": 0,
+            "wait_ns": 0,
+            "service_ns": 0
+          }
+        }
+      },
+      "primary_pool": "e0f9e31c46140492c152fe3cb73fc1bb",
+      "prepared_drain": true,
+      "crash_and_recovered": true,
+      "old_writer_denied": true,
+      "aggregate_process_disk_bytes": {
+        "disk_read_bytes": 0,
+        "disk_write_bytes": 12111872
+      },
+      "node_class_accepted_delta": {
+        "block": 241,
+        "s3": 0,
+        "nfs": 0,
+        "background": 0,
+        "control": 0,
+        "other": 0
+      }
+    }
+  ],
+  "outbound_admission_experiment": {
+    "decision": "Reverted after protected Block credit allocation was confirmed but it did not reduce device FLUSH queueing or establish a repeatable tail improvement. This experimental transport route is absent from the product after revert.",
+    "matched_ack_example": [
+      "Baseline admission: 238 Block, 96 NFS write, 160 NFS read, 32 S3. Source FLUSH wait 0.722 s.",
+      "Background admission: 240 Block, 96 NFS write, 160 NFS read, 32 S3. Source FLUSH wait 1.131 s."
+    ],
+    "comparison": {
+      "block_credit": {
+        "median_p99_ms": {
+          "block": 37.81,
+          "nfs_write": 122.803,
+          "nfs_read": 36.431,
+          "s3_put": 133.926
+        },
+        "median_success_ops_s": {
+          "block": 54.875,
+          "nfs_write": 22.875,
+          "nfs_read": 37.625,
+          "s3_put": 7.75
+        },
+        "source_rss_samples_mib": [
+          28.66,
+          27.47,
+          29.23,
+          28.48
+        ],
+        "median_source_flush_queue_ms": 1005.863,
+        "median_total_tracked_operations_per_offered_second": 1397.5,
+        "median_engine_write_bytes_per_ack_byte": 1.0831
+      },
+      "background_credit": {
+        "median_p99_ms": {
+          "block": 28.781,
+          "nfs_write": 121.855,
+          "nfs_read": 38.395,
+          "s3_put": 120.452
+        },
+        "median_success_ops_s": {
+          "block": 56.375,
+          "nfs_write": 23.0,
+          "nfs_read": 38.125,
+          "s3_put": 7.875
+        },
+        "source_rss_samples_mib": [
+          28.69,
+          28.56,
+          29.2,
+          28.84
+        ],
+        "median_source_flush_queue_ms": 1325.982,
+        "median_total_tracked_operations_per_offered_second": 1401.0,
+        "median_engine_write_bytes_per_ack_byte": 1.0827
+      }
+    },
+    "trials": [
+      {
+        "precopy_during_load": true,
+        "prepare_ns": 466510792,
+        "finish_ns": 31718417,
+        "rss_sample_bytes": [
+          30048256,
+          18022400
+        ],
+        "ops": {
+          "block": {
+            "offered": 240,
+            "outcomes": {
+              "0": 238
+            },
+            "success": 238,
+            "missed_busy": 2,
+            "missed_dispatch": 0,
+            "p99_ns": 26824583,
+            "last": 239,
+            "prepare_overlap_success": 28,
+            "prepare_overlap_p99_ns": 30115584
+          },
+          "nfs_write": {
+            "offered": 96,
+            "outcomes": {
+              "0": 96
+            },
+            "success": 96,
+            "missed_busy": 0,
+            "missed_dispatch": 0,
+            "p99_ns": 33489250,
+            "last": 95,
+            "prepare_overlap_success": 12,
+            "prepare_overlap_p99_ns": 29660000
+          },
+          "nfs_read": {
+            "offered": 160,
+            "outcomes": {
+              "0": 160
+            },
+            "success": 160,
+            "missed_busy": 0,
+            "missed_dispatch": 0,
+            "p99_ns": 24894167,
+            "last": 159,
+            "prepare_overlap_success": 18,
+            "prepare_overlap_p99_ns": 24894167
+          },
+          "s3_put": {
+            "offered": 32,
+            "outcomes": {
+              "200": 32
+            },
+            "success": 32,
+            "missed_busy": 0,
+            "missed_dispatch": 0,
+            "p99_ns": 39634334,
+            "last": 31,
+            "prepare_overlap_success": 4,
+            "prepare_overlap_p99_ns": 28679500
+          }
+        },
+        "source_device": {
+          "unknown": {
+            "read": {
+              "operations": 2326,
+              "completed_bytes": 8786703,
+              "wait_ns": 289368,
+              "service_ns": 11304115
+            },
+            "write": {
+              "operations": 1680,
+              "completed_bytes": 41594491,
+              "wait_ns": 881096,
+              "service_ns": 450827666
+            },
+            "flush": {
+              "operations": 818,
+              "completed_bytes": 0,
+              "wait_ns": 722124409,
+              "service_ns": 2918069034
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          }
+        },
+        "target_device": {
+          "unknown": {
+            "read": {
+              "operations": 633,
+              "completed_bytes": 2592768,
+              "wait_ns": 20129,
+              "service_ns": 887326
+            },
+            "write": {
+              "operations": 345,
+              "completed_bytes": 2531328,
+              "wait_ns": 10957,
+              "service_ns": 90132635
+            },
+            "flush": {
+              "operations": 36,
+              "completed_bytes": 0,
+              "wait_ns": 2295,
+              "service_ns": 191985542
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          }
+        },
+        "primary_pool": "3dc9c1575221e4d2b5898af8354f6cde",
+        "prepared_drain": true,
+        "crash_and_recovered": true,
+        "old_writer_denied": true,
+        "relocation_admission": "block_credit",
+        "aggregate_process_disk_bytes": {
+          "disk_read_bytes": 163840,
+          "disk_write_bytes": 57434112
+        },
+        "node_class_accepted_delta": {
+          "block": 239,
+          "s3": 32,
+          "nfs": 256,
+          "background": 0,
+          "control": 0,
+          "other": 0
+        }
+      },
+      {
+        "precopy_during_load": true,
+        "prepare_ns": 966625000,
+        "finish_ns": 30832792,
+        "rss_sample_bytes": [
+          30081024,
+          18415616
+        ],
+        "ops": {
+          "block": {
+            "offered": 240,
+            "outcomes": {
+              "0": 213
+            },
+            "success": 213,
+            "missed_busy": 27,
+            "missed_dispatch": 0,
+            "p99_ns": 32771334,
+            "last": 239,
+            "prepare_overlap_success": 32,
+            "prepare_overlap_p99_ns": 403684917
+          },
+          "nfs_write": {
+            "offered": 96,
+            "outcomes": {
+              "0": 87
+            },
+            "success": 87,
+            "missed_busy": 9,
+            "missed_dispatch": 0,
+            "p99_ns": 398575750,
+            "last": 95,
+            "prepare_overlap_success": 15,
+            "prepare_overlap_p99_ns": 398575750
+          },
+          "nfs_read": {
+            "offered": 160,
+            "outcomes": {
+              "0": 143
+            },
+            "success": 143,
+            "missed_busy": 17,
+            "missed_dispatch": 0,
+            "p99_ns": 59539959,
+            "last": 159,
+            "prepare_overlap_success": 21,
+            "prepare_overlap_p99_ns": 398907750
+          },
+          "s3_put": {
+            "offered": 32,
+            "outcomes": {
+              "200": 31
+            },
+            "success": 31,
+            "missed_busy": 1,
+            "missed_dispatch": 0,
+            "p99_ns": 180152167,
+            "last": 31,
+            "prepare_overlap_success": 7,
+            "prepare_overlap_p99_ns": 180152167
+          }
+        },
+        "source_device": {
+          "unknown": {
+            "read": {
+              "operations": 2137,
+              "completed_bytes": 8084335,
+              "wait_ns": 315801,
+              "service_ns": 23066560
+            },
+            "write": {
+              "operations": 1532,
+              "completed_bytes": 39841839,
+              "wait_ns": 1598526,
+              "service_ns": 415321731
+            },
+            "flush": {
+              "operations": 742,
+              "completed_bytes": 0,
+              "wait_ns": 1378660665,
+              "service_ns": 3082340035
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          }
+        },
+        "target_device": {
+          "unknown": {
+            "read": {
+              "operations": 633,
+              "completed_bytes": 2592768,
+              "wait_ns": 18047,
+              "service_ns": 765760
+            },
+            "write": {
+              "operations": 345,
+              "completed_bytes": 2531328,
+              "wait_ns": 11663,
+              "service_ns": 104195634
+            },
+            "flush": {
+              "operations": 36,
+              "completed_bytes": 0,
+              "wait_ns": 2624,
+              "service_ns": 215147542
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          }
+        },
+        "primary_pool": "57c522ef828974325cc4cd7a463b1dbd",
+        "prepared_drain": true,
+        "crash_and_recovered": true,
+        "old_writer_denied": true,
+        "relocation_admission": "background_credit",
+        "aggregate_process_disk_bytes": {
+          "disk_read_bytes": 167936,
+          "disk_write_bytes": 54407168
+        },
+        "node_class_accepted_delta": {
+          "block": 213,
+          "s3": 31,
+          "nfs": 230,
+          "background": 1,
+          "control": 0,
+          "other": 0
+        }
+      },
+      {
+        "precopy_during_load": true,
+        "prepare_ns": 476442875,
+        "finish_ns": 74013583,
+        "rss_sample_bytes": [
+          29949952,
+          18235392
+        ],
+        "ops": {
+          "block": {
+            "offered": 240,
+            "outcomes": {
+              "0": 240
+            },
+            "success": 240,
+            "missed_busy": 0,
+            "missed_dispatch": 0,
+            "p99_ns": 25523958,
+            "last": 239,
+            "prepare_overlap_success": 29,
+            "prepare_overlap_p99_ns": 22084500
+          },
+          "nfs_write": {
+            "offered": 96,
+            "outcomes": {
+              "0": 96
+            },
+            "success": 96,
+            "missed_busy": 0,
+            "missed_dispatch": 0,
+            "p99_ns": 62149959,
+            "last": 95,
+            "prepare_overlap_success": 12,
+            "prepare_overlap_p99_ns": 29946708
+          },
+          "nfs_read": {
+            "offered": 160,
+            "outcomes": {
+              "0": 160
+            },
+            "success": 160,
+            "missed_busy": 0,
+            "missed_dispatch": 0,
+            "p99_ns": 31088875,
+            "last": 159,
+            "prepare_overlap_success": 19,
+            "prepare_overlap_p99_ns": 29743791
+          },
+          "s3_put": {
+            "offered": 32,
+            "outcomes": {
+              "200": 32
+            },
+            "success": 32,
+            "missed_busy": 0,
+            "missed_dispatch": 0,
+            "p99_ns": 53300791,
+            "last": 31,
+            "prepare_overlap_success": 4,
+            "prepare_overlap_p99_ns": 33977208
+          }
+        },
+        "source_device": {
+          "unknown": {
+            "read": {
+              "operations": 2254,
+              "completed_bytes": 8491791,
+              "wait_ns": 904989,
+              "service_ns": 25911659
+            },
+            "write": {
+              "operations": 1684,
+              "completed_bytes": 41612923,
+              "wait_ns": 2480204,
+              "service_ns": 530006547
+            },
+            "flush": {
+              "operations": 822,
+              "completed_bytes": 0,
+              "wait_ns": 1131355065,
+              "service_ns": 3131172987
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          }
+        },
+        "target_device": {
+          "unknown": {
+            "read": {
+              "operations": 633,
+              "completed_bytes": 2592768,
+              "wait_ns": 23288,
+              "service_ns": 1011791
+            },
+            "write": {
+              "operations": 345,
+              "completed_bytes": 2531328,
+              "wait_ns": 14325,
+              "service_ns": 111254874
+            },
+            "flush": {
+              "operations": 36,
+              "completed_bytes": 0,
+              "wait_ns": 2873,
+              "service_ns": 182654168
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          }
+        },
+        "primary_pool": "5c9e096743982d4b0c0f77433d24b947",
+        "prepared_drain": true,
+        "crash_and_recovered": true,
+        "old_writer_denied": true,
+        "relocation_admission": "background_credit",
+        "aggregate_process_disk_bytes": {
+          "disk_read_bytes": 192512,
+          "disk_write_bytes": 57368576
+        },
+        "node_class_accepted_delta": {
+          "block": 240,
+          "s3": 32,
+          "nfs": 256,
+          "background": 1,
+          "control": 0,
+          "other": 0
+        }
+      },
+      {
+        "precopy_during_load": true,
+        "prepare_ns": 3491718291,
+        "finish_ns": 36932375,
+        "rss_sample_bytes": [
+          28803072,
+          18300928
+        ],
+        "ops": {
+          "block": {
+            "offered": 240,
+            "outcomes": {
+              "0": 61
+            },
+            "success": 61,
+            "missed_busy": 179,
+            "missed_dispatch": 0,
+            "p99_ns": 2985169625,
+            "last": 67,
+            "prepare_overlap_success": 18,
+            "prepare_overlap_p99_ns": 2985169625
+          },
+          "nfs_write": {
+            "offered": 96,
+            "outcomes": {
+              "0": 29
+            },
+            "success": 29,
+            "missed_busy": 67,
+            "missed_dispatch": 0,
+            "p99_ns": 2816219084,
+            "last": 94,
+            "prepare_overlap_success": 11,
+            "prepare_overlap_p99_ns": 2816219084
+          },
+          "nfs_read": {
+            "offered": 160,
+            "outcomes": {
+              "0": 47
+            },
+            "success": 47,
+            "missed_busy": 113,
+            "missed_dispatch": 0,
+            "p99_ns": 2814811416,
+            "last": 157,
+            "prepare_overlap_success": 17,
+            "prepare_overlap_p99_ns": 2814811416
+          },
+          "s3_put": {
+            "offered": 32,
+            "outcomes": {
+              "200": 10
+            },
+            "success": 10,
+            "missed_busy": 22,
+            "missed_dispatch": 0,
+            "p99_ns": 2988003041,
+            "last": 9,
+            "prepare_overlap_success": 4,
+            "prepare_overlap_p99_ns": 2988003041
+          }
+        },
+        "source_device": {
+          "unknown": {
+            "read": {
+              "operations": 934,
+              "completed_bytes": 3607573,
+              "wait_ns": 824018,
+              "service_ns": 10218098
+            },
+            "write": {
+              "operations": 441,
+              "completed_bytes": 12461161,
+              "wait_ns": 1841998,
+              "service_ns": 169590672
+            },
+            "flush": {
+              "operations": 230,
+              "completed_bytes": 0,
+              "wait_ns": 937382582,
+              "service_ns": 4037148702
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          }
+        },
+        "target_device": {
+          "unknown": {
+            "read": {
+              "operations": 619,
+              "completed_bytes": 2535424,
+              "wait_ns": 37336,
+              "service_ns": 2408446
+            },
+            "write": {
+              "operations": 345,
+              "completed_bytes": 2531328,
+              "wait_ns": 28462,
+              "service_ns": 83503125
+            },
+            "flush": {
+              "operations": 36,
+              "completed_bytes": 0,
+              "wait_ns": 5001,
+              "service_ns": 2997969293
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          }
+        },
+        "primary_pool": "8f05c169964d82898743652921a79694",
+        "prepared_drain": true,
+        "crash_and_recovered": true,
+        "old_writer_denied": true,
+        "relocation_admission": "block_credit",
+        "aggregate_process_disk_bytes": {
+          "disk_read_bytes": 77824,
+          "disk_write_bytes": 18731008
+        },
+        "node_class_accepted_delta": {
+          "block": 62,
+          "s3": 10,
+          "nfs": 76,
+          "background": 0,
+          "control": 0,
+          "other": 0
+        }
+      },
+      {
+        "precopy_during_load": true,
+        "prepare_ns": 743898958,
+        "finish_ns": 63462458,
+        "rss_sample_bytes": [
+          30621696,
+          18415616
+        ],
+        "ops": {
+          "block": {
+            "offered": 240,
+            "outcomes": {
+              "0": 238
+            },
+            "success": 238,
+            "missed_busy": 2,
+            "missed_dispatch": 0,
+            "p99_ns": 25747167,
+            "last": 239,
+            "prepare_overlap_success": 46,
+            "prepare_overlap_p99_ns": 27644708
+          },
+          "nfs_write": {
+            "offered": 96,
+            "outcomes": {
+              "0": 96
+            },
+            "success": 96,
+            "missed_busy": 0,
+            "missed_dispatch": 0,
+            "p99_ns": 42321542,
+            "last": 95,
+            "prepare_overlap_success": 18,
+            "prepare_overlap_p99_ns": 26765375
+          },
+          "nfs_read": {
+            "offered": 160,
+            "outcomes": {
+              "0": 159
+            },
+            "success": 159,
+            "missed_busy": 1,
+            "missed_dispatch": 0,
+            "p99_ns": 36694625,
+            "last": 159,
+            "prepare_overlap_success": 30,
+            "prepare_overlap_p99_ns": 21074333
+          },
+          "s3_put": {
+            "offered": 32,
+            "outcomes": {
+              "200": 32
+            },
+            "success": 32,
+            "missed_busy": 0,
+            "missed_dispatch": 0,
+            "p99_ns": 60751583,
+            "last": 31,
+            "prepare_overlap_success": 6,
+            "prepare_overlap_p99_ns": 36924750
+          }
+        },
+        "source_device": {
+          "unknown": {
+            "read": {
+              "operations": 2285,
+              "completed_bytes": 8622843,
+              "wait_ns": 798533,
+              "service_ns": 20468907
+            },
+            "write": {
+              "operations": 1679,
+              "completed_bytes": 41594491,
+              "wait_ns": 1982132,
+              "service_ns": 551860890
+            },
+            "flush": {
+              "operations": 818,
+              "completed_bytes": 0,
+              "wait_ns": 1273303822,
+              "service_ns": 3418108007
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          }
+        },
+        "target_device": {
+          "unknown": {
+            "read": {
+              "operations": 634,
+              "completed_bytes": 2596864,
+              "wait_ns": 39136,
+              "service_ns": 8326252
+            },
+            "write": {
+              "operations": 345,
+              "completed_bytes": 2531328,
+              "wait_ns": 21879,
+              "service_ns": 155916544
+            },
+            "flush": {
+              "operations": 36,
+              "completed_bytes": 0,
+              "wait_ns": 4539,
+              "service_ns": 248361751
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          }
+        },
+        "primary_pool": "bd238096f139a3474e6a679e2da3e782",
+        "prepared_drain": true,
+        "crash_and_recovered": true,
+        "old_writer_denied": true,
+        "relocation_admission": "background_credit",
+        "aggregate_process_disk_bytes": {
+          "disk_read_bytes": 163840,
+          "disk_write_bytes": 57466880
+        },
+        "node_class_accepted_delta": {
+          "block": 238,
+          "s3": 32,
+          "nfs": 255,
+          "background": 1,
+          "control": 0,
+          "other": 0
+        }
+      },
+      {
+        "precopy_during_load": true,
+        "prepare_ns": 1154518833,
+        "finish_ns": 34732875,
+        "rss_sample_bytes": [
+          30654464,
+          18432000
+        ],
+        "ops": {
+          "block": {
+            "offered": 240,
+            "outcomes": {
+              "0": 201
+            },
+            "success": 201,
+            "missed_busy": 39,
+            "missed_dispatch": 0,
+            "p99_ns": 48795292,
+            "last": 239,
+            "prepare_overlap_success": 32,
+            "prepare_overlap_p99_ns": 425082583
+          },
+          "nfs_write": {
+            "offered": 96,
+            "outcomes": {
+              "0": 87
+            },
+            "success": 87,
+            "missed_busy": 9,
+            "missed_dispatch": 0,
+            "p99_ns": 206594833,
+            "last": 95,
+            "prepare_overlap_success": 19,
+            "prepare_overlap_p99_ns": 206594833
+          },
+          "nfs_read": {
+            "offered": 160,
+            "outcomes": {
+              "0": 141
+            },
+            "success": 141,
+            "missed_busy": 19,
+            "missed_dispatch": 0,
+            "p99_ns": 46112333,
+            "last": 159,
+            "prepare_overlap_success": 27,
+            "prepare_overlap_p99_ns": 206570917
+          },
+          "s3_put": {
+            "offered": 32,
+            "outcomes": {
+              "200": 30
+            },
+            "success": 30,
+            "missed_busy": 2,
+            "missed_dispatch": 0,
+            "p99_ns": 203178208,
+            "last": 31,
+            "prepare_overlap_success": 8,
+            "prepare_overlap_p99_ns": 203178208
+          }
+        },
+        "source_device": {
+          "unknown": {
+            "read": {
+              "operations": 2138,
+              "completed_bytes": 8099430,
+              "wait_ns": 1303051,
+              "service_ns": 183195347
+            },
+            "write": {
+              "operations": 1502,
+              "completed_bytes": 38688590,
+              "wait_ns": 2239302,
+              "service_ns": 763666758
+            },
+            "flush": {
+              "operations": 716,
+              "completed_bytes": 0,
+              "wait_ns": 1284383999,
+              "service_ns": 3450321449
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          }
+        },
+        "target_device": {
+          "unknown": {
+            "read": {
+              "operations": 633,
+              "completed_bytes": 2592768,
+              "wait_ns": 90487,
+              "service_ns": 2185833
+            },
+            "write": {
+              "operations": 345,
+              "completed_bytes": 2531328,
+              "wait_ns": 41706,
+              "service_ns": 508213908
+            },
+            "flush": {
+              "operations": 36,
+              "completed_bytes": 0,
+              "wait_ns": 5833,
+              "service_ns": 323045585
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          }
+        },
+        "primary_pool": "2c3f77e9c8bd15d8f2b3ee753e231dd1",
+        "prepared_drain": true,
+        "crash_and_recovered": true,
+        "old_writer_denied": true,
+        "relocation_admission": "block_credit",
+        "aggregate_process_disk_bytes": {
+          "disk_read_bytes": 147456,
+          "disk_write_bytes": 52781056
+        },
+        "node_class_accepted_delta": {
+          "block": 202,
+          "s3": 30,
+          "nfs": 228,
+          "background": 0,
+          "control": 0,
+          "other": 0
+        }
+      },
+      {
+        "precopy_during_load": true,
+        "prepare_ns": 730190542,
+        "finish_ns": 36787625,
+        "rss_sample_bytes": [
+          29868032,
+          18104320
+        ],
+        "ops": {
+          "block": {
+            "offered": 240,
+            "outcomes": {
+              "0": 238
+            },
+            "success": 238,
+            "missed_busy": 2,
+            "missed_dispatch": 0,
+            "p99_ns": 24025958,
+            "last": 239,
+            "prepare_overlap_success": 43,
+            "prepare_overlap_p99_ns": 31924541
+          },
+          "nfs_write": {
+            "offered": 96,
+            "outcomes": {
+              "0": 96
+            },
+            "success": 96,
+            "missed_busy": 0,
+            "missed_dispatch": 0,
+            "p99_ns": 39011875,
+            "last": 95,
+            "prepare_overlap_success": 18,
+            "prepare_overlap_p99_ns": 39011875
+          },
+          "nfs_read": {
+            "offered": 160,
+            "outcomes": {
+              "0": 160
+            },
+            "success": 160,
+            "missed_busy": 0,
+            "missed_dispatch": 0,
+            "p99_ns": 26750416,
+            "last": 159,
+            "prepare_overlap_success": 29,
+            "prepare_overlap_p99_ns": 32545375
+          },
+          "s3_put": {
+            "offered": 32,
+            "outcomes": {
+              "200": 32
+            },
+            "success": 32,
+            "missed_busy": 0,
+            "missed_dispatch": 0,
+            "p99_ns": 64673541,
+            "last": 31,
+            "prepare_overlap_success": 6,
+            "prepare_overlap_p99_ns": 64414875
+          }
+        },
+        "source_device": {
+          "unknown": {
+            "read": {
+              "operations": 2302,
+              "completed_bytes": 8688399,
+              "wait_ns": 761158,
+              "service_ns": 18422384
+            },
+            "write": {
+              "operations": 1675,
+              "completed_bytes": 41565819,
+              "wait_ns": 1008257,
+              "service_ns": 693592705
+            },
+            "flush": {
+              "operations": 818,
+              "completed_bytes": 0,
+              "wait_ns": 1074342791,
+              "service_ns": 3337148081
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          }
+        },
+        "target_device": {
+          "unknown": {
+            "read": {
+              "operations": 634,
+              "completed_bytes": 2596864,
+              "wait_ns": 41174,
+              "service_ns": 6858038
+            },
+            "write": {
+              "operations": 345,
+              "completed_bytes": 2531328,
+              "wait_ns": 24044,
+              "service_ns": 148566961
+            },
+            "flush": {
+              "operations": 36,
+              "completed_bytes": 0,
+              "wait_ns": 4126,
+              "service_ns": 218662621
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          }
+        },
+        "primary_pool": "47e07eb89606fba852e8637538e47fd8",
+        "prepared_drain": true,
+        "crash_and_recovered": true,
+        "old_writer_denied": true,
+        "relocation_admission": "block_credit",
+        "aggregate_process_disk_bytes": {
+          "disk_read_bytes": 167936,
+          "disk_write_bytes": 57303040
+        },
+        "node_class_accepted_delta": {
+          "block": 239,
+          "s3": 32,
+          "nfs": 256,
+          "background": 0,
+          "control": 0,
+          "other": 0
+        }
+      },
+      {
+        "precopy_during_load": true,
+        "prepare_ns": 838466750,
+        "finish_ns": 36760000,
+        "rss_sample_bytes": [
+          30244864,
+          18464768
+        ],
+        "ops": {
+          "block": {
+            "offered": 240,
+            "outcomes": {
+              "0": 213
+            },
+            "success": 213,
+            "missed_busy": 27,
+            "missed_dispatch": 0,
+            "p99_ns": 31814708,
+            "last": 239,
+            "prepare_overlap_success": 49,
+            "prepare_overlap_p99_ns": 31814708
+          },
+          "nfs_write": {
+            "offered": 96,
+            "outcomes": {
+              "0": 88
+            },
+            "success": 88,
+            "missed_busy": 8,
+            "missed_dispatch": 0,
+            "p99_ns": 181559875,
+            "last": 95,
+            "prepare_overlap_success": 21,
+            "prepare_overlap_p99_ns": 42365166
+          },
+          "nfs_read": {
+            "offered": 160,
+            "outcomes": {
+              "0": 146
+            },
+            "success": 146,
+            "missed_busy": 14,
+            "missed_dispatch": 0,
+            "p99_ns": 40094500,
+            "last": 159,
+            "prepare_overlap_success": 33,
+            "prepare_overlap_p99_ns": 40094500
+          },
+          "s3_put": {
+            "offered": 32,
+            "outcomes": {
+              "200": 30
+            },
+            "success": 30,
+            "missed_busy": 2,
+            "missed_dispatch": 0,
+            "p99_ns": 421325792,
+            "last": 31,
+            "prepare_overlap_success": 7,
+            "prepare_overlap_p99_ns": 39999708
+          }
+        },
+        "source_device": {
+          "unknown": {
+            "read": {
+              "operations": 2143,
+              "completed_bytes": 8099457,
+              "wait_ns": 845149,
+              "service_ns": 33359404
+            },
+            "write": {
+              "operations": 1532,
+              "completed_bytes": 38790917,
+              "wait_ns": 1268401,
+              "service_ns": 603271479
+            },
+            "flush": {
+              "operations": 744,
+              "completed_bytes": 0,
+              "wait_ns": 1972370972,
+              "service_ns": 3480746827
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          }
+        },
+        "target_device": {
+          "unknown": {
+            "read": {
+              "operations": 634,
+              "completed_bytes": 2596864,
+              "wait_ns": 38428,
+              "service_ns": 1920789
+            },
+            "write": {
+              "operations": 345,
+              "completed_bytes": 2531328,
+              "wait_ns": 24588,
+              "service_ns": 128998787
+            },
+            "flush": {
+              "operations": 36,
+              "completed_bytes": 0,
+              "wait_ns": 5582,
+              "service_ns": 260006582
+            },
+            "durable_write": {
+              "operations": 0,
+              "completed_bytes": 0,
+              "wait_ns": 0,
+              "service_ns": 0
+            }
+          }
+        },
+        "primary_pool": "84893f7187b342b4734b195765783695",
+        "prepared_drain": true,
+        "crash_and_recovered": true,
+        "old_writer_denied": true,
+        "relocation_admission": "background_credit",
+        "aggregate_process_disk_bytes": {
+          "disk_read_bytes": 167936,
+          "disk_write_bytes": 53260288
+        },
+        "node_class_accepted_delta": {
+          "block": 213,
+          "s3": 30,
+          "nfs": 234,
+          "background": 1,
+          "control": 0,
+          "other": 0
+        }
+      }
+    ],
+    "outlier": "One baseline cell lost most pacing slots across all protocols with a multi-second tail. Keep it in the raw series. There is no independent host sample for that exact untraced interval.",
+    "candidate_commit": "4d2609c41603b7a29f8240913735c6bc7db128e3",
+    "revert_commit": "8b9cd8b7"
+  },
+  "trace_block_admission": {
+    "joined_count": {
+      "nfs/read": 69,
+      "block/write": 200,
+      "nfs/write": 69,
+      "s3/put": 29
+    },
+    "host_max_sample_gap_ns": 19619250,
+    "slowest": [
+      {
+        "class": "nfs",
+        "op": "write",
+        "status": "0",
+        "total_us": "93435",
+        "storage_queue_us": "0",
+        "commit_queue_us": "22811",
+        "device_queue_us": "2",
+        "device_us": "7573",
+        "client_ns": 93564417,
+        "request": "65561",
+        "overlapped_prepare": true
+      },
+      {
+        "class": "nfs",
+        "op": "write",
+        "status": "0",
+        "total_us": "87260",
+        "storage_queue_us": "0",
+        "commit_queue_us": "16771",
+        "device_queue_us": "2",
+        "device_us": "7499",
+        "client_ns": 87378250,
+        "request": "65588",
+        "overlapped_prepare": false
+      },
+      {
+        "class": "nfs",
+        "op": "read",
+        "status": "0",
+        "total_us": "87021",
+        "storage_queue_us": "0",
+        "commit_queue_us": "0",
+        "device_queue_us": "0",
+        "device_us": "18",
+        "client_ns": 87188042,
+        "request": "131092",
+        "overlapped_prepare": true
+      },
+      {
+        "class": "nfs",
+        "op": "read",
+        "status": "0",
+        "total_us": "86072",
+        "storage_queue_us": "0",
+        "commit_queue_us": "0",
+        "device_queue_us": "0",
+        "device_us": "17",
+        "client_ns": 86235375,
+        "request": "131085",
+        "overlapped_prepare": false
+      },
+      {
+        "class": "nfs",
+        "op": "read",
+        "status": "0",
+        "total_us": "85066",
+        "storage_queue_us": "0",
+        "commit_queue_us": "0",
+        "device_queue_us": "1",
+        "device_us": "30",
+        "client_ns": 85232667,
+        "request": "131110",
+        "overlapped_prepare": false
+      },
+      {
+        "class": "nfs",
+        "op": "read",
+        "status": "0",
+        "total_us": "84738",
+        "storage_queue_us": "0",
+        "commit_queue_us": "0",
+        "device_queue_us": "1",
+        "device_us": "27",
+        "client_ns": 84852791,
+        "request": "131139",
+        "overlapped_prepare": false
+      },
+      {
+        "class": "nfs",
+        "op": "read",
+        "status": "0",
+        "total_us": "83664",
+        "storage_queue_us": "0",
+        "commit_queue_us": "0",
+        "device_queue_us": "0",
+        "device_us": "9",
+        "client_ns": 83818042,
+        "request": "131098",
+        "overlapped_prepare": true
+      },
+      {
+        "class": "nfs",
+        "op": "read",
+        "status": "0",
+        "total_us": "83252",
+        "storage_queue_us": "0",
+        "commit_queue_us": "0",
+        "device_queue_us": "0",
+        "device_us": "17",
+        "client_ns": 83385708,
+        "request": "131105",
+        "overlapped_prepare": false
+      }
+    ]
+  },
+  "trace_background_candidate": {
+    "joined_count": {
+      "nfs/read": 95,
+      "nfs/write": 75,
+      "block/write": 207,
+      "s3/put": 29
+    },
+    "host_max_sample_gap_ns": 20197291,
+    "slowest": [
+      {
+        "class": "nfs",
+        "op": "read",
+        "status": "0",
+        "total_us": "139367",
+        "storage_queue_us": "0",
+        "commit_queue_us": "0",
+        "device_queue_us": "1",
+        "device_us": "35",
+        "slot_wait_us": "92929",
+        "nfs_state_wait_us": "0",
+        "ingress_wait_us": "0",
+        "body_ready_us": "92946",
+        "reply_ready_us": "139292",
+        "reply_sent_us": "139356",
+        "nfs_read_body_us": "35445",
+        "send_us": "64",
+        "worker_start_us": "92946",
+        "client_ns": 139642208,
+        "request": "131102",
+        "overlapped_prepare": true
+      },
+      {
+        "class": "nfs",
+        "op": "write",
+        "status": "0",
+        "total_us": "130903",
+        "storage_queue_us": "0",
+        "commit_queue_us": "1",
+        "device_queue_us": "2956",
+        "device_us": "12737",
+        "slot_wait_us": "46227",
+        "nfs_state_wait_us": "0",
+        "ingress_wait_us": "0",
+        "body_ready_us": "46251",
+        "reply_ready_us": "130870",
+        "reply_sent_us": "130894",
+        "nfs_read_body_us": "0",
+        "send_us": "23",
+        "worker_start_us": "46251",
+        "client_ns": 131141542,
+        "request": "65560",
+        "overlapped_prepare": true
+      },
+      {
+        "class": "nfs",
+        "op": "write",
+        "status": "0",
+        "total_us": "130223",
+        "storage_queue_us": "0",
+        "commit_queue_us": "14985",
+        "device_queue_us": "7",
+        "device_us": "11388",
+        "slot_wait_us": "37138",
+        "nfs_state_wait_us": "0",
+        "ingress_wait_us": "0",
+        "body_ready_us": "37163",
+        "reply_ready_us": "130197",
+        "reply_sent_us": "130215",
+        "nfs_read_body_us": "0",
+        "send_us": "18",
+        "worker_start_us": "37163",
+        "client_ns": 130437750,
+        "request": "65559",
+        "overlapped_prepare": true
+      },
+      {
+        "class": "nfs",
+        "op": "read",
+        "status": "0",
+        "total_us": "113458",
+        "storage_queue_us": "0",
+        "commit_queue_us": "0",
+        "device_queue_us": "1",
+        "device_us": "40",
+        "slot_wait_us": "84379",
+        "nfs_state_wait_us": "0",
+        "ingress_wait_us": "0",
+        "body_ready_us": "84403",
+        "reply_ready_us": "113401",
+        "reply_sent_us": "113451",
+        "nfs_read_body_us": "15674",
+        "send_us": "49",
+        "worker_start_us": "84403",
+        "client_ns": 113693083,
+        "request": "131103",
+        "overlapped_prepare": true
+      },
+      {
+        "class": "nfs",
+        "op": "read",
+        "status": "0",
+        "total_us": "112741",
+        "storage_queue_us": "0",
+        "commit_queue_us": "0",
+        "device_queue_us": "1",
+        "device_us": "40",
+        "slot_wait_us": "0",
+        "nfs_state_wait_us": "71635",
+        "ingress_wait_us": "0",
+        "body_ready_us": "14",
+        "reply_ready_us": "112708",
+        "reply_sent_us": "112739",
+        "nfs_read_body_us": "18904",
+        "send_us": "30",
+        "worker_start_us": "14",
+        "client_ns": 112887417,
+        "request": "131151",
+        "overlapped_prepare": false
+      },
+      {
+        "class": "nfs",
+        "op": "write",
+        "status": "0",
+        "total_us": "104974",
+        "storage_queue_us": "0",
+        "commit_queue_us": "16443",
+        "device_queue_us": "2950",
+        "device_us": "6465",
+        "slot_wait_us": "28792",
+        "nfs_state_wait_us": "0",
+        "ingress_wait_us": "0",
+        "body_ready_us": "28811",
+        "reply_ready_us": "104959",
+        "reply_sent_us": "104970",
+        "nfs_read_body_us": "0",
+        "send_us": "10",
+        "worker_start_us": "28811",
+        "client_ns": 105188334,
+        "request": "65561",
+        "overlapped_prepare": true
+      },
+      {
+        "class": "nfs",
+        "op": "read",
+        "status": "0",
+        "total_us": "104925",
+        "storage_queue_us": "0",
+        "commit_queue_us": "0",
+        "device_queue_us": "1",
+        "device_us": "28",
+        "slot_wait_us": "75931",
+        "nfs_state_wait_us": "0",
+        "ingress_wait_us": "0",
+        "body_ready_us": "75942",
+        "reply_ready_us": "104883",
+        "reply_sent_us": "104922",
+        "nfs_read_body_us": "11348",
+        "send_us": "39",
+        "worker_start_us": "75942",
+        "client_ns": 105100166,
+        "request": "131104",
+        "overlapped_prepare": true
+      },
+      {
+        "class": "nfs",
+        "op": "read",
+        "status": "0",
+        "total_us": "104295",
+        "storage_queue_us": "0",
+        "commit_queue_us": "0",
+        "device_queue_us": "1",
+        "device_us": "37",
+        "slot_wait_us": "66934",
+        "nfs_state_wait_us": "0",
+        "ingress_wait_us": "0",
+        "body_ready_us": "66958",
+        "reply_ready_us": "104250",
+        "reply_sent_us": "104288",
+        "nfs_read_body_us": "18823",
+        "send_us": "38",
+        "worker_start_us": "66958",
+        "client_ns": 104457167,
+        "request": "131101",
+        "overlapped_prepare": true
+      }
+    ]
+  },
+  "cleanup": "All native owner and disposable OIDC processes were reaped; scoped images, mTLS fixtures and logs were removed after verification. The local harness and binaries were removed after preserving results.",
+  "config_test": {
+    "passed": 1,
+    "ignored": 0
+  },
+  "pool_tests": {
+    "passed": 7,
+    "ignored": 1
+  },
+  "experimental_credit_test": {
+    "passed": 1,
+    "ignored": 0
+  },
+  "verified_after_revert": {
+    "prepared_drain": true,
+    "crash_and_recovered": true,
+    "old_writer_denied": true,
+    "ops": {
+      "block": {
+        "offered": 240,
+        "outcomes": {
+          "0": 239
+        },
+        "success": 239,
+        "missed_busy": 1,
+        "missed_dispatch": 0,
+        "p99_ns": 20735459,
+        "last": 239,
+        "prepare_overlap_success": 31,
+        "prepare_overlap_p99_ns": 20735459
+      },
+      "nfs_write": {
+        "offered": 96,
+        "outcomes": {
+          "0": 96
+        },
+        "success": 96,
+        "missed_busy": 0,
+        "missed_dispatch": 0,
+        "p99_ns": 32703166,
+        "last": 95,
+        "prepare_overlap_success": 13,
+        "prepare_overlap_p99_ns": 24974250
+      },
+      "nfs_read": {
+        "offered": 160,
+        "outcomes": {
+          "0": 160
+        },
+        "success": 160,
+        "missed_busy": 0,
+        "missed_dispatch": 0,
+        "p99_ns": 25757167,
+        "last": 159,
+        "prepare_overlap_success": 21,
+        "prepare_overlap_p99_ns": 18165750
+      },
+      "s3_put": {
+        "offered": 32,
+        "outcomes": {
+          "200": 32
+        },
+        "success": 32,
+        "missed_busy": 0,
+        "missed_dispatch": 0,
+        "p99_ns": 40809166,
+        "last": 31,
+        "prepare_overlap_success": 5,
+        "prepare_overlap_p99_ns": 40593625
+      }
+    }
+  }
+}

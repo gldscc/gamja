@@ -438,8 +438,9 @@ impl Journal {
                 .map(|cut| cut.map_or((0, 0), |(first, last)| (first.sequence(), last.sequence())));
             let ready_ns = ready_ns.get();
             eprintln!(
-                "s3_checkpoint_probe pid={} left_first={left_first} left_last={left_last} right_first={right_first} right_last={right_last} objects={count} ready_ns={ready_ns} writer_ns={} commit_ns={} done_ns={done_ns} operations={} bytes={} max_operations={} max_bytes={} ok={} dispatch_ns={} descriptor_start_ns={} descriptor_ready_ns={descriptor_ready_ns}",
+                "s3_checkpoint_probe pid={} store={:032x} left_first={left_first} left_last={left_last} right_first={right_first} right_last={right_last} objects={count} ready_ns={ready_ns} writer_ns={} commit_ns={} done_ns={done_ns} operations={} bytes={} max_operations={} max_bytes={} ok={} dispatch_ns={} descriptor_start_ns={} descriptor_ready_ns={descriptor_ready_ns}",
                 std::process::id(),
+                u128::from_be_bytes(self.store.id()),
                 sample.writer_ns,
                 sample.commit_ns,
                 cost.operations,

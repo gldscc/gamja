@@ -248,7 +248,7 @@ def finish_attempt(row, started, trace):
         row.update(start_monotonic_ns=started, end_monotonic_ns=ended, end_wall_ns=time.time_ns())
 
 
-def nfs_worker(config, name, worker, read):
+def nfs_worker(config, name, worker, read, tail_trigger=None):
     mount = Path(config["nfs_mount"])
     size = config["nfs_bytes"]
     path = mount / ("read-source" if read else f"mixed-{name}-{worker}")
@@ -306,6 +306,18 @@ def nfs_worker(config, name, worker, read):
                 row.update(result="backpressure" if e.errno in (errno.EAGAIN, errno.EBUSY) else "error",
                            detail=f"errno={e.errno}")
             finish_attempt(row, mark, trace)
+            if (tail_trigger is not None and row["result"] == "ok"
+                    and row["ns"] >= config["nfs_write_tail_ms"] * 1_000_000):
+                try:
+                    with tail_trigger.open("x") as output:
+                        json.dump({"worker": worker, "sequence": sequence, "offset": offset,
+                                   "client_tid": threading.get_native_id(),
+                                   "start_monotonic_ns": mark, "end_monotonic_ns": mark + row["ns"],
+                                   "end_wall_ns": row.get("end_wall_ns", time.time_ns()),
+                                   "write_ns": row["write_ns"], "flush_ns": row["flush_ns"],
+                                   "ns": row["ns"]}, output)
+                except FileExistsError:
+                    pass
             if read and row["result"] == "ok" and view != payload("nfs-read", 0, sequence % NFS_SLOTS, size):
                 row.update(result="error", detail="read verification")
             sequence = yield (mode, row)
@@ -600,7 +612,8 @@ def run(config, role, label, directory, protocols, seconds):
         if "nfs" in protocols:
             group += [nfs_worker(config, label, i, True) for i in range(config["nfs_read_workers"])]
             if not config.get("nfs_paired_writes"):
-                group += [nfs_worker(config, label, i, False)
+                trigger = directory / "nfs-write-tail.json" if config.get("nfs_write_tail_ms") else None
+                group += [nfs_worker(config, label, i, False, trigger)
                           for i in range(config["nfs_write_workers"])]
     if not group:
         raise ValueError("empty benchmark group")

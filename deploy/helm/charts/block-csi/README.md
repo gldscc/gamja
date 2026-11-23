@@ -115,9 +115,12 @@ uses the existing storage owners; it can run in a separate namespace from them.
 
 ## Move one lane of an attached volume
 
-Use the kernel backend for lane relocation. Configure the destination in the
-controller owner list and as the source Block owner's `rpc.relocation_target`.
-Use the same relocation request throughout. Its TOML has a unique 32-digit hex
+Use the kernel backend for lane relocation. The source can use COW or the
+Sector journal, and the destination uses COW. Add the exact successor to the
+controller owner list and configure the source's relocation target under
+`[block.relocation_target]` for an embedded owner or `[rpc.relocation_target]`
+for a standalone owner. Preserve the controller ledger when updating its owner
+list. Use the same relocation request throughout. Its TOML has a unique 32-digit hex
 `id`, an `[intent]` with the current CSI node identity and writer generation,
 and `[intent.change]` with the volume handle and exact source and destination
 routes.
@@ -139,7 +142,7 @@ The Controller reserves destination capacity during `prepare` and blocks ordinar
 attachment changes until `complete`. A retry of `cut-over` with the same hold
 receipt recovers a partial cutover or returns the same published grant. Continue
 with the same request after an interruption.
-[Kubernetes verification](../../../../dev/verification/2026-11-22-kubernetes-csi-lane-controller.json)
+[Kubernetes COW-source verification](../../../../dev/verification/2026-11-22-kubernetes-csi-lane-controller.json) · [Kubernetes Sector-source verification](../../../../dev/verification/2026-11-23-kernel-csi-sector-relocation-mixed.json)
 
 ## Automatic recovery after worker power loss
 

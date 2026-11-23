@@ -1,0 +1,43 @@
+{
+  "scope": "Native Store discovery and offline Files movement. The data path does not query WWIDs.",
+  "membership": {
+    "fixture": "One Group with three committed members and a fourth blank candidate",
+    "phase": "Candidate header reads after authoritative root and witnesses were selected",
+    "before_header_reads_from_loop_bounds": 12,
+    "after_observed_header_reads": 4,
+    "before_complexity": "M * N header reads",
+    "after_complexity": "N header reads",
+    "command": "mise exec -- cargo test --locked -p gamja --bin gamja daemon::native::console::membership::tests",
+    "passed": 3,
+    "other_check": "reinstall_reconnects_only_the_pinned_pool_and_preserves_both_images",
+    "verified": "Authoritative member order, recovered generation, duplicate hard-link rejection, and control replacement recovery"
+  },
+  "nfs_cold_move": {
+    "source_primary_membership_resolutions_before": 2,
+    "source_primary_membership_resolutions_after": 1,
+    "command": "mise exec -- cargo test --locked --offline -p gamja --test native_daemon_config cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content",
+    "passed": 1,
+    "verified": "Approved placement apply, original NFS handle and payload on the destination, and retired configuration rejected",
+    "remaining_contract": "The NFS executor passes approved Pool IDs to the move but does not pass the planned epochs. The Files publication computes its successor epoch from the primary's durable records."
+  },
+  "kernel_backing": {
+    "command": "mise exec -- cargo test --locked --offline -p volume --lib device::",
+    "passed": 29,
+    "native_cli_check": "mise exec -- cargo test --locked --offline -p gamja --test native_cli",
+    "native_cli_passed": 6,
+    "linux_cross_check": "mise exec -- cargo check --locked --offline -p volume --target aarch64-unknown-linux-gnu --features blake3/pure,blake3/no_neon",
+    "linux_cross_check_result": "passed with portable BLAKE3 to avoid requiring a linker and C cross toolchain",
+    "verified": "Modeled sysfs bounds, partition parent normalization, unidentifiable and virtual backing, and Volume queue and recovery tests",
+    "output": "native info prints one kernel_backing_devices JSON value. The IDs identify the kernel block devices visible to the opened member handles.",
+    "scope_limit": "The observed WWID is not proof of independent physical SSDs. NVMe namespaces and guest devices can share underlying media. These diagnostics are not used for Store move or detach authorization."
+  },
+  "host": {
+    "physical_inventory": ["/dev/disk0 (internal, physical)"],
+    "loader_observation": "A sampled integration test process waited in macOS _dyld_start before its test harness. No latency measurements are inferred from that wait."
+  },
+  "unverified": [
+    "Live Linux hardware backing and validation against a registered physical device set.",
+    "S3 Store-scoped publication and on-device mixed workload throughput, p99, retries and write amplification."
+  ],
+  "cleanup": "Local tests released their temporary images and subprocesses. No test VM, container, or cluster resources were created."
+}

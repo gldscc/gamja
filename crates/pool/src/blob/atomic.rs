@@ -328,7 +328,7 @@ impl NativeBlob {
         encoded: &[&EncodedBlob],
         names: Option<&[model::OperationId]>,
     ) -> Result<Vec<PreparedReceipt>> {
-        self.prepare_encoded_batch_in(tx, encoded, names, false)
+        self.prepare_encoded_batch_in(tx, encoded, names, false, None)
     }
 
     pub(crate) fn prepare_files_encoded_in(
@@ -336,8 +336,9 @@ impl NativeBlob {
         tx: &mut Transaction<'_>,
         encoded: &[&EncodedBlob],
         names: &[model::OperationId],
+        proofs: Option<&super::ProjectionProofs<'_>>,
     ) -> Result<Vec<PreparedReceipt>> {
-        self.prepare_encoded_batch_in(tx, encoded, Some(names), true)
+        self.prepare_encoded_batch_in(tx, encoded, Some(names), true, proofs)
     }
 
     fn prepare_encoded_batch_in(
@@ -346,8 +347,10 @@ impl NativeBlob {
         encoded: &[&EncodedBlob],
         names: Option<&[model::OperationId]>,
         reuse_canonical: bool,
+        proofs: Option<&super::ProjectionProofs<'_>>,
     ) -> Result<Vec<PreparedReceipt>> {
         let _active = self.enter()?;
+        let proofs = proofs.filter(|proofs| proofs.belongs_to(self.store()));
         let _memory = self.inner.store.reserve_memory(256 * 1024)?;
         if tx.id() != self.inner.store.id() || encoded.iter().any(|blob| blob.store_id != tx.id()) {
             return Err(Error::InvalidArgument(
@@ -400,7 +403,7 @@ impl NativeBlob {
             .map(|blob| (blob.dataset, blob.chunks.as_slice()))
             .collect();
         let plan = if names.is_some() {
-            super::batch::plan_projection(tx, &sources, self.store(), reuse_canonical)?
+            super::batch::plan_projection(tx, &sources, self.store(), reuse_canonical, proofs)?
         } else {
             super::batch::plan(tx, &sources)?.ready()?
         };

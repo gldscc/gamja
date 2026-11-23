@@ -201,9 +201,7 @@ impl Identity {
     }
 
     pub(super) fn read_cursor(self, bytes: Option<&[u8]>) -> Result<Cursor> {
-        let Some(bytes) = bytes else {
-            return Ok(Cursor::EMPTY);
-        };
+        let bytes = bytes.ok_or_else(|| corrupt("shard checkpoint binding disappeared"))?;
         if !matches!(bytes.len(), 32 | 40) || bytes[..16] != self.incarnation {
             return Err(corrupt("shard checkpoint belongs to another journal"));
         }

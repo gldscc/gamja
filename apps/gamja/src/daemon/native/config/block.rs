@@ -1,8 +1,8 @@
 use super::PoolPlacement;
-use crate::block_rpc::{Security, identity, loopback_writer};
+use crate::block_rpc::{self, RelocationPeer, Security, loopback_writer};
 use contracts::{admission::Credits, routing::ShardId};
 use model::{Error, Result};
-use pool::block::{JournalChoice, NativeBlockShard};
+use pool::block::{JournalChoice, NativeBlockShard, RelocationAdmin};
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -18,6 +18,8 @@ pub struct Block {
     pub security: Option<Security>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admin_identity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relocation_target: Option<RelocationPeer>,
     #[serde(default)]
     pub coalesce_writes: bool,
     #[serde(default)]
@@ -29,7 +31,7 @@ pub struct Block {
 }
 
 impl Block {
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self, workers: usize) -> Result<()> {
         match (&self.security, &self.writer) {
             (Some(security), None) => {
                 security.validate(self.bind, self.admin_identity.as_deref())?
@@ -42,6 +44,13 @@ impl Block {
                     "embedded Block requires security or a legacy loopback writer; administration requires mTLS",
                 ));
             }
+        }
+        if let Some(target) = &self.relocation_target {
+            target.validate(
+                self.security.as_ref(),
+                self.admin_identity.as_deref(),
+                workers,
+            )?;
         }
         let journal = self.journal_choice();
         if let Some(cold) = &self.cold {
@@ -60,7 +69,11 @@ impl Block {
         pool: &pool::Pool,
         workers: usize,
         credits: Option<Arc<Credits>>,
-    ) -> Result<(transport::ServerHandle, Arc<NativeBlockShard>)> {
+    ) -> Result<(
+        transport::ServerHandle,
+        Arc<NativeBlockShard>,
+        Option<Arc<RelocationAdmin>>,
+    )> {
         let mut config = crate::block_rpc::settings(self.bind, &self.token_file)?;
         config.max_workers = workers;
         if credits.is_some() {
@@ -91,12 +104,12 @@ impl Block {
             owner = owner.with_coalesced_writes();
         }
         let owner = Arc::new(owner);
-        if let Some(admin) = &self.admin_identity {
-            config.block_admin = Some(transport::BlockAdminPeer {
-                identity: identity(admin)?,
-                owner: owner.clone(),
-            });
-        }
+        let relocation = block_rpc::configure_admin(
+            &mut config,
+            &owner,
+            self.admin_identity.as_deref(),
+            self.relocation_target.as_ref(),
+        )?;
         let server = if let Some(security) = &self.security {
             security.start(config, owner.clone())?
         } else {
@@ -106,7 +119,7 @@ impl Block {
                 .ok_or(Error::InvalidArgument("embedded Block writer is missing"))?;
             transport::start_block(config, owner.clone(), loopback_writer(self.bind, writer)?)?
         };
-        Ok((server, owner))
+        Ok((server, owner, relocation))
     }
 
     fn journal_choice(&self) -> JournalChoice<'_> {

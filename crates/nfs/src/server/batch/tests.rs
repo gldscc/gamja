@@ -748,7 +748,7 @@ fn freeze_waits_for_four_replays_and_first_raw_lease_before_sender() {
                 .server
                 .shared
                 .replays
-                .snapshot(|current| Ok(current.len()))
+                .snapshot(|current| Ok(current.entries().len()))
                 .unwrap(),
             4
         );

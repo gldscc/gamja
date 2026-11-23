@@ -6,10 +6,7 @@ mod rewrite;
 mod trace;
 use crate::{Pool, blob::gc as native};
 use model::{Error, Result};
-use volume::{
-    PAGE_BYTES, SEGMENT_BYTES, Snapshot,
-    tree::{BulkEstimate, Tree},
-};
+use volume::{PAGE_BYTES, SEGMENT_BYTES, Snapshot, tree::BulkEstimate};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -135,8 +132,9 @@ pub(crate) fn collect_with_publish_hook(
             ..Default::default()
         };
         trace::roots(&source, &mut marks, session.group(), &mut stats)?;
-        let candidate = trace::candidate(&source, &marks, options.relocate_below_percent)?;
-        let copy_bound = trace::copy_bound(&source, &marks, candidate)?;
+        let relocation = trace::candidate(&source, &marks, options.relocate_below_percent)?;
+        let copy_bound = relocation.as_ref().map_or(0, |plan| plan.copy_bound);
+        let candidate = relocation.map(|plan| plan.address);
         // Scratch gets its own extents. No temporary mark page may share a final tree extent.
         session.group().seal_metadata_segments()?;
         if let Some(candidate) = candidate
@@ -170,21 +168,9 @@ pub(crate) fn collect_with_publish_hook(
                 Ok(marks.get(&mark::segment(address))?.is_some())
             })?;
         drop(marks);
-        stats.physical = session.group().collect_segments(|reader, emit| {
-            let mut cursor =
-                Tree::new(reader.root()).cursor(Some(&native::kind_prefix(native::LOCATOR)))?;
-            while let Some((key, value)) = cursor.next(reader)? {
-                if !key.starts_with(&native::kind_prefix(native::LOCATOR)) {
-                    break;
-                }
-                let (dataset, handle) = native::decode_locator(&key)?;
-                let location = native::Locator::decode(dataset, handle, &value)?;
-                if !volume::journal::is_segment_address(location.address) {
-                    emit(location.address, location.stored_bytes as usize)?;
-                }
-            }
-            Ok(())
-        })?;
+        stats.physical = session
+            .group()
+            .collect_segments(|reader, emit| visit_group_payloads(reader, reader.root(), emit))?;
         Ok(stats)
     })
 }
@@ -277,15 +263,36 @@ fn survey(source: &Snapshot) -> Result<Survey> {
 /// Allocation-free conservative sweep for low-space recovery. Keeps every currently indexed
 /// payload and current raw KV root; it only reclaims obsolete COW/unindexed physical extents.
 pub fn sweep_indexed(pool: &Pool) -> Result<volume::device::CollectionStats> {
-    pool.raw_store().collect_segments(|source, emit| {
-        let mut rows = source.try_clone()?.export(None)?;
-        while let Some(row) = rows.next_row()? {
-            if let Some((address, length)) =
-                crate::blob::NativeBlob::payload_reference(row.key(), row.value())?
-                && !volume::journal::is_segment_address(address)
-            {
-                emit(address, length)?;
-            }
+    pool.raw_store()
+        .collect_segments(|source, emit| visit_group_payloads(source, source.root(), emit))
+}
+
+pub(crate) fn try_sweep_indexed(
+    store: &volume::Store,
+    mark_time: std::time::Duration,
+) -> Result<Option<volume::device::CollectionStats>> {
+    store.try_collect_segments(mark_time, |source, emit, check| {
+        visit_group_payloads_checked(source, source.root(), check, emit)
+    })
+}
+
+fn visit_group_payloads(
+    reader: &impl volume::page::PageRead,
+    root: Option<volume::Address>,
+    emit: &mut dyn FnMut(volume::Address, usize) -> Result<()>,
+) -> Result<()> {
+    visit_group_payloads_checked(reader, root, &|| Ok(()), emit)
+}
+
+fn visit_group_payloads_checked(
+    reader: &impl volume::page::PageRead,
+    root: Option<volume::Address>,
+    check: &dyn Fn() -> Result<()>,
+    emit: &mut dyn FnMut(volume::Address, usize) -> Result<()>,
+) -> Result<()> {
+    crate::blob::references::visit_checked(reader, root, check, &mut |address, bytes| {
+        if !volume::journal::is_segment_address(address) {
+            emit(address, bytes)?;
         }
         Ok(())
     })

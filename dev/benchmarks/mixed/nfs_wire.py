@@ -54,13 +54,17 @@ def call(data):
     except struct.error:
         return None
     operation = OPERATIONS[op]
+    shape = {"operation_count": operations}
+    # A WRITE's opaque body extends past the retained prefix at larger sizes.
+    if op == 25 and operations > 2 and len(data) >= after + 36:
+        shape["next_opcode"] = xdr_u32(data, after + 32)
     try:
         offset = struct.unpack_from("!Q", data, after + 20)[0]
         count = xdr_u32(data, after + (32 if op == 38 else 28))
     except struct.error:
-        return operation, None
+        return operation, None, shape
     handle = data[compound + 16:compound + 16 + handle_size]
-    return operation, (operation, handle, offset, count)
+    return operation, (operation, handle, offset, count), shape
 
 
 def reply(data):
@@ -88,48 +92,48 @@ def summarize(rows, start_ns, end_ns):
             continue
         epoch, stream, source, seq, length, encoded = fields
         seq, length = int(seq), int(length)
+        server = int(source) == NFS_PORT
+        direction = stream, server
         stamp = int(Decimal(epoch) * 1_000_000_000)
         if not start_ns <= stamp <= end_ns:
             continue
         for xid, kind, data, record_offset, record_size in headers(bytes.fromhex(encoded.replace(":", ""))):
-            if kind == 0 and int(source) != NFS_PORT:
+            span = seq + record_offset, seq + record_offset + record_size
+            if kind == 0 and not server:
                 request = call(data)
-                if request is not None:
-                    operation, identity = request
-                    subject = None
-                    logical_offset = None
+                if request is not None and (stream, xid) not in pending:
+                    operation, identity, shape = request
+                    event = dict(xid=xid, operation=operation, call_ns=stamp, **shape)
                     if identity is not None:
-                        subject = subjects.setdefault(identity, len(subjects) + 1)
-                        logical_offset = identity[2]
-                    pending.setdefault((stream, xid), (operation, subject, logical_offset, stamp))
-            elif kind == 1 and int(source) == NFS_PORT:
+                        event["subject"] = subjects.setdefault(identity, len(subjects) + 1)
+                        event["offset"] = identity[2]
+                    pending[stream, xid] = event
+                    finishing.setdefault(direction, []).append((event, *span, []))
+            elif kind == 1 and server:
                 status = reply(data)
                 if status is None:
                     continue
-                entry = pending.pop((stream, xid), None)
-                operation, subject, logical_offset, sent = entry or ("OTHER", None, None, None)
-                statuses[operation, status] += 1
-                if entry is None and status != DELAY:
+                event = pending.pop((stream, xid), None)
+                statuses[event["operation"] if event else "OTHER", status] += 1
+                if event is None and status != DELAY:
                     continue
-                event = {"xid": xid, "operation": operation, "status": status,
-                         "wall_ns": stamp}
-                if sent is not None:
-                    event.update(call_ns=sent, rtt_ns=stamp - sent)
-                if subject is not None:
-                    event["subject"] = subject
-                    event["offset"] = logical_offset
+                if event is None:
+                    event = dict(xid=xid, operation="OTHER")
+                event.update(status=status, wall_ns=stamp)
+                if "call_ns" in event:
+                    event["rtt_ns"] = stamp - event["call_ns"]
+                if (subject := event.get("subject")) is not None:
                     last = delayed.get(subject)
-                    if last is not None and sent >= last:
-                        event["since_delay_ns"] = sent - last
+                    if last is not None and event["call_ns"] >= last:
+                        event["since_delay_ns"] = event["call_ns"] - last
                         delayed.pop(subject)
                     if status == DELAY:
                         delayed[subject] = stamp
                 attempts.append(event)
-                start = seq + record_offset
-                finishing.setdefault(stream, []).append((event, start, start + record_size, []))
-        if int(source) == NFS_PORT and stream in finishing:
+                finishing.setdefault(direction, []).append((event, *span, []))
+        if direction in finishing:
             incomplete = []
-            for event, start, end, spans in finishing[stream]:
+            for event, start, end, spans in finishing[direction]:
                 if seq < end and seq + length > start:
                     spans.append((seq, seq + length))
                 covered = start
@@ -138,10 +142,11 @@ def summarize(rows, start_ns, end_ns):
                         break
                     covered = max(covered, hi)
                 if covered >= end:
-                    event["reply_complete_ns"] = stamp
+                    field = "reply_complete_ns" if server else "call_complete_ns"
+                    event[field] = stamp
                 else:
                     incomplete.append((event, start, end, spans))
-            finishing[stream] = incomplete
+            finishing[direction] = incomplete
     return {
         "statuses": {f"{operation}:{status}": count for (operation, status), count in statuses.items()},
         "attempts": attempts,

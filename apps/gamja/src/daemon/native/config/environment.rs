@@ -36,7 +36,12 @@ pub(super) fn kind(path: &[String]) -> Option<Kind> {
             "block",
             "bind" | "token_file" | "writer" | "journal_directory" | "admin_identity",
         ] => String,
-        ["block", "security"] => Object,
+        ["block", "security" | "relocation_target"] => Object,
+        [
+            "block",
+            "relocation_target",
+            "address" | "pool" | "token_file" | "ca_file" | "certificate_file" | "key_file",
+        ] => String,
         [
             "block",
             "security",

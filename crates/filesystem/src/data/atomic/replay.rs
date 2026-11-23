@@ -190,7 +190,49 @@ fn inode_slot(chunk: &[(JournalBlockEdit, PreparedReceipt)], index: usize) -> us
         .unwrap_or(index)
 }
 
+pub struct PreparedJournalReplay<'a> {
+    stamp: kv::NativeReadStamp<'a>,
+    writes: &'a [(JournalBlockEdit, PreparedReceipt)],
+    nodes: [Option<Node>; MAX_JOURNAL_OVERWRITES],
+}
+
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
+    /// Resolve the base inodes and their visibility before joining a shared writer.
+    /// A missing hint leaves authoritative replay on the usual writer path.
+    pub fn prepare_journal_replay<'a>(
+        &'a self,
+        writes: &'a [(JournalBlockEdit, PreparedReceipt)],
+    ) -> Option<PreparedJournalReplay<'a>> {
+        if writes.is_empty() || writes.len() > MAX_JOURNAL_OVERWRITES || !self.database.is_native()
+        {
+            return None;
+        }
+        let read = self.database.begin_read().ok()?;
+        let stamp = self
+            .database
+            .native_read_stamp(&read, std::mem::size_of::<PreparedJournalReplay<'_>>())?;
+        let truncates = read.open_table(TRUNCATES).ok()?;
+        let mut nodes = std::array::from_fn(|_| None);
+        for (index, (edit, _)) in writes.iter().enumerate() {
+            if inode_slot(writes, index) != index {
+                continue;
+            }
+            let node = self.node_at(&read, edit.inode).ok()?;
+            if node.attrs.kind != Kind::File
+                || !node.target.is_empty()
+                || truncates.get(edit.inode).ok()?.is_some()
+            {
+                return None;
+            }
+            nodes[index] = Some(node);
+        }
+        Some(PreparedJournalReplay {
+            stamp,
+            writes,
+            nodes,
+        })
+    }
+
     /// Bind an already-admitted Pool writer to this Files namespace.
     pub fn adopt_journal_checkpoint<'tx>(
         &self,
@@ -261,14 +303,16 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         &self,
         writes: &[(JournalBlockEdit, PreparedReceipt)],
         reuse: &[bool],
+        prepared: Option<&PreparedJournalReplay<'_>>,
         prepare: impl FnOnce(&kv::WriteTransaction<'_>) -> Result<Vec<PreparedReceipt>>,
         cut: impl FnOnce(&kv::WriteTransaction<'_>) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let tx = self.database.begin_write().map_err(backend)?;
         let receipts = prepare(&tx)?;
-        self.stage_journal_edits(&tx, writes, receipts, reuse)?;
+        let reused_inodes = self.stage_journal_edits(&tx, writes, receipts, reuse, prepared)?;
         cut(&tx)?;
-        tx.commit().map_err(uncertain)
+        tx.commit().map_err(uncertain)?;
+        Ok(reused_inodes)
     }
 
     /// Stage accepted edits in a transaction for this Files namespace.
@@ -279,15 +323,22 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         writes: &[(JournalBlockEdit, PreparedReceipt)],
         receipts: Vec<PreparedReceipt>,
         reuse: &[bool],
-    ) -> Result<()> {
+        prepared: Option<&PreparedJournalReplay<'_>>,
+    ) -> Result<bool> {
         if !reuse.is_empty() && reuse.len() != writes.len() {
             return Err(corrupt("Files journal reuse count differs"));
         }
         let mut receipts = receipts.into_iter();
         let mut blocks = None;
         let mut index = 0;
+        let mut prepared_nodes = prepared
+            .filter(|plan| {
+                std::ptr::eq(plan.writes, writes) && tx.can_reuse_native_read(&plan.stamp)
+            })
+            .map(|plan| plan.nodes.clone());
+        let reused_inodes = prepared_nodes.is_some();
         for chunk in writes.chunks(MAX_JOURNAL_OVERWRITES) {
-            let mut nodes: [Option<Node>; MAX_JOURNAL_OVERWRITES] = std::array::from_fn(|_| None);
+            let mut nodes = prepared_nodes.take().unwrap_or_default();
             for (offset, (write, expected)) in chunk.iter().enumerate() {
                 if expected.dataset_id != self.dataset
                     || expected.logical_bytes != BLOCK_BYTES as u64
@@ -350,7 +401,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if !writes.is_empty() {
             advance_live_epoch(tx, writes.len() as u64)?;
         }
-        Ok(())
+        Ok(reused_inodes)
     }
 }
 

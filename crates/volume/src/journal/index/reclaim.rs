@@ -1,6 +1,6 @@
 //! Reclaim closed page-index segments after proving reachability from a checkpoint.
 use super::{Extent, Index, PAGE_BYTES, corrupt};
-use crate::{Error, Result, SEGMENT_BYTES};
+use crate::{Error, Result, SEGMENT_BYTES, Snapshot};
 
 const MAX_RESIDENT: usize = 4;
 const SCAN_BATCH: usize = 32;
@@ -66,7 +66,56 @@ impl Index {
         let tail = self.shard.committed_payload_tail();
         let closed_before = tail / SEGMENT_BYTES;
         let mut live = [false; MAX_RESIDENT];
-        let base = self.shard.store.snapshot()?;
+        self.check_checkpointed_page_segments(&self.shard.store.snapshot()?, |segment| {
+            let at = ids[..count]
+                .iter()
+                .position(|&id| id == segment)
+                .ok_or_else(|| corrupt("sector index references a missing segment"))?;
+            live[at] = true;
+            Ok(true)
+        })?;
+        let segments = self.shard.segments.as_ref().unwrap();
+        segments.reclaim(&mut |address| {
+            Ok(address.segment >= closed_before
+                || ids[..count]
+                    .iter()
+                    .zip(live)
+                    .any(|(&id, marked)| id == address.segment && marked))
+        })
+    }
+
+    /// Confirm that an absent historical extent could have been reclaimed using the
+    /// same reachability rules as GC, including durable approvals after the checkpoint.
+    pub(super) fn retired_page_segment(&self, extent: Extent) -> Result<bool> {
+        if !self.shard.is_segmented() {
+            return Ok(false);
+        }
+        let segment = self.shard.segment_address(extent, 0, PAGE_BYTES)?.segment;
+        if segment >= self.shard.committed_payload_tail() / SEGMENT_BYTES {
+            return Ok(false);
+        }
+        let base = {
+            let (_gate, view) = self.view()?;
+            for previous in view.cut..view.published {
+                let record = self.pending(&view, previous + 1)?;
+                if record.payload_bytes() != 0
+                    && self.shard.segment_address(record.extent(), 0, 1)?.segment == segment
+                {
+                    return Ok(false);
+                }
+            }
+            view.base
+        };
+        // New appends cannot reuse a closed segment. The pinned root and captured
+        // approval prefix are sufficient to check reachability without holding a gate.
+        self.check_checkpointed_page_segments(&base, |address| Ok(address != segment))
+    }
+
+    fn check_checkpointed_page_segments(
+        &self,
+        base: &Snapshot,
+        mut check: impl FnMut(u64) -> Result<bool>,
+    ) -> Result<bool> {
         let _memory = self
             .shard
             .store
@@ -89,11 +138,9 @@ impl Index {
                     return Err(corrupt("sector index references a non-page extent"));
                 }
                 let address = self.shard.segment_address(extent, 0, PAGE_BYTES)?;
-                let at = ids[..count]
-                    .iter()
-                    .position(|&id| id == address.segment)
-                    .ok_or_else(|| corrupt("sector index references a missing segment"))?;
-                live[at] = true;
+                if !check(address.segment)? {
+                    return Ok(false);
+                }
             }
             if page.entries.len() < SCAN_BATCH {
                 break;
@@ -101,14 +148,6 @@ impl Index {
             after.clear();
             after.extend_from_slice(&page.entries.last().unwrap().0);
         }
-        drop(base);
-        let segments = self.shard.segments.as_ref().unwrap();
-        segments.reclaim(&mut |address| {
-            Ok(address.segment >= closed_before
-                || ids[..count]
-                    .iter()
-                    .zip(live)
-                    .any(|(&id, marked)| id == address.segment && marked))
-        })
+        Ok(true)
     }
 }

@@ -70,6 +70,38 @@ class TransferTests(unittest.TestCase):
             report = recorder.finish({}, [])
             self.assertEqual(report['failed_attempts'], 1)
 
+    def test_range_requires_matching_start_end_and_total(self):
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = run.Recorder(pathlib.Path(directory))
+            endpoint = run.Endpoint('registry', 'https://localhost:5000', None, 4096, 10, recorder, basic='Basic test')
+            payload = b'data'
+            expected_range = 'bytes 2-5/8192'
+            checksum = hashlib.sha256(payload).hexdigest()
+
+            def request(content_range, expected_sha=checksum):
+                headers = [] if content_range is None else [('Content-Range', content_range)]
+                response = mock.Mock(status=206)
+                response.getheaders.return_value = headers
+                response.read.side_effect = [payload, b'']
+                connection = mock.Mock(sock=None)
+                connection.getresponse.return_value = response
+                with mock.patch.object(endpoint, 'connect', return_value=connection):
+                    return endpoint.request('range', 0, 'GET', '/v2/test/blobs/a', 206,
+                        extras={'range': 'bytes=2-5'}, expected_bytes=len(payload),
+                        expected_sha=expected_sha, expected_content_range=expected_range)
+
+            self.assertEqual(request(expected_range)['content-range'], expected_range)
+            self.assertTrue(recorder.rows[-1]['sha256_verified'])
+            for invalid in (None, 'bytes 1-5/8192', 'bytes 2-6/8192', 'bytes 2-5/8193'):
+                with self.subTest(content_range=invalid):
+                    with self.assertRaisesRegex(run.Failure, 'Content-Range differs'):
+                        request(invalid)
+                    self.assertEqual(recorder.rows[-1]['status'], 206)
+                    self.assertFalse(recorder.rows[-1]['ok'])
+            with self.assertRaisesRegex(run.Failure, 'SHA256 differs'):
+                request(expected_range, run.EMPTY_SHA)
+            self.assertEqual(recorder.finish({}, [])['failed_attempts'], 5)
+
     def test_targets_fail_closed_and_digest_query_preserves_location(self):
         endpoint = run.Endpoint('registry', 'https://localhost:5000', None, 4096, 10, None, basic='Basic test')
         for location in ['https://elsewhere/v2/a', 'http://localhost:5000/v2/a', '/v2/a#fragment', '/v2/a\r\n']:

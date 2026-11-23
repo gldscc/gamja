@@ -1,0 +1,1313 @@
+{
+  "baseline_kubernetes": {
+    "attach_refusal_before_gc": "rpc error: code = ResourceExhausted desc = Block owner reached its admission or capacity limit",
+    "current_writer_flush": [
+      {
+        "http": 200,
+        "op": "flush",
+        "shard": 0,
+        "tag": 0
+      },
+      {
+        "http": 200,
+        "op": "flush",
+        "shard": 1,
+        "tag": 0
+      }
+    ],
+    "filled_peer": {
+      "full_extents": 2,
+      "generation": 267,
+      "page_fit_extents": 2,
+      "pages_appended": 27910
+    },
+    "independent_writer_ok": 994,
+    "manual_gc_reusable_extents": 1,
+    "marker": {
+      "length": 8192,
+      "offset": 54587392,
+      "sha256": "84548d3546ccaa802d276d1d023d04166936cffc00ab2b765e337331b34ed745"
+    },
+    "marker_rewritten": {
+      "length": 8192,
+      "offset": 54587392,
+      "sha256": "b912ad4bc03fa6bece2baa94965ae40151ba8f0d407b2686e25e8c5951ee3820"
+    },
+    "marker_verified": true,
+    "new_generation": 2,
+    "old_generation": 1,
+    "old_grant_after_detach": [
+      {
+        "http": 401,
+        "op": "flush",
+        "reason": "unauthorized",
+        "shard": 0,
+        "tag": 9
+      },
+      {
+        "http": 401,
+        "op": "write",
+        "reason": "unauthorized",
+        "shard": 0,
+        "tag": 9
+      },
+      {
+        "http": 401,
+        "op": "flush",
+        "reason": "unauthorized",
+        "shard": 1,
+        "tag": 9
+      },
+      {
+        "http": 401,
+        "op": "write",
+        "reason": "unauthorized",
+        "shard": 1,
+        "tag": 9
+      }
+    ],
+    "ordinary_write_rejection": [
+      {
+        "http": 503,
+        "op": "write",
+        "reason": "emergency collection segment reserve reached; drain/collect or grow",
+        "shard": 1,
+        "tag": 5
+      }
+    ],
+    "pre_manual_gc": {
+      "full_extents": 1,
+      "generation": 269,
+      "page_fit_extents": 1,
+      "pages_appended": 0
+    },
+    "reattach_seconds": 8.610389749985188,
+    "stale_writer_after_reattach": [
+      {
+        "http": 401,
+        "op": "write",
+        "reason": "unauthorized",
+        "shard": 0,
+        "tag": 9
+      },
+      {
+        "http": 401,
+        "op": "flush",
+        "reason": "unauthorized",
+        "shard": 0,
+        "tag": 9
+      },
+      {
+        "http": 401,
+        "op": "write",
+        "reason": "unauthorized",
+        "shard": 1,
+        "tag": 9
+      },
+      {
+        "http": 401,
+        "op": "flush",
+        "reason": "unauthorized",
+        "shard": 1,
+        "tag": 9
+      }
+    ]
+  },
+  "candidate_kubernetes": {
+    "automatic_sweep": {
+      "elapsed_us": 30433,
+      "generation": 271,
+      "reusable_segments": 1
+    },
+    "current_writer_flush": [
+      {
+        "http": 200,
+        "op": "flush",
+        "shard": 0,
+        "tag": 0
+      },
+      {
+        "http": 200,
+        "op": "flush",
+        "shard": 1,
+        "tag": 0
+      }
+    ],
+    "filled_peer": {
+      "full_extents": 2,
+      "generation": 267,
+      "page_fit_extents": 2,
+      "pages_appended": 27910
+    },
+    "independent_writer_ok": 3134,
+    "independent_writes_overlapping_sweep": 3,
+    "marker": {
+      "length": 8192,
+      "offset": 54587392,
+      "sha256": "84548d3546ccaa802d276d1d023d04166936cffc00ab2b765e337331b34ed745"
+    },
+    "marker_rewritten": {
+      "length": 8192,
+      "offset": 54587392,
+      "sha256": "b912ad4bc03fa6bece2baa94965ae40151ba8f0d407b2686e25e8c5951ee3820"
+    },
+    "marker_verified": true,
+    "new_generation": 2,
+    "old_generation": 1,
+    "old_grant_after_detach": [
+      {
+        "http": 401,
+        "op": "flush",
+        "reason": "unauthorized",
+        "shard": 0,
+        "tag": 9
+      },
+      {
+        "http": 401,
+        "op": "write",
+        "reason": "unauthorized",
+        "shard": 0,
+        "tag": 9
+      },
+      {
+        "http": 401,
+        "op": "flush",
+        "reason": "unauthorized",
+        "shard": 1,
+        "tag": 9
+      },
+      {
+        "http": 401,
+        "op": "write",
+        "reason": "unauthorized",
+        "shard": 1,
+        "tag": 9
+      }
+    ],
+    "ordinary_write_rejection": [
+      {
+        "http": 503,
+        "op": "write",
+        "reason": "emergency collection segment reserve reached; drain/collect or grow",
+        "shard": 1,
+        "tag": 5
+      }
+    ],
+    "reattach_seconds": 9.70786924999993,
+    "recovered_generation_after_sigkill": 3,
+    "recovered_rewritten_marker_after_sigkill": true,
+    "same_peer_process_after_reattach": true,
+    "stale_writer_after_reattach": [
+      {
+        "http": 401,
+        "op": "write",
+        "reason": "unauthorized",
+        "shard": 0,
+        "tag": 9
+      },
+      {
+        "http": 401,
+        "op": "flush",
+        "reason": "unauthorized",
+        "shard": 0,
+        "tag": 9
+      },
+      {
+        "http": 401,
+        "op": "write",
+        "reason": "unauthorized",
+        "shard": 1,
+        "tag": 9
+      },
+      {
+        "http": 401,
+        "op": "flush",
+        "reason": "unauthorized",
+        "shard": 1,
+        "tag": 9
+      }
+    ]
+  },
+  "cleanup": {
+    "colima": "initial_stopped_state_restored",
+    "disposable_owner_and_fixture_images_removed": true,
+    "kubernetes": {
+      "cluster_removed": true,
+      "guest_credentials_removed": true,
+      "module_removed": true,
+      "network_owned": true,
+      "node_volumes_removed": 3,
+      "nodes_removed": 3,
+      "owner_volumes_removed": true,
+      "owners_removed": true
+    },
+    "temporary_address_removed": true,
+    "test_build_layers_removed": 21
+  },
+  "interpretation": [
+    "The candidate eliminates the operator GC and owner restart from the observed reserve-induced reattach. The original grant returns its reserve error. A later CSI retry commits the next writer generation.",
+    "The two single-run reattach durations have different interventions, so they do not quantify a latency improvement.",
+    "The application-level collection budget checks the mark traversal before durable publication starts. Publication finishes once started. The full pause depends on durable device service time as well as marking.",
+    "The direction of p99 changes reversed across both adjacent A/B pairs in each workload. The normal-load comparison is inconclusive on a reproducible tail regression or gain. Device IOPS and successful rates vary with completed load under fixed pacing. These runs record guest pressure and host clock steps; causal attribution to host scheduling would require a matched attribution run."
+  ],
+  "method": [
+    "Use the Block CSI Helm chart with kernelBackend=true, two worker nodes, a normal control-plane node, two COW owner processes using mTLS and the same RPC limits, each with 256 MiB cgroup memory, no swap and two vCPU quota.",
+    "Attach one 64 MiB raw-block PVC to worker 0. Use dev/benchmarks/block-csi/raw_io.py with direct I/O to write a cross-stripe marker, then hold/resume the kernel map to FLUSH both owners.",
+    "Kill only owner 1 and open its disposable 256.5 MiB image offline. Append zero-filled 4 KiB unreachable metadata pages using Group::append_page until the exact segment-reserve error, then Group::commit using the original application root. Confirm two empty full extents remain. Restart the same owner and confirm ordinary WRITE fails at the reserve.",
+    "Delete the first pod, wait for CSI detach, and probe both owners using the old writer grant. Run a 4 KiB WRITE_AND_FLUSH loop on a second volume owned by owner 0. Reattach the same PVC on worker 1 under the same attach retries.",
+    "In A observe ResourceExhausted and manually do offline typed native gc-physical on owner 1, then restart it. In B wait for the CSI retry and require one mark-only sweep log and the same owner PID/container. Verify the original marker, overwrite it, and FLUSH both owners. In B detach, SIGKILL/reopen owner 1, move the same PVC back and check the updated marker, then FLUSH both owners.",
+    "Count independent writes whose guest realtime request interval intersects the sweep interval derived from the owner log time and elapsed duration. The loop runs through the additional SIGKILL exercise in B, so total loop counts are not throughput comparisons."
+  ],
+  "normal_untraced": {
+    "block": {
+      "adjacent_pair_p99_delta_b_minus_a_ms": [
+        {
+          "block_write_flush": -0.34712600000000027
+        },
+        {
+          "block_write_flush": 1.396166
+        }
+      ],
+      "cleanup": {
+        "failures": [],
+        "label": "task=gamja-mixed-fence-auto-block",
+        "task_containers_remaining": 0,
+        "task_volumes_remaining": 0
+      },
+      "median_by_arm": {
+        "A": {
+          "cgroup_peak_mib": 155.306640625,
+          "guest_iops": 5654.522426128589,
+          "guest_write_bytes_per_acknowledged_byte": 12.839140943246278,
+          "idle_rss_mib": 17.705078125,
+          "operations": {
+            "block_write_flush": {
+              "p99_ms": 3.1530839999999998,
+              "rejected_or_other_non_ok": 0.0,
+              "retries": 0.0,
+              "successful_ops_s": 941.5
+            }
+          },
+          "peak_rss_mib": 20.322265625
+        },
+        "B": {
+          "cgroup_peak_mib": 151.708984375,
+          "guest_iops": 5535.07358721341,
+          "guest_write_bytes_per_acknowledged_byte": 12.817099210510664,
+          "idle_rss_mib": 17.365234375,
+          "operations": {
+            "block_write_flush": {
+              "p99_ms": 3.6776039999999997,
+              "rejected_or_other_non_ok": 0.0,
+              "retries": 0.0,
+              "successful_ops_s": 920.5
+            }
+          },
+          "peak_rss_mib": 20.140625
+        }
+      },
+      "samples": [
+        {
+          "approved_before_kill": true,
+          "arm": "B",
+          "cgroup_peak_mib": 157.3671875,
+          "cpu_delta": {
+            "burst_usec": 0,
+            "core_sched.force_idle_usec": 0,
+            "nr_bursts": 0,
+            "nr_periods": 99,
+            "nr_throttled": 0,
+            "system_usec": 855659,
+            "throttled_usec": 0,
+            "usage_usec": 1953118,
+            "user_usec": 1097459
+          },
+          "crash_exit": 137,
+          "drain_exit": 0,
+          "guest_disk_delta": {
+            "flush_ms": 1809,
+            "flush_ops": 28321,
+            "io_ms": 2971,
+            "read_bytes": 0,
+            "read_ops": 0,
+            "weighted_io_ms": 5285,
+            "write_bytes": 501833728,
+            "write_ops": 56656
+          },
+          "guest_iops": 5731.622025658004,
+          "guest_pressure_delta_us": {
+            "cgroup": {
+              "cpu": {
+                "full": 40889,
+                "some": 40985
+              },
+              "io": {
+                "full": 566783,
+                "some": 566867
+              },
+              "memory": {
+                "full": 0,
+                "some": 0
+              }
+            },
+            "guest": {
+              "cpu": {
+                "full": 0,
+                "some": 61216
+              },
+              "io": {
+                "full": 1032763,
+                "some": 1064064
+              },
+              "memory": {
+                "full": 0,
+                "some": 0
+              }
+            }
+          },
+          "guest_write_bytes_per_acknowledged_byte": 12.841211613038466,
+          "host_clock_steps_ns": {
+            "suspend": [
+              -250,
+              125
+            ],
+            "wall": [
+              0,
+              12000
+            ]
+          },
+          "idle_rss_mib": 17.34375,
+          "oom_kills": 0,
+          "operations": {
+            "block_write_flush": {
+              "attempts": 9541,
+              "outcomes": {
+                "ok": 9541
+              },
+              "p99_ms": 2.599458,
+              "rejected_or_other_non_ok": 0,
+              "retries": 0,
+              "success": 9541,
+              "successful_ops_s": 954.1
+            }
+          },
+          "peak_rss_mib": 20.1484375,
+          "recovered_after_kill": true
+        },
+        {
+          "approved_before_kill": true,
+          "arm": "A",
+          "cgroup_peak_mib": 156.68359375,
+          "cpu_delta": {
+            "burst_usec": 0,
+            "core_sched.force_idle_usec": 0,
+            "nr_bursts": 0,
+            "nr_periods": 99,
+            "nr_throttled": 0,
+            "system_usec": 802134,
+            "throttled_usec": 0,
+            "usage_usec": 1920491,
+            "user_usec": 1118357
+          },
+          "crash_exit": 137,
+          "drain_exit": 0,
+          "guest_disk_delta": {
+            "flush_ms": 1937,
+            "flush_ops": 28142,
+            "io_ms": 3059,
+            "read_bytes": 0,
+            "read_ops": 0,
+            "weighted_io_ms": 5484,
+            "write_bytes": 498884608,
+            "write_ops": 56302
+          },
+          "guest_iops": 5694.1934551785525,
+          "guest_pressure_delta_us": {
+            "cgroup": {
+              "cpu": {
+                "full": 40284,
+                "some": 40298
+              },
+              "io": {
+                "full": 533684,
+                "some": 533764
+              },
+              "memory": {
+                "full": 0,
+                "some": 0
+              }
+            },
+            "guest": {
+              "cpu": {
+                "full": 0,
+                "some": 63231
+              },
+              "io": {
+                "full": 1040869,
+                "some": 1071454
+              },
+              "memory": {
+                "full": 0,
+                "some": 0
+              }
+            }
+          },
+          "guest_write_bytes_per_acknowledged_byte": 12.846535175614386,
+          "host_clock_steps_ns": {
+            "suspend": [
+              -250,
+              125
+            ],
+            "wall": [
+              -1000,
+              2000
+            ]
+          },
+          "idle_rss_mib": 17.70703125,
+          "oom_kills": 0,
+          "operations": {
+            "block_write_flush": {
+              "attempts": 9481,
+              "outcomes": {
+                "ok": 9481
+              },
+              "p99_ms": 2.946584,
+              "rejected_or_other_non_ok": 0,
+              "retries": 0,
+              "success": 9481,
+              "successful_ops_s": 948.1
+            }
+          },
+          "peak_rss_mib": 20.2890625,
+          "recovered_after_kill": true
+        },
+        {
+          "approved_before_kill": true,
+          "arm": "A",
+          "cgroup_peak_mib": 153.9296875,
+          "cpu_delta": {
+            "burst_usec": 0,
+            "core_sched.force_idle_usec": 0,
+            "nr_bursts": 0,
+            "nr_periods": 99,
+            "nr_throttled": 0,
+            "system_usec": 739655,
+            "throttled_usec": 0,
+            "usage_usec": 1780952,
+            "user_usec": 1041297
+          },
+          "crash_exit": 137,
+          "drain_exit": 0,
+          "guest_disk_delta": {
+            "flush_ms": 2488,
+            "flush_ops": 27725,
+            "io_ms": 3490,
+            "read_bytes": 0,
+            "read_ops": 0,
+            "weighted_io_ms": 6440,
+            "write_bytes": 491372544,
+            "write_ops": 55469
+          },
+          "guest_iops": 5614.851397078627,
+          "guest_pressure_delta_us": {
+            "cgroup": {
+              "cpu": {
+                "full": 34603,
+                "some": 34697
+              },
+              "io": {
+                "full": 443432,
+                "some": 443488
+              },
+              "memory": {
+                "full": 0,
+                "some": 0
+              }
+            },
+            "guest": {
+              "cpu": {
+                "full": 0,
+                "some": 54958
+              },
+              "io": {
+                "full": 1136986,
+                "some": 1169630
+              },
+              "memory": {
+                "full": 0,
+                "some": 0
+              }
+            }
+          },
+          "guest_write_bytes_per_acknowledged_byte": 12.83174671087817,
+          "host_clock_steps_ns": {
+            "suspend": [
+              -167,
+              250
+            ],
+            "wall": [
+              -2000,
+              1000
+            ]
+          },
+          "idle_rss_mib": 17.703125,
+          "oom_kills": 0,
+          "operations": {
+            "block_write_flush": {
+              "attempts": 9349,
+              "outcomes": {
+                "ok": 9349
+              },
+              "p99_ms": 3.359584,
+              "rejected_or_other_non_ok": 0,
+              "retries": 0,
+              "success": 9349,
+              "successful_ops_s": 934.9
+            }
+          },
+          "peak_rss_mib": 20.35546875,
+          "recovered_after_kill": true
+        },
+        {
+          "approved_before_kill": true,
+          "arm": "B",
+          "cgroup_peak_mib": 146.05078125,
+          "cpu_delta": {
+            "burst_usec": 0,
+            "core_sched.force_idle_usec": 0,
+            "nr_bursts": 0,
+            "nr_periods": 98,
+            "nr_throttled": 0,
+            "system_usec": 973719,
+            "throttled_usec": 0,
+            "usage_usec": 2116555,
+            "user_usec": 1142836
+          },
+          "crash_exit": 137,
+          "drain_exit": 0,
+          "guest_disk_delta": {
+            "flush_ms": 2184,
+            "flush_ops": 26225,
+            "io_ms": 3426,
+            "read_bytes": 0,
+            "read_ops": 0,
+            "weighted_io_ms": 6208,
+            "write_bytes": 464736256,
+            "write_ops": 52469
+          },
+          "guest_iops": 5338.525148768816,
+          "guest_pressure_delta_us": {
+            "cgroup": {
+              "cpu": {
+                "full": 49361,
+                "some": 49649
+              },
+              "io": {
+                "full": 448666,
+                "some": 450881
+              },
+              "memory": {
+                "full": 0,
+                "some": 0
+              }
+            },
+            "guest": {
+              "cpu": {
+                "full": 0,
+                "some": 80677
+              },
+              "io": {
+                "full": 1048136,
+                "some": 1083172
+              },
+              "memory": {
+                "full": 0,
+                "some": 0
+              }
+            }
+          },
+          "guest_write_bytes_per_acknowledged_byte": 12.792986807982862,
+          "host_clock_steps_ns": {
+            "suspend": [
+              -83,
+              125
+            ],
+            "wall": [
+              -7000,
+              2000
+            ]
+          },
+          "idle_rss_mib": 17.38671875,
+          "oom_kills": 0,
+          "operations": {
+            "block_write_flush": {
+              "attempts": 8869,
+              "outcomes": {
+                "ok": 8869
+              },
+              "p99_ms": 4.75575,
+              "rejected_or_other_non_ok": 0,
+              "retries": 0,
+              "success": 8869,
+              "successful_ops_s": 886.9
+            }
+          },
+          "peak_rss_mib": 20.1328125,
+          "recovered_after_kill": true
+        }
+      ],
+      "setup": {
+        "binary_sha256": {
+          "A": "5781f2126073dc55d8c3edb7c44113205298cf5e6ed42adc074679fbbf845c5a",
+          "B": "d0332ce71ffd7cf63d51d335cf2e58c6184d8686bacac530007e551b41441b09"
+        },
+        "images": {
+          "A": "sha256:5daf02e459aee00f53c91f1cd1ab2b7bf889ecb55427a39d2463eb6aa9eef708",
+          "B": "sha256:bab3be4ee37da69148399e763823ff013bb1b0240a5daa81360db5d2ce6aa0ae"
+        },
+        "offered_rates": {
+          "block_write_flush": 960,
+          "nfs_read": 640,
+          "nfs_write_flush": 384,
+          "s3_get": 128,
+          "s3_put": 128
+        },
+        "order": "BAAB",
+        "seconds_per_cell": 10.0,
+        "workers": {
+          "block": 2,
+          "nfs_read": 2,
+          "nfs_write": 2,
+          "s3": 4
+        }
+      }
+    },
+    "method": [
+      "Use dev/benchmarks/mixed/lab.py, BAAB, 10 seconds, --idle-group-members 2 --files-journal for both sets, --mixed-only then --standalone block. Same single-SSD Linux guest, shared primary 32 MiB Store, 256 MiB no-swap memory cgroup, unchanged workers and fixed offered rates. No per-request tracing.",
+      "Median of the two within-window successful-request p99s per arm. Guest write bytes divided by acknowledged user write bytes are a device-observed ratio, not NAND-level amplification.",
+      "Each sample has SIGKILL, recovery of Block and Files sentinels, and drain after reopen. These are normal-load runs outside reserve-induced collection."
+    ],
+    "mixed": {
+      "adjacent_pair_p99_delta_b_minus_a_ms": [
+        {
+          "block_write_flush": 2.9330419999999995,
+          "nfs_read": 4.684875000000001,
+          "nfs_write_flush": 4.743623999999999,
+          "s3_put": -0.702459000000001
+        },
+        {
+          "block_write_flush": -0.2767919999999995,
+          "nfs_read": -0.2332919999999996,
+          "nfs_write_flush": -0.17366700000000002,
+          "s3_put": 0.22458300000000087
+        }
+      ],
+      "cleanup": {
+        "failures": [],
+        "label": "task=gamja-mixed-fence-auto-mixed",
+        "task_containers_remaining": 0,
+        "task_volumes_remaining": 0
+      },
+      "median_by_arm": {
+        "A": {
+          "cgroup_peak_mib": 256.140625,
+          "guest_iops": 8796.036273150294,
+          "guest_write_bytes_per_acknowledged_byte": 1.4929255930546208,
+          "idle_rss_mib": 17.705078125,
+          "operations": {
+            "block_write_flush": {
+              "p99_ms": 7.639457999999999,
+              "rejected_or_other_non_ok": 0.0,
+              "retries": 0.0,
+              "successful_ops_s": 800.35
+            },
+            "nfs_read": {
+              "p99_ms": 5.9679585,
+              "rejected_or_other_non_ok": 0.0,
+              "retries": 0.0,
+              "successful_ops_s": 618.1
+            },
+            "nfs_write_flush": {
+              "p99_ms": 7.425313,
+              "rejected_or_other_non_ok": 0.0,
+              "retries": 0.0,
+              "successful_ops_s": 379.1
+            },
+            "s3_put": {
+              "p99_ms": 8.955021,
+              "rejected_or_other_non_ok": 1.0,
+              "retries": 0.0,
+              "successful_ops_s": 127.9
+            }
+          },
+          "peak_rss_mib": 24.92578125
+        },
+        "B": {
+          "cgroup_peak_mib": 256.27734375,
+          "guest_iops": 8282.458690562966,
+          "guest_write_bytes_per_acknowledged_byte": 1.4718981383299505,
+          "idle_rss_mib": 17.388671875,
+          "operations": {
+            "block_write_flush": {
+              "p99_ms": 8.967583,
+              "rejected_or_other_non_ok": 0.0,
+              "retries": 0.0,
+              "successful_ops_s": 745.5
+            },
+            "nfs_read": {
+              "p99_ms": 8.193750000000001,
+              "rejected_or_other_non_ok": 0.0,
+              "retries": 0.0,
+              "successful_ops_s": 580.3
+            },
+            "nfs_write_flush": {
+              "p99_ms": 9.7102915,
+              "rejected_or_other_non_ok": 0.0,
+              "retries": 0.0,
+              "successful_ops_s": 362.29999999999995
+            },
+            "s3_put": {
+              "p99_ms": 8.716083000000001,
+              "rejected_or_other_non_ok": 2.5,
+              "retries": 0.0,
+              "successful_ops_s": 127.75
+            }
+          },
+          "peak_rss_mib": 25.43359375
+        }
+      },
+      "samples": [
+        {
+          "approved_before_kill": true,
+          "arm": "B",
+          "cgroup_peak_mib": 256.09375,
+          "cpu_delta": {
+            "burst_usec": 0,
+            "core_sched.force_idle_usec": 0,
+            "nr_bursts": 0,
+            "nr_periods": 99,
+            "nr_throttled": 0,
+            "system_usec": 1883160,
+            "throttled_usec": 0,
+            "usage_usec": 8997059,
+            "user_usec": 7113899
+          },
+          "crash_exit": 137,
+          "drain_exit": 0,
+          "guest_disk_delta": {
+            "flush_ms": 2423,
+            "flush_ops": 37619,
+            "io_ms": 6051,
+            "read_bytes": 20754432,
+            "read_ops": 5056,
+            "weighted_io_ms": 9393,
+            "write_bytes": 2301751296,
+            "write_ops": 70558
+          },
+          "guest_iops": 7661.974166042443,
+          "guest_pressure_delta_us": {
+            "cgroup": {
+              "cpu": {
+                "full": 119044,
+                "some": 326032
+              },
+              "io": {
+                "full": 832058,
+                "some": 900410
+              },
+              "memory": {
+                "full": 23744,
+                "some": 24166
+              }
+            },
+            "guest": {
+              "cpu": {
+                "full": 0,
+                "some": 744673
+              },
+              "io": {
+                "full": 1466544,
+                "some": 1674732
+              },
+              "memory": {
+                "full": 23499,
+                "some": 23993
+              }
+            }
+          },
+          "guest_write_bytes_per_acknowledged_byte": 1.4437653188635908,
+          "host_clock_steps_ns": {
+            "suspend": [
+              -83,
+              167
+            ],
+            "wall": [
+              0,
+              4000
+            ]
+          },
+          "idle_rss_mib": 17.38671875,
+          "oom_kills": 0,
+          "operations": {
+            "block_write_flush": {
+              "attempts": 6698,
+              "outcomes": {
+                "ok": 6698
+              },
+              "p99_ms": 10.549458,
+              "rejected_or_other_non_ok": 0,
+              "retries": 0,
+              "success": 6698,
+              "successful_ops_s": 669.8
+            },
+            "nfs_read": {
+              "attempts": 5428,
+              "outcomes": {
+                "ok": 5428
+              },
+              "p99_ms": 10.52325,
+              "rejected_or_other_non_ok": 0,
+              "retries": 0,
+              "success": 5428,
+              "successful_ops_s": 542.8
+            },
+            "nfs_write_flush": {
+              "attempts": 3492,
+              "outcomes": {
+                "ok": 3492
+              },
+              "p99_ms": 11.992458,
+              "rejected_or_other_non_ok": 0,
+              "retries": 0,
+              "success": 3492,
+              "successful_ops_s": 349.2
+            },
+            "s3_put": {
+              "attempts": 1280,
+              "outcomes": {
+                "backpressure": 4,
+                "ok": 1276
+              },
+              "p99_ms": 8.348958,
+              "rejected_or_other_non_ok": 4,
+              "retries": 0,
+              "success": 1276,
+              "successful_ops_s": 127.6
+            }
+          },
+          "peak_rss_mib": 24.80078125,
+          "recovered_after_kill": true
+        },
+        {
+          "approved_before_kill": true,
+          "arm": "A",
+          "cgroup_peak_mib": 256.05859375,
+          "cpu_delta": {
+            "burst_usec": 0,
+            "core_sched.force_idle_usec": 0,
+            "nr_bursts": 0,
+            "nr_periods": 99,
+            "nr_throttled": 0,
+            "system_usec": 2135216,
+            "throttled_usec": 0,
+            "usage_usec": 9631689,
+            "user_usec": 7496472
+          },
+          "crash_exit": 137,
+          "drain_exit": 0,
+          "guest_disk_delta": {
+            "flush_ms": 3405,
+            "flush_ops": 42919,
+            "io_ms": 5360,
+            "read_bytes": 26501120,
+            "read_ops": 6466,
+            "weighted_io_ms": 9594,
+            "write_bytes": 2431250432,
+            "write_ops": 80839
+          },
+          "guest_iops": 8843.471772946363,
+          "guest_pressure_delta_us": {
+            "cgroup": {
+              "cpu": {
+                "full": 128915,
+                "some": 360345
+              },
+              "io": {
+                "full": 416229,
+                "some": 437740
+              },
+              "memory": {
+                "full": 26169,
+                "some": 26362
+              }
+            },
+            "guest": {
+              "cpu": {
+                "full": 0,
+                "some": 805965
+              },
+              "io": {
+                "full": 1299691,
+                "some": 1481033
+              },
+              "memory": {
+                "full": 26001,
+                "some": 26280
+              }
+            }
+          },
+          "guest_write_bytes_per_acknowledged_byte": 1.4989482031066519,
+          "host_clock_steps_ns": {
+            "suspend": [
+              -126,
+              83
+            ],
+            "wall": [
+              0,
+              2000
+            ]
+          },
+          "idle_rss_mib": 17.69921875,
+          "oom_kills": 0,
+          "operations": {
+            "block_write_flush": {
+              "attempts": 8085,
+              "outcomes": {
+                "ok": 8085
+              },
+              "p99_ms": 7.616416,
+              "rejected_or_other_non_ok": 0,
+              "retries": 0,
+              "success": 8085,
+              "successful_ops_s": 808.5
+            },
+            "nfs_read": {
+              "attempts": 6186,
+              "outcomes": {
+                "ok": 6186
+              },
+              "p99_ms": 5.838375,
+              "rejected_or_other_non_ok": 0,
+              "retries": 0,
+              "success": 6186,
+              "successful_ops_s": 618.6
+            },
+            "nfs_write_flush": {
+              "attempts": 3796,
+              "outcomes": {
+                "ok": 3796
+              },
+              "p99_ms": 7.248834,
+              "rejected_or_other_non_ok": 0,
+              "retries": 0,
+              "success": 3796,
+              "successful_ops_s": 379.6
+            },
+            "s3_put": {
+              "attempts": 1280,
+              "outcomes": {
+                "backpressure": 2,
+                "ok": 1278
+              },
+              "p99_ms": 9.051417,
+              "rejected_or_other_non_ok": 2,
+              "retries": 0,
+              "success": 1278,
+              "successful_ops_s": 127.8
+            }
+          },
+          "peak_rss_mib": 25.0390625,
+          "recovered_after_kill": true
+        },
+        {
+          "approved_before_kill": true,
+          "arm": "A",
+          "cgroup_peak_mib": 256.22265625,
+          "cpu_delta": {
+            "burst_usec": 0,
+            "core_sched.force_idle_usec": 0,
+            "nr_bursts": 0,
+            "nr_periods": 99,
+            "nr_throttled": 0,
+            "system_usec": 2169259,
+            "throttled_usec": 0,
+            "usage_usec": 9582238,
+            "user_usec": 7412980
+          },
+          "crash_exit": 137,
+          "drain_exit": 0,
+          "guest_disk_delta": {
+            "flush_ms": 3526,
+            "flush_ops": 42514,
+            "io_ms": 5550,
+            "read_bytes": 25866240,
+            "read_ops": 6313,
+            "weighted_io_ms": 9931,
+            "write_bytes": 2412864512,
+            "write_ops": 80062
+          },
+          "guest_iops": 8748.600773354226,
+          "guest_pressure_delta_us": {
+            "cgroup": {
+              "cpu": {
+                "full": 133731,
+                "some": 369334
+              },
+              "io": {
+                "full": 429481,
+                "some": 454961
+              },
+              "memory": {
+                "full": 26715,
+                "some": 26743
+              }
+            },
+            "guest": {
+              "cpu": {
+                "full": 0,
+                "some": 816577
+              },
+              "io": {
+                "full": 1332759,
+                "some": 1515424
+              },
+              "memory": {
+                "full": 26436,
+                "some": 26534
+              }
+            }
+          },
+          "guest_write_bytes_per_acknowledged_byte": 1.4869029830025897,
+          "host_clock_steps_ns": {
+            "suspend": [
+              -208,
+              208
+            ],
+            "wall": [
+              -1000,
+              2000
+            ]
+          },
+          "idle_rss_mib": 17.7109375,
+          "oom_kills": 0,
+          "operations": {
+            "block_write_flush": {
+              "attempts": 7922,
+              "outcomes": {
+                "ok": 7922
+              },
+              "p99_ms": 7.6625,
+              "rejected_or_other_non_ok": 0,
+              "retries": 0,
+              "success": 7922,
+              "successful_ops_s": 792.2
+            },
+            "nfs_read": {
+              "attempts": 6176,
+              "outcomes": {
+                "ok": 6176
+              },
+              "p99_ms": 6.097542,
+              "rejected_or_other_non_ok": 0,
+              "retries": 0,
+              "success": 6176,
+              "successful_ops_s": 617.6
+            },
+            "nfs_write_flush": {
+              "attempts": 3786,
+              "outcomes": {
+                "ok": 3786
+              },
+              "p99_ms": 7.601792,
+              "rejected_or_other_non_ok": 0,
+              "retries": 0,
+              "success": 3786,
+              "successful_ops_s": 378.6
+            },
+            "s3_put": {
+              "attempts": 1280,
+              "outcomes": {
+                "ok": 1280
+              },
+              "p99_ms": 8.858625,
+              "rejected_or_other_non_ok": 0,
+              "retries": 0,
+              "success": 1280,
+              "successful_ops_s": 128.0
+            }
+          },
+          "peak_rss_mib": 24.8125,
+          "recovered_after_kill": true
+        },
+        {
+          "approved_before_kill": true,
+          "arm": "B",
+          "cgroup_peak_mib": 256.4609375,
+          "cpu_delta": {
+            "burst_usec": 0,
+            "core_sched.force_idle_usec": 0,
+            "nr_bursts": 0,
+            "nr_periods": 99,
+            "nr_throttled": 0,
+            "system_usec": 2115611,
+            "throttled_usec": 0,
+            "usage_usec": 9580306,
+            "user_usec": 7464694
+          },
+          "crash_exit": 137,
+          "drain_exit": 0,
+          "guest_disk_delta": {
+            "flush_ms": 3230,
+            "flush_ops": 43108,
+            "io_ms": 5342,
+            "read_bytes": 27062272,
+            "read_ops": 6601,
+            "weighted_io_ms": 9351,
+            "write_bytes": 2431230976,
+            "write_ops": 81280
+          },
+          "guest_iops": 8902.94321508349,
+          "guest_pressure_delta_us": {
+            "cgroup": {
+              "cpu": {
+                "full": 129944,
+                "some": 371019
+              },
+              "io": {
+                "full": 422689,
+                "some": 445110
+              },
+              "memory": {
+                "full": 27421,
+                "some": 27890
+              }
+            },
+            "guest": {
+              "cpu": {
+                "full": 0,
+                "some": 822571
+              },
+              "io": {
+                "full": 1284397,
+                "some": 1460566
+              },
+              "memory": {
+                "full": 27026,
+                "some": 27729
+              }
+            }
+          },
+          "guest_write_bytes_per_acknowledged_byte": 1.5000309577963102,
+          "host_clock_steps_ns": {
+            "suspend": [
+              -166,
+              126
+            ],
+            "wall": [
+              -2000,
+              1000
+            ]
+          },
+          "idle_rss_mib": 17.390625,
+          "oom_kills": 0,
+          "operations": {
+            "block_write_flush": {
+              "attempts": 8212,
+              "outcomes": {
+                "ok": 8212
+              },
+              "p99_ms": 7.385708,
+              "rejected_or_other_non_ok": 0,
+              "retries": 0,
+              "success": 8212,
+              "successful_ops_s": 821.2
+            },
+            "nfs_read": {
+              "attempts": 6178,
+              "outcomes": {
+                "ok": 6178
+              },
+              "p99_ms": 5.86425,
+              "rejected_or_other_non_ok": 0,
+              "retries": 0,
+              "success": 6178,
+              "successful_ops_s": 617.8
+            },
+            "nfs_write_flush": {
+              "attempts": 3754,
+              "outcomes": {
+                "ok": 3754
+              },
+              "p99_ms": 7.428125,
+              "rejected_or_other_non_ok": 0,
+              "retries": 0,
+              "success": 3754,
+              "successful_ops_s": 375.4
+            },
+            "s3_put": {
+              "attempts": 1280,
+              "outcomes": {
+                "backpressure": 1,
+                "ok": 1279
+              },
+              "p99_ms": 9.083208,
+              "rejected_or_other_non_ok": 1,
+              "retries": 0,
+              "success": 1279,
+              "successful_ops_s": 127.9
+            }
+          },
+          "peak_rss_mib": 26.06640625,
+          "recovered_after_kill": true
+        }
+      ],
+      "setup": {
+        "binary_sha256": {
+          "A": "5781f2126073dc55d8c3edb7c44113205298cf5e6ed42adc074679fbbf845c5a",
+          "B": "d0332ce71ffd7cf63d51d335cf2e58c6184d8686bacac530007e551b41441b09"
+        },
+        "images": {
+          "A": "sha256:5daf02e459aee00f53c91f1cd1ab2b7bf889ecb55427a39d2463eb6aa9eef708",
+          "B": "sha256:bab3be4ee37da69148399e763823ff013bb1b0240a5daa81360db5d2ce6aa0ae"
+        },
+        "offered_rates": {
+          "block_write_flush": 960,
+          "nfs_read": 640,
+          "nfs_write_flush": 384,
+          "s3_get": 128,
+          "s3_put": 128
+        },
+        "order": "BAAB",
+        "seconds_per_cell": 10.0,
+        "workers": {
+          "block": 2,
+          "nfs_read": 2,
+          "nfs_write": 2,
+          "s3": 4
+        }
+      }
+    }
+  },
+  "scope": "Standalone native COW Block attach at the emergency segment reserve. Kubernetes raw PVC with kernel backend and two local owner processes, one physical SSD. Shared embedded and journal-backed owner capacity recovery, independent SSD scaling, and a kill at the precise GC publication boundary remain unverified.",
+  "source": {
+    "a": "f88352ae4821fa50cadbd170841e5324b1ca9310",
+    "b": "33e7d23e0bedc23f2b8ea9e0f93fb56df013d5d8",
+    "csi_image_id_both_arms": "sha256:92180d558cc9e9a9b6065809f6d6ef18f67a15ff17e760900e27a32a794df3ef",
+    "kernel_module_sha256_both_arms": "9ab6590da29280fe9669c4d9e6efc2ff69429efcd4834b47ea515bd33f38c4ba",
+    "kernel_release": "6.8.0-117-generic",
+    "physical_backing": "single internal Apple SSD /dev/disk0",
+    "worker_nodes": 2
+  },
+  "suite_initial_pool_parallel": {
+    "note": "One source migration reopen failed with a device file lock during the parallel suite. The same test and the full Pool package passed in the serial run.",
+    "results": [
+      "test result: FAILED. 123 passed; 1 failed; 6 ignored; 0 measured; 0 filtered out; finished in 33.42s"
+    ]
+  },
+  "suite_serial": [
+    "test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.31s",
+    "test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.24s",
+    "test result: ok. 124 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 39.85s",
+    "test result: ok. 124 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 69.68s"
+  ]
+}

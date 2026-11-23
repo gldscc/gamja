@@ -6,12 +6,14 @@ from collections import deque
 import json
 import os
 from pathlib import Path
+import re
 import selectors
 import subprocess
 import sys
 import time
 
 INTERVAL_NS = 20_000_000
+FLUSH_HOST_INTERVAL_NS = 2_000_000
 LONG_NS = 50_000_000
 CPU_FIELDS = ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal")
 CLOCK_KEYS = ("wall_ns", "monotonic_ns")
@@ -77,7 +79,7 @@ def measure_clock(args):
         process.stdout.close()
 
 
-def guest_sample():
+def guest_sample(disk=None):
     from observe import pressure_totals
 
     start = sample_clocks()
@@ -87,10 +89,9 @@ def guest_sample():
         raise ValueError("guest CPU counters missing")
     cpu = dict(zip(CPU_FIELDS, map(int, fields[1:])))
     psi = {kind: pressure_totals(Path("/proc/pressure") / kind) for kind in ("cpu", "io", "memory")}
-    disk = Path("/sys/block/vdb/stat")
     backing = {}
-    if disk.is_file():
-        fields = list(map(int, disk.read_text().split()))
+    if disk is not None:
+        fields = list(map(int, (disk / "stat").read_text().split()))
         backing = dict(reads=fields[0], writes=fields[4], in_flight=fields[8], io_ms=fields[9],
                        weighted_io_ms=fields[10])
         if len(fields) >= 17:
@@ -141,7 +142,7 @@ def triggered(path):
         return False
 
 
-def sample_loop(seconds, sample, trigger=None):
+def sample_loop(seconds, sample, trigger=None, *, interval_ns=INTERVAL_NS):
     next_sample = monotonic_ns()
     deadline = next_sample + int(seconds * 1e9)
     pending = deque(maxlen=256)
@@ -165,7 +166,7 @@ def sample_loop(seconds, sample, trigger=None):
                     dump()
                     return
             now = monotonic_ns()
-            next_sample = max(next_sample + INTERVAL_NS, now)
+            next_sample = max(next_sample + interval_ns, now)
             if stop.select((next_sample - now) / 1e9):
                 break
     if trigger is not None and triggered(trigger):
@@ -239,6 +240,34 @@ def sampled_vm_cpu(rows):
             for role, total in totals.items()}
 
 
+def host_cpu_during(rows, bounds, guest_start, guest_end, *, role="server"):
+    """Use only CPU observations wholly inside the guest call at every clock offset."""
+    low, high = bounds["monotonic_ns"]
+    since, until = guest_start - low, guest_end - high
+    enclosed = [row for row in rows if since <= row["monotonic_ns"]
+                and row["end_monotonic_ns"] <= until]
+    result = dict(samples=len(enclosed), usable_intervals=0, process_cpu_ns=0,
+                  covered_ns=0, longest_flat_cpu_span_ns=0)
+    flat_since = None
+    for previous, current in zip(enclosed, enclosed[1:]):
+        cpu = cpu_delta(previous, current).get(role)
+        between = current["monotonic_ns"] - previous["end_monotonic_ns"]
+        if cpu is None or between < 0:
+            flat_since = None
+            continue
+        result["usable_intervals"] += 1
+        result["covered_ns"] += between
+        result["process_cpu_ns"] += cpu
+        if cpu:
+            flat_since = None
+        else:
+            if flat_since is None:
+                flat_since = previous["end_monotonic_ns"]
+            result["longest_flat_cpu_span_ns"] = max(
+                result["longest_flat_cpu_span_ns"], current["monotonic_ns"] - flat_since)
+    return result
+
+
 def align_gap_cpu(gaps, origin, bounds, host):
     host_times = [row["monotonic_ns"] for row in host]
     offset_low, offset_high = bounds["monotonic_ns"]
@@ -262,8 +291,11 @@ def shared_stall(dest, clock_bounds, *, paired_guest="server"):
     if (dest / "paired.jsonl").is_file():
         roles.append(("paired", paired_guest))
     for role, guest in roles:
+        source = dest / f"{role}.jsonl"
+        if not source.is_file():
+            continue
         low, high = clock_bounds[guest]["monotonic_ns"]
-        for ordinal, row in enumerate(read_rows(dest / f"{role}.jsonl"), 1):
+        for ordinal, row in enumerate(read_rows(source), 1):
             if row["ns"] < LONG_NS:
                 continue
             start = row["start_monotonic_ns"]
@@ -358,7 +390,14 @@ def main():
     p.add_argument("--seconds", type=float)
     p.add_argument("--vm-process", action="append", default=[], type=vm_process)
     p.add_argument("--trigger-file", type=Path)
+    p.add_argument("--flush-host-cadence", action="store_true",
+                   help="sample the VM process every 2 ms around a Block FLUSH tail")
+    p.add_argument("--disk", metavar="MAJOR:MINOR")
     args = p.parse_args()
+    if args.disk is not None and (args.mode != "sample" or not re.fullmatch(r"[0-9]+:[0-9]+", args.disk)):
+        p.error("--disk requires a Linux guest sample and numeric major:minor")
+    if args.flush_host_cadence and (args.mode != "host-timer" or not args.vm_process or not args.trigger_file):
+        p.error("--flush-host-cadence requires a host VM process and a rolling trigger")
     if args.mode == "clock":
         for line in sys.stdin:
             print(json.dumps(clocks()), flush=True)
@@ -366,9 +405,11 @@ def main():
         if args.mode == "sample":
             sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "common"))
             tick_hz = os.sysconf("SC_CLK_TCK")
-            sample_loop(args.seconds, lambda: dict(guest_sample(), cpu_tick_hz=tick_hz), args.trigger_file)
+            disk = (Path("/sys/dev/block") / args.disk).resolve(strict=True) if args.disk is not None else None
+            sample_loop(args.seconds, lambda: dict(guest_sample(disk), cpu_tick_hz=tick_hz), args.trigger_file)
         else:
-            sample_loop(args.seconds, host_sample(dict(args.vm_process)), args.trigger_file)
+            interval = FLUSH_HOST_INTERVAL_NS if args.flush_host_cadence else INTERVAL_NS
+            sample_loop(args.seconds, host_sample(dict(args.vm_process)), args.trigger_file, interval_ns=interval)
     else:
         p.error("sample requires a positive duration of at most 72s")
 

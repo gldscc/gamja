@@ -350,20 +350,42 @@ impl JournalAccess for FilesJournal {
                         "Files mutation admission is closed".into(),
                     ));
                 }
-                if edits <= projection.available_edits() {
-                    return Ok(Some(true));
+                let wait_for_mutation = edits <= projection.available_edits();
+                if wait_for_mutation {
+                    // This is a hint before protocol execution admission.
+                    // Do not hold either lock while probing the other.
+                    drop(projection);
+                    match self.exclusive() {
+                        Ok(_guard) if !self.closing.load(Ordering::Acquire) => {
+                            return Ok(Some(true));
+                        }
+                        Ok(_) | Err(Error::ResourceExhausted(_)) => {}
+                        Err(error) => return Err(error),
+                    }
+                    projection = self.projection.lock().map_err(|_| projection_error())?;
+                    if self.closing.load(Ordering::Acquire) {
+                        continue;
+                    }
+                } else {
+                    projection.check_checkpoint_space()?;
                 }
-                projection.check_checkpoint_space()?;
                 let remaining = timeout.saturating_sub(started.elapsed());
                 if remaining.is_zero() {
                     return Ok(Some(false));
                 }
-                if projection.request_checkpoint() {
+                if !wait_for_mutation && projection.request_checkpoint() {
                     drop(projection);
                     wake();
                     projection = self.projection.lock().map_err(|_| projection_error())?;
                     continue;
                 }
+                // Mutation guards do not signal the projection Condvar on
+                // release. Recheck briefly only while that gate is contended.
+                let remaining = if wait_for_mutation {
+                    remaining.min(Duration::from_millis(1))
+                } else {
+                    remaining
+                };
                 let waiting = model::io::trace::joint_cow_probe_enabled().then(Instant::now);
                 let resumed = self.capacity_changed.wait_timeout(projection, remaining);
                 if let Some(waiting) = waiting {
@@ -891,6 +913,10 @@ impl FilesJournal {
                 operations.push(receipt.operation_id);
             }
             let plans: Vec<_> = encoded.iter().collect();
+            let proofs = crate::blob::ProjectionProofs::build(&self.store, &plans)
+                .ok()
+                .flatten();
+            let prepared_nodes = files.prepare_journal_replay(&writes);
             let writer = std::cell::Cell::new(None);
             let prepare = |raw: &mut volume::Transaction<'_>| {
                 Pool::check_files_move_with(self.binding.dataset, |key| raw.get_committed(key))?;
@@ -910,7 +936,7 @@ impl FilesJournal {
                     Vec::new()
                 } else {
                     pool.blob
-                        .prepare_files_encoded_in(raw, &plans, &operations)?
+                        .prepare_files_encoded_in(raw, &plans, &operations, proofs.as_ref())?
                 };
                 if !reuse.contains(&true) {
                     return Ok(prepared);
@@ -933,6 +959,7 @@ impl FilesJournal {
             };
             let prepared = started.map(|_| Instant::now());
             let mut joint = false;
+            let reused_inodes = std::cell::Cell::new(false);
             let result = self.store.observe_files_checkpoint_io(|| {
                 self.shard.checkpoint_prefix(
                     prefix[0].approved,
@@ -948,9 +975,10 @@ impl FilesJournal {
                                         let tx =
                                             files.adopt_journal_checkpoint(raw).map_err(file_error)?;
                                         let receipts = tx.with_native(prepare)?;
-                                        files
-                                            .stage_journal_edits(&tx, &writes, receipts, reuse)
+                                        let reused = files
+                                            .stage_journal_edits(&tx, &writes, receipts, reuse, prepared_nodes.as_ref())
                                             .map_err(file_error)?;
+                                        reused_inodes.set(reused);
                                         tx.with_native(cut)?;
                                         tx.into_staged_native()
                                     },
@@ -987,12 +1015,14 @@ impl FilesJournal {
                             .replay_journal_edits(
                                 &writes,
                                 reuse,
+                                prepared_nodes.as_ref(),
                                 |tx| {
                                     tx.with_native(prepare)
                                         .map_err(filesystem::model::Error::from)
                                 },
                                 |tx| tx.with_native(cut).map_err(filesystem::model::Error::from),
                             )
+                            .map(|reused| reused_inodes.set(reused))
                             .map_err(file_error)
                     },
                 )
@@ -1042,7 +1072,7 @@ impl FilesJournal {
             ) = (started, prepared, prefix_at, released_at, writer.get())
             {
                 eprintln!(
-                    "files_checkpoint through={through} records={} edits={count} prepare_ns={} publish_ns={} pid={} pool={:032x} live={} joint={} base_generation={base_generation} prefix_at={prefix_at} stage_at={stage_at} released_at={released_at}",
+                    "files_checkpoint through={through} records={} edits={count} prepare_ns={} publish_ns={} pid={} pool={:032x} live={} joint={} reused_inodes={} base_generation={base_generation} prefix_at={prefix_at} stage_at={stage_at} released_at={released_at}",
                     prefix.len(),
                     (prepared - started).as_nanos(),
                     prepared.elapsed().as_nanos(),
@@ -1050,6 +1080,7 @@ impl FilesJournal {
                     u128::from_be_bytes(pool.id()),
                     u8::from(live_prefix),
                     u8::from(joint),
+                    u8::from(reused_inodes.get()),
                 );
             }
             if live_prefix {
@@ -1195,7 +1226,7 @@ impl Pool {
                     &directory,
                     pool.store.clone(),
                     SHARD,
-                    files_write::verify_group_frames,
+                    Some(files_write::verify_group_frames),
                     |tx| bind(tx, None),
                 )?
             }
@@ -1333,7 +1364,7 @@ mod tests {
                 &anchor,
                 pool.raw_store(),
                 SHARD,
-                files_write::verify_group_frames,
+                Some(files_write::verify_group_frames),
                 |_| Err(Error::Conflict("stop before binding publication".into())),
             ),
             Err(Error::Conflict(message)) if message == "stop before binding publication"
@@ -2105,6 +2136,16 @@ mod tests {
             Err(filesystem::model::Error::Invalid)
         ));
 
+        {
+            let _mutation = journal.exclusive()?;
+            assert_eq!(
+                journal.wait_for_capacity(1, Duration::from_millis(5))?,
+                Some(false)
+            );
+            assert!(signalled.try_recv().is_err());
+        }
+        assert_eq!(journal.wait_for_capacity(1, timeout)?, Some(true));
+
         let body = [7; BLOCK_BYTES];
         let fill_half = || -> Result<()> {
             assert_eq!(
@@ -2470,9 +2511,15 @@ mod tests {
         let pre = pool.store.telemetry();
         pool.checkpoint_files_journal()?;
         let post = pool.store.telemetry();
-        // The admitted writer checks movement guards separately from these body reads.
-        assert_eq!(post.reads - pre.reads, 5); // Four approved frames and one canonical body.
-        assert_eq!(post.read_bytes - pre.read_bytes, 5 * BLOCK_BYTES as u64);
+        // This fixture uses whole raw frames. The byte range admits five
+        // bodies (four approvals and one canonical) plus small metadata
+        // lookups, but rejects an extra full body read.
+        let read_bytes = post.read_bytes - pre.read_bytes;
+        let block = BLOCK_BYTES as u64;
+        assert!(
+            (5 * block..6 * block).contains(&read_bytes),
+            "read {read_bytes} bytes"
+        );
 
         approve()?;
         let cut = journal.shard.checkpoint_sequence(&pool.store.snapshot()?)?;

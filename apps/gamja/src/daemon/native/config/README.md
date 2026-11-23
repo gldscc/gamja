@@ -72,8 +72,20 @@ instead of `block.security`.
 On a stationary CSI lane, `block.journal_directory` may name an absolute
 sector journal directory. Sector writes are acknowledged by the journal and
 materialized in the same Store by checkpointing. CSI can provision, fence
-and delete these volumes. Online lane relocation requires COW on the moving
-source and destination.
+and delete these volumes.
+
+Online lane relocation supports COW and Sector journal sources with a COW
+destination. Set `[block.relocation_target]` for an embedded Block source or
+`[rpc.relocation_target]` for standalone `native block serve`. The target entry
+takes `address`, `pool`, `token_file`, `ca_file`, `certificate_file`, and
+`key_file`. Its client certificate must match the destination's
+`admin_identity`. The source uses its inbound `admin_identity` to authenticate
+the CSI controller and requires at least two configured Block RPC workers. The
+source checkpoints approved sectors before each copy pass and persists its
+writer fence before taking the final view. Data transfer runs outside the
+source request gate. After an interrupted copy, retrying CatchUp reconciles a
+fresh source checkpoint with the existing staged destination. Drain closes
+relocation admission and releases prepared snapshots before draining the Pool.
 
 An embedded Block owner can use an existing Pool independent of the file and
 object Pool. Enable `storage.coordinated_io` and set:
@@ -142,12 +154,16 @@ Files. Projected locators can continue to refer to the sidecar, so retain it
 with the Pool even after a clean drain. Ordinary NFS writes use COW.
 
 `block.coalesce_writes` defaults to false and is available through
-`GAMJA_CONFIG__BLOCK__COALESCE_WRITES`. With `block.journal_directory`
-configured, the owner can approve two ready nonzero 4 KiB writes for the same
-attachment in one durable journal record. The leader can wait up to a
-50 µs condition-variable timeout for a compatible second write. The worker,
-request and memory limits are unchanged. If a pair would roll over the
-payload segment, both writes use the ordinary sector path.
+`GAMJA_CONFIG__BLOCK__COALESCE_WRITES`. For direct COW, same-volume 4 KiB
+`WRITE_AND_FLUSH` requests can share one commit. The second request waits for
+its reply asynchronously, and the first owner worker takes it after acquiring
+the Store writer. Both requests retain their normal admission reservations.
+
+With `block.journal_directory` configured, the owner can approve two ready
+nonzero 4 KiB writes for the same attachment in one durable journal record.
+The leader can wait up to 50 µs for a compatible second write within the
+worker, request and memory limits. If a pair would roll over the payload
+segment, both writes use the ordinary sector path.
 
 `block.background_checkpoint` defaults to false and requires
 `block.journal_directory`. Set `GAMJA_CONFIG__BLOCK__BACKGROUND_CHECKPOINT=true`
@@ -203,6 +219,9 @@ replay write budget, and a blocking slot for checkpoints. With the default
 The pilot accepts aligned 64 KiB NFS overwrites within a linked regular file,
 and a single aligned 64 KiB write at the file's current end. Ready write groups
 use the existing overwrite path.
+Online NFS preflight checks projection space and the Files mutation gate
+before taking an execution credit, within the existing journal admission
+deadline. Actual approval reacquires the gate and validates the current state.
 Optional `storage.reuse_files_overwrite_payload` enables the proof-only path
 for overwrites that exactly match existing durable blocks.
 Set `GAMJA_CONFIG__STORAGE__REUSE_FILES_OVERWRITE_PAYLOAD=true` to test it.

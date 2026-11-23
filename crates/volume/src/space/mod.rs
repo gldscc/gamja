@@ -50,6 +50,16 @@ pub(crate) fn verify(p: &[u8; PAGE_BYTES], device: u32, bank: u8, page: usize) -
 pub(crate) fn bit(p: &[u8; PAGE_BYTES], within: u64) -> bool {
     p[64 + within as usize / 8] & (1 << (within % 8)) != 0
 }
+pub(crate) fn count_free(p: &[u8; PAGE_BYTES], from: u64, to: u64) -> u64 {
+    let start = from.next_multiple_of(8).min(to);
+    let end = (to / 8 * 8).max(start);
+    let middle = p[64 + start as usize / 8..64 + end as usize / 8]
+        .iter()
+        .map(|byte| u64::from(byte.count_ones()))
+        .sum::<u64>();
+    let edges = (from..start).chain(end..to).filter(|&i| bit(p, i));
+    middle + edges.count() as u64
+}
 pub(crate) fn set(p: &mut [u8; PAGE_BYTES], within: u64, value: bool) {
     let b = &mut p[64 + within as usize / 8];
     let mask = 1 << (within % 8);

@@ -1,0 +1,47 @@
+{
+  "scope": "Native management and durability verification for a two-member Group and a single-member destination Store in the same logical placement inventory.",
+  "related_commits": {
+    "s3_store_instance": "922adcec",
+    "placement_member_sets": "89d657f6",
+    "credit_cleanup": "b5e43d45"
+  },
+  "physical_inventory": ["/dev/disk0 (internal, physical)"],
+  "fixtures": "Two disposable files in the source Group and one in the destination, all on the available physical SSD. Group membership is real; backing labels in the placement fixture are synthetic.",
+  "checks": {
+    "placement": {
+      "command": "mise exec -- cargo test --locked --offline -p placement",
+      "passed": 4,
+      "coverage": "Group membership in a growth plan, overlapping devices rejected for Store-scoped moves, duplicate device IDs rejected, and sibling Block lane reservations retained across all of its backing devices."
+    },
+    "block": {
+      "command": "mise exec -- cargo test --locked --offline -p gamja --test native_cli block_cli_moves_a_sector_journal_shard",
+      "passed": 1,
+      "coverage": "Exact approval, persisted Group identity, prior writer WRITE and FLUSH and a newer attachment generation at the old epoch rejected after source reopen, and acknowledged sector readable at the same offset with the successor attachment."
+    },
+    "nfs": {
+      "command": "mise exec -- cargo test --locked --offline -p gamja --test native_daemon_config cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content",
+      "passed": 1,
+      "coverage": "Cold Files move, rejection of invalid revision and retired binding, original file handle and payload through NFS after destination startup."
+    },
+    "s3": {
+      "commands": [
+        "mise exec -- cargo test --locked --offline -p gamja --bin gamja 'object_routing::'",
+        "mise exec -- cargo test --locked --offline -p gamja --test native_daemon_config native_object_owner_freeze_blocks_restart_and_offline_mutations"
+      ],
+      "passed": 14,
+      "coverage": "Durable Store instance matches the signed prepared receipt, a different copy cannot activate, sidecar rebase preserves the instance, and interrupted claim and destination writes recover."
+    },
+    "admission": {
+      "command": "mise exec -- cargo test --locked -p contracts -p s3 -p transport --lib",
+      "passed": 60,
+      "coverage": "Explicit S3 staging and Block execution deferral after removal of the unused shared Credits flag."
+    }
+  },
+  "unverified": [
+    "Placement of migrated payload across individual source member files and the NFS FILE_SYNC write-acknowledgement path.",
+    "Physical Store registration and matching open device handles to the approved backing inventory.",
+    "Online S3 Store-scoped publication and live mixed-protocol Kubernetes PVC migration.",
+    "Independent-SSD mixed load, cross-Store FLUSH during live cutover, forced loss of a worker with approved data, and same-denominator p99, throughput, rejection, retries, device I/O and write amplification comparisons."
+  ],
+  "cleanup": "The test fixtures and subprocesses are scoped to native test temporary directories. No Kubernetes, VM or container resources were created."
+}

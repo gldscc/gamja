@@ -9,7 +9,7 @@ use model::{DatasetId, Error, Result};
 use placement::{Owner, StorageKind, UnitId, plan_file};
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::Read,
     net::SocketAddr,
@@ -23,6 +23,8 @@ const MAX_APPROVAL_BYTES: usize = 1024 * 1024;
 struct Approval {
     revision: u64,
     moves: Vec<Binding>,
+    #[serde(default)]
+    backing_devices: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
     retire_s3_endpoints: Vec<RetireEndpoint>,
 }
@@ -65,7 +67,7 @@ struct S3Enrollment {
 
 enum Resource {
     Block(ShardId, VolumeId, OwnerEpoch),
-    Files(DatasetId),
+    Files(DatasetId, placement::PublishedOwner),
     Object(PathBuf, native::ObjectRouteChange),
     NewBlock(ShardId, VolumeId, OwnerEpoch, u64),
     NewFiles(DatasetId),
@@ -126,13 +128,27 @@ pub(super) fn execute(inventory: &Path, approval: &Path, allow_enroll: bool) -> 
         let binding = bindings.remove(&change.id).ok_or(Error::InvalidArgument(
             "move is missing exact configuration approval",
         ))?;
-        if (plan.growth || binding.destination.is_some() || binding.source.is_some())
+        if (plan.growth
+            || change.store_scoped
+            || binding.destination.is_some()
+            || binding.source.is_some())
             && (binding.source != source || binding.destination.as_ref() != Some(&change.target))
         {
             return Err(Error::Conflict(
                 "move approval does not match the exact source and successor binding".into(),
             ));
         }
+        if change.store_scoped && change.id.kind == StorageKind::ObjectRange && source.is_some() {
+            return Err(Error::InvalidArgument(
+                "Store-scoped S3 relocation requires verified destination Store identity",
+            ));
+        }
+        let backing = change.store_scoped.then(|| {
+            [
+                &plan.backing_devices[&source.as_ref().expect("Store move has a source").pool],
+                &plan.backing_devices[&change.target.pool],
+            ]
+        });
         let source_cfg = binding.source_config.map(|path| root.join(path));
         let target_cfg = root.join(binding.target_config);
         let resource = match (change.id.kind, source, binding.s3, binding.s3_new) {
@@ -159,10 +175,19 @@ pub(super) fn execute(inventory: &Path, approval: &Path, allow_enroll: bool) -> 
                     change.bytes,
                 )
             }
-            (StorageKind::Filesystem, Some(_), None, None) if change.id.shard == 0 => {
-                Resource::Files(DatasetId(change.id.resource.parse().map_err(|_| {
-                    Error::InvalidArgument("NFS move requires a numeric dataset ID")
-                })?))
+            (StorageKind::Filesystem, Some(source), None, None) if change.id.shard == 0 => {
+                let publication = placement::PublishedOwner::new(pools[0], source.epoch, pools[1])?;
+                if publication.epoch != change.target.epoch {
+                    return Err(Error::Conflict(
+                        "planned Files successor epoch is invalid".into(),
+                    ));
+                }
+                Resource::Files(
+                    DatasetId(change.id.resource.parse().map_err(|_| {
+                        Error::InvalidArgument("NFS move requires a numeric dataset ID")
+                    })?),
+                    publication,
+                )
             }
             (StorageKind::Filesystem, None, None, None)
                 if change.id.shard == 0 && source_cfg.is_none() && allow_enroll =>
@@ -233,10 +258,15 @@ pub(super) fn execute(inventory: &Path, approval: &Path, allow_enroll: bool) -> 
                 "approved move configurations must exist",
             ));
         }
-        actions.push((change.id, resource, pools, source_cfg, target_cfg));
+        actions.push((change.id, resource, pools, backing, source_cfg, target_cfg));
+    }
+    if approval.backing_devices != plan.backing_devices {
+        return Err(Error::Conflict(
+            "move approval does not match the planned Store backing devices".into(),
+        ));
     }
 
-    for (id, resource, pools, source, target) in actions {
+    for (id, resource, pools, backing, source, target) in actions {
         let logical_pool = if matches!(resource, Resource::Object(..)) {
             pools[0]
         } else {
@@ -251,14 +281,16 @@ pub(super) fn execute(inventory: &Path, approval: &Path, allow_enroll: bool) -> 
                     volume,
                     epoch,
                     pools,
+                    backing,
                 )?
                 .0,
             ),
-            Resource::Files(dataset) => {
+            Resource::Files(dataset, publication) => {
                 native::move_files_pool_checked(
                     &source.expect("validated NFS configuration"),
                     &target,
-                    Some((dataset, pools)),
+                    Some((dataset, publication)),
+                    backing,
                 )?;
                 None
             }

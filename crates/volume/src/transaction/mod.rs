@@ -43,6 +43,7 @@ pub struct Activity {
 
 pub(crate) struct Inner {
     pub journal_segments: [OnceLock<Arc<crate::journal::Segments>>; crate::journal::DEVICES],
+    pub(crate) approved_backings: OnceLock<std::collections::BTreeSet<String>>,
     node_journal_admission: OnceLock<Arc<NodeJournalAdmission>>,
     pub metrics: crate::telemetry::Metrics,
     pub group: Mutex<Group>,
@@ -70,6 +71,8 @@ impl Inner {
 #[derive(Default)]
 pub(crate) struct Admission {
     pub draining: bool,
+    collecting: bool,
+    last_capacity_sweep: Option<u64>,
     pub writers: usize,
     pub journal_appends: usize,
     pub journal_intakes: usize,
@@ -80,6 +83,10 @@ pub(crate) struct Admission {
     journal_waiters: usize,
 }
 impl Admission {
+    fn is_closed(&self) -> bool {
+        self.draining || self.collecting
+    }
+
     fn is_idle(&self) -> bool {
         self.writers == 0
             && self.journal_appends == 0
@@ -95,6 +102,7 @@ pub(crate) enum Kind {
     Journal,
     Intake,
     View,
+    Collection,
 }
 pub(crate) struct Permit {
     // Return the local slot before waking the next user of the node slot.
@@ -133,6 +141,10 @@ impl Drop for AdmissionLease {
             Kind::Journal => admission.journal_appends -= 1,
             Kind::Intake => admission.journal_intakes -= 1,
             Kind::View => admission.views -= 1,
+            Kind::Collection => {
+                admission.collecting = false;
+                admission.writers -= 1;
+            }
         };
         let released = self
             .writer
@@ -140,6 +152,7 @@ impl Drop for AdmissionLease {
             .map(|_| model::io::trace::monotonic_ns());
         // Writers do not wait for views. Drain does, and registers under this same mutex.
         if admission.draining
+            || matches!(self.kind, Kind::Collection)
             || (matches!(self.kind, Kind::Writer) && admission.waiters != 0)
             || (matches!(self.kind, Kind::Journal)
                 && admission.journal_waiters != 0
@@ -148,6 +161,11 @@ impl Drop for AdmissionLease {
             self.inner.changed.notify_all();
         }
         drop(admission);
+        if matches!(self.kind, Kind::Collection)
+            && let Some(node) = self.inner.node_journal_admission.get()
+        {
+            node.notify_waiters();
+        }
         if let Some((writer, released)) = self.writer.as_ref().zip(released) {
             writer.released(self.inner.id, released);
         }
@@ -194,7 +212,7 @@ impl Store {
         if self.is_fenced() {
             return Err(fenced());
         }
-        if admission.draining {
+        if admission.is_closed() {
             return Err(Error::ResourceExhausted("raw store is draining".to_owned()));
         }
         Ok(())
@@ -232,6 +250,7 @@ impl Store {
             inner: Arc::new(Inner {
                 journal_segments: std::array::from_fn(|_| OnceLock::new()),
                 node_journal_admission: OnceLock::new(),
+                approved_backings: OnceLock::new(),
                 metrics: crate::telemetry::Metrics::with_commit(commit_metrics),
                 group: Mutex::new(group),
                 published: Mutex::new(Some(published)),
@@ -313,7 +332,7 @@ impl Store {
             .admission
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if admission.draining {
+        if admission.is_closed() {
             return Err(Error::ResourceExhausted("raw store is draining".to_owned()));
         }
         match kind {
@@ -336,7 +355,7 @@ impl Store {
                 }
                 admission.writers = 1;
             }
-            Kind::Journal | Kind::Intake => unreachable!("journal has separate admission"),
+            Kind::Journal | Kind::Intake | Kind::Collection => unreachable!("separate admission"),
             Kind::View => {
                 if admission.views >= self.limits().max_read_views {
                     return Err(Error::ResourceExhausted(

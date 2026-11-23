@@ -1,7 +1,16 @@
 //! Drain-only physical replacement. Copy, fence source, activate target; never activate two owners.
 use super::*;
 use crate::format::transition::{INTENT_OFFSET, Phase, Record, TARGET_OFFSET};
+use std::ops::Range;
+mod inventory;
+use inventory::Inventory;
+
 pub const COPY_BUFFER_BYTES: usize = 1024 * 1024;
+const CONTROL_BYTES: usize = format::DATA_START as usize;
+const CONTROL_RANGES: [Range<usize>; 2] = [
+    PAGE_BYTES..INTENT_OFFSET as usize,
+    TARGET_OFFSET as usize + PAGE_BYTES..CONTROL_BYTES,
+];
 #[derive(Debug, Clone)]
 pub struct ReplacementStats {
     pub copied_bytes: u64,
@@ -121,8 +130,14 @@ impl Group {
         self.external_sync(&target.file)?;
         let source = self.devices[index].physical.file.clone();
         let member = self.committed.members[index].clone();
-        let copied =
-            self.copy_replacement(&source, &target.file, &record, &member, &mut progress)?;
+        let copied = copy_verified_ranges(
+            &source,
+            &target.file,
+            &record,
+            &member,
+            Some(self),
+            Some(&mut progress),
+        )?;
         self.external_sync(&target.file)?;
         if target.image {
             io::parent_sync(&target.path)?;
@@ -221,25 +236,6 @@ impl Group {
         }
         result
     }
-    fn copy_replacement(
-        &mut self,
-        source: &IoFile,
-        target: &IoFile,
-        record: &Record,
-        member: &Member,
-        progress: &mut dyn FnMut(u64, u64) -> Result<()>,
-    ) -> Result<u64> {
-        let mut total = 0u64;
-        ranges(source, record, member, |_, length| {
-            total = total
-                .checked_add(length)
-                .ok_or(Error::InvalidArgument("copy size overflow"))?;
-            Ok(())
-        })?;
-        copy_verified_ranges(source, target, record, member, Some(self), |copied| {
-            progress(copied, total)
-        })
-    }
     /// Resume only a fenced source with matching durable intent and unchanged authoritative root.
     pub fn recover_replacement(
         source: impl AsRef<Path>,
@@ -280,9 +276,7 @@ impl Group {
             .iter()
             .find(|m| m.id == pending.header.id)
             .ok_or(Error::Corruption("replacement member missing".into()))?;
-        copy_verified_ranges(&source.file, &target.file, &pending, member, None, |_| {
-            Ok(())
-        })?;
+        copy_verified_ranges(&source.file, &target.file, &pending, member, None, None)?;
         target.file.sync_all()?;
         io::write(&source.file, 0, &retired.encode())?;
         source.file.sync_all()?;
@@ -301,100 +295,157 @@ fn copy_verified_ranges(
     target: &IoFile,
     record: &Record,
     member: &Member,
-    mut group: Option<&mut Group>,
-    mut progress: impl FnMut(u64) -> Result<()>,
+    group: Option<&mut Group>,
+    progress: Option<&mut dyn FnMut(u64, u64) -> Result<()>>,
 ) -> Result<u64> {
     let mut buffer = vec![0; COPY_BUFFER_BYTES];
     let mut verify = vec![0; COPY_BUFFER_BYTES];
-    let mut copied = 0;
-    progress(0)?;
-    ranges(source, record, member, |mut at, length| {
+    // The control bytes contain the selected bank. Use them both to select
+    // the data ranges and to populate the target, without a separate disk read.
+    for range in CONTROL_RANGES {
+        io::read(source, range.start as u64, &mut buffer[range])?;
+    }
+    let inventory = Inventory::from_control(&buffer[..CONTROL_BYTES], record, member)?;
+    let total = if progress.is_some() {
+        inventory.bytes()
+            + CONTROL_RANGES
+                .iter()
+                .map(|range| range.len() as u64)
+                .sum::<u64>()
+    } else {
+        0
+    };
+    let mut copy = VerifiedCopy {
+        target,
+        group,
+        progress,
+        total,
+        copied: 0,
+    };
+    copy.report()?;
+    for range in CONTROL_RANGES {
+        let at = range.start as u64;
+        copy.write(at, &buffer[range], &mut verify)?;
+    }
+    inventory.visit(|mut at, length| {
         let end = at + length;
         while at < end {
             let n = (end - at).min(buffer.len() as u64) as usize;
             io::read(source, at, &mut buffer[..n])?;
-            if let Some(group) = group.as_deref_mut() {
-                group.external_write(target, at, &buffer[..n])?;
-            } else {
-                io::write(target, at, &buffer[..n])?;
-            }
-            io::read(target, at, &mut verify[..n])?;
-            if buffer[..n] != verify[..n] {
-                let message = if let Some(group) = group.as_deref_mut() {
-                    group.poisoned = true;
-                    "replacement copy verification failed"
-                } else {
-                    "recovered copy verification failed"
-                };
-                return Err(Error::Corruption(message.into()));
-            }
+            copy.write(at, &buffer[..n], &mut verify)?;
             at += n as u64;
-            copied += n as u64;
-            progress(copied)?;
         }
         Ok(())
     })?;
-    Ok(copied)
+    Ok(copy.copied)
 }
 
-// Stream allocation inventory, with one decoded page. Free extents and active cursor slack
-// contain no readable acknowledged range and must not be materialized in a sparse target image.
-fn ranges(
-    source: &IoFile,
-    record: &Record,
-    member: &Member,
-    mut visit: impl FnMut(u64, u64) -> Result<()>,
-) -> Result<()> {
-    if member.id != record.header.id
-        || member.uuid != record.header.uuid
-        || member.capacity != record.capacity
-        || member.tail != record.tail
-    {
-        return Err(Error::Corruption(
-            "replacement member bounds mismatch".into(),
-        ));
-    }
-    visit(PAGE_BYTES as u64, INTENT_OFFSET - PAGE_BYTES as u64)?;
-    visit(
-        TARGET_OFFSET + PAGE_BYTES as u64,
-        format::DATA_START - TARGET_OFFSET - PAGE_BYTES as u64,
-    )?;
-    let high = (record.tail - format::DATA_START).div_ceil(SEGMENT_BYTES);
-    let mut cached = None;
-    for segment in 0..high {
-        let free = if segment < member.free_cursor {
-            false
+struct VerifiedCopy<'a, 'b, 'c> {
+    target: &'a IoFile,
+    group: Option<&'b mut Group>,
+    progress: Option<&'c mut dyn FnMut(u64, u64) -> Result<()>>,
+    total: u64,
+    copied: u64,
+}
+impl VerifiedCopy<'_, '_, '_> {
+    fn write(&mut self, at: u64, bytes: &[u8], verify: &mut [u8]) -> Result<()> {
+        if let Some(group) = self.group.as_deref_mut() {
+            group.external_write(self.target, at, bytes)?;
         } else {
-            let ordinal = (segment / crate::space::BITS_PER_PAGE) as usize;
-            if cached.as_ref().is_none_or(|(i, _)| *i != ordinal) {
-                let mut p = [0; PAGE_BYTES];
-                io::read(source, crate::space::offset(member.bank, ordinal)?, &mut p)?;
-                if crate::space::verify(&p, member.id, member.bank, ordinal)? > record.generation {
-                    return Err(Error::Corruption(
-                        "replacement inventory epoch is newer than root".into(),
-                    ));
-                }
-                cached = Some((ordinal, p));
-            }
-            crate::space::bit(
-                &cached.as_ref().unwrap().1,
-                segment % crate::space::BITS_PER_PAGE,
-            )
-        };
-        if free {
-            continue;
+            io::write(self.target, at, bytes)?;
         }
-        let base = format::DATA_START + segment * SEGMENT_BYTES;
-        let mut end = (base + SEGMENT_BYTES).min(record.tail);
-        for cursor in [&member.data, &member.metadata].into_iter().flatten() {
-            if cursor.segment == segment {
-                end = end.min(base + cursor.used as u64);
-            }
+        let verify = &mut verify[..bytes.len()];
+        io::read(self.target, at, verify)?;
+        if bytes != verify {
+            let message = if let Some(group) = self.group.as_deref_mut() {
+                group.poisoned = true;
+                "replacement copy verification failed"
+            } else {
+                "recovered copy verification failed"
+            };
+            return Err(Error::Corruption(message.into()));
         }
-        visit(base, end - base)?;
+        self.copied += bytes.len() as u64;
+        self.report()
     }
-    Ok(())
+
+    fn report(&mut self) -> Result<()> {
+        if let Some(progress) = self.progress.as_deref_mut() {
+            progress(self.copied, self.total)?;
+        }
+        Ok(())
+    }
 }
 fn io_error() -> Error {
     Error::Io(std::io::Error::other("injected replacement I/O failure"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_uses_control_copy_as_the_inventory_read() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        let capacity = 64 << 20;
+        let mut group = Group::create_image(&source, capacity)?;
+        let acknowledged = group.append_page(&[11; PAGE_BYTES])?;
+        group.commit_app_data(Some(acknowledged))?;
+        group.maintenance = true;
+        assert_eq!(group.committed.members[0].free_cursor, 0);
+        let before = io::read_syscalls();
+        let mut reads_at_completion = None;
+        let stats = group.replace_device(0, &target, Some(capacity), |done, total| {
+            if done == total {
+                reads_at_completion = Some(io::read_syscalls() - before);
+            }
+            Ok(())
+        })?;
+        assert_eq!(reads_at_completion, Some(6));
+        assert_eq!(stats.copied_bytes, format::DATA_START - PAGE_BYTES as u64);
+        drop(group);
+
+        assert!(Group::open(&[source]).is_err());
+        let destination = Group::open(&[target])?;
+        let mut actual = [0; PAGE_BYTES];
+        destination.read_at(acknowledged, &mut actual)?;
+        assert_eq!(actual, [11; PAGE_BYTES]);
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_rejects_a_valid_inventory_page_from_an_older_epoch() -> Result<()> {
+        use std::os::unix::fs::FileExt;
+
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        let capacity = 64 << 20;
+        let mut group = Group::create_image(&source, capacity)?;
+        group.append_page(&[11; PAGE_BYTES])?;
+        group.commit_app_data(None)?;
+        group.collect_segments(|_, _| Ok(()))?;
+        group.maintenance = true;
+        let member = &group.committed.members[0];
+        let older = crate::space::blank(member.id, member.bank, 1, 0);
+        let file = std::fs::OpenOptions::new().write(true).open(&source)?;
+        file.write_all_at(&older, crate::space::offset(member.bank, 0)?)?;
+        file.sync_all()?;
+
+        let result = group.replace_device(0, &target, Some(capacity), |_, _| {
+            panic!("an inventory outside the committed root must not reach copy")
+        });
+        assert!(
+            matches!(result, Err(Error::Corruption(message)) if message == "allocation inventory digest mismatch")
+        );
+        let mut page = [0; PAGE_BYTES];
+        io::read(&group.devices[0].physical.file, 0, &mut page)?;
+        assert_eq!(DeviceHeader::decode(&page)?, group.devices[0].header);
+        let pending = Physical::open(&target)?;
+        io::read(&pending.file, TARGET_OFFSET, &mut page)?;
+        assert_eq!(Record::decode(&page)?.phase, Phase::PendingTarget);
+        Ok(())
+    }
 }

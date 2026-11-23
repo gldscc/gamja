@@ -26,6 +26,7 @@ pub(crate) const CURSOR_WORKING_BYTES: usize = super::MAX_DEPTH * (size_of::<Fra
 pub struct Cursor {
     root: Option<Address>,
     after: Option<Vec<u8>>,
+    inclusive: bool,
     reverse: bool,
     frames: Vec<Frame>,
     leaf: std::vec::IntoIter<Entry>,
@@ -40,6 +41,7 @@ impl Cursor {
         Ok(Self {
             root,
             after: after.map(<[u8]>::to_vec),
+            inclusive: false,
             reverse,
             frames: Vec::new(),
             leaf: Vec::new().into_iter(),
@@ -76,7 +78,35 @@ impl Cursor {
         }
         result
     }
-
+    /// Visit matching leaf entries without loading their overflow values.
+    pub(crate) fn visit_prefix_value_headers<R: PageRead + ?Sized>(
+        &mut self,
+        reader: &R,
+        prefix: &[u8],
+        mut visit: impl FnMut(&[u8], usize, Option<&[u8]>) -> Result<bool>,
+    ) -> Result<bool> {
+        for _ in 0..MAX_SCAN {
+            let Some(entry) = self.next_entry(reader)? else {
+                return Ok(true);
+            };
+            let key = match entry.key {
+                Key::Inline(bytes) => bytes,
+                external => external.read(reader)?,
+            };
+            if !key.starts_with(prefix) {
+                return Ok(true);
+            }
+            let more = match entry.value {
+                Value::Inline(bytes) => visit(&key, bytes.len(), Some(&bytes))?,
+                Value::External { length, .. } => visit(&key, length, None)?,
+                Value::Packed { .. } => visit(&key, crate::PAGE_BYTES, None)?,
+            };
+            if !more {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
     fn initialize<R: PageRead + ?Sized>(&mut self, reader: &R) -> Result<()> {
         self.initialized = true;
         let Some(root) = self.root else {
@@ -90,7 +120,7 @@ impl Cursor {
         };
         let (mut frames, leaf, entries) = path::seek(reader, root, target)?;
         let position = match self.after.as_deref() {
-            Some(key) => path::position(reader, &entries, key, !self.reverse)?,
+            Some(key) => path::position(reader, &entries, key, !self.reverse && !self.inclusive)?,
             None if self.reverse => entries.len(),
             None => 0,
         };
@@ -274,6 +304,22 @@ impl Tree {
     pub fn cursor_reverse(&self, before: Option<&[u8]>) -> Result<Cursor> {
         Cursor::new(self.root, before, true)
     }
+    /// Include an exact prefix key and visit only that key range. External value
+    /// bytes are not fetched. Their length is provided for validation instead.
+    pub fn visit_prefix_value_headers<R: PageRead + ?Sized>(
+        &self,
+        reader: &R,
+        prefix: &[u8],
+        mut visit: impl FnMut(&[u8], usize, Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        let mut cursor = self.cursor(Some(prefix))?;
+        cursor.inclusive = true;
+        while !cursor.visit_prefix_value_headers(reader, prefix, |key, length, inline| {
+            visit(key, length, inline)?;
+            Ok(true)
+        })? {}
+        Ok(())
+    }
     pub fn scan<R: PageRead + ?Sized>(
         &self,
         reader: &R,
@@ -374,6 +420,91 @@ impl Tree {
                 }
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use crate::{PAGE_BYTES, device::Group};
+    use std::cell::Cell;
+
+    #[test]
+    fn prefix_projection_resumes_without_reading_overflow_bodies() -> Result<()> {
+        struct ReadCounter<'a>(&'a Group, Cell<usize>);
+        impl PageRead for ReadCounter<'_> {
+            fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
+                let page = self.0.read_page(address)?;
+                if super::super::codec::decode(&page)?.kind == super::super::codec::VALUE_BLOB {
+                    self.1.set(self.1.get() + 1);
+                }
+                Ok(page)
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let mut disk = Group::create_image(dir.path().join("tree"), 32 << 20)?;
+        let mut tree = Tree::empty();
+        for number in 0..=MAX_SCAN {
+            let key = [b'p', number as u8];
+            let value = &[number as u8; PAGE_BYTES];
+            tree = tree.insert(&mut disk, &key, value)?;
+        }
+        tree = tree.insert(&mut disk, b"p\xff", b"extent")?;
+        tree = tree.insert(&mut disk, b"p", b"exact")?;
+        tree = tree.insert(&mut disk, b"q", &[0; PAGE_BYTES])?;
+        let reader = ReadCounter(&disk, Cell::new(0));
+        let mut full = tree.cursor(None)?;
+        while full.next(&reader)?.is_some() {}
+        assert_eq!(reader.1.replace(0), 2 * (MAX_SCAN + 2));
+
+        let mut matching = 0;
+        tree.visit_prefix_value_headers(&reader, b"p", |key, _, inline| {
+            if matching == 0 {
+                assert_eq!((key, inline), (&b"p"[..], Some(&b"exact"[..])));
+            }
+            assert!(key.starts_with(b"p"));
+            matching += 1;
+            Ok(())
+        })?;
+        assert_eq!(matching, MAX_SCAN + 3);
+        assert_eq!(reader.1.get(), 0);
+
+        let mut after = [b'p', 0];
+        assert!(!tree.cursor(Some(b"p"))?.visit_prefix_value_headers(
+            &reader,
+            b"p",
+            |key, length, inline| {
+                assert_eq!((length, inline), (PAGE_BYTES, None));
+                after.copy_from_slice(key);
+                Ok(true)
+            }
+        )?);
+        assert_eq!(after[1] as usize, MAX_SCAN - 1);
+        let mut seen = 0;
+        assert!(tree.cursor(Some(&after))?.visit_prefix_value_headers(
+            &reader,
+            b"p",
+            |key, length, inline| {
+                if seen == 0 {
+                    assert_eq!(
+                        (key, length, inline),
+                        (&[b'p', MAX_SCAN as u8][..], PAGE_BYTES, None)
+                    );
+                } else {
+                    assert_eq!(
+                        (key, length, inline),
+                        (&b"p\xff"[..], 6, Some(&b"extent"[..]))
+                    );
+                }
+                seen += 1;
+                Ok(true)
+            }
+        )?);
+        assert_eq!(seen, 2);
+        assert_eq!(reader.1.get(), 0);
+        assert_eq!(tree.get(&reader, b"p\0")?.unwrap().len(), PAGE_BYTES);
+        assert_eq!(reader.1.get(), 2);
         Ok(())
     }
 }

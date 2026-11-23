@@ -1,0 +1,78 @@
+{
+  "comparison": "Offline indexed sweep only, using the 6afe4aa6 callback for A and the common Blob reference visitor for B.",
+  "host": "macOS arm64, same native release process, same sparse 512 MiB Pool image on APFS",
+  "fixture": {
+    "protocol_objects": [
+      {
+        "dataset": 1,
+        "key": "object",
+        "bytes": 196608,
+        "byte_pattern": "((i * 17) ^ (i >> 5)) as u8"
+      }
+    ],
+    "opaque_rows": 512,
+    "opaque_value_bytes": 12288,
+    "batch_size": 32,
+    "limits": "volume::Limits::default()"
+  },
+  "procedure": "Seed the object via user_objects().put_object, then insert opaque/{batch:02}/{i:02} values filled with 0x11. Enable the default device queue, drain the Pool once, and alternate the two Store::collect_segments callbacks without tracing. Sample read/write counter deltas outside the timer. Reopen and verify the object and opaque/15/31 after the last sweep.",
+  "order": "ABBABAABABBABAAB",
+  "elapsed_us": [
+    75344,
+    57954,
+    62977,
+    74180,
+    63709,
+    78174,
+    75050,
+    61737,
+    75209,
+    64839,
+    66047,
+    75635,
+    70356,
+    78088,
+    79925,
+    63844
+  ],
+  "per_sweep": {
+    "A": {
+      "median_us": 75489.5,
+      "read_calls": 6219,
+      "read_bytes": 25473024,
+      "write_calls": 77,
+      "write_bytes": 315392,
+      "retained_segments": 2
+    },
+    "B": {
+      "median_us": 63776.5,
+      "read_calls": 4162,
+      "read_bytes": 17047552,
+      "write_calls": 77,
+      "write_bytes": 315392,
+      "retained_segments": 2
+    }
+  },
+  "readback": "Passed after close and reopen for both fixture values.",
+  "limitations": [
+    "Read/write figures are Volume device-queue operations and bytes, not physical SSD or NAND counters.",
+    "OS page cache was not evicted between repetitions. The Pool was drained, so this run does not measure live S3/NFS/CSI p99, RSS, or write amplification.",
+    "The Volume graph walk still visits all reachable tree and overflow pages; the Blob reference pass no longer exports unrelated rows."
+  ],
+  "logical_relocation": {
+    "baseline": "6ae48a72",
+    "candidate": "c7dc83ca",
+    "fixture": "One 768 MiB sparse APFS image cloned before each run. 72 distinct 1 MiB BLAKE3 XOF objects (input is the big-endian u64 object index); delete each object whose index is not divisible by 9.",
+    "procedure": "Run separately compiled native release binaries sequentially with the default Volume limits and default GC options. Enable device queue counters, drain, time collect once per cloned image without tracing, reopen, then compare all eight live objects with their original bytes.",
+    "order": "ABBABAAB",
+    "elapsed_us": [252021, 245976, 232047, 240939, 224989, 234033, 229003, 221960],
+    "median_us": {"A": 237486, "B": 228518},
+    "per_collection": {
+      "A": {"read_calls": 16313, "read_bytes": 82625413, "write_calls": 1722, "write_bytes": 14487552},
+      "B": {"read_calls": 14253, "read_bytes": 74187653, "write_calls": 1722, "write_bytes": 14487552},
+      "both": {"input_rows": 2314, "copied_chunks": 114, "copied_bytes": 8356741, "pruned_locators": 793, "free_segments": 2}
+    },
+    "readback": "Passed after reopening all eight trial images.",
+    "limitations": "Warm file-backed Pool maintenance on one SSD. OS cache was not evicted. Counters are Volume device-queue operations, not physical SSD or NAND traffic."
+  }
+}

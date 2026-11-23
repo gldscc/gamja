@@ -1,4 +1,4 @@
-//! Pre-copy a pinned COW view and publish only after reconciling a fenced source.
+//! Pre-copy a checkpointed source and publish only after reconciling its durable fence.
 use super::*;
 use contracts::block::{
     BlockImport, MAX_RELOCATION_SECTORS, RelocationChange, RelocationImport, RelocationRow,
@@ -64,6 +64,7 @@ impl NativeBlockShard {
         target: &dyn BlockImport,
         access: Access,
     ) -> Result<Option<OwnerEpoch>> {
+        let epoch = self.relocation_epoch(target, access.owner_epoch)?;
         let scope = self.access_scope(access)?;
         let view = self.store.snapshot()?;
         let state = self.load_state(view.get(scope.key())?)?;
@@ -72,13 +73,6 @@ impl NativeBlockShard {
         if state.status != Status::Retired {
             return Ok(None);
         }
-        let epoch = OwnerEpoch(
-            access
-                .owner_epoch
-                .0
-                .checked_add(1)
-                .ok_or(Error::InvalidArgument("block owner epoch cannot advance"))?,
-        );
         match target.verify_relocation(
             access.volume,
             epoch,
@@ -92,6 +86,16 @@ impl NativeBlockShard {
             Err(Error::Conflict(_) | Error::NotFound) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    fn relocation_checkpoint(&self) -> Result<Snapshot> {
+        let _gate = self.admin_gate()?;
+        self.checkpoint_relocation_under_gate()
+    }
+
+    fn checkpoint_relocation_under_gate(&self) -> Result<Snapshot> {
+        sectors::checkpoint(self)?;
+        self.store.snapshot()
     }
 
     pub(super) fn prepare_cow_at<'a>(
@@ -116,21 +120,9 @@ impl<'a> CowRelocation<'a> {
         access: Access,
         boundary: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
-        owner.validate_cow_relocation()?;
-        if owner.shard != target.shard() || owner.store.id() == target.pool_id() {
-            return Err(Error::InvalidArgument(
-                "block move requires distinct Pools with the same shard ID",
-            ));
-        }
+        let successor = owner.relocation_epoch(&*target, access.owner_epoch)?;
         let scope = owner.access_scope(access)?;
-        let successor = OwnerEpoch(
-            access
-                .owner_epoch
-                .0
-                .checked_add(1)
-                .ok_or(Error::InvalidArgument("block owner epoch cannot advance"))?,
-        );
-        let baseline = owner.store.snapshot()?;
+        let baseline = owner.relocation_checkpoint()?;
         let source = owner.load_state(baseline.get(scope.key())?)?;
         let outgoing = baseline.get(&scope.sector(OUTGOING))?;
         check_source(source, access, outgoing.as_deref(), &target.pool_id())?;
@@ -197,7 +189,7 @@ impl CowRelocation<'_> {
 
     /// A failed pass consumes the handle. A new preparation reconciles committed staging data.
     pub fn catch_up(mut self) -> Result<Self> {
-        let view = self.source.store.snapshot()?;
+        let view = self.source.relocation_checkpoint()?;
         let source = self.source.load_state(view.get(self.scope.key())?)?;
         let outgoing = view.get(&self.scope.sector(OUTGOING))?;
         check_source(
@@ -223,19 +215,25 @@ impl CowRelocation<'_> {
         self.check_import()?;
         let key = self.scope.sector(OUTGOING);
         let dest = self.target.pool_id();
-        self.source.store.transaction_wait(WRITE_WAIT, |tx| {
-            let mut state = self.source.load_state(tx.get(self.scope.key())?)?;
-            let outgoing = tx.get(&key)?;
-            check_source(state, self.access, outgoing.as_deref(), &dest)?;
-            if outgoing.is_none() {
-                state.status = Status::MovingOut;
-                tx.put(&key, &dest)?;
-                tx.put(self.scope.key(), &state.encode())?;
-            }
-            Ok(())
-        })?;
+        let final_view = {
+            // Sector approvals do not hold the Store writer. Drain approvals before
+            // persisting the fence, then capture their checkpoint while still fenced.
+            let _gate = self.source.admin_gate()?;
+            self.source.store.transaction_wait(WRITE_WAIT, |tx| {
+                let mut state = self.source.load_state(tx.get(self.scope.key())?)?;
+                let outgoing = tx.get(&key)?;
+                check_source(state, self.access, outgoing.as_deref(), &dest)?;
+                if outgoing.is_none() {
+                    state.status = Status::MovingOut;
+                    tx.put(&key, &dest)?;
+                    tx.put(self.scope.key(), &state.encode())?;
+                }
+                Ok(())
+            })?;
+            self.source.checkpoint_relocation_under_gate()?
+        };
         boundary()?;
-        self.apply_delta(&self.source.store.snapshot()?)?;
+        self.apply_delta(&final_view)?;
         self.source
             .retire_donor(&self.scope, self.access.owner_epoch, dest)?;
         boundary()?;
@@ -264,7 +262,7 @@ impl CowRelocation<'_> {
     }
 
     fn copy_baseline(&mut self) -> Result<()> {
-        let mut source = Sectors::cow(
+        let mut source = Sectors::at(
             &self.source,
             &self.scope,
             self.import.bytes,
@@ -314,9 +312,10 @@ impl CowRelocation<'_> {
         let sectors = self.import.bytes / SECTOR_BYTES as u64;
         let mut frames = cold::ReadFrames::default();
         let mut batch = Batch::new(self)?;
-        view.visit_prefix_changes(&self.baseline, self.scope.key(), |key, value| {
+        let journal = self.source.journal.as_ref();
+        let mut visit = |key: &[u8], value: Option<&[u8]>| {
             let index = staging::sector_index(key)?;
-            if index & cold::FRAME_FLAG != 0 {
+            if journal.is_none() && index & cold::FRAME_FLAG != 0 {
                 return Ok(());
             }
             if index >= sectors {
@@ -326,13 +325,27 @@ impl CowRelocation<'_> {
             }
             let page = if let Some(value) = value {
                 let mut page = [0; SECTOR_BYTES];
-                frames.sector(view, &self.scope, index, sectors, value, &mut page)?;
+                if let Some(journal) = journal {
+                    journal.read_relocation_page(value, &mut page)?;
+                } else {
+                    frames.sector(view, &self.scope, index, sectors, value, &mut page)?;
+                }
                 Some(page)
             } else {
                 None
             };
             batch.push(index, page)
-        })?;
+        };
+        if let Some(journal) = journal {
+            journal.index.visit_checkpointed_page_changes(
+                &self.baseline,
+                view,
+                self.scope.key(),
+                &mut visit,
+            )?;
+        } else {
+            view.visit_prefix_changes(&self.baseline, self.scope.key(), &mut visit)?;
+        }
         self.sequence = batch.finish()?;
         self.check_import()
     }
@@ -382,29 +395,37 @@ struct Batch<'a> {
     operation: &'a CowRelocation<'a>,
     sequence: u64,
     changes: Vec<Change>,
+    limit: usize,
     _budget: MemoryLease,
 }
 
 impl<'a> Batch<'a> {
     fn new(operation: &'a CowRelocation<'a>) -> Result<Self> {
-        let limit = operation.ticket.batch_sectors;
+        let limit = operation
+            .ticket
+            .batch_sectors
+            .min(operation.source.max_io_bytes() / SECTOR_BYTES);
+        if limit == 0 {
+            return Err(Error::ResourceExhausted(
+                "no Block copy buffer budget".into(),
+            ));
+        }
         let budget = operation.source.store.reserve_memory(
-            limit
-                * (size_of::<Change>()
-                    + size_of::<RelocationRow>()
-                    + size_of::<RelocationChange>()),
+            limit * (size_of::<Change>() + size_of::<RelocationChange>())
+                + operation.ticket.batch_sectors * size_of::<RelocationRow>(),
         )?;
         Ok(Self {
             operation,
             sequence: operation.sequence,
             changes: Vec::with_capacity(limit),
+            limit,
             _budget: budget,
         })
     }
 
     fn push(&mut self, index: u64, page: Option<[u8; SECTOR_BYTES]>) -> Result<()> {
         self.changes.push((index, page));
-        if self.changes.len() == self.operation.ticket.batch_sectors {
+        if self.changes.len() == self.limit {
             self.flush()?;
         }
         Ok(())
@@ -417,10 +438,6 @@ impl<'a> Batch<'a> {
 
     fn flush(&mut self) -> Result<()> {
         if !self.changes.is_empty() {
-            self.sequence = self
-                .sequence
-                .checked_add(1)
-                .ok_or_else(|| conflict("Block import sequences exhausted"))?;
             let changes: Vec<_> = self
                 .changes
                 .iter()
@@ -429,11 +446,35 @@ impl<'a> Batch<'a> {
                     data: page.as_ref(),
                 })
                 .collect();
-            let op = self.operation;
-            op.target
-                .import_batch(op.import, op.ticket.revision, self.sequence, &changes)?;
+            let old_limit = MAX_RELOCATION_SECTORS / 2;
+            match self.send(&changes) {
+                Ok(sequence) => self.sequence = sequence,
+                Err(error @ Error::ResourceExhausted(_)) if changes.len() > old_limit => {
+                    // Retry only if durable progress proves the larger batch was not published.
+                    let op = self.operation;
+                    op.target
+                        .check_import(op.import, op.ticket.revision, self.sequence)
+                        .map_err(|_| error)?;
+                    self.limit = old_limit;
+                    for part in changes.chunks(self.limit) {
+                        self.sequence = self.send(part)?;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
             self.changes.clear();
         }
         Ok(())
+    }
+
+    fn send(&self, changes: &[RelocationChange<'_>]) -> Result<u64> {
+        let next = self
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| conflict("Block import sequences exhausted"))?;
+        let op = self.operation;
+        op.target
+            .import_batch(op.import, op.ticket.revision, next, changes)?;
+        Ok(next)
     }
 }

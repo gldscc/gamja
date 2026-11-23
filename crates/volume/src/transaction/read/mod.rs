@@ -109,7 +109,7 @@ impl Inner {
         result
     }
 
-    // Only after admission has closed permanently and all online users have left.
+    // Only after admission has closed and all online users have left.
     pub(super) fn retire_published_reader(&self) -> Result<()> {
         self.published.lock().map_err(|_| lock_error())?.take();
         Ok(())

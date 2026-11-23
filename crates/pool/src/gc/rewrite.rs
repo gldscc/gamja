@@ -1,5 +1,9 @@
 use super::*;
-use volume::{Export, device::Group, tree::BulkBuilder};
+use volume::{
+    Export,
+    device::Group,
+    tree::{BulkBuilder, Tree},
+};
 type Entry = (Vec<u8>, Vec<u8>);
 pub(super) fn run(
     source: &Snapshot,
