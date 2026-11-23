@@ -171,15 +171,11 @@ pub(super) fn open_bound(pool: &Pool, format: PoolFormat) -> Result<Option<Arc<F
             ));
         }
     };
-    let (binding, instance) = Binding::decode(&raw)?;
+    let (binding, directory) = bound_directory(pool, &raw)?;
     if current_binding(pool, binding.dataset)? != binding {
         return Err(Error::Corruption(
             "Files journal export identity differs".into(),
         ));
-    }
-    let mut directory = sidecar(pool)?;
-    if let Some(instance) = instance {
-        directory = Shard::instance_directory(&directory, instance);
     }
     let shard = Shard::open_with_frame_verifier(
         &directory,
@@ -208,6 +204,36 @@ pub(super) fn open_bound(pool: &Pool, format: PoolFormat) -> Result<Option<Arc<F
         shard,
         replay_enabled: format.files_replay(),
     })))
+}
+
+fn bound_directory(pool: &Pool, raw: &[u8]) -> Result<(Binding, PathBuf)> {
+    let (binding, instance) = Binding::decode(raw)?;
+    let mut directory = sidecar(pool)?;
+    if let Some(instance) = instance {
+        directory = Shard::instance_directory(&directory, instance);
+    }
+    Ok((binding, directory))
+}
+
+/// Register the immutable canonical payload addresses of a settled Files log.
+pub(super) fn attach_checkpointed_payload(pool: &Pool) -> Result<()> {
+    let raw = pool
+        .store
+        .get(BINDING_KEY)?
+        .ok_or_else(|| Error::Corruption("retained Files payload binding missing".into()))?;
+    let (_, directory) = bound_directory(pool, &raw)?;
+    let shard = Shard::open_checkpointed(
+        &directory,
+        pool.store.clone(),
+        SHARD,
+        files_write::verify_group_frames,
+    )?;
+    if !shard.is_segmented() {
+        return Err(Error::Corruption(
+            "retained Files payload is not segmented".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) struct RawBlock {

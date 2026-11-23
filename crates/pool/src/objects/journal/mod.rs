@@ -129,6 +129,22 @@ pub(crate) struct Journal {
 }
 
 impl Journal {
+    /// Register retained payload addresses without opening an old publisher.
+    pub(crate) fn attach_checkpointed_payload(directory: &Path, store: &Arc<Store>) -> Result<()> {
+        for (index, id) in DIRECT_SHARDS.into_iter().enumerate() {
+            let shard = Shard::open_checkpointed(
+                &directory.join(index.to_string()),
+                store.clone(),
+                id,
+                Entry::verify_payload,
+            )?;
+            if !shard.is_segmented() {
+                return Err(corrupt("retained S3 payload is not segmented"));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn create_direct(
         anchor: &Path,
         store: Arc<Store>,

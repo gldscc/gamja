@@ -190,18 +190,23 @@ impl Pool {
             store.approve_backings(approved)?;
         }
         let mut pool = Self::from_open_store(store)?;
-        pool.files_journal = files_journal::open_bound(&pool, format)?;
-        pool.load_object_journal(format)?;
-        if mode != OpenMode::PhysicalMaintenance {
-            pool.replay_files_journal()?;
-            if let Some(journal) = pool.journal.get() {
-                journal.barrier(|| Ok(()))?;
-            }
-        }
+        pool.restore_legacy_journals(format, mode != OpenMode::PhysicalMaintenance)?;
         if mode == OpenMode::Serve {
             pool.reconcile_publication_outbox()?;
         }
         Ok(pool)
+    }
+
+    fn restore_legacy_journals(&mut self, format: PoolFormat, replay: bool) -> Result<()> {
+        self.files_journal = files_journal::open_bound(self, format)?;
+        self.load_object_journal(format)?;
+        if replay {
+            self.replay_files_journal()?;
+            if let Some(journal) = self.journal.get() {
+                journal.barrier(|| Ok(()))?;
+            }
+        }
+        Ok(())
     }
 
     fn reconcile_publication_outbox(&self) -> Result<()> {
