@@ -103,3 +103,13 @@ Files 체크포인트는 공통 writer를 잠시 typed namespace에 넘겨 기�
 `mise exec -- cargo test --locked --offline -p pool --lib files_approval`은
 같은 Store에서 최종 검증을 멈춘 Files 결정과 독립 Block 승인, 혼합
 체크포인트, EOF append 승인 뒤 SIGKILL과 데이터·크기 복구를 확인한다.
+
+S3 PUT은 버킷과 정확한 키를 접수 범위로 사용한다. 인코딩과 중복 청크
+확인은 레인 예약 전에 끝내고, 조건부 검사는 키의 선행 결정을 읽기 뷰에
+게시한 뒤 수행한다. 승인된 객체 버전은 해당 레인의 내구 순번에서 파생된
+Blob 작업 ID를 포함한다. 체크포인트는 같은 버전과 Blob 위치를 COW에
+반영한다.
+`mise exec -- cargo test --locked --offline -p pool --lib approval`은
+조건부 S3 PUT, Block·Files·S3 혼합 체크포인트 및 SIGKILL 후 복구를
+검증한다. Pool 공통 구성은 기존 저널 바인딩의 이전이 끝나기 전에
+두 승인 권위가 동시에 열리는 것을 거부한다.

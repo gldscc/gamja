@@ -47,6 +47,10 @@ pub(crate) fn has_owner_records(store: &Store) -> Result<bool> {
     {
         return Ok(true);
     }
+    has_legacy_journal(store)
+}
+
+pub(crate) fn has_legacy_journal(store: &Store) -> Result<bool> {
     Ok(
         volume::journal::Shard::has_binding(store, journal::LINEAR_BINDING)?
             || volume::journal::Shard::has_binding(store, journal::SEGMENTED_BINDING)?,

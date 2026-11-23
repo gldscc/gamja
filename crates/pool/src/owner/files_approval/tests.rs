@@ -1,10 +1,15 @@
 use super::*;
-use crate::block::{NativeBlockShard, approval as block};
+use crate::{
+    approval::Shared,
+    block::{NativeBlockShard, approval as block},
+    object_approval as s3,
+};
 use contracts::{
     block::{Access as BlockAccess, Attachment, BlockOwner, SECTOR_BYTES, VolumeId},
     routing::{OwnerEpoch, ShardId},
 };
 use filesystem::model::{Kind, SetAttributes};
+use model::ObjectCondition;
 use std::{
     cell::Cell,
     fs,
@@ -17,13 +22,12 @@ use std::{
 };
 use volume::{
     Limits,
-    journal::{
-        Shard,
-        approval::{ApprovalJournal, Executor, Work},
-    },
+    journal::{Shard, approval::Work},
 };
 
 const DATASET: DatasetId = DatasetId(23);
+const BUCKET: DatasetId = DatasetId(24);
+const KEY: &str = "mixed/object";
 const SHARD: ShardId = ShardId(1);
 const BLOCK: BlockAccess = BlockAccess {
     volume: VolumeId([9; 16]),
@@ -38,6 +42,7 @@ const BLOCK: BlockAccess = BlockAccess {
 enum Command {
     Files(Mutation),
     Block(block::Mutation),
+    S3(s3::Mutation),
 }
 
 fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Result<()> {
@@ -61,16 +66,17 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
     let block_owner = NativeBlockShard::new(pool.store.clone(), SHARD);
     block_owner.create_volume(BLOCK.volume, BLOCK.owner_epoch, SECTOR_BYTES as u64)?;
     block_owner.attach(BLOCK.volume, BLOCK.owner_epoch, BLOCK.attachment)?;
-    let files_view = View::new(pool.store.clone())?;
-    let block_view = block::View::new(pool.store.clone())?;
-    let journal = ApprovalJournal::recover(
+    let shared = Shared::<Command, 4>::recover(
+        &pool,
         [
             Shard::create_segmented(&a, pool.store.clone(), 0)?,
             Shard::create_segmented(&b, pool.store.clone(), 1)?,
         ],
-        |_, _, _| unreachable!("new journal"),
     )?;
-    let executor = Executor::<Footprint, Command, 4>::new(journal)?;
+    let executor = &shared.executor;
+    let files_view = &shared.files;
+    let block_view = &shared.block;
+    let s3_view = &shared.objects;
     let overwrite = Request::new(DATASET, inode, 0)?;
     let overwrite_receipt = executor.register(overwrite.footprint())?;
     executor.prepared(
@@ -91,14 +97,18 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
             block_write.prepare(&block_owner, Some(Bytes::from_static(&[7; SECTOR_BYTES])))?,
         ),
     )?;
+    let put = s3::Request::new(&pool, BUCKET, KEY.into(), ObjectCondition::Missing, vec![9])?;
+    let put_receipt = executor.register(put.footprint())?;
+    executor.prepared(
+        put_receipt,
+        Command::S3(put.prepare(&pool, &Bytes::from_static(&[9; 64 * 1024]))?),
+    )?;
     let writer = pool.store.begin_write()?;
     thread::scope(|scope| -> Result<()> {
         let (rechecking, staged) = mpsc::channel();
         let (resume, released) = mpsc::channel();
-        let executor = &executor;
         let pool = &pool;
         let files = &files;
-        let files_view = &files_view;
         let blocked = scope.spawn(move || {
             executor.dispatch(Duration::ZERO, |receipt, work| {
                 assert_eq!(receipt, overwrite_receipt);
@@ -124,10 +134,20 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
             let Work::Mutation(Command::Block(mutation), publication) = work else {
                 unreachable!()
             };
-            mutation.approve(&block_owner, &block_view, publication)
+            mutation.approve(&block_owner, block_view, publication)
         });
-        resume.send(()).unwrap();
         result?.expect("independent Block ACK").1?;
+        let (receipt, result) = executor
+            .dispatch(Duration::ZERO, |_, work| {
+                let Work::Mutation(Command::S3(mutation), publication) = work else {
+                    unreachable!()
+                };
+                mutation.approve(pool, s3_view, publication, || Ok(11))
+            })?
+            .expect("independent S3 ACK");
+        assert_eq!(receipt, put_receipt);
+        assert_eq!(result?.application_metadata, [9]);
+        resume.send(()).unwrap();
         blocked.join().unwrap()?.expect("Files ACK").1?;
         let (receipt, result) = executor
             .dispatch(Duration::ZERO, |_, work| {
@@ -142,24 +162,40 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
     })?;
     writer.abort()?;
 
-    let cut = executor.checkpoint(
-        2,
-        |tx, payload, record, decision| {
-            if block::matches(&decision) {
-                block::checkpoint(tx, payload, record, decision)
-            } else {
-                checkpoint(tx, &pool, &files, payload, record, decision)
-            }
-        },
-        |cut| {
-            // The old File edit is still resident when the root has advanced.
-            check_files(&files_view, &files, inode)?;
-            files_view.retire(cut)?;
-            block_view.retire(cut)
-        },
+    let old = s3_view.head(&pool, BUCKET, KEY)?;
+    let put = s3::Request::new(
+        &pool,
+        BUCKET,
+        KEY.into(),
+        ObjectCondition::Version(old.version),
+        vec![10],
     )?;
-    assert_eq!(cut.count(), 2);
+    let put_receipt = executor.register(put.footprint())?;
+    executor.prepared(
+        put_receipt,
+        Command::S3(put.prepare(&pool, &Bytes::from_static(&[10; 64 * 1024]))?),
+    )?;
+    let (receipt, result) = executor
+        .dispatch(Duration::ZERO, |_, work| {
+            let Work::Mutation(Command::S3(mutation), publication) = work else {
+                unreachable!()
+            };
+            mutation.approve(&pool, s3_view, publication, || Ok(11))
+        })?
+        .expect("S3 update");
+    assert_eq!(receipt, put_receipt);
+    assert_eq!(result?.generation, 2);
+
+    let cut = shared.checkpoint(&pool, 3, |dataset| resolve_files(dataset, &files))?;
+    assert_eq!(cut.count(), 3);
+    check_files(files_view, &files, inode)?;
+    assert_eq!(s3_view.head(&pool, BUCKET, KEY)?.generation, 2);
     acknowledged(inode)
+}
+
+fn resolve_files(dataset: DatasetId, files: &Arc<Files>) -> Result<Arc<Files>> {
+    assert_eq!(dataset, files.dataset_id());
+    Ok(files.clone())
 }
 
 fn check_files(view: &View, files: &Files, inode: u64) -> Result<()> {
@@ -190,7 +226,8 @@ fn mixed_approval_crash_child() -> Result<()> {
 }
 
 #[test]
-fn one_store_checkpoints_block_and_files_and_replays_pending_eof_after_sigkill() -> Result<()> {
+fn one_store_checkpoints_block_files_and_s3_and_replays_pending_decisions_after_sigkill()
+-> Result<()> {
     let dir = tempfile::tempdir()?;
     let marker = dir.path().join("acknowledged");
     let mut child = ChildCommand::new(std::env::current_exe()?)
@@ -218,38 +255,34 @@ fn one_store_checkpoints_block_and_files_and_replays_pending_eof_after_sigkill()
     let b = dir.path().join("lane-b");
     let pool = Pool::open(&[image], Limits::default())?;
     let files = pool.filesystem(DATASET, false)?;
-    let files_view = View::new(pool.store.clone())?;
-    let journal = ApprovalJournal::recover(
+    let shared = Shared::<Command, 4>::recover(
+        &pool,
         [
             Shard::open(&a, pool.store.clone(), 0)?,
             Shard::open(&b, pool.store.clone(), 1)?,
         ],
-        |payload, record, decision| {
-            assert!(matches(&decision));
-            files_view.project(payload, record, decision)
-        },
     )?;
+    let files_view = &shared.files;
+    let s3_view = &shared.objects;
     let mut block_data = [0; SECTOR_BYTES];
     NativeBlockShard::new(pool.store.clone(), SHARD).read(BLOCK, 0, &mut block_data)?;
     assert_eq!(block_data, [7; SECTOR_BYTES]);
-    check_files(&files_view, &files, inode)?;
+    check_files(files_view, &files, inode)?;
+    let mut object_bytes = Vec::new();
+    let object = s3_view.copy(&pool, BUCKET, KEY, &mut object_bytes)?;
+    assert_eq!(object.application_metadata, [10]);
+    assert_eq!(object.generation, 2);
+    assert_eq!(object_bytes, vec![10; 64 * 1024]);
 
-    let executor = Executor::<Footprint, Command, 4>::new(journal)?;
-    assert_eq!(
-        executor
-            .checkpoint(
-                1,
-                |tx, payload, record, decision| checkpoint(
-                    tx, &pool, &files, payload, record, decision
-                ),
-                |cut| files_view.retire(cut),
-            )?
-            .count(),
-        1
-    );
+    let cut = shared.checkpoint(&pool, 2, |dataset| resolve_files(dataset, &files))?;
+    assert_eq!(cut.count(), 2);
     assert_eq!(
         files.getattr(inode).map_err(file_error)?.size,
         2 * BLOCK_BYTES as u64
     );
-    check_files(&files_view, &files, inode)
+    check_files(files_view, &files, inode)?;
+    let mut actual = Vec::new();
+    assert_eq!(s3_view.copy(&pool, BUCKET, KEY, &mut actual)?, object);
+    assert_eq!(actual, object_bytes);
+    Ok(())
 }

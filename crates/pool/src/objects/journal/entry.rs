@@ -64,7 +64,7 @@ struct InlinePart<'a> {
     descriptor: &'a [u8],
 }
 
-fn descriptor_parts(bytes: &[u8]) -> Result<(&[u8], &[[u8; FRAME_BYTES]])> {
+pub(super) fn descriptor_parts(bytes: &[u8]) -> Result<(&[u8], &[[u8; FRAME_BYTES]])> {
     let (size, contents) = bytes
         .split_first_chunk::<4>()
         .ok_or_else(|| corrupt("Native S3 journal object descriptor length differs"))?;
@@ -231,6 +231,14 @@ impl Entry {
         }
     }
 
+    pub(super) fn decode_shared(record: &Record, mutation: &[u8]) -> Result<Self> {
+        Self::decode_part(record, mutation, 0, record.payload_bytes(), true)
+    }
+
+    pub(super) fn body_offset(&self) -> u64 {
+        self.position + self.description_bytes as u64
+    }
+
     fn inline_entry(approved: ApprovedExtent, part: InlinePart<'_>, last: bool) -> Self {
         Self {
             approved,
@@ -324,7 +332,7 @@ impl Entry {
         Self::finish_descriptor(memory, object, frames)
     }
 
-    fn describe_with(
+    pub(super) fn describe_with(
         &self,
         store: &Store,
         read: impl FnOnce(&mut [u8]) -> Result<()>,

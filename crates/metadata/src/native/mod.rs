@@ -209,6 +209,39 @@ impl MetadataStore {
         if let Some(observation) = observation.as_deref_mut() {
             observation.writer_ns = model::io::trace::monotonic_ns();
         }
+        self.stage_native_objects_in(&tx, objects, prepare)?;
+        tx.with_native(checkpoint)?;
+        if let Some(files) = files {
+            return files(tx.into_staged_native()?)?
+                .commit()
+                .map(|_| ())
+                .map_err(unknown_commit);
+        }
+        if let Some(observation) = observation {
+            observation.budget = tx.native_commit_budget().ok();
+            observation.commit_ns = model::io::trace::monotonic_ns();
+        }
+        tx.commit().map_err(unknown_commit)
+    }
+
+    /// Materialize already-approved objects in the shared checkpoint writer.
+    pub fn stage_native_objects<'store>(
+        &self,
+        raw: volume::Transaction<'store>,
+        objects: &[&ObjectInfo],
+        prepare: impl FnOnce(&mut volume::Transaction<'_>) -> Result<Vec<PreparedReceipt>>,
+    ) -> Result<volume::Transaction<'store>> {
+        let tx = self.database.adopt_native_write(raw)?;
+        self.stage_native_objects_in(&tx, objects, prepare)?;
+        tx.into_staged_native()
+    }
+
+    fn stage_native_objects_in(
+        &self,
+        tx: &kv::WriteTransaction<'_>,
+        objects: &[&ObjectInfo],
+        prepare: impl FnOnce(&mut volume::Transaction<'_>) -> Result<Vec<PreparedReceipt>>,
+    ) -> Result<()> {
         let receipts = tx.with_native(prepare)?;
         if objects.len() != receipts.len() {
             return Err(Error::Corruption("checkpoint receipt count differs".into()));
@@ -226,14 +259,14 @@ impl MetadataStore {
                 metadata: &object.application_metadata,
             };
             let encoded = target.encoded_key()?;
-            let previous = target.previous_generation(&tx, &encoded)?;
+            let previous = target.previous_generation(tx, &encoded)?;
             if previous.checked_add(1) != Some(object.generation) {
                 return Err(Error::Corruption(
                     "checkpoint changed an acknowledged generation".into(),
                 ));
             }
             if !matches!(
-                target.publish_in(&tx, &encoded, previous, receipt)?,
+                target.publish_in(tx, &encoded, previous, receipt)?,
                 NativeCommit::Published(_)
             ) {
                 return Err(Error::Corruption(
@@ -241,18 +274,7 @@ impl MetadataStore {
                 ));
             }
         }
-        tx.with_native(checkpoint)?;
-        if let Some(files) = files {
-            return files(tx.into_staged_native()?)?
-                .commit()
-                .map(|_| ())
-                .map_err(unknown_commit);
-        }
-        if let Some(observation) = observation {
-            observation.budget = tx.native_commit_budget().ok();
-            observation.commit_ns = model::io::trace::monotonic_ns();
-        }
-        tx.commit().map_err(unknown_commit)
+        Ok(())
     }
 
     fn check_native_owner(&self, owner: [u8; 16]) -> Result<()> {

@@ -32,6 +32,11 @@ impl Publication<'_> {
         std::ptr::eq(self.journal.store(), store)
     }
 
+    /// Derive the identity for the next approval while this lane is reserved.
+    pub fn operation_id(&self, part: u8) -> Result<u128> {
+        self.lane.operation_id(part)
+    }
+
     /// The epoch check runs after staging and immediately before signing the
     /// decision. The request's footprint must cover any transition that can
     /// invalidate its epoch.

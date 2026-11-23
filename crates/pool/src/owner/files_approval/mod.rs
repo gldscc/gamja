@@ -177,6 +177,15 @@ pub fn matches(decision: &Decision<'_>) -> bool {
     decision.mutation.starts_with(KIND)
 }
 
+pub(crate) fn dataset(decision: &Decision<'_>) -> Result<DatasetId> {
+    if !matches(decision) || decision.mutation.len() != MUTATION_BYTES {
+        return Err(corrupt());
+    }
+    Ok(DatasetId(u64::from_be_bytes(
+        decision.mutation[4..12].try_into().unwrap(),
+    )))
+}
+
 fn decode(
     payload: &Payload<'_>,
     record: &Record,
@@ -190,7 +199,7 @@ fn decode(
     {
         return Err(corrupt());
     }
-    let dataset = DatasetId(u64::from_be_bytes(bytes[4..12].try_into().unwrap()));
+    let dataset = dataset(decision)?;
     let kind = match bytes[12] {
         0 => JournalEditKind::Overwrite,
         1 => JournalEditKind::AppendAtEof,

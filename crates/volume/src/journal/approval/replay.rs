@@ -301,6 +301,10 @@ impl ApprovalJournal {
         Ok(())
     }
 
+    pub fn belongs_to(&self, store: &crate::Store) -> bool {
+        std::ptr::eq(self.store(), store)
+    }
+
     pub(super) fn store(&self) -> &crate::Store {
         &self.lanes[0].store
     }
@@ -349,6 +353,10 @@ impl ApprovalJournal {
 }
 
 impl Lane<'_> {
+    pub(super) fn operation_id(&self, part: u8) -> Result<u128> {
+        self.journal.lanes[self.index].next_operation_id_for_part(part)
+    }
+
     pub(super) fn approve(
         &self,
         encoded: &mut [u8],

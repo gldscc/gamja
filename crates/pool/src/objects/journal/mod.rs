@@ -1,4 +1,5 @@
 //! Native S3 publication and bounded recovery projection.
+pub mod approval;
 mod checkpoint;
 pub(crate) use checkpoint::JointFiles;
 pub use checkpoint::{CheckpointReadiness, ObjectCheckpointSelection};
