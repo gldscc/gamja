@@ -1236,3 +1236,59 @@ fn stripes_survive_reopen_and_the_expired_writer_cannot_overwrite_them() -> Resu
     );
     Ok(())
 }
+
+#[test]
+fn block_revoke_can_publish_after_normal_metadata_reserve_is_reached() -> Result<()> {
+    use volume::{PAGE_BYTES, SEGMENT_BYTES, device::Group};
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("block.img");
+    let shard = ShardId(3);
+    let current = access(shard, OLD);
+    let pool = Pool::create_image_with_packed_tree_pages(
+        &path,
+        (512 << 10) + 4 * SEGMENT_BYTES,
+        Limits::default(),
+    )?;
+    let owner = NativeBlockShard::new(pool.raw_store(), shard);
+    owner.create_volume(VOLUME, EPOCH, (2 * SECTOR_BYTES) as u64)?;
+    owner.attach(VOLUME, EPOCH, OLD)?;
+    owner.write_and_flush(current, 0, &[7; SECTOR_BYTES])?;
+    drop((owner, pool));
+
+    // Fill the ordinary metadata allocation without replacing the acknowledged tree.
+    let mut group = Group::open(std::slice::from_ref(&path))?;
+    let root = group.root();
+    loop {
+        match group.append_page(&[0; PAGE_BYTES]) {
+            Ok(_) => {}
+            Err(error) if error.is_segment_reserve_exhausted() => break,
+            Err(error) => return Err(error),
+        }
+    }
+    group.commit(root)?;
+    drop(group);
+
+    let pool = Pool::open(std::slice::from_ref(&path), Limits::default())?;
+    let owner = NativeBlockShard::new(pool.raw_store(), shard);
+    let mut page = [0; SECTOR_BYTES];
+    owner.read(current, 0, &mut page)?;
+    assert_eq!(page, [7; SECTOR_BYTES]);
+    let full = owner
+        .write_and_flush(current, 0, &[8; SECTOR_BYTES])
+        .unwrap_err();
+    assert!(full.is_segment_reserve_exhausted(), "{full}");
+    owner.detach(VOLUME, EPOCH, OLD).unwrap_or_else(|error| {
+        panic!("owner detach after ordinary allocation hit the reserve: {error}")
+    });
+    drop((owner, pool));
+
+    let pool = Pool::open(&[path], Limits::default())?;
+    let owner = NativeBlockShard::new(pool.raw_store(), shard);
+    assert!(matches!(owner.flush(current), Err(Error::Unauthorized)));
+    assert!(matches!(
+        owner.write_and_flush(current, 0, &[9; SECTOR_BYTES]),
+        Err(Error::Unauthorized)
+    ));
+    owner.detach(VOLUME, EPOCH, OLD)
+}
