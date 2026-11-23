@@ -555,7 +555,7 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
         model::{Kind, SetAttributes},
     };
     use std::{sync::mpsc, thread};
-    use volume::journal::approval::Work;
+    use volume::journal::approval::{BatchOutcomes, BatchRecord, Work};
 
     enum Command {
         Block(block::Mutation),
@@ -617,11 +617,36 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
             Command::Object(Box::new(request.prepare(pool, body)?)),
         ))
     };
-    let dispatch_object = |_, work: Work<'_, Command>| {
-        let Work::Mutation(Command::Object(mutation), publication) = work else {
+    let dispatch_object = |work: Work<'_, Command>| {
+        let Work::Mutations(items, publication) = work else {
             unreachable!()
         };
-        mutation.approve(pool, &shared.objects, publication, || Ok(1))
+        assert_eq!(items.len(), 1);
+        let (receipt, Command::Object(mutation)) = items.into_iter().next().unwrap() else {
+            unreachable!()
+        };
+        let outcome = match mutation.prepare_batch(pool, &shared.objects, &publication, 0, || Ok(1))
+        {
+            Ok((mut stage, mut ctx)) => {
+                let (epoch, encoded, descriptor, iter) = stage.batch_parts();
+                let frames: Vec<&[u8]> = iter.collect();
+                let mut records = [BatchRecord {
+                    batch_index: 0,
+                    epoch,
+                    encoded,
+                    descriptor,
+                    frames: &frames,
+                }];
+                match publication.commit_batch(&mut records, |_, payload, record| {
+                    ctx.project(&shared.objects, payload, record)
+                }) {
+                    Ok(_) => ctx.take_object(),
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        };
+        BatchOutcomes::single((receipt, outcome))
     };
 
     let obsolete = thread::scope(|scope| -> Result<_> {
@@ -629,14 +654,41 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
         let (release, resume) = mpsc::channel();
         let block_owner = &block_owner;
         let first = scope.spawn(move || {
-            executor.dispatch(Duration::ZERO, |_, work| {
-                let Work::Mutation(Command::Block(mutation), publication) = work else {
+            executor.dispatch_batch(Duration::ZERO, |work| {
+                let Work::Mutations(items, publication) = work else {
                     unreachable!()
                 };
-                mutation.approve(block_owner, &shared.block, publication)?;
-                ready.send(()).unwrap();
-                resume.recv_timeout(Duration::from_secs(3)).unwrap();
-                Ok(())
+                assert_eq!(items.len(), 1);
+                let (receipt, Command::Block(mutation)) = items.into_iter().next().unwrap() else {
+                    unreachable!()
+                };
+                let outcome = match mutation.prepare_batch(block_owner, &shared.block, &publication)
+                {
+                    Ok((mut stage, ctx)) => {
+                        let (epoch, encoded, body) = stage.batch_parts();
+                        let frames = [body];
+                        let mut records = [BatchRecord {
+                            batch_index: 0,
+                            epoch,
+                            encoded,
+                            descriptor: &[],
+                            frames: &frames,
+                        }];
+                        match publication.commit_batch(&mut records, |_, payload, record| {
+                            ctx.project(&shared.block, payload, record)
+                        }) {
+                            Ok(_) => {
+                                ctx.record_access(block_owner);
+                                ready.send(()).unwrap();
+                                resume.recv_timeout(Duration::from_secs(3)).unwrap();
+                                Ok(())
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                    Err(err) => Err(err),
+                };
+                BatchOutcomes::single((receipt, outcome))
             })
         });
         held.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -646,10 +698,22 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
         )?;
         let receipt = executor.register(footprint)?;
         executor.prepared(receipt, old)?;
-        let result = executor.dispatch(Duration::ZERO, dispatch_object);
+        let result = executor.dispatch_batch(Duration::ZERO, dispatch_object);
         release.send(()).unwrap();
-        first.join().unwrap()?.expect("Block approval").1?;
-        result?.expect("S3 approval on the other lane").1
+        first
+            .join()
+            .unwrap()?
+            .expect("Block approval")
+            .into_iter()
+            .next()
+            .unwrap()
+            .1?;
+        result?
+            .expect("S3 approval on the other lane")
+            .into_iter()
+            .next()
+            .unwrap()
+            .1
     })?;
 
     let (footprint, new) = prepare_s3(
@@ -659,8 +723,11 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
     let receipt = executor.register(footprint)?;
     executor.prepared(receipt, new)?;
     let current = executor
-        .dispatch(Duration::ZERO, dispatch_object)?
+        .dispatch_batch(Duration::ZERO, dispatch_object)?
         .expect("new S3 approval")
+        .into_iter()
+        .next()
+        .unwrap()
         .1?;
     let write = files::Request::new(dataset, inode, 0, BLOCK_BYTES)?;
     let receipt = executor.register(write.footprint())?;
@@ -671,13 +738,41 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
         )),
     )?;
     executor
-        .dispatch(Duration::ZERO, |_, work| {
-            let Work::Mutation(Command::Files(mutation), publication) = work else {
+        .dispatch_batch(Duration::ZERO, |work| {
+            let Work::Mutations(items, publication) = work else {
                 unreachable!()
             };
-            mutation.approve(pool, &files, &shared.files, publication, |_| Ok(()))
+            assert_eq!(items.len(), 1);
+            let (receipt, Command::Files(mutation)) = items.into_iter().next().unwrap() else {
+                unreachable!()
+            };
+            let outcome =
+                match mutation.prepare_batch(pool, &files, &shared.files, &publication, |_| Ok(()))
+                {
+                    Ok((mut stage, mut ctx)) => {
+                        let (epoch, encoded, body) = stage.batch_parts();
+                        let frames = [body];
+                        let mut records = [BatchRecord {
+                            batch_index: 0,
+                            epoch,
+                            encoded,
+                            descriptor: &[],
+                            frames: &frames,
+                        }];
+                        publication
+                            .commit_batch(&mut records, |_, payload, record| {
+                                ctx.project(&shared.files, payload, record)
+                            })
+                            .map(|_| ())
+                    }
+                    Err(err) => Err(err),
+                };
+            BatchOutcomes::single((receipt, outcome))
         })?
         .expect("Files approval")
+        .into_iter()
+        .next()
+        .unwrap()
         .1?;
     drop((block_owner, files));
 

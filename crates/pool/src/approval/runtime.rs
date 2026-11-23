@@ -29,7 +29,9 @@ use tokio::sync::oneshot;
 use volume::{
     Limits,
     budget::MemoryLease,
-    journal::approval::{BarrierGuard, PendingStatus, Receipt, Work},
+    journal::approval::{
+        BarrierGuard, BatchOutcomes, BatchRecord, MAX_BATCH, PendingStatus, Receipt, Work,
+    },
 };
 
 const SLOTS: usize = 64;
@@ -139,6 +141,10 @@ impl Runtime {
 
     pub fn pending_status(&self) -> Result<PendingStatus> {
         self.bound.shared.executor.pending_status()
+    }
+
+    pub fn barrier_counts(&self) -> [volume::journal::BarrierCounts; 2] {
+        self.bound.shared.executor.barrier_counts()
     }
 
     pub fn checkpoint_batch_limit(&self) -> usize {
@@ -442,94 +448,310 @@ impl Runtime {
         })
     }
 
-    /// Completes one command. The response is sent after its footprint and
-    /// journal lane have been released, so a follow-on request sees the new view.
-    pub fn dispatch(&self, wait: Duration) -> Result<bool> {
+    /// Completes 1 barrier or 1..=MAX_BATCH mutually non-conflicting mutations on one lane
+    /// (Group Commit). All client responses are sent only after footprints and the lane have
+    /// been released, so follow-on requests immediately observe the new view.
+    /// Returns the number of settled commands (0 if timed out or closed and idle).
+    pub fn dispatch_batch(&self, wait: Duration) -> Result<usize> {
+        enum PreparedStage {
+            Block(block::approval::PreparedStage),
+            Files(Box<files::PreparedStage>),
+            Put(Box<s3::PreparedStage>),
+        }
+
+        enum PreparedContext {
+            Block(
+                Arc<block::NativeBlockShard>,
+                block::approval::PreparedContext,
+            ),
+            Files(files::PreparedContext),
+            Put(s3::PreparedContext),
+        }
+
         let executor = &self.bound.shared.executor;
-        let mut reply = None;
+        let mut replies: [Option<Reply>; MAX_BATCH] = std::array::from_fn(|_| None);
         let result = catch_unwind(AssertUnwindSafe(|| {
-            executor.dispatch(wait, |_, work| {
-                let (job, publication) = match work {
-                    Work::Barrier(job) => (job, None),
-                    Work::Mutation(job, publication) => (job, Some(publication)),
-                };
-                reply = Some(job.reply);
+            executor.dispatch_batch(wait, |work| {
                 let pool = &self.bound.pool;
                 let shared = &self.bound.shared;
-                drop(job.queued);
-                io::with_class(job.action.class(), || {
-                    trace::with_trace(job.trace, || {
-                        match (job.action, publication) {
-                            (Action::Block(owner, mutation), Some(publication)) => {
-                                mutation.approve(&owner, &shared.block, publication)?;
-                            }
-                            (
-                                Action::Files(files, mutation, check, allow_fallback),
-                                Some(publication),
-                            ) => {
-                                mutation.approve_with_fallback(
-                                    pool,
-                                    &files,
-                                    &shared.files,
-                                    publication,
-                                    check,
-                                    allow_fallback,
-                                )?;
-                            }
-                            (Action::Put(mutation, epoch), Some(publication)) => {
-                                return mutation
-                                    .approve(pool, &shared.objects, publication, epoch)
-                                    .map(|object| Outcome::Object(Box::new(object)));
-                            }
-                            (Action::Flush(owner, access), None) => {
-                                block::approval::validate_barrier(&owner, &shared.block, access)?;
-                            }
-                            (Action::FileCommit(files, inode, offset, count), None) => {
-                                files::validate_commit(&files, inode, offset, count)?;
-                            }
-                            (Action::Control(owner, volume, epoch, control), None) => match control
-                            {
-                                Control::Create(bytes) => owner.create(volume, epoch, bytes)?,
-                                Control::Grant(attachment) => {
-                                    owner.grant(volume, epoch, attachment)?
+                match work {
+                    Work::Barrier(receipt, job) => {
+                        replies[0] = Some(job.reply);
+                        drop(job.queued);
+                        let outcome = io::with_class(job.action.class(), || {
+                            trace::with_trace(job.trace, || match job.action {
+                                Action::Flush(owner, access) => {
+                                    block::approval::validate_barrier(
+                                        &owner,
+                                        &shared.block,
+                                        access,
+                                    )?;
+                                    Ok(Outcome::Complete)
                                 }
-                                Control::Revoke(attachment) => {
-                                    owner.revoke(volume, epoch, attachment)?
+                                Action::FileCommit(files, inode, offset, count) => {
+                                    files::validate_commit(&files, inode, offset, count)?;
+                                    Ok(Outcome::Complete)
                                 }
-                                Control::Delete => {
-                                    self.settle_pending(|| {
-                                        shared.block.has_pending_volume(owner.shard(), volume)
-                                    })?;
-                                    owner.delete(volume, epoch)?;
+                                Action::Control(owner, volume, epoch, control) => {
+                                    match control {
+                                        Control::Create(bytes) => {
+                                            owner.create(volume, epoch, bytes)?
+                                        }
+                                        Control::Grant(attachment) => {
+                                            owner.grant(volume, epoch, attachment)?
+                                        }
+                                        Control::Revoke(attachment) => {
+                                            owner.revoke(volume, epoch, attachment)?
+                                        }
+                                        Control::Delete => {
+                                            self.settle_pending(|| {
+                                                shared
+                                                    .block
+                                                    .has_pending_volume(owner.shard(), volume)
+                                            })?;
+                                            owner.delete(volume, epoch)?;
+                                        }
+                                    }
+                                    Ok(Outcome::Complete)
                                 }
-                            },
-                            _ => {
-                                return Err(Error::Corruption(
+                                _ => Err(Error::Corruption(
                                     "approval command and reservation differ".into(),
-                                ));
+                                )),
+                            })
+                        });
+                        BatchOutcomes::single((receipt, outcome))
+                    }
+                    Work::Mutations(items, publication) => {
+                        let count = items.len();
+                        let mut receipts = [None; MAX_BATCH];
+                        let mut outcomes: [Option<Result<Outcome>>; MAX_BATCH] =
+                            std::array::from_fn(|_| None);
+                        let mut stages: [Option<PreparedStage>; MAX_BATCH] =
+                            std::array::from_fn(|_| None);
+                        let mut contexts: [Option<PreparedContext>; MAX_BATCH] =
+                            std::array::from_fn(|_| None);
+                        let mut survivor_indices = [0usize; MAX_BATCH];
+                        let mut survivor_count = 0usize;
+                        let mut batch_class = Class::Block;
+
+                        // Phase 1: per-item protocol pre-checks & validate_epoch BEFORE
+                        // assigning contiguous lane sequences or issuing disk I/O.
+                        for (idx, (receipt, job)) in items.into_iter().enumerate() {
+                            receipts[idx] = Some(receipt);
+                            replies[idx] = Some(job.reply);
+                            drop(job.queued);
+                            let class = job.action.class();
+                            let prepared = io::with_class(class, || {
+                                trace::with_trace(job.trace, || match job.action {
+                                    Action::Block(owner, mutation) => mutation
+                                        .prepare_batch(&owner, &shared.block, &publication)
+                                        .map(|(stage, ctx)| {
+                                            (
+                                                PreparedStage::Block(stage),
+                                                PreparedContext::Block(owner, ctx),
+                                            )
+                                        }),
+                                    Action::Files(files, mutation, check, allow_fallback) => {
+                                        mutation
+                                            .prepare_batch_with_fallback(
+                                                pool,
+                                                &files,
+                                                &shared.files,
+                                                &publication,
+                                                check,
+                                                allow_fallback,
+                                            )
+                                            .map(|(stage, ctx)| {
+                                                (
+                                                    PreparedStage::Files(Box::new(stage)),
+                                                    PreparedContext::Files(ctx),
+                                                )
+                                            })
+                                    }
+                                    Action::Put(mutation, epoch) => mutation
+                                        .prepare_batch(
+                                            pool,
+                                            &shared.objects,
+                                            &publication,
+                                            survivor_count,
+                                            epoch,
+                                        )
+                                        .map(|(stage, ctx)| {
+                                            (
+                                                PreparedStage::Put(Box::new(stage)),
+                                                PreparedContext::Put(ctx),
+                                            )
+                                        }),
+                                    _ => Err(Error::Corruption(
+                                        "approval command and reservation differ".into(),
+                                    )),
+                                })
+                            });
+                            match prepared {
+                                Ok((stage, ctx)) => {
+                                    if survivor_count == 0 {
+                                        batch_class = class;
+                                    }
+                                    stages[survivor_count] = Some(stage);
+                                    contexts[survivor_count] = Some(ctx);
+                                    survivor_indices[survivor_count] = idx;
+                                    survivor_count += 1;
+                                }
+                                Err(error) => {
+                                    if matches!(error, Error::OutcomeUnknown(_)) {
+                                        publication.fence();
+                                    }
+                                    outcomes[idx] = Some(Err(error));
+                                }
                             }
                         }
-                        Ok(Outcome::Complete)
-                    })
-                })
+
+                        // Phase 2: single lane group commit + projection for all survivors.
+                        if survivor_count != 0 && publication.healthy().is_ok() {
+                            let mut frame_storage: [[&[u8]; crate::blob::journal::MAX_FRAMES];
+                                MAX_BATCH] = [[&[]; crate::blob::journal::MAX_FRAMES]; MAX_BATCH];
+                            let mut records = Vec::with_capacity(survivor_count);
+                            for ((s_idx, stage_slot), frame_buf) in stages[..survivor_count]
+                                .iter_mut()
+                                .enumerate()
+                                .zip(frame_storage[..survivor_count].iter_mut())
+                            {
+                                let batch_index = survivor_indices[s_idx];
+                                match stage_slot.as_mut().expect("prepared survivor stage") {
+                                    PreparedStage::Block(stage) => {
+                                        let (epoch, encoded, body) = stage.batch_parts();
+                                        let frames: &[&[u8]] = if body.is_empty() {
+                                            &[]
+                                        } else {
+                                            frame_buf[0] = body;
+                                            &frame_buf[..1]
+                                        };
+                                        records.push(BatchRecord {
+                                            batch_index,
+                                            epoch,
+                                            encoded,
+                                            descriptor: &[],
+                                            frames,
+                                        });
+                                    }
+                                    PreparedStage::Files(stage) => {
+                                        let (epoch, encoded, body) = stage.batch_parts();
+                                        frame_buf[0] = body;
+                                        records.push(BatchRecord {
+                                            batch_index,
+                                            epoch,
+                                            encoded,
+                                            descriptor: &[],
+                                            frames: &frame_buf[..1],
+                                        });
+                                    }
+                                    PreparedStage::Put(stage) => {
+                                        let (epoch, encoded, descriptor, frames_iter) =
+                                            stage.batch_parts();
+                                        let mut frame_count = 0usize;
+                                        for frame in frames_iter {
+                                            frame_buf[frame_count] = frame;
+                                            frame_count += 1;
+                                        }
+                                        records.push(BatchRecord {
+                                            batch_index,
+                                            epoch,
+                                            encoded,
+                                            descriptor,
+                                            frames: &frame_buf[..frame_count],
+                                        });
+                                    }
+                                }
+                            }
+                            let commit_result = io::with_class(batch_class, || {
+                                publication.commit_batch(&mut records, |s_idx, payload, record| {
+                                    match contexts[s_idx].as_mut().expect("survivor context") {
+                                        PreparedContext::Block(_, ctx) => {
+                                            ctx.project(&shared.block, payload, record)
+                                        }
+                                        PreparedContext::Files(ctx) => {
+                                            ctx.project(&shared.files, payload, record)
+                                        }
+                                        PreparedContext::Put(ctx) => {
+                                            ctx.project(&shared.objects, payload, record)
+                                        }
+                                    }
+                                })
+                            });
+                            drop(records);
+                            match commit_result {
+                                Ok(_) => {
+                                    for (s_idx, &batch_index) in
+                                        survivor_indices[..survivor_count].iter().enumerate()
+                                    {
+                                        let outcome = match contexts[s_idx]
+                                            .take()
+                                            .expect("committed survivor context")
+                                        {
+                                            PreparedContext::Block(owner, ctx) => {
+                                                ctx.record_access(&owner);
+                                                Ok(Outcome::Complete)
+                                            }
+                                            PreparedContext::Files(_) => Ok(Outcome::Complete),
+                                            PreparedContext::Put(mut ctx) => ctx
+                                                .take_object()
+                                                .map(|object| Outcome::Object(Box::new(object))),
+                                        };
+                                        outcomes[batch_index] = Some(outcome);
+                                    }
+                                }
+                                Err(error) => {
+                                    for &batch_index in &survivor_indices[..survivor_count] {
+                                        outcomes[batch_index] =
+                                            Some(Err(replicate_batch_error(&error)));
+                                    }
+                                }
+                            }
+                        } else if survivor_count != 0 {
+                            let fence_error = publication
+                                .healthy()
+                                .expect_err("publication already fenced");
+                            for &batch_index in &survivor_indices[..survivor_count] {
+                                outcomes[batch_index] =
+                                    Some(Err(replicate_batch_error(&fence_error)));
+                            }
+                        }
+
+                        let mut batch_outcomes = BatchOutcomes::new();
+                        for idx in 0..count {
+                            let receipt = receipts[idx].expect("batch item receipt");
+                            let outcome = outcomes[idx].take().unwrap_or_else(|| {
+                                Err(Error::OutcomeUnknown(
+                                    "approval batch item did not settle".into(),
+                                ))
+                            });
+                            batch_outcomes.push((receipt, outcome));
+                        }
+                        batch_outcomes
+                    }
+                }
             })
         }));
         let result = match result {
-            Ok(Ok(Some((_, outcome)))) => {
-                let uncertain = matches!(outcome, Err(Error::OutcomeUnknown(_)));
-                if let Some(reply) = reply {
-                    let _ = reply.sender.send(outcome);
+            Ok(Ok(Some(outcomes))) => {
+                let settled = outcomes.len();
+                let mut uncertain = false;
+                for (idx, (_, outcome)) in outcomes.into_iter().enumerate() {
+                    uncertain |= matches!(outcome, Err(Error::OutcomeUnknown(_)));
+                    if let Some(reply) = replies[idx].take() {
+                        let _ = reply.sender.send(outcome);
+                    }
                 }
                 if uncertain {
                     self.reject_fenced();
                 } else {
                     self.maybe_notify_checkpoint();
                 }
-                return Ok(true);
+                return Ok(settled);
             }
             Ok(Ok(None)) => {
                 self.maybe_notify_checkpoint();
-                return Ok(false);
+                return Ok(0);
             }
             Ok(Err(error)) => error,
             Err(panic) => {
@@ -587,6 +809,20 @@ impl Runtime {
     /// The server closes ingress and joins the worker set before calling drain.
     pub fn drain(self, timeout: Duration) -> Result<u64> {
         Ok(self.drain_into_maintenance(timeout)?.generation())
+    }
+}
+
+fn replicate_batch_error(error: &Error) -> Error {
+    match error {
+        Error::OutcomeUnknown(message) => Error::OutcomeUnknown(message.clone()),
+        Error::Conflict(message) => Error::Conflict(message.clone()),
+        Error::ResourceExhausted(message) => Error::ResourceExhausted(message.clone()),
+        Error::Corruption(message) => Error::Corruption(message.clone()),
+        Error::InvalidArgument(message) => Error::InvalidArgument(message),
+        Error::NotFound => Error::NotFound,
+        Error::Unauthorized => Error::Unauthorized,
+        Error::Io(io_err) => Error::Io(std::io::Error::new(io_err.kind(), io_err.to_string())),
+        other => Error::OutcomeUnknown(other.to_string()),
     }
 }
 

@@ -14,10 +14,10 @@ use std::sync::Arc;
 pub use view::View;
 use volume::{
     Transaction,
-    budget::WriteCost,
+    budget::{MemoryLease, WriteCost},
     journal::{
         Record,
-        approval::{Access, Decision, Payload, Publication},
+        approval::{Access, BatchPublication, Decision, Payload},
     },
 };
 
@@ -162,27 +162,59 @@ pub struct Mutation {
     hashes: [ChunkId; range::FRAGMENTS],
 }
 
+/// Validated Files mutation split into staging buffers and projection context for group commit.
+pub struct PreparedStage {
+    body: Bytes,
+    encoded: [u8; Decision::HEADER_BYTES + range::MAX_DESCRIPTOR],
+    encoded_len: usize,
+    epoch: u64,
+}
+
+pub struct PreparedContext {
+    memory: Option<MemoryLease>,
+}
+
+impl PreparedStage {
+    pub fn batch_parts(&mut self) -> (u64, &mut [u8], &[u8]) {
+        (
+            self.epoch,
+            &mut self.encoded[..self.encoded_len],
+            &self.body,
+        )
+    }
+}
+
+impl PreparedContext {
+    pub fn project(&mut self, view: &View, payload: Payload<'_>, record: &Record) -> Result<()> {
+        let memory = self
+            .memory
+            .take()
+            .ok_or_else(|| Error::Conflict("Files projection already consumed".into()))?;
+        view.install(payload, record, Decision::decode(record)?, memory)
+    }
+}
+
 impl Mutation {
-    pub fn approve(
+    pub fn prepare_batch(
         self,
         pool: &Pool,
         files: &Files,
         view: &View,
-        publication: Publication<'_>,
+        publication: &BatchPublication<'_>,
         check: impl Fn(&Attributes) -> filesystem::model::Result<()>,
-    ) -> Result<()> {
-        self.approve_with_fallback(pool, files, view, publication, check, false)
+    ) -> Result<(PreparedStage, PreparedContext)> {
+        self.prepare_batch_with_fallback(pool, files, view, publication, check, false)
     }
 
-    pub(crate) fn approve_with_fallback(
+    pub(crate) fn prepare_batch_with_fallback(
         self,
         pool: &Pool,
         files: &Files,
         view: &View,
-        publication: Publication<'_>,
+        publication: &BatchPublication<'_>,
         check: impl Fn(&Attributes) -> filesystem::model::Result<()>,
         allow_fallback: bool,
-    ) -> Result<()> {
+    ) -> Result<(PreparedStage, PreparedContext)> {
         let request = &self.request;
         if request.dataset != files.dataset_id()
             || !publication.belongs_to(&pool.store)
@@ -193,29 +225,26 @@ impl Mutation {
             ));
         }
         let now = Time::now();
-        let describe = || {
-            let (snapshot, pending) = view.capture(request.dataset, request.inode)?;
-            Pool::check_files_move_with(request.dataset, |key| snapshot.get(key))?;
-            let range = request.offset..request.offset + request.bytes as u64;
-            if allow_fallback {
-                files
-                    .describe_approved_write_or_fallback(
-                        snapshot,
-                        pending,
-                        request.inode,
-                        range,
-                        now,
-                        &check,
-                    )
-                    .map_err(file_error)?
-                    .ok_or_else(|| Error::Backend(Box::new(ApprovedWriteFallback)))
-            } else {
-                files
-                    .describe_approved_write(snapshot, pending, request.inode, range, now, &check)
-                    .map_err(file_error)
-            }
+        let (snapshot, pending) = view.capture(request.dataset, request.inode)?;
+        Pool::check_files_move_with(request.dataset, |key| snapshot.get(key))?;
+        let range = request.offset..request.offset + request.bytes as u64;
+        let edit = if allow_fallback {
+            files
+                .describe_approved_write_or_fallback(
+                    snapshot,
+                    pending,
+                    request.inode,
+                    range,
+                    now,
+                    &check,
+                )
+                .map_err(file_error)?
+                .ok_or_else(|| Error::Backend(Box::new(ApprovedWriteFallback)))?
+        } else {
+            files
+                .describe_approved_write(snapshot, pending, request.inode, range, now, &check)
+                .map_err(file_error)?
         };
-        let edit = describe()?;
         let fragments = range::count(request.offset, request.bytes);
         let cost = range::checkpoint_cost(files, edit)?;
         if !cost.fits(pool.store.limits().write_limit()) {
@@ -224,28 +253,25 @@ impl Mutation {
             ));
         }
         let memory = view::reserve_range(&pool.store)?;
+        let encoded_len = Decision::HEADER_BYTES + range::descriptor_bytes(fragments);
         let mut encoded = [0; Decision::HEADER_BYTES + range::MAX_DESCRIPTOR];
-        let encoded = &mut encoded[..Decision::HEADER_BYTES + range::descriptor_bytes(fragments)];
         range::encode(
             request.dataset,
             edit,
             &self.hashes[..range::stored_hashes(fragments)],
-            &mut encoded[Decision::HEADER_BYTES..],
+            &mut encoded[Decision::HEADER_BYTES..encoded_len],
         );
-        publication.approve(
-            encoded,
-            |lane| lane.append_single_transfer(&self.body),
-            || {
-                if describe()? != edit {
-                    return Err(Error::Conflict(
-                        "Files approval changed while staging its body".into(),
-                    ));
-                }
-                Ok(edit.generation)
+        Ok((
+            PreparedStage {
+                body: self.body,
+                encoded,
+                encoded_len,
+                epoch: edit.generation,
             },
-            |payload, record| view.install(payload, record, Decision::decode(record)?, memory),
-        )?;
-        Ok(())
+            PreparedContext {
+                memory: Some(memory),
+            },
+        ))
     }
 }
 

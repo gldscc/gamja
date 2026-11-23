@@ -1,11 +1,128 @@
 //! Orders in-flight Store approvals by their complete logical footprints.
 mod executor;
 mod replay;
-pub use executor::{BarrierGuard, Executor, Publication, Work};
-pub use replay::{ApprovalJournal, Checkpoint, Decision, LaneCheckpoint, Payload, PendingStatus};
+pub use executor::{BarrierGuard, BatchOutcomes, BatchPublication, Executor, Work};
+pub use replay::{
+    ApprovalJournal, BatchRecord, Checkpoint, Decision, LaneCheckpoint, Payload, PendingStatus,
+};
 
 use crate::{Error, Result};
-use std::cmp::Ordering;
+use std::{
+    cmp::Ordering,
+    ops::{Index, IndexMut},
+};
+
+/// Maximum number of mutually non-conflicting mutations grouped into one lane commit batch.
+pub const MAX_BATCH: usize = 8;
+
+/// Stack-allocated bounded batch container (1..=MAX_BATCH items, zero heap allocation).
+#[derive(Debug)]
+pub struct BatchItems<T> {
+    items: [Option<T>; MAX_BATCH],
+    len: usize,
+}
+
+impl<T> Default for BatchItems<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> BatchItems<T> {
+    pub fn new() -> Self {
+        Self {
+            items: std::array::from_fn(|_| None),
+            len: 0,
+        }
+    }
+
+    pub fn single(item: T) -> Self {
+        let mut batch = Self::new();
+        batch.push(item);
+        batch
+    }
+
+    pub fn push(&mut self, item: T) {
+        assert!(self.len < MAX_BATCH, "approval batch exceeds MAX_BATCH");
+        self.items[self.len] = Some(item);
+        self.len += 1;
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.items[..self.len]
+            .iter()
+            .map(|slot| slot.as_ref().expect("populated batch slot"))
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.items[..self.len]
+            .iter_mut()
+            .map(|slot| slot.as_mut().expect("populated batch slot"))
+    }
+}
+
+impl<T> Index<usize> for BatchItems<T> {
+    type Output = T;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        assert!(index < self.len, "batch index out of bounds");
+        self.items[index].as_ref().expect("populated batch slot")
+    }
+}
+
+impl<T> IndexMut<usize> for BatchItems<T> {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        assert!(index < self.len, "batch index out of bounds");
+        self.items[index].as_mut().expect("populated batch slot")
+    }
+}
+
+pub struct BatchIntoIter<T> {
+    items: [Option<T>; MAX_BATCH],
+    index: usize,
+    len: usize,
+}
+
+impl<T> Iterator for BatchIntoIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index >= self.len {
+            return None;
+        }
+        let item = self.items[self.index].take().expect("populated batch slot");
+        self.index += 1;
+        Some(item)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.len - self.index;
+        (remaining, Some(remaining))
+    }
+}
+
+impl<T> ExactSizeIterator for BatchIntoIter<T> {}
+
+impl<T> IntoIterator for BatchItems<T> {
+    type Item = T;
+    type IntoIter = BatchIntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        BatchIntoIter {
+            items: self.items,
+            index: 0,
+            len: self.len,
+        }
+    }
+}
 
 pub struct Access<R> {
     pub resource: R,
@@ -168,23 +285,15 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn take_ready(&mut self) -> Option<(Receipt, D)> {
-        self.take_dispatchable(true)
-            .map(|(receipt, decision, _)| (receipt, decision))
-    }
-
-    fn take_dispatchable(&mut self, has_lane: bool) -> Option<(Receipt, D, bool)> {
-        let ready = if has_lane {
-            self.ready
-        } else {
-            self.ready & self.barriers
-        };
-        if ready == 0 {
+    fn next_slot_in(&self, mask: u64) -> Option<u32> {
+        if mask == 0 {
             return None;
         }
         // Rotate the starting bit so recycled low slots cannot starve high slots.
-        let slot = (ready.rotate_right(self.next_ready).trailing_zeros() + self.next_ready) % 64;
+        Some((mask.rotate_right(self.next_ready).trailing_zeros() + self.next_ready) % 64)
+    }
+
+    fn pop_slot(&mut self, slot: u32) -> (Receipt, D) {
         let entry = self.entries[slot as usize]
             .as_mut()
             .expect("ready approval slot");
@@ -193,7 +302,40 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
         };
         self.ready &= !(1 << slot);
         self.next_ready = (slot + 1) % 64;
-        Some((entry.receipt, decision, self.barriers & (1 << slot) != 0))
+        (entry.receipt, decision)
+    }
+
+    fn next_is_barrier(&self) -> Option<bool> {
+        let slot = self.next_slot_in(self.ready)?;
+        Some(self.barriers & (1 << slot) != 0)
+    }
+
+    fn take_barrier(&mut self) -> Option<(Receipt, D)> {
+        let slot = self.next_slot_in(self.ready & self.barriers)?;
+        Some(self.pop_slot(slot))
+    }
+
+    /// Pop up to `limit.min(MAX_BATCH)` ready non-barrier mutations.
+    /// Every pair simultaneously in `self.ready` has `before == 0`, so their
+    /// footprints are guaranteed mutually non-conflicting.
+    fn take_mutation_batch(&mut self, limit: usize) -> BatchItems<(Receipt, D)> {
+        let cap = limit.min(MAX_BATCH);
+        let mut batch = BatchItems::new();
+        while batch.len() < cap {
+            let Some(slot) = self.next_slot_in(self.ready & !self.barriers) else {
+                break;
+            };
+            batch.push(self.pop_slot(slot));
+        }
+        batch
+    }
+
+    #[cfg(test)]
+    fn take_ready(&mut self) -> Option<(Receipt, D)> {
+        match self.next_is_barrier()? {
+            true => self.take_barrier(),
+            false => self.take_mutation_batch(1).into_iter().next(),
+        }
     }
 
     /// The executor releases the footprint after settling the outcome and read view.

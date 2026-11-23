@@ -10,7 +10,6 @@ use contracts::{
 use filesystem::model::{Kind, SetAttributes};
 use model::ObjectCondition;
 use std::{
-    cell::Cell,
     fs,
     os::unix::process::ExitStatusExt,
     path::Path,
@@ -19,7 +18,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use volume::{Limits, journal::approval::Work};
+use volume::{
+    Limits,
+    journal::approval::{BatchOutcomes, BatchRecord, Work},
+};
 
 const DATASET: DatasetId = DatasetId(23);
 const BUCKET: DatasetId = DatasetId(24);
@@ -94,75 +96,183 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
             append.prepare(Bytes::from_static(&[5; BLOCK_BYTES + 3]))?,
         )),
     )?;
-    let block_write = block::Request::new(BLOCK, 0, SECTOR_BYTES)?;
-    let block_receipt = executor.register(block_write.footprint())?;
-    executor.prepared(
-        block_receipt,
-        Command::Block(
-            block_write.prepare(&block_owner, Some(Bytes::from_static(&[7; SECTOR_BYTES])))?,
-        ),
-    )?;
-    let put = s3::Request::new(pool, BUCKET, KEY.into(), ObjectCondition::Missing, vec![9])?;
-    let put_receipt = executor.register(put.footprint())?;
-    executor.prepared(
-        put_receipt,
-        Command::S3(Box::new(
-            put.prepare(pool, &Bytes::from_static(&[9; 64 * 1024]))?,
-        )),
-    )?;
     let writer = pool.store.begin_write()?;
     thread::scope(|scope| -> Result<()> {
         let (rechecking, staged) = mpsc::channel();
         let (resume, released) = mpsc::channel();
         let files = &files;
         let blocked = scope.spawn(move || {
-            executor.dispatch(Duration::ZERO, |receipt, work| {
-                assert_eq!(receipt, overwrite_receipt);
-                let Work::Mutation(Command::Files(mutation), publication) = work else {
+            executor.dispatch_batch(Duration::ZERO, |work| {
+                let Work::Mutations(items, publication) = work else {
                     unreachable!()
                 };
-                let first = Cell::new(true);
-                mutation.approve(pool, files, files_view, publication, |_| {
-                    if !first.replace(false) {
+                assert_eq!(items.len(), 1);
+                let (receipt, Command::Files(mutation)) = items.into_iter().next().unwrap() else {
+                    unreachable!()
+                };
+                assert_eq!(receipt, overwrite_receipt);
+                let outcome =
+                    match mutation.prepare_batch(pool, files, files_view, &publication, |_| {
                         rechecking.send(()).unwrap();
                         released.recv_timeout(Duration::from_secs(3)).unwrap();
-                    }
-                    Ok(())
-                })
+                        Ok(())
+                    }) {
+                        Ok((mut stage, mut ctx)) => {
+                            let (epoch, encoded, body) = stage.batch_parts();
+                            let frames = [body];
+                            let mut records = [BatchRecord {
+                                batch_index: 0,
+                                epoch,
+                                encoded,
+                                descriptor: &[],
+                                frames: &frames,
+                            }];
+                            publication
+                                .commit_batch(&mut records, |_, payload, record| {
+                                    ctx.project(files_view, payload, record)
+                                })
+                                .map(|_| ())
+                        }
+                        Err(err) => Err(err),
+                    };
+                BatchOutcomes::single((receipt, outcome))
             })
         });
         staged.recv_timeout(Duration::from_secs(3)).unwrap();
-        let result = executor.dispatch(Duration::ZERO, |receipt, work| {
-            assert_eq!(
-                receipt, block_receipt,
-                "the append must wait for its inode predecessor"
-            );
-            let Work::Mutation(Command::Block(mutation), publication) = work else {
-                unreachable!()
-            };
-            mutation.approve(&block_owner, block_view, publication)
-        });
-        result?.expect("independent Block ACK").1?;
-        let (receipt, result) = executor
-            .dispatch(Duration::ZERO, |_, work| {
-                let Work::Mutation(Command::S3(mutation), publication) = work else {
+        let block_write = block::Request::new(BLOCK, 0, SECTOR_BYTES)?;
+        let block_receipt = executor.register(block_write.footprint())?;
+        executor.prepared(
+            block_receipt,
+            Command::Block(
+                block_write.prepare(&block_owner, Some(Bytes::from_static(&[7; SECTOR_BYTES])))?,
+            ),
+        )?;
+        let put = s3::Request::new(pool, BUCKET, KEY.into(), ObjectCondition::Missing, vec![9])?;
+        let put_receipt = executor.register(put.footprint())?;
+        executor.prepared(
+            put_receipt,
+            Command::S3(Box::new(
+                put.prepare(pool, &Bytes::from_static(&[9; 64 * 1024]))?,
+            )),
+        )?;
+        let mixed = executor
+            .dispatch_batch(Duration::ZERO, |work| {
+                let Work::Mutations(items, publication) = work else {
                     unreachable!()
                 };
-                mutation.approve(pool, s3_view, publication, || Ok(11))
+                assert_eq!(
+                    items.len(),
+                    2,
+                    "the append must wait for its inode predecessor while Block + S3 batch together"
+                );
+                let mut iter = items.into_iter();
+                let (r0, Command::Block(block_mut)) = iter.next().unwrap() else {
+                    unreachable!()
+                };
+                let (r1, Command::S3(s3_mut)) = iter.next().unwrap() else {
+                    unreachable!()
+                };
+                assert_eq!(r0, block_receipt);
+                assert_eq!(r1, put_receipt);
+                let (mut b_stage, b_ctx) = block_mut
+                    .prepare_batch(&block_owner, block_view, &publication)
+                    .unwrap();
+                let (mut s_stage, mut s_ctx) = s3_mut
+                    .prepare_batch(pool, s3_view, &publication, 1, || Ok(11))
+                    .unwrap();
+                let (b_epoch, b_enc, b_body) = b_stage.batch_parts();
+                let b_frames = [b_body];
+                let (s_epoch, s_enc, s_desc, s_iter) = s_stage.batch_parts();
+                let s_frames: Vec<&[u8]> = s_iter.collect();
+                let mut records = [
+                    BatchRecord {
+                        batch_index: 0,
+                        epoch: b_epoch,
+                        encoded: b_enc,
+                        descriptor: &[],
+                        frames: &b_frames,
+                    },
+                    BatchRecord {
+                        batch_index: 1,
+                        epoch: s_epoch,
+                        encoded: s_enc,
+                        descriptor: s_desc,
+                        frames: &s_frames,
+                    },
+                ];
+                let committed =
+                    publication.commit_batch(&mut records, |idx, payload, record| match idx {
+                        0 => b_ctx.project(block_view, payload, record),
+                        1 => s_ctx.project(s3_view, payload, record),
+                        _ => unreachable!(),
+                    });
+                let mut outcomes = BatchOutcomes::new();
+                match committed {
+                    Ok(_) => {
+                        b_ctx.record_access(&block_owner);
+                        outcomes.push((r0, Ok(None)));
+                        outcomes.push((r1, s_ctx.take_object().map(Some)));
+                    }
+                    Err(err) => {
+                        outcomes.push((r0, Err(Error::OutcomeUnknown(err.to_string()))));
+                        outcomes.push((r1, Err(err)));
+                    }
+                }
+                outcomes
             })?
-            .expect("independent S3 ACK");
-        assert_eq!(receipt, put_receipt);
-        assert_eq!(result?.application_metadata, [9]);
+            .expect("independent Block + S3 batch ACK");
+        let mut iter = mixed.into_iter();
+        let (r0, b_res) = iter.next().unwrap();
+        assert_eq!(r0, block_receipt);
+        b_res?;
+        let (r1, s_res) = iter.next().unwrap();
+        assert_eq!(r1, put_receipt);
+        assert_eq!(s_res?.unwrap().application_metadata, [9]);
         resume.send(()).unwrap();
-        blocked.join().unwrap()?.expect("Files ACK").1?;
+        blocked
+            .join()
+            .unwrap()?
+            .expect("Files ACK")
+            .into_iter()
+            .next()
+            .unwrap()
+            .1?;
         let (receipt, result) = executor
-            .dispatch(Duration::ZERO, |_, work| {
-                let Work::Mutation(Command::Files(mutation), publication) = work else {
+            .dispatch_batch(Duration::ZERO, |work| {
+                let Work::Mutations(items, publication) = work else {
                     unreachable!()
                 };
-                mutation.approve(pool, files, files_view, publication, |_| Ok(()))
+                assert_eq!(items.len(), 1);
+                let (receipt, Command::Files(mutation)) = items.into_iter().next().unwrap() else {
+                    unreachable!()
+                };
+                let outcome =
+                    match mutation.prepare_batch(pool, files, files_view, &publication, |_| Ok(()))
+                    {
+                        Ok((mut stage, mut ctx)) => {
+                            let (epoch, encoded, body) = stage.batch_parts();
+                            let frames = [body];
+                            let mut records = [BatchRecord {
+                                batch_index: 0,
+                                epoch,
+                                encoded,
+                                descriptor: &[],
+                                frames: &frames,
+                            }];
+                            publication
+                                .commit_batch(&mut records, |_, payload, record| {
+                                    ctx.project(files_view, payload, record)
+                                })
+                                .map(|_| ())
+                        }
+                        Err(err) => Err(err),
+                    };
+                BatchOutcomes::single((receipt, outcome))
             })?
-            .expect("ready append");
+            .expect("ready append")
+            .into_iter()
+            .next()
+            .unwrap();
         assert_eq!(receipt, append_receipt);
         result
     })?;
@@ -184,13 +294,40 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
         )),
     )?;
     let (receipt, result) = executor
-        .dispatch(Duration::ZERO, |_, work| {
-            let Work::Mutation(Command::S3(mutation), publication) = work else {
+        .dispatch_batch(Duration::ZERO, |work| {
+            let Work::Mutations(items, publication) = work else {
                 unreachable!()
             };
-            mutation.approve(pool, s3_view, publication, || Ok(11))
+            assert_eq!(items.len(), 1);
+            let (receipt, Command::S3(mutation)) = items.into_iter().next().unwrap() else {
+                unreachable!()
+            };
+            let outcome = match mutation.prepare_batch(pool, s3_view, &publication, 0, || Ok(11)) {
+                Ok((mut stage, mut ctx)) => {
+                    let (epoch, encoded, descriptor, iter) = stage.batch_parts();
+                    let frames: Vec<&[u8]> = iter.collect();
+                    let mut records = [BatchRecord {
+                        batch_index: 0,
+                        epoch,
+                        encoded,
+                        descriptor,
+                        frames: &frames,
+                    }];
+                    match publication.commit_batch(&mut records, |_, payload, record| {
+                        ctx.project(s3_view, payload, record)
+                    }) {
+                        Ok(_) => ctx.take_object(),
+                        Err(err) => Err(err),
+                    }
+                }
+                Err(err) => Err(err),
+            };
+            BatchOutcomes::single((receipt, outcome))
         })?
-        .expect("S3 update");
+        .expect("S3 update")
+        .into_iter()
+        .next()
+        .unwrap();
     assert_eq!(receipt, put_receipt);
     assert_eq!(result?.generation, 2);
 

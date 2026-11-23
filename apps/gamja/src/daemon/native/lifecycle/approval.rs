@@ -191,9 +191,9 @@ impl Drop for ApprovalWorkers {
 fn dispatch_loop(runtime: Arc<Runtime>, failed: Arc<AtomicBool>) {
     let mut guard = PanicGuard::new(&failed, &runtime);
     loop {
-        match runtime.dispatch(DISPATCH_WAIT) {
-            Ok(true) => continue,
-            Ok(false) => match runtime.is_closed_and_idle() {
+        match runtime.dispatch_batch(DISPATCH_WAIT) {
+            Ok(count) if count > 0 => continue,
+            Ok(_) => match runtime.is_closed_and_idle() {
                 Ok(true) => break,
                 Ok(false) => {
                     if runtime

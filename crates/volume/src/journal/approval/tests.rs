@@ -140,6 +140,26 @@ fn reopening_merges_both_lanes_and_discards_an_unpublished_body() -> Result<()> 
         encoded
     }
 
+    fn approve_one(
+        journal: &ApprovalJournal,
+        epoch: u64,
+        encoded: &mut [u8],
+        body: &[u8],
+        mut project: impl FnMut(Payload<'_>, &crate::journal::Record) -> Result<()>,
+    ) -> Result<(usize, crate::journal::PublishedRecord)> {
+        let frames = [body];
+        let mut records = [BatchRecord {
+            batch_index: 0,
+            epoch,
+            encoded,
+            descriptor: &[],
+            frames: &frames,
+        }];
+        let (lane, mut published) =
+            journal.approve_batch(&mut records, |_, payload, record| project(payload, record))?;
+        Ok((lane, published.pop().unwrap()))
+    }
+
     let directory = tempfile::tempdir()?;
     let paths = [directory.path().join("a"), directory.path().join("b")];
     let store = create_pool(directory.path());
@@ -156,37 +176,24 @@ fn reopening_merges_both_lanes_and_discards_an_unpublished_body() -> Result<()> 
         let (staged, ready) = mpsc::channel();
         let (resume, released) = mpsc::channel();
         let journal_ref = &journal;
-        let slow = scope.spawn(move || {
-            journal_ref.approve(
-                7,
-                &mut edit(0),
-                |shard| {
-                    let _append = shard.append(b"unpublished")?;
-                    staged.send(()).unwrap();
-                    released.recv_timeout(Duration::from_secs(3)).unwrap();
-                    Err(Error::Conflict("abandon staged append".into()))
-                },
-                |_, _| Ok(()),
-            )
+        let slow = scope.spawn(move || -> Result<()> {
+            let (_lane, _) = journal_ref.claim_lane()?;
+            let _append = journal_ref.lanes[0].append(b"unpublished")?;
+            staged.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(3)).unwrap();
+            Err(Error::Conflict("abandon staged append".into()))
         });
         ready.recv_timeout(Duration::from_secs(3)).unwrap();
-        let first = journal.approve(
-            7,
-            &mut edit(1),
-            |shard| {
+        let first = {
+            let mut buf = edit(1);
+            approve_one(&journal, 7, &mut buf, b"first", |_, _| {
                 assert!(matches!(
-                    journal.approve(
-                        7,
-                        &mut edit(0),
-                        |_| panic!("both approval lanes are occupied"),
-                        |_, _| Ok(())
-                    ),
+                    approve_one(&journal, 7, &mut edit(0), b"blocked", |_, _| Ok(())),
                     Err(Error::ResourceExhausted(_))
                 ));
-                shard.append(b"first")
-            },
-            |_, _| Ok(()),
-        );
+                Ok(())
+            })
+        };
         resume.send(()).unwrap();
         assert!(matches!(slow.join().unwrap(), Err(Error::Conflict(_))));
         let (lane, first) = first?;
@@ -213,18 +220,27 @@ fn reopening_merges_both_lanes_and_discards_an_unpublished_body() -> Result<()> 
     })?;
     assert_eq!(first_orders, [(1, 1)]);
     assert_eq!(payload.metadata()?.len(), crate::PAGE_BYTES as u64);
-    journal.approve(
-        8,
-        &mut edit(2),
-        |shard| shard.append(b"second"),
-        |_, _| Ok(()),
-    )?;
-    journal.approve(
-        8,
-        &mut edit(3),
-        |shard| shard.append(b"third"),
-        |_, _| Ok(()),
-    )?;
+    let mut second = edit(2);
+    let mut third = edit(3);
+    let f2 = [b"second".as_slice()];
+    let f3 = [b"third".as_slice()];
+    let mut batch = [
+        BatchRecord {
+            batch_index: 0,
+            epoch: 8,
+            encoded: &mut second,
+            descriptor: &[],
+            frames: &f2,
+        },
+        BatchRecord {
+            batch_index: 1,
+            epoch: 8,
+            encoded: &mut third,
+            descriptor: &[],
+            frames: &f3,
+        },
+    ];
+    journal.approve_batch(&mut batch, |_, _, _| Ok(()))?;
     drop((journal, store));
 
     let store = reopen_pool(directory.path());
@@ -243,12 +259,7 @@ fn reopening_merges_both_lanes_and_discards_an_unpublished_body() -> Result<()> 
         recovered,
         [(1, 1, 1, 7, 1), (0, 1, 2, 8, 2), (0, 2, 3, 8, 3)]
     );
-    let (_, fourth) = journal.approve(
-        8,
-        &mut edit(4),
-        |shard| shard.append(b"fourth"),
-        |_, _| Ok(()),
-    )?;
+    let (_, fourth) = approve_one(&journal, 8, &mut edit(4), b"fourth", |_, _| Ok(()))?;
     assert_eq!(Decision::decode(&fourth)?.order, 4);
     Ok(())
 }
@@ -279,29 +290,35 @@ fn checkpoint_excludes_a_blocked_projection_and_replays_its_lower_order() -> Res
         let slow = scope.spawn(move || {
             let mut first = [0; Decision::HEADER_BYTES + 1];
             first[Decision::HEADER_BYTES] = b'a';
-            journal.approve(
-                1,
-                &mut first,
-                |shard| shard.append(b"first"),
-                |_, _| {
-                    started.send(()).unwrap();
-                    released.recv_timeout(Duration::from_secs(3)).unwrap();
-                    Ok(())
-                },
-            )
+            let frames = [b"first".as_slice()];
+            let mut records = [BatchRecord {
+                batch_index: 0,
+                epoch: 1,
+                encoded: &mut first,
+                descriptor: &[],
+                frames: &frames,
+            }];
+            journal.approve_batch(&mut records, |_, _, _| {
+                started.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(())
+            })
         });
         projecting.recv_timeout(Duration::from_secs(3)).unwrap();
         let result = (|| -> Result<()> {
             let mut second = [0; Decision::HEADER_BYTES + 1];
             second[Decision::HEADER_BYTES] = b'b';
-            let (lane, peer) = journal.approve(
-                1,
-                &mut second,
-                |shard| shard.append(b"second"),
-                |_, _| Ok(()),
-            )?;
+            let frames = [b"second".as_slice()];
+            let mut records = [BatchRecord {
+                batch_index: 0,
+                epoch: 1,
+                encoded: &mut second,
+                descriptor: &[],
+                frames: &frames,
+            }];
+            let (lane, published) = journal.approve_batch(&mut records, |_, _, _| Ok(()))?;
             assert_eq!(lane, 1);
-            assert_eq!(Decision::decode(&peer)?.order, 2);
+            assert_eq!(Decision::decode(&published[0])?.order, 2);
 
             let aborted = journal.checkpoint(
                 1,
@@ -351,9 +368,16 @@ fn checkpoint_excludes_a_blocked_projection_and_replays_its_lower_order() -> Res
     })?;
     assert_eq!(replayed, [(0, 1, b'a')]);
     let mut third = [0; Decision::HEADER_BYTES + 1];
-    let (_, record) =
-        journal.approve(1, &mut third, |shard| shard.append(b"third"), |_, _| Ok(()))?;
-    assert_eq!(Decision::decode(&record)?.order, 3);
+    let frames = [b"third".as_slice()];
+    let mut records = [BatchRecord {
+        batch_index: 0,
+        epoch: 1,
+        encoded: &mut third,
+        descriptor: &[],
+        frames: &frames,
+    }];
+    let (_, published) = journal.approve_batch(&mut records, |_, _, _| Ok(()))?;
+    assert_eq!(Decision::decode(&published[0])?.order, 3);
     Ok(())
 }
 
@@ -378,16 +402,27 @@ fn checkpoint_io_failure_recovers_both_lane_cursors_and_edits_together() -> Resu
             |_, _, _| unreachable!("new journal is empty"),
         )?;
         let mut first = [0; Decision::HEADER_BYTES + 1];
-        journal.approve(
-            1,
-            &mut first,
-            |shard| shard.append(b"a"),
-            |_, _| {
-                let mut second = [0; Decision::HEADER_BYTES + 1];
-                journal.approve(1, &mut second, |shard| shard.append(b"b"), |_, _| Ok(()))?;
-                Ok(())
-            },
-        )?;
+        let fa = [b"a".as_slice()];
+        let mut first_rec = [BatchRecord {
+            batch_index: 0,
+            epoch: 1,
+            encoded: &mut first,
+            descriptor: &[],
+            frames: &fa,
+        }];
+        journal.approve_batch(&mut first_rec, |_, _, _| {
+            let mut second = [0; Decision::HEADER_BYTES + 1];
+            let fb = [b"b".as_slice()];
+            let mut second_rec = [BatchRecord {
+                batch_index: 0,
+                epoch: 1,
+                encoded: &mut second,
+                descriptor: &[],
+                frames: &fb,
+            }];
+            journal.approve_batch(&mut second_rec, |_, _, _| Ok(()))?;
+            Ok(())
+        })?;
         let mut tx = store.begin_write()?;
         tx.inject_fault(fault)?;
         tx.abort()?;
@@ -458,14 +493,28 @@ fn full_proof_ring_leaves_the_other_lane_available() -> Result<()> {
         |_, _, _| unreachable!("new journal is empty"),
     )?;
     let mut decision = [0; Decision::HEADER_BYTES + 1];
+    let fa = [b"a".as_slice()];
     for sequence in 1..=SLOTS {
-        let (lane, record) =
-            journal.approve(1, &mut decision, |shard| shard.append(b"a"), |_, _| Ok(()))?;
-        assert_eq!((lane, record.sequence()), (0, sequence));
+        let mut rec = [BatchRecord {
+            batch_index: 0,
+            epoch: 1,
+            encoded: &mut decision,
+            descriptor: &[],
+            frames: &fa,
+        }];
+        let (lane, published) = journal.approve_batch(&mut rec, |_, _, _| Ok(()))?;
+        assert_eq!((lane, published[0].sequence()), (0, sequence));
     }
-    let (lane, record) =
-        journal.approve(1, &mut decision, |shard| shard.append(b"b"), |_, _| Ok(()))?;
-    assert_eq!((lane, record.sequence()), (1, 1));
+    let fb = [b"b".as_slice()];
+    let mut rec = [BatchRecord {
+        batch_index: 0,
+        epoch: 1,
+        encoded: &mut decision,
+        descriptor: &[],
+        frames: &fb,
+    }];
+    let (lane, published) = journal.approve_batch(&mut rec, |_, _, _| Ok(()))?;
+    assert_eq!((lane, published[0].sequence()), (1, 1));
     assert_eq!(
         journal
             .checkpoint_prepared(
@@ -477,22 +526,32 @@ fn full_proof_ring_leaves_the_other_lane_available() -> Result<()> {
                 },
                 |_, tx, _, _, _| Ok((tx, true)),
                 |_| {
-                    let (lane, during_retirement) = journal.approve(
-                        1,
-                        &mut decision,
-                        |shard| shard.append(b"other lane while the cut retires"),
-                        |_, _| Ok(()),
-                    )?;
-                    assert_eq!((lane, during_retirement.sequence()), (1, 2));
+                    let f = [b"other lane while the cut retires".as_slice()];
+                    let mut rec = [BatchRecord {
+                        batch_index: 0,
+                        epoch: 1,
+                        encoded: &mut decision,
+                        descriptor: &[],
+                        frames: &f,
+                    }];
+                    let (lane, published) = journal.approve_batch(&mut rec, |_, _, _| Ok(()))?;
+                    assert_eq!((lane, published[0].sequence()), (1, 2));
                     Ok(())
                 },
             )?
             .count(),
         1
     );
-    let (lane, record) =
-        journal.approve(1, &mut decision, |shard| shard.append(b"c"), |_, _| Ok(()))?;
-    assert_eq!((lane, record.sequence()), (0, SLOTS + 1));
+    let fc = [b"c".as_slice()];
+    let mut rec = [BatchRecord {
+        batch_index: 0,
+        epoch: 1,
+        encoded: &mut decision,
+        descriptor: &[],
+        frames: &fc,
+    }];
+    let (lane, published) = journal.approve_batch(&mut rec, |_, _, _| Ok(()))?;
+    assert_eq!((lane, published[0].sequence()), (0, SLOTS + 1));
     Ok(())
 }
 
@@ -518,7 +577,15 @@ fn checkpoint_retains_a_canonical_payload_reference_across_reopen() -> Result<()
     )?;
     let body = *b"first sector";
     let mut decision = [0; Decision::HEADER_BYTES + 1];
-    journal.approve(1, &mut decision, |shard| shard.append(&body), |_, _| Ok(()))?;
+    let frames = [body.as_slice()];
+    let mut rec = [BatchRecord {
+        batch_index: 0,
+        epoch: 1,
+        encoded: &mut decision,
+        descriptor: &[],
+        frames: &frames,
+    }];
+    journal.approve_batch(&mut rec, |_, _, _| Ok(()))?;
 
     assert_eq!(
         journal
@@ -548,5 +615,34 @@ fn checkpoint_retains_a_canonical_payload_reference_across_reopen() -> Result<()
     let mut recovered = [0; 12];
     store.read_bytes(address, &mut recovered)?;
     assert_eq!(recovered, body);
+    Ok(())
+}
+
+#[test]
+fn schedule_batch_picks_only_mutually_non_conflicting_ready_mutations() -> Result<()> {
+    let mut schedule = Schedule::<_, u8, 12>::new(0)?;
+    let v1 = Resource::Volume(1);
+    let r0 = schedule.register([span(v1, 0, 4)])?;
+    let r1 = schedule.register([span(v1, 2, 6)])?; // conflicts with r0
+    let r2 = schedule.register([span(v1, 8, 12)])?; // disjoint
+    let r3 = schedule.register([span(Resource::Volume(2), 0, 4)])?; // disjoint
+    let barrier = schedule.register([span(Resource::Volume(3), 0, u64::MAX)])?; // disjoint barrier
+    for (r, d) in [(r0, 0), (r1, 1), (r2, 2), (r3, 3)] {
+        schedule.prepared(r, d)?;
+    }
+    schedule.prepare(barrier, 99, true)?;
+
+    // First ready slot is r0 (mutation): batch grabs all non-conflicting mutations [r0, r2, r3],
+    // excluding conflicting r1 AND excluding the barrier.
+    let batch = schedule.take_mutation_batch(MAX_BATCH);
+    let picked: Vec<_> = batch.into_iter().collect();
+    assert_eq!(picked, vec![(r0, 0), (r2, 2), (r3, 3)]);
+    // Barrier is still ready and picked cleanly by take_barrier.
+    assert_eq!(schedule.next_is_barrier(), Some(true));
+    assert_eq!(schedule.take_barrier(), Some((barrier, 99)));
+    assert_eq!(schedule.next_is_barrier(), None);
+    // Releasing r0 unlocks conflicting r1.
+    schedule.finish(r0)?;
+    assert_eq!(schedule.take_ready(), Some((r1, 1)));
     Ok(())
 }

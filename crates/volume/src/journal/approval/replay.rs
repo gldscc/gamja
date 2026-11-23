@@ -1,7 +1,9 @@
 //! One durable decision order across the Store's independent physical append lanes.
+use super::MAX_BATCH;
 use crate::journal::format::{Cursor, Identity};
 use crate::journal::{
-    Append, BUFFER_CHARGE, Extent, MAX_MUTATION_BYTES, PublishedRecord, Record, SLOTS, Shard,
+    BUFFER_CHARGE, BarrierCounts, BatchPayload, Extent, MAX_MUTATION_BYTES, PublishedRecord,
+    Record, SLOTS, Shard,
 };
 use crate::{Error, Result, Transaction};
 use std::sync::{
@@ -12,10 +14,25 @@ use std::sync::{
 const HEADER: usize = 20;
 const MAGIC: &[u8; 4] = b"GJA1";
 
+/// One validated survivor entry ready for batched group commit on a claimed lane.
+pub struct BatchRecord<'a> {
+    /// Index in the dispatched `Work::Mutations` batch (0..batch.len()).
+    pub batch_index: usize,
+    /// Validated protocol epoch stamped into the durable decision header.
+    pub epoch: u64,
+    /// Caller-owned scratch buffer: `[0..Decision::HEADER_BYTES]` is stamped by the
+    /// journal; `[Decision::HEADER_BYTES..]` carries the logical mutation descriptor.
+    pub encoded: &'a mut [u8],
+    /// Optional prefix frame written contiguously before `frames` (empty if unused).
+    pub descriptor: &'a [u8],
+    /// Borrowed payload frame slices written contiguously after `descriptor`.
+    pub frames: &'a [&'a [u8]],
+}
+
 /// Reuses the Store's two existing append slots. Lane numbers here describe
 /// local proof streams and have no relationship to the distributed owner map.
 pub struct ApprovalJournal {
-    lanes: [Shard; 2],
+    pub(super) lanes: [Shard; 2],
     active: AtomicU8,
     order: AtomicU64,
     visible: [AtomicU64; 2],
@@ -345,6 +362,11 @@ impl ApprovalJournal {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn inject_proof_write_failure(&self, lane: usize) {
+        self.lanes[lane].inject_proof_write_failure();
+    }
+
     pub(super) fn healthy(&self) -> Result<()> {
         if self.store().is_fenced() {
             return Err(crate::transaction::fenced());
@@ -393,6 +415,13 @@ impl ApprovalJournal {
         })
     }
 
+    pub fn barrier_counts(&self) -> [BarrierCounts; 2] {
+        [
+            self.lanes[0].barrier_counts(),
+            self.lanes[1].barrier_counts(),
+        ]
+    }
+
     pub fn belongs_to(&self, store: &crate::Store) -> bool {
         std::ptr::eq(self.store(), store)
     }
@@ -401,22 +430,22 @@ impl ApprovalJournal {
         &self.lanes[0].store
     }
 
-    /// `encoded` is caller-owned budgeted scratch. Its first HEADER_BYTES are
-    /// reserved for the durable envelope and the remaining bytes are the logical edits.
-    /// The executor keeps the receipt until projection of the published decision settles.
     #[cfg(test)]
-    pub fn approve(
+    pub(super) fn approve_batch(
         &self,
-        epoch: u64,
-        encoded: &mut [u8],
-        stage: impl for<'a> FnOnce(&'a Shard) -> Result<Append<'a>>,
-        project: impl FnOnce(Payload<'_>, &Record) -> Result<()>,
-    ) -> Result<(usize, PublishedRecord)> {
-        self.claim_lane()?
-            .approve(encoded, stage, || Ok(epoch), project)
+        records: &mut [BatchRecord<'_>],
+        project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
+    ) -> Result<(usize, Vec<PublishedRecord>)> {
+        let (lane, free) = self.claim_lane()?;
+        if records.len() > free {
+            return Err(Error::ResourceExhausted(
+                "Store approval lane needs checkpoint space".into(),
+            ));
+        }
+        lane.approve_batch(records, project)
     }
 
-    pub(super) fn claim_lane(&self) -> Result<Lane<'_>> {
+    pub(super) fn claim_lane(&self) -> Result<(Lane<'_>, usize)> {
         self.healthy()?;
         let mut candidates = (1 << self.lanes.len()) - 1;
         while candidates != 0 {
@@ -432,9 +461,9 @@ impl ApprovalJournal {
                 journal: self,
                 index,
             };
-            let state = self.lanes[index].state()?;
-            if state.committed.sequence - state.checkpointed.sequence < SLOTS {
-                return Ok(lane);
+            let free = self.lanes[index].free_slots()?;
+            if free > 0 {
+                return Ok((lane, free));
             }
             candidates &= !(1 << index);
         }
@@ -445,66 +474,85 @@ impl ApprovalJournal {
 }
 
 impl Lane<'_> {
-    pub(super) fn operation_id(&self, part: u8) -> Result<u128> {
-        self.journal.lanes[self.index].next_operation_id_for_part(part)
+    pub(super) fn operation_id_at(&self, offset: usize, part: u8) -> Result<u128> {
+        self.journal.lanes[self.index].operation_id_at(offset, part)
     }
 
-    pub(super) fn approve(
+    pub(super) fn approve_batch(
         &self,
-        encoded: &mut [u8],
-        stage: impl for<'a> FnOnce(&'a Shard) -> Result<Append<'a>>,
-        validate_epoch: impl FnOnce() -> Result<u64>,
-        project: impl FnOnce(Payload<'_>, &Record) -> Result<()>,
-    ) -> Result<(usize, PublishedRecord)> {
-        if !(HEADER + 1..=MAX_MUTATION_BYTES).contains(&encoded.len()) {
+        records: &mut [BatchRecord<'_>],
+        mut project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
+    ) -> Result<(usize, Vec<PublishedRecord>)> {
+        let count = records.len();
+        if count == 0 || count > MAX_BATCH {
             return Err(Error::InvalidArgument(
-                "approval decision outside proof size bound",
+                "approval batch size outside lane bound",
             ));
+        }
+        let mut epochs = [0u64; MAX_BATCH];
+        for (idx, record) in records.iter().enumerate() {
+            if !(HEADER + 1..=MAX_MUTATION_BYTES).contains(&record.encoded.len()) {
+                return Err(Error::InvalidArgument(
+                    "approval decision outside proof size bound",
+                ));
+            }
+            epochs[idx] = record.epoch;
         }
         let shard = &self.journal.lanes[self.index];
-        // Allocate only once this append owns its physical writer. Orders within
-        // one lane are monotone even if different lanes stabilize out of order.
-        let append = stage(shard)?;
-        if !std::ptr::eq(append.shard, shard) {
-            return Err(Error::InvalidArgument(
-                "prepared append belongs to another approval lane",
-            ));
+        let mut payloads = Vec::with_capacity(count);
+        for record in records.iter_mut() {
+            payloads.push(BatchPayload {
+                encoded: record.encoded,
+                descriptor: record.descriptor,
+                frames: record.frames,
+            });
         }
-        let epoch = validate_epoch()?;
-        let order = self
-            .journal
-            .order
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |order| {
-                order.checked_add(1)
+        let published = shard
+            .publish_batch(&mut payloads, |staged| {
+                let count_u64 = staged.len() as u64;
+                let base_order = self
+                    .journal
+                    .order
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |order| {
+                        order.checked_add(count_u64)
+                    })
+                    .map_err(|_| {
+                        Error::ResourceExhausted("Store approval order exhausted".into())
+                    })?;
+                for (idx, item) in staged.iter_mut().enumerate() {
+                    let order = base_order + 1 + idx as u64;
+                    item.encoded[..4].copy_from_slice(MAGIC);
+                    item.encoded[4..12].copy_from_slice(&order.to_be_bytes());
+                    item.encoded[12..HEADER].copy_from_slice(&epochs[idx].to_be_bytes());
+                }
+                self.journal.healthy()
             })
-            .map_err(|_| Error::ResourceExhausted("Store approval order exhausted".into()))?
-            + 1;
-        encoded[..4].copy_from_slice(MAGIC);
-        encoded[4..12].copy_from_slice(&order.to_be_bytes());
-        encoded[12..HEADER].copy_from_slice(&epoch.to_be_bytes());
-        self.journal.healthy()?;
-        let published = append.publish(encoded).inspect_err(|error| {
-            if matches!(error, Error::OutcomeUnknown(_)) {
+            .inspect_err(|error| {
+                if matches!(error, Error::OutcomeUnknown(_)) {
+                    self.journal.fence();
+                }
+            })?;
+        for (idx, record) in published.iter().enumerate() {
+            project(
+                idx,
+                Payload {
+                    lane: self.index,
+                    shard,
+                    extent: record.extent(),
+                    sequence: record.sequence(),
+                },
+                record,
+            )
+            .map_err(|error| {
                 self.journal.fence();
-            }
-        })?;
-        project(
-            Payload {
-                lane: self.index,
-                shard,
-                extent: published.extent(),
-                sequence: published.sequence(),
-            },
-            &published,
-        )
-        .map_err(|error| {
-            self.journal.fence();
-            Error::OutcomeUnknown(format!(
-                "approval is durable but needs projection replay: {error}"
-            ))
-        })?;
-        // The lane guard keeps projection contiguous within this lane.
-        self.journal.visible[self.index].store(published.sequence(), Ordering::SeqCst);
+                Error::OutcomeUnknown(format!(
+                    "approval is durable but needs projection replay: {error}"
+                ))
+            })?;
+        }
+        // Publish the lane's contiguous visibility frontier once all batch items are projected.
+        let last_seq = published.last().expect("non-empty batch").sequence();
+        self.journal.visible[self.index].store(last_seq, Ordering::SeqCst);
         Ok((self.index, published))
     }
 }

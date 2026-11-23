@@ -104,7 +104,7 @@ fn server_workers_settle_mixed_jobs_and_wait_for_preparing_block_before_flush() 
                     Instant::now() < deadline,
                     "approval workers did not quiesce"
                 );
-                runtime.dispatch(Duration::from_millis(20))?;
+                runtime.dispatch_batch(Duration::from_millis(20))?;
             }
             Ok(())
         };
@@ -241,7 +241,7 @@ fn uncertain_publication_completes_waiters_without_dispatching_them() -> Result<
         .submit(&Bytes::from_static(b"y"), || {
             unreachable!("fenced successor")
         })?;
-    assert!(runtime.dispatch(Duration::ZERO)?);
+    assert_eq!(runtime.dispatch_batch(Duration::ZERO)?, 1);
     assert!(matches!(wait(first), Err(Error::OutcomeUnknown(_))));
     assert!(matches!(wait(queued), Err(Error::Conflict(_))));
     assert!(runtime.is_closed_and_idle()?);
@@ -296,7 +296,7 @@ fn files_range_replay_and_checkpoint_preserve_partial_blocks() -> Result<()> {
                 credits.acquire(Class::Nfs, 1, bytes)?,
             )?
             .submit(body, |_| Ok(()))?;
-        assert!(runtime.dispatch(Duration::ZERO)?);
+        assert_eq!(runtime.dispatch_batch(Duration::ZERO)?, 1);
         assert!(matches!(wait(completion)?, Outcome::Complete));
     }
     drop(runtime);
@@ -378,14 +378,14 @@ fn write_and_flush_orders_behind_prior_write_on_disjoint_range() -> Result<()> {
         // Give write_and_flush time to register its volume barrier behind `prior`.
         thread::sleep(Duration::from_millis(30));
         // Dispatching must NOT execute write_and_flush while sector 0 is still preparing!
-        assert!(!rt.dispatch(Duration::from_millis(20))?);
+        assert_eq!(rt.dispatch_batch(Duration::from_millis(20))?, 0);
         assert!(done_rx.try_recv().is_err());
 
         // Now submit sector 0 and dispatch both in order (1 round-trip each -> 2 pending records).
         let prior_done = prior.submit(Bytes::from_static(&[7; SECTOR_BYTES]))?;
-        assert!(rt.dispatch(Duration::from_millis(100))?);
+        assert_eq!(rt.dispatch_batch(Duration::from_millis(100))?, 1);
         assert!(matches!(wait(prior_done)?, Outcome::Complete));
-        assert!(rt.dispatch(Duration::from_millis(100))?);
+        assert_eq!(rt.dispatch_batch(Duration::from_millis(100))?, 1);
         done_rx
             .recv_timeout(Duration::from_secs(3))
             .expect("write_and_flush completed")?;
@@ -397,6 +397,298 @@ fn write_and_flush_orders_behind_prior_write_on_disjoint_range() -> Result<()> {
     owner.read(access, 0, &mut out)?;
     assert_eq!(&out[..SECTOR_BYTES], &[7; SECTOR_BYTES]);
     assert_eq!(&out[SECTOR_BYTES..], &[9; SECTOR_BYTES]);
+    Ok(())
+}
+
+#[test]
+fn group_commit_batches_mixed_block_files_and_s3_with_single_proof_barrier() -> Result<()> {
+    const FILES: DatasetId = DatasetId(15);
+    const BUCKET: DatasetId = DatasetId(16);
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("pool")];
+    let limits = Limits::default();
+    let pool = Pool::create_image(&paths[0], 128 << 20, limits.clone())?;
+    let files = pool.filesystem(FILES, true)?;
+    let inode = files
+        .create_node(
+            files.root(),
+            "file",
+            Kind::File,
+            &SetAttributes::default(),
+            None,
+        )
+        .map_err(|e| Error::Backend(Box::new(e)))?;
+    let access = Access {
+        shard: ShardId(9),
+        volume: VolumeId([71; 16]),
+        owner_epoch: OwnerEpoch(1),
+        attachment: Attachment {
+            generation: 1,
+            writer: [72; 16],
+        },
+    };
+    let native = block::NativeBlockShard::new(pool.raw_store(), access.shard);
+    native.create_volume(access.volume, access.owner_epoch, (8 * SECTOR_BYTES) as u64)?;
+    native.attach(access.volume, access.owner_epoch, access.attachment)?;
+    drop((files, native, pool));
+    Pool::bind_shared_approval(&paths, limits.clone())?;
+
+    let runtime = Runtime::open(&paths, limits.clone())?;
+    let owner = runtime.block_owner(access.shard);
+    let credits = Credits::new(8, limits.memory_bytes, limits.max_transfer_bytes, [true; 3])?;
+
+    // Warm up lane 0's open journal segment so segment-allocation COW I/O does not skew barrier counts.
+    let warmup = owner
+        .admit_write(
+            access,
+            (7 * SECTOR_BYTES) as u64,
+            SECTOR_BYTES,
+            credits.acquire(Class::Block, 1, SECTOR_BYTES)?,
+        )?
+        .submit(Bytes::from_static(&[0x01; SECTOR_BYTES]))?;
+    assert_eq!(runtime.dispatch_batch(Duration::ZERO)?, 1);
+    assert!(matches!(wait(warmup)?, Outcome::Complete));
+
+    // Part A: Mixed Block + Files + S3 batch settles in ONE dispatch_batch call with
+    // exactly 1 payload durability barrier (shared segment) and 1 proof durability barrier!
+    let before = runtime.barrier_counts();
+    let block_done = owner
+        .admit_write(
+            access,
+            0,
+            SECTOR_BYTES,
+            credits.acquire(Class::Block, 1, SECTOR_BYTES)?,
+        )?
+        .submit(Bytes::from_static(&[0x41; SECTOR_BYTES]))?;
+    let file_done = runtime
+        .admit_file(
+            FILES,
+            inode,
+            0,
+            BLOCK_BYTES,
+            credits.acquire(Class::Nfs, 1, BLOCK_BYTES)?,
+        )?
+        .submit(Bytes::from_static(&[0x42; BLOCK_BYTES]), |_| Ok(()))?;
+    let put_done = runtime
+        .admit_put(
+            BUCKET,
+            "batched-obj".into(),
+            ObjectCondition::Missing,
+            vec![43],
+            credits.acquire(Class::S3, 1, 32 * 1024)?,
+        )?
+        .submit(&Bytes::from_static(&[0x43; 32 * 1024]), || Ok(5))?;
+
+    assert_eq!(runtime.dispatch_batch(Duration::ZERO)?, 3);
+    let after = runtime.barrier_counts();
+    assert_eq!(
+        after[0].payload - before[0].payload,
+        1,
+        "3-item mixed batch sharing one segment must execute exactly 1 payload barrier"
+    );
+    assert_eq!(
+        after[0].proof - before[0].proof,
+        1,
+        "3-item mixed batch must execute exactly 1 proof durability barrier"
+    );
+    assert_eq!(after[1], before[1]);
+    assert!(matches!(wait(block_done)?, Outcome::Complete));
+    assert!(matches!(wait(file_done)?, Outcome::Complete));
+    let Outcome::Object(info) = wait(put_done)? else {
+        unreachable!()
+    };
+    assert_eq!(info.application_metadata, [43]);
+    assert_eq!(runtime.pending_status()?.lanes, [4, 0]);
+
+    // Part B: 3 disjoint payload-less Block discards execute with 0 payload + 1 proof barrier!
+    let before_discards = runtime.barrier_counts();
+    let mut discard_done = Vec::new();
+    for sector in 1u64..=3 {
+        let req =
+            block::approval::Request::new(access, sector * SECTOR_BYTES as u64, SECTOR_BYTES)?;
+        let pending = runtime.admit(req.footprint(), None, 0)?;
+        discard_done.push(owner.submit(pending, req, None)?);
+    }
+    assert_eq!(runtime.dispatch_batch(Duration::ZERO)?, 3);
+    let after_discards = runtime.barrier_counts();
+    assert_eq!(after_discards[0].payload - before_discards[0].payload, 0);
+    assert_eq!(
+        after_discards[0].proof - before_discards[0].proof,
+        1,
+        "3-item payload-less batch must execute exactly ONE proof durability barrier"
+    );
+    assert_eq!(after_discards[1], before_discards[1]);
+    for done in discard_done {
+        assert!(matches!(wait(done)?, Outcome::Complete));
+    }
+    assert_eq!(runtime.pending_status()?.lanes, [7, 0]);
+
+    // Reopen without checkpointing to verify replay across all 3 protocols, then checkpoint cleanly.
+    drop((owner, runtime));
+    let runtime = Runtime::open(&paths, limits.clone())?;
+    let owner = runtime.block_owner(access.shard);
+    let mut b_buf = [0u8; SECTOR_BYTES];
+    owner.read(access, 0, &mut b_buf)?;
+    assert_eq!(b_buf, [0x41; SECTOR_BYTES]);
+    let mut f_buf = [0u8; BLOCK_BYTES];
+    assert_eq!(
+        runtime.read_file(FILES, inode, 0, &mut f_buf, |_| Ok(()))?,
+        BLOCK_BYTES
+    );
+    assert_eq!(f_buf, [0x42; BLOCK_BYTES]);
+    let mut s_buf = Vec::new();
+    let replayed = runtime.copy_object(BUCKET, "batched-obj", &mut s_buf)?;
+    assert_eq!(replayed, *info);
+    assert_eq!(s_buf, vec![0x43; 32 * 1024]);
+
+    assert_eq!(runtime.checkpoint(16)?, 7);
+    assert!(runtime.pending_status()?.is_empty());
+    drop((owner, runtime));
+    let runtime = Runtime::open(&paths, limits)?;
+    let owner = runtime.block_owner(access.shard);
+    owner.read(access, 0, &mut b_buf)?;
+    assert_eq!(b_buf, [0x41; SECTOR_BYTES]);
+    s_buf.clear();
+    assert_eq!(
+        runtime.copy_object(BUCKET, "batched-obj", &mut s_buf)?,
+        *info
+    );
+    assert_eq!(s_buf, vec![0x43; 32 * 1024]);
+    Ok(())
+}
+
+#[test]
+fn group_commit_rejects_stale_item_2_of_4_and_preserves_s3_operation_id() -> Result<()> {
+    const FILES: DatasetId = DatasetId(17);
+    const BUCKET: DatasetId = DatasetId(18);
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("pool")];
+    let limits = Limits::default();
+    let pool = Pool::create_image(&paths[0], 128 << 20, limits.clone())?;
+    let files = pool.filesystem(FILES, true)?;
+    let inode = files
+        .create_node(
+            files.root(),
+            "file",
+            Kind::File,
+            &SetAttributes::default(),
+            None,
+        )
+        .map_err(|e| Error::Backend(Box::new(e)))?;
+    let access = Access {
+        shard: ShardId(10),
+        volume: VolumeId([81; 16]),
+        owner_epoch: OwnerEpoch(2),
+        attachment: Attachment {
+            generation: 1,
+            writer: [82; 16],
+        },
+    };
+    let native = block::NativeBlockShard::new(pool.raw_store(), access.shard);
+    native.create_volume(access.volume, access.owner_epoch, (2 * SECTOR_BYTES) as u64)?;
+    native.attach(access.volume, access.owner_epoch, access.attachment)?;
+    drop((files, native, pool));
+    Pool::bind_shared_approval(&paths, limits.clone())?;
+
+    let runtime = Runtime::open(&paths, limits.clone())?;
+    let owner = runtime.block_owner(access.shard);
+    let credits = Credits::new(8, limits.memory_bytes, limits.max_transfer_bytes, [true; 3])?;
+
+    // Queue 4 disjoint items simultaneously: item 2 (index 1) fails validate_epoch in Phase 1;
+    // item 3 (index 2) is an S3 PUT whose operation_id MUST be derived from survivor_offset = 1!
+    let item0 = owner
+        .admit_write(
+            access,
+            0,
+            SECTOR_BYTES,
+            credits.acquire(Class::Block, 1, SECTOR_BYTES)?,
+        )?
+        .submit(Bytes::from_static(&[0x11; SECTOR_BYTES]))?;
+    let item1_stale = runtime
+        .admit_put(
+            BUCKET,
+            "stale-key".into(),
+            ObjectCondition::Missing,
+            vec![22],
+            credits.acquire(Class::S3, 1, 1024)?,
+        )?
+        .submit(&Bytes::from_static(&[0x22; 1024]), || {
+            Err(Error::Conflict("stale owner epoch".into()))
+        })?;
+    let item2_s3 = runtime
+        .admit_put(
+            BUCKET,
+            "survivor-key".into(),
+            ObjectCondition::Missing,
+            vec![33],
+            credits.acquire(Class::S3, 1, 16 * 1024)?,
+        )?
+        .submit(&Bytes::from_static(&[0x33; 16 * 1024]), || Ok(9))?;
+    let item3_files = runtime
+        .admit_file(
+            FILES,
+            inode,
+            0,
+            BLOCK_BYTES,
+            credits.acquire(Class::Nfs, 1, BLOCK_BYTES)?,
+        )?
+        .submit(Bytes::from_static(&[0x44; BLOCK_BYTES]), |_| Ok(()))?;
+
+    assert_eq!(runtime.dispatch_batch(Duration::ZERO)?, 4);
+    assert!(matches!(wait(item0)?, Outcome::Complete));
+    assert!(matches!(wait(item1_stale), Err(Error::Conflict(_))));
+    let Outcome::Object(survivor_obj) = wait(item2_s3)? else {
+        unreachable!()
+    };
+    assert_eq!(survivor_obj.key, "survivor-key");
+    assert_eq!(survivor_obj.application_metadata, [33]);
+    assert!(matches!(wait(item3_files)?, Outcome::Complete));
+
+    // Only 3 contiguous records committed on lane 0 (no sequence hole from item 2!).
+    assert_eq!(runtime.pending_status()?.lanes, [3, 0]);
+    assert!(matches!(
+        runtime.head_object(BUCKET, "stale-key"),
+        Err(Error::NotFound)
+    ));
+
+    // Reopen WITHOUT checkpointing: replay verifies S3 operation_id matches the committed sequence!
+    drop((owner, runtime));
+    let runtime = Runtime::open(&paths, limits.clone())?;
+    let owner = runtime.block_owner(access.shard);
+    assert!(matches!(
+        runtime.head_object(BUCKET, "stale-key"),
+        Err(Error::NotFound)
+    ));
+    let mut s3_out = Vec::new();
+    let replayed = runtime.copy_object(BUCKET, "survivor-key", &mut s3_out)?;
+    assert_eq!(replayed, *survivor_obj);
+    assert_eq!(s3_out, vec![0x33; 16 * 1024]);
+    let mut blk_out = [0u8; SECTOR_BYTES];
+    owner.read(access, 0, &mut blk_out)?;
+    assert_eq!(blk_out, [0x11; SECTOR_BYTES]);
+    let mut fs_out = [0u8; BLOCK_BYTES];
+    assert_eq!(
+        runtime.read_file(FILES, inode, 0, &mut fs_out, |_| Ok(()))?,
+        BLOCK_BYTES
+    );
+    assert_eq!(fs_out, [0x44; BLOCK_BYTES]);
+
+    // Checkpoint all 3 survivors: verifies S3 checkpoint operation_id validation & COW readback!
+    assert_eq!(runtime.checkpoint(8)?, 3);
+    assert!(runtime.pending_status()?.is_empty());
+    drop((owner, runtime));
+
+    let runtime = Runtime::open(&paths, limits)?;
+    assert!(matches!(
+        runtime.head_object(BUCKET, "stale-key"),
+        Err(Error::NotFound)
+    ));
+    s3_out.clear();
+    assert_eq!(
+        runtime.copy_object(BUCKET, "survivor-key", &mut s3_out)?,
+        *survivor_obj
+    );
+    assert_eq!(s3_out, vec![0x33; 16 * 1024]);
     Ok(())
 }
 

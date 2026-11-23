@@ -43,7 +43,7 @@ impl Workers {
             let rt = runtime.clone();
             handles.push(thread::spawn(move || -> Result<()> {
                 while !rt.is_closed_and_idle()? {
-                    rt.dispatch(Duration::from_millis(10))?;
+                    rt.dispatch_batch(Duration::from_millis(10))?;
                 }
                 Ok(())
             }));

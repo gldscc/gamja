@@ -78,19 +78,28 @@ impl Segments {
     }
 
     pub(super) fn position(tail: u64, bytes: u64) -> Result<u64> {
-        if bytes > SEGMENT_BYTES - HEADER {
+        let padded = bytes
+            .checked_next_multiple_of(HEADER)
+            .ok_or(Error::InvalidArgument(
+                "journal record exceeds segment capacity",
+            ))?;
+        if padded > SEGMENT_BYTES - HEADER {
             return Err(Error::InvalidArgument(
                 "journal record exceeds segment capacity",
             ));
         }
-        let offset = tail % SEGMENT_BYTES;
+        let aligned = tail
+            .checked_next_multiple_of(HEADER)
+            .ok_or(Error::InvalidArgument("journal segment address exhausted"))?;
+        let offset = aligned % SEGMENT_BYTES;
         if offset < HEADER {
-            Ok(tail - offset + HEADER)
-        } else if offset + bytes > SEGMENT_BYTES {
-            tail.checked_add(SEGMENT_BYTES - offset + HEADER)
+            Ok(aligned - offset + HEADER)
+        } else if offset + padded > SEGMENT_BYTES {
+            aligned
+                .checked_add(SEGMENT_BYTES - offset + HEADER)
                 .ok_or(Error::InvalidArgument("journal segment address exhausted"))
         } else {
-            Ok(tail)
+            Ok(aligned)
         }
     }
 
@@ -146,19 +155,6 @@ impl Segments {
         self.sync.enable_queue(limits)
     }
 
-    #[cfg(test)]
-    pub(super) fn isolate_cached_queue_for_test(&self, max_transfer: usize) -> Result<()> {
-        let mut guard = self
-            .cached
-            .lock()
-            .map_err(|_| corrupt("journal segment cache poisoned"))?;
-        let (ordinal, file) = guard.take().expect("cached segment");
-        let mut file = Arc::try_unwrap(file).ok().expect("sole segment handle");
-        file.isolate_queue_for_test(max_transfer)?;
-        *guard = Some((ordinal, Arc::new(file)));
-        Ok(())
-    }
-
     pub(crate) fn device_io_stats(&self) -> Option<DeviceIoStats> {
         self.sync.queue_stats()
     }
@@ -173,7 +169,7 @@ impl Segments {
 
     pub(super) fn recover_tail(&self, tail: u64) -> Result<()> {
         let segment = (tail - 1) / SEGMENT_BYTES;
-        let offset = tail - segment * SEGMENT_BYTES;
+        let offset = (tail - segment * SEGMENT_BYTES).next_multiple_of(HEADER);
         match open_file(&self.path(segment), false, &self.sync) {
             Ok(file) if file.metadata()?.len() > offset => file.set_len(offset)?,
             Ok(_) => {}

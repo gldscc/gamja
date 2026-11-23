@@ -16,7 +16,7 @@ use volume::{
     budget::{MemoryLease, WriteCost},
     journal::{
         Record, SLOTS,
-        approval::{Access as RangeAccess, Checkpoint, Decision, Payload, Publication},
+        approval::{Access as RangeAccess, BatchPublication, Checkpoint, Decision, Payload},
     },
 };
 
@@ -155,13 +155,48 @@ pub struct Mutation {
     memory: MemoryLease,
 }
 
+/// Validated Block mutation split into staging buffers and projection context for group commit.
+pub struct PreparedStage {
+    body: Option<Bytes>,
+    encoded: Vec<u8>,
+    epoch: u64,
+    _memory: MemoryLease,
+}
+
+pub struct PreparedContext {
+    access: Access,
+    offset: u64,
+    bytes: usize,
+}
+
+impl PreparedStage {
+    pub fn batch_parts(&mut self) -> (u64, &mut [u8], &[u8]) {
+        (
+            self.epoch,
+            &mut self.encoded,
+            self.body.as_deref().unwrap_or_default(),
+        )
+    }
+}
+
+impl PreparedContext {
+    pub fn project(&self, view: &View, payload: Payload<'_>, record: &Record) -> Result<()> {
+        view.project(payload, record, Decision::decode(record)?)
+    }
+
+    pub fn record_access(&self, owner: &NativeBlockShard) {
+        owner.record_access(self.access, self.offset, self.bytes);
+    }
+}
+
 impl Mutation {
-    pub fn approve(
-        mut self,
+    /// Validate ownership, attachment/epoch scope, and capacity before lane sequence assignment.
+    pub fn prepare_batch(
+        self,
         owner: &NativeBlockShard,
         view: &View,
-        publication: Publication<'_>,
-    ) -> Result<()> {
+        publication: &BatchPublication<'_>,
+    ) -> Result<(PreparedStage, PreparedContext)> {
         view.check_owner(owner)?;
         if !publication.belongs_to(&owner.store) || !owner.store.owns_memory_lease(&self.memory) {
             return Err(Error::Conflict(
@@ -170,18 +205,20 @@ impl Mutation {
         }
         let bytes = self.request.span.count * SECTOR_BYTES;
         let offset = self.request.span.first * SECTOR_BYTES as u64;
-        publication.approve(
-            &mut self.encoded,
-            |lane| lane.append(self.body.as_deref().unwrap_or_default()),
-            || {
-                let (_, capacity) = owner.checked_journal_scope(self.request.access)?;
-                checked_end(capacity, offset, bytes)?;
-                Ok(self.request.access.owner_epoch.0)
-            },
-            |payload, record| view.project(payload, record, Decision::decode(record)?),
-        )?;
-        owner.record_access(self.request.access, offset, bytes);
-        Ok(())
+        let (_, capacity) = owner.checked_journal_scope(self.request.access)?;
+        checked_end(capacity, offset, bytes)?;
+        let stage = PreparedStage {
+            body: self.body,
+            encoded: self.encoded,
+            epoch: self.request.access.owner_epoch.0,
+            _memory: self.memory,
+        };
+        let context = PreparedContext {
+            access: self.request.access,
+            offset,
+            bytes,
+        };
+        Ok((stage, context))
     }
 }
 
