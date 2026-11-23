@@ -1,7 +1,7 @@
 //! One durable decision order across the Store's independent physical append lanes.
 use crate::journal::format::Cursor;
 use crate::journal::{
-    Append, BUFFER_CHARGE, MAX_MUTATION_BYTES, PublishedRecord, Record, SLOTS, Shard,
+    Append, BUFFER_CHARGE, Extent, MAX_MUTATION_BYTES, PublishedRecord, Record, SLOTS, Shard,
 };
 use crate::{Error, Result, Transaction};
 use std::sync::{
@@ -22,14 +22,43 @@ pub struct ApprovalJournal {
     checkpoint: Mutex<()>,
 }
 
-struct Lane<'a> {
-    active: &'a AtomicU8,
+pub(super) struct Lane<'a> {
+    journal: &'a ApprovalJournal,
     index: usize,
 }
 
 impl Drop for Lane<'_> {
     fn drop(&mut self) {
-        self.active.fetch_and(!(1 << self.index), Ordering::Release);
+        self.journal
+            .active
+            .fetch_and(!(1 << self.index), Ordering::Release);
+    }
+}
+
+/// A read of the payload named by this exact decision, on its originating lane.
+pub struct Payload<'a> {
+    lane: usize,
+    shard: &'a Shard,
+    extent: Extent,
+}
+
+impl Payload<'_> {
+    pub fn lane(&self) -> usize {
+        self.lane
+    }
+
+    pub fn read(&self, output: &mut [u8]) -> Result<()> {
+        self.shard.read_payload(self.extent, output)
+    }
+
+    /// The caller verifies the frame digest for a partial read.
+    pub fn read_part(&self, offset: u64, output: &mut [u8]) -> Result<()> {
+        self.shard.read_part(self.extent, offset, output)
+    }
+
+    /// Resolve an immutable reference without copying the payload into the COW tree.
+    pub fn segment_address(&self, offset: u64, bytes: usize) -> Result<crate::Address> {
+        self.shard.segment_address(self.extent, offset, bytes)
     }
 }
 
@@ -65,7 +94,7 @@ impl ApprovalJournal {
     /// The caller publishes the replayed view only after recovery succeeds.
     pub fn recover(
         lanes: [Shard; 2],
-        apply: impl FnMut(usize, &Record, Decision<'_>) -> Result<()>,
+        apply: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
     ) -> Result<Self> {
         if !Arc::ptr_eq(&lanes[0].store, &lanes[1].store)
             || lanes[0].identity.shard == lanes[1].identity.shard
@@ -107,8 +136,9 @@ impl ApprovalJournal {
     pub fn checkpoint(
         &self,
         maximum: usize,
-        mut apply: impl FnMut(&mut Transaction<'_>, usize, &Record, Decision<'_>) -> Result<()>,
+        mut apply: impl FnMut(&mut Transaction<'_>, Payload<'_>, &Record, Decision<'_>) -> Result<()>,
     ) -> Result<usize> {
+        self.healthy()?;
         let store = &self.lanes[0].store;
         if maximum == 0 || maximum.saturating_add(3) > store.limits().max_write_operations {
             return Err(Error::InvalidArgument(
@@ -171,67 +201,43 @@ impl ApprovalJournal {
         Ok(count)
     }
 
-    fn fence(&self) {
+    pub(super) fn fence(&self) {
         for lane in &self.lanes {
             lane.fence();
         }
     }
 
+    pub(super) fn healthy(&self) -> Result<()> {
+        if self.store().is_fenced() {
+            return Err(crate::transaction::fenced());
+        }
+        for shard in &self.lanes {
+            shard.healthy()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn store(&self) -> &crate::Store {
+        &self.lanes[0].store
+    }
+
     /// `encoded` is caller-owned budgeted scratch. Its first HEADER_BYTES are
     /// reserved for the durable envelope and the remaining bytes are the logical edits.
     /// The executor keeps the receipt until projection of the published decision settles.
+    #[cfg(test)]
     pub fn approve(
         &self,
         epoch: u64,
         encoded: &mut [u8],
         stage: impl for<'a> FnOnce(&'a Shard) -> Result<Append<'a>>,
-        project: impl FnOnce(usize, &Record) -> Result<()>,
+        project: impl FnOnce(Payload<'_>, &Record) -> Result<()>,
     ) -> Result<(usize, PublishedRecord)> {
-        if !(HEADER + 1..=MAX_MUTATION_BYTES).contains(&encoded.len()) {
-            return Err(Error::InvalidArgument(
-                "approval decision outside proof size bound",
-            ));
-        }
-        for shard in &self.lanes {
-            shard.healthy()?;
-        }
-        let lane = self.claim_lane()?;
-        let shard = &self.lanes[lane.index];
-        // Allocate only once this append owns its physical writer. Orders within
-        // one lane are monotone even if different lanes stabilize out of order.
-        let append = stage(shard)?;
-        if !std::ptr::eq(append.shard, shard) {
-            return Err(Error::InvalidArgument(
-                "prepared append belongs to another approval lane",
-            ));
-        }
-        let order = self
-            .order
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |order| {
-                order.checked_add(1)
-            })
-            .map_err(|_| Error::ResourceExhausted("Store approval order exhausted".into()))?
-            + 1;
-        encoded[..4].copy_from_slice(MAGIC);
-        encoded[4..12].copy_from_slice(&order.to_be_bytes());
-        encoded[12..HEADER].copy_from_slice(&epoch.to_be_bytes());
-        let published = append.publish(encoded).inspect_err(|error| {
-            if matches!(error, Error::OutcomeUnknown(_)) {
-                self.fence();
-            }
-        })?;
-        project(lane.index, &published).map_err(|error| {
-            self.fence();
-            Error::OutcomeUnknown(format!(
-                "approval is durable but needs projection replay: {error}"
-            ))
-        })?;
-        // The lane guard keeps projection contiguous within this lane.
-        self.visible[lane.index].store(published.sequence(), Ordering::SeqCst);
-        Ok((lane.index, published))
+        self.claim_lane()?
+            .approve(encoded, stage, || Ok(epoch), project)
     }
 
-    fn claim_lane(&self) -> Result<Lane<'_>> {
+    pub(super) fn claim_lane(&self) -> Result<Lane<'_>> {
+        self.healthy()?;
         let mut candidates = (1 << self.lanes.len()) - 1;
         while candidates != 0 {
             let previous = self
@@ -243,7 +249,7 @@ impl ApprovalJournal {
                 .map_err(|_| Error::ResourceExhausted("Store approval lanes are busy".into()))?;
             let index = (!previous & candidates).trailing_zeros() as usize;
             let lane = Lane {
-                active: &self.active,
+                journal: self,
                 index,
             };
             let state = self.lanes[index].state()?;
@@ -255,6 +261,66 @@ impl ApprovalJournal {
         Err(Error::ResourceExhausted(
             "Store approval lanes need checkpoint space".into(),
         ))
+    }
+}
+
+impl Lane<'_> {
+    pub(super) fn approve(
+        self,
+        encoded: &mut [u8],
+        stage: impl for<'a> FnOnce(&'a Shard) -> Result<Append<'a>>,
+        validate_epoch: impl FnOnce() -> Result<u64>,
+        project: impl FnOnce(Payload<'_>, &Record) -> Result<()>,
+    ) -> Result<(usize, PublishedRecord)> {
+        if !(HEADER + 1..=MAX_MUTATION_BYTES).contains(&encoded.len()) {
+            return Err(Error::InvalidArgument(
+                "approval decision outside proof size bound",
+            ));
+        }
+        let shard = &self.journal.lanes[self.index];
+        // Allocate only once this append owns its physical writer. Orders within
+        // one lane are monotone even if different lanes stabilize out of order.
+        let append = stage(shard)?;
+        if !std::ptr::eq(append.shard, shard) {
+            return Err(Error::InvalidArgument(
+                "prepared append belongs to another approval lane",
+            ));
+        }
+        let epoch = validate_epoch()?;
+        let order = self
+            .journal
+            .order
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |order| {
+                order.checked_add(1)
+            })
+            .map_err(|_| Error::ResourceExhausted("Store approval order exhausted".into()))?
+            + 1;
+        encoded[..4].copy_from_slice(MAGIC);
+        encoded[4..12].copy_from_slice(&order.to_be_bytes());
+        encoded[12..HEADER].copy_from_slice(&epoch.to_be_bytes());
+        self.journal.healthy()?;
+        let published = append.publish(encoded).inspect_err(|error| {
+            if matches!(error, Error::OutcomeUnknown(_)) {
+                self.journal.fence();
+            }
+        })?;
+        project(
+            Payload {
+                lane: self.index,
+                shard,
+                extent: published.extent(),
+            },
+            &published,
+        )
+        .map_err(|error| {
+            self.journal.fence();
+            Error::OutcomeUnknown(format!(
+                "approval is durable but needs projection replay: {error}"
+            ))
+        })?;
+        // The lane guard keeps projection contiguous within this lane.
+        self.journal.visible[self.index].store(published.sequence(), Ordering::SeqCst);
+        Ok((self.index, published))
     }
 }
 
@@ -300,7 +366,7 @@ impl<'a> Replay<'a> {
 fn merge(
     streams: &mut [Replay<'_>; 2],
     maximum: usize,
-    mut apply: impl FnMut(usize, &Record, Decision<'_>) -> Result<()>,
+    mut apply: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
 ) -> Result<(usize, u64, [Cursor; 2])> {
     let mut ends = streams.each_ref().map(|stream| stream.cursor);
     let mut heads = [streams[0].read()?, streams[1].read()?];
@@ -318,7 +384,12 @@ fn merge(
             ));
         }
         last_order = decision.order;
-        apply(lane, &record, decision)?;
+        let payload = Payload {
+            lane,
+            shard: streams[lane].shard,
+            extent: record.extent(),
+        };
+        apply(payload, &record, decision)?;
         ends[lane] = record.cut;
         drop(record);
         count += 1;

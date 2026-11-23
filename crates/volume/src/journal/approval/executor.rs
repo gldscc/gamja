@@ -1,0 +1,237 @@
+//! Bounded dispatch from admission through durable publication and projection.
+use super::{
+    Access, ApprovalJournal, Decision, Payload, Receipt, Schedule, check_footprint, replay::Lane,
+};
+use crate::{
+    Error, Result, Transaction,
+    budget::MemoryLease,
+    journal::{Append, PublishedRecord, Record, Shard},
+};
+use std::{
+    cell::Cell,
+    sync::{Condvar, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+/// One worker owns a dispatched command until its outcome is settled.
+pub enum Work<'a, D> {
+    Barrier(D),
+    Mutation(D, Publication<'a>),
+}
+
+/// A single-use reservation for one physical approval stream.
+pub struct Publication<'a> {
+    lane: Lane<'a>,
+    visible: &'a Cell<bool>,
+    journal: &'a ApprovalJournal,
+}
+
+impl Publication<'_> {
+    /// The epoch check runs after staging and immediately before signing the
+    /// decision. The request's footprint must cover any transition that can
+    /// invalidate its epoch.
+    pub fn approve(
+        self,
+        encoded: &mut [u8],
+        stage: impl for<'s> FnOnce(&'s Shard) -> Result<Append<'s>>,
+        validate_epoch: impl FnOnce() -> Result<u64>,
+        project: impl FnOnce(Payload<'_>, &Record) -> Result<()>,
+    ) -> Result<(usize, PublishedRecord)> {
+        let result = self.lane.approve(encoded, stage, validate_epoch, project);
+        self.visible.set(result.is_ok());
+        if matches!(result, Err(Error::OutcomeUnknown(_))) {
+            self.journal.fence();
+        }
+        result
+    }
+}
+
+/// Fixed worker storage is charged to the Store. Deep footprint and payload
+/// storage remains covered by the ingress request credits carried by F and D.
+pub struct Executor<F, D, const SLOTS: usize> {
+    journal: ApprovalJournal,
+    schedule: Mutex<Schedule<F, D, SLOTS>>,
+    changed: Condvar,
+    _memory: MemoryLease,
+}
+
+impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
+    pub fn new(journal: ApprovalJournal) -> Result<Self> {
+        let schedule = Schedule::new(0)?;
+        let memory = journal
+            .store()
+            .reserve_memory(std::mem::size_of::<Self>())?;
+        Ok(Self {
+            journal,
+            schedule: Mutex::new(schedule),
+            changed: Condvar::new(),
+            _memory: memory,
+        })
+    }
+
+    pub fn register<R: Ord>(&self, footprint: F) -> Result<Receipt>
+    where
+        F: AsRef<[Access<R>]>,
+    {
+        check_footprint(footprint.as_ref())?;
+        let mut schedule = self.lock()?;
+        self.journal.healthy()?;
+        schedule.register_canonical(footprint)
+    }
+
+    pub fn prepared(&self, receipt: Receipt, decision: D) -> Result<()> {
+        self.prepare(receipt, decision, false)
+    }
+
+    /// A barrier has a footprint and an outcome, but produces no journal record.
+    pub fn barrier(&self, receipt: Receipt, decision: D) -> Result<()> {
+        self.prepare(receipt, decision, true)
+    }
+
+    fn prepare(&self, receipt: Receipt, decision: D, barrier: bool) -> Result<()> {
+        let mut schedule = self.lock()?;
+        self.journal.healthy()?;
+        schedule.prepare(receipt, decision, barrier)?;
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    pub fn cancel(&self, receipt: Receipt) -> Result<(F, Option<D>)> {
+        let mut schedule = self.lock()?;
+        let canceled = schedule.cancel(receipt)?;
+        self.changed.notify_all();
+        Ok(canceled)
+    }
+
+    /// Called by a bounded background worker. The callback runs without the
+    /// schedule lock. Deliver the returned result to the requester after this
+    /// function returns, when its footprint has been settled.
+    pub fn dispatch<T>(
+        &self,
+        wait: Duration,
+        run: impl FnOnce(Receipt, Work<'_, D>) -> Result<T>,
+    ) -> Result<Option<(Receipt, Result<T>)>> {
+        let started = Instant::now();
+        let (receipt, decision, lane) = {
+            let mut schedule = self.lock()?;
+            loop {
+                self.journal.healthy()?;
+                if schedule.ready != 0 {
+                    let lane = if schedule.ready & !schedule.barriers != 0 {
+                        match self.journal.claim_lane() {
+                            Ok(lane) => Some(lane),
+                            Err(Error::ResourceExhausted(_)) => None,
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((receipt, decision, barrier)) =
+                        schedule.take_dispatchable(lane.is_some())
+                    {
+                        break (receipt, decision, if barrier { None } else { lane });
+                    }
+                }
+                let remaining = wait.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Ok(None);
+                }
+                schedule = self
+                    .changed
+                    .wait_timeout(schedule, remaining)
+                    .map_err(|_| self.poisoned())?
+                    .0;
+            }
+        };
+
+        let mut unsettled = Unsettled {
+            executor: self,
+            armed: true,
+        };
+        let mutation = lane.is_some();
+        let visible = Cell::new(false);
+        let work = match lane {
+            Some(lane) => Work::Mutation(
+                decision,
+                Publication {
+                    lane,
+                    visible: &visible,
+                    journal: &self.journal,
+                },
+            ),
+            None => Work::Barrier(decision),
+        };
+        let mut outcome = run(receipt, work);
+        if let Err(error) = self.journal.healthy() {
+            outcome = Err(error);
+        } else if mutation {
+            match (&outcome, visible.get()) {
+                (Ok(_), false) => {
+                    outcome = Err(Error::Conflict(
+                        "approval worker returned without publishing".into(),
+                    ));
+                }
+                (Err(error), true) => {
+                    outcome = Err(Error::OutcomeUnknown(format!(
+                        "worker failed after approval: {error}"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if matches!(outcome, Err(Error::OutcomeUnknown(_))) {
+            // Drop the guard to fence queued successors before returning.
+            return Ok(Some((receipt, outcome)));
+        }
+        let mut schedule = self.lock()?;
+        let footprint = schedule.finish(receipt)?;
+        unsettled.armed = false;
+        self.changed.notify_all();
+        drop(schedule);
+        drop(footprint);
+        Ok(Some((receipt, outcome)))
+    }
+
+    pub fn checkpoint(
+        &self,
+        maximum: usize,
+        apply: impl FnMut(&mut Transaction<'_>, Payload<'_>, &Record, Decision<'_>) -> Result<()>,
+    ) -> Result<usize> {
+        let result = self.journal.checkpoint(maximum, apply);
+        let _schedule = self.lock()?;
+        self.changed.notify_all();
+        result
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Schedule<F, D, SLOTS>>> {
+        self.schedule.lock().map_err(|_| self.poisoned())
+    }
+
+    fn poisoned(&self) -> Error {
+        self.journal.fence();
+        self.changed.notify_all();
+        Error::OutcomeUnknown("approval executor lost its schedule; reopen the Store".into())
+    }
+}
+
+struct Unsettled<'a, F, D, const SLOTS: usize> {
+    executor: &'a Executor<F, D, SLOTS>,
+    armed: bool,
+}
+
+impl<F, D, const SLOTS: usize> Drop for Unsettled<'_, F, D, SLOTS> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _schedule = self
+                .executor
+                .schedule
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            self.executor.journal.fence();
+            self.executor.changed.notify_all();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

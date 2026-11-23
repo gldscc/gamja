@@ -1,6 +1,8 @@
 //! Orders in-flight Store approvals by their complete logical footprints.
+mod executor;
 mod replay;
-pub use replay::{ApprovalJournal, Decision};
+pub use executor::{Executor, Publication, Work};
+pub use replay::{ApprovalJournal, Decision, Payload};
 
 use crate::{Error, Result};
 use std::cmp::Ordering;
@@ -41,17 +43,18 @@ struct Entry<F, D> {
 
 /// A Store executor registers each whole request before its body is prepared.
 /// The caller supplies footprint storage charged to the existing request budget.
-pub struct Schedule<F, D, const SLOTS: usize> {
+struct Schedule<F, D, const SLOTS: usize> {
     identity: u64,
     entries: [Option<Entry<F, D>>; SLOTS],
     active: u64,
     ready: u64,
+    barriers: u64,
     sequence: u64,
     next_ready: u32,
 }
 
 impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
-    pub fn new(last_sequence: u64) -> Result<Self> {
+    fn new(last_sequence: u64) -> Result<Self> {
         if !(1..=64).contains(&SLOTS) {
             return Err(Error::InvalidArgument("approval slots must be in 1..=64"));
         }
@@ -60,21 +63,26 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
             entries: std::array::from_fn(|_| None),
             active: 0,
             ready: 0,
+            barriers: 0,
             sequence: last_sequence,
             next_ready: 0,
         })
     }
 
-    pub fn register<R: Ord>(&mut self, footprint: F) -> Result<Receipt>
+    #[cfg(test)]
+    fn register<R: Ord>(&mut self, footprint: F) -> Result<Receipt>
+    where
+        F: AsRef<[Access<R>]>,
+    {
+        check_footprint(footprint.as_ref())?;
+        self.register_canonical(footprint)
+    }
+
+    fn register_canonical<R: Ord>(&mut self, footprint: F) -> Result<Receipt>
     where
         F: AsRef<[Access<R>]>,
     {
         let accesses = footprint.as_ref();
-        if !canonical(accesses) {
-            return Err(Error::InvalidArgument(
-                "approval footprint is not canonical",
-            ));
-        }
         let slot = self.active.trailing_ones() as usize;
         if slot >= SLOTS {
             return Err(Error::ResourceExhausted(
@@ -111,25 +119,45 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
     }
 
     /// The body is ready. Conflicting predecessors still have to settle.
-    pub fn prepared(&mut self, receipt: Receipt, decision: D) -> Result<()> {
+    #[cfg(test)]
+    fn prepared(&mut self, receipt: Receipt, decision: D) -> Result<()> {
+        self.prepare(receipt, decision, false)
+    }
+
+    fn prepare(&mut self, receipt: Receipt, decision: D, barrier: bool) -> Result<()> {
         let entry = self.entry(receipt)?;
         if !matches!(entry.phase, Phase::Preparing) {
             return Err(Error::Conflict("approval was already prepared".into()));
         }
         entry.phase = Phase::Prepared(decision);
-        if entry.before == 0 {
-            self.ready |= 1 << receipt.slot;
+        let ready = entry.before == 0;
+        let bit = 1 << receipt.slot;
+        if barrier {
+            self.barriers |= bit;
+        }
+        if ready {
+            self.ready |= bit;
         }
         Ok(())
     }
 
-    pub fn take_ready(&mut self) -> Option<(Receipt, D)> {
-        if self.ready == 0 {
+    #[cfg(test)]
+    fn take_ready(&mut self) -> Option<(Receipt, D)> {
+        self.take_dispatchable(true)
+            .map(|(receipt, decision, _)| (receipt, decision))
+    }
+
+    fn take_dispatchable(&mut self, has_lane: bool) -> Option<(Receipt, D, bool)> {
+        let ready = if has_lane {
+            self.ready
+        } else {
+            self.ready & self.barriers
+        };
+        if ready == 0 {
             return None;
         }
         // Rotate the starting bit so recycled low slots cannot starve high slots.
-        let slot =
-            (self.ready.rotate_right(self.next_ready).trailing_zeros() + self.next_ready) % 64;
+        let slot = (ready.rotate_right(self.next_ready).trailing_zeros() + self.next_ready) % 64;
         let entry = self.entries[slot as usize]
             .as_mut()
             .expect("ready approval slot");
@@ -138,11 +166,11 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
         };
         self.ready &= !(1 << slot);
         self.next_ready = (slot + 1) % 64;
-        Some((entry.receipt, decision))
+        Some((entry.receipt, decision, self.barriers & (1 << slot) != 0))
     }
 
     /// The executor releases the footprint after settling the outcome and read view.
-    pub fn finish(&mut self, receipt: Receipt) -> Result<F> {
+    fn finish(&mut self, receipt: Receipt) -> Result<F> {
         if !matches!(self.entry(receipt)?.phase, Phase::Running) {
             return Err(Error::Conflict("approval has not been dispatched".into()));
         }
@@ -150,7 +178,7 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
     }
 
     /// Only work that has never reached a publisher can be abandoned.
-    pub fn cancel(&mut self, receipt: Receipt) -> Result<(F, Option<D>)> {
+    fn cancel(&mut self, receipt: Receipt) -> Result<(F, Option<D>)> {
         if matches!(self.entry(receipt)?.phase, Phase::Running) {
             return Err(Error::Conflict(
                 "approval outcome must be settled by its executor".into(),
@@ -179,6 +207,7 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
             .expect("released approval slot");
         self.active &= !bit;
         self.ready &= !bit;
+        self.barriers &= !bit;
         visit_bits(entry.before, |index, _| {
             self.entries[index]
                 .as_mut()
@@ -206,8 +235,8 @@ fn visit_bits(mut bits: u64, mut visit: impl FnMut(usize, u64)) {
     }
 }
 
-fn canonical<R: Ord>(accesses: &[Access<R>]) -> bool {
-    !accesses.is_empty()
+fn check_footprint<R: Ord>(accesses: &[Access<R>]) -> Result<()> {
+    let canonical = !accesses.is_empty()
         && accesses.iter().all(|access| access.start < access.end)
         && accesses
             .windows(2)
@@ -215,7 +244,13 @@ fn canonical<R: Ord>(accesses: &[Access<R>]) -> bool {
                 Ordering::Less => true,
                 Ordering::Equal => pair[0].end <= pair[1].start,
                 Ordering::Greater => false,
-            })
+            });
+    if !canonical {
+        return Err(Error::InvalidArgument(
+            "approval footprint is not canonical",
+        ));
+    }
+    Ok(())
 }
 
 fn conflicts<R: Ord>(mut left: &[Access<R>], mut right: &[Access<R>]) -> bool {

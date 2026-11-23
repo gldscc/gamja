@@ -208,7 +208,7 @@ fn reopening_merges_both_lanes_and_discards_an_unpublished_body() -> Result<()> 
     };
     let mut first_orders = Vec::new();
     let journal = ApprovalJournal::recover(open_lanes(&store)?, |lane, _, decision| {
-        first_orders.push((lane, decision.order));
+        first_orders.push((lane.lane(), decision.order));
         Ok(())
     })?;
     assert_eq!(first_orders, [(1, 1)]);
@@ -231,7 +231,7 @@ fn reopening_merges_both_lanes_and_discards_an_unpublished_body() -> Result<()> 
     let mut recovered = Vec::new();
     let journal = ApprovalJournal::recover(open_lanes(&store)?, |lane, record, decision| {
         recovered.push((
-            lane,
+            lane.lane(),
             record.sequence(),
             decision.order,
             decision.epoch,
@@ -311,7 +311,7 @@ fn checkpoint_excludes_a_blocked_projection_and_replays_its_lower_order() -> Res
             assert!(store.get(b"visible-peer")?.is_none());
             assert_eq!(
                 journal.checkpoint(1, |tx, lane, _, decision| {
-                    assert_eq!((lane, decision.order), (1, 2));
+                    assert_eq!((lane.lane(), decision.order), (1, 2));
                     tx.put(b"visible-peer", decision.mutation)
                 })?,
                 1
@@ -335,7 +335,7 @@ fn checkpoint_excludes_a_blocked_projection_and_replays_its_lower_order() -> Res
     );
     let mut replayed = Vec::new();
     let journal = ApprovalJournal::recover(lanes, |lane, _, decision| {
-        replayed.push((lane, decision.order, decision.mutation[0]));
+        replayed.push((lane.lane(), decision.order, decision.mutation[0]));
         Ok(())
     })?;
     assert_eq!(replayed, [(0, 1, b'a')]);
@@ -381,7 +381,7 @@ fn checkpoint_io_failure_recovers_both_lane_cursors_and_edits_together() -> Resu
         tx.inject_fault(fault)?;
         tx.abort()?;
         let result = journal.checkpoint(2, |tx, lane, _, decision| {
-            tx.put(&key(lane), &decision.order.to_be_bytes())
+            tx.put(&key(lane.lane()), &decision.order.to_be_bytes())
         });
         let events = store.inner.group.lock().unwrap().io_events();
         if fault.is_none() {
@@ -398,7 +398,7 @@ fn checkpoint_io_failure_recovers_both_lane_cursors_and_edits_together() -> Resu
         ];
         let mut replayed = Vec::new();
         ApprovalJournal::recover(lanes, |lane, _, decision| {
-            replayed.push((lane, decision.order));
+            replayed.push((lane.lane(), decision.order));
             Ok(())
         })?;
         let snapshot = store.snapshot()?;
@@ -454,5 +454,53 @@ fn full_proof_ring_leaves_the_other_lane_available() -> Result<()> {
     let (lane, record) =
         journal.approve(1, &mut decision, |shard| shard.append(b"c"), |_, _| Ok(()))?;
     assert_eq!((lane, record.sequence()), (0, SLOTS + 1));
+    Ok(())
+}
+
+#[test]
+fn checkpoint_retains_a_canonical_payload_reference_across_reopen() -> Result<()> {
+    use crate::{
+        Address,
+        journal::{
+            Shard,
+            tests::{create_pool, reopen_pool},
+        },
+    };
+
+    let directory = tempfile::tempdir()?;
+    let [a, b] = [directory.path().join("a"), directory.path().join("b")];
+    let store = create_pool(directory.path());
+    let journal = ApprovalJournal::recover(
+        [
+            Shard::create_segmented(&a, store.clone(), 0)?,
+            Shard::create_segmented(&b, store.clone(), 1)?,
+        ],
+        |_, _, _| unreachable!("new journal is empty"),
+    )?;
+    let body = *b"first sector";
+    let mut decision = [0; Decision::HEADER_BYTES + 1];
+    journal.approve(1, &mut decision, |shard| shard.append(&body), |_, _| Ok(()))?;
+
+    assert_eq!(
+        journal.checkpoint(1, |tx, payload, _, _| {
+            let address = payload.segment_address(0, body.len())?;
+            tx.put(b"sector", &address.encode())
+        })?,
+        1
+    );
+    drop((journal, store));
+
+    let store = reopen_pool(directory.path());
+    let _journal = ApprovalJournal::recover(
+        [
+            Shard::open(&a, store.clone(), 0)?,
+            Shard::open(&b, store.clone(), 1)?,
+        ],
+        |_, _, _| unreachable!("checkpointed decisions must not replay"),
+    )?;
+    let address = Address::decode(&store.get(b"sector")?.expect("checkpointed reference"))?;
+    let mut recovered = [0; 12];
+    store.read_bytes(address, &mut recovered)?;
+    assert_eq!(recovered, body);
     Ok(())
 }
