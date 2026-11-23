@@ -53,7 +53,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let (trees, epoch) = options;
         name_key(source_parent, source)?;
         name_key(target_parent, target)?;
-        let _admission = self.admit_cow()?;
         let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
         let mut tx = self.begin_write()?;
         tx.set_durability(Durability::Immediate).map_err(backend)?;

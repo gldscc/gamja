@@ -5,10 +5,7 @@ use crate::{
     device::{FaultInjection, Group},
     tree::Tree,
 };
-use std::sync::{
-    Arc, MutexGuard,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::MutexGuard;
 mod admission;
 mod commit;
 mod geometry;
@@ -30,21 +27,8 @@ pub struct Transaction<'a> {
     dirty: bool,
     failed: bool,
     closed: bool,
-    checkpoint: Option<Arc<CheckpointPublication>>,
     _working: Lease,
     _permit: Permit,
-}
-
-/// Evidence from the transaction that carries a journal checkpoint cursor.
-pub(crate) struct CheckpointPublication {
-    committed: AtomicBool,
-    _memory: Lease,
-}
-
-impl CheckpointPublication {
-    pub(crate) fn committed(&self) -> bool {
-        self.committed.load(Ordering::Acquire)
-    }
 }
 
 impl Transaction<'_> {
@@ -54,22 +38,6 @@ impl Transaction<'_> {
 
     pub fn id(&self) -> [u8; 16] {
         self.inner.id
-    }
-
-    pub(crate) fn checkpoint_publication(&mut self) -> Result<Arc<CheckpointPublication>> {
-        if let Some(publication) = &self.checkpoint {
-            return Ok(publication.clone());
-        }
-        let memory = self.inner.reserve(
-            size_of::<CheckpointPublication>() + 64,
-            crate::budget::Class::General,
-        )?;
-        let publication = Arc::new(CheckpointPublication {
-            committed: AtomicBool::new(false),
-            _memory: memory,
-        });
-        self.checkpoint = Some(publication.clone());
-        Ok(publication)
     }
     pub fn limits(&self) -> &crate::budget::Limits {
         self.inner.budget.limits()

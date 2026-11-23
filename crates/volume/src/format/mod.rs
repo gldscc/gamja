@@ -13,19 +13,18 @@ pub const BANK_PAGES: usize = 33;
 pub const BANK_START: u64 = 64 * 1024;
 pub const BANK_BYTES: u64 = BANK_PAGES as u64 * PAGE_BYTES as u64;
 pub const ROOT_OFFSETS: [u64; 2] = [2 * PAGE_BYTES as u64, 3 * PAGE_BYTES as u64];
-pub const WITNESS_OFFSETS: [u64; 2] = [4 * PAGE_BYTES as u64, 5 * PAGE_BYTES as u64];
 pub const WITNESS_BANKS: [[u64; 2]; 2] = [
-    WITNESS_OFFSETS,
+    [4 * PAGE_BYTES as u64, 5 * PAGE_BYTES as u64],
     [8 * PAGE_BYTES as u64, 9 * PAGE_BYTES as u64],
 ];
 pub const ACTIVATION_OFFSET: u64 = PAGE_BYTES as u64;
 pub const CHECKSUM_OFFSET: usize = PAGE_BYTES - 32;
-const DEVICE_MAGIC: &[u8; 8] = b"GAMJAV02";
-const ROOT_MAGIC: &[u8; 8] = b"GAMJAR02";
-const WITNESSED_ROOT_VERSION: u32 = 4;
-const WITNESS_MAGIC: &[u8; 8] = b"GAMJAW02";
-const ACTIVE_MAGIC: &[u8; 8] = b"GAMJAA02";
-const SEGMENT_MAGIC: &[u8; 8] = b"GAMJAS02";
+pub(crate) const FORMAT_VERSION: u32 = 1;
+const DEVICE_MAGIC: &[u8; 8] = b"GAMJAV01";
+const ROOT_MAGIC: &[u8; 8] = b"GAMJAR01";
+const WITNESS_MAGIC: &[u8; 8] = b"GAMJAW01";
+const ACTIVE_MAGIC: &[u8; 8] = b"GAMJAA01";
+const SEGMENT_MAGIC: &[u8; 8] = b"GAMJAS01";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceHeader {
@@ -34,8 +33,6 @@ pub struct DeviceHeader {
     pub id: u32,
     pub control: bool,
     pub replacement: bool,
-    pub banked_witnesses: bool,
-    pub packed_tree_pages: bool,
     pub initial_capacity: u64,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +60,6 @@ pub struct Root {
     pub generation: u64,
     pub next_device: u32,
     pub app_root: Option<Address>,
-    pub requires_witness: bool,
     pub members: Vec<Member>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,14 +100,11 @@ fn checksum(mut page: [u8; PAGE_BYTES]) -> [u8; PAGE_BYTES] {
 fn base(magic: &[u8; 8]) -> [u8; PAGE_BYTES] {
     let mut page = [0; PAGE_BYTES];
     page[..8].copy_from_slice(magic);
-    put32(&mut page, 8, 2);
+    put32(&mut page, 8, FORMAT_VERSION);
     page
 }
 fn verify(page: &[u8; PAGE_BYTES], magic: &[u8; 8]) -> Result<()> {
-    verify_versions(page, magic, &[2])
-}
-fn verify_versions(page: &[u8; PAGE_BYTES], magic: &[u8; 8], versions: &[u32]) -> Result<()> {
-    if &page[..8] != magic || !versions.contains(&get32(page, 8)) {
+    if &page[..8] != magic || get32(page, 8) != FORMAT_VERSION {
         return Err(invalid("unknown device record format"));
     }
     if blake3::hash(&page[..CHECKSUM_OFFSET]).as_bytes() != &page[CHECKSUM_OFFSET..] {
@@ -128,29 +121,8 @@ fn zero(bytes: &[u8]) -> Result<()> {
 }
 
 impl DeviceHeader {
-    pub(crate) fn witness_banks(&self) -> &'static [[u64; 2]] {
-        if self.banked_witnesses {
-            &WITNESS_BANKS
-        } else {
-            &WITNESS_BANKS[..1]
-        }
-    }
-
-    pub(crate) fn witness_bank(&self, root_slot: usize) -> usize {
-        if self.banked_witnesses { root_slot } else { 0 }
-    }
-
-    pub(crate) fn witness_offsets(&self, root_slot: usize) -> [u64; 2] {
-        WITNESS_BANKS[self.witness_bank(root_slot)]
-    }
-
     pub fn encode(&self) -> [u8; PAGE_BYTES] {
         let mut p = base(DEVICE_MAGIC);
-        if self.packed_tree_pages {
-            put32(&mut p, 8, 4);
-        } else if self.banked_witnesses {
-            put32(&mut p, 8, 3);
-        }
         put32(&mut p, 12, PAGE_BYTES as u32);
         put64(&mut p, 16, SEGMENT_BYTES);
         p[24..40].copy_from_slice(&self.group);
@@ -163,7 +135,7 @@ impl DeviceHeader {
         checksum(p)
     }
     pub fn decode(p: &[u8; PAGE_BYTES]) -> Result<Self> {
-        verify_versions(p, DEVICE_MAGIC, &[2, 3, 4])?;
+        verify(p, DEVICE_MAGIC)?;
         if get32(p, 12) != PAGE_BYTES as u32
             || get64(p, 16) != SEGMENT_BYTES
             || get64(p, 64) != DATA_START
@@ -183,15 +155,12 @@ impl DeviceHeader {
             id: get32(p, 56),
             control: p[60] == 1,
             replacement: p[61] == 1,
-            banked_witnesses: get32(p, 8) >= 3,
-            packed_tree_pages: get32(p, 8) == 4,
             initial_capacity: get64(p, 72),
         };
         if h.group == [0; 16]
             || h.uuid == [0; 16]
             || h.id >= FIRST_JOURNAL_DEVICE
             || (h.control && h.id != 0)
-            || (h.banked_witnesses && !h.control)
         {
             return Err(invalid("invalid device identity"));
         }
@@ -203,20 +172,6 @@ impl Root {
     pub fn encode(&self) -> Result<[u8; PAGE_BYTES]> {
         self.validate()?;
         let mut p = base(ROOT_MAGIC);
-        // Older writers reset next_device from the last member. Reconfigured roots must reject
-        // those binaries so a removed ID can never be silently reused after downgrade.
-        if self.requires_witness {
-            // Older readers cannot recover this root based on its checksum alone.
-            put32(&mut p, 8, WITNESSED_ROOT_VERSION);
-        } else if self.next_device != self.members.len() as u32
-            || self
-                .members
-                .iter()
-                .enumerate()
-                .any(|(i, m)| m.id != i as u32)
-        {
-            put32(&mut p, 8, 3);
-        }
         put32(&mut p, 12, PAGE_BYTES as u32);
         p[16..32].copy_from_slice(&self.group);
         p[32..48].copy_from_slice(&self.control);
@@ -244,7 +199,7 @@ impl Root {
         Ok(checksum(p))
     }
     pub fn decode(p: &[u8; PAGE_BYTES]) -> Result<Self> {
-        verify_versions(p, ROOT_MAGIC, &[2, 3, WITNESSED_ROOT_VERSION])?;
+        verify(p, ROOT_MAGIC)?;
         if get32(p, 12) != PAGE_BYTES as u32
             || get64(p, 96) != SEGMENT_BYTES
             || get64(p, 104) != DATA_START
@@ -288,7 +243,6 @@ impl Root {
             generation: get64(p, 48),
             next_device: get32(p, 60),
             app_root,
-            requires_witness: get32(p, 8) == WITNESSED_ROOT_VERSION,
             members,
         };
         root.validate()?;

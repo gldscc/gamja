@@ -6,15 +6,11 @@ use super::{
 use bytes::Bytes;
 use contracts::block::{BlockOwner, BufferedSectorWrite, shared_approval_error};
 use model::{Error, Result};
-use std::{
-    sync::{Condvar, Mutex, MutexGuard, mpsc},
-    time::Duration,
-};
+use std::sync::{Mutex, MutexGuard, mpsc};
 
 pub(super) struct Lane {
     cross_volume: bool,
     slot: Mutex<Option<Slot>>,
-    ready: Condvar,
 }
 
 struct Slot {
@@ -23,19 +19,11 @@ struct Slot {
     follower: Option<Follower>,
 }
 
-pub(super) struct Follower {
+struct Follower {
     access: Access,
-    pub(super) offset: u64,
-    pub(super) body: Bytes,
-    pub(super) done: mpsc::Sender<Result<()>>,
-}
-
-impl Follower {
-    pub(super) fn reply_shared(self, decision: &Result<()>) {
-        let reply = decision.as_ref().copied().map_err(shared_approval_error);
-        drop(self.body);
-        let _ = self.done.send(reply);
-    }
+    offset: u64,
+    body: Bytes,
+    done: mpsc::Sender<Result<()>>,
 }
 
 struct Offer<'a> {
@@ -51,18 +39,6 @@ impl Offer<'_> {
         self.active = false;
         self.lane.lock().take().and_then(|slot| slot.follower)
     }
-
-    fn close_after(&mut self, window: Duration) -> Option<Follower> {
-        let (mut slot, _) = self
-            .lane
-            .ready
-            .wait_timeout_while(self.lane.lock(), window, |slot| {
-                slot.as_ref().is_some_and(|offer| offer.follower.is_none())
-            })
-            .unwrap_or_else(|err| err.into_inner());
-        self.active = false;
-        slot.take().and_then(|slot| slot.follower)
-    }
 }
 
 impl Drop for Offer<'_> {
@@ -76,7 +52,6 @@ impl Lane {
         Self {
             cross_volume,
             slot: Mutex::new(None),
-            ready: Condvar::new(),
         }
     }
 
@@ -110,7 +85,6 @@ impl Lane {
                     done,
                 });
                 drop(slot);
-                self.ready.notify_one();
                 return receive.recv().map_err(|_| {
                     Error::OutcomeUnknown("coalesced block writer ended without a decision".into())
                 })?;
@@ -128,11 +102,6 @@ impl Lane {
             lane: self,
             active: true,
         };
-        if let Some(journal) = &owner.journal {
-            return journal.write_offered(owner, access, offset, &body, || {
-                offer.close_after(Duration::from_micros(50))
-            });
-        }
         let mut reply = None;
         let first = BufferedSectorWrite {
             access,

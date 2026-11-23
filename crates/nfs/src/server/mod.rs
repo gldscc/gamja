@@ -35,8 +35,6 @@ pub struct Config {
     pub allowed_peers: Vec<IpAddr>,
     pub root_squash: bool,
     pub read_only: bool,
-    /// Enable the singleton WRITE advisory wait for an online Files journal.
-    pub journaled_file_writes: bool,
     pub cross_inode_write_groups: bool,
     pub max_connections: usize,
     pub max_record_bytes: usize,
@@ -59,7 +57,6 @@ impl std::fmt::Debug for Config {
             .field("allowed_peers", &self.allowed_peers)
             .field("root_squash", &self.root_squash)
             .field("read_only", &self.read_only)
-            .field("journaled_file_writes", &self.journaled_file_writes)
             .field("cross_inode_write_groups", &self.cross_inode_write_groups)
             .field("max_connections", &self.max_connections)
             .field("max_record_bytes", &self.max_record_bytes)
@@ -85,7 +82,6 @@ impl Config {
             ],
             root_squash: true,
             read_only: false,
-            journaled_file_writes: false,
             cross_inode_write_groups: false,
             max_connections: 16,
             max_record_bytes: 1024 * 1024,
@@ -102,9 +98,6 @@ impl Config {
         let mut config = Self::new(PathBuf::new());
         config.state_store = Some(store);
         config
-    }
-    fn journal_admission_wait(&self) -> Duration {
-        self.connection_timeout.min(Duration::from_millis(20))
     }
     pub(crate) fn policy_digest(&self) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
@@ -620,17 +613,11 @@ fn serve_record(
         mark_sent(trace);
         return Ok(());
     }
-    let write_inode = pair::shape::parse(&bytes, &shared.config)
-        .map(|write| u64::from_be_bytes(write.handle[..8].try_into().unwrap()));
-    if write_inode.is_some()
-        && let Some(trace) = trace
-    {
+    let is_write = pair::shape::parse(&bytes, &shared.config).is_some();
+    if is_write && let Some(trace) = trace {
         trace.set_operation(Operation::Write);
     }
-    let mut extra = write_inode
-        .is_some()
-        .then(|| shared.extra_record_credits(1))
-        .flatten();
+    let mut extra = is_write.then(|| shared.extra_record_credits(1)).flatten();
     let second = if extra.is_some() {
         pair::receive::available(stream, bytes.capacity(), &shared.config)?
     } else {
@@ -669,21 +656,7 @@ fn serve_record(
             return Ok(());
         }
         Some(pair::Attempt::First(response)) => response,
-        None => {
-            if shared.config.journaled_file_writes
-                && shared.config.node_credits.is_some()
-                && !shared.config.read_only
-                && shared.config.max_io_bytes as usize == batch::WRITE_BYTES
-                && let Some(inode) = write_inode
-            {
-                // The connection still holds the received frame and reply byte credit.
-                // Its handle is only a routing hint until the ordinary COMPOUND validates it.
-                shared
-                    .fs
-                    .wait_for_single_write_capacity(inode, shared.config.journal_admission_wait());
-            }
-            process_miss(&bytes, peer, digest, shared, trace.map(Arc::as_ref))?
-        }
+        None => process_miss(&bytes, peer, digest, shared, trace.map(Arc::as_ref))?,
     };
     drop(request);
     send_record(stream, &response, trace)?;

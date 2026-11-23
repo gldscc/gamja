@@ -1,5 +1,5 @@
-use super::{metadata::metadata_at, project_pending_node};
-use crate::{ApprovedView, FileSystem, directory::decode_named_entry, format::*, model::*};
+use super::metadata::metadata_at;
+use crate::{FileSystem, directory::decode_named_entry, format::*, model::*};
 use ::model::ChunkId;
 use contracts::{BlobPort, NamespacePort};
 use std::ops::Bound;
@@ -9,14 +9,12 @@ pub struct NativeListing<'a, M, B> {
     files: &'a FileSystem<M, B>,
     transaction: kv::ReadTransaction,
     entries: kv::ReadOnlyTable<&'static [u8], &'static [u8]>,
-    pending: Option<ApprovedView>,
 }
 
-/// An inode selected from a listing view. Its metadata uses that same root and cut.
+/// An inode selected from a listing view. Its metadata uses that same root.
 pub struct NativeListingNode<'a> {
     node: Node,
     transaction: &'a kv::ReadTransaction,
-    pending: Option<&'a ApprovedView>,
 }
 
 impl NativeListingNode<'_> {
@@ -24,8 +22,7 @@ impl NativeListingNode<'_> {
         self.node.attrs.kind
     }
 
-    pub fn metadata(mut self) -> Result<(Attributes, Option<ChunkId>, Vec<u8>)> {
-        project_pending_node(&mut self.node, self.pending)?;
+    pub fn metadata(self) -> Result<(Attributes, Option<ChunkId>, Vec<u8>)> {
         if self.node.attrs.kind != Kind::File {
             return Err(Error::NotFound);
         }
@@ -39,7 +36,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if self.native_reads.is_none() {
             return Ok(None);
         }
-        let (transaction, pending) = self.capture_file_read()?;
+        let transaction = self.database.begin_read().map_err(backend)?;
         if transaction.native_snapshot().is_none() {
             return Err(Error::Invalid);
         }
@@ -51,7 +48,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             files: self,
             transaction,
             entries,
-            pending,
         }))
     }
 }
@@ -101,7 +97,6 @@ impl<M: NamespacePort, B: BlobPort> NativeListing<'_, M, B> {
         Ok(NativeListingNode {
             node: self.files.node_at(&self.transaction, inode)?,
             transaction: &self.transaction,
-            pending: self.pending.as_ref(),
         })
     }
 }

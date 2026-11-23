@@ -88,10 +88,6 @@ fn extent_rewrite_copies_intersecting_chains_and_keeps_other_pages() -> Result<(
                 offset: ((index % 4 + 1) * PAGE_BYTES) as u32,
             })
         }
-
-        fn packed_tree_pages(&self) -> bool {
-            true
-        }
     }
 
     let mut source = Extents::default();

@@ -153,15 +153,7 @@ fn cold_idle_seconds() -> u64 {
 }
 
 impl ColdSettings {
-    pub(crate) fn resolve(
-        &self,
-        journal: pool::block::JournalChoice<'_>,
-    ) -> model::Result<pool::block::ColdConfig> {
-        if !matches!(journal, pool::block::JournalChoice::Direct) {
-            return Err(model::Error::InvalidArgument(
-                "Cold Block storage requires a direct COW owner",
-            ));
-        }
+    pub(crate) fn resolve(&self) -> model::Result<pool::block::ColdConfig> {
         match (self.frame_bytes, self.adaptive) {
             (Some(bytes), false) => pool::block::ColdConfig::new(bytes, self.min_idle_seconds),
             (None, true) => pool::block::ColdConfig::adaptive(self.min_idle_seconds),

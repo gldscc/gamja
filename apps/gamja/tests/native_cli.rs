@@ -94,24 +94,22 @@ fn block_cli_moves_a_flushed_shard_between_two_pools() -> model::Result<()> {
 }
 
 #[test]
-fn block_cli_moves_a_sector_journal_shard() -> model::Result<()> {
+fn block_cli_executes_planned_placement_between_two_pools() -> model::Result<()> {
     block_cli_moves_shard(true)
 }
 
-fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
+fn block_cli_moves_shard(planned: bool) -> model::Result<()> {
     use contracts::{
         block::{Access, Attachment, BlockOwner, SECTOR_BYTES, VolumeId},
         routing::{OwnerEpoch, ShardId},
     };
-    use pool::block::{JournalChoice, NativeBlockShard};
+    use pool::block::NativeBlockShard;
 
     let directory = tempfile::tempdir()?;
     let source = directory.path().join("source.img");
     let target = directory.path().join("target.img");
     let source_config = directory.path().join("source.toml");
     let target_config = directory.path().join("target.toml");
-    let source_journal = directory.path().join("source-journal");
-    let target_journal = directory.path().join("target-journal");
     let capacity = 16 << 20;
     let limits = volume::Limits::default();
     let source_pool = pool::Pool::create_image(&source, capacity, limits.clone())?;
@@ -120,30 +118,20 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
     let [from, to] = [source_id, target_id].map(|id| format!("{:032x}", u128::from_be_bytes(id)));
     drop((source_pool, target_pool));
     let mut source_devices = vec![source.clone()];
-    if journaled {
+    if planned {
         let member = directory.path().join("source-member.img");
         volume::device::Group::open(&source_devices)?.join_image(&member, capacity)?;
         source_devices.push(member);
     }
     let target_devices = [target.clone()];
-    for (config, devices, journal) in [
-        (&source_config, source_devices.as_slice(), &source_journal),
-        (&target_config, target_devices.as_slice(), &target_journal),
+    for (config, devices) in [
+        (&source_config, source_devices.as_slice()),
+        (&target_config, target_devices.as_slice()),
     ] {
         let paths: Vec<_> = devices.iter().map(|path| string(path)).collect();
-        let mut settings = format!("shard = 4\ndevices = {paths:?}\n");
-        if journaled {
-            settings.push_str(&format!("journal_directory = {:?}\n", string(journal)));
-        }
+        let settings = format!("shard = 4\ndevices = {paths:?}\n");
         fs::write(config, settings)?;
     }
-    let mode = |path| {
-        if journaled {
-            JournalChoice::Sector(path)
-        } else {
-            JournalChoice::Direct
-        }
-    };
     let shard = ShardId(4);
     let volume = VolumeId([21; 16]);
     let volume_key = format!("{:032x}", u128::from_be_bytes(volume.0));
@@ -160,7 +148,7 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
     };
     let source_pool = pool::Pool::open(&source_devices, limits.clone())?;
     assert_eq!(source_pool.id(), source_id);
-    let owner = NativeBlockShard::open(source_pool.raw_store(), shard, mode(&source_journal))?;
+    let owner = NativeBlockShard::new(source_pool.raw_store(), shard);
     owner.create_volume(volume, owner_epoch, capacity)?;
     owner.attach(volume, owner_epoch, attachment)?;
     let data = [0x3a; SECTOR_BYTES];
@@ -169,7 +157,7 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
     drop((owner, source_pool));
     let args = [
         "block",
-        if journaled {
+        if planned {
             "move-volume"
         } else {
             "move-cow-volume"
@@ -179,7 +167,7 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
         &volume_key,
         "1",
     ];
-    if journaled {
+    if planned {
         let inventory = directory.path().join("inventory.json");
         let approval = directory.path().join("approval.json");
         let id = serde_json::json!({"protocol":"block", "resource":args[4], "shard":4});
@@ -227,7 +215,6 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
         let result = command(&["execute-placement", string(&inventory), string(&approval)]);
         assert!(!result.status.success());
         assert!(String::from_utf8_lossy(&result.stderr).contains("opened Store backing devices"));
-        assert!(!target_journal.exists());
 
         // File fixtures on one disk can exercise the logical node-drain path.
         planned.as_object_mut().unwrap().remove("drain_stores");
@@ -248,7 +235,7 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
     assert_eq!(success(&args).stdout, b"2\n");
     let retired = pool::Pool::open(&source_devices, limits.clone())?;
     assert_eq!(retired.id(), source_id);
-    let retired_owner = NativeBlockShard::open(retired.raw_store(), shard, mode(&source_journal))?;
+    let retired_owner = NativeBlockShard::new(retired.raw_store(), shard);
     assert!(retired_owner.flush(access).is_err());
     assert!(retired_owner.write(access, 0, &data).is_err());
     let attachment = Attachment {
@@ -261,7 +248,7 @@ fn block_cli_moves_shard(journaled: bool) -> model::Result<()> {
     ));
     drop((retired_owner, retired));
     let target_pool = pool::Pool::open(&[target], limits)?;
-    let owner = NativeBlockShard::open(target_pool.raw_store(), shard, mode(&target_journal))?;
+    let owner = NativeBlockShard::new(target_pool.raw_store(), shard);
     let owner_epoch = OwnerEpoch(2);
     owner.attach(volume, owner_epoch, attachment)?;
     let mut read = [0; SECTOR_BYTES];
@@ -341,7 +328,7 @@ fn explicit_images_offline_objects_and_drained_expansion() {
             .read_exact(&mut header)
             .unwrap();
         let header = volume::format::DeviceHeader::decode(&header).unwrap();
-        assert!(header.packed_tree_pages && header.banked_witnesses);
+        assert!(header.control);
     }
     assert!(
         !command(&["create-image", string(&image), "268435456"])

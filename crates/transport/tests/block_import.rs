@@ -53,10 +53,9 @@ fn cow_relocation_uses_a_separate_authenticated_owner_and_resumes_after_disconne
         },
         ..access
     };
-    let source_pool =
-        Pool::create_image(&path.join("source"), 64 << 20, volume::Limits::default())?;
+    let source_pool = Pool::create_image(path.join("source"), 64 << 20, volume::Limits::default())?;
     let target_id =
-        Pool::create_image(&path.join("target"), 64 << 20, volume::Limits::default())?.id();
+        Pool::create_image(path.join("target"), 64 << 20, volume::Limits::default())?.id();
     let source = NativeBlockShard::new(source_pool.raw_store(), SHARD);
     source.create_volume(VOLUME, access.owner_epoch, 32 * SECTOR_BYTES as u64)?;
     source.attach(VOLUME, access.owner_epoch, access.attachment)?;

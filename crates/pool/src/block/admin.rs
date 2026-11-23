@@ -3,24 +3,12 @@ use super::*;
 use contracts::block::BlockAdmin;
 
 impl NativeBlockShard {
-    pub fn validate_cow_relocation(&self) -> Result<()> {
-        if self.uses_journal() {
-            return Err(Error::InvalidArgument(
-                "online Block relocation requires a COW destination",
-            ));
-        }
-        Ok(())
-    }
-
     fn delete_volume(&self, volume: VolumeId, epoch: OwnerEpoch) -> Result<()> {
         let scope = Scope::new(self.shard, volume)?;
         if self.store.get(scope.key())?.is_none() {
             return Ok(());
         }
         self.retire(&scope, epoch, true)?;
-        if let Some(journal) = &self.journal {
-            return journal.delete_retired(&self.store, &scope);
-        }
         let batch = self.store.limits().max_write_operations.min(32);
         let mut cursor = scope.key().to_vec();
         loop {
@@ -55,7 +43,7 @@ impl BlockAdmin for NativeBlockShard {
         self.store.id()
     }
     fn import(&self) -> Option<&dyn contracts::block::BlockImport> {
-        (!self.uses_journal()).then_some(self)
+        Some(self)
     }
     fn create(&self, volume: VolumeId, epoch: OwnerEpoch, bytes: u64) -> Result<()> {
         self.create_volume(volume, epoch, bytes)

@@ -138,7 +138,7 @@ fn ordered_files_listing_stops_early_and_releases_its_view_for_sparse_fallback()
         )
         .unwrap();
     let page = shared.list_objects(dataset, "sparse/", None, 1).unwrap();
-    assert_eq!(page.objects, [object.clone()]);
+    assert_eq!(page.objects.as_slice(), std::slice::from_ref(&object));
     assert!(page.next_cursor.is_none());
     let long_after = format!("sparse/{}", "a".repeat(256));
     let page = shared

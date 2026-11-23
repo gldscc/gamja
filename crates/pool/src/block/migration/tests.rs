@@ -1,12 +1,12 @@
 use super::*;
 use contracts::block::BlockImport;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use volume::{Limits, device::Group};
 
 #[test]
 fn sparse_move_recovers_before_and_after_source_retirement() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    exercise_move(dir.path(), JournalChoice::Direct, JournalChoice::Direct)
+    exercise_move(dir.path())
 }
 
 const LIVE_ACCESS: Access = Access {
@@ -29,15 +29,6 @@ const NEXT_ACCESS: Access = Access {
 const LIVE_CAPACITY: u64 = 64 << 20;
 
 fn live_owners(dir: &Path, create: bool) -> Result<(NativeBlockShard, NativeBlockShard)> {
-    live_owners_with_sector(dir, create, false)
-}
-
-fn live_owners_with_sector(
-    dir: &Path,
-    create: bool,
-    sector: bool,
-) -> Result<(NativeBlockShard, NativeBlockShard)> {
-    let journal = dir.join("source-journal");
     let open = |name: &str| -> Result<NativeBlockShard> {
         let path = dir.join(name);
         let group = if create {
@@ -45,15 +36,10 @@ fn live_owners_with_sector(
         } else {
             Group::open(&[path])?
         };
-        NativeBlockShard::open(
+        Ok(NativeBlockShard::new(
             Arc::new(Store::new(group, Limits::default())?),
             LIVE_ACCESS.shard,
-            if sector && name == "source" {
-                JournalChoice::Sector(&journal)
-            } else {
-                JournalChoice::Direct
-            },
-        )
+        ))
     };
     Ok((open("source")?, open("target")?))
 }
@@ -61,10 +47,7 @@ fn live_owners_with_sector(
 #[test]
 fn live_cow_relocation_recovers_acknowledged_writes_after_sigkill() -> Result<()> {
     use std::os::unix::process::ExitStatusExt;
-    for (sector, stop_after) in [false, true]
-        .into_iter()
-        .flat_map(|sector| ["0", "1", "2"].map(|stop_after| (sector, stop_after)))
-    {
+    for stop_after in ["0", "1", "2"] {
         let dir = tempfile::tempdir()?;
         let result = std::process::Command::new(std::env::current_exe()?)
             .args([
@@ -74,14 +57,13 @@ fn live_cow_relocation_recovers_acknowledged_writes_after_sigkill() -> Result<()
             ])
             .env("GAMJA_BLOCK_COPY_FIXTURE", dir.path())
             .env("GAMJA_BLOCK_COPY_CUT", stop_after)
-            .env("GAMJA_BLOCK_COPY_SECTOR", u8::from(sector).to_string())
             .status()?;
         assert_eq!(
             result.signal(),
             Some(9),
             "process must reach the requested cut"
         );
-        let (source, target) = live_owners_with_sector(dir.path(), false, sector)?;
+        let (source, target) = live_owners(dir.path(), false)?;
         if stop_after == "0" {
             source.flush(LIVE_ACCESS)?;
         } else {
@@ -253,8 +235,7 @@ fn live_cow_crash_child() -> Result<()> {
         volume: VolumeId([6; 16]),
         ..access
     };
-    let sector = std::env::var("GAMJA_BLOCK_COPY_SECTOR").as_deref() == Ok("1");
-    let (source, target) = live_owners_with_sector(Path::new(&path), true, sector)?;
+    let (source, target) = live_owners(Path::new(&path), true)?;
     for grant in [access, unrelated] {
         source.create_volume(grant.volume, grant.owner_epoch, LIVE_CAPACITY)?;
         source.attach(grant.volume, grant.owner_epoch, grant.attachment)?;
@@ -280,7 +261,6 @@ fn live_cow_crash_child() -> Result<()> {
     source.write_and_flush(access, 0, &[3; SECTOR_BYTES])?;
     source.write_and_flush(access, 2 * page, &[4; SECTOR_BYTES])?;
     let prepared = prepared.catch_up()?;
-    // A wide sector write changes the index without advancing its journal sequence.
     source.write_and_flush(access, 0, &[5; 2 * SECTOR_BYTES])?;
     source.discard(access, page, SECTOR_BYTES)?;
     source.discard(access, 2 * page, SECTOR_BYTES)?;
@@ -318,37 +298,7 @@ fn live_cow_crash_child() -> Result<()> {
     panic!("crash fixture missed the cutover boundary");
 }
 
-#[test]
-fn sector_journal_moves_pending_and_checkpointed_data() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    exercise_move(
-        dir.path(),
-        JournalChoice::Sector(&dir.path().join("source-journal")),
-        JournalChoice::Sector(&dir.path().join("target-journal")),
-    )
-}
-
-#[test]
-fn cow_and_sector_journal_exchange_logical_sectors() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    exercise_move(
-        dir.path(),
-        JournalChoice::Direct,
-        JournalChoice::Sector(&dir.path().join("target-journal")),
-    )?;
-    let dir = tempfile::tempdir()?;
-    exercise_move(
-        dir.path(),
-        JournalChoice::Sector(&dir.path().join("source-journal")),
-        JournalChoice::Direct,
-    )
-}
-
-fn exercise_move(
-    dir: &Path,
-    source_mode: JournalChoice<'_>,
-    target_mode: JournalChoice<'_>,
-) -> Result<()> {
+fn exercise_move(dir: &Path) -> Result<()> {
     let source_path = dir.join("source");
     let target_path = dir.join("target");
     let alternate_path = dir.join("alternate");
@@ -365,16 +315,19 @@ fn exercise_move(
         generation: 9,
         writer: [4; 16],
     };
-    let open = |path: &PathBuf, mode| -> Result<NativeBlockShard> {
+    let open = |path: &PathBuf| -> Result<NativeBlockShard> {
         let group = Group::open(std::slice::from_ref(path))?;
-        NativeBlockShard::open(Arc::new(Store::new(group, Limits::default())?), shard, mode)
+        Ok(NativeBlockShard::new(
+            Arc::new(Store::new(group, Limits::default())?),
+            shard,
+        ))
     };
     for path in [&source_path, &target_path, &alternate_path] {
         Group::create_image(path, capacity)?;
     }
-    let source = open(&source_path, source_mode)?;
-    let target = open(&target_path, target_mode)?;
-    let alternate = open(&alternate_path, JournalChoice::Direct)?;
+    let source = open(&source_path)?;
+    let target = open(&target_path)?;
+    let alternate = open(&alternate_path)?;
     source.create_volume(volume, epoch, capacity)?;
     source.attach(volume, epoch, attachment)?;
     let access = Access {
@@ -397,8 +350,8 @@ fn exercise_move(
     );
     drop((source, target));
 
-    let source = open(&source_path, source_mode)?;
-    let target = open(&target_path, target_mode)?;
+    let source = open(&source_path)?;
+    let target = open(&target_path)?;
     assert!(source.attach(volume, epoch, next_attachment).is_err());
     assert!(target.attach(volume, successor, next_attachment).is_err());
     assert!(source.move_volume_to(&alternate, volume, epoch).is_err());
@@ -413,8 +366,8 @@ fn exercise_move(
     assert!(matches!(result, Err(Error::Conflict(message)) if message == "retired"));
     drop((source, target));
 
-    let source = open(&source_path, source_mode)?;
-    let target = open(&target_path, target_mode)?;
+    let source = open(&source_path)?;
+    let target = open(&target_path)?;
     assert!(source.attach(volume, epoch, next_attachment).is_err());
     assert!(target.attach(volume, successor, next_attachment).is_err());
     assert_eq!(source.move_volume_to(&target, volume, epoch)?, successor);
@@ -427,7 +380,7 @@ fn exercise_move(
         ..access
     };
     drop(target);
-    let target = open(&target_path, target_mode)?;
+    let target = open(&target_path)?;
     let mut read = [0; SECTOR_BYTES];
     target.read(access, offset, &mut read)?;
     assert_eq!(read, data);
@@ -444,7 +397,7 @@ fn relocation_drain_waits_for_an_admitted_move_and_releases_its_snapshot() -> Re
     use std::time::Instant;
 
     let dir = tempfile::tempdir()?;
-    let (source, target) = live_owners_with_sector(dir.path(), true, true)?;
+    let (source, target) = live_owners(dir.path(), true)?;
     let source = Arc::new(source);
     let target = Arc::new(target);
     let access = LIVE_ACCESS;
@@ -605,7 +558,7 @@ fn import_batch_negotiates_existing_operation_and_transfer_limits() -> Result<()
                 ..Limits::default()
             },
         )?);
-        let target = NativeBlockShard::open(store, LIVE_ACCESS.shard, JournalChoice::Direct)?;
+        let target = NativeBlockShard::new(store, LIVE_ACCESS.shard);
         let import = RelocationImport {
             volume: LIVE_ACCESS.volume,
             epoch: NEXT_ACCESS.owner_epoch,
@@ -633,18 +586,17 @@ fn relocation_refits_a_rejected_window_under_the_existing_append_budget() -> Res
     use contracts::block::MAX_RELOCATION_SECTORS;
     let dir = tempfile::tempdir()?;
     let (source, _) = live_owners(dir.path(), true)?;
-    let target = NativeBlockShard::open(
+    let target = NativeBlockShard::new(
         Arc::new(Store::new(
-            // The unpacked layout uses two overflow pages for each full sector.
+            // Packed full-sector values plus rewritten tree pages exceed this tight byte budget.
             Group::create_image(dir.path().join("small-append-budget"), LIVE_CAPACITY)?,
             Limits {
-                max_write_bytes: MAX_RELOCATION_SECTORS * SECTOR_BYTES * 2,
+                max_write_bytes: MAX_RELOCATION_SECTORS * (SECTOR_BYTES + SECTOR_KEY_BYTES) + 2048,
                 ..Limits::default()
             },
         )?),
         LIVE_ACCESS.shard,
-        JournalChoice::Direct,
-    )?;
+    );
     source.create_volume(LIVE_ACCESS.volume, LIVE_ACCESS.owner_epoch, LIVE_CAPACITY)?;
     source.attach(
         LIVE_ACCESS.volume,

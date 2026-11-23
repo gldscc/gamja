@@ -1,5 +1,5 @@
 use std::ops::Bound;
-mod publication;
+pub(crate) mod publication;
 mod roots;
 pub use roots::visit_snapshot_receipts;
 

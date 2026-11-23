@@ -1,9 +1,5 @@
 //! Canonical shard payload. Segment ordinals and offsets are never recycled.
-use super::{
-    Identity, corrupt,
-    format::{HEADER, INTAKE_BIT, lane},
-    open_file, page_at,
-};
+use super::{Identity, corrupt, format::HEADER, open_file, page_at};
 use crate::device::{DeviceIoStats, IoFile, IoLimits};
 use crate::format::FIRST_JOURNAL_DEVICE;
 pub(crate) use crate::format::JOURNAL_DEVICE_SLOTS as DEVICES;
@@ -14,11 +10,12 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 
 const MAGIC: &[u8; 8] = b"GJSEG001";
+const TEMPORARY_NAME: &str = ".new-payload";
 type CachedSegment = Option<(u64, Arc<IoFile>)>;
 
 fn index(device: u32) -> usize {
@@ -33,9 +30,8 @@ pub(crate) struct Segments {
     identity: Identity,
     directory: PathBuf,
     sync: IoFile,
-    tails: [AtomicU64; 2],
-    cached: [Mutex<CachedSegment>; 2],
-    pub(super) intake_busy: AtomicBool,
+    tail: AtomicU64,
+    cached: Mutex<CachedSegment>,
 }
 
 impl Segments {
@@ -51,9 +47,8 @@ impl Segments {
             identity,
             directory: sync.directory_path(directory).into_owned(),
             sync,
-            tails: std::array::from_fn(|_| AtomicU64::new(HEADER)),
-            cached: Default::default(),
-            intake_busy: AtomicBool::new(false),
+            tail: AtomicU64::new(HEADER),
+            cached: Mutex::new(None),
         })
     }
 
@@ -100,8 +95,8 @@ impl Segments {
     }
 
     fn file(&self, segment: u64, create: bool) -> Result<Arc<IoFile>> {
-        let intake = segment & (INTAKE_BIT / SEGMENT_BYTES) != 0;
-        let mut cached = self.cached[usize::from(intake)]
+        let mut cached = self
+            .cached
             .lock()
             .map_err(|_| corrupt("journal segment cache poisoned"))?;
         if let Some((ordinal, file)) = &*cached
@@ -121,7 +116,7 @@ impl Segments {
                 if create && matches!(&error, Error::Io(e) if e.kind() == ErrorKind::NotFound) =>
             {
                 // A crash can only leave the temporary file or a complete, bound header.
-                let temp = self.directory.join(temporary_name(intake));
+                let temp = self.directory.join(TEMPORARY_NAME);
                 remove_if_present(&temp)?;
                 let file = open_file(&temp, true, &self.sync)?;
                 file.write_all_at(&self.header(segment), 0)?;
@@ -151,38 +146,34 @@ impl Segments {
         self.sync.enable_queue(limits)
     }
 
+    #[cfg(test)]
+    pub(super) fn isolate_cached_queue_for_test(&self, max_transfer: usize) -> Result<()> {
+        let mut guard = self
+            .cached
+            .lock()
+            .map_err(|_| corrupt("journal segment cache poisoned"))?;
+        let (ordinal, file) = guard.take().expect("cached segment");
+        let mut file = Arc::try_unwrap(file).ok().expect("sole segment handle");
+        file.isolate_queue_for_test(max_transfer)?;
+        *guard = Some((ordinal, Arc::new(file)));
+        Ok(())
+    }
+
     pub(crate) fn device_io_stats(&self) -> Option<DeviceIoStats> {
         self.sync.queue_stats()
     }
 
-    pub(super) fn publish(&self, offset: u64, tail: u64) {
-        self.tails[lane(offset)].store(tail, Ordering::Release);
+    pub(super) fn publish(&self, tail: u64) {
+        self.tail.store(tail, Ordering::Release);
     }
 
-    pub(super) fn tail(&self, index: usize) -> u64 {
-        self.tails[index].load(Ordering::Acquire)
+    pub(super) fn published(&self, end: u64) -> bool {
+        end <= self.tail.load(Ordering::Acquire)
     }
 
-    pub(super) fn published(&self, start: u64, end: u64) -> bool {
-        lane(start) == lane(end) && (end & !INTAKE_BIT) <= self.tail(lane(start))
-    }
-
-    pub(super) fn recover_tails(&self, [main, intake]: [u64; 2], repair: bool) -> Result<()> {
-        self.recover_tail(main, false, repair)?;
-        self.recover_tail(intake, true, repair)?;
-        self.publish(0, main);
-        self.publish(INTAKE_BIT, intake);
-        Ok(())
-    }
-
-    fn recover_tail(&self, tail: u64, intake: bool, repair: bool) -> Result<()> {
-        let tagged = if intake { tail | INTAKE_BIT } else { tail };
-        let segment = (tagged - 1) / SEGMENT_BYTES;
-        let offset = tagged - segment * SEGMENT_BYTES;
-        if !repair {
-            self.validate_copy_tail(segment, offset, intake)?;
-            return Ok(());
-        }
+    pub(super) fn recover_tail(&self, tail: u64) -> Result<()> {
+        let segment = (tail - 1) / SEGMENT_BYTES;
+        let offset = tail - segment * SEGMENT_BYTES;
         match open_file(&self.path(segment), false, &self.sync) {
             Ok(file) if file.metadata()?.len() > offset => file.set_len(offset)?,
             Ok(_) => {}
@@ -190,31 +181,11 @@ impl Segments {
             Err(e) => return Err(e),
         }
         let removed = remove_if_present(&self.path(segment + 1))?;
-        let temporary = remove_if_present(&self.directory.join(temporary_name(intake)))?;
+        let temporary = remove_if_present(&self.directory.join(TEMPORARY_NAME))?;
         if removed || temporary {
             self.sync.sync_all()?;
         }
-        Ok(())
-    }
-
-    fn validate_copy_tail(&self, segment: u64, offset: u64, intake: bool) -> Result<()> {
-        let conflict = || Error::Conflict("journal tail requires recovery".into());
-        match fs::symlink_metadata(self.path(segment)) {
-            Ok(meta) if meta.is_file() && meta.len() <= offset => {}
-            Ok(_) => return Err(conflict()),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        for path in [
-            self.path(segment + 1),
-            self.directory.join(temporary_name(intake)),
-        ] {
-            match fs::symlink_metadata(path) {
-                Ok(_) => return Err(conflict()),
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+        self.publish(tail);
         Ok(())
     }
 
@@ -225,7 +196,7 @@ impl Segments {
             || start + bytes as u64 > SEGMENT_BYTES
             || offset
                 .checked_add(bytes as u64)
-                .is_none_or(|end| !self.published(offset, end))
+                .is_none_or(|end| !self.published(end))
         {
             return Err(corrupt("journal locator exceeds published payload bounds"));
         }
@@ -260,30 +231,11 @@ impl Segments {
     }
 
     pub(super) fn reclaim(&self, keep: &mut dyn FnMut(Address) -> Result<bool>) -> Result<u64> {
-        for cached in &self.cached {
-            cached
-                .lock()
-                .map_err(|_| corrupt("journal segment cache poisoned"))?
-                .take();
-        }
+        self.cached
+            .lock()
+            .map_err(|_| corrupt("journal segment cache poisoned"))?
+            .take();
         let mut removed = 0;
-        self.visit_files(|address, path| {
-            if !keep(address)? {
-                fs::remove_file(path)?;
-                removed += 1;
-            }
-            Ok(())
-        })?;
-        if removed != 0 {
-            self.sync.sync_all()?;
-        }
-        Ok(removed)
-    }
-
-    pub(super) fn visit_files(
-        &self,
-        mut visit: impl FnMut(Address, &Path) -> Result<()>,
-    ) -> Result<()> {
         for row in fs::read_dir(&self.directory)? {
             let row = row?;
             let name = row.file_name();
@@ -295,17 +247,15 @@ impl Segments {
             if row.path() != self.path(segment) || !row.file_type()?.is_file() {
                 return Err(corrupt("noncanonical journal segment file"));
             }
-            visit(self.address(segment, HEADER as u32), &row.path())?;
+            if !keep(self.address(segment, HEADER as u32))? {
+                fs::remove_file(row.path())?;
+                removed += 1;
+            }
         }
-        Ok(())
-    }
-}
-
-fn temporary_name(intake: bool) -> &'static str {
-    if intake {
-        ".new-intake"
-    } else {
-        ".new-payload"
+        if removed != 0 {
+            self.sync.sync_all()?;
+        }
+        Ok(removed)
     }
 }
 
@@ -322,6 +272,31 @@ impl Store {
         self.inner.journal_segments[usize::from(segments.identity.shard)]
             .set(segments)
             .map_err(|_| corrupt("journal segment address space is already bound"))
+    }
+}
+
+impl crate::Maintenance<'_> {
+    /// The drained approval owner has checked that every registered payload space is settled.
+    pub(in crate::journal) fn reclaim_journal_payloads(
+        &self,
+        store: &Store,
+        keep: &mut dyn FnMut(Address) -> Result<bool>,
+    ) -> Result<u64> {
+        if !self.belongs_to(store) {
+            return Err(Error::Conflict(
+                "journal reclamation belongs to another Store".into(),
+            ));
+        }
+        let mut removed = 0;
+        for segments in store
+            .inner
+            .journal_segments
+            .iter()
+            .filter_map(|slot| slot.get())
+        {
+            removed += segments.reclaim(keep)?;
+        }
+        Ok(removed)
     }
 }
 

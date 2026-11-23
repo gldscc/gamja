@@ -32,8 +32,6 @@ impl Store {
         let _working = reserve_working(&self.inner)?;
         self.inner.cache.clear();
         let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
-        #[cfg(test)]
-        group.require_certified()?;
         self.inner.retire_published_reader()?;
         let result = catch_unwind(AssertUnwindSafe(|| {
             group.collect_segments(|reader, mark| {
@@ -84,8 +82,6 @@ impl Store {
         if last == Some(generation) {
             return Ok(None);
         }
-        #[cfg(test)]
-        group.require_certified()?;
         let deadline = Instant::now()
             .checked_add(mark_time)
             .ok_or(Error::InvalidArgument("mark deadline overflow"))?;
@@ -169,8 +165,6 @@ impl Store {
         let _permit = Permit::new(self.inner.clone(), Kind::Writer);
         let _working = reserve_working(&self.inner)?;
         let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
-        #[cfg(test)]
-        group.require_certified()?;
         self.inner.retire_published_reader()?;
         let root = group.root();
         let id = group.id();
@@ -252,10 +246,6 @@ impl Store {
     pub fn checkpoint(&self) -> Result<u64> {
         let _permit = self.admit(Kind::Writer)?;
         let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
-        #[cfg(test)]
-        if let Some(result) = group.promote_derived_root() {
-            return self.inner.finish_online_commit(&group, result);
-        }
         let root = group.root();
         let result = group.commit(root);
         self.inner.finish_online_commit(&group, result)
@@ -304,10 +294,6 @@ impl Store {
         }
         let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
         self.inner.retire_published_reader()?;
-        #[cfg(test)]
-        if let Some(result) = group.promote_derived_root() {
-            return result.inspect_err(|_| self.inner.fenced.store(true, Ordering::Release));
-        }
         let root = group.root();
         match group.commit(root) {
             Ok(generation) => Ok(generation),

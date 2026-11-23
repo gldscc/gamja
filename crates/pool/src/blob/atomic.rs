@@ -8,14 +8,13 @@ use ::blob::chunking;
 use bytes::Bytes;
 use model::{ChunkId, DatasetId, Error, PreparedReceipt, Result};
 use std::mem::size_of;
-use volume::{Snapshot, Store, Transaction, budget::MemoryLease};
+use volume::{Snapshot, Transaction, budget::MemoryLease};
 
 mod reuse;
 
 enum SmallInput<'a> {
     Borrowed(&'a [u8]),
     Frozen(&'a Bytes),
-    Owned(Vec<u8>, MemoryLease),
 }
 
 pub struct EncodedBlob {
@@ -24,9 +23,7 @@ pub struct EncodedBlob {
     pub(crate) hash: ChunkId,
     pub(crate) logical: u64,
     pub(crate) chunks: Vec<Chunk>,
-    pub(super) backing_bytes: usize,
     pub(super) body_backing: Option<bytes::Bytes>,
-    pub(super) deferred: Option<(u64, Context)>,
     pub(super) _verified_view: Option<Snapshot>,
     pub(super) _memory: MemoryLease,
 }
@@ -41,47 +38,8 @@ impl EncodedBlob {
         self.logical
     }
 
-    fn finish_encoding(&mut self, store: &Store) -> Result<()> {
-        if self.deferred.is_none() && self.backing_bytes == 0 {
-            return Ok(());
-        }
-        if let Some((mut pending, mut codec)) = self.deferred.take() {
-            while pending != 0 {
-                let index = pending.trailing_zeros() as usize;
-                pending &= pending - 1;
-                let chunk = &mut self.chunks[index];
-                if chunk.payload.is_some() {
-                    codec.reserve(store)?;
-                }
-                chunk.encode_deferred(&mut codec)?;
-            }
-        }
-        if self.backing_bytes != 0
-            && !self
-                .chunks
-                .iter()
-                .any(|chunk| matches!(chunk.payload, Some(Payload::SharedRaw(_))))
-        {
-            self.backing_bytes = 0;
-            self.body_backing = None;
-        }
-        self.resize_payload_memory()
-    }
-
     pub(super) fn resize_payload_memory(&mut self) -> Result<()> {
-        // Deferred Zstd output can coexist with the complete input backing until
-        // the final raw slice is released.
-        let deferred = self.deferred.as_ref().map_or(0, |(mask, _)| {
-            self.chunks
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| mask & (1 << index) != 0)
-                .map(|(_, chunk)| chunk.logical as usize)
-                .sum()
-        });
-        let retained = self.backing_bytes
-            + deferred
-            + self.chunks.capacity() * size_of::<Chunk>()
+        let retained = self.chunks.capacity() * size_of::<Chunk>()
             + size_of::<Self>()
             + 512
             + self
@@ -94,6 +52,39 @@ impl EncodedBlob {
     }
 }
 impl NativeBlob {
+    pub(crate) fn encode_checkpoint_block(
+        &self,
+        dataset: DatasetId,
+        bytes: Vec<u8>,
+        mut memory: MemoryLease,
+    ) -> Result<EncodedBlob> {
+        let logical = filesystem::BLOCK_BYTES;
+        if bytes.len() != logical {
+            return Err(Error::InvalidArgument("invalid materialized Files block"));
+        }
+        memory.resize(bytes.capacity() + size_of::<EncodedBlob>() + size_of::<Chunk>() + 512)?;
+        let hash = ChunkId::from_bytes(&bytes);
+        Ok(EncodedBlob {
+            store_id: self.store().id(),
+            dataset,
+            hash,
+            logical: logical as u64,
+            chunks: vec![Chunk {
+                hash,
+                logical: logical as u32,
+                payload: Some(Payload::Owned {
+                    codec: ::blob::compression::RAW,
+                    bytes,
+                }),
+                journal: None,
+                verified: None,
+            }],
+            body_backing: None,
+            _verified_view: None,
+            _memory: memory,
+        })
+    }
+
     /// Encode trusted small data before acquiring the Store writer. Retained payload remains budget-leased.
     pub fn encode_small(&self, dataset: DatasetId, bytes: &[u8]) -> Result<EncodedBlob> {
         self.encode_small_with_context(dataset, SmallInput::Borrowed(bytes), &mut None)
@@ -105,15 +96,6 @@ impl NativeBlob {
         bytes: &Bytes,
     ) -> Result<EncodedBlob> {
         self.encode_small_with_context(dataset, SmallInput::Frozen(bytes), &mut None)
-    }
-
-    pub(crate) fn encode_owned_small(
-        &self,
-        dataset: DatasetId,
-        body: Vec<u8>,
-        memory: MemoryLease,
-    ) -> Result<EncodedBlob> {
-        self.encode_small_with_context(dataset, SmallInput::Owned(body, memory), &mut None)
     }
     /// Reuse only request-local codec state; each block retains its own snapshot/active checks.
     pub(crate) fn encode_many_small(
@@ -156,31 +138,23 @@ impl NativeBlob {
         let logical = match &input {
             SmallInput::Borrowed(bytes) => bytes.len(),
             SmallInput::Frozen(bytes) => bytes.len(),
-            SmallInput::Owned(bytes, _) => bytes.len(),
         };
         if logical > MAX_SMALL_BYTES {
             return Err(Error::InvalidArgument("atomic native input exceeds 1 MiB"));
         }
         let _active = self.enter()?;
-        let (borrowed, mut body_backing, mut backing_bytes, memory) = match input {
+        let (borrowed, mut body_backing, memory) = match input {
             SmallInput::Borrowed(bytes) => (
                 bytes,
                 None,
-                0,
                 self.inner.store.reserve_memory(BASE_WORK_BYTES)?,
             ),
             // Frozen bytes own the same Store's existing charge.
             SmallInput::Frozen(body) => (
                 &[][..],
                 Some(body.clone()),
-                0,
                 self.inner.store.reserve_memory(BASE_WORK_BYTES)?,
             ),
-            SmallInput::Owned(body, mut memory) => {
-                let capacity = body.capacity();
-                memory.resize(BASE_WORK_BYTES + capacity)?;
-                (&[][..], Some(Bytes::from(body)), capacity, memory)
-            }
         };
         let bytes = body_backing.as_deref().unwrap_or(borrowed);
         let snapshot = self.inner.store.snapshot()?;
@@ -215,7 +189,6 @@ impl NativeBlob {
                 .any(|chunk| matches!(chunk.payload, Some(Payload::SharedRaw(_))))
         {
             body_backing = None;
-            backing_bytes = 0;
         }
         let mut encoded = EncodedBlob {
             store_id: self.inner.store.id(),
@@ -223,9 +196,7 @@ impl NativeBlob {
             hash,
             logical: logical as u64,
             chunks,
-            backing_bytes,
             body_backing,
-            deferred: None,
             _verified_view: None,
             _memory: memory,
         };
@@ -241,12 +212,20 @@ impl NativeBlob {
         Ok(())
     }
 
-    /// Verify reusable bytes before encoding deferred frames. Keep their view through ACK.
+    /// Verify reusable bytes and keep their snapshot pinned through ACK.
     pub(crate) fn refresh_journal_encoded(&self, blob: &mut EncodedBlob) -> Result<()> {
         let _active = self.enter()?;
         let snapshot = self.inner.store.snapshot()?;
         self.refresh_blob(blob, &snapshot)?;
-        blob.finish_encoding(&self.inner.store)?;
+        if blob.body_backing.is_some()
+            && !blob
+                .chunks
+                .iter()
+                .any(|chunk| matches!(chunk.payload, Some(Payload::SharedRaw(_))))
+        {
+            blob.body_backing = None;
+        }
+        blob.resize_payload_memory()?;
         if blob.chunks.iter().any(|chunk| chunk.verified.is_some()) {
             blob._verified_view = Some(snapshot);
         }
@@ -328,7 +307,7 @@ impl NativeBlob {
         encoded: &[&EncodedBlob],
         names: Option<&[model::OperationId]>,
     ) -> Result<Vec<PreparedReceipt>> {
-        self.prepare_encoded_batch_in(tx, encoded, names, false, None)
+        self.prepare_encoded_batch_in(tx, encoded, names, false)
     }
 
     pub(crate) fn prepare_files_encoded_in(
@@ -336,9 +315,8 @@ impl NativeBlob {
         tx: &mut Transaction<'_>,
         encoded: &[&EncodedBlob],
         names: &[model::OperationId],
-        proofs: Option<&super::ProjectionProofs<'_>>,
     ) -> Result<Vec<PreparedReceipt>> {
-        self.prepare_encoded_batch_in(tx, encoded, Some(names), true, proofs)
+        self.prepare_encoded_batch_in(tx, encoded, Some(names), true)
     }
 
     fn prepare_encoded_batch_in(
@@ -347,10 +325,8 @@ impl NativeBlob {
         encoded: &[&EncodedBlob],
         names: Option<&[model::OperationId]>,
         reuse_canonical: bool,
-        proofs: Option<&super::ProjectionProofs<'_>>,
     ) -> Result<Vec<PreparedReceipt>> {
         let _active = self.enter()?;
-        let proofs = proofs.filter(|proofs| proofs.belongs_to(self.store()));
         let _memory = self.inner.store.reserve_memory(256 * 1024)?;
         if tx.id() != self.inner.store.id() || encoded.iter().any(|blob| blob.store_id != tx.id()) {
             return Err(Error::InvalidArgument(
@@ -403,7 +379,7 @@ impl NativeBlob {
             .map(|blob| (blob.dataset, blob.chunks.as_slice()))
             .collect();
         let plan = if names.is_some() {
-            super::batch::plan_projection(tx, &sources, self.store(), reuse_canonical, proofs)?
+            super::batch::plan_projection(tx, &sources, self.store(), reuse_canonical)?
         } else {
             super::batch::plan(tx, &sources)?.ready()?
         };
@@ -453,7 +429,7 @@ mod tests {
     };
 
     #[test]
-    fn owned_small_keeps_only_verified_raw_slices_and_the_original_body_lease() -> Result<()> {
+    fn frozen_small_keeps_only_verified_raw_slices_and_its_original_body_lease() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = Arc::new(volume::Store::new(
             volume::device::Group::create_image(directory.path().join("pool"), 64 << 20)?,
@@ -465,86 +441,68 @@ mod tests {
         let blob = NativeBlob::initialize(store.clone())?;
         let dataset = DatasetId(9);
         let baseline = store.budget_stats().used_bytes;
-        let mut body = Vec::with_capacity(MAX_SMALL_BYTES + 1);
-        body.resize(MAX_SMALL_BYTES, 0);
+        let mut body = vec![0; MAX_SMALL_BYTES];
         blake3::Hasher::new()
             .update(b"owned raw upload")
             .finalize_xof()
             .fill(&mut body);
         let borrowed = blob.encode_small(dataset, &body)?;
         let pointer = body.as_ptr();
-        let input_charge = body.capacity();
-        let owned = blob.encode_owned_small(dataset, body, store.reserve_memory(input_charge)?)?;
-        assert_eq!(owned.hash, borrowed.hash);
-        assert_eq!(owned.chunks.len(), borrowed.chunks.len());
-        assert_eq!(owned.backing_bytes, input_charge);
-        let mut frames = owned.payload_frames();
-        let raw = frames.next().unwrap();
-        assert_eq!((raw.as_ptr(), raw.len()), (pointer, MAX_SMALL_BYTES));
-        assert!(frames.next().is_none());
-        let mut at = 0;
-        for (owned, borrowed) in owned.chunks.iter().zip(&borrowed.chunks) {
-            let end = at + owned.logical as usize;
-            let Some(Payload::SharedRaw(slice)) = &owned.payload else {
-                panic!("incompressible chunk should keep its original bytes");
-            };
-            assert_eq!(owned.hash, borrowed.hash);
-            assert_eq!(owned.hash, ChunkId::from_bytes(slice));
-            assert_eq!(slice.as_ptr(), raw[at..end].as_ptr());
-            assert_eq!(
-                slice.as_ref(),
-                borrowed.payload.as_ref().unwrap().as_slice()
-            );
-            at = end;
-        }
-        assert_eq!(
-            store.budget_stats().used_bytes,
-            baseline + borrowed._memory.bytes() + owned._memory.bytes()
-        );
-
-        let body = raw.to_vec();
-        let pointer = body.as_ptr();
         let reservation = store.reserve_memory(body.capacity())?;
         let buffered = contracts::puts::VerifiedBufferedPut::new(
-            body,
+            body.clone(),
             MAX_SMALL_BYTES,
             Box::new(reservation),
         )?;
         let frozen = buffered.into_bytes();
+        let frozen_ptr = frozen.as_ptr();
+        assert_ne!(frozen_ptr, pointer);
         for _ in 0..2 {
             let encoded = blob.encode_frozen_small(dataset, &frozen)?;
-            assert_eq!(encoded.hash, owned.hash);
-            assert_eq!(encoded.backing_bytes, 0);
-            let frame = encoded.payload_frames().next().unwrap();
-            assert_eq!((frame.as_ptr(), frame.len()), (pointer, MAX_SMALL_BYTES));
+            assert_eq!(encoded.hash, borrowed.hash);
+            assert_eq!(encoded.chunks.len(), borrowed.chunks.len());
+            let mut frames = encoded.payload_frames();
+            let raw = frames.next().unwrap();
+            assert_eq!((raw.as_ptr(), raw.len()), (frozen_ptr, MAX_SMALL_BYTES));
+            assert!(frames.next().is_none());
+            let mut at = 0;
+            for (frozen_chunk, borrowed_chunk) in encoded.chunks.iter().zip(&borrowed.chunks) {
+                let end = at + frozen_chunk.logical as usize;
+                let Some(Payload::SharedRaw(slice)) = &frozen_chunk.payload else {
+                    panic!("incompressible chunk should keep its original bytes");
+                };
+                assert_eq!(frozen_chunk.hash, borrowed_chunk.hash);
+                assert_eq!(frozen_chunk.hash, ChunkId::from_bytes(slice));
+                assert_eq!(slice.as_ptr(), raw[at..end].as_ptr());
+                assert_eq!(
+                    slice.as_ref(),
+                    borrowed_chunk.payload.as_ref().unwrap().as_slice()
+                );
+                at = end;
+            }
             assert_eq!(
                 store.budget_stats().used_bytes,
-                baseline
-                    + borrowed._memory.bytes()
-                    + owned._memory.bytes()
-                    + encoded._memory.bytes()
-                    + MAX_SMALL_BYTES
+                baseline + borrowed._memory.bytes() + encoded._memory.bytes() + MAX_SMALL_BYTES
             );
         }
         let loan = frozen.slice(..1);
         drop(frozen);
         assert_eq!(
             store.budget_stats().used_bytes,
-            baseline + borrowed._memory.bytes() + owned._memory.bytes() + MAX_SMALL_BYTES
+            baseline + borrowed._memory.bytes() + MAX_SMALL_BYTES
         );
         drop(loan);
         assert_eq!(
             store.budget_stats().used_bytes,
-            baseline + borrowed._memory.bytes() + owned._memory.bytes()
+            baseline + borrowed._memory.bytes()
         );
 
         let mut tx = store.begin_write()?;
-        blob.prepare_encoded_in(&mut tx, &owned)?;
+        blob.prepare_encoded_in(&mut tx, &borrowed)?;
         tx.commit()?;
-        let again = raw.to_vec();
-        let raw_body_reused =
-            blob.encode_owned_small(dataset, again, store.reserve_memory(MAX_SMALL_BYTES)?)?;
-        assert_eq!(raw_body_reused.hash, owned.hash);
+        let again = Bytes::from(body);
+        let raw_body_reused = blob.encode_frozen_small(dataset, &again)?;
+        assert_eq!(raw_body_reused.hash, borrowed.hash);
         assert!(
             raw_body_reused
                 .chunks
@@ -552,11 +510,8 @@ mod tests {
                 .all(|chunk| chunk.payload.is_none() && chunk.verified.is_some())
         );
         assert!(raw_body_reused.body_backing.is_none());
-        let compressed = blob.encode_owned_small(
-            dataset,
-            vec![7; MAX_SMALL_BYTES],
-            store.reserve_memory(MAX_SMALL_BYTES)?,
-        )?;
+        let compressed =
+            blob.encode_frozen_small(dataset, &Bytes::from(vec![7; MAX_SMALL_BYTES]))?;
         assert!(compressed.body_backing.is_none());
         assert!(
             compressed

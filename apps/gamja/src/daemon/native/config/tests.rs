@@ -232,10 +232,9 @@ fn env_only_typed_overrides_cover_every_current_settings_field() {
             r#"{"bind":"127.0.0.1:0","buckets":{"shared":7},"work_directory":"/tmp/gamja-spool"}"#,
         ),
         ("GAMJA_CONFIG__NFS", r#"{"bind":"127.0.0.1:0","dataset":7}"#),
-        ("GAMJA_CONFIG__BLOCK", r#"{"bind":"127.0.0.1:0","shard":0,"writer":"0123456789abcdef0123456789abcdef","token_file":"/tmp/block-token","journal_directory":"/tmp/block-journal","pool":{"devices":["/unformatted/block.img"],"memory_bytes":8388608}}"#),
+        ("GAMJA_CONFIG__BLOCK", r#"{"bind":"127.0.0.1:0","shard":0,"writer":"0123456789abcdef0123456789abcdef","token_file":"/tmp/block-token","pool":{"devices":["/unformatted/block.img"],"memory_bytes":8388608}}"#),
         ("GAMJA_CONFIG__LIMITS__MEMORY_BYTES", "33554432"),
         ("GAMJA_CONFIG__STORAGE__COORDINATED_IO", "true"),
-        ("GAMJA_CONFIG__STORAGE__JOURNALED_FILE_WRITES", "true"),
         ("GAMJA_CONFIG__HEALTH__BIND", "127.0.0.1:9090"),
         (
             "GAMJA_CONFIG__AUTH__OIDC",
@@ -247,7 +246,6 @@ fn env_only_typed_overrides_cover_every_current_settings_field() {
         ),
     ]));
     let settings = Settings::check_env_with(env).unwrap();
-    assert!(settings.storage.journaled_file_writes);
     let total = settings.limits().unwrap();
     let plan = settings.pool_plan(&total).unwrap();
     let files = plan.files;
@@ -945,7 +943,7 @@ fn removed_storage_options_are_rejected_before_devices_open() {
     base.extend(pairs(&[
         (
             "GAMJA_CONFIG__BLOCK",
-            r#"{"bind":"127.0.0.1:19080","shard":2,"writer":"1234567890abcdef1234567890abcdef","token_file":"block.token","journal_directory":"/tmp/sector-journal"}"#,
+            r#"{"bind":"127.0.0.1:19080","shard":2,"writer":"1234567890abcdef1234567890abcdef","token_file":"block.token"}"#,
         ),
         (
             "GAMJA_CONFIG__S3",
@@ -954,13 +952,25 @@ fn removed_storage_options_are_rejected_before_devices_open() {
     ]));
     assert!(Settings::check_env_with(base.clone()).is_ok());
 
-    for key in [
-        "GAMJA_CONFIG__BLOCK__PIPELINE_JOURNAL",
-        "GAMJA_CONFIG__BLOCK__SHARE_READY_EXECUTION",
-        "GAMJA_CONFIG__S3__REMOTE_WHOLE_READS",
+    for (key, value) in [
+        ("GAMJA_CONFIG__BLOCK__PIPELINE_JOURNAL", "true"),
+        ("GAMJA_CONFIG__BLOCK__SHARE_READY_EXECUTION", "true"),
+        ("GAMJA_CONFIG__BLOCK__BACKGROUND_CHECKPOINT", "true"),
+        (
+            "GAMJA_CONFIG__BLOCK__JOURNAL_DIRECTORY",
+            "/tmp/sector-journal",
+        ),
+        ("GAMJA_CONFIG__STORAGE__JOURNALED_PUTS", "true"),
+        ("GAMJA_CONFIG__STORAGE__INLINE_S3_REUSE_DESCRIPTORS", "true"),
+        ("GAMJA_CONFIG__STORAGE__JOURNALED_FILE_WRITES", "true"),
+        (
+            "GAMJA_CONFIG__STORAGE__REUSE_FILES_OVERWRITE_PAYLOAD",
+            "true",
+        ),
+        ("GAMJA_CONFIG__S3__REMOTE_WHOLE_READS", "true"),
     ] {
         let mut config = base.clone();
-        config.extend(pairs(&[(key, "true")]));
+        config.extend(pairs(&[(key, value)]));
         assert!(Settings::check_env_with(config).is_err(), "{key}");
     }
 }

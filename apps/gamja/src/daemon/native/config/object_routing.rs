@@ -1049,7 +1049,7 @@ mod tests {
 
     fn settings(path: &Path, s3: Value, routes: Value, nfs: Value) -> Result<Native> {
         let storage = if routes.get("pools").is_some() {
-            json!({"coordinated_io": true, "journaled_puts": true})
+            json!({"coordinated_io": true})
         } else {
             json!({})
         };
@@ -1126,19 +1126,17 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let native = native(temp.path(), embedded_layout(temp.path()), Value::Null)?;
         let routing = native.object_routing.as_ref().unwrap();
-        let mut primary =
+        let primary =
             pool::Pool::create_image(&native.devices()[0], 128 << 20, volume::Limits::default())?;
-        primary.enable_object_journal()?;
         let local = primary.user_objects();
         let mut embedded = BTreeMap::new();
         for placement in &routing.pools {
-            let mut pool = pool::Pool::create_image(
+            let pool = pool::Pool::create_image(
                 &placement.devices[0],
                 128 << 20,
                 volume::Limits::default(),
             )?;
             routing.validate_embedded_filesystems(&pool)?;
-            pool.enable_object_journal()?;
             embedded.insert(ShardId(placement.shard), pool.user_objects());
         }
         assert!(matches!(
@@ -1335,8 +1333,7 @@ mod tests {
             Value::Null,
         )?;
         let routing = owner.object_routing.as_ref().unwrap();
-        let mut pool = pool::Pool::create_image(&owner.devices()[0], 128 << 20, limits.clone())?;
-        pool.enable_object_journal()?;
+        let pool = pool::Pool::create_image(&owner.devices()[0], 128 << 20, limits.clone())?;
         reject_offline_object_mutation(&pool)?;
         assert!(matches!(
             freeze_source(routing, &pool, 7),
@@ -1357,7 +1354,6 @@ mod tests {
             Err(Error::Conflict(_))
         ));
 
-        let generation = pool.raw_store().generation()?;
         let object = pool.user_objects().put_object_bytes(
             DatasetId(7),
             "mango",
@@ -1365,14 +1361,10 @@ mod tests {
             ObjectCondition::Missing,
             &[],
         )?;
-        assert_eq!(pool.raw_store().generation()?, generation);
+        let generation = pool.raw_store().generation()?;
         let receipt = freeze_source(routing, &pool, 7)?;
         assert_eq!(receipt.pool, pool.id());
         assert!(receipt.cut_generation > generation);
-        assert_eq!(
-            pool.object_journal_checkpoint_readiness()?,
-            pool::CheckpointReadiness::Empty
-        );
         let sealed_generation = pool.raw_store().generation()?;
         assert!(sealed_generation > receipt.cut_generation);
         drop(pool);
@@ -1411,10 +1403,9 @@ mod tests {
         )?;
         let routing = owner.object_routing.as_ref().unwrap();
         let image = &owner.devices()[0];
-        let mut pool = pool::Pool::create_image(image, 16 << 20, limits.clone())?;
-        pool.enable_object_journal()?;
+        let pool = pool::Pool::create_image(image, 16 << 20, limits.clone())?;
         validate_bindings(Some(routing), &pool, &BTreeMap::new())?;
-        let body = b"already checkpointed before seal";
+        let body = b"already durable before seal";
         let object = pool.user_objects().put_object_bytes(
             DatasetId(7),
             "mango",
@@ -1422,16 +1413,10 @@ mod tests {
             ObjectCondition::Missing,
             b"source metadata",
         )?;
-        assert_eq!(pool.checkpoint_object_journal()?, 1);
-        assert_eq!(
-            pool.object_journal_checkpoint_readiness()?,
-            pool::CheckpointReadiness::Empty
-        );
         let base = pool.raw_store().generation()?;
         drop(pool);
 
-        // Keep the Pool UUID and tree shape identical. All arms start with an empty replay suffix,
-        // so restoring this temporary image leaves the existing journal sidecar untouched.
+        // Keep the Pool UUID and tree shape identical across fault arms.
         let seed = temp.path().join("seed.img");
         fs::copy(image, &seed)?;
         let restore = || {
@@ -1572,8 +1557,7 @@ mod tests {
             Value::Null,
         )?;
         let routing = owner.object_routing.as_ref().unwrap();
-        let mut source = pool::Pool::create_image(&owner.devices()[0], 64 << 20, limits.clone())?;
-        source.enable_object_journal()?;
+        let source = pool::Pool::create_image(&owner.devices()[0], 64 << 20, limits.clone())?;
         validate_bindings(Some(routing), &source, &BTreeMap::new())?;
         let before = source.raw_store().generation()?;
         assert!(matches!(

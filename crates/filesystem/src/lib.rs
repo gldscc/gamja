@@ -10,13 +10,11 @@ mod store;
 mod trees;
 
 pub use data::atomic::{
-    ApprovedBatch, ApprovedBlockEdit, ApprovedPayload, ApprovedView, AtomicBlockPlan,
-    AtomicBlockWriter, JournalAccess, JournalApproval, JournalBlockEdit, JournalEditKind,
-    JournalGroupApproval, MAX_JOURNAL_OVERWRITES, PreparedBatch, PreparedGroupError,
-    PreparedJournalReplay, journal_edit_survives,
+    ApprovedBatch, ApprovedEdit, ApprovedPayload, ApprovedView, ApprovedWrite, AtomicBlockPlan,
+    AtomicBlockWriter, PreparedBatch, PreparedGroupError, WriteFragment, WriteSource,
 };
 pub use format::BLOCK_BYTES;
-pub use object::{NativeListing, NativeListingNode, PinnedFile, PinnedObject};
+pub use object::{NativeListing, NativeListingNode, NativeObjectHead, PinnedFile, PinnedObject};
 pub use store::{FileSystem, read_export_identity};
 
 #[cfg(test)]

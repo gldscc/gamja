@@ -73,11 +73,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         Ok(())
     }
     pub fn close_inode(&self, inode: u64) -> Result<()> {
-        let admission = match self.admit_cow() {
-            Ok(admission) => Some(admission),
-            Err(Error::Storage(::model::Error::ResourceExhausted(_))) => None,
-            Err(error) => return Err(error),
-        };
         let _inode = self.locks[inode as usize % 64]
             .write()
             .map_err(|_| Error::Resource)?;
@@ -89,10 +84,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 opened.remove(&inode);
             }
         }
-        match admission {
-            Some(_admission) => self.reclaim_unlinked(inode),
-            None => Ok(()),
-        }
+        self.reclaim_unlinked(inode)
     }
     pub(crate) fn reclaim_unlinked(&self, inode: u64) -> Result<()> {
         self.reclaim_unlinked_inner(inode, false)

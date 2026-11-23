@@ -1,6 +1,4 @@
 //! Incremental maintenance; stop waits actual blocking work rather than aborting its future.
-mod journal;
-pub(crate) use journal::{journal_exit, start_journal};
 
 use contracts::containers::{Directory, Kind};
 use model::{Error, Result};

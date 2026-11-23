@@ -12,7 +12,7 @@ fn packed_full_page_is_reachable_through_gc_and_checked_on_read() -> Result<()> 
 
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("packed");
-    let mut group = Group::create_image_with_packed_tree_pages(&path, 64 << 20)?;
+    let mut group = Group::create_image(&path, 64 << 20)?;
     let value = [9; PAGE_BYTES];
     let tree = Tree::empty().insert(&mut group, b"key", &value)?;
     group.commit(tree.root())?;

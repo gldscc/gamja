@@ -7,28 +7,11 @@ use std::sync::Arc;
 
 pub type PersistentFiles = FileSystem<MetadataStore, BlobStore>;
 type PrepareRead<M, B> = fn(&FileSystem<M, B>, u64) -> fs::Result<filesystem::PinnedFile>;
-type JournalWrite<M, B> =
-    fn(&FileSystem<M, B>, u64, u64, u64, u64, &[u8]) -> fs::Result<Option<usize>>;
-type JournalGroupWrite<M, B> = fn(
-    &FileSystem<M, B>,
-    u64,
-    &[(u64, &[u8])],
-    &mut dyn FnMut(&fs::Attributes) -> fs::Result<()>,
-) -> fs::Result<Option<Vec<usize>>>;
-type CrossInodeJournalWrite<M, B> =
-    fn(
-        &FileSystem<M, B>,
-        &[(u64, u64, &[u8])],
-        &mut dyn FnMut(&fs::Attributes) -> fs::Result<()>,
-    ) -> Result<Option<Vec<usize>>, filesystem::PreparedGroupError>;
 
 pub struct Export<M = MetadataStore, B = BlobStore> {
     inner: Arc<FileSystem<M, B>>,
     id: [u8; 16],
     prepare: Option<PrepareRead<M, B>>,
-    journal_write: Option<JournalWrite<M, B>>,
-    journal_group_write: Option<JournalGroupWrite<M, B>>,
-    cross_inode_journal_write: Option<CrossInodeJournalWrite<M, B>>,
 }
 
 impl<M: contracts::NamespacePort, B: contracts::BlobPort> Export<M, B> {
@@ -38,9 +21,6 @@ impl<M: contracts::NamespacePort, B: contracts::BlobPort> Export<M, B> {
             inner,
             id,
             prepare: None,
-            journal_write: None,
-            journal_group_write: None,
-            cross_inode_journal_write: None,
         })
     }
 
@@ -70,13 +50,6 @@ impl Export<MetadataStore, pool::blob::NativeBlob> {
     pub fn native(inner: Arc<pool::Files>) -> fs::Result<Self> {
         let mut export = Self::new(inner)?;
         export.prepare = Some(FileSystem::pin_file);
-        export.journal_write = Some(FileSystem::write_journal_checked);
-        export.journal_group_write = Some(|files, inode, writes, check| {
-            files.write_journal_group_checked(inode, writes, check)
-        });
-        export.cross_inode_journal_write = Some(|files, writes, check| {
-            files.write_journal_group_across_inodes_checked(writes, check)
-        });
         Ok(export)
     }
 }
@@ -301,22 +274,6 @@ impl<
     fn write(&self, i: u64, o: u64, b: &[u8]) -> nfs::Result<usize> {
         self.inner.write(i, o, b).map_err(|e| io_error("write", e))
     }
-    fn write_checked(
-        &self,
-        inode: u64,
-        generation: u64,
-        change: u64,
-        offset: u64,
-        input: &[u8],
-    ) -> nfs::Result<usize> {
-        if let Some(write) = self.journal_write
-            && let Some(written) = write(&self.inner, inode, generation, change, offset, input)
-                .map_err(|e| io_error("write_journal", e))?
-        {
-            return Ok(written);
-        }
-        self.write(inode, offset, input)
-    }
     fn write_pair(
         &self,
         inode: u64,
@@ -339,57 +296,11 @@ impl<
             .map_err(|e| io_error("reserve_write_buffer", e))
             .transpose()
     }
-    fn wait_for_single_write_capacity(&self, _: u64, wait: std::time::Duration) {
-        if self.journal_write.is_some() {
-            let _ = self.inner.wait_for_journal_capacity(1, wait);
-        }
-    }
-    fn reserve_group_write_buffer(
-        &self,
-        inode: u64,
-        bytes: usize,
-        wait: std::time::Duration,
-    ) -> Option<nfs::Result<Box<dyn Send>>> {
-        let reservation = self.reserve_write_buffer(inode, bytes)?;
-        if reservation.is_ok() && !wait.is_zero() {
-            // Capacity can change before dispatch. Authorization and the write
-            // still proceed through the normal protocol path.
-            let _ = self.inner.wait_for_journal_capacity(2, wait);
-        }
-        Some(reservation)
-    }
     fn write_batch(&self, inode: u64, writes: &[(u64, &[u8])]) -> Option<nfs::Result<Vec<usize>>> {
         self.inner
             .write_batch(inode, writes)
             .map_err(|e| io_error("write_batch", e))
             .transpose()
-    }
-    fn write_journal_group_checked(
-        &self,
-        inode: u64,
-        writes: &[(u64, &[u8])],
-        check: &dyn Fn(&nfs::Attributes) -> nfs::Result<()>,
-    ) -> Option<nfs::Result<Vec<usize>>> {
-        let write = self.journal_group_write?;
-        let mut denied = None;
-        write(&self.inner, inode, writes, &mut |attrs| {
-            check_write_attributes(attrs, check, &mut denied)
-        })
-        .map_err(|error| denied.unwrap_or_else(|| io_error("write_journal_group", error)))
-        .transpose()
-    }
-    fn write_journal_group_across_inodes_checked(
-        &self,
-        writes: &[(u64, u64, &[u8])],
-        check: &dyn Fn(&nfs::Attributes) -> nfs::Result<()>,
-    ) -> Option<nfs::filesystem::WriteGroupResult> {
-        let write = self.cross_inode_journal_write?;
-        let mut denied = None;
-        write(&self.inner, writes, &mut |attrs| {
-            check_write_attributes(attrs, check, &mut denied)
-        })
-        .map_err(|failure| group_error("write_journal_group", failure, denied))
-        .transpose()
     }
     fn prepare_write_batch(
         &self,
@@ -453,58 +364,6 @@ mod tests {
 mod prepared_tests {
     use super::*;
     use contracts::ObjectService;
-
-    #[test]
-    fn journal_write_decline_falls_back_and_ambiguous_failure_does_not() {
-        let directory = tempfile::tempdir().unwrap();
-        let pool = pool::Pool::create_image(
-            directory.path().join("nfs-write.img"),
-            128 << 20,
-            volume::Limits::default(),
-        )
-        .unwrap();
-        let files = pool.filesystem(model::DatasetId(9), true).unwrap();
-        let inode = files
-            .create_node(
-                files.root(),
-                "file",
-                fs::Kind::File,
-                &fs::SetAttributes::default(),
-                None,
-            )
-            .unwrap();
-        let mut export = Export::native(files.clone()).unwrap();
-        export.journal_write = Some(|files, inode, generation, change, offset, input| {
-            let current = files.getattr(inode)?;
-            assert_eq!(
-                (generation, change, offset),
-                (current.generation, current.change, 0)
-            );
-            if input == b"old" {
-                return Ok(None);
-            }
-            Err(model::Error::OutcomeUnknown("test journal proof".into()).into())
-        });
-
-        let write = |input: &[u8]| {
-            let current = files.getattr(inode).unwrap();
-            nfs::FileSystem::write_checked(
-                &export,
-                inode,
-                current.generation,
-                current.change,
-                0,
-                input,
-            )
-        };
-        assert_eq!(write(b"old").unwrap(), 3);
-        let before = files.getattr(inode).unwrap();
-        assert_eq!(write(b"new").unwrap_err().0, nfs::wire::IO);
-        assert_eq!(files.getattr(inode).unwrap(), before);
-        let mut bytes = [0; 3];
-        assert_eq!(files.read(inode, 0, &mut bytes).unwrap(), 3);
-        assert_eq!(&bytes, b"old");
-    }
 
     #[test]
     fn native_nfs_base_and_overlay_pins_survive_unlink_and_close() {

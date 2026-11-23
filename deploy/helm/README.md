@@ -53,8 +53,9 @@ kubectl -n storage wait --for=condition=complete job/gamja-fmt-init --timeout=12
 ```
 
 Filesystem initialization uses `create-image`, which creates a new file
-exclusively. New images and explicitly formatted raw devices use packed tree
-pages and banked witnesses. Existing Pools reopen with their stored format.
+exclusively. All Pools use the single canonical on-disk format (packed tree
+pages, banked witnesses, witnessed roots, and shared manifests), and serve
+rejects incompatible formats rather than migrating them.
 Raw initialization opens the device exclusively and scans its full contents for zeroes before writing. Use the separate [raw PVC workflow](#fresh-raw-pvc-preparation)
 when using raw Block storage.
 
@@ -284,8 +285,8 @@ standalone mode is the simpler initial workflow.
 Enable `block.enabled` and set `block.existingClaim` to a separate Filesystem
 PVC. Set `block.writer` to the nonzero 32-digit hex writer ID and reference the
 existing token Secret with `block.tokenSecretName` and `block.tokenSecretKey`.
-The chart mounts the PVC at `/var/lib/gamja/block` for both `pool.img` and
-`journal`. `block.memoryBytes` is a share of `native.limits.memory_bytes`.
+The chart mounts the PVC at `/var/lib/gamja/block` for `pool.img`.
+`block.memoryBytes` is a share of `native.limits.memory_bytes`.
 The Block endpoint listens on `127.0.0.1:19080` inside the owner Pod.
 
 Before enabling the owner, prepare the new image on the Block PVC with
@@ -368,11 +369,6 @@ Official references: [raw Block PVCs and access modes](https://kubernetes.io/doc
 [preStop and the termination budget](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/#hook-handler-execution).
 
 `extraEnv` also accepts optional nonsecret `GLIBC_TUNABLES`, applied by libc before process startup. For the measured candidate profile, set `glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=1048576:glibc.malloc.trim_threshold=131072`; it is not enabled by chart defaults and is not a protocol standard. Native small-object/worker defaults are 1 MiB and 2/2 and can be overridden with `GAMJA_CONFIG__STORAGE__SMALL_OBJECT_THRESHOLD_BYTES`, `GAMJA_CONFIG__S3__STORAGE_WORKERS`, and `GAMJA_CONFIG__S3__READ_WORKERS`. See [numeric policy](../../dev/benchmarks/numeric-policy.md).
-
-For an image-backed Pool, `extraEnv` can set `GAMJA_CONFIG__STORAGE__JOURNALED_PUTS: "true"`.
-Keep the journal directory next to the original control image on durable storage. The Pool
-stores its absolute path and opens it on every restart. The startup switch first enables the
-format. It does not detach an already bound journal.
 
 ## Optional OCI registry
 

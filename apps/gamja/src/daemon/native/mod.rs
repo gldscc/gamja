@@ -46,7 +46,7 @@ pub(crate) fn provision_files_pool(
     let export = settings.nfs.as_ref().ok_or(Error::InvalidArgument(
         "planned Files owner has no root export",
     ))?;
-    if export.dataset != dataset.0 || !export.create || settings.storage.journaled_file_writes {
+    if export.dataset != dataset.0 || !export.create {
         return Err(Error::InvalidArgument(
             "planned Files owner requires a new independent COW export",
         ));
@@ -84,7 +84,6 @@ pub(crate) fn move_files_pool_checked(
             .dataset,
     );
     if candidate.nfs.as_ref().map(|nfs| nfs.dataset) != Some(dataset.0)
-        || candidate.storage.journaled_file_writes
         || current.control_socket != candidate.control_socket
     {
         return Err(Error::InvalidArgument(
@@ -128,41 +127,6 @@ pub(crate) fn move_files_pool_checked(
         dataset,
         expected.map(|(_, owner)| owner),
     )
-}
-pub(crate) fn files_journal_target(
-    settings: &Settings,
-    dataset: Option<DatasetId>,
-) -> Result<(Vec<std::path::PathBuf>, volume::Limits)> {
-    let limits = settings.limits()?;
-    let members = settings.member_devices()?;
-    let plan = settings.pool_plan(&limits)?;
-    let primary = pool::Pool::open_for_inspection(&members, plan.files.clone())?;
-    let Some(target) = plan.nfs else {
-        nfs_exports::placement::bind(
-            &primary,
-            None,
-            settings
-                .nfs
-                .as_ref()
-                .map(|config| DatasetId(config.dataset)),
-        )?;
-        return Ok((members, plan.files));
-    };
-    let root = DatasetId(
-        settings
-            .nfs
-            .as_ref()
-            .expect("configured Files placement")
-            .dataset,
-    );
-    if dataset.is_some_and(|dataset| dataset != root) {
-        return Err(Error::InvalidArgument(
-            "Files journal dataset differs from NFS placement",
-        ));
-    }
-    let owner = pool::Pool::open_for_inspection(target.devices, target.limits.clone())?;
-    nfs_exports::placement::verify(&primary, &owner, root)?;
-    Ok((target.devices.to_vec(), target.limits))
 }
 
 pub fn run(configuration: &Path, handoff: Option<nfs::HandoffToken>) -> Result<()> {
@@ -320,7 +284,7 @@ fn run_settings(
     console::recover_members(&settings)?;
     let node_limits = settings.limits()?;
     let plan = settings.pool_plan(&node_limits)?;
-    let mut pool = pool::Pool::open(&console::members(&settings)?, plan.files)?;
+    let pool = pool::Pool::open(&console::members(&settings)?, plan.files)?;
     config::object_routing::ensure_unfrozen(&pool)?;
     let block_pool = plan
         .block
@@ -359,28 +323,12 @@ fn run_settings(
         object_pools.insert(shard, owner);
     }
     object_gateway::restore(&mut settings, &pool)?;
-    let object_journal = settings.storage.journaled_puts
-        || pool.has_object_journal()
-        || object_pools.values().any(pool::Pool::has_object_journal);
-    if (object_journal || settings.storage.journaled_file_writes)
-        && settings
-            .s3
-            .as_ref()
-            .is_some_and(|s3| s3.storage_workers >= settings.max_blocking_workers)
-    {
-        return Err(Error::InvalidArgument(
-            "Native journals need one blocking slot for checkpoint progress",
-        ));
-    }
     if let Some(owner) = &nfs_pool {
         let nfs = settings.nfs.as_ref().expect("configured Files placement");
         let dataset = DatasetId(nfs.dataset);
         catalog::Catalog::validate_root_dataset(&pool, dataset)?;
         if !nfs.create && !owner.contains_filesystem(dataset)? {
             return Err(Error::NotFound);
-        }
-        if settings.storage.journaled_file_writes {
-            owner.validate_files_journal_for(dataset)?;
         }
     }
     nfs_exports::placement::bind(
@@ -391,24 +339,6 @@ fn run_settings(
             .as_ref()
             .map(|config| DatasetId(config.dataset)),
     )?;
-    if settings.storage.journaled_file_writes && settings.storage.reuse_files_overwrite_payload {
-        nfs_pool
-            .as_ref()
-            .unwrap_or(&pool)
-            .enable_files_overwrite_payload_reuse()?;
-    }
-    if settings.storage.journaled_puts {
-        pool.enable_object_journal()?;
-        for owner in object_pools.values_mut() {
-            owner.enable_object_journal()?;
-        }
-    }
-    if settings.storage.inline_s3_reuse_descriptors {
-        pool.enable_object_inline_reuse()?;
-        for owner in object_pools.values() {
-            owner.enable_object_inline_reuse()?;
-        }
-    }
     operation::recover_journal(&settings, &pool)?;
     if operation::read(&settings.control_socket)?
         .is_some_and(|r| r.group != control::hex(&pool.id()))
@@ -470,25 +400,18 @@ fn run_settings(
     }
     let mut auth_config = settings.auth.build(&pool)?;
     auth_config.s3_endpoint = settings.s3_origin();
-    let mut builder = if settings.s3.is_some() && object_journal {
-        // CPU-only preparation can run on both network threads. Request and storage
-        // admission still use the configured semaphores and the same blocking pool.
-        let mut builder = tokio::runtime::Builder::new_multi_thread();
-        builder.worker_threads(2);
-        builder
-    } else {
-        tokio::runtime::Builder::new_current_thread()
-    };
-    let runtime = builder
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(settings.max_blocking_workers)
         .build()?;
     let result = runtime.block_on(serve(
         &settings,
-        pool,
-        block_pool,
-        nfs_pool,
-        object_pools,
+        OwnerPools {
+            primary: pool,
+            block: block_pool,
+            nfs: nfs_pool,
+            objects: object_pools,
+        },
         node_limits,
         files,
         handoff,
@@ -507,17 +430,27 @@ fn run_settings(
     Ok(())
 }
 
+struct OwnerPools {
+    primary: pool::Pool,
+    block: Option<pool::Pool>,
+    nfs: Option<pool::Pool>,
+    objects: BTreeMap<ShardId, pool::Pool>,
+}
+
 async fn serve(
     settings: &Settings,
-    pool: pool::Pool,
-    block_pool: Option<pool::Pool>,
-    nfs_pool: Option<pool::Pool>,
-    object_pools: BTreeMap<ShardId, pool::Pool>,
+    pools: OwnerPools,
     node_limits: volume::Limits,
     files: Option<Arc<pool::Files>>,
     handoff: Option<nfs::HandoffToken>,
     mut auth_config: auth::Config,
 ) -> Result<bool> {
+    let OwnerPools {
+        primary: pool,
+        block: block_pool,
+        nfs: nfs_pool,
+        objects: object_pools,
+    } = pools;
     let pool = Arc::new(pool);
     let nfs_pool = nfs_pool.map(Arc::new);
     let files_owner = nfs_pool.as_ref().unwrap_or(&pool);
@@ -532,7 +465,7 @@ async fn serve(
             .chain(object_pools.values().map(Arc::as_ref))
     };
     if let Some(block) = &block_pool {
-        block.raw_store().limit_journal_slots(1, 0)?;
+        block.raw_store().limit_journal_slots(1)?;
     }
     if settings.storage.journal_wait_ms != 0
         || block_pool.is_some()
@@ -798,7 +731,6 @@ async fn serve(
         .as_ref()
         .map(tokio::net::TcpListener::local_addr)
         .transpose()?;
-    let journaled_file_writes = settings.storage.journaled_file_writes;
     let nfs = if let (Some(settings), Some(files)) = (&settings.nfs, &files) {
         let export = Arc::new(nfs_exports::Exports::new(catalog.clone(), files.clone())?);
         let mut config = nfs::Config::with_state_store(
@@ -808,7 +740,6 @@ async fn serve(
         config.node_credits = credits.clone();
         config.root_squash = settings.root_squash;
         config.read_only = settings.read_only;
-        config.journaled_file_writes = journaled_file_writes;
         config.cross_inode_write_groups = settings.cross_inode_write_groups;
         config.max_connections = settings.max_connections;
         config.max_clients = settings.max_clients;
@@ -879,7 +810,6 @@ async fn serve(
             drop(registry_exit);
             None
         };
-    let (journal_stop, journal_stopping) = tokio::sync::watch::channel(false);
     let object_owner = match (&settings.object_routing, local_objects) {
         (Some(placement), Some(local)) => placement.start_owner(settings, local, &pool)?,
         _ => None,
@@ -901,41 +831,6 @@ async fn serve(
         }
         None => (None, None, None),
     };
-    let mut journals = tokio::task::JoinSet::new();
-    let primary_journal = lifecycle::start_journal(
-        pool.clone(),
-        journal_stopping.clone(),
-        settings.storage.journaled_file_writes && nfs_pool.is_none(),
-    )?;
-    if let Some(primary_journal) = primary_journal {
-        journals.spawn(async move {
-            (
-                None,
-                lifecycle::journal_exit(&mut Some(primary_journal)).await,
-            )
-        });
-    }
-    if let Some(owner) = &nfs_pool
-        && let Some(worker) = lifecycle::start_journal(
-            owner.clone(),
-            journal_stopping.clone(),
-            settings.storage.journaled_file_writes,
-        )?
-    {
-        journals.spawn(async move { (None, lifecycle::journal_exit(&mut Some(worker)).await) });
-    }
-    for (&shard, owner) in &object_pools {
-        if let Some(worker) =
-            lifecycle::start_journal(owner.clone(), journal_stopping.clone(), false)?
-        {
-            journals.spawn(async move {
-                (
-                    Some(shard),
-                    lifecycle::journal_exit(&mut Some(worker)).await,
-                )
-            });
-        }
-    }
     for (name, owner) in [("object", &object_owner), ("block", &block_owner)] {
         if let Some(owner) = owner {
             eprintln!("Native {name} owner RPC listening on {}", owner.address());
@@ -1016,22 +911,6 @@ async fn serve(
                     break;
                 }
             },
-            result = journals.join_next(), if !journals.is_empty() => {
-                match result.expect("active journal task") {
-                    Ok((Some(shard), result)) => {
-                        object_pools[&shard].fence_object_journal();
-                        eprintln!("embedded S3 journal stopped for shard {}: {result:?}", shard.0);
-                    }
-                    Ok((None, result)) => {
-                        capture(&mut failure, result);
-                        break;
-                    }
-                    Err(_) => {
-                        capture(&mut failure, Err(Error::ResourceExhausted("native journal worker stopped".into())));
-                        break;
-                    }
-                }
-            },
             signal = tokio::signal::ctrl_c() => {
                 if signal.is_err() { failure = Some(Error::ResourceExhausted("shutdown signal listener failed".into())); }
                 break;
@@ -1099,8 +978,6 @@ async fn serve(
                         let block_metrics = metrics_phase.and(block_metrics.as_ref().and_then(|owner| owner.upgrade()));
                         let block_store = metrics_phase.and(block_pool.as_ref().map(pool::Pool::raw_store));
                         let nfs_store = metrics_phase.and(nfs_pool.as_ref().map(|owner| owner.raw_store()));
-                        let primary_pool = metrics_phase.map(|_| pool.clone());
-                        let files_pool = metrics_phase.map(|_| files_owner.clone());
                         let object_stores: Vec<_> = if metrics_phase.is_some() {
                             object_pools.iter().map(|(shard, owner)| (shard.0, owner.clone())).collect()
                         } else {
@@ -1109,17 +986,6 @@ async fn serve(
                         let (generation, commit_metrics) = tokio::task::spawn_blocking(move || {
                             let metrics = metrics_phase.map(|phase| {
                                 let mut metrics = control::CommitMetricsStatus::snapshot(store.telemetry().commit, phase);
-                                let mut s3_inline = primary_pool.as_ref().and_then(|pool| pool.s3_inline_reuse_metrics());
-                                if let Some(pool) = primary_pool {
-                                    metrics.s3_journal_lanes = pool.s3_journal_progress()
-                                        .map(|lanes| lanes.map(|lane| lane.map(Into::into)));
-                                }
-                                if let Some(pool) = files_pool {
-                                    if let Some((edits, groups)) = pool.files_overwrite_reuse_metrics()? {
-                                        metrics.files_reused_approvals = Some(edits);
-                                        metrics.files_reused_groups = Some(groups);
-                                    }
-                                }
                                 metrics.record_coordination(
                                     &store,
                                     credits.as_deref(),
@@ -1136,17 +1002,8 @@ async fn serve(
                                     metrics.nfs_store = Some(Box::new(files));
                                 }
                                 for (shard, owner) in &object_stores {
-                                    if let Some((objects, proofs)) = owner.s3_inline_reuse_metrics() {
-                                        let total = s3_inline.get_or_insert((0, 0));
-                                        total.0 += objects;
-                                        total.1 += proofs;
-                                    }
                                     let object_store = owner.raw_store();
                                     metrics.object_stores.insert(*shard, control::ObjectStoreMetrics::snapshot(&object_store));
-                                }
-                                if let Some((objects, proofs)) = s3_inline {
-                                    metrics.s3_inline_reuse_objects = Some(objects);
-                                    metrics.s3_inline_reuse_proofs = Some(proofs);
                                 }
                                 Ok::<_, Error>(metrics)
                             }).transpose()?;
@@ -1320,17 +1177,6 @@ async fn serve(
     drop(authority);
     drop(files);
     drop(catalog);
-    let _ = journal_stop.send(true);
-    while let Some(result) = journals.join_next().await {
-        capture(
-            &mut failure,
-            result.map(|(_, result)| result).unwrap_or_else(|_| {
-                Err(Error::ResourceExhausted(
-                    "native journal worker shutdown failed".into(),
-                ))
-            }),
-        );
-    }
     let group = control::hex(&pool.id());
     let maintenance_allowed = failure.is_none();
     let maintenance_settings = settings.console.clone();

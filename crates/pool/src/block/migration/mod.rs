@@ -85,13 +85,6 @@ impl NativeBlockShard {
         let outgoing = scope.sector(OUTGOING);
         let source_id = self.store.id();
         let target_id = destination.store.id();
-        let (first, second) = if source_id < target_id {
-            (self, destination)
-        } else {
-            (destination, self)
-        };
-        let _first_gate = first.admin_gate()?;
-        let _second_gate = second.admin_gate()?;
         let source = self.load_state(self.store.get(scope.key())?)?;
         if source.owner_epoch != owner_epoch
             || !matches!(
@@ -112,20 +105,18 @@ impl NativeBlockShard {
             return Err(Error::ResourceExhausted("no Block copy budget".into()));
         }
         let new_target = destination.store.get(scope.key())?.is_none();
-        if new_target {
-            sectors::checkpoint(destination)?;
-            if Sectors::open(destination, &scope, source.bytes)?.has_data()?
+        if new_target
+            && (Sectors::open(destination, &scope, source.bytes)?.has_data()?
                 || destination
                     .store
                     .scan(Some(scope.key()), 1)?
                     .entries
                     .first()
-                    .is_some_and(|(key, _)| key.starts_with(scope.key()))
-            {
-                return Err(conflict(
-                    "block destination has unowned sector or move records",
-                ));
-            }
+                    .is_some_and(|(key, _)| key.starts_with(scope.key())))
+        {
+            return Err(conflict(
+                "block destination has unowned sector or move records",
+            ));
         }
         let stage = destination.store.transaction_wait(WRITE_WAIT, |tx| {
             if let Some(value) = tx.get(scope.key())? {
@@ -150,7 +141,7 @@ impl NativeBlockShard {
             if source.status == Status::Retired {
                 return Err(conflict("original staging destination is missing"));
             }
-            let mut pending = State::new(successor, source.bytes, destination.uses_journal());
+            let mut pending = State::new(successor, source.bytes);
             pending.status = Status::Staging;
             tx.put(&incoming, &source_id)?;
             tx.put(scope.key(), &pending.encode())?;
@@ -158,9 +149,6 @@ impl NativeBlockShard {
         })?;
         if !stage {
             return Ok(successor);
-        }
-        if !new_target {
-            sectors::checkpoint(destination)?;
         }
         if source.status == Status::Detached {
             self.store.transaction_wait(WRITE_WAIT, |tx| {
@@ -174,7 +162,6 @@ impl NativeBlockShard {
             })?;
         }
 
-        sectors::checkpoint(self)?;
         if source.status != Status::Retired {
             sectors::copy(
                 Sectors::open(self, &scope, source.bytes)?,
@@ -251,7 +238,6 @@ impl NativeBlockShard {
         proof: contracts::block::Relocation,
         attachment: Attachment,
     ) -> Result<()> {
-        self.validate_cow_relocation()?;
         attachment.validate()?;
         if proof.source_pool == [0; 16]
             || proof.source_pool == self.store.id()

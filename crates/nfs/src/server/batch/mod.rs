@@ -225,10 +225,9 @@ fn coordinate(
             .fetch_add(1, Ordering::Relaxed);
         return Ok(None);
     }
-    let wait = shared.config.journal_admission_wait();
     let Some(Ok(first_lease)) = capacity
         .checked_add(receive::RECORD_OVERHEAD)
-        .and_then(|bytes| shared.fs.reserve_group_write_buffer(inode, bytes, wait))
+        .and_then(|bytes| shared.fs.reserve_write_buffer(inode, bytes))
     else {
         shared.batches.refused.fetch_add(1, Ordering::Relaxed);
         shared.batches.fallback.fetch_add(1, Ordering::Relaxed);
@@ -584,12 +583,6 @@ fn backend_write(
         super::operations::access(attrs, principal, 2)
     };
     if handles.iter().all(|handle| *handle == first) {
-        if let Some(result) = shared
-            .fs
-            .write_journal_group_checked(first.0, writes, &check)
-        {
-            return Some(result.map_err(WriteGroupError::Failed));
-        }
         let result = match shared.fs.prepare_write_batch(first.0, writes) {
             Some(prepared) => prepared.and_then(|prepared| prepared.publish(&check)),
             None => shared.fs.write_batch(first.0, writes)?,
@@ -600,12 +593,6 @@ fn backend_write(
     let entries = &mut group[..writes.len()];
     for ((entry, &(offset, bytes)), &(inode, _)) in entries.iter_mut().zip(writes).zip(handles) {
         *entry = (inode, offset, bytes);
-    }
-    if let Some(result) = shared
-        .fs
-        .write_journal_group_across_inodes_checked(entries, &check)
-    {
-        return Some(result);
     }
     // Independent dispatch can report the exact failing member if read-only preparation failed.
     let prepared = shared.fs.prepare_write_group(entries)?.ok()?;

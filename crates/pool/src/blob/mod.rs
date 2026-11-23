@@ -1,24 +1,21 @@
 //! Native compressed chunks and short-handle manifests in the Volume's authoritative COW root.
 mod atomic;
 mod batch;
-pub(crate) use batch::ProjectionProofs;
 mod clone;
 mod compressibility;
 mod encoded;
 mod format;
 pub(crate) mod gc;
 mod identity;
-pub(crate) mod ingest;
 pub(crate) mod journal;
 mod keys;
-mod migration;
 mod read;
 pub(crate) mod references;
 mod stage;
 mod stats;
 
 pub use atomic::EncodedBlob;
-pub use format::{LEGACY_SCHEMA, Locator, ManifestId, SCHEMA, SharedManifest, StageKind};
+pub use format::{Locator, ManifestId, SCHEMA, SharedManifest, StageKind};
 pub use keys::PREFIX;
 use model::{DatasetId, Error, OperationId, Result};
 pub use read::{ManifestChunk, ManifestCursor, NativeFrameStats};

@@ -56,6 +56,39 @@ pub(super) fn roots(
     }
     Ok(())
 }
+pub(super) fn block_segments(
+    source: &Snapshot,
+    marks: &mut mark::Marks,
+    group: &mut Group,
+) -> Result<()> {
+    let prefix = crate::block::approval::ROOT_PREFIX;
+    let mut sectors = source.try_clone()?.export(Some(prefix))?;
+    while let Some(row) = sectors.next_row()? {
+        if !row.key().starts_with(prefix) {
+            break;
+        }
+        if let Some(address) =
+            crate::block::approval::checkpointed_reference(row.key(), row.value())?
+        {
+            let key = mark::pinned_block_segment(address);
+            let bytes = match marks.get(&key)? {
+                Some(bytes) => bytes,
+                None => {
+                    let bytes = source.journal_segment_bytes(address)?;
+                    marks.insert(group, &key, bytes)?;
+                    bytes
+                }
+            };
+            let offset = u64::from(address.offset);
+            if offset < PAGE_BYTES as u64
+                || offset + contracts::block::SECTOR_BYTES as u64 > bytes + PAGE_BYTES as u64
+            {
+                return Err(corrupt("Block reference exceeds its journal segment"));
+            }
+        }
+    }
+    Ok(())
+}
 fn operation(
     source: &Snapshot,
     marks: &mut mark::Marks,
@@ -212,6 +245,7 @@ pub(super) fn candidate(
     source: &Snapshot,
     marks: &mark::Marks,
     percent: u8,
+    has_block_references: bool,
 ) -> Result<Option<Relocation>> {
     if percent == 0 {
         return Ok(None);
@@ -233,6 +267,15 @@ pub(super) fn candidate(
             continue;
         }
         let mut location = native::Locator::decode(dataset, handle, row.value())?;
+        if has_block_references
+            && volume::journal::is_segment_address(location.address)
+            && marks
+                .get(&mark::pinned_block_segment(location.address))?
+                .is_some()
+        {
+            // The Blob relocator cannot change Block tree references.
+            continue;
+        }
         let live = marks
             .get(&mark::segment(location.address))?
             .ok_or_else(|| corrupt("marked chunk has no live segment count"))?;

@@ -6,9 +6,6 @@ use super::{
 use model::{ChunkId, DatasetId, Error, OperationId, Result};
 use volume::{Snapshot, Store, Transaction, budget::MemoryLease};
 
-mod proof;
-pub(crate) use proof::ProjectionProofs;
-
 pub(crate) struct Plan {
     unique: Vec<Unique>,
     assignments: Vec<Vec<usize>>,
@@ -39,7 +36,7 @@ impl Check {
 }
 
 pub(crate) fn plan(tx: &mut Transaction<'_>, sources: &[(DatasetId, &[Chunk])]) -> Result<Check> {
-    plan_sources(tx, sources, None, false, None)
+    plan_sources(tx, sources, None, false)
 }
 
 pub(super) fn plan_projection(
@@ -47,14 +44,13 @@ pub(super) fn plan_projection(
     sources: &[(DatasetId, &[Chunk])],
     store: &Store,
     reuse_canonical: bool,
-    proofs: Option<&ProjectionProofs<'_>>,
 ) -> Result<Plan> {
     let mut reader = if reuse_canonical {
         ProjectionReader::Writer(store, None)
     } else {
         ProjectionReader::Snapshot(store, None)
     };
-    plan_sources(tx, sources, Some(&mut reader), reuse_canonical, proofs)?.ready()
+    plan_sources(tx, sources, Some(&mut reader), reuse_canonical)?.ready()
 }
 
 enum ProjectionReader<'a> {
@@ -96,16 +92,13 @@ impl ProjectionReader<'_> {
 }
 
 fn needs_verification(
-    tx: &Transaction<'_>,
+    tx: &mut Transaction<'_>,
     chunk: &Chunk,
     location: Locator,
     projection: Option<&mut ProjectionReader<'_>>,
     canonical: Option<&mut Option<(Locator, Vec<u8>)>>,
-    proofs: Option<&ProjectionProofs<'_>>,
 ) -> Result<bool> {
-    if chunk.verified == Some(location)
-        || proofs.is_some_and(|proofs| proofs.verifies(chunk, location))
-    {
+    if chunk.verified == Some(location) {
         return Ok(false);
     }
     let Some(reader) = projection else {
@@ -114,6 +107,23 @@ fn needs_verification(
     // A persisted dedup reference has no body of its own. The caller already checked
     // the chosen locator against its full hash and length in the transaction.
     if chunk.payload.is_none() && chunk.journal.is_none() {
+        return Ok(false);
+    }
+    if let ProjectionReader::Writer(store, scratch) = reader
+        && !volume::journal::is_segment_address(location.address)
+        && tx.has_pending_prefix(&keys::locator(location.dataset_id, location.handle))
+    {
+        let bytes = comparison_bytes(chunk, location);
+        match scratch {
+            Some(lease) if lease.bytes() < bytes => lease.resize(bytes)?,
+            Some(_) => {}
+            None => *scratch = Some(store.reserve_memory(bytes)?),
+        }
+        chunk.verify_contents_reusing(
+            &mut |address, output| tx.read_bytes(address, output),
+            location,
+            canonical,
+        )?;
         return Ok(false);
     }
     reader.with_bytes(tx, comparison_bytes(chunk, location), |read| {
@@ -142,7 +152,6 @@ fn plan_sources(
     sources: &[(DatasetId, &[Chunk])],
     mut projection: Option<&mut ProjectionReader<'_>>,
     reuse_canonical: bool,
-    proofs: Option<&ProjectionProofs<'_>>,
 ) -> Result<Check> {
     let mut unique = Vec::<Unique>::new();
     let mut assignments = Vec::with_capacity(sources.len());
@@ -167,7 +176,6 @@ fn plan_sources(
                         location,
                         projection.as_deref_mut(),
                         reuse_canonical.then_some(&mut canonical),
-                        proofs,
                     )? {
                         verify.push((source_index, chunk_index, location));
                     }
@@ -208,7 +216,6 @@ fn plan_sources(
                     location,
                     projection.as_deref_mut(),
                     reuse_canonical.then_some(&mut canonical),
-                    proofs,
                 )? {
                     verify.push((source_index, chunk_index, location));
                 }
@@ -371,84 +378,8 @@ pub(crate) fn write_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blob::{NativeBlob, encoded::JournalFrame, journal::Frame, read};
+    use crate::blob::encoded::JournalFrame;
     use volume::{Limits, device::Group, journal::Shard};
-
-    #[test]
-    fn repeated_frame_proofs_share_no_lookup_authority_with_the_writer() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = std::sync::Arc::new(Store::new(
-            Group::create_image(dir.path().join("pool"), 64 << 20)?,
-            Limits::default(),
-        )?);
-        let blobs = NativeBlob::initialize(store.clone())?;
-        let shard = Shard::create_segmented(&dir.path().join("shard"), store.clone(), 0)?;
-        let bytes = [9; 4096];
-        let dataset = DatasetId(3);
-        let body = blobs.encode_small(dataset, &bytes)?;
-        let receipt = store.transaction(|tx| blobs.prepare_encoded_in(tx, &body))?;
-        let old = read::lookup(&store.snapshot()?, dataset, receipt.content_hash)?.unwrap();
-        let restore = |label: &[u8]| -> Result<_> {
-            let approved = shard.append(&bytes)?.publish(label)?;
-            blobs.restore_encoded(
-                &receipt,
-                &[Frame::raw(receipt.content_hash, bytes.len() as u32)],
-                |_, _| unreachable!(),
-                Some(&|offset, length| shard.segment_address(approved.extent(), offset, length)),
-            )
-        };
-        let first = restore(b"first")?;
-        let second = restore(b"second")?;
-        let sources = [
-            (dataset, first.chunks.as_slice()),
-            (dataset, second.chunks.as_slice()),
-        ];
-        let views = (0..store.limits().max_read_views)
-            .map(|_| store.snapshot())
-            .collect::<Result<Vec<_>>>()?;
-        let reads = store.telemetry().reads;
-        assert!(ProjectionProofs::build(&store, &[&first])?.is_none());
-        assert_eq!(store.telemetry().reads, reads);
-        assert!(matches!(
-            ProjectionProofs::build(&store, &[&first, &second]),
-            Err(Error::ResourceExhausted(_))
-        ));
-        let mut tx = store.begin_write()?;
-        plan_projection(&mut tx, &sources, &store, true, None)?;
-        tx.abort()?;
-        drop(views);
-
-        let proofs = ProjectionProofs::build(&store, &[&first, &second])?.unwrap();
-        let mut tx = store.begin_write()?;
-        let before = store.telemetry();
-        plan_projection(&mut tx, &sources, &store, true, None)?;
-        assert_eq!(store.telemetry().reads - before.reads, 3);
-        let original = tx.write_cost();
-        tx.abort()?;
-
-        let mut tx = store.begin_write()?;
-        let before = store.telemetry();
-        plan_projection(&mut tx, &sources, &store, true, Some(&proofs))?;
-        assert_eq!(store.telemetry().reads, before.reads);
-        assert_eq!(tx.write_cost(), original);
-        tx.abort()?;
-
-        let mut tx = store.begin_write()?;
-        let frame = second.chunks[0].journal.unwrap();
-        let staged = Locator {
-            address: frame.address,
-            codec: frame.codec,
-            stored_bytes: frame.stored,
-            ..old
-        };
-        tx.put(&keys::locator(dataset, old.handle), &staged.encode())?;
-        let before = store.telemetry();
-        let plan = plan_projection(&mut tx, &sources, &store, true, Some(&proofs))?;
-        assert_eq!(store.telemetry().reads - before.reads, 3);
-        assert_eq!(plan.unique[0].location, Some(staged));
-        tx.abort()?;
-        Ok(())
-    }
 
     #[test]
     fn frame_comparison_does_not_consume_the_projection_write_budget() -> Result<()> {
@@ -502,7 +433,7 @@ mod tests {
         tx.abort()?;
 
         let mut tx = store.begin_write()?;
-        let plan = plan_projection(&mut tx, &sources, &store, false, None)?;
+        let plan = plan_projection(&mut tx, &sources, &store, false)?;
         let handles = append_and_publish(&mut tx, &sources, plan)?;
         assert_eq!(handles[0], handles[1]);
         assert!(tx.operations() < store.limits().max_write_operations);

@@ -38,24 +38,16 @@ impl ProofIo {
         file: &IoFile,
         at: u64,
         record: &Record,
-        next: Option<&[u8; PAGE_BYTES]>,
         reused_slot: bool,
     ) -> io::Result<()> {
-        let phase = if next.is_some() {
-            JournalPhase::ProofAndPayload
-        } else {
-            JournalPhase::Proof
-        };
         match self {
             Self::Full => {
                 let proof = record.encode();
-                let pages = [proof.as_slice(); 2]
-                    .into_iter()
-                    .chain(next.map(|page| page.as_slice()));
-                file.observe_journal_phase(phase, || frames::write_durable(file, at, pages))
+                file.observe_journal_phase(JournalPhase::Proof, || {
+                    frames::write_durable(file, at, [proof.as_slice(); 2].into_iter())
+                })
             }
             Self::Compact { direct } => {
-                debug_assert!(next.is_none());
                 let copy = record.encode_sized::<COMPACT_BYTES>();
                 let proof = AlignedProof([copy; 2]);
                 // First writes can allocate extents. Direct I/O is reserved
@@ -66,7 +58,7 @@ impl ProofIo {
                     file
                 };
                 // Adjacent sectors straddle distinct 4 KiB failure domains.
-                file.observe_journal_phase(phase, || {
+                file.observe_journal_phase(JournalPhase::Proof, || {
                     frames::write_durable(
                         file,
                         at + COMPACT_START,
@@ -82,28 +74,27 @@ impl ProofIo {
         file: &IoFile,
         at: u64,
         identity: Identity,
-        owner: u64,
         minimum: u64,
     ) -> Result<Option<Record>> {
         match self {
             Self::Full => {
                 let mut copies = [[0; PAGE_BYTES]; 2];
                 file.read_exact_at(copies.as_flattened_mut(), at)?;
-                decode(&copies[0], &copies[1], identity, owner, minimum)
+                decode(&copies[0], &copies[1], identity, minimum)
             }
             Self::Compact { .. } => {
                 let mut copies = [[0; COMPACT_BYTES]; 2];
                 let at = at + COMPACT_START;
                 if file.read_exact_at(copies.as_flattened_mut(), at).is_ok() {
-                    return decode(&copies[0], &copies[1], identity, owner, minimum);
+                    return decode(&copies[0], &copies[1], identity, minimum);
                 }
                 let [a, b] = &mut copies;
                 let first = file.read_exact_at(a, at);
                 let second = file.read_exact_at(b, at + COMPACT_BYTES as u64);
                 match (first, second) {
-                    (Ok(()), Ok(())) => decode(a, b, identity, owner, minimum),
-                    (Err(error), Ok(())) => recover_one(b, error, identity, owner, minimum),
-                    (Ok(()), Err(error)) => recover_one(a, error, identity, owner, minimum),
+                    (Ok(()), Ok(())) => decode(a, b, identity, minimum),
+                    (Err(error), Ok(())) => recover_one(b, error, identity, minimum),
+                    (Ok(()), Err(error)) => recover_one(a, error, identity, minimum),
                     (Err(error), Err(_)) => Err(error.into()),
                 }
             }
@@ -115,27 +106,20 @@ fn recover_one(
     copy: &[u8],
     error: io::Error,
     identity: Identity,
-    owner: u64,
     minimum: u64,
 ) -> Result<Option<Record>> {
-    match Record::decode_sized(copy, identity, owner)? {
+    match Record::decode_sized(copy, identity)? {
         Some(record) if record.sequence() > minimum => Ok(Some(record)),
         _ => Err(error.into()),
     }
 }
 
-fn decode(
-    a: &[u8],
-    b: &[u8],
-    identity: Identity,
-    owner: u64,
-    minimum: u64,
-) -> Result<Option<Record>> {
-    let first = Record::decode_sized(a, identity, owner)?;
+fn decode(a: &[u8], b: &[u8], identity: Identity, minimum: u64) -> Result<Option<Record>> {
+    let first = Record::decode_sized(a, identity)?;
     let second = if first.is_some() && a == b {
         None
     } else {
-        Record::decode_sized(b, identity, owner)?
+        Record::decode_sized(b, identity)?
     };
     if first.is_none()
         && second.is_none()

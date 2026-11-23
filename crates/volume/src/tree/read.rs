@@ -436,7 +436,11 @@ mod projection_tests {
         impl PageRead for ReadCounter<'_> {
             fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
                 let page = self.0.read_page(address)?;
-                if super::super::codec::decode(&page)?.kind == super::super::codec::VALUE_BLOB {
+                let is_value_page = match super::super::codec::decode(&page) {
+                    Ok(header) => header.kind == super::super::codec::VALUE_BLOB,
+                    Err(_) => true,
+                };
+                if is_value_page {
                     self.1.set(self.1.get() + 1);
                 }
                 Ok(page)
@@ -452,11 +456,12 @@ mod projection_tests {
         }
         tree = tree.insert(&mut disk, b"p\xff", b"extent")?;
         tree = tree.insert(&mut disk, b"p", b"exact")?;
-        tree = tree.insert(&mut disk, b"q", &[0; PAGE_BYTES])?;
+        tree = tree.insert(&mut disk, b"q", &[0; PAGE_BYTES + 1])?;
         let reader = ReadCounter(&disk, Cell::new(0));
         let mut full = tree.cursor(None)?;
         while full.next(&reader)?.is_some() {}
-        assert_eq!(reader.1.replace(0), 2 * (MAX_SCAN + 2));
+        // MAX_SCAN + 1 packed 4 KiB pages for "p*" + 2 overflow pages for "q".
+        assert_eq!(reader.1.replace(0), (MAX_SCAN + 1) + 2);
 
         let mut matching = 0;
         tree.visit_prefix_value_headers(&reader, b"p", |key, _, inline| {
@@ -468,6 +473,15 @@ mod projection_tests {
             Ok(())
         })?;
         assert_eq!(matching, MAX_SCAN + 3);
+        assert_eq!(reader.1.get(), 0);
+
+        let mut overflow_seen = 0;
+        tree.visit_prefix_value_headers(&reader, b"q", |key, length, inline| {
+            assert_eq!((key, length, inline), (&b"q"[..], PAGE_BYTES + 1, None));
+            overflow_seen += 1;
+            Ok(())
+        })?;
+        assert_eq!(overflow_seen, 1);
         assert_eq!(reader.1.get(), 0);
 
         let mut after = [b'p', 0];
@@ -504,6 +518,8 @@ mod projection_tests {
         assert_eq!(seen, 2);
         assert_eq!(reader.1.get(), 0);
         assert_eq!(tree.get(&reader, b"p\0")?.unwrap().len(), PAGE_BYTES);
+        assert_eq!(reader.1.replace(0), 1);
+        assert_eq!(tree.get(&reader, b"q")?.unwrap().len(), PAGE_BYTES + 1);
         assert_eq!(reader.1.get(), 2);
         Ok(())
     }

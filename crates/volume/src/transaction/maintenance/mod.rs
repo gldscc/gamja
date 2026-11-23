@@ -46,8 +46,6 @@ impl Store {
         let _working = reserve_working(&self.inner)?;
         self.inner.cache.clear();
         let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
-        #[cfg(test)]
-        group.require_certified()?;
         self.inner.retire_published_reader()?;
         let id = group.id();
         group.maintenance_mode(true);

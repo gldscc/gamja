@@ -393,71 +393,8 @@ impl<R: MountRouter> FileSystem for RoutedFileSystem<R> {
         })
     }
 
-    fn wait_for_single_write_capacity(&self, inode: u64, wait: std::time::Duration) {
-        let _ = self.run(inode, Access::Modify, |owner, address| {
-            owner.wait_for_single_write_capacity(address.local, wait);
-            Ok(())
-        });
-    }
-
-    fn reserve_group_write_buffer(
-        &self,
-        inode: u64,
-        bytes: usize,
-        wait: std::time::Duration,
-    ) -> Option<Result<Box<dyn Send>>> {
-        self.optional(inode, |owner, local| {
-            owner.reserve_group_write_buffer(local, bytes, wait)
-        })
-    }
-
     fn write_batch(&self, inode: u64, writes: &[(u64, &[u8])]) -> Option<Result<Vec<usize>>> {
         self.optional(inode, |owner, local| owner.write_batch(local, writes))
-    }
-
-    fn write_journal_group_checked(
-        &self,
-        inode: u64,
-        writes: &[(u64, &[u8])],
-        check: &dyn Fn(&Attributes) -> Result<()>,
-    ) -> Option<Result<Vec<usize>>> {
-        self.run(inode, Access::Modify, |owner, address| {
-            owner
-                .write_journal_group_checked(address.local, writes, &|attrs| {
-                    check(&address.attributes(attrs.clone())?)
-                })
-                .transpose()
-        })
-        .transpose()
-    }
-
-    fn write_journal_group_across_inodes_checked(
-        &self,
-        writes: &[(u64, u64, &[u8])],
-        check: &dyn Fn(&Attributes) -> Result<()>,
-    ) -> Option<WriteGroupResult> {
-        let mut entries = [(0, 0, &[][..]); 4];
-        let entries = entries.get_mut(..writes.len())?;
-        let address = match local_write_group(writes, entries) {
-            Ok(address) => address?,
-            Err(error) => return Some(Err(WriteGroupError::Failed(error))),
-        };
-        match self
-            .router
-            .with_owner(address.shard, Access::Modify, |owner, _lease| {
-                Ok(owner
-                    .write_journal_group_across_inodes_checked(entries, &|attrs| {
-                        let route = InodeAddress {
-                            local: attrs.inode,
-                            ..address
-                        };
-                        check(&route.attributes(attrs.clone())?)
-                    })
-                    .map(|result| result.map_err(|failure| group_error(address.shard, failure))))
-            }) {
-            Ok(result) => result,
-            Err(error) => Some(Err(WriteGroupError::Failed(error))),
-        }
     }
 
     fn prepare_write_batch(

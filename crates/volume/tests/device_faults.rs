@@ -65,7 +65,7 @@ fn corrupt(path: &Path, offset: u64) {
 #[test]
 fn every_commit_write_and_flush_boundary_recovers_only_an_intact_root() {
     let mut faults = Vec::new();
-    for event in 1..=7 {
+    for event in 1..=5 {
         faults.push(FaultInjection {
             event,
             action: FaultAction::FailBefore,
@@ -75,7 +75,7 @@ fn every_commit_write_and_flush_boundary_recovers_only_an_intact_root() {
             action: FaultAction::FailAfter,
         });
     }
-    for event in [2, 4, 6] {
+    for event in [1, 3, 4] {
         faults.push(FaultInjection {
             event,
             action: FaultAction::Tear { bytes: 777 },
@@ -92,7 +92,7 @@ fn every_commit_write_and_flush_boundary_recovers_only_an_intact_root() {
         let error = group.commit(Some(new)).unwrap_err();
         assert_eq!(
             matches!(error, Error::OutcomeUnknown(_)),
-            fault.event >= 2,
+            fault.event >= 3,
             "{fault:?}"
         );
         assert_eq!(group.io_events(), fault.event);
@@ -136,12 +136,12 @@ fn one_damaged_witness_is_repaired_without_losing_the_acknowledged_generation() 
     let root = group.append_page(&[8; PAGE_BYTES]).unwrap();
     group.commit(Some(root)).unwrap();
     drop(group);
-    corrupt(&path, format::WITNESS_OFFSETS[0] + 70);
+    corrupt(&path, format::WITNESS_BANKS[1][0] + 70);
     let group = Group::open(std::slice::from_ref(&path)).unwrap();
     assert_eq!(group.generation(), 2);
     assert_eq!(group.root(), Some(root));
     drop(group);
-    for offset in format::WITNESS_OFFSETS {
+    for offset in format::WITNESS_BANKS[1] {
         assert_eq!(Witness::decode(&page(&path, offset)).unwrap().generation, 2);
     }
 }
@@ -157,7 +157,7 @@ fn failed_data_flush_cannot_publish_a_new_root_and_old_snapshots_remain_readable
     let new = group.append_page(&[4; PAGE_BYTES]).unwrap();
     group
         .inject_fault(Some(FaultInjection {
-            event: 1,
+            event: 2,
             action: FaultAction::FailBefore,
         }))
         .unwrap();
@@ -179,7 +179,7 @@ fn prepared_member_retry_preserves_uuid_and_activation_loss_is_recoverable() {
             action: FaultAction::FailAfter,
         },
         FaultInjection {
-            event: 12 + volume::format::BANK_PAGES,
+            event: 10 + volume::format::BANK_PAGES,
             action: FaultAction::Tear { bytes: 777 },
         },
     ] {
@@ -213,7 +213,7 @@ fn unacknowledged_growth_never_silently_changes_logical_capacity() {
     let mut group = Group::create_image(&path, CAPACITY).unwrap();
     group
         .inject_fault(Some(FaultInjection {
-            event: 2,
+            event: 1,
             action: FaultAction::Tear { bytes: 777 },
         }))
         .unwrap();

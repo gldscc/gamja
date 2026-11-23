@@ -1,37 +1,36 @@
 use super::*;
 use crate::telemetry::Stage;
 
-enum Publication {
-    RootThenWitness,
-    WitnessRequired,
+#[derive(Clone, Copy)]
+enum SyncMode {
+    Full,
+    AppData,
 }
 
 impl Group {
-    /// Pad all touched pages, flush every member, publish alternate root, then two witnesses.
+    /// Pad all touched pages, stage the alternate root, sync every member, then publish two witnesses.
     /// A returned generation is acknowledged only after all of these barriers succeed.
     pub fn commit(&mut self, app_root: Option<Address>) -> Result<u64> {
-        #[cfg(test)]
-        self.require_certified()?;
-        self.commit_with_mode(app_root, Publication::RootThenWitness)
+        self.commit_with_mode(app_root, SyncMode::Full)
     }
     /// App data needs retrieval metadata, but no host image timestamp durability.
     pub(crate) fn commit_app_data(&mut self, app_root: Option<Address>) -> Result<u64> {
-        self.commit_with_mode(app_root, Publication::WitnessRequired)
+        self.commit_with_mode(app_root, SyncMode::AppData)
     }
-    fn commit_with_mode(&mut self, app_root: Option<Address>, mode: Publication) -> Result<u64> {
+    fn commit_with_mode(&mut self, app_root: Option<Address>, mode: SyncMode) -> Result<u64> {
         self.measure(Stage::DeviceCommit, |group| {
             group.commit_inner(app_root, mode)
         })
     }
-    fn commit_inner(&mut self, app_root: Option<Address>, mode: Publication) -> Result<u64> {
-        let next = self.prepare_root(app_root, mode)?;
-        self.persist_root(next)
+    fn commit_inner(&mut self, app_root: Option<Address>, mode: SyncMode) -> Result<u64> {
+        let next = self.prepare_root(app_root)?;
+        self.persist_root(next, mode)
     }
 
-    fn prepare_root(&mut self, app_root: Option<Address>, mode: Publication) -> Result<Root> {
+    fn prepare_root(&mut self, app_root: Option<Address>) -> Result<Root> {
         self.healthy()?;
         let generation = self
-            .visible_generation()
+            .generation()
             .checked_add(1)
             .ok_or_else(|| Error::ResourceExhausted("root generations exhausted".into()))?;
         self.measure(Stage::PendingWrite, |group| {
@@ -71,21 +70,16 @@ impl Group {
             generation,
             next_device,
             app_root,
-            requires_witness: matches!(mode, Publication::WitnessRequired),
             members,
         })
     }
 
-    fn persist_root(&mut self, next: Root) -> Result<u64> {
+    fn persist_root(&mut self, next: Root, mode: SyncMode) -> Result<u64> {
         let generation = next.generation;
         let slot = 1 - self.root_slot;
-        self.publish_commit(&next, slot)?;
+        self.publish_commit(&next, slot, mode)?;
         self.committed = next;
         self.root_slot = slot;
-        #[cfg(test)]
-        {
-            self.derived = None;
-        }
         *self
             .reader
             .lock()
@@ -93,88 +87,23 @@ impl Group {
         Ok(generation)
     }
 
-    pub(crate) fn visible_root(&self) -> Option<Address> {
-        #[cfg(test)]
-        if let Some(reader) = &self.derived {
-            return reader.root();
-        }
-        self.root()
-    }
-
-    pub(crate) fn visible_generation(&self) -> u64 {
-        #[cfg(test)]
-        if let Some(reader) = &self.derived {
-            return reader.generation();
-        }
-        self.generation()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn derive_replayable_root(&mut self, app_root: Option<Address>) -> Result<u64> {
-        self.require_certified()?;
-        let root = self.prepare_root(app_root, Publication::WitnessRequired)?;
-        root.validate()?;
-        let generation = root.generation;
-        self.clear_reader()?;
-        self.derived = Some(self.reader_for_root(root));
-        Ok(generation)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn promote_derived_root(&mut self) -> Option<Result<u64>> {
-        let reader = self.derived.as_ref()?.clone();
-        Some(self.measure(Stage::DeviceCommit, |group| {
-            group.healthy()?;
-            let generation = group.persist_root(reader.inner.root.clone())?;
-            *group
-                .reader
-                .lock()
-                .map_err(|_| Error::Corruption("snapshot cache poisoned".into()))? = Some(reader);
-            Ok(generation)
-        }))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn require_certified(&self) -> Result<()> {
-        if self.derived.is_some() {
-            return Err(Error::Conflict(
-                "derived root requires certification".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn publish_commit(&mut self, root: &Root, slot: usize) -> Result<()> {
+    fn publish_commit(&mut self, root: &Root, slot: usize, mode: SyncMode) -> Result<()> {
         let bytes = root.encode()?;
-        let app_data = root.requires_witness;
-        let write_root = |group: &mut Self| group.write_page(0, format::ROOT_OFFSETS[slot], &bytes);
-        let flush_members = |group: &mut Self| {
-            group.measure(Stage::PayloadFlush, |group| {
-                for index in 0..group.devices.len() {
-                    if !app_data || group.devices[index].needs_flush {
-                        group.flush_with_mode(index, app_data)?;
-                    }
-                }
-                Ok(())
-            })
-        };
-
+        let app_data = matches!(mode, SyncMode::AppData);
         // Keep errors before the recovery eligibility boundary out of OutcomeUnknown.
-        let root_publication = if app_data {
-            self.measure(Stage::RootPublish, write_root)?;
-            flush_members(self)?;
+        // Recovery never selects a candidate root until a matching witness exists.
+        self.measure(Stage::RootPublish, |group| {
+            group.write_page(0, format::ROOT_OFFSETS[slot], &bytes)
+        })?;
+        self.measure(Stage::PayloadFlush, |group| {
+            for index in 0..group.devices.len() {
+                if !app_data || group.devices[index].needs_flush {
+                    group.flush_with_mode(index, app_data)?;
+                }
+            }
             Ok(())
-        } else {
-            flush_members(self)?;
-            self.measure(Stage::RootPublish, |group| {
-                write_root(group)?;
-                group.flush(0)
-            })
-        };
-        root_publication
-            .and_then(|()| {
-                self.write_witness_pair(&Witness::for_root(root, &bytes), slot, app_data)
-            })
+        })?;
+        self.write_witness_pair(&Witness::for_root(root, &bytes), slot, app_data)
             .map_err(|error| {
                 self.poisoned = true;
                 Error::OutcomeUnknown(format!(
@@ -192,8 +121,6 @@ impl Group {
             .ok_or_else(|| Error::ResourceExhausted("scratch epoch exhausted".into()))?;
         self.scratch_serial.store(serial, Ordering::Release);
         let base = &self.committed;
-        #[cfg(test)]
-        let base = self.derived.as_ref().map_or(base, |view| &view.inner.root);
         if self.devices.len() != base.members.len() {
             return Err(Error::Conflict(
                 "cannot roll back a membership transition".into(),
@@ -251,8 +178,7 @@ mod tests {
     fn app_commit_flushes_written_members_and_recovers_if_a_member_barrier_fails() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let paths = ["control", "payload", "idle"].map(|name| dir.path().join(name));
-        let mut group =
-            Group::create_image_with_banked_witnesses(&paths[0], format::minimum_capacity())?;
+        let mut group = Group::create_image(&paths[0], format::minimum_capacity())?;
         group.join_image(&paths[1], 1 << 20)?;
         group.join_image(&paths[2], 1 << 20)?;
 
@@ -318,7 +244,7 @@ mod tests {
         for fault in faults {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("banked.img");
-            let mut group = Group::create_image_with_banked_witnesses(&path, 1024 * 1024).unwrap();
+            let mut group = Group::create_image(&path, 1024 * 1024).unwrap();
             let old = group.append_page(&[1; PAGE_BYTES]).unwrap();
             group.commit_app_data(Some(old)).unwrap();
             let previous = format::WITNESS_BANKS[group.root_slot];
@@ -359,7 +285,7 @@ mod tests {
     fn banked_recovery_uses_previous_cut_when_both_new_pages_are_torn() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("banked.img");
-        let mut group = Group::create_image_with_banked_witnesses(&path, 1024 * 1024).unwrap();
+        let mut group = Group::create_image(&path, 1024 * 1024).unwrap();
         let old = group.append_page(&[1; PAGE_BYTES]).unwrap();
         group.commit_app_data(Some(old)).unwrap();
         let next_bank = format::WITNESS_BANKS[1 - group.root_slot];
@@ -389,7 +315,7 @@ mod tests {
     fn banked_reopen_repairs_only_the_invalid_copy() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("banked.img");
-        let mut group = Group::create_image_with_banked_witnesses(&path, 1024 * 1024).unwrap();
+        let mut group = Group::create_image(&path, 1024 * 1024).unwrap();
         let root = group.append_page(&[7; PAGE_BYTES]).unwrap();
         group.commit_app_data(Some(root)).unwrap();
         let [first, second] = format::WITNESS_BANKS[group.root_slot];
@@ -406,50 +332,5 @@ mod tests {
         let group = Group::open(&[path]).unwrap();
         assert_eq!(group.root(), Some(root));
         assert_eq!(group.io_events(), 2);
-    }
-
-    #[test]
-    fn app_commit_flushes_root_and_payload_before_any_witness() {
-        // Root write and member flush precede each witness's independent write and flush.
-        let faults = (1..=6)
-            .flat_map(|event| {
-                [FaultAction::FailBefore, FaultAction::FailAfter]
-                    .map(|action| Some(FaultInjection { event, action }))
-            })
-            .chain([1, 3, 5].map(|event| {
-                Some(FaultInjection {
-                    event,
-                    action: FaultAction::Tear { bytes: 777 },
-                })
-            }))
-            .chain(std::iter::once(None));
-        for fault in faults {
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("app-data.img");
-            let mut group = Group::create_image(&path, 1024 * 1024).unwrap();
-            let old = group.append_page(&[1; PAGE_BYTES]).unwrap();
-            group.commit_app_data(Some(old)).unwrap();
-            let new = group.append_page(&[2; PAGE_BYTES]).unwrap();
-            group.inject_fault(fault).unwrap();
-            let result = group.commit_app_data(Some(new));
-            if let Some(fault) = fault {
-                assert!(result.is_err(), "{fault:?}");
-                assert_eq!(
-                    matches!(result, Err(Error::OutcomeUnknown(_))),
-                    fault.event >= 3,
-                    "{fault:?}"
-                );
-                assert_eq!(group.io_events(), fault.event);
-                assert!(group.is_fenced());
-                assert!(group.rollback_uncommitted().is_err());
-                assert!(group.snapshot_reader().is_err());
-            } else {
-                assert_eq!(result.unwrap(), 3);
-                assert_eq!(group.io_events(), 6);
-                assert!(!group.is_fenced());
-            }
-            drop(group);
-            assert_recovered_app_commit(path, old, new, fault);
-        }
     }
 }

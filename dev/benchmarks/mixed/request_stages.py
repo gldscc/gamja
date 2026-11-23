@@ -60,7 +60,7 @@ def aggregate(rows):
                 memory_denials[requested, row["available_memory_bytes"], row["status"]] += 1
             for field in ("total_us", "admitted_us", "slot_wait_us", "storage_queue_us", "storage_us",
                           "receive_us", "send_us", "ingress_wait_us", "bytes_wait_us",
-                          "commit_queue_us", "journal_queue_us", "shard_writer_wait_us",
+                          "commit_queue_us", "journal_queue_us", "approval_queue_us", "shard_writer_wait_us",
                           *STORAGE_DEVICE_FIELDS, "nfs_state_wait_us", "nfs_state_held_us",
                           "nfs_read_body_us"):
                 if field in row:

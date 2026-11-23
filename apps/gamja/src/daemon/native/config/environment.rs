@@ -32,10 +32,7 @@ pub(super) fn kind(path: &[String]) -> Option<Kind> {
         ["block" | "nfs", "pool"] => Object,
         ["block" | "nfs", "pool", "devices"] => Array,
         ["block" | "nfs", "pool", "memory_bytes"] => Number,
-        [
-            "block",
-            "bind" | "token_file" | "writer" | "journal_directory" | "admin_identity",
-        ] => String,
+        ["block", "bind" | "token_file" | "writer" | "admin_identity"] => String,
         ["block", "security" | "relocation_target"] => Object,
         [
             "block",
@@ -51,7 +48,7 @@ pub(super) fn kind(path: &[String]) -> Option<Kind> {
         ["block", "cold"] => Object,
         ["block", "cold", "adaptive"] => Bool,
         ["block", "cold", "frame_bytes" | "min_idle_seconds"] => Number,
-        ["block", "coalesce_writes" | "background_checkpoint"] => Bool,
+        ["block", "coalesce_writes"] => Bool,
         ["object_routing", "epoch"] => Number,
         ["object_routing", "datasets" | "pools"] => Array,
         ["object_routing", "owner"] => Object,
@@ -83,14 +80,7 @@ pub(super) fn kind(path: &[String]) -> Option<Kind> {
             "storage",
             "small_object_threshold_bytes" | "journal_wait_ms",
         ] => Number,
-        [
-            "storage",
-            "journaled_puts"
-            | "inline_s3_reuse_descriptors"
-            | "journaled_file_writes"
-            | "reuse_files_overwrite_payload"
-            | "coordinated_io",
-        ] => Bool,
+        ["storage", "coordinated_io"] => Bool,
         ["registry", "bind" | "public_origin" | "work_directory"] => String,
         ["registry", "allow_insecure_loopback"] => Bool,
         [

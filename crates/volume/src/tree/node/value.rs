@@ -21,7 +21,7 @@ impl Value {
     pub fn create<W: PageWrite + ?Sized>(writer: &mut W, bytes: &[u8]) -> Result<Self> {
         if bytes.len() <= INLINE {
             Ok(Self::Inline(bytes.to_vec()))
-        } else if bytes.len() == PAGE_BYTES && writer.packed_tree_pages() {
+        } else if bytes.len() == PAGE_BYTES {
             Ok(Self::Packed {
                 page: writer.append_page(bytes.try_into().unwrap())?,
                 digest: *blake3::hash(bytes).as_bytes(),
@@ -68,7 +68,7 @@ impl<'a> ValueRef<'a> {
         }
         match tag {
             0 if length <= INLINE => Ok(Self::Inline(d.take(length)?)),
-            1 if length > INLINE => Ok(Self::External {
+            1 if length > INLINE && length != PAGE_BYTES => Ok(Self::External {
                 length,
                 first: d.address()?,
             }),

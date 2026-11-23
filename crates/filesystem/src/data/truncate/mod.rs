@@ -11,7 +11,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return Err(Error::Invalid);
         }
         let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
-        let _admission = self.admit_cow()?;
         let _inode = self.locks[inode as usize % 64]
             .write()
             .map_err(|_| Error::Resource)?;

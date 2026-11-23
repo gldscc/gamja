@@ -1,6 +1,6 @@
 use super::super::{Admission, Kind, Permit, Store, fenced, lock_error, reserve_working};
 use super::Transaction;
-use crate::{Error, Result, device::Group, telemetry::Stage, tree::Tree};
+use crate::{Error, Result, telemetry::Stage, tree::Tree};
 use model::io::trace::{self, Stage as RequestStage};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
@@ -184,27 +184,8 @@ impl Store {
     }
 
     fn write_with_permit(&self, permit: Permit) -> Result<Transaction<'_>> {
-        self.write_from(permit, |_group| {
-            #[cfg(test)]
-            if let Some(result) = _group.promote_derived_root() {
-                self.inner.finish_online_commit(_group, result)?;
-            }
-            Ok(())
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn begin_replayable_write(&self) -> Result<Transaction<'_>> {
-        self.write_from(self.admit(Kind::Writer)?, |_| Ok(()))
-    }
-
-    fn write_from(
-        &self,
-        permit: Permit,
-        initialize: impl FnOnce(&mut Group) -> Result<()>,
-    ) -> Result<Transaction<'_>> {
         let working = reserve_working(&self.inner)?;
-        let mut group = self
+        let group = self
             .inner
             .metrics
             .commit
@@ -216,8 +197,7 @@ impl Store {
             self.inner.fenced.store(true, Ordering::Release);
             return Err(fenced());
         }
-        initialize(&mut group)?;
-        let tree = Tree::new(group.visible_root());
+        let tree = Tree::new(group.root());
         Ok(Transaction {
             group,
             inner: &self.inner,
@@ -229,7 +209,6 @@ impl Store {
             dirty: false,
             failed: false,
             closed: false,
-            checkpoint: None,
             _working: working,
             _permit: permit,
         })

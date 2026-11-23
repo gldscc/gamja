@@ -103,7 +103,7 @@ impl OperationRecord {
         }
         let mut decoder = Decoder(bytes);
         let version = decoder.take::<1>()?[0];
-        if version != 1 && version != RECORD_VERSION {
+        if version != RECORD_VERSION {
             return Err(corrupt("unsupported metadata record version"));
         }
         let state = decoder.take::<1>()?[0];
@@ -145,14 +145,12 @@ impl OperationRecord {
             2 => Outcome::Aborted,
             _ => return Err(corrupt("unknown metadata decision state")),
         };
-        let application_metadata = if version >= 2 {
+        let application_metadata = {
             let len = u32::from_be_bytes(decoder.take()?) as usize;
             if len > MAX_APPLICATION_METADATA_BYTES {
                 return Err(corrupt("oversized application metadata"));
             }
             decoder.bytes(len)?.to_vec()
-        } else {
-            Vec::new()
         };
         if !decoder.0.is_empty() {
             return Err(corrupt("trailing metadata record bytes"));

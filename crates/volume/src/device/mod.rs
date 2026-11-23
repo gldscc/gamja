@@ -136,8 +136,6 @@ pub struct Group {
     pub(crate) commit_metrics: Option<Arc<crate::telemetry::CommitMetrics>>,
     devices: Vec<Device>,
     committed: Root,
-    #[cfg(test)]
-    derived: Option<SnapshotReader>,
     root_slot: usize,
     pending: Option<Pending>,
     metadata_pair: Option<metadata_pair::MetadataPair>,

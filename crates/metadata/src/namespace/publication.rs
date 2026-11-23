@@ -46,38 +46,18 @@ fn pending_in(
         operation,
     )?))
 }
-impl MetadataStore {
-    pub(crate) fn ensure_publication_schema(&self, repair: bool) -> Result<()> {
-        let version = {
-            let tx = self.database.begin_read().map_err(backend)?;
-            tx.open_table(SYSTEM)
-                .map_err(backend)?
-                .get("object_publication_version")
-                .map_err(backend)?
-                .map(|v| v.value())
-        };
-        if version == Some(1) {
-            let tx = self.database.begin_read().map_err(backend)?;
-            tx.open_table(PUBLICATIONS).map_err(backend)?;
-            return Ok(());
-        }
-        if version.is_some() {
-            return Err(corrupt("unknown publication schema feature"));
-        }
-        if !repair {
-            return Err(Error::Conflict(
-                "publication schema requires initialization".into(),
-            ));
-        }
-        // Additive feature initialization preserves all schema-2 namespace and operation rows.
-        let tx = self.database.begin_write().map_err(backend)?;
-        tx.open_table(PUBLICATIONS).map_err(backend)?;
-        tx.open_table(SYSTEM)
-            .map_err(backend)?
-            .insert("object_publication_version", 1)
-            .map_err(backend)?;
-        tx.commit().map_err(unknown_commit)
+pub(crate) fn verify_schema(tx: &kv::ReadTransaction) -> Result<()> {
+    let version = tx
+        .open_table(SYSTEM)
+        .map_err(backend)?
+        .get("object_publication_version")
+        .map_err(backend)?
+        .map(|v| v.value());
+    if version != Some(1) {
+        return Err(corrupt("missing or unsupported publication schema"));
     }
+    tx.open_table(PUBLICATIONS).map_err(backend)?;
+    Ok(())
 }
 impl NamespacePublication for MetadataStore {
     fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
@@ -118,7 +98,7 @@ impl NamespacePublication for MetadataStore {
             if matches!(existing.outcome, Outcome::Aborted) {
                 return Err(conflict("publication operation was aborted"));
             }
-            crate::outbox::admit_upload(&tx, &existing.request, self.outbox_enabled)?;
+            crate::outbox::admit_upload(&tx, &existing.request)?;
             return Ok(existing.request);
         }
         let objects = tx.open_table(OBJECTS).map_err(backend)?;
@@ -151,7 +131,7 @@ impl NamespacePublication for MetadataStore {
             operation_id: operation,
             expected_generation: current.map_or(0, |object| object.generation),
         };
-        crate::outbox::admit_upload(&tx, &upload, self.outbox_enabled)?;
+        crate::outbox::admit_upload(&tx, &upload)?;
         upload
             .expected_generation
             .checked_add(1)

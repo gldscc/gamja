@@ -104,7 +104,7 @@ def analyze(trace, owners, wall_offsets=None):
                     for key in (
                         "pid", "id", "wall_ns", "total_us", "slot_wait_us",
                         "storage_queue_us", "storage_us", "commit_queue_us",
-                        "journal_queue_us", "device_queue_us", "device_us", "send_us",
+                        "journal_queue_us", "approval_queue_us", "device_queue_us", "device_us", "send_us",
                     )
                     if key in owner
                 }

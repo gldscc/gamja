@@ -27,9 +27,8 @@ impl RootSelection {
                 roots.push((slot, root, bytes));
             }
         }
-        let banks = header.witness_banks();
-        let mut witnesses = Vec::with_capacity(banks.len() * 2);
-        for (bank, offsets) in banks.iter().enumerate() {
+        let mut witnesses = Vec::with_capacity(format::WITNESS_BANKS.len() * 2);
+        for (bank, offsets) in format::WITNESS_BANKS.iter().enumerate() {
             for &offset in offsets {
                 let mut bytes = [0; PAGE_BYTES];
                 io::read(file, offset, &mut bytes)?;
@@ -51,32 +50,21 @@ impl RootSelection {
         }) {
             return Err(Error::Corruption("conflicting commit witnesses".into()));
         }
+        // Recovery requires a matching witness for every root; a candidate root
+        // written before payload barriers is never selectable without its witness.
         let witnessed = roots
             .iter()
             .position(|(slot, root, bytes)| {
-                header.witness_bank(*slot) == *witness_bank
+                *slot == *witness_bank
                     && root.generation == witness.generation
                     && Witness::for_root(root, bytes) == *witness
             })
             .ok_or_else(|| {
                 Error::Corruption("witnessed root is missing or corrupt; refusing rollback".into())
             })?;
-        // Legacy and maintenance roots can become recoverable before their witness is written.
-        let selected = roots
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, root, _))| {
-                !root.requires_witness && root.generation > witness.generation
-            })
-            .max_by_key(|(_, (_, root, _))| root.generation)
-            .map_or(witnessed, |(index, _)| index);
-        let (root_slot, committed, root_bytes) = roots.swap_remove(selected);
-        let offsets = header.witness_offsets(root_slot);
-        let proof = if selected == witnessed {
-            witness.clone()
-        } else {
-            Witness::for_root(&committed, &root_bytes)
-        };
+        let (root_slot, committed, _) = roots.swap_remove(witnessed);
+        let offsets = format::WITNESS_BANKS[root_slot];
+        let proof = witness.clone();
         let valid_witnesses = offsets.map(|offset| {
             witnesses
                 .iter()

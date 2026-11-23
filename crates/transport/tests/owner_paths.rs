@@ -360,8 +360,7 @@ fn block_checkpoint_uses_a_spare_worker_and_shutdown_joins_it() {
 }
 
 #[test]
-fn routed_payload_replays_from_approval_before_checkpoint_and_rejects_incomplete_input()
--> model::Result<()> {
+fn routed_payload_persists_across_reopen_and_rejects_incomplete_input() -> model::Result<()> {
     use contracts::MetadataPort;
     use std::io::{self, Read};
 
@@ -374,8 +373,7 @@ fn routed_payload_replays_from_approval_before_checkpoint_and_rejects_incomplete
 
     let work = tempfile::tempdir()?;
     let path = work.path().join("owner");
-    let mut pool = create_pool(&path);
-    pool.enable_object_journal()?;
+    let pool = create_pool(&path);
     let epoch = 2;
     let dataset = DatasetId(7);
     let listener = start_objects(ServerConfig::loopback(0, TOKEN), pool.user_objects(), epoch)?;
@@ -395,11 +393,11 @@ fn routed_payload_replays_from_approval_before_checkpoint_and_rejects_incomplete
         original.content_hash,
         Some(model::ChunkId::from_bytes(&bytes))
     );
-    assert_eq!(store.generation()?, generation);
-    assert!(matches!(
-        pool.metadata().head(dataset, "raw"),
-        Err(Error::NotFound)
-    ));
+    assert_eq!(store.generation()?, generation + 1);
+    assert_eq!(
+        pool.metadata().head(dataset, "raw")?.generation,
+        original.generation
+    );
 
     let stale = ObjectClient::with_config(config, epoch - 1)?;
     assert!(matches!(
@@ -431,13 +429,12 @@ fn routed_payload_replays_from_approval_before_checkpoint_and_rejects_incomplete
     let mut checked = Vec::new();
     remote.get_range(&original, 0, original.size, &mut checked)?;
     assert_eq!(checked, bytes);
-    assert_eq!(store.generation()?, generation);
+    assert_eq!(store.generation()?, generation + 1);
     listener.shutdown()?;
     drop(store);
     drop(pool);
 
     let pool = Pool::open(&[path], volume::Limits::default())?;
-    assert_eq!(pool.checkpoint_object_journal()?, 0);
     assert!(matches!(
         pool.metadata().head(dataset, "partial"),
         Err(Error::NotFound)

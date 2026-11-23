@@ -1,4 +1,8 @@
-use crate::{FileSystem, format::validate_base_receipt, model::*};
+use crate::{
+    FileSystem,
+    format::{backend, validate_base_receipt},
+    model::*,
+};
 use ::model::DatasetId;
 use contracts::{BlobPort, NamespacePort};
 
@@ -14,10 +18,10 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let _inode = self.locks[inode as usize % 64]
             .write()
             .map_err(|_| Error::Resource)?;
-        let (tx, pending) = self.capture_file_read()?;
-        let (node, pending) = self.projected_node_at(&tx, inode, pending)?;
+        let tx = self.database.begin_read().map_err(backend)?;
+        let node = self.node_at(&tx, inode)?;
         node.check_version(generation, change)?;
-        self.read_projected(tx, node, pending, offset, output)
+        self.read_from_snapshot(tx, node, offset, output)
     }
 }
 
@@ -48,17 +52,14 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             let _inode = self.locks[inode as usize % 64]
                 .write()
                 .map_err(|_| Error::Resource)?;
-            let (transaction, pending) = self.capture_file_read()?;
-            let (node, pending) = self.projected_node_at(&transaction, inode, pending)?;
+            let transaction = self.database.begin_read().map_err(backend)?;
+            let node = self.node_at(&transaction, inode)?;
             node.check_version(generation, change)?;
             if node.attrs.kind != Kind::File
                 || node.attrs.size != size
                 || offset.checked_add(length).is_none_or(|end| end > size)
             {
                 return Err(Error::Invalid);
-            }
-            if pending.is_some() {
-                return Ok(false);
             }
             whole_base(&transaction, &node, self.dataset)?
         };

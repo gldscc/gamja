@@ -74,32 +74,6 @@ pub(crate) fn commit_in(
     Ok(object)
 }
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
-    pub(crate) fn ensure_object_publications(&self) -> Result<()> {
-        let version = {
-            let tx = self.database.begin_read().map_err(backend)?;
-            tx.open_table(SYSTEM)
-                .map_err(backend)?
-                .get("object_publication_version")
-                .map_err(backend)?
-                .map(|v| v.value())
-        };
-        if version == Some(1) {
-            let tx = self.database.begin_read().map_err(backend)?;
-            tx.open_table(OBJECT_OPERATIONS).map_err(backend)?;
-            return Ok(());
-        }
-        if version.is_some() {
-            return Err(corrupt("unknown object publication feature"));
-        }
-        // Additive schema-2 feature: preserve every existing inode/dirent/extent.
-        let tx = self.begin_write()?;
-        tx.open_table(OBJECT_OPERATIONS).map_err(backend)?;
-        tx.open_table(SYSTEM)
-            .map_err(backend)?
-            .insert("object_publication_version", 1)
-            .map_err(backend)?;
-        tx.commit().map_err(uncertain)
-    }
     pub fn lookup_object_publication(
         &self,
         request: &PublicationRequest,

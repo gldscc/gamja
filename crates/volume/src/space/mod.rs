@@ -2,7 +2,7 @@
 use crate::{Error, PAGE_BYTES, Result, format};
 
 pub const BITS_PER_PAGE: u64 = ((PAGE_BYTES - 64) * 8) as u64;
-const MAGIC: &[u8; 8] = b"GAMJAB02";
+const MAGIC: &[u8; 8] = b"GAMJAB01";
 
 pub fn offset(bank: u8, page: usize) -> Result<u64> {
     if bank > 2 || page >= format::BANK_PAGES {
@@ -13,7 +13,7 @@ pub fn offset(bank: u8, page: usize) -> Result<u64> {
 pub(crate) fn blank(device: u32, bank: u8, epoch: u64, page: usize) -> [u8; PAGE_BYTES] {
     let mut p = [0; PAGE_BYTES];
     p[..8].copy_from_slice(MAGIC);
-    p[8..12].copy_from_slice(&2u32.to_be_bytes());
+    p[8..12].copy_from_slice(&format::FORMAT_VERSION.to_be_bytes());
     p[12] = bank;
     p[16..24].copy_from_slice(&epoch.to_be_bytes());
     p[24..28].copy_from_slice(&device.to_be_bytes());
@@ -33,7 +33,7 @@ pub(crate) fn verify(p: &[u8; PAGE_BYTES], device: u32, bank: u8, page: usize) -
     hash.update(&p[64..]);
     let epoch = u64::from_be_bytes(p[16..24].try_into().unwrap());
     if &p[..8] != MAGIC
-        || p[8..12] != 2u32.to_be_bytes()
+        || p[8..12] != format::FORMAT_VERSION.to_be_bytes()
         || p[12] != bank
         || p[13..16] != [0; 3]
         || epoch == 0

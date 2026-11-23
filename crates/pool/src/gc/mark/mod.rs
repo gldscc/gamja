@@ -167,6 +167,12 @@ pub(crate) fn segment_total(address: volume::Address) -> Key {
     key
 }
 
+pub(crate) fn pinned_block_segment(address: volume::Address) -> Key {
+    let mut key = segment(address);
+    key[0] = 6;
+    key
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

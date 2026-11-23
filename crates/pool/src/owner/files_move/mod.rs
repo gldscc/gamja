@@ -52,28 +52,10 @@ impl Pool {
                 "Files move requires distinct Pools and a user dataset",
             ));
         }
-        let source_mode = PoolFormat::read(self.store.get(FORMAT_KEY)?.as_deref())?;
-        let target_mode = PoolFormat::read(target.store.get(FORMAT_KEY)?.as_deref())?;
-        if !matches!(
-            source_mode,
-            PoolFormat::Base | PoolFormat::FilesBound | PoolFormat::FilesReplay
-        ) || target_mode != PoolFormat::Base
-        {
-            return Err(Error::InvalidArgument(
-                "Files move requires a plain COW destination and an isolated Files source",
-            ));
-        }
-        if let Some(journal) = &self.files_journal {
-            if journal.dataset() != dataset || self.has_pending_files_journal()? {
-                return Err(conflict(
-                    "Files source journal must match the dataset and be checkpointed",
-                ));
-            }
-        } else if source_mode.files_bound() {
-            return Err(conflict(
-                "Files source journal must be opened before migration",
-            ));
-        }
+        format::check(self.store.get(FORMAT_KEY)?.as_deref())?;
+        format::check(target.store.get(FORMAT_KEY)?.as_deref())?;
+        Self::require_unbound(&self.store)?;
+        Self::require_unbound(&target.store)?;
         if !self.contains_filesystem(dataset)? {
             return Err(Error::NotFound);
         }

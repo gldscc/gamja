@@ -18,13 +18,10 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         (count >= 2).then_some(count)
     }
 
-    /// Receive capacity for either an online journal group or a native COW group.
+    /// Receive capacity for a native COW write group.
     /// The write paths still check shape and permissions before publication.
     pub fn max_write_group_blocks(&self) -> Option<usize> {
-        self.journal
-            .as_ref()
-            .and_then(|journal| journal.max_group_blocks())
-            .max(self.max_atomic_write_blocks())
+        self.max_atomic_write_blocks()
     }
 
     /// Charge caller-owned raw capacity plus allocation/lease bookkeeping until its buffer drops.

@@ -109,6 +109,9 @@ impl ReadFrames {
             output.copy_from_slice(value);
             return Ok(());
         }
+        if let Some(reference) = super::approval::ApprovedSector::decode(value)? {
+            return reference.read(view, output);
+        }
         let start = u64::from_be_bytes(value.try_into().map_err(|_| corrupt())?);
         if start >= limit || start > index {
             return Err(corrupt());

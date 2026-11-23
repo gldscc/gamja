@@ -450,70 +450,64 @@ fn block_cow_write_bytes_breakdown() -> Result<()> {
             counter.commit.root_publish.count - base.commit.root_publish.count,
         )
     };
-    for (format, open, payload_pages) in [("default", 0, 2u64), ("banked", 1, 2), ("packed", 2, 1)]
-    {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("pool.img");
-        let limits = Limits::default();
-        let pool = match open {
-            0 => Pool::create_image(&path, CAPACITY, limits.clone())?,
-            1 => Pool::create_image_with_banked_witnesses(&path, CAPACITY, limits.clone())?,
-            _ => Pool::create_image_with_packed_tree_pages(&path, CAPACITY, limits.clone())?,
-        };
-        let store = pool.raw_store();
-        let owner = NativeBlockShard::new(store.clone(), ACCESS.shard);
-        owner.create_volume(
-            ACCESS.volume,
-            ACCESS.owner_epoch,
-            (SEED_BYTES + HOT_SECTORS * SECTOR_BYTES) as u64,
-        )?;
-        owner.attach(ACCESS.volume, ACCESS.owner_epoch, ACCESS.attachment)?;
-        let before_seed = store.telemetry();
-        for index in 0..16 {
-            owner.write_and_flush(ACCESS, index * 65536, &[1 + index as u8; 65536])?;
-        }
-        let before_hot = store.telemetry();
-        let mut expected = [0; HOT_SECTORS];
-        for i in 0..HOT_WRITES {
-            let slot = i % HOT_SECTORS;
-            let payload = (i % 251 + 1) as u8;
-            expected[slot] = payload;
-            owner.write_and_flush(
-                ACCESS,
-                (SEED_BYTES + slot * SECTOR_BYTES) as u64,
-                &[payload; SECTOR_BYTES],
-            )?;
-        }
-        let after_hot = store.telemetry();
-        let (seed, _, _) = per_phase(&before_hot, &before_seed);
-        let (hot, flushes, publications) = per_phase(&after_hot, &before_hot);
-        assert_eq!(publications, HOT_WRITES as u64);
-        let payload = payload_pages * HOT_WRITES as u64 * volume::PAGE_BYTES as u64;
-        let roots = publications * volume::PAGE_BYTES as u64;
-        let witnesses = 2 * roots;
-        let remaining = hot.checked_sub(payload + roots + witnesses).unwrap();
-        drop(owner);
-        let allocated_before = fs::metadata(&path)?.blocks() * 512;
-        pool.drain(Duration::from_secs(5))?;
-        let gc = crate::gc::collect(&pool, crate::gc::Options::default())?;
-        let (gc_writes, _, _) = per_phase(&store.telemetry(), &after_hot);
-        let allocated_after = fs::metadata(&path)?.blocks() * 512;
-        drop((store, pool));
-        let pool = Pool::open(&[path], limits)?;
-        let owner = NativeBlockShard::new(pool.raw_store(), ACCESS.shard);
-        let mut actual = [0; SECTOR_BYTES];
-        for (slot, byte) in expected.into_iter().enumerate() {
-            owner.read(
-                ACCESS,
-                (SEED_BYTES + slot * SECTOR_BYTES) as u64,
-                &mut actual,
-            )?;
-            assert!(actual.iter().all(|value| *value == byte));
-        }
-        println!(
-            "block_cow format={format} seed_bytes={seed} hot_bytes={hot} hot_writes={HOT_WRITES} hot_flushes={flushes} payload_bytes={payload} root_bytes={roots} witness_bytes={witnesses} remaining_tree_and_allocator_bytes={remaining} gc_write_bytes={gc_writes} allocated_before_gc={allocated_before} allocated_after_gc={allocated_after} free_segments={}",
-            gc.physical.free_segments
-        );
+    let payload_pages = 1u64;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("pool.img");
+    let limits = Limits::default();
+    let pool = Pool::create_image(&path, CAPACITY, limits.clone())?;
+    let store = pool.raw_store();
+    let owner = NativeBlockShard::new(store.clone(), ACCESS.shard);
+    owner.create_volume(
+        ACCESS.volume,
+        ACCESS.owner_epoch,
+        (SEED_BYTES + HOT_SECTORS * SECTOR_BYTES) as u64,
+    )?;
+    owner.attach(ACCESS.volume, ACCESS.owner_epoch, ACCESS.attachment)?;
+    let before_seed = store.telemetry();
+    for index in 0..16 {
+        owner.write_and_flush(ACCESS, index * 65536, &[1 + index as u8; 65536])?;
     }
+    let before_hot = store.telemetry();
+    let mut expected = [0; HOT_SECTORS];
+    for i in 0..HOT_WRITES {
+        let slot = i % HOT_SECTORS;
+        let payload = (i % 251 + 1) as u8;
+        expected[slot] = payload;
+        owner.write_and_flush(
+            ACCESS,
+            (SEED_BYTES + slot * SECTOR_BYTES) as u64,
+            &[payload; SECTOR_BYTES],
+        )?;
+    }
+    let after_hot = store.telemetry();
+    let (seed, _, _) = per_phase(&before_hot, &before_seed);
+    let (hot, flushes, publications) = per_phase(&after_hot, &before_hot);
+    assert_eq!(publications, HOT_WRITES as u64);
+    let payload = payload_pages * HOT_WRITES as u64 * volume::PAGE_BYTES as u64;
+    let roots = publications * volume::PAGE_BYTES as u64;
+    let witnesses = 2 * roots;
+    let remaining = hot.checked_sub(payload + roots + witnesses).unwrap();
+    drop(owner);
+    let allocated_before = fs::metadata(&path)?.blocks() * 512;
+    pool.drain(Duration::from_secs(5))?;
+    let gc = crate::gc::collect(&pool, crate::gc::Options::default())?;
+    let (gc_writes, _, _) = per_phase(&store.telemetry(), &after_hot);
+    let allocated_after = fs::metadata(&path)?.blocks() * 512;
+    drop((store, pool));
+    let pool = Pool::open(&[path], limits)?;
+    let owner = NativeBlockShard::new(pool.raw_store(), ACCESS.shard);
+    let mut actual = [0; SECTOR_BYTES];
+    for (slot, byte) in expected.into_iter().enumerate() {
+        owner.read(
+            ACCESS,
+            (SEED_BYTES + slot * SECTOR_BYTES) as u64,
+            &mut actual,
+        )?;
+        assert!(actual.iter().all(|value| *value == byte));
+    }
+    println!(
+        "block_cow format=canonical seed_bytes={seed} hot_bytes={hot} hot_writes={HOT_WRITES} hot_flushes={flushes} payload_bytes={payload} root_bytes={roots} witness_bytes={witnesses} remaining_tree_and_allocator_bytes={remaining} gc_write_bytes={gc_writes} allocated_before_gc={allocated_before} allocated_after_gc={allocated_after} free_segments={}",
+        gc.physical.free_segments
+    );
     Ok(())
 }

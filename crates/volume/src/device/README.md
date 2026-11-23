@@ -11,7 +11,7 @@ All format fields have explicit byte encoding, version and BLAKE3 checksum. Page
 | 0 | Immutable prepared device header: group/device UUID, device ID, geometry |
 | 4096 | Repairable activation marker; authoritative membership is in the control root |
 | 8192, 12288 | Alternating control superblocks: generation, application root, <=32 capacities/tails |
-| 16384, 20480 | Replicated commit witnesses pinning a root generation and checksum |
+| 16384, 20480 / 32768, 36864 | Alternating two-copy witness banks (slot 0 / slot 1) pinning a root generation and checksum |
 | 65536..471039 | Three 33-page allocation banks: A/B free inventories and GC live scratch |
 | 524288 onward | Segments: one identity/generation header page followed by immutable payload pages |
 
@@ -21,17 +21,15 @@ All format fields have explicit byte encoding, version and BLAKE3 checksum. Page
 
 `commit(app_root)` performs:
 
-1. Write the final pending page, if any.
-2. Flush every local member, covering payload, metadata and segment headers.
-3. Write the alternate superblock and flush the control device.
-4. Write witness A and flush; write witness B and flush.
+1. Write the final pending page and buffered metadata pages, if any.
+2. Write the alternate superblock to the control device.
+3. Flush every local member (or, for application commits, the control member and each member written since its last successful synchronization), covering the candidate root, payload, metadata and segment headers.
+4. Write witness copies A and B into the alternate slot's witness bank and flush (or issue one durable two-page write on Linux image application commits).
 5. Return the acknowledged generation and invalidate the current snapshot-reader cache.
 
-This sequence applies to direct Group commits and maintenance. Application transactions stage the alternate root, then synchronize the control member and each member written since its last successful synchronization. This covers the candidate root, payload and metadata before writing new witnesses. The member write flag survives transaction rollback because the device may still be writing submitted pages.
+The member write flag survives transaction rollback because the device may still be writing submitted pages. A single-device commit with no partial page has five fault-injectable events and two sync calls. Recovery never selects a candidate root without a matching witness, so a candidate root that reached storage before the flush barrier cannot be selected until its witness bank is written.
 
-With unbanked witnesses, a single-device application commit with no partial page has six fault-injectable events and three sync calls. Application commits write version 4 roots, which recovery accepts only with a matching witness. Earlier binaries reject acknowledged version 4 roots. Recovery also verifies the highest valid witness before selecting a legacy or maintenance root. A candidate root that reached storage before the first barrier cannot be selected without a new witness.
-
-`rollback_uncommitted` restores the last committed tails and drops the pending page. It refuses after an I/O/publication failure. Every write/flush failure fences mutation/new snapshots until drain and reopen; an uncertain root publication returns `OutcomeUnknown`. Cached `root()`/`generation()` are last acknowledged values, not a resolution of an uncertain publication.
+`rollback_uncommitted` restores the last committed tails and drops the pending page. It refuses after an I/O/publication failure. Every write/flush failure fences mutation/new snapshots until drain and reopen; an uncertain witness publication returns `OutcomeUnknown`. Cached `root()`/`generation()` are last acknowledged values, not a resolution of an uncertain publication.
 
 ## Read snapshots
 
@@ -41,7 +39,7 @@ With unbanked witnesses, a single-device application commit with no partial page
 
 ## Recovery and failure model
 
-Mount reads reserved records and streams 33 inventory pages per member to verify their root-bound digest. It does not scan all segments or build an in-memory allocation bitmap. Version 2 reserves a fixed 512 KiB control area and supports at most 2^20 64 MiB segments per device (64 TiB plus control). Version 1 is explicitly rejected; there is no silent conversion. The highest valid witness must have a matching valid superblock generation and digest; otherwise mount fails instead of silently rolling back. A complete higher, unacknowledged legacy or maintenance superblock may be recovered after the witnessed root is verified. Version 4 application roots require an exact witness. Witness redundancy and activation markers are repaired from authoritative roots.
+Mount reads reserved records and streams 33 inventory pages per member to verify their root-bound digest. It does not scan all segments or build an in-memory allocation bitmap. The fixed 512 KiB control area supports at most 2^20 64 MiB segments per device (64 TiB plus control). The highest valid witness across both witness banks must have a matching valid superblock generation and digest; otherwise mount fails instead of silently rolling back. Unwitnessed candidate superblocks are never selected. Single-copy witness degradation and torn activation markers are repaired from the authoritative witnessed root.
 
 The witness scheme detects loss/corruption of the acknowledged superblock under an explicitly **single-4KiB-page fault model**, assuming truthful flush ordering and checksum integrity. It does not establish recovery from arbitrary multi-copy corruption or devices that falsely report persistence. Process/error injection tests are not power-cut qualification.
 

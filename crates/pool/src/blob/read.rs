@@ -6,7 +6,8 @@ use super::{
 use ::blob::compression;
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
 use std::{borrow::Borrow, io::Write, sync::Arc};
-use volume::{Export, Snapshot, budget::MemoryLease};
+use volume::{Export, Snapshot, Value, budget::MemoryLease};
+mod checkpoint;
 mod owned;
 mod session;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -32,12 +33,20 @@ pub(crate) fn stage(
     dataset: DatasetId,
     operation: OperationId,
 ) -> Result<Stage> {
-    if super::gc::retired(snapshot, dataset, operation)?.is_some() {
+    stage_from(|key| snapshot.get(key), dataset, operation)
+}
+
+fn stage_from(
+    mut get: impl FnMut(&[u8]) -> Result<Option<Value>>,
+    dataset: DatasetId,
+    operation: OperationId,
+) -> Result<Stage> {
+    if let Some(retired) = get(&super::gc::retired_key(dataset, operation))? {
+        super::gc::decode_retired(dataset, operation, &retired)?;
         return Err(Error::NotFound);
     }
     Stage::decode(
-        snapshot
-            .get(&keys::stage(dataset, operation))?
+        get(&keys::stage(dataset, operation))?
             .ok_or(Error::NotFound)?
             .as_ref(),
     )
@@ -48,21 +57,36 @@ pub(crate) fn manifest_id(
     operation: OperationId,
     stage: &Stage,
 ) -> Result<ManifestId> {
+    manifest_id_from(|key| snapshot.get(key), dataset, operation, stage)
+}
+
+fn manifest_id_from(
+    mut get: impl FnMut(&[u8]) -> Result<Option<Value>>,
+    dataset: DatasetId,
+    operation: OperationId,
+    stage: &Stage,
+) -> Result<ManifestId> {
     let id = stage.manifest_id(operation);
     if stage.shared.is_some() {
-        let header = snapshot
-            .get(&keys::shared_manifest(dataset, id))?
+        let header = get(&keys::shared_manifest(dataset, id))?
             .ok_or_else(|| format::corrupt("shared Manifest header missing"))?;
         SharedManifest::decode(&header)?.check_stage(stage)?;
     }
     Ok(id)
 }
 pub(crate) fn locator(snapshot: &Snapshot, dataset: DatasetId, handle: u64) -> Result<Locator> {
+    locator_from(|key| snapshot.get(key), dataset, handle)
+}
+
+fn locator_from(
+    mut get: impl FnMut(&[u8]) -> Result<Option<Value>>,
+    dataset: DatasetId,
+    handle: u64,
+) -> Result<Locator> {
     Locator::decode(
         dataset,
         handle,
-        snapshot
-            .get(&keys::locator(dataset, handle))?
+        get(&keys::locator(dataset, handle))?
             .ok_or_else(|| format::corrupt("Manifest references missing native locator"))?
             .as_ref(),
     )
@@ -247,16 +271,18 @@ impl WholeDigest {
 
     fn finish(self, cursor: &mut ManifestCursor<impl Borrow<Snapshot>>) -> Result<()> {
         // Exhaust the manifest first. A full cursor rejects an incorrect chunk count.
-        if cursor.next_chunk()?.is_some()
-            || self.streaming.map_or(self.single, |hash| {
-                Some(ChunkId(*hash.finalize().as_bytes()))
-            }) != Some(cursor.receipt.content_hash)
-        {
+        if cursor.next_chunk()?.is_some() || !self.matches(cursor.receipt.content_hash) {
             return Err(format::corrupt(
                 "native object digest or Manifest terminal mismatch",
             ));
         }
         Ok(())
+    }
+
+    fn matches(self, expected: ChunkId) -> bool {
+        self.streaming.map_or(self.single, |hash| {
+            Some(ChunkId(*hash.finalize().as_bytes()))
+        }) == Some(expected)
     }
 }
 

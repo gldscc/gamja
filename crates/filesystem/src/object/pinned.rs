@@ -1,6 +1,6 @@
 //! Stream the selected file version from one admitted native root.
 use super::{metadata::metadata_at, read::whole_base};
-use crate::{ApprovedView, FileSystem, JournalAccess, format::*, model::*};
+use crate::{ApprovedView, FileSystem, format::*, model::*};
 use ::model::{ChunkId, DatasetId, PreparedReceipt};
 use contracts::{BlobPort, NamespacePort, frames::FrameSink, shard::ReadBody};
 use std::{
@@ -29,6 +29,7 @@ pub struct PinnedObject {
 }
 
 pub type PinnedFile = (Attributes, Option<Box<dyn ReadBody>>);
+pub type NativeObjectHead = (Attributes, Option<ChunkId>, Vec<u8>);
 
 struct Body<B> {
     transaction: kv::ReadTransaction,
@@ -46,24 +47,6 @@ struct Body<B> {
 }
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
-    pub fn with_journal(mut self, journal: Arc<dyn JournalAccess>) -> Self {
-        self.journal = Some(journal);
-        self
-    }
-
-    pub(crate) fn capture_file_read(&self) -> Result<(kv::ReadTransaction, Option<ApprovedView>)> {
-        match &self.journal {
-            Some(journal) => {
-                let (snapshot, pending) = journal.capture()?;
-                Ok((
-                    self.database.begin_read_at(snapshot).map_err(backend)?,
-                    pending,
-                ))
-            }
-            None => Ok((self.database.begin_read().map_err(backend)?, None)),
-        }
-    }
-
     pub(crate) fn projected_node_at(
         &self,
         transaction: &kv::ReadTransaction,
@@ -73,6 +56,22 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let mut node = self.node_at(transaction, inode)?;
         let matched = project_pending_node(&mut node, pending.as_ref())?;
         Ok((node, pending.filter(|_| matched)))
+    }
+
+    /// Read the file state supplied by the shared approval owner.
+    pub fn read_approved_at(
+        &self,
+        snapshot: kv::Snapshot,
+        pending: Option<ApprovedView>,
+        inode: u64,
+        offset: u64,
+        output: &mut [u8],
+        check: impl FnOnce(&Attributes) -> Result<()>,
+    ) -> Result<usize> {
+        let transaction = self.database.begin_read_at(snapshot).map_err(backend)?;
+        let (node, pending) = self.projected_node_at(&transaction, inode, pending)?;
+        check(&node.attrs)?;
+        self.read_projected(transaction, node, pending, offset, output)
     }
 
     pub(crate) fn read_projected(
@@ -142,11 +141,11 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 
 impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
     pub fn pin_file(&self, inode: u64) -> Result<PinnedFile> {
-        let (transaction, pending) = self.capture_file_read()?;
-        let (node, pending) = self.projected_node_at(&transaction, inode, pending)?;
+        let transaction = self.database.begin_read().map_err(backend)?;
+        let node = self.node_at(&transaction, inode)?;
         let body = match &self.native_reads {
             Some(native) if node.attrs.kind == Kind::File => {
-                Some(self.pin_body(transaction, &node, native, false, pending)?)
+                Some(self.pin_body(transaction, &node, native, false, None)?)
             }
             _ => None,
         };
@@ -157,10 +156,10 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
         let Some(native) = &self.native_reads else {
             return Ok(None);
         };
-        let (transaction, pending) = self.capture_file_read()?;
-        let (node, pending) = self.object_node_at(&transaction, validated_key, pending)?;
+        let transaction = self.database.begin_read().map_err(backend)?;
+        let node = self.object_node_at(&transaction, validated_key)?;
         let (hash, metadata) = metadata_at(&transaction, &node)?;
-        let body = self.pin_body(transaction, &node, native, true, pending)?;
+        let body = self.pin_body(transaction, &node, native, true, None)?;
         Ok(Some(PinnedObject {
             attributes: node.attrs,
             hash,
@@ -170,18 +169,15 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
     }
 
     /// Select the same native version as a pinned object read, without preparing its body.
-    pub fn head_native_object(
-        &self,
-        validated_key: &str,
-    ) -> Result<Option<(Attributes, Option<ChunkId>, Vec<u8>)>> {
+    pub fn head_native_object(&self, validated_key: &str) -> Result<Option<NativeObjectHead>> {
         if self.native_reads.is_none() {
             return Ok(None);
         }
-        let (transaction, pending) = self.capture_file_read()?;
+        let transaction = self.database.begin_read().map_err(backend)?;
         if transaction.native_snapshot().is_none() {
             return Err(Error::Invalid);
         }
-        let (node, _) = self.object_node_at(&transaction, validated_key, pending)?;
+        let node = self.object_node_at(&transaction, validated_key)?;
         let (hash, metadata) = metadata_at(&transaction, &node)?;
         Ok(Some((node.attrs, hash, metadata)))
     }
@@ -190,8 +186,7 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
         &self,
         transaction: &kv::ReadTransaction,
         validated_key: &str,
-        pending: Option<ApprovedView>,
-    ) -> Result<(Node, Option<ApprovedView>)> {
+    ) -> Result<Node> {
         let mut inode = self.root();
         for component in validated_key.split('/') {
             // S3 has already validated the key. Keep the Files API confined to leaf names.
@@ -200,11 +195,11 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
             }
             inode = self.lookup_at(transaction, inode, component)?;
         }
-        let (node, pending) = self.projected_node_at(transaction, inode, pending)?;
+        let node = self.node_at(transaction, inode)?;
         if node.attrs.kind != Kind::File {
             return Err(Error::NotFound);
         }
-        Ok((node, pending))
+        Ok(node)
     }
 
     fn pin_body(
@@ -257,11 +252,10 @@ pub(crate) fn project_pending_node(
     };
     let inode = node.attrs.inode;
     let mut matched = false;
-    for pending in view.iter().filter(|edit| edit.edit.inode == inode) {
+    for pending in view.iter().filter(|edit| edit.inode() == inode) {
         pending
-            .edit
             .project(node)
-            .map_err(|_| corrupt("approved file block edit disagrees with selected root"))?;
+            .map_err(|_| corrupt("approved file edit disagrees with selected root"))?;
         matched = true;
     }
     Ok(matched)
@@ -381,33 +375,37 @@ impl<B> Body<B> {
     }
     fn copy_range(&self, offset: u64, length: u64, output: &mut dyn Write) -> ::model::Result<()> {
         let end = self.end(offset, length)?;
+        let Some(view) = &self.pending else {
+            return self.copy_cow(offset, end, output);
+        };
         let mut position = offset;
-        if let Some(view) = &self.pending {
-            while position < end {
-                let Some(pending) = view
-                    .iter()
-                    .rev() // A tied offset keeps the newest approval.
-                    .filter(|edit| {
-                        let block = edit.edit.offset;
-                        edit.edit.inode == self.inode
-                            && block < end
-                            && block + BLOCK_BYTES as u64 > position
-                    })
-                    .min_by_key(|edit| edit.edit.offset)
-                else {
+        while position < end {
+            let mut through = end;
+            let mut selected = None;
+            // A newer edit with a later start shadows only the suffix of an older edit.
+            for edit in view.iter().rev().filter(|edit| edit.inode() == self.inode) {
+                let range = edit.range();
+                if range.start > position {
+                    through = through.min(range.start);
+                } else if range.end > position {
+                    through = through.min(range.end);
+                    selected = Some((edit, range.start));
                     break;
-                };
-                let block = pending.edit.offset;
-                let start = position.max(block);
-                let stop = end.min(block + BLOCK_BYTES as u64);
-                self.copy_cow(position, start, output)?;
-                let mut bytes = [0; BLOCK_BYTES];
-                pending.payload.read(self.snapshot()?, &mut bytes)?;
-                output.write_all(&bytes[(start - block) as usize..(stop - block) as usize])?;
-                position = stop;
+                }
             }
+            if let Some((edit, start)) = selected {
+                edit.payload.copy_range(
+                    self.snapshot()?,
+                    position - start,
+                    through - position,
+                    output,
+                )?;
+            } else {
+                self.copy_cow(position, through, output)?;
+            }
+            position = through;
         }
-        self.copy_cow(position, end, output)
+        Ok(())
     }
 }
 

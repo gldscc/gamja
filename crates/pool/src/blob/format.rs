@@ -2,7 +2,6 @@ use ::blob::{chunking, compression};
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
 use volume::Address;
 
-pub const LEGACY_SCHEMA: &[u8] = b"native-blob-v1;cdc=16384/65536/262144;codec=zstd\n";
 pub const SCHEMA: &[u8] = b"native-blob-v2;cdc=16384/65536/262144;codec=zstd;shared-manifest=2\n";
 pub const MAX_BLOCK_CHUNKS: usize = 16;
 pub(crate) fn corrupt(message: &str) -> Error {
@@ -261,7 +260,12 @@ impl Block {
         let mut bytes = [0; Self::MAX_ENCODED_BYTES];
         let length = Self::encoded_len(items.len());
         bytes[..2].copy_from_slice(&[1, items.len() as u8]);
-        for (entry, item) in bytes[2..length].chunks_exact_mut(12).zip(items) {
+        for (entry, item) in bytes[2..length]
+            .as_chunks_mut::<12>()
+            .0
+            .iter_mut()
+            .zip(items)
+        {
             if item.handle == 0 || item.length == 0 || item.length as usize > chunking::MAX_BYTES {
                 return Err(corrupt("invalid Manifest chunk"));
             }
