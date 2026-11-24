@@ -286,7 +286,7 @@ fn describe(
     let ObjectReference::Blob(receipt) = &description.object.reference else {
         return Err(entry::corrupt("S3 approval has no Blob identity"));
     };
-    if receipt.operation_id != OperationId(payload.operation_id(0)) {
+    if receipt.operation_id != OperationId(payload.operation_id_for(decision, 0)) {
         return Err(entry::corrupt(
             "S3 approval operation differs from its lane",
         ));

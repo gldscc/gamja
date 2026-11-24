@@ -1,7 +1,7 @@
 //! Bounded batched dispatch from admission through durable group commit and projection.
 use super::{
     Access, ApprovalJournal, BatchItems, BatchRecord, Checkpoint, Decision, MAX_BATCH, Payload,
-    PendingStatus, Receipt, Schedule, check_footprint, replay::Lane,
+    PendingStatus, Receipt, ReplicatedRecord, Schedule, check_footprint, replay::Lane,
 };
 use crate::{
     Error, Result, Transaction,
@@ -61,6 +61,41 @@ impl BatchPublication<'_> {
         records: &mut [BatchRecord<'_>],
         project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
     ) -> Result<(usize, Vec<PublishedRecord>)> {
+        let mask = self.validate_records(records)?;
+        self.attempted_mask.set(mask);
+        let result = self.lane.approve_batch(records, project);
+        if result.is_ok() {
+            self.published_mask.set(mask);
+        } else if matches!(result, Err(Error::OutcomeUnknown(_))) {
+            self.journal.fence();
+        }
+        result
+    }
+
+    /// Persist surviving mutations with `GJA2` replicated headers, invoke `after_local_durable`
+    /// BEFORE projecting into read views or advancing `visible[lane]`, and fence with
+    /// `OutcomeUnknown` if replication fails.
+    pub fn commit_batch_replicated(
+        self,
+        term: u64,
+        records: &mut [BatchRecord<'_>],
+        after_local_durable: impl FnOnce(usize, &[PublishedRecord]) -> Result<()>,
+        project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
+    ) -> Result<(usize, Vec<PublishedRecord>)> {
+        let mask = self.validate_records(records)?;
+        self.attempted_mask.set(mask);
+        let result =
+            self.lane
+                .approve_batch_replicated(term, records, after_local_durable, project);
+        if result.is_ok() {
+            self.published_mask.set(mask);
+        } else if matches!(result, Err(Error::OutcomeUnknown(_))) {
+            self.journal.fence();
+        }
+        result
+    }
+
+    fn validate_records(&self, records: &[BatchRecord<'_>]) -> Result<u8> {
         if records.is_empty() || records.len() > self.batch_len {
             return Err(Error::InvalidArgument(
                 "approval batch publication exceeds reserved work",
@@ -81,14 +116,7 @@ impl BatchPublication<'_> {
             }
             mask |= bit;
         }
-        self.attempted_mask.set(mask);
-        let result = self.lane.approve_batch(records, project);
-        if result.is_ok() {
-            self.published_mask.set(mask);
-        } else if matches!(result, Err(Error::OutcomeUnknown(_))) {
-            self.journal.fence();
-        }
-        result
+        Ok(mask)
     }
 }
 
@@ -245,6 +273,33 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
 
     pub fn barrier_counts(&self) -> [BarrierCounts; 2] {
         self.journal.barrier_counts()
+    }
+
+    pub fn last_order(&self) -> u64 {
+        self.journal.last_order()
+    }
+
+    pub fn last_term(&self) -> u64 {
+        self.journal.last_term()
+    }
+
+    pub fn visible_sequences(&self) -> [u64; 2] {
+        self.journal.visible_sequences()
+    }
+
+    /// Deterministically apply a pre-ordered Tier 1 replicated batch onto lane 0.
+    pub fn apply_replicated_batch(
+        &self,
+        records: &[ReplicatedRecord<'_>],
+        project: impl FnMut(usize, Payload<'_>, &Record, Decision<'_>) -> Result<()>,
+    ) -> Result<Vec<PublishedRecord>> {
+        let result = self.journal.apply_replicated_batch(records, project);
+        if result.is_ok()
+            && let Ok(_schedule) = self.schedule.lock()
+        {
+            self.notify_all();
+        }
+        result
     }
 
     #[cfg(test)]

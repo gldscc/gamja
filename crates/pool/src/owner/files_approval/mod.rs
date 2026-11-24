@@ -309,7 +309,7 @@ pub fn checkpoint<'store>(
     if !(tx.write_cost() + range::checkpoint_cost(files, edit)?).fits(tx.limits().write_limit()) {
         return Ok((tx, false));
     }
-    range::checkpoint(tx, pool, files, payload, edit, hashes).map(|tx| (tx, true))
+    range::checkpoint(tx, pool, files, payload, &decision, edit, hashes).map(|tx| (tx, true))
 }
 
 fn corrupt() -> Error {

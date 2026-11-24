@@ -8,11 +8,12 @@ use contracts::{
         Access, Attachment, BlockAdmin, BlockImport, BlockOwner, Relocation, RelocationChange,
         RelocationImport, RelocationRow, RelocationTicket, VolumeId,
     },
+    replication::{ReplicatedEntry, SegmentId, StripeManifest},
     routing::{OwnerEpoch, ShardId},
 };
 use filesystem::model::Attributes;
 use model::{
-    DatasetId, Error, ObjectCondition, ObjectInfo, Result,
+    ChunkId, DatasetId, Error, ObjectCondition, ObjectInfo, Result,
     io::{
         self, Class,
         trace::{self, Span, Stage, Trace},
@@ -22,7 +23,7 @@ use std::{
     ops::Deref,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::sync::oneshot;
@@ -30,7 +31,8 @@ use volume::{
     Limits,
     budget::MemoryLease,
     journal::approval::{
-        BarrierGuard, BatchOutcomes, BatchRecord, MAX_BATCH, PendingStatus, Receipt, Work,
+        BarrierGuard, BatchOutcomes, BatchRecord, Decision, MAX_BATCH, PendingStatus, Receipt,
+        ReplicatedRecord, Work,
     },
 };
 
@@ -50,6 +52,7 @@ pub(super) enum Action {
     Files(Arc<Files>, Box<files::Mutation>, FileCheck, bool),
     FileCommit(Arc<Files>, u64, u64, u32),
     Put(Box<s3::Mutation>, EpochCheck),
+    StripeManifest(Box<StripeManifest>, Option<u64>),
 }
 
 pub(super) enum Control {
@@ -63,7 +66,7 @@ impl Action {
     fn class(&self) -> Class {
         match self {
             Self::Block(..) | Self::Flush(..) => Class::Block,
-            Self::Control(..) => Class::Control,
+            Self::Control(..) | Self::StripeManifest(..) => Class::Control,
             Self::Files(..) | Self::FileCommit(..) => Class::Nfs,
             Self::Put(..) => Class::S3,
         }
@@ -113,6 +116,7 @@ pub struct Runtime {
     pub(crate) bound: SharedPool<Job, SLOTS>,
     checkpoint_signal: Mutex<bool>,
     checkpoint_wakeup: Condvar,
+    quorum: OnceLock<Arc<crate::replication::QuorumCoordinator>>,
 }
 
 impl Runtime {
@@ -126,9 +130,141 @@ impl Runtime {
             bound,
             checkpoint_signal: Mutex::new(has_recovered_pending),
             checkpoint_wakeup: Condvar::new(),
+            quorum: OnceLock::new(),
         });
         super::files::install_files_approval(&runtime)?;
         Ok(runtime)
+    }
+
+    /// Attach a Tier 1 Primary [`crate::replication::QuorumCoordinator`] to this live runtime.
+    pub fn attach_quorum(
+        &self,
+        coordinator: Arc<crate::replication::QuorumCoordinator>,
+    ) -> Result<()> {
+        self.quorum
+            .set(coordinator)
+            .map_err(|_| Error::Conflict("Tier 1 quorum coordinator is already attached".into()))
+    }
+
+    /// Builder-style variant of [`Self::attach_quorum`].
+    pub fn with_quorum(
+        self: Arc<Self>,
+        coordinator: Arc<crate::replication::QuorumCoordinator>,
+    ) -> Result<Arc<Self>> {
+        self.attach_quorum(coordinator)?;
+        Ok(self)
+    }
+
+    /// Return the attached Tier 1 Primary coordinator, or `None` in standalone / follower mode.
+    pub fn quorum(&self) -> Option<&Arc<crate::replication::QuorumCoordinator>> {
+        self.quorum.get()
+    }
+
+    pub fn last_order(&self) -> u64 {
+        self.bound.shared.executor.last_order()
+    }
+
+    pub fn last_term(&self) -> u64 {
+        self.bound.shared.executor.last_term()
+    }
+
+    pub fn visible_sequences(&self) -> [u64; 2] {
+        self.bound.shared.executor.visible_sequences()
+    }
+
+    /// Confirm linearizable Primary authority with Tier 1 quorum at the current `last_order`.
+    /// Zero overhead (`Ok(())`) when quorum replication is not attached.
+    pub fn read_fence(&self) -> Result<()> {
+        self.read_fence_at(self.last_order())
+    }
+
+    /// Confirm linearizable Primary authority with Tier 1 quorum at `order`.
+    pub fn read_fence_at(&self, order: u64) -> Result<()> {
+        self.require_healthy()?;
+        if let Some(coord) = self.quorum.get() {
+            coord.read_fence(order)?;
+        }
+        Ok(())
+    }
+
+    /// Deterministically apply a pre-ordered Tier 1 replicated batch onto lane 0 and project
+    /// into Block, Files, S3, and Tier 2 StripeManifest overlays.
+    pub fn apply_replicated_batch(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize> {
+        let shared = &self.bound.shared;
+        let published =
+            shared
+                .executor
+                .apply_replicated_batch(records, |_, payload, record, decision| {
+                    if block::approval::matches(&decision) {
+                        shared.block.project(payload, record, decision)
+                    } else if files::matches(&decision) {
+                        shared.files.project(payload, record, decision)
+                    } else if s3::matches(&decision) {
+                        shared.objects.project(payload, record, decision)
+                    } else if crate::replication::matches_manifest_decision(&decision) {
+                        shared.manifests.project(payload, record, decision)
+                    } else {
+                        Err(Error::Corruption(
+                            "unknown replicated Pool approval decision".into(),
+                        ))
+                    }
+                })?;
+        self.maybe_notify_checkpoint();
+        Ok(published.len())
+    }
+
+    /// Atomically commit a Tier 2 [`StripeManifest`] with CAS guard on `expected_epoch`.
+    ///
+    /// When Tier 1 Quorum replication is attached, commits through the replicated `b"RPL1"`
+    /// approval path so all quorum replicas receive and persist the manifest; in standalone
+    /// mode, commits directly to `Store` metadata.
+    pub fn commit_stripe_manifest(
+        &self,
+        manifest: StripeManifest,
+        expected_epoch: Option<u64>,
+    ) -> Result<()> {
+        self.require_healthy()?;
+        manifest.validate()?;
+        if self.quorum.get().is_none() {
+            return crate::replication::ReplState::new(self.bound.pool.store.clone())
+                .put_stripe_manifest_cas(&manifest, expected_epoch);
+        }
+        let footprint = Footprint::Single([volume::journal::approval::Access {
+            resource: Resource::StripeManifest(manifest.segment.0),
+            start: 0,
+            end: 1,
+            write: true,
+        }]);
+        let pending = self.admit(footprint, None, 0)?;
+        pending
+            .submit(
+                Action::StripeManifest(Box::new(manifest), expected_epoch),
+                0,
+            )?
+            .blocking_wait()
+    }
+
+    pub fn get_stripe_manifest(&self, segment: SegmentId) -> Result<Option<StripeManifest>> {
+        self.require_healthy()?;
+        self.bound.shared.manifests.get(segment)
+    }
+
+    pub fn list_stripe_manifests(
+        &self,
+        after: Option<SegmentId>,
+        limit: usize,
+    ) -> Result<Vec<StripeManifest>> {
+        self.require_healthy()?;
+        self.bound.shared.manifests.list(after, limit)
+    }
+
+    pub fn count_stripe_manifests(&self) -> Result<u64> {
+        self.require_healthy()?;
+        self.bound.shared.manifests.count()
+    }
+
+    pub(crate) fn notify_checkpoint_if_needed(&self) {
+        self.maybe_notify_checkpoint();
     }
 
     pub fn pool(&self) -> &Pool {
@@ -457,6 +593,7 @@ impl Runtime {
             Block(block::approval::PreparedStage),
             Files(Box<files::PreparedStage>),
             Put(Box<s3::PreparedStage>),
+            Manifest(Box<crate::replication::ManifestPreparedStage>),
         }
 
         enum PreparedContext {
@@ -466,6 +603,7 @@ impl Runtime {
             ),
             Files(files::PreparedContext),
             Put(s3::PreparedContext),
+            Manifest(crate::replication::ManifestPreparedContext),
         }
 
         let executor = &self.bound.shared.executor;
@@ -534,6 +672,24 @@ impl Runtime {
                         let mut survivor_count = 0usize;
                         let mut batch_class = Class::Block;
 
+                        // Pre-write Tier 1 authority check BEFORE assigning lane sequences or disk I/O.
+                        let active_quorum = match self.quorum.get() {
+                            Some(coord) => match coord.begin_batch() {
+                                Ok(term) => Some((coord, term)),
+                                Err(error) => {
+                                    let mut batch_outcomes = BatchOutcomes::new();
+                                    for (idx, (receipt, job)) in items.into_iter().enumerate() {
+                                        replies[idx] = Some(job.reply);
+                                        drop(job.queued);
+                                        batch_outcomes
+                                            .push((receipt, Err(replicate_batch_error(&error))));
+                                    }
+                                    return batch_outcomes;
+                                }
+                            },
+                            None => None,
+                        };
+
                         // Phase 1: per-item protocol pre-checks & validate_epoch BEFORE
                         // assigning contiguous lane sequences or issuing disk I/O.
                         for (idx, (receipt, job)) in items.into_iter().enumerate() {
@@ -580,6 +736,15 @@ impl Runtime {
                                             (
                                                 PreparedStage::Put(Box::new(stage)),
                                                 PreparedContext::Put(ctx),
+                                            )
+                                        }),
+                                    Action::StripeManifest(manifest, expected_epoch) => shared
+                                        .manifests
+                                        .prepare_batch(&manifest, expected_epoch)
+                                        .map(|(stage, ctx)| {
+                                            (
+                                                PreparedStage::Manifest(Box::new(stage)),
+                                                PreparedContext::Manifest(ctx),
                                             )
                                         }),
                                     _ => Err(Error::Corruption(
@@ -661,22 +826,97 @@ impl Runtime {
                                             frames: &frame_buf[..frame_count],
                                         });
                                     }
+                                    PreparedStage::Manifest(stage) => {
+                                        let (epoch, encoded, payload) = stage.batch_parts();
+                                        frame_buf[0] = payload;
+                                        records.push(BatchRecord {
+                                            batch_index,
+                                            epoch,
+                                            encoded,
+                                            descriptor: &[],
+                                            frames: &frame_buf[..1],
+                                        });
+                                    }
                                 }
                             }
                             let commit_result = io::with_class(batch_class, || {
-                                publication.commit_batch(&mut records, |s_idx, payload, record| {
-                                    match contexts[s_idx].as_mut().expect("survivor context") {
-                                        PreparedContext::Block(_, ctx) => {
-                                            ctx.project(&shared.block, payload, record)
+                                let project_fn =
+                                    |s_idx: usize,
+                                     payload: volume::journal::approval::Payload<'_>,
+                                     record: &volume::journal::Record| {
+                                        match contexts[s_idx].as_mut().expect("survivor context") {
+                                            PreparedContext::Block(_, ctx) => {
+                                                ctx.project(&shared.block, payload, record)
+                                            }
+                                            PreparedContext::Files(ctx) => {
+                                                ctx.project(&shared.files, payload, record)
+                                            }
+                                            PreparedContext::Put(ctx) => {
+                                                ctx.project(&shared.objects, payload, record)
+                                            }
+                                            PreparedContext::Manifest(ctx) => {
+                                                ctx.project(&shared.manifests, payload, record)
+                                            }
                                         }
-                                        PreparedContext::Files(ctx) => {
-                                            ctx.project(&shared.files, payload, record)
-                                        }
-                                        PreparedContext::Put(ctx) => {
-                                            ctx.project(&shared.objects, payload, record)
+                                    };
+                                if let Some((coord, term)) = active_quorum {
+                                    // Snapshot contiguous payloads for quorum wire fan-out ONLY
+                                    // when Tier 1 replication is active (zero overhead when None).
+                                    let mut payload_bytes = 0usize;
+                                    for rec in &records {
+                                        payload_bytes =
+                                            payload_bytes.saturating_add(rec.descriptor.len());
+                                        for frame in rec.frames {
+                                            payload_bytes =
+                                                payload_bytes.saturating_add(frame.len());
                                         }
                                     }
-                                })
+                                    let _repl_mem = pool.store.reserve_memory(payload_bytes)?;
+                                    let mut wire_payloads = Vec::with_capacity(records.len());
+                                    for rec in &records {
+                                        let mut buf = Vec::with_capacity(
+                                            rec.descriptor.len()
+                                                + rec.frames.iter().map(|f| f.len()).sum::<usize>(),
+                                        );
+                                        buf.extend_from_slice(rec.descriptor);
+                                        for frame in rec.frames {
+                                            buf.extend_from_slice(frame);
+                                        }
+                                        wire_payloads.push(Bytes::from(buf));
+                                    }
+                                    publication.commit_batch_replicated(
+                                        term.get(),
+                                        &mut records,
+                                        |_lane, published| {
+                                            let mut entries = Vec::with_capacity(published.len());
+                                            for (record, payload) in
+                                                published.iter().zip(wire_payloads)
+                                            {
+                                                let decision = Decision::decode(record)?;
+                                                let (origin_incarnation, origin_sequence) =
+                                                    decision.origin.ok_or_else(|| {
+                                                        Error::Corruption(
+                                                            "replicated decision missing origin"
+                                                                .into(),
+                                                        )
+                                                    })?;
+                                                entries.push(ReplicatedEntry {
+                                                    order: decision.order,
+                                                    epoch: decision.epoch,
+                                                    origin_incarnation,
+                                                    origin_sequence,
+                                                    mutation: decision.mutation.to_vec(),
+                                                    payload_hash: ChunkId(record.extent().hash()),
+                                                    payload,
+                                                });
+                                            }
+                                            coord.replicate_entries(entries)
+                                        },
+                                        project_fn,
+                                    )
+                                } else {
+                                    publication.commit_batch(&mut records, project_fn)
+                                }
                             });
                             drop(records);
                             match commit_result {
@@ -692,7 +932,8 @@ impl Runtime {
                                                 ctx.record_access(&owner);
                                                 Ok(Outcome::Complete)
                                             }
-                                            PreparedContext::Files(_) => Ok(Outcome::Complete),
+                                            PreparedContext::Files(_)
+                                            | PreparedContext::Manifest(_) => Ok(Outcome::Complete),
                                             PreparedContext::Put(mut ctx) => ctx
                                                 .take_object()
                                                 .map(|object| Outcome::Object(Box::new(object))),
@@ -791,6 +1032,9 @@ impl Runtime {
     /// The server closes ingress and joins the worker set before calling drain.
     /// Keeps the drained `Pool` and journal segments open for offline maintenance.
     pub fn drain_into_maintenance(mut self, timeout: Duration) -> Result<DrainedShared> {
+        if let Some(coord) = self.quorum.get() {
+            coord.shutdown();
+        }
         self.bound.shared.executor.require_healthy()?;
         if !self.is_closed_and_idle()? {
             return Err(Error::Conflict(
@@ -809,6 +1053,32 @@ impl Runtime {
     /// The server closes ingress and joins the worker set before calling drain.
     pub fn drain(self, timeout: Duration) -> Result<u64> {
         Ok(self.drain_into_maintenance(timeout)?.generation())
+    }
+}
+
+impl crate::replication::ManifestStore for Runtime {
+    fn get_manifest(&self, segment: SegmentId) -> Result<Option<StripeManifest>> {
+        self.get_stripe_manifest(segment)
+    }
+
+    fn list_manifests(
+        &self,
+        after: Option<SegmentId>,
+        limit: usize,
+    ) -> Result<Vec<StripeManifest>> {
+        self.list_stripe_manifests(after, limit)
+    }
+
+    fn commit_manifest(
+        &self,
+        manifest: &StripeManifest,
+        expected_epoch: Option<u64>,
+    ) -> Result<()> {
+        self.commit_stripe_manifest(manifest.clone(), expected_epoch)
+    }
+
+    fn count_manifests(&self) -> Result<u64> {
+        self.count_stripe_manifests()
     }
 }
 

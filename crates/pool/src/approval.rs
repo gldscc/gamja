@@ -25,6 +25,7 @@ pub enum Resource {
     FilesInode(u64),
     FilesData(u64, u64),
     Object(u64, ObjectKey),
+    StripeManifest([u8; 16]),
 }
 
 /// The ingress request and its footprint share one charged exact key.
@@ -112,6 +113,7 @@ pub struct Shared<D, const SLOTS: usize> {
     pub block: block::approval::View,
     pub files: files_approval::View,
     pub objects: object_approval::View,
+    pub manifests: crate::replication::ManifestView,
     pub executor: Executor<Footprint, D, SLOTS>,
 }
 
@@ -120,6 +122,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
         let block = block::approval::View::new(pool.store.clone())?;
         let files = files_approval::View::new(pool.store.clone())?;
         let objects = object_approval::View::new(pool.store.clone())?;
+        let manifests = crate::replication::ManifestView::new(pool.store.clone());
         let journal = ApprovalJournal::recover(lanes, |payload, record, decision| {
             if block::approval::matches(&decision) {
                 block.project(payload, record, decision)
@@ -127,6 +130,8 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                 files.project(payload, record, decision)
             } else if object_approval::matches(&decision) {
                 objects.project(payload, record, decision)
+            } else if crate::replication::matches_manifest_decision(&decision) {
+                manifests.project(payload, record, decision)
             } else {
                 Err(unknown_decision())
             }
@@ -140,6 +145,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
             block,
             files,
             objects,
+            manifests,
             executor: Executor::new(journal)?,
         })
     }
@@ -188,6 +194,14 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                     files_approval::checkpoint(tx, pool, &files[index].1, payload, record, decision)
                 } else if object_approval::matches(&decision) {
                     object_approval::checkpoint(tx, pool, payload, record, decision)
+                } else if crate::replication::matches_manifest_decision(&decision) {
+                    crate::replication::checkpoint_manifest(
+                        tx,
+                        &pool.store,
+                        payload,
+                        record,
+                        decision,
+                    )
                 } else {
                     Err(unknown_decision())
                 }
@@ -195,7 +209,8 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
             |cut| {
                 self.block.retire(cut)?;
                 self.files.retire(cut)?;
-                self.objects.retire(cut)
+                self.objects.retire(cut)?;
+                self.manifests.retire(cut)
             },
         )
     }

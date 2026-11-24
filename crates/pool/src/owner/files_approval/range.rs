@@ -219,6 +219,7 @@ pub(super) fn checkpoint<'store>(
     pool: &Pool,
     files: &Files,
     payload: Payload<'_>,
+    decision: &Decision<'_>,
     edit: ApprovedWrite,
     hashes: Hashes<'_>,
 ) -> Result<Transaction<'store>> {
@@ -239,7 +240,9 @@ pub(super) fn checkpoint<'store>(
                         source,
                         PreparedReceipt {
                             dataset_id: files.dataset_id(),
-                            operation_id: OperationId(payload.operation_id(part as u8)),
+                            operation_id: OperationId(
+                                payload.operation_id_for(decision, part as u8),
+                            ),
                             content_hash: hash,
                             logical_bytes: BLOCK_BYTES as u64,
                         },

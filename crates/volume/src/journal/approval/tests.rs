@@ -646,3 +646,183 @@ fn schedule_batch_picks_only_mutually_non_conflicting_ready_mutations() -> Resul
     assert_eq!(schedule.take_ready(), Some((r1, 1)));
     Ok(())
 }
+
+#[test]
+fn replicated_gja2_hook_enforces_quorum_before_visible_and_preserves_origin_operation_id()
+-> Result<()> {
+    use crate::journal::{
+        Shard,
+        tests::{create_pool, reopen_pool},
+    };
+    fn edit(value: u8) -> [u8; Decision::HEADER_BYTES + 1] {
+        let mut encoded = [0; Decision::HEADER_BYTES + 1];
+        encoded[Decision::HEADER_BYTES] = value;
+        encoded
+    }
+
+    let dir_primary = tempfile::tempdir()?;
+    let primary_store = create_pool(dir_primary.path());
+    let pa = dir_primary.path().join("lane-a");
+    let pb = dir_primary.path().join("lane-b");
+    let primary_journal = ApprovalJournal::recover(
+        [
+            Shard::create_segmented(&pa, primary_store.clone(), 0)?,
+            Shard::create_segmented(&pb, primary_store.clone(), 1)?,
+        ],
+        |_, _, _| unreachable!(),
+    )?;
+    let primary_exec = Executor::<[Access<Resource>; 1], u8, 4>::new(primary_journal)?;
+
+    // Register a mutation, run commit_batch_replicated where `after_local_durable` SUCCEEDS,
+    // and capture the GJA2 decision metadata & primary operation_id.
+    let mut captured_origin = None;
+    let mut primary_op_id = 0u128;
+    let r1 = primary_exec.register([span(Resource::Volume(1), 0, 1)])?;
+    primary_exec.prepared(r1, 1)?;
+    primary_exec.dispatch_batch(std::time::Duration::from_millis(10), |work| {
+        let Work::Mutations(items, publication) = work else {
+            panic!("expected mutation work");
+        };
+        let (receipt, _) = items.into_iter().next().unwrap();
+        let mut encoded = edit(b'x');
+        let body = b"hello-gja2";
+        let frames = [body.as_slice()];
+        let mut rec = [BatchRecord {
+            batch_index: 0,
+            epoch: 7,
+            encoded: &mut encoded,
+            descriptor: &[],
+            frames: &frames,
+        }];
+        let hook_ran_before_project = std::cell::Cell::new(false);
+        let projected = std::cell::Cell::new(false);
+        let res = publication.commit_batch_replicated(
+            3,
+            &mut rec,
+            |_, published| {
+                assert!(
+                    !projected.get(),
+                    "after_local_durable must run BEFORE project"
+                );
+                assert_eq!(primary_exec.visible_sequences(), [0, 0]);
+                let d = Decision::decode(&published[0])?;
+                assert_eq!(d.order, 1);
+                assert_eq!(d.epoch, 7);
+                assert_eq!(d.term, 3);
+                assert_eq!(d.mutation, b"x");
+                captured_origin = d.origin;
+                hook_ran_before_project.set(true);
+                Ok(())
+            },
+            |_, payload, record| {
+                assert!(hook_ran_before_project.get());
+                let d = Decision::decode(record)?;
+                primary_op_id = payload.operation_id_for(&d, 2);
+                assert_eq!(primary_op_id, payload.operation_id(2));
+                projected.set(true);
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        assert!(projected.get());
+        BatchOutcomes::single((receipt, Ok(())))
+    })?;
+    assert_eq!(primary_exec.last_order(), 1);
+    assert_eq!(primary_exec.last_term(), 3);
+    assert_eq!(primary_exec.visible_sequences(), [1, 0]);
+
+    // Apply the exact same replicated record to an independent follower (distinct incarnation/store!)
+    // and verify `operation_id_for` produces the IDENTICAL u128 OperationId and persists across checkpoint/reopen.
+    let (origin_incarnation, origin_sequence) = captured_origin.expect("GJA2 carries origin");
+    let dir_follower = tempfile::tempdir()?;
+    let follower_store = create_pool(dir_follower.path());
+    let fa = dir_follower.path().join("lane-a");
+    let fb = dir_follower.path().join("lane-b");
+    let follower_journal = ApprovalJournal::recover(
+        [
+            Shard::create_segmented(&fa, follower_store.clone(), 0)?,
+            Shard::create_segmented(&fb, follower_store.clone(), 1)?,
+        ],
+        |_, _, _| unreachable!(),
+    )?;
+    let follower_exec = Executor::<[Access<Resource>; 1], u8, 4>::new(follower_journal)?;
+    let mut follower_op_id = 0u128;
+    follower_exec.apply_replicated_batch(
+        &[ReplicatedRecord {
+            order: 1,
+            epoch: 7,
+            term: 3,
+            origin_incarnation,
+            origin_sequence,
+            mutation: b"x",
+            payload: b"hello-gja2",
+        }],
+        |_, payload, _, decision| {
+            follower_op_id = payload.operation_id_for(&decision, 2);
+            assert_ne!(payload.operation_id(2), primary_op_id);
+            Ok(())
+        },
+    )?;
+    assert_eq!(follower_op_id, primary_op_id);
+    assert_eq!(follower_exec.last_order(), 1);
+    assert_eq!(follower_exec.last_term(), 3);
+    assert_eq!(follower_exec.visible_sequences(), [1, 0]);
+
+    // Checkpoint follower, drop, reopen -> last_order and last_term persist cleanly!
+    follower_exec.checkpoint(1, |tx, _, _, _| Ok(tx), |_| Ok(()))?;
+    drop((follower_exec, follower_store));
+    let reopened_store = reopen_pool(dir_follower.path());
+    let reopened = ApprovalJournal::recover(
+        [
+            Shard::open(&fa, reopened_store.clone(), 0)?,
+            Shard::open(&fb, reopened_store.clone(), 1)?,
+        ],
+        |_, _, _| unreachable!("checkpointed record must not replay"),
+    )?;
+    assert_eq!(reopened.last_order(), 1);
+    assert_eq!(reopened.last_term(), 3);
+
+    // Now test `after_local_durable` FAILURE on primary: must fence journal, NOT call project,
+    // NOT advance visible_sequences, and return OutcomeUnknown!
+    let r2 = primary_exec.register([span(Resource::Volume(2), 0, 1)])?;
+    primary_exec.prepared(r2, 2)?;
+    let visible_before = primary_exec.visible_sequences();
+    let mut project_called = false;
+    let outcomes = primary_exec
+        .dispatch_batch(std::time::Duration::from_millis(10), |work| {
+            let Work::Mutations(items, publication) = work else {
+                panic!("expected mutation work");
+            };
+            let (receipt, _) = items.into_iter().next().unwrap();
+            let mut encoded = edit(b'y');
+            let body = b"fail-quorum";
+            let frames = [body.as_slice()];
+            let mut rec = [BatchRecord {
+                batch_index: 0,
+                epoch: 8,
+                encoded: &mut encoded,
+                descriptor: &[],
+                frames: &frames,
+            }];
+            let res = publication.commit_batch_replicated(
+                3,
+                &mut rec,
+                |_, _| Err(Error::OutcomeUnknown("quorum lost".into())),
+                |_, _, _| {
+                    project_called = true;
+                    Ok(())
+                },
+            );
+            BatchOutcomes::single((receipt, res.map(|_| ())))
+        })?
+        .expect("dispatched batch");
+    assert!(!project_called, "project MUST NOT run when quorum fails");
+    assert!(matches!(outcomes[0].1, Err(Error::OutcomeUnknown(_))));
+    assert_eq!(
+        primary_exec.visible_sequences(),
+        visible_before,
+        "visible frontier MUST NOT advance when quorum fails"
+    );
+    assert!(primary_exec.require_healthy().is_err());
+    Ok(())
+}

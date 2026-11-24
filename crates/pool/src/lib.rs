@@ -8,6 +8,7 @@ pub mod gc;
 mod objects;
 mod owner;
 mod protocol;
+pub mod replication;
 pub mod roots;
 pub use objects::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES;
 pub use objects::journal::approval as object_approval;

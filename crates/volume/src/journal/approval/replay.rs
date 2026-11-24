@@ -12,7 +12,20 @@ use std::sync::{
 };
 
 const HEADER: usize = 20;
+const REPLICATED_HEADER: usize = 52;
 const MAGIC: &[u8; 4] = b"GJA1";
+const REPLICATED_MAGIC: &[u8; 4] = b"GJA2";
+
+/// One pre-ordered replicated entry for deterministic follower application onto lane 0.
+pub struct ReplicatedRecord<'a> {
+    pub order: u64,
+    pub epoch: u64,
+    pub term: u64,
+    pub origin_incarnation: [u8; 16],
+    pub origin_sequence: u64,
+    pub mutation: &'a [u8],
+    pub payload: &'a [u8],
+}
 
 /// One validated survivor entry ready for batched group commit on a claimed lane.
 pub struct BatchRecord<'a> {
@@ -35,8 +48,10 @@ pub struct ApprovalJournal {
     pub(super) lanes: [Shard; 2],
     active: AtomicU8,
     order: AtomicU64,
+    term: AtomicU64,
     visible: [AtomicU64; 2],
     checkpoint: Mutex<()>,
+    replication_gate: Mutex<()>,
 }
 
 pub(super) struct Lane<'a> {
@@ -79,6 +94,15 @@ impl Payload<'_> {
 
     pub fn operation_id(&self, part: u8) -> u128 {
         self.shard.operation_id(self.sequence, part)
+    }
+
+    /// Derive the logical `OperationId` using the decision's primary origin identity
+    /// when present (`GJA2`), or the local shard identity for single-node (`GJA1`) records.
+    pub fn operation_id_for(&self, decision: &Decision<'_>, part: u8) -> u128 {
+        match decision.origin {
+            Some((incarnation, sequence)) => derive_operation_id(incarnation, sequence, part),
+            None => self.operation_id(part),
+        }
     }
 
     pub fn read(&self, output: &mut [u8]) -> Result<()> {
@@ -159,27 +183,51 @@ impl Checkpoint {
 pub struct Decision<'a> {
     pub order: u64,
     pub epoch: u64,
+    pub term: u64,
+    pub origin: Option<([u8; 16], u64)>,
     pub mutation: &'a [u8],
 }
 
 impl<'a> Decision<'a> {
     pub const HEADER_BYTES: usize = HEADER;
+    pub const REPLICATED_HEADER_BYTES: usize = REPLICATED_HEADER;
 
     pub fn decode(record: &'a Record) -> Result<Self> {
         let bytes = record.mutation();
-        if bytes.len() <= HEADER || &bytes[..4] != MAGIC {
-            return Err(Error::Corruption("invalid Store approval decision".into()));
+        if bytes.len() > HEADER && &bytes[..4] == MAGIC {
+            let order = u64::from_be_bytes(bytes[4..12].try_into().unwrap());
+            let epoch = u64::from_be_bytes(bytes[12..20].try_into().unwrap());
+            if order == 0 {
+                return Err(Error::Corruption("invalid Store approval order".into()));
+            }
+            return Ok(Self {
+                order,
+                epoch,
+                term: 0,
+                origin: None,
+                mutation: &bytes[HEADER..],
+            });
         }
-        let order = u64::from_be_bytes(bytes[4..12].try_into().unwrap());
-        let epoch = u64::from_be_bytes(bytes[12..20].try_into().unwrap());
-        if order == 0 {
-            return Err(Error::Corruption("invalid Store approval order".into()));
+        if bytes.len() > REPLICATED_HEADER && &bytes[..4] == REPLICATED_MAGIC {
+            let order = u64::from_be_bytes(bytes[4..12].try_into().unwrap());
+            let epoch = u64::from_be_bytes(bytes[12..20].try_into().unwrap());
+            let term = u64::from_be_bytes(bytes[20..28].try_into().unwrap());
+            let origin_incarnation: [u8; 16] = bytes[28..44].try_into().unwrap();
+            let origin_sequence = u64::from_be_bytes(bytes[44..52].try_into().unwrap());
+            if order == 0 || term == 0 || origin_incarnation == [0; 16] || origin_sequence == 0 {
+                return Err(Error::Corruption(
+                    "invalid replicated Store approval header".into(),
+                ));
+            }
+            return Ok(Self {
+                order,
+                epoch,
+                term,
+                origin: Some((origin_incarnation, origin_sequence)),
+                mutation: &bytes[REPLICATED_HEADER..],
+            });
         }
-        Ok(Self {
-            order,
-            epoch,
-            mutation: &bytes[HEADER..],
-        })
+        Err(Error::Corruption("invalid Store approval decision".into()))
     }
 }
 
@@ -207,7 +255,8 @@ impl ApprovalJournal {
             Replay::new(&lanes[1], visible[1])?,
         ];
         let key = checkpoint_key(&lanes);
-        let checkpoint_order = decode_checkpoint_order(snapshot.get(&key)?.as_deref())?;
+        let (checkpoint_order, checkpoint_term) =
+            decode_checkpoint_cursor(snapshot.get(&key)?.as_deref())?;
         if checkpoint_order == 0 && streams.iter().any(|stream| stream.cursor.sequence != 0) {
             return Err(Error::Corruption(
                 "approval checkpoint is missing its order".into(),
@@ -215,7 +264,7 @@ impl ApprovalJournal {
         }
         drop(snapshot);
         let _memory = lanes[0].store.reserve_memory(lanes.len() * BUFFER_CHARGE)?;
-        let (_, last_replayed, _) =
+        let (_, last_replayed, last_replayed_term, _) =
             merge(&mut streams, usize::MAX, |payload, record, decision| {
                 apply(payload, record, decision).map(|()| true)
             })?;
@@ -223,8 +272,10 @@ impl ApprovalJournal {
             lanes,
             active: AtomicU8::new(0),
             order: AtomicU64::new(checkpoint_order.max(last_replayed)),
+            term: AtomicU64::new(checkpoint_term.max(last_replayed_term)),
             visible: visible.map(AtomicU64::new),
             checkpoint: Mutex::new(()),
+            replication_gate: Mutex::new(()),
         })
     }
 
@@ -299,12 +350,13 @@ impl ApprovalJournal {
         let _memory = store.reserve_memory(self.lanes.len() * BUFFER_CHARGE)?;
         let context = prepare(visible)?;
         let mut writer = Some(store.begin_write()?);
-        let (count, last_order, ends) = merge(&mut streams, maximum, |lane, record, decision| {
-            let tx = writer.take().expect("checkpoint owns its writer");
-            let (tx, applied) = apply(&context, tx, lane, record, decision)?;
-            writer = Some(tx);
-            Ok(applied)
-        })?;
+        let (count, last_order, last_term, ends) =
+            merge(&mut streams, maximum, |lane, record, decision| {
+                let tx = writer.take().expect("checkpoint owns its writer");
+                let (tx, applied) = apply(&context, tx, lane, record, decision)?;
+                writer = Some(tx);
+                Ok(applied)
+            })?;
         if count == 0 {
             return Err(Error::ResourceExhausted(
                 "first approval does not fit a checkpoint".into(),
@@ -315,8 +367,17 @@ impl ApprovalJournal {
             shard.stage_checkpoint_cursor(&mut tx, starts[index], ends[index])?;
         }
         let key = checkpoint_key(&self.lanes);
-        let previous_order = decode_checkpoint_order(tx.get(&key)?.as_deref())?;
-        tx.put(&key, &previous_order.max(last_order).to_be_bytes())?;
+        let (previous_order, previous_term) = decode_checkpoint_cursor(tx.get(&key)?.as_deref())?;
+        let new_order = previous_order.max(last_order);
+        let new_term = previous_term.max(last_term);
+        if new_term == 0 {
+            tx.put(&key, &new_order.to_be_bytes())?;
+        } else {
+            let mut value = [0u8; 16];
+            value[..8].copy_from_slice(&new_order.to_be_bytes());
+            value[8..].copy_from_slice(&new_term.to_be_bytes());
+            tx.put(&key, &value)?;
+        }
         if let Err(error) = tx.commit() {
             if store.is_fenced() || matches!(error, Error::OutcomeUnknown(_)) {
                 self.fence();
@@ -426,8 +487,184 @@ impl ApprovalJournal {
         std::ptr::eq(self.store(), store)
     }
 
+    /// Highest durable global approval decision order assigned or applied in this journal.
+    pub fn last_order(&self) -> u64 {
+        self.order.load(Ordering::Acquire)
+    }
+
+    /// Highest durable replicated authority term assigned or applied in this journal (`0` for `GJA1`).
+    pub fn last_term(&self) -> u64 {
+        self.term.load(Ordering::Acquire)
+    }
+
+    /// Current contiguous visibility frontier sequences on lanes `[0, 1]`.
+    pub fn visible_sequences(&self) -> [u64; 2] {
+        [
+            self.visible[0].load(Ordering::SeqCst),
+            self.visible[1].load(Ordering::SeqCst),
+        ]
+    }
+
     pub(super) fn store(&self) -> &crate::Store {
         &self.lanes[0].store
+    }
+
+    /// Deterministically apply a pre-ordered replicated batch onto lane 0 for a Tier 1 follower.
+    pub fn apply_replicated_batch(
+        &self,
+        records: &[ReplicatedRecord<'_>],
+        mut project: impl FnMut(usize, Payload<'_>, &Record, Decision<'_>) -> Result<()>,
+    ) -> Result<Vec<PublishedRecord>> {
+        self.healthy()?;
+        let count = records.len();
+        if count == 0 || count > MAX_BATCH {
+            return Err(Error::InvalidArgument(
+                "replicated approval batch size outside lane bound",
+            ));
+        }
+        let _gate = self.replication_gate.lock().map_err(|_| {
+            self.fence();
+            Error::OutcomeUnknown("approval replication gate poisoned".into())
+        })?;
+        self.healthy()?;
+        let (_lane, free) = self.claim_lane_zero()?;
+        if count > free {
+            return Err(Error::ResourceExhausted(
+                "Store approval lane needs checkpoint space".into(),
+            ));
+        }
+
+        let current_order = self.order.load(Ordering::Acquire);
+        let current_term = self.term.load(Ordering::Acquire);
+        let mut prev_term = current_term;
+        let mut total_encoded = 0usize;
+        for (idx, record) in records.iter().enumerate() {
+            let expected_order = current_order
+                .checked_add(1 + idx as u64)
+                .ok_or_else(|| Error::ResourceExhausted("Store approval order exhausted".into()))?;
+            if record.order != expected_order {
+                return Err(Error::Conflict(
+                    "replicated approval batch does not continue local order".into(),
+                ));
+            }
+            if record.term == 0 || record.term < prev_term {
+                return Err(Error::Conflict(
+                    "replicated approval batch term regressed".into(),
+                ));
+            }
+            prev_term = record.term;
+            if record.origin_incarnation == [0; 16] || record.origin_sequence == 0 {
+                return Err(Error::InvalidArgument(
+                    "replicated approval origin identity must be nonzero",
+                ));
+            }
+            let encoded_len = REPLICATED_HEADER
+                .checked_add(record.mutation.len())
+                .filter(|&len| len > REPLICATED_HEADER && len <= MAX_MUTATION_BYTES)
+                .ok_or(Error::InvalidArgument(
+                    "replicated approval mutation outside proof size bound",
+                ))?;
+            total_encoded = total_encoded
+                .checked_add(encoded_len)
+                .ok_or(Error::InvalidArgument("replicated batch size overflow"))?;
+        }
+
+        let _scratch = self.store().reserve_memory(total_encoded)?;
+        let mut buf = vec![0u8; total_encoded];
+        let mut slices: Vec<&mut [u8]> = Vec::with_capacity(count);
+        let mut rest = buf.as_mut_slice();
+        for record in records {
+            let encoded_len = REPLICATED_HEADER + record.mutation.len();
+            let (slot, tail) = rest.split_at_mut(encoded_len);
+            rest = tail;
+            stamp_gja2(
+                slot,
+                record.order,
+                record.epoch,
+                record.term,
+                record.origin_incarnation,
+                record.origin_sequence,
+            );
+            slot[REPLICATED_HEADER..].copy_from_slice(record.mutation);
+            slices.push(slot);
+        }
+
+        let mut frame_storage: [[&[u8]; 1]; MAX_BATCH] = [[&[]]; MAX_BATCH];
+        let mut payloads = Vec::with_capacity(count);
+        for ((slot, record), frame_buf) in slices
+            .into_iter()
+            .zip(records.iter())
+            .zip(frame_storage[..count].iter_mut())
+        {
+            let frames: &[&[u8]] = if record.payload.is_empty() {
+                &[]
+            } else {
+                frame_buf[0] = record.payload;
+                &frame_buf[..1]
+            };
+            payloads.push(BatchPayload {
+                encoded: slot,
+                descriptor: &[],
+                frames,
+            });
+        }
+
+        let final_order = records.last().expect("non-empty batch").order;
+        let final_term = records.last().expect("non-empty batch").term;
+        let shard = &self.lanes[0];
+        let published = shard
+            .publish_batch(&mut payloads, |_| self.healthy())
+            .inspect_err(|error| {
+                if matches!(error, Error::OutcomeUnknown(_)) {
+                    self.fence();
+                }
+            })?;
+
+        for (idx, record) in published.iter().enumerate() {
+            let decision = Decision::decode(record).map_err(|error| {
+                self.fence();
+                Error::OutcomeUnknown(format!(
+                    "replicated approval durable but decode failed: {error}"
+                ))
+            })?;
+            project(
+                idx,
+                Payload {
+                    lane: 0,
+                    shard,
+                    extent: record.extent(),
+                    sequence: record.sequence(),
+                },
+                record,
+                decision,
+            )
+            .map_err(|error| {
+                self.fence();
+                Error::OutcomeUnknown(format!(
+                    "replicated approval is durable but needs projection replay: {error}"
+                ))
+            })?;
+        }
+        let last_seq = published.last().expect("non-empty batch").sequence();
+        self.visible[0].store(last_seq, Ordering::SeqCst);
+        self.term.store(final_term, Ordering::Release);
+        self.order.store(final_order, Ordering::Release);
+        Ok(published)
+    }
+
+    fn claim_lane_zero(&self) -> Result<(Lane<'_>, usize)> {
+        self.healthy()?;
+        self.active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current & 1 == 0).then_some(current | 1)
+            })
+            .map_err(|_| Error::ResourceExhausted("Store approval lane 0 is busy".into()))?;
+        let lane = Lane {
+            journal: self,
+            index: 0,
+        };
+        let free = self.lanes[0].free_slots()?;
+        Ok((lane, free))
     }
 
     #[cfg(test)]
@@ -555,6 +792,150 @@ impl Lane<'_> {
         self.journal.visible[self.index].store(last_seq, Ordering::SeqCst);
         Ok((self.index, published))
     }
+
+    pub(super) fn approve_batch_replicated(
+        &self,
+        term: u64,
+        records: &mut [BatchRecord<'_>],
+        after_local_durable: impl FnOnce(usize, &[PublishedRecord]) -> Result<()>,
+        mut project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
+    ) -> Result<(usize, Vec<PublishedRecord>)> {
+        let count = records.len();
+        if term == 0 {
+            return Err(Error::InvalidArgument(
+                "replicated approval term must be nonzero",
+            ));
+        }
+        if count == 0 || count > MAX_BATCH {
+            return Err(Error::InvalidArgument(
+                "approval batch size outside lane bound",
+            ));
+        }
+        let mut epochs = [0u64; MAX_BATCH];
+        let mut total_encoded = 0usize;
+        for (idx, record) in records.iter().enumerate() {
+            if record.encoded.len() <= HEADER {
+                return Err(Error::InvalidArgument(
+                    "approval decision outside proof size bound",
+                ));
+            }
+            let logical_len = record.encoded.len() - HEADER;
+            let replicated_len = REPLICATED_HEADER
+                .checked_add(logical_len)
+                .filter(|&len| len <= MAX_MUTATION_BYTES)
+                .ok_or(Error::InvalidArgument(
+                    "replicated approval decision exceeds proof size bound",
+                ))?;
+            total_encoded =
+                total_encoded
+                    .checked_add(replicated_len)
+                    .ok_or(Error::InvalidArgument(
+                        "replicated approval batch size overflow",
+                    ))?;
+            epochs[idx] = record.epoch;
+        }
+
+        let _gate = self.journal.replication_gate.lock().map_err(|_| {
+            self.journal.fence();
+            Error::OutcomeUnknown("approval replication gate poisoned".into())
+        })?;
+        self.journal.healthy()?;
+        if term < self.journal.term.load(Ordering::Acquire) {
+            return Err(Error::Conflict(
+                "replicated approval term precedes journal term".into(),
+            ));
+        }
+
+        let shard = &self.journal.lanes[self.index];
+        let base_sequence = shard.state()?.committed.sequence;
+        let incarnation = shard.identity.incarnation;
+        base_sequence
+            .checked_add(count as u64)
+            .ok_or_else(|| Error::ResourceExhausted("shard sequence exhausted".into()))?;
+
+        let _scratch = self.journal.store().reserve_memory(total_encoded)?;
+        let mut buf = vec![0u8; total_encoded];
+        let mut slices: Vec<&mut [u8]> = Vec::with_capacity(count);
+        let mut rest = buf.as_mut_slice();
+        for record in records.iter() {
+            let logical = &record.encoded[HEADER..];
+            let (slot, tail) = rest.split_at_mut(REPLICATED_HEADER + logical.len());
+            rest = tail;
+            slot[REPLICATED_HEADER..].copy_from_slice(logical);
+            slices.push(slot);
+        }
+
+        let mut payloads = Vec::with_capacity(count);
+        for (slot, record) in slices.into_iter().zip(records.iter()) {
+            payloads.push(BatchPayload {
+                encoded: slot,
+                descriptor: record.descriptor,
+                frames: record.frames,
+            });
+        }
+
+        let base_order = self.journal.order.load(Ordering::Acquire);
+        let final_order = base_order
+            .checked_add(count as u64)
+            .ok_or_else(|| Error::ResourceExhausted("Store approval order exhausted".into()))?;
+
+        let published = shard
+            .publish_batch(&mut payloads, |staged| {
+                for (idx, item) in staged.iter_mut().enumerate() {
+                    let order = base_order + 1 + idx as u64;
+                    let origin_seq = base_sequence + 1 + idx as u64;
+                    stamp_gja2(
+                        item.encoded,
+                        order,
+                        epochs[idx],
+                        term,
+                        incarnation,
+                        origin_seq,
+                    );
+                }
+                self.journal.healthy()
+            })
+            .inspect_err(|error| {
+                if matches!(error, Error::OutcomeUnknown(_)) {
+                    self.journal.fence();
+                }
+            })?;
+
+        // Replicate to Tier 1 quorum BEFORE projecting into read views or advancing `visible[lane]`.
+        if let Err(error) = after_local_durable(self.index, &published) {
+            self.journal.fence();
+            return Err(match error {
+                Error::OutcomeUnknown(message) => Error::OutcomeUnknown(message),
+                other => Error::OutcomeUnknown(format!(
+                    "approval is locally durable but quorum replication failed: {other}"
+                )),
+            });
+        }
+
+        for (idx, record) in published.iter().enumerate() {
+            project(
+                idx,
+                Payload {
+                    lane: self.index,
+                    shard,
+                    extent: record.extent(),
+                    sequence: record.sequence(),
+                },
+                record,
+            )
+            .map_err(|error| {
+                self.journal.fence();
+                Error::OutcomeUnknown(format!(
+                    "approval is durable but needs projection replay: {error}"
+                ))
+            })?;
+        }
+        let last_seq = published.last().expect("non-empty batch").sequence();
+        self.journal.visible[self.index].store(last_seq, Ordering::SeqCst);
+        self.journal.term.store(term, Ordering::Release);
+        self.journal.order.store(final_order, Ordering::Release);
+        Ok((self.index, published))
+    }
 }
 
 struct Replay<'a> {
@@ -600,11 +981,12 @@ fn merge(
     streams: &mut [Replay<'_>; 2],
     maximum: usize,
     mut apply: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<bool>,
-) -> Result<(usize, u64, [Cursor; 2])> {
+) -> Result<(usize, u64, u64, [Cursor; 2])> {
     let mut ends = streams.each_ref().map(|stream| stream.cursor);
     let mut heads = [streams[0].read()?, streams[1].read()?];
     let mut count = 0;
     let mut last_order = 0;
+    let mut last_term = 0;
     while count < maximum {
         let Some(lane) = next_lane(&heads)? else {
             break;
@@ -616,7 +998,11 @@ fn merge(
                 "Store approval order repeated or reversed".into(),
             ));
         }
+        if decision.term < last_term {
+            return Err(Error::Corruption("Store approval term reversed".into()));
+        }
         let order = decision.order;
+        let term = decision.term;
         let payload = Payload {
             lane,
             shard: streams[lane].shard,
@@ -627,6 +1013,7 @@ fn merge(
             break;
         }
         last_order = order;
+        last_term = term;
         ends[lane] = record.cut;
         drop(record);
         count += 1;
@@ -634,7 +1021,34 @@ fn merge(
             heads[lane] = streams[lane].read()?;
         }
     }
-    Ok((count, last_order, ends))
+    Ok((count, last_order, last_term, ends))
+}
+
+fn stamp_gja2(
+    dst: &mut [u8],
+    order: u64,
+    epoch: u64,
+    term: u64,
+    origin_incarnation: [u8; 16],
+    origin_sequence: u64,
+) {
+    dst[..4].copy_from_slice(REPLICATED_MAGIC);
+    dst[4..12].copy_from_slice(&order.to_be_bytes());
+    dst[12..20].copy_from_slice(&epoch.to_be_bytes());
+    dst[20..28].copy_from_slice(&term.to_be_bytes());
+    dst[28..44].copy_from_slice(&origin_incarnation);
+    dst[44..REPLICATED_HEADER].copy_from_slice(&origin_sequence.to_be_bytes());
+}
+
+fn derive_operation_id(incarnation: [u8; 16], sequence: u64, part: u8) -> u128 {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"gamja/journal/operation/v1");
+    hash.update(&incarnation);
+    hash.update(&sequence.to_be_bytes());
+    if part != 0 {
+        hash.update(&[part]);
+    }
+    u128::from_be_bytes(hash.finalize().as_bytes()[..16].try_into().unwrap()) >> 1
 }
 
 fn checkpoint_key(lanes: &[Shard; 2]) -> [u8; 32] {
@@ -646,21 +1060,34 @@ fn checkpoint_key(lanes: &[Shard; 2]) -> [u8; 32] {
     key
 }
 
-fn decode_checkpoint_order(value: Option<&[u8]>) -> Result<u64> {
+fn decode_checkpoint_cursor(value: Option<&[u8]>) -> Result<(u64, u64)> {
     let Some(value) = value else {
-        return Ok(0);
+        return Ok((0, 0));
     };
-    let order = u64::from_be_bytes(
-        value
-            .try_into()
-            .map_err(|_| Error::Corruption("invalid approval checkpoint order".into()))?,
-    );
-    if order == 0 {
-        return Err(Error::Corruption(
+    match value.len() {
+        8 => {
+            let order = u64::from_be_bytes(value.try_into().unwrap());
+            if order == 0 {
+                return Err(Error::Corruption(
+                    "invalid approval checkpoint order".into(),
+                ));
+            }
+            Ok((order, 0))
+        }
+        16 => {
+            let order = u64::from_be_bytes(value[..8].try_into().unwrap());
+            let term = u64::from_be_bytes(value[8..].try_into().unwrap());
+            if order == 0 || term == 0 {
+                return Err(Error::Corruption(
+                    "invalid replicated approval checkpoint cursor".into(),
+                ));
+            }
+            Ok((order, term))
+        }
+        _ => Err(Error::Corruption(
             "invalid approval checkpoint order".into(),
-        ));
+        )),
     }
-    Ok(order)
 }
 
 fn next_lane(heads: &[Option<Record>; 2]) -> Result<Option<usize>> {
