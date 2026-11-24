@@ -514,13 +514,10 @@ dependencies = [
  "auth",
  "contracts",
  "model",
- "pool",
  "reqwest",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
- "volume",
  "zeroize",
 ]
 

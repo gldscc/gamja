@@ -3,11 +3,13 @@ pub(super) mod containers;
 mod files;
 mod objects;
 pub(super) mod registry;
-use dashboard::{Dashboard, Settings, model::Service, provider::NativeProvider};
+use dashboard::{Dashboard, Settings, model::Service};
 mod management;
 mod membership;
+mod provider;
 pub(super) mod uploads;
 mod user;
+use provider::NativeProvider;
 pub(super) fn recover_members(settings: &super::config::Settings) -> Result<()> {
     membership::recover_with_identity(
         settings.devices(),

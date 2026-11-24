@@ -106,8 +106,8 @@ impl Runtime {
 
                         // Pre-write Tier 1 authority check BEFORE assigning lane sequences or disk I/O.
                         let active_quorum = match self.quorum.get() {
-                            Some(coord) => match coord.begin_batch() {
-                                Ok(term) => Some((coord, term)),
+                            Some(coord) => match coord.begin_batch_guard() {
+                                Ok((term, guard)) => Some((coord, term, guard)),
                                 Err(error) => {
                                     let mut batch_outcomes = BatchOutcomes::new();
                                     for (idx, (receipt, job)) in items.into_iter().enumerate() {
@@ -291,7 +291,7 @@ impl Runtime {
                                             }
                                         }
                                     };
-                                if let Some((coord, term)) = active_quorum {
+                                if let Some((coord, term, _quorum_guard)) = active_quorum {
                                     // Snapshot contiguous payloads for quorum wire fan-out ONLY
                                     // when Tier 1 replication is active (zero overhead when None).
                                     let mut payload_bytes = 0usize;

@@ -121,4 +121,30 @@ impl BankCache {
             });
         Ok(bytes)
     }
+
+    /// Count reusable segments marked free in `free_cursor..high` without touching writer state.
+    pub(crate) fn count_free_segments(
+        &self,
+        file: &crate::device::IoFile,
+        device: u32,
+        bank: u8,
+        digest: [u8; 32],
+        free_cursor: u64,
+        high: u64,
+    ) -> Result<u64> {
+        if free_cursor >= high {
+            return Ok(0);
+        }
+        let first_page = (free_cursor / BITS_PER_PAGE) as usize;
+        let end_page = high.div_ceil(BITS_PER_PAGE) as usize;
+        let mut total = 0u64;
+        for ordinal in first_page..end_page {
+            let page = self.read(file, device, bank, digest, ordinal)?;
+            let base = ordinal as u64 * BITS_PER_PAGE;
+            let from = free_cursor.saturating_sub(base);
+            let to = (high - base).min(BITS_PER_PAGE);
+            total = total.saturating_add(count_free(&page, from, to));
+        }
+        Ok(total)
+    }
 }

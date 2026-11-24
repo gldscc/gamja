@@ -8,7 +8,7 @@ use std::{
     mem::size_of,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -82,6 +82,17 @@ fn plan_geometry(cache_bytes: usize) -> CacheGeometry {
     }
 }
 
+/// Snapshot of S3-FIFO page cache occupancy and hit/miss/promotion counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheTelemetry {
+    pub small_entries: u64,
+    pub main_entries: u64,
+    pub ghost_entries: u64,
+    pub hits_total: u64,
+    pub misses_total: u64,
+    pub promotions_total: u64,
+}
+
 /// Power-of-two sharded S3-FIFO + B+Tree Branch-priority page cache.
 ///
 /// All metadata and resident pages are strictly accounted to `Budget` (`Class::Cache`),
@@ -91,6 +102,9 @@ pub(crate) struct Cache {
     shards: Box<[Mutex<Shard>]>,
     shard_mask: usize,
     reclaim_cursor: AtomicUsize,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    promotions: AtomicU64,
     _metadata_lease: Lease,
     #[cfg(test)]
     slots_per_shard: usize,
@@ -111,6 +125,9 @@ impl Cache {
             shards,
             shard_mask,
             reclaim_cursor: AtomicUsize::new(0),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            promotions: AtomicU64::new(0),
             _metadata_lease: metadata_lease,
             #[cfg(test)]
             slots_per_shard: geometry.slots_per_shard,
@@ -121,6 +138,27 @@ impl Cache {
             budget.register_reclaimer(Arc::downgrade(&cache) as Weak<dyn Reclaimer>);
         }
         Ok(cache)
+    }
+
+    pub fn telemetry(&self) -> CacheTelemetry {
+        let mut small = 0u64;
+        let mut main = 0u64;
+        let mut ghost = 0u64;
+        for shard in &self.shards {
+            let guard = shard.lock().unwrap_or_else(|error| error.into_inner());
+            let (s, m, g) = guard.queue_counts();
+            small = small.saturating_add(s as u64);
+            main = main.saturating_add(m as u64);
+            ghost = ghost.saturating_add(g as u64);
+        }
+        CacheTelemetry {
+            small_entries: small,
+            main_entries: main,
+            ghost_entries: ghost,
+            hits_total: self.hits.load(Ordering::Relaxed),
+            misses_total: self.misses.load(Ordering::Relaxed),
+            promotions_total: self.promotions.load(Ordering::Relaxed),
+        }
     }
 
     pub fn clear(&self) {
@@ -164,6 +202,7 @@ impl Cache {
         };
         let verified = entry.page.verified().ok()?;
         entry.record_hit();
+        self.hits.fetch_add(1, Ordering::Relaxed);
         Some(verified)
     }
 
@@ -194,10 +233,12 @@ impl Cache {
                 drop(removed);
             } else {
                 entry.record_hit();
+                self.hits.fetch_add(1, Ordering::Relaxed);
             }
             return result;
         }
 
+        self.misses.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         self.page_reads.fetch_add(1, Ordering::Relaxed);
 
@@ -231,7 +272,7 @@ impl Cache {
                     if guard.contains(address, hash) {
                         return Ok(());
                     }
-                    guard.evict_one_for_space(is_branch, hash)
+                    guard.evict_one_for_space(is_branch, hash, &self.promotions)
                 };
                 drop(evicted);
                 match budget.reserve(ENTRY_BYTES, Class::Cache) {
@@ -247,7 +288,7 @@ impl Cache {
             if guard.contains(address, hash) {
                 Some(entry)
             } else {
-                guard.insert(entry, is_branch)
+                guard.insert(entry, is_branch, &self.promotions)
             }
         };
         drop(evicted);

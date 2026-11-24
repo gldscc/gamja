@@ -21,10 +21,11 @@ pub mod transaction;
 pub mod tree;
 
 pub use address::Address;
-pub use budget::{Limits, MIN_AUTO_MEMORY_BYTES, SystemMemory};
+pub use budget::{BudgetTelemetry, Limits, MIN_AUTO_MEMORY_BYTES, SystemMemory};
 pub use model::{Error, Result};
 pub use transaction::{
-    Export, Maintenance, NodeJournalAdmission, Row, Scan, Snapshot, Store, Transaction, Value,
+    CacheTelemetry, Export, Maintenance, MemoryTelemetry, NodeJournalAdmission, Row, Scan,
+    Snapshot, Store, Transaction, Value,
 };
 pub const PAGE_BYTES: usize = 4096;
 pub const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;

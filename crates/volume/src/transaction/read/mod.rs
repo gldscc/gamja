@@ -132,13 +132,13 @@ impl Snapshot {
                 "raw read-view limit reached".into(),
             ));
         }
-        admission.views += 1;
+        let view_id = admission.admit_view();
         drop(admission);
         Ok(Self {
             tree: Tree::new(reader.root()),
             reader,
             _view_memory: memory,
-            _permit: Permit::new(inner.clone(), Kind::View),
+            _permit: Permit::new_view(inner.clone(), view_id),
             inner,
         })
     }
@@ -155,14 +155,14 @@ impl Snapshot {
                 "raw read-view limit reached".into(),
             ));
         }
-        admission.views += 1;
+        let view_id = admission.admit_view();
         drop(admission);
         Ok(Self {
             reader: self.reader.clone(),
             tree: self.tree,
             inner: self.inner.clone(),
             _view_memory: memory,
-            _permit: Permit::new(self.inner.clone(), Kind::View),
+            _permit: Permit::new_view(self.inner.clone(), view_id),
         })
     }
     pub fn retain_bytes(&self, bytes: &[u8]) -> Result<Value> {

@@ -292,24 +292,18 @@ fn telemetry_rejects_nonfinite_metrics_oversized_fields_and_unbounded_history() 
     s.history.resize(121, s.history[0].clone());
     assert!(s.validate().is_err());
 
-    // Native telemetry is read-only and never invents performance measurements.
-    let directory = tempfile::tempdir()?;
-    let group = volume::device::Group::create_image(
-        directory.path().join("volume.image"),
-        16 * 1024 * 1024,
-    )?;
-    let store = Arc::new(volume::Store::new(group, volume::Limits::default())?);
-    store.transaction(|tx| tx.put(b"key", b"value"))?;
-    let generation = store.generation()?;
-    let provider = dashboard::provider::NativeProvider::new(store.clone(), Vec::new())?;
-    let snapshot = provider.snapshot()?;
-    assert_eq!(store.generation()?, generation);
-    assert_eq!(snapshot.volume.generation, generation);
-    assert_eq!(snapshot.devices.len(), 1);
-    assert_eq!(snapshot.devices[0].kind, "image");
-    assert_eq!(snapshot.volume.capacity_bytes, 16 * 1024 * 1024);
-    assert_eq!(snapshot.performance.read_iops, Some(0.0));
-    assert!(snapshot.performance.p99_ms.is_none());
-    assert!(snapshot.memory.accounted_bytes >= snapshot.memory.cache_bytes);
+    // PerformanceWindow derives rates from contracts::agent::IoTelemetryCounters without volume.
+    let initial = contracts::agent::IoTelemetryCounters::default();
+    let mut window = dashboard::provider::PerformanceWindow::new(initial);
+    let idle = window.sample(initial);
+    assert_eq!(idle.read_iops, Some(0.0));
+    assert!(idle.p99_ms.is_none());
+    let mut next = initial;
+    next.reads = 10;
+    next.read_bytes = 40_960;
+    next.latency[15] = 10;
+    let active = window.sample(next);
+    assert!(active.read_iops.unwrap_or(0.0) > 0.0);
+    assert!(active.p99_ms.is_some());
     Ok(())
 }

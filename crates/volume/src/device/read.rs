@@ -85,6 +85,27 @@ impl Group {
             fenced: self.poisoned,
         }
     }
+
+    /// Count committed free segments across all devices without mutating I/O fault counters.
+    pub fn pending_free_segments(&self) -> Result<u64> {
+        let mut total = 0u64;
+        for m in &self.committed.members {
+            let Some(d) = self.devices.iter().find(|d| d.header.id == m.id) else {
+                continue;
+            };
+            let high = (m.tail - format::DATA_START).div_ceil(SEGMENT_BYTES);
+            let free = d.inventory.count_free_segments(
+                &d.physical.file,
+                m.id,
+                m.bank,
+                m.bank_digest,
+                m.free_cursor,
+                high,
+            )?;
+            total = total.saturating_add(free);
+        }
+        Ok(total)
+    }
 }
 
 impl SnapshotReader {
@@ -129,6 +150,23 @@ impl SnapshotReader {
             }
         }
         Ok(stats)
+    }
+    /// Count previously allocated segments currently available for reuse across all devices.
+    pub fn pending_free_segments(&self) -> Result<u64> {
+        let mut total = 0u64;
+        for d in &self.inner.devices {
+            let high = (d.tail - format::DATA_START).div_ceil(SEGMENT_BYTES);
+            let free = d.inventory.count_free_segments(
+                &d.file,
+                d.header.id,
+                d.bank,
+                d.bank_digest,
+                d.free_cursor,
+                high,
+            )?;
+            total = total.saturating_add(free);
+        }
+        Ok(total)
     }
     pub fn root(&self) -> Option<Address> {
         self.inner.root.app_root

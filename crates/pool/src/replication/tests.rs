@@ -1025,6 +1025,330 @@ fn tier1_fetch_log_catchup_after_restart_and_bounded_pruning_fail_closed() -> Re
     Ok(())
 }
 
+#[test]
+fn tier1_planned_step_down_and_promote_to_term_handoff() -> Result<()> {
+    const S3_DS: DatasetId = DatasetId(23);
+    let dir = tempfile::tempdir()?;
+    let group = id_group(6);
+
+    let img_p = create_pool_image(dir.path(), "p.img")?;
+    let img_f1 = create_pool_image(dir.path(), "f1.img")?;
+    let img_f2 = create_pool_image(dir.path(), "f2.img")?;
+
+    let rt_p = open_shared_runtime(&img_p)?;
+    let rt_f1 = open_shared_runtime(&img_f1)?;
+    let rt_f2 = open_shared_runtime(&img_f2)?;
+
+    let state_p = Arc::new(ReplState::new(rt_p.pool().raw_store()));
+    let log_p = Arc::new(CatchupLog::open(
+        dir.path().join("clog-p"),
+        rt_p.pool().raw_store(),
+        DEFAULT_MAX_CATCHUP_BYTES,
+    )?);
+    let applier_p = Arc::new(ReplicaApplier::new(
+        group,
+        id_replica(1),
+        rt_p.clone(),
+        state_p.clone(),
+        log_p.clone(),
+    )?);
+
+    let state_f1 = Arc::new(ReplState::new(rt_f1.pool().raw_store()));
+    let log_f1 = Arc::new(CatchupLog::open(
+        dir.path().join("clog-f1"),
+        rt_f1.pool().raw_store(),
+        DEFAULT_MAX_CATCHUP_BYTES,
+    )?);
+    let applier_f1 = Arc::new(ReplicaApplier::new(
+        group,
+        id_replica(2),
+        rt_f1.clone(),
+        state_f1.clone(),
+        log_f1.clone(),
+    )?);
+
+    let state_f2 = Arc::new(ReplState::new(rt_f2.pool().raw_store()));
+    let log_f2 = Arc::new(CatchupLog::open(
+        dir.path().join("clog-f2"),
+        rt_f2.pool().raw_store(),
+        DEFAULT_MAX_CATCHUP_BYTES,
+    )?);
+    let applier_f2 = Arc::new(ReplicaApplier::new(
+        group,
+        id_replica(3),
+        rt_f2.clone(),
+        state_f2.clone(),
+        log_f2,
+    )?);
+    let peer_f2 = FaultyQuorumPeer::new(applier_f2.clone());
+
+    let coord = QuorumCoordinator::new(
+        QuorumConfig::new(group, id_replica(1), AuthorityTerm(1)),
+        vec![
+            QuorumPeer {
+                replica: id_replica(2),
+                node: "n2".into(),
+                client: applier_f1.clone(),
+            },
+            QuorumPeer {
+                replica: id_replica(3),
+                node: "n3".into(),
+                client: peer_f2.clone(),
+            },
+        ],
+        state_p.clone(),
+        log_p,
+        0,
+        AuthorityTerm::ZERO,
+    )?;
+    applier_p.attach_coordinator(&coord);
+    rt_p.attach_quorum(coord.clone())?;
+    let workers_p = DispatchWorkers::start(&rt_p, 1);
+
+    let objs_p = rt_p.user_objects();
+    for i in 1..=3u32 {
+        objs_p.put_object_bytes(
+            S3_DS,
+            &format!("k-{i}"),
+            format!("v-{i}").as_bytes(),
+            ObjectCondition::Missing,
+            &[],
+        )?;
+    }
+
+    // Mismatched expected_term fails closed without fencing active primary.
+    assert!(matches!(
+        coord.planned_step_down(AuthorityTerm(9), Duration::from_secs(2)),
+        Err(Error::Conflict(_))
+    ));
+    assert!(!coord.is_stepped_down());
+
+    // Pause follower 2 so only follower 1 catches order 4.
+    peer_f2.set_offline(true);
+    objs_p.put_object_bytes(S3_DS, "k-4", b"v-4", ObjectCondition::Missing, &[])?;
+
+    // Planned step-down drains, persists final_order, and fences term 1.
+    let (fenced_term, final_order) =
+        coord.planned_step_down(AuthorityTerm(1), Duration::from_secs(5))?;
+    assert_eq!(fenced_term, AuthorityTerm(1));
+    assert_eq!(final_order, 4);
+    assert!(coord.is_stepped_down());
+    assert_eq!(state_p.load_meta()?.unwrap().committed_order, 4);
+
+    // Retry with same expected_term is idempotent.
+    assert_eq!(
+        coord.planned_step_down(AuthorityTerm(1), Duration::from_secs(5))?,
+        (AuthorityTerm(1), 4)
+    );
+
+    // Stepped-down primary rejects subsequent writes BEFORE touching disk.
+    let err = objs_p
+        .put_object_bytes(S3_DS, "k-after", b"no", ObjectCondition::Missing, &[])
+        .expect_err("stepped-down primary must reject writes");
+    assert!(matches!(err, Error::Conflict(_)));
+    assert_eq!(rt_p.last_order(), 4);
+
+    // Lagging follower 2 (order 3 < 4) refuses promotion without burning term 2.
+    assert!(matches!(
+        applier_f2.promote_to_term(AuthorityTerm(2), final_order),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        state_f2.load_meta()?.unwrap().current_term,
+        AuthorityTerm(1)
+    );
+
+    // Caught-up follower 1 rejects non-increasing term 1, then accepts term 2.
+    assert!(matches!(
+        applier_f1.promote_to_term(AuthorityTerm(1), final_order),
+        Err(Error::Conflict(_))
+    ));
+    let promoted_order = applier_f1.promote_to_term(AuthorityTerm(2), final_order)?;
+    assert_eq!(promoted_order, 4);
+    let meta_f1 = state_f1.load_meta()?.unwrap();
+    assert_eq!(meta_f1.current_term, AuthorityTerm(2));
+    assert_eq!(meta_f1.committed_order, 4);
+
+    // Old term-1 leader RPC is now rejected with StaleTerm(2).
+    assert_eq!(
+        applier_f1.read_fence(ReadFenceRequest {
+            group,
+            term: AuthorityTerm(1),
+            leader: id_replica(1),
+            read_order: 4,
+        })?,
+        ReadFenceReply::StaleTerm {
+            current_term: AuthorityTerm(2)
+        }
+    );
+
+    // Bring follower 2 back online and promote follower 1 as active Primary at term 2.
+    peer_f2.set_offline(false);
+    let coord_f1 = QuorumCoordinator::new(
+        QuorumConfig::new(group, id_replica(2), AuthorityTerm(2)),
+        vec![
+            QuorumPeer {
+                replica: id_replica(1),
+                node: "n1".into(),
+                client: applier_p.clone(),
+            },
+            QuorumPeer {
+                replica: id_replica(3),
+                node: "n3".into(),
+                client: applier_f2.clone(),
+            },
+        ],
+        state_f1,
+        log_f1,
+        promoted_order,
+        AuthorityTerm(rt_f1.last_term()),
+    )?;
+    applier_f1.attach_coordinator(&coord_f1);
+    rt_f1.attach_quorum(coord_f1.clone())?;
+    let workers_f1 = DispatchWorkers::start(&rt_f1, 1);
+
+    let objs_f1 = rt_f1.user_objects();
+    objs_f1.put_object_bytes(S3_DS, "k-5", b"v-5", ObjectCondition::Missing, &[])?;
+    assert_eq!(rt_f1.last_order(), 5);
+
+    // Wait briefly for slow follower 2 LogGap backfill if still in flight, then verify all 3 replicas.
+    let (fenced_t2, final_o2) =
+        coord_f1.planned_step_down(AuthorityTerm(2), Duration::from_secs(5))?;
+    assert_eq!((fenced_t2, final_o2), (AuthorityTerm(2), 5));
+
+    for (name, rt) in [("p", &rt_p), ("f1", &rt_f1), ("f2", &rt_f2)] {
+        for i in 1..=5u32 {
+            let mut out = Vec::new();
+            rt.copy_object(S3_DS, &format!("k-{i}"), &mut out)?;
+            assert_eq!(out, format!("v-{i}").as_bytes(), "replica {name} key k-{i}");
+        }
+    }
+
+    drop((objs_p, objs_f1));
+    workers_p.shutdown()?;
+    workers_f1.shutdown()?;
+    coord.shutdown();
+    coord_f1.shutdown();
+    Ok(())
+}
+
+#[test]
+fn tier1_planned_step_down_times_out_when_in_flight_batch_blocks() -> Result<()> {
+    struct BlockingPeer {
+        replica: ReplicaId,
+        entered: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+    impl QuorumReplica for BlockingPeer {
+        fn replica_id(&self) -> ReplicaId {
+            self.replica
+        }
+        fn replicate_batch(&self, batch: &ReplicatedBatch) -> Result<ReplicateReply> {
+            {
+                let mut flag = self.entered.0.lock().unwrap();
+                *flag = true;
+                self.entered.1.notify_all();
+            }
+            {
+                let mut rel = self.release.0.lock().unwrap();
+                while !*rel {
+                    rel = self.release.1.wait(rel).unwrap();
+                }
+            }
+            Ok(ReplicateReply::Accepted {
+                term: batch.term,
+                durable_order: batch.last_order(),
+            })
+        }
+        fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
+            Ok(ReadFenceReply::Confirmed {
+                term: request.term,
+                durable_order: 0,
+            })
+        }
+        fn fetch_log(&self, _request: FetchLogRequest) -> Result<FetchLogReply> {
+            Err(Error::NotFound)
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let group = id_group(7);
+    let img = create_pool_image(dir.path(), "block.img")?;
+    let rt = open_shared_runtime(&img)?;
+    let state = Arc::new(ReplState::new(rt.pool().raw_store()));
+    let log = Arc::new(CatchupLog::open(
+        dir.path().join("clog"),
+        rt.pool().raw_store(),
+        DEFAULT_MAX_CATCHUP_BYTES,
+    )?);
+    let entered = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let peer = Arc::new(BlockingPeer {
+        replica: id_replica(2),
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let coord = QuorumCoordinator::new(
+        QuorumConfig::new(group, id_replica(1), AuthorityTerm(1)),
+        vec![QuorumPeer {
+            replica: id_replica(2),
+            node: "n2".into(),
+            client: peer,
+        }],
+        state,
+        log,
+        0,
+        AuthorityTerm::ZERO,
+    )?;
+
+    let coord_bg = coord.clone();
+    let payload = bytes::Bytes::from_static(b"in-flight");
+    let batch = ReplicatedBatch {
+        group,
+        term: AuthorityTerm(1),
+        leader: id_replica(1),
+        prev_order: 0,
+        prev_term: AuthorityTerm::ZERO,
+        leader_commit: 0,
+        entries: vec![contracts::replication::ReplicatedEntry {
+            order: 1,
+            epoch: 1,
+            origin_incarnation: [9; 16],
+            origin_sequence: 1,
+            mutation: b"BLK1inflight".to_vec(),
+            payload_hash: model::ChunkId::from_bytes(&payload),
+            payload,
+        }],
+    };
+    let handle = std::thread::spawn(move || coord_bg.replicate_batch(batch));
+    {
+        let mut flag = entered.0.lock().unwrap();
+        while !*flag {
+            flag = entered.1.wait(flag).unwrap();
+        }
+    }
+
+    // Timeout expires while batch is still in flight; admission stays closed!
+    assert!(matches!(
+        coord.planned_step_down(AuthorityTerm(1), Duration::from_millis(25)),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert!(matches!(coord.begin_batch(), Err(Error::Conflict(_))));
+
+    // Release blocked peer -> in-flight batch commits -> step-down retry succeeds cleanly!
+    {
+        let mut rel = release.0.lock().unwrap();
+        *rel = true;
+        release.1.notify_all();
+    }
+    handle.join().unwrap()?;
+    let (fenced_term, final_order) =
+        coord.planned_step_down(AuthorityTerm(1), Duration::from_secs(2))?;
+    assert_eq!((fenced_term, final_order), (AuthorityTerm(1), 1));
+    coord.shutdown();
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Tier 2 Tests
 // ---------------------------------------------------------------------------
