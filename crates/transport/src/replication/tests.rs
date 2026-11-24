@@ -524,13 +524,16 @@ fn server_enforces_memory_reserve_max_stream_bytes_and_non_loopback_tls() -> Res
     // and strict MemoryReserve denial for oversized ReplicateBatch.
     let peak_single = Arc::new(AtomicUsize::new(0));
     let cap = Arc::new(AtomicUsize::new(512 * 1024));
+    let denied_reservations = Arc::new(AtomicUsize::new(0));
     let peak_ref = peak_single.clone();
     let cap_ref = cap.clone();
+    let denied_ref = denied_reservations.clone();
     let mut cfg = ServerConfig::loopback(0, TOKEN);
     cfg.max_stream_bytes = 2 * 1024 * 1024;
     cfg.memory_reserve = Some(Arc::new(move |bytes| {
-        peak_ref.fetch_max(bytes, Ordering::Relaxed);
-        if bytes > cap_ref.load(Ordering::Relaxed) {
+        peak_ref.fetch_max(bytes, Ordering::SeqCst);
+        if bytes > cap_ref.load(Ordering::SeqCst) {
+            denied_ref.fetch_add(1, Ordering::SeqCst);
             return Err(Error::ResourceExhausted(
                 "replication memory reserve cap exceeded".into(),
             ));
@@ -557,14 +560,19 @@ fn server_enforces_memory_reserve_max_stream_bytes_and_non_loopback_tls() -> Res
     let mut out = Vec::with_capacity(big_shard.len());
     client.get_shard(key, &mut out)?;
     assert_eq!(out, big_shard);
-    assert!(peak_single.load(Ordering::Relaxed) <= 512 * 1024);
+    assert!(peak_single.load(Ordering::SeqCst) <= 512 * 1024);
+    assert_eq!(denied_reservations.load(Ordering::SeqCst), 0);
 
-    // A 600 KiB ReplicateBatch exceeds the 512 KiB MemoryReserve cap -> rejected fail-closed!
+    // A 600 KiB ReplicateBatch exceeds the 512 KiB MemoryReserve cap -> rejected fail-closed
+    // before reading the payload (early server close mid-upload may surface as
+    // ResourceExhausted or OutcomeUnknown on the client).
     let batch_over_mem = make_batch(1, 0, 0, vec![make_entry(1, vec![0x33u8; 600 * 1024])]);
     assert!(matches!(
         client.replicate_batch(&batch_over_mem),
-        Err(Error::ResourceExhausted(_))
+        Err(Error::ResourceExhausted(_)) | Err(Error::OutcomeUnknown(_))
     ));
+    assert_eq!(denied_reservations.load(Ordering::SeqCst), 1);
+    assert!(peak_single.load(Ordering::SeqCst) >= 600 * 1024);
     assert!(quorum.log.lock().unwrap().is_empty());
 
     // Client-side max_stream_bytes rejects both PutShard and GetShard deterministically.

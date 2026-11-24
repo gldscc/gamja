@@ -49,6 +49,10 @@ run = ["cargo test --locked -p control-plane", "cargo test --locked -p gamja --t
 description = "Run the Block CSI package tests"
 run = "cargo test --locked -p gamja-block-csi"
 
+[tasks."test:p0"]
+description = "Run ~100 curated P0 spine tests across every subsystem with dev/test-only fast-sync"
+run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked --workspace --profile p0"
+
 [tasks."test:fast"]
 description = "Run standard workspace tests with dev/test-only fast-sync"
 run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked --workspace --profile fast"
