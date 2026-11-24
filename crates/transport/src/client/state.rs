@@ -1,0 +1,249 @@
+//! Remote `contracts::StateStore` client over `/v1/state` with `x-gamja-state-ns`.
+
+use super::{ClientConfig, Connection};
+use crate::{
+    server::rbac,
+    wire::{self, state as state_wire},
+};
+use bytes::Bytes;
+use contracts::{
+    StateMutation, StatePage, StateStore, StateValue,
+    state::{MAX_ATOMIC_STATE_BYTES, MAX_STATE_BATCH, MAX_STATE_BYTES, RecordVisit},
+};
+use model::{Error, Result};
+use ureq::http::HeaderValue;
+
+#[derive(Clone)]
+pub struct StateClient {
+    connection: Connection,
+}
+
+impl StateClient {
+    pub fn with_config(config: ClientConfig, namespace: impl AsRef<str>) -> Result<Self> {
+        Self::with_tls_config(config, namespace, None)
+    }
+
+    pub fn with_tls(
+        config: ClientConfig,
+        namespace: impl AsRef<str>,
+        server_ca_pem: &[u8],
+        client_certificate_pem: &[u8],
+        client_key_pem: &[u8],
+    ) -> Result<Self> {
+        let tls = crate::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
+        Self::with_tls_config(config, namespace, Some(tls))
+    }
+
+    pub(crate) fn with_tls_config(
+        config: ClientConfig,
+        namespace: impl AsRef<str>,
+        tls: Option<ureq::tls::TlsConfig>,
+    ) -> Result<Self> {
+        let namespace = namespace.as_ref();
+        rbac::validate_state_namespace(namespace)?;
+        let header = HeaderValue::from_str(namespace)
+            .map_err(|_| Error::InvalidArgument("invalid state namespace header"))?;
+        let mut connection = Connection::peer(config, tls)?;
+        connection.state_namespace = Some(header);
+        Ok(Self { connection })
+    }
+
+    /// Read a batch of inline keys from a single consistent server snapshot (`CMD 55`).
+    pub fn read_inline_batch(&self, keys: &[&str]) -> Result<Vec<Option<StateValue>>> {
+        let body = state_wire::encode_read_inline_request(keys)?;
+        let len = body.len();
+        let response = self
+            .connection
+            .post_body(state_wire::PATH, body, Some(len))?;
+        if !response.status().is_success() {
+            return self.connection.decode(response, |_| {
+                Err(Error::Corruption(
+                    "unexpected successful state error reply".into(),
+                ))
+            });
+        }
+        let mut raw = Vec::new();
+        wire::stream::decode_bounded(
+            &mut response.into_body().into_reader(),
+            state_wire::MAX_READ_INLINE_STREAM_BYTES,
+            |chunk| {
+                raw.extend_from_slice(chunk);
+                Ok(())
+            },
+        )?;
+        let mut pos = 0;
+        let count = state_wire::read_u32(&raw, &mut pos)
+            .map_err(|_| Error::Corruption("truncated read_inline count".into()))?
+            as usize;
+        if count != keys.len() || count > MAX_STATE_BATCH {
+            return Err(Error::Corruption(
+                "remote read_inline count disagrees with request".into(),
+            ));
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            match state_wire::read_u8(&raw, &mut pos)
+                .map_err(|_| Error::Corruption("truncated read_inline tag".into()))?
+            {
+                0 => out.push(None),
+                1 => {
+                    let vlen = state_wire::read_u32(&raw, &mut pos)
+                        .map_err(|_| Error::Corruption("truncated read_inline length".into()))?
+                        as usize;
+                    if vlen > MAX_ATOMIC_STATE_BYTES {
+                        return Err(Error::Corruption(
+                            "remote inline state value exceeds 60 KiB".into(),
+                        ));
+                    }
+                    let slice = state_wire::take_slice(&raw, &mut pos, vlen)
+                        .map_err(|_| Error::Corruption("truncated read_inline value".into()))?;
+                    out.push(Some(Bytes::copy_from_slice(slice)));
+                }
+                _ => {
+                    return Err(Error::Corruption("invalid remote read_inline tag".into()));
+                }
+            }
+        }
+        if pos != raw.len() {
+            return Err(Error::Corruption(
+                "trailing bytes in read_inline reply".into(),
+            ));
+        }
+        Ok(out)
+    }
+}
+
+impl StateStore for StateClient {
+    fn load(&self, key: &str) -> Result<Option<StateValue>> {
+        let body = state_wire::encode_load_request(key)?;
+        let len = body.len();
+        let response = self
+            .connection
+            .post_body(state_wire::PATH, body, Some(len))?;
+        if !response.status().is_success() {
+            return self.connection.decode(response, |_| {
+                Err(Error::Corruption(
+                    "unexpected successful state load error reply".into(),
+                ))
+            });
+        }
+        let max_bytes = state_wire::MAX_LOAD_STREAM_BYTES
+            .min(9u64.saturating_add(self.connection.max_stream_bytes()));
+        let mut tag: Option<u8> = None;
+        let mut len_buf = [0u8; 8];
+        let mut len_pos = 0usize;
+        let mut declared_len: Option<usize> = None;
+        let mut value = Vec::new();
+
+        wire::stream::decode_bounded(
+            &mut response.into_body().into_reader(),
+            max_bytes,
+            |mut chunk| {
+                if tag.is_none() {
+                    if chunk.is_empty() {
+                        return Ok(());
+                    }
+                    tag = Some(chunk[0]);
+                    chunk = &chunk[1..];
+                    if !matches!(tag, Some(0 | 1)) {
+                        return Err(Error::Corruption("invalid state load tag".into()));
+                    }
+                }
+                if tag == Some(0) {
+                    if !chunk.is_empty() {
+                        return Err(Error::Corruption(
+                            "trailing bytes after absent state".into(),
+                        ));
+                    }
+                    return Ok(());
+                }
+                if declared_len.is_none() && !chunk.is_empty() {
+                    let take = (8 - len_pos).min(chunk.len());
+                    len_buf[len_pos..len_pos + take].copy_from_slice(&chunk[..take]);
+                    len_pos += take;
+                    chunk = &chunk[take..];
+                    if len_pos == 8 {
+                        let vlen = u64::from_le_bytes(len_buf);
+                        if vlen > MAX_STATE_BYTES as u64
+                            || vlen > self.connection.max_stream_bytes()
+                        {
+                            return Err(Error::ResourceExhausted(
+                                "remote state value exceeds client bound".into(),
+                            ));
+                        }
+                        declared_len = Some(vlen as usize);
+                        value.reserve_exact(vlen as usize);
+                    }
+                }
+                if !chunk.is_empty() {
+                    let expected = declared_len.expect("declared length set before payload");
+                    if value.len() + chunk.len() > expected {
+                        return Err(Error::Corruption(
+                            "remote state value exceeded declared length".into(),
+                        ));
+                    }
+                    value.extend_from_slice(chunk);
+                }
+                Ok(())
+            },
+        )?;
+
+        match tag {
+            Some(0) => Ok(None),
+            Some(1) => {
+                let expected = declared_len
+                    .ok_or_else(|| Error::Corruption("truncated state load length".into()))?;
+                if value.len() != expected {
+                    return Err(Error::Corruption(
+                        "remote state load ended before declared length".into(),
+                    ));
+                }
+                Ok(Some(Bytes::from(value)))
+            }
+            _ => Err(Error::Corruption("empty state load response".into())),
+        }
+    }
+
+    fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()> {
+        visit(&|key| {
+            let mut batch = self.read_inline_batch(&[key])?;
+            Ok(batch.pop().flatten())
+        })
+    }
+
+    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        let prefix = state_wire::encode_save_prefix(key, bytes.len() as u64)?;
+        let (response, _, _) = self
+            .connection
+            .upload_bytes(state_wire::PATH, prefix, bytes)?;
+        self.connection.decode(response, |_| Ok(()))
+    }
+
+    fn remove(&self, key: &str) -> Result<()> {
+        let body = state_wire::encode_remove_request(key)?;
+        let len = body.len();
+        let response = self
+            .connection
+            .post_body(state_wire::PATH, body, Some(len))?;
+        self.connection.decode(response, |_| Ok(()))
+    }
+
+    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
+        let body = state_wire::encode_list_request(prefix, after, limit)?;
+        let len = body.len();
+        let response = self
+            .connection
+            .post_body(state_wire::PATH, body, Some(len))?;
+        self.connection
+            .decode(response, state_wire::decode_list_response)
+    }
+
+    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
+        let body = state_wire::encode_apply_request(changes)?;
+        let len = body.len();
+        let response = self
+            .connection
+            .post_body(state_wire::PATH, body, Some(len))?;
+        self.connection.decode(response, |_| Ok(()))
+    }
+}

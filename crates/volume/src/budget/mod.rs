@@ -4,7 +4,10 @@
 
 mod system;
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicU64, Ordering},
+};
 
 use crate::{Error, PAGE_BYTES, Result};
 
@@ -186,6 +189,17 @@ pub struct Stats {
     pub cache_bytes: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BudgetTelemetry {
+    pub budget_bytes: u64,
+    pub used_bytes: u64,
+    pub peak_bytes: u64,
+    pub cache_bytes: u64,
+    pub elastic_reclaims_total: u64,
+    pub elastic_reclaimed_bytes_total: u64,
+    pub memory_denials_total: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Class {
     General,
@@ -201,6 +215,9 @@ struct State {
     limits: Limits,
     usage: Mutex<Stats>,
     reclaimers: Mutex<Vec<Weak<dyn Reclaimer>>>,
+    elastic_reclaims_total: AtomicU64,
+    elastic_reclaimed_bytes_total: AtomicU64,
+    memory_denials_total: AtomicU64,
 }
 
 #[forbid(unsafe_code)]
@@ -216,6 +233,9 @@ impl Budget {
                 limits,
                 usage: Mutex::new(Stats::default()),
                 reclaimers: Mutex::new(Vec::new()),
+                elastic_reclaims_total: AtomicU64::new(0),
+                elastic_reclaimed_bytes_total: AtomicU64::new(0),
+                memory_denials_total: AtomicU64::new(0),
             }),
         })
     }
@@ -242,6 +262,22 @@ impl Budget {
             .unwrap_or_else(|error| error.into_inner())
     }
 
+    pub fn telemetry(&self) -> BudgetTelemetry {
+        let stats = self.stats();
+        BudgetTelemetry {
+            budget_bytes: self.state.limits.memory_bytes as u64,
+            used_bytes: stats.used_bytes as u64,
+            peak_bytes: stats.peak_bytes as u64,
+            cache_bytes: stats.cache_bytes as u64,
+            elastic_reclaims_total: self.state.elastic_reclaims_total.load(Ordering::Relaxed),
+            elastic_reclaimed_bytes_total: self
+                .state
+                .elastic_reclaimed_bytes_total
+                .load(Ordering::Relaxed),
+            memory_denials_total: self.state.memory_denials_total.load(Ordering::Relaxed),
+        }
+    }
+
     pub fn reserve(&self, bytes: usize, class: Class) -> Result<Lease> {
         let mut round = 0usize;
         let mut reclaim_stalled = false;
@@ -252,7 +288,15 @@ impl Budget {
                     .usage
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                let total = usage.used_bytes.checked_add(bytes).ok_or_else(exhausted)?;
+                let Some(total) = usage.used_bytes.checked_add(bytes) else {
+                    drop(usage);
+                    if class == Class::General {
+                        self.state
+                            .memory_denials_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Err(exhausted());
+                };
                 let cache = if class == Class::Cache {
                     usage.cache_bytes.checked_add(bytes).ok_or_else(exhausted)?
                 } else {
@@ -286,11 +330,15 @@ impl Budget {
                         .memory_bytes
                         .saturating_sub(usage.used_bytes);
                     drop(usage);
-                    if class == Class::General
-                        && model::io::trace::enabled()
-                        && let Some(trace) = model::io::trace::current()
-                    {
-                        trace.record_memory_denial(bytes, available);
+                    if class == Class::General {
+                        self.state
+                            .memory_denials_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        if model::io::trace::enabled()
+                            && let Some(trace) = model::io::trace::current()
+                        {
+                            trace.record_memory_denial(bytes, available);
+                        }
                     }
                     return Err(exhausted());
                 }
@@ -329,6 +377,14 @@ impl Budget {
                 break;
             }
             freed = freed.saturating_add(reclaimer.reclaim(deficit_bytes - freed));
+        }
+        if freed > 0 {
+            self.state
+                .elastic_reclaims_total
+                .fetch_add(1, Ordering::Relaxed);
+            self.state
+                .elastic_reclaimed_bytes_total
+                .fetch_add(freed as u64, Ordering::Relaxed);
         }
         freed
     }
@@ -494,11 +550,15 @@ mod tests {
         assert_eq!(budget.stats().used_bytes, 8 * 1024 * 1024);
         assert_eq!(budget.stats().cache_bytes, 2 * 1024 * 1024);
         assert!(budget.stats().peak_bytes <= limits.memory_bytes);
+        let telem = budget.telemetry();
+        assert!(telem.elastic_reclaims_total >= 1);
+        assert!(telem.elastic_reclaimed_bytes_total >= 2 * 1024 * 1024);
         drop(general);
 
         drop(reclaimer);
         let fill = budget.reserve(limits.memory_bytes, Class::General).unwrap();
         assert!(budget.reserve(1, Class::General).is_err());
+        assert!(budget.telemetry().memory_denials_total >= 1);
         drop(fill);
         let dead = Arc::new(MockReclaimer {
             leases: Mutex::new(Vec::new()),

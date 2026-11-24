@@ -1,5 +1,5 @@
 //! The bounded blocking handoff used by the owner protocols.
-use super::{Backend, ResponseBody, ServerState, limits, reply_error, response};
+use super::{ResponseBody, ServerState, limits, reply_error, response};
 use crate::wire;
 use bytes::Bytes;
 use http_body_util::{BodyExt, StreamBody};
@@ -47,12 +47,7 @@ impl Work {
     }
 }
 
-pub(crate) async fn admit(state: &ServerState, bytes: usize) -> Result<Work> {
-    let class = match &state.backend {
-        Backend::Block(..) => Class::Block,
-        Backend::Objects(..) => Class::S3,
-        _ => Class::Other,
-    };
+pub(crate) async fn admit_class(state: &ServerState, class: Class, bytes: usize) -> Result<Work> {
     let trace = Trace::begin(class, Operation::Other);
     let deadline = tokio::time::Instant::now() + state.config.request_timeout;
     let credit = match &state.config.node_credits {
@@ -89,20 +84,22 @@ pub(crate) async fn admit(state: &ServerState, bytes: usize) -> Result<Work> {
     })
 }
 
-pub(crate) async fn message(
+pub(crate) async fn message_class(
     body: Incoming,
     state: &ServerState,
+    class: Class,
     dispatch: impl FnOnce(&[u8]) -> Result<Vec<u8>> + Send + 'static,
 ) -> Response<ResponseBody> {
-    owned_message(body, state, move |bytes| dispatch(&bytes)).await
+    owned_message_class(body, state, class, move |bytes| dispatch(&bytes)).await
 }
 
-pub(super) async fn owned_message(
+pub(super) async fn owned_message_class(
     body: Incoming,
     state: &ServerState,
+    class: Class,
     dispatch: impl FnOnce(Vec<u8>) -> Result<Vec<u8>> + Send + 'static,
 ) -> Response<ResponseBody> {
-    let (prepared, bytes) = match prepare_message(body, state).await {
+    let (prepared, bytes) = match prepare_message_class(body, state, class).await {
         Ok(message) => message,
         Err(error) => return reply_error(error),
     };
@@ -153,17 +150,27 @@ impl PreparedMessage {
     }
 }
 
-pub(super) async fn prepare_message(
+pub(super) async fn prepare_message_class(
     body: Incoming,
     state: &ServerState,
+    class: Class,
+) -> Result<(PreparedMessage, Vec<u8>)> {
+    prepare_message_bounded(body, state, class, wire::MAX_MESSAGE).await
+}
+
+pub(super) async fn prepare_message_bounded(
+    body: Incoming,
+    state: &ServerState,
+    class: Class,
+    max_bytes: usize,
 ) -> Result<(PreparedMessage, Vec<u8>)> {
     let charged = body
         .size_hint()
         .upper()
-        .unwrap_or(wire::MAX_MESSAGE as u64)
-        .min(wire::MAX_MESSAGE as u64) as usize;
-    let permit = admit(state, charged).await?;
-    let bytes = limits::body(body, wire::MAX_MESSAGE, state.config.request_timeout).await?;
+        .unwrap_or(max_bytes as u64)
+        .min(max_bytes as u64) as usize;
+    let permit = admit_class(state, class, charged).await?;
+    let bytes = limits::body(body, max_bytes, state.config.request_timeout).await?;
     if let Some(trace) = &permit.trace {
         trace.mark(Stage::BodyReady);
     }
@@ -213,13 +220,14 @@ fn trace_header(response: &mut Response<ResponseBody>, trace: Option<&Trace>) {
     }
 }
 
-pub(crate) async fn upload(
+pub(crate) async fn upload_class(
     body: Incoming,
     state: &ServerState,
+    class: Class,
     prefix_limit: usize,
     dispatch: impl FnOnce(&mut dyn Read) -> Result<Vec<u8>> + Send + 'static,
 ) -> Response<ResponseBody> {
-    let permit = match admit(state, prefix_limit + 4 * wire::FRAME_BYTES).await {
+    let permit = match admit_class(state, class, prefix_limit + 4 * wire::FRAME_BYTES).await {
         Ok(permit) => permit,
         Err(e) => return reply_error(e),
     };
@@ -243,6 +251,54 @@ pub(crate) async fn upload(
     finish(result)
 }
 
+pub(crate) async fn upload_prefixed_class(
+    prefixed: Bytes,
+    body: Incoming,
+    state: &ServerState,
+    class: Class,
+    prefix_limit: usize,
+    max_body_bytes: u64,
+    dispatch: impl FnOnce(&mut dyn Read) -> Result<Vec<u8>> + Send + 'static,
+) -> Response<ResponseBody> {
+    let permit = match admit_class(state, class, prefix_limit + 4 * wire::FRAME_BYTES).await {
+        Ok(permit) => permit,
+        Err(e) => return reply_error(e),
+    };
+    let (sender, receiver) = mpsc::channel(2);
+    let task = tokio::task::spawn_blocking(move || {
+        let _hold = &permit;
+        model::io::with_class(permit.class, || {
+            dispatch(&mut limits::InputReader::new(receiver))
+        })
+        .map_err(upload_error)
+    });
+    let timeout = state.config.request_timeout;
+    let pump = async move {
+        let mut sent = 0u64;
+        for chunk in prefixed.chunks(wire::FRAME_BYTES) {
+            sent = match sent.checked_add(chunk.len() as u64) {
+                Some(n) if n <= max_body_bytes => n,
+                _ => {
+                    let _ = sender
+                        .send(limits::Input::Failed(io::ErrorKind::FileTooLarge))
+                        .await;
+                    return;
+                }
+            };
+            if sender
+                .send(limits::Input::Data(Bytes::copy_from_slice(chunk)))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        limits::pump(body, sender, max_body_bytes - sent, timeout).await;
+    };
+    let (_, result) = tokio::join!(pump, task);
+    finish(result)
+}
+
 fn finish(
     result: std::result::Result<Result<Vec<u8>>, tokio::task::JoinError>,
 ) -> Response<ResponseBody> {
@@ -262,7 +318,20 @@ pub(crate) fn stream(
 ) -> Response<ResponseBody> {
     let (sender, receiver) = mpsc::channel(STREAM_FRAMES);
     let permit = spawn_stream(permit, move |_| {
-        copy_stream(sender, length, |output| read(output))
+        copy_stream(sender, length, true, |output| read(output))
+    });
+    stream_response(permit, ReceiverStream::new(receiver))
+}
+
+/// Stream up to `max_length` bytes (`0..=max_length`) framed in `GAMJAB01`.
+pub(crate) fn stream_bounded(
+    permit: Work,
+    max_length: u64,
+    read: impl FnOnce(&mut dyn Write) -> Result<()> + Send + 'static,
+) -> Response<ResponseBody> {
+    let (sender, receiver) = mpsc::channel(STREAM_FRAMES);
+    let permit = spawn_stream(permit, move |_| {
+        copy_stream(sender, max_length, false, |output| read(output))
     });
     stream_response(permit, ReceiverStream::new(receiver))
 }
@@ -285,7 +354,7 @@ pub(super) fn single_frame_stream(
 ) -> Response<ResponseBody> {
     let (sender, receiver) = mpsc::channel(STREAM_FRAMES);
     let permit = spawn_stream(permit, move |work| {
-        copy_stream(sender, length as u64, |output| {
+        copy_stream(sender, length as u64, true, |output| {
             let bytes = wire::stream::fill_frame(length, read)?;
             // Hyper may retain the frame past the lifetime of the response body.
             output.send_frame(Bytes::from_owner(RetainedFrame {
@@ -344,6 +413,7 @@ fn spawn_stream(
 fn copy_stream(
     sender: mpsc::Sender<Bytes>,
     length: u64,
+    exact: bool,
     read: impl FnOnce(&mut Output<'_>) -> Result<()>,
 ) -> Option<(mpsc::Sender<Bytes>, Result<()>)> {
     if sender.blocking_send(wire::stream::prefix()).is_err() {
@@ -354,7 +424,7 @@ fn copy_stream(
         remaining: length,
     };
     let result = read(&mut output).and_then(|()| {
-        if output.remaining == 0 {
+        if !exact || output.remaining == 0 {
             Ok(())
         } else {
             Err(Error::Corruption(

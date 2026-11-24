@@ -44,7 +44,14 @@ impl Store {
             self.inner.fenced.store(true, Ordering::Release);
         }
         match result {
-            Ok(result) => result,
+            Ok(result) => {
+                if let Ok(stats) = &result {
+                    self.inner
+                        .last_pending_free_segments
+                        .store(stats.free_segments, Ordering::Relaxed);
+                }
+                result
+            }
             Err(payload) => {
                 self.inner.fenced.store(true, Ordering::Release);
                 drop(group);

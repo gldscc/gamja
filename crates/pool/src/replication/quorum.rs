@@ -153,7 +153,68 @@ enum PeerCommand {
         request: ReadFenceRequest,
         votes: Arc<VoteState>,
     },
+    Barrier(Arc<BarrierState>),
     Shutdown,
+}
+
+struct BarrierState {
+    remaining: Mutex<usize>,
+    done: Condvar,
+}
+
+impl BarrierState {
+    fn new(count: usize) -> Arc<Self> {
+        Arc::new(Self {
+            remaining: Mutex::new(count),
+            done: Condvar::new(),
+        })
+    }
+
+    fn arrive(&self) {
+        let mut guard = self.remaining.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = guard.saturating_sub(1);
+        if *guard == 0 {
+            self.done.notify_all();
+        }
+    }
+
+    fn wait_until(&self, deadline: Instant) {
+        let mut guard = self.remaining.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next, _) = self
+                .done
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+    }
+}
+
+struct LifecycleState {
+    draining: bool,
+    in_flight: usize,
+}
+
+pub(crate) struct BatchGuard {
+    shared: Arc<SharedState>,
+}
+
+impl Drop for BatchGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .shared
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.in_flight = guard.in_flight.saturating_sub(1);
+        if guard.in_flight == 0 {
+            self.shared.lifecycle_changed.notify_all();
+        }
+    }
 }
 
 struct PeerQueue {
@@ -193,6 +254,7 @@ impl PeerQueue {
                 PeerCommand::Replicate { votes, .. } | PeerCommand::ReadFence { votes, .. } => {
                     votes.record_failure();
                 }
+                PeerCommand::Barrier(barrier) => barrier.arrive(),
                 PeerCommand::Shutdown => {}
             }
         }
@@ -230,12 +292,17 @@ struct SharedState {
     current_term: AtomicU64,
     committed_order: AtomicU64,
     stepped_down: AtomicBool,
+    lifecycle: Mutex<LifecycleState>,
+    lifecycle_changed: Condvar,
     last_cursor: Mutex<(u64, AuthorityTerm)>,
     peers: Vec<Arc<PeerTrack>>,
 }
 
 impl SharedState {
     fn handle_stale_term(&self, higher_term: AuthorityTerm) {
+        if higher_term <= self.term {
+            return;
+        }
         self.stepped_down.store(true, Ordering::Release);
         self.current_term
             .fetch_max(higher_term.get(), Ordering::AcqRel);
@@ -245,6 +312,13 @@ impl SharedState {
     fn is_deposed(&self) -> bool {
         self.stepped_down.load(Ordering::Acquire)
             || self.current_term.load(Ordering::Acquire) > self.term.get()
+    }
+
+    fn is_draining(&self) -> bool {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .draining
     }
 }
 
@@ -327,6 +401,11 @@ impl QuorumCoordinator {
             current_term: AtomicU64::new(meta.current_term.get()),
             committed_order: AtomicU64::new(meta.committed_order.max(initial_order)),
             stepped_down: AtomicBool::new(false),
+            lifecycle: Mutex::new(LifecycleState {
+                draining: false,
+                in_flight: 0,
+            }),
+            lifecycle_changed: Condvar::new(),
             last_cursor: Mutex::new((initial_order, initial_term)),
             peers: peer_tracks,
         });
@@ -394,6 +473,115 @@ impl QuorumCoordinator {
         }
     }
 
+    /// Gracefully step down leadership from `expected_term`:
+    /// 1. Stops admitting new batches (`begin_batch` / `read_fence` reject with `Conflict`).
+    /// 2. Waits up to `timeout` for all already-admitted in-flight quorum batches to finish
+    ///    and flushes queued peer replication work.
+    /// 3. Persists the committed order cursor and fences local authority for `expected_term`.
+    pub fn planned_step_down(
+        &self,
+        expected_term: AuthorityTerm,
+        timeout: Duration,
+    ) -> Result<(AuthorityTerm, u64)> {
+        expected_term.validate()?;
+        if expected_term != self.shared.term {
+            return Err(Error::Conflict(format!(
+                "planned step-down expected_term {expected_term} does not match active primary term {}",
+                self.shared.term
+            )));
+        }
+        let observed = self.current_term();
+        if observed > self.shared.term {
+            return Err(Error::Conflict(format!(
+                "Tier 1 primary (term {}) was already deposed by higher term {observed}",
+                self.shared.term
+            )));
+        }
+
+        let deadline = Instant::now() + timeout;
+        {
+            let mut lifecycle = self
+                .shared
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.shared.stepped_down.load(Ordering::Acquire) && lifecycle.in_flight == 0 {
+                let current = self.current_term();
+                if current > self.shared.term {
+                    return Err(Error::Conflict(format!(
+                        "Tier 1 primary (term {}) was already deposed by higher term {current}",
+                        self.shared.term
+                    )));
+                }
+                return Ok((self.shared.term, self.committed_order()));
+            }
+            lifecycle.draining = true;
+            while lifecycle.in_flight > 0 {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(Error::ResourceExhausted(
+                        "planned step-down timed out waiting for in-flight batches".into(),
+                    ));
+                }
+                let (next, _) = self
+                    .shared
+                    .lifecycle_changed
+                    .wait_timeout(lifecycle, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner());
+                lifecycle = next;
+            }
+        }
+
+        // Best-effort flush of already-queued peer batches before fencing local workers.
+        let committed_before_flush = self.committed_order();
+        if committed_before_flush > 0 && !self.shared.peers.is_empty() {
+            let lagging: Vec<&Arc<PeerTrack>> = self
+                .shared
+                .peers
+                .iter()
+                .filter(|p| {
+                    p.reachable.load(Ordering::Acquire)
+                        && p.durable_order.load(Ordering::Acquire) < committed_before_flush
+                })
+                .collect();
+            if !lagging.is_empty() {
+                let barrier = BarrierState::new(lagging.len());
+                for peer in lagging {
+                    if !peer.queue.try_push(PeerCommand::Barrier(barrier.clone())) {
+                        barrier.arrive();
+                    }
+                }
+                barrier.wait_until(deadline);
+            }
+        }
+
+        let current = self.current_term();
+        if current > self.shared.term {
+            self.shared.stepped_down.store(true, Ordering::Release);
+            return Err(Error::Conflict(format!(
+                "Tier 1 primary (term {}) was deposed by higher term {current} during step-down",
+                self.shared.term
+            )));
+        }
+
+        let (last_order, last_term) = {
+            let guard = self
+                .shared
+                .last_cursor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard
+        };
+        let final_order = self.committed_order().max(last_order);
+        if final_order > 0 && last_term > AuthorityTerm::ZERO {
+            self.shared
+                .state
+                .record_committed(self.shared.term, final_order, last_term)?;
+        }
+        self.shared.stepped_down.store(true, Ordering::Release);
+        Ok((self.shared.term, final_order))
+    }
+
     /// Return current reachability and durable progress for all configured peers.
     pub fn peer_statuses(&self) -> Vec<PeerStatus> {
         self.shared
@@ -409,9 +597,9 @@ impl QuorumCoordinator {
     }
 
     /// Pre-write authority check invoked BEFORE local disk durability in `Runtime::dispatch_batch`.
-    /// Cleanly returns `Error::Conflict` if this Primary has already been deposed.
+    /// Cleanly returns `Error::Conflict` if this Primary has stepped down or is draining.
     pub fn begin_batch(&self) -> Result<AuthorityTerm> {
-        if self.shared.is_deposed() {
+        if self.shared.is_deposed() || self.shared.is_draining() {
             return Err(Error::Conflict(format!(
                 "Tier 1 primary (term {}) stepped down; current term is {}",
                 self.shared.term,
@@ -419,6 +607,30 @@ impl QuorumCoordinator {
             )));
         }
         Ok(self.shared.term)
+    }
+
+    /// Pre-write authority check returning an RAII guard that keeps `planned_step_down`
+    /// waiting until the admitted batch settles.
+    pub(crate) fn begin_batch_guard(&self) -> Result<(AuthorityTerm, BatchGuard)> {
+        let mut lifecycle = self
+            .shared
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.shared.is_deposed() || lifecycle.draining {
+            return Err(Error::Conflict(format!(
+                "Tier 1 primary (term {}) stepped down; current term is {}",
+                self.shared.term,
+                self.current_term()
+            )));
+        }
+        lifecycle.in_flight += 1;
+        Ok((
+            self.shared.term,
+            BatchGuard {
+                shared: self.shared.clone(),
+            },
+        ))
     }
 
     /// Construct a contiguous [`ReplicatedBatch`] from locally durable primary entries and
@@ -461,6 +673,22 @@ impl QuorumCoordinator {
                 "Tier 1 primary stepped down before quorum replication".into(),
             ));
         }
+        let _in_flight = {
+            let mut lifecycle = self
+                .shared
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.shared.is_deposed() {
+                return Err(Error::OutcomeUnknown(
+                    "Tier 1 primary stepped down before quorum replication".into(),
+                ));
+            }
+            lifecycle.in_flight += 1;
+            BatchGuard {
+                shared: self.shared.clone(),
+            }
+        };
 
         let last_order = batch.last_order();
         let batch_term = batch.term;
@@ -599,6 +827,9 @@ fn peer_worker_loop(
             PeerCommand::ReadFence { request, votes } => {
                 handle_peer_read_fence(&shared, &track, client.as_ref(), request, &votes);
             }
+            PeerCommand::Barrier(barrier) => {
+                barrier.arrive();
+            }
         }
     }
 }
@@ -642,25 +873,43 @@ fn handle_peer_replicate(
                 .durable_order
                 .fetch_max(last_durable_order, Ordering::AcqRel);
             match backfill_peer(shared, track, client, last_durable_order, batch.prev_order) {
-                BackfillResult::CaughtUp => match client.replicate_batch(batch) {
-                    Ok(ReplicateReply::Accepted { durable_order, .. }) => {
-                        track.reachable.store(true, Ordering::Release);
-                        track
-                            .durable_order
-                            .fetch_max(durable_order, Ordering::AcqRel);
-                        votes.record_success();
+                BackfillResult::CaughtUp { restamped_term } => {
+                    let retry_owned;
+                    let retry_batch = match restamped_term {
+                        Some(term) if batch.prev_term < term => {
+                            let mut cloned = batch.clone();
+                            cloned.prev_term = term;
+                            retry_owned = cloned;
+                            &retry_owned
+                        }
+                        _ => batch,
+                    };
+                    match client.replicate_batch(retry_batch) {
+                        Ok(ReplicateReply::Accepted { durable_order, .. }) => {
+                            track.reachable.store(true, Ordering::Release);
+                            track
+                                .durable_order
+                                .fetch_max(durable_order, Ordering::AcqRel);
+                            votes.record_success();
+                        }
+                        Ok(ReplicateReply::StaleTerm { current_term })
+                            if current_term > shared.term =>
+                        {
+                            shared.handle_stale_term(current_term);
+                            votes.record_stale_term(current_term);
+                        }
+                        _ => {
+                            votes.record_failure();
+                        }
                     }
-                    Ok(ReplicateReply::StaleTerm { current_term }) => {
-                        shared.handle_stale_term(current_term);
-                        votes.record_stale_term(current_term);
-                    }
-                    _ => {
+                }
+                BackfillResult::StaleTerm(higher) => {
+                    if higher > shared.term {
+                        shared.handle_stale_term(higher);
+                        votes.record_stale_term(higher);
+                    } else {
                         votes.record_failure();
                     }
-                },
-                BackfillResult::StaleTerm(higher) => {
-                    shared.handle_stale_term(higher);
-                    votes.record_stale_term(higher);
                 }
                 BackfillResult::Failed => {
                     votes.record_failure();
@@ -675,7 +924,9 @@ fn handle_peer_replicate(
 }
 
 enum BackfillResult {
-    CaughtUp,
+    CaughtUp {
+        restamped_term: Option<AuthorityTerm>,
+    },
     StaleTerm(AuthorityTerm),
     Failed,
 }
@@ -688,11 +939,14 @@ fn backfill_peer(
     target_prev_order: u64,
 ) -> BackfillResult {
     if cursor >= target_prev_order {
-        return BackfillResult::CaughtUp;
+        return BackfillResult::CaughtUp {
+            restamped_term: None,
+        };
     }
+    let mut restamped_term: Option<AuthorityTerm> = None;
     for _ in 0..MAX_LOG_GAP_BACKFILL_ROUNDS {
         if cursor >= target_prev_order {
-            return BackfillResult::CaughtUp;
+            return BackfillResult::CaughtUp { restamped_term };
         }
         let Ok(slice) = shared
             .catchup
@@ -706,13 +960,28 @@ fn backfill_peer(
         let mut progressed = false;
         for mut missing in slice.batches {
             if missing.first_order() > target_prev_order {
-                return BackfillResult::CaughtUp;
+                return BackfillResult::CaughtUp { restamped_term };
             }
             if missing.last_order() > target_prev_order {
                 missing.entries.retain(|e| e.order <= target_prev_order);
                 if missing.entries.is_empty() {
-                    return BackfillResult::CaughtUp;
+                    return BackfillResult::CaughtUp { restamped_term };
                 }
+            }
+            // If this committed historical batch originated in an earlier term, re-wrap it
+            // under this leader's active authority term so a follower already at `shared.term`
+            // accepts the backfill while still checking the authentic predecessor term on the
+            // first backfilled batch.
+            if let Some(prev) = restamped_term
+                && missing.prev_order > 0
+                && missing.prev_term < prev
+            {
+                missing.prev_term = prev;
+            }
+            if missing.term < shared.term {
+                missing.term = shared.term;
+                missing.leader = shared.replica;
+                restamped_term = Some(shared.term);
             }
             missing.leader_commit = shared.committed_order.load(Ordering::Acquire);
             match client.replicate_batch(&missing) {
@@ -727,7 +996,10 @@ fn backfill_peer(
                     }
                 }
                 Ok(ReplicateReply::StaleTerm { current_term }) => {
-                    return BackfillResult::StaleTerm(current_term);
+                    if current_term > shared.term {
+                        return BackfillResult::StaleTerm(current_term);
+                    }
+                    return BackfillResult::Failed;
                 }
                 Ok(ReplicateReply::LogGap {
                     term,
@@ -739,6 +1011,7 @@ fn backfill_peer(
                     }
                     if last_durable_order < cursor {
                         cursor = last_durable_order;
+                        restamped_term = None;
                         progressed = true;
                     }
                     break;
@@ -754,7 +1027,7 @@ fn backfill_peer(
         }
     }
     if cursor >= target_prev_order {
-        BackfillResult::CaughtUp
+        BackfillResult::CaughtUp { restamped_term }
     } else {
         BackfillResult::Failed
     }

@@ -104,6 +104,50 @@ impl ReplicaApplier {
         &self.state
     }
 
+    /// Promote this caught-up replica to a strictly higher `new_term`, verifying that
+    /// its durable applied order meets `min_required_order` BEFORE persisting the new term.
+    ///
+    /// On success, `ReplMeta.current_term` is durably persisted to `new_term`, any attached
+    /// lower-term `QuorumCoordinator` is stepped down, and the replica's durable order is
+    /// returned so the caller can attach a new Primary `QuorumCoordinator` at `new_term`.
+    pub fn promote_to_term(&self, new_term: AuthorityTerm, min_required_order: u64) -> Result<u64> {
+        new_term.validate()?;
+        let _guard = self
+            .apply_lock
+            .lock()
+            .map_err(|_| Error::OutcomeUnknown("replica applier lock poisoned".into()))?;
+
+        let meta = self
+            .state
+            .load_meta()?
+            .ok_or_else(|| Error::Conflict("replica metadata not initialized".into()))?;
+        if new_term <= meta.current_term {
+            return Err(Error::Conflict(format!(
+                "cannot promote replica to term {new_term}; current durable term is {}",
+                meta.current_term
+            )));
+        }
+
+        let durable_order = self.runtime.last_order();
+        if durable_order < min_required_order {
+            return Err(Error::Conflict(format!(
+                "replica durable order {durable_order} lags behind required order {min_required_order}"
+            )));
+        }
+
+        let durable_term = AuthorityTerm(self.runtime.last_term());
+        if durable_order > 0 && durable_term > AuthorityTerm::ZERO {
+            self.state
+                .record_committed(new_term, durable_order, durable_term)?;
+        } else {
+            self.state.advance_term(new_term)?;
+        }
+        self.committed_order
+            .fetch_max(durable_order, Ordering::AcqRel);
+        self.notify_step_down(new_term);
+        Ok(durable_order)
+    }
+
     /// Pull and deterministically apply all committed batches strictly after this
     /// replica's durable order from `leader` via bounded `FetchLog` rounds.
     pub fn catch_up_from(&self, leader: &dyn QuorumReplica) -> Result<CatchupReport> {
@@ -150,7 +194,7 @@ impl ReplicaApplier {
             for batch in reply.batches {
                 let entry_count = batch.entries.len() as u64;
                 let before = self.runtime.last_order();
-                match self.replicate_batch(&batch)? {
+                match self.apply_batch(&batch, Some(reply.term))? {
                     ReplicateReply::Accepted {
                         term,
                         durable_order,
@@ -223,17 +267,20 @@ impl ReplicaApplier {
             }
         }
     }
-}
-
-impl QuorumReplica for ReplicaApplier {
-    fn replica_id(&self) -> ReplicaId {
-        self.replica
-    }
-
-    fn replicate_batch(&self, batch: &ReplicatedBatch) -> Result<ReplicateReply> {
+    fn apply_batch(
+        &self,
+        batch: &ReplicatedBatch,
+        authority_term: Option<AuthorityTerm>,
+    ) -> Result<ReplicateReply> {
         batch.validate()?;
         if batch.group != self.group {
             return Err(Error::InvalidArgument("replicated batch group mismatch"));
+        }
+        let rpc_term = authority_term.unwrap_or(batch.term);
+        if rpc_term < batch.term {
+            return Err(Error::InvalidArgument(
+                "authority term precedes replicated batch term",
+            ));
         }
 
         let _guard = self
@@ -246,14 +293,14 @@ impl QuorumReplica for ReplicaApplier {
             .load_meta()?
             .ok_or_else(|| Error::Conflict("replica metadata not initialized".into()))?;
 
-        if batch.term < meta.current_term {
+        if rpc_term < meta.current_term {
             return Ok(ReplicateReply::StaleTerm {
                 current_term: meta.current_term,
             });
         }
-        if batch.term > meta.current_term {
-            meta = self.state.advance_term(batch.term)?;
-            self.notify_step_down(batch.term);
+        if rpc_term > meta.current_term {
+            meta = self.state.advance_term(rpc_term)?;
+            self.notify_step_down(rpc_term);
         }
 
         let local_order = self.runtime.last_order();
@@ -321,6 +368,16 @@ impl QuorumReplica for ReplicaApplier {
             term: meta.current_term,
             durable_order,
         })
+    }
+}
+
+impl QuorumReplica for ReplicaApplier {
+    fn replica_id(&self) -> ReplicaId {
+        self.replica
+    }
+
+    fn replicate_batch(&self, batch: &ReplicatedBatch) -> Result<ReplicateReply> {
+        self.apply_batch(batch, None)
     }
 
     fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {

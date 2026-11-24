@@ -5,7 +5,7 @@ use hyper::{
     HeaderMap, Request, Response,
     body::{Body, Incoming},
 };
-use model::{Error, ObjectVersion, Result};
+use model::{Error, ObjectVersion, Result, io::Class};
 use std::{num::NonZeroU64, sync::Arc};
 
 pub(super) fn check_epoch(headers: &HeaderMap, expected: NonZeroU64) -> Result<()> {
@@ -46,8 +46,52 @@ pub(super) async fn call(
     service: Arc<dyn ObjectService>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    work::message(request.into_body(), &state, move |bytes| {
+    work::message_class(request.into_body(), &state, Class::S3, move |bytes| {
         dispatch(service.as_ref(), bytes)
+    })
+    .await
+}
+
+pub(super) async fn clone_op(
+    request: Request<Incoming>,
+    service: Arc<dyn ObjectService>,
+    state: Arc<ServerState>,
+) -> Response<ResponseBody> {
+    work::message_class(request.into_body(), &state, Class::S3, move |bytes| {
+        let (command, mut d) = Decoder::request(bytes)?;
+        if command != wire::CLONE_OBJECT {
+            return Err(Error::InvalidArgument("invalid object clone command"));
+        }
+        let mut result = Encoder::response();
+        match d.u8()? {
+            0 => {
+                d.finish()?;
+                if let Some(cloning) = service.cloning() {
+                    result.u8(1);
+                    result.fixed(&cloning.domain_id());
+                    result.u64(cloning.max_bytes());
+                } else {
+                    result.u8(0);
+                }
+            }
+            1 => {
+                let domain: [u8; 16] = d.take(16)?.try_into().unwrap();
+                let source = d.publication_result()?;
+                let target = d.string()?;
+                let condition = d.condition()?;
+                let metadata = d.metadata()?;
+                d.finish()?;
+                let cloned = service
+                    .cloning()
+                    .ok_or(Error::InvalidArgument(
+                        "owner has no object cloning capability",
+                    ))?
+                    .clone_object(domain, &source, &target, condition, &metadata)?;
+                result.publication_result(&cloned)?;
+            }
+            _ => return Err(Error::InvalidArgument("unknown object clone sub-operation")),
+        }
+        result.finish()
     })
     .await
 }
@@ -120,9 +164,10 @@ pub(super) async fn write(
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
     let max_stream_bytes = state.config.max_stream_bytes;
-    work::upload(
+    work::upload_class(
         request.into_body(),
         &state,
+        Class::S3,
         4 + wire::MAX_OBJECT_WRITE_HEADER,
         move |input| {
             let mut header = [0; 4];
@@ -167,7 +212,7 @@ pub(super) async fn read(
     service: Arc<dyn ObjectService>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    let permit = match work::admit(&state, wire::MAX_MESSAGE).await {
+    let permit = match work::admit_class(&state, Class::S3, wire::MAX_MESSAGE).await {
         Ok(permit) => permit,
         Err(e) => return reply_error(e),
     };

@@ -1,5 +1,5 @@
 use super::*;
-use crate::server::{Backend, ServerConfig, ServerState, auth};
+use crate::server::{BlockServices, MultiplexServices, ServerConfig, ServerState, auth};
 use contracts::{
     admission::Credits,
     block::{Attachment, ReadySectorPairing, VolumeId},
@@ -64,10 +64,16 @@ async fn writer_offer_accepts_an_admitted_peer_after_the_leader_starts() -> Resu
     let mut config = ServerConfig::loopback(0, "cow-ready-writer-fixture-token-for-loopback");
     config.node_credits = Some(credits.clone());
     let state = ServerState {
-        authorization: auth::Authorization::new(&config.token)?,
+        authorization: Some(auth::Authorization::new(&config.token)?),
         config,
         workers: Arc::new(Semaphore::new(2)),
-        backend: Backend::Block(owner.clone(), Some(writer)),
+        services: MultiplexServices::default().with_block(BlockServices {
+            owner: owner.clone(),
+            local_writer: Some(writer),
+        }),
+        catalog_leases: Arc::new(crate::server::catalog::LeaseTable::default()),
+        rpc_metrics: crate::metrics::RpcMetrics::new(),
+        keep_alive: true,
         block_checkpoint: None,
         attachment_recovery: None,
         block_ready: None,
@@ -84,7 +90,7 @@ async fn writer_offer_accepts_an_admitted_peer_after_the_leader_starts() -> Resu
     };
     let mut replies = Vec::new();
     for index in 0..2 {
-        let permit = work::admit(&state, SECTOR_BYTES).await?;
+        let permit = work::admit_class(&state, Class::Block, SECTOR_BYTES).await?;
         let work = work::PreparedMessage::new(permit);
         let (reply, response) = oneshot::channel();
         replies.push(response);

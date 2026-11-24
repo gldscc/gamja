@@ -121,6 +121,10 @@ default-filter = """
 ))
 | (package(transport) & binary(integration) & (
     test(=owner_paths::one_volume_routes_to_two_durable_owners_and_fences_wrong_writers)
+  | test(=multiplex_agent::single_port_7000_mtls_multiplexes_all_owner_services_and_enforces_spiffe_rbac)
+  | test(=multiplex_agent::live_reload_tls_rotates_certs_and_agent_pool_hot_swaps_without_restart)
+  | test(=multiplex_agent::metrics_9090_exposes_openmetrics_series_and_probe_readiness)
+  | test(=multiplex_agent::nfs_remote_end_to_end_nfsv4_over_files_client_and_multiplex_7000_to_pool_files)
 ))
 | (package(placement) & kind(lib) & (
     test(=replication::tests::quorum_placement_enforces_strict_node_and_device_disjointness_and_order_independence)
@@ -157,6 +161,7 @@ default-filter = """
 ))
 | (package(nfs) & kind(lib) & (
     test(=server::pair::tests::complete_pair_is_atomic_file_sync_and_each_reply_is_replayed_exactly_once)
+  | test(=remote::tests::remote_export_and_mount_router_roundtrip_and_enforce_readonly)
 ))
 | (package(nfs) & binary(integration) & (
     test(=protocol::independent_client_opens_confirms_writes_renames_reads_and_closes)

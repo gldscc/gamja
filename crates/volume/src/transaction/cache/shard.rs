@@ -4,7 +4,7 @@ use std::{
     mem::size_of,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
 };
 
@@ -157,7 +157,6 @@ struct GhostRing {
     ring: Box<[u64]>,
     table: Box<[u32]>,
     head: usize,
-    #[cfg(test)]
     len: usize,
 }
 
@@ -176,7 +175,6 @@ impl GhostRing {
                 ring: Box::new([]),
                 table: Box::new([]),
                 head: 0,
-                #[cfg(test)]
                 len: 0,
             };
         }
@@ -185,7 +183,6 @@ impl GhostRing {
             ring: vec![0u64; cap].into_boxed_slice(),
             table: vec![NONE; table_len].into_boxed_slice(),
             head: 0,
-            #[cfg(test)]
             len: 0,
         }
     }
@@ -241,10 +238,7 @@ impl GhostRing {
         let ring_idx = self.table[bucket] as usize;
         self.remove_bucket(bucket);
         self.ring[ring_idx] = 0;
-        #[cfg(test)]
-        {
-            self.len -= 1;
-        }
+        self.len -= 1;
         true
     }
 
@@ -258,10 +252,7 @@ impl GhostRing {
                 self.remove_bucket(bucket);
             }
             self.ring[self.head] = 0;
-            #[cfg(test)]
-            {
-                self.len -= 1;
-            }
+            self.len -= 1;
         }
         let ring_idx = self.head;
         self.ring[ring_idx] = fp;
@@ -271,10 +262,7 @@ impl GhostRing {
             pos = (pos + 1) & mask;
         }
         self.table[pos] = ring_idx as u32;
-        #[cfg(test)]
-        {
-            self.len += 1;
-        }
+        self.len += 1;
         self.head += 1;
         if self.head == self.ring.len() {
             self.head = 0;
@@ -285,10 +273,7 @@ impl GhostRing {
         self.ring.fill(0);
         self.table.fill(NONE);
         self.head = 0;
-        #[cfg(test)]
-        {
-            self.len = 0;
-        }
+        self.len = 0;
     }
 }
 
@@ -419,6 +404,7 @@ impl Shard {
         &mut self,
         is_branch: bool,
         hash: u64,
+        promotions: &AtomicU64,
     ) -> Option<Arc<CachedPage>> {
         if self.small.len == 0 && self.main.len == 0 {
             return None;
@@ -429,10 +415,10 @@ impl Shard {
             if self.main.len >= self.main_cap || self.small.len == 0 {
                 self.evict_from_main()
             } else {
-                self.evict_from_small(true)
+                self.evict_from_small(true, promotions)
             }
         } else if self.small.len > 0 {
-            self.evict_from_small(true)
+            self.evict_from_small(true, promotions)
         } else {
             self.evict_from_main()
         }
@@ -444,24 +430,28 @@ impl Shard {
         &mut self,
         entry: Arc<CachedPage>,
         is_branch: bool,
+        promotions: &AtomicU64,
     ) -> Option<Arc<CachedPage>> {
         if self.cap == 0 {
             return Some(entry);
         }
         let fp = fingerprint(entry.hash);
         let ghost_hit = self.ghost.take(fp);
+        if ghost_hit {
+            promotions.fetch_add(1, Ordering::Relaxed);
+        }
         let target_main = is_branch || ghost_hit || self.small_cap == 0;
 
         let evicted = if target_main {
             if self.main.len >= self.main_cap {
                 self.evict_from_main()
             } else if self.free_head == NONE {
-                self.evict_from_small(true)
+                self.evict_from_small(true, promotions)
             } else {
                 None
             }
         } else if self.small.len >= self.small_cap {
-            self.evict_from_small(false)
+            self.evict_from_small(false, promotions)
         } else if self.free_head == NONE {
             self.evict_from_main()
         } else {
@@ -560,7 +550,11 @@ impl Shard {
         drained
     }
 
-    fn evict_from_small(&mut self, must_evict: bool) -> Option<Arc<CachedPage>> {
+    fn evict_from_small(
+        &mut self,
+        must_evict: bool,
+        promotions: &AtomicU64,
+    ) -> Option<Arc<CachedPage>> {
         while self.small.len > 0 {
             let slot = self.small.tail;
             debug_assert_ne!(slot, NONE);
@@ -584,6 +578,7 @@ impl Shard {
                     None
                 };
                 self.push_front(QueueKind::Main, slot);
+                promotions.fetch_add(1, Ordering::Relaxed);
                 if evicted.is_some() || !must_evict {
                     return evicted;
                 }
@@ -770,6 +765,10 @@ impl Shard {
             probe = (probe + 1) & mask;
         }
         self.table[hole] = Bucket::EMPTY;
+    }
+
+    pub(super) fn queue_counts(&self) -> (usize, usize, usize) {
+        (self.small.len, self.main.len, self.ghost.len)
     }
 
     #[cfg(test)]

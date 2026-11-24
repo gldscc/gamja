@@ -1,7 +1,11 @@
+pub(crate) mod agent;
 pub(crate) mod block;
+pub(crate) mod catalog;
 mod codec;
 mod error;
+pub(crate) mod files;
 pub(crate) mod input;
+pub(crate) mod state;
 pub(crate) mod stream;
 
 pub(crate) use codec::{Decoder, Encoder};
@@ -16,7 +20,11 @@ pub(crate) const RESPONSE_MAGIC: &[u8; 8] = b"GAMJAS01";
 pub(crate) const STREAM_MAGIC: &[u8; 8] = b"GAMJAB01";
 pub(crate) const VERSION: u16 = 1;
 pub(crate) const OBJECT_OWNER_EPOCH_HEADER: &str = "x-gamja-owner-epoch";
+pub(crate) const OBJECT_SCOPE_HEADER: &str = "x-gamja-object-scope";
+pub(crate) const STATE_NS_HEADER: &str = "x-gamja-state-ns";
+pub(crate) const FILES_DATASET_HEADER: &str = "x-gamja-dataset";
 pub(crate) const OBJECT_ACTIVATION_PATH: &str = "/v1/objects/activation";
+pub(crate) const OBJECT_CLONE_PATH: &str = "/v1/objects/clone";
 const RESPONSE_PREFIX_BYTES: usize = RESPONSE_MAGIC.len() + 2 + 1;
 pub(crate) const MAX_OBJECT_ACTIVATION_REPLY: usize = RESPONSE_PREFIX_BYTES + 1 + 32;
 pub(crate) const MAX_ERROR_REPLY: usize = RESPONSE_PREFIX_BYTES + 1 + 4 + MAX_ERROR;
@@ -51,6 +59,7 @@ pub(crate) const RANGE: u8 = 21;
 pub(crate) const APPLY: u8 = 22;
 pub(crate) const WRITE_OBJECT: u8 = 23;
 pub(crate) const WRITE_OBJECT_ONCE: u8 = 24;
+pub(crate) const CLONE_OBJECT: u8 = 25;
 pub(crate) const MAX_OBJECT_WRITE_HEADER: usize = MAX_STRING + MAX_METADATA + 256;
 pub(crate) const MAX_WIRE_OBJECT_BATCH: usize =
     (MAX_MESSAGE - MAX_STRING - 64) / (model::MAX_PUBLICATION_RESULT_BYTES + 4);

@@ -1,8 +1,14 @@
-use super::{PeerIdentity, ResponseBody, ServerState, limits, reply_error, work};
-use crate::wire::{Decoder, Encoder, block};
+use super::{PeerConnection, ResponseBody, ServerState, limits, reply_error, work};
+use crate::{
+    pki::PeerRole,
+    wire::{Decoder, Encoder, block},
+};
 use contracts::block::{BlockOwner, SECTOR_BYTES};
 use hyper::{Request, Response, body::Incoming};
-use model::io::trace::{self, Operation, Stage};
+use model::io::{
+    Class,
+    trace::{self, Operation, Stage},
+};
 use model::{Error, Result};
 use std::sync::Arc;
 
@@ -11,17 +17,14 @@ mod staging;
 pub(super) use ready::ReadyLane;
 
 pub(super) fn start_checkpoint(state: &ServerState) -> Option<tokio::task::JoinHandle<Result<()>>> {
-    let super::Backend::Block(owner, _) = &state.backend else {
-        return None;
-    };
-    let owner = owner.clone();
+    let owner = state.services.block.as_ref()?.owner.clone();
     start_background(state, move || owner.checkpoint_background())
 }
 
 pub(super) fn start_attachment_recovery(
     state: &ServerState,
 ) -> Option<tokio::task::JoinHandle<Result<()>>> {
-    let admin = state.config.block_admin.as_ref()?.owner.clone();
+    let admin = state.block_admin()?.owner.clone();
     start_background(state, move || admin.recover_attachment_capacity())
 }
 
@@ -60,36 +63,47 @@ fn authorize(d: &mut Decoder<'_>, writer: [u8; 16]) -> Result<contracts::block::
 fn writer(request: &Request<Incoming>, local: Option<[u8; 16]>) -> Result<[u8; 16]> {
     request
         .extensions()
-        .get::<PeerIdentity>()
-        .map(|p| p.0)
+        .get::<PeerConnection>()
+        .map(|p| p.fingerprint)
         .or(local)
         .ok_or(Error::Unauthorized)
 }
 
 pub(super) async fn admin(
     request: Request<Incoming>,
+    role: Option<PeerRole>,
     state: &ServerState,
 ) -> Response<ResponseBody> {
-    let Some(admin) = state.config.block_admin.as_ref().filter(|admin| {
-        request
-            .extensions()
-            .get::<PeerIdentity>()
-            .is_some_and(|peer| peer.0 == admin.identity)
+    let Some(admin) = state.block_admin().filter(|admin| {
+        if admin.identity != [0; 16] {
+            request
+                .extensions()
+                .get::<PeerConnection>()
+                .is_some_and(|peer| peer.fingerprint == admin.identity)
+        } else {
+            // Identity-less BlockAdminPeer is only permitted in role-based mTLS modes
+            // where RBAC already verified CsiController | Controller | CliAdmin.
+            matches!(
+                role,
+                Some(PeerRole::CsiController | PeerRole::Controller | PeerRole::CliAdmin)
+            )
+        }
     }) else {
         return reply_error(Error::Unauthorized);
     };
     let input_reserved = admin.input_reserved;
     let admin = admin.owner.clone();
     let Some(recovery_wake) = state.attachment_recovery.clone() else {
-        return work::message(request.into_body(), state, move |bytes| {
+        return work::message_class(request.into_body(), state, Class::Control, move |bytes| {
             dispatch_admin(admin.as_ref(), bytes, input_reserved, &mut false)
         })
         .await;
     };
-    let (prepared, bytes) = match work::prepare_message(request.into_body(), state).await {
-        Ok(message) => message,
-        Err(error) => return reply_error(error),
-    };
+    let (prepared, bytes) =
+        match work::prepare_message_class(request.into_body(), state, Class::Control).await {
+            Ok(message) => message,
+            Err(error) => return reply_error(error),
+        };
     work::run_message_then(
         prepared,
         move || {
@@ -291,10 +305,11 @@ pub(super) async fn call(
         let wake = checkpoint.filter(|_| owner.background_checkpoint_due());
         response.finish().map(|bytes| (bytes, wake))
     };
-    let (prepared, bytes) = match work::prepare_message(request.into_body(), state).await {
-        Ok(message) => message,
-        Err(error) => return reply_error(error),
-    };
+    let (prepared, bytes) =
+        match work::prepare_message_class(request.into_body(), state, Class::Block).await {
+            Ok(message) => message,
+            Err(error) => return reply_error(error),
+        };
     if let (Some(lane), Some(owner)) = (&state.block_ready, ready_owner) {
         match ready_sector(&bytes, writer, maximum) {
             Ok(Some(sector)) => {
@@ -336,7 +351,7 @@ pub(super) async fn read(
         Ok(writer) => writer,
         Err(e) => return reply_error(e),
     };
-    let mut permit = match work::admit(state, 128).await {
+    let mut permit = match work::admit_class(state, Class::Block, 128).await {
         Ok(permit) => permit,
         Err(e) => return reply_error(e),
     };

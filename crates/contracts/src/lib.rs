@@ -6,8 +6,10 @@ use std::{
     sync::Arc,
 };
 pub mod admission;
+pub mod agent;
 pub mod block;
 pub mod containers;
+pub mod files;
 pub mod frames;
 mod local;
 pub mod puts;
@@ -268,7 +270,8 @@ pub trait BlobPort {
     fn apply_decision(&self, decision: &OperationDecision) -> Result<()>;
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FileProperty {
     pub namespace: String,
     pub name: String,

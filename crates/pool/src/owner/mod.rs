@@ -421,6 +421,14 @@ impl Pool {
         crate::filesystem::read_registration(self.store.get(&key)?.as_deref())
     }
 
+    pub fn files_port(
+        &self,
+        dataset: DatasetId,
+        create: bool,
+    ) -> Result<Arc<dyn contracts::files::FilesPort>> {
+        Ok(self.filesystem(dataset, create)?)
+    }
+
     pub fn filesystem(&self, dataset: DatasetId, create: bool) -> Result<Arc<Files>> {
         if dataset == crate::SYSTEM_DATASET {
             return Err(Error::InvalidArgument(

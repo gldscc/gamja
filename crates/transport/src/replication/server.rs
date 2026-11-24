@@ -7,7 +7,7 @@ use crate::{
 };
 use contracts::replication::{QuorumReplica, ShardStore};
 use hyper::{Request, Response, body::Incoming};
-use model::{ChunkId, Error, Result};
+use model::{ChunkId, Error, Result, io::Class};
 use std::{
     io::{self, Read},
     sync::Arc,
@@ -95,9 +95,10 @@ async fn replicate_batch(
 ) -> Response<ResponseBody> {
     let max_stream_bytes = state.config.max_stream_bytes;
     let memory_reserve = state.config.memory_reserve.clone();
-    work::upload(
+    work::upload_class(
         request.into_body(),
         &state,
+        Class::Control,
         repl_wire::REPLICATE_ENVELOPE_OVERHEAD,
         move |input| {
             let mut header = [0u8; repl_wire::REQUEST_HEADER_BYTES];
@@ -128,7 +129,7 @@ async fn read_fence(
     quorum: Arc<dyn QuorumReplica>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    work::message(request.into_body(), &state, move |bytes| {
+    work::message_class(request.into_body(), &state, Class::Control, move |bytes| {
         let (cmd, mut d) = Decoder::request(bytes)?;
         if cmd != repl_wire::CMD_READ_FENCE {
             return Err(Error::InvalidArgument("invalid ReadFence command"));
@@ -146,7 +147,7 @@ async fn fetch_log(
     quorum: Arc<dyn QuorumReplica>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    let mut permit = match work::admit(&state, 4 * wire::FRAME_BYTES).await {
+    let mut permit = match work::admit_class(&state, Class::Control, 4 * wire::FRAME_BYTES).await {
         Ok(permit) => permit,
         Err(error) => return reply_error(error),
     };
@@ -273,9 +274,10 @@ async fn put_shard(
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
     let max_stream_bytes = state.config.max_stream_bytes;
-    work::upload(
+    work::upload_class(
         request.into_body(),
         &state,
+        Class::Background,
         repl_wire::PUT_SHARD_PREFIX_BYTES,
         move |input| {
             let mut prefix = [0u8; repl_wire::PUT_SHARD_PREFIX_BYTES];
@@ -301,7 +303,7 @@ async fn get_shard(
     state: Arc<ServerState>,
     is_range: bool,
 ) -> Response<ResponseBody> {
-    let permit = match work::admit(&state, 4 * wire::FRAME_BYTES).await {
+    let permit = match work::admit_class(&state, Class::Background, 4 * wire::FRAME_BYTES).await {
         Ok(permit) => permit,
         Err(error) => return reply_error(error),
     };
@@ -395,23 +397,28 @@ async fn head_shard(
     shards: Arc<dyn ShardStore>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    work::message(request.into_body(), &state, move |bytes| {
-        let (cmd, mut d) = Decoder::request(bytes)?;
-        if cmd != repl_wire::CMD_HEAD_SHARD {
-            return Err(Error::InvalidArgument("invalid HeadShard command"));
-        }
-        let key = repl_wire::decode_shard_key(&mut d)?;
-        let verify_checksum = match d.u8()? {
-            0 => false,
-            1 => true,
-            _ => return Err(Error::InvalidArgument("invalid HeadShard verify flag")),
-        };
-        d.finish()?;
-        let meta = shards.head_shard(key, verify_checksum)?;
-        let mut e = Encoder::response();
-        repl_wire::encode_shard_meta(&mut e, meta)?;
-        e.finish()
-    })
+    work::message_class(
+        request.into_body(),
+        &state,
+        Class::Background,
+        move |bytes| {
+            let (cmd, mut d) = Decoder::request(bytes)?;
+            if cmd != repl_wire::CMD_HEAD_SHARD {
+                return Err(Error::InvalidArgument("invalid HeadShard command"));
+            }
+            let key = repl_wire::decode_shard_key(&mut d)?;
+            let verify_checksum = match d.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(Error::InvalidArgument("invalid HeadShard verify flag")),
+            };
+            d.finish()?;
+            let meta = shards.head_shard(key, verify_checksum)?;
+            let mut e = Encoder::response();
+            repl_wire::encode_shard_meta(&mut e, meta)?;
+            e.finish()
+        },
+    )
     .await
 }
 
@@ -420,15 +427,20 @@ async fn delete_shard(
     shards: Arc<dyn ShardStore>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    work::message(request.into_body(), &state, move |bytes| {
-        let (cmd, mut d) = Decoder::request(bytes)?;
-        if cmd != repl_wire::CMD_DELETE_SHARD {
-            return Err(Error::InvalidArgument("invalid DeleteShard command"));
-        }
-        let key = repl_wire::decode_shard_key(&mut d)?;
-        d.finish()?;
-        shards.delete_shard(key)?;
-        Ok(Encoder::EMPTY_SUCCESS.to_vec())
-    })
+    work::message_class(
+        request.into_body(),
+        &state,
+        Class::Background,
+        move |bytes| {
+            let (cmd, mut d) = Decoder::request(bytes)?;
+            if cmd != repl_wire::CMD_DELETE_SHARD {
+                return Err(Error::InvalidArgument("invalid DeleteShard command"));
+            }
+            let key = repl_wire::decode_shard_key(&mut d)?;
+            d.finish()?;
+            shards.delete_shard(key)?;
+            Ok(Encoder::EMPTY_SUCCESS.to_vec())
+        },
+    )
     .await
 }

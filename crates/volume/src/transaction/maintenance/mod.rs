@@ -71,6 +71,11 @@ impl Store {
             self.inner.fenced.store(true, Ordering::Release);
             return Err(error);
         }
+        if let Ok(pending) = group.pending_free_segments() {
+            self.inner
+                .last_pending_free_segments
+                .store(pending, Ordering::Relaxed);
+        }
         match result {
             Ok(result) => result,
             Err(payload) => {

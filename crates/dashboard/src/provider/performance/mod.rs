@@ -1,19 +1,19 @@
 use crate::model::Performance;
+use contracts::agent::IoTelemetryCounters;
 use std::time::Instant;
-use volume::telemetry::Counters;
 
-pub(super) struct Window {
+pub struct Window {
     at: Instant,
-    counters: Counters,
+    counters: IoTelemetryCounters,
 }
 impl Window {
-    pub(super) fn new(counters: Counters) -> Self {
+    pub fn new(counters: IoTelemetryCounters) -> Self {
         Self {
             at: Instant::now(),
             counters,
         }
     }
-    pub(super) fn sample(&mut self, next: Counters) -> Performance {
+    pub fn sample(&mut self, next: IoTelemetryCounters) -> Performance {
         let now = Instant::now();
         let seconds = now.duration_since(self.at).as_secs_f64().max(0.001);
         let delta = |a: u64, b: u64| a.saturating_sub(b) as f64 / seconds;

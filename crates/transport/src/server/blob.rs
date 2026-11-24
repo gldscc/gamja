@@ -2,7 +2,7 @@ use super::{ResponseBody, ServerState, limits, reply_error, work};
 use crate::wire::{self, Decoder, Encoder};
 use contracts::BlobPort;
 use hyper::{Request, Response, body::Incoming};
-use model::Error;
+use model::{Error, io::Class};
 use std::sync::Arc;
 
 pub(super) async fn prepare(
@@ -10,21 +10,27 @@ pub(super) async fn prepare(
     service: Arc<dyn BlobPort + Send + Sync>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    work::upload(request.into_body(), &state, 35, move |input| {
-        let mut prefix = [0u8; 35];
-        input.read_exact(&mut prefix)?;
-        let (command, mut d) = Decoder::request(&prefix)?;
-        if command != wire::PREPARE {
-            return Err(Error::InvalidArgument("invalid Blob prepare command"));
-        }
-        let dataset = d.dataset()?;
-        let operation = d.operation()?;
-        d.finish()?;
-        let receipt = service.prepare(dataset, operation, input)?;
-        let mut e = Encoder::response();
-        e.receipt(&receipt);
-        e.finish()
-    })
+    work::upload_class(
+        request.into_body(),
+        &state,
+        Class::Other,
+        35,
+        move |input| {
+            let mut prefix = [0u8; 35];
+            input.read_exact(&mut prefix)?;
+            let (command, mut d) = Decoder::request(&prefix)?;
+            if command != wire::PREPARE {
+                return Err(Error::InvalidArgument("invalid Blob prepare command"));
+            }
+            let dataset = d.dataset()?;
+            let operation = d.operation()?;
+            d.finish()?;
+            let receipt = service.prepare(dataset, operation, input)?;
+            let mut e = Encoder::response();
+            e.receipt(&receipt);
+            e.finish()
+        },
+    )
     .await
 }
 
@@ -33,7 +39,7 @@ pub(super) async fn apply(
     service: Arc<dyn BlobPort + Send + Sync>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    work::message(request.into_body(), &state, move |bytes| {
+    work::message_class(request.into_body(), &state, Class::Other, move |bytes| {
         let (command, mut d) = Decoder::request(bytes)?;
         if command != wire::APPLY {
             return Err(Error::InvalidArgument("invalid Blob decision command"));
@@ -51,7 +57,7 @@ pub(super) async fn read(
     service: Arc<dyn BlobPort + Send + Sync>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    let permit = match work::admit(&state, wire::MAX_MESSAGE).await {
+    let permit = match work::admit_class(&state, Class::Other, wire::MAX_MESSAGE).await {
         Ok(permit) => permit,
         Err(e) => return reply_error(e),
     };

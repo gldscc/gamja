@@ -1,0 +1,129 @@
+//! Binary wire codecs for `/v1/catalog` (`contracts::containers::Directory` + `UploadActivity`,
+//! commands `80..=86`).
+
+use super::{Decoder, Encoder};
+use contracts::containers::{Container, Create, Kind};
+use model::{DatasetId, Error, Result};
+
+pub(crate) const PATH: &str = "/v1/catalog";
+
+pub(crate) const CMD_LIST: u8 = 80;
+pub(crate) const CMD_CREATE: u8 = 81;
+pub(crate) const CMD_DELETE: u8 = 82;
+pub(crate) const CMD_RESOLVE: u8 = 83;
+pub(crate) const CMD_LEASE_ENTER: u8 = 84;
+pub(crate) const CMD_LEASE_RELEASE: u8 = 85;
+pub(crate) const CMD_UPLOAD_ACTIVITY: u8 = 86;
+
+/// Default TTL requested by `CatalogClient::enter` (30 seconds).
+pub(crate) const DEFAULT_LEASE_TTL_MS: u32 = 30_000;
+/// Maximum TTL granted by the server for a remote catalog lease (60 seconds).
+pub(crate) const MAX_LEASE_TTL_MS: u32 = 60_000;
+/// Maximum containers encoded in one `CATALOG_LIST` reply.
+pub(crate) const MAX_CATALOG_CONTAINERS: usize = 512;
+
+pub(crate) fn encode_kind(enc: &mut Encoder, kind: Kind) {
+    enc.u8(match kind {
+        Kind::Bucket => 0,
+        Kind::Share => 1,
+    });
+}
+
+pub(crate) fn decode_kind(dec: &mut Decoder<'_>) -> Result<Kind> {
+    match dec.u8()? {
+        0 => Ok(Kind::Bucket),
+        1 => Ok(Kind::Share),
+        _ => Err(Error::InvalidArgument("invalid catalog container kind")),
+    }
+}
+
+pub(crate) fn encode_container(enc: &mut Encoder, c: &Container) -> Result<()> {
+    encode_kind(enc, c.kind);
+    enc.string(&c.name)?;
+    enc.string(&c.id)?;
+    enc.u64(c.dataset);
+    enc.u64(c.revision);
+    enc.u32(c.slot);
+    enc.u8(u8::from(c.read_only));
+    Ok(())
+}
+
+pub(crate) fn decode_container(dec: &mut Decoder<'_>) -> Result<Container> {
+    let kind = decode_kind(dec)?;
+    let name = dec.string()?;
+    let id = dec.string()?;
+    let dataset = dec.u64()?;
+    let revision = dec.u64()?;
+    let slot = dec.u32()?;
+    let read_only = match dec.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(Error::Corruption("invalid container read_only flag".into())),
+    };
+    Ok(Container {
+        kind,
+        name,
+        id,
+        dataset,
+        revision,
+        slot,
+        read_only,
+    })
+}
+
+pub(crate) fn encode_create(enc: &mut Encoder, req: &Create) -> Result<()> {
+    encode_kind(enc, req.kind);
+    enc.string(&req.name)?;
+    enc.u8(u8::from(req.read_only));
+    encode_opt_u32(enc, req.uid);
+    encode_opt_u32(enc, req.gid);
+    encode_opt_u32(enc, req.mode);
+    Ok(())
+}
+
+pub(crate) fn decode_create(dec: &mut Decoder<'_>) -> Result<Create> {
+    let kind = decode_kind(dec)?;
+    let name = dec.string()?;
+    let read_only = match dec.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(Error::InvalidArgument("invalid catalog read_only flag")),
+    };
+    let uid = decode_opt_u32(dec)?;
+    let gid = decode_opt_u32(dec)?;
+    let mode = decode_opt_u32(dec)?;
+    Ok(Create {
+        kind,
+        name,
+        read_only,
+        uid,
+        gid,
+        mode,
+    })
+}
+
+pub(crate) fn encode_dataset(enc: &mut Encoder, dataset: DatasetId) {
+    enc.u64(dataset.0);
+}
+
+pub(crate) fn decode_dataset(dec: &mut Decoder<'_>) -> Result<DatasetId> {
+    Ok(DatasetId(dec.u64()?))
+}
+
+fn encode_opt_u32(enc: &mut Encoder, val: Option<u32>) {
+    match val {
+        None => enc.u8(0),
+        Some(v) => {
+            enc.u8(1);
+            enc.u32(v);
+        }
+    }
+}
+
+fn decode_opt_u32(dec: &mut Decoder<'_>) -> Result<Option<u32>> {
+    match dec.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(dec.u32()?)),
+        _ => Err(Error::InvalidArgument("invalid optional u32 tag")),
+    }
+}

@@ -1,12 +1,96 @@
-//! Isolated embedded console backed by a temporary image.
+//! Isolated embedded console preview backed by fixture telemetry and in-memory auth state.
+use contracts::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
 use dashboard::{
     Dashboard, Settings,
-    model::Service,
-    provider::{NativeProvider, Provider},
+    model::{Service, Snapshot},
+    provider::{Provider, now_ms},
 };
-use model::{Error, Result};
-use std::{net::SocketAddr, sync::Arc};
-use volume::Limits;
+use model::{ChunkId, Error, Result};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Default)]
+struct MemoryState(Mutex<BTreeMap<String, Vec<u8>>>);
+
+impl StateStore for MemoryState {
+    fn load(&self, key: &str) -> Result<Option<StateValue>> {
+        Ok(self.0.lock().unwrap().get(key).cloned().map(Into::into))
+    }
+    fn save(&self, key: &str, value: &[u8]) -> Result<()> {
+        self.0.lock().unwrap().insert(key.into(), value.into());
+        Ok(())
+    }
+    fn remove(&self, key: &str) -> Result<()> {
+        self.0.lock().unwrap().remove(key);
+        Ok(())
+    }
+    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
+        let state = self.0.lock().unwrap();
+        let mut keys: Vec<_> = state
+            .keys()
+            .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
+            .take(limit + 1)
+            .cloned()
+            .collect();
+        let next_cursor = if keys.len() > limit {
+            keys.pop();
+            keys.last().cloned()
+        } else {
+            None
+        };
+        Ok(StatePage { keys, next_cursor })
+    }
+    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
+        let mut state = self.0.lock().unwrap();
+        for c in changes {
+            let existing = state.get(&c.key);
+            let ok = match c.condition {
+                StateCondition::Any => true,
+                StateCondition::Missing => existing.is_none(),
+                StateCondition::Revision(rev) => {
+                    existing.is_some_and(|v| ChunkId::from_bytes(v) == rev)
+                }
+            };
+            if !ok {
+                return Err(Error::Conflict("CAS".into()));
+            }
+        }
+        for c in changes {
+            match &c.value {
+                Some(v) => {
+                    state.insert(c.key.clone(), v.clone());
+                }
+                None => {
+                    state.remove(&c.key);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct PreviewProvider {
+    bind: SocketAddr,
+}
+
+impl Provider for PreviewProvider {
+    fn snapshot(&self) -> Result<Snapshot> {
+        let mut snapshot: Snapshot = serde_json::from_str(include_str!("fixtures/overview.json"))
+            .map_err(|e| Error::Backend(Box::new(e)))?;
+        snapshot.captured_at_ms = now_ms();
+        snapshot.services = vec![Service {
+            name: "Console / IAM".into(),
+            state: "listening".into(),
+            endpoint: Some(self.bind.to_string()),
+            detail: "Shared auth listener".into(),
+        }];
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
@@ -37,33 +121,13 @@ async fn main() -> Result<()> {
     let password = std::env::var("GAMJA_CONSOLE_PASSWORD").map_err(|_| {
         Error::InvalidArgument("set GAMJA_CONSOLE_PASSWORD for this isolated example")
     })?;
-    let temporary = tempfile::tempdir()?;
-    let path = temporary.path().join("console.image");
-    let pool = Arc::new(pool::Pool::create_image(
-        &path,
-        256 * 1024 * 1024,
-        Limits::default(),
-    )?);
-    let provider: Arc<dyn Provider> = Arc::new(NativeProvider::new(
-        pool.raw_store(),
-        vec![Service {
-            name: "Console / IAM".into(),
-            state: "ready".into(),
-            endpoint: Some(bind.to_string()),
-            detail: "Shared auth listener".into(),
-        }],
-    )?);
+    let provider: Arc<dyn Provider> = Arc::new(PreviewProvider { bind });
     let ui = Dashboard::new(provider, Settings::default()).await?;
     let mut config = auth::Config::new(&format!("http://{bind}"))?;
     config.allow_insecure_loopback = true;
     config.bootstrap_admin_password = Some(zeroize::Zeroizing::new(password));
     config.console = Some(ui);
-    let raw = pool.raw_store();
-    config.memory_reserve = Some(Arc::new(move |bytes| {
-        Ok(Box::new(raw.reserve_memory(bytes)?) as Box<dyn Send>)
-    }));
-    let authority =
-        auth::Authority::new(pool.protocol_records("console-example-auth")?, config).await?;
+    let authority = auth::Authority::new(Arc::new(MemoryState::default()), config).await?;
     let listener = authority.serve(bind).await?;
     eprintln!("Local: http://{}/console/", listener.local_addr());
     tokio::signal::ctrl_c().await?;
