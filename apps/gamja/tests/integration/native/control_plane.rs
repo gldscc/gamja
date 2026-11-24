@@ -40,7 +40,7 @@ fn serve_authority() {
         "serve".into(),
         env::var_os("GAMJA_TEST_AUTHORITY_CONFIG").expect("test authority configuration"),
     ];
-    ::control_plane::run(&args).unwrap();
+    ::gamja_controller::run(&args).unwrap();
 }
 
 #[test]
@@ -287,7 +287,7 @@ reserved=true
     let owner_file = dir.join("owner.json");
     fs::write(&owner_file, serde_json::to_vec(&approved().owner).unwrap()).unwrap();
     let submit = |action: &str, record: &Path| {
-        ::control_plane::run(&[
+        ::gamja_controller::run(&[
             action.into(),
             client_path.clone().into_os_string(),
             record.as_os_str().to_owned(),

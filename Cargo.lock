@@ -359,21 +359,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "control-plane"
-version = "0.1.0"
-dependencies = [
- "constant_time_eq",
- "kv",
- "model",
- "placement",
- "serde",
- "serde_json",
- "tokio",
- "transport",
- "volume",
-]
-
-[[package]]
 name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -868,10 +853,10 @@ dependencies = [
  "auth",
  "base64 0.22.1",
  "contracts",
- "control-plane",
  "dashboard",
  "ed25519-dalek",
  "filesystem",
+ "gamja-controller",
  "hmac 0.12.1",
  "http",
  "ipnet",
@@ -931,6 +916,27 @@ dependencies = [
  "tower",
  "transport",
  "ureq",
+ "volume",
+ "zeroize",
+]
+
+[[package]]
+name = "gamja-controller"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "constant_time_eq",
+ "contracts",
+ "getrandom 0.4.3",
+ "kv",
+ "model",
+ "placement",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "transport",
  "volume",
  "zeroize",
 ]
@@ -3301,6 +3307,7 @@ dependencies = [
  "constant_time_eq",
  "contracts",
  "der",
+ "getrandom 0.4.3",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -3310,8 +3317,11 @@ dependencies = [
  "nfs-v4",
  "node",
  "onc-xdr",
+ "pem-rfc7468",
  "pool",
+ "ring",
  "rustls",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "storage",

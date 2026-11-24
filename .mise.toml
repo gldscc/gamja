@@ -14,8 +14,12 @@ description = "Build the Gamja storage server"
 run = "cargo build --locked -p gamja"
 
 [tasks."build:control-plane"]
-description = "Build the placement authority executable"
-run = "cargo build --locked -p control-plane"
+description = "Build the gamja-controller placement, CA, and quorum HA executable"
+run = "cargo build --locked -p gamja-controller"
+
+[tasks."build:controller"]
+description = "Build the gamja-controller executable"
+run = "cargo build --locked -p gamja-controller"
 
 [tasks."build:block-csi"]
 description = "Build the Block CSI executable"
@@ -42,8 +46,8 @@ description = "Run the server package tests"
 run = "cargo test --locked -p gamja"
 
 [tasks."test:control-plane"]
-description = "Test the placement authority and its outage boundary"
-run = ["cargo test --locked -p control-plane", "cargo test --locked -p gamja --test integration control_outage"]
+description = "Test gamja-controller HA/CA/audit and the control-outage boundary"
+run = ["cargo test --locked -p gamja-controller", "cargo test --locked -p gamja --test integration control_outage"]
 
 [tasks."test:block-csi"]
 description = "Run the Block CSI package tests"

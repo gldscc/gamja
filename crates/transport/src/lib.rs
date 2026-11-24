@@ -1,6 +1,7 @@
 //! Authenticated, bounded HTTP/1 adapters. Owner ports can authenticate peers with direct TLS
 //! and single-port `:7000` SPIFFE mTLS multiplexing, plus `:9090` zero-dep Prometheus metrics.
 
+pub mod bootstrap;
 pub mod client;
 pub mod control;
 pub mod metrics;
@@ -10,26 +11,38 @@ pub mod server;
 mod tls;
 mod wire;
 
+pub use bootstrap::{
+    ActiveBootstrapMode, BootstrapConfig, BootstrapHandle, BootstrapMode, DEFAULT_PKI_DIR,
+    PinnedCaVerifier, PkiMaterial, TlsReloadCallback, agents_to_endpoints, bootstrap,
+    pinned_tls_client_config, write_pki_files_atomic,
+};
 pub use client::{
     AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, BlobClient, BlockAdminClient,
     BlockClient, CatalogClient, ClientConfig, CloneCapabilities, FilesClient, MetadataClient,
     ObjectClient, StateClient,
 };
+pub use control::ControllerClient;
 pub use metrics::{
     MAX_METRICS_REPLY_BYTES, MetricsServerHandle, MetricsSnapshot, MetricsSource,
     PROMETHEUS_CONTENT_TYPE, RpcMetrics, RpcMetricsSnapshot, RpcRouteSnapshot, render_prometheus,
     start_metrics_server,
 };
 pub use pki::{
-    PeerPrincipal, PeerRole, extract_optional_peer_principal, extract_peer_principal,
-    extract_peer_principal_from_pem, parse_spiffe_uri,
+    CaAuthority, CaRootMaterial, DEFAULT_RENEW_BEFORE_SECS, GeneratedKeypair, JOIN_TOKEN_PREFIX,
+    JoinToken, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerPrincipal, PeerRole, ROOT_CA_TTL_SECS,
+    SignedLeafCert, cert_not_after_unix_secs, cert_pem_not_after_unix_secs, cert_pem_sha256_pin,
+    cert_sha256_pin, enroll_pop_message, extract_optional_peer_principal, extract_peer_principal,
+    extract_peer_principal_from_pem, generate_keypair_and_pop, generate_root_ca, hash_join_secret,
+    parse_spiffe_uri, renew_pop_message, unix_now_ms, unix_now_secs, verify_join_secret,
+    verify_pop,
 };
 pub use replication::{ReplicationClient, start_replication, start_replication_tls};
 pub use server::{
-    AuthMode, BlockAdminPeer, BlockServices, CatalogServices, FilesAdmissionHook,
-    FilesDatasetResolver, FilesServices, MemoryReserve, MultiplexServices, ObjectScopeResolver,
-    ObjectServices, ServerConfig, ServerHandle, StateNamespaceResolver, StateServices, start_blob,
-    start_block, start_block_tls, start_metadata, start_multiplex, start_multiplex_tls,
+    AuthMode, BlockAdminPeer, BlockServices, CatalogServices, ControllerHandler,
+    ControllerHttpRequest, ControllerHttpResponse, FilesAdmissionHook, FilesDatasetResolver,
+    FilesServices, MemoryReserve, MultiplexServices, ObjectScopeResolver, ObjectServices,
+    ServerConfig, ServerHandle, StateNamespaceResolver, StateServices, start_blob, start_block,
+    start_block_tls, start_controller_tls, start_metadata, start_multiplex, start_multiplex_tls,
     start_objects, start_objects_tls,
 };
 pub use tls::peer_writer_identity;

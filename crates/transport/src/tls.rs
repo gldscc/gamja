@@ -16,6 +16,15 @@ pub(crate) fn server(
     key: &[u8],
     client_ca: &[u8],
 ) -> Result<tokio_rustls::TlsAcceptor> {
+    server_with_client_auth(certificate, key, client_ca, false)
+}
+
+pub(crate) fn server_with_client_auth(
+    certificate: &[u8],
+    key: &[u8],
+    client_ca: &[u8],
+    allow_unauthenticated: bool,
+) -> Result<tokio_rustls::TlsAcceptor> {
     let certificate = CertificateDer::pem_slice_iter(certificate)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|_| invalid())?;
@@ -27,9 +36,12 @@ pub(crate) fn server(
             .map_err(|_| invalid())?;
     }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .build()
-        .map_err(|_| invalid())?;
+    let mut builder =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone());
+    if allow_unauthenticated {
+        builder = builder.allow_unauthenticated();
+    }
+    let verifier = builder.build().map_err(|_| invalid())?;
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|_| invalid())?
