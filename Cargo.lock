@@ -3446,6 +3446,7 @@ dependencies = [
  "blake3",
  "getrandom 0.4.3",
  "io-uring",
+ "libc",
  "model",
  "rustix",
  "tempfile",

@@ -207,7 +207,7 @@ mod tests {
         tx.commit().unwrap();
         assert_eq!(old.get(b"key").unwrap().unwrap().as_ref(), b"old");
         assert_eq!(store.get(b"key").unwrap().unwrap().as_ref(), b"new");
-        assert!(store.budget_stats().cache_bytes <= 2 << 20);
+        assert!(store.budget_stats().cache_bytes <= store.limits().cache_bytes);
     }
 
     #[cfg(unix)]
@@ -357,7 +357,7 @@ mod tests {
         }
         assert_eq!(crate::tree::codec::checksum_checks() - before, 4);
         tx.abort().unwrap();
-        assert!(store.budget_stats().cache_bytes <= 2 << 20);
+        assert!(store.budget_stats().cache_bytes <= store.limits().cache_bytes);
     }
 
     #[test]

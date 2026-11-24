@@ -103,7 +103,8 @@ impl<'a> PoolPlan<'a> {
         let mut limits = total.clone();
         limits.memory_bytes = memory_bytes;
         limits.cache_bytes = share(total.cache_bytes);
-        limits.max_read_views = share(total.max_read_views);
+        limits.max_read_views =
+            share(total.max_read_views).max(usize::from(self.files.max_read_views > 1));
         limits.max_write_waiters = share(total.max_write_waiters);
         limits.max_result_bytes = share(total.max_result_bytes);
         self.files.memory_bytes -= limits.memory_bytes;
@@ -293,7 +294,10 @@ pub struct Memory {
 }
 impl Memory {
     fn build(&self) -> Result<volume::Limits> {
-        let mut limits = volume::Limits::default();
+        let mut limits = match self.memory_bytes {
+            Some(memory_bytes) => volume::Limits::for_memory_budget(memory_bytes)?,
+            None => volume::Limits::from_system(),
+        };
         macro_rules! field {
             ($name:ident) => {
                 if let Some(value) = self.$name {
@@ -301,7 +305,6 @@ impl Memory {
                 }
             };
         }
-        field!(memory_bytes);
         field!(cache_bytes);
         field!(max_read_views);
         field!(max_write_waiters);

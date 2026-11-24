@@ -106,7 +106,9 @@ capabilities:
 {{- if .Values.block.enabled -}}
 {{- if or (empty .Values.block.existingClaim) (hasKey $claims .Values.block.existingClaim) }}{{ fail "block.existingClaim must name a distinct existing filesystem PVC" }}{{ end -}}
 {{- if or (empty .Values.block.tokenSecretName) (empty .Values.block.writer) (eq .Values.block.writer "00000000000000000000000000000000") }}{{ fail "Block requires a token Secret and a nonzero writer identity" }}{{ end -}}
+{{- if and .Values.native.limits (hasKey .Values.native.limits "memory_bytes") (ne .Values.native.limits.memory_bytes nil) -}}
 {{- if ge (int64 .Values.block.memoryBytes) (int64 .Values.native.limits.memory_bytes) }}{{ fail "block.memoryBytes must leave a memory share for the main Pool" }}{{ end -}}
+{{- end -}}
 {{- end -}}
 {{- if .Values.registry.enabled -}}
 {{- if not .Values.auth.oidc.enabled }}{{ fail "registry requires external OIDC" }}{{ end -}}

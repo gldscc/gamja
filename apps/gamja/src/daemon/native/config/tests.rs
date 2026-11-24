@@ -1094,3 +1094,220 @@ fn replication_config_validates_mtls_directories_ports_and_env_overlays() {
         );
     }
 }
+
+#[test]
+fn memory_limits_omitted_uses_system_auto_sizing_and_allows_field_overrides() {
+    let before = volume::Limits::from_system();
+    let settings = Settings::check_env_with(required()).unwrap();
+    let auto = settings.limits().unwrap();
+    let after = volume::Limits::from_system();
+    assert!(auto.memory_bytes >= volume::Limits::min_memory_bytes());
+    assert_eq!(
+        auto,
+        volume::Limits::for_memory_budget(auto.memory_bytes).unwrap()
+    );
+    if before == after {
+        assert_eq!(auto, before);
+    }
+
+    let mut overridden = required();
+    overridden.extend(pairs(&[
+        ("GAMJA_CONFIG__LIMITS__CACHE_BYTES", "1048576"),
+        ("GAMJA_CONFIG__LIMITS__MAX_READ_VIEWS", "6"),
+    ]));
+    let settings = Settings::check_env_with(overridden).unwrap();
+    let limits = settings.limits().unwrap();
+    let base = volume::Limits::for_memory_budget(limits.memory_bytes).unwrap();
+    assert_eq!(limits.cache_bytes, 1_048_576);
+    assert_eq!(limits.max_read_views, 6);
+    assert_eq!(limits.max_write_waiters, base.max_write_waiters);
+    assert_eq!(limits.max_write_operations, base.max_write_operations);
+    assert_eq!(limits.max_write_bytes, base.max_write_bytes);
+    assert_eq!(limits.max_result_bytes, base.max_result_bytes);
+    assert_eq!(limits.max_transfer_bytes, base.max_transfer_bytes);
+
+    // Per-field override exceeding auto-sized memory budget must still fail validate().
+    let mut invalid = required();
+    invalid.push((
+        "GAMJA_CONFIG__LIMITS__CACHE_BYTES".into(),
+        (auto.memory_bytes.saturating_add(16 * 1024 * 1024))
+            .to_string()
+            .into(),
+    ));
+    assert!(Settings::check_env_with(invalid).is_err());
+}
+
+#[test]
+fn memory_limits_explicit_20mib_scales_proportionally_and_respects_overrides() {
+    let floor = volume::MIN_AUTO_MEMORY_BYTES;
+    assert_eq!(floor, 20 * 1024 * 1024);
+
+    let mut env = required();
+    env.push((
+        "GAMJA_CONFIG__LIMITS__MEMORY_BYTES".into(),
+        floor.to_string().into(),
+    ));
+    let settings = Settings::check_env_with(env.clone()).unwrap();
+    let scaled = settings.limits().unwrap();
+    assert_eq!(scaled, volume::Limits::for_memory_budget(floor).unwrap());
+    assert_eq!(scaled.memory_bytes, 20 * 1024 * 1024);
+    assert_eq!(scaled.cache_bytes, 12 * 1024 * 1024);
+    assert_eq!(scaled.max_result_bytes, 10 * 1024 * 1024);
+    assert_eq!(scaled.max_write_bytes, 2_621_440);
+    assert_eq!(scaled.max_transfer_bytes, 655_360);
+    assert_eq!(scaled.max_read_views, 10);
+    assert_eq!(scaled.max_write_waiters, 10);
+    assert_eq!(scaled.max_write_operations, 320);
+
+    // Partial explicit overrides take precedence while omitted fields keep proportional scaling.
+    let mut partial = env.clone();
+    partial.extend(pairs(&[
+        ("GAMJA_CONFIG__LIMITS__CACHE_BYTES", "4194304"),
+        ("GAMJA_CONFIG__LIMITS__MAX_READ_VIEWS", "24"),
+        ("GAMJA_CONFIG__LIMITS__MAX_WRITE_OPERATIONS", "256"),
+    ]));
+    let limits = Settings::check_env_with(partial).unwrap().limits().unwrap();
+    assert_eq!(limits.memory_bytes, floor);
+    assert_eq!(limits.cache_bytes, 4 * 1024 * 1024);
+    assert_eq!(limits.max_read_views, 24);
+    assert_eq!(limits.max_write_operations, 256);
+    assert_eq!(limits.max_write_waiters, scaled.max_write_waiters);
+    assert_eq!(limits.max_write_bytes, scaled.max_write_bytes);
+    assert_eq!(limits.max_result_bytes, scaled.max_result_bytes);
+    assert_eq!(limits.max_transfer_bytes, scaled.max_transfer_bytes);
+
+    // Full explicit overrides take precedence over every derived field.
+    let mut full = env.clone();
+    full.extend(pairs(&[
+        ("GAMJA_CONFIG__LIMITS__CACHE_BYTES", "8388608"),
+        ("GAMJA_CONFIG__LIMITS__MAX_READ_VIEWS", "32"),
+        ("GAMJA_CONFIG__LIMITS__MAX_WRITE_WAITERS", "12"),
+        ("GAMJA_CONFIG__LIMITS__MAX_WRITE_OPERATIONS", "400"),
+        ("GAMJA_CONFIG__LIMITS__MAX_WRITE_BYTES", "2097152"),
+        ("GAMJA_CONFIG__LIMITS__MAX_RESULT_BYTES", "8388608"),
+        ("GAMJA_CONFIG__LIMITS__MAX_TRANSFER_BYTES", "524288"),
+    ]));
+    let limits = Settings::check_env_with(full).unwrap().limits().unwrap();
+    assert_eq!(
+        limits,
+        volume::Limits {
+            memory_bytes: floor,
+            cache_bytes: 8 * 1024 * 1024,
+            max_read_views: 32,
+            max_write_waiters: 12,
+            max_write_operations: 400,
+            max_write_bytes: 2 * 1024 * 1024,
+            max_result_bytes: 8 * 1024 * 1024,
+            max_transfer_bytes: 512 * 1024,
+        }
+    );
+
+    // Invalid overrides against explicit memory_bytes are rejected.
+    for (key, value) in [
+        (
+            "GAMJA_CONFIG__LIMITS__CACHE_BYTES",
+            (floor + 4096).to_string(),
+        ),
+        (
+            "GAMJA_CONFIG__LIMITS__MAX_RESULT_BYTES",
+            (floor + 1).to_string(),
+        ),
+        ("GAMJA_CONFIG__LIMITS__MAX_READ_VIEWS", "0".to_string()),
+    ] {
+        let mut invalid = env.clone();
+        invalid.push((key.into(), value.into()));
+        assert!(Settings::check_env_with(invalid).is_err(), "{key}");
+    }
+}
+
+#[test]
+fn memory_limits_rejects_below_min_memory_bytes_and_accepts_exact_minimum() {
+    let min = volume::Limits::min_memory_bytes();
+    for below in [0usize, 1, 1024 * 1024, min - 1] {
+        let mut env = required();
+        env.push((
+            "GAMJA_CONFIG__LIMITS__MEMORY_BYTES".into(),
+            below.to_string().into(),
+        ));
+        assert!(
+            Settings::check_env_with(env).is_err(),
+            "memory_bytes={below} below min_memory_bytes={min} must be rejected"
+        );
+    }
+
+    // Also verify TOML [limits] rejects < min_memory_bytes().
+    let dir = tempfile::tempdir().unwrap();
+    let toml_path = dir.path().join("below-min.toml");
+    std::fs::write(
+        &toml_path,
+        format!(
+            "devices=[\"pool.img\"]\ncontrol_socket=\"run/native.sock\"\n[limits]\nmemory_bytes={}\n[auth]\nbind=\"127.0.0.1:0\"\npublic_origin=\"https://storage.example.test\"\n",
+            min - 1
+        ),
+    )
+    .unwrap();
+    assert!(Settings::check_with_env(&toml_path, Vec::<(OsString, OsString)>::new()).is_err());
+
+    // Exact minimum succeeds with valid proportionally scaled limits.
+    let mut exact = required();
+    exact.push((
+        "GAMJA_CONFIG__LIMITS__MEMORY_BYTES".into(),
+        min.to_string().into(),
+    ));
+    let settings = Settings::check_env_with(exact).unwrap();
+    assert_eq!(
+        settings.limits().unwrap(),
+        volume::Limits::for_memory_budget(min).unwrap()
+    );
+}
+
+#[test]
+fn pool_plan_carves_block_share_across_floor_and_large_memory_budgets() {
+    let block_json = r#"{"bind":"127.0.0.1:0","shard":0,"writer":"0123456789abcdef0123456789abcdef","token_file":"/tmp/block-token","pool":{"devices":["/unformatted/block.img"],"memory_bytes":8388608}}"#;
+
+    // 1. At 20 MiB auto-floor, an 8 MiB block share leaves 12 MiB for the main Pool.
+    let mut floor_env = required();
+    floor_env.extend(pairs(&[
+        ("GAMJA_CONFIG__LIMITS__MEMORY_BYTES", "20971520"),
+        ("GAMJA_CONFIG__STORAGE__COORDINATED_IO", "true"),
+        ("GAMJA_CONFIG__BLOCK", block_json),
+    ]));
+    let settings = Settings::check_env_with(floor_env).unwrap();
+    let total = settings.limits().unwrap();
+    let plan = settings.pool_plan(&total).unwrap();
+    let block = plan.block.unwrap().limits;
+    assert_eq!(block.memory_bytes, 8 * 1024 * 1024);
+    assert_eq!(plan.files.memory_bytes, 12 * 1024 * 1024);
+    assert_eq!(
+        plan.files.max_read_views + block.max_read_views,
+        total.max_read_views
+    );
+
+    // 2. At a 16 GiB budget (where max_read_views is capped at 1024 and 1024 * 8 MiB / 16 GiB == 0),
+    // carving an 8 MiB block share still reserves at least 1 read view and validates cleanly.
+    let mut large_env = required();
+    large_env.extend(pairs(&[
+        (
+            "GAMJA_CONFIG__LIMITS__MEMORY_BYTES",
+            &(16usize * 1024 * 1024 * 1024).to_string(),
+        ),
+        ("GAMJA_CONFIG__STORAGE__COORDINATED_IO", "true"),
+        ("GAMJA_CONFIG__BLOCK", block_json),
+    ]));
+    let settings = Settings::check_env_with(large_env).unwrap();
+    let total = settings.limits().unwrap();
+    let plan = settings.pool_plan(&total).unwrap();
+    let block = plan.block.unwrap().limits;
+    assert_eq!(block.memory_bytes, 8 * 1024 * 1024);
+    assert_eq!(block.max_read_views, 1);
+    assert_eq!(plan.files.max_read_views, total.max_read_views - 1);
+
+    // 3. Block share >= total memory_bytes is rejected.
+    let mut oversized = required();
+    oversized.extend(pairs(&[
+        ("GAMJA_CONFIG__LIMITS__MEMORY_BYTES", "8388608"),
+        ("GAMJA_CONFIG__STORAGE__COORDINATED_IO", "true"),
+        ("GAMJA_CONFIG__BLOCK", block_json),
+    ]));
+    assert!(Settings::check_env_with(oversized).is_err());
+}

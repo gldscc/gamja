@@ -43,30 +43,45 @@ impl VerifiedPage {
 }
 
 /// The proof cannot be detached from, or supplied for different, mutable page bytes.
+/// Verified cache hits read `OnceLock` completely lock-free; failed checksums never populate it.
 pub(crate) struct MemoizedPage {
     bytes: [u8; PAGE_BYTES],
-    proof: std::sync::Mutex<Option<PageProof>>,
+    proof: std::sync::OnceLock<PageProof>,
+    /// Serializes only the cold first-time verification race when a raw page is upgraded
+    /// to a verified proof; verified hits never touch this mutex.
+    verify_gate: std::sync::Mutex<()>,
 }
 impl MemoizedPage {
     pub(crate) fn new(bytes: [u8; PAGE_BYTES]) -> Self {
         Self {
             bytes,
-            proof: std::sync::Mutex::new(None),
+            proof: std::sync::OnceLock::new(),
+            verify_gate: std::sync::Mutex::new(()),
         }
     }
     pub(crate) fn bytes(&self) -> &[u8; PAGE_BYTES] {
         &self.bytes
     }
+    /// Lock-free inspection of an already-verified page header, if present.
+    pub(crate) fn cached_header(&self) -> Option<crate::tree::codec::Header> {
+        self.proof.get().map(|proof| proof.header)
+    }
     pub(crate) fn verified(&self) -> Result<VerifiedPage> {
-        let mut slot = self
-            .proof
+        if let Some(&proof) = self.proof.get() {
+            return Ok(VerifiedPage {
+                bytes: self.bytes,
+                proof,
+            });
+        }
+        let _guard = self
+            .verify_gate
             .lock()
             .map_err(|_| crate::Error::Corruption("page proof lock poisoned".into()))?;
-        let proof = if let Some(proof) = *slot {
+        let proof = if let Some(&proof) = self.proof.get() {
             proof
         } else {
             let proof = verify_proof(&self.bytes)?;
-            *slot = Some(proof);
+            let _ = self.proof.set(proof);
             proof
         };
         Ok(VerifiedPage {

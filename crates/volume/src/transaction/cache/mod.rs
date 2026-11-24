@@ -1,52 +1,137 @@
+#![forbid(unsafe_code)]
+
+mod shard;
+#[cfg(test)]
+mod tests;
+
 use std::{
     mem::size_of,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
+
+use shard::{CachedPage, ENTRY_BYTES, ReclaimTier, Shard, address_hash, is_branch_page};
 
 use crate::{
     Address, PAGE_BYTES, Result,
-    budget::{Budget, Class, Lease},
+    budget::{Budget, Class, Lease, Reclaimer},
     device::SnapshotReader,
     page::{MemoizedPage, PageRead, VerifiedPage},
 };
 
-struct CachedPage {
-    address: Address,
-    page: MemoizedPage,
-    _lease: Lease,
-}
-const ENTRY_BYTES: usize = size_of::<CachedPage>() + 2 * size_of::<usize>() + 64;
+const MAX_SHARDS: usize = 64;
+const MIN_SLOTS_PER_MULTI_SHARD: usize = 16;
 
-/// Fixed-slot direct-mapped cache; collisions evict, never allocate an unbounded key map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CacheGeometry {
+    shards: usize,
+    slots_per_shard: usize,
+    metadata_bytes: usize,
+}
+
+fn choose_shard_count(total_slots: usize) -> usize {
+    if total_slots == 0 {
+        return 0;
+    }
+    if total_slots < MIN_SLOTS_PER_MULTI_SHARD {
+        return 1;
+    }
+    let max_shards = (total_slots / MIN_SLOTS_PER_MULTI_SHARD).clamp(1, MAX_SHARDS);
+    1usize << (usize::BITS - 1 - max_shards.leading_zeros())
+}
+
+fn plan_geometry(cache_bytes: usize) -> CacheGeometry {
+    let max_slots = cache_bytes / ENTRY_BYTES;
+    if max_slots == 0 {
+        return CacheGeometry {
+            shards: 0,
+            slots_per_shard: 0,
+            metadata_bytes: 0,
+        };
+    }
+
+    let mut total_slots = max_slots;
+    while total_slots > 0 {
+        let shards = choose_shard_count(total_slots);
+        let slots_per_shard = total_slots / shards;
+        if slots_per_shard == 0 {
+            break;
+        }
+        let actual_slots = shards * slots_per_shard;
+        let metadata_bytes =
+            shards * (size_of::<Mutex<Shard>>() + Shard::metadata_bytes(slots_per_shard));
+        if metadata_bytes
+            .checked_add(actual_slots.saturating_mul(ENTRY_BYTES))
+            .is_some_and(|total| total <= cache_bytes)
+        {
+            return CacheGeometry {
+                shards,
+                slots_per_shard,
+                metadata_bytes,
+            };
+        }
+        total_slots = total_slots.saturating_sub(if total_slots > shards { shards } else { 1 });
+    }
+
+    CacheGeometry {
+        shards: 0,
+        slots_per_shard: 0,
+        metadata_bytes: 0,
+    }
+}
+
+/// Power-of-two sharded S3-FIFO + B+Tree Branch-priority page cache.
+///
+/// All metadata and resident pages are strictly accounted to `Budget` (`Class::Cache`),
+/// and `Cache` registers as an elastic `Reclaimer` to yield memory under `Class::General`
+/// pressure in strict ROI order: `Small` -> `Main` (cold/warm Regular) -> `Branch`.
 pub(crate) struct Cache {
-    slots: Mutex<Box<[Option<Arc<CachedPage>>]>>,
-    _slots_lease: Lease,
+    shards: Box<[Mutex<Shard>]>,
+    shard_mask: usize,
+    reclaim_cursor: AtomicUsize,
+    _metadata_lease: Lease,
     #[cfg(test)]
-    page_reads: std::sync::atomic::AtomicUsize,
+    slots_per_shard: usize,
+    #[cfg(test)]
+    page_reads: AtomicUsize,
 }
 
 impl Cache {
-    pub fn clear(&self) {
-        let mut slots = self.slots.lock().unwrap_or_else(|error| error.into_inner());
-        for slot in slots.iter_mut() {
-            *slot = None;
-        }
-    }
-
-    pub fn new(budget: &Budget) -> Result<Self> {
-        let count =
-            budget.limits().cache_bytes / (ENTRY_BYTES + size_of::<Option<Arc<CachedPage>>>());
-        let lease = budget.reserve(count * size_of::<Option<Arc<CachedPage>>>(), Class::Cache)?;
-        let slots = std::iter::repeat_with(|| None)
-            .take(count)
+    pub fn new(budget: &Budget) -> Result<Arc<Self>> {
+        let geometry = plan_geometry(budget.limits().cache_bytes);
+        let metadata_lease = budget.reserve(geometry.metadata_bytes, Class::Cache)?;
+        let shards = (0..geometry.shards)
+            .map(|_| Mutex::new(Shard::new(geometry.slots_per_shard)))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        Ok(Self {
-            slots: Mutex::new(slots),
-            _slots_lease: lease,
+        let shard_mask = geometry.shards.saturating_sub(1);
+        let cache = Arc::new(Self {
+            shards,
+            shard_mask,
+            reclaim_cursor: AtomicUsize::new(0),
+            _metadata_lease: metadata_lease,
             #[cfg(test)]
-            page_reads: std::sync::atomic::AtomicUsize::new(0),
-        })
+            slots_per_shard: geometry.slots_per_shard,
+            #[cfg(test)]
+            page_reads: AtomicUsize::new(0),
+        });
+        if !cache.shards.is_empty() {
+            budget.register_reclaimer(Arc::downgrade(&cache) as Weak<dyn Reclaimer>);
+        }
+        Ok(cache)
+    }
+
+    pub fn clear(&self) {
+        for shard in &self.shards {
+            let drained = {
+                let mut guard = shard.lock().unwrap_or_else(|error| error.into_inner());
+                guard.clear()
+            };
+            // Always drop leases outside the shard mutex.
+            drop(drained);
+        }
     }
 
     pub fn read(
@@ -68,17 +153,18 @@ impl Cache {
     }
 
     pub(super) fn peek_verified(&self, address: Address) -> Option<VerifiedPage> {
-        let page = {
-            let slots = self.slots.try_lock().ok()?;
-            if slots.is_empty() {
-                return None;
-            }
-            slots[index(address, slots.len())]
-                .as_ref()
-                .filter(|entry| entry.address == address)?
-                .clone()
+        if self.shards.is_empty() {
+            return None;
+        }
+        let hash = address_hash(address);
+        let shard = &self.shards[(hash as usize) & self.shard_mask];
+        let entry = {
+            let guard = shard.try_lock().ok()?;
+            guard.get(address, hash)?
         };
-        page.page.verified().ok()
+        let verified = entry.page.verified().ok()?;
+        entry.record_hit();
+        Some(verified)
     }
 
     fn read_with<T>(
@@ -88,270 +174,181 @@ impl Cache {
         address: Address,
         consume: impl FnOnce(&MemoizedPage) -> Result<T>,
     ) -> Result<T> {
-        let cached = {
-            let slots = self.slots.lock().map_err(|_| super::lock_error())?;
-            if slots.is_empty() {
-                None
-            } else {
-                slots[index(address, slots.len())]
-                    .as_ref()
-                    .filter(|page| page.address == address)
-                    .cloned()
-            }
+        let hash = address_hash(address);
+        let cached = if self.shards.is_empty() {
+            None
+        } else {
+            let shard = &self.shards[(hash as usize) & self.shard_mask];
+            let guard = shard.lock().map_err(|_| super::lock_error())?;
+            guard.get(address, hash)
         };
-        if let Some(page) = cached {
+        if let Some(entry) = cached {
             reader.validate_read(address, PAGE_BYTES)?;
-            let result = consume(&page.page);
+            let result = consume(&entry.page);
             if result.is_err() {
-                let mut slots = self.slots.lock().map_err(|_| super::lock_error())?;
-                let selected = index(address, slots.len());
-                let slot = &mut slots[selected];
-                if slot
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &page))
-                {
-                    *slot = None;
-                }
+                let removed = {
+                    let shard = &self.shards[(hash as usize) & self.shard_mask];
+                    let mut guard = shard.lock().map_err(|_| super::lock_error())?;
+                    guard.remove_if_ptr_eq(address, hash, &entry)
+                };
+                drop(removed);
+            } else {
+                entry.record_hit();
             }
             return result;
         }
+
         #[cfg(test)]
-        self.page_reads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.page_reads.fetch_add(1, Ordering::Relaxed);
+
         let page = MemoizedPage::new(reader.read_page(address)?);
         // Verify before inserting: failed checksums never become cached proofs or entries.
         let result = consume(&page)?;
+        if self.shards.is_empty() {
+            return Ok(result);
+        }
+        self.insert(budget, address, hash, page)?;
+        Ok(result)
+    }
+
+    fn insert(
+        &self,
+        budget: &Budget,
+        address: Address,
+        hash: u64,
+        page: MemoizedPage,
+    ) -> Result<()> {
+        let shard = &self.shards[(hash as usize) & self.shard_mask];
+        let is_branch = is_branch_page(&page);
+
+        let lease = match budget.reserve(ENTRY_BYTES, Class::Cache) {
+            Ok(lease) => lease,
+            Err(_) => {
+                // Global cache or total budget is full: evict one victim from this shard,
+                // drop its Arc outside the lock to free its MemoryLease, then retry once.
+                let evicted = {
+                    let mut guard = shard.lock().map_err(|_| super::lock_error())?;
+                    if guard.contains(address, hash) {
+                        return Ok(());
+                    }
+                    guard.evict_one_for_space(is_branch, hash)
+                };
+                drop(evicted);
+                match budget.reserve(ENTRY_BYTES, Class::Cache) {
+                    Ok(lease) => lease,
+                    Err(_) => return Ok(()),
+                }
+            }
+        };
+
+        let entry = Arc::new(CachedPage::new(address, hash, page, lease));
         let evicted = {
-            let mut slots = self.slots.lock().map_err(|_| super::lock_error())?;
-            if slots.is_empty() {
-                return Ok(result);
+            let mut guard = shard.lock().map_err(|_| super::lock_error())?;
+            if guard.contains(address, hash) {
+                Some(entry)
+            } else {
+                guard.insert(entry, is_branch)
             }
-            let index = index(address, slots.len());
-            let slot = &mut slots[index];
-            // A concurrent miss may have published this immutable page during our read.
-            if slot
-                .as_ref()
-                .is_some_and(|cached| cached.address == address)
-            {
-                return Ok(result);
-            }
-            // Refill an unpinned slot using its existing allocation and budget lease.
-            if let Some(cached) = slot.as_mut().and_then(Arc::get_mut) {
-                cached.address = address;
-                cached.page = page;
-                return Ok(result);
-            }
-            slot.take()
         };
         drop(evicted);
-        // An evicted page still pinned by another reader remains charged. Skip caching if full.
-        if let Ok(lease) = budget.reserve(ENTRY_BYTES, Class::Cache) {
-            let page = Arc::new(CachedPage {
-                address,
-                page,
-                _lease: lease,
-            });
-            let mut slots = self.slots.lock().map_err(|_| super::lock_error())?;
-            let index = index(address, slots.len());
-            let slot = &mut slots[index];
-            if slot.as_ref().is_none_or(|cached| cached.address != address) {
-                *slot = Some(page);
-            }
-        }
-        Ok(result)
+        Ok(())
     }
 
     #[cfg(test)]
     pub(crate) fn page_reads(&self) -> usize {
-        self.page_reads.load(std::sync::atomic::Ordering::Relaxed)
-    }
-}
-
-fn index(address: Address, count: usize) -> usize {
-    let mut hash = 0x9e3779b97f4a7c15u64;
-    for byte in address.encode() {
-        hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3);
-    }
-    (hash % (count as u64)) as usize
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Error, Limits, device::Group};
-
-    #[test]
-    fn cache_hits_still_validate_the_readers_committed_bounds_and_generation() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut group = Group::create_image(directory.path().join("pool"), 32 << 20).unwrap();
-        let before_append = group.snapshot_reader().unwrap();
-        let address = group.append_page(&[7; PAGE_BYTES]).unwrap();
-        group.commit(None).unwrap();
-        let current = group.snapshot_reader().unwrap();
-        assert!(current.committed_page_candidate(address).unwrap());
-        assert!(!before_append.committed_page_candidate(address).unwrap());
-        let budget = Budget::new(Limits::default()).unwrap();
-        let cache = Cache::new(&budget).unwrap();
-        assert_eq!(
-            cache.read(&current, &budget, address).unwrap(),
-            [7; PAGE_BYTES]
-        );
-        assert_eq!(cache.page_reads(), 1);
-        // This is an exact address hit, but the earlier root has not acknowledged these bytes.
-        assert!(matches!(
-            cache.read(&before_append, &budget, address),
-            Err(Error::Corruption(_))
-        ));
-        assert_eq!(cache.page_reads(), 1);
-        let stale = Address {
-            generation: address.generation + 1,
-            ..address
-        };
-        assert!(matches!(
-            cache.read(&current, &budget, stale),
-            Err(Error::Corruption(_))
-        ));
-        drop(before_append);
-        drop(current);
-        // Cached bytes own no read pin: fully drained GC can retire and reuse this extent.
-        assert!(group.collect_segments(|_, _| Ok(())).unwrap().free_segments > 0);
-        let reused = group.append_page(&[9; PAGE_BYTES]).unwrap();
-        assert_eq!(reused.segment, address.segment);
-        assert_eq!(reused.offset, address.offset);
-        assert_ne!(reused.generation, address.generation);
-        group.commit(None).unwrap();
-        let current = group.snapshot_reader().unwrap();
-        // The old exact address is still cached; validation must reject its retired generation.
-        assert!(matches!(
-            current.committed_page_candidate(address),
-            Err(Error::Corruption(_))
-        ));
-        assert!(current.committed_page_candidate(reused).unwrap());
-        assert!(matches!(
-            cache.read(&current, &budget, address),
-            Err(Error::Corruption(_))
-        ));
-        assert_eq!(cache.page_reads(), 2); // The deliberately incorrect generation above missed.
-        assert_eq!(
-            cache.read(&current, &budget, reused).unwrap(),
-            [9; PAGE_BYTES]
-        );
+        self.page_reads.load(Ordering::Relaxed)
     }
 
-    #[test]
-    fn concurrent_fill_keeps_the_already_published_page() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut group = Group::create_image(directory.path().join("cache-race"), 32 << 20).unwrap();
-        let address = group.append_page(&[7; PAGE_BYTES]).unwrap();
-        group.commit(None).unwrap();
-        let reader = group.snapshot_reader().unwrap();
-        let budget = Budget::new(Limits::default()).unwrap();
-        let cache = Cache::new(&budget).unwrap();
-        let published = cache
-            .read_with(&reader, &budget, address, |_| {
-                // The nested read fills the slot while the outer miss owns its result.
-                assert_eq!(cache.read(&reader, &budget, address)?, [7; PAGE_BYTES]);
-                let slots = cache.slots.lock().unwrap();
-                Ok(slots[index(address, slots.len())].as_ref().unwrap().clone())
-            })
-            .unwrap();
-        let slots = cache.slots.lock().unwrap();
-        assert!(Arc::ptr_eq(
-            slots[index(address, slots.len())].as_ref().unwrap(),
-            &published
-        ));
+    #[cfg(test)]
+    pub(crate) fn shard_count(&self) -> usize {
+        self.shards.len()
     }
 
-    #[test]
-    fn refill_reuses_an_unpinned_slot_and_preserves_pinned_bytes() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut group =
-            Group::create_image(directory.path().join("cache-refill"), 32 << 20).unwrap();
-        let a = group.append_page(&[7; PAGE_BYTES]).unwrap();
-        let b = group.append_page(&[8; PAGE_BYTES]).unwrap();
-        let c = group.append_page(&[9; PAGE_BYTES]).unwrap();
-        group.commit(None).unwrap();
-        let reader = group.snapshot_reader().unwrap();
-        let budget = Budget::new(Limits {
-            cache_bytes: ENTRY_BYTES + size_of::<Option<Arc<CachedPage>>>(),
-            ..Limits::default()
-        })
-        .unwrap();
-        let cache = Cache::new(&budget).unwrap();
-
-        assert_eq!(cache.read(&reader, &budget, a).unwrap(), [7; PAGE_BYTES]);
-        let allocation = Arc::as_ptr(cache.slots.lock().unwrap()[0].as_ref().unwrap());
-        let charged = budget.stats().cache_bytes;
-        assert_eq!(cache.read(&reader, &budget, b).unwrap(), [8; PAGE_BYTES]);
-        let pinned = cache.slots.lock().unwrap()[0].as_ref().unwrap().clone();
-        assert_eq!(Arc::as_ptr(&pinned), allocation);
-        assert_eq!(budget.stats().cache_bytes, charged);
-
-        assert_eq!(cache.read(&reader, &budget, c).unwrap(), [9; PAGE_BYTES]);
-        assert_eq!(pinned.address, b);
-        assert_eq!(pinned.page.bytes(), &[8; PAGE_BYTES]);
-        assert_eq!(budget.stats().cache_bytes, charged);
+    #[cfg(test)]
+    pub(crate) fn capacity_pages(&self) -> usize {
+        self.shards.len() * self.slots_per_shard
     }
 
-    #[test]
-    fn checksum_failures_never_insert_proofs_and_evict_unverified_cached_bytes() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut group = Group::create_image(directory.path().join("bad-page"), 32 << 20).unwrap();
-        let tree = crate::tree::Tree::empty()
-            .insert(&mut group, b"key", b"value")
-            .unwrap();
-        let mut bad = group.read_page(tree.root().unwrap()).unwrap();
-        bad[100] ^= 1;
-        let address = group.append_page(&bad).unwrap();
-        group.commit(None).unwrap();
-        let reader = group.snapshot_reader().unwrap();
-        let budget = Budget::new(Limits::default()).unwrap();
-        let cache = Cache::new(&budget).unwrap();
-        let before = crate::tree::codec::checksum_checks();
-        for _ in 0..2 {
-            assert!(cache.read_verified(&reader, &budget, address).is_err());
+    #[cfg(test)]
+    fn counts(&self) -> shard::ShardCounts {
+        let mut total = shard::ShardCounts::default();
+        for shard in &self.shards {
+            let c = shard.lock().unwrap().counts();
+            total.total += c.total;
+            total.small += c.small;
+            total.main += c.main;
+            total.branches += c.branches;
+            total.regulars += c.regulars;
+            total.ghost += c.ghost;
         }
-        assert_eq!(crate::tree::codec::checksum_checks() - before, 2);
-        assert_eq!(cache.page_reads(), 2);
-        assert!(cache.slots.lock().unwrap().iter().all(Option::is_none));
-        // Raw PageRead remains available, but it cannot manufacture a checksum proof.
-        cache.read(&reader, &budget, address).unwrap();
-        assert!(cache.read_verified(&reader, &budget, address).is_err());
-        assert!(cache.slots.lock().unwrap().iter().all(Option::is_none));
-        assert!(budget.stats().cache_bytes <= Limits::default().cache_bytes);
+        total
     }
 
-    #[test]
-    fn cached_checksum_proof_never_authorizes_a_collected_or_reused_generation() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut group = Group::create_image(directory.path().join("proof-aba"), 32 << 20).unwrap();
-        let old = crate::tree::Tree::empty()
-            .insert(&mut group, b"old", b"value")
-            .unwrap()
-            .root()
-            .unwrap();
-        group.commit(None).unwrap();
-        let budget = Budget::new(Limits::default()).unwrap();
-        let cache = Cache::new(&budget).unwrap();
-        let reader = group.snapshot_reader().unwrap();
-        let before = crate::tree::codec::checksum_checks();
-        cache.read_verified(&reader, &budget, old).unwrap();
-        assert_eq!(crate::tree::codec::checksum_checks() - before, 1);
-        drop(reader);
-        group.collect_segments(|_, _| Ok(())).unwrap();
-        let reused = crate::tree::Tree::empty()
-            .insert(&mut group, b"new", b"correct")
-            .unwrap()
-            .root()
-            .unwrap();
-        assert_eq!((old.segment, old.offset), (reused.segment, reused.offset));
-        assert_ne!(old.generation, reused.generation);
-        group.commit(None).unwrap();
-        let reader = group.snapshot_reader().unwrap();
-        assert!(cache.read_verified(&reader, &budget, old).is_err());
-        assert_eq!(crate::tree::codec::checksum_checks() - before, 1);
-        let page = cache.read_verified(&reader, &budget, reused).unwrap();
-        assert_eq!(page.bytes(), &group.read_page(reused).unwrap());
-        assert_eq!(crate::tree::codec::checksum_checks() - before, 2);
+    #[cfg(test)]
+    pub(super) fn exact_cache_bytes_for_slots(slots: usize) -> usize {
+        assert!(slots > 0);
+        let shards = choose_shard_count(slots);
+        let slots_per_shard = slots.div_ceil(shards);
+        let meta = shards * (size_of::<Mutex<Shard>>() + Shard::metadata_bytes(slots_per_shard));
+        meta + shards * slots_per_shard * ENTRY_BYTES
+    }
+}
+
+impl Reclaimer for Cache {
+    fn reclaim(&self, deficit_bytes: usize) -> usize {
+        if deficit_bytes == 0 || self.shards.is_empty() {
+            return 0;
+        }
+        let shard_count = self.shards.len();
+        let mut freed_bytes = 0usize;
+        let mut victims: Vec<Arc<CachedPage>> = Vec::new();
+
+        for tier in [
+            ReclaimTier::Small,
+            ReclaimTier::MainColdRegular,
+            ReclaimTier::MainWarmRegular,
+            ReclaimTier::Branch,
+        ] {
+            for pass in 0..2 {
+                if freed_bytes >= deficit_bytes {
+                    return freed_bytes;
+                }
+                let remaining_pages = (deficit_bytes - freed_bytes).div_ceil(ENTRY_BYTES);
+                let per_shard = if pass == 0 {
+                    remaining_pages.div_ceil(shard_count)
+                } else {
+                    remaining_pages
+                };
+                let start = self.reclaim_cursor.fetch_add(1, Ordering::Relaxed) & self.shard_mask;
+                let mut tier_freed = 0usize;
+
+                for offset in 0..shard_count {
+                    if freed_bytes >= deficit_bytes {
+                        return freed_bytes;
+                    }
+                    let still_needed = (deficit_bytes - freed_bytes).div_ceil(ENTRY_BYTES);
+                    let want = per_shard.min(still_needed);
+                    let idx = (start + offset) & self.shard_mask;
+                    {
+                        let mut guard = self.shards[idx]
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        guard.reclaim_tier(tier, want, &mut victims);
+                    }
+                    // Drop evicted leases strictly outside every shard lock.
+                    for victim in victims.drain(..) {
+                        if let Some(owned) = Arc::into_inner(victim) {
+                            drop(owned);
+                            freed_bytes = freed_bytes.saturating_add(ENTRY_BYTES);
+                            tier_freed = tier_freed.saturating_add(ENTRY_BYTES);
+                        }
+                    }
+                }
+                if tier_freed == 0 {
+                    break;
+                }
+            }
+        }
+        freed_bytes
     }
 }

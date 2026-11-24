@@ -123,10 +123,7 @@ fn independent_ranges_commit_while_peer_writer_is_held() -> model::Result<()> {
     let directory = tempfile::tempdir()?;
     let left_path = directory.path().join("left");
     let right_path = directory.path().join("right");
-    let limits = volume::Limits {
-        memory_bytes: 16 << 20,
-        ..Default::default()
-    };
+    let limits = volume::Limits::for_memory_budget(16 << 20)?;
     let create = |path: &std::path::Path| pool::Pool::create_image(path, 128 << 20, limits.clone());
     let left = create(&left_path)?;
     let right = create(&right_path)?;

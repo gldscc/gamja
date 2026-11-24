@@ -49,7 +49,7 @@ pub(crate) struct Inner {
     pub group: Mutex<Group>,
     published: Mutex<Option<SnapshotReader>>,
     pub budget: Budget,
-    pub cache: cache::Cache,
+    pub cache: Arc<cache::Cache>,
     pub admission: Mutex<Admission>,
     pub changed: Condvar,
     pub fenced: AtomicBool,
@@ -58,14 +58,7 @@ pub(crate) struct Inner {
 }
 impl Inner {
     pub fn reserve(&self, bytes: usize, class: Class) -> Result<crate::budget::Lease> {
-        match self.budget.reserve(bytes, class) {
-            Ok(lease) => Ok(lease),
-            Err(_) if class == Class::General => {
-                self.cache.clear();
-                self.budget.reserve(bytes, class)
-            }
-            Err(error) => Err(error),
-        }
+        self.budget.reserve(bytes, class)
     }
 }
 #[derive(Default)]
@@ -221,11 +214,7 @@ impl Store {
         let budget = Budget::new(limits)?;
         let cache = cache::Cache::new(&budget)?;
         // Optional optimization: leave the original mandatory working/result headroom intact.
-        let mandatory = crate::tree::WORKING_BYTES
-            + crate::budget::VIEW_BYTES
-            + crate::budget::BACKEND_WORKING_BYTES
-            + crate::tree::MAX_VALUE_BYTES
-            + 128;
+        let mandatory = Limits::min_memory_bytes();
         let pair_bytes = 2 * crate::PAGE_BYTES;
         let metadata_pair_lease = if budget
             .limits()

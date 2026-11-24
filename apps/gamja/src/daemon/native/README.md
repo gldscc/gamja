@@ -2,7 +2,7 @@
 
 This server opens one already formatted raw `pool::Pool` and uses its one COW root for namespace/inodes, blob data, S3 protocol state, NFS state and identity records. It does not create a redb database or format missing/unknown devices. `devices` is a bounded local list; expansion or owner replacement goes through drain. There is no external storage-agent runtime/API.
 
-The [example](examples/native.toml) is an operator template: set real device paths, issuer and secrets explicitly. Relative paths resolve against the TOML file. `Settings::read(path)`, `devices()` and `limits()` are also used by native volume commands. Limits account requested native allocations; they do not prove a 30MB idle RSS or include the kernel page cache. Raw buffered/direct I/O behavior is reported by the actual volume backend.
+The [example](examples/native.toml) is an operator template: set real device paths, issuer and secrets explicitly. Relative paths resolve against the TOML file. `Settings::read(path)`, `devices()` and `limits()` are also used by native volume commands. When `[limits].memory_bytes` is omitted, `limits()` auto-sizes the requested-memory Store budget from Linux cgroup v2 (`memory.max`) / v1 (`memory.limit_in_bytes`) and host RAM (Linux `/proc/meminfo` `MemAvailable`/`MemTotal`, non-Linux Unix physical RAM): 65% of the effective container limit, or 25% of host RAM soft-capped at 2 GiB on uncapped hosts, with a 20 MiB auto floor (clamping down safely to `Limits::min_memory_bytes()` = 2,195,584 bytes only when the effective limit itself is below 20 MiB). Setting `limits.memory_bytes` scales all omitted fields proportionally via `volume::Limits::for_memory_budget()`; explicit per-field overrides take precedence. Roughly 60% of the budget backs the sharded S3-FIFO + B+Tree branch-priority elastic page cache, which automatically reclaims unpinned cache entries in priority order (`Small` → `Main` cold/warm regular → B+Tree branch) under `Class::General` allocation pressure. Limits account requested native allocations; they do not prove a 30MB idle RSS or include the kernel page cache. Raw buffered/direct I/O behavior is reported by the actual volume backend.
 
 S3 has no default static key grant. The embedded authority exchanges a verified external identity JWT for a temporary signing secret and required session token, with current claim/resource policy checks. The optional local username `admin` is console/API recovery only. Bootstrap passwords/client secrets are read from explicitly named environment variables and are never printed. No local user/group/role CRUD or automatic NFS uid/root mapping exists. Configure the HTTPS proxy/mTLS boundary as documented by `crates/auth`; this daemon does not terminate TLS.
 
@@ -43,7 +43,8 @@ threads.
 Known short lengths reduce buffer size and count: a 4 KiB response uses one 4 KiB
 slot; zero bytes need no payload buffers or reservation. Both native gateways
 reserve effective payload capacity plus conservative bookkeeping from the same
-existing 32 MiB Store budget before allocation. A full default bridge charges
+Store budget (auto-sized from cgroup/host memory by default, or explicit
+`[limits].memory_bytes`) before allocation. A full default bridge charges
 135,680 bytes, including 4 KiB + 256 bytes per slot of bookkeeping allowance.
 Blob read/codec, tree and cache reservations remain separate charges to that
 same Store budget. The bridge reservation lasts through all pool/writer/receiver

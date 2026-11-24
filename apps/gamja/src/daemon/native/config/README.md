@@ -33,6 +33,44 @@ The TOML source plus matching override names/values have a combined 256 KiB limi
 
 Relative paths in either TOML or its environment overrides resolve against the configuration file's canonical directory. Environment-only relative paths resolve against the current working directory. Runtime readers canonicalize device paths and require devices to exist; check readers only resolve paths. Neither path opens a pool, formats a device, initializes identity state or reads a secret file during checks.
 
+## Memory limits and auto-sizing
+
+Omitting `[limits]` or `[limits].memory_bytes` auto-sizes the Store budget via
+`volume::Limits::from_system()`:
+
+- **Detection**: reads Linux cgroup v2 `memory.max` (walking `/proc/self/cgroup`
+  ancestors), falls back to Linux cgroup v1 `memory.limit_in_bytes` (ignoring
+  unlimited sentinels), and probes host RAM from `/proc/meminfo` (`MemAvailable`,
+  falling back to `MemTotal`) or physical RAM on non-Linux Unix systems.
+- **Sizing policy**: containers with a finite cgroup limit receive 65% of the
+  effective limit (`min(cgroup, host)`), matching `O_DIRECT` I/O without hidden
+  OS page cache duplication. Uncapped hosts receive 25% of host RAM, soft-capped
+  at 2 GiB (`MAX_AUTO_HOST_MEMORY_BYTES`).
+- **20 MiB floor**: auto-sizing floors at 20 MiB (`MIN_AUTO_MEMORY_BYTES`) when
+  effective memory is at least 20 MiB, and clamps safely down to
+  `Limits::min_memory_bytes()` (2,195,584 bytes) if a container cgroup enforces
+  less than 20 MiB.
+
+Setting `limits.memory_bytes` (or `GAMJA_CONFIG__LIMITS__MEMORY_BYTES`) derives
+every omitted `[limits]` field proportionally via
+`volume::Limits::for_memory_budget()` and rejects values below 2,195,584 bytes:
+
+- `cache_bytes`: ~60% of `memory_bytes` (4 KiB page-aligned) backing the sharded
+  S3-FIFO + B+Tree branch-priority elastic page cache, which automatically
+  reclaims unpinned pages (`Small` → `Main` cold/warm regular → B+Tree branch)
+  when `Class::General` allocations need headroom.
+- `max_result_bytes`: ~50% of `memory_bytes` (clamped to `[MAX_VALUE_BYTES + 128, 256 MiB]`).
+- `max_write_bytes`: ~12.5% (clamped to `[1 MiB, 64 MiB]`); `max_transfer_bytes`:
+  ~3.125% (clamped to `[256 KiB, 16 MiB]`).
+- `max_read_views` and `max_write_waiters`: scaled in `4..=1024`;
+  `max_write_operations`: scaled in `128..=8192`.
+
+Explicit per-field overrides (`cache_bytes`, `max_read_views`, `max_write_waiters`,
+`max_write_operations`, `max_write_bytes`, `max_result_bytes`, `max_transfer_bytes`)
+take precedence over both auto-sized and proportionally derived values and are
+validated together. These counters govern requested native allocations; they are
+not a process RSS or allocator limit.
+
 ## Secrets
 
 Set `auth.bootstrap_admin_password_env` or `auth.oidc.client_secret_env` to a base environment variable name. For each configured name, supply **either** its literal value or its `_FILE` counterpart:
@@ -186,7 +224,9 @@ start = "m"
 shard = 1
 ```
 
-With the default 32 MiB node Store budget this places 16 MiB in each Pool.
+With an explicit 32 MiB node Store budget (`[limits] memory_bytes = 33554432`),
+this places 16 MiB in each Pool; when `[limits].memory_bytes` is omitted, the
+primary Pool keeps the remainder of the system auto-sized node budget.
 The configuration is checked against both namespaces before the listener
 starts. Shared NFS datasets stay on the Files owner. The route table is
 static during serving. The first successful binding is recorded in the Pool.
@@ -347,7 +387,9 @@ allocate only the effective bytes/slots needed. Full default streams charge
 to the existing raw-owner budget **before** allocating buffers. Empty transfers
 need no payload reservation. Both protocol callbacks use the same `Store` budget;
 failed admission returns backpressure, and the charge is released when the pool
-and all retained frames are dropped. The native default budget remains32MiB.
+and all retained frames are dropped. When `[limits].memory_bytes` is omitted,
+the native Store budget is auto-sized from cgroup/host memory (20 MiB floor,
+65% of container cgroup limit or 25% up to 2 GiB on uncapped hosts).
 This is admission accounting, not an RSS cap: HTTP/runtime/allocator memory is
 still measured separately.
 

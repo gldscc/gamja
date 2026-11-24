@@ -132,8 +132,13 @@ overlapping overrides. Add `GAMJA_CONFIG__AUTH__OIDC__ISSUER` and `GAMJA_CONFIG_
 secret can likewise use `GAMJA_OIDC_CLIENT_SECRET_FILE` after setting its configured
 base secret name to `GAMJA_OIDC_CLIENT_SECRET`.
 
-The 32 MiB Store budget bounds requested engine memory, not container RSS or kernel
-page cache. Disk-backed spool space and GC scratch must be planned separately.
+When `[limits]` is omitted (the Compose default), the daemon auto-sizes its
+Store budget from the container's cgroup memory ceiling (65% of effective limit,
+20 MiB floor — ~166 MiB Store budget and ~100 MiB sharded S3-FIFO + B+Tree
+branch-priority elastic page cache at the default 256 MiB container limit), or
+accepts explicit `GAMJA_CONFIG__LIMITS__*` overrides. This Store budget bounds
+requested engine memory, not container RSS or kernel page cache. Disk-backed
+spool space and GC scratch must be planned separately.
 No loaded p99 or hard RSS guarantee follows from this Compose file.
 
 ## Optional trusted NFS
@@ -180,10 +185,10 @@ S3 streaming payload controls default to
 `GAMJA_CONFIG__S3__STREAM_BUFFER_BYTES=65536` and
 `GAMJA_CONFIG__S3__STREAM_BUFFER_COUNT=2`. The registry overlay uses the same
 `GAMJA_CONFIG__REGISTRY__...` leaves.
-Validated ranges are4KiB..256KiB and1..8 slots. Slots include queued and in-flight
-frames; known short reads allocate less. Both protocols reserve against the same
-existing32MiB native owner budget before buffer allocation, without increasing
-that budget. These are operational controls, not protocol or storage-format
+Validated ranges are 4 KiB..256 KiB and 1..8 slots. Slots include queued and
+in-flight frames; known short reads allocate less. Both protocols reserve
+against the same native owner Store budget (auto-sized from cgroup/host memory
+unless overridden) before buffer allocation, without increasing that budget. These are operational controls, not protocol or storage-format
 constants. See [native streaming accounting](../../apps/gamja/src/daemon/native/config/README.md#streaming-payload-memory).
 
 ### Early rejection and Expect:100-continue
