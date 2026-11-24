@@ -137,7 +137,9 @@ def check_block_csi():
     assert {v["name"] for v in node["volumes"]} == {
         "config", "credentials", "plugin", "state", "registration", "kubelet", "devices"
     }
-    tags = tomllib.loads(config["controller.toml"])["owners"]
+    controller_cfg = tomllib.loads(config["controller.toml"])
+    assert controller_cfg["state"] == "/state/controller.img"
+    tags = controller_cfg["owners"]
     assert [owner["route"]["shard"] for owner in tags] == [1, 2]
     rejected = run(["helm", "template", "csi", str(chart), "-f", str(values),
                     "--set", "controller.stateStorageClass=gamja-block"], ok=False)
@@ -176,6 +178,7 @@ def check_storage_control(binary):
     assert spec["securityContext"]["runAsNonRoot"] is True
     assert spec["containers"][0]["image"] == "gamja-control-plane:local"
     assert spec["containers"][0]["args"] == ["serve", "/etc/gamja-control/server.json"]
+    assert json.loads(one(control, "ConfigMap")["data"]["server.json"])["state"] == "/state/topology.img"
     assert {v["name"] for v in spec["volumes"]} == {"state", "config", "credentials"}
     secret = next(v["secret"] for v in spec["volumes"] if v["name"] == "credentials")
     assert secret["secretName"] == "control-server"

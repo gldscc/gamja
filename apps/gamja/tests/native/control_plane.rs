@@ -87,7 +87,7 @@ fn control_outage_preserves_s3_and_reserved_range_activation_survives_restart() 
     fs::write(
         &server_path,
         json!({
-            "bind":authority, "state":dir.join("topology.redb"),
+            "bind":authority, "state":dir.join("topology.img"),
             "token_file":dir.join("control.token"), "admin_token_file":dir.join("admin.token"),
         })
         .to_string(),

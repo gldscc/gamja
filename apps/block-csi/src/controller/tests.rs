@@ -132,7 +132,7 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
         .collect()
     };
     let cluster = [4; 16];
-    let state = dir.path().join("controller.redb");
+    let state = dir.path().join("controller.img");
     let power_off = Arc::new(AtomicBool::new(false));
     let token = "p".repeat(32);
     let token_file = dir.path().join("control-token");
@@ -564,7 +564,7 @@ fn lane_publication_replays_both_owner_boundaries_with_the_same_writer() -> mode
         })
         .collect()
     };
-    let state = directory.path().join("lane.redb");
+    let state = directory.path().join("lane.img");
     let cluster = [9; 16];
     let ledger = Ledger::open(&state, &cluster)?;
     ledger.save(&Volume {
@@ -725,7 +725,7 @@ fn relocate_stripe(live: bool) -> model::Result<()> {
         node: node.clone(),
         generation: old_grant.generation,
     };
-    let state = directory.path().join("relocation.redb");
+    let state = directory.path().join("relocation.img");
     let cluster = [9; 16];
     let ledger = Ledger::open(&state, &cluster)?;
     ledger.save(&super::ledger::Volume {

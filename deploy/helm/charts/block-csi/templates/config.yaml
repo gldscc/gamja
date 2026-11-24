@@ -6,7 +6,7 @@ metadata:
 data:
   controller.toml: |
     socket = "/socket/csi.sock"
-    state = "/state/controller.redb"
+    state = "/state/controller.img"
     cluster = {{ .Values.controller.clusterId | quote }}
     {{- if .Values.controller.controlPlaneSecret }}
     control_plane = "/etc/gamja-control-client/client.json"

@@ -363,13 +363,14 @@ name = "control-plane"
 version = "0.1.0"
 dependencies = [
  "constant_time_eq",
+ "kv",
  "model",
  "placement",
- "redb",
  "serde",
  "serde_json",
  "tokio",
  "transport",
+ "volume",
 ]
 
 [[package]]
@@ -912,6 +913,7 @@ dependencies = [
  "base64 0.22.1",
  "contracts",
  "hyper-util",
+ "kv",
  "model",
  "node",
  "placement",
@@ -920,7 +922,6 @@ dependencies = [
  "prost-build",
  "prost-types",
  "protoc-bin-vendored",
- "redb",
  "rustix",
  "serde",
  "serde_json",
@@ -2272,15 +2273,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "caa0f4137e1c0a72f4c651489402276c8e8e1cf081f3b0ba156d2cbeef09e86a"
 dependencies = [
  "rand_core",
-]
-
-[[package]]
-name = "redb"
-version = "4.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b317ef681e18f6091efbfab532eaf924a135c492d9d0299d0fbfae07e92a39b"
-dependencies = [
- "libc",
 ]
 
 [[package]]

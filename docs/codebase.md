@@ -80,7 +80,7 @@ read snapshot은 잠깐 빌린 메모리뿐 아니라 물리 페이지 재사용
 
 ## 단일 native 온디스크 포맷
 
-데이터 플레인의 구 파일/redb reference 백엔드는 제거하고 `volume::Store` 단일 엔진으로 통일했다. Gamja는 아직 미출시 단계이므로 온디스크 저장 형식은 단일 표준 포맷(packed tree page·banked witness·witnessed root·공유 불변 Manifest·`gamja-native-pool`)만 유지한다. `v1..v6` 포맷 버전 분기·구버전 호환·자동 형식 변환이나 마이그레이션 경로는 두지 않으며 규격과 맞지 않는 저장소는 명시적으로 거부한다.
+데이터 플레인과 제어면(`apps/block-csi`·`apps/control-plane`)의 구 파일/`redb` 저장소 의존성은 모두 제거하고 `volume::Store` 단일 엔진으로 통일했다. Gamja는 아직 미출시 단계이므로 온디스크 저장 형식은 단일 표준 포맷(packed tree page·banked witness·witnessed root·공유 불변 Manifest·`gamja-native-pool`)만 유지한다. `v1..v6` 포맷 버전 분기·구버전 호환·자동 형식 변환이나 마이그레이션 경로는 두지 않으며 규격과 맞지 않는 저장소는 명시적으로 거부한다.
 
 ## 추가 처리량 설계의 예정 경계
 

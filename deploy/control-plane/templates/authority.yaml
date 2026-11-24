@@ -25,7 +25,7 @@ data:
   server.json: |
     {
       "bind": "0.0.0.0:{{ int .Values.port }}",
-      "state": "/state/topology.redb",
+      "state": "/state/topology.img",
       "token_file": "/credentials/token",
       "admin_token_file": "/credentials/admin-token",
       "tls": {

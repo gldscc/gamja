@@ -49,7 +49,7 @@ OCI registry는 ObjectService·StateStore·Authorizer 계약만 사용한다. Na
 
 `volume`은 4 KiB checked 페이지, 물리 주소의 device/segment/generation/offset, 안정된 group/device 식별자를 관리한다. 디바이스 경로·설정 순서는 ID가 아니다. 열기는 기존 형식만 검증하고 포맷하지 않는다. 포맷 버전이 다르거나 root가 손상되면 명시적으로 실패한다.
 
-트리는 디스크에 있고 요청된 경로만 읽는다. 작은 값은 inline, 큰 키·값은 checked overflow 페이지를 쓴다. bounded overlay의 변경을 정렬한 뒤 같은 경로를 묶어 COW한다. 모든 Namespace·inode·청크 인덱스·protocol record는 같은 Store root의 역할별 key namespace에 저장하며, 데이터 플레인은 `redb`나 별도 file-pack 저장소를 사용하지 않는다.
+트리는 디스크에 있고 요청된 경로만 읽는다. 작은 값은 inline, 큰 키·값은 checked overflow 페이지를 쓴다. bounded overlay의 변경을 정렬한 뒤 같은 경로를 묶어 COW한다. 모든 Namespace·inode·청크 인덱스·protocol record는 같은 Store root의 역할별 key namespace에 저장하며, 워크스페이스 전체(데이터 플레인·`apps/block-csi`·`apps/control-plane`)는 `redb`나 별도 file-pack 저장소를 사용하지 않는다.
 
 새 payload → 관련 트리 페이지 → 데이터 flush → 교대 superblock과 witness 영속화 순서다. 승인된 페이지와 payload는 같은 물리 세대에서 덮어쓰지 않는다. flush 실패·응답 유실은 결과 불명확 상태로 처리하고 writer를 fence한다. syscall 오류를 성공으로 바꾸거나 손상된 최신 app root에서 과거 root로 조용히 되돌아가지 않는다. 구현은 buffered positional I/O이며 O_DIRECT·실제 NVMe 원자성을 검증했다는 주장을 하지 않는다.
 
