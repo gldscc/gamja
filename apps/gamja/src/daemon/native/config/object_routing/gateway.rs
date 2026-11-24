@@ -506,14 +506,21 @@ mod tests {
         }
 
         let directory = tempfile::tempdir()?;
+        let approval = directory.path().join("approval");
+        fs::create_dir(&approval)?;
         let seed = directory.path().join("seed.img");
         let path = directory.path().join("gateway.img");
         let paths = std::slice::from_ref(&path);
         let limits = Limits::default();
-        drop(pool::Pool::create_image(&seed, 16 << 20, limits.clone())?);
+        drop(pool::Pool::create_image_with_approval(
+            &seed,
+            16 << 20,
+            Some(&approval),
+            limits.clone(),
+        )?);
         fs::copy(&seed, &path)?;
         let first = candidate(&settings(4, 9004), &settings(5, 9005), 4, 1)?;
-        let calibration = pool::Pool::open(paths, limits.clone())?;
+        let calibration = pool::Pool::open_with_approval(paths, Some(&approval), limits.clone())?;
         let store = calibration.raw_store();
         inject(&store, usize::MAX)?;
         let count = || {
@@ -528,7 +535,7 @@ mod tests {
 
         for (event, committed) in [(1, false), (events - 1, true)] {
             fs::copy(&seed, &path)?;
-            let pool = pool::Pool::open(paths, limits.clone())?;
+            let pool = pool::Pool::open_with_approval(paths, Some(&approval), limits.clone())?;
             let store = pool.raw_store();
             inject(&store, event)?;
             let error = first
@@ -540,7 +547,7 @@ mod tests {
             assert!(store.is_fenced());
             drop((store, pool));
 
-            let pool = pool::Pool::open(paths, limits.clone())?;
+            let pool = pool::Pool::open_with_approval(paths, Some(&approval), limits.clone())?;
             let records = pool.protocol_records(RECORD_SCOPE)?;
             let mut boot = settings(4, 9004);
             merge(Some(&mut boot), records.as_ref())?;

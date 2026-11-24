@@ -143,7 +143,12 @@ fn native_image_executes_real_workload_reopens_and_reports_sparse_volume_counter
     );
     assert!(!output.join("store/metadata.redb").exists());
     assert!(!output.join("store/blob").exists());
-    assert_eq!(report["disk"]["apparent_file_bytes"], capacity);
+    assert!(output.join("store/pool.img.store-approval").is_dir());
+    let apparent = report["disk"]["apparent_file_bytes"].as_u64().unwrap();
+    assert!(
+        apparent >= capacity && apparent - capacity <= 4 << 20,
+        "unexpected apparent bytes {apparent} for capacity {capacity}"
+    );
     #[cfg(unix)]
     assert!(report["disk"]["allocated_bytes"].as_u64().unwrap() < capacity);
     let rows = std::fs::read_to_string(output.join("latencies.jsonl")).unwrap();

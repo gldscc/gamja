@@ -29,6 +29,8 @@ pub struct Settings {
     #[serde(default)]
     pub endpoints: endpoints::Endpoints,
     pub devices: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_directory: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_pool_id: Option<String>,
     pub control_socket: PathBuf,
@@ -67,11 +69,14 @@ pub(super) struct PoolPlan<'a> {
 #[serde(deny_unknown_fields)]
 pub struct PoolPlacement {
     pub devices: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_directory: Option<PathBuf>,
     pub memory_bytes: usize,
 }
 
 pub(super) struct OwnerPoolPlan<'a> {
     pub devices: &'a [PathBuf],
+    pub approval_directory: Option<&'a Path>,
     pub limits: volume::Limits,
 }
 
@@ -81,6 +86,7 @@ impl<'a> PoolPlan<'a> {
         total: &volume::Limits,
         used: &mut BTreeSet<&'a PathBuf>,
         devices: &'a [PathBuf],
+        approval_directory: Option<&'a Path>,
         memory_bytes: usize,
     ) -> Result<OwnerPoolPlan<'a>> {
         if !(1..self.files.memory_bytes).contains(&memory_bytes)
@@ -107,7 +113,11 @@ impl<'a> PoolPlan<'a> {
         self.files.max_result_bytes -= limits.max_result_bytes;
         self.files.validate()?;
         limits.validate()?;
-        Ok(OwnerPoolPlan { devices, limits })
+        Ok(OwnerPoolPlan {
+            devices,
+            approval_directory,
+            limits,
+        })
     }
 }
 
@@ -483,8 +493,13 @@ impl Settings {
                     "independent NFS Pool requires coordinated I/O",
                 ));
             }
-            plan.nfs =
-                Some(plan.carve(total, &mut used, &placement.devices, placement.memory_bytes)?);
+            plan.nfs = Some(plan.carve(
+                total,
+                &mut used,
+                &placement.devices,
+                placement.approval_directory.as_deref(),
+                placement.memory_bytes,
+            )?);
         }
         if let Some(block) = &self.block
             && let Some(placement) = &block.pool
@@ -494,8 +509,13 @@ impl Settings {
                     "independent Block Pool requires coordinated I/O",
                 ));
             }
-            plan.block =
-                Some(plan.carve(total, &mut used, &placement.devices, placement.memory_bytes)?);
+            plan.block = Some(plan.carve(
+                total,
+                &mut used,
+                &placement.devices,
+                placement.approval_directory.as_deref(),
+                placement.memory_bytes,
+            )?);
         }
         if let Some(routes) = &self.object_routing {
             for owner in &routes.pools {
@@ -504,8 +524,13 @@ impl Settings {
                         "embedded S3 owners require coordinated I/O",
                     ));
                 }
-                let allocation =
-                    plan.carve(total, &mut used, &owner.devices, owner.memory_bytes)?;
+                let allocation = plan.carve(
+                    total,
+                    &mut used,
+                    &owner.devices,
+                    owner.approval_directory.as_deref(),
+                    owner.memory_bytes,
+                )?;
                 plan.objects
                     .push((contracts::routing::ShardId(owner.shard), allocation));
             }
@@ -646,6 +671,7 @@ impl Settings {
         if let Some(replication) = &self.replication {
             replication.validate(self)?;
         }
+        self.validate_approval_directories()?;
         if self.console.enabled && (self.s3.is_some() || self.nfs.is_some()) {
             let web = registry::normalized_directory(&self.upload_work_directory());
             for path in [
@@ -790,6 +816,112 @@ fn resolve(base: &Path, path: &Path) -> PathBuf {
     }
 }
 impl Settings {
+    pub(super) fn approval_directories(&self) -> Vec<&Path> {
+        let mut dirs = Vec::new();
+        if let Some(path) = &self.approval_directory {
+            dirs.push(path.as_path());
+        }
+        if let Some(path) = self
+            .nfs
+            .as_ref()
+            .and_then(|nfs| nfs.pool.as_ref())
+            .and_then(|pool| pool.approval_directory.as_deref())
+        {
+            dirs.push(path);
+        }
+        if let Some(path) = self
+            .block
+            .as_ref()
+            .and_then(|block| block.pool.as_ref())
+            .and_then(|pool| pool.approval_directory.as_deref())
+        {
+            dirs.push(path);
+        }
+        if let Some(routing) = &self.object_routing {
+            for pool in &routing.pools {
+                if let Some(path) = pool.approval_directory.as_deref() {
+                    dirs.push(path);
+                }
+            }
+        }
+        dirs
+    }
+
+    fn validate_approval_directories(&self) -> Result<()> {
+        let mut normalized = Vec::new();
+        for dir in self.approval_directories() {
+            if dir.as_os_str().is_empty() || dir.as_os_str().len() > 4096 || !dir.is_absolute() {
+                return Err(Error::InvalidArgument(
+                    "approval_directory must be a bounded absolute directory path",
+                ));
+            }
+            let norm = registry::normalized_directory(dir);
+            if norm == Path::new("/dev")
+                || norm.starts_with("/dev")
+                || norm == Path::new("/private/dev")
+                || norm.starts_with("/private/dev")
+            {
+                return Err(Error::InvalidArgument(
+                    "approval_directory must reside outside /dev",
+                ));
+            }
+            if normalized
+                .iter()
+                .any(|other: &PathBuf| norm.starts_with(other) || other.starts_with(&norm))
+            {
+                return Err(Error::InvalidArgument(
+                    "approval_directory paths must be distinct and non-overlapping",
+                ));
+            }
+            normalized.push(norm);
+        }
+        if normalized.is_empty() {
+            return Ok(());
+        }
+        let mut other_paths: Vec<PathBuf> = Vec::new();
+        if let Some(s3) = &self.s3 {
+            other_paths.push(registry::normalized_directory(&s3.work_directory));
+        }
+        if let Some(registry) = &self.registry {
+            other_paths.push(registry::normalized_directory(&registry.work_directory));
+        }
+        if self.console.enabled && (self.s3.is_some() || self.nfs.is_some()) {
+            other_paths.push(registry::normalized_directory(
+                &self.upload_work_directory(),
+            ));
+        }
+        for device in &self.devices {
+            other_paths.push(registry::normalized_directory(device));
+        }
+        if let Some(pool) = self.nfs.as_ref().and_then(|nfs| nfs.pool.as_ref()) {
+            for device in &pool.devices {
+                other_paths.push(registry::normalized_directory(device));
+            }
+        }
+        if let Some(pool) = self.block.as_ref().and_then(|block| block.pool.as_ref()) {
+            for device in &pool.devices {
+                other_paths.push(registry::normalized_directory(device));
+            }
+        }
+        if let Some(routing) = &self.object_routing {
+            for pool in &routing.pools {
+                for device in &pool.devices {
+                    other_paths.push(registry::normalized_directory(device));
+                }
+            }
+        }
+        for approval in &normalized {
+            for other in &other_paths {
+                if approval.starts_with(other) || other.starts_with(approval) {
+                    return Err(Error::InvalidArgument(
+                        "approval_directory must not overlap device or service work directories",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn staged_s3_credits(&self) -> bool {
         self.s3.as_ref().is_some_and(|s3| {
             s3.staged_credits.unwrap_or(

@@ -13,47 +13,8 @@ use std::{
 
 const PREPARED_IDLE: Duration = Duration::from_secs(600);
 
-enum Source {
-    Direct(Arc<NativeBlockShard>),
-    Shared(Arc<crate::approval::Block>),
-}
-
-impl Source {
-    fn as_admin(&self) -> &dyn BlockAdmin {
-        match self {
-            Self::Direct(owner) => owner.as_ref(),
-            Self::Shared(owner) => owner.as_ref(),
-        }
-    }
-
-    fn completed_cow_relocation(
-        &self,
-        target: &dyn BlockImport,
-        access: Access,
-    ) -> Result<Option<OwnerEpoch>> {
-        match self {
-            Self::Direct(owner) => owner.completed_cow_relocation(target, access),
-            Self::Shared(owner) => {
-                owner.runtime().require_healthy()?;
-                owner.native().completed_cow_relocation(target, access)
-            }
-        }
-    }
-
-    fn prepare_owned_cow_relocation(
-        &self,
-        target: Arc<dyn BlockImport>,
-        access: Access,
-    ) -> Result<CowRelocation<'static>> {
-        match self {
-            Self::Direct(owner) => owner.prepare_owned_cow_relocation(target, access),
-            Self::Shared(owner) => owner.prepare_owned_cow_relocation(target, access),
-        }
-    }
-}
-
 pub struct RelocationAdmin {
-    owner: Source,
+    owner: Arc<crate::approval::Block>,
     target: Arc<dyn BlockImport>,
     active: Mutex<Option<Session>>,
     draining: AtomicBool,
@@ -69,31 +30,14 @@ enum Session {
 }
 
 impl RelocationAdmin {
-    pub fn new(owner: Arc<NativeBlockShard>, target: Arc<dyn BlockImport>) -> Result<Self> {
+    pub fn new(owner: Arc<crate::approval::Block>, target: Arc<dyn BlockImport>) -> Result<Self> {
         if owner.pool_id() == target.pool_id() {
             return Err(Error::InvalidArgument(
                 "Block relocation target is the source Pool",
             ));
         }
         Ok(Self {
-            owner: Source::Direct(owner),
-            target,
-            active: Mutex::new(None),
-            draining: AtomicBool::new(false),
-        })
-    }
-
-    pub fn new_shared(
-        owner: Arc<crate::approval::Block>,
-        target: Arc<dyn BlockImport>,
-    ) -> Result<Self> {
-        if owner.pool_id() == target.pool_id() {
-            return Err(Error::InvalidArgument(
-                "Block relocation target is the source Pool",
-            ));
-        }
-        Ok(Self {
-            owner: Source::Shared(owner),
+            owner,
             target,
             active: Mutex::new(None),
             draining: AtomicBool::new(false),
@@ -135,7 +79,7 @@ impl RelocationAdmin {
         use RelocationAction::*;
         if request.id == [0; 16]
             || request.target_pool != self.target.pool_id()
-            || request.source.shard != self.owner.as_admin().shard()
+            || request.source.shard != self.owner.shard()
         {
             return Err(Error::InvalidArgument(
                 "Block relocation does not match this source or target",
@@ -175,8 +119,10 @@ impl RelocationAdmin {
         };
         match action {
             Prepare | Status => {
+                self.owner.runtime().require_healthy()?;
                 if let Some(epoch) = self
                     .owner
+                    .native()
                     .completed_cow_relocation(&*self.target, request.source)?
                 {
                     *active = Some(Session::Published(request, epoch));
@@ -233,30 +179,28 @@ impl RelocationAdmin {
 
 impl BlockAdmin for RelocationAdmin {
     fn shard(&self) -> ShardId {
-        self.owner.as_admin().shard()
+        self.owner.shard()
     }
     fn pool_id(&self) -> [u8; 16] {
-        self.owner.as_admin().pool_id()
+        self.owner.pool_id()
     }
     fn create(&self, volume: VolumeId, epoch: OwnerEpoch, bytes: u64) -> Result<()> {
-        self.owner.as_admin().create(volume, epoch, bytes)
+        self.owner.create(volume, epoch, bytes)
     }
     fn grant(&self, volume: VolumeId, epoch: OwnerEpoch, attachment: Attachment) -> Result<()> {
-        self.owner.as_admin().grant(volume, epoch, attachment)
+        self.owner.grant(volume, epoch, attachment)
     }
     fn supports_attachment_capacity_recovery(&self) -> bool {
-        self.owner
-            .as_admin()
-            .supports_attachment_capacity_recovery()
+        self.owner.supports_attachment_capacity_recovery()
     }
     fn recover_attachment_capacity(&self) -> Result<()> {
-        self.owner.as_admin().recover_attachment_capacity()
+        self.owner.recover_attachment_capacity()
     }
     fn revoke(&self, volume: VolumeId, epoch: OwnerEpoch, attachment: Attachment) -> Result<()> {
-        self.owner.as_admin().revoke(volume, epoch, attachment)
+        self.owner.revoke(volume, epoch, attachment)
     }
     fn delete(&self, volume: VolumeId, epoch: OwnerEpoch) -> Result<()> {
-        self.owner.as_admin().delete(volume, epoch)
+        self.owner.delete(volume, epoch)
     }
     fn verify_relocation(
         &self,
@@ -264,9 +208,7 @@ impl BlockAdmin for RelocationAdmin {
         epoch: OwnerEpoch,
         proof: Relocation,
     ) -> Result<()> {
-        self.owner
-            .as_admin()
-            .verify_relocation(volume, epoch, proof)
+        self.owner.verify_relocation(volume, epoch, proof)
     }
     fn activate_relocation(
         &self,
@@ -276,11 +218,10 @@ impl BlockAdmin for RelocationAdmin {
         attachment: Attachment,
     ) -> Result<()> {
         self.owner
-            .as_admin()
             .activate_relocation(volume, epoch, proof, attachment)
     }
     fn import(&self) -> Option<&dyn BlockImport> {
-        self.owner.as_admin().import()
+        self.owner.import()
     }
     fn relocate(
         &self,

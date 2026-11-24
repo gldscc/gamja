@@ -10,7 +10,7 @@ use model::{Error, Result};
 use std::{ffi::OsString, path::Path};
 
 const USAGE: &str = "Usage:
-  gamja native create-image <NEW-image> <capacity-bytes>
+  gamja native create-image <NEW-image> <capacity-bytes> [--approval-directory <DIR>]
   gamja native freeze-object-owner <config.toml> <expected-epoch>
   gamja native prepare-object-owner-copy <config.toml> <expected-epoch> <NEW-directory>
   gamja native transfer-object-owner <frozen-source.toml> <prepared-destination.toml>
@@ -19,7 +19,7 @@ const USAGE: &str = "Usage:
   gamja native verify-object-owner-transfer <candidate-gateway.toml> <dataset> <shard> <authorization.json> <source-public.pem>
   gamja native publish-object-owner-transfer <gateway-socket> <candidate-gateway.toml> <dataset> <shard> <authorization.json> <source-public.pem>
   gamja native rebase-object-owner-copy <prepared-destination.toml>
-  gamja native format-device <Linux-block-device> --destroy-existing-data [--require-blank-device]
+  gamja native format-device <Linux-block-device> --approval-directory <DIR> --destroy-existing-data [--require-blank-device]
   gamja native inspect-devices <config.toml>
   gamja native inspect-stripes <config.toml>
   gamja native plan-placement <inventory.json>
@@ -322,12 +322,20 @@ pub fn run(args: &[OsString]) -> Result<()> {
 
 fn open(configuration: &OsString) -> Result<pool::OfflinePool> {
     let settings = native::Settings::read(Path::new(configuration))?;
-    pool::OfflinePool::open(&settings.recovered_members()?, settings.limits()?)
+    pool::OfflinePool::open(
+        &settings.recovered_members()?,
+        settings.approval_directory.as_deref(),
+        settings.limits()?,
+    )
 }
 
 fn open_maintenance(configuration: &OsString) -> Result<pool::OfflinePool> {
     let settings = native::Settings::read(Path::new(configuration))?;
-    pool::OfflinePool::open_for_maintenance(&settings.recovered_members()?, settings.limits()?)
+    pool::OfflinePool::open_for_maintenance(
+        &settings.recovered_members()?,
+        settings.approval_directory.as_deref(),
+        settings.limits()?,
+    )
 }
 
 fn handoff(value: &str) -> Result<nfs::HandoffToken> {
@@ -374,6 +382,61 @@ mod tests {
         args.pop();
         volume::run(&args)?;
         drop(pool::Pool::open(&[path], ::volume::Limits::default())?);
+
+        // Explicit --approval-directory on create-image requires an absolute dir outside /dev.
+        let explicit_img = dir.path().join("explicit.img");
+        let explicit_dir = dir.path().join("approval");
+        assert!(matches!(
+            volume::run(&[
+                OsString::from("create-image"),
+                explicit_img.as_os_str().to_owned(),
+                OsString::from((64u64 << 20).to_string()),
+                OsString::from("--approval-directory"),
+                OsString::from("relative/approval"),
+            ]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(!explicit_img.exists());
+        volume::run(&[
+            OsString::from("create-image"),
+            explicit_img.as_os_str().to_owned(),
+            OsString::from((64u64 << 20).to_string()),
+            OsString::from("--approval-directory"),
+            explicit_dir.as_os_str().to_owned(),
+        ])?;
+        assert!(
+            pool::OfflinePool::open(
+                std::slice::from_ref(&explicit_img),
+                None,
+                ::volume::Limits::default()
+            )
+            .is_err()
+        );
+        drop(pool::OfflinePool::open(
+            &[explicit_img],
+            Some(&explicit_dir),
+            ::volume::Limits::default(),
+        )?);
+
+        // format-device fails closed without --approval-directory or with /dev / relative paths.
+        assert!(matches!(
+            volume::run(&[
+                OsString::from("format-device"),
+                OsString::from("/dev/null"),
+                OsString::from("--destroy-existing-data"),
+            ]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            volume::run(&[
+                OsString::from("format-device"),
+                OsString::from("/dev/null"),
+                OsString::from("--approval-directory"),
+                OsString::from("/dev/approval"),
+                OsString::from("--destroy-existing-data"),
+            ]),
+            Err(Error::InvalidArgument(_))
+        ));
         Ok(())
     }
 
@@ -385,7 +448,6 @@ mod tests {
         let pool = pool::Pool::create_image(&paths[0], 256 << 20, limits.clone())?;
         let id = pool.id();
         drop(pool);
-        pool::Pool::bind_shared_approval(&paths, limits.clone())?;
         let settings = dir.path().join("native.toml");
         std::fs::write(
             &settings,
@@ -396,7 +458,10 @@ mod tests {
             ),
         )?;
         volume::run(&[OsString::from("gc"), settings.into_os_string()])?;
-        assert_eq!(pool::Pool::open_shared::<(), 1>(&paths, limits)?.id(), id);
+        assert_eq!(
+            pool::Pool::open_shared::<(), 1>(&paths, None, limits)?.id(),
+            id
+        );
         Ok(())
     }
 }

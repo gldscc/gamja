@@ -352,6 +352,16 @@ impl Shard {
 
     /// Reopen with the checkpoint cursor selected by the Pool's own durable COW root.
     pub fn open(directory: &Path, store: Arc<Store>, shard: u16) -> Result<Self> {
+        Self::open_inner(directory, store, shard, true)
+    }
+
+    /// Reopen a settled shard without repairing or mutating files; fails closed if
+    /// any uncheckpointed or torn publication record exists beyond the COW checkpoint.
+    pub fn open_settled(directory: &Path, store: Arc<Store>, shard: u16) -> Result<Self> {
+        Self::open_inner(directory, store, shard, false)
+    }
+
+    fn open_inner(directory: &Path, store: Arc<Store>, shard: u16, repair: bool) -> Result<Self> {
         direct_io::verify_io_backend()?;
         let _memory = store.reserve_memory(BUFFER_CHARGE)?;
         let mut io_directory = IoFile::new(File::open(directory)?);
@@ -389,8 +399,13 @@ impl Shard {
             #[cfg(test)]
             fail_proof_write: AtomicBool::new(false),
         };
-        let committed = this.recover(checkpointed)?;
-        this.state.get_mut().unwrap().committed = committed;
+        if repair {
+            let committed = this.recover(checkpointed)?;
+            this.state.get_mut().unwrap().committed = committed;
+        } else {
+            this.verify_settled(checkpointed)?;
+            this.segments.publish(checkpointed.tail);
+        }
         this.store.bind_journal_segments(this.segments.clone())?;
         Ok(this)
     }
@@ -1132,6 +1147,23 @@ impl Shard {
         }
         if cleared {
             self.log.sync_data()?;
+        }
+        Ok(())
+    }
+
+    fn verify_settled(&self, checkpointed: Cursor) -> Result<()> {
+        for delta in 1..=SLOTS {
+            let Some(sequence) = checkpointed.sequence.checked_add(delta) else {
+                break;
+            };
+            if self
+                .read_approval(sequence, checkpointed.sequence)?
+                .is_some()
+            {
+                return Err(Error::Conflict(
+                    "Pool has uncheckpointed shared approvals".into(),
+                ));
+            }
         }
         Ok(())
     }

@@ -3,7 +3,7 @@ mod files;
 mod objects;
 mod owner;
 mod runtime;
-pub use owner::{DrainedOwner, Owner};
+pub use owner::Owner;
 pub use runtime::{Block, BlockWrite, Completion, DrainedShared, FileWrite, Outcome, Put, Runtime};
 pub use volume::journal::approval::PendingStatus;
 

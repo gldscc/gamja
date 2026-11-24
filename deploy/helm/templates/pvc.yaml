@@ -17,3 +17,23 @@ spec:
     requests:
       storage: {{ .Values.storage.capacity | quote }}
 {{- end }}
+{{- if and (eq .Values.storage.volumeMode "Block") (empty .Values.storage.existingApprovalClaim) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "gamja.approvalClaim" . }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    {{- include "gamja.labels" . | nindent 4 }}
+spec:
+  volumeMode: Filesystem
+  accessModes: [{{ .Values.storage.accessMode }}]
+  {{- if ne .Values.storage.approvalStorageClass nil }}
+  storageClassName: {{ .Values.storage.approvalStorageClass | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.storage.approvalSize | quote }}
+{{- end }}

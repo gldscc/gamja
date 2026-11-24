@@ -360,10 +360,13 @@ impl Replication {
         for device in &settings.devices {
             other_dirs.push(normalized_directory(device));
         }
+        for approval in settings.approval_directories() {
+            other_dirs.push(normalized_directory(approval));
+        }
         for other in &other_dirs {
             if paths_overlap(&shard_dir, other) || paths_overlap(&catchup_dir, other) {
                 return Err(Error::InvalidArgument(
-                    "replication directories must not overlap device or service work directories",
+                    "replication directories must not overlap device, approval, or service work directories",
                 ));
             }
         }

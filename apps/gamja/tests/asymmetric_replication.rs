@@ -212,11 +212,10 @@ fn open_shared_runtime(image: &Path) -> Result<Arc<Runtime>> {
     loop {
         match Owner::open_for_serving(
             std::slice::from_ref(&image.to_path_buf()),
+            None,
             small_limits(),
-            true,
         ) {
-            Ok(Owner::Shared(runtime)) => return Ok(runtime),
-            Ok(Owner::Direct(_)) => panic!("expected regular image to open as Owner::Shared"),
+            Ok(owner) => return Ok(owner.into_runtime()),
             Err(Error::Conflict(msg))
                 if msg.contains("device already owned") && Instant::now() < deadline =>
             {
@@ -778,7 +777,8 @@ fn three_node_daemon_tier1_quorum_sigkill_catchup_rs_bitrot_heal_and_cli() {
     let mut expected = payload_a;
     expected.extend_from_slice(&payload_b);
     for image in [&node1.image, &node2.image, &node3.image] {
-        let offline = pool::OfflinePool::open(std::slice::from_ref(image), small_limits()).unwrap();
+        let offline =
+            pool::OfflinePool::open(std::slice::from_ref(image), None, small_limits()).unwrap();
         let blk = offline.block_owner(ShardId(1));
         let mut actual = vec![0u8; 16 * SECTOR_BYTES];
         blk.read(access, 0, &mut actual).unwrap();
@@ -1836,7 +1836,8 @@ fn mtls_three_node_daemon_e2e_and_unauthorized_rejection() {
 
     // Confirm exact mTLS-replicated Block parity on all 3 drained nodes!
     for image in [&node1.image, &node2.image, &node3.image] {
-        let offline = pool::OfflinePool::open(std::slice::from_ref(image), small_limits()).unwrap();
+        let offline =
+            pool::OfflinePool::open(std::slice::from_ref(image), None, small_limits()).unwrap();
         let blk = offline.block_owner(ShardId(1));
         let mut actual = vec![0u8; 8 * SECTOR_BYTES];
         blk.read(access, 0, &mut actual).unwrap();

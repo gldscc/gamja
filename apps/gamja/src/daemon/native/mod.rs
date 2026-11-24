@@ -41,7 +41,11 @@ pub fn plan_stripe(inventory: &Path) -> Result<String> {
 }
 pub fn inspect_stripes(configuration: &Path) -> Result<String> {
     let settings = Settings::read(configuration)?;
-    let offline = pool::OfflinePool::open(&settings.recovered_members()?, settings.limits()?)?;
+    let offline = pool::OfflinePool::open(
+        &settings.recovered_members()?,
+        settings.approval_directory.as_deref(),
+        settings.limits()?,
+    )?;
     let state = pool::replication::ReplState::new(offline.raw_store());
     let meta = state.load_meta()?;
     let mut stripes = Vec::new();
@@ -125,8 +129,16 @@ pub(crate) fn provision_files_pool(
     let allocation = plan.nfs.ok_or(Error::InvalidArgument(
         "planned Files owner needs an independent Pool",
     ))?;
-    let primary = pool::OfflinePool::open(&settings.member_devices()?, plan.files)?;
-    let owner = pool::OfflinePool::open(allocation.devices, allocation.limits)?;
+    let primary = pool::OfflinePool::open(
+        &settings.member_devices()?,
+        settings.approval_directory.as_deref(),
+        plan.files,
+    )?;
+    let owner = pool::OfflinePool::open(
+        allocation.devices,
+        allocation.approval_directory,
+        allocation.limits,
+    )?;
     if owner.id() != expected || primary.id() == owner.id() {
         return Err(Error::Conflict(
             "Files config does not match the planned independent Pool".into(),
@@ -179,12 +191,24 @@ pub(crate) fn move_files_pool_checked(
     let target = new.nfs.ok_or(Error::InvalidArgument(
         "candidate has no independent Files Pool",
     ))?;
-    let primary = pool::OfflinePool::open(&primary_devices, old.files)?;
+    let primary = pool::OfflinePool::open(
+        &primary_devices,
+        current.approval_directory.as_deref(),
+        old.files,
+    )?;
     let [source_backing, target_backing] = backing.map_or([None; 2], |devices| devices.map(Some));
-    let source =
-        pool::OfflinePool::open_for_store_move(source.devices, source.limits, source_backing)?;
-    let target =
-        pool::OfflinePool::open_for_store_move(target.devices, target.limits, target_backing)?;
+    let source = pool::OfflinePool::open_for_store_move(
+        source.devices,
+        source.approval_directory,
+        source.limits,
+        source_backing,
+    )?;
+    let target = pool::OfflinePool::open_for_store_move(
+        target.devices,
+        target.approval_directory,
+        target.limits,
+        target_backing,
+    )?;
     if expected.is_some_and(|(id, owner)| {
         id != dataset || owner.source != source.id() || owner.destination != target.id()
     }) {
@@ -212,7 +236,11 @@ pub fn run_env(handoff: Option<nfs::HandoffToken>) -> Result<()> {
 pub fn freeze_object_owner(configuration: &Path, expected_epoch: u64) -> Result<String> {
     let settings = Settings::read(configuration)?;
     let placement = dedicated_object_owner(&settings, expected_epoch)?;
-    let pool = pool::Pool::open(&settings.member_devices()?, settings.limits()?)?;
+    let pool = pool::OfflinePool::open(
+        &settings.member_devices()?,
+        settings.approval_directory.as_deref(),
+        settings.limits()?,
+    )?;
     let receipt = config::object_routing::freeze_source(placement, &pool, expected_epoch)?;
     serde_json::to_string(&receipt).map_err(|error| Error::Backend(Box::new(error)))
 }
@@ -224,8 +252,11 @@ pub fn prepare_object_owner_copy(
 ) -> Result<String> {
     let settings = Settings::read(configuration)?;
     let placement = dedicated_object_owner(&settings, expected_epoch)?;
-    let source =
-        pool::Pool::open_for_object_owner_copy(&settings.member_devices()?, settings.limits()?)?;
+    let source = pool::OfflinePool::open_for_object_owner_copy(
+        &settings.member_devices()?,
+        settings.approval_directory.as_deref(),
+        settings.limits()?,
+    )?;
     let freeze = config::object_routing::source_freeze_receipt(placement, &source, expected_epoch)?;
     let mut prepared = None;
     source.prepare_object_owner_copy(destination, |copy| {
@@ -319,21 +350,25 @@ pub fn rebase_object_owner_copy(config: &Path) -> Result<()> {
         .as_ref()
         .map_or(0, |routing| routing.epoch);
     let routing = dedicated_object_owner(&settings, epoch)?;
-    pool::Pool::rebase_object_owner_copy(&settings.member_devices()?, settings.limits()?, |copy| {
-        config::object_routing::verify_rebased_copy(routing, copy)
-    })
+    pool::OfflinePool::rebase_object_owner_copy(
+        &settings.member_devices()?,
+        settings.approval_directory.as_deref(),
+        settings.limits()?,
+        |copy| config::object_routing::verify_rebased_copy(routing, copy),
+    )
 }
 
 fn open_transfer_owner(
     settings: &Settings,
-) -> Result<(&config::object_routing::Settings, pool::Pool)> {
+) -> Result<(&config::object_routing::Settings, pool::OfflinePool)> {
     let epoch = settings
         .object_routing
         .as_ref()
         .map_or(0, |routing| routing.epoch);
     let routing = dedicated_object_owner(settings, epoch)?;
-    let pool = pool::Pool::open_for_object_owner_transfer(
+    let pool = pool::OfflinePool::open_for_object_owner_transfer(
         &settings.member_devices()?,
+        settings.approval_directory.as_deref(),
         settings.limits()?,
     )?;
     Ok((routing, pool))
@@ -356,27 +391,31 @@ fn run_settings(
     console::recover_members(&settings)?;
     let node_limits = settings.limits()?;
     let plan = settings.pool_plan(&node_limits)?;
-    let bind_primary_shared = settings.s3.is_some()
-        || settings.nfs.is_some()
-        || settings.block.is_some()
-        || settings.replication.is_some()
-        || settings
-            .object_routing
-            .as_ref()
-            .is_some_and(config::object_routing::Settings::has_datasets);
     let pool = pool::approval::Owner::open_for_serving(
         &console::members(&settings)?,
+        settings.approval_directory.as_deref(),
         plan.files,
-        bind_primary_shared,
     )?;
     config::object_routing::ensure_unfrozen(pool.pool())?;
     let block_pool = plan
         .block
-        .map(|block| pool::approval::Owner::open_for_serving(block.devices, block.limits, true))
+        .map(|block| {
+            pool::approval::Owner::open_for_serving(
+                block.devices,
+                block.approval_directory,
+                block.limits,
+            )
+        })
         .transpose()?;
     let nfs_pool = plan
         .nfs
-        .map(|files| pool::approval::Owner::open_for_serving(files.devices, files.limits, true))
+        .map(|files| {
+            pool::approval::Owner::open_for_serving(
+                files.devices,
+                files.approval_directory,
+                files.limits,
+            )
+        })
         .transpose()?;
     let mut identities = BTreeSet::from([pool.id()]);
     for owner in block_pool.iter().chain(nfs_pool.iter()) {
@@ -391,8 +430,11 @@ fn run_settings(
     }
     let mut object_pools = BTreeMap::new();
     for (shard, allocation) in plan.objects {
-        let owner =
-            pool::approval::Owner::open_for_serving(allocation.devices, allocation.limits, true)?;
+        let owner = pool::approval::Owner::open_for_serving(
+            allocation.devices,
+            allocation.approval_directory,
+            allocation.limits,
+        )?;
         config::object_routing::ensure_unfrozen(owner.pool())?;
         nfs_exports::placement::ensure_unbound_target(owner.pool())?;
         if !identities.insert(owner.id()) {
@@ -1124,28 +1166,16 @@ async fn serve(
                                 .and_then(std::sync::Weak::upgrade)
                                 .and_then(|owner| owner.cold_stats())
                         });
-                        let primary_pending = metrics_phase.and_then(|_| {
-                            pool.runtime()
-                                .and_then(|runtime| runtime.pending_status().ok())
-                        });
+                        let primary_pending =
+                            metrics_phase.and_then(|_| pool.runtime().pending_status().ok());
                         let block_store = metrics_phase.and_then(|_| {
                             block_pool.as_ref().map(|owner| {
-                                (
-                                    owner.raw_store(),
-                                    owner
-                                        .runtime()
-                                        .and_then(|runtime| runtime.pending_status().ok()),
-                                )
+                                (owner.raw_store(), owner.runtime().pending_status().ok())
                             })
                         });
                         let nfs_store = metrics_phase.and_then(|_| {
                             nfs_pool.as_ref().map(|owner| {
-                                (
-                                    owner.raw_store(),
-                                    owner
-                                        .runtime()
-                                        .and_then(|runtime| runtime.pending_status().ok()),
-                                )
+                                (owner.raw_store(), owner.runtime().pending_status().ok())
                             })
                         });
                         let object_stores: Vec<_> = if metrics_phase.is_some() {

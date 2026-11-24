@@ -51,6 +51,8 @@ pub struct Settings {
 pub(super) struct Placement {
     pub(super) shard: u32,
     pub(super) devices: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) approval_directory: Option<PathBuf>,
     pub(super) memory_bytes: usize,
 }
 
@@ -522,10 +524,6 @@ pub(crate) fn validate_bindings(
 }
 
 impl Settings {
-    pub(crate) fn has_datasets(&self) -> bool {
-        !self.datasets.is_empty()
-    }
-
     fn check_embedded<T>(&self, embedded: &BTreeMap<ShardId, T>) -> Result<()> {
         if embedded.len() != self.pools.len()
             || self
@@ -698,8 +696,13 @@ impl Settings {
     }
 
     pub(super) fn resolve_paths(&mut self, base: &Path) {
-        for path in self.pools.iter_mut().flat_map(|pool| &mut pool.devices) {
-            resolve_file(base, path);
+        for pool in &mut self.pools {
+            for path in &mut pool.devices {
+                resolve_file(base, path);
+            }
+            if let Some(path) = &mut pool.approval_directory {
+                resolve_file(base, path);
+            }
         }
         for range in self
             .datasets
@@ -1592,11 +1595,15 @@ mod tests {
         let source_generation = source.raw_store().generation()?;
         assert_eq!(source_freeze_receipt(routing, &source, 7)?, seal);
         assert_eq!(source.raw_store().generation()?, source_generation);
+        drop(source);
+        let source =
+            pool::OfflinePool::open_for_object_owner_copy(owner.devices(), None, limits.clone())?;
         let image =
             source.prepare_object_owner_copy(&temp.path().join("destination"), |_| Ok(()))?;
         drop(source);
         let paths = std::slice::from_ref(&image);
-        let destination = pool::Pool::open_for_object_owner_transfer(paths, limits.clone())?;
+        let destination =
+            pool::OfflinePool::open_for_object_owner_transfer(paths, None, limits.clone())?;
         let mut wrong = seal;
         wrong.epoch += 1;
         assert!(matches!(
@@ -1626,7 +1633,8 @@ mod tests {
             Err(Error::Conflict(_))
         ));
         drop((destination, objects));
-        let destination = pool::Pool::open_for_object_owner_transfer(paths, limits.clone())?;
+        let destination =
+            pool::OfflinePool::open_for_object_owner_transfer(paths, None, limits.clone())?;
         assert_eq!(mark_prepared_copy(&seal, &destination)?, receipt);
         assert_eq!(
             destination.raw_store().generation()?,

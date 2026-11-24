@@ -868,9 +868,6 @@ writer = {:?}
     daemon.kill_and_wait();
     drop(daemon);
 
-    // Raw Pool::open MUST fail closed on a bound image.
-    assert!(pool::Pool::open(std::slice::from_ref(&image), volume::Limits::default()).is_err());
-
     // --- Phase 2: Reopen after SIGKILL, verify Phase 1, run >128-op wraparound burst, SIGKILL again ---
     let mut daemon = spawn_daemon(&config);
     let ready = wait_ready(&mut daemon, &socket);
@@ -1778,13 +1775,11 @@ key_file = "admin.key"
         dst_proc.drain_stderr()
     );
 
-    // Both images are bound and must fail closed on raw Pool::open while opening cleanly via OfflinePool.
+    // Both images open cleanly via OfflinePool after clean drain/SIGTERM.
     for image in [&src_image, &dst_image] {
-        assert!(pool::Pool::open(std::slice::from_ref(image), volume::Limits::default()).is_err());
-        let offline =
-            pool::OfflinePool::open(std::slice::from_ref(image), volume::Limits::default())
+        let _offline =
+            pool::OfflinePool::open(std::slice::from_ref(image), None, volume::Limits::default())
                 .unwrap();
-        assert!(offline.is_shared());
     }
 }
 
@@ -1918,10 +1913,6 @@ memory_bytes = 16777216
     // SIGKILL so offline CLI must settle uncheckpointed approvals via OfflinePool.
     daemon.kill_and_wait();
     drop(daemon);
-
-    // Raw Pool::open MUST fail closed on both bound images.
-    assert!(pool::Pool::open(std::slice::from_ref(&primary), volume::Limits::default()).is_err());
-    assert!(pool::Pool::open(std::slice::from_ref(&files_a), volume::Limits::default()).is_err());
 
     // Offline CLI suite on bound primary.img.
     gamja_ok(&["native", "info", path_str(&current)]);

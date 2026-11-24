@@ -250,9 +250,7 @@ pub(crate) struct ReplicationHandle {
 
 impl ReplicationHandle {
     pub(crate) fn start(settings: &Settings, config: &Replication, owner: &Owner) -> Result<Self> {
-        let runtime = owner.runtime().cloned().ok_or(Error::InvalidArgument(
-            "replication requires a shared-approval Pool runtime",
-        ))?;
+        let runtime = owner.runtime().clone();
         let store = owner.raw_store();
         let pool_id_hex = control::hex(&owner.id());
 

@@ -8,6 +8,9 @@ metadata:
 data:
   native.toml: |
     devices = {{ include "gamja.devices" . }}
+    {{- if eq .Values.storage.volumeMode "Block" }}
+    approval_directory = "/var/lib/gamja/approval"
+    {{- end }}
     {{- if .Values.storage.expectedPoolId }}
     expected_pool_id = {{ .Values.storage.expectedPoolId | lower | toJson }}
     {{- end }}

@@ -80,8 +80,13 @@ def check_daemon(docs):
     if cfg["devices"][0] == "/var/lib/gamja/data/pool.img":
         assert {"name": "data", "mountPath": "/var/lib/gamja/data"} in container["volumeMounts"]
         assert not any(device["name"] == "data" for device in container.get("volumeDevices", []))
+        assert "approval_directory" not in cfg
+        assert "GAMJA_CONFIG__APPROVAL_DIRECTORY" not in raw
+        assert not any(mount["name"] == "approval" for mount in container["volumeMounts"])
     else:
         assert not any(mount["name"].startswith("data") for mount in container["volumeMounts"])
+        assert cfg["approval_directory"] == raw["GAMJA_CONFIG__APPROVAL_DIRECTORY"] == "/var/lib/gamja/approval"
+        assert {"name": "approval", "mountPath": "/var/lib/gamja/approval"} in container["volumeMounts"]
     assert not any(doc["kind"] in {"Secret", "Role", "RoleBinding", "ClusterRole", "ServiceAccount", "HorizontalPodAutoscaler"} for doc in docs)
     assert not any("helm.sh/hook" in doc.get("metadata", {}).get("annotations", {}) for doc in docs)
     assert "Job" not in [doc["kind"] for doc in docs]
@@ -247,26 +252,42 @@ def main():
     assert config(default)["s3"]["stream_buffer_bytes"] == 65536
     assert config(default)["s3"]["stream_buffer_count"] == 2
     check_daemon(default)
-    claim = one(default, "PersistentVolumeClaim")
+    claims = {doc["metadata"]["name"]: doc for doc in default if doc["kind"] == "PersistentVolumeClaim"}
+    assert set(claims) == {"test-gamja-data", "test-gamja-approval"}
+    claim = claims["test-gamja-data"]
     assert claim["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
     assert claim["spec"]["volumeMode"] == "Block"
     assert claim["spec"]["accessModes"] == ["ReadWriteOncePod"]
     assert "storageClassName" not in claim["spec"]
-    assert pod(default)["volumes"][0]["persistentVolumeClaim"]["claimName"] == claim["metadata"]["name"]
+    approval_claim = claims["test-gamja-approval"]
+    assert approval_claim["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
+    assert approval_claim["spec"]["volumeMode"] == "Filesystem"
+    assert approval_claim["spec"]["accessModes"] == ["ReadWriteOncePod"]
+    assert approval_claim["spec"]["resources"]["requests"]["storage"] == "1Gi"
+    assert "storageClassName" not in approval_claim["spec"]
+    default_volumes = {volume["name"]: volume for volume in pod(default)["volumes"]}
+    assert default_volumes["data"]["persistentVolumeClaim"]["claimName"] == claim["metadata"]["name"]
+    assert default_volumes["approval"]["persistentVolumeClaim"]["claimName"] == approval_claim["metadata"]["name"]
     check_with_binary(binary, default)
 
-    template = render({"storage": {"claimMode": "template", "storageClass": ""}})
+    template = render({"storage": {"claimMode": "template", "storageClass": "", "approvalSize": "2Gi", "approvalStorageClass": "fast-fs"}})
     check_daemon(template)
-    assert not any(doc["kind"] == "PersistentVolumeClaim" for doc in template)
+    template_claim = one(template, "PersistentVolumeClaim")
+    assert template_claim["metadata"]["name"] == "test-gamja-approval"
+    assert template_claim["spec"]["volumeMode"] == "Filesystem"
+    assert template_claim["spec"]["storageClassName"] == "fast-fs"
+    assert template_claim["spec"]["resources"]["requests"]["storage"] == "2Gi"
     vct = one(template, "StatefulSet")["spec"]["volumeClaimTemplates"][0]
     assert vct["spec"]["volumeMode"] == "Block" and vct["spec"]["storageClassName"] == ""
 
-    members = render({"storage": {"existingClaim": "already-joined-primary", "additionalDevices": [
+    members = render({"storage": {"existingClaim": "already-joined-primary", "existingApprovalClaim": "already-bound-approval", "additionalDevices": [
         {"claimName": "already-joined-second", "devicePath": "/dev/gamja1"}]}})
     cfg = check_daemon(members)
     assert cfg["devices"] == ["/dev/gamja0", "/dev/gamja1"]
     assert pod(members)["containers"][0]["volumeDevices"] == [
         {"name": "data", "devicePath": "/dev/gamja0"}, {"name": "data-1", "devicePath": "/dev/gamja1"}]
+    member_volumes = {volume["name"]: volume for volume in pod(members)["volumes"]}
+    assert member_volumes["approval"]["persistentVolumeClaim"]["claimName"] == "already-bound-approval"
     assert not any(doc["kind"] == "PersistentVolumeClaim" for doc in members)
     check_with_binary(binary, members)
 
@@ -353,14 +374,24 @@ def main():
     assert job["spec"]["parallelism"] == job["spec"]["completions"] == 1
     assert job["spec"]["backoffLimit"] == 0 and job["spec"]["ttlSecondsAfterFinished"] > 0
     container = job["spec"]["template"]["spec"]["containers"][0]
-    assert container["args"][-2:] == ["--destroy-existing-data", "--require-blank-device"]
-    assert job["spec"]["template"]["spec"]["volumes"][0]["persistentVolumeClaim"]["claimName"] == claim["metadata"]["name"]
+    assert container["args"] == [
+        "native", "format-device", "/dev/gamja0",
+        "--approval-directory", "/var/lib/gamja/approval",
+        "--destroy-existing-data", "--require-blank-device",
+    ]
+    assert {"name": "approval", "mountPath": "/var/lib/gamja/approval"} in container["volumeMounts"]
+    fmt_volumes = {volume["name"]: volume for volume in job["spec"]["template"]["spec"]["volumes"]}
+    assert fmt_volumes["data"]["persistentVolumeClaim"]["claimName"] == claim["metadata"]["name"]
+    assert fmt_volumes["approval"]["persistentVolumeClaim"]["claimName"] == approval_claim["metadata"]["name"]
     assert "env" not in container and "envFrom" not in container
     assert job["spec"]["template"]["metadata"]["labels"]["app.kubernetes.io/component"] == "format"
     assert one(default,"StatefulSet")["spec"]["selector"]["matchLabels"]["app.kubernetes.io/component"] == "owner"
     assert "annotations" not in job["metadata"]
     stopped = render({"daemon": {"enabled": False}})
-    assert [doc["kind"] for doc in stopped] == ["PersistentVolumeClaim"]
+    assert [doc["kind"] for doc in stopped] == ["PersistentVolumeClaim", "PersistentVolumeClaim"]
+    block_inspect = render({"daemon": {"enabled": False}, "inspectionJob": {"enabled": True, "operationId": "blk1"}})
+    block_inspect_container = one(block_inspect, "Job")["spec"]["template"]["spec"]["containers"][0]
+    assert {"name": "approval", "mountPath": "/var/lib/gamja/approval", "readOnly": True} in block_inspect_container["volumeMounts"]
 
     filesystem = {"volumeMode": "Filesystem", "imageCapacityBytes": 1073741824}
     image = render({"storage": filesystem})
@@ -421,6 +452,10 @@ def main():
         {"storage": {"additionalDevices": [{"claimName": "other", "devicePath": "/dev/gamja0"}]}},
         {"storage": {"additionalDevices": [{"claimName": "test-gamja-data", "devicePath": "/dev/gamja1"}]}},
         {"extraEnv": [{"name": "GAMJA_CONFIG__DEVICES", "value": '["/dev/wrong"]'}]},
+        {"extraEnv": [{"name": "GAMJA_CONFIG__APPROVAL_DIRECTORY", "value": "/tmp/wrong"}]},
+        {"storage": {"existingClaim": "same-claim", "existingApprovalClaim": "same-claim"}},
+        {"storage": {"existingApprovalClaim": "same-member", "additionalDevices": [{"claimName": "same-member", "devicePath": "/dev/gamja1"}]}},
+        {"block": block, "storage": {"existingApprovalClaim": "block-filesystem"}},
         {"extraEnv": [{"name": "GAMJA_CONFIG__AUTH", "value": "{}"}]},
         {"extraEnv": [{"name": "GAMJA_CONFIG__LIMITS", "value": "{}"}, {"name": "GAMJA_CONFIG__LIMITS__CACHE_BYTES", "value": "0"}]},
         {"extraEnv": [{"name": "RUST_LOG", "value": "info"}, {"name": "RUST_LOG", "value": "debug"}]},

@@ -1061,8 +1061,36 @@ fn replication_config_validates_mtls_directories_ports_and_env_overlays() {
     assert!(Settings::check_env_with(port_clash).is_err());
 
     // Primary with term 0 fails closed.
-    let mut zero_term = env;
+    let mut zero_term = env.clone();
     zero_term.retain(|(k, _)| k != "GAMJA_CONFIG__REPLICATION__TERM");
     zero_term.extend(pairs(&[("GAMJA_CONFIG__REPLICATION__TERM", "0")]));
     assert!(Settings::check_env_with(zero_term).is_err());
+
+    // Explicit approval_directory accepted via env and rejected when overlapping
+    // replication shard_directory/catchup_directory or residing under /dev.
+    let mut with_approval = env.clone();
+    with_approval.extend(pairs(&[(
+        "GAMJA_CONFIG__APPROVAL_DIRECTORY",
+        "/var/lib/gamja/approval",
+    )]));
+    let parsed = Settings::check_env_with(with_approval).unwrap();
+    assert_eq!(
+        parsed.approval_directory.as_deref(),
+        Some(Path::new("/var/lib/gamja/approval"))
+    );
+
+    for bad in [
+        "/dev",
+        "/dev/gamja-approval",
+        "shards",
+        "shards/sub",
+        "catchup",
+    ] {
+        let mut clash = env.clone();
+        clash.extend(pairs(&[("GAMJA_CONFIG__APPROVAL_DIRECTORY", bad)]));
+        assert!(
+            Settings::check_env_with(clash).is_err(),
+            "expected approval_directory={bad} to be rejected"
+        );
+    }
 }

@@ -53,8 +53,11 @@ const BLOCK_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 #[serde(deny_unknown_fields)]
 struct Config {
     devices: Vec<PathBuf>,
+    #[serde(default)]
+    approval_directory: Option<PathBuf>,
     shard: u32,
     #[serde(default)]
+    #[allow(dead_code)]
     coalesce_writes: bool,
     rpc: Option<Rpc>,
     cold: Option<crate::block_rpc::ColdSettings>,
@@ -91,6 +94,16 @@ impl Config {
         }
         let canonical = path.canonicalize()?;
         let base = canonical.parent().unwrap_or(Path::new("/"));
+        if let Some(approval) = &mut cfg.approval_directory {
+            if approval.as_os_str().is_empty() {
+                return Err(Error::InvalidArgument(
+                    "block approval_directory must be a non-empty directory path",
+                ));
+            }
+            if !approval.is_absolute() {
+                *approval = base.join(&*approval);
+            }
+        }
         if let Some(rpc) = &mut cfg.rpc {
             rpc.security
                 .validate(rpc.bind, rpc.admin_identity.as_deref())?;
@@ -107,7 +120,11 @@ impl Config {
     }
 
     fn open(&self) -> Result<(pool::OfflinePool, NativeBlockShard)> {
-        let pool = pool::OfflinePool::open(&self.devices, volume::Limits::default())?;
+        let pool = pool::OfflinePool::open(
+            &self.devices,
+            self.approval_directory.as_deref(),
+            volume::Limits::default(),
+        )?;
         let shard = pool.block_owner(ShardId(self.shard));
         Ok((pool, shard))
     }
@@ -216,14 +233,15 @@ fn serve(config: Config) -> Result<()> {
         }
         None => None,
     };
-    let owner =
-        pool::approval::Owner::open_for_serving(&config.devices, volume::Limits::default(), true)?;
+    let owner = pool::approval::Owner::open_for_serving(
+        &config.devices,
+        config.approval_directory.as_deref(),
+        volume::Limits::default(),
+    )?;
     let handle = BlockHandle::open(
         &owner,
         ShardId(config.shard),
         cold,
-        config.coalesce_writes,
-        true,
         rpc.max_workers.is_none_or(|workers| workers >= 2),
     )?;
     let mut approval_workers = ApprovalWorkers::start(&[(&owner, rpc.max_workers.unwrap_or(2))])?;
@@ -349,11 +367,13 @@ fn move_between(
     let [source_backing, target_backing] = backing.map_or([None; 2], |devices| devices.map(Some));
     let source_pool = pool::OfflinePool::open_for_store_move(
         &source.devices,
+        source.approval_directory.as_deref(),
         volume::Limits::default(),
         source_backing,
     )?;
     let target_pool = pool::OfflinePool::open_for_store_move(
         &target.devices,
+        target.approval_directory.as_deref(),
         volume::Limits::default(),
         target_backing,
     )?;

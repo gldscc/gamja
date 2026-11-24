@@ -62,12 +62,7 @@ fn create_pool_image(dir: &Path, name: &str) -> Result<PathBuf> {
 }
 
 fn open_shared_runtime(image: &Path) -> Result<Arc<Runtime>> {
-    let Owner::Shared(runtime) =
-        Owner::open_for_serving(&[image.to_path_buf()], Limits::default(), true)?
-    else {
-        panic!("expected regular image to open as Owner::Shared");
-    };
-    Ok(runtime)
+    Ok(Owner::open_for_serving(&[image.to_path_buf()], None, Limits::default())?.into_runtime())
 }
 
 struct DispatchWorkers {

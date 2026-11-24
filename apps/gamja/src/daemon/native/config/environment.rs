@@ -23,7 +23,7 @@ pub(super) fn kind(path: &[String]) -> Option<Kind> {
             "endpoints",
             "public_origin" | "console_origin" | "s3_origin" | "registry_origin",
         ] => String,
-        ["control_socket" | "control_plane" | "expected_pool_id"] => String,
+        ["control_socket" | "control_plane" | "expected_pool_id" | "approval_directory"] => String,
         ["max_blocking_workers" | "drain_timeout_seconds"] => Number,
         ["limits" | "storage" | "auth" | "s3" | "registry" | "nfs" | "health" | "console"] => {
             Object
@@ -67,6 +67,7 @@ pub(super) fn kind(path: &[String]) -> Option<Kind> {
         ["replication", "reconcile", "verify_checksums_on_scrub"] => Bool,
         ["block" | "nfs", "pool"] => Object,
         ["block" | "nfs", "pool", "devices"] => Array,
+        ["block" | "nfs", "pool", "approval_directory"] => String,
         ["block" | "nfs", "pool", "memory_bytes"] => Number,
         ["block", "bind" | "token_file" | "writer" | "admin_identity"] => String,
         ["block", "security" | "relocation_target"] => Object,

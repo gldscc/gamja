@@ -84,10 +84,18 @@ fn one_raw_image_owns_objects_inode_blocks_and_protocol_records() {
             Some(b"ready".as_slice())
         );
         records.save("snapshot", &vec![7; 80_000]).unwrap();
+        let mut entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
         assert_eq!(
-            std::fs::read_dir(dir.path()).unwrap().count(),
-            1,
-            "native user/protocol state must not create separate OS files"
+            entries,
+            vec![
+                std::ffi::OsString::from("volume.img"),
+                std::ffi::OsString::from("volume.img.store-approval"),
+            ],
+            "native user/protocol state must not create separate OS files beyond the image and approval anchor"
         );
     }
     let pool = Pool::open(&[path], volume::Limits::default()).unwrap();

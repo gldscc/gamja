@@ -85,14 +85,7 @@ impl Block {
             }
             None => None,
         };
-        let handle = Arc::new(BlockHandle::open(
-            owner,
-            ShardId(self.shard),
-            cold,
-            self.coalesce_writes,
-            false,
-            false,
-        )?);
+        let handle = Arc::new(BlockHandle::open(owner, ShardId(self.shard), cold, false)?);
         let relocation = block_rpc::configure_admin(
             &mut config,
             &handle,

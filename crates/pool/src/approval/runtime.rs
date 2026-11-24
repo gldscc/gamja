@@ -22,7 +22,7 @@ use model::{
 use std::{
     ops::Deref,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, OnceLock},
     time::Duration,
 };
@@ -121,7 +121,15 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn open(paths: &[PathBuf], limits: Limits) -> Result<Arc<Self>> {
-        Self::from_shared_pool(Pool::open_shared(paths, limits)?)
+        Self::open_with_approval(paths, None, limits)
+    }
+
+    pub fn open_with_approval(
+        paths: &[PathBuf],
+        approval_dir: Option<&Path>,
+        limits: Limits,
+    ) -> Result<Arc<Self>> {
+        Self::from_shared_pool(Pool::open_shared(paths, approval_dir, limits)?)
     }
 
     pub(crate) fn from_shared_pool(bound: SharedPool<Job, SLOTS>) -> Result<Arc<Self>> {
