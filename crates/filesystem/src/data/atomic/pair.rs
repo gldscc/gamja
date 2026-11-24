@@ -87,7 +87,7 @@ mod tests {
         }
     }
 
-    type Files = FileSystem<metadata::MetadataStore, blob::BlobStore>;
+    type Files = FileSystem<metadata::MetadataStore, crate::tests::blob::TestBlob>;
     fn fixture(root: &std::path::Path, encoder: Encoder) -> (Files, Arc<volume::Store>) {
         let store = Arc::new(
             volume::Store::new(
@@ -99,8 +99,13 @@ mod tests {
         let files = FileSystem::initialize(
             kv::Database::raw(store.clone(), b"pair-overflow").unwrap(),
             DatasetId(3),
-            Arc::new(metadata::MetadataStore::create(root.join("metadata"), 1 << 20).unwrap()),
-            Arc::new(blob::BlobStore::create(root.join("blob")).unwrap()),
+            Arc::new(
+                metadata::MetadataStore::initialize(
+                    kv::Database::raw(store.clone(), b"metadata").unwrap(),
+                )
+                .unwrap(),
+            ),
+            Arc::new(crate::tests::blob::TestBlob::new(store.clone())),
         )
         .unwrap()
         .with_atomic_writer(Arc::new(encoder))

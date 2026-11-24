@@ -1,6 +1,5 @@
 use crate::{FileSystem, format::*, model::*};
 use contracts::{BlobPort, NamespacePort};
-use kv::Durability;
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn setattr(&self, inode: u64, attributes: &SetAttributes) -> Result<()> {
@@ -60,8 +59,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             }
         }
         loop {
-            let mut tx = self.begin_write()?;
-            tx.set_durability(Durability::Immediate).map_err(backend)?;
+            let tx = self.begin_write()?;
             let boundary = {
                 let table = tx.open_table(TRUNCATES).map_err(backend)?;
                 table.get(inode).map_err(backend)?.map(|v| v.value())

@@ -1,14 +1,12 @@
 mod diagnostics;
 
-use blob::BlobStore;
 use filesystem::{FileSystem, model as fs};
 use metadata::MetadataStore;
 use std::sync::Arc;
 
-pub type PersistentFiles = FileSystem<MetadataStore, BlobStore>;
 type PrepareRead<M, B> = fn(&FileSystem<M, B>, u64) -> fs::Result<filesystem::PinnedFile>;
 
-pub struct Export<M = MetadataStore, B = BlobStore> {
+pub struct Export<M = MetadataStore, B = pool::blob::NativeBlob> {
     inner: Arc<FileSystem<M, B>>,
     id: [u8; 16],
     prepare: Option<PrepareRead<M, B>>,

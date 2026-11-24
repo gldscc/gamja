@@ -194,9 +194,6 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
             return Ok(None);
         }
         let (transaction, pending) = self.read_transaction_for_dataset()?;
-        if transaction.native_snapshot().is_none() {
-            return Err(Error::Invalid);
-        }
         let (node, _) = self.object_node_at(&transaction, validated_key, pending)?;
         let (hash, metadata) = metadata_at(&transaction, &node)?;
         Ok(Some((node.attrs, hash, metadata)))
@@ -231,9 +228,6 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
         object_read: bool,
         pending: Option<ApprovedView>,
     ) -> Result<Box<dyn ReadBody>> {
-        if transaction.native_snapshot().is_none() {
-            return Err(Error::Invalid);
-        }
         let whole_base = whole_base(&transaction, node, self.dataset)?;
         // NFS sends an already bounded RPC reply. Object GET evaluates conditions before admission to Blob.
         if !object_read
@@ -292,12 +286,8 @@ impl<B> Body<B> {
             ))
     }
 
-    fn snapshot(&self) -> ::model::Result<&kv::Snapshot> {
-        self.transaction
-            .native_snapshot()
-            .ok_or(::model::Error::InvalidArgument(
-                "native file body has no snapshot",
-            ))
+    fn snapshot(&self) -> &kv::Snapshot {
+        self.transaction.native_snapshot()
     }
 
     fn base_gap(&self, start: u64, end: u64, output: &mut dyn Write) -> ::model::Result<()> {
@@ -308,7 +298,7 @@ impl<B> Body<B> {
         {
             (self.copy)(
                 &self.blob,
-                self.snapshot()?,
+                self.snapshot(),
                 base,
                 start,
                 visible - start,
@@ -337,7 +327,7 @@ impl<B> Body<B> {
         let mut buffer = [0; BLOCK_BYTES];
         (self.copy)(
             &self.blob,
-            self.snapshot()?,
+            self.snapshot(),
             receipt,
             0,
             written as u64,
@@ -416,7 +406,7 @@ impl<B> Body<B> {
             }
             if let Some((edit, start)) = selected {
                 edit.payload.copy_range(
-                    self.snapshot()?,
+                    self.snapshot(),
                     position - start,
                     through - position,
                     output,
@@ -456,7 +446,7 @@ impl<B: Send + Sync> ReadBody for Body<B> {
                 "owned file frames unavailable",
             ));
         };
-        frames(&self.blob, self.snapshot()?, base, offset, length, sink)
+        frames(&self.blob, self.snapshot(), base, offset, length, sink)
     }
 }
 

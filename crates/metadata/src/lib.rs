@@ -1,4 +1,4 @@
-//! Durable namespace and operation decisions. Cache limits do not bound redb allocator state.
+//! Durable namespace and operation decisions over the native COW store.
 mod database;
 mod error;
 mod format;

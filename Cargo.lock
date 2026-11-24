@@ -198,13 +198,10 @@ name = "bench"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "blob",
- "metadata",
  "model",
  "pool",
  "serde",
  "serde_json",
- "storage",
  "tempfile",
  "volume",
 ]
@@ -242,10 +239,8 @@ name = "blob"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "contracts",
  "fastcdc",
  "model",
- "tempfile",
  "zstd",
 ]
 
@@ -749,7 +744,6 @@ name = "filesystem"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "blob",
  "contracts",
  "getrandom 0.4.3",
  "kv",
@@ -875,7 +869,6 @@ dependencies = [
  "async-trait",
  "auth",
  "base64 0.22.1",
- "blob",
  "contracts",
  "control-plane",
  "dashboard",
@@ -902,7 +895,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "storage",
  "tempfile",
  "tokio",
  "toml",
@@ -1498,7 +1490,6 @@ name = "kv"
 version = "0.1.0"
 dependencies = [
  "model",
- "redb",
  "tempfile",
  "volume",
 ]
@@ -1698,12 +1689,13 @@ checksum = "a3c00a0c9600379bd32f8972de90676a7672cba3bf4886986bc05902afc1e093"
 name = "objects"
 version = "0.1.0"
 dependencies = [
- "blob",
  "contracts",
  "filesystem",
+ "kv",
  "metadata",
  "model",
  "tempfile",
+ "volume",
 ]
 
 [[package]]
@@ -2335,7 +2327,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
- "blob",
  "bytes",
  "contracts",
  "futures-util",
@@ -2528,7 +2519,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
- "blob",
  "bytes",
  "constant_time_eq",
  "contracts",
@@ -2543,7 +2533,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "md-5",
- "metadata",
  "model",
  "objects",
  "pool",
@@ -3321,7 +3310,6 @@ name = "transport"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "blob",
  "bytes",
  "constant_time_eq",
  "contracts",

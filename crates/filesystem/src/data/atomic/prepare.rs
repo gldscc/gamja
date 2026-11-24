@@ -112,7 +112,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         Ok(Some(PreparedBatch {
             dataset: self.dataset,
             export: self.export_id()?,
-            store: self.database.raw_store().ok_or(Error::Invalid)?.id(),
+            store: self.database.raw_store().id(),
             targets,
             hashes,
             counts,
@@ -146,7 +146,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     ) -> std::result::Result<Vec<usize>, PreparedGroupError> {
         if prepared.dataset != self.dataset
             || prepared.export != self.export_id()?
-            || self.database.raw_store().map(|store| store.id()) != Some(prepared.store)
+            || self.database.raw_store().id() != prepared.store
         {
             return Err(Error::Invalid.into());
         }

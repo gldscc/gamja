@@ -1,7 +1,7 @@
 //! Immutable request-ID mapping points to the existing authoritative operation decision.
 use crate::{MetadataStore, error::*, format::*};
 use contracts::{NamespacePort, NamespacePublication};
-use kv::{Durability, WriteTransaction};
+use kv::WriteTransaction;
 use model::*;
 
 pub(crate) const PUBLICATIONS: kv::TableDefinition<&[u8], &[u8]> =
@@ -92,8 +92,7 @@ impl NamespacePublication for MetadataStore {
     fn reserve_publication(&self, request: &PublicationRequest) -> Result<UploadRequest> {
         let fingerprint = request.fingerprint()?;
         let operation = self.allocate_operation(request.dataset_id)?;
-        let mut tx = self.database.begin_write().map_err(backend)?;
-        tx.set_durability(Durability::Immediate).map_err(backend)?;
+        let tx = self.database.begin_write().map_err(backend)?;
         if let Some(existing) = pending_in(&tx, request, fingerprint)? {
             if matches!(existing.outcome, Outcome::Aborted) {
                 return Err(conflict("publication operation was aborted"));

@@ -1,6 +1,5 @@
 mod support;
 
-use blob::BlobStore;
 use contracts::BlobPort;
 use filesystem::{
     FileSystem,
@@ -176,7 +175,7 @@ fn directory_replacement_links_and_cookies_remain_consistent_across_restart() {
 }
 
 struct FaultBlob {
-    inner: BlobStore,
+    inner: TestBlob,
     prepares: AtomicUsize,
     fail_prepare: AtomicUsize,
     fail_finalize: AtomicBool,
@@ -230,9 +229,12 @@ impl BlobPort for FaultBlob {
     }
 }
 fn fault_fs(root: &std::path::Path) -> (FileSystem<MetadataStore, FaultBlob>, Arc<FaultBlob>) {
-    let metadata = Arc::new(MetadataStore::create(root.join("allocator.redb"), CACHE).unwrap());
+    let store = create_store(root);
+    let metadata = Arc::new(
+        MetadataStore::initialize(kv::Database::raw(store.clone(), b"metadata").unwrap()).unwrap(),
+    );
     let blob = Arc::new(FaultBlob {
-        inner: BlobStore::create(root.join("blob")).unwrap(),
+        inner: TestBlob::new(store.clone()),
         prepares: AtomicUsize::new(0),
         fail_prepare: AtomicUsize::new(0),
         fail_finalize: AtomicBool::new(false),
@@ -240,12 +242,11 @@ fn fault_fs(root: &std::path::Path) -> (FileSystem<MetadataStore, FaultBlob>, Ar
         last_receipt: Mutex::new(None),
         wrong_receipt: AtomicBool::new(false),
     });
-    let fs = FileSystem::create(
-        root.join("filesystem.redb"),
+    let fs = FileSystem::initialize(
+        kv::Database::raw(store, b"filesystem").unwrap(),
         DATASET,
         metadata,
         blob.clone(),
-        CACHE,
     )
     .unwrap();
     (fs, blob)
@@ -384,47 +385,22 @@ fn failed_abort_notification_is_retained_and_retried_without_losing_old_data() {
 
 #[test]
 fn corrupted_blob_payload_is_never_returned_as_successful_filesystem_data() {
-    use std::{
-        fs::OpenOptions,
-        io::{Seek, SeekFrom},
-    };
     let root = tempfile::tempdir().unwrap();
-    let filesystem = create(root.path());
+    let (filesystem, blob) = create_with_blob(root.path());
     let inode = filesystem
         .create_node(1, "file", Kind::File, &Default::default(), None)
         .unwrap();
     filesystem
         .write(inode, 0, &bytes(43, BLOCK * 2 + 17))
         .unwrap();
-    let generation = std::fs::read_dir(root.path().join("blob/data"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let pack = std::fs::read_dir(generation.join("packs"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "pack"))
-        .unwrap();
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(pack)
-        .unwrap();
-    file.seek(SeekFrom::End(-1)).unwrap();
-    let mut byte = [0; 1];
-    file.read_exact(&mut byte).unwrap();
-    byte[0] ^= 1;
-    file.seek(SeekFrom::End(-1)).unwrap();
-    file.write_all(&byte).unwrap();
-    file.sync_all().unwrap();
+    blob.corrupt_first_slice();
     let mut output = vec![0; BLOCK * 2 + 17];
     assert!(matches!(
         filesystem.read(inode, 0, &mut output),
         Err(Error::Storage(model::Error::Corruption(_)))
     ));
     drop(filesystem);
+    drop(blob);
     let filesystem = open(root.path());
     assert!(matches!(
         filesystem.read(inode, 0, &mut output),
@@ -451,7 +427,7 @@ fn misrouted_receipt_cannot_publish_or_abort_the_next_allocated_operation() {
 }
 
 mod atomic_write {
-    use super::support::BLOCK as BLOCK_BYTES;
+    use super::support::{BLOCK as BLOCK_BYTES, TestBlob};
     use contracts::BlobPort;
     use filesystem::{AtomicBlockPlan, AtomicBlockWriter, FileSystem, model::*};
     use model::{DatasetId, OperationId, PreparedReceipt};
@@ -466,24 +442,27 @@ mod atomic_write {
         time::{Duration, Instant},
     };
 
-    type Files = FileSystem<metadata::MetadataStore, blob::BlobStore>;
+    type Files = FileSystem<metadata::MetadataStore, TestBlob>;
     const DATASET: DatasetId = DatasetId(42);
-    fn fixture(root: &std::path::Path) -> (Files, Arc<volume::Store>, Arc<blob::BlobStore>) {
+    fn fixture(root: &std::path::Path) -> (Files, Arc<volume::Store>, Arc<TestBlob>) {
         fixture_with_limits(root, volume::Limits::default())
     }
     fn fixture_with_limits(
         root: &std::path::Path,
         mut limits: volume::Limits,
-    ) -> (Files, Arc<volume::Store>, Arc<blob::BlobStore>) {
+    ) -> (Files, Arc<volume::Store>, Arc<TestBlob>) {
         limits.cache_bytes = 0;
         let group =
             volume::device::Group::create_image(root.join("raw.img"), 64 * 1024 * 1024).unwrap();
         let store = Arc::new(volume::Store::new(group, limits).unwrap());
         let database = kv::Database::raw(store.clone(), b"filesystem-test").unwrap();
         let metadata = Arc::new(
-            metadata::MetadataStore::create(root.join("metadata.redb"), 1024 * 1024).unwrap(),
+            metadata::MetadataStore::initialize(
+                kv::Database::raw(store.clone(), b"metadata").unwrap(),
+            )
+            .unwrap(),
         );
-        let blob = Arc::new(blob::BlobStore::create(root.join("blob")).unwrap());
+        let blob = Arc::new(TestBlob::create(root.join("blob.img")));
         let files = FileSystem::initialize(database, DATASET, metadata, blob.clone()).unwrap();
         (files, store, blob)
     }
@@ -494,7 +473,7 @@ mod atomic_write {
         reserved: usize,
     }
     struct Encoder {
-        blob: Arc<blob::BlobStore>,
+        blob: Arc<TestBlob>,
         store: Arc<volume::Store>,
         next: AtomicU64,
         reject: bool,
@@ -570,11 +549,7 @@ mod atomic_write {
             }))
         }
     }
-    fn encoder(
-        blob: Arc<blob::BlobStore>,
-        store: Arc<volume::Store>,
-        reject: bool,
-    ) -> Arc<Encoder> {
+    fn encoder(blob: Arc<TestBlob>, store: Arc<volume::Store>, reject: bool) -> Arc<Encoder> {
         Arc::new(Encoder {
             blob,
             store,

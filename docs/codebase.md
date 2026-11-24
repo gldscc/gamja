@@ -14,7 +14,7 @@
 | `apps/gamja/src/backend/nfs/` | 공통 FileSystem → NFS backend 변환 |
 | `apps/block-csi/` | Block CSI Controller·Node(`block.gamja.io`), Redfish 전원 장애 복구, 온라인 lane 이전, 커널 맵 발행 및 장치 수명 관리 |
 | `apps/control-plane/` | 독립 배치·토폴로지 제어면 바이너리(데이터 I/O 경로에서 조회하지 않음) |
-| `apps/bench/` | 재현 가능한 reference benchmark와 결과 파일 |
+| `apps/bench/` | 재현 가능한 native storage API benchmark와 결과 파일 |
 | `crates/model/` | ID·receipt·객체 version·요청/결정·오류 |
 | `crates/contracts/` | 스트리밍 storage/namespace/object/state/block 계약 |
 | `crates/streaming/` | 동기 저장소 생산자와 HTTP·동기 소비자를 잇는 재사용 payload pool·소유권·예산 수명 |
@@ -30,9 +30,9 @@
 | `crates/auth/` | OIDC·권한 매핑·STS·단일 복구 admin |
 | `crates/placement/` | Pool 용량·가중치·장치 정체성 기반 S3·NFS·Block 샤드 배치 계산과 발행 기록 |
 | `crates/pool/` | native 소유자(단일 `gamja-native-pool` 포맷), 공통 승인 런타임(`pool::approval`), Block owner(`block::cold` 포함)와 각 논리 역할의 raw 연결 |
-| `crates/kv/` | typed table 인터페이스, raw/reference backend |
+| `crates/kv/` | native `volume::Store` 위 typed table 인터페이스(`KVT1` 레지스트리·바이너리 코덱) |
 | `crates/volume/` | 물리 디바이스·단일 포맷(packed tree page·banked witness·witnessed root)·checked 페이지·COW tree·예산·재사용·공통 승인 저널(`journal::approval`) |
-| `crates/blob/` | 파일 기반 reference 엔진, 공통 CDC/codec |
+| `crates/blob/` | 순수 스트리밍 FastCDC chunking 및 bounded Zstd/RAW compression codec |
 | `crates/transport/` | 일반 Metadata/Blob·제어면·Block RPC 어댑터, native 기본 배치에서 외장 저장 에이전트로는 미사용 |
 | `drivers/block/` | Linux 커널 `blk-mq`·kTLS Block 클라이언트 모듈, RCU 맵 교체·lane 정지/재연결·tracefs 지연 진단 |
 
@@ -78,9 +78,9 @@
 
 read snapshot은 잠깐 빌린 메모리뿐 아니라 물리 페이지 재사용을 막는 pin이다. drain/GC는 직접 디바이스 reader까지 확인한다. 해시 cache miss·signature 오류·truncated stream·unknown format을 빈 값이나 성공으로 바꾸지 않는다.
 
-## reference 코드와 단일 온디스크 포맷
+## 단일 native 온디스크 포맷
 
-파일/redb 구현은 실제 데이터 형식과 복구 테스트를 가진 비교 경로다. native와 같은 사용 행태를 계약으로 검증하되 authoritative backend로 혼동하지 않는다. Gamja는 아직 미출시 단계이므로 온디스크 저장 형식은 단일 표준 포맷(packed tree page·banked witness·witnessed root·공유 불변 Manifest·`gamja-native-pool`)만 유지한다. `v1..v6` 포맷 버전 분기·구버전 호환·자동 형식 변환이나 마이그레이션 경로는 두지 않으며 규격과 맞지 않는 저장소는 명시적으로 거부한다.
+데이터 플레인의 구 파일/redb reference 백엔드는 제거하고 `volume::Store` 단일 엔진으로 통일했다. Gamja는 아직 미출시 단계이므로 온디스크 저장 형식은 단일 표준 포맷(packed tree page·banked witness·witnessed root·공유 불변 Manifest·`gamja-native-pool`)만 유지한다. `v1..v6` 포맷 버전 분기·구버전 호환·자동 형식 변환이나 마이그레이션 경로는 두지 않으며 규격과 맞지 않는 저장소는 명시적으로 거부한다.
 
 ## 추가 처리량 설계의 예정 경계
 

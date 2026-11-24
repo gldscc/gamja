@@ -1,6 +1,5 @@
 use crate::{FileSystem, format::*, model::*};
 use contracts::{BlobPort, NamespacePort};
-use kv::Durability;
 
 use super::common::*;
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
@@ -55,8 +54,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         name_key(target_parent, target)?;
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
             let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
-            let mut tx = self.begin_write()?;
-            tx.set_durability(Durability::Immediate).map_err(backend)?;
+            let tx = self.begin_write()?;
             if epoch.is_some_and(|e| crate::trees::epoch_in(&tx).ok() != Some(e)) {
                 return Err(Error::Conflict);
             }

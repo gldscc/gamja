@@ -29,7 +29,6 @@ futures-util = "0.3"
 [dev-dependencies]
 pool = { path = "../pool" }
 volume = { path = "../volume" }
-blob = { path = "../blob" }
 metadata = { path = "../metadata" }
 storage = { path = "../storage" }
 

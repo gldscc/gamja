@@ -106,11 +106,14 @@ fn observed(
     MetadataClient,
 ) {
     let root = tempfile::tempdir().unwrap();
+    let pool = pool::Pool::create_image(
+        root.path().join("pool.img"),
+        128 << 20,
+        volume::Limits::default(),
+    )
+    .unwrap();
     let backend = Arc::new(Observed {
-        inner: Arc::new(
-            metadata::MetadataStore::create(root.path().join("metadata.redb"), 1024 * 1024)
-                .unwrap(),
-        ),
+        inner: pool.metadata(),
         capabilities: expose,
         history: AtomicUsize::new(0),
     });

@@ -2,13 +2,14 @@ use crate::{
     Result, Value,
     encoding::{Kind, corrupt},
 };
-use std::sync::Arc;
+use std::{marker::PhantomData, sync::Arc};
 
-pub struct AccessGuard<'a, V: Value + 'static> {
-    inner: Cell<'a, V>,
+pub struct AccessGuard<V: Value + 'static> {
+    inner: Cell,
+    _value: PhantomData<V>,
 }
-enum Cell<'a, V: Value + 'static> {
-    File(redb::AccessGuard<'a, V>),
+
+enum Cell {
     Value(volume::Value),
     Row(Arc<volume::Scan>),
     Key {
@@ -22,18 +23,15 @@ enum Cell<'a, V: Value + 'static> {
     },
 }
 
-impl<'a, V: Value + 'static> AccessGuard<'a, V> {
-    pub(crate) fn file(value: redb::AccessGuard<'a, V>) -> Self {
-        Self {
-            inner: Cell::File(value),
-        }
-    }
+impl<V: Value + 'static> AccessGuard<V> {
     pub(crate) fn raw_value(value: volume::Value, kind: Kind) -> Result<Self> {
         kind.validate(value.as_slice())?;
         Ok(Self {
             inner: Cell::Value(value),
+            _value: PhantomData,
         })
     }
+
     pub(crate) fn raw_row(scan: Arc<volume::Scan>, kind: Kind) -> Result<Self> {
         if scan.entries.len() != 1 {
             return Err(corrupt("native range returned invalid row count"));
@@ -41,8 +39,10 @@ impl<'a, V: Value + 'static> AccessGuard<'a, V> {
         kind.validate(&scan.entries[0].1)?;
         Ok(Self {
             inner: Cell::Row(scan),
+            _value: PhantomData,
         })
     }
+
     pub(crate) fn raw_key(key: Arc<volume::Value>, prefix: usize, kind: Kind) -> Result<Self> {
         let raw = key
             .as_slice()
@@ -61,16 +61,18 @@ impl<'a, V: Value + 'static> AccessGuard<'a, V> {
                     bytes,
                     length,
                 },
+                _value: PhantomData,
             })
         } else {
             Ok(Self {
                 inner: Cell::Key { key, prefix },
+                _value: PhantomData,
             })
         }
     }
+
     pub fn value(&self) -> V::SelfType<'_> {
         match &self.inner {
-            Cell::File(value) => value.value(),
             Cell::Value(value) => V::from_bytes(value.as_slice()),
             Cell::Row(scan) => V::from_bytes(&scan.entries[0].1),
             Cell::Key { key, prefix } => V::from_bytes(&key.as_slice()[*prefix..]),

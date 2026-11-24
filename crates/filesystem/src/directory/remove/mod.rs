@@ -1,6 +1,5 @@
 use crate::{FileSystem, format::*, model::*};
 use contracts::{BlobPort, NamespacePort};
-use kv::Durability;
 
 use super::common::*;
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
@@ -31,8 +30,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             let _inode = self.locks[inode as usize % 64]
                 .write()
                 .map_err(|_| Error::Resource)?;
-            let mut tx = self.begin_write()?;
-            tx.set_durability(Durability::Immediate).map_err(backend)?;
+            let tx = self.begin_write()?;
             let mut parent_node = directory(&tx, parent)?;
             let (current, cookie) = entry(&tx, parent, name)?.ok_or(Error::NotFound)?;
             if current != inode {
@@ -74,8 +72,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             let _inode = self.locks[inode as usize % 64]
                 .write()
                 .map_err(|_| Error::Resource)?;
-            let mut tx = self.begin_write()?;
-            tx.set_durability(Durability::Immediate).map_err(backend)?;
+            let tx = self.begin_write()?;
             let mut parent_node = directory(&tx, parent)?;
             let mut node = node_in(&tx, inode)?;
             if node.attrs.kind == Kind::Directory {

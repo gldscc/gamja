@@ -938,20 +938,13 @@ async fn native_parts_survive_raw_pool_reopen_after_transient_directory_is_delet
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_filesystem_shared_namespace_is_visible_in_both_directions() {
     let dir = tempfile::tempdir().unwrap();
-    let metadata = Arc::new(
-        metadata::MetadataStore::create(dir.path().join("metadata"), 1024 * 1024).unwrap(),
-    );
-    let blob = Arc::new(blob::BlobStore::create(dir.path().join("blob")).unwrap());
-    let filesystem = Arc::new(
-        filesystem::FileSystem::create(
-            dir.path().join("filesystem"),
-            DatasetId(1),
-            metadata,
-            blob,
-            1024 * 1024,
-        )
-        .unwrap(),
-    );
+    let pool = pool::Pool::create_image(
+        dir.path().join("pool.img"),
+        128 << 20,
+        volume::Limits::default(),
+    )
+    .unwrap();
+    let filesystem = pool.filesystem(DatasetId(1), true).unwrap();
     let objects = Arc::new(objects::FileObjects::new(filesystem.clone()).unwrap());
     let server = Running::start(objects.clone(), &dir.path().join("gateway")).await;
     let put = request(

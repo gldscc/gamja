@@ -2,7 +2,6 @@ use super::metadata::encode_metadata;
 use crate::{FileSystem, directory::common::*, format::*, model::*};
 use ::model::ChunkId;
 use contracts::{BlobPort, NamespacePort};
-use kv::Durability;
 
 pub(crate) fn check_condition(condition: EntryCondition, current: Option<&Node>) -> Result<()> {
     match condition {
@@ -50,8 +49,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
             let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
             let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
-            let mut tx = self.begin_write()?;
-            tx.set_durability(Durability::Immediate).map_err(backend)?;
+            let tx = self.begin_write()?;
             if let Some(request) = publication
                 && let Some(object) = super::ledger::lookup_in(&tx, request)?
             {

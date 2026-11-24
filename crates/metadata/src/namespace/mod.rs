@@ -4,7 +4,6 @@ mod roots;
 pub use roots::visit_snapshot_receipts;
 
 use contracts::{MAX_OBJECT_BATCH, NamespacePort};
-use kv::Durability;
 use model::*;
 
 use crate::{MetadataStore, error::*, format::*};
@@ -129,8 +128,7 @@ impl NamespacePort for MetadataStore {
         if let Some(allocator) = &self.allocator {
             return allocator.allocate_operation(dataset);
         }
-        let mut tx = self.database.begin_write().map_err(backend)?;
-        tx.set_durability(Durability::Immediate).map_err(backend)?;
+        let tx = self.database.begin_write().map_err(backend)?;
         let next;
         {
             let mut system = tx.open_table(SYSTEM).map_err(backend)?;
@@ -179,8 +177,7 @@ impl NamespacePort for MetadataStore {
         condition: ObjectCondition,
     ) -> Result<()> {
         let encoded = object_key(dataset, key)?;
-        let mut tx = self.database.begin_write().map_err(backend)?;
-        tx.set_durability(Durability::Immediate).map_err(backend)?;
+        let tx = self.database.begin_write().map_err(backend)?;
         {
             let mut objects = tx.open_table(OBJECTS).map_err(backend)?;
             let current = objects
@@ -254,8 +251,7 @@ impl NamespacePort for MetadataStore {
     fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
         let source_key = object_key(dataset, source)?;
         let destination_key = object_key(dataset, destination)?;
-        let mut tx = self.database.begin_write().map_err(backend)?;
-        tx.set_durability(Durability::Immediate).map_err(backend)?;
+        let tx = self.database.begin_write().map_err(backend)?;
         {
             let mut table = tx.open_table(OBJECTS).map_err(backend)?;
             let mut record = {

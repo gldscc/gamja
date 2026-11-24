@@ -4,9 +4,12 @@ use std::process::Command;
 fn real_roundtrip_writes_reproducible_measurements_and_refuses_existing_output() {
     let parent = tempfile::tempdir().unwrap();
     let output = parent.path().join("run");
+    let capacity = 512 * 1024 * 1024u64;
     let result = Command::new(env!("CARGO_BIN_EXE_gamja-bench"))
         .arg(&output)
         .args([
+            "--capacity-bytes",
+            &capacity.to_string(),
             "--iterations",
             "4",
             "--bytes",
@@ -27,7 +30,9 @@ fn real_roundtrip_writes_reproducible_measurements_and_refuses_existing_output()
         String::from_utf8_lossy(&result.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(report["backend"], "file-redb-reference-v1");
+    assert_eq!(report["backend"], "native-pool-image");
+    assert_eq!(report["settings"]["native"], true);
+    assert_eq!(report["settings"]["capacity_bytes"], capacity);
     assert_eq!(report["completed_iterations"], 4);
     assert_eq!(report["completed_operations"], 8);
     assert_eq!(report["errors"], 0);
@@ -36,6 +41,7 @@ fn real_roundtrip_writes_reproducible_measurements_and_refuses_existing_output()
     assert_eq!(report["range_read"]["count"], 2);
     assert_eq!(report["blob"]["unique_chunks"], 2);
     assert!(report["populated_reopen_ns"].as_u64().unwrap() > 0);
+    assert!(!output.join("store/metadata.redb").exists());
     let saved = std::fs::read(output.join("result.json")).unwrap();
     let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
     assert_eq!(saved, report);
@@ -156,11 +162,10 @@ fn native_image_executes_real_workload_reopens_and_reports_sparse_volume_counter
 fn native_capacity_and_cache_bounds_fail_before_output_creation() {
     let root = tempfile::tempdir().unwrap();
     for (index, args) in [
-        vec!["--capacity-bytes", "536870912"],
-        vec!["--native", "--capacity-bytes", "1"],
+        vec!["--capacity-bytes", "1"],
         vec!["--native", "--capacity-bytes", "1099511631872"],
-        vec!["--native", "--capacity-bytes", "268435457"],
-        vec!["--native", "--cache-bytes", "67108864"],
+        vec!["--capacity-bytes", "268435457"],
+        vec!["--cache-bytes", "67108864"],
     ]
     .iter()
     .enumerate()

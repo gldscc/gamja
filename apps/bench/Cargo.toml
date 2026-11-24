@@ -9,10 +9,7 @@ name = "gamja-bench"
 path = "src/main.rs"
 
 [dependencies]
-blob = { path = "../../crates/blob" }
-metadata = { path = "../../crates/metadata" }
 model = { path = "../../crates/model" }
-storage = { path = "../../crates/storage" }
 pool = { path = "../../crates/pool" }
 volume = { path = "../../crates/volume" }
 blake3 = "1.8.7"

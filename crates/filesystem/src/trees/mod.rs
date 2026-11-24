@@ -4,7 +4,7 @@ mod retire;
 pub(crate) const ABORTED: u64 = 1 << 63;
 use crate::{FileSystem, format::*, model::*};
 use contracts::{BlobPort, NamespacePort};
-use kv::{Durability, WriteTransaction};
+use kv::WriteTransaction;
 fn private(
     node: &Node,
     owner_at: impl Fn(u64) -> Result<Option<u64>>,

@@ -1,37 +1,15 @@
 use crate::{error::*, format::*};
-use kv::{Database, Durability, backends::FileBackend};
+use kv::Database;
 use model::Result;
-use std::{fs::OpenOptions, path::Path};
+
 pub struct MetadataStore {
     pub(crate) database: Database,
     pub(crate) allocator: Option<std::sync::Arc<dyn contracts::OperationAllocator>>,
 }
 
 impl MetadataStore {
-    /// Creates a new file; an existing file is never initialized or overwritten.
-    /// Failed initialization can leave an incomplete file for explicit operator handling.
-    pub fn create(path: impl AsRef<Path>, cache_bytes: usize) -> Result<Self> {
-        validate_cache(cache_bytes)?;
-        let path = path.as_ref();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path)?;
-        let database = Database::builder()
-            .set_cache_size(cache_bytes)
-            .create_with_backend(FileBackend::new(file).map_err(backend)?)
-            .map_err(backend)?;
-        let store = Self::initialize(database)?;
-        sync_parent(path)?;
-        Ok(store)
-    }
-
     pub fn initialize(database: Database) -> Result<Self> {
-        let mut transaction = database.begin_write().map_err(backend)?;
-        transaction
-            .set_durability(Durability::Immediate)
-            .map_err(backend)?;
+        let transaction = database.begin_write().map_err(backend)?;
         {
             let mut system = transaction.open_table(SYSTEM).map_err(backend)?;
             system
@@ -57,16 +35,6 @@ impl MetadataStore {
             database,
             allocator: None,
         })
-    }
-
-    /// Does not create a missing store or migrate an unknown schema.
-    pub fn open(path: impl AsRef<Path>, cache_bytes: usize) -> Result<Self> {
-        validate_cache(cache_bytes)?;
-        let database = Database::builder()
-            .set_cache_size(cache_bytes)
-            .open(path)
-            .map_err(backend)?;
-        Self::open_database(database)
     }
 
     pub fn open_database(database: Database) -> Result<Self> {
@@ -96,6 +64,7 @@ impl MetadataStore {
             .ok_or_else(|| corrupt("missing metadata schema"))?;
         Ok(version.value())
     }
+
     pub fn with_operation_allocator(
         mut self,
         allocator: std::sync::Arc<dyn contracts::OperationAllocator>,
