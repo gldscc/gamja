@@ -113,6 +113,14 @@ docker run \
     mkdir -p /cargo-cache/registry-home /cargo-cache/target
     git config --global --add safe.directory /workspace
 
+    # Reclaim stale Cargo build artifacts when the CI runner disk drops below 8 GiB free
+    # (preserving /cargo-cache/registry-home so crate downloads stay cached).
+    avail_kb="$(df -Pk /cargo-cache | tail -n 1 | tr -s " " | cut -d " " -f 4)"
+    if [[ "${avail_kb}" =~ ^[0-9]+$ && "${avail_kb}" -lt 8388608 ]]; then
+      echo "[ci] Low disk space on /cargo-cache (${avail_kb} KiB free); pruning /cargo-cache/target..."
+      rm -rf /cargo-cache/target/*
+    fi
+
     step() {
       echo ""
       echo "================================================================"
