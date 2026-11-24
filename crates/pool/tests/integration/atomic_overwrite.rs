@@ -385,12 +385,9 @@ fn prepared_write_group_checks_each_inode_and_shares_one_durable_cut() {
     assert_eq!(fs.publish_prepared(prepared).unwrap(), vec![BLOCK; 2]);
     assert_eq!(store.generation().unwrap(), generation + 1);
     let grouped = store.telemetry().commit.io.flush_calls - before;
-    let expected = if cfg!(target_os = "linux") {
-        (2, 1)
-    } else {
-        (4, 2)
-    };
-    assert_eq!((separate, grouped), expected);
+    // Each banked commit performs one payload flush and one witness flush on all platforms
+    // (including Linux O_DIRECT + io_uring linked witness write+fsync batches).
+    assert_eq!((separate, grouped), (4, 2));
     assert_eq!(fs.lookup(1, "renamed").unwrap(), inodes[0]);
     assert_eq!(inodes.map(|inode| read(&fs, inode)), update);
     drop(fs);

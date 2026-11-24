@@ -717,6 +717,7 @@ fn routes_explicit_dataset_over_tcp_without_local_fallback() {
 
     let stale =
         ObjectClient::with_config(ClientConfig::new(server.address(), secret.clone()), 2).unwrap();
+    assert!(matches!(stale.activation_digest(), Err(Error::Conflict(_))));
     assert!(matches!(
         stale.put_object_bytes(
             dataset,
@@ -725,7 +726,9 @@ fn routes_explicit_dataset_over_tcp_without_local_fallback() {
             ObjectCondition::Missing,
             &[]
         ),
-        Err(Error::Conflict(_))
+        // The server rejects stale owner epochs before reading the upload body and
+        // closes the socket, so the client may see either 409 Conflict or an early TCP close.
+        Err(Error::Conflict(_) | Error::OutcomeUnknown(_))
     ));
     assert!(matches!(
         remote.user_objects().head_object(dataset, "moved"),
@@ -733,8 +736,12 @@ fn routes_explicit_dataset_over_tcp_without_local_fallback() {
     ));
     let bypass = ObjectClient::with_config(ClientConfig::new(server.address(), secret), 1).unwrap();
     assert!(matches!(
-        bypass.put_object_bytes(dataset, "apple", b"wrong", ObjectCondition::Missing, &[]),
+        bypass.head_object(dataset, "apple"),
         Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        bypass.put_object_bytes(dataset, "apple", b"wrong", ObjectCondition::Missing, &[]),
+        Err(Error::NotFound | Error::OutcomeUnknown(_))
     ));
     assert!(matches!(
         remote.user_objects().head_object(dataset, "apple"),

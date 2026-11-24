@@ -96,6 +96,10 @@ async fn full_keepalive_pool_rotates_idle_connections_without_blocking_new_clien
     assert_eq!(response.status, 200);
     assert_eq!(store.history.lock().unwrap().len(), 1);
     // Pressure must not close an already-idle reusable connection behind a proxy's back.
+    tokio::time::timeout(Duration::from_secs(1), held[0].0.ready())
+        .await
+        .unwrap()
+        .unwrap();
     let response = held[0]
         .0
         .send_request(
@@ -234,6 +238,10 @@ async fn sequential_streaming_responses_on_keepalive_release_the_only_request_sl
         for (name, value) in headers {
             request = request.header(name, value);
         }
+        tokio::time::timeout(Duration::from_secs(1), sender.ready())
+            .await
+            .unwrap()
+            .unwrap();
         let response = tokio::time::timeout(
             Duration::from_secs(1),
             sender.send_request(request.body(Full::new(Bytes::new())).unwrap()),

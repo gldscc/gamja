@@ -63,6 +63,10 @@ async fn reused_keepalive_request_receives_fresh_body_budget_near_old_connection
     for (name, value) in headers {
         request = request.header(name, value);
     }
+    tokio::time::timeout(Duration::from_secs(1), sender.ready())
+        .await
+        .unwrap()
+        .unwrap();
     let response = sender
         .send_request(request.body(body).unwrap())
         .await
