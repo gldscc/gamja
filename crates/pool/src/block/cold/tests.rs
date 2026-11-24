@@ -235,11 +235,16 @@ fn cold_frames_on_ssd() -> Result<()> {
             let store = pool.raw_store();
             let initial = store.telemetry().commit.io.write_completed_bytes;
             let mut original = vec![0; COLD_BYTES];
-            for (i, sector) in original.chunks_exact_mut(SECTOR_BYTES).enumerate() {
+            for (i, sector) in original
+                .as_chunks_mut::<SECTOR_BYTES>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
                 sector.fill((i % 247 + 1) as u8);
                 sector[..8].copy_from_slice(&(i as u64).to_le_bytes());
             }
-            for (index, bytes) in original.chunks_exact(65536).enumerate() {
+            for (index, bytes) in original.as_chunks::<65536>().0.iter().enumerate() {
                 let logical = index * 65536;
                 let position = if logical < REGION {
                     logical
