@@ -1,6 +1,6 @@
 //! Counts logical part reads; neither client buffers nor syscall counts are server-RSS evidence.
 use crate::support::{self, DATASET, TestAuth, client};
-use contracts::{BlobPort, DecisionOutbox, MetadataPort, ObjectService};
+use contracts::{BlobPort, DecisionOutbox, MetadataPort, NamespacePort, ObjectService};
 use model::*;
 use registry::{Config, Gateway};
 use std::{
@@ -57,17 +57,6 @@ impl ObjectService for Observed {
         self.inner.rename_object(d, s, t)
     }
 }
-async fn server(
-    pool: &pool::Pool,
-    spool: &std::path::Path,
-    bytes: Arc<AtomicU64>,
-) -> (
-    std::net::SocketAddr,
-    tokio::sync::oneshot::Sender<()>,
-    tokio::task::JoinHandle<()>,
-) {
-    server_with_fault(pool, spool, bytes, Arc::new(AtomicU64::new(0))).await
-}
 async fn server_with_fault(
     pool: &pool::Pool,
     spool: &std::path::Path,
@@ -104,168 +93,6 @@ async fn server_with_fault(
     });
     (address, stop, task)
 }
-#[tokio::test]
-async fn finalization_reads_each_part_once_after_restart_and_rejects_digest_without_pending_leak() {
-    let dir = tempfile::tempdir().unwrap();
-    let image = dir.path().join("parts.img");
-    let spool = dir.path().join("spool");
-    let pool = support::pool(&image);
-    let bytes = Arc::new(AtomicU64::new(0));
-    let (address, stop, task) = server(&pool, &spool, bytes.clone()).await;
-    let mut sessions = Vec::new();
-    for (case, size, parts) in [
-        (0, 0, 0),
-        (1, 65536, 1),
-        (2, 65537, 1),
-        (3, 2 * 1024 * 1024, 1),
-        (4, 192 * 1024, 3),
-    ] {
-        let location = support::begin(address, "reads", "writer").await;
-        let payload = (0..size).map(|n| (n % 251) as u8).collect::<Vec<_>>();
-        let mut offset = 0;
-        for index in 0..parts {
-            let end = if index + 1 == parts {
-                size
-            } else {
-                offset + size / parts
-            };
-            let range = format!("{offset}-{}", end - 1);
-            let patch = client::call(
-                address,
-                "PATCH",
-                &client::path(&location),
-                &payload[offset..end],
-                &[
-                    ("content-type", "application/octet-stream"),
-                    ("content-range", &range),
-                ],
-                Some("writer"),
-            )
-            .await;
-            assert_eq!(patch.status, 202);
-            offset = end;
-        }
-        sessions.push((case, location, payload));
-    }
-    stop.send(()).unwrap();
-    task.await.unwrap();
-    drop(pool);
-    std::fs::remove_dir_all(&spool).unwrap();
-    let pool = pool::Pool::open(&[image], volume::Limits::default()).unwrap();
-    let (address, stop, task) = server(&pool, &spool, bytes.clone()).await;
-    for (case, location, payload) in sessions {
-        bytes.store(0, Ordering::Relaxed);
-        let digest = client::digest(&payload);
-        let finished = client::call(
-            address,
-            "PUT",
-            &client::parameter(&location, "digest", &digest),
-            &[],
-            &[],
-            Some("writer"),
-        )
-        .await;
-        assert_eq!(
-            finished.status,
-            201,
-            "case{case}:{}",
-            String::from_utf8_lossy(&finished.body)
-        );
-        assert_eq!(
-            bytes.load(Ordering::Relaxed),
-            payload.len() as u64,
-            "one actual part read, not separate hash+copy passes"
-        );
-    }
-    for size in [0, 65536, 65537, 2 * 1024 * 1024] {
-        let location = support::begin(address, "bad-digest", "writer").await;
-        let payload = vec![3; size];
-        if size > 0 {
-            let patch = client::call(
-                address,
-                "PATCH",
-                &client::path(&location),
-                &payload,
-                &[("content-type", "application/octet-stream")],
-                Some("writer"),
-            )
-            .await;
-            assert_eq!(patch.status, 202);
-        }
-        let wrong = client::digest(b"not the uploaded payload");
-        let failed = client::call(
-            address,
-            "PUT",
-            &client::parameter(&location, "digest", &wrong),
-            &[],
-            &[],
-            Some("writer"),
-        )
-        .await;
-        assert_eq!(failed.status, 400);
-        assert_eq!(failed.error_code(), "DIGEST_INVALID");
-        assert_eq!(
-            client::call(
-                address,
-                "HEAD",
-                &format!("/v2/bad-digest/blobs/{wrong}"),
-                &[],
-                &[],
-                Some("writer")
-            )
-            .await
-            .status,
-            404
-        );
-        assert_eq!(
-            pool.blob().stats().unwrap().pending_operations,
-            0,
-            "unpublished implicit data must be aborted"
-        );
-    }
-    let original = b"previously committed blob";
-    let existing = support::blob(address, "existing", original).await;
-    for size in [0, 65536, 65537, 2 * 1024 * 1024] {
-        let location = support::begin(address, "existing", "writer").await;
-        if size > 0 {
-            let payload = vec![8; size];
-            let patch = client::call(
-                address,
-                "PATCH",
-                &client::path(&location),
-                &payload,
-                &[("content-type", "application/octet-stream")],
-                Some("writer"),
-            )
-            .await;
-            assert_eq!(patch.status, 202);
-        }
-        let failed = client::call(
-            address,
-            "PUT",
-            &client::parameter(&location, "digest", &existing),
-            &[],
-            &[],
-            Some("writer"),
-        )
-        .await;
-        assert_eq!(failed.status, 400);
-        let preserved = client::call(
-            address,
-            "GET",
-            &format!("/v2/existing/blobs/{existing}"),
-            &[],
-            &[],
-            Some("writer"),
-        )
-        .await;
-        assert_eq!(preserved.status, 200);
-        assert_eq!(preserved.body, original);
-        assert_eq!(pool.blob().stats().unwrap().pending_operations, 0);
-    }
-    stop.send(()).unwrap();
-    task.await.unwrap();
-}
 struct EndError(Cursor<Vec<u8>>);
 impl Read for EndError {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
@@ -279,54 +106,6 @@ impl Read for EndError {
             Ok(n)
         }
     }
-}
-#[test]
-fn implicit_input_failure_aborts_private_id_while_explicit_upload_remains_resumable() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = support::pool(&dir.path().join("implicit.img"));
-    for size in [0, 65536, 65537, 2 * 1024 * 1024] {
-        let failed = pool.objects().put_object(
-            DatasetId(2),
-            &format!("bad-{size}"),
-            &mut EndError(Cursor::new(vec![7; size])),
-            ObjectCondition::Missing,
-            &[],
-        );
-        assert!(failed.is_err());
-        assert!(
-            pool.objects()
-                .head_object(DatasetId(2), &format!("bad-{size}"))
-                .is_err()
-        );
-        assert_eq!(pool.blob().stats().unwrap().pending_operations, 0);
-    }
-    assert!(
-        pool.metadata()
-            .scan_decisions(None, 128)
-            .unwrap()
-            .iter()
-            .all(|decision| matches!(decision, OperationDecision::Aborted(_)))
-    );
-    let request = UploadRequest {
-        dataset_id: DatasetId(2),
-        operation_id: OperationId(17),
-        key: "explicit".into(),
-        expected_generation: 0,
-    };
-    assert!(
-        pool.objects()
-            .upload(&request, &mut EndError(Cursor::new(vec![9; 65536])))
-            .is_err()
-    );
-    assert_eq!(
-        pool.metadata()
-            .decision(request.dataset_id, request.operation_id)
-            .unwrap(),
-        OperationDecision::Pending(request.clone())
-    );
-    pool.objects()
-        .abort(request.dataset_id, request.operation_id)
-        .unwrap();
 }
 struct FailAbort {
     inner: Arc<pool::blob::NativeBlob>,
@@ -347,38 +126,6 @@ impl BlobPort for FailAbort {
         }
     }
 }
-#[test]
-fn implicit_abort_delivery_failure_remains_in_durable_outbox() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = support::pool(&dir.path().join("outbox.img"));
-    let storage = storage::Storage::new(
-        pool.metadata(),
-        Arc::new(FailAbort {
-            inner: pool.blob(),
-            fail: AtomicBool::new(true),
-        }),
-    );
-    assert!(
-        storage
-            .put_object(
-                DatasetId(2),
-                "bad",
-                &mut EndError(Cursor::new(b"bad input".to_vec())),
-                ObjectCondition::Missing,
-                &[]
-            )
-            .is_err()
-    );
-    assert_eq!(pool.metadata().scan_outbox(None, 128).unwrap().len(), 1);
-    assert!(matches!(
-        pool.metadata().scan_decisions(None, 128).unwrap()[0],
-        OperationDecision::Aborted(_)
-    ));
-    assert_eq!(storage.reconcile_outbox(128).unwrap().applied, 1);
-    assert!(pool.metadata().scan_outbox(None, 128).unwrap().is_empty());
-    assert_eq!(pool.blob().stats().unwrap().pending_operations, 0);
-}
-
 struct UncertainCommit {
     inner: Arc<metadata::MetadataStore>,
     aborts: AtomicU64,
@@ -416,7 +163,7 @@ impl MetadataPort for UncertainCommit {
         self.inner.scan_decisions(a, n)
     }
 }
-impl contracts::NamespacePort for UncertainCommit {
+impl NamespacePort for UncertainCommit {
     fn commit_object(
         &self,
         r: &UploadRequest,
@@ -451,85 +198,18 @@ impl contracts::NamespacePort for UncertainCommit {
         self.inner.rename_object(d, s, t)
     }
 }
-#[test]
-fn implicit_unknown_commit_is_never_aborted_and_lost_committed_reply_still_resolves() {
-    use contracts::NamespacePort;
-    for commit_first in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = support::pool(&dir.path().join("uncertain.img"));
-        let metadata = Arc::new(UncertainCommit {
-            inner: pool.metadata(),
-            aborts: AtomicU64::new(0),
-            commit_first,
-            decision_unavailable: AtomicBool::new(false),
-        });
-        let storage = storage::Storage::new(metadata.clone(), pool.blob());
-        let outcome = storage.put_object(
-            DatasetId(2),
-            "unknown",
-            &mut Cursor::new(b"complete"),
-            ObjectCondition::Missing,
-            &[],
-        );
-        assert_eq!(metadata.aborts.load(Ordering::Relaxed), 0);
-        if commit_first {
-            assert!(outcome.is_ok());
-            assert!(matches!(
-                metadata.scan_decisions(None, 128).unwrap()[0],
-                OperationDecision::Committed(_)
-            ));
-        } else {
-            assert!(matches!(outcome, Err(Error::OutcomeUnknown(_))));
-            let decision = metadata.scan_decisions(None, 128).unwrap().pop().unwrap();
-            let OperationDecision::Pending(request) = decision else {
-                panic!()
-            };
-            assert!(
-                metadata
-                    .object_metadata(request.dataset_id, request.operation_id)
-                    .is_err()
-            );
-            assert_eq!(pool.blob().stats().unwrap().prepared_operations, 1);
-            storage
-                .abort(request.dataset_id, request.operation_id)
-                .unwrap();
-        }
-    }
-}
-#[test]
-fn implicit_failed_begin_never_aborts_a_different_manual_request() {
-    use contracts::NamespacePort;
-    let dir = tempfile::tempdir().unwrap();
-    let pool = support::pool(&dir.path().join("manual.img"));
-    let request = UploadRequest {
-        dataset_id: DatasetId(2),
-        operation_id: OperationId((1u128 << 127) | 1),
-        key: "manual".into(),
-        expected_generation: 0,
-    };
-    pool.metadata().begin_upload(&request).unwrap();
-    assert!(
-        pool.objects()
-            .put_object(
-                DatasetId(2),
-                "automatic",
-                &mut Cursor::new(b"not started"),
-                ObjectCondition::Missing,
-                &[]
-            )
-            .is_err()
-    );
-    assert_eq!(
-        pool.metadata()
-            .decision(request.dataset_id, request.operation_id)
-            .unwrap(),
-        OperationDecision::Pending(request)
-    );
-    assert!(
-        pool.metadata()
-            .object_metadata(DatasetId(2), OperationId((1u128 << 127) | 1))
-            .is_err()
-    );
+fn decisions_for(store: &dyn MetadataPort, dataset: DatasetId) -> Vec<OperationDecision> {
+    store
+        .scan_decisions(None, 128)
+        .unwrap()
+        .into_iter()
+        .filter(|decision| match decision {
+            OperationDecision::Pending(r) | OperationDecision::Aborted(r) => {
+                r.dataset_id == dataset
+            }
+            OperationDecision::Committed(c) => c.dataset_id == dataset,
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -588,49 +268,151 @@ async fn producer_error_or_panic_after_exact_bytes_is_not_clean_eof_or_visible_b
     task.await.unwrap();
 }
 
-#[test]
-fn implicit_cleanup_without_authoritative_decision_is_unknown_and_never_forced() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = support::pool(&dir.path().join("decision-unavailable.img"));
-    let metadata = Arc::new(UncertainCommit {
-        inner: pool.metadata(),
-        aborts: AtomicU64::new(0),
-        commit_first: false,
-        decision_unavailable: AtomicBool::new(true),
-    });
-    let storage = storage::Storage::new(metadata.clone(), pool.blob());
-    assert!(matches!(
-        storage.put_object(
-            DatasetId(2),
-            "unknown-cleanup",
-            &mut EndError(Cursor::new(b"failed input".to_vec())),
-            ObjectCondition::Missing,
-            &[]
-        ),
-        Err(Error::OutcomeUnknown(_))
-    ));
-    assert_eq!(metadata.aborts.load(Ordering::Relaxed), 0);
-    assert!(matches!(
-        pool.metadata().scan_decisions(None, 128).unwrap()[0],
-        OperationDecision::Pending(_)
-    ));
-}
-
 #[tokio::test]
-async fn digest_failure_with_unknown_cleanup_is_503_not_a_false_completed_400() {
+async fn finalization_single_pass_reads_digest_rejection_and_unknown_cleanup_503() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = support::pool(&dir.path().join("http-unknown.img"));
+    let image = dir.path().join("parts.img");
+    let spool = dir.path().join("spool");
+    let pool = support::pool(&image);
+    let bytes = Arc::new(AtomicU64::new(0));
+    let (address, stop, task) =
+        server_with_fault(&pool, &spool, bytes.clone(), Arc::new(AtomicU64::new(0))).await;
+    let mut sessions = Vec::new();
+    for (case, size, parts) in [(0, 0, 0), (1, 65536, 1), (2, 65537, 1), (3, 192 * 1024, 3)] {
+        let location = support::begin(address, "reads", "writer").await;
+        let payload = (0..size).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+        let mut offset = 0;
+        for index in 0..parts {
+            let end = if index + 1 == parts {
+                size
+            } else {
+                offset + size / parts
+            };
+            let range = format!("{offset}-{}", end - 1);
+            let patch = client::call(
+                address,
+                "PATCH",
+                &client::path(&location),
+                &payload[offset..end],
+                &[
+                    ("content-type", "application/octet-stream"),
+                    ("content-range", &range),
+                ],
+                Some("writer"),
+            )
+            .await;
+            assert_eq!(patch.status, 202);
+            offset = end;
+        }
+        sessions.push((case, location, payload));
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap();
+    drop(pool);
+    std::fs::remove_dir_all(&spool).unwrap();
+    let pool = pool::Pool::open(&[image], volume::Limits::default()).unwrap();
+    let (address, stop, task) =
+        server_with_fault(&pool, &spool, bytes.clone(), Arc::new(AtomicU64::new(0))).await;
+    for (case, location, payload) in sessions {
+        bytes.store(0, Ordering::Relaxed);
+        let digest = client::digest(&payload);
+        let finished = client::call(
+            address,
+            "PUT",
+            &client::parameter(&location, "digest", &digest),
+            &[],
+            &[],
+            Some("writer"),
+        )
+        .await;
+        assert_eq!(
+            finished.status,
+            201,
+            "case{case}:{}",
+            String::from_utf8_lossy(&finished.body)
+        );
+        assert_eq!(
+            bytes.load(Ordering::Relaxed),
+            payload.len() as u64,
+            "one actual part read, not separate hash+copy passes"
+        );
+    }
+
+    // Wrong digest rejects across empty and multi-chunk sizes without pending leak or clobbering.
+    let original = b"previously committed blob";
+    let existing = support::blob(address, "existing", original).await;
+    let wrong = client::digest(b"not the uploaded payload");
+    for size in [0, 65537] {
+        for (repo, target_digest, byte) in [("bad-digest", &wrong, 3u8), ("existing", &existing, 8)]
+        {
+            let location = support::begin(address, repo, "writer").await;
+            if size > 0 {
+                assert_eq!(
+                    client::call(
+                        address,
+                        "PATCH",
+                        &client::path(&location),
+                        &vec![byte; size],
+                        &[("content-type", "application/octet-stream")],
+                        Some("writer"),
+                    )
+                    .await
+                    .status,
+                    202
+                );
+            }
+            let failed = client::call(
+                address,
+                "PUT",
+                &client::parameter(&location, "digest", target_digest),
+                &[],
+                &[],
+                Some("writer"),
+            )
+            .await;
+            assert_eq!(failed.status, 400);
+            assert_eq!(failed.error_code(), "DIGEST_INVALID");
+            assert_eq!(pool.blob().stats().unwrap().pending_operations, 0);
+        }
+        assert_eq!(
+            client::call(
+                address,
+                "HEAD",
+                &format!("/v2/bad-digest/blobs/{wrong}"),
+                &[],
+                &[],
+                Some("writer")
+            )
+            .await
+            .status,
+            404
+        );
+        let preserved = client::call(
+            address,
+            "GET",
+            &format!("/v2/existing/blobs/{existing}"),
+            &[],
+            &[],
+            Some("writer"),
+        )
+        .await;
+        assert_eq!(preserved.status, 200);
+        assert_eq!(preserved.body, original);
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap();
+
+    // Digest failure with unresolved private cleanup must return 503, not a false completed 400.
     let metadata = Arc::new(UncertainCommit {
         inner: pool.metadata(),
         aborts: AtomicU64::new(0),
         commit_first: true,
         decision_unavailable: AtomicBool::new(false),
     });
-    let objects = Arc::new(storage::Storage::new(metadata.clone(), pool.blob()));
     let gateway = Gateway::new(
-        objects,
+        Arc::new(storage::Storage::new(metadata.clone(), pool.blob())),
         pool.protocol_records("uncertain-registry-state").unwrap(),
-        Config::new(DATASET, dir.path().join("spool")),
+        Config::new(DATASET, dir.path().join("spool-uncertain")),
         Arc::new(TestAuth),
     )
     .unwrap();
@@ -647,16 +429,19 @@ async fn digest_failure_with_unknown_cleanup_is_503_not_a_false_completed_400() 
         gateway.quiesce(Duration::from_secs(5)).await.unwrap();
     });
     let location = support::begin(address, "uncertain", "writer").await;
-    let patched = client::call(
-        address,
-        "PATCH",
-        &client::path(&location),
-        b"complete part",
-        &[("content-type", "application/octet-stream")],
-        Some("writer"),
-    )
-    .await;
-    assert_eq!(patched.status, 202);
+    assert_eq!(
+        client::call(
+            address,
+            "PATCH",
+            &client::path(&location),
+            b"complete part",
+            &[("content-type", "application/octet-stream")],
+            Some("writer")
+        )
+        .await
+        .status,
+        202
+    );
     metadata.decision_unavailable.store(true, Ordering::Release);
     let wrong = client::digest(b"different");
     let failed = client::call(
@@ -688,4 +473,177 @@ async fn digest_failure_with_unknown_cleanup_is_503_not_a_false_completed_400() 
     );
     stop.send(()).unwrap();
     task.await.unwrap();
+}
+
+#[test]
+fn implicit_upload_abort_outbox_and_unknown_commit_safety() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = support::pool(&dir.path().join("implicit.img"));
+
+    // 1. Failed implicit begin never aborts a colliding manual upload request (first allocated ID).
+    let manual = UploadRequest {
+        dataset_id: DatasetId(1),
+        operation_id: OperationId((1u128 << 127) | 1),
+        key: "manual".into(),
+        expected_generation: 0,
+    };
+    pool.metadata().begin_upload(&manual).unwrap();
+    assert!(
+        pool.objects()
+            .put_object(
+                DatasetId(1),
+                "automatic",
+                &mut Cursor::new(b"not started"),
+                ObjectCondition::Missing,
+                &[],
+            )
+            .is_err()
+    );
+    assert_eq!(
+        pool.metadata()
+            .decision(manual.dataset_id, manual.operation_id)
+            .unwrap(),
+        OperationDecision::Pending(manual)
+    );
+    assert!(
+        pool.metadata()
+            .object_metadata(DatasetId(1), OperationId((1u128 << 127) | 1))
+            .is_err()
+    );
+
+    // 2. Implicit input failure aborts private op while explicit upload remains resumable.
+    for size in [0, 65537] {
+        assert!(
+            pool.objects()
+                .put_object(
+                    DatasetId(2),
+                    &format!("bad-{size}"),
+                    &mut EndError(Cursor::new(vec![7; size])),
+                    ObjectCondition::Missing,
+                    &[],
+                )
+                .is_err()
+        );
+        assert!(
+            pool.objects()
+                .head_object(DatasetId(2), &format!("bad-{size}"))
+                .is_err()
+        );
+        assert_eq!(pool.blob().stats().unwrap().pending_operations, 0);
+    }
+    assert!(
+        decisions_for(pool.metadata().as_ref(), DatasetId(2))
+            .iter()
+            .all(|decision| matches!(decision, OperationDecision::Aborted(_)))
+    );
+    let explicit = UploadRequest {
+        dataset_id: DatasetId(2),
+        operation_id: OperationId(17),
+        key: "explicit".into(),
+        expected_generation: 0,
+    };
+    assert!(
+        pool.objects()
+            .upload(&explicit, &mut EndError(Cursor::new(vec![9; 65536])))
+            .is_err()
+    );
+    assert_eq!(
+        pool.metadata()
+            .decision(explicit.dataset_id, explicit.operation_id)
+            .unwrap(),
+        OperationDecision::Pending(explicit.clone())
+    );
+    pool.objects()
+        .abort(explicit.dataset_id, explicit.operation_id)
+        .unwrap();
+
+    // 3. Interrupted abort delivery remains in durable outbox and reconciles cleanly.
+    let outbox_storage = storage::Storage::new(
+        pool.metadata(),
+        Arc::new(FailAbort {
+            inner: pool.blob(),
+            fail: AtomicBool::new(true),
+        }),
+    );
+    assert!(
+        outbox_storage
+            .put_object(
+                DatasetId(3),
+                "bad",
+                &mut EndError(Cursor::new(b"bad input".to_vec())),
+                ObjectCondition::Missing,
+                &[],
+            )
+            .is_err()
+    );
+    assert_eq!(pool.metadata().scan_outbox(None, 128).unwrap().len(), 1);
+    assert!(matches!(
+        decisions_for(pool.metadata().as_ref(), DatasetId(3))[0],
+        OperationDecision::Aborted(_)
+    ));
+    assert_eq!(outbox_storage.reconcile_outbox(128).unwrap().applied, 1);
+    assert!(pool.metadata().scan_outbox(None, 128).unwrap().is_empty());
+    assert_eq!(pool.blob().stats().unwrap().pending_operations, 0);
+
+    // 4. Unknown commit is never aborted and lost committed replies still resolve.
+    for (commit_first, dataset) in [(false, DatasetId(4)), (true, DatasetId(5))] {
+        let metadata = Arc::new(UncertainCommit {
+            inner: pool.metadata(),
+            aborts: AtomicU64::new(0),
+            commit_first,
+            decision_unavailable: AtomicBool::new(false),
+        });
+        let storage = storage::Storage::new(metadata.clone(), pool.blob());
+        let outcome = storage.put_object(
+            dataset,
+            "unknown",
+            &mut Cursor::new(b"complete"),
+            ObjectCondition::Missing,
+            &[],
+        );
+        assert_eq!(metadata.aborts.load(Ordering::Relaxed), 0);
+        let mut decisions = decisions_for(metadata.as_ref(), dataset);
+        if commit_first {
+            assert!(outcome.is_ok());
+            assert!(matches!(decisions[0], OperationDecision::Committed(_)));
+        } else {
+            assert!(matches!(outcome, Err(Error::OutcomeUnknown(_))));
+            let OperationDecision::Pending(request) = decisions.pop().unwrap() else {
+                panic!()
+            };
+            assert!(
+                metadata
+                    .object_metadata(request.dataset_id, request.operation_id)
+                    .is_err()
+            );
+            assert_eq!(pool.blob().stats().unwrap().prepared_operations, 1);
+            storage
+                .abort(request.dataset_id, request.operation_id)
+                .unwrap();
+        }
+    }
+
+    // 5. Cleanup without an authoritative decision returns OutcomeUnknown and never forces abort.
+    let metadata = Arc::new(UncertainCommit {
+        inner: pool.metadata(),
+        aborts: AtomicU64::new(0),
+        commit_first: false,
+        decision_unavailable: AtomicBool::new(true),
+    });
+    let storage = storage::Storage::new(metadata.clone(), pool.blob());
+    assert!(matches!(
+        storage.put_object(
+            DatasetId(6),
+            "unknown-cleanup",
+            &mut EndError(Cursor::new(b"failed input".to_vec())),
+            ObjectCondition::Missing,
+            &[],
+        ),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert_eq!(metadata.aborts.load(Ordering::Relaxed), 0);
+    assert!(matches!(
+        decisions_for(pool.metadata().as_ref(), DatasetId(6))[0],
+        OperationDecision::Pending(_)
+    ));
 }

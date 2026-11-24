@@ -230,6 +230,40 @@ fn sign(key: &SigningKey, claims: &Value, kid: &str) -> String {
     )
     .unwrap()
 }
+fn secret(value: &str) -> zeroize::Zeroizing<String> {
+    zeroize::Zeroizing::new(value.into())
+}
+fn loopback_config(password: Option<&str>) -> Config {
+    let mut config = Config::new("http://127.0.0.1:33333").unwrap();
+    config.allow_insecure_loopback = true;
+    config.bootstrap_admin_password = password.map(secret);
+    config
+}
+async fn status(request: reqwest::RequestBuilder) -> u16 {
+    request.send().await.unwrap().status().as_u16()
+}
+async fn json_resp(request: reqwest::RequestBuilder) -> Value {
+    request.send().await.unwrap().json().await.unwrap()
+}
+fn rbac_policy(scopes: &[&str], csv: &str) -> Arc<auth::rbac::Policy> {
+    Arc::new(
+        auth::rbac::Policy::new(auth::rbac::Settings {
+            scopes: scopes.iter().map(|s| (*s).into()).collect(),
+            default_role: None,
+            policy_csv: csv.into(),
+        })
+        .unwrap(),
+    )
+}
+async fn start_oidc(authority: &Authority) -> (auth::LoginStart, BTreeMap<String, String>) {
+    let login = authority.oidc_start().await.unwrap();
+    let fields = url::Url::parse(&login.authorization_url)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect();
+    (login, fields)
+}
 fn mapping(issuer: &str) -> Mapping {
     Mapping{role_arn:"arn:aws:iam::123456789012:role/storage".into(),issuer:issuer.into(),subjects_any:vec![],groups_any:vec!["operators".into()],roles_any:vec![],allow_any_authenticated:false,console_admin:true,enabled:true,policy_json:json!({"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::data/*"},{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}).to_string()}
 }
@@ -462,50 +496,113 @@ async fn jwt_rejects_wrong_claims_algorithms_keys_and_denies_unmapped_subjects()
     assert_eq!(authority.jwks_cache_stats().await.0, 1);
 }
 
-#[tokio::test]
-async fn admin_is_single_persisted_disabled_rate_limited_and_memory_reserved() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_is_single_persisted_disabled_rate_limited_and_keeps_argon_memory_reserve() {
     let state = Arc::new(Memory::default());
     let live = Arc::new(AtomicUsize::new(0));
-    struct Lease(Arc<AtomicUsize>);
-    impl Drop for Lease {
+    struct BootLease(Arc<AtomicUsize>);
+    impl Drop for BootLease {
         fn drop(&mut self) {
             self.0.fetch_sub(1, Ordering::SeqCst);
         }
     }
-    let mut config = Config::new("http://127.0.0.1:33333").unwrap();
-    config.allow_insecure_loopback = true;
-    config.bootstrap_admin_password = Some(zeroize::Zeroizing::new(
-        "a-strong-bootstrap-password".into(),
-    ));
+    let mut config = loopback_config(Some("a-strong-bootstrap-password"));
     let tracker = live.clone();
     config.memory_reserve = Some(Arc::new(move |bytes| {
         assert!(bytes >= 19 * 1024 * 1024);
         assert_eq!(tracker.fetch_add(1, Ordering::SeqCst), 0);
-        Ok(Box::new(Lease(tracker.clone())))
+        Ok(Box::new(BootLease(tracker.clone())))
     }));
-    let authority = Authority::new(state.clone(), config).await.unwrap();
+    let boot = Authority::new(state.clone(), config).await.unwrap();
     assert_eq!(live.load(Ordering::SeqCst), 0);
     let raw = state.load("auth/v1/admin").unwrap().unwrap();
     let encoded = std::str::from_utf8(&raw).unwrap();
     assert!(encoded.contains("argon2id"));
     assert!(!encoded.contains("a-strong-bootstrap-password"));
+    drop(boot);
+
+    // Canceled login keeps its memory reservation inside the actual Argon2 worker until exit.
+    struct WorkerLease {
+        finished: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        started: tokio::sync::mpsc::UnboundedSender<std::thread::ThreadId>,
+    }
+    impl Drop for WorkerLease {
+        fn drop(&mut self) {
+            let _ = self.started.send(std::thread::current().id());
+            let mut done = self.finished.0.lock().unwrap();
+            while !*done {
+                done = self.finished.1.wait(done).unwrap();
+            }
+        }
+    }
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            *self.0.0.lock().unwrap() = true;
+            self.0.1.notify_all();
+        }
+    }
+    let finished = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _release_guard = ReleaseOnDrop(finished.clone());
+    let reserve_notice = Arc::new(tokio::sync::Notify::new());
+    let (notice_tx, mut notice_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut config = loopback_config(None);
+    let (notice, release) = (reserve_notice.clone(), finished.clone());
+    config.memory_reserve = Some(Arc::new(move |_| {
+        notice.notify_one();
+        Ok(Box::new(WorkerLease {
+            finished: release.clone(),
+            started: notice_tx.clone(),
+        }))
+    }));
+    let gated = Authority::new(state.clone(), config).await.unwrap();
+    let client = gated.clone();
+    let login = tokio::spawn(async move {
+        client
+            .local_login(
+                "127.0.0.1".parse().unwrap(),
+                "admin",
+                secret("a-strong-bootstrap-password"),
+            )
+            .await
+    });
+    reserve_notice.notified().await;
+    login.abort();
+    let _ = login.await;
+    let drop_thread = tokio::time::timeout(Duration::from_secs(5), notice_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(drop_thread, std::thread::current().id());
+    assert!(matches!(
+        gated
+            .local_login(
+                "127.0.0.2".parse().unwrap(),
+                "admin",
+                secret("a-strong-bootstrap-password")
+            )
+            .await,
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert!(gated.quiesce(Duration::from_millis(5)).await.is_err());
+    *finished.0.lock().unwrap() = true;
+    finished.1.notify_all();
+    gated.quiesce(Duration::from_secs(5)).await.unwrap();
+    assert!(gated.status().await.is_err());
+
+    // Single persisted admin disables cleanly and rate-limits failed logins across restarts.
+    let authority = Authority::new(state.clone(), loopback_config(None))
+        .await
+        .unwrap();
     let ip = "127.0.0.1".parse().unwrap();
     assert!(
         authority
-            .local_login(
-                ip,
-                "someone",
-                zeroize::Zeroizing::new("a-strong-bootstrap-password".into())
-            )
+            .local_login(ip, "someone", secret("a-strong-bootstrap-password"))
             .await
             .is_err()
     );
     let session = authority
-        .local_login(
-            ip,
-            "admin",
-            zeroize::Zeroizing::new("a-strong-bootstrap-password".into()),
-        )
+        .local_login(ip, "admin", secret("a-strong-bootstrap-password"))
         .await
         .unwrap();
     authority
@@ -513,73 +610,51 @@ async fn admin_is_single_persisted_disabled_rate_limited_and_memory_reserved() {
         .await
         .unwrap();
     assert!(authority.console_session(&session.cookie).await.is_err());
-    let mut config = Config::new("http://127.0.0.1:33333").unwrap();
-    config.allow_insecure_loopback = true;
-    config.bootstrap_admin_password =
-        Some(zeroize::Zeroizing::new("another-bootstrap-password".into()));
-    let restored = Authority::new(state, config).await.unwrap();
+    let restored = Authority::new(state, loopback_config(Some("another-bootstrap-password")))
+        .await
+        .unwrap();
     assert!(restored.status().await.unwrap().local_admin_disabled);
     for _ in 0..5 {
         assert!(
             restored
-                .local_login(
-                    ip,
-                    "admin",
-                    zeroize::Zeroizing::new("another-bootstrap-password".into())
-                )
+                .local_login(ip, "admin", secret("another-bootstrap-password"))
                 .await
                 .is_err()
         );
     }
     assert!(matches!(
         restored
-            .local_login(
-                ip,
-                "admin",
-                zeroize::Zeroizing::new("another-bootstrap-password".into())
-            )
+            .local_login(ip, "admin", secret("another-bootstrap-password"))
             .await,
         Err(Error::ResourceExhausted(_))
     ));
 }
 
-#[tokio::test]
-async fn jwks_rejects_unbounded_keysets_and_remote_http_requires_explicit_tls() {
-    let idp = Idp::start().await;
-    let key = idp.jwks.lock().unwrap()["keys"][0].clone();
-    *idp.jwks.lock().unwrap() = json!({"keys":vec![key;17]});
-    let authority = Authority::new(Arc::new(Memory::default()), idp.config())
-        .await
-        .unwrap();
-    assert!(authority.verify_identity(&idp.token()).await.is_err());
-    assert_eq!(authority.jwks_cache_stats().await, (0, 0));
-    let config = Config::new("http://example.com").unwrap();
-    assert!(
-        Authority::new(Arc::new(Memory::default()), config)
-            .await
-            .is_err()
-    );
-    let mut config = idp.config();
-    config.oidc.as_mut().unwrap().cache_ttl = Duration::from_secs(7200);
-    assert!(
-        Authority::new(Arc::new(Memory::default()), config)
-            .await
-            .is_err()
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concurrent_callbacks_are_one_use_and_mapping_disable_revokes_issued_grants() {
+async fn oidc_nonce_replay_expiration_and_mapping_disable_revoke_grants() {
     let idp = Idp::start().await;
-    let authority = Authority::new(Arc::new(Memory::default()), idp.config())
-        .await
-        .unwrap();
-    let start = authority.oidc_start().await.unwrap();
-    let fields: BTreeMap<_, _> = url::Url::parse(&start.authorization_url)
-        .unwrap()
-        .query_pairs()
-        .into_owned()
-        .collect();
+    let state = Arc::new(Memory::default());
+    let authority = Authority::new(state.clone(), idp.config()).await.unwrap();
+
+    // Nonce mismatch must not persist any session.
+    let (start, fields) = start_oidc(&authority).await;
+    *idp.flow.lock().unwrap() = Some(("wrong-nonce".into(), fields["code_challenge"].clone()));
+    assert!(
+        authority
+            .oidc_callback(&fields["state"], "code", &start.pending_cookie)
+            .await
+            .is_err()
+    );
+    assert!(
+        state
+            .list("auth/v1/session/", None, 128)
+            .unwrap()
+            .keys
+            .is_empty()
+    );
+
+    // Concurrent callbacks on the same state/cookie are strictly one-use.
+    let (start, fields) = start_oidc(&authority).await;
     *idp.flow.lock().unwrap() = Some((fields["nonce"].clone(), fields["code_challenge"].clone()));
     let (first, second) = tokio::join!(
         authority.oidc_callback(&fields["state"], "code", &start.pending_cookie),
@@ -587,6 +662,32 @@ async fn concurrent_callbacks_are_one_use_and_mapping_disable_revokes_issued_gra
     );
     assert_ne!(first.is_ok(), second.is_ok());
     let session = first.or(second).unwrap();
+
+    // Expired credentials are rejected on lookup and removed by prune_expired.
+    let expired = authority
+        .assume_role_with_web_identity(&idp.token(), &mapping(&idp.issuer).role_arn, "exp", 900)
+        .await
+        .unwrap();
+    let key = format!("auth/v1/credential/{}", expired.access_key_id);
+    let mut record: Value = serde_json::from_slice(&state.load(&key).unwrap().unwrap()).unwrap();
+    record["expires"] = json!(seconds() - 1);
+    state
+        .save(&key, &serde_json::to_vec(&record).unwrap())
+        .unwrap();
+    assert!(
+        authority
+            .lookup(&expired.access_key_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    authority
+        .prune_expired("credential", None, 1)
+        .await
+        .unwrap();
+    assert!(state.load(&key).unwrap().is_none());
+
+    // Disabling a mapping immediately revokes live issued credentials and console sessions.
     let credential = authority
         .assume_role_with_web_identity(&idp.token(), &mapping(&idp.issuer).role_arn, "client", 900)
         .await
@@ -619,134 +720,13 @@ async fn concurrent_callbacks_are_one_use_and_mapping_disable_revokes_issued_gra
 }
 
 #[tokio::test]
-async fn nonce_mismatch_and_token_expiration_do_not_create_sessions_or_valid_credentials() {
-    let idp = Idp::start().await;
-    let state = Arc::new(Memory::default());
-    let authority = Authority::new(state.clone(), idp.config()).await.unwrap();
-    let start = authority.oidc_start().await.unwrap();
-    let fields: BTreeMap<_, _> = url::Url::parse(&start.authorization_url)
-        .unwrap()
-        .query_pairs()
-        .into_owned()
-        .collect();
-    *idp.flow.lock().unwrap() = Some(("wrong-nonce".into(), fields["code_challenge"].clone()));
-    assert!(
-        authority
-            .oidc_callback(&fields["state"], "code", &start.pending_cookie)
-            .await
-            .is_err()
-    );
-    assert!(
-        state
-            .list("auth/v1/session/", None, 128)
-            .unwrap()
-            .keys
-            .is_empty()
-    );
-    let credential = authority
-        .assume_role_with_web_identity(&idp.token(), &mapping(&idp.issuer).role_arn, "client", 900)
-        .await
-        .unwrap();
-    let key = format!("auth/v1/credential/{}", credential.access_key_id);
-    let mut record: Value = serde_json::from_slice(&state.load(&key).unwrap().unwrap()).unwrap();
-    record["expires"] = json!(seconds() - 1);
-    state
-        .save(&key, &serde_json::to_vec(&record).unwrap())
-        .unwrap();
-    assert!(
-        authority
-            .lookup(&credential.access_key_id)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    authority
-        .prune_expired("credential", None, 1)
-        .await
-        .unwrap();
-    assert!(state.load(&key).unwrap().is_none());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn canceled_login_keeps_memory_reservation_inside_actual_argon_worker() {
-    let state = Arc::new(Memory::default());
-    let mut config = Config::new("http://127.0.0.1:33333").unwrap();
-    config.allow_insecure_loopback = true;
-    config.bootstrap_admin_password =
-        Some(zeroize::Zeroizing::new("long-enough-admin-password".into()));
-    let boot = Authority::new(state.clone(), config).await.unwrap();
-    drop(boot);
-    struct Lease {
-        finished: Arc<(Mutex<bool>, std::sync::Condvar)>,
-        started: tokio::sync::mpsc::UnboundedSender<std::thread::ThreadId>,
-    }
-    impl Drop for Lease {
-        fn drop(&mut self) {
-            let _ = self.started.send(std::thread::current().id());
-            let (lock, ready) = &*self.finished;
-            let mut done = lock.lock().unwrap();
-            while !*done {
-                done = ready.wait(done).unwrap();
-            }
-        }
-    }
-    let finished = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-    let reserve_notice = Arc::new(tokio::sync::Notify::new());
-    let (notice_tx, mut notice_rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut config = Config::new("http://127.0.0.1:33333").unwrap();
-    config.allow_insecure_loopback = true;
-    let (notice, release) = (reserve_notice.clone(), finished.clone());
-    config.memory_reserve = Some(Arc::new(move |_| {
-        notice.notify_one();
-        Ok(Box::new(Lease {
-            finished: release.clone(),
-            started: notice_tx.clone(),
-        }))
-    }));
-    let authority = Authority::new(state, config).await.unwrap();
-    let client = authority.clone();
-    let login = tokio::spawn(async move {
-        client
-            .local_login(
-                "127.0.0.1".parse().unwrap(),
-                "admin",
-                zeroize::Zeroizing::new("long-enough-admin-password".into()),
-            )
-            .await
-    });
-    reserve_notice.notified().await;
-    login.abort();
-    let _ = login.await;
-    let drop_thread = tokio::time::timeout(Duration::from_secs(5), notice_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_ne!(drop_thread, std::thread::current().id());
-    let second = authority
-        .local_login(
-            "127.0.0.2".parse().unwrap(),
-            "admin",
-            zeroize::Zeroizing::new("long-enough-admin-password".into()),
-        )
-        .await;
-    assert!(matches!(second, Err(Error::ResourceExhausted(_))));
-    assert!(authority.quiesce(Duration::from_millis(5)).await.is_err());
-    let (lock, ready) = &*finished;
-    *lock.lock().unwrap() = true;
-    ready.notify_all();
-    authority.quiesce(Duration::from_secs(5)).await.unwrap();
-    assert!(authority.status().await.is_err());
-}
-
-#[tokio::test]
 async fn http_local_admin_cookie_requires_origin_and_csrf_for_mutation() {
-    let mut config = Config::new("http://127.0.0.1:33333").unwrap();
-    config.allow_insecure_loopback = true;
-    config.bootstrap_admin_password =
-        Some(zeroize::Zeroizing::new("http-admin-strong-password".into()));
-    let authority = Authority::new(Arc::new(Memory::default()), config)
-        .await
-        .unwrap();
+    let authority = Authority::new(
+        Arc::new(Memory::default()),
+        loopback_config(Some("http-admin-strong-password")),
+    )
+    .await
+    .unwrap();
     let server = authority
         .clone()
         .serve("127.0.0.1:0".parse().unwrap())
@@ -773,25 +753,30 @@ async fn http_local_admin_cookie_requires_origin_and_csrf_for_mutation() {
         .to_owned();
     assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
     let session: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
-    let response = client
-        .post(format!("{base}/auth/admin/disable"))
-        .header("origin", origin)
-        .header("cookie", cookie.split(';').next().unwrap())
-        .body("{\"disabled\":true}")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 401);
-    let response = client
-        .post(format!("{base}/auth/admin/disable"))
-        .header("origin", origin)
-        .header("cookie", cookie.split(';').next().unwrap())
-        .header("x-csrf-token", session["csrf_token"].as_str().unwrap())
-        .body("{\"disabled\":true}")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 204);
+    let cookie_pair = cookie.split(';').next().unwrap();
+    assert_eq!(
+        status(
+            client
+                .post(format!("{base}/auth/admin/disable"))
+                .header("origin", origin)
+                .header("cookie", cookie_pair)
+                .body("{\"disabled\":true}")
+        )
+        .await,
+        401
+    );
+    assert_eq!(
+        status(
+            client
+                .post(format!("{base}/auth/admin/disable"))
+                .header("origin", origin)
+                .header("cookie", cookie_pair)
+                .header("x-csrf-token", session["csrf_token"].as_str().unwrap())
+                .body("{\"disabled\":true}")
+        )
+        .await,
+        204
+    );
     assert!(authority.status().await.unwrap().local_admin_disabled);
     let response = client
         .post(format!("{base}/sts"))
@@ -815,46 +800,55 @@ async fn http_local_admin_cookie_requires_origin_and_csrf_for_mutation() {
 }
 
 #[tokio::test]
-async fn transient_jwks_outage_is_not_an_access_denial_and_does_not_poison_refresh_cooldown() {
+async fn jwks_bounds_provider_outage_503_malformed_recovery_and_invalid_token_403() {
     let idp = Idp::start().await;
-    idp.failures.store(1, Ordering::SeqCst);
+    let original = idp.jwks.lock().unwrap().clone();
+
+    // Config validation: remote HTTP requires explicit TLS and cache_ttl is bounded.
+    assert!(
+        Authority::new(
+            Arc::new(Memory::default()),
+            Config::new("http://example.com").unwrap()
+        )
+        .await
+        .is_err()
+    );
+    let mut bad_ttl = idp.config();
+    bad_ttl.oidc.as_mut().unwrap().cache_ttl = Duration::from_secs(7200);
+    assert!(
+        Authority::new(Arc::new(Memory::default()), bad_ttl)
+            .await
+            .is_err()
+    );
+
+    // Unbounded keysets (>16 keys) are rejected without populating cache.
+    *idp.jwks.lock().unwrap() = json!({"keys": vec![original["keys"][0].clone(); 17]});
+    let authority = Authority::new(Arc::new(Memory::default()), idp.config())
+        .await
+        .unwrap();
+    assert!(authority.verify_identity(&idp.token()).await.is_err());
+    assert_eq!(authority.jwks_cache_stats().await, (0, 0));
+
+    // Malformed empty JWKS is a provider error (Backend) and recovers after cooldown.
+    *idp.jwks.lock().unwrap() = json!({"keys": []});
     let mut config = idp.config();
-    config.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(40);
+    config.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(30);
     let authority = Authority::new(Arc::new(Memory::default()), config)
         .await
         .unwrap();
-    let token = idp.token();
-    let first = authority.verify_identity(&token).await.unwrap_err();
-    assert!(
-        matches!(first, Error::Backend(_)),
-        "upstream failure must not become403: {first}"
-    );
     assert!(matches!(
-        authority.verify_identity(&token).await.unwrap_err(),
+        authority.verify_identity(&idp.token()).await.unwrap_err(),
         Error::Backend(_)
     ));
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    assert_eq!(
-        authority.verify_identity(&token).await.unwrap().subject,
-        "person-stable"
-    );
-    let mut invalid = claims(&idp.issuer);
-    invalid["aud"] = "wrong-audience".into();
-    assert!(matches!(
-        authority
-            .verify_identity(&sign(&idp.key, &invalid, "test-key"))
-            .await
-            .unwrap_err(),
-        Error::Unauthorized
-    ));
-}
+    *idp.jwks.lock().unwrap() = original;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(authority.verify_identity(&idp.token()).await.is_ok());
 
-#[tokio::test]
-async fn sts_reports_provider_outage_as503_and_keeps_invalid_tokens403() {
-    let idp = Idp::start().await;
+    // Transient 503 outage returns Backend / HTTP 503 without poisoning cooldown, recovers to Ok / 200,
+    // and keeps invalid tokens as Unauthorized / HTTP 403.
     idp.failures.store(1, Ordering::SeqCst);
     let mut config = idp.config();
-    config.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(40);
+    config.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(120);
     let authority = Authority::new(Arc::new(Memory::default()), config)
         .await
         .unwrap();
@@ -877,51 +871,31 @@ async fn sts_reports_provider_outage_as503_and_keeps_invalid_tokens403() {
                 ("WebIdentityToken", token.as_str()),
             ])
     };
-    assert_eq!(post(token.clone()).send().await.unwrap().status(), 503);
-    assert_eq!(post(token.clone()).send().await.unwrap().status(), 503);
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    assert_eq!(post(token).send().await.unwrap().status(), 200);
-    let mut invalid = claims(&idp.issuer);
-    invalid["aud"] = "wrong".into();
-    assert_eq!(
-        post(sign(&idp.key, &invalid, "test-key"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        403
+    assert_eq!(status(post(token.clone())).await, 503);
+    let during_cooldown = authority.verify_identity(&token).await.unwrap_err();
+    assert!(
+        matches!(during_cooldown, Error::Backend(_)),
+        "upstream failure must not become 403: {during_cooldown}"
     );
+    assert_eq!(status(post(token.clone())).await, 503);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        authority.verify_identity(&token).await.unwrap().subject,
+        "person-stable"
+    );
+    assert_eq!(status(post(token)).await, 200);
+    let mut invalid = claims(&idp.issuer);
+    invalid["aud"] = "wrong-audience".into();
+    let bad_token = sign(&idp.key, &invalid, "test-key");
+    assert!(matches!(
+        authority.verify_identity(&bad_token).await.unwrap_err(),
+        Error::Unauthorized
+    ));
+    assert_eq!(status(post(bad_token)).await, 403);
     server.shutdown().await.unwrap();
     authority.quiesce(Duration::from_secs(2)).await.unwrap();
 }
 
-struct CatalogFixture {
-    calls: Arc<AtomicUsize>,
-}
-impl auth::user::Catalog for CatalogFixture {
-    fn buckets(&self) -> Vec<String> {
-        vec!["data".into(), "private".into()]
-    }
-    fn list(
-        &self,
-        _bucket: &str,
-        prefix: &str,
-        _after: Option<&str>,
-        _limit: usize,
-    ) -> Result<auth::user::Page> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(auth::user::Page {
-            objects: vec![auth::user::Entry {
-                key: format!("{prefix}file.bin"),
-                size: 4,
-                modified_unix_seconds: Some(1700000000),
-                version: None,
-                content_hash: None,
-            }],
-            next_cursor: None,
-        })
-    }
-}
 struct ShellFixture;
 impl auth::http::console::ConsoleUi for ShellFixture {
     fn asset(&self, _: &str) -> Option<auth::http::console::ConsoleAsset> {
@@ -933,33 +907,134 @@ impl auth::http::console::ConsoleUi for ShellFixture {
         Box::pin(async { Ok(b"{}".to_vec()) })
     }
 }
+struct ScopedConsole(Arc<AtomicUsize>);
+impl auth::http::console::ConsoleUi for ScopedConsole {
+    fn asset(&self, _: &str) -> Option<auth::http::console::ConsoleAsset> {
+        None
+    }
+    fn snapshot(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>>> + Send + '_>> {
+        Box::pin(async {
+            Ok(json!({"volume":{"id":"test-group"},"devices":[{"id":0,"path":"/visible"},{"id":1,"path":"/hidden"}],"management":["analyze","grow","join","restart","replace","remove"],"jobs":[{"detail":"hidden job"}],"candidates":["/hidden-candidate"]}).to_string().into_bytes())
+        })
+    }
+    fn command(
+        &self,
+        _: Vec<u8>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>>> + Send + '_>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(b"{}".to_vec()) })
+    }
+}
+enum CatalogMode {
+    PrefixFile,
+    ScopedCursor,
+    Folders,
+}
+struct TestCatalog {
+    calls: Arc<AtomicUsize>,
+    mode: CatalogMode,
+}
+impl auth::user::Catalog for TestCatalog {
+    fn buckets(&self) -> Vec<String> {
+        match self.mode {
+            CatalogMode::Folders => vec!["data".into()],
+            _ => vec!["data".into(), "private".into()],
+        }
+    }
+    fn list(
+        &self,
+        _: &str,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<auth::user::Page> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let row = |key: String, modified: Option<u64>| auth::user::Entry {
+            key,
+            size: 4,
+            modified_unix_seconds: modified,
+            version: None,
+            content_hash: None,
+        };
+        match self.mode {
+            CatalogMode::PrefixFile => Ok(auth::user::Page {
+                objects: vec![row(format!("{prefix}file.bin"), Some(1700000000))],
+                next_cursor: None,
+            }),
+            CatalogMode::ScopedCursor => Ok(if after.is_none() {
+                auth::user::Page {
+                    objects: vec![
+                        row("team/public.txt".into(), None),
+                        row("team/private/payroll.csv".into(), None),
+                        row("other/file".into(), None),
+                    ],
+                    next_cursor: Some("team/private/payroll.csv".into()),
+                }
+            } else {
+                assert_eq!(after, Some("team/private/payroll.csv"));
+                auth::user::Page {
+                    objects: vec![row("team/z.txt".into(), None)],
+                    next_cursor: None,
+                }
+            }),
+            CatalogMode::Folders => {
+                let mut keys: Vec<String> = (0..80)
+                    .map(|i| format!("docs/{i:04}.txt"))
+                    .chain([
+                        "docs0.txt".into(),
+                        "hidden/payroll.csv".into(),
+                        "last/z.txt".into(),
+                    ])
+                    .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
+                    .take(limit + 1)
+                    .collect();
+                let next_cursor = if keys.len() > limit {
+                    keys.pop();
+                    keys.last().cloned()
+                } else {
+                    None
+                };
+                Ok(auth::user::Page {
+                    objects: keys.into_iter().map(|k| row(k, None)).collect(),
+                    next_cursor,
+                })
+            }
+        }
+    }
+}
+async fn oidc_session(idp: &Idp, authority: &Authority) -> auth::ConsoleSession {
+    let (login, fields) = start_oidc(authority).await;
+    *idp.flow.lock().unwrap() = Some((fields["nonce"].clone(), fields["code_challenge"].clone()));
+    authority
+        .oidc_callback(&fields["state"], "code", &login.pending_cookie)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
-async fn ordinary_oidc_sessions_can_browse_own_catalog_but_admin_access_is_checked_on_server() {
+async fn oidc_catalog_rbac_cursor_sealing_and_dynamic_admin_recheck() {
     let idp = Idp::start().await;
+    let client = reqwest::Client::new();
+
+    // Phase 1: ordinary OIDC mapping catalog & server-side dynamic admin re-evaluation.
     let calls = Arc::new(AtomicUsize::new(0));
     let mut config = idp.config();
-    config.bootstrap_admin_password = Some(zeroize::Zeroizing::new(
-        "local-admin-only-test-password".into(),
-    ));
+    config.bootstrap_admin_password = Some(secret("local-admin-only-test-password"));
     config.console = Some(Arc::new(ShellFixture));
-    config.user_catalog = Some(Arc::new(CatalogFixture {
+    config.user_catalog = Some(Arc::new(TestCatalog {
         calls: calls.clone(),
+        mode: CatalogMode::PrefixFile,
     }));
     let mut ordinary = mapping(&idp.issuer);
     ordinary.console_admin = false;
-    ordinary.policy_json=json!({"Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::data"},{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::data/*"},{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}).to_string();
+    ordinary.policy_json = json!({"Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::data"},{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::data/*"},{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}).to_string();
     config.initial_mappings = vec![ordinary.clone()];
     let authority = Authority::new(Arc::new(Memory::default()), config)
         .await
         .unwrap();
-    let start = authority.oidc_start().await.unwrap();
-    let url = url::Url::parse(&start.authorization_url).unwrap();
-    let fields: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
-    *idp.flow.lock().unwrap() = Some((fields["nonce"].clone(), fields["code_challenge"].clone()));
-    let session = authority
-        .oidc_callback(&fields["state"], "code", &start.pending_cookie)
-        .await
-        .unwrap();
+    let session = oidc_session(&idp, &authority).await;
     assert!(!session.is_admin);
     assert_eq!(session.principal, "person-stable");
     assert!(authority.console_session(&session.cookie).await.is_err());
@@ -990,72 +1065,47 @@ async fn ordinary_oidc_sessions_can_browse_own_catalog_but_admin_access_is_check
         .unwrap();
     let origin = format!("http://{}", server.local_addr());
     let cookie = format!("gamja_session={}", session.cookie);
-    let client = reqwest::Client::new();
-    let names = client
-        .get(format!("{origin}/console/api/user/catalog"))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    let names: Value = serde_json::from_str(&names).unwrap();
-    assert_eq!(names["buckets"], json!(["data"]));
-    let data = client
-        .get(format!(
-            "{origin}/console/api/user/catalog?bucket=data&prefix=docs%2F"
-        ))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    let data: Value = serde_json::from_str(&data).unwrap();
-    assert_eq!(data["objects"][0]["key"], "docs/file.bin");
+    let get = |path: &str| {
+        client
+            .get(format!("{origin}{path}"))
+            .header("Cookie", &cookie)
+    };
+    assert_eq!(
+        json_resp(get("/console/api/user/catalog")).await["buckets"],
+        json!(["data"])
+    );
+    assert_eq!(
+        json_resp(get("/console/api/user/catalog?bucket=data&prefix=docs%2F")).await["objects"][0]
+            ["key"],
+        "docs/file.bin"
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        client
-            .get(format!("{origin}/console/api/user/catalog?bucket=private"))
-            .header("Cookie", &cookie)
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        status(get("/console/api/user/catalog?bucket=private")).await,
         401
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        client
-            .get(format!("{origin}/console/api/snapshot?is_admin=true"))
-            .header("Cookie", &cookie)
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        status(get("/console/api/snapshot?is_admin=true")).await,
         401
     );
     assert_eq!(
-        client
-            .post(format!("{origin}/console/api/operations"))
-            .header("Origin", "http://127.0.0.1:33333")
-            .header("Cookie", &cookie)
-            .header("X-CSRF-Token", &session.csrf_token)
-            .header("Content-Type", "application/json")
-            .body(json!({"confirmation":"forged","command":{"operation":"drain"}}).to_string())
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        status(
+            client
+                .post(format!("{origin}/console/api/operations"))
+                .header("Origin", "http://127.0.0.1:33333")
+                .header("Cookie", &cookie)
+                .header("X-CSRF-Token", &session.csrf_token)
+                .json(&json!({"confirmation":"forged","command":{"operation":"drain"}}))
+        )
+        .await,
         401
     );
     let admin = authority
         .local_login(
             "127.0.0.1".parse().unwrap(),
             "admin",
-            zeroize::Zeroizing::new("local-admin-only-test-password".into()),
+            secret("local-admin-only-test-password"),
         )
         .await
         .unwrap();
@@ -1072,16 +1122,7 @@ async fn ordinary_oidc_sessions_can_browse_own_catalog_but_admin_access_is_check
             .unwrap()
             .is_admin
     );
-    assert_eq!(
-        client
-            .get(format!("{origin}/console/api/snapshot"))
-            .header("Cookie", &cookie)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        200
-    );
+    assert_eq!(status(get("/console/api/snapshot")).await, 200);
     ordinary.console_admin = false;
     authority
         .upsert_mapping(&admin.cookie, &admin.csrf_token, ordinary.clone())
@@ -1094,16 +1135,7 @@ async fn ordinary_oidc_sessions_can_browse_own_catalog_but_admin_access_is_check
             .unwrap()
             .is_admin
     );
-    assert_eq!(
-        client
-            .get(format!("{origin}/console/api/snapshot"))
-            .header("Cookie", &cookie)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        401
-    );
+    assert_eq!(status(get("/console/api/snapshot")).await, 401);
     ordinary.enabled = false;
     authority
         .upsert_mapping(&admin.cookie, &admin.csrf_token, ordinary)
@@ -1116,92 +1148,8 @@ async fn ordinary_oidc_sessions_can_browse_own_catalog_but_admin_access_is_check
         .unwrap();
     server.shutdown().await.unwrap();
     authority.quiesce(Duration::from_secs(2)).await.unwrap();
-}
 
-#[tokio::test]
-async fn malformed_jwks_is_a_provider_error_and_recovers_without_access_denial_cooldown() {
-    let idp = Idp::start().await;
-    let original = idp.jwks.lock().unwrap().clone();
-    *idp.jwks.lock().unwrap() = json!({"keys":[]});
-    let mut config = idp.config();
-    config.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(30);
-    let authority = Authority::new(Arc::new(Memory::default()), config)
-        .await
-        .unwrap();
-    assert!(matches!(
-        authority.verify_identity(&idp.token()).await.unwrap_err(),
-        Error::Backend(_)
-    ));
-    *idp.jwks.lock().unwrap() = original;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(authority.verify_identity(&idp.token()).await.is_ok());
-}
-
-struct ScopedCatalog(Arc<AtomicUsize>);
-impl auth::user::Catalog for ScopedCatalog {
-    fn buckets(&self) -> Vec<String> {
-        vec!["data".into(), "private".into()]
-    }
-    fn list(&self, _: &str, _: &str, after: Option<&str>, _: usize) -> Result<auth::user::Page> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        let row = |key: &str| auth::user::Entry {
-            key: key.into(),
-            size: 4,
-            modified_unix_seconds: None,
-            version: None,
-            content_hash: None,
-        };
-        Ok(if after.is_none() {
-            auth::user::Page {
-                objects: vec![
-                    row("team/public.txt"),
-                    row("team/private/payroll.csv"),
-                    row("other/file"),
-                ],
-                next_cursor: Some("team/private/payroll.csv".into()),
-            }
-        } else {
-            assert_eq!(after, Some("team/private/payroll.csv"));
-            auth::user::Page {
-                objects: vec![row("team/z.txt")],
-                next_cursor: None,
-            }
-        })
-    }
-}
-struct ScopedConsole(Arc<AtomicUsize>);
-impl auth::http::console::ConsoleUi for ScopedConsole {
-    fn asset(&self, _: &str) -> Option<auth::http::console::ConsoleAsset> {
-        None
-    }
-    fn snapshot(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>>> + Send + '_>> {
-        Box::pin(async {
-            Ok(json!({"volume":{"id":"test-group"},"devices":[{"id":0,"path":"/visible"},{"id":1,"path":"/hidden"}],"management":["analyze","grow","join","restart","replace","remove"],"jobs":[{"detail":"hidden job"}],"candidates":["/hidden-candidate"]}).to_string().into_bytes())
-        })
-    }
-    fn command(
-        &self,
-        _: Vec<u8>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>>> + Send + '_>> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(b"{}".to_vec()) })
-    }
-}
-async fn oidc_session(idp: &Idp, authority: &Authority) -> auth::ConsoleSession {
-    let login = authority.oidc_start().await.unwrap();
-    let url = url::Url::parse(&login.authorization_url).unwrap();
-    let fields: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
-    *idp.flow.lock().unwrap() = Some((fields["nonce"].clone(), fields["code_challenge"].clone()));
-    authority
-        .oidc_callback(&fields["state"], "code", &login.pending_cookie)
-        .await
-        .unwrap()
-}
-#[tokio::test]
-async fn oidc_rbac_filters_resources_and_seals_scope_bound_cursors_before_storage() {
-    let idp = Idp::start().await;
+    // Phase 2: RBAC resource filtering, sealed scope-bound cursors, and restart policy re-evaluation.
     let state = Arc::new(Memory::default());
     let calls = Arc::new(AtomicUsize::new(0));
     let commands = Arc::new(AtomicUsize::new(0));
@@ -1211,15 +1159,11 @@ async fn oidc_rbac_filters_resources_and_seals_scope_bound_cursors_before_storag
         c.initial_mappings.clear();
         c.console_group = Some("test-group".into());
         c.console = Some(Arc::new(ScopedConsole(commands.clone())));
-        c.user_catalog = Some(Arc::new(ScopedCatalog(calls.clone())));
-        c.rbac = Some(Arc::new(
-            auth::rbac::Policy::new(auth::rbac::Settings {
-                scopes: vec!["groups".into(), "realm_access.roles".into()],
-                default_role: None,
-                policy_csv: csv.into(),
-            })
-            .unwrap(),
-        ));
+        c.user_catalog = Some(Arc::new(TestCatalog {
+            calls: calls.clone(),
+            mode: CatalogMode::ScopedCursor,
+        }));
+        c.rbac = Some(rbac_policy(&["groups", "realm_access.roles"], csv));
         c
     };
     let authority = Authority::new(state.clone(), configure(csv)).await.unwrap();
@@ -1241,152 +1185,91 @@ async fn oidc_rbac_filters_resources_and_seals_scope_bound_cursors_before_storag
         .await
         .unwrap();
     let origin = format!("http://{}", server.local_addr());
-    let client = reqwest::Client::new();
     let cookie = format!("gamja_session={}", session.cookie);
     let get = |path: &str| {
         client
             .get(format!("{origin}{path}"))
             .header("Cookie", &cookie)
     };
-    let names: Value = get("/console/api/user/catalog")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(names["buckets"], json!(["data"]));
+    assert_eq!(
+        json_resp(get("/console/api/user/catalog")).await["buckets"],
+        json!(["data"])
+    );
     let post = |csrf: &str, body: Value| {
         client
             .post(format!("{origin}/console/api/user/catalog"))
             .header("Origin", "http://127.0.0.1:33333")
             .header("Cookie", &cookie)
             .header("X-CSRF-Token", csrf)
-            .header("Content-Type", "application/json")
-            .body(body.to_string())
+            .json(&body)
     };
-    let page: Value = post(
+    let page = json_resp(post(
         &session.csrf_token,
         json!({"bucket":"data","prefix":"team/"}),
-    )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    ))
+    .await;
     assert_eq!(page["objects"].as_array().unwrap().len(), 1);
     assert_eq!(page["objects"][0]["key"], "team/public.txt");
     let cursor = page["next_cursor"].as_str().unwrap();
-    assert!(cursor.starts_with("c1."));
-    assert!(!cursor.contains("payroll"));
-    assert!(cursor.len() > 5400);
-    let next: Value = post(
+    assert!(cursor.starts_with("c1.") && !cursor.contains("payroll") && cursor.len() > 5400);
+    let next = json_resp(post(
         &session.csrf_token,
         json!({"bucket":"data","prefix":"team/","after":cursor}),
-    )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    ))
+    .await;
     assert_eq!(next["objects"][0]["key"], "team/z.txt");
     let before = calls.load(Ordering::SeqCst);
+    assert_eq!(status(post("wrong", json!({"bucket":"data"}))).await, 401);
     assert_eq!(
-        post("wrong", json!({"bucket":"data"}))
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        status(post(&session.csrf_token, json!({"bucket":"private"}))).await,
         401
-    );
-    assert_eq!(
-        post(&session.csrf_token, json!({"bucket":"private"}))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        401
-    );
-    assert_eq!(
-        post(
-            &session.csrf_token,
-            json!({"bucket":"data","after":"raw-key"})
-        )
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        400
-    );
-    assert_eq!(
-        post(
-            &session.csrf_token,
-            json!({"bucket":"data","prefix":"other/","after":cursor})
-        )
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        400
     );
     let mut tampered = cursor.as_bytes().to_vec();
     tampered[20] = if tampered[20] == b'A' { b'B' } else { b'A' };
-    assert_eq!(
-        post(
-            &session.csrf_token,
-            json!({"bucket":"data","prefix":"team/","after":String::from_utf8(tampered).unwrap()})
-        )
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        400
-    );
+    for bad in [
+        json!({"bucket":"data","after":"raw-key"}),
+        json!({"bucket":"data","prefix":"other/","after":cursor}),
+        json!({"bucket":"data","prefix":"team/","after":String::from_utf8(tampered).unwrap()}),
+    ] {
+        assert_eq!(status(post(&session.csrf_token, bad)).await, 400);
+    }
     let other = oidc_session(&idp, &authority).await;
     assert_eq!(
-        client
-            .post(format!("{origin}/console/api/user/catalog"))
-            .header("Origin", "http://127.0.0.1:33333")
-            .header("Cookie", format!("gamja_session={}", other.cookie))
-            .header("X-CSRF-Token", other.csrf_token)
-            .json(&json!({"bucket":"data","prefix":"team/","after":cursor}))
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        status(
+            client
+                .post(format!("{origin}/console/api/user/catalog"))
+                .header("Origin", "http://127.0.0.1:33333")
+                .header("Cookie", format!("gamja_session={}", other.cookie))
+                .header("X-CSRF-Token", other.csrf_token)
+                .json(&json!({"bucket":"data","prefix":"team/","after":cursor}))
+        )
+        .await,
         400
     );
     assert_eq!(calls.load(Ordering::SeqCst), before);
-    let snapshot: Value = get("/console/api/snapshot")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let snapshot = json_resp(get("/console/api/snapshot")).await;
     assert_eq!(snapshot["devices"], json!([{"id":0,"path":"/visible"}]));
     assert_eq!(snapshot["management"], json!([]));
     assert_eq!(snapshot["jobs"], json!([]));
     assert_eq!(snapshot["candidates"], json!([]));
     for op in ["restart", "grow", "replace", "join", "analyze", "remove"] {
         assert_eq!(
-            client
-                .post(format!("{origin}/console/api/operations"))
-                .header("Origin", "http://127.0.0.1:33333")
-                .header("Cookie", &cookie)
-                .header("X-CSRF-Token", &session.csrf_token)
-                .json(&json!({"command":{"operation":op,"device":0},"confirmation":"test-group"}))
-                .send()
-                .await
-                .unwrap()
-                .status(),
+            status(
+                client
+                    .post(format!("{origin}/console/api/operations"))
+                    .header("Origin", "http://127.0.0.1:33333")
+                    .header("Cookie", &cookie)
+                    .header("X-CSRF-Token", &session.csrf_token)
+                    .json(
+                        &json!({"command":{"operation":op,"device":0},"confirmation":"test-group"})
+                    )
+            )
+            .await,
             401
         );
     }
     assert_eq!(commands.load(Ordering::SeqCst), 0);
-    assert_eq!(get("/auth/rbac").send().await.unwrap().status(), 401);
+    assert_eq!(status(get("/auth/rbac")).await, 401);
     server.shutdown().await.unwrap();
     authority.quiesce(Duration::from_secs(2)).await.unwrap();
     // Persisted sessions are evaluated against the current policy, not their prior admin flag.
@@ -1405,78 +1288,36 @@ async fn oidc_rbac_filters_resources_and_seals_scope_bound_cursors_before_storag
         .await
         .unwrap();
     assert_eq!(
-        client
-            .post(format!(
-                "http://{}/console/api/user/catalog",
-                server.local_addr()
-            ))
-            .header("Origin", "http://127.0.0.1:33333")
-            .header("Cookie", &cookie)
-            .header("X-CSRF-Token", &session.csrf_token)
-            .json(&json!({"bucket":"data","prefix":"team/","after":cursor}))
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        status(
+            client
+                .post(format!(
+                    "http://{}/console/api/user/catalog",
+                    server.local_addr()
+                ))
+                .header("Origin", "http://127.0.0.1:33333")
+                .header("Cookie", &cookie)
+                .header("X-CSRF-Token", &session.csrf_token)
+                .json(&json!({"bucket":"data","prefix":"team/","after":cursor}))
+        )
+        .await,
         400
     );
     assert_eq!(calls.load(Ordering::SeqCst), before);
     server.shutdown().await.unwrap();
     authority.quiesce(Duration::from_secs(2)).await.unwrap();
-}
 
-struct FolderCatalog(Arc<AtomicUsize>);
-impl auth::user::Catalog for FolderCatalog {
-    fn buckets(&self) -> Vec<String> {
-        vec!["data".into()]
-    }
-    fn list(
-        &self,
-        _: &str,
-        prefix: &str,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<auth::user::Page> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        let mut keys: Vec<String> = (0..80)
-            .map(|i| format!("docs/{i:04}.txt"))
-            .chain([
-                "docs0.txt".into(),
-                "hidden/payroll.csv".into(),
-                "last/z.txt".into(),
-            ])
-            .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
-            .take(limit + 1)
-            .collect();
-        let next_cursor = if keys.len() > limit {
-            keys.pop();
-            keys.last().cloned()
-        } else {
-            None
-        };
-        Ok(auth::user::Page {
-            objects: keys
-                .into_iter()
-                .map(|key| auth::user::Entry {
-                    key,
-                    size: 1,
-                    modified_unix_seconds: None,
-                    version: None,
-                    content_hash: None,
-                })
-                .collect(),
-            next_cursor,
-        })
-    }
-}
-#[tokio::test]
-async fn folder_pages_preserve_siblings_and_bind_encrypted_cursors_to_listing_mode() {
-    let idp = Idp::start().await;
+    // Phase 3: folder pagination preserves siblings and binds encrypted cursors to listing mode.
     let calls = Arc::new(AtomicUsize::new(0));
     let mut config = idp.config();
     config.console = Some(Arc::new(ShellFixture));
-    config.user_catalog = Some(Arc::new(FolderCatalog(calls.clone())));
-    config.rbac=Some(Arc::new(auth::rbac::Policy::new(auth::rbac::Settings{scopes:vec!["groups".into()],default_role:None,policy_csv:"g, groups:operators, role:reader\np, role:reader, buckets, get, data, allow\np, role:reader, objects, get, data/*, allow\np, role:reader, objects, get, data/hidden/*, deny".into()}).unwrap()));
+    config.user_catalog = Some(Arc::new(TestCatalog {
+        calls: calls.clone(),
+        mode: CatalogMode::Folders,
+    }));
+    config.rbac = Some(rbac_policy(
+        &["groups"],
+        "g, groups:operators, role:reader\np, role:reader, buckets, get, data, allow\np, role:reader, objects, get, data/*, allow\np, role:reader, objects, get, data/hidden/*, deny",
+    ));
     let authority = Authority::new(Arc::new(Memory::default()), config)
         .await
         .unwrap();
@@ -1487,7 +1328,6 @@ async fn folder_pages_preserve_siblings_and_bind_encrypted_cursors_to_listing_mo
         .await
         .unwrap();
     let url = format!("http://{}/console/api/user/catalog", server.local_addr());
-    let client = reqwest::Client::new();
     let post = |body: Value| {
         client
             .post(&url)
@@ -1496,52 +1336,35 @@ async fn folder_pages_preserve_siblings_and_bind_encrypted_cursors_to_listing_mo
             .header("X-CSRF-Token", &session.csrf_token)
             .json(&body)
     };
-    let first: Value = post(json!({"bucket":"data","folders":true,"limit":1}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let first = json_resp(post(json!({"bucket":"data","folders":true,"limit":1}))).await;
     assert_eq!(first["prefixes"], json!(["docs/"]));
     assert_eq!(first["objects"], json!([]));
     let cursor = first["next_cursor"].as_str().unwrap();
     let before = calls.load(Ordering::SeqCst);
     assert_eq!(
-        post(json!({"bucket":"data","folders":false,"limit":1,"after":cursor}))
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        status(post(
+            json!({"bucket":"data","folders":false,"limit":1,"after":cursor})
+        ))
+        .await,
         400
     );
     assert_eq!(calls.load(Ordering::SeqCst), before);
-    let second: Value = post(json!({"bucket":"data","folders":true,"limit":1,"after":cursor}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let second = json_resp(post(
+        json!({"bucket":"data","folders":true,"limit":1,"after":cursor}),
+    ))
+    .await;
     assert_eq!(second["objects"][0]["key"], "docs0.txt");
     assert_eq!(second["prefixes"], json!([]));
-    let third: Value =
-        post(json!({"bucket":"data","folders":true,"limit":1,"after":second["next_cursor"]}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+    let third = json_resp(post(
+        json!({"bucket":"data","folders":true,"limit":1,"after":second["next_cursor"]}),
+    ))
+    .await;
     assert_eq!(third["prefixes"], json!(["last/"]));
     assert!(third["next_cursor"].is_null());
-    let inside: Value = post(json!({"bucket":"data","folders":true,"prefix":"docs/","limit":20}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let inside = json_resp(post(
+        json!({"bucket":"data","folders":true,"prefix":"docs/","limit":20}),
+    ))
+    .await;
     assert_eq!(inside["objects"].as_array().unwrap().len(), 20);
     assert_eq!(inside["prefixes"], json!([]));
     server.shutdown().await.unwrap();

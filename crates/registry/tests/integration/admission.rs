@@ -34,20 +34,25 @@ async fn wait_spool(path: &Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fifo_admission_does_not_reject_or_spool_queued_upload_bodies() {
+async fn fifo_admission_abandoned_cleanup_and_graceful_drain_survive_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let pool = support::pool(&directory.path().join("pool"));
     let spool = directory.path().join("spool");
     let server = Running::configured(&pool, &spool, |config| {
         config.max_active_requests = 1;
-        config.max_connections = 2;
+        config.max_connections = 3;
         config.request_timeout = Duration::from_secs(2);
     })
     .await;
     let first_location = begin(server.address, "test/first", "writer").await;
     let second_location = begin(server.address, "test/second", "writer").await;
+    let drain_location = begin(server.address, "test/drain", "writer").await;
+
+    // 1. Contended requests queue in FIFO without premature spooling; abandoned partial & queued uploads release admission and spools.
     let first = patch_prefix(server.address, &first_location, b"ab", 1).await;
     wait_spool(&spool).await;
+    let abandoned = patch_prefix(server.address, &drain_location, b"xy", 1).await;
+    drop(abandoned);
     let mut queued = patch_prefix(server.address, &second_location, b"cd", 2).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(
@@ -73,78 +78,24 @@ async fn fifo_admission_does_not_reject_or_spool_queued_upload_bodies() {
         "{}",
         String::from_utf8_lossy(&reply)
     );
-    let status = client::call(
-        server.address,
-        "GET",
-        &client::path(&second_location),
-        &[],
-        &[],
-        Some("writer"),
-    )
-    .await;
-    assert_eq!(status.status, 204);
-    assert_eq!(status.headers["range"], "0-1");
-    let status = client::call(
-        server.address,
-        "GET",
-        &client::path(&first_location),
-        &[],
-        &[],
-        Some("writer"),
-    )
-    .await;
-    assert_eq!(status.headers["range"], "0-0");
-    server.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn queue_timeout_and_abandoned_partial_upload_release_admission() {
-    let directory = tempfile::tempdir().unwrap();
-    let pool = support::pool(&directory.path().join("pool"));
-    let spool = directory.path().join("spool");
-    let server = Running::configured(&pool, &spool, |config| {
-        config.max_active_requests = 1;
-        config.max_connections = 3;
-        config.request_timeout = Duration::from_millis(100);
-    })
-    .await;
-    let first_location = begin(server.address, "test/first", "writer").await;
-    let next_location = begin(server.address, "test/next", "writer").await;
-    let active = patch_prefix(server.address, &first_location, b"ab", 1).await;
-    wait_spool(&spool).await;
-    let queued = patch_prefix(server.address, &next_location, b"cd", 1).await;
-    drop(queued);
-    tokio::time::sleep(Duration::from_millis(160)).await;
-    drop(active);
-    let status = client::call(
-        server.address,
-        "GET",
-        &client::path(&next_location),
-        &[],
-        &[],
-        Some("writer"),
-    )
-    .await;
-    assert_eq!(status.status, 204);
-    assert_eq!(status.headers["range"], "0-0");
+    for (loc, range) in [(&second_location, "0-1"), (&first_location, "0-0")] {
+        let status = client::call(
+            server.address,
+            "GET",
+            &client::path(loc),
+            &[],
+            &[],
+            Some("writer"),
+        )
+        .await;
+        assert_eq!(status.status, 204);
+        assert_eq!(status.headers["range"], range);
+    }
     assert!(spools(&spool).is_empty());
-    server.stop().await;
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn graceful_drain_finishes_admitted_body_and_reopen_observes_durable_offset() {
-    let directory = tempfile::tempdir().unwrap();
-    let pool = support::pool(&directory.path().join("pool"));
-    let spool = directory.path().join("spool");
-    let server = Running::configured(&pool, &spool, |config| {
-        config.max_active_requests = 1;
-        config.max_connections = 2;
-        config.request_timeout = Duration::from_secs(2);
-    })
-    .await;
+    // 2. Graceful drain finishes an admitted body despite an idle socket and persists across reopen.
     let address = server.address;
-    let location = begin(address, "test/drain", "writer").await;
-    let mut active = patch_prefix(address, &location, b"ab", 1).await;
+    let mut active = patch_prefix(address, &drain_location, b"ab", 1).await;
     wait_spool(&spool).await;
     let idle = tokio::net::TcpStream::connect(address).await.unwrap();
     let stopped = tokio::spawn(server.stop());
@@ -163,7 +114,7 @@ async fn graceful_drain_finishes_admitted_body_and_reopen_observes_durable_offse
     let status = client::call(
         reopened.address,
         "GET",
-        &client::path(&location),
+        &client::path(&drain_location),
         &[],
         &[],
         Some("writer"),

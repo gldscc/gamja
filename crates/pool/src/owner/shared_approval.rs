@@ -319,39 +319,40 @@ mod tests {
         assert!(Pool::open(&paths, Limits::default()).is_err());
         assert!(!bound_dir.join("1").exists());
         assert!(orphan.exists());
-        Ok(())
-    }
 
-    #[test]
-    fn explicit_approval_directory_validation_fails_closed_on_invalid_paths() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+        // Format tag accepts only the current canonical tag.
+        crate::owner::format::check(Some(crate::owner::format::FORMAT))?;
+        for invalid in [
+            None,
+            Some(b"".as_slice()),
+            Some(b"gamja-native-pool/v1".as_slice()),
+            Some(b"gamja-native-pool/v6-shared-approval".as_slice()),
+        ] {
+            assert!(matches!(
+                crate::owner::format::check(invalid),
+                Err(Error::Corruption(_))
+            ));
+        }
+
+        // Explicit approval directory validation fails closed on invalid paths.
         let file = dir.path().join("not-a-dir");
         fs::write(&file, b"file")?;
         let real_dir = dir.path().join("approval");
         fs::create_dir(&real_dir)?;
         let link = dir.path().join("approval-link");
         std::os::unix::fs::symlink(&real_dir, &link)?;
-
-        assert!(matches!(
-            validate_explicit_approval_dir(Path::new("relative/approval"), false),
-            Err(Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            validate_explicit_approval_dir(Path::new("/dev"), false),
-            Err(Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            validate_explicit_approval_dir(Path::new("/dev/gamja-approval"), false),
-            Err(Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            validate_explicit_approval_dir(&file, false),
-            Err(Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            validate_explicit_approval_dir(&link, false),
-            Err(Error::InvalidArgument(_))
-        ));
+        for (candidate, must_exist) in [
+            (Path::new("relative/approval"), false),
+            (Path::new("/dev"), false),
+            (Path::new("/dev/gamja-approval"), false),
+            (file.as_path(), false),
+            (link.as_path(), false),
+        ] {
+            assert!(matches!(
+                validate_explicit_approval_dir(candidate, must_exist),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
         assert!(matches!(
             validate_explicit_approval_dir(&dir.path().join("missing-parent/child"), false),
             Err(Error::InvalidArgument(_))
@@ -360,11 +361,14 @@ mod tests {
             validate_explicit_approval_dir(&dir.path().join("not-yet-created"), true),
             Err(Error::InvalidArgument(_))
         ));
-        let created_candidate =
-            validate_explicit_approval_dir(&dir.path().join("not-yet-created"), false)?;
-        assert!(created_candidate.is_absolute());
-        let existing = validate_explicit_approval_dir(&real_dir, true)?;
-        assert_eq!(existing, real_dir.canonicalize()?);
+        assert!(
+            validate_explicit_approval_dir(&dir.path().join("not-yet-created"), false)?
+                .is_absolute()
+        );
+        assert_eq!(
+            validate_explicit_approval_dir(&real_dir, true)?,
+            real_dir.canonicalize()?
+        );
         Ok(())
     }
 }

@@ -70,19 +70,16 @@ fn resident_slice_matches_stream_boundaries_and_hashes_across_windows_and_fragme
             }
         }
     }
-}
 
-#[test]
-fn resident_slice_and_stream_stop_at_the_same_failing_callback() {
+    // Both slice and stream stop at the exact same failing callback.
     let bytes = vec![0; 4 * MAX_BYTES + 1];
-    let mut borrowed = Vec::new();
-    let mut streamed = Vec::new();
-    let failure = || Error::InvalidArgument("injected chunk consumer failure");
+    let (mut borrowed, mut streamed) = (Vec::new(), Vec::new());
+    let fail = || Error::InvalidArgument("injected chunk consumer failure");
     assert!(
-        slice(&bytes, |chunk| {
-            borrowed.push(chunk.len());
+        slice(&bytes, |c| {
+            borrowed.push(c.len());
             if borrowed.len() == 3 {
-                Err(failure())
+                Err(fail())
             } else {
                 Ok(())
             }
@@ -90,10 +87,10 @@ fn resident_slice_and_stream_stop_at_the_same_failing_callback() {
         .is_err()
     );
     assert!(
-        stream(&mut &bytes[..], |chunk| {
-            streamed.push(chunk.len());
+        stream(&mut &bytes[..], |c| {
+            streamed.push(c.len());
             if streamed.len() == 3 {
-                Err(failure())
+                Err(fail())
             } else {
                 Ok(())
             }

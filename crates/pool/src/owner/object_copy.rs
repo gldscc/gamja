@@ -360,7 +360,10 @@ mod tests {
     }
 
     #[test]
-    fn copy_validates_before_publication_and_reopens_independently() -> Result<()> {
+    fn object_owner_copy_rebase_and_strict_role_settlement_rules() -> Result<()> {
+        use contracts::block::VolumeId;
+        use contracts::routing::{OwnerEpoch, ShardId};
+
         let root = tempfile::tempdir()?;
         let image = root.path().join("source.img");
         let limits = Limits::default();
@@ -376,6 +379,7 @@ mod tests {
         let source_instance = source.object_store_instance()?;
         drop(source);
 
+        // 1. Copy validates before publication, preserves existing dir on error, and reopens independently.
         let original = image_hash(&image)?;
         let source = OfflinePool::open_for_object_owner_copy(
             std::slice::from_ref(&image),
@@ -428,80 +432,38 @@ mod tests {
 
         fs::remove_file(&image)?;
         fs::remove_dir_all(&source_approval)?;
-        let reopened = OfflinePool::open_for_object_owner_copy(&[copied], None, limits)?;
-        assert_ne!(reopened.object_store_instance()?, source_instance);
-        verify(&reopened)?;
-        Ok(())
-    }
 
-    #[test]
-    fn rebase_verifies_moved_copy_without_mutating_on_validation_error() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let source_path = root.path().join("source.img");
-        let prepared = root.path().join("prepared");
+        // 2. Rebase verifies moved copy without mutating on validation error, then succeeds.
         let moved = root.path().join("moved");
-        let limits = Limits::default();
-        let source = Pool::create_image(&source_path, 16 << 20, limits.clone())?;
-        let body = vec![19; 64 << 10];
-        let object = source.user_objects().put_object_bytes(
-            DATASET,
-            "move",
-            &body,
-            ObjectCondition::Missing,
-            &[],
-        )?;
-        drop(source);
-        let source = OfflinePool::open_for_object_owner_copy(
-            std::slice::from_ref(&source_path),
-            None,
-            limits.clone(),
-        )?;
-        source.prepare_object_owner_copy(&prepared, |_| Ok(()))?;
-        drop(source);
-
-        fs::rename(&prepared, &moved)?;
-        let image = moved.join("pool.img");
-        let paths = std::slice::from_ref(&image);
-        let before = image_hash(&image)?;
-        let verify = |pool: &Pool| -> Result<()> {
-            assert_eq!(pool.user_objects().head_object(DATASET, "move")?, object);
-            let mut output = Vec::new();
-            pool.user_objects()
-                .get_range(&object, 0, object.size, &mut output)?;
-            assert_eq!(output, body);
-            Ok(())
-        };
+        fs::rename(&destination, &moved)?;
+        let moved_img = moved.join("pool.img");
+        let moved_paths = std::slice::from_ref(&moved_img);
+        let before_rebase = image_hash(&moved_img)?;
         assert!(matches!(
-            OfflinePool::rebase_object_owner_copy(paths, None, limits.clone(), |pool| {
+            OfflinePool::rebase_object_owner_copy(moved_paths, None, limits.clone(), |pool| {
                 verify(pool)?;
                 Err::<(), _>(Error::Conflict("test rejected owner validation".into()))
             }),
             Err(Error::Conflict(_))
         ));
-        assert_eq!(image_hash(&image)?, before);
-
-        let cut = OfflinePool::rebase_object_owner_copy(paths, None, limits.clone(), |pool| {
-            verify(pool)?;
-            pool.raw_store().generation()
-        })?;
-        let reopened = OfflinePool::open_for_object_owner_copy(paths, None, limits)?;
+        assert_eq!(image_hash(&moved_img)?, before_rebase);
+        let cut =
+            OfflinePool::rebase_object_owner_copy(moved_paths, None, limits.clone(), |pool| {
+                verify(pool)?;
+                pool.raw_store().generation()
+            })?;
+        let reopened = OfflinePool::open_for_object_owner_copy(moved_paths, None, limits.clone())?;
+        assert_ne!(reopened.object_store_instance()?, source_instance);
         assert_eq!(reopened.raw_store().generation()?, cut);
         verify(&reopened)?;
-        Ok(())
-    }
+        drop(reopened);
 
-    #[test]
-    fn strict_copy_allows_settled_bound_s3_and_rejects_unsettled_or_other_roles() -> Result<()> {
-        use contracts::block::VolumeId;
-        use contracts::routing::{OwnerEpoch, ShardId};
-
-        let root = tempfile::tempdir()?;
+        // 3. Strict copy rejects Block/Files pools and unsettled bound S3, then succeeds once settled.
         for files in [false, true] {
-            let image = root
+            let role_img = root
                 .path()
                 .join(if files { "files.img" } else { "block.img" });
-            let limits = Limits::default();
-            let source = Pool::create_image(&image, 16 << 20, limits.clone())?;
+            let source = Pool::create_image(&role_img, 16 << 20, limits.clone())?;
             if files {
                 source.filesystem(DATASET, true)?;
             } else {
@@ -513,15 +475,12 @@ mod tests {
             }
             drop(source);
             assert!(matches!(
-                OfflinePool::open_for_object_owner_copy(&[image], None, limits),
+                OfflinePool::open_for_object_owner_copy(&[role_img], None, limits.clone()),
                 Err(Error::InvalidArgument(_))
             ));
         }
 
-        // A dedicated bound S3 Pool with uncheckpointed journal records fails closed on copy,
-        // then succeeds cleanly once settled (preserving zero-copy journal segment payloads).
         let shared = root.path().join("shared.img");
-        let limits = Limits::default();
         drop(Pool::create_image(&shared, 16 << 20, limits.clone())?);
         let owner = Owner::open_for_serving(std::slice::from_ref(&shared), None, limits.clone())?;
         let runtime = owner.runtime().clone();
@@ -547,7 +506,6 @@ mod tests {
         dispatch.join().unwrap();
         drop((runtime, owner));
 
-        // Unsettled -> fail closed with Conflict and zero mutation.
         let before = image_hash(&shared)?;
         assert!(matches!(
             OfflinePool::open_for_object_owner_copy(
@@ -559,7 +517,6 @@ mod tests {
         ));
         assert_eq!(image_hash(&shared)?, before);
 
-        // Settle via OfflinePool::open, then copy and verify payloads survive source removal.
         let settled = OfflinePool::open(std::slice::from_ref(&shared), None, limits.clone())?;
         let src_approval = settled.shared_anchor()?;
         drop(settled);
@@ -568,8 +525,8 @@ mod tests {
             None,
             limits.clone(),
         )?;
-        let destination = root.path().join("copied-bound-s3");
-        let copied_img = source.prepare_object_owner_copy(&destination, |pool| {
+        let copied_dir = root.path().join("copied-bound-s3");
+        let copied_img = source.prepare_object_owner_copy(&copied_dir, |pool| {
             let mut out = Vec::new();
             pool.user_objects()
                 .get_range(&journaled, 0, journaled.size, &mut out)?;

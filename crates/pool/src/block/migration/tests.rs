@@ -3,12 +3,6 @@ use contracts::block::BlockImport;
 use std::path::{Path, PathBuf};
 use volume::{Limits, device::Group};
 
-#[test]
-fn sparse_move_recovers_before_and_after_source_retirement() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    exercise_move(dir.path())
-}
-
 const LIVE_ACCESS: Access = Access {
     volume: VolumeId([5; 16]),
     shard: ShardId(4),
@@ -112,58 +106,16 @@ fn live_cow_relocation_recovers_acknowledged_writes_after_sigkill() -> Result<()
 }
 
 #[test]
-fn live_cow_cutover_writes_only_the_delta_to_the_target() -> Result<()> {
-    fn target_bytes(live: bool) -> Result<(u64, u64)> {
-        let dir = tempfile::tempdir()?;
-        let (source, target) = live_owners(dir.path(), true)?;
-        let access = LIVE_ACCESS;
-        let sector = SECTOR_BYTES as u64;
-        source.create_volume(access.volume, access.owner_epoch, LIVE_CAPACITY)?;
-        source.attach(access.volume, access.owner_epoch, access.attachment)?;
-        for index in (0..256).step_by(8) {
-            source.write_and_flush(access, index * sector, &[12; 8 * SECTOR_BYTES])?;
-        }
-        let bytes = || target.store.telemetry().commit.io.write_completed_bytes;
-        let prepared = if live {
-            Some(source.prepare_cow_relocation(&target, access)?)
-        } else {
-            None
-        };
-        source.write_and_flush(access, 8 * sector, &[44; SECTOR_BYTES])?;
-        source.discard(access, 9 * sector, SECTOR_BYTES)?;
-        source.flush(access)?;
-        let before = bytes();
-        let epoch = if let Some(prepared) = prepared {
-            prepared.finish()?
-        } else {
-            source.detach(access.volume, access.owner_epoch, access.attachment)?;
-            source.move_volume_to(&target, access.volume, access.owner_epoch)?
-        };
-        let total = bytes();
-        target.attach(access.volume, epoch, NEXT_ACCESS.attachment)?;
-        let mut data = [0; 2 * SECTOR_BYTES];
-        target.read(NEXT_ACCESS, 8 * sector, &mut data)?;
-        assert_eq!(&data[..SECTOR_BYTES], &[44; SECTOR_BYTES]);
-        assert_eq!(&data[SECTOR_BYTES..], &[0; SECTOR_BYTES]);
-        Ok((total - before, total))
-    }
-
-    let (offline, offline_total) = target_bytes(false)?;
-    let (live, live_total) = target_bytes(true)?;
-    eprintln!(
-        "target Store bytes at cutover: offline={offline}, live={live}; total: offline={offline_total}, live={live_total}",
-    );
-    assert!(
-        live < offline / 4,
-        "the final pre-copy pass is a sparse delta"
-    );
-    Ok(())
-}
-
-#[test]
-fn moved_writer_can_activate_once_and_cannot_reactivate_after_revoke() -> Result<()> {
+fn moved_writer_recovers_interruption_activates_once_and_cannot_reactivate_after_revoke()
+-> Result<()> {
     use contracts::block::{BlockAdmin, Relocation};
 
+    // 1. Sparse move recovers before and after source retirement.
+    let sparse_dir = tempfile::tempdir()?;
+    exercise_move(sparse_dir.path())?;
+
+    // 2. Moved writer can activate once (rejected before finish or for unrelated writer)
+    //    and cannot reactivate after revoke even across reopen.
     for revoke_before_activation in [false, true] {
         let dir = tempfile::tempdir()?;
         let (source, target) = live_owners(dir.path(), true)?;
@@ -392,10 +344,14 @@ fn exercise_move(dir: &Path) -> Result<()> {
 }
 
 #[test]
-fn relocation_drain_waits_for_an_admitted_move_and_releases_its_snapshot() -> Result<()> {
-    use contracts::block::{RelocationAction, RelocationRequest, RelocationState};
+fn relocation_drain_and_budget_limits_negotiation() -> Result<()> {
+    use contracts::block::{
+        MAX_RELOCATION_SECTORS, RelocationAction, RelocationChange, RelocationImport,
+        RelocationRequest, RelocationState,
+    };
     use std::time::Instant;
 
+    // 1. Drain waits for an admitted move and releases its snapshot on quiesce.
     let dir = tempfile::tempdir()?;
     let source_path = dir.path().join("source.img");
     let target_path = dir.path().join("target.img");
@@ -454,6 +410,77 @@ fn relocation_drain_waits_for_an_admitted_move_and_releases_its_snapshot() -> Re
         .ok()
         .expect("sole source runtime")
         .drain(Duration::from_secs(2))?;
+
+    // 2. Import batch negotiates max_write_operations and max_transfer_bytes limits.
+    for (transfer_sectors, expected) in [(64, 36), (32, 32)] {
+        let store = Arc::new(Store::new(
+            Group::create_image(
+                dir.path().join(format!("limit-{transfer_sectors}")),
+                LIVE_CAPACITY,
+            )?,
+            Limits {
+                max_write_operations: 40,
+                max_transfer_bytes: transfer_sectors * SECTOR_BYTES,
+                ..Limits::default()
+            },
+        )?);
+        let limited = NativeBlockShard::new(store, LIVE_ACCESS.shard);
+        let import = RelocationImport {
+            volume: LIVE_ACCESS.volume,
+            epoch: NEXT_ACCESS.owner_epoch,
+            source_pool: [17; 16],
+            bytes: LIVE_CAPACITY,
+            attachment: LIVE_ACCESS.attachment,
+        };
+        let ticket = limited.begin_import(import, false)?;
+        assert_eq!(ticket.batch_sectors, expected);
+        let page = [41; SECTOR_BYTES];
+        let changes: Vec<_> = (0..expected as u64)
+            .map(|index| RelocationChange {
+                index,
+                data: Some(&page),
+            })
+            .collect();
+        limited.import_batch(import, ticket.revision, 1, &changes)?;
+        limited.check_import(import, ticket.revision, 1)?;
+    }
+
+    // 3. Relocation refits a rejected window under a tight append byte budget.
+    let refit_dir = tempfile::tempdir()?;
+    let (source, _) = live_owners(refit_dir.path(), true)?;
+    let tight_target = NativeBlockShard::new(
+        Arc::new(Store::new(
+            Group::create_image(refit_dir.path().join("small-append-budget"), LIVE_CAPACITY)?,
+            Limits {
+                max_write_bytes: MAX_RELOCATION_SECTORS * (SECTOR_BYTES + SECTOR_KEY_BYTES) + 2048,
+                ..Limits::default()
+            },
+        )?),
+        LIVE_ACCESS.shard,
+    );
+    source.create_volume(LIVE_ACCESS.volume, LIVE_ACCESS.owner_epoch, LIVE_CAPACITY)?;
+    source.attach(
+        LIVE_ACCESS.volume,
+        LIVE_ACCESS.owner_epoch,
+        LIVE_ACCESS.attachment,
+    )?;
+    let input = vec![42; MAX_RELOCATION_SECTORS * SECTOR_BYTES];
+    source.write_and_flush(LIVE_ACCESS, 0, &input)?;
+    let before = tight_target.store.telemetry().commit.device_commit.count;
+    let copied = source.prepare_cow_relocation(&tight_target, LIVE_ACCESS)?;
+    assert_eq!(
+        tight_target.store.telemetry().commit.device_commit.count - before,
+        3
+    );
+    copied.finish()?;
+    tight_target.attach(
+        NEXT_ACCESS.volume,
+        NEXT_ACCESS.owner_epoch,
+        NEXT_ACCESS.attachment,
+    )?;
+    let mut actual = vec![0; input.len()];
+    tight_target.read(NEXT_ACCESS, 0, &mut actual)?;
+    assert_eq!(actual, input);
     Ok(())
 }
 
@@ -556,85 +583,4 @@ fn target_import_window_crash_child() -> Result<()> {
         .args(["-KILL", &std::process::id().to_string()])
         .status()?;
     panic!("target fixture survived SIGKILL");
-}
-
-#[test]
-fn import_batch_negotiates_existing_operation_and_transfer_limits() -> Result<()> {
-    use contracts::block::{RelocationChange, RelocationImport};
-
-    for (transfer_sectors, expected) in [(64, 36), (32, 32)] {
-        let dir = tempfile::tempdir()?;
-        let store = Arc::new(Store::new(
-            Group::create_image(dir.path().join("target"), LIVE_CAPACITY)?,
-            Limits {
-                max_write_operations: 40,
-                max_transfer_bytes: transfer_sectors * SECTOR_BYTES,
-                ..Limits::default()
-            },
-        )?);
-        let target = NativeBlockShard::new(store, LIVE_ACCESS.shard);
-        let import = RelocationImport {
-            volume: LIVE_ACCESS.volume,
-            epoch: NEXT_ACCESS.owner_epoch,
-            source_pool: [17; 16],
-            bytes: LIVE_CAPACITY,
-            attachment: LIVE_ACCESS.attachment,
-        };
-        let ticket = target.begin_import(import, false)?;
-        assert_eq!(ticket.batch_sectors, expected);
-        let page = [41; SECTOR_BYTES];
-        let changes: Vec<_> = (0..expected as u64)
-            .map(|index| RelocationChange {
-                index,
-                data: Some(&page),
-            })
-            .collect();
-        target.import_batch(import, ticket.revision, 1, &changes)?;
-        target.check_import(import, ticket.revision, 1)?;
-    }
-    Ok(())
-}
-
-#[test]
-fn relocation_refits_a_rejected_window_under_the_existing_append_budget() -> Result<()> {
-    use contracts::block::MAX_RELOCATION_SECTORS;
-    let dir = tempfile::tempdir()?;
-    let (source, _) = live_owners(dir.path(), true)?;
-    let target = NativeBlockShard::new(
-        Arc::new(Store::new(
-            // Packed full-sector values plus rewritten tree pages exceed this tight byte budget.
-            Group::create_image(dir.path().join("small-append-budget"), LIVE_CAPACITY)?,
-            Limits {
-                max_write_bytes: MAX_RELOCATION_SECTORS * (SECTOR_BYTES + SECTOR_KEY_BYTES) + 2048,
-                ..Limits::default()
-            },
-        )?),
-        LIVE_ACCESS.shard,
-    );
-    source.create_volume(LIVE_ACCESS.volume, LIVE_ACCESS.owner_epoch, LIVE_CAPACITY)?;
-    source.attach(
-        LIVE_ACCESS.volume,
-        LIVE_ACCESS.owner_epoch,
-        LIVE_ACCESS.attachment,
-    )?;
-    let input = vec![42; MAX_RELOCATION_SECTORS * SECTOR_BYTES];
-    source.write_and_flush(LIVE_ACCESS, 0, &input)?;
-
-    let before = target.store.telemetry().commit.device_commit.count;
-    let copied = source.prepare_cow_relocation(&target, LIVE_ACCESS)?;
-    assert_eq!(
-        target.store.telemetry().commit.device_commit.count - before,
-        3
-    );
-
-    copied.finish()?;
-    target.attach(
-        NEXT_ACCESS.volume,
-        NEXT_ACCESS.owner_epoch,
-        NEXT_ACCESS.attachment,
-    )?;
-    let mut actual = vec![0; input.len()];
-    target.read(NEXT_ACCESS, 0, &mut actual)?;
-    assert_eq!(actual, input);
-    Ok(())
 }

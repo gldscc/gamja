@@ -157,4 +157,44 @@ fn drained_local_expansion_retains_identity_without_rehashing_existing_objects()
     let paths: Vec<PathBuf> = vec![first, second];
     let pool = Pool::open(&paths, volume::Limits::default()).unwrap();
     assert_eq!(pool.stats().unwrap().devices[1].capacity, 192 * 1024 * 1024);
+
+    // Filesystem bootstrap catalogue commit is atomic and existing dataset cannot be reset.
+    let dataset = DatasetId(3);
+    let mut namespace = b"filesystem/".to_vec();
+    namespace.extend(dataset.0.to_be_bytes());
+    let mut catalogue = b"\x80pool/filesystem/".to_vec();
+    catalogue.extend(dataset.0.to_be_bytes());
+    let database = kv::Database::raw(pool.raw_store(), &namespace).unwrap();
+    let result = pool::Files::initialize_with_commit(
+        database,
+        dataset,
+        pool.metadata(),
+        pool.blob(),
+        |tx| {
+            tx.with_native(|raw| raw.put(&catalogue, b"v1"))?;
+            Err(filesystem::model::Error::Resource)
+        },
+    );
+    assert!(matches!(result, Err(filesystem::model::Error::Resource)));
+    assert!(pool.raw_store().get(&catalogue).unwrap().is_none());
+    assert!(matches!(
+        pool.filesystem(dataset, false),
+        Err(model::Error::NotFound)
+    ));
+    let files = pool.filesystem(dataset, true).unwrap();
+    let inode = files
+        .create_node(files.root(), "kept", Kind::File, &Default::default(), None)
+        .unwrap();
+    files.write(inode, 0, b"do not reset").unwrap();
+    let export = files.export_id().unwrap();
+    let database = kv::Database::raw(pool.raw_store(), &namespace).unwrap();
+    assert!(matches!(
+        pool::Files::initialize(database, dataset, pool.metadata(), pool.blob()),
+        Err(filesystem::model::Error::Exists)
+    ));
+    assert_eq!(files.export_id().unwrap(), export);
+    assert_eq!(files.lookup(files.root(), "kept").unwrap(), inode);
+    let mut readback = [0; 12];
+    assert_eq!(files.read(inode, 0, &mut readback).unwrap(), 12);
+    assert_eq!(&readback, b"do not reset");
 }

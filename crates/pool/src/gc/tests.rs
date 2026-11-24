@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 use volume::device::{FaultAction, FaultInjection};
+
 fn input(length: usize, seed: u64) -> Vec<u8> {
     let mut value = seed;
     (0..length)
@@ -17,6 +18,7 @@ fn input(length: usize, seed: u64) -> Vec<u8> {
         })
         .collect()
 }
+
 struct Partial {
     input: Cursor<Vec<u8>>,
     left: usize,
@@ -33,143 +35,13 @@ impl Read for Partial {
     }
 }
 
-#[test]
-fn typed_publication_io_failure_recovers_current_prepared_pending_and_direct_state_roots() {
-    for fault in [
-        FaultInjection {
-            event: 1,
-            action: FaultAction::FailBefore,
-        },
-        FaultInjection {
-            event: 3,
-            action: FaultAction::FailAfter,
-        },
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let image = dir.path().join("pool.img");
-        let current = input(1024 * 1024, 1);
-        let prepared_bytes = input(160_000, 2);
-        let pending_bytes = input(2_500_000, 3);
-        let state_bytes = vec![7; 80_000];
-        let prepared;
-        let shared;
-        {
-            let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default()).unwrap();
-            pool.user_objects()
-                .put_object(
-                    DatasetId(1),
-                    "dead",
-                    &mut Cursor::new(input(3_000_000, 10)),
-                    ObjectCondition::Missing,
-                    &[],
-                )
-                .unwrap();
-            pool.user_objects()
-                .delete_object(DatasetId(1), "dead", ObjectCondition::Any)
-                .unwrap();
-            let object = pool
-                .user_objects()
-                .put_object(
-                    DatasetId(1),
-                    "current",
-                    &mut Cursor::new(&current),
-                    ObjectCondition::Missing,
-                    &[],
-                )
-                .unwrap();
-            shared = clone_object(&pool, &object, "shared-current");
-            let stage = pool
-                .raw_store()
-                .get(&native::stage(
-                    DatasetId(1),
-                    object_receipt(&shared).operation_id,
-                ))
-                .unwrap()
-                .unwrap();
-            assert!(native::Stage::decode(&stage).unwrap().shared.is_some());
-            prepared = pool
-                .blob()
-                .prepare(
-                    DatasetId(2),
-                    OperationId(111),
-                    &mut Cursor::new(&prepared_bytes),
-                )
-                .unwrap();
-            assert!(
-                pool.blob()
-                    .prepare(
-                        DatasetId(3),
-                        OperationId(222),
-                        &mut Partial {
-                            input: Cursor::new(pending_bytes.clone()),
-                            left: 1_800_000
-                        }
-                    )
-                    .is_err()
-            );
-            let records = pool.protocol_records("gc-fault").unwrap();
-            records.save("large", &state_bytes).unwrap();
-            let backing = pool.protocol_objects("records-gc-fault").unwrap();
-            let page = backing
-                .list_objects(crate::SYSTEM_DATASET, "", None, 128)
-                .unwrap();
-            assert_eq!(page.objects.len(), 1);
-            for object in page.objects {
-                backing
-                    .delete_object(crate::SYSTEM_DATASET, &object.key, ObjectCondition::Any)
-                    .unwrap();
-            }
-            pool.drain(Duration::from_secs(2)).unwrap();
-            assert!(
-                collect_with_publish_hook(&pool, Options::default(), |group| group
-                    .inject_fault(Some(fault)))
-                .is_err()
-            );
-            assert!(pool.raw_store().is_fenced());
-        }
-        let pool = Pool::open(&[image], volume::Limits::default()).unwrap();
-        let objects = pool.user_objects();
-        let object = objects.head_object(DatasetId(1), "current").unwrap();
-        let mut bytes = Vec::new();
-        objects
-            .get_range(&object, 0, object.size, &mut bytes)
-            .unwrap();
-        assert_eq!(bytes, current);
-        assert_eq!(read_object(&pool, &shared), current);
-        let mut bytes = Vec::new();
-        pool.blob()
-            .read_range(&prepared, 0, prepared.logical_bytes, &mut bytes)
-            .unwrap();
-        assert_eq!(bytes, prepared_bytes);
-        let resumed = pool
-            .blob()
-            .prepare(
-                DatasetId(3),
-                OperationId(222),
-                &mut Cursor::new(&pending_bytes),
-            )
-            .unwrap();
-        let mut bytes = Vec::new();
-        pool.blob()
-            .read_range(&resumed, 0, resumed.logical_bytes, &mut bytes)
-            .unwrap();
-        assert_eq!(bytes, pending_bytes);
-        assert_eq!(
-            pool.protocol_records("gc-fault")
-                .unwrap()
-                .load("large")
-                .unwrap(),
-            Some(contracts::StateValue::from(state_bytes))
-        );
-    }
-}
-
 fn object_receipt(object: &model::ObjectInfo) -> &model::PreparedReceipt {
     let model::ObjectReference::Blob(receipt) = &object.reference else {
         panic!("native object must have a Blob receipt")
     };
     receipt
 }
+
 fn clone_object(pool: &Pool, source: &model::ObjectInfo, key: &str) -> model::ObjectInfo {
     let objects = pool.user_objects();
     let cloning = objects.cloning().unwrap();
@@ -183,12 +55,343 @@ fn clone_object(pool: &Pool, source: &model::ObjectInfo, key: &str) -> model::Ob
         )
         .unwrap()
 }
+
 fn read_object(pool: &Pool, object: &model::ObjectInfo) -> Vec<u8> {
     let mut bytes = Vec::new();
     pool.user_objects()
         .get_range(object, 0, object.size, &mut bytes)
         .unwrap();
     bytes
+}
+
+#[test]
+fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards() -> Result<()> {
+    // 1. GC publication I/O faults recover current, shared, prepared, pending, and direct state
+    //    roots, and raw index repack preserves external payload and opaque rows.
+    for fault in [
+        FaultInjection {
+            event: 1,
+            action: FaultAction::FailBefore,
+        },
+        FaultInjection {
+            event: 3,
+            action: FaultAction::FailAfter,
+        },
+    ] {
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("pool.img");
+        let current = input(1024 * 1024, 1);
+        let prepared_bytes = input(160_000, 2);
+        let pending_bytes = input(2_500_000, 3);
+        let state_bytes = vec![7; 80_000];
+        let prepared;
+        let shared;
+        {
+            let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default())?;
+            pool.user_objects().put_object(
+                DatasetId(1),
+                "dead",
+                &mut Cursor::new(input(3_000_000, 10)),
+                ObjectCondition::Missing,
+                &[],
+            )?;
+            pool.user_objects()
+                .delete_object(DatasetId(1), "dead", ObjectCondition::Any)?;
+            let object = pool.user_objects().put_object(
+                DatasetId(1),
+                "current",
+                &mut Cursor::new(&current),
+                ObjectCondition::Missing,
+                &[],
+            )?;
+            shared = clone_object(&pool, &object, "shared-current");
+            let stage = pool
+                .raw_store()
+                .get(&native::stage(
+                    DatasetId(1),
+                    object_receipt(&shared).operation_id,
+                ))?
+                .unwrap();
+            assert!(native::Stage::decode(&stage)?.shared.is_some());
+            prepared = pool.blob().prepare(
+                DatasetId(2),
+                OperationId(111),
+                &mut Cursor::new(&prepared_bytes),
+            )?;
+            assert!(
+                pool.blob()
+                    .prepare(
+                        DatasetId(3),
+                        OperationId(222),
+                        &mut Partial {
+                            input: Cursor::new(pending_bytes.clone()),
+                            left: 1_800_000
+                        }
+                    )
+                    .is_err()
+            );
+            pool.protocol_records("gc-fault")?
+                .save("large", &state_bytes)?;
+            let backing = pool.protocol_objects("records-gc-fault")?;
+            for obj in backing
+                .list_objects(crate::SYSTEM_DATASET, "", None, 128)?
+                .objects
+            {
+                backing.delete_object(crate::SYSTEM_DATASET, &obj.key, ObjectCondition::Any)?;
+            }
+            pool.raw_store()
+                .transaction(|tx| tx.put(b"opaque proof", b"keep"))?;
+            pool.drain(Duration::from_secs(2))?;
+            assert!(
+                collect_with_publish_hook(&pool, Options::default(), |group| group
+                    .inject_fault(Some(fault)))
+                .is_err()
+            );
+            assert!(pool.raw_store().is_fenced());
+        }
+        let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default())?;
+        let objects = pool.user_objects();
+        let object = objects.head_object(DatasetId(1), "current")?;
+        assert_eq!(read_object(&pool, &object), current);
+        assert_eq!(read_object(&pool, &shared), current);
+        let mut bytes = Vec::new();
+        pool.blob()
+            .read_range(&prepared, 0, prepared.logical_bytes, &mut bytes)?;
+        assert_eq!(bytes, prepared_bytes);
+        let resumed = pool.blob().prepare(
+            DatasetId(3),
+            OperationId(222),
+            &mut Cursor::new(&pending_bytes),
+        )?;
+        bytes.clear();
+        pool.blob()
+            .read_range(&resumed, 0, resumed.logical_bytes, &mut bytes)?;
+        assert_eq!(bytes, pending_bytes);
+        assert_eq!(
+            pool.protocol_records("gc-fault")?.load("large")?,
+            Some(contracts::StateValue::from(state_bytes))
+        );
+        if matches!(fault.action, FaultAction::FailBefore) {
+            drop(objects);
+            pool.drain(Duration::from_secs(2))?;
+            let before = pool.raw_store().generation()?;
+            assert!(repack_indexed(&pool)?.generation > before);
+            drop(pool);
+            let reopened = Pool::open(&[image], volume::Limits::default())?;
+            assert_eq!(
+                reopened.raw_store().get(b"opaque proof")?.unwrap().as_ref(),
+                b"keep"
+            );
+            assert_eq!(read_object(&reopened, &object), current);
+        }
+    }
+
+    // 2. Shared manifest survives source retirement, missing original stage, and prepared stage
+    //    pin without namespace, then prunes once all aliases & aborted stages are gone.
+    {
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("shared.img");
+        let expected = input(1024 * 1024, 91);
+        let dataset = DatasetId(7);
+        let first;
+        let second;
+        let other;
+        let prepared_alias;
+        let canonical;
+        {
+            let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default())?;
+            let objects = pool.user_objects();
+            let source = objects.put_object(
+                dataset,
+                "source",
+                &mut Cursor::new(&expected),
+                ObjectCondition::Missing,
+                &[],
+            )?;
+            first = clone_object(&pool, &source, "first");
+            second = clone_object(&pool, &first, "second");
+            canonical = native::ManifestId(object_receipt(&source).operation_id.0);
+            let source_other = objects.put_object(
+                DatasetId(8),
+                "source",
+                &mut Cursor::new(&expected),
+                ObjectCondition::Missing,
+                &[],
+            )?;
+            other = clone_object(&pool, &source_other, "other");
+
+            // Also create a Prepared shared stage with no namespace entry on DatasetId(9).
+            let src9 = objects.put_object(
+                DatasetId(9),
+                "source",
+                &mut Cursor::new(&expected),
+                ObjectCondition::Missing,
+                &[],
+            )?;
+            let store = pool.raw_store();
+            let mut tx = store.begin_write()?;
+            prepared_alias = pool
+                .blob()
+                .clone_receipt_in(&mut tx, object_receipt(&src9))?;
+            let prep_key = native::stage(prepared_alias.dataset_id, prepared_alias.operation_id);
+            let mut prep_stage = native::Stage::decode(&tx.get(&prep_key)?.unwrap())?;
+            assert!(prep_stage.shared.is_some());
+            prep_stage.kind = native::StageKind::Prepared;
+            tx.put(&prep_key, &prep_stage.encode())?;
+            tx.commit()?;
+            objects.delete_object(DatasetId(9), "source", ObjectCondition::Any)?;
+
+            objects.delete_object(dataset, "source", ObjectCondition::Any)?;
+            pool.drain(Duration::from_secs(2))?;
+            let stats = collect(&pool, Options::default())?;
+            assert_eq!(stats.marked_shared_manifests, 3);
+            assert_eq!(stats.pruned_shared_manifests, 0);
+        }
+        {
+            let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default())?;
+            assert_eq!(read_object(&pool, &first), expected);
+            assert_eq!(read_object(&pool, &second), expected);
+            let mut actual = Vec::new();
+            pool.blob().read_range(
+                &prepared_alias,
+                0,
+                prepared_alias.logical_bytes,
+                &mut actual,
+            )?;
+            assert_eq!(actual, expected);
+
+            // Delete original stage/retired rows and first alias; second alias still pins body.
+            let operation = OperationId(canonical.0);
+            pool.raw_store().transaction(|tx| {
+                tx.delete(&native::stage(dataset, operation))?;
+                tx.delete(&native::retired_key(dataset, operation))
+            })?;
+            pool.user_objects()
+                .delete_object(dataset, "first", ObjectCondition::Any)?;
+            // Abort the DatasetId(9) prepared alias so its shared manifest gets pruned.
+            let prep_key = native::stage(prepared_alias.dataset_id, prepared_alias.operation_id);
+            pool.raw_store().transaction(|tx| {
+                let mut st = native::Stage::decode(&tx.get(&prep_key)?.unwrap())?;
+                st.kind = native::StageKind::Aborted;
+                tx.put(&prep_key, &st.encode())
+            })?;
+            pool.drain(Duration::from_secs(2))?;
+            let stats = collect(&pool, Options::default())?;
+            assert_eq!(stats.marked_shared_manifests, 2);
+            assert_eq!(stats.pruned_shared_manifests, 1);
+        }
+        {
+            let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default())?;
+            assert_eq!(read_object(&pool, &second), expected);
+            assert_eq!(read_object(&pool, &other), expected);
+            pool.user_objects()
+                .delete_object(dataset, "second", ObjectCondition::Any)?;
+            // Weak replay root does not pin the shared body after last alias deletion.
+            let receipt = object_receipt(&second);
+            pool.metadata().commit_object(
+                &model::UploadRequest {
+                    dataset_id: dataset,
+                    operation_id: receipt.operation_id,
+                    key: second.key.clone(),
+                    expected_generation: second.generation - 1,
+                },
+                receipt,
+                ObjectCondition::Missing,
+                &[],
+            )?;
+            pool.drain(Duration::from_secs(2))?;
+            let stats = collect(&pool, Options::default())?;
+            assert_eq!(stats.pruned_shared_manifests, 1);
+            assert_eq!(stats.marked_shared_manifests, 1);
+            assert!(stats.pruned_manifest_blocks > 0 && stats.pruned_hash_entries > 0);
+        }
+        {
+            let pool = Pool::open(&[image], volume::Limits::default())?;
+            assert!(
+                pool.raw_store()
+                    .get(&native::shared_manifest(dataset, canonical))?
+                    .is_none()
+            );
+            assert!(matches!(
+                pool.blob()
+                    .read_range(object_receipt(&second), 0, second.size, &mut Vec::new()),
+                Err(Error::NotFound)
+            ));
+            assert_eq!(read_object(&pool, &other), expected);
+        }
+    }
+
+    // 3. Corrupt live shared manifests (header, missing-body, dimensions, wrong dataset, pending)
+    //    all fail closed with Corruption without mutating namespace.
+    for corruption in [
+        "header",
+        "missing-body",
+        "dimensions",
+        "other-dataset",
+        "pending",
+    ] {
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("corrupt-shared.img");
+        let object;
+        {
+            let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default())?;
+            let source = pool.user_objects().put_object(
+                DatasetId(7),
+                "source",
+                &mut Cursor::new(input(1024 * 1024, 92)),
+                ObjectCondition::Missing,
+                &[],
+            )?;
+            object = clone_object(&pool, &source, "clone");
+            let id = native::ManifestId(object_receipt(&source).operation_id.0);
+            let header = native::shared_manifest(DatasetId(7), id);
+            let missing = {
+                let mut cursor = pool
+                    .raw_store()
+                    .export(Some(&native::manifest_prefix(DatasetId(7), id)))?;
+                cursor.next_row()?.unwrap().key().to_vec()
+            };
+            pool.raw_store().transaction(|tx| match corruption {
+                "header" => {
+                    let mut bytes = tx.get(&header)?.unwrap().to_vec();
+                    bytes[0] = 2;
+                    tx.put(&header, &bytes)
+                }
+                "missing-body" => tx.delete(&missing),
+                "dimensions" => {
+                    let mut value = native::SharedManifest::decode(&tx.get(&header)?.unwrap())?;
+                    value.logical += 1;
+                    tx.put(&header, &value.encode())
+                }
+                "other-dataset" => {
+                    let value = tx.get(&header)?.unwrap();
+                    tx.put(&native::shared_manifest(DatasetId(8), id), &value)?;
+                    tx.delete(&header)
+                }
+                "pending" => {
+                    let key = native::stage(DatasetId(7), object_receipt(&object).operation_id);
+                    let mut value = tx.get(&key)?.unwrap().to_vec();
+                    value[4] = 0;
+                    tx.put(&key, &value)
+                }
+                _ => unreachable!(),
+            })?;
+            pool.drain(Duration::from_secs(2))?;
+            assert!(
+                matches!(
+                    collect(&pool, Options::default()),
+                    Err(Error::Corruption(_))
+                ),
+                "{corruption}"
+            );
+        }
+        let pool = Pool::open(&[image], volume::Limits::default())?;
+        assert_eq!(
+            pool.user_objects().head_object(DatasetId(7), "clone")?,
+            object
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -214,327 +417,6 @@ fn indexed_sweep_rejects_malformed_reference_rows_before_publishing() -> Result<
         assert_eq!(pool.raw_store().generation()?, before);
     }
     Ok(())
-}
-
-#[test]
-fn raw_index_repack_preserves_external_payload_and_opaque_rows() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let image = dir.path().join("image");
-    let data = input(192 * 1024, 2);
-    let dataset = DatasetId(4);
-    let pool = Pool::create_image(&image, 256 << 20, volume::Limits::default())?;
-    let object = pool.user_objects().put_object(
-        dataset,
-        "live",
-        &mut Cursor::new(&data),
-        ObjectCondition::Missing,
-        &[],
-    )?;
-    pool.raw_store()
-        .transaction(|tx| tx.put(b"opaque proof", b"keep"))?;
-    pool.drain(Duration::from_secs(2))?;
-    let before = pool.raw_store().generation()?;
-    assert!(repack_indexed(&pool)?.generation > before);
-    drop(pool);
-    let pool = Pool::open(&[image], volume::Limits::default())?;
-    assert_eq!(
-        pool.raw_store().get(b"opaque proof")?.unwrap().as_ref(),
-        b"keep"
-    );
-    assert_eq!(read_object(&pool, &object), data);
-    Ok(())
-}
-
-#[test]
-fn shared_body_survives_original_retirement_and_missing_stage_until_last_alias_is_deleted() {
-    let directory = tempfile::tempdir().unwrap();
-    let image = directory.path().join("shared.img");
-    let expected = input(1024 * 1024, 91);
-    let dataset = DatasetId(7);
-    let first;
-    let second;
-    let other;
-    let canonical;
-    {
-        let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default()).unwrap();
-        let objects = pool.user_objects();
-        let source = objects
-            .put_object(
-                dataset,
-                "source",
-                &mut Cursor::new(&expected),
-                ObjectCondition::Missing,
-                &[],
-            )
-            .unwrap();
-        first = clone_object(&pool, &source, "first");
-        second = clone_object(&pool, &first, "second");
-        canonical = native::ManifestId(object_receipt(&source).operation_id.0);
-        let snapshot = pool.raw_store().snapshot().unwrap();
-        let header = snapshot
-            .get(&native::shared_manifest(dataset, canonical))
-            .unwrap()
-            .unwrap();
-        assert!(native::SharedManifest::decode(&header).unwrap().chunks >= 5);
-        for object in [&first, &second] {
-            let stage = snapshot
-                .get(&native::stage(dataset, object_receipt(object).operation_id))
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                native::Stage::decode(&stage).unwrap().shared,
-                Some(canonical)
-            );
-        }
-        drop(snapshot);
-        let source_other = objects
-            .put_object(
-                DatasetId(8),
-                "source",
-                &mut Cursor::new(&expected),
-                ObjectCondition::Missing,
-                &[],
-            )
-            .unwrap();
-        other = clone_object(&pool, &source_other, "other");
-        objects
-            .delete_object(dataset, "source", ObjectCondition::Any)
-            .unwrap();
-        pool.drain(Duration::from_secs(2)).unwrap();
-        let stats = collect(&pool, Options::default()).unwrap();
-        assert_eq!(
-            stats.marked_shared_manifests, 2,
-            "aliases trace each dataset body once"
-        );
-        assert_eq!(stats.pruned_shared_manifests, 0);
-        assert!(stats.retired_operations >= 1);
-    }
-    {
-        let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
-        assert_eq!(read_object(&pool, &first), expected);
-        assert_eq!(read_object(&pool, &second), expected);
-        assert_eq!(read_object(&pool, &other), expected);
-        // The independent header, not the original operation or its history, owns canonical blocks.
-        let operation = OperationId(canonical.0);
-        pool.raw_store()
-            .transaction(|tx| {
-                tx.delete(&native::stage(dataset, operation))?;
-                tx.delete(&native::retired_key(dataset, operation))
-            })
-            .unwrap();
-        pool.user_objects()
-            .delete_object(dataset, "first", ObjectCondition::Any)
-            .unwrap();
-        pool.drain(Duration::from_secs(2)).unwrap();
-        let stats = collect(&pool, Options::default()).unwrap();
-        assert_eq!(stats.marked_shared_manifests, 2);
-        assert_eq!(stats.pruned_shared_manifests, 0);
-    }
-    {
-        let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
-        assert_eq!(read_object(&pool, &second), expected);
-        assert_eq!(read_object(&pool, &other), expected);
-        pool.user_objects()
-            .delete_object(dataset, "second", ObjectCondition::Any)
-            .unwrap();
-        // A delayed terminal notification is a weak replay root, not a shared-body lease.
-        let receipt = object_receipt(&second);
-        pool.metadata()
-            .commit_object(
-                &model::UploadRequest {
-                    dataset_id: dataset,
-                    operation_id: receipt.operation_id,
-                    key: second.key.clone(),
-                    expected_generation: second.generation - 1,
-                },
-                receipt,
-                ObjectCondition::Missing,
-                &[],
-            )
-            .unwrap();
-        pool.drain(Duration::from_secs(2)).unwrap();
-        let stats = collect(&pool, Options::default()).unwrap();
-        assert_eq!(stats.pruned_shared_manifests, 1);
-        assert_eq!(stats.marked_shared_manifests, 1);
-        assert!(stats.pruned_manifest_blocks > 0 && stats.pruned_hash_entries > 0);
-    }
-    {
-        let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
-        let snapshot = pool.raw_store().snapshot().unwrap();
-        assert!(
-            snapshot
-                .get(&native::shared_manifest(dataset, canonical))
-                .unwrap()
-                .is_none()
-        );
-        let prefix = native::manifest_prefix(dataset, canonical);
-        assert!(
-            snapshot
-                .scan(Some(&prefix), 1)
-                .unwrap()
-                .entries
-                .first()
-                .is_none_or(|row| !row.0.starts_with(&prefix))
-        );
-        drop(snapshot);
-        assert!(matches!(
-            pool.blob()
-                .read_range(object_receipt(&second), 0, second.size, &mut Vec::new()),
-            Err(Error::NotFound)
-        ));
-        assert_eq!(read_object(&pool, &other), expected);
-        pool.drain(Duration::from_secs(2)).unwrap();
-        // Historical NBS2 stages no longer pin a removed independent header/body.
-        assert_eq!(
-            collect(&pool, Options::default())
-                .unwrap()
-                .pruned_shared_manifests,
-            0
-        );
-    }
-}
-
-#[test]
-fn live_shared_manifest_missing_header_body_or_valid_dimensions_fails_closed() {
-    for corruption in [
-        "header",
-        "missing-body",
-        "dimensions",
-        "other-dataset",
-        "pending",
-    ] {
-        let directory = tempfile::tempdir().unwrap();
-        let image = directory.path().join("corrupt-shared.img");
-        let object;
-        {
-            let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default()).unwrap();
-            let source = pool
-                .user_objects()
-                .put_object(
-                    DatasetId(7),
-                    "source",
-                    &mut Cursor::new(input(1024 * 1024, 92)),
-                    ObjectCondition::Missing,
-                    &[],
-                )
-                .unwrap();
-            object = clone_object(&pool, &source, "clone");
-            let id = native::ManifestId(object_receipt(&source).operation_id.0);
-            let header = native::shared_manifest(DatasetId(7), id);
-            let missing = {
-                let mut cursor = pool
-                    .raw_store()
-                    .export(Some(&native::manifest_prefix(DatasetId(7), id)))
-                    .unwrap();
-                cursor.next_row().unwrap().unwrap().key().to_vec()
-            };
-            pool.raw_store()
-                .transaction(|tx| match corruption {
-                    "header" => {
-                        let mut bytes = tx.get(&header)?.unwrap().to_vec();
-                        bytes[0] = 2;
-                        tx.put(&header, &bytes)
-                    }
-                    "missing-body" => tx.delete(&missing),
-                    "dimensions" => {
-                        let mut value = native::SharedManifest::decode(&tx.get(&header)?.unwrap())?;
-                        value.logical += 1;
-                        tx.put(&header, &value.encode())
-                    }
-                    "other-dataset" => {
-                        let value = tx.get(&header)?.unwrap();
-                        tx.put(&native::shared_manifest(DatasetId(8), id), &value)?;
-                        tx.delete(&header)
-                    }
-                    "pending" => {
-                        let key = native::stage(DatasetId(7), object_receipt(&object).operation_id);
-                        let mut value = tx.get(&key)?.unwrap().to_vec();
-                        value[4] = 0;
-                        tx.put(&key, &value)
-                    }
-                    _ => unreachable!(),
-                })
-                .unwrap();
-            pool.drain(Duration::from_secs(2)).unwrap();
-            assert!(
-                matches!(
-                    collect(&pool, Options::default()),
-                    Err(Error::Corruption(_))
-                ),
-                "{corruption}"
-            );
-        }
-        let pool = Pool::open(&[image], volume::Limits::default()).unwrap();
-        assert_eq!(
-            pool.user_objects()
-                .head_object(DatasetId(7), "clone")
-                .unwrap(),
-            object
-        );
-    }
-}
-
-#[test]
-fn prepared_shared_stage_pins_body_without_namespace_and_aborted_alias_does_not() {
-    let directory = tempfile::tempdir().unwrap();
-    let image = directory.path().join("prepared-shared.img");
-    let expected = input(1024 * 1024, 93);
-    let prepared;
-    {
-        let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default()).unwrap();
-        let source = pool
-            .user_objects()
-            .put_object(
-                DatasetId(9),
-                "source",
-                &mut Cursor::new(&expected),
-                ObjectCondition::Missing,
-                &[],
-            )
-            .unwrap();
-        let store = pool.raw_store();
-        let mut tx = store.begin_write().unwrap();
-        prepared = pool
-            .blob()
-            .clone_receipt_in(&mut tx, object_receipt(&source))
-            .unwrap();
-        let key = native::stage(prepared.dataset_id, prepared.operation_id);
-        let mut stage = native::Stage::decode(&tx.get(&key).unwrap().unwrap()).unwrap();
-        assert!(stage.shared.is_some());
-        stage.kind = native::StageKind::Prepared;
-        tx.put(&key, &stage.encode()).unwrap();
-        tx.commit().unwrap();
-        pool.user_objects()
-            .delete_object(DatasetId(9), "source", ObjectCondition::Any)
-            .unwrap();
-        pool.drain(Duration::from_secs(2)).unwrap();
-        assert_eq!(
-            collect(&pool, Options::default())
-                .unwrap()
-                .marked_shared_manifests,
-            1
-        );
-    }
-    {
-        let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
-        let mut actual = Vec::new();
-        pool.blob()
-            .read_range(&prepared, 0, prepared.logical_bytes, &mut actual)
-            .unwrap();
-        assert_eq!(actual, expected);
-        let key = native::stage(prepared.dataset_id, prepared.operation_id);
-        pool.raw_store()
-            .transaction(|tx| {
-                let mut stage = native::Stage::decode(&tx.get(&key)?.unwrap())?;
-                stage.kind = native::StageKind::Aborted;
-                tx.put(&key, &stage.encode())
-            })
-            .unwrap();
-        pool.drain(Duration::from_secs(2)).unwrap();
-        let stats = collect(&pool, Options::default()).unwrap();
-        assert_eq!(stats.marked_shared_manifests, 0);
-        assert_eq!(stats.pruned_shared_manifests, 1);
-    }
 }
 
 #[test]

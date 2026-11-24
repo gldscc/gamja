@@ -1,7 +1,9 @@
 use super::*;
+
 fn gzip_bytes() -> Vec<u8> {
     hex::decode("1f8b08000000000002ffcb2f482c2c4d5548afca2c5048aa2c492d56282e49ac5448cd4bce4f494de10200ab3787c41f000000").unwrap()
 }
+
 async fn assert_encoded(address: SocketAddr, key: &str, encoding: Option<&str>) {
     let path = format!("/test-bucket/{key}");
     for method in ["GET", "HEAD"] {
@@ -23,10 +25,57 @@ async fn assert_encoded(address: SocketAddr, key: &str, encoding: Option<&str>) 
         }
     }
 }
+
+async fn stage(address: SocketAddr) -> (String, String) {
+    let created = request(
+        address,
+        "POST",
+        "/test-bucket/multipart-gzip?uploads",
+        vec![],
+        &[("content-encoding", "gzip")],
+        Some(SECRET),
+    )
+    .await;
+    assert_eq!(created.status, 200, "{}", created.text());
+    let id = created.tag("UploadId");
+    let part = request(
+        address,
+        "PUT",
+        &format!("/test-bucket/multipart-gzip?uploadId={id}&partNumber=1"),
+        gzip_bytes(),
+        &[],
+        Some(SECRET),
+    )
+    .await;
+    assert_eq!(part.status, 200, "{}", part.text());
+    (id, part.headers["etag"].to_str().unwrap().to_owned())
+}
+
+async fn finish(address: SocketAddr, id: &str, etag: &str) {
+    let xml = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let completed = request(
+        address,
+        "POST",
+        &format!("/test-bucket/multipart-gzip?uploadId={id}"),
+        xml.into_bytes(),
+        &[],
+        Some(SECRET),
+    )
+    .await;
+    assert_eq!(completed.status, 200, "{}", completed.text());
+    assert_encoded(address, "multipart-gzip", Some("gzip")).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn signed_gzip_object_preserves_bytes_metadata_and_copy_directives() {
+async fn content_encoding_copy_aws_chunked_and_multipart_survive_restart_and_reopen() {
+    use base64::Engine;
+
+    // 1. Gzip PUT/range/copy directives, invalid codings, decoded aws-chunked, and file multipart restart.
     let dir = tempfile::tempdir().unwrap();
-    let server = Running::start(Arc::new(MemoryStore::default()), dir.path()).await;
+    let store = Arc::new(MemoryStore::default());
+    let server = Running::start(store.clone(), dir.path()).await;
     let response = request(
         server.address,
         "PUT",
@@ -135,93 +184,8 @@ async fn signed_gzip_object_preserves_bytes_metadata_and_copy_directives() {
     )
     .await;
     assert_eq!(unsupported.status, 501);
-    server.stop().await;
-}
-async fn stage(address: SocketAddr) -> (String, String) {
-    let created = request(
-        address,
-        "POST",
-        "/test-bucket/multipart-gzip?uploads",
-        vec![],
-        &[("content-encoding", "gzip")],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(created.status, 200, "{}", created.text());
-    let id = created.tag("UploadId");
-    let part = request(
-        address,
-        "PUT",
-        &format!("/test-bucket/multipart-gzip?uploadId={id}&partNumber=1"),
-        gzip_bytes(),
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(part.status, 200, "{}", part.text());
-    (id, part.headers["etag"].to_str().unwrap().to_owned())
-}
-async fn finish(address: SocketAddr, id: &str, etag: &str) {
-    let xml = format!(
-        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
-    );
-    let completed = request(
-        address,
-        "POST",
-        &format!("/test-bucket/multipart-gzip?uploadId={id}"),
-        xml.into_bytes(),
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(completed.status, 200, "{}", completed.text());
-    assert_encoded(address, "multipart-gzip", Some("gzip")).await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn file_multipart_session_retains_encoding_after_gateway_restart() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(MemoryStore::default());
-    let server = Running::start(store.clone(), dir.path()).await;
-    let (id, etag) = stage(server.address).await;
-    server.stop().await;
-    let server = Running::start(store, dir.path()).await;
-    finish(server.address, &id, &etag).await;
-    server.stop().await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_multipart_session_retains_encoding_after_raw_reopen_and_spool_loss() {
-    let dir = tempfile::tempdir().unwrap();
-    let image = dir.path().join("pool.img");
-    let transient = dir.path().join("temporary");
-    let pool = pool::Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
-    let server = Running::start_with_state(
-        pool.user_objects(),
-        &transient,
-        None,
-        Some(native_state(&pool)),
-    )
-    .await;
-    let (id, etag) = stage(server.address).await;
-    server.stop().await;
-    drop(pool);
-    std::fs::remove_dir_all(&transient).unwrap();
-    let pool = pool::Pool::open(&[image], volume::Limits::default()).unwrap();
-    let server = Running::start_with_state(
-        pool.user_objects(),
-        &transient,
-        None,
-        Some(native_state(&pool)),
-    )
-    .await;
-    finish(server.address, &id, &etag).await;
-    server.stop().await;
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn decoded_aws_chunked_removes_only_transport_coding() {
-    use base64::Engine;
-    let dir = tempfile::tempdir().unwrap();
-    let server = Running::start(Arc::new(MemoryStore::default()), dir.path()).await;
+    // Decoded aws-chunked removes only the transport coding.
     for (key, codings, expected) in [
         ("aws-only", "aws-chunked", None),
         ("aws-gzip", "gzip, aws-chunked", Some("gzip")),
@@ -271,7 +235,12 @@ async fn decoded_aws_chunked_removes_only_transport_coding() {
             "aws4_request",
         );
         let signature = hex::encode(hmac(&signing, &string_to_sign));
-        headers.insert("authorization".into(),format!("AWS4-HMAC-SHA256 Credential={ACCESS}/{scope}, SignedHeaders={signed}, Signature={signature}"));
+        headers.insert(
+            "authorization".into(),
+            format!(
+                "AWS4-HMAC-SHA256 Credential={ACCESS}/{scope}, SignedHeaders={signed}, Signature={signature}"
+            ),
+        );
         let put = send(
             server.address,
             "PUT",
@@ -283,5 +252,38 @@ async fn decoded_aws_chunked_removes_only_transport_coding() {
         assert_eq!(put.status, 200, "{}", put.text());
         assert_encoded(server.address, key, expected).await;
     }
+
+    // File multipart retains Content-Encoding across gateway restart.
+    let (id, etag) = stage(server.address).await;
+    server.stop().await;
+    let server = Running::start(store, dir.path()).await;
+    finish(server.address, &id, &etag).await;
+    server.stop().await;
+
+    // 2. Native multipart retains Content-Encoding across raw pool reopen and spool loss.
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("pool.img");
+    let transient = dir.path().join("temporary");
+    let pool = pool::Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
+    let server = Running::start_with_state(
+        pool.user_objects(),
+        &transient,
+        None,
+        Some(native_state(&pool)),
+    )
+    .await;
+    let (id, etag) = stage(server.address).await;
+    server.stop().await;
+    drop(pool);
+    std::fs::remove_dir_all(&transient).unwrap();
+    let pool = pool::Pool::open(&[image], volume::Limits::default()).unwrap();
+    let server = Running::start_with_state(
+        pool.user_objects(),
+        &transient,
+        None,
+        Some(native_state(&pool)),
+    )
+    .await;
+    finish(server.address, &id, &etag).await;
     server.stop().await;
 }

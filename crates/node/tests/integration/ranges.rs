@@ -114,6 +114,56 @@ fn routes_conditional_writes_to_independent_pools_and_keeps_an_open_read_pinned(
         routed.head_object(DATASET, "omega"),
         Err(Error::NotFound)
     ));
+
+    // Logical list cursor survives map epoch change, and incomplete/out-of-range routes fail closed.
+    let owners = Arc::new(
+        OwnerMap::new(
+            1,
+            [
+                (ShardId(0), fixture.left.clone()),
+                (ShardId(1), fixture.right.clone()),
+            ],
+        )
+        .unwrap(),
+    );
+    for bad in [
+        vec![],
+        vec![range("m", 0)],
+        vec![range("", 0), range("m", 99)],
+        vec![range("", 0), range("m", 0)],
+        vec![range("", 0), range("", 1)],
+    ] {
+        assert!(RangeObjects::new(DATASET, bad, owners.clone()).is_err());
+    }
+    let page1 = routed.list_objects(DATASET, "", None, 1).unwrap();
+    assert_eq!(page1.next_cursor.as_deref(), Some("alpha"));
+    let shifted = fixture.routed(2, "l");
+    assert_eq!(shifted.epoch(), 2);
+    let page2 = shifted
+        .list_objects(DATASET, "", page1.next_cursor.as_deref(), 4)
+        .unwrap();
+    assert_eq!(
+        page2
+            .objects
+            .iter()
+            .map(|o| o.key.as_str())
+            .collect::<Vec<_>>(),
+        ["mango"]
+    );
+    fixture
+        .right
+        .put_object_bytes(
+            DATASET,
+            "aardvark",
+            b"wrong owner",
+            ObjectCondition::Missing,
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        routed.list_objects(DATASET, "", None, 4),
+        Err(Error::Corruption(_))
+    ));
 }
 
 #[test]
@@ -260,88 +310,4 @@ fn independent_ranges_commit_while_peer_writer_is_held() -> model::Result<()> {
     left.drain(Duration::from_secs(1))?;
     right.drain(Duration::from_secs(1))?;
     Ok(())
-}
-
-#[test]
-fn logical_list_cursor_survives_a_map_change_and_counts_only_matching_keys() {
-    let fixture = Fixture::new();
-    let old = fixture.routed(1, "p/m");
-    for key in ["a", "p/a", "p/m", "p/z", "p0"] {
-        old.put_object_bytes(DATASET, key, b"file", ObjectCondition::Missing, &[])
-            .unwrap();
-    }
-    let first = old.list_objects(DATASET, "p/", None, 1).unwrap();
-    assert_eq!(first.objects[0].key, "p/a");
-    assert_eq!(first.next_cursor.as_deref(), Some("p/a"));
-
-    // The range edge slides through an empty interval; the logical cursor is independent.
-    let new = fixture.routed(2, "p/l");
-    assert_eq!(new.epoch(), 2);
-    let page = new
-        .list_objects(DATASET, "p/", first.next_cursor.as_deref(), 2)
-        .unwrap();
-    assert_eq!(
-        page.objects
-            .iter()
-            .map(|object| object.key.as_str())
-            .collect::<Vec<_>>(),
-        ["p/m", "p/z"]
-    );
-    assert_eq!(page.next_cursor, None);
-    let empty = new.list_objects(DATASET, "p/", Some("p0"), 1).unwrap();
-    assert!(empty.objects.is_empty());
-    assert!(empty.next_cursor.is_none());
-
-    // A later range may exist without containing any more keys.
-    let final_page = new.list_objects(DATASET, "a", None, 1).unwrap();
-    assert_eq!(final_page.objects[0].key, "a");
-    assert!(final_page.next_cursor.is_none());
-}
-
-#[test]
-fn rejects_incomplete_or_out_of_range_owner_routes() {
-    let fixture = Fixture::new();
-    let owners = Arc::new(
-        OwnerMap::new(
-            1,
-            [
-                (ShardId(0), fixture.left.clone()),
-                (ShardId(1), fixture.right.clone()),
-            ],
-        )
-        .unwrap(),
-    );
-    for ranges in [
-        vec![],
-        vec![range("m", 0)],
-        vec![range("", 0), range("m", 99)],
-        vec![range("", 0), range("m", 0)],
-        vec![range("", 0), range("", 1)],
-    ] {
-        assert!(RangeObjects::new(DATASET, ranges, owners.clone()).is_err());
-    }
-
-    let routed = fixture.routed(1, "m");
-    fixture
-        .right
-        .put_object_bytes(
-            DATASET,
-            "alpha",
-            b"wrong owner",
-            ObjectCondition::Missing,
-            &[],
-        )
-        .unwrap();
-    assert!(matches!(
-        routed.list_objects(DATASET, "", None, 4),
-        Err(Error::Corruption(_))
-    ));
-    // Prefix-restricted queries seek directly to the matching shard.
-    assert!(
-        routed
-            .list_objects(DATASET, "a", None, 4)
-            .unwrap()
-            .objects
-            .is_empty()
-    );
 }

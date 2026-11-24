@@ -85,6 +85,29 @@ fn paired_publication_acknowledges_one_root_and_recovers_both_objects_together()
         tx.abort().unwrap();
     }
     let service_ref = service(&pool);
+    // Unmatched publication times out and returns its encoded payload without committing.
+    {
+        let queue = service_ref.publications.as_ref().unwrap();
+        let [_current, _encoding_peer] = [queue.enter(), queue.enter()];
+        let encoded = service_ref
+            .blob
+            .encode_small(DatasetId(2), b"data")
+            .unwrap();
+        let before = store.generation().unwrap();
+        let result = queue.publish(
+            &service_ref,
+            NativeObjectTarget {
+                dataset: DatasetId(2),
+                key: "independent",
+                condition: ObjectCondition::Any,
+                metadata: &[],
+            },
+            encoded,
+        );
+        assert!(matches!(result, Publication::Single(encoded) if encoded.logical_bytes() == 4));
+        assert!(queue.waiting.lock().unwrap().is_none());
+        assert_eq!(store.generation().unwrap(), before);
+    }
     let start = store.generation().unwrap();
     let [first, second] = publish(&service_ref, references).map(Result::unwrap);
     assert_eq!(store.generation().unwrap(), start + 1);
@@ -132,29 +155,4 @@ fn paired_publication_acknowledges_one_root_and_recovers_both_objects_together()
         (Err(Error::NotFound), Err(Error::NotFound)) => {}
         result => panic!("incomplete paired publication {result:?}"),
     }
-}
-
-#[test]
-fn timeout_returns_an_unmatched_payload_to_its_caller() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = create(&dir.path().join("timeout.img"));
-    let service = service(&pool);
-    let queue = service.publications.as_ref().unwrap();
-    let [_current, _encoding_peer] = [queue.enter(), queue.enter()];
-    let dataset = DatasetId(2);
-    let encoded = service.blob.encode_small(dataset, b"data").unwrap();
-    let start = pool.raw_store().generation().unwrap();
-    let result = queue.publish(
-        &service,
-        NativeObjectTarget {
-            dataset,
-            key: "independent",
-            condition: ObjectCondition::Any,
-            metadata: &[],
-        },
-        encoded,
-    );
-    assert!(matches!(result, Publication::Single(encoded) if encoded.logical_bytes() == 4));
-    assert!(queue.waiting.lock().unwrap().is_none());
-    assert_eq!(pool.raw_store().generation().unwrap(), start);
 }

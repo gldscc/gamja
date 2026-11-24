@@ -122,7 +122,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn partitions_use_the_parent_wwid_and_virtual_devices_remain_unknown() -> std::io::Result<()> {
+    fn sysfs_backing_resolves_parent_wwid_rejects_virtual_and_bounds_wwid() -> std::io::Result<()> {
         use std::{fs, os::unix::fs::symlink};
         let temp = tempfile::tempdir()?;
         let sysfs = temp.path().canonicalize()?;
@@ -151,15 +151,12 @@ mod tests {
         assert!(sysfs_device(&sysfs, 253, 0).is_none());
         fs::remove_file(disk.join("device/wwid"))?;
         assert!(child.stable_id().is_none());
-        Ok(())
-    }
 
-    #[test]
-    fn wwid_is_bounded_and_stable_across_sysfs_line_endings() {
         assert_eq!(wwid_id("naa.0123\n"), wwid_id("naa.0123"));
         assert_ne!(wwid_id("naa.0123"), wwid_id("naa.0124"));
         assert!(wwid_id("\n").is_none());
         assert!(wwid_id("naa.01\n23").is_none());
         assert!(wwid_id(&"a".repeat(257)).is_none());
+        Ok(())
     }
 }

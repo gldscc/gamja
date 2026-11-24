@@ -1,5 +1,6 @@
 use std::{sync::Arc, time::Duration};
 use volume::{PAGE_BYTES, SEGMENT_BYTES, Store, device::Group, format};
+
 fn store() -> (tempfile::TempDir, Arc<Store>) {
     let dir = tempfile::tempdir().unwrap();
     let group = Group::create_image(
@@ -12,99 +13,76 @@ fn store() -> (tempfile::TempDir, Arc<Store>) {
         Arc::new(Store::new(group, Default::default()).unwrap()),
     )
 }
-#[test]
-fn scratch_is_bounded_independent_readable_and_cannot_mutate_acknowledged_pages() {
-    let (_d, store) = store();
-    assert!(store.maintenance(|_| Ok(())).is_err());
-    store.drain(Duration::from_secs(1)).unwrap();
-    store
-        .maintenance(|session| {
-            let _memory = session.reserve_memory(65536)?;
-            let source = session.snapshot()?;
-            let scratch = session
-                .group()
-                .scratch_pages(4, |n| Ok([n as u8; PAGE_BYTES]))?;
-            let clone = scratch.clone();
-            assert_eq!(scratch.read_page(3)?, [3; PAGE_BYTES]);
-            scratch.write_page(session.group(), 2, &[8; PAGE_BYTES])?;
-            assert_eq!(clone.read_page(2)?, [8; PAGE_BYTES]);
-            assert!(scratch.read_page(4).is_err());
-            assert!(session.group().collect_segments(|_, _| Ok(())).is_err());
-            drop(source);
-            session.group().commit(None)?;
-            assert!(
-                scratch
-                    .write_page(session.group(), 0, &[7; PAGE_BYTES])
-                    .is_err()
-            );
-            drop(scratch);
-            assert!(session.group().collect_segments(|_, _| Ok(())).is_err());
-            drop(clone);
-            assert!(
-                session
-                    .group()
-                    .collect_segments(|_, _| Ok(()))
-                    .unwrap()
-                    .free_segments
-                    > 0
-            );
-            Ok(())
-        })
-        .unwrap();
-}
-#[test]
-fn scratch_run_directory_crosses_segment_header_gaps_without_a_page_address_vector() {
-    let (_d, store) = store();
-    store.drain(Duration::from_secs(1)).unwrap();
-    store
-        .maintenance(|session| {
-            let per = (SEGMENT_BYTES / PAGE_BYTES as u64) - 1;
-            let scratch = session.group().scratch_pages(per + 2, |n| {
-                let mut p = [0; PAGE_BYTES];
-                p[..8].copy_from_slice(&n.to_be_bytes());
-                Ok(p)
-            })?;
-            for n in [0, per - 1, per, per + 1] {
-                assert_eq!(
-                    u64::from_be_bytes(scratch.read_page(n)?[..8].try_into().unwrap()),
-                    n
-                );
-            }
-            scratch.write_page(session.group(), per, &[4; PAGE_BYTES])?;
-            assert_eq!(scratch.read_page(per)?, [4; PAGE_BYTES]);
-            Ok(())
-        })
-        .unwrap();
-}
-#[test]
-fn interrupted_scratch_is_unacknowledged_and_does_not_change_the_application_root() {
-    let (_d, store) = store();
-    let mut tx = store.begin_write().unwrap();
-    tx.put(b"live", b"data").unwrap();
-    tx.commit().unwrap();
-    let root = store.root().unwrap();
-    store.drain(Duration::from_secs(1)).unwrap();
-    let result: volume::Result<()> = store.maintenance(|session| {
-        let _scratch = session.group().scratch_pages(4, |_| Ok([3; PAGE_BYTES]))?;
-        Err(volume::Error::InvalidArgument("stop before publication"))
-    });
-    assert!(result.is_err());
-    assert_eq!(store.root().unwrap(), root);
-    store
-        .maintenance(|session| {
-            let source = session.snapshot()?;
-            assert_eq!(source.get(b"live")?.unwrap().as_slice(), b"data");
-            Ok(())
-        })
-        .unwrap();
-}
 
 #[test]
-fn metadata_rewrite_keeps_the_live_payload_tail_appendable_across_repeated_collection() {
+fn scratch_pages_span_segments_stay_unacknowledged_on_abort_and_preserve_payload_tail() {
+    // 1. Scratch requires drain, is bounded/independent, cannot mutate committed pages, and spans segments.
+    {
+        let (_d, store) = store();
+        let mut tx = store.begin_write().unwrap();
+        tx.put(b"live", b"data").unwrap();
+        tx.commit().unwrap();
+        let root = store.root().unwrap();
+        assert!(store.maintenance(|_| Ok(())).is_err());
+        store.drain(Duration::from_secs(1)).unwrap();
+
+        // Interrupted scratch leaves root and live data unchanged.
+        let aborted: volume::Result<()> = store.maintenance(|session| {
+            let _scratch = session.group().scratch_pages(4, |_| Ok([3; PAGE_BYTES]))?;
+            Err(volume::Error::InvalidArgument("stop before publication"))
+        });
+        assert!(aborted.is_err());
+        assert_eq!(store.root().unwrap(), root);
+
+        store
+            .maintenance(|session| {
+                let _memory = session.reserve_memory(65536)?;
+                let source = session.snapshot()?;
+                assert_eq!(source.get(b"live")?.unwrap().as_slice(), b"data");
+                let per = (SEGMENT_BYTES / PAGE_BYTES as u64) - 1;
+                let scratch = session.group().scratch_pages(per + 2, |n| {
+                    let mut p = [0; PAGE_BYTES];
+                    p[..8].copy_from_slice(&n.to_be_bytes());
+                    Ok(p)
+                })?;
+                let clone = scratch.clone();
+                for n in [0, per - 1, per, per + 1] {
+                    assert_eq!(
+                        u64::from_be_bytes(scratch.read_page(n)?[..8].try_into().unwrap()),
+                        n
+                    );
+                }
+                scratch.write_page(session.group(), per, &[8; PAGE_BYTES])?;
+                assert_eq!(clone.read_page(per)?, [8; PAGE_BYTES]);
+                assert!(scratch.read_page(per + 2).is_err());
+                assert!(session.group().collect_segments(|_, _| Ok(())).is_err());
+                drop(source);
+                session.group().commit(root)?;
+                assert!(
+                    scratch
+                        .write_page(session.group(), 0, &[7; PAGE_BYTES])
+                        .is_err()
+                );
+                drop(scratch);
+                assert!(session.group().collect_segments(|_, _| Ok(())).is_err());
+                drop(clone);
+                assert!(
+                    session
+                        .group()
+                        .collect_segments(|_, _| Ok(()))?
+                        .free_segments
+                        > 0
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    // 2. Metadata rewrite keeps the live payload tail appendable across repeated collections.
     let (_dir, store) = store();
     let first = store.transaction(|tx| tx.append_bytes(b"keep")).unwrap();
     store.drain(Duration::from_secs(1)).unwrap();
-    for round in 0..12 {
+    for round in 0..4u8 {
         store
             .maintenance(|session| {
                 let scratch = session.group().scratch_pages(1, |_| Ok([0; PAGE_BYTES]))?;

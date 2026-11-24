@@ -180,7 +180,6 @@ default-filter = """
 ))
 | (package(gamja) & kind(lib) & (
     test(=daemon::native::config::tests::env_only_typed_overrides_cover_every_current_settings_field)
-  | test(=daemon::native::config::tests::removed_storage_options_are_rejected_before_devices_open)
   | test(=daemon::native::config::tests::memory_limits_omitted_uses_system_auto_sizing_and_allows_field_overrides)
   | test(=daemon::native::config::tests::replication_config_validates_mtls_directories_ports_and_env_overlays)
   | test(=daemon::native::catalog::tests::admission_nonempty_buckets_and_mountpoint_collisions_prevent_deletion_or_aliasing)

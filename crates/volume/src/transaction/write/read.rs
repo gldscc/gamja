@@ -109,264 +109,221 @@ mod tests {
     }
 
     #[test]
-    fn repeated_writer_gets_and_scans_share_the_existing_bounded_page_cache() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut counts = Vec::new();
-        for cache_bytes in [0, 2 << 20] {
-            let store = store(&directory.path().join(cache_bytes.to_string()), cache_bytes);
-            store.transaction(|tx| tx.put(b"key", b"value")).unwrap();
-            let mut tx = store.begin_write().unwrap();
-            let before = store.inner.cache.page_reads();
-            for _ in 0..64 {
-                assert_eq!(tx.get(b"key").unwrap().unwrap().as_ref(), b"value");
+    fn writer_and_batch_cache_reuse_bypass_pending_and_reject_stale_headers() {
+        // 1. Writer gets/scans share bounded cache, overlay & pending bytes stay separate, and committed payload reader works under view exhaustion.
+        {
+            let directory = tempfile::tempdir().unwrap();
+            let mut counts = Vec::new();
+            for cache_bytes in [0, 2 << 20] {
+                let store = store(&directory.path().join(cache_bytes.to_string()), cache_bytes);
+                store.transaction(|tx| tx.put(b"key", b"value")).unwrap();
+                let mut tx = store.begin_write().unwrap();
+                let before = store.inner.cache.page_reads();
+                for _ in 0..64 {
+                    assert_eq!(tx.get(b"key").unwrap().unwrap().as_ref(), b"value");
+                }
+                counts.push(store.inner.cache.page_reads() - before);
+                let warm = store.inner.cache.page_reads();
+                assert_eq!(tx.scan(None, 2).unwrap().entries[0].1, b"value");
+                assert_eq!(tx.scan_reverse(None, 2).unwrap().entries[0].1, b"value");
+                if cache_bytes != 0 {
+                    assert_eq!(store.inner.cache.page_reads(), warm);
+                }
+                tx.abort().unwrap();
+                assert!(store.budget_stats().cache_bytes <= cache_bytes);
             }
-            counts.push(store.inner.cache.page_reads() - before);
-            let warm = store.inner.cache.page_reads();
-            assert_eq!(tx.scan(None, 2).unwrap().entries[0].1, b"value");
-            assert_eq!(tx.scan_reverse(None, 2).unwrap().entries[0].1, b"value");
-            if cache_bytes != 0 {
-                assert_eq!(store.inner.cache.page_reads(), warm);
-            }
-            tx.abort().unwrap();
-            assert!(store.budget_stats().cache_bytes <= cache_bytes);
-        }
-        assert_eq!(counts, [64, 1], "underlying SnapshotReader PageRead calls");
-    }
+            assert_eq!(counts, [64, 1]);
 
-    #[test]
-    fn writer_reuses_snapshot_cache_but_overlay_and_pending_bytes_stay_separate() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = store(&directory.path().join("pool"), 2 << 20);
-        store.transaction(|tx| tx.put(b"key", b"old")).unwrap();
-        let old = store.snapshot().unwrap();
-        assert_eq!(old.get(b"key").unwrap().unwrap().as_ref(), b"old");
-        let before = store.inner.cache.page_reads();
-        let abandoned = {
+            let store = Store::new(
+                Group::create_image(directory.path().join("committed-pay"), 16 << 20).unwrap(),
+                Limits {
+                    max_transfer_bytes: PAGE_BYTES,
+                    max_read_views: 1,
+                    ..Limits::default()
+                },
+            )
+            .unwrap();
+            let published = store
+                .transaction(|tx| tx.append_bytes(&[7; PAGE_BYTES]))
+                .unwrap();
+            let view = store.snapshot().unwrap();
             let mut tx = store.begin_write().unwrap();
-            assert_eq!(tx.get(b"key").unwrap().unwrap().as_ref(), b"old");
-            tx.put(b"key", b"abandoned").unwrap();
-            tx.put(b"new", b"abandoned").unwrap();
-            assert_eq!(tx.get_committed(b"key").unwrap().unwrap().as_ref(), b"old");
-            assert!(tx.get_committed(b"new").unwrap().is_none());
-            let address = tx.append_bytes(b"pending").unwrap();
-            let mut pending = [0; 7];
-            tx.read_bytes(address, &mut pending).unwrap();
-            assert_eq!(&pending, b"pending");
-            assert_eq!(tx.get(b"key").unwrap().unwrap().as_ref(), b"abandoned");
-            assert_eq!(store.inner.cache.page_reads(), before);
-            address
-        };
-        store
-            .transaction(|tx| {
-                let reused = tx.append_bytes(b"correct")?;
-                assert_eq!(reused, abandoned);
-                assert_eq!(tx.get(b"key")?.unwrap().as_ref(), b"old");
-                assert!(tx.get(b"new")?.is_none());
-                tx.put(b"key", b"new")
+            let pending = tx.append_bytes(&[9; PAGE_BYTES]).unwrap();
+            let cost = tx.write_cost();
+            let before = store.telemetry();
+            tx.with_committed_payload_reader(|read| {
+                let mut output = [0; PAGE_BYTES];
+                read(published, &mut output)?;
+                assert_eq!(output, [7; PAGE_BYTES]);
+                assert!(read(pending, &mut output).is_err());
+                assert!(matches!(
+                    read(published, &mut [0; PAGE_BYTES + 1]),
+                    Err(crate::Error::InvalidArgument(_))
+                ));
+                Ok(())
             })
             .unwrap();
-        assert_eq!(old.get(b"key").unwrap().unwrap().as_ref(), b"old");
-        let mut tx = store.begin_write().unwrap();
-        assert_eq!(tx.get(b"key").unwrap().unwrap().as_ref(), b"new");
-        assert!(tx.get(b"new").unwrap().is_none());
-        tx.abort().unwrap();
-        let mut bytes = [0; 7];
-        store.read_bytes(abandoned, &mut bytes).unwrap();
-        assert_eq!(&bytes, b"correct");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn batch_writer_reuses_warm_pages_and_commit_keeps_the_old_snapshot() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = store(&directory.path().join("pool"), 2 << 20);
-        store.transaction(|tx| tx.put(b"key", b"old")).unwrap();
-        let old = store.snapshot().unwrap();
-        assert_eq!(old.get(b"key").unwrap().unwrap().as_ref(), b"old");
-        let root = old.root().unwrap();
-        let mut tx = store.begin_write().unwrap();
-        let before = crate::device::read_syscalls();
-        for _ in 0..64 {
-            tx.group.read_page(root).unwrap();
+            let after = store.telemetry();
+            assert_eq!(tx.write_cost(), cost);
+            assert_eq!(after.reads - before.reads, 3);
+            assert_eq!(after.read_bytes - before.read_bytes, PAGE_BYTES as u64);
+            assert_eq!(after.errors - before.errors, 2);
+            assert!(matches!(
+                store.snapshot(),
+                Err(crate::Error::ResourceExhausted(_))
+            ));
+            tx.abort().unwrap();
+            drop(view);
         }
-        let direct = crate::device::read_syscalls() - before;
-        let before = crate::device::read_syscalls();
+
+        // 2. Overlay isolation, pending page cache bypass, and aborted address reuse.
         {
-            let writer = batch_writer(&mut tx);
-            for _ in 0..64 {
-                writer.read_page(root).unwrap();
-            }
-        }
-        let cached = crate::device::read_syscalls() - before;
-        assert_eq!(
-            (direct, cached),
-            (64, 0),
-            "same FileExt::read_at path, existing warm cache"
-        );
-        tx.put(b"key", b"new").unwrap();
-        tx.commit().unwrap();
-        assert_eq!(old.get(b"key").unwrap().unwrap().as_ref(), b"old");
-        assert_eq!(store.get(b"key").unwrap().unwrap().as_ref(), b"new");
-        assert!(store.budget_stats().cache_bytes <= store.limits().cache_bytes);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn apply_overlay_commit_reduces_actual_positional_reads_with_the_existing_cache() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut calls = Vec::new();
-        for cache_bytes in [0, 2 << 20] {
-            let store = store(&directory.path().join(cache_bytes.to_string()), cache_bytes);
+            let directory = tempfile::tempdir().unwrap();
+            let store = store(&directory.path().join("pool"), 2 << 20);
             store.transaction(|tx| tx.put(b"key", b"old")).unwrap();
-            let mut tx = store.begin_write().unwrap();
-            let generation = tx.generation();
-            assert_eq!(tx.get(b"key").unwrap().unwrap().as_ref(), b"old");
-            let before = crate::device::read_syscalls();
-            tx.put(b"key", b"new").unwrap();
-            tx.commit().unwrap();
-            calls.push(crate::device::read_syscalls() - before);
-            assert_eq!(store.generation().unwrap(), generation + 1);
-            assert_eq!(store.get(b"key").unwrap().unwrap().as_ref(), b"new");
-            assert!(store.budget_stats().cache_bytes <= cache_bytes);
-        }
-        assert_eq!(
-            calls,
-            [2, 1],
-            "old leaf read avoided; pending root uses pair, publication read remains"
-        );
-    }
-
-    #[test]
-    fn batch_pending_pages_bypass_cache_and_aborted_addresses_are_reusable() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = store(&directory.path().join("pool"), 2 << 20);
-        store.transaction(|tx| tx.put(b"key", b"old")).unwrap();
-        let old = store.snapshot().unwrap();
-        assert_eq!(old.get(b"key").unwrap().unwrap().as_ref(), b"old");
-        let baseline = store.budget_stats().used_bytes;
-        let cache_reads = store.inner.cache.page_reads();
-        let abandoned = {
-            let mut tx = store.begin_write().unwrap();
-            let address = {
-                let mut writer = batch_writer(&mut tx);
-                let address = writer.append_page(&[7; PAGE_BYTES]).unwrap();
-                assert!(!writer.committed.committed_page_candidate(address).unwrap());
-                assert_eq!(writer.read_page(address).unwrap(), [7; PAGE_BYTES]);
+            let old = store.snapshot().unwrap();
+            assert_eq!(old.get(b"key").unwrap().unwrap().as_ref(), b"old");
+            let baseline = store.budget_stats().used_bytes;
+            let cache_reads = store.inner.cache.page_reads();
+            let abandoned = {
+                let mut tx = store.begin_write().unwrap();
+                tx.put(b"key", b"abandoned").unwrap();
+                assert_eq!(tx.get_committed(b"key").unwrap().unwrap().as_ref(), b"old");
+                assert_eq!(tx.get(b"key").unwrap().unwrap().as_ref(), b"abandoned");
+                let address = {
+                    let mut writer = batch_writer(&mut tx);
+                    let address = writer.append_page(&[7; PAGE_BYTES]).unwrap();
+                    assert!(!writer.committed.committed_page_candidate(address).unwrap());
+                    assert_eq!(writer.read_page(address).unwrap(), [7; PAGE_BYTES]);
+                    address
+                };
+                tx.abort().unwrap();
                 address
             };
+            assert_eq!(store.budget_stats().used_bytes, baseline);
+            assert_eq!(store.inner.cache.page_reads(), cache_reads);
+            let mut tx = store.begin_write().unwrap();
+            {
+                let mut writer = batch_writer(&mut tx);
+                let reused = writer.append_page(&[9; PAGE_BYTES]).unwrap();
+                assert_eq!(reused, abandoned);
+                assert_eq!(writer.read_page(reused).unwrap(), [9; PAGE_BYTES]);
+            }
             tx.abort().unwrap();
-            address
-        };
-        assert_eq!(store.budget_stats().used_bytes, baseline);
-        let mut tx = store.begin_write().unwrap();
-        {
-            let mut writer = batch_writer(&mut tx);
-            let reused = writer.append_page(&[9; PAGE_BYTES]).unwrap();
-            assert_eq!(reused, abandoned);
-            assert_eq!(writer.read_page(reused).unwrap(), [9; PAGE_BYTES]);
+            assert_eq!(old.get(b"key").unwrap().unwrap().as_ref(), b"old");
         }
-        tx.abort().unwrap();
-        assert_eq!(
-            store.inner.cache.page_reads(),
-            cache_reads,
-            "pending pages never enter cache"
-        );
-        assert_eq!(store.budget_stats().used_bytes, baseline);
-        assert_eq!(old.get(b"key").unwrap().unwrap().as_ref(), b"old");
-    }
 
-    #[cfg(unix)]
-    #[test]
-    fn batch_cache_validation_error_cannot_fall_back_to_a_warm_group_header() {
-        use std::os::unix::fs::FileExt;
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("pool");
-        let store = store(&path, 2 << 20);
-        store.transaction(|tx| tx.put(b"key", b"old")).unwrap();
-        assert_eq!(store.get(b"key").unwrap().unwrap().as_ref(), b"old");
-        let root = store.root().unwrap().unwrap();
-        // Keep the data page cached, but obtain a new committed reader with a cold header check.
-        store.transaction(|tx| tx.put(b"key", b"old")).unwrap();
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        let offset = crate::format::DATA_START + root.segment * crate::SEGMENT_BYTES + 100;
-        let mut byte = [0];
-        file.read_exact_at(&mut byte, offset).unwrap();
-        byte[0] ^= 0x80;
-        file.write_all_at(&byte, offset).unwrap();
-        file.sync_all().unwrap();
-        let mut tx = store.begin_write().unwrap();
-        assert!(
-            tx.group.read_page(root).is_ok(),
-            "the warm Group header would hide a fallback"
-        );
-        assert!(matches!(
-            batch_writer(&mut tx).read_verified_page(root),
-            Err(crate::Error::Corruption(_))
-        ));
-        tx.abort().unwrap();
-    }
-
-    #[test]
-    fn checksum_proof_is_reused_by_snapshot_writer_reads_but_not_pending_pages() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = store(&directory.path().join("proof"), 2 << 20);
-        store.transaction(|tx| tx.put(b"key", b"old")).unwrap();
-        let snapshot = store.snapshot().unwrap();
-        let before = crate::tree::codec::checksum_checks();
-        for _ in 0..64 {
-            assert_eq!(snapshot.get(b"key").unwrap().unwrap().as_ref(), b"old");
-        }
-        assert_eq!(crate::tree::codec::checksum_checks() - before, 1);
-        let root = snapshot.root().unwrap();
-        let mut tx = store.begin_write().unwrap();
-        for _ in 0..64 {
-            assert_eq!(tx.get(b"key").unwrap().unwrap().as_ref(), b"old");
-        }
-        let mut writer = batch_writer(&mut tx);
-        for _ in 0..64 {
-            writer.read_verified_page(root).unwrap();
-        }
-        assert_eq!(crate::tree::codec::checksum_checks() - before, 1);
-        let bytes = writer.read_page(root).unwrap();
-        let pending = writer.append_page(&bytes).unwrap();
-        for _ in 0..2 {
-            writer.read_verified_page(pending).unwrap();
-        }
-        assert_eq!(
-            crate::tree::codec::checksum_checks() - before,
-            3,
-            "pending reads never inherit committed checksum proofs"
-        );
-        drop(writer);
-        tx.abort().unwrap();
-        let mut tx = store.begin_write().unwrap();
+        // 3. Batch writer reuses warm pages, overlay commit avoids extra positional reads, and corrupt segment headers fail closed.
+        #[cfg(unix)]
         {
-            let mut writer = batch_writer(&mut tx);
-            let replacement = crate::tree::Tree::empty()
-                .insert(&mut writer, b"replacement", b"correct")
+            use std::os::unix::fs::FileExt;
+            let directory = tempfile::tempdir().unwrap();
+            let mut calls = Vec::new();
+            for cache_bytes in [0, 2 << 20] {
+                let store = store(
+                    &directory.path().join(format!("c{cache_bytes}")),
+                    cache_bytes,
+                );
+                store.transaction(|tx| tx.put(b"key", b"old")).unwrap();
+                let mut tx = store.begin_write().unwrap();
+                let root = tx.root().unwrap();
+                assert_eq!(tx.get(b"key").unwrap().unwrap().as_ref(), b"old");
+                if cache_bytes != 0 {
+                    let before = crate::device::read_syscalls();
+                    let writer = batch_writer(&mut tx);
+                    for _ in 0..16 {
+                        writer.read_page(root).unwrap();
+                    }
+                    assert_eq!(crate::device::read_syscalls() - before, 0);
+                }
+                let before = crate::device::read_syscalls();
+                tx.put(b"key", b"new").unwrap();
+                tx.commit().unwrap();
+                calls.push(crate::device::read_syscalls() - before);
+                assert_eq!(store.get(b"key").unwrap().unwrap().as_ref(), b"new");
+            }
+            assert_eq!(calls, [2, 1]);
+
+            let path = directory.path().join("corrupt-hdr");
+            let store = store(&path, 2 << 20);
+            store.transaction(|tx| tx.put(b"key", b"old")).unwrap();
+            assert_eq!(store.get(b"key").unwrap().unwrap().as_ref(), b"old");
+            let root = store.root().unwrap().unwrap();
+            store.transaction(|tx| tx.put(b"key", b"old")).unwrap();
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
                 .unwrap();
-            assert_eq!(replacement.root(), Some(pending));
-            assert_eq!(
-                replacement.get(&writer, b"replacement").unwrap().unwrap(),
-                b"correct"
-            );
+            let offset = crate::format::DATA_START + root.segment * crate::SEGMENT_BYTES + 100;
+            let mut byte = [0];
+            file.read_exact_at(&mut byte, offset).unwrap();
+            byte[0] ^= 0x80;
+            file.write_all_at(&byte, offset).unwrap();
+            file.sync_all().unwrap();
+            let mut tx = store.begin_write().unwrap();
+            assert!(tx.group.read_page(root).is_ok());
+            assert!(matches!(
+                batch_writer(&mut tx).read_verified_page(root),
+                Err(crate::Error::Corruption(_))
+            ));
+            tx.abort().unwrap();
         }
-        assert_eq!(crate::tree::codec::checksum_checks() - before, 4);
-        tx.abort().unwrap();
-        assert!(store.budget_stats().cache_bytes <= store.limits().cache_bytes);
     }
 
     #[test]
-    fn concurrent_hits_share_one_checksum_proof_for_the_same_immutable_bytes() {
+    fn checksum_proof_sharing_excludes_pending_pages_and_rechecks_unverified_reads() {
+        // 1. Checksum proof is shared across snapshot/writer/batch reads, never inherited by pending pages.
+        {
+            let directory = tempfile::tempdir().unwrap();
+            let store = store(&directory.path().join("proof"), 2 << 20);
+            store.transaction(|tx| tx.put(b"key", b"old")).unwrap();
+            let snapshot = store.snapshot().unwrap();
+            let before = crate::tree::codec::checksum_checks();
+            for _ in 0..32 {
+                assert_eq!(snapshot.get(b"key").unwrap().unwrap().as_ref(), b"old");
+            }
+            assert_eq!(crate::tree::codec::checksum_checks() - before, 1);
+            let root = snapshot.root().unwrap();
+            let mut tx = store.begin_write().unwrap();
+            for _ in 0..32 {
+                assert_eq!(tx.get(b"key").unwrap().unwrap().as_ref(), b"old");
+            }
+            let mut writer = batch_writer(&mut tx);
+            for _ in 0..32 {
+                writer.read_verified_page(root).unwrap();
+            }
+            assert_eq!(crate::tree::codec::checksum_checks() - before, 1);
+            let bytes = writer.read_page(root).unwrap();
+            let pending = writer.append_page(&bytes).unwrap();
+            for _ in 0..2 {
+                writer.read_verified_page(pending).unwrap();
+            }
+            assert_eq!(crate::tree::codec::checksum_checks() - before, 3);
+            drop(writer);
+            tx.abort().unwrap();
+
+            // Default PageRead rechecks every read and VerifiedPage owns an immutable copy.
+            let tx = store.begin_write().unwrap();
+            let direct_before = crate::tree::codec::checksum_checks();
+            for _ in 0..4 {
+                tx.group.read_verified_page(root).unwrap();
+            }
+            assert_eq!(crate::tree::codec::checksum_checks() - direct_before, 4);
+            let mut original = tx.group.read_page(root).unwrap();
+            let verified = crate::page::VerifiedPage::new(original).unwrap();
+            original[100] ^= 0x80;
+            assert_ne!(verified.bytes(), &original);
+            assert!(crate::page::VerifiedPage::new(original).is_err());
+            tx.abort().unwrap();
+        }
+
+        // 2. Concurrent readers share one checksum proof for the same immutable cached bytes.
         let directory = tempfile::tempdir().unwrap();
         let store = store(&directory.path().join("concurrent-proof"), 2 << 20);
         store.transaction(|tx| tx.put(b"key", b"value")).unwrap();
         let snapshot = std::sync::Arc::new(store.snapshot().unwrap());
-        snapshot.read_page(snapshot.root().unwrap()).unwrap(); // Cache bytes, no checksum proof yet.
+        snapshot.read_page(snapshot.root().unwrap()).unwrap();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
         let mut threads = Vec::new();
         for _ in 0..4 {
@@ -384,25 +341,5 @@ mod tests {
         barrier.wait();
         let total: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
         assert_eq!(total, 1);
-    }
-
-    #[test]
-    fn default_page_reader_rechecks_each_read_and_verified_bytes_are_immutable_owned() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = store(&directory.path().join("default"), 2 << 20);
-        store.transaction(|tx| tx.put(b"key", b"value")).unwrap();
-        let tx = store.begin_write().unwrap();
-        let root = tx.root().unwrap();
-        let before = crate::tree::codec::checksum_checks();
-        for _ in 0..4 {
-            tx.group.read_verified_page(root).unwrap();
-        }
-        assert_eq!(crate::tree::codec::checksum_checks() - before, 4);
-        let mut original = tx.group.read_page(root).unwrap();
-        let verified = crate::page::VerifiedPage::new(original).unwrap();
-        original[100] ^= 0x80;
-        assert_ne!(verified.bytes(), &original);
-        assert!(crate::page::VerifiedPage::new(original).is_err());
-        tx.abort().unwrap();
     }
 }

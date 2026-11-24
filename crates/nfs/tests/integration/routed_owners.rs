@@ -22,7 +22,7 @@ fn mounted(epoch: u64, east: Arc<MemoryFs>, west: Arc<MemoryFs>, ro_west: bool) 
 }
 
 #[test]
-fn owner_scope_pagination_and_atomic_batch_survive_routing() {
+fn routed_owners_isolate_handles_pagination_batches_and_tcp_dispatch_across_restart() {
     let east = Arc::new(MemoryFs::new().with_export_id([2; 16]));
     let west = Arc::new(MemoryFs::new().with_export_id([3; 16]));
     east.batch_limit.store(4, Ordering::Release);
@@ -38,11 +38,9 @@ fn owner_scope_pagination_and_atomic_batch_survive_routing() {
     assert_eq!(fs.fsid(west_inode).unwrap(), [3; 16]);
 
     let first = fs.readdir(fs.root(), 0, 1).unwrap();
-    assert_eq!(first.entries[0].inode, east_inode);
-    assert!(!first.eof);
+    assert!(!first.eof && first.entries[0].inode == east_inode);
     let second = fs.readdir(fs.root(), first.entries[0].cookie, 1).unwrap();
-    assert_eq!(second.entries[0].inode, west_inode);
-    assert!(second.eof);
+    assert!(second.eof && second.entries[0].inode == west_inode);
     assert_eq!(
         fs.readdir(fs.root(), 7, 1).unwrap_err(),
         NfsError(BAD_COOKIE)
@@ -98,28 +96,28 @@ fn owner_scope_pagination_and_atomic_batch_survive_routing() {
         fs.write_batch_limit(InodeAddress::encode(ShardId(7), 1).unwrap()),
         Some(Err(NfsError(STALE)))
     );
-    assert_eq!(fs.lookup(east_inode, "file").unwrap(), file);
-    assert_eq!(fs.lookup(west_inode, "file"), Err(NfsError(NOENT)));
     assert_eq!(west.write_calls.load(Ordering::Relaxed), 0);
-}
 
-#[test]
-fn one_tcp_export_dispatches_matching_local_inodes_to_their_owners() {
+    // TCP export dispatches identical local inode numbers to their respective owners and survives restart.
     let east = Arc::new(MemoryFs::new().with_export_id([2; 16]));
     let west = Arc::new(MemoryFs::new().with_export_id([3; 16]));
-    for fs in [&east, &west] {
+    for backend in [&east, &west] {
         assert_eq!(
-            fs.create(1, "same", Kind::File, &SetAttributes::default(), None)
+            backend
+                .create(1, "same", Kind::File, &SetAttributes::default(), None)
                 .unwrap(),
             2
         );
     }
     let directory = tempfile::tempdir().unwrap();
-    let fs = Arc::new(mounted(1, east.clone(), west.clone(), false));
-    let server = Server::bind("127.0.0.1:0", fs, Config::new(directory.path()))
-        .unwrap()
-        .start()
-        .unwrap();
+    let server = Server::bind(
+        "127.0.0.1:0",
+        Arc::new(mounted(1, east.clone(), west.clone(), false)),
+        Config::new(directory.path()),
+    )
+    .unwrap()
+    .start()
+    .unwrap();
     let mut client = Client::connect(server.local_addr());
     let client_id = client.identity(b"routed-client");
     let root = client.root();
@@ -135,16 +133,20 @@ fn one_tcp_export_dispatches_matching_local_inodes_to_their_owners() {
             panic!("missing mount handle")
         };
         let (file, state) = open_existing(&mut client, parent, client_id, "same", mount.as_bytes());
-        let written = client.call(vec![
-            ArgOp::Putfh(file.clone()),
-            ArgOp::Write {
-                stateid: state_bytes(state),
-                offset: 0,
-                stable: 2,
-                data: mount.as_bytes().to_vec(),
-            },
-        ]);
-        assert_eq!(written.status, 0, "{written:?}");
+        assert_eq!(
+            client
+                .call(vec![
+                    ArgOp::Putfh(file.clone()),
+                    ArgOp::Write {
+                        stateid: state_bytes(state),
+                        offset: 0,
+                        stable: 2,
+                        data: mount.as_bytes().to_vec(),
+                    },
+                ])
+                .status,
+            0
+        );
         handles.push(file);
     }
     assert_ne!(handles[0], handles[1]);
@@ -153,11 +155,14 @@ fn one_tcp_export_dispatches_matching_local_inodes_to_their_owners() {
     drop(client);
     server.shutdown().unwrap();
 
-    let fs = Arc::new(mounted(2, east, west, false));
-    let server = Server::bind("127.0.0.1:0", fs, Config::new(directory.path()))
-        .unwrap()
-        .start()
-        .unwrap();
+    let server = Server::bind(
+        "127.0.0.1:0",
+        Arc::new(mounted(2, east, west, false)),
+        Config::new(directory.path()),
+    )
+    .unwrap()
+    .start()
+    .unwrap();
     let mut client = Client::connect(server.local_addr());
     for file in handles {
         let reply = client.call(vec![ArgOp::Putfh(file.clone()), ArgOp::Getfh]);

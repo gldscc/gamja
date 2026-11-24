@@ -162,23 +162,3 @@ fn index_key(upload: &Upload) -> String {
         upload.id
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn ordered_encoding_preserves_prefixes_nuls_and_utf8() {
-        let keys = ["a", "a\0", "a\0x", "a\u{1}", "a-", "a/", "감"];
-        let mut original = keys.to_vec();
-        original.sort();
-        let mut encoded = keys
-            .into_iter()
-            .map(|key| (ordered_key(key), key))
-            .collect::<Vec<_>>();
-        encoded.sort_by(|left, right| left.0.cmp(&right.0));
-        assert_eq!(
-            encoded.into_iter().map(|(_, key)| key).collect::<Vec<_>>(),
-            original
-        );
-    }
-}

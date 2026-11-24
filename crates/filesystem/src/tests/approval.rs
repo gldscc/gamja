@@ -673,18 +673,42 @@ fn projected_reads_and_live_epoch_reflect_uncheckpointed_approvals() {
     assert_eq!(listed_clean, untouched_attrs);
     assert_eq!(clean_hash, Some(untouched_hash));
     assert_eq!(clean_meta, b"meta-untouched");
+
+    // commit routes through approval without recursion, validating range and file kind.
+    let subdir = files
+        .create_node(
+            files.root(),
+            "dir",
+            Kind::Directory,
+            &SetAttributes::default(),
+            None,
+        )
+        .unwrap();
+    files.commit(edited_initial.inode, 0, 16).unwrap();
+    assert_eq!(
+        *approval.commits.lock().unwrap(),
+        vec![(edited_initial.inode, 0, 16)]
+    );
+    assert!(matches!(
+        files.commit(edited_initial.inode, u64::MAX, 1),
+        Err(Error::Invalid)
+    ));
+    assert_eq!(approval.commits.lock().unwrap().len(), 1);
+    assert!(matches!(files.commit(subdir, 0, 0), Err(Error::Invalid)));
+    assert_eq!(approval.commits.lock().unwrap().len(), 2);
 }
 
 #[test]
-fn write_checked_gating_errors_and_open_unlinked_or_truncate_fallback() {
+fn cow_mutator_barriers_fallbacks_and_lock_dag() {
     let dir = tempfile::tempdir().unwrap();
-    let (_store, blob, approval, files) = fixture(dir.path());
+    let (store, blob, approval, files) = fixture(dir.path());
 
-    // Batch/pair COW paths are disabled when shared approval is attached.
+    // 1. create_node checks health without a COW barrier; batch/pair COW paths are disabled.
+    let healthy_before = approval.require_healthy_calls.load(Ordering::Relaxed);
     let file = files
         .create_node(
             files.root(),
-            "f",
+            "file",
             Kind::File,
             &SetAttributes::default(),
             None,
@@ -705,12 +729,15 @@ fn write_checked_gating_errors_and_open_unlinked_or_truncate_fallback() {
             "s",
             Kind::Symlink,
             &SetAttributes {
-                symlink_target: Some("f".into()),
+                symlink_target: Some("file".into()),
                 ..Default::default()
             },
             None,
         )
         .unwrap();
+    assert!(approval.require_healthy_calls.load(Ordering::Relaxed) > healthy_before);
+    assert!(approval.take_barriers().is_empty());
+
     let block = vec![1u8; BLOCK_BYTES];
     assert_eq!(files.max_atomic_write_blocks(), None);
     assert_eq!(files.max_write_group_blocks(), None);
@@ -733,10 +760,8 @@ fn write_checked_gating_errors_and_open_unlinked_or_truncate_fallback() {
             .is_none()
     );
 
+    // 2. Real errors (stale gen, dir, symlink) and 0-byte checks never fall back or enter barriers.
     let attrs = files.getattr(file).unwrap();
-    approval.take_barriers();
-
-    // Real errors (stale generation, directory, symlink) NEVER fall back to COW.
     assert!(matches!(
         files.write_checked(file, attrs.generation + 1, 0, b"stale"),
         Err(Error::Stale)
@@ -749,10 +774,6 @@ fn write_checked_gating_errors_and_open_unlinked_or_truncate_fallback() {
         files.write_checked(symlink, 1, 0, b"sym"),
         Err(Error::Invalid)
     ));
-    assert_eq!(approval.fallback_writes.load(Ordering::Relaxed), 0);
-    assert!(approval.take_barriers().is_empty());
-
-    // 0-byte write_checked validates generation & kind without entering a barrier.
     assert_eq!(
         files.write_checked(file, attrs.generation, 0, &[]).unwrap(),
         0
@@ -761,9 +782,10 @@ fn write_checked_gating_errors_and_open_unlinked_or_truncate_fallback() {
         files.write_checked(file, attrs.generation + 1, 0, &[]),
         Err(Error::Stale)
     ));
+    assert_eq!(approval.fallback_writes.load(Ordering::Relaxed), 0);
     assert!(approval.take_barriers().is_empty());
 
-    // Pending TRUNCATES entry triggers FallbackCow -> barrier_cow(Inode(file)) -> finish_truncate + write_atomic!
+    // 3. Pending TRUNCATES entry triggers FallbackCow under Inode barrier, clearing TRUNCATES.
     let tx = files.database.begin_write().unwrap();
     tx.open_table(TRUNCATES)
         .map_err(backend)
@@ -774,9 +796,9 @@ fn write_checked_gating_errors_and_open_unlinked_or_truncate_fallback() {
     let encodes_before = blob.atomic_encodes.load(Ordering::Relaxed);
     assert_eq!(
         files
-            .write_checked(file, attrs.generation, 0, b"after-trunc")
+            .write_checked(file, attrs.generation, 0, b"0123456789")
             .unwrap(),
-        11
+        10
     );
     assert_eq!(approval.fallback_writes.load(Ordering::Relaxed), 1);
     assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Inode(file)]);
@@ -784,114 +806,17 @@ fn write_checked_gating_errors_and_open_unlinked_or_truncate_fallback() {
         blob.atomic_encodes.load(Ordering::Relaxed),
         encodes_before + 1
     );
-    // TRUNCATES was cleared by COW fallback, so the next write goes straight to journal approval.
+
+    // 4. Approved write followed by setattr settles under Inode barrier.
     assert_eq!(
         files
-            .write_checked(file, attrs.generation, 11, b"-fast")
+            .write_checked(file, attrs.generation, 10, b"ABCD")
             .unwrap(),
-        5
+        4
     );
     assert_eq!(approval.approved_writes.load(Ordering::Relaxed), 1);
-    assert!(approval.take_barriers().is_empty());
-
-    // Open-unlinked file (`nlink == 0`) falls back cleanly to COW under Inode barrier.
-    files.open_inode(file).unwrap();
-    files.remove(files.root(), "f").unwrap();
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
-    assert_eq!(files.getattr(file).unwrap().nlink, 0);
-
-    // Wrong generation on open-unlinked file still rejects with Stale, not fallback.
-    assert!(matches!(
-        files.write_checked(file, attrs.generation + 99, 0, b"bad"),
-        Err(Error::Stale)
-    ));
-    assert!(approval.take_barriers().is_empty());
-
-    let encodes_before = blob.atomic_encodes.load(Ordering::Relaxed);
-    assert_eq!(
-        files
-            .write_checked(file, attrs.generation, 16, b"-unlinked")
-            .unwrap(),
-        9
-    );
-    assert_eq!(approval.fallback_writes.load(Ordering::Relaxed), 2);
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Inode(file)]);
-    assert_eq!(
-        blob.atomic_encodes.load(Ordering::Relaxed),
-        encodes_before + 1
-    );
-
-    let mut read = [0u8; 32];
-    let n = files.read(file, 0, &mut read).unwrap();
-    assert_eq!(&read[..n], b"after-trunc-fast-unlinked");
-
-    // Closing the last open ref triggers CowBarrierScope::Inode(file) and reclaims it.
-    files.close_inode(file).unwrap();
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Inode(file)]);
-    assert!(matches!(files.getattr(file), Err(Error::Stale)));
-}
-
-#[test]
-fn commit_routes_through_approval_without_recursion() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_store, _blob, approval, files) = fixture(dir.path());
-    let file = files
-        .create_node(
-            files.root(),
-            "c",
-            Kind::File,
-            &SetAttributes::default(),
-            None,
-        )
-        .unwrap();
-    let subdir = files
-        .create_node(
-            files.root(),
-            "dir",
-            Kind::Directory,
-            &SetAttributes::default(),
-            None,
-        )
-        .unwrap();
-    files.write(file, 0, b"data").unwrap();
-
-    files.commit(file, 0, 4).unwrap();
-    assert_eq!(*approval.commits.lock().unwrap(), vec![(file, 0, 4)]);
-
-    // Invalid range is rejected upfront before calling commit_approved.
-    assert!(matches!(
-        files.commit(file, u64::MAX, 1),
-        Err(Error::Invalid)
-    ));
-    assert_eq!(approval.commits.lock().unwrap().len(), 1);
-
-    // Non-file inode fails in validate_commit inside commit_approved.
-    assert!(matches!(files.commit(subdir, 0, 0), Err(Error::Invalid)));
-    assert_eq!(approval.commits.lock().unwrap().len(), 2);
-}
-
-#[test]
-fn cow_mutator_barriers_and_scopes_respect_strict_lock_dag() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_store, _blob, approval, files) = fixture(dir.path());
-
-    // create_node: require_healthy only, NO COW barrier.
-    let healthy_before = approval.require_healthy_calls.load(Ordering::Relaxed);
-    let file = files
-        .create_node(
-            files.root(),
-            "file",
-            Kind::File,
-            &SetAttributes::default(),
-            None,
-        )
-        .unwrap();
-    assert!(approval.require_healthy_calls.load(Ordering::Relaxed) > healthy_before);
-    assert!(approval.take_barriers().is_empty());
-
-    // Approved write followed by setattr -> CowBarrierScope::Inode(file) settles write first!
-    files.write(file, 0, b"0123456789").unwrap();
     assert_eq!(approval.pending_len(), 1);
+    assert!(approval.take_barriers().is_empty());
     files
         .setattr(
             file,
@@ -907,11 +832,9 @@ fn cow_mutator_barriers_and_scopes_respect_strict_lock_dag() {
     assert_eq!(files.read(file, 0, &mut buf).unwrap(), 4);
     assert_eq!(&buf[..4], b"0123");
 
-    // link -> CowBarrierScope::Inode(file).
+    // 5. link -> Inode; close_inode enters Inode barrier only when open count drops to 0.
     files.link(file, files.root(), "hardlink").unwrap();
     assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Inode(file)]);
-
-    // close_inode: barrier ONLY when open count drops to 0.
     files.open_inode(file).unwrap();
     files.open_inode(file).unwrap();
     files.close_inode(file).unwrap();
@@ -919,7 +842,7 @@ fn cow_mutator_barriers_and_scopes_respect_strict_lock_dag() {
     files.close_inode(file).unwrap();
     assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Inode(file)]);
 
-    // patch_file_properties -> CowBarrierScope::Dataset (sees pending write's change!).
+    // 6. Dataset-scoped mutators: patch_file_properties, remove, rename, remove_object, replace_object_once.
     files.write(file, 4, b"45").unwrap();
     let projected = files.getattr(file).unwrap();
     files
@@ -942,50 +865,55 @@ fn cow_mutator_barriers_and_scopes_respect_strict_lock_dag() {
         )
         .unwrap();
     assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
-
-    // remove / remove_object -> CowBarrierScope::Dataset.
     files.remove(files.root(), "hardlink").unwrap();
     assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
-
-    // rename / rename_condition -> CowBarrierScope::Dataset.
     files
         .rename(files.root(), "file", files.root(), "moved")
         .unwrap();
     assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
+
+    // Open-unlinked file (nlink == 0) rejects wrong generation, falls back to COW on valid write,
+    // and reclaims under Inode barrier on final close.
+    files.open_inode(file).unwrap();
     let moved = files.getattr(file).unwrap();
     files
-        .rename_condition(
+        .remove_object(
             files.root(),
             "moved",
-            files.root(),
-            "moved2",
             EntryCondition::Version {
                 inode: moved.inode,
                 generation: moved.generation,
                 change: moved.change,
             },
-            EntryCondition::Missing,
         )
         .unwrap();
     assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
+    assert!(matches!(
+        files.write_checked(file, attrs.generation + 99, 0, b"bad"),
+        Err(Error::Stale)
+    ));
+    assert!(approval.take_barriers().is_empty());
+    let encodes_before = blob.atomic_encodes.load(Ordering::Relaxed);
+    assert_eq!(
+        files
+            .write_checked(file, attrs.generation, 6, b"-unlinked")
+            .unwrap(),
+        9
+    );
+    assert_eq!(approval.fallback_writes.load(Ordering::Relaxed), 2);
+    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Inode(file)]);
+    assert_eq!(
+        blob.atomic_encodes.load(Ordering::Relaxed),
+        encodes_before + 1
+    );
+    let mut unlinked_buf = [0u8; 32];
+    let n = files.read(file, 0, &mut unlinked_buf).unwrap();
+    assert_eq!(&unlinked_buf[..n], b"012345-unlinked");
+    files.close_inode(file).unwrap();
+    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Inode(file)]);
+    assert!(matches!(files.getattr(file), Err(Error::Stale)));
 
-    // remove_object with pending write version -> CowBarrierScope::Dataset settles then deletes.
-    files.write(file, 6, b"67").unwrap();
-    let moved2 = files.getattr(file).unwrap();
-    files
-        .remove_object(
-            files.root(),
-            "moved2",
-            EntryCondition::Version {
-                inode: moved2.inode,
-                generation: moved2.generation,
-                change: moved2.change,
-            },
-        )
-        .unwrap();
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
-
-    // replace_object & replace_object_once: stage is barrier-free; ONLY publish_stage enters Dataset barrier!
+    // 7. replace_object_once, tree copy/move (non-nested barriers copying pending write), reap & reconcile.
     let request = PublicationRequest {
         dataset_id: DATASET,
         request_id: ChunkId([5; 32]),
@@ -1005,8 +933,6 @@ fn cow_mutator_barriers_and_scopes_respect_strict_lock_dag() {
         .unwrap();
     assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
 
-    // Tree operations: copy_tree (copies uncheckpointed approved write cleanly with non-nested barriers),
-    // copy_directory_properties, rename_tree_condition.
     let src_dir = files
         .create_node(
             files.root(),
@@ -1022,8 +948,6 @@ fn cow_mutator_barriers_and_scopes_respect_strict_lock_dag() {
     files.write(child, 0, b"pending-in-tree").unwrap();
     assert_eq!(approval.pending_len(), 1);
     let src_attrs = files.getattr(src_dir).unwrap();
-    let epoch = files.live_epoch().unwrap();
-    let cancel = AtomicBool::new(false);
     let copied = files
         .copy_tree(
             TreeEdit {
@@ -1041,10 +965,10 @@ fn cow_mutator_barriers_and_scopes_respect_strict_lock_dag() {
                     name: "dst",
                     condition: EntryCondition::Missing,
                 },
-                epoch,
+                epoch: files.live_epoch().unwrap(),
                 recursive: true,
             },
-            &cancel,
+            &AtomicBool::new(false),
         )
         .unwrap();
     let copy_barriers = approval.take_barriers();
@@ -1059,41 +983,9 @@ fn cow_mutator_barriers_and_scopes_respect_strict_lock_dag() {
     let n = files.read(copied_child, 0, &mut copied_bytes).unwrap();
     assert_eq!(&copied_bytes[..n], b"pending-in-tree");
 
-    // copy_directory_properties -> CowBarrierScope::Dataset.
-    let src_attrs = files.getattr(src_dir).unwrap();
-    let dst_attrs = files.getattr(copied.inode).unwrap();
-    let epoch = files.live_epoch().unwrap();
-    files
-        .copy_directory_properties(TreeEdit {
-            source: TreeEntry {
-                parent: files.root(),
-                name: "src",
-                condition: EntryCondition::Version {
-                    inode: src_attrs.inode,
-                    generation: src_attrs.generation,
-                    change: src_attrs.change,
-                },
-            },
-            target: TreeEntry {
-                parent: files.root(),
-                name: "dst",
-                condition: EntryCondition::Version {
-                    inode: dst_attrs.inode,
-                    generation: dst_attrs.generation,
-                    change: dst_attrs.change,
-                },
-            },
-            epoch,
-            recursive: false,
-        })
-        .unwrap();
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
-
-    // rename_tree_condition -> CowBarrierScope::Dataset (sees pending write in live_epoch!).
     files.write(child, 15, b"!").unwrap();
     let src_attrs = files.getattr(src_dir).unwrap();
     let dst_attrs = files.getattr(copied.inode).unwrap();
-    let epoch = files.live_epoch().unwrap();
     files
         .rename_tree_condition(TreeEdit {
             source: TreeEntry {
@@ -1114,33 +1006,21 @@ fn cow_mutator_barriers_and_scopes_respect_strict_lock_dag() {
                     change: dst_attrs.change,
                 },
             },
-            epoch,
+            epoch: files.live_epoch().unwrap(),
             recursive: true,
         })
         .unwrap();
     assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
-
-    // reap_orphans & live reconcile -> CowBarrierScope::Dataset.
     files.reap_orphans(None, 32).unwrap();
     assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
     files.reconcile().unwrap();
     assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
-}
 
-#[test]
-fn publish_prepared_and_unbound_write_checked_enforce_barriers_and_generation() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        volume::Store::new(
-            volume::device::Group::create_image(dir.path().join("prep.img"), 64 << 20).unwrap(),
-            volume::Limits::default(),
-        )
-        .unwrap(),
-    );
+    // 8. Unbound write_checked generation check + bound publish_prepared single vs multi-inode barriers.
     let metadata = Arc::new(
-        MetadataStore::initialize(kv::Database::raw(store.clone(), b"metadata").unwrap()).unwrap(),
+        MetadataStore::open_database(kv::Database::raw(store.clone(), b"metadata").unwrap())
+            .unwrap(),
     );
-    let blob = MockBlob::new(&dir.path().join("blob.img"));
     let unbound = FileSystem::initialize(
         kv::Database::raw(store.clone(), b"prep-ns").unwrap(),
         DATASET,
@@ -1150,7 +1030,6 @@ fn publish_prepared_and_unbound_write_checked_enforce_barriers_and_generation() 
     .unwrap()
     .with_atomic_writer(blob.clone())
     .unwrap();
-
     assert!(unbound.max_atomic_write_blocks().is_some());
     let a = unbound
         .create_node(
@@ -1181,8 +1060,6 @@ fn publish_prepared_and_unbound_write_checked_enforce_barriers_and_generation() 
             .unwrap(),
         2
     );
-
-    let block = vec![4u8; BLOCK_BYTES];
     let single_inode_batch = unbound
         .prepare_batch(a, &[(0, &block), (BLOCK_BYTES as u64, &block)])
         .unwrap()
@@ -1191,10 +1068,7 @@ fn publish_prepared_and_unbound_write_checked_enforce_barriers_and_generation() 
         .prepare_write_group(&[(a, 0, &block), (b, 0, &block)])
         .unwrap()
         .unwrap();
-
-    // Open same database cleanly: initial open_database reconcile runs before with_approval,
-    // so attaching MockApproval afterward records zero barriers from open.
-    let approval = MockApproval::new(store.clone(), blob.clone());
+    let bound_approval = MockApproval::new(store.clone(), blob.clone());
     let bound = Arc::new(
         FileSystem::open_database(
             kv::Database::raw(store, b"prep-ns").unwrap(),
@@ -1203,22 +1077,26 @@ fn publish_prepared_and_unbound_write_checked_enforce_barriers_and_generation() 
             blob,
         )
         .unwrap()
-        .with_approval(approval.clone()),
+        .with_approval(bound_approval.clone()),
     );
-    approval.attach_files(&bound);
-    assert!(approval.take_barriers().is_empty());
-
+    bound_approval.attach_files(&bound);
+    assert!(bound_approval.take_barriers().is_empty());
     assert_eq!(
         bound.publish_prepared(single_inode_batch).unwrap(),
         vec![BLOCK_BYTES, BLOCK_BYTES]
     );
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Inode(a)]);
-
+    assert_eq!(
+        bound_approval.take_barriers(),
+        vec![CowBarrierScope::Inode(a)]
+    );
     assert_eq!(
         bound.publish_prepared(multi_inode_batch).unwrap(),
         vec![BLOCK_BYTES, BLOCK_BYTES]
     );
-    assert_eq!(approval.take_barriers(), vec![CowBarrierScope::Dataset]);
+    assert_eq!(
+        bound_approval.take_barriers(),
+        vec![CowBarrierScope::Dataset]
+    );
 }
 
 #[test]

@@ -662,36 +662,37 @@ mod tests {
             plan_shard_replacement(&manifest, &[2], &targets, &BTreeSet::new()),
             Err(Error::ResourceExhausted(_))
         ));
-        Ok(())
-    }
 
-    #[test]
-    fn json_entrypoints_roundtrip_quorum_and_stripe_plans() -> Result<()> {
-        let targets = vec![
+        // JSON entrypoints roundtrip quorum and stripe plans cleanly.
+        let json_targets = vec![
             target(1, "node-a", Some("rack-1"), &["d1"]),
             target(2, "node-b", Some("rack-2"), &["d2"]),
             target(3, "node-c", Some("rack-3"), &["d3"]),
         ];
-        let quorum_req = QuorumPlanRequest {
-            group: group(1),
-            replica_count: 3,
-            required_bytes: 1024,
-            targets: targets.clone(),
-        };
-        let quorum_plan = plan_quorum_bytes(&serde_json::to_vec(&quorum_req).unwrap())?;
-        assert_eq!(quorum_plan.members.len(), 3);
-        assert_eq!(quorum_plan.quorum_size, 2);
-
-        let stripe_req = StripePlanRequest {
-            segment: segment(2),
-            scheme: ErasureScheme::RS_2_1,
-            segment_bytes: 64 << 20,
-            targets,
-            exclude_replicas: BTreeSet::new(),
-        };
-        let stripe_plan = plan_stripe_bytes(&serde_json::to_vec(&stripe_req).unwrap())?;
-        assert_eq!(stripe_plan.placements.len(), 3);
-        assert_eq!(stripe_plan.shard_bytes, 32 << 20);
+        let quorum_plan = plan_quorum_bytes(
+            &serde_json::to_vec(&QuorumPlanRequest {
+                group: group(1),
+                replica_count: 3,
+                required_bytes: 1024,
+                targets: json_targets.clone(),
+            })
+            .unwrap(),
+        )?;
+        assert_eq!((quorum_plan.members.len(), quorum_plan.quorum_size), (3, 2));
+        let stripe_plan = plan_stripe_bytes(
+            &serde_json::to_vec(&StripePlanRequest {
+                segment: segment(2),
+                scheme: ErasureScheme::RS_2_1,
+                segment_bytes: 64 << 20,
+                targets: json_targets,
+                exclude_replicas: BTreeSet::new(),
+            })
+            .unwrap(),
+        )?;
+        assert_eq!(
+            (stripe_plan.placements.len(), stripe_plan.shard_bytes),
+            (3, 32 << 20)
+        );
         Ok(())
     }
 }

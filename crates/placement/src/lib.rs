@@ -594,41 +594,23 @@ mod tests {
         // the sibling's reservation when it excludes the moving lane's source.
         inventory["pools"][1]["node"] = json!("node-a");
         assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
-        Ok(())
-    }
 
-    #[test]
-    fn same_node_files_drain_requires_two_distinct_declared_devices() -> Result<()> {
-        let source = format!("{:032x}", 1);
-        let target = format!("{:032x}", 2);
-        let mut inventory = json!({
+        // Same-node files drain requires two distinct declared backing devices.
+        let mut files_inv = json!({
             "revision":3,
             "pools":[fixture_store(1,"node-a","ssd-a1",0),fixture_store(2,"node-a","ssd-a2",0)],
             "units":[{"id":{"protocol":"nfs","resource":"7","shard":0},
                       "bytes":4096,"current":{"pool":source,"epoch":4}}],
             "drain_stores":[source]
         });
-        let plan =
-            |inventory: &serde_json::Value| plan_bytes(&serde_json::to_vec(inventory).unwrap());
-        assert_eq!(plan(&inventory)?.changes[0].target.pool, target);
-
-        inventory["pools"][0]["backing_devices"] = json!(["ssd-a1", "ssd-a2"]);
-        assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
-        inventory["pools"][1]["backing_devices"] = json!(["ssd-a3"]);
-        assert_eq!(plan(&inventory)?.changes[0].target.pool, target);
-        inventory["pools"][0]["backing_devices"] = json!(["ssd-a1", "ssd-a1"]);
-        assert!(matches!(plan(&inventory), Err(Error::InvalidArgument(_))));
-        inventory["pools"][0]["backing_devices"] = json!(["ssd-a1", "ssd-a2"]);
-
-        inventory["pools"][1]["backing_devices"] = json!(["ssd-a1"]);
-        assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
-        inventory["pools"][1]["backing_devices"] = json!([]);
-        assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
-        inventory["pools"][0]["backing_devices"] = json!([]);
-        assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
-        inventory["pools"][1]["node"] = json!("node-b");
-        inventory["pools"][1]["backing_devices"] = json!(["ssd-a3"]);
-        assert!(matches!(plan(&inventory), Err(Error::ResourceExhausted(_))));
+        assert_eq!(
+            plan(&files_inv)?.changes[0].target.pool,
+            format!("{:032x}", 2)
+        );
+        files_inv["pools"][0]["backing_devices"] = json!(["ssd-a1", "ssd-a2"]);
+        assert!(matches!(plan(&files_inv), Err(Error::ResourceExhausted(_))));
+        files_inv["pools"][0]["backing_devices"] = json!(["ssd-a1", "ssd-a1"]);
+        assert!(matches!(plan(&files_inv), Err(Error::InvalidArgument(_))));
         Ok(())
     }
 

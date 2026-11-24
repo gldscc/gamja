@@ -100,22 +100,10 @@ fn real_roundtrip_writes_reproducible_measurements_and_refuses_existing_output()
 }
 
 #[test]
-fn rejects_unbounded_workload_before_creating_any_output() {
-    let parent = tempfile::tempdir().unwrap();
-    let output = parent.path().join("invalid");
-    let result = Command::new(env!("CARGO_BIN_EXE_gamja-bench"))
-        .arg(&output)
-        .args(["--iterations", "100001"])
-        .output()
-        .unwrap();
-    assert!(!result.status.success());
-    assert!(!output.exists());
-}
-
-#[test]
-fn native_capacity_and_cache_bounds_fail_before_output_creation() {
+fn rejects_unbounded_workload_capacity_and_cache_bounds_before_creating_output() {
     let root = tempfile::tempdir().unwrap();
     for (index, args) in [
+        vec!["--iterations", "100001"],
         vec!["--capacity-bytes", "1"],
         vec!["--native", "--capacity-bytes", "1099511631872"],
         vec!["--capacity-bytes", "268435457"],

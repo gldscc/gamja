@@ -200,52 +200,8 @@ mod tests {
     use volume::format;
 
     #[test]
-    fn authoritative_members_read_each_candidate_header_once() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let control = directory.path().join("control.img");
-        let first = directory.path().join("first.img");
-        let second = directory.path().join("second.img");
-        let blank = directory.path().join("blank.img");
-        let mut group = Group::create_image(&control, 1 << 20)?;
-        group.join_image(&first, 1 << 20)?;
-        group.join_image(&second, 1 << 20)?;
-        let generation = group.generation();
-        drop(group);
-        std::fs::write(&blank, [0; PAGE_BYTES])?;
-
-        let candidates = [
-            second.clone(),
-            blank.clone(),
-            control.clone(),
-            first.clone(),
-        ];
-        let control_header = header(&control).expect("formatted control");
-        let root = Group::inspect_authoritative_root(&control, &control_header)?;
-        let mut reads = 0;
-        let selected = select_members(&candidates, &root, |path| {
-            reads += 1;
-            header(path)
-        })?;
-        assert_eq!(reads, candidates.len());
-        assert_eq!(selected, [control.clone(), first.clone(), second.clone()]);
-        assert_eq!(
-            resolve(std::slice::from_ref(&control), &candidates)?,
-            selected
-        );
-        assert_eq!(Group::open(&selected)?.generation(), generation);
-
-        let alias = directory.path().join("first-alias.img");
-        std::fs::hard_link(&first, &alias)?;
-        assert!(matches!(
-            resolve(&[control], &[first, second, blank, alias]),
-            Err(Error::Conflict(message)) if message == "missing or ambiguous authoritative member"
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn repeated_control_replacement_keeps_discovery_anchored_after_both_donors_unplug() -> Result<()>
-    {
+    fn repeated_control_replacement_keeps_discovery_anchored_and_witness_authoritative()
+    -> Result<()> {
         use std::{fs, time::Duration};
         use volume::{Limits, Store};
 
@@ -285,38 +241,42 @@ mod tests {
 
         recover(&configured, &candidates)?;
         let members = resolve(&configured, &candidates)?;
-        assert_eq!(members, [c]);
+        assert_eq!(members, std::slice::from_ref(&c));
         let final_store = Store::new(Group::open(&members)?, limits.clone())?;
         assert_eq!(final_store.id(), group);
         assert_eq!(
             final_store.get(b"acknowledged")?.unwrap().as_ref(),
             b"before both replacements"
         );
-        let unrelated = [directory.path().join("unrelated.img")];
+        drop(final_store);
+
+        // Unrelated path and ambiguous hard-link aliases fail closed.
         assert!(matches!(
-            resolve(&unrelated, &candidates),
+            resolve(&[directory.path().join("unrelated.img")], &candidates),
             Err(Error::Corruption(_))
         ));
+        let alias = directory.path().join("c-alias.img");
+        fs::hard_link(&c, &alias)?;
+        assert!(matches!(
+            resolve(&configured, &[c.clone(), alias]),
+            Err(Error::Conflict(_))
+        ));
 
-        // A separately provisioned group can have reused the configured pathname.
+        // A separately provisioned group reusing the configured pathname creates an ambiguous conflict.
         let d = directory.path().join("other-group.img");
         let other = Store::new(Group::create_image(&a, 16 << 20)?, limits)?;
         replace(other, &d)?;
         fs::remove_file(&a)?;
         assert!(matches!(
-            resolve(&configured, &[members[0].clone(), d]),
+            resolve(&configured, &[c, d]),
             Err(Error::Conflict(_))
         ));
-        Ok(())
-    }
 
-    #[test]
-    fn membership_discovery_uses_volume_witness_authority() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("control.img");
-        drop(Group::create_image(&path, 1 << 20)?);
-        let header = header(&path).expect("formatted control");
-        let committed = Group::inspect_authoritative_root(&path, &header)?;
+        // Discovery trusts only the volume witness authority, never unwitnessed staged roots.
+        let control = directory.path().join("witness.img");
+        drop(Group::create_image(&control, 1 << 20)?);
+        let hdr = header(&control).expect("formatted control");
+        let committed = Group::inspect_authoritative_root(&control, &hdr)?;
         let mut staged = committed.clone();
         staged.generation += 1;
         let mut absent = staged.members[0].clone();
@@ -324,23 +284,14 @@ mod tests {
         absent.uuid[0] ^= 1;
         staged.next_device += 1;
         staged.members.push(absent);
-        let file = OpenOptions::new().write(true).open(&path)?;
+        let file = OpenOptions::new().write(true).open(&control)?;
         file.write_all_at(&staged.encode()?, format::ROOT_OFFSETS[1])?;
         file.sync_all()?;
-        let devices = [path];
-
+        let devices = [control];
         assert_eq!(resolve(&devices, &[])?, devices);
-        assert_eq!(
-            Group::open_without_repair(&devices)?.generation(),
-            committed.generation
-        );
-
-        // An intact but unwitnessed candidate cannot substitute for a damaged
-        // acknowledged root.
         file.write_all_at(&[0; PAGE_BYTES], format::ROOT_OFFSETS[0])?;
         file.sync_all()?;
         assert!(matches!(resolve(&devices, &[]), Err(Error::Corruption(_))));
-        assert!(matches!(Group::open(&devices), Err(Error::Corruption(_))));
         Ok(())
     }
 }

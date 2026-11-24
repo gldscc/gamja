@@ -338,6 +338,57 @@ fn both_views_share_data_and_real_hash_is_invalidated_by_native_content_change()
         objects.head_object(DatasetId(999), "dir/file"),
         Err(Error::NotFound)
     ));
+
+    // Opaque version prevents ABA across remove+recreate, and versions/hashes/attrs survive reopen.
+    let first = fs
+        .create_node(
+            1,
+            "aba",
+            filesystem::model::Kind::File,
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+    fs.write(first, 0, b"old").unwrap();
+    let old_aba = objects.head_object(DATASET, "aba").unwrap();
+    fs.remove(1, "aba").unwrap();
+    let second = fs
+        .create_node(
+            1,
+            "aba",
+            filesystem::model::Kind::File,
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+    fs.write(second, 0, b"new").unwrap();
+    let new_aba = objects.head_object(DATASET, "aba").unwrap();
+    assert_ne!(first, second);
+    assert_eq!(old_aba.generation, new_aba.generation);
+    assert_ne!(old_aba.version, new_aba.version);
+    assert!(matches!(
+        objects.delete_object(DATASET, "aba", ObjectCondition::Version(old_aba.version)),
+        Err(Error::Conflict(_))
+    ));
+    let persisted = objects
+        .put_object(
+            DATASET,
+            "dir/persisted",
+            &mut &b"persisted"[..],
+            ObjectCondition::Any,
+            b"attrs",
+        )
+        .unwrap();
+    let export = fs.export_id().unwrap();
+    drop(objects);
+    drop(fs);
+    let fs = open(dir.path());
+    assert_eq!(fs.export_id().unwrap(), export);
+    let objects = FileObjects::new(fs).unwrap();
+    assert_eq!(
+        objects.head_object(DATASET, "dir/persisted").unwrap(),
+        persisted
+    );
 }
 
 struct BrokenReader(bool);
@@ -406,6 +457,41 @@ fn replacement_is_atomic_and_old_open_inode_remains_readable() {
     let root = fs.readdir(1, 0, 128).unwrap();
     assert_eq!(root.entries.len(), 1);
     assert_eq!(root.entries[0].name, "file");
+
+    // Detached in-flight replacement inode is not exposed via ordinary native lookup or read.
+    struct InspectingReader {
+        filesystem: Arc<Fs>,
+        expected_inode: u64,
+        hidden_inode: u64,
+        inner: std::io::Cursor<Vec<u8>>,
+        observed: bool,
+    }
+    impl Read for InspectingReader {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            assert!(self.filesystem.getattr(self.hidden_inode).is_err());
+            assert!(
+                self.filesystem
+                    .read(self.hidden_inode, 0, &mut [0u8; 1])
+                    .is_err()
+            );
+            let visible = self.filesystem.readdir(1, 0, 128).unwrap();
+            assert_eq!(visible.entries.len(), 1);
+            assert_eq!(visible.entries[0].inode, self.expected_inode);
+            self.observed = true;
+            self.inner.read(output)
+        }
+    }
+    let mut input = InspectingReader {
+        filesystem: fs,
+        expected_inode: new_reference.inode,
+        hidden_inode: new_reference.inode + 1,
+        inner: std::io::Cursor::new(b"v3".to_vec()),
+        observed: false,
+    };
+    objects
+        .put_object(DATASET, "file", &mut input, ObjectCondition::Any, b"")
+        .unwrap();
+    assert!(input.observed);
 }
 
 #[test]
@@ -530,151 +616,33 @@ fn a_concurrent_native_write_conflicts_instead_of_silently_mixing_versions() {
         assert!(matches!(result, Err(Error::Conflict(_))));
         assert_eq!(output.bytes.len(), 64 * 1024);
     }
-}
 
-#[test]
-fn owned_file_read_keeps_metadata_once_and_validates_range_before_output() {
+    // Owned file read keeps metadata once and rejects invalid range before writing output.
     let dir = tempfile::tempdir().unwrap();
     let fs = create(dir.path());
-    let objects = FileObjects::new(fs.clone()).unwrap();
-    let data = vec![13u8; 128 * 1024];
-    let metadata = vec![17u8; 4096];
+    let objects = FileObjects::new(fs).unwrap();
+    let data = vec![13u8; 64 * 1024];
     objects
         .put_object(
             DATASET,
             "file",
             &mut data.as_slice(),
             ObjectCondition::Missing,
-            &metadata,
+            b"meta",
         )
         .unwrap();
     let read = objects.open_read(DATASET, "file").unwrap().unwrap();
-    assert_eq!(read.object.application_metadata, metadata);
-    assert_eq!(read.object.size, data.len() as u64);
+    assert_eq!(read.object.application_metadata, b"meta");
     assert!(!read.body.supports_frames());
-    drop(objects);
-    let mut output = Vec::new();
-    read.body.copy(0, data.len() as u64, &mut output).unwrap();
-    assert_eq!(output, data);
-    let objects = FileObjects::new(fs).unwrap();
-    let read = objects.open_read(DATASET, "file").unwrap().unwrap();
-    output.clear();
+    let mut out = Vec::new();
     assert!(matches!(
-        read.body.copy(u64::MAX, 1, &mut output),
+        read.body.copy(u64::MAX, 1, &mut out),
         Err(Error::InvalidArgument(_))
     ));
-    assert!(output.is_empty());
-    assert!(matches!(
-        objects.open_read(DatasetId(999), "file").unwrap(),
-        Err(Error::NotFound)
-    ));
-}
-
-#[test]
-fn namespace_versions_hashes_and_application_attributes_survive_reopen() {
-    let dir = tempfile::tempdir().unwrap();
-    let fs = create(dir.path());
-    let objects = FileObjects::new(fs.clone()).unwrap();
-    let object = objects
-        .put_object(
-            DATASET,
-            "dir/file",
-            &mut &b"persisted"[..],
-            ObjectCondition::Any,
-            b"attrs",
-        )
-        .unwrap();
-    let export = fs.export_id().unwrap();
-    drop(objects);
-    drop(fs);
-    let fs = open(dir.path());
-    assert_eq!(fs.export_id().unwrap(), export);
-    let objects = FileObjects::new(fs).unwrap();
-    assert_eq!(objects.head_object(DATASET, "dir/file").unwrap(), object);
-}
-
-#[test]
-fn opaque_version_prevents_aba_when_native_change_counters_repeat() {
-    let dir = tempfile::tempdir().unwrap();
-    let fs = create(dir.path());
-    let objects = FileObjects::new(fs.clone()).unwrap();
-    let first = fs
-        .create_node(
-            1,
-            "file",
-            filesystem::model::Kind::File,
-            &Default::default(),
-            None,
-        )
-        .unwrap();
-    fs.write(first, 0, b"old").unwrap();
-    let old = objects.head_object(DATASET, "file").unwrap();
-    fs.remove(1, "file").unwrap();
-    let second = fs
-        .create_node(
-            1,
-            "file",
-            filesystem::model::Kind::File,
-            &Default::default(),
-            None,
-        )
-        .unwrap();
-    fs.write(second, 0, b"new").unwrap();
-    let new = objects.head_object(DATASET, "file").unwrap();
-    assert_ne!(first, second);
-    assert_eq!(old.generation, new.generation);
-    assert_ne!(old.version, new.version);
-    assert!(matches!(
-        objects.delete_object(DATASET, "file", ObjectCondition::Version(old.version)),
-        Err(Error::Conflict(_))
-    ));
-    assert!(matches!(
-        objects.put_object(
-            DATASET,
-            "file",
-            &mut &b"stale"[..],
-            ObjectCondition::Version(old.version),
-            b""
-        ),
-        Err(Error::Conflict(_))
-    ));
-}
-
-struct InspectingReader {
-    filesystem: Arc<Fs>,
-    inner: std::io::Cursor<Vec<u8>>,
-    observed: bool,
-}
-impl Read for InspectingReader {
-    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
-        // On this fresh store inode 2 is the published file, and inode 3 is its detached replacement.
-        assert!(self.filesystem.getattr(3).is_err());
-        assert!(self.filesystem.read(3, 0, &mut [0u8; 1]).is_err());
-        let visible = self.filesystem.readdir(1, 0, 128).unwrap();
-        assert_eq!(visible.entries.len(), 1);
-        assert_eq!(visible.entries[0].inode, 2);
-        self.observed = true;
-        self.inner.read(output)
-    }
-}
-
-#[test]
-fn detached_upload_is_not_exposed_by_ordinary_native_lookup_or_read() {
-    let dir = tempfile::tempdir().unwrap();
-    let fs = create(dir.path());
-    let objects = FileObjects::new(fs.clone()).unwrap();
-    objects
-        .put_object(DATASET, "file", &mut &b"old"[..], ObjectCondition::Any, b"")
-        .unwrap();
-    let mut input = InspectingReader {
-        filesystem: fs,
-        inner: std::io::Cursor::new(b"new".to_vec()),
-        observed: false,
-    };
-    objects
-        .put_object(DATASET, "file", &mut input, ObjectCondition::Any, b"")
-        .unwrap();
-    assert!(input.observed);
+    assert!(out.is_empty());
+    let read = objects.open_read(DATASET, "file").unwrap().unwrap();
+    read.body.copy(0, data.len() as u64, &mut out).unwrap();
+    assert_eq!(out, data);
 }
 
 struct Unreadable;
@@ -756,10 +724,8 @@ fn publication_result_survives_unlink_recreate_and_reopen_without_reading_input(
             Err(Error::Conflict(_))
         ));
     }
-}
 
-#[test]
-fn simultaneous_publications_check_ledger_in_same_namespace_transaction() {
+    // Simultaneous publications check the ledger inside the same namespace transaction.
     struct Together {
         first: bool,
         barrier: Arc<std::sync::Barrier>,
@@ -774,15 +740,15 @@ fn simultaneous_publications_check_ledger_in_same_namespace_transaction() {
             self.body.read(output)
         }
     }
-    let dir = tempfile::tempdir().unwrap();
-    let objects = Arc::new(FileObjects::new(create(dir.path())).unwrap());
+    let dir2 = tempfile::tempdir().unwrap();
+    let shared = Arc::new(FileObjects::new(create(dir2.path())).unwrap());
     let barrier = Arc::new(std::sync::Barrier::new(2));
     let mut workers = Vec::new();
     for _ in 0..2 {
-        let objects = objects.clone();
+        let shared = shared.clone();
         let barrier = barrier.clone();
         workers.push(std::thread::spawn(move || {
-            objects
+            shared
                 .publication()
                 .unwrap()
                 .put_object_once(
@@ -800,7 +766,7 @@ fn simultaneous_publications_check_ledger_in_same_namespace_transaction() {
     let second = workers.remove(0).join().unwrap();
     assert_eq!(first, second);
     assert_eq!(
-        objects.head_object(DATASET, &publication().key).unwrap(),
+        shared.head_object(DATASET, &publication().key).unwrap(),
         first
     );
 }

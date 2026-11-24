@@ -68,14 +68,15 @@ fn lock(client_id: u64, open: Stateid4) -> ArgOp {
 }
 
 #[test]
-fn machine_clientid_opens_as_another_uid_without_cross_uid_state_or_lock_reuse() {
+fn machine_clientid_isolates_cross_uid_state_locks_and_handoff() {
     let dir = tempfile::tempdir().unwrap();
     let fs = filesystem();
-    let server = Server::bind("127.0.0.1:0", fs, Config::new(dir.path().join("state")))
+    let config = Config::new(dir.path().join("state"));
+    let old = Server::bind("127.0.0.1:0", fs.clone(), config.clone())
         .unwrap()
         .start()
         .unwrap();
-    let mut client = Client::connect(server.local_addr());
+    let mut client = Client::connect(old.local_addr());
     client.uid = 0;
     let id = client.identity(b"machine");
     let root = client.root();
@@ -89,6 +90,8 @@ fn machine_clientid_opens_as_another_uid_without_cross_uid_state_or_lock_reuse()
     let ResOpData::Stateid(lock_state) = locked.results[1].data else {
         panic!()
     };
+
+    // Another UID under the same machine clientid cannot use UID501's open/lock stateids or renew.
     client.uid = 502;
     assert_eq!(read(&mut client, &file, open), wire::BAD_STATEID);
     assert_eq!(write(&mut client, &file, open), wire::BAD_STATEID);
@@ -149,7 +152,6 @@ fn machine_clientid_opens_as_another_uid_without_cross_uid_state_or_lock_reuse()
         client.call(vec![ArgOp::Renew { clientid: id }]).status,
         wire::ACCESS
     );
-    // Same opaque owner under UID502 is a separate open/replay stream, never UID501's cached state.
     let (_, other) = open_existing(&mut client, &root, id, "file", b"same-owner");
     assert_ne!(other, open);
     assert_eq!(
@@ -163,32 +165,53 @@ fn machine_clientid_opens_as_another_uid_without_cross_uid_state_or_lock_reuse()
             .status,
         0
     );
-    let denied = client.call(vec![
-        ArgOp::Putfh(file.clone()),
-        ArgOp::Lockt {
-            locktype: LockType4::WriteLt,
-            offset: 0,
-            length: 6,
-            owner: LockOwner4 {
-                clientid: id,
-                owner: b"lock".to_vec(),
-            },
-        },
-    ]);
-    assert_eq!(denied.status, wire::DENIED);
+    assert_eq!(
+        client
+            .call(vec![
+                ArgOp::Putfh(file.clone()),
+                ArgOp::Lockt {
+                    locktype: LockType4::WriteLt,
+                    offset: 0,
+                    length: 6,
+                    owner: LockOwner4 {
+                        clientid: id,
+                        owner: b"lock".to_vec(),
+                    },
+                },
+            ])
+            .status,
+        wire::DENIED
+    );
+
+    // Planned handoff preserves user principal binding in owner state (GAMJAH02).
+    let token = old.freeze(Duration::from_secs(2)).unwrap();
+    assert!(old.export_handoff(&token).unwrap().starts_with(b"GAMJAH02"));
+    drop(client);
+    old.shutdown().unwrap();
+    let new = Server::bind_handoff("127.0.0.1:0", fs, config, token)
+        .unwrap()
+        .start()
+        .unwrap();
+    let mut client = Client::connect(new.local_addr());
+    client.uid = 502;
+    assert_eq!(read(&mut client, &file, open), wire::BAD_STATEID);
     client.uid = 501;
     assert_eq!(read(&mut client, &file, open), 0);
-    let unlocked = client.call(vec![
-        ArgOp::Putfh(file),
-        ArgOp::Locku {
-            locktype: LockType4::WriteLt,
-            seqid: 1,
-            lock_stateid: lock_state,
-            offset: 0,
-            length: 6,
-        },
-    ]);
-    assert_eq!(unlocked.status, 0);
+    assert_eq!(
+        client
+            .call(vec![
+                ArgOp::Putfh(file),
+                ArgOp::Locku {
+                    locktype: LockType4::WriteLt,
+                    seqid: 1,
+                    lock_stateid: lock_state,
+                    offset: 0,
+                    length: 6,
+                },
+            ])
+            .status,
+        0
+    );
     let close = ArgOp::Close {
         seqid: 3,
         stateid: state_bytes(open),
@@ -214,7 +237,7 @@ fn machine_clientid_opens_as_another_uid_without_cross_uid_state_or_lock_reuse()
             .status,
         wire::BAD_STATEID
     );
-    server.shutdown().unwrap();
+    new.shutdown().unwrap();
 }
 
 #[test]
@@ -256,37 +279,4 @@ fn same_machine_owner_name_under_another_uid_cannot_bypass_share_deny() {
         wire::SHARE_DENIED
     );
     server.shutdown().unwrap();
-}
-
-#[test]
-fn planned_handoff_preserves_user_principal_in_owner_state() {
-    let dir = tempfile::tempdir().unwrap();
-    let fs = filesystem();
-    let config = Config::new(dir.path().join("state"));
-    let old = Server::bind("127.0.0.1:0", fs.clone(), config.clone())
-        .unwrap()
-        .start()
-        .unwrap();
-    let mut client = Client::connect(old.local_addr());
-    client.uid = 0;
-    let id = client.identity(b"machine");
-    let root = client.root();
-    client.uid = 501;
-    let (file, open) = open_existing(&mut client, &root, id, "file", b"owner");
-    assert_eq!(write(&mut client, &file, open), 0);
-    let token = old.freeze(Duration::from_secs(2)).unwrap();
-    let encoded = old.export_handoff(&token).unwrap();
-    assert!(encoded.starts_with(b"GAMJAH02"));
-    drop(client);
-    old.shutdown().unwrap();
-    let new = Server::bind_handoff("127.0.0.1:0", fs, config, token)
-        .unwrap()
-        .start()
-        .unwrap();
-    let mut client = Client::connect(new.local_addr());
-    client.uid = 502;
-    assert_eq!(read(&mut client, &file, open), wire::BAD_STATEID);
-    client.uid = 501;
-    assert_eq!(read(&mut client, &file, open), 0);
-    new.shutdown().unwrap();
 }

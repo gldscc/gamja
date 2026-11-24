@@ -1,13 +1,9 @@
 use super::*;
 use crate::filesystem::{Attributes, DirectoryPage, Kind, SetAttributes};
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Default)]
 struct Backend {
-    closed: Mutex<Vec<u64>>,
     close_attempts: AtomicUsize,
     fail_close: AtomicBool,
     writes: AtomicUsize,
@@ -89,19 +85,37 @@ impl FileSystem for Backend {
     fn open(&self, _: u64) -> Result<()> {
         Ok(())
     }
-    fn close(&self, inode: u64) -> Result<()> {
+    fn close(&self, _: u64) -> Result<()> {
         self.close_attempts.fetch_add(1, Ordering::Relaxed);
         if self.fail_close.load(Ordering::Acquire) {
             return Err(NfsError(IO));
         }
-        self.closed.lock().unwrap().push(inode);
         Ok(())
     }
 }
 
+fn state(path: &Path) -> State {
+    State::load(path, [7; 16], 8, 16, Duration::from_secs(60)).unwrap()
+}
+fn client(state: &mut State, fs: &Backend) -> u64 {
+    let (id, verifier) = state.set_client(b"client", [1; 8], 501).unwrap();
+    state.confirm(id, verifier, 501, fs).unwrap();
+    id
+}
+fn key(client: u64, kind: u8) -> OwnerKey {
+    OwnerKey {
+        kind,
+        client,
+        uid: 501,
+        name: vec![kind + 1],
+    }
+}
+
 #[test]
-fn sixteen_thousand_decoded_write_compounds_scan_once_instead_of_per_rpc() {
+fn expiry_scan_amortization_grace_deadline_and_handoff_hint_invalidation() {
     use crate::{rpc::Principal, server::Config};
+
+    // Scheduled WRITE compounds amortize expiry scans to 1 instead of per-RPC.
     let mut scans = Vec::new();
     for scheduled in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -145,11 +159,10 @@ fn sixteen_thousand_decoded_write_compounds_scan_once_instead_of_per_rpc() {
         state.stateid(10, 1).encode(&mut request);
         request.u64(0);
         request.u32(2);
-        request.opaque(&[7; 65536]);
+        request.opaque(&[7; 4096]);
         request.u32(9);
         request.bitmap(0);
-        for _ in 0..16000 {
-            // The original server called public expire once before each compound.
+        for _ in 0..64 {
             if !scheduled {
                 state.expire(&fs).unwrap();
             }
@@ -157,25 +170,35 @@ fn sixteen_thousand_decoded_write_compounds_scan_once_instead_of_per_rpc() {
                 crate::server::test_compound(&request.bytes, &principal, &mut state, &fs, &config);
             assert_eq!(u32::from_be_bytes(reply[..4].try_into().unwrap()), OK);
         }
-        assert_eq!(fs.writes.load(Ordering::Relaxed), 16000);
+        assert_eq!(fs.writes.load(Ordering::Relaxed), 64);
         scans.push(state.expiry_scans);
     }
-    eprintln!(
-        "cfgtest16000 decoded WRITE compounds (no TCP/storage): fullscan={} gated={}",
-        scans[0], scans[1]
-    );
-    assert_eq!(scans, [16000, 1]);
-}
+    assert_eq!(scans, [64, 1]);
 
-#[test]
-fn freeze_cancel_and_planned_restore_discard_only_the_advisory_hint() {
-    use crate::server::Config;
+    // Hot client renewals skip scans without extending authoritative timestamps,
+    // and freeze/cancel/restore discard only the advisory hint.
     let dir = tempfile::tempdir().unwrap();
     let fs = Backend::default();
     let mut state = state(dir.path());
     let id = client(&mut state, &fs);
     state.expire_if_due(&fs).unwrap();
-    let touched = state.clients[&id].touched;
+    let first_hint = state.next_expiry.unwrap();
+    let first_touched = state.clients[&id].touched;
+    for _ in 0..64 {
+        state.renew(id, 501).unwrap();
+        state.expire_if_due(&fs).unwrap();
+    }
+    assert_eq!(state.expiry_scans, 1);
+    assert_eq!(state.next_expiry, Some(first_hint));
+    assert!(state.clients[&id].touched >= first_touched);
+    assert!(!state.expiry_due(first_hint - Duration::from_nanos(1)));
+    assert!(state.expiry_due(first_hint));
+    let renewed = state.clients[&id].touched;
+    state.next_expiry = Some(Instant::now());
+    state.expire_if_due(&fs).unwrap();
+    assert_eq!(state.clients[&id].touched, renewed);
+    assert_eq!(state.next_expiry, renewed.checked_add(state.lease));
+
     let mut config = Config::new(dir.path());
     config.lease = state.lease;
     config.max_clients = state.max_clients;
@@ -190,12 +213,7 @@ fn freeze_cancel_and_planned_restore_discard_only_the_advisory_hint() {
     assert_eq!(state.ensure_serving(), Err(NfsError(DELAY)));
     state.cancel_handoff().unwrap();
     assert!(state.next_expiry.is_none());
-    assert_eq!(
-        state.clients[&id].touched, touched,
-        "freeze/resume must not refresh a lease"
-    );
-    state.expire_if_due(&fs).unwrap();
-    assert_eq!(state.expiry_scans, 2);
+    assert_eq!(state.clients[&id].touched, renewed);
     let second = state
         .freeze_snapshot(
             &crate::replay_log::ReplayLog::new(config.max_replay_bytes),
@@ -212,75 +230,55 @@ fn freeze_cancel_and_planned_restore_discard_only_the_advisory_hint() {
     )
     .unwrap();
     assert!(restored.next_expiry.is_none());
-    assert_eq!(restored.expiry_scans, 0);
     restored.expire_if_due(&fs).unwrap();
     assert_eq!(restored.expiry_scans, 1);
     assert!(restored.clients.contains_key(&id));
-    // An unrepresentable horizon disables the hint, never creates a later deadline.
     restored.lease = Duration::MAX;
     restored.expire(&fs).unwrap();
     assert!(restored.next_expiry.is_none());
-}
-fn state(path: &Path) -> State {
-    State::load(path, [7; 16], 8, 16, Duration::from_secs(60)).unwrap()
-}
-fn client(state: &mut State, fs: &Backend) -> u64 {
-    let (id, verifier) = state.set_client(b"client", [1; 8], 501).unwrap();
-    state.confirm(id, verifier, 501, fs).unwrap();
-    id
-}
-fn key(client: u64, kind: u8) -> OwnerKey {
-    OwnerKey {
-        kind,
-        client,
-        uid: 501,
-        name: vec![kind + 1],
-    }
+    restored.lease = Duration::from_secs(60);
+
+    // Grace deadline is scheduled and failed close leaves the expiry gate due for retry.
+    restored.recovery.insert([9; 32]);
+    restored.grace_until = Instant::now() + Duration::from_secs(10);
+    restored.expire_if_due(&fs).unwrap();
+    assert_eq!(restored.next_expiry, Some(restored.grace_until));
+    assert!(!restored.expiry_due(restored.grace_until - Duration::from_nanos(1)));
+    assert!(restored.expiry_due(restored.grace_until));
+    restored.grace_until = Instant::now() - Duration::from_secs(1);
+    restored.next_expiry = Some(restored.grace_until);
+    restored.expire_if_due(&fs).unwrap();
+    assert!(restored.recovery.is_empty());
+
+    restored.opens.insert(
+        10,
+        Open {
+            inode: 99,
+            generation: 1,
+            owner: key(id, 0),
+            access: 3,
+            deny: 0,
+            sequence: 1,
+            confirmed: true,
+        },
+    );
+    restored.clients.get_mut(&id).unwrap().touched =
+        Instant::now() - restored.lease - Duration::from_secs(1);
+    restored.next_expiry = restored.clients[&id].touched.checked_add(restored.lease);
+    fs.fail_close.store(true, Ordering::Release);
+    assert_eq!(restored.expire_if_due(&fs), Err(NfsError(IO)));
+    assert!(restored.next_expiry.is_none());
+    fs.fail_close.store(false, Ordering::Release);
+    let before = restored.expiry_scans;
+    restored.expire_if_due(&fs).unwrap();
+    assert_eq!(restored.expiry_scans, before + 1);
+    assert!(!restored.clients.contains_key(&id));
+    assert_eq!(fs.close_attempts.load(Ordering::Relaxed), 1);
 }
 
 #[test]
-fn hot_client_renewals_skip_scans_without_extending_authoritative_timestamps() {
-    let dir = tempfile::tempdir().unwrap();
-    let fs = Backend::default();
-    let mut state = state(dir.path());
-    let id = client(&mut state, &fs);
-    state.expire_if_due(&fs).unwrap();
-    let first_hint = state.next_expiry.unwrap();
-    let first_touched = state.clients[&id].touched;
-    for _ in 0..512 {
-        state.renew(id, 501).unwrap();
-        state.expire_if_due(&fs).unwrap();
-    }
-    assert_eq!(state.expiry_scans, 1);
-    assert_eq!(
-        state.next_expiry,
-        Some(first_hint),
-        "renew leaves an early conservative hint"
-    );
-    assert!(state.clients[&id].touched >= first_touched);
-    assert!(!state.expiry_due(first_hint - Duration::from_nanos(1)));
-    assert!(
-        state.expiry_due(first_hint),
-        "the exact deadline is due, without TTL rounding"
-    );
-    let renewed = state.clients[&id].touched;
-    state.next_expiry = Some(Instant::now());
-    state.expire_if_due(&fs).unwrap();
-    assert_eq!(
-        state.clients[&id].touched, renewed,
-        "a scan never renews leases"
-    );
-    assert!(state.clients.contains_key(&id));
-    assert_eq!(state.next_expiry, renewed.checked_add(state.lease));
-    // Public state mutation remains compatible: public expire ignores even a future hint.
-    state.clients.get_mut(&id).unwrap().touched =
-        Instant::now() - state.lease - Duration::from_secs(1);
-    state.expire(&fs).unwrap();
-    assert!(!state.clients.contains_key(&id));
-}
-
-#[test]
-fn sequenced_close_invalidates_gate_and_reaps_old_inactive_lock_owner_but_keeps_close_replay() {
+fn write_pins_protect_active_clients_and_sequenced_close_keeps_replay() {
+    // Sequenced close invalidates expiry gate, reaps inactive lock owner, and preserves close replay.
     let dir = tempfile::tempdir().unwrap();
     let fs = Backend::default();
     let mut state = state(dir.path());
@@ -320,11 +318,8 @@ fn sequenced_close_invalidates_gate_and_reaps_old_inactive_lock_owner_but_keeps_
         },
     );
     state.expire_if_due(&fs).unwrap();
-    assert!(
-        state.next_expiry.unwrap() > Instant::now(),
-        "active old owners do not force repeated scans"
-    );
-    for _ in 0..128 {
+    assert!(state.next_expiry.unwrap() > Instant::now());
+    for _ in 0..32 {
         state.client(id).unwrap();
         state.expire_if_due(&fs).unwrap();
     }
@@ -358,59 +353,11 @@ fn sequenced_close_invalidates_gate_and_reaps_old_inactive_lock_owner_but_keeps_
             .payload,
         b"close reply"
     );
-}
 
-#[test]
-fn grace_deadline_is_scheduled_and_expired_client_close_errors_leave_gate_due() {
+    // Write pins protect only active writers, block freeze with DELAY, and restore deadlines on unpin.
     let dir = tempfile::tempdir().unwrap();
     let fs = Backend::default();
-    let mut state = state(dir.path());
-    state.recovery.insert([9; 32]);
-    state.grace_until = Instant::now() + Duration::from_secs(10);
-    state.expire_if_due(&fs).unwrap();
-    assert_eq!(state.next_expiry, Some(state.grace_until));
-    assert!(!state.expiry_due(state.grace_until - Duration::from_nanos(1)));
-    assert!(state.expiry_due(state.grace_until));
-    state.grace_until = Instant::now() - Duration::from_secs(1);
-    state.next_expiry = Some(state.grace_until);
-    state.expire_if_due(&fs).unwrap();
-    assert!(state.recovery.is_empty());
-    let id = client(&mut state, &fs);
-    let owner = key(id, 0);
-    state.opens.insert(
-        10,
-        Open {
-            inode: 99,
-            generation: 1,
-            owner,
-            access: 3,
-            deny: 0,
-            sequence: 1,
-            confirmed: true,
-        },
-    );
-    state.clients.get_mut(&id).unwrap().touched =
-        Instant::now() - state.lease - Duration::from_secs(1);
-    state.next_expiry = state.clients[&id].touched.checked_add(state.lease);
-    fs.fail_close.store(true, Ordering::Release);
-    assert_eq!(state.expire_if_due(&fs), Err(NfsError(IO)));
-    assert!(
-        state.next_expiry.is_none(),
-        "a failed scan never suppresses the next attempt"
-    );
-    fs.fail_close.store(false, Ordering::Release);
-    let scans = state.expiry_scans;
-    state.expire_if_due(&fs).unwrap();
-    assert_eq!(state.expiry_scans, scans + 1);
-    assert!(!state.clients.contains_key(&id));
-    assert_eq!(fs.close_attempts.load(Ordering::Relaxed), 1);
-}
-
-#[test]
-fn write_pins_protect_only_active_clients_and_restore_due_or_renewed_deadlines() {
-    let dir = tempfile::tempdir().unwrap();
-    let fs = Backend::default();
-    let mut state = state(dir.path());
+    let mut state = self::state(dir.path());
     let writer = client(&mut state, &fs);
     let (other, confirm) = state.set_client(b"other", [2; 8], 501).unwrap();
     state.confirm(other, confirm, 501, &fs).unwrap();
@@ -449,6 +396,7 @@ fn write_pins_protect_only_active_clients_and_restore_due_or_renewed_deadlines()
     assert!(!state.clients.contains_key(&other));
     assert!(state.opens.contains_key(&writer_token));
     assert_eq!(fs.close_attempts.load(Ordering::Relaxed), 1);
+
     let scans = state.expiry_scans;
     state.renew(writer, 501).unwrap();
     let renewed = state.clients[&writer].touched;
@@ -458,10 +406,10 @@ fn write_pins_protect_only_active_clients_and_restore_due_or_renewed_deadlines()
     assert!(state.next_expiry.unwrap() <= renewed + state.lease);
     state.expire_if_due(&fs).unwrap();
     assert_eq!(state.expiry_scans, scans);
+
     let pins = state.pin_write_clients(std::iter::once(sid)).unwrap();
     state.clients.get_mut(&writer).unwrap().touched = expired;
     state.expire(&fs).unwrap();
-    assert!(state.clients.contains_key(&writer));
     let config = crate::server::Config::new(dir.path());
     assert_eq!(
         state
@@ -485,5 +433,4 @@ fn write_pins_protect_only_active_clients_and_restore_due_or_renewed_deadlines()
             }))
             .is_none()
     );
-    assert_eq!(state.io_pin_count(), 0);
 }

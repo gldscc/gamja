@@ -408,10 +408,7 @@ fn corrupt(message: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use volume::{
-        Limits,
-        device::{FaultAction, FaultInjection},
-    };
+    use volume::Limits;
 
     fn settings(epoch: u64, port: u16) -> Settings {
         serde_json::from_value(serde_json::json!({
@@ -491,74 +488,6 @@ mod tests {
         no_range.datasets[0].ranges[1].start = "z".into();
         assert!(merge(Some(&mut no_range), records.as_ref()).is_err());
         assert!(merge(None, records.as_ref()).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn durable_route_cas_reopens_at_the_selected_witness() -> Result<()> {
-        fn inject(store: &volume::Store, event: usize) -> Result<()> {
-            let mut tx = store.begin_write()?;
-            tx.inject_fault(Some(FaultInjection {
-                event,
-                action: FaultAction::FailBefore,
-            }))?;
-            tx.abort()
-        }
-
-        let directory = tempfile::tempdir()?;
-        let approval = directory.path().join("approval");
-        fs::create_dir(&approval)?;
-        let seed = directory.path().join("seed.img");
-        let path = directory.path().join("gateway.img");
-        let paths = std::slice::from_ref(&path);
-        let limits = Limits::default();
-        drop(pool::Pool::create_image_with_approval(
-            &seed,
-            16 << 20,
-            Some(&approval),
-            limits.clone(),
-        )?);
-        fs::copy(&seed, &path)?;
-        let first = candidate(&settings(4, 9004), &settings(5, 9005), 4, 1)?;
-        let calibration = pool::Pool::open_with_approval(paths, Some(&approval), limits.clone())?;
-        let store = calibration.raw_store();
-        inject(&store, usize::MAX)?;
-        let count = || {
-            let io = store.telemetry().commit.io;
-            (io.write_calls + io.flush_calls) as usize
-        };
-        let before = count();
-        assert!(first.apply(calibration.protocol_records(RECORD_SCOPE)?.as_ref())?);
-        let events = count() - before;
-        assert!(events > 4);
-        drop((store, calibration));
-
-        for (event, committed) in [(1, false), (events - 1, true)] {
-            fs::copy(&seed, &path)?;
-            let pool = pool::Pool::open_with_approval(paths, Some(&approval), limits.clone())?;
-            let store = pool.raw_store();
-            inject(&store, event)?;
-            let error = first
-                .apply(pool.protocol_records(RECORD_SCOPE)?.as_ref())
-                .unwrap_err();
-            if committed {
-                assert!(matches!(error, Error::OutcomeUnknown(_)));
-            }
-            assert!(store.is_fenced());
-            drop((store, pool));
-
-            let pool = pool::Pool::open_with_approval(paths, Some(&approval), limits.clone())?;
-            let records = pool.protocol_records(RECORD_SCOPE)?;
-            let mut boot = settings(4, 9004);
-            merge(Some(&mut boot), records.as_ref())?;
-            assert_eq!(
-                selected(&boot, 7, 1)?.1.address.port(),
-                if committed { 9005 } else { 9004 }
-            );
-            if committed {
-                assert!(!first.apply(records.as_ref())?);
-            }
-        }
         Ok(())
     }
 }

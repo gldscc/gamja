@@ -407,69 +407,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn writer_revocation_does_not_skip_the_last_full_reusable_extent() -> Result<()> {
+    fn writer_revocation_preserves_last_full_reusable_extent_and_uses_partial_member() -> Result<()>
+    {
         use std::collections::BTreeMap;
 
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("group.img");
-        let mut group = Group::create_image(
-            &path,
-            format::DATA_START + 4 * SEGMENT_BYTES + 2 * PAGE_BYTES as u64,
-        )?;
-        let mut live = BTreeMap::new();
-        loop {
-            match group.append_page(&[0; PAGE_BYTES]) {
-                Ok(addr) => {
-                    live.entry(addr.segment).or_insert(addr);
-                }
-                Err(error) if error.is_segment_reserve_exhausted() => break,
-                Err(error) => return Err(error),
-            }
-        }
-        assert_eq!(live.len(), 3);
-        group.maintenance_mode(true);
-        group.append_page(&[0; PAGE_BYTES])?;
-        group.maintenance_mode(false);
-        group.commit(None)?;
-        assert_eq!(
-            group
-                .collect_segments(|_, mark| {
-                    for address in live.values() {
-                        mark(*address, PAGE_BYTES)?;
+        // 1. Writer revocation does not skip the last full reusable extent.
+        {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("group.img");
+            let mut group = Group::create_image(
+                &path,
+                format::DATA_START + 4 * SEGMENT_BYTES + 2 * PAGE_BYTES as u64,
+            )?;
+            let mut live = BTreeMap::new();
+            loop {
+                match group.append_page(&[0; PAGE_BYTES]) {
+                    Ok(addr) => {
+                        live.entry(addr.segment).or_insert(addr);
                     }
-                    Ok(())
-                })?
-                .free_segments,
-            1
-        );
-        assert_eq!(group.empty_segment_capacity(PAGE_BYTES)?, 2);
+                    Err(error) if error.is_segment_reserve_exhausted() => break,
+                    Err(error) => return Err(error),
+                }
+            }
+            assert_eq!(live.len(), 3);
+            group.maintenance_mode(true);
+            group.append_page(&[0; PAGE_BYTES])?;
+            group.maintenance_mode(false);
+            group.commit(None)?;
+            assert_eq!(
+                group
+                    .collect_segments(|_, mark| {
+                        for address in live.values() {
+                            mark(*address, PAGE_BYTES)?;
+                        }
+                        Ok(())
+                    })?
+                    .free_segments,
+                1
+            );
+            assert_eq!(group.empty_segment_capacity(PAGE_BYTES)?, 2);
+            group.writer_revocation(true);
+            assert!(
+                group
+                    .append_page(&[0; PAGE_BYTES])
+                    .unwrap_err()
+                    .is_segment_reserve_exhausted()
+            );
+            group.writer_revocation(false);
+            drop(group);
 
-        group.writer_revocation(true);
-        assert!(
-            group
-                .append_page(&[0; PAGE_BYTES])
-                .unwrap_err()
-                .is_segment_reserve_exhausted()
-        );
-        group.writer_revocation(false);
-        drop(group);
+            let reopened = Group::open(&[path])?;
+            assert_eq!(reopened.empty_segment_capacity(PAGE_BYTES)?, 2);
+            assert_eq!(
+                reopened.empty_segment_capacity(SEGMENT_BYTES as usize - PAGE_BYTES)?,
+                1
+            );
+        }
 
-        let reopened = Group::open(&[path])?;
-        assert_eq!(reopened.empty_segment_capacity(PAGE_BYTES)?, 2);
-        assert_eq!(
-            reopened.empty_segment_capacity(SEGMENT_BYTES as usize - PAGE_BYTES)?,
-            1
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn writer_revocation_uses_partial_member_without_spending_last_full_extent() -> Result<()> {
+        // 2. Writer revocation allocates from a partial member without spending the last full extent.
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("control.img");
         let mut group = Group::create_image(&path, format::DATA_START + 4 * SEGMENT_BYTES)?;
         let partial = group.join_image(directory.path().join("partial.img"), 16 << 20)?;
-
         loop {
             match group.append_page(&[0; PAGE_BYTES]) {
                 Ok(_) => {}

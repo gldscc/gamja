@@ -79,17 +79,11 @@ fn admission(workers: usize, connections: usize) -> Result<()> {
     Ok(())
 }
 #[test]
-fn active_backend_workers_are_bounded_and_excess_requests_do_not_enter_backend() -> Result<()> {
-    admission(1, 4)
-}
-#[test]
-fn active_connections_are_bounded_even_when_more_backend_workers_are_available() -> Result<()> {
-    admission(2, 1)
-}
-
-#[test]
-fn reuse_does_not_expire_an_active_request_at_the_connection_start_deadline() -> Result<()> {
+fn admission_bounds_workers_connections_and_keepalive_request_deadlines() -> Result<()> {
     use model::ObjectCondition;
+
+    admission(1, 4)?;
+    admission(2, 1)?;
 
     let parent = tempfile::tempdir()?;
     let pool = pool::Pool::create_image(

@@ -182,8 +182,8 @@ mod tests {
     use super::*;
     use std::{sync::mpsc, time::Duration};
 
-    #[test]
-    fn a_pending_body_yields_its_ingress_permit() {
+    #[tokio::test]
+    async fn body_ingress_yields_when_pending_and_staged_credits_follow_detached_worker() {
         let gate = Arc::new(Semaphore::new(1));
         let ingress = || BodyIngress {
             gate: PollSemaphore::new(gate.clone()),
@@ -212,16 +212,12 @@ mod tests {
             Poll::Ready(Ok(None))
         ));
         assert_eq!(gate.available_permits(), 1);
-    }
 
-    #[tokio::test]
-    async fn staged_upload_credits_follow_the_detached_worker() {
         let credits = Credits::new(4, 16 * 1024, 1024, [true; 3]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
-        let ingress = Arc::new(Semaphore::new(1));
         let response = admit(
             Some(credits.clone()),
-            Some(ingress.clone()),
+            Some(gate.clone()),
             Some(4096),
             0,
             deadline,
@@ -250,12 +246,12 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
         drop(response);
         assert_eq!((usage().requests, usage().bytes), (1, 4096));
-        assert_eq!(ingress.available_permits(), 1);
+        assert_eq!(gate.available_permits(), 1);
         release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             while {
                 let row = usage();
-                (row.requests, row.bytes, ingress.available_permits()) != (0, 0, 1)
+                (row.requests, row.bytes, gate.available_permits()) != (0, 0, 1)
             } {
                 tokio::task::yield_now().await;
             }

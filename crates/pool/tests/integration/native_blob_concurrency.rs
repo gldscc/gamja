@@ -43,7 +43,8 @@ impl Read for Observed {
 }
 
 #[test]
-fn slow_streams_do_not_hold_global_writer_and_operation_admission_is_bounded() -> Result<()> {
+fn stream_concurrency_and_memory_pressure_enforce_admission_without_holding_writer() -> Result<()> {
+    // 1. Slow streams do not hold the global writer and cap active operation admission.
     let f = Fixture::new()?;
     let (started, receiver) = mpsc::channel();
     let mut threads = Vec::new();
@@ -84,12 +85,8 @@ fn slow_streams_do_not_hold_global_writer_and_operation_admission_is_bounded() -
     for release in releases {
         release.send(()).unwrap();
     }
-    let results: Vec<_> = threads
-        .into_iter()
-        .map(|task| task.join().unwrap())
-        .collect();
-    for (index, result) in results.into_iter().enumerate() {
-        let receipt = match result {
+    for (index, task) in threads.into_iter().enumerate() {
+        let receipt = match task.join().unwrap() {
             Ok(receipt) => receipt,
             Err(Error::ResourceExhausted(_)) => receipt(&f.blob, index as u128 + 1, b"same")?,
             Err(error) => return Err(error),
@@ -100,13 +97,10 @@ fn slow_streams_do_not_hold_global_writer_and_operation_admission_is_bounded() -
     assert_eq!(stats.prepared_operations, 4);
     assert_eq!(stats.unique_chunks, 1);
     assert!(f.store.budget_stats().peak_bytes <= f.store.limits().memory_bytes);
-    Ok(())
-}
 
-#[test]
-fn memory_pressure_rejects_before_reading_input_and_does_not_publish_success() -> Result<()> {
+    // 2. Memory pressure rejects before reading input and publishes nothing.
     let directory = tempfile::tempdir()?;
-    let path = directory.path().join("pool.img");
+    let path = directory.path().join("pressure.img");
     let limits = Limits {
         memory_bytes: 8 * 1024 * 1024,
         cache_bytes: 128 * 1024,

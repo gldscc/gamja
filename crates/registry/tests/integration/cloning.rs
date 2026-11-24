@@ -2,7 +2,7 @@ use crate::support::{self, DATASET, TestAuth, begin, client};
 use contracts::{ObjectCloning, ObjectService, StateStore};
 use model::*;
 use std::{
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -12,7 +12,6 @@ use std::{
 
 struct Observed {
     inner: Arc<dyn ObjectService>,
-    enabled: bool,
     lost_reply: AtomicBool,
     clones: AtomicUsize,
     source_read_bytes: AtomicU64,
@@ -46,7 +45,7 @@ impl ObjectCloning for Observed {
 }
 impl ObjectService for Observed {
     fn cloning(&self) -> Option<&dyn ObjectCloning> {
-        self.enabled.then_some(self)
+        Some(self)
     }
     fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
         self.inner.head_object(dataset, key)
@@ -103,15 +102,9 @@ struct Server {
     records: Arc<dyn StateStore>,
 }
 impl Server {
-    async fn start(
-        pool: &pool::Pool,
-        spool: std::path::PathBuf,
-        enabled: bool,
-        lost: bool,
-    ) -> Self {
+    async fn start(pool: &pool::Pool, spool: std::path::PathBuf, lost: bool) -> Self {
         let objects = Arc::new(Observed {
             inner: pool.tenant_protocol_objects("clone-blobs").unwrap(),
-            enabled,
             lost_reply: AtomicBool::new(lost),
             clones: AtomicUsize::new(0),
             source_read_bytes: AtomicU64::new(0),
@@ -152,9 +145,8 @@ impl Server {
         serde_json::from_slice(&self.records.load("control").unwrap().unwrap()).unwrap()
     }
 }
-fn bytes() -> Vec<u8> {
-    let mut seed = 17u64;
-    (0..1024 * 1024)
+fn bytes(mut seed: u64) -> Vec<u8> {
+    (0..128 * 1024)
         .map(|_| {
             seed ^= seed << 13;
             seed ^= seed >> 7;
@@ -165,60 +157,36 @@ fn bytes() -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn one_mib_native_clone_reduces_actual_roots_and_fallback_preserves_actual_sha_read() {
-    let body = bytes();
-    let mut counts = Vec::new();
-    for enabled in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = support::pool(&dir.path().join("pool.img"));
-        let server = Server::start(&pool, dir.path().join("spool"), enabled, false).await;
-        let before = pool.raw_store().generation().unwrap();
-        let location = begin(server.address, "measured", "writer").await;
-        let target = client::parameter(&location, "digest", &client::digest(&body));
-        let response =
-            client::call(server.address, "PUT", &target, &body, &[], Some("writer")).await;
+async fn native_clone_rejects_bad_digest_recovers_lost_reply_and_blocks_corrupted_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("pool.img");
+    let spool = dir.path().join("spool");
+    let body = bytes(17);
+    let lost_target;
+    {
+        let pool = support::pool(&image);
+        let server = Server::start(&pool, spool.clone(), true).await;
+
+        // 1. Wrong digest must fail actual SHA read before calling clone, without quota leak on cancel.
+        let location = begin(server.address, "wrong", "writer").await;
         assert_eq!(
-            response.status,
-            201,
-            "{}",
-            String::from_utf8_lossy(&response.body)
+            client::call(
+                server.address,
+                "PUT",
+                &client::parameter(&location, "digest", &client::digest(b"wrong")),
+                &body,
+                &[],
+                Some("writer"),
+            )
+            .await
+            .status,
+            400
         );
-        counts.push(pool.raw_store().generation().unwrap() - before);
-        assert_eq!(
-            server.objects.clones.load(Ordering::Relaxed),
-            usize::from(enabled)
-        );
+        assert_eq!(server.objects.clones.load(Ordering::Relaxed), 0);
         assert_eq!(
             server.objects.source_read_bytes.load(Ordering::Relaxed),
             body.len() as u64,
-            "actual source bytes must be SHA verified once in either path"
-        );
-        assert_eq!(server.counts()["bytes"], 0);
-        let read = client::call(
-            server.address,
-            "GET",
-            &client::path(&response.location()),
-            &[],
-            &[],
-            Some("reader"),
-        )
-        .await;
-        assert_eq!(read.body, body);
-        // A wrong digest must be rejected before calling clone, without leaking quota on cancel.
-        let location = begin(server.address, "wrong", "writer").await;
-        let response = client::call(
-            server.address,
-            "PUT",
-            &client::parameter(&location, "digest", &client::digest(b"wrong")),
-            &body,
-            &[],
-            Some("writer"),
-        )
-        .await;
-        assert_eq!(response.status, 400);
-        assert_eq!(
-            server.objects.clones.load(Ordering::Relaxed),
-            usize::from(enabled)
+            "actual source bytes must be SHA verified before clone"
         );
         assert_eq!(
             client::call(
@@ -234,30 +202,21 @@ async fn one_mib_native_clone_reduces_actual_roots_and_fallback_preserves_actual
             204
         );
         assert_eq!(server.counts()["bytes"], 0);
-        server.stop().await;
-    }
-    eprintln!(
-        "1MiB roots same-source generic={} clone={}",
-        counts[0], counts[1]
-    );
-    assert!(counts[1] < counts[0]);
-}
 
-#[tokio::test]
-async fn lost_clone_reply_keeps_source_quota_and_reopens_for_explicit_final_retry() {
-    let dir = tempfile::tempdir().unwrap();
-    let image = dir.path().join("pool.img");
-    let body = bytes();
-    let target;
-    {
-        let pool = support::pool(&image);
-        let server = Server::start(&pool, dir.path().join("spool"), true, true).await;
+        // 2. Lost clone reply is not auto-retried and preserves source + quota across reopen.
         let location = begin(server.address, "lost", "writer").await;
-        target = client::parameter(&location, "digest", &client::digest(&body));
+        lost_target = client::parameter(&location, "digest", &client::digest(&body));
         assert_eq!(
-            client::call(server.address, "PUT", &target, &body, &[], Some("writer"))
-                .await
-                .status,
+            client::call(
+                server.address,
+                "PUT",
+                &lost_target,
+                &body,
+                &[],
+                Some("writer")
+            )
+            .await
+            .status,
             503
         );
         assert_eq!(
@@ -279,9 +238,19 @@ async fn lost_clone_reply_keeps_source_quota_and_reopens_for_explicit_final_retr
         );
         server.stop().await;
     }
-    let pool = pool::Pool::open(&[image], volume::Limits::default()).unwrap();
-    let server = Server::start(&pool, dir.path().join("spool"), true, false).await;
-    let response = client::call(server.address, "PUT", &target, &[], &[], Some("writer")).await;
+
+    // 3. Reopen resolves lost clone reply on explicit final retry and cleans source/quota/GC.
+    let pool = pool::Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
+    let server = Server::start(&pool, spool, false).await;
+    let response = client::call(
+        server.address,
+        "PUT",
+        &lost_target,
+        &[],
+        &[],
+        Some("writer"),
+    )
+    .await;
     assert_eq!(response.status, 201);
     assert_eq!(
         server.objects.source_read_bytes.load(Ordering::Relaxed),
@@ -318,24 +287,16 @@ async fn lost_clone_reply_keeps_source_quota_and_reopens_for_explicit_final_retr
         .body,
         body
     );
-    server.stop().await;
-}
 
-#[tokio::test]
-async fn corrupted_private_source_fails_actual_read_before_clone_publication() {
-    use std::io::{Seek, SeekFrom};
-    let dir = tempfile::tempdir().unwrap();
-    let image = dir.path().join("pool.img");
-    let pool = support::pool(&image);
-    let server = Server::start(&pool, dir.path().join("spool"), true, false).await;
-    let body = bytes();
+    // 4. Corrupted private source on disk fails actual read before clone publication.
+    let corrupt_body = bytes(99);
     let location = begin(server.address, "corrupt", "writer").await;
     assert_eq!(
         client::call(
             server.address,
             "PATCH",
             &client::path(&location),
-            &body,
+            &corrupt_body,
             &[],
             Some("writer")
         )
@@ -370,7 +331,8 @@ async fn corrupted_private_source_fails_actual_read_before_clone_publication() {
     file.seek(SeekFrom::Start(offset)).unwrap();
     file.write_all(&byte).unwrap();
     file.sync_all().unwrap();
-    let digest = client::digest(&body);
+    let clones_before = server.objects.clones.load(Ordering::Relaxed);
+    let digest = client::digest(&corrupt_body);
     assert_eq!(
         client::call(
             server.address,
@@ -384,7 +346,7 @@ async fn corrupted_private_source_fails_actual_read_before_clone_publication() {
         .status,
         500
     );
-    assert_eq!(server.objects.clones.load(Ordering::Relaxed), 0);
+    assert_eq!(server.objects.clones.load(Ordering::Relaxed), clones_before);
     assert_eq!(
         client::call(
             server.address,

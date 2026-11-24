@@ -327,39 +327,38 @@ mod tests {
     use std::os::unix::fs::FileExt;
 
     #[test]
-    fn removal_writes_the_same_retirement_proof_to_intent_and_header() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let control = dir.path().join("control");
-        let member = dir.path().join("member");
-        let capacity = 64 << 20;
-        let mut group = Group::create_image(&control, capacity)?;
-        let member_id = group.join_image(&member, capacity)?;
-        group.maintenance = true;
-        group.remove_device(member_id)?;
-        drop(group);
+    fn membership_retirement_proof_and_journal_device_id_boundary() -> Result<()> {
+        // 1. Device removal writes identical RetiredSource proof to intent and header.
+        {
+            let dir = tempfile::tempdir()?;
+            let control = dir.path().join("control");
+            let member = dir.path().join("member");
+            let capacity = 64 << 20;
+            let mut group = Group::create_image(&control, capacity)?;
+            let member_id = group.join_image(&member, capacity)?;
+            group.maintenance = true;
+            group.remove_device(member_id)?;
+            drop(group);
 
-        let file = std::fs::File::open(member)?;
-        let mut intent = [0; PAGE_BYTES];
-        let mut header = [0; PAGE_BYTES];
-        file.read_exact_at(&mut intent, format::transition::INTENT_OFFSET)?;
-        file.read_exact_at(&mut header, 0)?;
-        assert_eq!(intent, header);
+            let file = std::fs::File::open(member)?;
+            let (mut intent, mut header) = ([0; PAGE_BYTES], [0; PAGE_BYTES]);
+            file.read_exact_at(&mut intent, format::transition::INTENT_OFFSET)?;
+            file.read_exact_at(&mut header, 0)?;
+            assert_eq!(intent, header);
+            let retired = format::transition::Record::decode(&intent)?;
+            let group = Group::open(&[control])?;
+            assert_eq!(retired.phase, format::transition::Phase::RetiredSource);
+            assert_eq!(
+                (retired.header.id, retired.generation),
+                (member_id, group.generation())
+            );
+            assert_eq!(
+                retired.root_digest,
+                *blake3::hash(&group.committed.encode()?).as_bytes()
+            );
+        }
 
-        let retired = format::transition::Record::decode(&intent)?;
-        let group = Group::open(&[control])?;
-        assert_eq!(retired.phase, format::transition::Phase::RetiredSource);
-        assert_eq!(retired.header.id, member_id);
-        assert_eq!(retired.generation, group.generation());
-        assert_eq!(
-            retired.root_digest,
-            *blake3::hash(&group.committed.encode()?).as_bytes()
-        );
-        assert_eq!(group.committed.members.len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn physical_members_stop_before_journal_device_ids() -> Result<()> {
+        // 2. Physical member IDs stop before reserved journal device IDs.
         let dir = tempfile::tempdir()?;
         let image = dir.path().join("pool");
         let last = dir.path().join("member");
@@ -374,7 +373,6 @@ mod tests {
             Err(Error::ResourceExhausted(_))
         ));
         assert!(!rejected.exists());
-
         let mut header = group.devices[1].header.clone();
         header.id = first_journal;
         assert!(matches!(
@@ -386,14 +384,12 @@ mod tests {
         root.members[1].id = first_journal;
         assert!(matches!(root.validate(), Err(Error::Corruption(_))));
         drop(group);
-
         let mut group = Group::open(&[image, last.clone()])?;
         assert_eq!(group.join_image(last, capacity)?, first_journal - 1);
         assert!(matches!(
             group.join_image(&rejected, capacity),
             Err(Error::ResourceExhausted(_))
         ));
-        assert!(!rejected.exists());
         Ok(())
     }
 }

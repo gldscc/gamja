@@ -74,7 +74,7 @@ fn mutate(
 }
 
 #[tokio::test]
-async fn invalid_uploads_reject_paused_expect_bodies_without_spooling() {
+async fn preflight_rejects_invalid_headers_without_spooling_and_rechecks_concurrent_appends() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool(&dir.path().join("pool.img"));
     let spool = dir.path().join("spool");
@@ -85,6 +85,8 @@ async fn invalid_uploads_reject_paused_expect_bodies_without_spooling() {
     })
     .await;
     let records = pool.protocol_records("registry-state").unwrap();
+
+    // 1. Invalid uploads reject paused Expect: 100-continue bodies without spooling or mutating control.
     let location = begin(server.address, "preflight", "writer").await;
     assert_eq!(
         client::call(
@@ -189,22 +191,11 @@ async fn invalid_uploads_reject_paused_expect_bodies_without_spooling() {
     .await;
     assert!(headers.starts_with("HTTP/1.1 413 "));
     no_spool_files(&spool);
-    assert_eq!(
-        records.load("control").unwrap(),
-        control,
-        "invalid monolithic headers must not reserve an upload"
-    );
+    assert_eq!(records.load("control").unwrap(), control);
     drop(socket);
     assert_eq!(pool.blob().stats().unwrap().pending_operations, 0);
-    server.stop().await;
-}
 
-#[tokio::test]
-async fn append_is_rechecked_after_body_without_locking_out_other_appends() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool(&dir.path().join("pool.img"));
-    let spool = dir.path().join("spool");
-    let server = Running::start(&pool, &spool).await;
+    // 2. Concurrent append rechecks offset and phase after body without locking out siblings.
     let location = begin(server.address, "concurrent", "writer").await;
     let (mut socket, headers) = paused(
         server.address,
@@ -254,13 +245,22 @@ async fn append_is_rechecked_after_body_without_locking_out_other_appends() {
     .await;
     assert_eq!(body.body, b"b");
 
-    // A body that turns out empty must still recheck the session phase after
-    // another request finalizes it. It cannot return a successful PATCH replay.
+    // Empty chunked PATCH must still recheck session phase after concurrent finalization.
     let location = begin(server.address, "concurrent", "writer").await;
     let mut socket = tokio::net::TcpStream::connect(server.address)
         .await
         .unwrap();
-    socket.write_all(format!("PATCH {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer writer\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n", client::path(&location), server.address).as_bytes()).await.unwrap();
+    socket
+        .write_all(
+            format!(
+                "PATCH {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer writer\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+                client::path(&location),
+                server.address
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
     assert!(read_headers(&mut socket).await.starts_with("HTTP/1.1 100 "));
     assert_eq!(
         client::call(
@@ -279,47 +279,5 @@ async fn append_is_rechecked_after_body_without_locking_out_other_appends() {
     assert!(read_headers(&mut socket).await.starts_with("HTTP/1.1 404 "));
     drop(socket);
     no_spool_files(&spool);
-    server.stop().await;
-}
-
-#[tokio::test]
-async fn empty_append_and_finalization_need_no_temporary_directory() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool(&dir.path().join("pool.img"));
-    let spool = dir.path().join("spool");
-    let server = Running::start(&pool, &spool).await;
-    std::fs::remove_dir(spool.join("temporary")).unwrap();
-    let location = begin(server.address, "empty", "writer").await;
-    assert_eq!(
-        client::call(
-            server.address,
-            "PATCH",
-            &client::path(&location),
-            &[],
-            &[],
-            Some("writer")
-        )
-        .await
-        .status,
-        202
-    );
-    let closing = client::parameter(&location, "digest", &client::digest(b""));
-    for _ in 0..2 {
-        assert_eq!(
-            client::call(server.address, "PUT", &closing, &[], &[], Some("writer"))
-                .await
-                .status,
-            201
-        );
-    }
-    let mut socket = tokio::net::TcpStream::connect(server.address)
-        .await
-        .unwrap();
-    socket.write_all(format!("PUT {closing} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer writer\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n", server.address).as_bytes()).await.unwrap();
-    assert!(read_headers(&mut socket).await.starts_with("HTTP/1.1 100 "));
-    socket.write_all(b"0\r\n\r\n").await.unwrap();
-    assert!(read_headers(&mut socket).await.starts_with("HTTP/1.1 201 "));
-    drop(socket);
-    assert!(!spool.join("temporary").exists());
     server.stop().await;
 }

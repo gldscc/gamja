@@ -1,6 +1,8 @@
 use crate::support::{client::*, *};
+
 #[tokio::test]
 async fn resumable_upload_offset_owner_and_final_body_survive_native_reopen() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("native.img");
     let spool = dir.path().join("spool");
@@ -65,11 +67,99 @@ async fn resumable_upload_offset_owner_and_final_body_survive_native_reopen() {
     )
     .await;
     assert!([403, 404].contains(&intruder.status));
+
+    // Disconnected PATCH must not ack offset or create native pending preparations.
+    let disconnected = begin(server.address, "disconnect", "writer").await;
+    let mut socket = tokio::net::TcpStream::connect(server.address)
+        .await
+        .unwrap();
+    let header = format!(
+        "PATCH {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer writer\r\nContent-Type: application/octet-stream\r\nContent-Range: 0-1023\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n",
+        path(&disconnected),
+        server.address
+    );
+    socket.write_all(header.as_bytes()).await.unwrap();
+    socket.write_all(b"short").await.unwrap();
+    socket.shutdown().await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        socket.take(16384).read_to_end(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let status = call(
+        server.address,
+        "GET",
+        &path(&disconnected),
+        &[],
+        &[],
+        Some("writer"),
+    )
+    .await;
+    assert_eq!(status.status, 204);
+    assert_eq!(status.headers["range"], "0-0");
+    assert_eq!(
+        pool.blob().stats().unwrap().pending_operations,
+        0,
+        "HTTP failure must finish before entering irreversible native preparation"
+    );
+    assert_eq!(
+        call(
+            server.address,
+            "DELETE",
+            &path(&disconnected),
+            &[],
+            &[],
+            Some("writer")
+        )
+        .await
+        .status,
+        204
+    );
+
     server.stop().await;
     drop(pool);
     std::fs::remove_dir_all(&spool).unwrap();
     let pool = pool::Pool::open(&[image], volume::Limits::default()).unwrap();
-    let server = Running::start(&pool, &spool).await;
+    let server = Running::configured(&pool, &spool, |config| {
+        config.max_blob_bytes = 64;
+        config.max_patch_bytes = 32;
+        config.max_spool_bytes = 64;
+        config.max_uploads = 1;
+    })
+    .await;
+    // Active upload persisted across reopen enforces max_uploads=1 (429) and max_patch_bytes (413).
+    assert_eq!(
+        call(
+            server.address,
+            "POST",
+            "/v2/quota/blobs/uploads/",
+            &[],
+            &[],
+            Some("writer")
+        )
+        .await
+        .status,
+        429
+    );
+    assert_eq!(
+        call(
+            server.address,
+            "PATCH",
+            &path(&location),
+            &[1; 33],
+            &[
+                ("content-type", "application/octet-stream"),
+                ("content-range", "3-35"),
+            ],
+            Some("writer")
+        )
+        .await
+        .status,
+        413
+    );
     let status = call(
         server.address,
         "GET",
@@ -136,8 +226,40 @@ async fn resumable_upload_offset_owner_and_final_body_survive_native_reopen() {
     assert_eq!(head.status, 200);
     assert_eq!(head.headers["content-length"], "7");
     assert!(head.body.is_empty());
+
+    // Canceling an active upload frees the upload quota slot for a fresh session.
+    let first = begin(server.address, "quota", "writer").await;
+    assert_eq!(
+        call(
+            server.address,
+            "POST",
+            "/v2/quota/blobs/uploads/",
+            &[],
+            &[],
+            Some("writer")
+        )
+        .await
+        .status,
+        429
+    );
+    assert_eq!(
+        call(
+            server.address,
+            "DELETE",
+            &path(&first),
+            &[],
+            &[],
+            Some("writer")
+        )
+        .await
+        .status,
+        204
+    );
+    let second = begin(server.address, "quota", "writer").await;
+    assert_ne!(first, second);
     server.stop().await;
 }
+
 #[tokio::test]
 async fn digest_rejection_authentication_and_repository_visibility_are_separate() {
     let dir = tempfile::tempdir().unwrap();
@@ -290,55 +412,6 @@ async fn digest_rejection_authentication_and_repository_visibility_are_separate(
     );
     server.stop().await;
 }
-#[tokio::test]
-async fn upload_size_quota_and_cancel_are_bounded() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool(&dir.path().join("native.img"));
-    let server = Running::configured(&pool, &dir.path().join("spool"), |config| {
-        config.max_blob_bytes = 64;
-        config.max_patch_bytes = 32;
-        config.max_spool_bytes = 64;
-        config.max_uploads = 1;
-    })
-    .await;
-    let location = begin(server.address, "quota", "writer").await;
-    let full = call(
-        server.address,
-        "POST",
-        "/v2/quota/blobs/uploads/",
-        &[],
-        &[],
-        Some("writer"),
-    )
-    .await;
-    assert_eq!(full.status, 429);
-    let oversized = call(
-        server.address,
-        "PATCH",
-        &path(&location),
-        &[1; 33],
-        &[
-            ("content-type", "application/octet-stream"),
-            ("content-range", "0-32"),
-        ],
-        Some("writer"),
-    )
-    .await;
-    assert_eq!(oversized.status, 413);
-    let canceled = call(
-        server.address,
-        "DELETE",
-        &path(&location),
-        &[],
-        &[],
-        Some("writer"),
-    )
-    .await;
-    assert_eq!(canceled.status, 204);
-    let second = begin(server.address, "quota", "writer").await;
-    assert_ne!(location, second);
-    server.stop().await;
-}
 
 #[tokio::test]
 async fn monolithic_post_and_empty_blob_finalization_preserve_digest_and_length() {
@@ -382,50 +455,5 @@ async fn monolithic_post_and_empty_blob_finalization_preserve_digest_and_length(
     .await;
     assert_eq!(head.status, 200);
     assert_eq!(head.headers["content-length"], "0");
-    server.stop().await;
-}
-
-#[tokio::test]
-async fn disconnected_patch_does_not_ack_offset_or_create_native_pending_preparations() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool(&dir.path().join("native.img"));
-    let server = Running::start(&pool, &dir.path().join("spool")).await;
-    let location = begin(server.address, "disconnect", "writer").await;
-    let mut socket = tokio::net::TcpStream::connect(server.address)
-        .await
-        .unwrap();
-    let header = format!(
-        "PATCH {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer writer\r\nContent-Type: application/octet-stream\r\nContent-Range: 0-1023\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n",
-        path(&location),
-        server.address
-    );
-    socket.write_all(header.as_bytes()).await.unwrap();
-    socket.write_all(b"short").await.unwrap();
-    socket.shutdown().await.unwrap();
-    let mut response = Vec::new();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        socket.take(16384).read_to_end(&mut response),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let status = call(
-        server.address,
-        "GET",
-        &path(&location),
-        &[],
-        &[],
-        Some("writer"),
-    )
-    .await;
-    assert_eq!(status.status, 204);
-    assert_eq!(status.headers["range"], "0-0");
-    assert_eq!(
-        pool.blob().stats().unwrap().pending_operations,
-        0,
-        "HTTP failure must finish before entering irreversible native preparation"
-    );
     server.stop().await;
 }

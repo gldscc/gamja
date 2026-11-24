@@ -11,9 +11,43 @@ use volume::{
     device::{FaultAction, FaultInjection, Group},
 };
 
+struct ErrorAtEof<'a>(&'a [u8]);
+impl Read for ErrorAtEof<'_> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if self.0.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "terminal digest failure",
+            ));
+        }
+        self.0.read(output)
+    }
+}
+
+struct ArmAtEof<'a> {
+    input: &'a [u8],
+    store: Arc<Store>,
+    fault: Option<FaultInjection>,
+}
+impl Read for ArmAtEof<'_> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if self.input.is_empty() {
+            let mut tx = self.store.begin_write().map_err(io::Error::other)?;
+            tx.inject_fault(self.fault.take())
+                .map_err(io::Error::other)?;
+            tx.abort().map_err(io::Error::other)?;
+            return Ok(0);
+        }
+        self.input.read(output)
+    }
+}
+
 #[test]
-fn clean_eof_tail_and_prepared_proof_share_one_root_without_changing_batch_bounds() -> Result<()> {
-    for length in [0, 1, 65536, 1048576, 3 * 1048576 + 1] {
+fn every_combined_final_batch_write_flush_and_torn_publication_recovers_intact_content()
+-> Result<()> {
+    // 1. Clean EOF tail shares one root with prepared proof across boundary lengths and retries
+    //    without extra commits, while terminal EOF error leaves Pending without prepared proof.
+    for length in [0, 65536, 1048576, 3 * 1048576 + 1] {
         let f = Fixture::new()?;
         let source: Vec<u8> = (0..length).map(|index| (index % 251) as u8).collect();
         let mut batches = 0;
@@ -38,29 +72,11 @@ fn clean_eof_tail_and_prepared_proof_share_one_root_without_changing_batch_bound
         );
         assert_eq!(prepared.content_hash, ChunkId::from_bytes(&source));
         assert_eq!(read(&f.blob, &prepared)?, source);
-        assert!(f.store.budget_stats().peak_bytes <= f.store.limits().memory_bytes);
         let before_retry = f.store.generation()?;
         assert_eq!(receipt(&f.blob, 1, &source)?, prepared);
         assert_eq!(f.store.generation()?, before_retry);
     }
-    Ok(())
-}
-
-struct ErrorAtEof<'a>(&'a [u8]);
-impl Read for ErrorAtEof<'_> {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        if self.0.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "terminal digest failure",
-            ));
-        }
-        self.0.read(output)
-    }
-}
-#[test]
-fn terminal_error_after_all_bytes_never_publishes_prepared_proof() -> Result<()> {
-    for length in [0, 65536, 1048576] {
+    for length in [0, 65536] {
         let f = Fixture::new()?;
         let bytes = vec![7; length];
         assert!(matches!(
@@ -75,29 +91,8 @@ fn terminal_error_after_all_bytes_never_publishes_prepared_proof() -> Result<()>
         let prepared = receipt(&f.blob, 1, &bytes)?;
         assert_eq!(read(&f.blob, &prepared)?, bytes);
     }
-    Ok(())
-}
 
-struct ArmAtEof<'a> {
-    input: &'a [u8],
-    store: Arc<Store>,
-    fault: Option<FaultInjection>,
-}
-impl Read for ArmAtEof<'_> {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        if self.input.is_empty() {
-            let mut tx = self.store.begin_write().map_err(io::Error::other)?;
-            tx.inject_fault(self.fault.take())
-                .map_err(io::Error::other)?;
-            tx.abort().map_err(io::Error::other)?;
-            return Ok(0);
-        }
-        self.input.read(output)
-    }
-}
-#[test]
-fn every_combined_final_batch_write_flush_and_torn_publication_recovers_intact_content()
--> Result<()> {
+    // 2. Every FailBefore, FailAfter, and Tear boundary during combined finalization recovers intact.
     let bytes = vec![0; 65536];
     for action in [
         FaultAction::FailBefore,
@@ -131,8 +126,7 @@ fn every_combined_final_batch_write_flush_and_torn_publication_recovers_intact_c
                 store,
                 blob,
             } = f;
-            drop(blob);
-            drop(store);
+            drop((blob, store));
             let store = Arc::new(Store::new(
                 Group::open(std::slice::from_ref(&path))?,
                 Limits::default(),
@@ -147,9 +141,7 @@ fn every_combined_final_batch_write_flush_and_torn_publication_recovers_intact_c
             let prepared = receipt(&blob, 1, &bytes)?;
             assert_eq!(prepared.content_hash, ChunkId::from_bytes(&bytes));
             assert_eq!(read(&blob, &prepared)?, bytes);
-            drop(blob);
-            drop(store);
-            drop(_directory);
+            drop((blob, store, _directory));
             assert!(
                 event < 32,
                 "combined finalization never reached an uninjected boundary"

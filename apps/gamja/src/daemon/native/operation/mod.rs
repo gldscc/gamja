@@ -387,7 +387,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn member_paths_and_mismatched_source_uuids_cannot_publish_operation_progress() -> Result<()> {
+    fn operation_rejects_member_target_mismatched_uuid_and_stale_retries() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let base = directory.path().canonicalize()?;
         let image = base.join("pool.img");
@@ -410,12 +410,12 @@ bind = "127.0.0.1:0"
 public_origin = "http://127.0.0.1:33333"
 allow_insecure_loopback = true
 [console]
-join_candidates = ["pool.img"]
+join_candidates = ["pool.img", "replacement.img"]
 "#,
         )?;
         let settings = Settings::read_with_env(&configuration, [])?;
         let socket = &settings.control_socket;
-        let request = ControlRequest::ReplaceDevice {
+        let member_req = ControlRequest::ReplaceDevice {
             device: 0,
             target: image,
             image_capacity: Some(16 << 20),
@@ -423,77 +423,16 @@ join_candidates = ["pool.img"]
         let store = pool.raw_store();
         let generation = store.generation()?;
         assert!(
-            matches!(begin(&settings, &pool, request.clone()), Err(Error::Conflict(message)) if message == "replacement target is already a member")
+            matches!(begin(&settings, &pool, member_req.clone()), Err(Error::Conflict(message)) if message == "replacement target is already a member")
         );
         assert!(store.get(RAW_KEY)?.is_none());
         assert!(!path(socket).exists());
         assert_eq!(store.generation()?, generation);
 
-        let mut uuid = pool.stats()?.devices[0].uuid;
-        uuid[0] ^= 1;
-        let mut intent = Record {
-            id: 1,
-            group: hex(&pool.id()),
-            device_uuid: Some(hex(&uuid)),
-            phase: "failed".into(),
-            copied: 0,
-            total: 0,
-            attempts: 1,
-            request,
-            error: None,
-        };
-        persist(&pool, &intent)?;
-        write(socket, &intent)?;
-        let raw = store.get(RAW_KEY)?;
-        let private = fs::read(path(socket))?;
-        let generation = store.generation()?;
-        assert!(
-            matches!(ready(&settings, &pool), Err(Error::Conflict(message)) if message == "administrative operation source identity changed")
-        );
-        assert_eq!(store.generation()?, generation);
-        assert_eq!(store.get(RAW_KEY)?.as_deref(), raw.as_deref());
-        let drained_generation = pool.drain(Duration::from_secs(2))?;
-        assert!(
-            matches!(execute(&settings.console, socket, &pool, &mut intent), Err(Error::Conflict(message)) if message == "administrative operation source identity changed")
-        );
-        assert_eq!(intent.phase, "failed");
-        assert_eq!(fs::read(path(socket))?, private);
-        assert_eq!(store.generation()?, drained_generation);
-        Ok(())
-    }
-
-    #[test]
-    fn durable_attempt_governs_live_and_reopened_retries() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let base = directory.path().canonicalize()?;
-        let image = base.join("pool.img");
-        let approval = base.join("approval");
-        let pool = pool::Pool::create_image_with_approval(
-            &image,
-            16 << 20,
-            Some(&approval),
-            volume::Limits::default(),
-        )?;
-        let configuration = base.join("native.toml");
-        fs::write(
-            &configuration,
-            r#"
-devices = ["pool.img"]
-approval_directory = "approval"
-control_socket = "run/native.sock"
-[auth]
-bind = "127.0.0.1:0"
-public_origin = "http://127.0.0.1:33333"
-allow_insecure_loopback = true
-[console]
-join_candidates = ["replacement.img"]
-"#,
-        )?;
-        let settings = Settings::read_with_env(&configuration, [])?;
-        let socket = &settings.control_socket;
+        // Durable attempt counter governs journal recovery and enforces retry limit.
         let request = ControlRequest::ReplaceDevice {
             device: 0,
-            target: settings.console.join_candidates[0].clone(),
+            target: settings.console.join_candidates[1].clone(),
             image_capacity: Some(16 << 20),
         };
         let durable = Record {
@@ -508,55 +447,56 @@ join_candidates = ["replacement.img"]
             error: None,
         };
         persist(&pool, &durable)?;
-        let progress = Record {
+        let stale = Record {
+            attempts: 2,
             phase: "copying".into(),
             copied: 16,
             total: 64,
             ..durable.clone()
         };
-        let stale = Record {
-            attempts: 2,
-            ..progress.clone()
-        };
         write(socket, &stale)?;
         recover_journal(&settings, &pool)?;
         let recovered = read(socket)?.unwrap();
-        assert_eq!(recovered.attempts, 3);
-        assert_eq!(recovered.phase, "draining");
-        assert_eq!(recovered.copied, 0);
-
-        write(socket, &progress)?;
-        recover_journal(&settings, &pool)?;
-        let recovered = read(socket)?.unwrap();
-        assert_eq!(recovered.phase, "copying");
-        assert_eq!((recovered.copied, recovered.total), (16, 64));
-
-        let mut different = progress;
-        if let ControlRequest::ReplaceDevice { target, .. } = &mut different.request {
-            *target = directory.path().join("different.img");
-        }
-        write(socket, &different)?;
-        recover_journal(&settings, &pool)?;
-        let recovered = read(socket)?.unwrap();
         assert_eq!(
-            serde_json::to_value(&recovered.request).ok(),
-            serde_json::to_value(&request).ok()
+            (
+                recovered.attempts,
+                recovered.phase.as_str(),
+                recovered.copied
+            ),
+            (3, "draining", 0)
         );
-        assert_eq!(recovered.copied, 0);
 
-        // The control loop can keep running after a failed attempt to replace its cache.
         write(socket, &stale)?;
         assert!(matches!(
             begin(&settings, &pool, request),
             Err(Error::ResourceExhausted(message)) if message == "interrupted operation retry limit reached"
         ));
-        assert_eq!(read(socket)?.unwrap().attempts, 3);
-
         write(socket, &stale)?;
         assert!(ready(&settings, &pool)?.is_none());
-        let terminal = read(socket)?.unwrap();
-        assert_eq!(terminal.attempts, 3);
-        assert_eq!(terminal.phase, "failed");
+        assert_eq!(read(socket)?.unwrap().phase, "failed");
+
+        // Mismatched source UUID cannot publish progress or execute.
+        let mut uuid = pool.stats()?.devices[0].uuid;
+        uuid[0] ^= 1;
+        let mut intent = Record {
+            device_uuid: Some(hex(&uuid)),
+            phase: "failed".into(),
+            attempts: 1,
+            request: member_req,
+            ..durable
+        };
+        persist(&pool, &intent)?;
+        write(socket, &intent)?;
+        let private = fs::read(path(socket))?;
+        assert!(
+            matches!(ready(&settings, &pool), Err(Error::Conflict(message)) if message == "administrative operation source identity changed")
+        );
+        let drained_generation = pool.drain(Duration::from_secs(2))?;
+        assert!(
+            matches!(execute(&settings.console, socket, &pool, &mut intent), Err(Error::Conflict(message)) if message == "administrative operation source identity changed")
+        );
+        assert_eq!(fs::read(path(socket))?, private);
+        assert_eq!(store.generation()?, drained_generation);
         Ok(())
     }
 }

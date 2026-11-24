@@ -393,11 +393,7 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
 
 #[test]
 fn relocated_stripe_keeps_its_data_and_previous_grant_stays_fenced() -> model::Result<()> {
-    relocate_stripe(false)
-}
-
-#[test]
-fn live_relocation_fences_before_publishing_and_reopens_the_same_attachment() -> model::Result<()> {
+    relocate_stripe(false)?;
     relocate_stripe(true)
 }
 

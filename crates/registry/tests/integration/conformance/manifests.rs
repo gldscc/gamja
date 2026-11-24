@@ -1,4 +1,5 @@
 use crate::support::{client::*, *};
+
 #[tokio::test]
 async fn manifests_preserve_exact_bytes_and_descriptor_lengths_are_validated() {
     let dir = tempfile::tempdir().unwrap();
@@ -48,13 +49,62 @@ async fn manifests_preserve_exact_bytes_and_descriptor_lengths_are_validated() {
     let wrong = put_manifest(server.address, "manifests", &different, &bytes).await;
     assert_eq!(wrong.status, 400);
     assert_eq!(wrong.error_code(), "DIGEST_INVALID");
+
+    // Shallow unknown JSON extensions stream past the parser while descriptor counts remain bounded.
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    value["futureExtension"] = serde_json::Value::Array(vec![serde_json::json!(0); 100_000]);
+    let extended = serde_json::to_vec(&value).unwrap();
+    let accepted = put_manifest(server.address, "manifests", "extension", &extended).await;
+    assert_eq!(
+        accepted.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&accepted.body)
+    );
+    let fetched = call(
+        server.address,
+        "GET",
+        "/v2/manifests/manifests/extension",
+        &[],
+        &[],
+        Some("reader"),
+    )
+    .await;
+    assert_eq!(fetched.body, extended);
+    value.as_object_mut().unwrap().remove("futureExtension");
+    let descriptor = value["layers"][0].clone();
+    value["layers"] = serde_json::Value::Array(vec![descriptor; 4097]);
+    let rejected = put_manifest(
+        server.address,
+        "manifests",
+        "too-many",
+        &serde_json::to_vec(&value).unwrap(),
+    )
+    .await;
+    assert!([400, 413].contains(&rejected.status));
+    assert_eq!(
+        call(
+            server.address,
+            "HEAD",
+            "/v2/manifests/manifests/too-many",
+            &[],
+            &[],
+            Some("reader")
+        )
+        .await
+        .status,
+        404
+    );
     server.stop().await;
 }
+
 #[tokio::test]
-async fn absent_subject_referrers_filter_and_deletion_follow_distribution111() {
+async fn referrers_tag_pagination_and_digest_deletion_follow_distribution111() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool(&dir.path().join("native.img"));
     let server = Running::start(&pool, &dir.path().join("spool")).await;
+
+    // 1. Absent subject acceptance, referrers artifactType filter, empty repo, bad digest, and delete.
     let config = blob(server.address, "referrers", b"{}").await;
     let layer = blob(server.address, "referrers", b"artifact").await;
     let absent = digest(b"subject deliberately not uploaded");
@@ -131,13 +181,8 @@ async fn absent_subject_referrers_filter_and_deletion_follow_distribution111() {
     )
     .await;
     assert!(empty.json()["manifests"].as_array().unwrap().is_empty());
-    server.stop().await;
-}
-#[tokio::test]
-async fn tag_pages_are_exclusive_case_insensitive_and_zero_has_no_link() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool(&dir.path().join("native.img"));
-    let server = Running::start(&pool, &dir.path().join("spool")).await;
+
+    // 2. Exclusive case-insensitive tag pagination and n=0 without Link header.
     let config = blob(server.address, "tags", b"{}").await;
     let layer = blob(server.address, "tags", b"layer").await;
     let bytes = manifest(&config, 2, &layer, 5, None);
@@ -194,13 +239,8 @@ async fn tag_pages_are_exclusive_case_insensitive_and_zero_has_no_link() {
     )
     .await;
     assert_eq!(last.json()["tags"], serde_json::json!(["zeta"]));
-    server.stop().await;
-}
-#[tokio::test]
-async fn digest_delete_invalidates_more_than_one_state_batch_of_tags_but_tag_delete_keeps_digest() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool(&dir.path().join("native.img"));
-    let server = Running::start(&pool, &dir.path().join("spool")).await;
+
+    // 3. Tag delete keeps digest; digest delete invalidates >1 state batch (40 tags) permanently.
     let config = blob(server.address, "delete", b"{}").await;
     let layer = blob(server.address, "delete", b"layer").await;
     let bytes = manifest(&config, 2, &layer, 5, None);
@@ -292,62 +332,6 @@ async fn digest_delete_invalidates_more_than_one_state_batch_of_tags_but_tag_del
             server.address,
             "HEAD",
             "/v2/delete/manifests/tag-39",
-            &[],
-            &[],
-            Some("reader")
-        )
-        .await
-        .status,
-        404
-    );
-    server.stop().await;
-}
-
-#[tokio::test]
-async fn shallow_extensions_stream_past_parser_but_descriptor_count_is_bounded() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool(&dir.path().join("native.img"));
-    let server = Running::start(&pool, &dir.path().join("spool")).await;
-    let config = blob(server.address, "limits", b"{}").await;
-    let layer = blob(server.address, "limits", b"layer").await;
-    let base = manifest(&config, 2, &layer, 5, None);
-    let mut value: serde_json::Value = serde_json::from_slice(&base).unwrap();
-    // This flat unknown extension previously amplifies dramatically if retained as Value nodes.
-    value["futureExtension"] = serde_json::Value::Array(vec![serde_json::json!(0); 100_000]);
-    let bytes = serde_json::to_vec(&value).unwrap();
-    let accepted = put_manifest(server.address, "limits", "extension", &bytes).await;
-    assert_eq!(
-        accepted.status,
-        201,
-        "{}",
-        String::from_utf8_lossy(&accepted.body)
-    );
-    let fetched = call(
-        server.address,
-        "GET",
-        "/v2/limits/manifests/extension",
-        &[],
-        &[],
-        Some("reader"),
-    )
-    .await;
-    assert_eq!(fetched.body, bytes);
-    value.as_object_mut().unwrap().remove("futureExtension");
-    let descriptor = value["layers"][0].clone();
-    value["layers"] = serde_json::Value::Array(vec![descriptor; 4097]);
-    let rejected = put_manifest(
-        server.address,
-        "limits",
-        "too-many",
-        &serde_json::to_vec(&value).unwrap(),
-    )
-    .await;
-    assert!([400, 413].contains(&rejected.status));
-    assert_eq!(
-        call(
-            server.address,
-            "HEAD",
-            "/v2/limits/manifests/too-many",
             &[],
             &[],
             Some("reader")

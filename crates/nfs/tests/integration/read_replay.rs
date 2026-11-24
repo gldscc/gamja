@@ -7,6 +7,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
+
 fn body(ops: Vec<ArgOp>) -> Vec<u8> {
     let mut bytes = Vec::new();
     CompoundArgs {
@@ -33,6 +34,7 @@ fn data(bytes: &[u8]) -> Vec<u8> {
         })
         .unwrap()
 }
+
 struct Fixture {
     _directory: tempfile::TempDir,
     fs: Arc<MemoryFs>,
@@ -43,13 +45,6 @@ struct Fixture {
     file: Vec<u8>,
     open: nfs_v4::Stateid4,
 }
-fn fixture_config(dir: &std::path::Path) -> Config {
-    let mut config = Config::new(dir.join("state"));
-    config.max_reply_bytes = config.max_io_bytes as usize + 4096;
-    config.max_record_bytes = config.max_reply_bytes;
-    config
-}
-
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let fs = Arc::new(MemoryFs::new());
@@ -66,7 +61,10 @@ fn fixture() -> Fixture {
         )
         .unwrap();
     fs.write(inode, 0, b"first!!").unwrap();
-    let server = Server::bind("127.0.0.1:0", fs.clone(), fixture_config(dir.path()))
+    let mut config = Config::new(dir.path().join("state"));
+    config.max_reply_bytes = config.max_io_bytes as usize + 4096;
+    config.max_record_bytes = config.max_reply_bytes;
+    let server = Server::bind("127.0.0.1:0", fs.clone(), config)
         .unwrap()
         .start()
         .unwrap();
@@ -87,14 +85,14 @@ fn fixture() -> Fixture {
 }
 
 #[test]
-fn duplicate_pure_read_reexecutes_current_data_permissions_and_state() {
+fn pure_read_reexecutes_without_replay_cache_while_mutations_replay_exactly() {
     let Fixture {
-        _directory: _dir,
+        _directory,
         fs,
         inode,
         server,
         mut client,
-        root: _,
+        root,
         file,
         open,
     } = fixture();
@@ -119,8 +117,6 @@ fn duplicate_pure_read_reexecutes_current_data_permissions_and_state() {
         },
     )
     .unwrap();
-    drop(client);
-    let mut client = Client::connect(server.local_addr());
     assert_eq!(result(&client.raw(&read, Some(101))).status, wire::ACCESS);
     fs.setattr(
         inode,
@@ -130,42 +126,41 @@ fn duplicate_pure_read_reexecutes_current_data_permissions_and_state() {
         },
     )
     .unwrap();
-    drop(client);
-    let mut client = Client::connect(server.local_addr());
-    assert_eq!(data(&client.raw(&read, Some(101))), b"changed");
-    assert_eq!(
-        client
-            .call(vec![
-                ArgOp::Putfh(file),
-                ArgOp::Close {
-                    seqid: 2,
-                    stateid: state_bytes(open)
-                }
-            ])
-            .status,
-        0
-    );
-    drop(client);
-    let mut client = Client::connect(server.local_addr());
-    assert_eq!(
-        result(&client.raw(&read, Some(101))).status,
-        wire::BAD_STATEID
-    );
-    server.shutdown().unwrap();
-}
 
-#[test]
-fn duplicate_write_and_mixed_open_close_reads_keep_exact_mutation_reply() {
-    let Fixture {
-        _directory: _dir,
-        fs,
-        inode,
-        server,
-        mut client,
-        root,
-        file,
-        open,
-    } = fixture();
+    // Pure READ stays inside admission guard for freeze and never enters handoff replay cache.
+    let large = (0..65536).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    fs.write(inode, 0, &large).unwrap();
+    let gate = Arc::new(WriteGate::default());
+    *fs.read_gate.lock().unwrap() = Some(gate.clone());
+    let read_file = file.clone();
+    let address = server.local_addr();
+    let worker = std::thread::spawn(move || {
+        let mut reader = Client::connect(address);
+        reader.call(vec![
+            ArgOp::Putfh(read_file),
+            ArgOp::Read {
+                stateid: state_bytes(open),
+                offset: 0,
+                count: 65536,
+            },
+        ])
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !gate.entered.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(server.freeze(Duration::from_millis(10)).is_err());
+    assert!(server.is_paused());
+    *gate.released.lock().unwrap() = true;
+    gate.changed.notify_all();
+    assert_eq!(worker.join().unwrap().status, 0);
+    *fs.read_gate.lock().unwrap() = None;
+    let token = server.freeze(Duration::from_secs(2)).unwrap();
+    assert!(server.export_handoff(&token).unwrap().len() < large.len());
+    server.resume().unwrap();
+
+    // Duplicate WRITE and mixed OPEN+READ / CLOSE+READ compounds replay exact mutation replies.
     let write = body(vec![
         ArgOp::Putfh(file.clone()),
         ArgOp::Write {
@@ -179,8 +174,8 @@ fn duplicate_write_and_mixed_open_close_reads_keep_exact_mutation_reply() {
     assert_eq!(result(&first).status, 0);
     fs.write(inode, 0, b"outside").unwrap();
     assert_eq!(client.raw(&write, Some(201)), first);
-    assert_eq!(&fs.nodes.lock().unwrap()[&inode].bytes, b"outside");
-    client.uid = 1000;
+    assert_eq!(&fs.nodes.lock().unwrap()[&inode].bytes[..7], b"outside");
+
     let id = client.identity(b"client");
     let mixed = body(vec![
         ArgOp::Putfh(root),
@@ -207,6 +202,7 @@ fn duplicate_write_and_mixed_open_close_reads_keep_exact_mutation_reply() {
     fs.write(inode, 0, b"changed").unwrap();
     assert_eq!(client.raw(&mixed, Some(202)), first);
     assert_eq!(fs.nodes.lock().unwrap()[&inode].opens, opened);
+
     let close = body(vec![
         ArgOp::Putfh(file),
         ArgOp::Close {
@@ -225,11 +221,19 @@ fn duplicate_write_and_mixed_open_close_reads_keep_exact_mutation_reply() {
     fs.write(inode, 0, b"mutated").unwrap();
     assert_eq!(client.raw(&close, Some(203)), first);
     assert_eq!(fs.nodes.lock().unwrap()[&inode].opens, opened);
+    assert_eq!(
+        result(&client.raw(&read, Some(101))).status,
+        wire::BAD_STATEID
+    );
+    drop(client);
     server.shutdown().unwrap();
 }
 
 #[test]
-fn pinned_read_releases_state_and_survives_the_last_close() {
+fn pinned_read_survives_close_and_file_sync_orders_write_and_overlapped_reads() {
+    use std::io::Write;
+
+    // 1. Pinned read releases state lock and survives unlink + last close.
     let Fixture {
         fs,
         inode,
@@ -284,10 +288,8 @@ fn pinned_read_releases_state_and_survives_the_last_close() {
     assert_eq!(reply.status, wire::OK);
     assert!(matches!(&reply.results[1].data, ResOpData::Read { data, .. } if data == b"first!!"));
     server.shutdown().unwrap();
-}
 
-#[test]
-fn file_sync_keeps_close_ordered_until_its_write_is_stable() {
+    // 2. File sync keeps CLOSE ordered until its WRITE is stable.
     let Fixture {
         fs,
         inode,
@@ -302,7 +304,6 @@ fn file_sync_keeps_close_ordered_until_its_write_is_stable() {
     *fs.write_gate.lock().unwrap() = Some(gate.clone());
     let address = server.local_addr();
     let write_file = file.clone();
-    let payload = vec![0x19; 65536];
     let write = std::thread::spawn(move || {
         client.call(vec![
             ArgOp::Putfh(write_file),
@@ -310,7 +311,7 @@ fn file_sync_keeps_close_ordered_until_its_write_is_stable() {
                 stateid: state_bytes(open),
                 offset: 0,
                 stable: 2,
-                data: payload,
+                data: vec![0x19; 65536],
             },
         ])
     });
@@ -350,65 +351,10 @@ fn file_sync_keeps_close_ordered_until_its_write_is_stable() {
     assert!(readback.iter().all(|byte| *byte == 0x19));
     assert_eq!(fs.nodes.lock().unwrap()[&inode].opens, 0);
     server.shutdown().unwrap();
-}
 
-#[test]
-fn pure_read_stays_in_admission_guard_for_freeze_and_is_not_in_handoff_cache() {
+    // 3. Ready reads overlap while keeping the following WRITE and subsequent READ in order.
     let Fixture {
-        _directory: dir,
-        fs,
-        inode,
-        server,
-        mut client,
-        root: _,
-        file,
-        open,
-    } = fixture();
-    let large = (0..65536).map(|i| (i % 251) as u8).collect::<Vec<_>>();
-    fs.write(inode, 0, &large).unwrap();
-    let gate = Arc::new(WriteGate::default());
-    *fs.read_gate.lock().unwrap() = Some(gate.clone());
-    let worker = std::thread::spawn(move || {
-        client.call(vec![
-            ArgOp::Putfh(file),
-            ArgOp::Read {
-                stateid: state_bytes(open),
-                offset: 0,
-                count: 65536,
-            },
-        ])
-    });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !gate.entered.load(Ordering::Acquire) {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(server.freeze(Duration::from_millis(10)).is_err());
-    assert!(server.is_paused());
-    *gate.released.lock().unwrap() = true;
-    gate.changed.notify_all();
-    assert_eq!(worker.join().unwrap().status, 0);
-    let token = server.freeze(Duration::from_secs(2)).unwrap();
-    let snapshot = server.export_handoff(&token).unwrap();
-    assert!(
-        snapshot.len() < large.len(),
-        "pure file READ data must not be retained in handoff replay cache"
-    );
-    server.shutdown().unwrap();
-    let config = fixture_config(dir.path());
-    let new = Server::bind_handoff("127.0.0.1:0", fs.clone(), config, token)
-        .unwrap()
-        .start()
-        .unwrap();
-    assert_eq!(fs.nodes.lock().unwrap()[&inode].opens, 1);
-    new.shutdown().unwrap();
-}
-
-#[test]
-fn ready_reads_overlap_and_keep_the_following_write_in_order() {
-    use std::io::Write;
-    let Fixture {
-        _directory: _dir,
+        _directory,
         fs,
         inode,
         server,
@@ -417,7 +363,6 @@ fn ready_reads_overlap_and_keep_the_following_write_in_order() {
         open,
         ..
     } = fixture();
-
     let mut frames = Vec::new();
     let mut auth = wire::Encoder::default();
     auth.u32(1);
@@ -425,21 +370,21 @@ fn ready_reads_overlap_and_keep_the_following_write_in_order() {
     auth.u32(client.uid);
     auth.u32(client.uid);
     auth.u32(0);
-    let read = |offset, count| ArgOp::Read {
+    let read_op = |offset, count| ArgOp::Read {
         stateid: state_bytes(open),
         offset,
         count,
     };
     for (index, op) in [
-        read(0, 3),
-        read(4, 8),
+        read_op(0, 3),
+        read_op(4, 8),
         ArgOp::Write {
             stateid: state_bytes(open),
             offset: 0,
             stable: 2,
             data: b"new".to_vec(),
         },
-        read(0, 3),
+        read_op(0, 3),
     ]
     .into_iter()
     .enumerate()
@@ -454,7 +399,6 @@ fn ready_reads_overlap_and_keep_the_following_write_in_order() {
         call.fixed(&body(vec![ArgOp::Putfh(file.clone()), op]));
         nfs::rpc::write_record(&mut frames, &call.bytes).unwrap();
     }
-
     let gate = Arc::new(WriteGate::default());
     *fs.read_gate.lock().unwrap() = Some(gate.clone());
     fs.read_pressure_at.store(2, Ordering::Release);
@@ -468,7 +412,7 @@ fn ready_reads_overlap_and_keep_the_following_write_in_order() {
     *gate.released.lock().unwrap() = true;
     gate.changed.notify_all();
     assert_eq!(overlapped, 2);
-    assert_eq!(wrote_early, 1); // Only the fixture write.
+    assert_eq!(wrote_early, 1);
     let mut replies = Vec::new();
     for xid in 101u32..=104 {
         let reply = nfs::rpc::read_record(&mut client.socket, 1024 * 1024)

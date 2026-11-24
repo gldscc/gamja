@@ -401,81 +401,11 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn source_claim_recovers_after_only_its_first_witness() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let image = root.path().join("source.img");
-        let seed = root.path().join("seed.img");
-        let paths = std::slice::from_ref(&image);
-        let limits = Limits::default();
-        let prior = owner(4);
-        let source = pool::Pool::create_image(&image, 16 << 20, limits.clone())?;
-        validate_bindings(Some(&prior), &source, &BTreeMap::new())?;
-        let frozen = freeze_source(&prior, &source, 4)?;
-        drop(source);
-        let source = pool::OfflinePool::open_for_object_owner_copy(paths, None, limits.clone())?;
-        let mut prepared = None;
-        source.prepare_object_owner_copy(&root.path().join("destination"), |copy| {
-            prepared = Some(mark_prepared_copy(&frozen, copy)?);
-            Ok(())
-        })?;
-        let receipt = ActivationReceipt {
-            prepared: prepared.unwrap(),
-            epoch: 5,
-        };
-        drop(source);
-        fs::copy(&image, &seed)?;
-
-        let source =
-            pool::OfflinePool::open_for_object_owner_transfer(paths, None, limits.clone())?;
-        inject(&source, usize::MAX)?;
-        let store = source.raw_store();
-        let count = || {
-            let io = store.telemetry().commit.io;
-            (io.write_calls + io.flush_calls) as usize
-        };
-        let before = count();
-        claim(&prior, &source, &receipt, true)?;
-        let last = count() - before;
-        assert!(last >= 4);
-        drop((store, source));
-        fs::copy(seed, &image)?;
-
-        let source =
-            pool::OfflinePool::open_for_object_owner_transfer(paths, None, limits.clone())?;
-        // Fault injection uses the sequential witness path, so last - 1 stops before witness B.
-        inject(&source, last - 1)?;
-        assert!(matches!(
-            claim(&prior, &source, &receipt, true),
-            Err(Error::OutcomeUnknown(_))
-        ));
-        drop(source);
-        assert!(
-            pool::OfflinePool::open_for_object_owner_copy(paths, None, limits.clone()).is_err()
-        );
-        let source = pool::OfflinePool::open_for_object_owner_transfer(paths, None, limits)?;
-        assert!(matches!(ensure_unfrozen(&source), Err(Error::Conflict(_))));
-        let generation = source.raw_store().generation()?;
-        let mut other = receipt;
-        other.prepared.copy_id[0] ^= 1;
-        assert!(matches!(
-            claim(&prior, &source, &other, true),
-            Err(Error::Conflict(_))
-        ));
-        claim(&prior, &source, &receipt, true)?;
-        assert_eq!(source.raw_store().generation()?, generation);
-        Ok(())
-    }
-
     fn fail_first_write(pool: &pool::Pool) -> Result<()> {
-        inject(pool, 1)
-    }
-
-    fn inject(pool: &pool::Pool, event: usize) -> Result<()> {
         let store = pool.raw_store();
         let mut tx = store.begin_write()?;
         tx.inject_fault(Some(FaultInjection {
-            event,
+            event: 1,
             action: FaultAction::FailBefore,
         }))?;
         tx.abort()

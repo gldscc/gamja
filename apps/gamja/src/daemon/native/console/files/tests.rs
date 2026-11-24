@@ -1,4 +1,5 @@
 use super::*;
+
 fn setup() -> (tempfile::TempDir, pool::Pool, Native) {
     let dir = tempfile::tempdir().unwrap();
     let pool =
@@ -19,65 +20,13 @@ fn setup() -> (tempfile::TempDir, pool::Pool, Native) {
     };
     (dir, pool, port)
 }
+
 #[test]
-fn native_share_upload_copy_atomic_rename_and_versioned_delete_use_the_nfs_tree() {
-    let (_dir, _pool, port) = setup();
-    let share = "dataset-7";
-    port.mkdir(share, "docs").unwrap();
-    port.mkdir(share, "docs/empty").unwrap();
-    let bytes = vec![42u8; 200_000];
-    let source = port
-        .upload(share, "docs/a", &mut std::io::Cursor::new(&bytes))
-        .unwrap();
-    assert!(
-        port.upload(share, "docs/a", &mut std::io::Cursor::new(b"overwrite"))
-            .is_err()
-    );
-    let cancel = AtomicBool::new(false);
-    port.copy(share, "docs/a", &source.version, share, "docs/b", &cancel)
-        .unwrap();
-    let copied = port.stat(share, "docs/b").unwrap();
-    let mut actual = Vec::new();
-    port.download(share, "docs/b", &copied.version, &mut actual)
-        .unwrap();
-    assert_eq!(actual, bytes);
-    let page = port.list(share, "docs", None, 2).unwrap();
-    assert_eq!(
-        page.entries
-            .iter()
-            .map(|n| n.name.as_str())
-            .collect::<Vec<_>>(),
-        vec!["a", "b"]
-    );
-    assert_eq!(page.next_cursor.as_deref(), Some("b"));
-    let rest = port
-        .list(share, "docs", page.next_cursor.as_deref(), 2)
-        .unwrap();
-    assert_eq!(rest.entries[0].name, "empty");
-    assert!(rest.next_cursor.is_none());
-    port.move_item(
-        share,
-        "docs/a",
-        &source.version,
-        share,
-        "docs/renamed",
-        &cancel,
-    )
-    .unwrap();
-    assert!(port.stat(share, "docs/a").is_err());
-    assert!(port.delete(share, "docs/renamed", &source.version).is_err());
-    let current = port.stat(share, "docs/renamed").unwrap();
-    port.delete(share, "docs/renamed", &current.version)
-        .unwrap();
-    let directory = port.stat(share, "docs").unwrap();
-    assert!(port.delete(share, "docs", &directory.version).is_err());
-    let empty = port.stat(share, "docs/empty").unwrap();
-    port.delete(share, "docs/empty", &empty.version).unwrap();
-}
-#[test]
-fn share_paths_never_follow_symlinks_and_cancelled_copies_never_publish() {
+fn share_paths_never_follow_symlinks_and_enforce_versioned_mode_safety() {
     let (_dir, _pool, mut port) = setup();
     let share = "dataset-7";
+
+    // Symlink confinement & traversal rejection.
     port.files
         .create_node(
             port.files.root(),
@@ -97,37 +46,15 @@ fn share_paths_never_follow_symlinks_and_cancelled_copies_never_publish() {
         port.download(share, "link", &link.version, &mut Vec::new())
             .is_err()
     );
+
+    // Conditional replace preserves ownership and strips special mode bits.
     let source = port
-        .upload(share, "source", &mut std::io::Cursor::new(vec![7; 200_000]))
+        .upload(share, "file", &mut std::io::Cursor::new(b"old"))
         .unwrap();
     assert!(
-        port.copy(
-            share,
-            "source",
-            &source.version,
-            share,
-            "cancelled",
-            &AtomicBool::new(true)
-        )
-        .is_err()
+        port.upload(share, "file", &mut std::io::Cursor::new(b"dup"))
+            .is_err()
     );
-    assert!(port.stat(share, "cancelled").is_err());
-    port.share.read_only = true;
-    assert!(port.upload(share, "new", &mut std::io::empty()).is_err());
-    assert!(port.mkdir(share, "directory").is_err());
-    assert!(port.delete(share, "source", &source.version).is_err());
-    let mut bytes = Vec::new();
-    port.download(share, "source", &source.version, &mut bytes)
-        .unwrap();
-    assert_eq!(bytes.len(), 200_000);
-}
-
-#[test]
-fn replacement_is_conditional_and_preserves_ownership_without_special_mode_bits() {
-    let (_dir, _pool, port) = setup();
-    let share = "dataset-7";
-    port.upload(share, "file", &mut std::io::Cursor::new(b"old"))
-        .unwrap();
     let inode = port.files.lookup(port.files.root(), "file").unwrap();
     port.files
         .setattr(
@@ -161,8 +88,33 @@ fn replacement_is_conditional_and_preserves_ownership_without_special_mode_bits(
         )
         .is_err()
     );
+
+    // Cancelled copies never publish; atomic move & versioned delete enforce version checks.
+    assert!(
+        port.copy(
+            share,
+            "file",
+            &next.version,
+            share,
+            "cancelled",
+            &AtomicBool::new(true)
+        )
+        .is_err()
+    );
+    assert!(port.stat(share, "cancelled").is_err());
+    let cancel = AtomicBool::new(false);
+    port.move_item(share, "file", &next.version, share, "renamed", &cancel)
+        .unwrap();
+    assert!(port.stat(share, "file").is_err());
+    assert!(port.delete(share, "renamed", &source.version).is_err());
+
+    // Read-only share rejects mutations while allowing downloads.
+    let current = port.stat(share, "renamed").unwrap();
+    port.share.read_only = true;
+    assert!(port.upload(share, "new", &mut std::io::empty()).is_err());
+    assert!(port.delete(share, "renamed", &current.version).is_err());
     let mut bytes = Vec::new();
-    port.download(share, "file", &next.version, &mut bytes)
+    port.download(share, "renamed", &current.version, &mut bytes)
         .unwrap();
     assert_eq!(bytes, b"new");
 }

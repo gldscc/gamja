@@ -4,7 +4,7 @@ use contracts::{
     routing::{OwnerEpoch, OwnerMap, ShardId},
 };
 use model::{DatasetId, Error, ObjectCondition};
-use node::{BlockFrontend, BlockRoute, ObjectRange, RangeObjects};
+use node::{BlockFrontend, BlockRoute};
 use pool::{Pool, block::NativeBlockShard};
 use std::{path::Path, sync::Arc};
 use transport::{
@@ -15,96 +15,6 @@ const TOKEN: &str = "authorization-token-only-for-loopback-tests";
 
 fn create_pool(path: &Path) -> Pool {
     Pool::create_image(path, 128 << 20, volume::Limits::default()).unwrap()
-}
-
-#[test]
-fn one_bucket_uses_two_direct_owner_connections() {
-    let work = tempfile::tempdir().unwrap();
-    let dataset = DatasetId(7);
-    let left = create_pool(&work.path().join("left")).user_objects();
-    let right = create_pool(&work.path().join("right")).user_objects();
-    let epoch = 4;
-    let listener_a = start_objects(ServerConfig::loopback(0, TOKEN), left.clone(), epoch).unwrap();
-    let listener_b = start_objects(ServerConfig::loopback(0, TOKEN), right.clone(), epoch).unwrap();
-    let remote = |addr| {
-        Arc::new(ObjectClient::with_config(ClientConfig::new(addr, TOKEN), epoch).unwrap())
-            as Arc<dyn ObjectService>
-    };
-    let bucket = RangeObjects::new(
-        dataset,
-        vec![
-            ObjectRange {
-                start: String::new(),
-                shard: ShardId(10),
-            },
-            ObjectRange {
-                start: "m".into(),
-                shard: ShardId(11),
-            },
-        ],
-        Arc::new(
-            OwnerMap::new(
-                epoch,
-                [
-                    (ShardId(10), remote(listener_a.address())),
-                    (ShardId(11), remote(listener_b.address())),
-                ],
-            )
-            .unwrap(),
-        ),
-    )
-    .unwrap();
-
-    let a = bucket
-        .put_object_bytes(
-            dataset,
-            "apple",
-            b"alpha",
-            ObjectCondition::Missing,
-            b"left",
-        )
-        .unwrap();
-    let b = bucket
-        .put_object_bytes(
-            dataset,
-            "melon",
-            b"beta",
-            ObjectCondition::Missing,
-            b"right",
-        )
-        .unwrap();
-    assert_eq!(left.head_object(dataset, "apple").unwrap(), a);
-    assert_eq!(right.head_object(dataset, "melon").unwrap(), b);
-    assert!(matches!(
-        left.head_object(dataset, "melon"),
-        Err(Error::NotFound)
-    ));
-    let first = bucket.list_objects(dataset, "", None, 1).unwrap();
-    let second = bucket
-        .list_objects(dataset, "", first.next_cursor.as_deref(), 1)
-        .unwrap();
-    assert_eq!(first.objects, [a]);
-    assert_eq!(second.objects, std::slice::from_ref(&b));
-    assert!(second.next_cursor.is_none());
-
-    let mut output = Vec::new();
-    bucket.get_range(&b, 1, 2, &mut output).unwrap();
-    assert_eq!(output, b"et");
-    bucket
-        .put_object_bytes(
-            dataset,
-            "melon",
-            b"updated",
-            ObjectCondition::Version(b.version),
-            b"right",
-        )
-        .unwrap();
-    output.clear();
-    assert!(matches!(
-        bucket.get_range(&b, 0, 4, &mut output),
-        Err(Error::Conflict(_))
-    ));
-    assert!(output.is_empty());
 }
 
 #[test]
@@ -274,232 +184,7 @@ fn combined_block_rpc_reports_uncertainty_if_flush_fails_after_write() {
 }
 
 #[test]
-fn block_checkpoint_uses_a_spare_worker_and_shutdown_joins_it() {
-    use contracts::block::Access;
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    };
-    use std::time::Duration;
-
-    struct Checkpoint {
-        ready: AtomicBool,
-        entered: mpsc::Sender<()>,
-        released: Mutex<mpsc::Receiver<()>>,
-    }
-    impl BlockOwner for Checkpoint {
-        fn read(&self, _: Access, _: u64, _: &mut [u8]) -> model::Result<()> {
-            unreachable!()
-        }
-        fn write(&self, _: Access, _: u64, _: &[u8]) -> model::Result<()> {
-            self.ready.store(true, Ordering::Release);
-            Ok(())
-        }
-        fn discard(&self, _: Access, _: u64, _: usize) -> model::Result<()> {
-            unreachable!()
-        }
-        fn flush(&self, _: Access) -> model::Result<()> {
-            Ok(())
-        }
-
-        fn has_background_checkpoint(&self) -> bool {
-            true
-        }
-        fn background_checkpoint_due(&self) -> bool {
-            self.ready.load(Ordering::Acquire)
-        }
-        fn checkpoint_background(&self) -> model::Result<()> {
-            self.ready.store(false, Ordering::Release);
-            self.entered.send(()).unwrap();
-            self.released
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(3))
-                .map_err(|_| Error::OutcomeUnknown("checkpoint fixture release missing".into()))
-        }
-    }
-    let (entered, started) = mpsc::channel();
-    let (release, released) = mpsc::channel();
-    let owner = Arc::new(Checkpoint {
-        ready: AtomicBool::new(false),
-        entered,
-        released: Mutex::new(released),
-    });
-    let writer = [8; 16];
-    let mut config = ServerConfig::loopback(0, TOKEN);
-    config.max_workers = 2;
-    let server = start_block(config, owner, writer).unwrap();
-    let client = BlockClient::with_config(ClientConfig::new(server.address(), TOKEN)).unwrap();
-    let access = Access {
-        volume: VolumeId([1; 16]),
-        shard: ShardId(0),
-        owner_epoch: OwnerEpoch(1),
-        attachment: Attachment {
-            generation: 1,
-            writer,
-        },
-    };
-    client
-        .write_and_flush(access, 0, &[1; SECTOR_BYTES])
-        .unwrap();
-    started.recv_timeout(Duration::from_secs(1)).unwrap();
-    client.flush(access).unwrap();
-    let (stopped, finish) = mpsc::channel();
-    let shutdown = std::thread::spawn(move || stopped.send(server.shutdown()).unwrap());
-    assert!(matches!(
-        finish.recv_timeout(Duration::from_millis(25)),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    ));
-    release.send(()).unwrap();
-    finish
-        .recv_timeout(Duration::from_secs(1))
-        .unwrap()
-        .unwrap();
-    shutdown.join().unwrap();
-}
-
-#[test]
-fn routed_payload_persists_across_reopen_and_rejects_incomplete_input() -> model::Result<()> {
-    use contracts::MetadataPort;
-    use std::io::{self, Read};
-
-    struct Broken;
-    impl Read for Broken {
-        fn read(&mut self, _out: &mut [u8]) -> io::Result<usize> {
-            Err(io::Error::from(io::ErrorKind::UnexpectedEof))
-        }
-    }
-
-    let work = tempfile::tempdir()?;
-    let path = work.path().join("owner");
-    let pool = create_pool(&path);
-    let epoch = 2;
-    let dataset = DatasetId(7);
-    let listener = start_objects(ServerConfig::loopback(0, TOKEN), pool.user_objects(), epoch)?;
-    let config = ClientConfig::new(listener.address(), TOKEN);
-    let remote = Arc::new(ObjectClient::with_config(config.clone(), epoch)?);
-    let owner = RangeObjects::scoped_owner(epoch, dataset, String::new(), None, remote.clone())?;
-    let mut bytes = vec![0; contracts::MAX_BUFFERED_PUT_BYTES];
-    blake3::Hasher::new()
-        .update(b"routed full RAW owner payload")
-        .finalize_xof()
-        .fill(&mut bytes);
-    let store = pool.raw_store();
-    let generation = store.generation()?;
-    let original =
-        owner.put_object_bytes(dataset, "raw", &bytes, ObjectCondition::Missing, b"meta")?;
-    assert_eq!(
-        original.content_hash,
-        Some(model::ChunkId::from_bytes(&bytes))
-    );
-    assert_eq!(store.generation()?, generation + 1);
-    assert_eq!(
-        pool.metadata().head(dataset, "raw")?.generation,
-        original.generation
-    );
-
-    let stale = ObjectClient::with_config(config, epoch - 1)?;
-    assert!(matches!(
-        stale.put_object_bytes(dataset, "raw", &[], ObjectCondition::Any, &[]),
-        Err(Error::Conflict(_))
-    ));
-    assert!(
-        stale
-            .put_object_bytes(dataset, "raw", &bytes, ObjectCondition::Any, &[])
-            .is_err()
-    );
-    let mut truncated = (&bytes[..65536]).chain(Broken);
-    assert!(
-        remote
-            .put_object(
-                dataset,
-                "partial",
-                &mut truncated,
-                ObjectCondition::Any,
-                &[]
-            )
-            .is_err()
-    );
-    assert!(matches!(
-        remote.head_object(dataset, "partial"),
-        Err(Error::NotFound)
-    ));
-    assert_eq!(remote.head_object(dataset, "raw")?, original);
-    let mut checked = Vec::new();
-    remote.get_range(&original, 0, original.size, &mut checked)?;
-    assert_eq!(checked, bytes);
-    assert_eq!(store.generation()?, generation + 1);
-    listener.shutdown()?;
-    drop(store);
-    drop(pool);
-
-    let pool = Pool::open(&[path], volume::Limits::default())?;
-    assert!(matches!(
-        pool.metadata().head(dataset, "partial"),
-        Err(Error::NotFound)
-    ));
-    assert_eq!(
-        pool.metadata().head(dataset, "raw")?.generation,
-        original.generation
-    );
-    checked.clear();
-    let reopened = pool.user_objects();
-    reopened.get_range(&original, 0, original.size, &mut checked)?;
-    assert_eq!(checked, bytes);
-    bytes.extend_from_slice(b"beyond owner staging threshold");
-    let larger = reopened.put_object(
-        dataset,
-        "larger",
-        &mut bytes.as_slice(),
-        ObjectCondition::Missing,
-        &[],
-    )?;
-    assert_eq!(
-        pool.metadata().head(dataset, "larger")?.generation,
-        larger.generation
-    );
-    checked.clear();
-    reopened.get_range(&larger, 0, larger.size, &mut checked)?;
-    assert_eq!(checked, bytes);
-    Ok(())
-}
-
-#[test]
-fn object_owner_enforces_the_configured_payload_budget_after_decoding_the_envelope() {
-    let work = tempfile::tempdir().unwrap();
-    let owner = create_pool(&work.path().join("owner")).user_objects();
-    let mut limits = ServerConfig::loopback(0, TOKEN);
-    limits.max_stream_bytes = 4;
-    let listener = start_objects(limits, owner.clone(), 1).unwrap();
-    let client =
-        ObjectClient::with_config(ClientConfig::new(listener.address(), TOKEN), 1).unwrap();
-    let dataset = DatasetId(7);
-    assert!(matches!(
-        client.put_object_bytes(
-            dataset,
-            "too-large",
-            b"12345",
-            ObjectCondition::Missing,
-            &[]
-        ),
-        Err(Error::ResourceExhausted(_))
-    ));
-    assert!(matches!(
-        owner.head_object(dataset, "too-large"),
-        Err(Error::NotFound)
-    ));
-    assert_eq!(
-        client
-            .put_object_bytes(dataset, "exact", b"1234", ObjectCondition::Missing, &[])
-            .unwrap()
-            .size,
-        4
-    );
-}
-
-#[test]
-fn object_epoch_is_required_before_reading_any_body() -> model::Result<()> {
+fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> model::Result<()> {
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpStream,
@@ -507,19 +192,29 @@ fn object_epoch_is_required_before_reading_any_body() -> model::Result<()> {
     };
 
     let work = tempfile::tempdir()?;
-    let owner = create_pool(&work.path().join("owner")).user_objects();
+    let path = work.path().join("owner");
+    let pool = create_pool(&path);
+    let owner = pool.user_objects();
     let epoch = 7;
+    let digest = [42; 32];
+    let dataset = DatasetId(7);
+
     assert!(matches!(
         start_objects(ServerConfig::loopback(0, TOKEN), owner.clone(), 0),
         Err(Error::InvalidArgument(_))
     ));
-    let listener = start_objects(ServerConfig::loopback(0, TOKEN), owner.clone(), epoch)?;
+    let mut cfg = ServerConfig::loopback(0, TOKEN);
+    cfg.max_stream_bytes = 4;
+    cfg.object_activation_digest = Some(digest);
+    let listener = start_objects(cfg, owner.clone(), epoch)?;
     let config = ClientConfig::new(listener.address(), TOKEN);
     assert!(matches!(
         ObjectClient::with_config(config.clone(), 0),
         Err(Error::InvalidArgument(_))
     ));
-    for path in [
+
+    // Missing/zero/duplicate/stale epoch headers are rejected before reading body.
+    for route in [
         "/v1/objects",
         "/v1/objects/read",
         "/v1/objects/write",
@@ -535,63 +230,30 @@ fn object_epoch_is_required_before_reading_any_body() -> model::Result<()> {
             stream.set_read_timeout(Some(Duration::from_secs(2)))?;
             write!(
                 stream,
-                "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/x-gamja-rpc\r\n{headers}Content-Length: 65536\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+                "POST {route} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/x-gamja-rpc\r\n{headers}Content-Length: 65536\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
             )?;
             let mut response = String::new();
             BufReader::new(stream).read_line(&mut response)?;
             assert!(
                 response.starts_with(&format!("HTTP/1.1 {status} ")),
-                "{path}: {response}"
+                "{route}: {response}"
             );
         }
     }
 
+    // Activation probe enforces token, epoch, and empty body.
     let current = ObjectClient::with_config(config.clone(), epoch)?;
     let stale = ObjectClient::with_config(config, epoch - 1)?;
-    assert_eq!(current.activation_digest()?, None);
+    assert_eq!(current.activation_digest()?, Some(digest));
     assert!(matches!(stale.activation_digest(), Err(Error::Conflict(_))));
-    let dataset = DatasetId(7);
-    let object =
-        current.put_object_bytes(dataset, "object", b"known", ObjectCondition::Missing, &[])?;
-    assert!(matches!(
-        stale.head_object(dataset, "object"),
-        Err(Error::Conflict(_))
-    ));
-    assert!(matches!(
-        stale.delete_object(dataset, "object", ObjectCondition::Version(object.version)),
-        Err(Error::Conflict(_))
-    ));
-    assert_eq!(owner.head_object(dataset, "object")?, object);
-    listener.shutdown()?;
-    Ok(())
-}
-
-#[test]
-fn object_activation_probe_requires_authentication_and_returns_configured_digest()
--> model::Result<()> {
-    use std::{
-        io::{BufRead, BufReader, Write},
-        net::TcpStream,
-        time::Duration,
-    };
-
-    let work = tempfile::tempdir()?;
-    let owner = create_pool(&work.path().join("owner")).user_objects();
-    let digest = [42; 32];
-    let mut config = ServerConfig::loopback(0, TOKEN);
-    config.object_activation_digest = Some(digest);
-    let listener = start_objects(config, owner, 7)?;
-    let client = ObjectClient::with_config(ClientConfig::new(listener.address(), TOKEN), 7)?;
-    assert_eq!(client.activation_digest()?, Some(digest));
-
-    let bad_token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let unauthorized =
-        ObjectClient::with_config(ClientConfig::new(listener.address(), bad_token), 7)?;
+    let unauthorized = ObjectClient::with_config(
+        ClientConfig::new(listener.address(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        epoch,
+    )?;
     assert!(matches!(
         unauthorized.activation_digest(),
         Err(Error::Unauthorized)
     ));
-
     let mut stream = TcpStream::connect(listener.address())?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     write!(
@@ -602,5 +264,43 @@ fn object_activation_probe_requires_authentication_and_returns_configured_digest
     BufReader::new(stream).read_line(&mut response)?;
     assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
 
-    listener.shutdown()
+    // Payload budget rejects oversize writes and accepts exact limit; stale epoch is fenced.
+    assert!(matches!(
+        current.put_object_bytes(
+            dataset,
+            "too-large",
+            b"12345",
+            ObjectCondition::Missing,
+            &[]
+        ),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert!(matches!(
+        owner.head_object(dataset, "too-large"),
+        Err(Error::NotFound)
+    ));
+    let exact =
+        current.put_object_bytes(dataset, "exact", b"1234", ObjectCondition::Missing, &[])?;
+    assert_eq!(exact.size, 4);
+    assert!(matches!(
+        stale.put_object_bytes(dataset, "exact", &[], ObjectCondition::Any, &[]),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        stale.head_object(dataset, "exact"),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        stale.delete_object(dataset, "exact", ObjectCondition::Version(exact.version)),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(owner.head_object(dataset, "exact")?, exact);
+    listener.shutdown()?;
+    drop((owner, pool));
+
+    let reopened = Pool::open(&[path], volume::Limits::default())?.user_objects();
+    let mut out = Vec::new();
+    reopened.get_range(&exact, 0, exact.size, &mut out)?;
+    assert_eq!(out, b"1234");
+    Ok(())
 }

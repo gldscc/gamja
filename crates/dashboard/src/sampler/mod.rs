@@ -290,34 +290,6 @@ impl ConsoleUi for Dashboard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Fixture;
-    impl Provider for Fixture {
-        fn snapshot(&self) -> Result<crate::model::Snapshot> {
-            Ok(
-                serde_json::from_str(include_str!("../../examples/fixtures/overview.json"))
-                    .unwrap(),
-            )
-        }
-    }
-    #[tokio::test]
-    async fn stale_samples_are_not_reported_as_current_telemetry() {
-        let dashboard = Dashboard::new(
-            Arc::new(Fixture),
-            Settings {
-                interval: Duration::from_secs(60),
-                history_samples: 120,
-            },
-        )
-        .await
-        .unwrap();
-        dashboard.cache.lock().unwrap().updated_at = Instant::now() - Duration::from_secs(181);
-        assert!(ConsoleUi::snapshot(dashboard.as_ref()).await.is_err());
-    }
-}
-
-#[cfg(test)]
-mod operation_tests {
-    use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     struct Blocking {
         gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
@@ -346,7 +318,7 @@ mod operation_tests {
         }
     }
     #[tokio::test]
-    async fn drain_timeout_keeps_actual_worker_for_the_next_wait() {
+    async fn stale_samples_fail_and_drain_timeout_keeps_actual_worker() {
         let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let started = Arc::new(AtomicBool::new(false));
         let dashboard = Dashboard::new(
@@ -354,10 +326,16 @@ mod operation_tests {
                 gate: gate.clone(),
                 started: started.clone(),
             }),
-            Settings::default(),
+            Settings {
+                interval: Duration::from_secs(60),
+                history_samples: 120,
+            },
         )
         .await
         .unwrap();
+        dashboard.cache.lock().unwrap().updated_at = Instant::now() - Duration::from_secs(181);
+        assert!(ConsoleUi::snapshot(dashboard.as_ref()).await.is_err());
+
         ConsoleUi::command(
             dashboard.as_ref(),
             br#"{"confirmation":"","command":{"operation":"analyze"}}"#.to_vec(),

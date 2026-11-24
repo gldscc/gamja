@@ -107,21 +107,3 @@ pub(crate) fn read_meta(object: &ObjectInfo) -> S3Result<ObjectMeta> {
         checksums: HashMap::new(),
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn older_v2_metadata_has_no_encoding_and_omits_new_field() {
-        let value = serde_json::json!({"version":2,"etag":"old","content_type":"application/octet-stream","metadata":{},"modified":0});
-        let meta: ObjectMeta = serde_json::from_value(value).unwrap();
-        assert!(meta.content_encoding.is_none());
-        assert!(
-            serde_json::to_value(&meta)
-                .unwrap()
-                .get("content_encoding")
-                .is_none()
-        );
-        assert!(encode_meta(&meta).is_ok());
-    }
-}

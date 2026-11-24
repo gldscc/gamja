@@ -167,7 +167,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queued_frames_keep_order_when_large_input_returns_to_inline() -> S3Result<()> {
+    async fn preparation_preserves_order_on_inline_fallback_and_releases_charge_on_cancel()
+    -> S3Result<()> {
         let received = Arc::new(Mutex::new(Vec::new()));
         let mut p = Preparation::new(Box::new(Input(received.clone())), Some(Box::new(())), false);
         p.feed(&Bytes::from_static(b"first")).await?;
@@ -180,14 +181,12 @@ mod tests {
         p.handle_size(large.len()).await?;
         p.feed(&large).await?;
         assert!(p.finish().await?.2);
-        let data = received.lock().unwrap();
-        assert_eq!(&data[..11], b"firstsecond");
-        assert_eq!(&data[11..], large.as_ref());
-        Ok(())
-    }
+        {
+            let data = received.lock().unwrap();
+            assert_eq!(&data[..11], b"firstsecond");
+            assert_eq!(&data[11..], large.as_ref());
+        }
 
-    #[tokio::test]
-    async fn canceling_preparation_releases_its_charge() -> S3Result<()> {
         struct Charge(Arc<AtomicBool>);
         impl Drop for Charge {
             fn drop(&mut self) {

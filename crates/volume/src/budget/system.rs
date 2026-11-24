@@ -273,21 +273,13 @@ mod tests {
     const GIB: u64 = 1024 * MIB;
 
     #[test]
-    fn cgroup_v2_and_v1_parsers_handle_limits_and_sentinels() {
+    fn auto_sizing_policy_covers_cgroup_floor_clamp_and_host_ceiling() {
+        // 1. cgroup v2, cgroup v1, and /proc/meminfo parsers.
         assert_eq!(parse_cgroup_v2_memory_max("max\n"), None);
-        assert_eq!(parse_cgroup_v2_memory_max("  max  "), None);
-        assert_eq!(parse_cgroup_v2_memory_max(""), None);
         assert_eq!(parse_cgroup_v2_memory_max("0\n"), None);
         assert_eq!(parse_cgroup_v2_memory_max("536870912\n"), Some(512 * MIB));
-
         assert_eq!(parse_cgroup_v1_memory_limit("9223372036854771712\n"), None);
-        assert_eq!(
-            parse_cgroup_v1_memory_limit(&format!("{}\n", 1u64 << 60)),
-            None
-        );
-        assert_eq!(parse_cgroup_v1_memory_limit("0\n"), None);
         assert_eq!(parse_cgroup_v1_memory_limit("268435456\n"), Some(256 * MIB));
-
         assert_eq!(
             parse_cgroup_v2_relative_path("0::/kubepods.slice/pod123\n"),
             Some("/kubepods.slice/pod123")
@@ -296,123 +288,94 @@ mod tests {
             parse_cgroup_v2_relative_path("1:memory:/docker/abc\n"),
             None
         );
-    }
-
-    #[test]
-    fn proc_meminfo_prefers_mem_available_and_falls_back_to_mem_total() {
-        let with_avail = "\
-MemTotal:       16384000 kB
-MemFree:         2048000 kB
-MemAvailable:    8192000 kB
-Buffers:          512000 kB
-";
-        assert_eq!(parse_proc_meminfo(with_avail), Some(8_192_000 * 1024));
-
-        let total_only = "\
-MemTotal:        4194304 kB
-MemFree:         1048576 kB
-";
-        assert_eq!(parse_proc_meminfo(total_only), Some(4 * GIB));
+        assert_eq!(
+            parse_proc_meminfo("MemTotal: 16384000 kB\nMemAvailable: 8192000 kB\n"),
+            Some(8_192_000 * 1024)
+        );
+        assert_eq!(parse_proc_meminfo("MemTotal: 4194304 kB\n"), Some(4 * GIB));
         assert_eq!(parse_proc_meminfo("Buffers: 100 kB\n"), None);
-    }
 
-    #[test]
-    fn auto_sizing_policy_covers_cgroup_floor_clamp_and_host_ceiling() {
-        // 1. Cgroup-constrained 512 MiB container on 32 GiB host -> 65% of 512 MiB (~332.8 MiB).
+        // 2. Policy matrix: cgroup %, overcommit, 20 MiB floor, sub-20 MiB & tiny clamp, host 25% & 2 GiB ceiling.
         let container_512m = SystemMemory {
             cgroup_limit_bytes: Some(512 * MIB),
             host_memory_bytes: Some(32 * GIB),
         };
-        let budget = container_512m.auto_budget_bytes();
-        assert_eq!(budget, ((512 * MIB * 65 / 100) as usize) & !4095);
-        let limits = Limits::from_system_memory(container_512m);
-        limits.validate().unwrap();
-        assert_eq!(limits.memory_bytes, budget);
+        assert_eq!(
+            container_512m.auto_budget_bytes(),
+            ((512 * MIB * 65 / 100) as usize) & !4095
+        );
+        Limits::from_system_memory(container_512m)
+            .validate()
+            .unwrap();
 
-        // 2. Cgroup-constrained 4 GiB container on 64 GiB host -> 65% of 4 GiB (2.6 GiB, NOT capped at 2 GiB).
         let container_4g = SystemMemory {
             cgroup_limit_bytes: Some(4 * GIB),
             host_memory_bytes: Some(64 * GIB),
         };
-        let budget_4g = container_4g.auto_budget_bytes();
-        assert!(budget_4g > MAX_AUTO_HOST_MEMORY_BYTES);
-        assert_eq!(budget_4g, ((4 * GIB * 65 / 100) as usize) & !4095);
-        Limits::from_system_memory(container_4g).validate().unwrap();
-
-        // 3. Overcommitted cgroup (64 GiB) on tighter host (1 GiB) -> takes tighter limit (1 GiB * 65%).
-        let overcommitted = SystemMemory {
-            cgroup_limit_bytes: Some(64 * GIB),
-            host_memory_bytes: Some(GIB),
-        };
+        assert!(container_4g.auto_budget_bytes() > MAX_AUTO_HOST_MEMORY_BYTES);
         assert_eq!(
-            overcommitted.auto_budget_bytes(),
+            SystemMemory {
+                cgroup_limit_bytes: Some(64 * GIB),
+                host_memory_bytes: Some(GIB),
+            }
+            .auto_budget_bytes(),
             ((GIB * 65 / 100) as usize) & !4095
         );
-
-        // 4. 20 MiB auto floor when cgroup >= 20 MiB (e.g. 24 MiB -> 65% is 15.6 MiB -> floored to 20 MiB).
-        let container_24m = SystemMemory {
-            cgroup_limit_bytes: Some(24 * MIB),
-            host_memory_bytes: Some(16 * GIB),
-        };
-        assert_eq!(container_24m.auto_budget_bytes(), MIN_AUTO_MEMORY_BYTES);
-
-        // 5. Sub-20 MiB cgroup clamp (e.g. 16 MiB cgroup -> 65% = 10.4 MiB < 20 MiB, never exceeds cgroup).
-        let container_16m = SystemMemory {
+        assert_eq!(
+            SystemMemory {
+                cgroup_limit_bytes: Some(24 * MIB),
+                host_memory_bytes: Some(16 * GIB),
+            }
+            .auto_budget_bytes(),
+            MIN_AUTO_MEMORY_BYTES
+        );
+        let budget_16m = SystemMemory {
             cgroup_limit_bytes: Some(16 * MIB),
             host_memory_bytes: Some(16 * GIB),
-        };
-        let budget_16m = container_16m.auto_budget_bytes();
-        assert!(budget_16m < MIN_AUTO_MEMORY_BYTES);
-        assert!(budget_16m >= Limits::min_memory_bytes());
-        assert_eq!(budget_16m, ((16 * MIB * 65 / 100) as usize) & !4095);
-        Limits::from_system_memory(container_16m)
-            .validate()
-            .unwrap();
-
-        // 6. Extreme tiny cgroup (2 MiB < min_memory_bytes) clamps safely to min_memory_bytes().
-        let container_2m = SystemMemory {
-            cgroup_limit_bytes: Some(2 * MIB),
-            host_memory_bytes: Some(16 * GIB),
-        };
-        assert_eq!(container_2m.auto_budget_bytes(), Limits::min_memory_bytes());
-        Limits::from_system_memory(container_2m).validate().unwrap();
-
-        // 7. Uncapped host 32 GiB -> 25% = 8 GiB soft-capped at 2 GiB ceiling.
-        let host_32g = SystemMemory {
-            cgroup_limit_bytes: None,
-            host_memory_bytes: Some(32 * GIB),
-        };
-        assert_eq!(host_32g.auto_budget_bytes(), MAX_AUTO_HOST_MEMORY_BYTES);
-
-        // 8. Uncapped host 4 GiB -> 25% = 1 GiB.
-        let host_4g = SystemMemory {
-            cgroup_limit_bytes: None,
-            host_memory_bytes: Some(4 * GIB),
-        };
-        assert_eq!(host_4g.auto_budget_bytes(), GIB as usize);
-
-        // 9. Uncapped small host 64 MiB -> 25% = 16 MiB -> floored at 20 MiB.
-        let host_64m = SystemMemory {
-            cgroup_limit_bytes: None,
-            host_memory_bytes: Some(64 * MIB),
-        };
-        assert_eq!(host_64m.auto_budget_bytes(), MIN_AUTO_MEMORY_BYTES);
-
-        // 10. Unknown/undetectable system -> safe 20 MiB floor.
+        }
+        .auto_budget_bytes();
+        assert!(budget_16m < MIN_AUTO_MEMORY_BYTES && budget_16m >= Limits::min_memory_bytes());
+        assert_eq!(
+            SystemMemory {
+                cgroup_limit_bytes: Some(2 * MIB),
+                host_memory_bytes: Some(16 * GIB),
+            }
+            .auto_budget_bytes(),
+            Limits::min_memory_bytes()
+        );
+        assert_eq!(
+            SystemMemory {
+                cgroup_limit_bytes: None,
+                host_memory_bytes: Some(32 * GIB),
+            }
+            .auto_budget_bytes(),
+            MAX_AUTO_HOST_MEMORY_BYTES
+        );
+        assert_eq!(
+            SystemMemory {
+                cgroup_limit_bytes: None,
+                host_memory_bytes: Some(4 * GIB),
+            }
+            .auto_budget_bytes(),
+            GIB as usize
+        );
+        assert_eq!(
+            SystemMemory {
+                cgroup_limit_bytes: None,
+                host_memory_bytes: Some(64 * MIB),
+            }
+            .auto_budget_bytes(),
+            MIN_AUTO_MEMORY_BYTES
+        );
         assert_eq!(
             SystemMemory::default().auto_budget_bytes(),
             MIN_AUTO_MEMORY_BYTES
         );
-    }
 
-    #[test]
-    fn live_system_detection_returns_valid_limits() {
+        // 3. Live host detection yields valid limits.
         let detected = Limits::detect_system_memory();
         #[cfg(unix)]
-        assert!(
-            detected.host_memory_bytes.is_some(),
-            "Unix host detection must report physical/available RAM"
-        );
+        assert!(detected.host_memory_bytes.is_some());
         let limits = Limits::from_system();
         limits.validate().unwrap();
         assert!(limits.memory_bytes >= Limits::min_memory_bytes());

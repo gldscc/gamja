@@ -12,6 +12,7 @@ struct Provider {
     revoked: AtomicBool,
     denied_action: Mutex<Option<String>>,
 }
+
 #[async_trait::async_trait]
 impl s3::CredentialProvider for Provider {
     async fn lookup(&self, access: &str) -> Result<Option<s3::SigningCredential>> {
@@ -86,28 +87,64 @@ async fn start(
     config.max_spool_bytes = 64 * 1024 * 1024;
     config.request_timeout = Duration::from_secs(10);
     assert!(config.credentials.is_empty());
-    let gateway = Gateway::new(store, config).unwrap();
-    let handle = gateway.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (stop, rx) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(async move {
-        gateway
-            .serve(listener, async {
-                let _ = rx.await;
-            })
-            .await
-    });
-    Running {
-        gateway: handle,
-        address,
-        stop,
-        task,
+    Running::serve_config(store, config).await
+}
+
+fn encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+                (byte as char).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}
+
+fn presigned(address: SocketAddr, token: Option<&str>) -> String {
+    let mut timestamp = Vec::new();
+    s3s::dto::Timestamp::from(std::time::SystemTime::now())
+        .format(s3s::dto::TimestampFormat::DateTime, &mut timestamp)
+        .unwrap();
+    let timestamp = String::from_utf8(timestamp).unwrap();
+    let date = timestamp[..19].replace(['-', ':'], "") + "Z";
+    let short_date = &date[..8];
+    let scope = format!("{short_date}/us-east-1/s3/aws4_request");
+    let mut parameters = BTreeMap::from([
+        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_owned()),
+        ("X-Amz-Credential", format!("{ACCESS}/{scope}")),
+        ("X-Amz-Date", date.clone()),
+        ("X-Amz-Expires", "60".to_owned()),
+        ("X-Amz-SignedHeaders", "host".to_owned()),
+    ]);
+    if let Some(token) = token {
+        parameters.insert("X-Amz-Security-Token", token.to_owned());
     }
+    let query = parameters
+        .into_iter()
+        .map(|(key, value)| format!("{}={}", encode(key), encode(&value)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let canonical =
+        format!("GET\n/test-bucket/public\n{query}\nhost:{address}\n\nhost\nUNSIGNED-PAYLOAD");
+    let to_sign = format!(
+        "AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",
+        hex::encode(Sha256::digest(canonical.as_bytes()))
+    );
+    let key = hmac(format!("AWS4{SECRET}").as_bytes(), short_date);
+    let key = hmac(&key, "us-east-1");
+    let key = hmac(&key, "s3");
+    let key = hmac(&key, "aws4_request");
+    format!(
+        "/test-bucket/public?{query}&X-Amz-Signature={}",
+        hex::encode(hmac(&key, &to_sign))
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn temporary_credentials_require_exact_current_token_and_policy() {
+async fn temporary_credentials_require_exact_token_presigned_url_and_policy() {
     let temp = tempfile::tempdir().unwrap();
     let provider = Arc::new(Provider::default());
     let server = start(
@@ -140,6 +177,20 @@ async fn temporary_credentials_require_exact_current_token_and_policy() {
     .await;
     assert_eq!(get.status, 200, "{}", get.text());
     assert_eq!(get.body, b"data");
+
+    // Presigned GET URL requires the exact signed session token.
+    for (query_token, expected) in [(Some(TOKEN), 200), (None, 400), (Some("bad"), 400)] {
+        let response = send(
+            address,
+            "GET",
+            &presigned(address, query_token),
+            vec![],
+            vec![("host".to_owned(), address.to_string())],
+        )
+        .await;
+        assert_eq!(response.status, expected, "{}", response.text());
+    }
+
     for headers in [&[][..], &[("x-amz-security-token", "bad")][..]] {
         let response = request(
             address,
@@ -315,183 +366,8 @@ async fn temporary_credentials_require_exact_current_token_and_policy() {
     server.stop().await;
 }
 
-fn encode(value: &str) -> String {
-    value
-        .bytes()
-        .map(|byte| {
-            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
-                (byte as char).to_string()
-            } else {
-                format!("%{byte:02X}")
-            }
-        })
-        .collect()
-}
-fn presigned(address: SocketAddr, token: Option<&str>) -> String {
-    let mut timestamp = Vec::new();
-    s3s::dto::Timestamp::from(std::time::SystemTime::now())
-        .format(s3s::dto::TimestampFormat::DateTime, &mut timestamp)
-        .unwrap();
-    let timestamp = String::from_utf8(timestamp).unwrap();
-    let date = timestamp[..19].replace(['-', ':'], "") + "Z";
-    let short_date = &date[..8];
-    let scope = format!("{short_date}/us-east-1/s3/aws4_request");
-    let mut parameters = BTreeMap::from([
-        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_owned()),
-        ("X-Amz-Credential", format!("{ACCESS}/{scope}")),
-        ("X-Amz-Date", date.clone()),
-        ("X-Amz-Expires", "60".to_owned()),
-        ("X-Amz-SignedHeaders", "host".to_owned()),
-    ]);
-    if let Some(token) = token {
-        parameters.insert("X-Amz-Security-Token", token.to_owned());
-    }
-    let query = parameters
-        .into_iter()
-        .map(|(key, value)| format!("{}={}", encode(key), encode(&value)))
-        .collect::<Vec<_>>()
-        .join("&");
-    let canonical =
-        format!("GET\n/test-bucket/public\n{query}\nhost:{address}\n\nhost\nUNSIGNED-PAYLOAD");
-    let to_sign = format!(
-        "AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",
-        hex::encode(Sha256::digest(canonical.as_bytes()))
-    );
-    let key = hmac(format!("AWS4{SECRET}").as_bytes(), short_date);
-    let key = hmac(&key, "us-east-1");
-    let key = hmac(&key, "s3");
-    let key = hmac(&key, "aws4_request");
-    format!(
-        "/test-bucket/public?{query}&X-Amz-Signature={}",
-        hex::encode(hmac(&key, &to_sign))
-    )
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn temporary_presigned_url_requires_signed_session_token() {
-    let temp = tempfile::tempdir().unwrap();
-    let server = start(
-        Arc::new(MemoryStore::default()),
-        temp.path(),
-        Arc::new(Provider::default()),
-        None,
-    )
-    .await;
-    let put = request(
-        server.address,
-        "PUT",
-        "/test-bucket/public",
-        b"presigned".to_vec(),
-        &[("x-amz-security-token", TOKEN)],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(put.status, 200, "{}", put.text());
-    for (token, expected) in [(Some(TOKEN), 200), (None, 400), (Some("bad"), 400)] {
-        let response = send(
-            server.address,
-            "GET",
-            &presigned(server.address, token),
-            vec![],
-            vec![("host".to_owned(), server.address.to_string())],
-        )
-        .await;
-        assert_eq!(response.status, expected, "{}", response.text());
-    }
-    server.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_multipart_owner_survives_temporary_access_key_renewal() {
-    let temp = tempfile::tempdir().unwrap();
-    let pool = pool::Pool::create_image(
-        temp.path().join("raw.img"),
-        128 * 1024 * 1024,
-        volume::Limits::default(),
-    )
-    .unwrap();
-    let persistent = native_state(&pool);
-    let server = start(
-        pool.user_objects().clone(),
-        &temp.path().join("transient"),
-        Arc::new(Provider::default()),
-        Some(persistent),
-    )
-    .await;
-    let create = request(
-        server.address,
-        "POST",
-        "/test-bucket/joined?uploads",
-        vec![],
-        &[("x-amz-security-token", TOKEN)],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(create.status, 200, "{}", create.text());
-    let id = create.tag("UploadId");
-    let path = format!("/test-bucket/joined?partNumber=1&uploadId={id}");
-    let renewed = [("x-amz-security-token", RENEWED_TOKEN)];
-    let part = request_using(
-        server.address,
-        "PUT",
-        &path,
-        b"renewed".to_vec(),
-        &renewed,
-        (RENEWED, Some(RENEWED_SECRET)),
-    )
-    .await;
-    assert_eq!(part.status, 200, "{}", part.text());
-    let parts = request_using(
-        server.address,
-        "GET",
-        &format!("/test-bucket/joined?uploadId={id}"),
-        vec![],
-        &renewed,
-        (RENEWED, Some(RENEWED_SECRET)),
-    )
-    .await;
-    assert_eq!(parts.status, 200, "{}", parts.text());
-    let uploads = request_using(
-        server.address,
-        "GET",
-        "/test-bucket?uploads",
-        vec![],
-        &renewed,
-        (RENEWED, Some(RENEWED_SECRET)),
-    )
-    .await;
-    assert_eq!(uploads.status, 200, "{}", uploads.text());
-    assert!(uploads.text().contains(&id));
-    let etag = part.headers["etag"].to_str().unwrap();
-    let body = format!(
-        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
-    );
-    let complete = request_using(
-        server.address,
-        "POST",
-        &format!("/test-bucket/joined?uploadId={id}"),
-        body.into_bytes(),
-        &renewed,
-        (RENEWED, Some(RENEWED_SECRET)),
-    )
-    .await;
-    assert_eq!(complete.status, 200, "{}", complete.text());
-    let get = request(
-        server.address,
-        "GET",
-        "/test-bucket/joined",
-        vec![],
-        &[("x-amz-security-token", TOKEN)],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(get.status, 200, "{}", get.text());
-    assert_eq!(get.body, b"renewed");
-    server.stop().await;
-}
-
-#[tokio::test]
-async fn dynamic_bucket_http_create_list_resolve_delete_follow_current_authorization() {
+async fn dynamic_bucket_authorization_and_native_multipart_survive_credential_renewal() {
     use contracts::containers::{Container, Create, Directory, Kind};
     struct Buckets {
         bindings: Mutex<Vec<Container>>,
@@ -541,6 +417,8 @@ async fn dynamic_bucket_http_create_list_resolve_delete_follow_current_authoriza
             Ok(())
         }
     }
+
+    // 1. Dynamic bucket create/list/resolve/delete follow live provider authorization.
     let temp = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::default());
     let provider = Arc::new(Provider::default());
@@ -551,18 +429,8 @@ async fn dynamic_bucket_http_create_list_resolve_delete_follow_current_authoriza
         store: store.clone(),
         next: AtomicU64::new(0),
     }));
-    let gateway = Gateway::new(store, config).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (stop, rx) = tokio::sync::oneshot::channel();
-    let serving = gateway.clone();
-    let task = tokio::spawn(async move {
-        serving
-            .serve(listener, async {
-                let _ = rx.await;
-            })
-            .await
-    });
+    let server = Running::serve_config(store, config).await;
+    let address = server.address;
     let token = [("x-amz-security-token", TOKEN)];
     *provider.denied_action.lock().unwrap() = Some("s3:CreateBucket".into());
     assert_eq!(
@@ -662,7 +530,92 @@ async fn dynamic_bucket_http_create_list_resolve_delete_follow_current_authoriza
         .status,
         404
     );
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
+    let gateway = server.gateway.clone();
+    server.stop().await;
     gateway.quiesce(Duration::from_secs(5)).await.unwrap();
+
+    // 2. Native multipart upload ownership survives temporary access key renewal for same principal.
+    let temp = tempfile::tempdir().unwrap();
+    let pool = pool::Pool::create_image(
+        temp.path().join("raw.img"),
+        128 * 1024 * 1024,
+        volume::Limits::default(),
+    )
+    .unwrap();
+    let server = start(
+        pool.user_objects().clone(),
+        &temp.path().join("transient"),
+        Arc::new(Provider::default()),
+        Some(native_state(&pool)),
+    )
+    .await;
+    let create = request(
+        server.address,
+        "POST",
+        "/test-bucket/joined?uploads",
+        vec![],
+        &token,
+        Some(SECRET),
+    )
+    .await;
+    assert_eq!(create.status, 200, "{}", create.text());
+    let id = create.tag("UploadId");
+    let renewed = [("x-amz-security-token", RENEWED_TOKEN)];
+    let part = request_using(
+        server.address,
+        "PUT",
+        &format!("/test-bucket/joined?partNumber=1&uploadId={id}"),
+        b"renewed".to_vec(),
+        &renewed,
+        (RENEWED, Some(RENEWED_SECRET)),
+    )
+    .await;
+    assert_eq!(part.status, 200, "{}", part.text());
+    let parts = request_using(
+        server.address,
+        "GET",
+        &format!("/test-bucket/joined?uploadId={id}"),
+        vec![],
+        &renewed,
+        (RENEWED, Some(RENEWED_SECRET)),
+    )
+    .await;
+    assert_eq!(parts.status, 200, "{}", parts.text());
+    let uploads = request_using(
+        server.address,
+        "GET",
+        "/test-bucket?uploads",
+        vec![],
+        &renewed,
+        (RENEWED, Some(RENEWED_SECRET)),
+    )
+    .await;
+    assert_eq!(uploads.status, 200, "{}", uploads.text());
+    assert!(uploads.text().contains(&id));
+    let etag = part.headers["etag"].to_str().unwrap();
+    let body = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let complete = request_using(
+        server.address,
+        "POST",
+        &format!("/test-bucket/joined?uploadId={id}"),
+        body.into_bytes(),
+        &renewed,
+        (RENEWED, Some(RENEWED_SECRET)),
+    )
+    .await;
+    assert_eq!(complete.status, 200, "{}", complete.text());
+    let get = request(
+        server.address,
+        "GET",
+        "/test-bucket/joined",
+        vec![],
+        &token,
+        Some(SECRET),
+    )
+    .await;
+    assert_eq!(get.status, 200, "{}", get.text());
+    assert_eq!(get.body, b"renewed");
+    server.stop().await;
 }

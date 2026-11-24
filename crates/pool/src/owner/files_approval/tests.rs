@@ -430,11 +430,8 @@ fn one_store_checkpoints_block_files_and_s3_and_replays_pending_decisions_after_
     let mut actual = Vec::new();
     assert_eq!(s3_view.copy(pool, BUCKET, KEY, &mut actual)?, object);
     assert_eq!(actual, object_bytes);
-    Ok(())
-}
 
-#[test]
-fn request_rejects_range_exceeding_i64_max() -> Result<()> {
+    // Request range validation rejects zero-length, > MAX_BYTES, and offsets exceeding i64::MAX.
     let limit = i64::MAX as u64;
     Request::new(DATASET, 1, limit - 4, 4)?;
     for (offset, bytes) in [

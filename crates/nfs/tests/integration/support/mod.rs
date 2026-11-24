@@ -54,8 +54,6 @@ pub struct MemoryFs {
     pub pair_calls: AtomicUsize,
     pub pair_lost_result: AtomicBool,
     pub write_calls: AtomicUsize,
-    pub close_calls: AtomicUsize,
-    pub fail_close: AtomicBool,
     pub batch_limit: AtomicUsize,
     pub batch_calls: AtomicUsize,
     pub batch_lost_result: AtomicBool,
@@ -97,7 +95,6 @@ pub struct BufferBudget {
     pub used: AtomicUsize,
     pub peak: AtomicUsize,
     pub limit: AtomicUsize,
-    pub reservations: AtomicUsize,
 }
 impl Default for BufferBudget {
     fn default() -> Self {
@@ -105,7 +102,6 @@ impl Default for BufferBudget {
             used: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             limit: AtomicUsize::new(usize::MAX),
-            reservations: AtomicUsize::new(0),
         }
     }
 }
@@ -210,8 +206,6 @@ impl MemoryFs {
             pair_calls: AtomicUsize::new(0),
             pair_lost_result: AtomicBool::new(false),
             write_calls: AtomicUsize::new(0),
-            close_calls: AtomicUsize::new(0),
-            fail_close: AtomicBool::new(false),
             batch_limit: AtomicUsize::new(0),
             batch_calls: AtomicUsize::new(0),
             batch_lost_result: AtomicBool::new(false),
@@ -476,7 +470,6 @@ impl FileSystem for MemoryFs {
         if self.batch_limit.load(Ordering::Relaxed) <= 2 {
             return None;
         }
-        self.buffers.reservations.fetch_add(1, Ordering::Relaxed);
         let mut used = self.buffers.used.load(Ordering::Acquire);
         loop {
             let next = used.checked_add(bytes)?;
@@ -653,10 +646,6 @@ impl FileSystem for MemoryFs {
         Ok(())
     }
     fn close(&self, inode: u64) -> Result<()> {
-        self.close_calls.fetch_add(1, Ordering::Relaxed);
-        if self.fail_close.load(Ordering::Relaxed) {
-            return Err(NfsError(wire::IO));
-        }
         let mut nodes = self.nodes.lock().unwrap();
         let node = nodes.get_mut(&inode).ok_or(NfsError(wire::NOENT))?;
         node.opens -= 1;

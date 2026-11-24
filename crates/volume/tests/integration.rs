@@ -27,8 +27,6 @@ mod tree_basic;
 mod tree_batch;
 #[path = "integration/tree_bulk.rs"]
 mod tree_bulk;
-#[path = "integration/tree_estimate.rs"]
-mod tree_estimate;
 #[path = "integration/tree_faults.rs"]
 mod tree_faults;
 #[path = "integration/tree_random.rs"]

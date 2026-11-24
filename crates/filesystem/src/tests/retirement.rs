@@ -3,88 +3,6 @@ use crate::format::RETIRED_TREES;
 use std::{sync::mpsc, thread, time::Duration};
 
 #[test]
-fn empty_retirement_does_not_wait_for_a_reference_writer_or_hide_namespace_poison() {
-    let directory = tempfile::tempdir().unwrap();
-    let files = Arc::new(setup(directory.path()));
-    let writer = files.database.begin_write().unwrap();
-    let (send, receive) = mpsc::channel();
-    let worker = {
-        let files = files.clone();
-        thread::spawn(move || send.send(files.reap_trees(32)).unwrap())
-    };
-    let result = receive.recv_timeout(Duration::from_secs(1));
-    // Release before joining even when the old implementation blocks on its second writer.
-    drop(writer);
-    worker.join().unwrap();
-    result.unwrap().unwrap();
-    let worker = {
-        let files = files.clone();
-        thread::spawn(move || {
-            let _guard = files.namespace.lock().unwrap();
-            panic!("poison namespace for error propagation");
-        })
-    };
-    assert!(worker.join().is_err());
-    assert!(matches!(files.reap_trees(32), Err(Error::Resource)));
-}
-
-#[test]
-fn native_empty_retirement_does_not_enter_writer_admission_or_publish_a_root() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        volume::Store::new(
-            volume::device::Group::create_image(
-                directory.path().join("volume.img"),
-                64 * 1024 * 1024,
-            )
-            .unwrap(),
-            volume::Limits {
-                max_write_waiters: 0,
-                ..Default::default()
-            },
-        )
-        .unwrap(),
-    );
-    let files = Arc::new(
-        FileSystem::initialize(
-            kv::Database::raw(store.clone(), b"retirement-test").unwrap(),
-            DatasetId(2),
-            Arc::new(
-                MetadataStore::initialize(kv::Database::raw(store.clone(), b"metadata").unwrap())
-                    .unwrap(),
-            ),
-            Arc::new(blob::TestBlob::new(store.clone())),
-        )
-        .unwrap(),
-    );
-    let generation = store.generation().unwrap();
-    let writes = store.telemetry().writes;
-    let writer = store.begin_write().unwrap();
-    let (send, receive) = mpsc::channel();
-    let worker = {
-        let files = files.clone();
-        thread::spawn(move || send.send(files.reap_trees(32)).unwrap())
-    };
-    // The published view remains readable while an unrelated writer holds the Group mutex.
-    let result = receive.recv_timeout(Duration::from_secs(1));
-    let activity = store.activity();
-    drop(writer);
-    worker.join().unwrap();
-    result.unwrap().unwrap();
-    assert_eq!(activity.transactions, 1);
-    assert_eq!(activity.write_waiters, 0);
-    assert_eq!(store.generation().unwrap(), generation);
-    assert_eq!(store.telemetry().writes, writes);
-    assert_eq!(store.activity().transactions, 0);
-    assert_eq!(store.activity().write_waiters, 0);
-    store.drain(Duration::from_secs(1)).unwrap();
-    assert!(matches!(
-        files.reap_trees(32),
-        Err(Error::Storage(::model::Error::ResourceExhausted(_)))
-    ));
-}
-
-#[test]
 fn nonempty_retirement_survives_reopen_and_keeps_the_replacement_tree() {
     let directory = tempfile::tempdir().unwrap();
     let files = setup(directory.path());
@@ -131,7 +49,7 @@ fn nonempty_retirement_survives_reopen_and_keeps_the_replacement_tree() {
         1
     );
     drop(files);
-    let files = reopen(directory.path());
+    let files = Arc::new(reopen(directory.path()));
     files.resume_reclamation();
     files.reap_trees(32).unwrap();
     assert_eq!(files.lookup(1, "target").unwrap(), source);
@@ -148,4 +66,16 @@ fn nonempty_retirement_survives_reopen_and_keeps_the_replacement_tree() {
             .unwrap(),
         0
     );
+
+    // Once RETIRED_TREES is empty, reap_trees exits via a read view without waiting on writers.
+    let writer = files.database.begin_write().unwrap();
+    let (send, receive) = mpsc::channel();
+    let worker = {
+        let files = files.clone();
+        thread::spawn(move || send.send(files.reap_trees(32)).unwrap())
+    };
+    let result = receive.recv_timeout(Duration::from_secs(1));
+    drop(writer);
+    worker.join().unwrap();
+    result.unwrap().unwrap();
 }

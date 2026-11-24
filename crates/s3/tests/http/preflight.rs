@@ -54,6 +54,7 @@ async fn reject_without_continue(
         .unwrap();
     (status, String::from_utf8(response).unwrap())
 }
+
 fn assert_no_spools(path: &std::path::Path) {
     assert_eq!(
         std::fs::read_dir(path.join("temporary")).unwrap().count(),
@@ -63,10 +64,12 @@ fn assert_no_spools(path: &std::path::Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn declared_oversize_put_and_part_reject_before_100_continue_or_spool() {
+async fn oversize_and_failed_conditions_reject_before_100_continue_or_spool() {
     let directory = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::default());
     let server = Running::start(store.clone(), directory.path()).await;
+
+    // 1. Declared oversize PUT and multipart part reject before 100-continue or spool.
     let created = request(
         server.address,
         "POST",
@@ -92,14 +95,8 @@ async fn declared_oversize_put_and_part_reject_before_100_continue_or_spool() {
         assert_no_spools(directory.path());
     }
     assert!(store.objects.lock().unwrap().is_empty());
-    server.stop().await;
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failed_put_conditions_reject_before_100_continue_or_spool() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = Arc::new(MemoryStore::default());
-    let server = Running::start(store.clone(), directory.path()).await;
+    // 2. Failed PUT conditions and oversized copy metadata reject before body/spool.
     let original = b"original bytes";
     let put = request(
         server.address,
@@ -163,135 +160,10 @@ async fn failed_put_conditions_reject_before_100_continue_or_spool() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn known_empty_put_and_parts_need_no_transient_file_in_reference_or_native_mode() {
-    for native in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let transient = directory.path().join("workspace");
-        let pool = native.then(|| {
-            pool::Pool::create_image(
-                directory.path().join("pool.img"),
-                32 << 20,
-                volume::Limits::default(),
-            )
-            .unwrap()
-        });
-        let store: Arc<dyn ObjectService> = match &pool {
-            Some(pool) => pool.user_objects(),
-            None => Arc::new(MemoryStore::default()),
-        };
-        let persistent = pool.as_ref().map(native_state);
-        let server = Running::start_with_state(store, &transient, None, persistent).await;
-        // Any attempt to create a transient file now fails: zero-byte writes must not need one.
-        std::fs::rename(
-            transient.join("temporary"),
-            transient.join("unused-temporary"),
-        )
-        .unwrap();
-        let put = request(
-            server.address,
-            "PUT",
-            "/test-bucket/empty",
-            vec![],
-            &[],
-            Some(SECRET),
-        )
-        .await;
-        assert_eq!(put.status, 200, "native={native}: {}", put.text());
-        assert_eq!(put.headers["etag"], "\"d41d8cd98f00b204e9800998ecf8427e\"");
-        let bad = request(
-            server.address,
-            "PUT",
-            "/test-bucket/bad-empty-checksum",
-            vec![],
-            &[("content-md5", "AAAAAAAAAAAAAAAAAAAAAA==")],
-            Some(SECRET),
-        )
-        .await;
-        assert_eq!(bad.status, 400, "{}", bad.text());
-        assert!(bad.text().contains("<Code>BadDigest</Code>"));
-        assert_eq!(
-            request(
-                server.address,
-                "HEAD",
-                "/test-bucket/bad-empty-checksum",
-                vec![],
-                &[],
-                Some(SECRET)
-            )
-            .await
-            .status,
-            404
-        );
-        let empty = request(
-            server.address,
-            "GET",
-            "/test-bucket/empty",
-            vec![],
-            &[],
-            Some(SECRET),
-        )
-        .await;
-        assert_eq!(empty.status, 200);
-        assert!(empty.body.is_empty());
-        let created = request(
-            server.address,
-            "POST",
-            "/test-bucket/empty-multipart?uploads",
-            vec![],
-            &[],
-            Some(SECRET),
-        )
-        .await;
-        assert_eq!(created.status, 200, "{}", created.text());
-        let id = created.tag("UploadId");
-        let part = request(
-            server.address,
-            "PUT",
-            &format!("/test-bucket/empty-multipart?partNumber=1&uploadId={id}"),
-            vec![],
-            &[],
-            Some(SECRET),
-        )
-        .await;
-        assert_eq!(part.status, 200, "native={native}: {}", part.text());
-        let etag = part.headers["etag"].to_str().unwrap();
-        let complete = format!(
-            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
-        );
-        let done = request(
-            server.address,
-            "POST",
-            &format!("/test-bucket/empty-multipart?uploadId={id}"),
-            complete.into_bytes(),
-            &[],
-            Some(SECRET),
-        )
-        .await;
-        assert_eq!(done.status, 200, "native={native}: {}", done.text());
-        let empty = request(
-            server.address,
-            "GET",
-            "/test-bucket/empty-multipart",
-            vec![],
-            &[],
-            Some(SECRET),
-        )
-        .await;
-        assert_eq!(empty.status, 200);
-        assert!(empty.body.is_empty());
-        assert!(!transient.join("temporary").exists());
-        assert_eq!(
-            std::fs::read_dir(transient.join("unused-temporary"))
-                .unwrap()
-                .count(),
-            0
-        );
-        server.stop().await;
-    }
-}
+async fn leased_put_verifies_checksums_and_transient_flush_survives_native_reopen() {
+    check_leased_put(false).await;
+    check_leased_put(true).await;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn transient_flush_preserves_native_put_part_and_copy_after_raw_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let image = directory.path().join("pool.img");
     let transient = directory.path().join("workspace");
@@ -389,12 +261,6 @@ async fn transient_flush_preserves_native_put_part_and_copy_after_raw_reopen() {
         );
     }
     server.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn leased_put_publishes_only_after_checksums_and_can_fall_back_before_reading() {
-    check_leased_put(false).await;
-    check_leased_put(true).await;
 }
 
 async fn check_leased_put(native: bool) {

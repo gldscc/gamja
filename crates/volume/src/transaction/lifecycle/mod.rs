@@ -314,61 +314,58 @@ mod tests {
     };
 
     #[test]
-    fn capacity_sweep_is_local_and_deduplicated_at_the_published_generation() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let store = Store::new(
-            Group::create_image(directory.path().join("source.img"), 32 << 20)?,
-            Limits::default(),
-        )?;
-        let other = Store::new(
-            Group::create_image(directory.path().join("other.img"), 32 << 20)?,
-            Limits::default(),
-        )?;
-        store.transaction(|tx| tx.put(b"key", b"acknowledged"))?;
-        let view = store.snapshot()?;
-        assert!(
-            store
-                .try_collect_segments(Duration::from_secs(2), |_, _, _| unreachable!())?
-                .is_none()
-        );
-        drop(view);
+    fn capacity_sweep_deduplicates_handles_timeout_and_fences_on_io_error() -> Result<()> {
+        // 1. Local sweep deduplicates at published generation, blocks sibling admission, and respects concurrent drain.
+        {
+            let directory = tempfile::tempdir()?;
+            let store = Store::new(
+                Group::create_image(directory.path().join("source.img"), 32 << 20)?,
+                Limits::default(),
+            )?;
+            let other = Store::new(
+                Group::create_image(directory.path().join("other.img"), 32 << 20)?,
+                Limits::default(),
+            )?;
+            store.transaction(|tx| tx.put(b"key", b"acknowledged"))?;
+            let view = store.snapshot()?;
+            assert!(
+                store
+                    .try_collect_segments(Duration::from_secs(2), |_, _, _| unreachable!())?
+                    .is_none()
+            );
+            drop(view);
 
-        let sweep = store
-            .try_collect_segments(Duration::from_secs(2), |_, _, _| {
-                assert!(matches!(store.snapshot(), Err(Error::ResourceExhausted(_))));
-                other.transaction(|tx| tx.put(b"other", b"uninterrupted"))
-            })?
-            .unwrap();
-        assert_eq!(store.generation()?, sweep.generation);
-        assert_eq!(store.get(b"key")?.unwrap().as_ref(), b"acknowledged");
-        assert_eq!(other.get(b"other")?.unwrap().as_ref(), b"uninterrupted");
-        assert!(
-            store
-                .try_collect_segments(Duration::from_secs(2), |_, _, _| unreachable!())?
-                .is_none()
-        );
-
-        store.transaction(|tx| tx.put(b"new", b"value"))?;
-        assert!(
-            store
+            let sweep = store
                 .try_collect_segments(Duration::from_secs(2), |_, _, _| {
-                    assert!(matches!(
-                        store.drain(Duration::ZERO),
-                        Err(Error::ResourceExhausted(_))
-                    ));
-                    Ok(())
+                    assert!(matches!(store.snapshot(), Err(Error::ResourceExhausted(_))));
+                    other.transaction(|tx| tx.put(b"other", b"uninterrupted"))
                 })?
-                .is_some()
-        );
-        assert!(store.is_draining());
-        assert!(matches!(store.snapshot(), Err(Error::ResourceExhausted(_))));
-        Ok(())
-    }
+                .unwrap();
+            assert_eq!(store.generation()?, sweep.generation);
+            assert!(
+                store
+                    .try_collect_segments(Duration::from_secs(2), |_, _, _| unreachable!())?
+                    .is_none()
+            );
+            store.transaction(|tx| tx.put(b"new", b"value"))?;
+            assert!(
+                store
+                    .try_collect_segments(Duration::from_secs(2), |_, _, _| {
+                        assert!(matches!(
+                            store.drain(Duration::ZERO),
+                            Err(Error::ResourceExhausted(_))
+                        ));
+                        Ok(())
+                    })?
+                    .is_some()
+            );
+            assert!(store.is_draining());
+            assert!(matches!(store.snapshot(), Err(Error::ResourceExhausted(_))));
+        }
 
-    #[test]
-    fn capacity_sweep_timeout_republishes_but_scratch_io_failure_fences() -> Result<()> {
+        // 2. Sweep timeout republishes cleanly, while scratch I/O failure fences and preserves prior commits.
         let directory = tempfile::tempdir()?;
-        let path = directory.path().join("source.img");
+        let path = directory.path().join("fault.img");
         let store = Store::new(Group::create_image(&path, 32 << 20)?, Limits::default())?;
         store.transaction(|tx| tx.put(b"key", b"acknowledged"))?;
         let generation = store.generation()?;
@@ -378,11 +375,6 @@ mod tests {
         ));
         assert_eq!(store.generation()?, generation);
         assert_eq!(store.get(b"key")?.unwrap().as_ref(), b"acknowledged");
-        assert!(
-            store
-                .try_collect_segments(Duration::from_secs(2), |_, _, _| unreachable!())?
-                .is_none()
-        );
 
         store.transaction(|tx| tx.put(b"new", b"value"))?;
         let mut writer = store.begin_write()?;

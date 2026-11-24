@@ -12,7 +12,8 @@ fn observed_once(timing: &TimingCounters) {
 }
 
 #[test]
-fn one_app_commit_records_banked_barriers_and_noop_has_no_device_commit() {
+fn commit_metrics_record_barriers_noop_admission_errors_and_faulted_stages() {
+    // 1. Banked commit barriers, noop commit, and busy/timeout admission errors.
     let directory = tempfile::tempdir().unwrap();
     let store = Store::new(
         Group::create_image(directory.path().join("metrics"), 32 << 20).unwrap(),
@@ -42,8 +43,6 @@ fn one_app_commit_records_banked_barriers_and_noop_has_no_device_commit() {
         assert_eq!(timing.errors, 0);
     }
     assert_eq!(first.io.flush_errors, 0);
-    // Both witness copies and their barrier execute as one batched `direct_io::submit_batch`
-    // call under `Stage::WitnessB` on all platforms.
     assert_eq!(first.witness_a.count, 0);
     assert_eq!(first.io.flush_calls, 2);
     if cfg!(target_os = "linux") {
@@ -75,16 +74,8 @@ fn one_app_commit_records_banked_barriers_and_noop_has_no_device_commit() {
     assert_eq!(noop.device_commit, first.device_commit);
     assert_eq!(noop.io, first.io);
     assert_eq!(store.get(b"key").unwrap().unwrap().as_slice(), b"value");
-}
 
-#[test]
-fn busy_and_timeout_admission_are_errors_without_group_mutex_samples() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = Store::new(
-        Group::create_image(directory.path().join("admission"), 1 << 20).unwrap(),
-        Limits::default(),
-    )
-    .unwrap();
+    // Busy and timeout writer admissions increment admission errors without group mutex samples.
     let active = store.begin_write().unwrap();
     assert!(matches!(
         store.begin_write(),
@@ -96,19 +87,16 @@ fn busy_and_timeout_admission_are_errors_without_group_mutex_samples() {
     ));
     drop(active);
     let counters = store.telemetry().commit;
-    assert_eq!(counters.writer_admission.count, 3);
+    assert_eq!(counters.writer_admission.count, 5);
     assert_eq!(counters.writer_admission.errors, 2);
-    assert_eq!(counters.writer_admission.histogram.iter().sum::<u64>(), 3);
-    assert_eq!(counters.group_mutex_wait.count, 1);
-    assert_eq!(counters.transaction_commit.count, 0);
+    assert_eq!(counters.group_mutex_wait.count, 3);
+    assert_eq!(counters.transaction_commit.count, 2);
     assert_eq!(store.activity().write_waiters, 0);
-}
 
-#[test]
-fn faulted_barriers_record_only_reached_stages_and_preserve_fencing() {
+    // 2. Faulted barriers record only reached stages and fence cleanly.
     for event in 1..=5 {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("fault");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fault");
         let store = Store::new(
             Group::create_image(&path, 32 << 20).unwrap(),
             Limits::default(),
@@ -135,7 +123,7 @@ fn faulted_barriers_record_only_reached_stages_and_preserve_fencing() {
         assert_eq!(counters.witness_b.count, u64::from(event >= 4));
         assert_eq!(counters.witness_b.errors, u64::from(event >= 4));
         assert_eq!(counters.io.flush_calls, u64::from(event >= 3));
-        assert_eq!(counters.io.flush_errors, 0); // FailBefore never invokes the sync API.
+        assert_eq!(counters.io.flush_errors, 0);
         drop(store);
         let reopened = Store::new(Group::open(&[path]).unwrap(), Limits::default()).unwrap();
         assert!(!reopened.is_fenced());

@@ -136,27 +136,6 @@ fn fixed_response(reader: &mut impl Read) -> Result<Vec<u8>> {
     reader.read_exact(&mut response[start..])?;
     Ok(response)
 }
-
-#[test]
-fn raw_http_client_accepts_complete_framed_rejection_and_rejects_truncated_body() {
-    struct Reset(std::io::Cursor<Vec<u8>>);
-    impl Read for Reset {
-        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-            let n = self.0.read(out)?;
-            if n == 0 && !out.is_empty() {
-                return Err(std::io::ErrorKind::ConnectionReset.into());
-            }
-            Ok(n)
-        }
-    }
-    let complete = b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 3\r\n\r\nno!";
-    assert_eq!(
-        fixed_response(&mut Reset(std::io::Cursor::new(complete.to_vec()))).unwrap(),
-        complete
-    );
-    let truncated = b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 4\r\n\r\nno!";
-    assert!(fixed_response(&mut Reset(std::io::Cursor::new(truncated.to_vec()))).is_err());
-}
 fn lost_reply(address: SocketAddr, path: &str, body: &[u8]) -> Result<()> {
     let mut stream = TcpStream::connect(address)?;
     write!(

@@ -311,7 +311,7 @@ impl Drop for ResponseBody {
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn pipelined_headers_never_replace_an_earlier_response_watchdog() {
+    async fn deadlines_preserve_watchdogs_flush_permits_close_and_retirement() {
         let deadlines = Deadlines::new(Duration::from_secs(1));
         let first = deadlines.begin(None);
         let second = deadlines.begin(None);
@@ -325,14 +325,23 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(50), deadlines.expired())
             .await
             .unwrap();
-    }
-    #[tokio::test]
-    async fn response_eof_retains_admission_until_transport_flush_and_close_releases_canceled_work()
-    {
+
         let deadlines = Deadlines::new(Duration::from_secs(1));
+        deadlines.retire();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), deadlines.retired())
+                .await
+                .is_err()
+        );
         let guard = deadlines.connection_guard();
         let slots = Arc::new(tokio::sync::Semaphore::new(1));
         let token = deadlines.begin(None);
+        deadlines.flushed();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), deadlines.retired())
+                .await
+                .is_err()
+        );
         let body = ResponseBody::new(
             Body::empty(),
             token,
@@ -344,6 +353,10 @@ mod tests {
         assert_eq!(slots.available_permits(), 0);
         deadlines.flushed();
         assert_eq!(slots.available_permits(), 1);
+        tokio::time::timeout(Duration::from_millis(50), deadlines.retired())
+            .await
+            .unwrap();
+
         let token = deadlines.begin(None);
         let body = ResponseBody::new(
             Body::from("pending".to_owned()),
@@ -355,27 +368,5 @@ mod tests {
         assert_eq!(slots.available_permits(), 1);
         drop(body);
         assert!(deadlines.is_closed());
-    }
-    #[tokio::test]
-    async fn retirement_waits_for_first_request_and_every_active_body_to_finish() {
-        let deadlines = Deadlines::new(Duration::from_secs(1));
-        deadlines.retire();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(5), deadlines.retired())
-                .await
-                .is_err()
-        );
-        let token = deadlines.begin(None);
-        deadlines.flushed();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(5), deadlines.retired())
-                .await
-                .is_err()
-        );
-        token.ended.store(true, Ordering::Release);
-        deadlines.flushed();
-        tokio::time::timeout(Duration::from_millis(50), deadlines.retired())
-            .await
-            .unwrap();
     }
 }

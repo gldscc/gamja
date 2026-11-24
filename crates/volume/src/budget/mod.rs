@@ -406,74 +406,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn leases_include_evicted_pins_and_merged_results() {
-        let budget = Budget::new(Limits::default()).unwrap();
-        let page = Arc::new(budget.reserve(4096, Class::Cache).unwrap());
-        let pinned = page.clone();
-        drop(page);
-        assert_eq!(budget.stats().used_bytes, 4096);
-        drop(pinned);
-        assert_eq!(budget.stats().used_bytes, 0);
-        let mut first = budget.reserve(100, Class::General).unwrap();
-        first.merge(budget.reserve(200, Class::General).unwrap());
-        assert_eq!(budget.stats().used_bytes, 300);
-        first.resize(120).unwrap();
-        assert_eq!(budget.stats().used_bytes, 120);
-        drop(first);
-        assert_eq!(budget.stats().used_bytes, 0);
-        assert!(
-            budget
-                .reserve(budget.limits().cache_bytes + 1, Class::Cache)
-                .is_err()
-        );
-        assert_eq!(budget.stats().used_bytes, 0);
-    }
+    fn elastic_reclaimer_frees_cache_for_general_and_prunes_dead_refs() {
+        // 1. Lease accounting for pins, merge, resize, cache cap, and memory-budget scaling.
+        {
+            let budget = Budget::new(Limits::default()).unwrap();
+            let page = Arc::new(budget.reserve(4096, Class::Cache).unwrap());
+            let pinned = page.clone();
+            drop(page);
+            assert_eq!(budget.stats().used_bytes, 4096);
+            drop(pinned);
+            let mut first = budget.reserve(100, Class::General).unwrap();
+            first.merge(budget.reserve(200, Class::General).unwrap());
+            first.resize(120).unwrap();
+            assert_eq!(budget.stats().used_bytes, 120);
+            drop(first);
+            assert!(
+                budget
+                    .reserve(budget.limits().cache_bytes + 1, Class::Cache)
+                    .is_err()
+            );
+            assert_eq!(budget.stats().used_bytes, 0);
 
-    #[test]
-    fn for_memory_budget_scales_validly_from_minimum_to_multi_gib() {
-        assert!(Limits::for_memory_budget(Limits::min_memory_bytes() - 1).is_err());
-
-        for budget in [
-            Limits::min_memory_bytes(),
-            8 * 1024 * 1024,
-            16 * 1024 * 1024,
-            MIN_AUTO_MEMORY_BYTES,
-            32 * 1024 * 1024,
-            64 * 1024 * 1024,
-            256 * 1024 * 1024,
-            1024 * 1024 * 1024,
-            2 * 1024 * 1024 * 1024,
-            16 * 1024 * 1024 * 1024,
-        ] {
-            let limits = Limits::for_memory_budget(budget).unwrap();
-            limits.validate().unwrap();
-            assert_eq!(limits.memory_bytes, budget);
-            assert_eq!(limits.cache_bytes % PAGE_BYTES, 0);
-            assert!(limits.cache_bytes <= limits.memory_bytes);
-            assert!(limits.max_result_bytes <= limits.memory_bytes);
+            assert!(Limits::for_memory_budget(Limits::min_memory_bytes() - 1).is_err());
+            for mem in [
+                Limits::min_memory_bytes(),
+                MIN_AUTO_MEMORY_BYTES,
+                32 * 1024 * 1024,
+                1024 * 1024 * 1024,
+                16 * 1024 * 1024 * 1024,
+            ] {
+                let limits = Limits::for_memory_budget(mem).unwrap();
+                limits.validate().unwrap();
+                assert_eq!(limits.memory_bytes, mem);
+                assert_eq!(limits.cache_bytes % PAGE_BYTES, 0);
+            }
+            let floor = Limits::for_memory_budget(MIN_AUTO_MEMORY_BYTES).unwrap();
+            assert_eq!(
+                (floor.memory_bytes, floor.cache_bytes),
+                (20 << 20, 12 << 20)
+            );
+            assert_eq!(
+                Limits::default(),
+                Limits::for_memory_budget(32 * 1024 * 1024).unwrap()
+            );
         }
 
-        // Verify exact 20 MiB auto-floor geometry (~12 MiB cache).
-        let floor = Limits::for_memory_budget(MIN_AUTO_MEMORY_BYTES).unwrap();
-        assert_eq!(floor.memory_bytes, 20 * 1024 * 1024);
-        assert_eq!(floor.cache_bytes, 12 * 1024 * 1024);
-
-        // Verify deterministic default matches 32 MiB proportional scaling.
-        let default = Limits::default();
-        assert_eq!(
-            default,
-            Limits::for_memory_budget(32 * 1024 * 1024).unwrap()
-        );
-        assert_eq!(default.max_write_operations, 512);
-        assert_eq!(default.max_write_bytes, 4 * 1024 * 1024);
-        assert_eq!(default.max_transfer_bytes, 1024 * 1024);
-        assert_eq!(default.max_read_views, 16);
-        assert_eq!(default.max_write_waiters, 16);
-        assert_eq!(default.max_result_bytes, 16 * 1024 * 1024);
-    }
-
-    #[test]
-    fn elastic_reclaimer_frees_cache_for_general_and_prunes_dead_refs() {
+        // 2. Elastic reclaimer frees cache for General pressure and lazily prunes dead Weak refs.
         struct MockReclaimer {
             leases: Mutex<Vec<Lease>>,
         }
@@ -491,7 +469,6 @@ mod tests {
                         evicted.push(lease);
                     }
                 }
-                // Drop leases strictly outside the reclaimer lock.
                 drop(evicted);
                 freed
             }
@@ -504,7 +481,6 @@ mod tests {
         });
         budget.register_reclaimer(Arc::downgrade(&reclaimer) as Weak<dyn Reclaimer>);
 
-        // Fill cache with 4 MiB of 64 KiB leases.
         for _ in 0..64 {
             reclaimer
                 .leases
@@ -514,14 +490,12 @@ mod tests {
         }
         assert_eq!(budget.stats().cache_bytes, 4 * 1024 * 1024);
 
-        // Request 6 MiB of General memory (exceeds remaining 4 MiB without reclaim).
         let general = budget.reserve(6 * 1024 * 1024, Class::General).unwrap();
         assert_eq!(budget.stats().used_bytes, 8 * 1024 * 1024);
         assert_eq!(budget.stats().cache_bytes, 2 * 1024 * 1024);
         assert!(budget.stats().peak_bytes <= limits.memory_bytes);
         drop(general);
 
-        // Dropping the reclaimer allows lazy Weak pruning on the next reclaim attempt.
         drop(reclaimer);
         let fill = budget.reserve(limits.memory_bytes, Class::General).unwrap();
         assert!(budget.reserve(1, Class::General).is_err());

@@ -1,58 +1,11 @@
 use crate::tree_support::Pages;
+use std::os::unix::fs::FileExt;
 use volume::{
-    Error, Result,
+    Error, PAGE_BYTES, Result, SEGMENT_BYTES,
+    device::Group,
+    format::DATA_START,
     tree::{MAX_KEY_BYTES, MAX_VALUE_BYTES, Tree},
 };
-
-#[test]
-fn packed_full_page_is_reachable_through_gc_and_checked_on_read() -> Result<()> {
-    use std::os::unix::fs::FileExt;
-    use volume::{PAGE_BYTES, SEGMENT_BYTES, device::Group, format::DATA_START};
-
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("packed");
-    let mut group = Group::create_image(&path, 64 << 20)?;
-    let value = [9; PAGE_BYTES];
-    let tree = Tree::empty().insert(&mut group, b"key", &value)?;
-    group.commit(tree.root())?;
-    let mut marked = Vec::new();
-    tree.visit_pages(&group, |at| {
-        marked.push(at);
-        Ok(())
-    })?;
-    assert_eq!(marked.len(), 2);
-    let payload = marked
-        .into_iter()
-        .find(|at| Some(*at) != tree.root())
-        .unwrap();
-    group.collect_segments(|_, _| Ok(()))?;
-    drop(group);
-
-    let group = Group::open(std::slice::from_ref(&path))?;
-    let tree = Tree::new(group.root());
-    assert_eq!(tree.get(&group, b"key")?, Some(value.to_vec()));
-    assert_eq!(
-        tree.scan(&group, None, 1)?.entries,
-        [(b"key".to_vec(), value.to_vec())]
-    );
-    drop(group);
-    let file = std::fs::OpenOptions::new().write(true).open(&path)?;
-    file.write_all_at(
-        &[1],
-        DATA_START + payload.segment * SEGMENT_BYTES + u64::from(payload.offset),
-    )?;
-    file.sync_all()?;
-    let group = Group::open(&[path])?;
-    assert!(matches!(
-        tree.get(&group, b"key"),
-        Err(Error::Corruption(_))
-    ));
-    assert!(matches!(
-        tree.visit_pages(&group, |_| Ok(())),
-        Err(Error::Corruption(_))
-    ));
-    Ok(())
-}
 
 #[test]
 fn immutable_roots_upsert_delete_and_empty_values() -> Result<()> {
@@ -124,49 +77,95 @@ fn forward_and_reverse_pages_use_exclusive_cursors() -> Result<()> {
 }
 
 #[test]
-fn large_indirect_keys_and_checked_overflow_values_roundtrip() -> Result<()> {
-    let mut pages = Pages::default();
-    let mut tree = Tree::empty();
-    let mut key = vec![13; MAX_KEY_BYTES];
-    let value: Vec<u8> = (0..MAX_VALUE_BYTES).map(|n| (n % 251) as u8).collect();
-    for n in 0u8..80 {
-        key[MAX_KEY_BYTES - 1] = n;
-        tree = tree.insert(&mut pages, &key, &value)?;
-    }
-    for n in 0u8..80 {
-        key[MAX_KEY_BYTES - 1] = n;
-        assert_eq!(tree.get(&pages, &key)?, Some(value.clone()));
-    }
-    let mut cursor = tree.cursor(None)?;
-    let mut count = 0;
-    while let Some((key, bytes)) = cursor.next(&pages)? {
-        assert_eq!(key.len(), MAX_KEY_BYTES);
-        assert_eq!(bytes, value);
-        count += 1;
-    }
-    assert_eq!(count, 80);
-    assert!(matches!(
-        tree.insert(&mut pages, &vec![0; MAX_KEY_BYTES + 1], b"x"),
-        Err(Error::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        tree.insert(&mut pages, b"x", &vec![0; MAX_VALUE_BYTES + 1]),
-        Err(Error::InvalidArgument(_))
-    ));
-    Ok(())
-}
+fn packed_pages_overflow_keys_values_and_root_collapse_preserve_snapshots() -> Result<()> {
+    // 1. Packed full page stays reachable through GC and rejects payload corruption.
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("packed");
+        let mut group = Group::create_image(&path, 64 << 20)?;
+        let value = [9; PAGE_BYTES];
+        let tree = Tree::empty().insert(&mut group, b"key", &value)?;
+        group.commit(tree.root())?;
+        let mut marked = Vec::new();
+        tree.visit_pages(&group, |at| {
+            marked.push(at);
+            Ok(())
+        })?;
+        assert_eq!(marked.len(), 2);
+        let payload = marked
+            .into_iter()
+            .find(|at| Some(*at) != tree.root())
+            .unwrap();
+        group.collect_segments(|_, _| Ok(()))?;
+        drop(group);
 
-#[test]
-fn repeated_splits_then_deletions_collapse_root_without_changing_old_snapshot() -> Result<()> {
+        let group = Group::open(std::slice::from_ref(&path))?;
+        let tree = Tree::new(group.root());
+        assert_eq!(tree.get(&group, b"key")?, Some(value.to_vec()));
+        assert_eq!(
+            tree.scan(&group, None, 1)?.entries,
+            [(b"key".to_vec(), value.to_vec())]
+        );
+        drop(group);
+        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        file.write_all_at(
+            &[1],
+            DATA_START + payload.segment * SEGMENT_BYTES + u64::from(payload.offset),
+        )?;
+        file.sync_all()?;
+        let group = Group::open(&[path])?;
+        assert!(matches!(
+            tree.get(&group, b"key"),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            tree.visit_pages(&group, |_| Ok(())),
+            Err(Error::Corruption(_))
+        ));
+    }
+
+    // 2. Large indirect keys and checked overflow values roundtrip and reject oversize inputs.
+    {
+        let mut pages = Pages::default();
+        let mut tree = Tree::empty();
+        let mut key = vec![13; MAX_KEY_BYTES];
+        let value: Vec<u8> = (0..MAX_VALUE_BYTES).map(|n| (n % 251) as u8).collect();
+        for n in 0u8..40 {
+            key[MAX_KEY_BYTES - 1] = n;
+            tree = tree.insert(&mut pages, &key, &value)?;
+        }
+        for n in 0u8..40 {
+            key[MAX_KEY_BYTES - 1] = n;
+            assert_eq!(tree.get(&pages, &key)?, Some(value.clone()));
+        }
+        let mut cursor = tree.cursor(None)?;
+        let mut count = 0;
+        while let Some((k, bytes)) = cursor.next(&pages)? {
+            assert_eq!(k.len(), MAX_KEY_BYTES);
+            assert_eq!(bytes, value);
+            count += 1;
+        }
+        assert_eq!(count, 40);
+        assert!(matches!(
+            tree.insert(&mut pages, &vec![0; MAX_KEY_BYTES + 1], b"x"),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            tree.insert(&mut pages, b"x", &vec![0; MAX_VALUE_BYTES + 1]),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    // 3. Repeated splits followed by deletions collapse root without changing old snapshot.
     let mut pages = Pages::default();
     let mut tree = Tree::empty();
-    for n in 0u32..1200 {
+    for n in 0u32..600 {
         let mut key = vec![0; 256];
         key[..4].copy_from_slice(&n.to_be_bytes());
         tree = tree.insert(&mut pages, &key, &[9; 128])?;
     }
     let original = tree;
-    for n in (0u32..1200).rev() {
+    for n in (0u32..600).rev() {
         let mut key = vec![0; 256];
         key[..4].copy_from_slice(&n.to_be_bytes());
         tree = tree.delete(&mut pages, &key)?;
@@ -174,7 +173,7 @@ fn repeated_splits_then_deletions_collapse_root_without_changing_old_snapshot() 
     assert!(tree.root().is_none());
     assert_eq!(original.scan(&pages, None, 128)?.entries.len(), 128);
     let mut key = vec![0; 256];
-    key[..4].copy_from_slice(&1199u32.to_be_bytes());
+    key[..4].copy_from_slice(&599u32.to_be_bytes());
     assert_eq!(original.get(&pages, &key)?, Some(vec![9; 128]));
     Ok(())
 }

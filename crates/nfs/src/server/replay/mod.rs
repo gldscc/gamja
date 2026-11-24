@@ -51,11 +51,8 @@ impl<'a> Read<'a> {
 mod tests {
     use super::*;
     use crate::wire::Encoder;
-    fn call(minor: u32, ops: u32, last: u32, trailing: bool) -> Vec<u8> {
-        call_for(501, minor, ops, last, trailing)
-    }
 
-    fn call_for(uid: u32, minor: u32, ops: u32, last: u32, trailing: bool) -> Vec<u8> {
+    fn call(uid: u32, minor: u32, ops: u32, last: u32, trailing: bool) -> Vec<u8> {
         let mut auth = Encoder::default();
         auth.u32(1);
         auth.opaque(b"host");
@@ -86,9 +83,9 @@ mod tests {
     }
 
     #[test]
-    fn uncached_read_and_replayed_rpc_use_the_same_principal() {
+    fn only_complete_exact_read_shape_is_uncached_with_matching_principal() {
         for uid in [0, 501] {
-            let bytes = call_for(uid, 0, 2, 25, false);
+            let bytes = call(uid, 0, 2, 25, false);
             let read = Read::decode(&bytes).unwrap();
             for root_squash in [false, true] {
                 let ordinary = rpc::decode(&bytes, root_squash).unwrap();
@@ -112,29 +109,24 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn only_complete_exact_shape_is_uncached() {
-        let uncached_read = |bytes: &[u8]| Read::decode(bytes).is_ok();
-        let valid = call(0, 2, 25, false);
-        assert!(uncached_read(&valid));
+        let valid = call(501, 0, 2, 25, false);
+        assert!(Read::decode(&valid).is_ok());
         for length in 0..valid.len() {
-            assert!(!uncached_read(&valid[..length]));
+            assert!(Read::decode(&valid[..length]).is_err());
         }
         for invalid in [
-            call(1, 2, 25, false),
-            call(0, 3, 25, false),
-            call(0, 2, 38, false),
-            call(0, 2, 25, true),
+            call(501, 1, 2, 25, false),
+            call(501, 0, 3, 25, false),
+            call(501, 0, 2, 38, false),
+            call(501, 0, 2, 25, true),
         ] {
-            assert!(!uncached_read(&invalid));
+            assert!(Read::decode(&invalid).is_err());
         }
         let mut auth_none = valid.clone();
         auth_none[24..28].copy_from_slice(&0u32.to_be_bytes());
-        assert!(!uncached_read(&auth_none));
+        assert!(Read::decode(&auth_none).is_err());
         let mut huge = valid;
         huge[28..32].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert!(!uncached_read(&huge));
+        assert!(Read::decode(&huge).is_err());
     }
 }

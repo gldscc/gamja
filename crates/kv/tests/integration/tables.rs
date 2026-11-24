@@ -334,12 +334,11 @@ fn kvt1_registry_and_wire_codec_match_on_disk_format_for_all_types() {
     let pre = read.open_table(PREEXISTING).unwrap();
     assert_eq!(pre.len().unwrap(), 1);
     assert_eq!(pre.get(&b"k"[..]).unwrap().unwrap().value(), 0x1234_5678);
-}
+    drop(small);
+    drop(pre);
+    drop(read);
 
-#[test]
-fn native_namespaces_are_length_delimited_and_reserved_blob_keys_are_not_rows() {
-    let root = tempfile::tempdir().unwrap();
-    let (_, store) = database(root.path());
+    // Length-delimited namespaces cannot alias and reserved blob keys are excluded from rows.
     let left = Database::raw(store.clone(), b"a").unwrap();
     let right = Database::raw(store.clone(), b"ab").unwrap();
     const LEFT: TableDefinition<&str, u64> = TableDefinition::new("bc");
@@ -385,6 +384,30 @@ fn native_namespaces_are_length_delimited_and_reserved_blob_keys_are_not_rows() 
             .count(),
         1
     );
+
+    // Malformed native values and corrupt KVT1 registry fail before typed decode.
+    let mut bad_key = prefix(b"test", "numbers", false);
+    bad_key.extend_from_slice(&0x0102_0304_0506_0708u64.to_be_bytes());
+    store.transaction(|tx| tx.put(&bad_key, b"bad")).unwrap();
+    {
+        let read = db.begin_read().unwrap();
+        let table = read.open_table(NUMBERS).unwrap();
+        assert!(matches!(
+            table.get(0x0102_0304_0506_0708),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            table.iter().unwrap().next().unwrap(),
+            Err(Error::Corruption(_))
+        ));
+    }
+    store
+        .transaction(|tx| tx.put(&prefix(b"test", "numbers", true), b"unknown-schema"))
+        .unwrap();
+    assert!(matches!(
+        db.begin_read().unwrap().open_table(NUMBERS),
+        Err(Error::Corruption(_))
+    ));
 }
 
 fn prefix(namespace: &[u8], table: &str, registry: bool) -> Vec<u8> {
@@ -398,34 +421,6 @@ fn prefix(namespace: &[u8], table: &str, registry: bool) -> Vec<u8> {
         p.push(0);
     }
     p
-}
-
-#[test]
-fn malformed_native_values_and_registry_fail_before_typed_decode() {
-    let root = tempfile::tempdir().unwrap();
-    let (db, store) = database(root.path());
-    let tx = db.begin_write().unwrap();
-    tx.open_table(NUMBERS).unwrap().insert(1, 10).unwrap();
-    tx.commit().unwrap();
-    let mut key = prefix(b"test", "numbers", false);
-    key.extend_from_slice(&1u64.to_be_bytes());
-    store.transaction(|tx| tx.put(&key, b"bad")).unwrap();
-    let read = db.begin_read().unwrap();
-    let table = read.open_table(NUMBERS).unwrap();
-    assert!(matches!(table.get(1), Err(Error::Corruption(_))));
-    assert!(matches!(
-        table.iter().unwrap().next().unwrap(),
-        Err(Error::Corruption(_))
-    ));
-    drop(table);
-    drop(read);
-    store
-        .transaction(|tx| tx.put(&prefix(b"test", "numbers", true), b"unknown-schema"))
-        .unwrap();
-    assert!(matches!(
-        db.begin_read().unwrap().open_table(NUMBERS),
-        Err(Error::Corruption(_))
-    ));
 }
 
 #[test]

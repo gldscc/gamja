@@ -16,7 +16,6 @@ struct Tree {
     calls: AtomicUsize,
     read_only: AtomicBool,
     gate: Option<Arc<(Mutex<bool>, Condvar)>>,
-    started: AtomicBool,
     starts: AtomicUsize,
 }
 impl Tree {
@@ -40,7 +39,6 @@ impl Tree {
             calls: AtomicUsize::new(0),
             read_only: AtomicBool::new(false),
             gate: None,
-            started: AtomicBool::new(false),
             starts: AtomicUsize::new(0),
         }
     }
@@ -102,38 +100,9 @@ impl Storage for Tree {
             })
             .collect()
     }
-    fn list(&self, id: &str, path: &str, after: Option<&str>, limit: usize) -> Result<Directory> {
-        let key = self.key(id, path)?;
-        let prefix = if path.is_empty() {
-            key.clone()
-        } else {
-            format!("{key}/")
-        };
-        let items = self.items.lock().unwrap();
-        let mut entries: Vec<_> = items
-            .iter()
-            .filter_map(|(key, item)| {
-                key.strip_prefix(&prefix)
-                    .filter(|s| !s.is_empty() && !s.contains('/') && after.is_none_or(|a| *s > a))
-                    .map(|_| item.node.clone())
-            })
-            .take(limit + 1)
-            .collect();
-        let next_cursor = if entries.len() > limit {
-            entries.pop();
-            entries.last().map(|n| n.name.clone())
-        } else {
-            None
-        };
-        Ok(Directory {
-            version: if path.is_empty() || path == "docs" {
-                "1".into()
-            } else {
-                items.get(&key).ok_or(Error::NotFound)?.node.version.clone()
-            },
-            entries,
-            next_cursor,
-        })
+    fn list(&self, _: &str, _: &str, _: Option<&str>, _: usize) -> Result<Directory> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(Error::NotFound)
     }
     fn stat(&self, id: &str, path: &str) -> Result<Node> {
         let key = self.key(id, path)?;
@@ -163,7 +132,6 @@ impl Storage for Tree {
     }
     fn upload(&self, id: &str, path: &str, input: &mut dyn Read) -> Result<Node> {
         self.writable()?;
-        self.started.store(true, Ordering::SeqCst);
         self.starts.fetch_add(1, Ordering::SeqCst);
         if let Some(gate) = &self.gate {
             let mut open = gate.0.lock().unwrap();
@@ -175,37 +143,13 @@ impl Storage for Tree {
         input.read_to_end(&mut bytes)?;
         self.put(id, path, "file", bytes)
     }
-    fn replace(
-        &self,
-        id: &str,
-        path: &str,
-        version: &str,
-        input: &mut dyn Read,
-        _: &str,
-    ) -> Result<Node> {
-        self.writable()?;
-        let key = self.key(id, path)?;
-        let mut data = Vec::new();
-        input.read_to_end(&mut data)?;
-        let mut items = self.items.lock().unwrap();
-        if items.get(&key).ok_or(Error::NotFound)?.node.version != version {
-            return Err(Error::Conflict("version".into()));
-        }
-        let revision = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
-        let node = node(path, "file", data.len() as u64, &revision.to_string());
-        items.insert(
-            key,
-            Item {
-                node: node.clone(),
-                data,
-            },
-        );
-        Ok(node)
+    fn replace(&self, _: &str, _: &str, _: &str, _: &mut dyn Read, _: &str) -> Result<Node> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(Error::NotFound)
     }
-    fn mkdir(&self, id: &str, path: &str) -> Result<()> {
-        self.writable()?;
-        self.put(id, path, "directory", vec![])?;
-        Ok(())
+    fn mkdir(&self, _: &str, _: &str) -> Result<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(Error::NotFound)
     }
     fn delete(&self, id: &str, path: &str, version: &str) -> Result<()> {
         self.writable()?;
@@ -262,13 +206,28 @@ fn config(idp: &Idp, tree: Arc<Tree>) -> Config {
     c.console = Some(Arc::new(ShellFixture));
     c.user_files = Some(tree.clone());
     c.user_objects = Some(tree);
-    c.rbac=Some(Arc::new(auth::rbac::Policy::new(auth::rbac::Settings{scopes:vec!["groups".into()],default_role:None,policy_csv:"g, groups:operators, role:user\np, role:user, shares, get, dataset-7, allow\np, role:user, files, list, dataset-7/, allow\np, role:user, files, *, dataset-7/docs/*, allow\np, role:user, objects, *, data/docs/*, allow".into()}).unwrap()));
+    c.rbac = Some(rbac_policy(
+        &["groups"],
+        "g, groups:operators, role:user\np, role:user, shares, get, dataset-7, allow\np, role:user, files, list, dataset-7/, allow\np, role:user, files, *, dataset-7/docs/*, allow\np, role:user, objects, *, data/docs/*, allow",
+    ));
     c
 }
 
-#[tokio::test]
-async fn file_and_object_http_operations_stream_and_authorize_each_resource() {
+#[test]
+fn file_and_object_http_operations_streaming_isolation_and_cancel_lease() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(run_files_flow());
+}
+
+async fn run_files_flow() {
     let idp = Idp::start().await;
+    let client = reqwest::Client::new();
+
+    // Phase 1: file & object streaming operations and per-resource authorization.
     let tree = Arc::new(Tree::new(&["dataset-7", "data", "private"]));
     let authority = Authority::new(Arc::new(Memory::default()), config(&idp, tree.clone()))
         .await
@@ -281,7 +240,6 @@ async fn file_and_object_http_operations_stream_and_authorize_each_resource() {
         .await
         .unwrap();
     let base = format!("http://{}", server.local_addr());
-    let client = reqwest::Client::new();
     let cookie = format!("gamja_session={}", session.cookie);
     let post = |kind: &str, suffix: &str| {
         client
@@ -290,15 +248,12 @@ async fn file_and_object_http_operations_stream_and_authorize_each_resource() {
             .header("Origin", "http://127.0.0.1:33333")
             .header("X-CSRF-Token", &session.csrf_token)
     };
-    let shares: Value = client
-        .get(format!("{base}/console/api/user/files/shares"))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let shares = json_resp(
+        client
+            .get(format!("{base}/console/api/user/files/shares"))
+            .header("Cookie", &cookie),
+    )
+    .await;
     assert_eq!(shares["shares"].as_array().unwrap().len(), 1);
     assert_eq!(shares["shares"][0]["id"], "dataset-7");
     let payload = vec![37u8; 2 * 1024 * 1024 + 17];
@@ -327,85 +282,55 @@ async fn file_and_object_http_operations_stream_and_authorize_each_resource() {
         );
         assert_eq!(response.bytes().await.unwrap().as_ref(), payload);
         assert_eq!(
-            post(kind, &format!("upload?share={id}&path=docs%2Fbody"))
-                .body("overwrite")
-                .send()
-                .await
-                .unwrap()
-                .status(),
+            status(post(kind, &format!("upload?share={id}&path=docs%2Fbody")).body("overwrite"))
+                .await,
             409
         );
         let command = |op: &str, target: Option<&str>, version: &str| json!({"operation":op,"share":id,"path":"docs/body","version":version,"target":target,"target_share":id});
         assert_eq!(
-            post(kind, "command")
-                .json(&command("copy", Some("docs/copied"), version))
-                .send()
-                .await
-                .unwrap()
-                .status(),
+            status(post(kind, "command").json(&command("copy", Some("docs/copied"), version)))
+                .await,
             200
         );
         assert_eq!(
-            post(kind, "command")
-                .json(&command("move", Some("docs/moved"), version))
-                .send()
-                .await
-                .unwrap()
-                .status(),
+            status(post(kind, "command").json(&command("move", Some("docs/moved"), version))).await,
             200
         );
         assert!(tree.stat(id, "docs/body").is_err());
         let moved = tree.stat(id, "docs/moved").unwrap();
         assert_eq!(
-            post(kind, "command")
-                .json(
-                    &json!({"operation":"delete","share":id,"path":"docs/moved","version":"stale"})
-                )
-                .send()
-                .await
-                .unwrap()
-                .status(),
+            status(post(kind, "command").json(
+                &json!({"operation":"delete","share":id,"path":"docs/moved","version":"stale"})
+            ))
+            .await,
             409
         );
-        assert_eq!(post(kind,"command").json(&json!({"operation":"delete","share":id,"path":"docs/moved","version":moved.version})).send().await.unwrap().status(),200);
+        assert_eq!(status(post(kind, "command").json(&json!({"operation":"delete","share":id,"path":"docs/moved","version":moved.version}))).await, 200);
     }
     let before = tree.calls.load(Ordering::SeqCst);
     assert_eq!(
-        post("files", "list")
-            .json(&json!({"share":"private","path":"docs"}))
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        status(post("files", "list").json(&json!({"share":"private","path":"docs"}))).await,
         401
     );
     assert_eq!(
-        post("files", "mkdir")
-            .json(&json!({"share":"dataset-7","path":"../outside"}))
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        status(post("files", "mkdir").json(&json!({"share":"dataset-7","path":"../outside"})))
+            .await,
         400
     );
     assert_eq!(tree.calls.load(Ordering::SeqCst), before);
-    assert_eq!(post("objects","command").json(&json!({"operation":"copy","share":"data","path":"docs/copied","version":tree.stat("data","docs/copied").unwrap().version,"target":"docs/denied","target_share":"private"})).send().await.unwrap().status(),401);
+    assert_eq!(
+        status(post("objects", "command").json(&json!({"operation":"copy","share":"data","path":"docs/copied","version":tree.stat("data","docs/copied").unwrap().version,"target":"docs/denied","target_share":"private"}))).await,
+        401
+    );
     tree.read_only.store(true, Ordering::SeqCst);
     assert_eq!(
-        post("files", "upload?share=dataset-7&path=docs%2Fdenied")
-            .body("data")
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        status(post("files", "upload?share=dataset-7&path=docs%2Fdenied").body("data")).await,
         401
     );
     server.shutdown().await.unwrap();
     authority.quiesce(Duration::from_secs(2)).await.unwrap();
-}
-#[tokio::test]
-async fn cancelled_file_upload_keeps_actual_worker_and_memory_lease_until_it_stops() {
-    let idp = Idp::start().await;
+
+    // Phase 2: stalled uploads stay off the 1-thread auth blocking pool.
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     struct OpenGateOnDrop(Arc<(Mutex<bool>, Condvar)>);
     impl Drop for OpenGateOnDrop {
@@ -415,9 +340,61 @@ async fn cancelled_file_upload_keeps_actual_worker_and_memory_lease_until_it_sto
         }
     }
     let _gate_guard = OpenGateOnDrop(gate.clone());
-    let mut tree = Tree::new(&["dataset-7"]);
-    tree.gate = Some(gate.clone());
-    let tree = Arc::new(tree);
+    let mut gated = Tree::new(&["dataset-7"]);
+    gated.gate = Some(gate.clone());
+    let gated = Arc::new(gated);
+    let authority = Authority::new(Arc::new(Memory::default()), config(&idp, gated.clone()))
+        .await
+        .unwrap();
+    let session = oidc_session(&idp, &authority).await;
+    let server = authority
+        .clone()
+        .serve("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let cookie = format!("gamja_session={}", session.cookie);
+    let mut tasks = Vec::new();
+    for name in ["one", "two"] {
+        let request = client
+            .post(format!(
+                "http://{}/console/api/user/files/upload?share=dataset-7&path=docs%2F{name}",
+                server.local_addr()
+            ))
+            .header("Origin", "http://127.0.0.1:33333")
+            .header("Cookie", &cookie)
+            .header("X-CSRF-Token", &session.csrf_token)
+            .body("data");
+        tasks.push(tokio::spawn(async move { status(request).await }));
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while gated.starts.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let session_status = tokio::time::timeout(
+        Duration::from_secs(1),
+        status(
+            client
+                .get(format!("http://{}/auth/session", server.local_addr()))
+                .header("Cookie", &cookie),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(session_status, 200);
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    for task in tasks {
+        assert_eq!(task.await.unwrap(), 201);
+    }
+    server.shutdown().await.unwrap();
+    authority.quiesce(Duration::from_secs(2)).await.unwrap();
+
+    // Phase 3: cancelled streaming upload retains worker and memory lease until exit.
+    *gate.0.lock().unwrap() = false;
+    gated.starts.store(0, Ordering::SeqCst);
     let charged = Arc::new(AtomicUsize::new(0));
     struct Lease(Arc<AtomicUsize>, usize);
     impl Drop for Lease {
@@ -425,13 +402,13 @@ async fn cancelled_file_upload_keeps_actual_worker_and_memory_lease_until_it_sto
             self.0.fetch_sub(self.1, Ordering::SeqCst);
         }
     }
-    let mut config = config(&idp, tree.clone());
+    let mut cfg = config(&idp, gated.clone());
     let observed = charged.clone();
-    config.memory_reserve = Some(Arc::new(move |n| {
+    cfg.memory_reserve = Some(Arc::new(move |n| {
         observed.fetch_add(n, Ordering::SeqCst);
         Ok(Box::new(Lease(observed.clone(), n)))
     }));
-    let authority = Authority::new(Arc::new(Memory::default()), config)
+    let authority = Authority::new(Arc::new(Memory::default()), cfg)
         .await
         .unwrap();
     let session = oidc_session(&idp, &authority).await;
@@ -445,7 +422,7 @@ async fn cancelled_file_upload_keeps_actual_worker_and_memory_lease_until_it_sto
         Ok::<_, std::io::Error>(Bytes::from(vec![9; 64 * 1024]))
     })
     .chain(futures_util::stream::pending());
-    let request = reqwest::Client::new()
+    let request = client
         .post(format!(
             "http://{}/console/api/user/files/upload?share=dataset-7&path=docs%2Finterrupted",
             server.local_addr()
@@ -457,7 +434,7 @@ async fn cancelled_file_upload_keeps_actual_worker_and_memory_lease_until_it_sto
         .body(reqwest::Body::wrap_stream(body));
     let task = tokio::spawn(async move { request.send().await });
     tokio::time::timeout(Duration::from_secs(2), async {
-        while !tree.started.load(Ordering::SeqCst) {
+        while gated.starts.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -472,21 +449,5 @@ async fn cancelled_file_upload_keeps_actual_worker_and_memory_lease_until_it_sto
     gate.1.notify_all();
     authority.quiesce(Duration::from_secs(2)).await.unwrap();
     assert_eq!(charged.load(Ordering::SeqCst), 0);
-    assert!(tree.stat("dataset-7", "docs/interrupted").is_err());
-}
-
-#[test]
-fn stalled_uploads_do_not_occupy_the_authentication_blocking_pool() {
-    tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap().block_on(async{
-        let idp=Idp::start().await;let gate=Arc::new((Mutex::new(false),Condvar::new()));
-        struct Open(Arc<(Mutex<bool>,Condvar)>);impl Drop for Open{fn drop(&mut self){*self.0.0.lock().unwrap()=true;self.0.1.notify_all();}}
-        let _open=Open(gate.clone());let mut tree=Tree::new(&["dataset-7"]);tree.gate=Some(gate.clone());let tree=Arc::new(tree);
-        let authority=Authority::new(Arc::new(Memory::default()),config(&idp,tree.clone())).await.unwrap();let session=oidc_session(&idp,&authority).await;
-        let server=authority.clone().serve("127.0.0.1:0".parse().unwrap()).await.unwrap();let client=reqwest::Client::new();let cookie=format!("gamja_session={}",session.cookie);let mut tasks=Vec::new();
-        for name in ["one","two"] {let request=client.post(format!("http://{}/console/api/user/files/upload?share=dataset-7&path=docs%2F{name}",server.local_addr())).header("Origin","http://127.0.0.1:33333").header("Cookie",&cookie).header("X-CSRF-Token",&session.csrf_token).body("data");tasks.push(tokio::spawn(async move{request.send().await.unwrap()}));}
-        tokio::time::timeout(Duration::from_secs(2),async{while tree.starts.load(Ordering::SeqCst)<2{tokio::task::yield_now().await;}}).await.unwrap();
-        let response=tokio::time::timeout(Duration::from_secs(1),client.get(format!("http://{}/auth/session",server.local_addr())).header("Cookie",&cookie).send()).await.unwrap().unwrap();assert_eq!(response.status(),200);
-        *gate.0.lock().unwrap()=true;gate.1.notify_all();for task in tasks{assert_eq!(task.await.unwrap().status(),201);}
-        server.shutdown().await.unwrap();authority.quiesce(Duration::from_secs(2)).await.unwrap();
-    });
+    assert!(gated.stat("dataset-7", "docs/interrupted").is_err());
 }
