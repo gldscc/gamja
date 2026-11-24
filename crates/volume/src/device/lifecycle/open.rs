@@ -341,7 +341,7 @@ mod tests {
         pending.phase = Phase::PendingTarget;
         let matching = pending.encode();
         file.write_all_at(&matching, TARGET_OFFSET)?;
-        file.sync_all()?;
+        direct_io::sync_raw_file(&file)?;
         assert!(matches!(
             Group::open_without_repair(paths),
             Err(Error::Conflict(_))
@@ -359,7 +359,7 @@ mod tests {
         let mismatched = pending.encode();
         assert_eq!(Record::decode(&mismatched)?, pending);
         file.write_all_at(&mismatched, TARGET_OFFSET)?;
-        file.sync_all()?;
+        direct_io::sync_raw_file(&file)?;
         for reopen in [Group::open, Group::open_without_repair] {
             assert!(matches!(
                 reopen(paths),
@@ -410,7 +410,7 @@ mod tests {
             let encoded = invalid.encode();
             assert_eq!(Record::decode(&encoded)?, invalid);
             file.write_all_at(&encoded, TARGET_OFFSET)?;
-            file.sync_all()?;
+            direct_io::sync_raw_file(&file)?;
             for result in [
                 Group::open(paths),
                 Group::open_without_repair(paths),
@@ -426,7 +426,7 @@ mod tests {
         }
 
         file.write_all_at(&activated.encode(), TARGET_OFFSET)?;
-        file.sync_all()?;
+        direct_io::sync_raw_file(&file)?;
         let group = Group::open_without_repair(paths)?;
         assert_eq!(group.generation(), generation);
         group.read_at(newest, &mut page)?;
@@ -480,7 +480,7 @@ mod tests {
             .collect::<Result<Vec<_>>>()?;
         let expected_page = read_page(damaged)?;
         file.write_all_at(&[0; 777], damaged)?;
-        file.sync_all()?;
+        direct_io::sync_raw_file(&file)?;
         let torn_page = read_page(damaged)?;
 
         assert_eq!(
@@ -541,7 +541,7 @@ mod tests {
             file.read_exact_at(&mut saved, opposite)?;
             assert_ne!(saved, witness);
             file.write_all_at(&witness, opposite)?;
-            file.sync_all()?;
+            direct_io::sync_raw_file(&file)?;
             let read_reserved = || -> Result<Vec<u8>> {
                 let mut bytes = vec![0; format::WITNESS_BANKS[1][1] as usize + PAGE_BYTES];
                 file.read_exact_at(&mut bytes, 0)?;
@@ -562,7 +562,7 @@ mod tests {
             assert_eq!(read_reserved()?, before);
 
             file.write_all_at(&saved, opposite)?;
-            file.sync_all()?;
+            direct_io::sync_raw_file(&file)?;
             let strict = Group::open_without_repair(paths)?;
             assert_eq!(strict.generation(), generation);
             assert_eq!(strict.root(), Some(root));
@@ -577,7 +577,7 @@ mod tests {
     fn guarded_initialization_refuses_existing_and_nonblank_control_areas() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("blank.img");
-        let physical = Physical::create_image(&path, 128 * 1024 * 1024).unwrap();
+        let physical = Physical::create_image(&path, 16 << 20).unwrap();
         let group = Group::initialize_if_blank(physical).unwrap();
         let identity = group.id();
         drop(group);
@@ -591,7 +591,7 @@ mod tests {
         drop(group);
 
         let path = directory.path().join("unknown.img");
-        let physical = Physical::create_image(&path, 128 * 1024 * 1024).unwrap();
+        let physical = Physical::create_image(&path, 16 << 20).unwrap();
         let offset = format::DATA_START + 1;
         physical.file.write_at(&[9], offset).unwrap();
         drop(physical);
@@ -626,7 +626,7 @@ mod tests {
         let [first, second] = format::WITNESS_BANKS[1];
         for offset in [first, second, format::ACTIVATION_OFFSET] {
             file.write_all_at(&zero, offset)?;
-            file.sync_all()?;
+            direct_io::sync_raw_file(&file)?;
             assert!(matches!(
                 Group::open_without_repair(paths),
                 Err(Error::Conflict(_))

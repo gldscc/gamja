@@ -15,5 +15,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "net", "time", "signal"] }
 
+[dev-dependencies]
+volume = { path = "../../crates/volume", features = ["test-fast-sync"] }
+
 [lints.rust]
 unsafe_code = "forbid"

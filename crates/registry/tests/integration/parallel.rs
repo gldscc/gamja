@@ -80,6 +80,7 @@ fn random_payload(seed: u64) -> Vec<u8> {
     out
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "heavy: parallel 8 MiB uploads stress test (run via mise run test:heavy)"]
 async fn parallel_eight_mib_uploads_fit_default_native_budget() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool::Pool::create_image(

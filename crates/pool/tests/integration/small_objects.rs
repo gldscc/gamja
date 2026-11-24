@@ -8,7 +8,7 @@ use std::{
 fn create() -> (tempfile::TempDir, std::path::PathBuf, Pool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("small.img");
-    let pool = Pool::create_image(&path, 256 * 1024 * 1024, volume::Limits::default()).unwrap();
+    let pool = Pool::create_image(&path, 32 << 20, volume::Limits::default()).unwrap();
     (dir, path, pool)
 }
 fn read(service: &dyn ObjectService, object: &ObjectInfo) -> Vec<u8> {

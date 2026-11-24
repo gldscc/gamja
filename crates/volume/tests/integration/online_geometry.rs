@@ -5,7 +5,7 @@ fn new_payload_segments_spread_to_added_members_and_survive_reopen() -> volume::
     let first = directory.path().join("first");
     let second = directory.path().join("second");
     let limits = Limits::default();
-    let mut group = Group::create_image(&first, 256 << 20)?;
+    let mut group = Group::create_image(&first, 128 << 20)?;
     let original = group.append_bytes(b"before growth")?;
     let block = vec![0u8; 1024 * 1024];
     let mut remaining =
@@ -16,7 +16,7 @@ fn new_payload_segments_spread_to_added_members_and_survive_reopen() -> volume::
         remaining -= size;
     }
     group.commit(None)?;
-    assert_eq!(group.join_image(&second, 256 << 20)?, 1);
+    assert_eq!(group.join_image(&second, 64 << 20)?, 1);
     let added = group.append_bytes(b"after growth")?;
     assert_eq!((original.device, added.device), (0, 1));
     group.commit(None)?;
@@ -63,7 +63,7 @@ fn online_expansion_preserves_old_views_and_reopens_acknowledged_members() {
     let first = dir.path().join("a");
     let second = dir.path().join("b");
     let store = Store::new(
-        Group::create_image(&first, 128 << 20).unwrap(),
+        Group::create_image(&first, 16 << 20).unwrap(),
         Limits::default(),
     )
     .unwrap();
@@ -71,9 +71,9 @@ fn online_expansion_preserves_old_views_and_reopens_acknowledged_members() {
     let old = store.snapshot().unwrap();
     let generation = old.generation();
     let root = old.root();
-    assert_eq!(store.join_online_image(&second, 128 << 20).unwrap(), 1);
+    assert_eq!(store.join_online_image(&second, 16 << 20).unwrap(), 1);
     assert_eq!(store.root().unwrap(), root);
-    let expanded = store.grow_online_image(0, 256 << 20).unwrap();
+    let expanded = store.grow_online_image(0, 32 << 20).unwrap();
     assert_eq!(store.snapshot().unwrap().generation(), expanded);
     store.transaction(|tx| tx.put(b"key", b"new")).unwrap();
     assert_eq!(old.generation(), generation);
@@ -91,7 +91,7 @@ fn online_expansion_preserves_old_views_and_reopens_acknowledged_members() {
             + space.reusable_extent_bytes
             + space.unallocated_extent_bytes
             + space.reserved_bytes,
-        384 << 20
+        48 << 20
     );
     drop(snapshot);
     drop(old);
@@ -104,12 +104,12 @@ fn expansion_never_resumes_a_drained_owner() {
     let dir = tempfile::tempdir().unwrap();
     let first = dir.path().join("a");
     let store = Store::new(
-        Group::create_image(first, 128 << 20).unwrap(),
+        Group::create_image(first, 16 << 20).unwrap(),
         Limits::default(),
     )
     .unwrap();
     store.drain(std::time::Duration::from_secs(1)).unwrap();
-    assert!(store.grow_online_image(0, 256 << 20).is_err());
+    assert!(store.grow_online_image(0, 32 << 20).is_err());
     assert!(store.is_draining());
 }
 
@@ -120,7 +120,7 @@ fn ambiguous_online_membership_failure_fences_new_admission() {
     let first = dir.path().join("a");
     let second = dir.path().join("b");
     let store = Store::new(
-        Group::create_image(&first, 128 << 20).unwrap(),
+        Group::create_image(&first, 16 << 20).unwrap(),
         Limits::default(),
     )
     .unwrap();
@@ -133,7 +133,7 @@ fn ambiguous_online_membership_failure_fences_new_admission() {
     }))
     .unwrap();
     tx.abort().unwrap();
-    assert!(store.join_online_image(second, 128 << 20).is_err());
+    assert!(store.join_online_image(second, 16 << 20).is_err());
     assert!(store.is_fenced());
     assert!(store.begin_write().is_err());
     assert_eq!(old.get(b"stable").unwrap().unwrap().as_slice(), b"value");

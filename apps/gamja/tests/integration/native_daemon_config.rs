@@ -96,7 +96,7 @@ fn wait_ready(owner: &mut Owner, socket: &Path) -> native::ControlReply {
             std::time::Instant::now() < deadline,
             "native daemon did not start"
         );
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
@@ -141,7 +141,7 @@ fn native_object_owner_freeze_blocks_restart_and_offline_mutations() {
 
     let root = tempfile::tempdir().unwrap();
     let image = root.path().join("pool.img");
-    let source_pool = pool::Pool::create_image(&image, 256 << 20, volume::Limits::default())
+    let source_pool = pool::Pool::create_image(&image, 32 << 20, volume::Limits::default())
         .unwrap()
         .id();
     let address = TcpListener::bind("127.0.0.1:0")
@@ -1145,14 +1145,14 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     let base = dir.path().canonicalize().unwrap();
     let source = base.join("old.img");
     let [_, from, to] = ["primary.img", "old.img", "new.img"].map(|name| {
-        let pool = pool::Pool::create_image(base.join(name), 128 << 20, volume::Limits::default())
-            .unwrap();
+        let pool =
+            pool::Pool::create_image(base.join(name), 32 << 20, volume::Limits::default()).unwrap();
         native::control::hex(&pool.id())
     });
     let member = base.join("old-member.img");
     volume::device::Group::open(std::slice::from_ref(&source))
         .unwrap()
-        .join_image(&member, 128 << 20)
+        .join_image(&member, 32 << 20)
         .unwrap();
     let source_devices = [source, member];
     let current = base.join("current.toml");
@@ -1450,8 +1450,7 @@ fn native_daemon_raw_image_listeners_control_handoff_and_exclusive_owner() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let image = root.path().join("pool.img");
-    let pool =
-        pool::Pool::create_image(&image, 512 * 1024 * 1024, volume::Limits::default()).unwrap();
+    let pool = pool::Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
     let files = pool.filesystem(model::DatasetId(7), true).unwrap();
     let objects = objects::FileObjects::new(files.clone()).unwrap();
     objects
@@ -1806,7 +1805,7 @@ mod external_identity {
         let root = tempfile::tempdir().unwrap();
         let images = ["primary.img", "objects.img"].map(|name| root.path().join(name));
         for image in &images {
-            pool::Pool::create_image(image, 256 << 20, volume::Limits::default()).unwrap();
+            pool::Pool::create_image(image, 32 << 20, volume::Limits::default()).unwrap();
         }
         fs::write(
             root.path().join("mapping.json"),
@@ -2009,7 +2008,7 @@ shard=1
         let idp = Idp::new();
         let root = tempfile::tempdir().unwrap();
         let image = root.path().join("pool.img");
-        drop(pool::Pool::create_image(&image, 512 << 20, volume::Limits::default()).unwrap());
+        drop(pool::Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap());
         fs::write(root.path().join("mapping.json"),json!({"role_arn":"arn:aws:iam::123456789012:role/native","issuer":idp.issuer,"groups_any":["operators"],"enabled":true,"console_admin":true,"policy_json":json!({"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":["arn:aws:s3:::shared","arn:aws:s3:::shared/*","arn:aws:s3:::objects/*"]},{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}).to_string()}).to_string()).unwrap();
         let config = root.path().join("native.toml");
         let socket = root.path().join("run/native.sock");
@@ -2017,7 +2016,7 @@ shard=1
         let files_image = if embedded {
             let files_image = root.path().join("files.img");
             drop(
-                pool::Pool::create_image(&files_image, 512 << 20, volume::Limits::default())
+                pool::Pool::create_image(&files_image, 32 << 20, volume::Limits::default())
                     .unwrap(),
             );
             let mut settings = fs::read_to_string(&config).unwrap();
@@ -2325,7 +2324,7 @@ shard=1
         let root = tempfile::tempdir().unwrap();
         pool::Pool::create_image(
             root.path().join("pool.img"),
-            512 * 1024 * 1024,
+            32 << 20,
             volume::Limits::default(),
         )
         .unwrap();
@@ -2497,7 +2496,7 @@ push=true
 fn console_operations_expand_analyze_and_recover_approved_members() {
     let root = tempfile::tempdir().unwrap();
     let image = root.path().join("pool.img");
-    let pool = pool::Pool::create_image(&image, 256 << 20, volume::Limits::default()).unwrap();
+    let pool = pool::Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
     let group = pool
         .id()
         .iter()
@@ -2534,7 +2533,7 @@ fn console_operations_expand_analyze_and_recover_approved_members() {
     let request = |operation: serde_json::Value| {
         serde_json::json!({"confirmation":group,"command":operation}).to_string()
     };
-    let join = request(serde_json::json!({"operation":"join","candidate":0,"capacity":134217728}));
+    let join = request(serde_json::json!({"operation":"join","candidate":0,"capacity":16777216}));
     assert_eq!(
         http(address, "POST", "/console/api/operations", &join, "").0,
         401
@@ -2581,14 +2580,14 @@ fn console_operations_expand_analyze_and_recover_approved_members() {
                 std::time::Instant::now() < deadline,
                 "console state did not converge: {body}"
             );
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     };
     let joined = snapshot(&|s| {
         s["devices"].as_array().unwrap().len() == 2 && s["jobs"][0]["state"] == "complete"
     });
-    assert_eq!(joined["volume"]["capacity_bytes"], 384u64 << 20);
-    let grow = request(serde_json::json!({"operation":"grow","device":0,"capacity":536870912}));
+    assert_eq!(joined["volume"]["capacity_bytes"], 48u64 << 20);
+    let grow = request(serde_json::json!({"operation":"grow","device":0,"capacity":67108864}));
     assert_eq!(
         http(
             address,
@@ -2601,7 +2600,7 @@ fn console_operations_expand_analyze_and_recover_approved_members() {
         202
     );
     snapshot(&|s| {
-        s["volume"]["capacity_bytes"] == 640u64 << 20 && s["jobs"][0]["state"] == "complete"
+        s["volume"]["capacity_bytes"] == 80u64 << 20 && s["jobs"][0]["state"] == "complete"
     });
     let analyze = request(serde_json::json!({"operation":"analyze"}));
     assert_eq!(
@@ -2622,7 +2621,7 @@ fn console_operations_expand_analyze_and_recover_approved_members() {
             + a["reusable_extent_bytes"].as_u64().unwrap()
             + a["unallocated_extent_bytes"].as_u64().unwrap()
             + a["reserved_bytes"].as_u64().unwrap(),
-        640u64 << 20
+        80u64 << 20
     );
     assert!(measured["performance"]["read_iops"].as_f64().is_some());
     assert_eq!(measured["services"][0]["state"], "listening");
@@ -2654,7 +2653,7 @@ fn console_handoff_saves_private_token_after_owner_release() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let image = root.path().join("pool.img");
-    let pool = pool::Pool::create_image(&image, 256 << 20, volume::Limits::default()).unwrap();
+    let pool = pool::Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
     let group = pool
         .id()
         .iter()
@@ -2794,8 +2793,8 @@ fn automatic_member_removal_keeps_body_and_can_restart_without_removed_path() {
     let b = base.join("b");
     let c = base.join("c");
     let pool = pool::Pool::create_image(&a, 2 << 20, volume::Limits::default()).unwrap();
-    pool.raw_store().join_online_image(&b, 512 << 20).unwrap();
-    pool.raw_store().join_online_image(&c, 512 << 20).unwrap();
+    pool.raw_store().join_online_image(&b, 64 << 20).unwrap();
+    pool.raw_store().join_online_image(&c, 320 << 20).unwrap();
     let mut data = vec![0; 4 << 20];
     let mut random = 123456789u64;
     for b in &mut data {
@@ -3012,7 +3011,7 @@ fn interrupted_replacement_resumes_from_raw_intent_without_private_journal() {
                 std::time::Instant::now() < deadline,
                 "raw replacement intent did not finish: {record}"
             );
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(
             native::control(&socket, &native::ControlRequest::Drain)
@@ -3139,7 +3138,7 @@ fn web_container_lifecycle_and_resumable_upload_use_native_pool_without_config_r
                 break;
             }
             assert!(std::time::Instant::now() < deadline, "{status}");
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let space = if kind == "bucket" { "objects" } else { "files" };
         let version = if kind == "bucket" {

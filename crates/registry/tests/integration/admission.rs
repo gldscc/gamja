@@ -49,7 +49,7 @@ async fn fifo_admission_does_not_reject_or_spool_queued_upload_bodies() {
     let first = patch_prefix(server.address, &first_location, b"ab", 1).await;
     wait_spool(&spool).await;
     let mut queued = patch_prefix(server.address, &second_location, b"cd", 2).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(
         spools(&spool).len(),
         1,
@@ -57,7 +57,7 @@ async fn fifo_admission_does_not_reject_or_spool_queued_upload_bodies() {
     );
     let mut byte = [0; 1];
     assert!(
-        tokio::time::timeout(Duration::from_millis(30), queued.read(&mut byte))
+        tokio::time::timeout(Duration::from_millis(20), queued.read(&mut byte))
             .await
             .is_err(),
         "contended request was rejected immediately"
@@ -105,7 +105,7 @@ async fn queue_timeout_and_abandoned_partial_upload_release_admission() {
     let server = Running::configured(&pool, &spool, |config| {
         config.max_active_requests = 1;
         config.max_connections = 3;
-        config.request_timeout = Duration::from_millis(250);
+        config.request_timeout = Duration::from_millis(100);
     })
     .await;
     let first_location = begin(server.address, "test/first", "writer").await;
@@ -114,7 +114,7 @@ async fn queue_timeout_and_abandoned_partial_upload_release_admission() {
     wait_spool(&spool).await;
     let queued = patch_prefix(server.address, &next_location, b"cd", 1).await;
     drop(queued);
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    tokio::time::sleep(Duration::from_millis(160)).await;
     drop(active);
     let status = client::call(
         server.address,
@@ -148,7 +148,7 @@ async fn graceful_drain_finishes_admitted_body_and_reopen_observes_durable_offse
     wait_spool(&spool).await;
     let idle = tokio::net::TcpStream::connect(address).await.unwrap();
     let stopped = tokio::spawn(server.stop());
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
     assert!(!stopped.is_finished(), "drain canceled an admitted body");
     active.write_all(b"b").await.unwrap();
     let mut reply = Vec::new();

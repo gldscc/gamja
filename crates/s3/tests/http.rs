@@ -406,7 +406,7 @@ async fn native_failed_part_reference_is_recovered_without_quota_leak() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool::Pool::create_image(
         dir.path().join("pool.img"),
-        128 * 1024 * 1024,
+        32 << 20,
         volume::Limits::default(),
     )
     .unwrap();
@@ -494,8 +494,7 @@ async fn native_publication_ledger_replays_original_after_external_overwrite_or_
             let image = dir.path().join("pool.img");
             let transient = dir.path().join("tmp");
             let pool =
-                pool::Pool::create_image(&image, 128 * 1024 * 1024, volume::Limits::default())
-                    .unwrap();
+                pool::Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
             let backend: Arc<dyn ObjectService> = if shared {
                 Arc::new(
                     objects::FileObjects::new(pool.filesystem(DatasetId(1), true).unwrap())
@@ -639,7 +638,7 @@ async fn native_crc64_completion_and_expiration_use_raw_records_only() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool::Pool::create_image(
         dir.path().join("pool.img"),
-        128 * 1024 * 1024,
+        32 << 20,
         volume::Limits::default(),
     )
     .unwrap();
@@ -750,7 +749,7 @@ async fn native_upload_listing_uses_ordered_paged_index() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool::Pool::create_image(
         dir.path().join("pool.img"),
-        128 * 1024 * 1024,
+        32 << 20,
         volume::Limits::default(),
     )
     .unwrap();
@@ -815,8 +814,7 @@ async fn native_parts_survive_raw_pool_reopen_after_transient_directory_is_delet
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("pool.img");
     let transient = dir.path().join("transient");
-    let pool =
-        pool::Pool::create_image(&image, 256 * 1024 * 1024, volume::Limits::default()).unwrap();
+    let pool = pool::Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
     let server = Running::start_with_state(
         pool.user_objects(),
         &transient,
@@ -940,7 +938,7 @@ async fn real_filesystem_shared_namespace_is_visible_in_both_directions() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool::Pool::create_image(
         dir.path().join("pool.img"),
-        128 << 20,
+        32 << 20,
         volume::Limits::default(),
     )
     .unwrap();

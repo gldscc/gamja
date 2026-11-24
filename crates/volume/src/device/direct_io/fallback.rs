@@ -127,14 +127,7 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
                     }
                 }
             }
-            DirectOp::Fsync { file, datasync, .. } => {
-                let raw: &File = file;
-                if *datasync {
-                    raw.sync_data().map(|()| 0)
-                } else {
-                    raw.sync_all().map(|()| 0)
-                }
-            }
+            DirectOp::Fsync { file, datasync, .. } => super::sync_file(file, *datasync).map(|()| 0),
         };
         match res {
             Ok(n) => {

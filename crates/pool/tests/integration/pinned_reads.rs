@@ -23,7 +23,7 @@ fn ordered_files_listing_stops_early_and_releases_its_view_for_sparse_fallback()
     let directory = tempfile::tempdir().unwrap();
     let pool = Pool::create_image(
         directory.path().join("listing.img"),
-        256 << 20,
+        32 << 20,
         volume::Limits {
             max_read_views: 1,
             ..Default::default()
@@ -159,7 +159,7 @@ fn unaligned_files_read_combines_base_overlay_and_hole_with_one_view() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("pool.img");
     let dataset = model::DatasetId(7);
-    let pool = Pool::create_image(&path, 256 << 20, volume::Limits::default()).unwrap();
+    let pool = Pool::create_image(&path, 32 << 20, volume::Limits::default()).unwrap();
     let files = pool.filesystem(dataset, true).unwrap();
     let parent = files
         .create_node(
@@ -291,7 +291,7 @@ fn shared_file_body_keeps_the_selected_overlay_after_write_and_replace() {
     let directory = tempfile::tempdir().unwrap();
     let pool = Pool::create_image(
         directory.path().join("share.img"),
-        256 << 20,
+        32 << 20,
         volume::Limits::default(),
     )
     .unwrap();
@@ -354,7 +354,7 @@ fn native_role_read_describes_once_and_keeps_the_selected_body_after_overwrite_a
     let directory = tempfile::tempdir().unwrap();
     let pool = Pool::create_image(
         directory.path().join("pool.img"),
-        512 << 20,
+        32 << 20,
         volume::Limits::default(),
     )
     .unwrap();
@@ -460,7 +460,7 @@ fn direct_body_and_last_frame_share_one_snapshot_through_drain_and_gc() {
     {
         let pool = Pool::create_image(
             &path,
-            512 << 20,
+            32 << 20,
             volume::Limits {
                 max_read_views: 2,
                 ..Default::default()
@@ -533,7 +533,7 @@ fn one_view_copy_can_finish_after_drain_starts_and_invalid_ranges_release_the_bo
     let directory = tempfile::tempdir().unwrap();
     let pool = Pool::create_image(
         directory.path().join("pool.img"),
-        256 << 20,
+        32 << 20,
         volume::Limits {
             max_read_views: 1,
             ..Default::default()
@@ -578,7 +578,7 @@ fn selected_body_rejects_a_receipt_stage_mismatch_before_any_output() {
     let directory = tempfile::tempdir().unwrap();
     let pool = Pool::create_image(
         directory.path().join("bad.img"),
-        128 << 20,
+        32 << 20,
         volume::Limits::default(),
     )
     .unwrap();

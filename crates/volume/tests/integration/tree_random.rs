@@ -2,14 +2,13 @@ use crate::tree_support::Pages;
 use std::collections::BTreeMap;
 use volume::{Result, tree::Tree};
 
-#[test]
-fn deterministic_random_mutations_match_a_test_only_btree_map() -> Result<()> {
+fn run_deterministic_random_mutations(steps: u32) -> Result<()> {
     let mut pages = Pages::default();
     let mut tree = Tree::empty();
     let mut expected = BTreeMap::<Vec<u8>, Vec<u8>>::new();
     let mut rng = 17u64;
     let mut saved = Vec::new();
-    for step in 0..2400u32 {
+    for step in 0..steps {
         rng ^= rng << 13;
         rng ^= rng >> 7;
         rng ^= rng << 17;
@@ -53,4 +52,15 @@ fn deterministic_random_mutations_match_a_test_only_btree_map() -> Result<()> {
         assert_eq!(actual, expected);
     }
     Ok(())
+}
+
+#[test]
+fn deterministic_random_mutations_match_a_test_only_btree_map() -> Result<()> {
+    run_deterministic_random_mutations(300)
+}
+
+#[test]
+#[ignore = "heavy: 2400-step randomized B-tree soak test (run via mise run test:heavy)"]
+fn heavy_deterministic_random_mutations_2400_steps() -> Result<()> {
+    run_deterministic_random_mutations(2400)
 }

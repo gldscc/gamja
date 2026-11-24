@@ -100,7 +100,7 @@ fn clone_publication_io_failure_does_not_consume_or_change_source() {
     let image = dir.path().join("pool.img");
     let source;
     {
-        let pool = Pool::create_image(&image, 256 << 20, volume::Limits::default()).unwrap();
+        let pool = Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
         let service = pool.tenant_protocol_objects("failure").unwrap();
         source = put(service.as_ref(), "source", b"durable source");
         let store = pool.raw_store();
@@ -137,7 +137,7 @@ fn clone_checks_exact_source_domain_scope_aba_and_target_conditions_before_publi
     let dir = tempfile::tempdir().unwrap();
     let pool = Pool::create_image(
         dir.path().join("pool.img"),
-        256 << 20,
+        32 << 20,
         volume::Limits::default(),
     )
     .unwrap();

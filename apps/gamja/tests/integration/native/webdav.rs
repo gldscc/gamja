@@ -3,7 +3,7 @@ fn webdav_oidc_rbac_atomic_files_locks_and_native_nfs_share_one_tree() {
     let idp = Idp::new();
     let root = tempfile::tempdir().unwrap();
     let image = root.path().join("pool.img");
-    drop(pool::Pool::create_image(&image, 128 << 20, volume::Limits::default()).unwrap());
+    drop(pool::Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap());
     let config = root.path().join("native.toml");
     let socket = root.path().join("run/native.sock");
     fs::write(&config,format!("devices=[\"pool.img\"]\ncontrol_socket=\"run/native.sock\"\ndrain_timeout_seconds=15\n[endpoints]\npublic_origin=\"http://127.0.0.1:33333\"\n[auth]\nbind=\"127.0.0.1:0\"\nallow_insecure_loopback=true\n[auth.oidc]\nissuer={:?}\nclient_id=\"native-console\"\nallowed_algorithms=[\"EdDSA\"]\n[auth.rbac]\npolicy_csv='''g, groups:operators, role:dav\np, role:dav, shares, get, dataset-7, allow\np, role:dav, files, *, dataset-7/*, allow\np, role:dav, files, *, dataset-7/private/*, deny\n'''\n[console]\nenabled=false\n[nfs]\nbind=\"127.0.0.1:0\"\ndataset=7\ncreate=true\nroot_uid=1000\nroot_gid=1000\nroot_mode=509\n",idp.issuer)).unwrap();

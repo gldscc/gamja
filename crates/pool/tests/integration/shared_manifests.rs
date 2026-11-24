@@ -41,12 +41,8 @@ fn read(service: &dyn ObjectService, object: &ObjectInfo) -> Vec<u8> {
 #[test]
 fn lazy_large_clone_and_clone_of_clone_share_one_body_while_small_clones_stay_direct() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = Pool::create_image(
-        dir.path().join("pool"),
-        256 << 20,
-        volume::Limits::default(),
-    )
-    .unwrap();
+    let pool =
+        Pool::create_image(dir.path().join("pool"), 32 << 20, volume::Limits::default()).unwrap();
     let service = pool.tenant_protocol_objects("shared").unwrap();
     let blob = pool.blob();
     let store = pool.raw_store();
@@ -149,7 +145,7 @@ fn aborted_original_cannot_remove_shared_canonical_body_or_reuse_its_operation_i
     let alias_receipt;
     let body = bytes(1024 * 1024);
     {
-        let group = volume::device::Group::create_image(&path, 128 << 20).unwrap();
+        let group = volume::device::Group::create_image(&path, 32 << 20).unwrap();
         let store =
             std::sync::Arc::new(volume::Store::new(group, volume::Limits::default()).unwrap());
         let blob = pool::blob::NativeBlob::initialize(store.clone()).unwrap();
@@ -214,12 +210,8 @@ fn aborted_original_cannot_remove_shared_canonical_body_or_reuse_its_operation_i
 #[test]
 fn exactly_four_chunks_keep_the_smaller_direct_clone_record() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = Pool::create_image(
-        dir.path().join("four"),
-        128 << 20,
-        volume::Limits::default(),
-    )
-    .unwrap();
+    let pool =
+        Pool::create_image(dir.path().join("four"), 32 << 20, volume::Limits::default()).unwrap();
     let service = pool.tenant_protocol_objects("four").unwrap();
     let body = vec![42; 1024 * 1024];
     let source = service

@@ -46,7 +46,7 @@ fn large_pointer_load_reloads_after_serialization_before_using_a_retired_referen
     let directory = tempfile::tempdir().unwrap();
     let pool = crate::Pool::create_image(
         directory.path().join("pool.img"),
-        128 << 20,
+        32 << 20,
         volume::Limits::default(),
     )
     .unwrap();
@@ -140,7 +140,7 @@ fn concurrent_inline_replacement_and_remove_return_only_complete_committed_value
     let directory = tempfile::tempdir().unwrap();
     let pool = crate::Pool::create_image(
         directory.path().join("pool.img"),
-        128 << 20,
+        32 << 20,
         volume::Limits::default(),
     )
     .unwrap();
@@ -243,8 +243,7 @@ fn atomic_records_wait_for_an_existing_writer_then_check_cas() {
 fn replaced_and_removed_large_records_release_private_namespace_roots() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("pool.img");
-    let pool =
-        crate::Pool::create_image(&path, 256 * 1024 * 1024, volume::Limits::default()).unwrap();
+    let pool = crate::Pool::create_image(&path, 32 << 20, volume::Limits::default()).unwrap();
     let records = pool.protocol_records("snapshots").unwrap();
     let same = pool.protocol_records("snapshots").unwrap();
     assert!(Arc::ptr_eq(&records, &same));
@@ -285,8 +284,7 @@ fn reopen_removes_interrupted_body_but_preserves_published_pointer() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("pool.img");
     {
-        let pool =
-            crate::Pool::create_image(&path, 256 * 1024 * 1024, volume::Limits::default()).unwrap();
+        let pool = crate::Pool::create_image(&path, 32 << 20, volume::Limits::default()).unwrap();
         let backing = pool.protocol_objects("records-test").unwrap();
         let records = Records::new(pool.raw_store(), backing.clone(), "test").unwrap();
         records.save("owner", &vec![7; 80_000]).unwrap();
@@ -330,7 +328,7 @@ fn mismatched_cleanup_target_cannot_delete_another_records_body() {
     let directory = tempfile::tempdir().unwrap();
     let pool = crate::Pool::create_image(
         directory.path().join("pool.img"),
-        256 * 1024 * 1024,
+        32 << 20,
         volume::Limits::default(),
     )
     .unwrap();
@@ -364,7 +362,7 @@ fn empty_cleanup_ignores_large_successors_under_a_small_result_budget() {
     let directory = tempfile::tempdir().unwrap();
     let pool = crate::Pool::create_image(
         directory.path().join("pool.img"),
-        128 << 20,
+        32 << 20,
         volume::Limits {
             max_result_bytes: 128 * 1024,
             ..Default::default()
@@ -416,7 +414,7 @@ fn returned_state_clone_and_slice_keep_budget_without_pinning_owner_or_gc() {
     let directory = tempfile::tempdir().unwrap();
     let pool = crate::Pool::create_image(
         directory.path().join("retained.img"),
-        512 << 20,
+        320 << 20,
         volume::Limits::default(),
     )
     .unwrap();
@@ -538,7 +536,7 @@ fn invalid_body_overflow_truncation_digest_and_backend_errors_release_the_reserv
     let directory = tempfile::tempdir().unwrap();
     let pool = crate::Pool::create_image(
         directory.path().join("errors.img"),
-        128 << 20,
+        32 << 20,
         volume::Limits::default(),
     )
     .unwrap();
@@ -578,7 +576,7 @@ fn inline_transfer_reuses_the_row_pointer_and_lease_until_the_last_slice() {
     let directory = tempfile::tempdir().unwrap();
     let pool = crate::Pool::create_image(
         directory.path().join("inline-owner.img"),
-        512 << 20,
+        320 << 20,
         volume::Limits::default(),
     )
     .unwrap();

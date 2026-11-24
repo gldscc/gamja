@@ -146,7 +146,7 @@ fn wait_ready(owner: &mut ProcessGuard, socket: &Path) -> Value {
             return reply;
         }
         assert!(Instant::now() < deadline, "daemon did not become ready");
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(10));
     }
 }
 

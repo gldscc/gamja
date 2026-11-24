@@ -9,7 +9,7 @@ fn one_raw_image_owns_objects_inode_blocks_and_protocol_records() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("volume.img");
     {
-        let pool = Pool::create_image(&path, 256 * 1024 * 1024, volume::Limits::default()).unwrap();
+        let pool = Pool::create_image(&path, 32 << 20, volume::Limits::default()).unwrap();
         let objects = pool.user_objects();
         let body = vec![b'a'; 200_000];
         let object = objects
@@ -120,8 +120,7 @@ fn drained_local_expansion_retains_identity_without_rehashing_existing_objects()
     let second = dir.path().join("second.img");
     let id;
     {
-        let pool =
-            Pool::create_image(&first, 128 * 1024 * 1024, volume::Limits::default()).unwrap();
+        let pool = Pool::create_image(&first, 16 << 20, volume::Limits::default()).unwrap();
         id = pool.id();
         let objects = pool.user_objects();
         objects
@@ -138,7 +137,7 @@ fn drained_local_expansion_retains_identity_without_rehashing_existing_objects()
         assert!(objects.head_object(DatasetId(1), "before").is_err());
         drop(snapshot);
         pool.drain(Duration::from_secs(2)).unwrap();
-        let added = pool.join_image(&second, 128 * 1024 * 1024).unwrap();
+        let added = pool.join_image(&second, 16 << 20).unwrap();
         assert_eq!(added, 1);
         assert_eq!(pool.id(), id);
     }

@@ -667,7 +667,7 @@ fn planned_restore_does_not_extend_an_expired_client_lease() {
     let store = Arc::new(MemoryStore::default());
     let fs = filesystem();
     let mut config = configuration(store);
-    config.lease = Duration::from_secs(1);
+    config.lease = Duration::from_millis(80);
     let old = Server::bind("127.0.0.1:0", fs.clone(), config.clone())
         .unwrap()
         .start()
@@ -679,7 +679,7 @@ fn planned_restore_does_not_extend_an_expired_client_lease() {
     let token = old.freeze(Duration::from_secs(2)).unwrap();
     drop(client);
     old.shutdown().unwrap();
-    std::thread::sleep(Duration::from_millis(1100));
+    std::thread::sleep(Duration::from_millis(120));
     let new = Server::bind_handoff("127.0.0.1:0", fs.clone(), config, token)
         .unwrap()
         .start()

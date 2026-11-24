@@ -11,7 +11,7 @@ async fn reused_keepalive_request_receives_fresh_body_budget_near_old_connection
         directory.path(),
         None,
         None,
-        Duration::from_millis(800),
+        Duration::from_millis(250),
     )
     .await;
     let socket = tokio::net::TcpStream::connect(server.address)
@@ -38,7 +38,7 @@ async fn reused_keepalive_request_receives_fresh_body_budget_near_old_connection
         .unwrap();
     assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
     response.into_body().collect().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(160)).await;
     let bytes = vec![42; 1024];
     let headers = signed_headers(
         server.address,
@@ -52,7 +52,7 @@ async fn reused_keepalive_request_receives_fresh_body_budget_near_old_connection
         Ok::<_, std::io::Error>(Frame::data(Bytes::from(vec![42; 256])))
     });
     let last = futures_util::stream::once(async {
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        tokio::time::sleep(Duration::from_millis(160)).await;
         Ok::<_, std::io::Error>(Frame::data(Bytes::from(vec![42; 768])))
     });
     let body = http_body_util::StreamBody::new(first.chain(last)).boxed_unsync();
@@ -84,7 +84,7 @@ async fn stalled_put_body_expires_without_publishing_or_leaking_worker() {
         directory.path(),
         None,
         None,
-        Duration::from_millis(250),
+        Duration::from_millis(100),
     )
     .await;
     let body = vec![23; 128 * 1024];
@@ -109,7 +109,7 @@ async fn stalled_put_body_expires_without_publishing_or_leaking_worker() {
     request.push_str("\r\n");
     socket.write_all(request.as_bytes()).await.unwrap();
     socket.write_all(&body[..65536]).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    tokio::time::sleep(Duration::from_millis(160)).await;
     let mut response = Vec::new();
     let _ = tokio::time::timeout(
         Duration::from_secs(1),
@@ -191,7 +191,7 @@ async fn stalled_response_reader_cannot_hold_stream_worker_past_response_deadlin
         directory.path(),
         None,
         None,
-        Duration::from_millis(300),
+        Duration::from_millis(120),
     )
     .await;
     let headers = signed_headers(
@@ -217,7 +217,7 @@ async fn stalled_response_reader_cannot_hold_stream_worker_past_response_deadlin
             tokio::time::Instant::now() < deadline,
             "slow reader retained backend stream worker"
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(store.started.load(Ordering::Acquire));
     server

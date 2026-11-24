@@ -54,8 +54,7 @@ fn typed_publication_io_failure_recovers_current_prepared_pending_and_direct_sta
         let prepared;
         let shared;
         {
-            let pool =
-                Pool::create_image(&image, 1024 * 1024 * 1024, volume::Limits::default()).unwrap();
+            let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default()).unwrap();
             pool.user_objects()
                 .put_object(
                     DatasetId(1),
@@ -257,7 +256,7 @@ fn shared_body_survives_original_retirement_and_missing_stage_until_last_alias_i
     let other;
     let canonical;
     {
-        let pool = Pool::create_image(&image, 1024 << 20, volume::Limits::default()).unwrap();
+        let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default()).unwrap();
         let objects = pool.user_objects();
         let source = objects
             .put_object(
@@ -408,7 +407,7 @@ fn live_shared_manifest_missing_header_body_or_valid_dimensions_fails_closed() {
         let image = directory.path().join("corrupt-shared.img");
         let object;
         {
-            let pool = Pool::create_image(&image, 1024 << 20, volume::Limits::default()).unwrap();
+            let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default()).unwrap();
             let source = pool
                 .user_objects()
                 .put_object(
@@ -482,7 +481,7 @@ fn prepared_shared_stage_pins_body_without_namespace_and_aborted_alias_does_not(
     let expected = input(1024 * 1024, 93);
     let prepared;
     {
-        let pool = Pool::create_image(&image, 1024 << 20, volume::Limits::default()).unwrap();
+        let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default()).unwrap();
         let source = pool
             .user_objects()
             .put_object(
@@ -577,7 +576,7 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
             writer: [6; 16],
         },
     };
-    let pool = Pool::create_image(&paths[0], 512 << 20, limits.clone())?;
+    let pool = Pool::create_image(&paths[0], 320 << 20, limits.clone())?;
     let files = pool.filesystem(dataset, true)?;
     let inode = files
         .create_node(

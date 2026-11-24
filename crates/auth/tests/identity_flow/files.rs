@@ -277,7 +277,7 @@ async fn file_and_object_http_operations_stream_and_authorize_each_resource() {
     assert!(!session.is_admin);
     let server = authority
         .clone()
-        .serve("127.0.0.1:0".parse().unwrap())
+        .serve_with_shutdown_timeout("127.0.0.1:0".parse().unwrap(), Duration::from_millis(100))
         .await
         .unwrap();
     let base = format!("http://{}", server.local_addr());
@@ -437,7 +437,7 @@ async fn cancelled_file_upload_keeps_actual_worker_and_memory_lease_until_it_sto
     let session = oidc_session(&idp, &authority).await;
     let server = authority
         .clone()
-        .serve("127.0.0.1:0".parse().unwrap())
+        .serve_with_shutdown_timeout("127.0.0.1:0".parse().unwrap(), Duration::from_millis(100))
         .await
         .unwrap();
     use futures_util::StreamExt;

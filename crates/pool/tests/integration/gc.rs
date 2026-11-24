@@ -55,8 +55,7 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_replay
     let prepared;
     let inode;
     {
-        let pool =
-            Pool::create_image(&image, 1024 * 1024 * 1024, volume::Limits::default()).unwrap();
+        let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default()).unwrap();
         let objects = pool.user_objects();
         original = objects
             .publication()
@@ -239,8 +238,7 @@ fn pending_stream_prefix_survives_collection_and_resumes_with_same_operation() {
     let input = bytes(2_500_000, 5);
     let operation = OperationId(123);
     {
-        let pool =
-            Pool::create_image(&image, 1024 * 1024 * 1024, volume::Limits::default()).unwrap();
+        let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default()).unwrap();
         assert!(
             pool.blob()
                 .prepare(
@@ -281,8 +279,7 @@ fn live_aborted_reference_fails_without_changing_namespace() {
     let image = dir.path().join("pool.img");
     let original;
     {
-        let pool =
-            Pool::create_image(&image, 1024 * 1024 * 1024, volume::Limits::default()).unwrap();
+        let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default()).unwrap();
         original = pool
             .user_objects()
             .put_object(
@@ -330,8 +327,7 @@ fn each_pass_relocates_only_one_mixed_segment_and_never_repeats_all_live_tails()
     let a = bytes(100_000, 40);
     let b = bytes(110_000, 41);
     {
-        let pool =
-            Pool::create_image(&image, 1024 * 1024 * 1024, volume::Limits::default()).unwrap();
+        let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default()).unwrap();
         let objects = pool.user_objects();
         objects
             .put_object(
@@ -429,8 +425,7 @@ fn private_detached_base_is_live_even_without_an_exported_file() {
     let input = bytes(200_000, 50);
     let receipt;
     {
-        let pool =
-            Pool::create_image(&image, 1024 * 1024 * 1024, volume::Limits::default()).unwrap();
+        let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default()).unwrap();
         let fs = pool.filesystem(DatasetId(2), true).unwrap();
         let attrs = fs
             .replace_object(
@@ -500,8 +495,7 @@ fn repeated_tiny_live_appends_and_gc_preserve_payload_tail_capacity() {
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("pool.img");
     {
-        let pool =
-            Pool::create_image(&image, 512 * 1024 * 1024, volume::Limits::default()).unwrap();
+        let pool = Pool::create_image(&image, 320 << 20, volume::Limits::default()).unwrap();
         drop(pool);
     }
     for round in 0..12 {
@@ -544,7 +538,7 @@ fn repeated_tiny_live_appends_and_gc_preserve_payload_tail_capacity() {
 fn scratch_space_limits_reject_before_rewrite_and_keep_current_bytes() {
     for (capacity, options) in [
         (
-            1024 * 1024 * 1024,
+            384 << 20,
             Options {
                 max_mark_pages: 1,
                 ..Options::default()

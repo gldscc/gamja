@@ -114,7 +114,7 @@ fn mixed_batch_checkpoint_splits_cleanly_under_tight_write_limit_and_wakes_condv
         max_write_operations: 72,
         ..Limits::default()
     };
-    let image = create_image(dir.path(), "pool.img", 128 << 20, limits.clone())?;
+    let image = create_image(dir.path(), "pool.img", 32 << 20, limits.clone())?;
     let paths = [image];
     let runtime = Owner::open_for_serving(&paths, None, limits.clone())?.into_runtime();
     let workers = Workers::start(&runtime, 2, false);
@@ -237,7 +237,7 @@ fn runtime_user_objects_supports_projected_reads_listing_streaming_clone_cas_and
     const BUCKET: DatasetId = DatasetId(20);
     let dir = tempfile::tempdir()?;
     let limits = Limits::default();
-    let image = create_image(dir.path(), "s3.img", 128 << 20, limits.clone())?;
+    let image = create_image(dir.path(), "s3.img", 32 << 20, limits.clone())?;
     let paths = [image];
 
     // Pre-populate COW objects before binding.
@@ -449,7 +449,7 @@ fn filesystem_via_runtime_projects_reads_falls_back_on_open_unlinked_and_barrier
     const DATASET: DatasetId = DatasetId(30);
     let dir = tempfile::tempdir()?;
     let limits = Limits::default();
-    let image = create_image(dir.path(), "fs.img", 128 << 20, limits.clone())?;
+    let image = create_image(dir.path(), "fs.img", 32 << 20, limits.clone())?;
     let paths = [image];
 
     let runtime = Owner::open_for_serving(&paths, None, limits.clone())?.into_runtime();
@@ -626,8 +626,8 @@ fn filesystem_via_runtime_projects_reads_falls_back_on_open_unlinked_and_barrier
 fn block_approval_supports_cold_bar1_sweep_write_and_flush_and_shared_relocation() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let limits = Limits::default();
-    let src_path = create_image(dir.path(), "src.img", 256 << 20, limits.clone())?;
-    let dst_path = create_image(dir.path(), "dst.img", 256 << 20, limits.clone())?;
+    let src_path = create_image(dir.path(), "src.img", 32 << 20, limits.clone())?;
+    let dst_path = create_image(dir.path(), "dst.img", 32 << 20, limits.clone())?;
 
     let src_rt = Owner::open_for_serving(&[src_path], None, limits.clone())?.into_runtime();
     let dst_rt = Owner::open_for_serving(&[dst_path], None, limits.clone())?.into_runtime();
@@ -798,7 +798,7 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
     const BUCKET: DatasetId = DatasetId(41);
     let dir = tempfile::tempdir()?;
     let limits = Limits::default();
-    let image = create_image(dir.path(), "owner.img", 512 << 20, limits.clone())?;
+    let image = create_image(dir.path(), "owner.img", 320 << 20, limits.clone())?;
     let paths = [image];
 
     // 1. Implicit approval_directory binds at creation time and rejects device 0 replacement.
@@ -846,7 +846,7 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
         drained.replace_device(
             0,
             dir.path().join("rejected-control.img"),
-            Some(128 << 20),
+            Some(320 << 20),
             |_, _| Ok(()),
         ),
         Err(Error::Conflict(_))
@@ -916,7 +916,7 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
     }
 
     // 4. OfflinePool::move_files_to transfers a settled bound Files dataset (with NFS2 journal blocks!)
-    let target_img = create_image(dir.path(), "target.img", 128 << 20, limits.clone())?;
+    let target_img = create_image(dir.path(), "target.img", 32 << 20, limits.clone())?;
     let target_paths = [target_img];
     {
         let src = OfflinePool::open_for_store_move(&paths, None, limits.clone(), None)?;
@@ -941,7 +941,7 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
     let explicit_dst = dir.path().join("explicit-dst.img");
     drop(Pool::create_image_with_approval(
         &explicit_src,
-        128 << 20,
+        32 << 20,
         Some(&explicit_approval),
         limits.clone(),
     )?);
@@ -970,7 +970,7 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
     explicit_workers.shutdown()?;
     drop(explicit_rt);
     let drained_explicit = explicit_owner.drain_for_maintenance(Duration::from_secs(5))?;
-    drained_explicit.replace_device(0, &explicit_dst, Some(128 << 20), |_, _| Ok(()))?;
+    drained_explicit.replace_device(0, &explicit_dst, Some(32 << 20), |_, _| Ok(()))?;
     drop(drained_explicit);
     std::fs::remove_file(&explicit_src)?;
 
@@ -992,7 +992,7 @@ fn settle_pending_retries_cleanly_under_concurrent_checkpoint_contention() -> Re
     const BUCKET: DatasetId = DatasetId(50);
     let dir = tempfile::tempdir()?;
     let limits = Limits::default();
-    let image = create_image(dir.path(), "contention.img", 128 << 20, limits.clone())?;
+    let image = create_image(dir.path(), "contention.img", 32 << 20, limits.clone())?;
     let runtime = Owner::open_for_serving(&[image], None, limits.clone())?.into_runtime();
     let workers = Workers::start(&runtime, 2, true);
     let objects = runtime.user_objects();

@@ -159,7 +159,7 @@ async fn a_started_put_can_finish_after_http_timeout_without_gateway_retry() {
         directory.path(),
         None,
         None,
-        Duration::from_millis(200),
+        Duration::from_millis(80),
         1,
         4,
     )
@@ -170,7 +170,7 @@ async fn a_started_put_can_finish_after_http_timeout_without_gateway_retry() {
         assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(130)).await;
     let mut reply = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(1), socket.read_to_end(&mut reply)).await;
     assert!(store.head_object(DatasetId(1), "late-outcome").is_err());
@@ -333,7 +333,7 @@ async fn bounded_admission_waits_without_spooling_queued_body_and_drop_releases_
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let mut queued = put_prefix(&server, "queued", b"cd", 2).await;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
     assert_eq!(
         spools(directory.path()).len(),
         1,
@@ -341,7 +341,7 @@ async fn bounded_admission_waits_without_spooling_queued_body_and_drop_releases_
     );
     let mut byte = [0; 1];
     assert!(
-        tokio::time::timeout(Duration::from_millis(30), queued.read(&mut byte))
+        tokio::time::timeout(Duration::from_millis(20), queued.read(&mut byte))
             .await
             .is_err(),
         "queue rejected immediately rather than applying bounded backpressure"
@@ -369,15 +369,19 @@ async fn admission_timeout_and_abandoned_pending_request_do_not_leak_permits() {
         directory.path(),
         None,
         None,
-        Duration::from_millis(250),
+        Duration::from_millis(100),
         1,
     )
     .await;
     let active = put_prefix(&server, "slow", b"ab", 1).await;
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while !spools(directory.path()).iter().any(|meta| meta.len() == 1) {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let waiting = put_prefix(&server, "abandoned", b"cd", 2).await;
     drop(waiting);
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    tokio::time::sleep(Duration::from_millis(160)).await;
     drop(active);
     let response = request(
         server.address,

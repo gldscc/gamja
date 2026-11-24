@@ -83,7 +83,7 @@ fn pending_retry_does_not_overwrite_an_active_target_header() -> volume::Result<
     let source = dir.path().join("source");
     let pending = dir.path().join("pending");
     let other = dir.path().join("active");
-    let capacity = 64 << 20;
+    let capacity = 16 << 20;
     let store = Store::new(Group::create_image(&source, capacity)?, Limits::default())?;
     store.transaction(|tx| tx.put(b"key", b"acknowledged in the source"))?;
     store.drain(Duration::from_secs(1))?;
@@ -161,7 +161,7 @@ fn execute(fault: Option<FaultInjection>) -> usize {
     let d = tempfile::tempdir().unwrap();
     let a = d.path().join("source");
     let b = d.path().join("target");
-    let group = Group::create_image(&a, 128 << 20);
+    let group = Group::create_image(&a, 16 << 20);
     let store = Store::new(group.unwrap(), Limits::default()).unwrap();
     let packed_value = [9; volume::PAGE_BYTES];
     store
@@ -177,7 +177,7 @@ fn execute(fault: Option<FaultInjection>) -> usize {
         m.group().inject_fault(fault)?;
         let r = m
             .group()
-            .replace_device(0, &b, Some(128 << 20), |_, _| Ok(()));
+            .replace_device(0, &b, Some(16 << 20), |_, _| Ok(()));
         let n = m.group().io_events();
         r.map(|_| n)
     });
@@ -235,7 +235,7 @@ fn completed_target_corruption_never_revives_the_retired_source() {
     let a = d.path().join("a");
     let b = d.path().join("b");
     let store = Store::new(
-        Group::create_image(&a, 128 << 20).unwrap(),
+        Group::create_image(&a, 16 << 20).unwrap(),
         Limits::default(),
     )
     .unwrap();
@@ -244,7 +244,7 @@ fn completed_target_corruption_never_revives_the_retired_source() {
     store
         .maintenance(|m| {
             m.group()
-                .replace_device(0, &b, Some(128 << 20), |_, _| Ok(()))
+                .replace_device(0, &b, Some(16 << 20), |_, _| Ok(()))
         })
         .unwrap();
     drop(store);

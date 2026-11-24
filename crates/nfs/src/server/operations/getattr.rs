@@ -60,7 +60,7 @@ impl Snapshot {
             &self.attrs,
             signed,
             fsid,
-            state.lease.as_secs() as u32,
+            state.lease.as_secs().max(1) as u32,
             config.max_io_bytes,
         )
     }

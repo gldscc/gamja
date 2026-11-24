@@ -237,5 +237,9 @@ fn direct_io_submit_batch_linked_ordering_validation_and_aligned_tear_rmw() -> R
     let mut check_b = AlignedPage::zeroed();
     file_b.read_exact_at(check_b.as_mut_slice(), 0)?;
     assert_eq!(check_b.as_slice(), &[0; PAGE_BYTES]);
+    assert_eq!(
+        fast_sync_enabled(),
+        std::env::var_os("GAMJA_TEST_FAST_SYNC").is_some_and(|v| v == "1")
+    );
     Ok(())
 }

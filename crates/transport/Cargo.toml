@@ -28,7 +28,7 @@ storage = { path = "../storage" }
 metadata = { path = "../metadata" }
 node = { path = "../node" }
 pool = { path = "../pool" }
-volume = { path = "../volume" }
+volume = { path = "../volume", features = ["test-fast-sync"] }
 tempfile = "3"
 
 [lints.rust]

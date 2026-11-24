@@ -63,7 +63,36 @@ pub(crate) fn write_at(file: &IoFile, offset: u64, input: &[u8]) -> io::Result<u
     platform::write_at(file, offset, input)
 }
 
+#[cfg(all(feature = "test-fast-sync", not(debug_assertions)))]
+compile_error!("test-fast-sync must never be enabled in release builds");
+
+#[inline]
+#[forbid(unsafe_code)]
+pub(super) fn fast_sync_enabled() -> bool {
+    #[cfg(any(test, feature = "test-fast-sync"))]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var_os("GAMJA_TEST_FAST_SYNC").is_some_and(|v| v == "1"))
+    }
+    #[cfg(not(any(test, feature = "test-fast-sync")))]
+    {
+        false
+    }
+}
+
 #[forbid(unsafe_code)]
 pub(crate) fn sync_file(file: &IoFile, datasync: bool) -> io::Result<()> {
+    if fast_sync_enabled() {
+        return Ok(());
+    }
     platform::sync_file(file, datasync)
+}
+
+#[cfg(test)]
+#[forbid(unsafe_code)]
+pub(crate) fn sync_raw_file(file: &File) -> io::Result<()> {
+    if fast_sync_enabled() {
+        return Ok(());
+    }
+    file.sync_all()
 }

@@ -158,16 +158,20 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
                         file,
                         datasync,
                         link,
-                    } => (
-                        opcode::Fsync::new(types::Fd(file.as_raw_fd()))
-                            .flags(if *datasync {
-                                types::FsyncFlags::DATASYNC
-                            } else {
-                                types::FsyncFlags::empty()
-                            })
-                            .build(),
-                        *link,
-                    ),
+                    } => {
+                        let sqe = if super::fast_sync_enabled() {
+                            opcode::Nop::new().build()
+                        } else {
+                            opcode::Fsync::new(types::Fd(file.as_raw_fd()))
+                                .flags(if *datasync {
+                                    types::FsyncFlags::DATASYNC
+                                } else {
+                                    types::FsyncFlags::empty()
+                                })
+                                .build()
+                        };
+                        (sqe, *link)
+                    }
                 };
                 if link && idx < last {
                     sqe = sqe.flags(squeue::Flags::IO_LINK);

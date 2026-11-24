@@ -99,8 +99,7 @@ fn env_only_binary_validates_without_devices_serves_probes_and_sigterm_releases_
     assert!(!missing.status.success());
     assert!(!image.exists());
     assert!(!socket.exists());
-    let pool =
-        pool::Pool::create_image(&image, 512 * 1024 * 1024, volume::Limits::default()).unwrap();
+    let pool = pool::Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
     let group = pool.id();
     drop(pool);
     let mut owner = Owner(
@@ -137,7 +136,7 @@ fn env_only_binary_validates_without_devices_serves_probes_and_sigterm_releases_
             Instant::now() < deadline,
             "env-only native owner did not become ready"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(10));
     };
     assert_eq!(status["ok"], true);
     assert_eq!(status["phase"], "serving");
@@ -169,7 +168,7 @@ fn env_only_binary_validates_without_devices_serves_probes_and_sigterm_releases_
             break;
         }
         assert!(Instant::now() < deadline, "SIGTERM owner did not stop");
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(10));
     }
     let reopened =
         pool::Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();

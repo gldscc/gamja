@@ -170,7 +170,7 @@ async fn known_empty_put_and_parts_need_no_transient_file_in_reference_or_native
         let pool = native.then(|| {
             pool::Pool::create_image(
                 directory.path().join("pool.img"),
-                128 * 1024 * 1024,
+                32 << 20,
                 volume::Limits::default(),
             )
             .unwrap()
@@ -295,8 +295,7 @@ async fn transient_flush_preserves_native_put_part_and_copy_after_raw_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let image = directory.path().join("pool.img");
     let transient = directory.path().join("workspace");
-    let pool =
-        pool::Pool::create_image(&image, 128 * 1024 * 1024, volume::Limits::default()).unwrap();
+    let pool = pool::Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
     let server = Running::start_with_state(
         pool.user_objects(),
         &transient,

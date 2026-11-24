@@ -10,8 +10,7 @@ fn emergency_owner_is_drained_and_preserves_queued_work_until_normal_reopen() {
     let image = dir.path().join("pool.img");
     let receipt;
     {
-        let pool =
-            Pool::create_image(&image, 256 * 1024 * 1024, volume::Limits::default()).unwrap();
+        let pool = Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
         let metadata = pool.metadata();
         let request = UploadRequest {
             dataset_id: DatasetId(1),
@@ -77,8 +76,7 @@ fn owner_open_recovers_user_and_system_outboxes_without_scanning_retained_histor
     let mut operations = Vec::new();
     let pending;
     {
-        let pool =
-            Pool::create_image(&image, 128 * 1024 * 1024, volume::Limits::default()).unwrap();
+        let pool = Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
         let blob = pool.blob();
         let user = pool.metadata();
         let system = MetadataStore::open_database(

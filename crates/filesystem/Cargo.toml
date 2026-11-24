@@ -14,7 +14,7 @@ blake3 = "1.8.7"
 [dev-dependencies]
 tempfile = "3"
 metadata = { path = "../metadata" }
-volume = { path = "../volume" }
+volume = { path = "../volume", features = ["test-fast-sync"] }
 
 [lints.rust]
 unsafe_code = "forbid"

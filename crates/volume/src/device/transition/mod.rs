@@ -432,7 +432,7 @@ mod tests {
         let older = crate::space::blank(member.id, member.bank, 1, 0);
         let file = std::fs::OpenOptions::new().write(true).open(&source)?;
         file.write_all_at(&older, crate::space::offset(member.bank, 0)?)?;
-        file.sync_all()?;
+        direct_io::sync_raw_file(&file)?;
 
         let result = group.replace_device(0, &target, Some(capacity), |_, _| {
             panic!("an inventory outside the committed root must not reach copy")

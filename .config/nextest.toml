@@ -1,0 +1,93 @@
+# Nextest configuration for Gamja workspace.
+# Profiles:
+#   - default:    general local runs with full-core parallelism
+#   - fast:       all standard non-ignored tests (paired with GAMJA_TEST_FAST_SYNC=1 via `mise run test:fast`)
+#   - durability: crash, SIGKILL, flush-barrier, commit-metrics, and recovery suites (paired with GAMJA_TEST_FAST_SYNC=0 via `mise run test:durability`)
+#   - heavy:      multi-second soak/throughput stress tests marked #[ignore = "heavy: ..."] (paired with `--run-ignored only` via `mise run test:heavy`)
+
+[store]
+dir = "target/nextest"
+
+[profile.default]
+test-threads = "num-cpus"
+fail-fast = false
+status-level = "slow"
+final-status-level = "slow"
+failure-output = "immediate-final"
+slow-timeout = { period = "5s", terminate-after = 12 }
+
+[profile.fast]
+default-filter = "all()"
+slow-timeout = { period = "3s", terminate-after = 20 }
+
+[profile.durability]
+slow-timeout = { period = "15s", terminate-after = 12 }
+default-filter = """
+(package(volume) & binary(integration) & (
+    test(/^commit_metrics::/)
+  | test(/^device_faults::/)
+  | test(/^device_gc::/)
+  | test(/^device_replacement::/)
+  | test(/^device_queue::/)
+  | test(/^online_geometry::/)
+  | test(/^transaction_batch::/)
+  | test(/^transaction_store::/)
+))
+| (package(volume) & kind(lib) & (
+    test(/^device::commit::/)
+  | test(/^device::direct_io::/)
+  | test(/^device::lifecycle::open::/)
+  | test(/^device::metadata_pair::/)
+  | test(/^journal::tests::/)
+  | test(/^journal::approval::tests::/)
+  | test(/^journal::approval::executor::tests::/)
+))
+| (package(pool) & binary(integration) & (
+    test(/^device_evacuation::/)
+  | test(/^native_blob_faults::/)
+  | test(/^native_blob_finalize::/)
+  | test(/^small_objects::/)
+  | test(/^atomic_overwrite::/)
+  | test(/^gc::/)
+))
+| (package(pool) & kind(lib) & (
+    test(/^block::approval::tests::/)
+  | test(/^block::cold::tests::/)
+  | test(/^block::migration::tests::/)
+  | test(/^block::tests::/)
+  | test(/^owner::files_approval::tests::/)
+  | test(/^replication::tests::/)
+  | test(/^gc::tests::/)
+  | test(/^protocol::state::tests::/)
+))
+| (package(filesystem) & binary(integration) & (
+    test(/^recovery::/)
+  | test(/^safety::/)
+))
+| (package(kv) & binary(integration) & test(=native::ambiguous_native_publication_error_is_preserved_and_reopen_resolves_it))
+| (package(transport) & binary(integration) & (
+    test(/^block_import::/)
+  | test(=owner_paths::combined_block_rpc_reports_uncertainty_if_flush_fails_after_write)
+))
+| (package(nfs) & binary(integration) & (
+    test(/^native_handoff::/)
+  | test(/^read_replay::/)
+))
+| (package(nfs) & kind(lib) & (
+    test(/^server::pair::tests::/)
+  | test(/^server::batch::tests::/)
+))
+| (package(gamja) & binary(integration) & (
+    test(/^native_shared_approval::/)
+  | test(/^asymmetric_replication::/)
+  | test(/^native_daemon_config::control_plane::/)
+  | test(/^native_daemon_config::.*(freeze|handoff|recover|replacement|removal|reinstall)/)
+))
+"""
+
+[profile.heavy]
+slow-timeout = { period = "30s", terminate-after = 10 }
+default-filter = """
+test(/heavy/)
+| (package(registry) & binary(integration) & test(=parallel::parallel_eight_mib_uploads_fit_default_native_budget))
+"""

@@ -17,7 +17,7 @@ impl Fixture {
     pub fn new() -> Result<Self> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("pool.img");
-        let group = Group::create_image(&path, 512 * 1024 * 1024)?;
+        let group = Group::create_image(&path, 32 << 20)?;
         let store = Arc::new(Store::new(group, Limits::default())?);
         let blob = NativeBlob::initialize(store.clone())?;
         Ok(Self {

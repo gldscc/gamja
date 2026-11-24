@@ -193,8 +193,7 @@ async fn native_multipart_session_retains_encoding_after_raw_reopen_and_spool_lo
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("pool.img");
     let transient = dir.path().join("temporary");
-    let pool =
-        pool::Pool::create_image(&image, 128 * 1024 * 1024, volume::Limits::default()).unwrap();
+    let pool = pool::Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
     let server = Running::start_with_state(
         pool.user_objects(),
         &transient,

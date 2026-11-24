@@ -43,6 +43,14 @@ impl RunningServer {
 }
 impl Authority {
     pub async fn serve(self: Arc<Self>, address: SocketAddr) -> Result<RunningServer> {
+        self.serve_with_shutdown_timeout(address, Duration::from_secs(10))
+            .await
+    }
+    pub async fn serve_with_shutdown_timeout(
+        self: Arc<Self>,
+        address: SocketAddr,
+        shutdown_timeout: Duration,
+    ) -> Result<RunningServer> {
         if !address.ip().is_loopback()
             && (self.config.public_origin.scheme() != "https"
                 || (self.config.trusted_proxy_ips.is_empty()
@@ -86,7 +94,7 @@ impl Authority {
                             tokio::select! {
                                 _=tokio::time::sleep(Duration::from_secs(600))=>{},
                                 _=connection.as_mut()=>{},
-                                _=connection_stop.changed()=>{connection.as_mut().graceful_shutdown();let _=tokio::time::timeout(Duration::from_secs(10),connection.as_mut()).await;},
+                                _=connection_stop.changed()=>{connection.as_mut().graceful_shutdown();let _=tokio::time::timeout(shutdown_timeout,connection.as_mut()).await;},
                             }
                         });
                     },

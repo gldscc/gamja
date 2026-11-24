@@ -29,8 +29,7 @@ impl FrameSink for Sink {
 fn native_protocol_scopes_and_shared_files_use_owned_frames_and_overlay_falls_back_before_output() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pool.img");
-    let pool =
-        pool::Pool::create_image(&path, 256 * 1024 * 1024, volume::Limits::default()).unwrap();
+    let pool = pool::Pool::create_image(&path, 32 << 20, volume::Limits::default()).unwrap();
     let dataset = DatasetId(7);
     let objects = pool.tenant_protocol_objects("frames").unwrap();
     let other = pool.tenant_protocol_objects("other").unwrap();
@@ -169,7 +168,7 @@ fn one_view_profile_selects_legacy_before_output_across_native_object_wrappers()
     let dir = tempfile::tempdir().unwrap();
     let pool = pool::Pool::create_image(
         dir.path().join("one-view.img"),
-        256 * 1024 * 1024,
+        32 << 20,
         volume::Limits {
             max_read_views: 1,
             ..Default::default()

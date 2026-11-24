@@ -13,7 +13,7 @@ fn read(fs: &pool::Files, inode: u64) -> Vec<u8> {
 fn complete_block_overwrite_needs_no_previous_payload_but_partial_write_still_validates_it() {
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("overwrite.img");
-    let pool = Pool::create_image(&image, 256 * 1024 * 1024, volume::Limits::default()).unwrap();
+    let pool = Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
     let fs = pool.filesystem(DatasetId(7), true).unwrap();
     let inode = fs
         .create_node(1, "file", Kind::File, &SetAttributes::default(), None)
@@ -67,7 +67,7 @@ fn complete_block_overwrite_needs_no_previous_payload_but_partial_write_still_va
 fn full_base_overlay_partial_patch_truncate_and_reextension_keep_unmodified_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("base.img");
-    let pool = Pool::create_image(&image, 256 * 1024 * 1024, volume::Limits::default()).unwrap();
+    let pool = Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
     let fs = pool.filesystem(DatasetId(7), true).unwrap();
     let bytes = (0..3 * BLOCK + 17)
         .map(|i| (i % 251) as u8)
@@ -124,7 +124,7 @@ fn full_base_overlay_partial_patch_truncate_and_reextension_keep_unmodified_byte
 fn paired_blocks_publish_one_root_two_changes_and_survive_reopen_and_gc() {
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("pair.img");
-    let pool = Pool::create_image(&image, 512 * 1024 * 1024, volume::Limits::default()).unwrap();
+    let pool = Pool::create_image(&image, 320 << 20, volume::Limits::default()).unwrap();
     let fs = pool.filesystem(DatasetId(7), true).unwrap();
     let inode = fs
         .create_node(1, "pair", Kind::File, &SetAttributes::default(), None)
@@ -168,7 +168,7 @@ fn paired_blocks_publish_one_root_two_changes_and_survive_reopen_and_gc() {
 fn four_block_root_failures_fence_and_reopen_all_blocks_together() {
     use volume::device::{FaultAction, FaultInjection};
     fn fixture(path: &std::path::Path) -> (Pool, std::sync::Arc<pool::Files>, [u64; 2]) {
-        let pool = Pool::create_image(path, 256 * 1024 * 1024, volume::Limits::default()).unwrap();
+        let pool = Pool::create_image(path, 32 << 20, volume::Limits::default()).unwrap();
         let fs = pool.filesystem(DatasetId(7), true).unwrap();
         let inodes = ["first", "second"].map(|name| {
             let inode = fs
@@ -297,7 +297,7 @@ fn four_novel_four_chunk_blocks_fit_existing_limits_and_survive_gc_reopen() {
     let limits = volume::Limits::default();
     assert_eq!(limits.max_write_operations, 512);
     assert_eq!(limits.max_write_bytes, 4 << 20);
-    let pool = Pool::create_image(&path, 512 << 20, limits.clone()).unwrap();
+    let pool = Pool::create_image(&path, 320 << 20, limits.clone()).unwrap();
     let files = pool.filesystem(DatasetId(77), true).unwrap();
     assert_eq!(files.max_atomic_write_blocks(), Some(4));
     let inode = files
@@ -407,7 +407,7 @@ fn prepared_write_group_checks_each_inode_and_shares_one_durable_cut() {
 fn prepared_full_blocks_refresh_prior_dedup_rebase_latest_inode_and_keep_checks_atomic() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("prepared.img");
-    let pool = Pool::create_image(&path, 512 << 20, volume::Limits::default()).unwrap();
+    let pool = Pool::create_image(&path, 320 << 20, volume::Limits::default()).unwrap();
     let fs = pool.filesystem(DatasetId(7), true).unwrap();
     let a = fs
         .create_node(1, "a", Kind::File, &SetAttributes::default(), None)
@@ -500,7 +500,7 @@ fn prepared_full_blocks_refresh_prior_dedup_rebase_latest_inode_and_keep_checks_
 fn prepared_snapshot_pin_blocks_drain_until_drop_and_small_view_limits_keep_sync_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pin.img");
-    let pool = Pool::create_image(&path, 512 << 20, volume::Limits::default()).unwrap();
+    let pool = Pool::create_image(&path, 320 << 20, volume::Limits::default()).unwrap();
     let fs = pool.filesystem(DatasetId(9), true).unwrap();
     let inode = fs
         .create_node(1, "pin", Kind::File, &SetAttributes::default(), None)

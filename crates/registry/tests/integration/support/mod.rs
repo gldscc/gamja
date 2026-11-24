@@ -93,7 +93,7 @@ impl Running {
     }
 }
 pub fn pool(path: &Path) -> pool::Pool {
-    pool::Pool::create_image(path, 256 * 1024 * 1024, volume::Limits::default()).unwrap()
+    pool::Pool::create_image(path, 32 << 20, volume::Limits::default()).unwrap()
 }
 pub async fn begin(address: SocketAddr, repository: &str, principal: &str) -> String {
     let response = client::call(

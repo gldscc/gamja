@@ -130,7 +130,7 @@ fn wait_ready(owner: &mut ProcessGuard, socket: &Path) -> Value {
             return reply;
         }
         assert!(Instant::now() < deadline, "daemon did not become ready");
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -456,7 +456,7 @@ async fn nfs_open_create(
             .await
             .unwrap();
         if reply.status == nfs::wire::GRACE && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
             continue;
         }
         break reply;
@@ -534,7 +534,7 @@ async fn nfs_read(client: &NfsClient, fh: &[u8], offset: u64, count: u32) -> Vec
             .await
             .unwrap();
         if reply.status == nfs::wire::GRACE && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
             continue;
         }
         assert_eq!(reply.status, 0, "READ failed: {reply:?}");
@@ -668,7 +668,7 @@ fn sigkill_recovery_across_block_nfs_s3_and_file_objects_on_one_store() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
     let image = dir.join("pool.img");
-    drop(pool::Pool::create_image(&image, 256 << 20, volume::Limits::default()).unwrap());
+    drop(pool::Pool::create_image(&image, 64 << 20, volume::Limits::default()).unwrap());
     write_mapping(dir, &idp.issuer);
     fs::write(dir.join("block.token"), BLOCK_TOKEN).unwrap();
 
@@ -1015,7 +1015,7 @@ fn linearizability_s3_nfs_truncate_open_unlinked_and_webdav_over_shared_runtime(
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
     let image = dir.join("pool.img");
-    drop(pool::Pool::create_image(&image, 256 << 20, volume::Limits::default()).unwrap());
+    drop(pool::Pool::create_image(&image, 64 << 20, volume::Limits::default()).unwrap());
     write_mapping(dir, &idp.issuer);
 
     let config = dir.join("native.toml");
@@ -1473,10 +1473,10 @@ fn block_cold_bar1_and_live_cow_relocation_over_shared_runtime() {
 
     let src_image = dir.join("src.img");
     let dst_image = dir.join("dst.img");
-    let src_pool_id = pool::Pool::create_image(&src_image, 256 << 20, volume::Limits::default())
+    let src_pool_id = pool::Pool::create_image(&src_image, 64 << 20, volume::Limits::default())
         .unwrap()
         .id();
-    let dst_pool_id = pool::Pool::create_image(&dst_image, 256 << 20, volume::Limits::default())
+    let dst_pool_id = pool::Pool::create_image(&dst_image, 64 << 20, volume::Limits::default())
         .unwrap()
         .id();
     let dst_pool_hex = hex(&dst_pool_id);
@@ -1652,7 +1652,7 @@ key_file = "admin.key"
             Instant::now() < deadline,
             "Cold Block sweep did not publish BAR1 frame: {metrics}"
         );
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(10));
     }
 
     // Read back Cold-compressed frame and overwrite sector 1 inside it.
@@ -1791,9 +1791,9 @@ fn offline_cli_operations_and_move_files_pool_on_bound_shared_images() {
     let primary = dir.join("primary.img");
     let files_a = dir.join("files-a.img");
     let files_b = dir.join("files-b.img");
-    drop(pool::Pool::create_image(&primary, 512 << 20, volume::Limits::default()).unwrap());
+    drop(pool::Pool::create_image(&primary, 320 << 20, volume::Limits::default()).unwrap());
     for image in [&files_a, &files_b] {
-        drop(pool::Pool::create_image(image, 128 << 20, volume::Limits::default()).unwrap());
+        drop(pool::Pool::create_image(image, 32 << 20, volume::Limits::default()).unwrap());
     }
     write_mapping(dir, &idp.issuer);
 

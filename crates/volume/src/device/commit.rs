@@ -358,7 +358,7 @@ mod tests {
         for offset in next_bank {
             file.write_all_at(&[0xff; 777], offset).unwrap();
         }
-        file.sync_all().unwrap();
+        direct_io::sync_raw_file(&file).unwrap();
         let mut group = Group::open(std::slice::from_ref(&path)).unwrap();
         assert_eq!(group.root(), Some(old));
         let new = group.append_page(&[3; PAGE_BYTES]).unwrap();
@@ -378,13 +378,13 @@ mod tests {
         drop(group);
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.write_all_at(&[0; PAGE_BYTES], first).unwrap();
-        file.sync_all().unwrap();
+        direct_io::sync_raw_file(&file).unwrap();
         let group = Group::open(std::slice::from_ref(&path)).unwrap();
         assert_eq!(group.root(), Some(root));
         assert_eq!(group.io_events(), 2); // Repair the bad page and flush it.
         drop(group);
         file.write_all_at(&[0; PAGE_BYTES], second).unwrap();
-        file.sync_all().unwrap();
+        direct_io::sync_raw_file(&file).unwrap();
         let group = Group::open(&[path]).unwrap();
         assert_eq!(group.root(), Some(root));
         assert_eq!(group.io_events(), 2);

@@ -437,7 +437,7 @@ mod atomic_write {
             mpsc,
         },
         thread,
-        time::{Duration, Instant},
+        time::Duration,
     };
 
     type Files = FileSystem<metadata::MetadataStore, TestBlob>;
@@ -821,27 +821,20 @@ mod atomic_write {
             done.send(worker_files.write(inode, 0, &vec![1; BLOCK_BYTES]))
                 .unwrap();
         });
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            let activity = store.activity();
-            if activity.read_views != 0 || activity.write_waiters != 0 {
-                break;
-            }
-            assert!(Instant::now() < deadline);
-            thread::yield_now();
-        }
+        // Without a truncate intent, write checks TRUNCATES via a read view and reaches
+        // encoder rejection without waiting for writer admission while `held` is active.
+        assert!(matches!(
+            finished.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Err(Error::Invalid)
+        ));
         let activity = store.activity();
         assert_eq!(activity.transactions, 1);
         assert_eq!(
             activity.write_waiters, 0,
             "absent marker must not join the writer queue"
         );
-        assert_eq!(activity.read_views, 1);
+        assert_eq!(activity.read_views, 0);
         drop(held);
-        assert!(matches!(
-            finished.recv_timeout(Duration::from_secs(2)).unwrap(),
-            Err(Error::Invalid)
-        ));
         worker.join().unwrap();
         assert_eq!(store.generation().unwrap(), generation);
         assert_eq!(store.activity().write_waiters, 0);

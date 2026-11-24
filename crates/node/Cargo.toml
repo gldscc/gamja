@@ -13,5 +13,5 @@ unsafe_code = "forbid"
 
 [dev-dependencies]
 pool = { path = "../pool" }
-volume = { path = "../volume" }
+volume = { path = "../volume", features = ["test-fast-sync"] }
 tempfile = "3"

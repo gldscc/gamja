@@ -35,7 +35,7 @@ hmac = "0.13"
 objects = { path = "../objects" }
 filesystem = { path = "../filesystem" }
 pool = { path = "../pool" }
-volume = { path = "../volume" }
+volume = { path = "../volume", features = ["test-fast-sync"] }
 
 [lints.rust]
 unsafe_code = "forbid"
