@@ -34,9 +34,11 @@ use model::{DatasetId, Error, Result, io::Class};
 use std::{
     collections::BTreeMap,
     convert::Infallible,
+    future::Future,
     io,
     net::{Ipv4Addr, SocketAddr, TcpListener},
     num::NonZeroU64,
+    pin::Pin,
     sync::{Arc, Mutex, RwLock},
     thread,
     time::Duration,
@@ -353,7 +355,49 @@ pub struct BlockServices {
     pub local_writer: Option<[u8; 16]>,
 }
 
-/// Multiplexed service registry mounted on a single `:7000` mTLS (or loopback) listener.
+/// HTTP/1.1 JSON-over-mTLS request passed to a mounted `gamja-controller` API handler.
+#[derive(Clone, Debug)]
+pub struct ControllerHttpRequest {
+    pub path: String,
+    pub body: Vec<u8>,
+    pub peer: Option<PeerPrincipal>,
+    pub fingerprint: Option<[u8; 16]>,
+}
+
+/// HTTP/1.1 JSON-over-mTLS response returned by a mounted `gamja-controller` API handler.
+#[derive(Clone, Debug)]
+pub struct ControllerHttpResponse {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+    pub leader_hint: Option<String>,
+}
+
+impl ControllerHttpResponse {
+    pub fn json(status: u16, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            content_type: "application/json",
+            body,
+            leader_hint: None,
+        }
+    }
+
+    pub fn with_leader_hint(mut self, leader: Option<String>) -> Self {
+        self.leader_hint = leader;
+        self
+    }
+}
+
+/// Async handler mounted on `gamja-controller:7443` for `/v1/ctrl/*` and `/v1/{owners,placements,authorize}`.
+pub type ControllerHandler = dyn Fn(ControllerHttpRequest) -> Pin<Box<dyn Future<Output = ControllerHttpResponse> + Send>>
+    + Send
+    + Sync;
+
+/// Maximum JSON request body accepted by `/v1/ctrl/*` controller API routes (256 KiB).
+const MAX_CONTROLLER_JSON_BODY: usize = 256 * 1024;
+
+/// Multiplexed service registry mounted on a single `:7000` (or `:7443`) mTLS listener.
 #[derive(Clone, Default)]
 pub struct MultiplexServices {
     pub objects: Option<ObjectServices>,
@@ -368,6 +412,7 @@ pub struct MultiplexServices {
     pub metadata: Option<Arc<dyn NamespacePort + Send + Sync>>,
     pub blob: Option<Arc<dyn BlobPort + Send + Sync>>,
     pub control: Option<Arc<crate::control::Handler>>,
+    pub controller_api: Option<Arc<ControllerHandler>>,
 }
 
 impl MultiplexServices {
@@ -384,6 +429,7 @@ impl MultiplexServices {
             && self.metadata.is_none()
             && self.blob.is_none()
             && self.control.is_none()
+            && self.controller_api.is_none()
     }
 
     pub fn with_objects(mut self, objects: ObjectServices) -> Self {
@@ -446,6 +492,11 @@ impl MultiplexServices {
         self
     }
 
+    pub fn with_controller_api(mut self, controller_api: Arc<ControllerHandler>) -> Self {
+        self.controller_api = Some(controller_api);
+        self
+    }
+
     fn wants_keep_alive(&self) -> bool {
         self.objects.is_some()
             || self.state.is_some()
@@ -456,6 +507,7 @@ impl MultiplexServices {
             || self.quorum.is_some()
             || self.shards.is_some()
             || self.agent_admin.is_some()
+            || self.controller_api.is_some()
     }
 }
 
@@ -488,6 +540,7 @@ type SharedTlsAcceptor = Arc<RwLock<tokio_rustls::TlsAcceptor>>;
 pub struct ServerHandle {
     address: SocketAddr,
     tls: Option<SharedTlsAcceptor>,
+    allow_unauthenticated_client: bool,
     rpc_metrics: Arc<RpcMetrics>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<Result<()>>>,
@@ -515,7 +568,12 @@ impl ServerHandle {
                 "cannot reload TLS on a plaintext listener",
             ));
         };
-        let next = crate::tls::server(certificate_pem, key_pem, client_ca_pem)?;
+        let next = crate::tls::server_with_client_auth(
+            certificate_pem,
+            key_pem,
+            client_ca_pem,
+            self.allow_unauthenticated_client,
+        )?;
         let mut guard = slot
             .write()
             .map_err(|_| Error::ResourceExhausted("TLS acceptor lock is poisoned".into()))?;
@@ -572,7 +630,20 @@ pub fn start_multiplex_tls(
     client_ca_pem: &[u8],
 ) -> Result<ServerHandle> {
     let tls = crate::tls::server(certificate_pem, key_pem, client_ca_pem)?;
-    start_multiplex_internal(config, services, Some(tls))
+    start_multiplex_internal_opts(config, services, Some(tls), false)
+}
+
+/// Start a `:7443` `gamja-controller` mTLS listener supporting optional client certs strictly for
+/// `POST /v1/ctrl/enroll` while enforcing verified SPIFFE mTLS on every other route.
+pub fn start_controller_tls(
+    config: ServerConfig,
+    services: MultiplexServices,
+    certificate_pem: &[u8],
+    key_pem: &[u8],
+    client_ca_pem: &[u8],
+) -> Result<ServerHandle> {
+    let tls = crate::tls::server_with_client_auth(certificate_pem, key_pem, client_ca_pem, true)?;
+    start_multiplex_internal_opts(config, services, Some(tls), true)
 }
 
 pub(crate) fn start_control(
@@ -714,6 +785,15 @@ fn start_multiplex_internal(
     config: ServerConfig,
     services: MultiplexServices,
     tls: Option<tokio_rustls::TlsAcceptor>,
+) -> Result<ServerHandle> {
+    start_multiplex_internal_opts(config, services, tls, false)
+}
+
+fn start_multiplex_internal_opts(
+    config: ServerConfig,
+    services: MultiplexServices,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    allow_unauthenticated_client: bool,
 ) -> Result<ServerHandle> {
     if services.is_empty() {
         return Err(Error::InvalidArgument(
@@ -893,6 +973,7 @@ fn start_multiplex_internal(
     Ok(ServerHandle {
         address,
         tls: handle_tls,
+        allow_unauthenticated_client,
         rpc_metrics: handle_metrics,
         stop: Some(stop),
         thread: Some(thread),
@@ -978,6 +1059,16 @@ async fn dispatch_request(
             "RPC content encoding is unsupported",
         ));
     }
+
+    let peer_conn = request.extensions().get::<PeerConnection>().cloned();
+    let principal = peer_conn.as_ref().and_then(|p| p.principal.as_ref());
+
+    if let Some(controller_api) = state.services.controller_api.clone()
+        && is_controller_json_path(request.uri().path())
+    {
+        return dispatch_controller_json(request, state, controller_api, peer_conn).await;
+    }
+
     if request
         .headers()
         .get(hyper::header::CONTENT_TYPE)
@@ -986,10 +1077,6 @@ async fn dispatch_request(
         return reply_error(Error::InvalidArgument("invalid RPC content type"));
     }
 
-    let principal = request
-        .extensions()
-        .get::<PeerConnection>()
-        .and_then(|p| p.principal.as_ref());
     let authorized = match rbac::authorize_route(
         request.uri().path(),
         request.headers(),
@@ -1158,6 +1245,12 @@ async fn dispatch_request(
             if state.services.quorum.is_none() && state.services.shards.is_none() {
                 return reply_error(Error::InvalidArgument("unknown RPC service path"));
             }
+            if state.services.controller_api.is_some()
+                && state.config.auth_mode.enforces_role_rbac()
+                && principal.is_none_or(|p| p.role != crate::pki::PeerRole::Controller)
+            {
+                return reply_error(Error::Unauthorized);
+            }
             crate::replication::server::handle(
                 request,
                 state.services.quorum.clone(),
@@ -1180,6 +1273,97 @@ async fn dispatch_request(
         }
         _ => reply_error(Error::InvalidArgument("unknown RPC service path")),
     }
+}
+
+fn is_controller_json_path(path: &str) -> bool {
+    path.starts_with("/v1/ctrl/")
+        || matches!(path, "/v1/owners" | "/v1/placements" | "/v1/authorize")
+}
+
+fn json_error_response(status: u16, message: &str) -> Response<ResponseBody> {
+    let body = serde_json::json!({ "error": message }).to_string();
+    let mut response = Response::new(Full::new(Bytes::from(body)).boxed_unsync());
+    *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
+    response.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+async fn dispatch_controller_json(
+    request: Request<Incoming>,
+    state: Arc<ServerState>,
+    handler: Arc<ControllerHandler>,
+    peer_conn: Option<PeerConnection>,
+) -> Response<ResponseBody> {
+    let path = request.uri().path().to_owned();
+    let content_type_ok = request
+        .headers()
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let media = ct.split(';').next().unwrap_or("").trim();
+            media.eq_ignore_ascii_case("application/json")
+        });
+    if !content_type_ok {
+        return json_error_response(400, "controller API requires application/json content type");
+    }
+
+    let peer = peer_conn.as_ref().and_then(|p| p.principal.clone());
+    let fingerprint = peer_conn.as_ref().map(|p| p.fingerprint);
+
+    // Enforce mTLS principal BEFORE reading any request body except first-boot `/v1/ctrl/enroll`.
+    if state.config.auth_mode.enforces_role_rbac() && path != "/v1/ctrl/enroll" {
+        let Some(ref principal) = peer else {
+            return json_error_response(401, "mTLS SPIFFE peer certificate required");
+        };
+        if path.starts_with("/v1/ctrl/consensus/")
+            && principal.role != crate::pki::PeerRole::Controller
+        {
+            return json_error_response(403, "controller consensus requires PeerRole::Controller");
+        }
+    }
+
+    let body = match limits::body(
+        request.into_body(),
+        MAX_CONTROLLER_JSON_BODY,
+        state.config.request_timeout,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let status = match error {
+                Error::ResourceExhausted(_) => 413,
+                Error::OutcomeUnknown(_) => 408,
+                _ => 400,
+            };
+            return json_error_response(status, &error.to_string());
+        }
+    };
+
+    let reply = handler(ControllerHttpRequest {
+        path,
+        body,
+        peer,
+        fingerprint,
+    })
+    .await;
+
+    let mut resp = Response::new(Full::new(Bytes::from(reply.body)).boxed_unsync());
+    *resp.status_mut() = hyper::StatusCode::from_u16(reply.status)
+        .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
+    resp.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static(reply.content_type),
+    );
+    if let Some(leader) = reply.leader_hint
+        && let Ok(val) = hyper::header::HeaderValue::from_str(&leader)
+    {
+        resp.headers_mut().insert("x-gamja-leader", val);
+    }
+    resp
 }
 
 fn response(status: u16, bytes: impl Into<Bytes>) -> Response<ResponseBody> {

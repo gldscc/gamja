@@ -118,6 +118,9 @@ default-filter = """
   | test(=replication::tests::blake3_corruption_is_rejected_fail_closed_on_put_get_and_head)
   | test(=replication::tests::server_enforces_memory_reserve_max_stream_bytes_and_non_loopback_tls)
   | test(=tests::security::unauthorized_mutations_are_rejected_before_backend_state_changes)
+  | test(=pki::tests::embedded_p256_ca_signs_valid_x509v3_certs_for_webpki_rustls_and_openssl)
+  | test(=bootstrap::tests::pinned_ca_verifier_accepts_pinned_chain_and_rejects_wrong_pin_and_role)
+  | test(=bootstrap::tests::bootstrap_config_enforces_mutual_exclusivity_and_bounds)
 ))
 | (package(transport) & binary(integration) & (
     test(=owner_paths::one_volume_routes_to_two_durable_owners_and_fences_wrong_writers)
@@ -131,9 +134,13 @@ default-filter = """
   | test(=replication::tests::stripe_placement_spreads_across_racks_and_excludes_unhealthy_and_draining)
   | test(=tests::draining_one_store_preserves_sibling_stripe_reservations)
 ))
-| (package(control-plane) & (
+| (package(gamja-controller) & (
     test(=tests::plan_quorum_and_plan_stripe_cli_commands_succeed)
   | test(=topology::tests::topology_persists_across_reopen_and_enforces_bounds_and_conflicts)
+  | test(=quorum_ha::three_node_quorum_failover_under_3s_and_two_down_fails_closed)
+  | test(=ca_enroll::join_token_enroll_pin_mitm_replay_renewal_and_openssl_verification)
+  | test(=audit_chain::blake3_audit_chain_integrity_immutability_and_tamper_detection)
+  | test(=bootstrap::cluster_bootstrap_auto_enroll_discovery_hot_updates_agent_pool_and_direct_bypass)
 ))
 | (package(gamja-block-csi) & (
     test(=controller::tests::durable_attach_retry_fences_an_interrupted_writer_on_both_pools)
@@ -257,6 +264,10 @@ default-filter = """
 | (package(nfs) & kind(lib) & (
     test(/^server::pair::tests::/)
   | test(/^server::batch::tests::/)
+))
+| (package(gamja-controller) & binary(integration) & (
+    test(/^quorum_ha::/)
+  | test(/^audit_chain::/)
 ))
 | (package(gamja) & binary(integration) & (
     test(/^native_shared_approval::/)

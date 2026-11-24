@@ -1,0 +1,11 @@
+#[path = "integration/common.rs"]
+mod common;
+
+#[path = "integration/audit_chain.rs"]
+mod audit_chain;
+#[path = "integration/bootstrap.rs"]
+mod bootstrap;
+#[path = "integration/ca_enroll.rs"]
+mod ca_enroll;
+#[path = "integration/quorum_ha.rs"]
+mod quorum_ha;

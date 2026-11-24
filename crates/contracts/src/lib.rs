@@ -9,6 +9,7 @@ pub mod admission;
 pub mod agent;
 pub mod block;
 pub mod containers;
+pub mod controller;
 pub mod files;
 pub mod frames;
 mod local;

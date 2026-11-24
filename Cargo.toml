@@ -2,7 +2,7 @@
 members = [
     "crates/node",
     "apps/gamja",
-    "apps/control-plane",
+    "apps/gamja-controller",
     "apps/block-csi",
     "apps/bench",
     "crates/model",
