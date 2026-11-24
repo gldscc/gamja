@@ -1,24 +1,43 @@
+mod agent;
 pub(crate) mod auth;
 mod blob;
 mod block;
+mod catalog;
+mod files;
 pub(crate) mod limits;
 mod metadata;
 mod objects;
+pub(crate) mod rbac;
+mod state;
 pub(crate) mod work;
 
-use crate::wire;
+pub use rbac::AuthMode;
+
+use crate::{
+    metrics::{RpcMetrics, RpcRoute},
+    pki::{PeerPrincipal, extract_optional_peer_principal},
+    wire,
+};
 use bytes::Bytes;
-use contracts::{BlobPort, NamespacePort, ObjectService};
+use contracts::{
+    BlobPort, NamespacePort, ObjectService, StateStore,
+    agent::AgentAdmin,
+    block::{BlockAdmin, BlockOwner, ReadySectorPairing},
+    containers::{Directory, UploadActivity},
+    files::FilesPort,
+    replication::{QuorumReplica, ShardStore},
+};
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use hyper::{Method, Request, Response, body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use model::{Error, Result};
+use model::{DatasetId, Error, Result, io::Class};
 use std::{
+    collections::BTreeMap,
     convert::Infallible,
     io,
     net::{Ipv4Addr, SocketAddr, TcpListener},
     num::NonZeroU64,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     thread,
     time::Duration,
 };
@@ -30,6 +49,9 @@ use tokio::{
 pub struct ServerConfig {
     pub bind: SocketAddr,
     pub token: String,
+    pub auth_mode: AuthMode,
+    /// Only honored in direct `GAMJA_AGENT` mode when `Console` is explicitly allowed admin ops.
+    pub allow_console_admin: bool,
     pub max_connections: usize,
     pub max_workers: usize,
     pub max_stream_bytes: u64,
@@ -40,18 +62,35 @@ pub struct ServerConfig {
     pub object_activation_digest: Option<[u8; 32]>,
     pub block_admin: Option<BlockAdminPeer>,
 }
+
+#[derive(Clone)]
 pub struct BlockAdminPeer {
     pub identity: [u8; 16],
-    pub owner: Arc<dyn contracts::block::BlockAdmin>,
+    pub owner: Arc<dyn BlockAdmin>,
     /// The server memory callback charges inbound bodies to this admin owner's Store.
     pub input_reserved: bool,
 }
+
+impl BlockAdminPeer {
+    /// Role-authorized BlockAdmin mount for mTLS SPIFFE RBAC (`CsiController | Controller | CliAdmin`).
+    pub fn role_authorized(owner: Arc<dyn BlockAdmin>, input_reserved: bool) -> Self {
+        Self {
+            identity: [0; 16],
+            owner,
+            input_reserved,
+        }
+    }
+}
+
 pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send + Sync>> + Send + Sync;
+
 impl ServerConfig {
     pub fn loopback(port: u16, token: impl Into<String>) -> Self {
         Self {
             bind: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
             token: token.into(),
+            auth_mode: AuthMode::LoopbackBearer,
+            allow_console_admin: false,
             max_connections: 16,
             max_workers: 4,
             max_stream_bytes: 64 * 1024 * 1024 * 1024,
@@ -62,17 +101,56 @@ impl ServerConfig {
             block_admin: None,
         }
     }
-    fn validate(&self) -> Result<()> {
-        auth::validate_token(&self.token)?;
-        if self.memory_reserve.is_none()
-            && self
-                .block_admin
-                .as_ref()
-                .is_some_and(|admin| admin.input_reserved)
-        {
+
+    /// Cluster default configuration: SPIFFE mTLS principal + role/scope RBAC, no bearer token.
+    pub fn mtls(bind: SocketAddr) -> Self {
+        Self {
+            bind,
+            token: String::new(),
+            auth_mode: AuthMode::MtlsPrincipal,
+            allow_console_admin: false,
+            max_connections: 64,
+            max_workers: 8,
+            max_stream_bytes: 64 * 1024 * 1024 * 1024,
+            request_timeout: Duration::from_secs(30),
+            node_credits: None,
+            memory_reserve: None,
+            object_activation_digest: None,
+            block_admin: None,
+        }
+    }
+
+    fn validate(&self, services: &MultiplexServices, has_tls: bool) -> Result<()> {
+        if self.auth_mode.requires_bearer() {
+            auth::validate_token(&self.token)?;
+        }
+        if self.auth_mode.requires_tls() && !has_tls {
             return Err(Error::InvalidArgument(
-                "Block import input reservation is missing",
+                "mTLS authentication mode requires TLS credentials",
             ));
+        }
+        let block_admin = services.block_admin.as_ref().or(self.block_admin.as_ref());
+        if let Some(admin) = block_admin {
+            if self.memory_reserve.is_none() && admin.input_reserved {
+                return Err(Error::InvalidArgument(
+                    "Block import input reservation is missing",
+                ));
+            }
+            if !has_tls {
+                return Err(Error::InvalidArgument(
+                    "Block administration requires an explicitly authorized mTLS peer",
+                ));
+            }
+            if admin.identity == [0; 16] && !self.auth_mode.enforces_role_rbac() {
+                return Err(Error::InvalidArgument(
+                    "Block administration requires an explicitly authorized mTLS peer",
+                ));
+            }
+            if services.block.is_none() && self.block_admin.is_some() {
+                return Err(Error::InvalidArgument(
+                    "Block administration requires a Block owner service",
+                ));
+            }
         }
         if self.max_connections == 0
             || self.max_connections > 1024
@@ -89,43 +167,368 @@ impl ServerConfig {
         Ok(())
     }
 }
-#[derive(Clone)]
-enum Backend {
-    Control(Arc<crate::control::Handler>),
-    Metadata(Arc<dyn NamespacePort + Send + Sync>),
-    Blob(Arc<dyn BlobPort + Send + Sync>),
-    Objects(Arc<dyn ObjectService>, NonZeroU64),
-    Block(Arc<dyn contracts::block::BlockOwner>, Option<[u8; 16]>),
-    Replication {
-        quorum: Option<Arc<dyn contracts::replication::QuorumReplica>>,
-        shards: Option<Arc<dyn contracts::replication::ShardStore>>,
-    },
+
+pub type ObjectScopeResolver = dyn Fn(&str) -> Result<Arc<dyn ObjectService>> + Send + Sync;
+pub type StateNamespaceResolver = dyn Fn(&str) -> Result<Arc<dyn StateStore>> + Send + Sync;
+pub type FilesDatasetResolver = dyn Fn(DatasetId) -> Result<Arc<dyn FilesPort>> + Send + Sync;
+pub type FilesAdmissionHook = dyn Fn(DatasetId) -> Result<Box<dyn Send + Sync>> + Send + Sync;
+
+/// Scoped object backends served under `/v1/objects*`.
+#[derive(Clone, Default)]
+pub struct ObjectServices {
+    pub epoch: Option<NonZeroU64>,
+    pub default_scope: Option<Arc<dyn ObjectService>>,
+    pub scopes: BTreeMap<String, Arc<dyn ObjectService>>,
+    pub resolver: Option<Arc<ObjectScopeResolver>>,
 }
+
+impl ObjectServices {
+    pub fn single(service: Arc<dyn ObjectService>, epoch: NonZeroU64) -> Self {
+        Self {
+            epoch: Some(epoch),
+            default_scope: Some(service),
+            scopes: BTreeMap::new(),
+            resolver: None,
+        }
+    }
+
+    pub fn scoped() -> Self {
+        Self::default()
+    }
+
+    pub fn with_epoch(mut self, epoch: NonZeroU64) -> Self {
+        self.epoch = Some(epoch);
+        self
+    }
+
+    pub fn with_scope(mut self, scope: impl Into<String>, service: Arc<dyn ObjectService>) -> Self {
+        self.scopes.insert(scope.into(), service);
+        self
+    }
+
+    pub fn with_resolver(mut self, resolver: Arc<ObjectScopeResolver>) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
+    fn resolve(&self, scope: &str) -> Result<Arc<dyn ObjectService>> {
+        if let Some(svc) = self.scopes.get(scope) {
+            return Ok(svc.clone());
+        }
+        if let Some(resolver) = &self.resolver {
+            return resolver(scope);
+        }
+        if scope == "user"
+            && let Some(default) = &self.default_scope
+        {
+            return Ok(default.clone());
+        }
+        Err(Error::InvalidArgument("unknown object scope"))
+    }
+}
+
+/// Namespaced state stores served under `/v1/state`.
+#[derive(Clone, Default)]
+pub struct StateServices {
+    pub namespaces: BTreeMap<String, Arc<dyn StateStore>>,
+    pub resolver: Option<Arc<StateNamespaceResolver>>,
+}
+
+impl StateServices {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_namespace(mut self, ns: impl Into<String>, store: Arc<dyn StateStore>) -> Self {
+        self.namespaces.insert(ns.into(), store);
+        self
+    }
+
+    pub fn with_resolver(mut self, resolver: Arc<StateNamespaceResolver>) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
+    fn resolve(&self, namespace: &str) -> Result<Arc<dyn StateStore>> {
+        if let Some(store) = self.namespaces.get(namespace) {
+            return Ok(store.clone());
+        }
+        if let Some(resolver) = &self.resolver {
+            return resolver(namespace);
+        }
+        Err(Error::NotFound)
+    }
+}
+
+/// Filesystem dataset ports served under `/v1/files*`.
+#[derive(Clone, Default)]
+pub struct FilesServices {
+    pub default: Option<Arc<dyn FilesPort>>,
+    pub datasets: BTreeMap<u64, Arc<dyn FilesPort>>,
+    pub resolver: Option<Arc<FilesDatasetResolver>>,
+    pub admission: Option<Arc<FilesAdmissionHook>>,
+}
+
+type ResolvedFilesPort = (Arc<dyn FilesPort>, Option<Box<dyn Send + Sync>>);
+
+impl FilesServices {
+    pub fn single(port: Arc<dyn FilesPort>) -> Self {
+        Self {
+            default: Some(port),
+            datasets: BTreeMap::new(),
+            resolver: None,
+            admission: None,
+        }
+    }
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_default(mut self, port: Arc<dyn FilesPort>) -> Self {
+        self.default = Some(port);
+        self
+    }
+
+    pub fn with_dataset(mut self, dataset: DatasetId, port: Arc<dyn FilesPort>) -> Self {
+        self.datasets.insert(dataset.0, port);
+        self
+    }
+
+    pub fn with_resolver(mut self, resolver: Arc<FilesDatasetResolver>) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
+    pub fn with_admission(mut self, admission: Arc<FilesAdmissionHook>) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+
+    fn resolve(&self, dataset: Option<DatasetId>) -> Result<ResolvedFilesPort> {
+        let lease = match (dataset, &self.admission) {
+            (Some(ds), Some(admit)) => Some(admit(ds)?),
+            _ => None,
+        };
+        if let Some(ds) = dataset {
+            if let Some(port) = self.datasets.get(&ds.0) {
+                return Ok((port.clone(), lease));
+            }
+            if let Some(resolver) = &self.resolver {
+                return Ok((resolver(ds)?, lease));
+            }
+        }
+        if let Some(default) = &self.default {
+            return Ok((default.clone(), lease));
+        }
+        Err(Error::NotFound)
+    }
+}
+
+/// Container catalog directory and optional upload-activity probe served under `/v1/catalog`.
+#[derive(Clone)]
+pub struct CatalogServices {
+    pub directory: Arc<dyn Directory>,
+    pub upload_activity: Option<Arc<dyn UploadActivity>>,
+}
+
+impl CatalogServices {
+    pub fn new(directory: Arc<dyn Directory>) -> Self {
+        Self {
+            directory,
+            upload_activity: None,
+        }
+    }
+
+    pub fn with_upload_activity(mut self, activity: Arc<dyn UploadActivity>) -> Self {
+        self.upload_activity = Some(activity);
+        self
+    }
+}
+
+/// Block owner service served under `/v1/block` and `/v1/block/read`.
+#[derive(Clone)]
+pub struct BlockServices {
+    pub owner: Arc<dyn BlockOwner>,
+    pub local_writer: Option<[u8; 16]>,
+}
+
+/// Multiplexed service registry mounted on a single `:7000` mTLS (or loopback) listener.
+#[derive(Clone, Default)]
+pub struct MultiplexServices {
+    pub objects: Option<ObjectServices>,
+    pub state: Option<StateServices>,
+    pub files: Option<FilesServices>,
+    pub catalog: Option<CatalogServices>,
+    pub block: Option<BlockServices>,
+    pub block_admin: Option<BlockAdminPeer>,
+    pub quorum: Option<Arc<dyn QuorumReplica>>,
+    pub shards: Option<Arc<dyn ShardStore>>,
+    pub agent_admin: Option<Arc<dyn AgentAdmin>>,
+    pub metadata: Option<Arc<dyn NamespacePort + Send + Sync>>,
+    pub blob: Option<Arc<dyn BlobPort + Send + Sync>>,
+    pub control: Option<Arc<crate::control::Handler>>,
+}
+
+impl MultiplexServices {
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_none()
+            && self.state.is_none()
+            && self.files.is_none()
+            && self.catalog.is_none()
+            && self.block.is_none()
+            && self.block_admin.is_none()
+            && self.quorum.is_none()
+            && self.shards.is_none()
+            && self.agent_admin.is_none()
+            && self.metadata.is_none()
+            && self.blob.is_none()
+            && self.control.is_none()
+    }
+
+    pub fn with_objects(mut self, objects: ObjectServices) -> Self {
+        self.objects = Some(objects);
+        self
+    }
+
+    pub fn with_state(mut self, state: StateServices) -> Self {
+        self.state = Some(state);
+        self
+    }
+
+    pub fn with_files(mut self, files: FilesServices) -> Self {
+        self.files = Some(files);
+        self
+    }
+
+    pub fn with_catalog(mut self, catalog: CatalogServices) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
+    pub fn with_block(mut self, block: BlockServices) -> Self {
+        self.block = Some(block);
+        self
+    }
+
+    pub fn with_block_admin(mut self, admin: BlockAdminPeer) -> Self {
+        self.block_admin = Some(admin);
+        self
+    }
+
+    pub fn with_quorum(mut self, quorum: Arc<dyn QuorumReplica>) -> Self {
+        self.quorum = Some(quorum);
+        self
+    }
+
+    pub fn with_shards(mut self, shards: Arc<dyn ShardStore>) -> Self {
+        self.shards = Some(shards);
+        self
+    }
+
+    pub fn with_agent_admin(mut self, agent_admin: Arc<dyn AgentAdmin>) -> Self {
+        self.agent_admin = Some(agent_admin);
+        self
+    }
+
+    pub fn with_metadata(mut self, metadata: Arc<dyn NamespacePort + Send + Sync>) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    pub fn with_blob(mut self, blob: Arc<dyn BlobPort + Send + Sync>) -> Self {
+        self.blob = Some(blob);
+        self
+    }
+
+    pub fn with_control(mut self, control: Arc<crate::control::Handler>) -> Self {
+        self.control = Some(control);
+        self
+    }
+
+    fn wants_keep_alive(&self) -> bool {
+        self.objects.is_some()
+            || self.state.is_some()
+            || self.files.is_some()
+            || self.catalog.is_some()
+            || self.block.is_some()
+            || self.block_admin.is_some()
+            || self.quorum.is_some()
+            || self.shards.is_some()
+            || self.agent_admin.is_some()
+    }
+}
+
 pub(crate) struct ServerState {
     pub(crate) config: ServerConfig,
-    authorization: auth::Authorization,
+    authorization: Option<auth::Authorization>,
     workers: Arc<Semaphore>,
-    backend: Backend,
+    pub(crate) services: MultiplexServices,
+    catalog_leases: Arc<catalog::LeaseTable>,
+    rpc_metrics: Arc<RpcMetrics>,
+    keep_alive: bool,
     block_checkpoint: Option<Arc<Notify>>,
     attachment_recovery: Option<Arc<Notify>>,
     block_ready: Option<Arc<block::ReadyLane>>,
 }
+
+impl ServerState {
+    pub(crate) fn block_admin(&self) -> Option<&BlockAdminPeer> {
+        self.services
+            .block_admin
+            .as_ref()
+            .or(self.config.block_admin.as_ref())
+    }
+}
+
 pub(crate) type ResponseBody = UnsyncBoxBody<Bytes, Infallible>;
+
+type SharedTlsAcceptor = Arc<RwLock<tokio_rustls::TlsAcceptor>>;
 
 pub struct ServerHandle {
     address: SocketAddr,
+    tls: Option<SharedTlsAcceptor>,
+    rpc_metrics: Arc<RpcMetrics>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<Result<()>>>,
 }
+
 impl ServerHandle {
     pub fn address(&self) -> SocketAddr {
         self.address
     }
+
+    pub fn rpc_metrics(&self) -> Arc<RpcMetrics> {
+        self.rpc_metrics.clone()
+    }
+
+    /// Atomically replace the live server TLS certificate, private key, and client CA bundle
+    /// without restarting the listener or interrupting in-flight streams.
+    pub fn reload_tls(
+        &self,
+        certificate_pem: &[u8],
+        key_pem: &[u8],
+        client_ca_pem: &[u8],
+    ) -> Result<()> {
+        let Some(slot) = &self.tls else {
+            return Err(Error::InvalidArgument(
+                "cannot reload TLS on a plaintext listener",
+            ));
+        };
+        let next = crate::tls::server(certificate_pem, key_pem, client_ca_pem)?;
+        let mut guard = slot
+            .write()
+            .map_err(|_| Error::ResourceExhausted("TLS acceptor lock is poisoned".into()))?;
+        *guard = next;
+        Ok(())
+    }
+
     pub fn is_finished(&self) -> bool {
         self.thread
             .as_ref()
             .is_none_or(|thread| thread.is_finished())
     }
+
     pub fn shutdown(mut self) -> Result<()> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -138,6 +541,7 @@ impl ServerHandle {
         Ok(())
     }
 }
+
 impl Drop for ServerHandle {
     fn drop(&mut self) {
         if let Some(stop) = self.stop.take() {
@@ -149,25 +553,60 @@ impl Drop for ServerHandle {
     }
 }
 
+/// Start a loopback-only plaintext multiplexed RPC server (for local dev / `GAMJA_AGENT` loopback).
+pub fn start_multiplex(config: ServerConfig, services: MultiplexServices) -> Result<ServerHandle> {
+    if !config.bind.ip().is_loopback() {
+        return Err(Error::InvalidArgument(
+            "non-loopback multiplexed RPC requires TLS",
+        ));
+    }
+    start_multiplex_internal(config, services, None)
+}
+
+/// Start a single-port `:7000` mTLS multiplexed RPC server with live TLS reload support.
+pub fn start_multiplex_tls(
+    config: ServerConfig,
+    services: MultiplexServices,
+    certificate_pem: &[u8],
+    key_pem: &[u8],
+    client_ca_pem: &[u8],
+) -> Result<ServerHandle> {
+    let tls = crate::tls::server(certificate_pem, key_pem, client_ca_pem)?;
+    start_multiplex_internal(config, services, Some(tls))
+}
+
 pub(crate) fn start_control(
     config: ServerConfig,
     tls: Option<tokio_rustls::TlsAcceptor>,
     handler: Arc<crate::control::Handler>,
 ) -> Result<ServerHandle> {
-    start(config, Backend::Control(handler), tls)
+    start_multiplex_internal(
+        config,
+        MultiplexServices::default().with_control(handler),
+        tls,
+    )
 }
 
 pub fn start_metadata(
     config: ServerConfig,
     service: Arc<dyn NamespacePort + Send + Sync>,
 ) -> Result<ServerHandle> {
-    start(config, Backend::Metadata(service), None)
+    start_multiplex_internal(
+        config,
+        MultiplexServices::default().with_metadata(service),
+        None,
+    )
 }
+
 pub fn start_blob(
     config: ServerConfig,
     service: Arc<dyn BlobPort + Send + Sync>,
 ) -> Result<ServerHandle> {
-    start(config, Backend::Blob(service), None)
+    start_multiplex_internal(
+        config,
+        MultiplexServices::default().with_blob(service),
+        None,
+    )
 }
 
 pub fn start_objects(
@@ -180,9 +619,10 @@ pub fn start_objects(
             "non-loopback owner RPC requires TLS",
         ));
     }
-    start(
+    let epoch = wire::object_owner_epoch(epoch)?;
+    start_multiplex_internal(
         config,
-        Backend::Objects(service, wire::object_owner_epoch(epoch)?),
+        MultiplexServices::default().with_objects(ObjectServices::single(service, epoch)),
         None,
     )
 }
@@ -196,13 +636,18 @@ pub fn start_objects_tls(
     client_ca_pem: &[u8],
 ) -> Result<ServerHandle> {
     let epoch = wire::object_owner_epoch(epoch)?;
-    let tls = crate::tls::server(certificate_pem, key_pem, client_ca_pem)?;
-    start(config, Backend::Objects(service, epoch), Some(tls))
+    start_multiplex_tls(
+        config,
+        MultiplexServices::default().with_objects(ObjectServices::single(service, epoch)),
+        certificate_pem,
+        key_pem,
+        client_ca_pem,
+    )
 }
 
 pub fn start_block(
     config: ServerConfig,
-    service: Arc<dyn contracts::block::BlockOwner>,
+    service: Arc<dyn BlockOwner>,
     writer: [u8; 16],
 ) -> Result<ServerHandle> {
     if !config.bind.ip().is_loopback() || writer == [0; 16] {
@@ -210,24 +655,39 @@ pub fn start_block(
             "plain block RPC needs a loopback and a configured writer",
         ));
     }
-    start(config, Backend::Block(service, Some(writer)), None)
+    start_multiplex_internal(
+        config,
+        MultiplexServices::default().with_block(BlockServices {
+            owner: service,
+            local_writer: Some(writer),
+        }),
+        None,
+    )
 }
 
 pub fn start_block_tls(
     config: ServerConfig,
-    service: Arc<dyn contracts::block::BlockOwner>,
+    service: Arc<dyn BlockOwner>,
     certificate_pem: &[u8],
     key_pem: &[u8],
     client_ca_pem: &[u8],
 ) -> Result<ServerHandle> {
-    let tls = crate::tls::server(certificate_pem, key_pem, client_ca_pem)?;
-    start(config, Backend::Block(service, None), Some(tls))
+    start_multiplex_tls(
+        config,
+        MultiplexServices::default().with_block(BlockServices {
+            owner: service,
+            local_writer: None,
+        }),
+        certificate_pem,
+        key_pem,
+        client_ca_pem,
+    )
 }
 
 pub(crate) fn start_replication_server(
     config: ServerConfig,
-    quorum: Option<Arc<dyn contracts::replication::QuorumReplica>>,
-    shards: Option<Arc<dyn contracts::replication::ShardStore>>,
+    quorum: Option<Arc<dyn QuorumReplica>>,
+    shards: Option<Arc<dyn ShardStore>>,
     tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> Result<ServerHandle> {
     if quorum.is_none() && shards.is_none() {
@@ -240,28 +700,38 @@ pub(crate) fn start_replication_server(
             "non-loopback replication RPC requires TLS",
         ));
     }
-    start(config, Backend::Replication { quorum, shards }, tls)
+    let mut services = MultiplexServices::default();
+    if let Some(quorum) = quorum {
+        services = services.with_quorum(quorum);
+    }
+    if let Some(shards) = shards {
+        services = services.with_shards(shards);
+    }
+    start_multiplex_internal(config, services, tls)
 }
 
-fn start(
+fn start_multiplex_internal(
     config: ServerConfig,
-    backend: Backend,
+    services: MultiplexServices,
     tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> Result<ServerHandle> {
-    config.validate()?;
-    if let Some(admin) = &config.block_admin
-        && (admin.identity == [0; 16] || tls.is_none() || !matches!(backend, Backend::Block(..)))
-    {
+    if services.is_empty() {
         return Err(Error::InvalidArgument(
-            "Block administration requires an explicitly authorized mTLS peer",
+            "RPC server requires at least one registered service",
         ));
     }
-    use contracts::block::ReadySectorPairing;
-    let pairing = match &backend {
-        Backend::Block(owner, _) => owner.ready_sector_pairing(),
-        _ => ReadySectorPairing::Disabled,
+    config.validate(&services, tls.is_some())?;
+    let pairing = services
+        .block
+        .as_ref()
+        .map_or(ReadySectorPairing::Disabled, |b| {
+            b.owner.ready_sector_pairing()
+        });
+    let authorization = if config.auth_mode.requires_bearer() {
+        Some(auth::Authorization::new(&config.token)?)
+    } else {
+        None
     };
-    let authorization = auth::Authorization::new(&config.token)?;
     let listener = TcpListener::bind(config.bind)?;
     listener.set_nonblocking(true)?;
     let address = listener.local_addr()?;
@@ -273,25 +743,37 @@ fn start(
         .enable_all()
         .build()?;
     let shutdown_timeout = config.request_timeout;
-    let checkpoint_interval = match &backend {
-        Backend::Block(owner, _) => owner.background_checkpoint_interval(),
-        _ => None,
-    };
-    let block_checkpoint =
-        matches!(&backend, Backend::Block(owner, _) if owner.has_background_checkpoint())
-            .then(|| Arc::new(Notify::new()));
-    let attachment_recovery = config
+    let checkpoint_interval = services
+        .block
+        .as_ref()
+        .and_then(|b| b.owner.background_checkpoint_interval());
+    let block_checkpoint = services
+        .block
+        .as_ref()
+        .is_some_and(|b| b.owner.has_background_checkpoint())
+        .then(|| Arc::new(Notify::new()));
+    let attachment_recovery = services
         .block_admin
         .as_ref()
+        .or(config.block_admin.as_ref())
         .is_some_and(|admin| admin.owner.supports_attachment_capacity_recovery())
         .then(|| Arc::new(Notify::new()));
     let block_ready =
         (pairing != ReadySectorPairing::Disabled).then(|| Arc::new(block::ReadyLane::default()));
+    let has_catalog = services.catalog.is_some();
+    let keep_alive = services.wants_keep_alive();
+    let rpc_metrics = RpcMetrics::new();
+    let shared_tls: Option<SharedTlsAcceptor> = tls.map(|t| Arc::new(RwLock::new(t)));
+    let handle_tls = shared_tls.clone();
+    let handle_metrics = rpc_metrics.clone();
     let state = Arc::new(ServerState {
         workers: Arc::new(Semaphore::new(config.max_workers)),
         config,
         authorization,
-        backend,
+        services,
+        catalog_leases: Arc::new(catalog::LeaseTable::default()),
+        rpc_metrics,
+        keep_alive,
         block_checkpoint,
         attachment_recovery,
         block_ready,
@@ -301,102 +783,140 @@ fn start(
         .name("gamja-rpc-owner".into())
         .spawn(move || {
             let result = runtime.block_on(async move {
-            let listener = tokio::net::TcpListener::from_std(listener)?;
-            let connections = Arc::new(Semaphore::new(state.config.max_connections));
-            let mut tasks = tokio::task::JoinSet::new();
-            let mut background = None;
-            let mut checkpoint_timer = checkpoint_interval.map(|period| {
-                let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                timer
-            });
-            let result = loop {
-                tokio::select! {
-                    _ = &mut stopped => break Ok(()),
-                    _ = async { state.block_checkpoint.as_ref().unwrap().notified().await },
-                        if state.block_checkpoint.is_some() && background.is_none() => {
-                            background = block::start_checkpoint(&state);
-                        }
-                    _ = async { checkpoint_timer.as_mut().unwrap().tick().await },
-                        if checkpoint_timer.is_some() && background.is_none() => {
-                            background = block::start_checkpoint(&state);
-                        }
-                    _ = async { state.attachment_recovery.as_ref().unwrap().notified().await },
-                        if state.attachment_recovery.is_some() && background.is_none() => {
-                            background = block::start_attachment_recovery(&state);
-                        }
-                    done = async { background.as_mut().unwrap().await }, if background.is_some() => {
-                        background = None;
-                        if let Err(error) = block::background_result(done) {
-                            break Err(error);
-                        }
-                    }
-                    accepted = listener.accept() => {
-                        while tasks.try_join_next().is_some() {}
-                        let (stream, _) = match accepted {
-                            Ok(stream) => stream,
-                            Err(error) => break Err(error.into()),
-                        };
-                        let Ok(permit) = connections.clone().try_acquire_owned() else { continue; };
-                        if stream.set_nodelay(true).is_err() { continue; }
-                        let state = state.clone();
-                        let tls = tls.clone();
-                        tasks.spawn(async move {
-                            let _permit = permit;
-                            if let Some(tls) = tls {
-                                let timeout = state.config.request_timeout;
-                                let Ok(Ok(stream)) = tokio::time::timeout(timeout, tls.accept(stream)).await else {
-                                    return;
-                                };
-                                let identity = stream.get_ref().1.peer_certificates()
-                                    .and_then(|chain| chain.first())
-                                    .map(|cert| crate::tls::writer_id(cert.as_ref()));
-                                serve_connection(stream, state, identity).await;
-                            } else {
-                                serve_connection(stream, state, None).await;
+                let listener = tokio::net::TcpListener::from_std(listener)?;
+                let connections = Arc::new(Semaphore::new(state.config.max_connections));
+                let mut tasks = tokio::task::JoinSet::new();
+                let mut background = None;
+                let mut checkpoint_timer = checkpoint_interval.map(|period| {
+                    let mut timer = tokio::time::interval_at(
+                        tokio::time::Instant::now() + period,
+                        period,
+                    );
+                    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    timer
+                });
+                let mut lease_prune_timer = has_catalog.then(|| {
+                    let period = Duration::from_secs(5);
+                    let mut timer = tokio::time::interval_at(
+                        tokio::time::Instant::now() + period,
+                        period,
+                    );
+                    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    timer
+                });
+                let result = loop {
+                    tokio::select! {
+                        _ = &mut stopped => break Ok(()),
+                        _ = async { state.block_checkpoint.as_ref().unwrap().notified().await },
+                            if state.block_checkpoint.is_some() && background.is_none() => {
+                                background = block::start_checkpoint(&state);
                             }
-                        });
-                    },
-                    Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+                        _ = async { checkpoint_timer.as_mut().unwrap().tick().await },
+                            if checkpoint_timer.is_some() && background.is_none() => {
+                                background = block::start_checkpoint(&state);
+                            }
+                        _ = async { state.attachment_recovery.as_ref().unwrap().notified().await },
+                            if state.attachment_recovery.is_some() && background.is_none() => {
+                                background = block::start_attachment_recovery(&state);
+                            }
+                        _ = async { lease_prune_timer.as_mut().unwrap().tick().await },
+                            if lease_prune_timer.is_some() => {
+                                state.catalog_leases.prune_expired();
+                            }
+                        done = async { background.as_mut().unwrap().await }, if background.is_some() => {
+                            background = None;
+                            if let Err(error) = block::background_result(done) {
+                                break Err(error);
+                            }
+                        }
+                        accepted = listener.accept() => {
+                            while tasks.try_join_next().is_some() {}
+                            let (stream, _) = match accepted {
+                                Ok(stream) => stream,
+                                Err(error) => break Err(error.into()),
+                            };
+                            let Ok(permit) = connections.clone().try_acquire_owned() else { continue; };
+                            if stream.set_nodelay(true).is_err() { continue; }
+                            let state = state.clone();
+                            let acceptor = shared_tls.as_ref().and_then(|slot| {
+                                slot.read().ok().map(|guard| guard.clone())
+                            });
+                            tasks.spawn(async move {
+                                let _permit = permit;
+                                if let Some(tls) = acceptor {
+                                    let timeout = state.config.request_timeout;
+                                    let Ok(Ok(stream)) = tokio::time::timeout(timeout, tls.accept(stream)).await else {
+                                        return;
+                                    };
+                                    let peer = match stream
+                                        .get_ref()
+                                        .1
+                                        .peer_certificates()
+                                        .and_then(|chain| chain.first())
+                                    {
+                                        Some(cert) => {
+                                            let fingerprint = crate::tls::writer_id(cert.as_ref());
+                                            let Ok(principal) =
+                                                extract_optional_peer_principal(cert.as_ref())
+                                            else {
+                                                // Malformed or ambiguous SPIFFE SAN -> drop fail closed.
+                                                return;
+                                            };
+                                            Some(PeerConnection {
+                                                fingerprint,
+                                                principal,
+                                            })
+                                        }
+                                        None => None,
+                                    };
+                                    serve_connection(stream, state, peer).await;
+                                } else {
+                                    serve_connection(stream, state, None).await;
+                                }
+                            });
+                        },
+                        Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+                    }
+                };
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+                if let Some(job) = background {
+                    let completed = block::background_result(job.await);
+                    result.and(completed)
+                } else {
+                    result
                 }
-            };
-            tasks.abort_all();
-            while tasks.join_next().await.is_some() {}
-            if let Some(job) = background {
-                let completed = block::background_result(job.await);
-                result.and(completed)
-            } else {
-                result
-            }
-        });
+            });
             runtime.shutdown_timeout(shutdown_timeout);
             result
         })?;
     Ok(ServerHandle {
         address,
+        tls: handle_tls,
+        rpc_metrics: handle_metrics,
         stop: Some(stop),
         thread: Some(thread),
     })
 }
 
-#[derive(Clone, Copy)]
-struct PeerIdentity([u8; 16]);
+#[derive(Clone)]
+pub(crate) struct PeerConnection {
+    pub(crate) fingerprint: [u8; 16],
+    pub(crate) principal: Option<PeerPrincipal>,
+}
 
 async fn serve_connection(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     state: Arc<ServerState>,
-    identity: Option<[u8; 16]>,
+    peer: Option<PeerConnection>,
 ) {
     let timeout = state.config.request_timeout;
-    let keep_alive = matches!(
-        &state.backend,
-        Backend::Objects(..) | Backend::Block(..) | Backend::Replication { .. }
-    );
+    let keep_alive = state.keep_alive;
     let deadline = Mutex::new(tokio::time::Instant::now() + timeout);
     let service = service_fn(|mut request: Request<Incoming>| {
         *deadline.lock().unwrap() = tokio::time::Instant::now() + timeout;
-        if let Some(identity) = identity {
-            request.extensions_mut().insert(PeerIdentity(identity));
+        if let Some(peer) = peer.clone() {
+            request.extensions_mut().insert(peer);
         }
         let state = state.clone();
         async move { Ok::<_, Infallible>(handle(request, state).await) }
@@ -425,7 +945,20 @@ async fn serve_connection(
 }
 
 async fn handle(request: Request<Incoming>, state: Arc<ServerState>) -> Response<ResponseBody> {
-    if let Err(error) = state.authorization.authorize(request.headers()) {
+    let route = RpcRoute::from_path(request.uri().path());
+    let guard = state.rpc_metrics.enter(route);
+    let resp = dispatch_request(request, state).await;
+    guard.finish_status(resp.status().as_u16());
+    resp
+}
+
+async fn dispatch_request(
+    request: Request<Incoming>,
+    state: Arc<ServerState>,
+) -> Response<ResponseBody> {
+    if let Some(auth) = &state.authorization
+        && let Err(error) = auth.authorize(request.headers())
+    {
         return reply_error(error);
     }
     if request.method() != Method::POST {
@@ -452,69 +985,203 @@ async fn handle(request: Request<Incoming>, state: Arc<ServerState>) -> Response
     {
         return reply_error(Error::InvalidArgument("invalid RPC content type"));
     }
-    if let (
-        Backend::Objects(_, epoch),
-        "/v1/objects" | "/v1/objects/read" | "/v1/objects/write" | wire::OBJECT_ACTIVATION_PATH,
-    ) = (&state.backend, request.uri().path())
-        && let Err(error) = objects::check_epoch(request.headers(), *epoch)
-    {
-        return reply_error(error);
-    }
-    match (&state.backend, request.uri().path()) {
-        (Backend::Control(handler), crate::control::PATH) => {
-            let handler = handler.clone();
-            work::message(request.into_body(), &state, move |bytes| {
+
+    let principal = request
+        .extensions()
+        .get::<PeerConnection>()
+        .and_then(|p| p.principal.as_ref());
+    let authorized = match rbac::authorize_route(
+        request.uri().path(),
+        request.headers(),
+        state.config.auth_mode,
+        principal,
+        state.config.allow_console_admin,
+    ) {
+        Ok(scope) => scope,
+        Err(error) => return reply_error(error),
+    };
+
+    match request.uri().path() {
+        crate::control::PATH => {
+            let Some(handler) = state.services.control.clone() else {
+                return reply_error(Error::InvalidArgument("unknown RPC service path"));
+            };
+            work::message_class(request.into_body(), &state, Class::Other, move |bytes| {
                 crate::control::dispatch(bytes, handler.as_ref())
             })
             .await
         }
-        (Backend::Metadata(service), "/v1/metadata") => {
-            let service = service.clone();
-            work::message(request.into_body(), &state, move |bytes| {
+        "/v1/metadata" => {
+            let Some(service) = state.services.metadata.clone() else {
+                return reply_error(Error::InvalidArgument("unknown RPC service path"));
+            };
+            work::message_class(request.into_body(), &state, Class::Other, move |bytes| {
                 metadata::dispatch(service.as_ref(), bytes)
             })
             .await
         }
-        (Backend::Blob(service), "/v1/blob/prepare") => {
-            blob::prepare(request, service.clone(), state.clone()).await
+        "/v1/blob/prepare" => {
+            let Some(service) = state.services.blob.clone() else {
+                return reply_error(Error::InvalidArgument("unknown RPC service path"));
+            };
+            blob::prepare(request, service, state.clone()).await
         }
-        (Backend::Blob(service), "/v1/blob/read") => {
-            blob::read(request, service.clone(), state.clone()).await
+        "/v1/blob/read" => {
+            let Some(service) = state.services.blob.clone() else {
+                return reply_error(Error::InvalidArgument("unknown RPC service path"));
+            };
+            blob::read(request, service, state.clone()).await
         }
-        (Backend::Blob(service), "/v1/blob/apply") => {
-            blob::apply(request, service.clone(), state.clone()).await
+        "/v1/blob/apply" => {
+            let Some(service) = state.services.blob.clone() else {
+                return reply_error(Error::InvalidArgument("unknown RPC service path"));
+            };
+            blob::apply(request, service, state.clone()).await
         }
-        (Backend::Objects(service, _), "/v1/objects") => {
-            objects::call(request, service.clone(), state.clone()).await
+        "/v1/objects"
+        | "/v1/objects/read"
+        | "/v1/objects/write"
+        | wire::OBJECT_ACTIVATION_PATH
+        | wire::OBJECT_CLONE_PATH => {
+            let Some(objects_cfg) = &state.services.objects else {
+                return reply_error(Error::InvalidArgument("unknown RPC service path"));
+            };
+            if let Some(expected_epoch) = objects_cfg.epoch
+                && let Err(error) = objects::check_epoch(request.headers(), expected_epoch)
+            {
+                return reply_error(error);
+            }
+            let rbac::AuthorizedScope::Object { scope } = authorized else {
+                return reply_error(Error::Unauthorized);
+            };
+            if request.uri().path() == wire::OBJECT_ACTIVATION_PATH {
+                return objects::activation(request.body(), state.config.object_activation_digest);
+            }
+            let service = match objects_cfg.resolve(&scope) {
+                Ok(service) => service,
+                Err(error) => return reply_error(error),
+            };
+            match request.uri().path() {
+                "/v1/objects" => objects::call(request, service, state.clone()).await,
+                "/v1/objects/read" => objects::read(request, service, state.clone()).await,
+                "/v1/objects/write" => objects::write(request, service, state.clone()).await,
+                wire::OBJECT_CLONE_PATH => objects::clone_op(request, service, state.clone()).await,
+                _ => unreachable!(),
+            }
         }
-        (Backend::Objects(service, _), "/v1/objects/read") => {
-            objects::read(request, service.clone(), state.clone()).await
+        wire::state::PATH => {
+            let Some(state_cfg) = &state.services.state else {
+                return reply_error(Error::InvalidArgument("unknown RPC service path"));
+            };
+            let rbac::AuthorizedScope::State {
+                namespace,
+                read_only,
+            } = authorized
+            else {
+                return reply_error(Error::Unauthorized);
+            };
+            let store = match state_cfg.resolve(&namespace) {
+                Ok(store) => store,
+                Err(error) => return reply_error(error),
+            };
+            state::handle(request, store, read_only, state.clone()).await
         }
-        (Backend::Objects(service, _), "/v1/objects/write") => {
-            objects::write(request, service.clone(), state.clone()).await
+        wire::files::PATH | wire::files::PATH_READ | wire::files::PATH_WRITE => {
+            let Some(files_cfg) = &state.services.files else {
+                return reply_error(Error::InvalidArgument("unknown RPC service path"));
+            };
+            let rbac::AuthorizedScope::Files { dataset } = authorized else {
+                return reply_error(Error::Unauthorized);
+            };
+            let (port, lease) = match files_cfg.resolve(dataset) {
+                Ok(resolved) => resolved,
+                Err(error) => return reply_error(error),
+            };
+            match request.uri().path() {
+                wire::files::PATH => files::call(request, port, lease, state.clone()).await,
+                wire::files::PATH_READ => files::read(request, port, lease, state.clone()).await,
+                wire::files::PATH_WRITE => files::write(request, port, lease, state.clone()).await,
+                _ => unreachable!(),
+            }
         }
-        (Backend::Objects(..), wire::OBJECT_ACTIVATION_PATH) => {
-            objects::activation(request.body(), state.config.object_activation_digest)
-        }
-        (Backend::Block(owner, local), "/v1/block") => {
-            block::call(request, owner.clone(), *local, &state).await
-        }
-        (Backend::Block(owner, local), "/v1/block/read") => {
-            block::read(request, owner.clone(), *local, &state).await
-        }
-        (Backend::Block(..), "/v1/block/admin") => block::admin(request, &state).await,
-        (Backend::Replication { quorum, shards }, path) if path.starts_with("/v1/repl/") => {
-            crate::replication::server::handle(
+        wire::catalog::PATH => {
+            let Some(cat_cfg) = &state.services.catalog else {
+                return reply_error(Error::InvalidArgument("unknown RPC service path"));
+            };
+            let rbac::AuthorizedScope::Catalog { role } = authorized else {
+                return reply_error(Error::Unauthorized);
+            };
+            catalog::handle(
                 request,
-                quorum.clone(),
-                shards.clone(),
+                cat_cfg.directory.clone(),
+                cat_cfg.upload_activity.clone(),
+                state.catalog_leases.clone(),
+                role,
                 state.clone(),
             )
             .await
         }
+        "/v1/block" => {
+            let Some(block_cfg) = &state.services.block else {
+                return reply_error(Error::InvalidArgument("unknown RPC service path"));
+            };
+            block::call(
+                request,
+                block_cfg.owner.clone(),
+                block_cfg.local_writer,
+                &state,
+            )
+            .await
+        }
+        "/v1/block/read" => {
+            let Some(block_cfg) = &state.services.block else {
+                return reply_error(Error::InvalidArgument("unknown RPC service path"));
+            };
+            block::read(
+                request,
+                block_cfg.owner.clone(),
+                block_cfg.local_writer,
+                &state,
+            )
+            .await
+        }
+        "/v1/block/admin" => {
+            if state.block_admin().is_none() {
+                return reply_error(Error::InvalidArgument("unknown RPC service path"));
+            }
+            let rbac::AuthorizedScope::BlockAdmin { role } = authorized else {
+                return reply_error(Error::Unauthorized);
+            };
+            block::admin(request, role, &state).await
+        }
+        path if path.starts_with("/v1/repl/") => {
+            if state.services.quorum.is_none() && state.services.shards.is_none() {
+                return reply_error(Error::InvalidArgument("unknown RPC service path"));
+            }
+            crate::replication::server::handle(
+                request,
+                state.services.quorum.clone(),
+                state.services.shards.clone(),
+                state.clone(),
+            )
+            .await
+        }
+        wire::agent::PATH_STATUS | wire::agent::PATH_TELEMETRY => {
+            let Some(agent) = state.services.agent_admin.clone() else {
+                return reply_error(Error::InvalidArgument("unknown RPC service path"));
+            };
+            agent::read_only(request, agent, state.clone()).await
+        }
+        wire::agent::PATH_ADMIN => {
+            let Some(agent) = state.services.agent_admin.clone() else {
+                return reply_error(Error::InvalidArgument("unknown RPC service path"));
+            };
+            agent::admin(request, agent, state.clone()).await
+        }
         _ => reply_error(Error::InvalidArgument("unknown RPC service path")),
     }
 }
+
 fn response(status: u16, bytes: impl Into<Bytes>) -> Response<ResponseBody> {
     let mut response = Response::new(Full::new(bytes.into()).boxed_unsync());
     *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
@@ -524,6 +1191,7 @@ fn response(status: u16, bytes: impl Into<Bytes>) -> Response<ResponseBody> {
     );
     response
 }
+
 pub(crate) fn reply_error(error: Error) -> Response<ResponseBody> {
     let status = match &error {
         Error::Unauthorized => 401,

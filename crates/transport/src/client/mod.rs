@@ -1,11 +1,22 @@
+mod agent;
 mod blob;
 mod block;
+mod catalog;
+mod files;
 mod metadata;
 mod objects;
+mod pool;
+mod state;
+
+pub use agent::AgentClient;
 pub use blob::BlobClient;
 pub use block::{BlockAdminClient, BlockClient};
+pub use catalog::CatalogClient;
+pub use files::FilesClient;
 pub use metadata::MetadataClient;
-pub use objects::ObjectClient;
+pub use objects::{CloneCapabilities, ObjectClient};
+pub use pool::{AgentEndpoint, AgentPool, AgentPoolConfig};
+pub use state::StateClient;
 
 use crate::{
     server::auth,
@@ -26,6 +37,7 @@ pub struct ClientConfig {
     pub timeout: Duration,
     pub max_stream_bytes: u64,
 }
+
 impl ClientConfig {
     pub fn new(address: SocketAddr, token: impl Into<String>) -> Self {
         Self {
@@ -35,8 +47,21 @@ impl ClientConfig {
             max_stream_bytes: 64 * 1024 * 1024 * 1024,
         }
     }
-    fn validate(&self) -> Result<()> {
-        auth::validate_token(&self.token)?;
+
+    /// Client configuration for cluster SPIFFE mTLS (`AuthMode::MtlsPrincipal`, no bearer token).
+    pub fn mtls(address: SocketAddr) -> Self {
+        Self {
+            address,
+            token: String::new(),
+            timeout: Duration::from_secs(30),
+            max_stream_bytes: 64 * 1024 * 1024 * 1024,
+        }
+    }
+
+    fn validate(&self, has_tls: bool) -> Result<()> {
+        if !self.token.is_empty() || !has_tls {
+            auth::validate_token(&self.token)?;
+        }
         if self.timeout.is_zero()
             || self.max_stream_bytes == 0
             || self.max_stream_bytes > u64::MAX - wire::MAX_MESSAGE as u64
@@ -52,23 +77,27 @@ impl ClientConfig {
 #[derive(Clone)]
 pub(crate) struct Connection {
     max_stream_bytes: u64,
-    authorization: HeaderValue,
+    authorization: Option<HeaderValue>,
     agent: ureq::Agent,
     origin: String,
-    object_owner_epoch: Option<ureq::http::HeaderValue>,
+    object_owner_epoch: Option<HeaderValue>,
+    object_scope: Option<HeaderValue>,
+    state_namespace: Option<HeaderValue>,
+    files_dataset: Option<HeaderValue>,
 }
+
 impl Connection {
     fn new(config: ClientConfig) -> Result<Self> {
         Self::build(config, 0, None, None)
     }
 
-    fn peer(config: ClientConfig, tls: Option<ureq::tls::TlsConfig>) -> Result<Self> {
+    pub(crate) fn peer(config: ClientConfig, tls: Option<ureq::tls::TlsConfig>) -> Result<Self> {
         if tls.is_none() && !config.address.ip().is_loopback() {
             return Err(Error::InvalidArgument(
                 "non-loopback owner RPC requires TLS",
             ));
         }
-        Self::build(config, 2, tls, None)
+        Self::build(config, 4, tls, None)
     }
 
     pub(crate) fn replication_peer(
@@ -113,10 +142,15 @@ impl Connection {
         tls: Option<ureq::tls::TlsConfig>,
         authority: Option<ureq::http::uri::Authority>,
     ) -> Result<Self> {
-        config.validate()?;
-        let mut authorization = HeaderValue::from_str(&format!("Bearer {}", config.token))
-            .map_err(|_| Error::InvalidArgument("invalid RPC authorization header"))?;
-        authorization.set_sensitive(true);
+        config.validate(tls.is_some())?;
+        let authorization = if config.token.is_empty() {
+            None
+        } else {
+            let mut val = HeaderValue::from_str(&format!("Bearer {}", config.token))
+                .map_err(|_| Error::InvalidArgument("invalid RPC authorization header"))?;
+            val.set_sensitive(true);
+            Some(val)
+        };
         let scheme = if tls.is_some() { "https" } else { "http" };
         let authority = authority.map_or_else(
             || config.address.to_string(),
@@ -141,8 +175,12 @@ impl Connection {
             agent,
             origin,
             object_owner_epoch: None,
+            object_scope: None,
+            state_namespace: None,
+            files_dataset: None,
         })
     }
+
     pub(crate) fn post(
         &self,
         path: &str,
@@ -175,13 +213,24 @@ impl Connection {
         let mut request = self
             .agent
             .post(endpoint)
-            .header("authorization", self.authorization.clone())
             .header("content-type", "application/x-gamja-rpc");
+        if let Some(authorization) = &self.authorization {
+            request = request.header("authorization", authorization.clone());
+        }
         if let Some(length) = length {
             request = request.header("content-length", length);
         }
         if let Some(epoch) = &self.object_owner_epoch {
             request = request.header(wire::OBJECT_OWNER_EPOCH_HEADER, epoch);
+        }
+        if let Some(scope) = &self.object_scope {
+            request = request.header(wire::OBJECT_SCOPE_HEADER, scope);
+        }
+        if let Some(ns) = &self.state_namespace {
+            request = request.header(wire::STATE_NS_HEADER, ns);
+        }
+        if let Some(ds) = &self.files_dataset {
+            request = request.header(wire::FILES_DATASET_HEADER, ds);
         }
         let response = request.send(body).map_err(|_| {
             Error::OutcomeUnknown(
@@ -195,6 +244,7 @@ impl Connection {
         }
         Ok(response)
     }
+
     fn call<T>(
         &self,
         encoder: Encoder,
@@ -222,7 +272,7 @@ impl Connection {
         self.send_upload(path, prefix, input, None)
     }
 
-    fn upload_bytes(
+    pub(crate) fn upload_bytes(
         &self,
         path: &str,
         prefix: Vec<u8>,
@@ -276,6 +326,7 @@ impl Connection {
             *hash.finalize().as_bytes(),
         ))
     }
+
     pub(crate) fn decode<T>(
         &self,
         response: ureq::http::Response<ureq::Body>,

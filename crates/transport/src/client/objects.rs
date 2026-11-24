@@ -1,17 +1,30 @@
 use super::{ClientConfig, Connection};
-use crate::wire::{self, Encoder};
-use contracts::{ObjectPublication, ObjectService};
+use crate::{
+    server::rbac,
+    wire::{self, Encoder},
+};
+use contracts::{ObjectCloning, ObjectPublication, ObjectService};
 use model::{
     DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result,
 };
 use std::{
     io::{Read, Write},
     num::NonZeroU64,
+    sync::{Arc, Mutex},
 };
+use ureq::http::HeaderValue;
+
+/// Server-advertised non-destructive object cloning capability parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloneCapabilities {
+    pub domain_id: [u8; 16],
+    pub max_bytes: u64,
+}
 
 #[derive(Clone)]
 pub struct ObjectClient {
     connection: Connection,
+    clone_caps: Arc<Mutex<Option<Option<CloneCapabilities>>>>,
 }
 
 enum UploadInput<'a> {
@@ -21,7 +34,7 @@ enum UploadInput<'a> {
 
 impl ObjectClient {
     pub fn with_config(config: ClientConfig, epoch: u64) -> Result<Self> {
-        Self::connect(config, wire::object_owner_epoch(epoch)?, None)
+        Self::connect(config, Some(wire::object_owner_epoch(epoch)?), None)
     }
 
     pub fn with_tls(
@@ -33,17 +46,74 @@ impl ObjectClient {
     ) -> Result<Self> {
         let epoch = wire::object_owner_epoch(epoch)?;
         let tls = crate::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
-        Self::connect(config, epoch, Some(tls))
+        Self::connect(config, Some(epoch), Some(tls))
+    }
+
+    pub(crate) fn with_tls_config(
+        config: ClientConfig,
+        epoch: Option<NonZeroU64>,
+        scope: Option<&str>,
+        tls: Option<ureq::tls::TlsConfig>,
+    ) -> Result<Self> {
+        let client = Self::connect(config, epoch, tls)?;
+        match scope {
+            Some(scope) => client.with_scope(scope),
+            None => Ok(client),
+        }
+    }
+
+    /// Attach an `x-gamja-object-scope` header (e.g. `"user"`, `"tenant:s3-parts"`,
+    /// `"protocol:registry"`, `"tenant:web-multipart-parts"`).
+    pub fn with_scope(mut self, scope: impl AsRef<str>) -> Result<Self> {
+        let scope = scope.as_ref();
+        rbac::validate_object_scope(scope)?;
+        let header = HeaderValue::from_str(scope)
+            .map_err(|_| Error::InvalidArgument("invalid object scope header"))?;
+        self.connection.object_scope = Some(header);
+        self.clone_caps = Arc::new(Mutex::new(None));
+        Ok(self)
     }
 
     fn connect(
         config: ClientConfig,
-        epoch: NonZeroU64,
+        epoch: Option<NonZeroU64>,
         tls: Option<ureq::tls::TlsConfig>,
     ) -> Result<Self> {
         let mut connection = Connection::peer(config, tls)?;
-        connection.object_owner_epoch = Some(epoch.get().into());
-        Ok(Self { connection })
+        connection.object_owner_epoch = epoch.map(|e| e.get().into());
+        Ok(Self {
+            connection,
+            clone_caps: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// Probe the server's non-destructive cloning domain & max bytes via `CMD 25` (`/v1/objects/clone`).
+    pub fn probe_cloning(&self) -> Result<Option<CloneCapabilities>> {
+        let mut e = Encoder::request(wire::CLONE_OBJECT);
+        e.u8(0);
+        let caps = self
+            .connection
+            .message(wire::OBJECT_CLONE_PATH, e, |d| match d.u8()? {
+                0 => Ok(None),
+                1 => {
+                    let domain_id: [u8; 16] = d.take(16)?.try_into().unwrap();
+                    let max_bytes = d.u64()?;
+                    Ok(Some(CloneCapabilities {
+                        domain_id,
+                        max_bytes,
+                    }))
+                }
+                _ => Err(Error::Corruption("invalid object clone info tag".into())),
+            })?;
+        *self.clone_caps.lock().unwrap_or_else(|e| e.into_inner()) = Some(caps);
+        Ok(caps)
+    }
+
+    fn cached_or_probe_cloning(&self) -> Option<CloneCapabilities> {
+        if let Some(cached) = *self.clone_caps.lock().unwrap_or_else(|e| e.into_inner()) {
+            return cached;
+        }
+        self.probe_cloning().ok().flatten()
     }
 
     /// Probe the durable activation proof without dispatching a storage operation.
@@ -131,6 +201,11 @@ fn verify(object: ObjectInfo, dataset: DatasetId, key: &str) -> Result<ObjectInf
 }
 
 impl ObjectService for ObjectClient {
+    fn cloning(&self) -> Option<&dyn ObjectCloning> {
+        self.cached_or_probe_cloning()
+            .map(|_| self as &dyn ObjectCloning)
+    }
+
     fn publication(&self) -> Option<&dyn ObjectPublication> {
         Some(self)
     }
@@ -271,6 +346,39 @@ impl ObjectService for ObjectClient {
         let mut e = request(wire::RENAME, dataset, source)?;
         e.string(destination)?;
         self.connection.message("/v1/objects", e, |_| Ok(()))
+    }
+}
+
+impl ObjectCloning for ObjectClient {
+    fn domain_id(&self) -> [u8; 16] {
+        self.cached_or_probe_cloning()
+            .map_or([0; 16], |caps| caps.domain_id)
+    }
+
+    fn max_bytes(&self) -> u64 {
+        self.cached_or_probe_cloning()
+            .map_or(0, |caps| caps.max_bytes)
+    }
+
+    fn clone_object(
+        &self,
+        domain: [u8; 16],
+        source: &ObjectInfo,
+        target: &str,
+        condition: ObjectCondition,
+        application_metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        let mut e = Encoder::request(wire::CLONE_OBJECT);
+        e.u8(1);
+        e.fixed(&domain);
+        e.publication_result(source)?;
+        e.string(target)?;
+        e.condition(condition);
+        e.metadata(application_metadata)?;
+        let object = self
+            .connection
+            .message(wire::OBJECT_CLONE_PATH, e, |d| d.publication_result())?;
+        verify(object, source.dataset_id, target)
     }
 }
 

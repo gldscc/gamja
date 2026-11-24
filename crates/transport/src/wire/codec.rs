@@ -63,6 +63,9 @@ impl Encoder {
     pub fn fixed<const N: usize>(&mut self, bytes: &[u8; N]) {
         self.bytes.extend_from_slice(bytes);
     }
+    pub fn raw_slice(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
     pub fn operation(&mut self, id: OperationId) {
         self.bytes.extend_from_slice(&id.0.to_le_bytes())
     }
