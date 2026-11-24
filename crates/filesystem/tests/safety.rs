@@ -775,10 +775,7 @@ mod atomic_write {
         let root = tempfile::tempdir().unwrap();
         let (files, store, blob) = fixture_with_limits(
             root.path(),
-            volume::Limits {
-                memory_bytes: 16 << 20,
-                ..Default::default()
-            },
+            volume::Limits::for_memory_budget(16 << 20).unwrap(),
         );
         let participant = encoder(blob, store.clone(), true);
         let files = files.with_atomic_writer(participant.clone()).unwrap();

@@ -3,7 +3,7 @@
 
 #[forbid(unsafe_code)]
 pub mod address;
-#[forbid(unsafe_code)]
+#[cfg_attr(target_os = "linux", forbid(unsafe_code))]
 pub mod budget;
 pub mod device;
 #[forbid(unsafe_code)]
@@ -21,7 +21,7 @@ pub mod transaction;
 pub mod tree;
 
 pub use address::Address;
-pub use budget::Limits;
+pub use budget::{Limits, MIN_AUTO_MEMORY_BYTES, SystemMemory};
 pub use model::{Error, Result};
 pub use transaction::{
     Export, Maintenance, NodeJournalAdmission, Row, Scan, Snapshot, Store, Transaction, Value,

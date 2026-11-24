@@ -816,3 +816,53 @@ fn transaction_wait_callback_panic_rolls_back_before_resuming_unwind() {
     assert_eq!(bytes(&reopened, b"new"), None);
     assert_eq!(bytes(&reopened, b"after").unwrap(), b"usable");
 }
+
+#[test]
+fn auto_floor_20mib_store_and_elastic_reclaim_serve_general_pressure_without_oom() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = Limits::for_memory_budget(volume::MIN_AUTO_MEMORY_BYTES).unwrap();
+    assert_eq!(limits.memory_bytes, 20 * 1024 * 1024);
+    assert_eq!(limits.cache_bytes, 12 * 1024 * 1024);
+    let store = create(&dir.path().join("elastic-20m"), limits.clone());
+
+    // Populate and warm the smart cache with multi-page B+Tree data.
+    for batch in 0u32..10 {
+        store
+            .transaction(|tx| {
+                for j in 0u32..100 {
+                    let id = batch * 100 + j;
+                    let key = format!("elastic/{id:06}");
+                    tx.put(key.as_bytes(), &[id as u8; 512])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let snapshot = store.snapshot().unwrap();
+    for id in 0u32..1000 {
+        let key = format!("elastic/{id:06}");
+        assert_eq!(snapshot.get(key.as_bytes()).unwrap().unwrap().len(), 512);
+    }
+    drop(snapshot);
+
+    let before = store.budget_stats();
+    assert!(before.cache_bytes > 64 * 1024);
+    assert!(before.used_bytes <= limits.memory_bytes);
+
+    // Reserve a large General lease that requires reclaiming cached pages to fit under 20 MiB.
+    let target = limits.memory_bytes - (before.used_bytes - before.cache_bytes) - (1024 * 1024);
+    let lease = store.reserve_memory(target).unwrap();
+    let during = store.budget_stats();
+    assert!(during.used_bytes <= limits.memory_bytes);
+    assert!(during.cache_bytes < before.cache_bytes);
+    assert!(during.peak_bytes <= limits.memory_bytes);
+    drop(lease);
+
+    // Store remains fully readable after elastic reclaim.
+    assert_eq!(store.get(b"elastic/000000").unwrap().unwrap().len(), 512);
+    assert_eq!(store.get(b"elastic/000999").unwrap().unwrap().len(), 512);
+
+    // System auto-sizing produces a valid, directly usable Store Limits.
+    let system_limits = Limits::from_system();
+    system_limits.validate().unwrap();
+}
