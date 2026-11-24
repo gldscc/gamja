@@ -31,6 +31,20 @@ pub fn run(args: &[OsString]) -> Result<()> {
             println!("{}", placement::plan_json(Path::new(inventory))?);
             Ok(())
         }
+        [op, inventory] if op == "plan-quorum" => {
+            println!(
+                "{}",
+                placement::replication::plan_quorum_json(Path::new(inventory))?
+            );
+            Ok(())
+        }
+        [op, inventory] if op == "plan-stripe" => {
+            println!(
+                "{}",
+                placement::replication::plan_stripe_json(Path::new(inventory))?
+            );
+            Ok(())
+        }
         [op, config] if op == "serve" => serve(Path::new(config)),
         [op, config] if op == "probe" => Client::load(Path::new(config))?.call(&Request::Probe),
         [op, config, record, admin] if op == "register" || op == "place" => {
@@ -52,7 +66,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
             client.call(&request)
         }
         _ => Err(Error::InvalidArgument(
-            "control-plane plan <inventory.json> | serve <server.json> | probe <client.json> | register|place <client.json> <record.json> <admin-token-file>",
+            "control-plane plan|plan-quorum|plan-stripe <inventory.json> | serve <server.json> | probe <client.json> | register|place <client.json> <record.json> <admin-token-file>",
         )),
     }
 }
@@ -94,4 +108,108 @@ fn serve(path: &Path) -> Result<()> {
         }
         server.shutdown()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(name: &str, contents: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("gamja-cp-test-{}-{seq}-{name}", std::process::id()));
+            std::fs::write(&path, contents).expect("write temp inventory");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn sample_targets() -> serde_json::Value {
+        serde_json::json!([
+            {
+                "replica": "00000000000000000000000000000001",
+                "pool": "00000000000000000000000000000001",
+                "node": "node-a",
+                "rack": "rack-1",
+                "backing_devices": ["nvme-a"],
+                "capacity_bytes": 10737418240u64,
+                "unavailable_bytes": 0
+            },
+            {
+                "replica": "00000000000000000000000000000002",
+                "pool": "00000000000000000000000000000002",
+                "node": "node-b",
+                "rack": "rack-2",
+                "backing_devices": ["nvme-b"],
+                "capacity_bytes": 10737418240u64,
+                "unavailable_bytes": 0
+            },
+            {
+                "replica": "00000000000000000000000000000003",
+                "pool": "00000000000000000000000000000003",
+                "node": "node-c",
+                "rack": "rack-3",
+                "backing_devices": ["nvme-c"],
+                "capacity_bytes": 10737418240u64,
+                "unavailable_bytes": 0
+            }
+        ])
+    }
+
+    #[test]
+    fn plan_quorum_and_plan_stripe_cli_commands_succeed() -> Result<()> {
+        let quorum_json = serde_json::json!({
+            "group": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "replica_count": 3,
+            "required_bytes": 1048576,
+            "targets": sample_targets(),
+        })
+        .to_string();
+        let quorum_file = TempFile::new("quorum.json", &quorum_json);
+        run(&[
+            OsString::from("plan-quorum"),
+            quorum_file.0.as_os_str().to_owned(),
+        ])?;
+
+        let stripe_json = serde_json::json!({
+            "segment": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "scheme": { "kind": "rs", "data_shards": 2, "parity_shards": 1 },
+            "segment_bytes": 67108864,
+            "targets": sample_targets(),
+        })
+        .to_string();
+        let stripe_file = TempFile::new("stripe.json", &stripe_json);
+        run(&[
+            OsString::from("plan-stripe"),
+            stripe_file.0.as_os_str().to_owned(),
+        ])?;
+
+        // Invalid JSON fails closed with InvalidArgument.
+        let bad_file = TempFile::new("bad.json", "{not-json");
+        assert!(matches!(
+            run(&[
+                OsString::from("plan-quorum"),
+                bad_file.0.as_os_str().to_owned(),
+            ]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            run(&[
+                OsString::from("plan-stripe"),
+                bad_file.0.as_os_str().to_owned(),
+            ]),
+            Err(Error::InvalidArgument(_))
+        ));
+        Ok(())
+    }
 }

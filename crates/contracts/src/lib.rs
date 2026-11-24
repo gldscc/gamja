@@ -12,6 +12,7 @@ pub mod frames;
 mod local;
 pub mod puts;
 pub mod registry;
+pub mod replication;
 pub mod routing;
 pub mod shard;
 pub mod state;

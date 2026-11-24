@@ -1,6 +1,7 @@
 //! Shared Pool capacity and placement. Callers publish only after the shard has moved.
 mod publication;
 mod rank;
+pub mod replication;
 mod scope;
 use model::{ChunkId, Error, Result};
 pub use publication::{PublishedOwner, publish_owner, read_publication};
@@ -146,7 +147,7 @@ impl UnitId {
     }
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
@@ -154,7 +155,7 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn pool_id(id: &str) -> Result<[u8; 16]> {
+pub(crate) fn pool_id(id: &str) -> Result<[u8; 16]> {
     if id.len() == 32
         && id
             .bytes()
