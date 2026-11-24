@@ -147,7 +147,7 @@ fn upload_and_range_bodies_stream_without_whole_object_codec_buffers() -> Result
     client.read_range(&receipt, 0, receipt.logical_bytes, &mut Sink(&mut count))?;
     assert_eq!(count, length as u64);
     client.apply_decision(&committed(&receipt))?;
-    assert_eq!(backend.stats()?.committed_manifests, 1);
+    assert_eq!(backend.stats()?.committed_operations, 1);
     server.shutdown()?;
     Ok(())
 }
@@ -273,7 +273,7 @@ fn truncated_upload_does_not_publish_a_prepared_receipt_and_can_be_retried() -> 
     }
     let receipt = result.expect("retry must complete after interrupted upload");
     assert_eq!(receipt.content_hash, ChunkId::from_bytes(b"retry complete"));
-    assert_eq!(backend.stats()?.prepared_manifests, 1);
+    assert_eq!(backend.stats()?.prepared_operations, 1);
     server.shutdown()?;
     Ok(())
 }
@@ -281,7 +281,12 @@ fn truncated_upload_does_not_publish_a_prepared_receipt_and_can_be_retried() -> 
 #[test]
 fn request_deadline_releases_a_slow_upload_worker_without_publishing_success() -> Result<()> {
     let parent = tempfile::tempdir()?;
-    let backend = Arc::new(blob::BlobStore::create(parent.path().join("blob"))?);
+    let pool = pool::Pool::create_image(
+        parent.path().join("pool.img"),
+        128 << 20,
+        volume::Limits::default(),
+    )?;
+    let backend = pool.blob();
     let mut config = config();
     config.request_timeout = Duration::from_millis(300);
     let server = start_blob(config, backend.clone())?;
@@ -301,7 +306,7 @@ fn request_deadline_releases_a_slow_upload_worker_without_publishing_success() -
     let client = BlobClient::new(server.address(), TOKEN)?;
     let receipt = client.prepare(DatasetId(7), OperationId(73), &mut &b"new request"[..])?;
     assert_eq!(receipt.logical_bytes, 11);
-    assert_eq!(backend.stats()?.prepared_manifests, 1);
+    assert_eq!(backend.stats()?.prepared_operations, 1);
     server.shutdown()?;
     Ok(())
 }

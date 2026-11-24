@@ -70,8 +70,8 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
         &[3],
     )?;
     drop((block_owner, files, pool));
-    Pool::bind_shared_approval(std::slice::from_ref(&image), Limits::default())?;
-    let bound = Pool::open_shared::<Command, 4>(std::slice::from_ref(&image), Limits::default())?;
+    let bound =
+        Pool::open_shared::<Command, 4>(std::slice::from_ref(&image), None, Limits::default())?;
     let pool = &bound.pool;
     let shared = &bound.shared;
     let files = pool.filesystem(DATASET, false)?;
@@ -400,7 +400,7 @@ fn one_store_checkpoints_block_files_and_s3_and_replays_pending_decisions_after_
         Pool::open(std::slice::from_ref(&image), Limits::default()),
         Err(Error::Conflict(_))
     ));
-    let bound = Pool::open_shared::<Command, 4>(&[image], Limits::default())?;
+    let bound = Pool::open_shared::<Command, 4>(&[image], None, Limits::default())?;
     let pool = &bound.pool;
     let shared = &bound.shared;
     let files = pool.filesystem(DATASET, false)?;

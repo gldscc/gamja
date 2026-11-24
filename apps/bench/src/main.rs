@@ -7,6 +7,7 @@ mod workload;
 use backend::Backend;
 use metrics::{Row, Series};
 use model::{DatasetId, OperationId, UploadRequest};
+use pool::Finalization;
 use serde::Serialize;
 use std::{
     fs::{self, OpenOptions},
@@ -15,7 +16,6 @@ use std::{
     process::ExitCode,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use storage::Finalization;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const LOCKFILE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"));
@@ -82,7 +82,7 @@ struct Report {
     whole_read: metrics::Latency,
     range_read: metrics::Latency,
     blob: serde_json::Value,
-    native: Option<NativeReport>,
+    native: NativeReport,
     disk: metrics::DiskBytes,
     memory: MemoryReport,
     raw_latencies: &'static str,
@@ -334,11 +334,7 @@ fn run(args: &settings::Args) -> Result<Report> {
     let seconds = workload_elapsed_ns as f64 / 1e9;
     let report = Report {
         format_version: 2,
-        backend: if args.settings.native {
-            "native-pool-image"
-        } else {
-            "file-redb-reference-v1"
-        },
+        backend: "native-pool-image",
         benchmark_version: env!("CARGO_PKG_VERSION"),
         compiler: env!("BENCH_COMPILER"),
         source_revision: option_env!("GAMJA_SOURCE_REVISION").unwrap_or("unrecorded"),
@@ -379,12 +375,10 @@ fn run(args: &settings::Args) -> Result<Report> {
         whole_read,
         range_read,
         blob: stats,
-        native: native_after_workload.zip(native_after_reopen).map(
-            |(after_workload, after_reopen)| NativeReport {
-                after_workload,
-                after_reopen,
-            },
-        ),
+        native: NativeReport {
+            after_workload: native_after_workload,
+            after_reopen: native_after_reopen,
+        },
         disk,
         memory: MemoryReport {
             sampling,
@@ -400,11 +394,7 @@ fn run(args: &settings::Args) -> Result<Report> {
         },
         raw_latencies: "latencies.jsonl",
         limitations: vec![
-            if args.settings.native {
-                "Native regular sparse image; no real block-device/O_DIRECT/cgroup/CSI behavior is measured. No GC workload is run."
-            } else {
-                "Reference file/redb backend; its results must not be relabelled as native raw storage."
-            },
+            "Native regular sparse image; no real block-device/O_DIRECT/cgroup/CSI behavior is measured. No GC workload is run.",
             "API IOPS are not device IOPS. Input generation, output verification, telemetry and RSS sampling add CPU/I/O overhead.",
             "Fresh handles and populated reopen do not evict OS or device caches; no cold-disk latency is claimed.",
             "RSS includes benchmark samples/verifier/sampler; sampled peak may miss spikes. macOS has no OS peak in this report.",
@@ -454,16 +444,14 @@ fn human(report: &Report) {
         report.memory.sampling.observed_peak_rss_bytes,
         report.memory.sampling.os_peak_rss_bytes
     );
-    if let Some(native) = &report.native {
-        let counters = &native.after_workload;
-        println!(
-            "Native generation {}; requested memory current {} / peak {} / limit {} bytes",
-            counters["generation"],
-            counters["requested_memory"]["used_bytes"],
-            counters["requested_memory"]["peak_bytes"],
-            counters["requested_memory"]["limits"]["memory_bytes"]
-        );
-    }
+    let counters = &report.native.after_workload;
+    println!(
+        "Native generation {}; requested memory current {} / peak {} / limit {} bytes",
+        counters["generation"],
+        counters["requested_memory"]["used_bytes"],
+        counters["requested_memory"]["peak_bytes"],
+        counters["requested_memory"]["limits"]["memory_bytes"]
+    );
     println!(
         "Saved result.json, latencies.jsonl, settings.json and dependencies.lock. Storage API measurements, not production SLO results."
     );

@@ -253,4 +253,29 @@ mod tests {
         assert!(raw_only.context.is_none());
         assert_eq!(raw_only.output.capacity(), 0);
     }
+
+    #[test]
+    fn compression_has_raw_fallback_and_bounded_decompression() -> Result<()> {
+        let mut source = vec![0u8; crate::chunking::MAX_BYTES];
+        let mut state = 7u64;
+        for byte in &mut source {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = state as u8;
+        }
+        let mut codec = Compressor::new()?;
+        let (kind, encoded) = codec.encode(&source)?;
+        assert_eq!(kind, RAW);
+        assert_eq!(decode(kind, encoded, source.len())?, source);
+        let repeated = vec![3u8; crate::chunking::MAX_BYTES];
+        let (kind, encoded) = codec.encode(&repeated)?;
+        assert_eq!(kind, ZSTD);
+        assert!(matches!(
+            decode(kind, encoded, 1),
+            Err(Error::Corruption(_))
+        ));
+        assert_eq!(decode(kind, encoded, repeated.len())?, repeated);
+        Ok(())
+    }
 }

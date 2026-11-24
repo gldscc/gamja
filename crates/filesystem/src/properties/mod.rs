@@ -1,7 +1,7 @@
 //! Bounded inode-owned properties: rename/hard links retain them; inode reclamation removes them.
 use crate::{FileSystem, directory::common::*, format::*, model::*};
 use contracts::{BlobPort, FileProperty, NamespacePort};
-use kv::{Durability, WriteTransaction};
+use kv::WriteTransaction;
 use std::collections::BTreeMap;
 pub(crate) fn encode(properties: &[FileProperty]) -> Result<Vec<u8>> {
     if properties.len() > 64 {
@@ -127,8 +127,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         }
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
             let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
-            let mut tx = self.begin_write()?;
-            tx.set_durability(Durability::Immediate).map_err(backend)?;
+            let tx = self.begin_write()?;
             let inode = if parent == self.root() && name == "." {
                 parent
             } else {
@@ -194,8 +193,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         } = edit;
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
             let _ns = self.namespace.lock().map_err(|_| Error::Resource)?;
-            let mut tx = self.begin_write()?;
-            tx.set_durability(Durability::Immediate).map_err(backend)?;
+            let tx = self.begin_write()?;
             if crate::trees::epoch_in(&tx)? != epoch {
                 return Err(Error::Conflict);
             }

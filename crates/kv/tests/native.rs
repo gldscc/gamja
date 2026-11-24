@@ -16,8 +16,7 @@ fn raw(path: &std::path::Path) -> (Database, Arc<Store>) {
 fn native_hook_and_typed_rows_publish_in_exactly_the_same_root() {
     let root = tempfile::tempdir().unwrap();
     let (db, store) = raw(&root.path().join("volume.img"));
-    assert!(db.is_native());
-    assert!(db.raw_store().is_some());
+    assert!(Arc::ptr_eq(&db.raw_store(), &store));
     let initial = store.generation().unwrap();
     let tx = db.begin_write().unwrap();
     {
@@ -188,13 +187,6 @@ fn nested_native_borrow_is_rejected_without_panicking() {
     .unwrap();
     tx.open_table(TABLE).unwrap().insert("key", 1).unwrap();
     tx.commit().unwrap();
-    let file = Database::create(root.path().join("reference.redb")).unwrap();
-    assert!(!file.is_native());
-    assert!(file.raw_store().is_none());
-    assert!(matches!(
-        file.begin_write().unwrap().with_native(|_| Ok(())),
-        Err(Error::InvalidArgument(_))
-    ));
 }
 
 #[test]
@@ -241,33 +233,27 @@ fn ambiguous_native_publication_error_is_preserved_and_reopen_resolves_it() {
 }
 
 #[test]
-fn u128_keys_sort_numerically_on_both_backends() {
-    for native in [false, true] {
-        let root = tempfile::tempdir().unwrap();
-        let db = if native {
-            raw(&root.path().join("volume.img")).0
-        } else {
-            Database::create(root.path().join("reference.redb")).unwrap()
-        };
-        const LARGE: TableDefinition<u128, u64> = TableDefinition::new("large");
-        let keys = [0, 1, 1u128 << 63, 1u128 << 64, 1u128 << 127, u128::MAX];
-        let tx = db.begin_write().unwrap();
-        {
-            let mut table = tx.open_table(LARGE).unwrap();
-            for key in keys.into_iter().rev() {
-                table.insert(key, 1).unwrap();
-            }
+fn u128_keys_sort_numerically() {
+    let root = tempfile::tempdir().unwrap();
+    let (db, _store) = raw(&root.path().join("volume.img"));
+    const LARGE: TableDefinition<u128, u64> = TableDefinition::new("large");
+    let keys = [0, 1, 1u128 << 63, 1u128 << 64, 1u128 << 127, u128::MAX];
+    let tx = db.begin_write().unwrap();
+    {
+        let mut table = tx.open_table(LARGE).unwrap();
+        for key in keys.into_iter().rev() {
+            table.insert(key, 1).unwrap();
         }
-        tx.commit().unwrap();
-        let read = db.begin_read().unwrap();
-        let table = read.open_table(LARGE).unwrap();
-        let actual: Vec<_> = table
-            .iter()
-            .unwrap()
-            .map(|row| row.unwrap().0.value())
-            .collect();
-        assert_eq!(actual, keys);
     }
+    tx.commit().unwrap();
+    let read = db.begin_read().unwrap();
+    let table = read.open_table(LARGE).unwrap();
+    let actual: Vec<_> = table
+        .iter()
+        .unwrap()
+        .map(|row| row.unwrap().0.value())
+        .collect();
+    assert_eq!(actual, keys);
 }
 
 #[test]

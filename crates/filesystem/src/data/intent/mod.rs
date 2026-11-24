@@ -1,7 +1,6 @@
 use crate::{FileSystem, format::*, model::*};
 use ::model::{OperationDecision, PreparedReceipt, UploadRequest};
 use contracts::{BlobPort, NamespacePort};
-use kv::Durability;
 use std::io::Cursor;
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
@@ -32,8 +31,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     ) -> Result<PreparedReceipt> {
         let operation = self.allocator.allocate_operation(self.dataset)?;
         let key = operation_key(self.dataset, operation);
-        let mut tx = self.begin_write()?;
-        tx.set_durability(Durability::Immediate).map_err(backend)?;
+        let tx = self.begin_write()?;
         Self::admit_intent(&tx)?;
         tx.open_table(PREPARING)
             .map_err(backend)?
@@ -75,8 +73,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 key: format!("filesystem/{}", operation.0),
                 expected_generation: 0,
             }))?;
-        let mut tx = self.begin_write()?;
-        tx.set_durability(Durability::Immediate).map_err(backend)?;
+        let tx = self.begin_write()?;
         tx.open_table(PREPARING)
             .map_err(backend)?
             .remove(key)

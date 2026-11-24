@@ -1,6 +1,6 @@
 # Storage service transport
 
-This crate provides real HTTP/1 TCP servers and synchronous clients for `MetadataPort`, `NamespacePort`, and `BlobPort`. It depends on service contracts and domain values, not a concrete DB, Pack layout, or block-volume backend. File/redb services used in tests are reference backends.
+This crate provides real HTTP/1 TCP servers and synchronous clients for `MetadataPort`, `NamespacePort`, and `BlobPort`. It depends on service contracts and domain values, not a concrete DB, Pack layout, or block-volume backend. Tests run against native `pool::Pool` backends over temporary sparse images.
 
 ## Public API
 

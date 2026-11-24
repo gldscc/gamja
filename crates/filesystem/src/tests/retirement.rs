@@ -50,9 +50,10 @@ fn native_empty_retirement_does_not_enter_writer_admission_or_publish_a_root() {
             kv::Database::raw(store.clone(), b"retirement-test").unwrap(),
             DatasetId(2),
             Arc::new(
-                MetadataStore::create(directory.path().join("metadata"), 1024 * 1024).unwrap(),
+                MetadataStore::initialize(kv::Database::raw(store.clone(), b"metadata").unwrap())
+                    .unwrap(),
             ),
-            Arc::new(BlobStore::create(directory.path().join("blob")).unwrap()),
+            Arc::new(blob::TestBlob::new(store.clone())),
         )
         .unwrap(),
     );
@@ -130,14 +131,7 @@ fn nonempty_retirement_survives_reopen_and_keeps_the_replacement_tree() {
         1
     );
     drop(files);
-    let files = FileSystem::open(
-        directory.path().join("filesystem"),
-        DatasetId(2),
-        Arc::new(MetadataStore::open(directory.path().join("metadata"), 1024 * 1024).unwrap()),
-        Arc::new(BlobStore::open(directory.path().join("blob")).unwrap()),
-        1024 * 1024,
-    )
-    .unwrap();
+    let files = reopen(directory.path());
     files.resume_reclamation();
     files.reap_trees(32).unwrap();
     assert_eq!(files.lookup(1, "target").unwrap(), source);

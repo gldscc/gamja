@@ -3,8 +3,7 @@ use crate::directory::common::*;
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub(crate) fn retire_stage(&self, inode: u64) -> Result<()> {
         let _ns = self.namespace.lock().map_err(|_| Error::Resource)?;
-        let mut tx = self.begin_write()?;
-        tx.set_durability(Durability::Immediate).map_err(backend)?;
+        let tx = self.begin_write()?;
         let mut node = node_in(&tx, inode)?;
         node.attrs.nlink = 0;
         save_node(&tx, &node)?;
@@ -46,8 +45,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     return Ok(());
                 }
             }
-            let mut tx = self.begin_write()?;
-            tx.set_durability(Durability::Immediate).map_err(backend)?;
+            let tx = self.begin_write()?;
             let root = tx
                 .open_table(RETIRED_TREES)
                 .map_err(backend)?

@@ -216,9 +216,7 @@ impl MetadataStore {
     }
 
     fn check_native_owner(&self, owner: [u8; 16]) -> Result<()> {
-        let store = self.database.raw_store().ok_or(Error::InvalidArgument(
-            "atomic publication requires native metadata",
-        ))?;
+        let store = self.database.raw_store();
         if store.id() != owner {
             return Err(Error::InvalidArgument(
                 "atomic participants belong to different native pools",

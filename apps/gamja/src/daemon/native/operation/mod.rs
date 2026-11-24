@@ -389,13 +389,21 @@ mod tests {
     #[test]
     fn member_paths_and_mismatched_source_uuids_cannot_publish_operation_progress() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let image = directory.path().canonicalize()?.join("pool.img");
-        let pool = pool::Pool::create_image(&image, 16 << 20, volume::Limits::default())?;
-        let configuration = directory.path().join("native.toml");
+        let base = directory.path().canonicalize()?;
+        let image = base.join("pool.img");
+        let approval = base.join("approval");
+        let pool = pool::Pool::create_image_with_approval(
+            &image,
+            16 << 20,
+            Some(&approval),
+            volume::Limits::default(),
+        )?;
+        let configuration = base.join("native.toml");
         fs::write(
             &configuration,
             r#"
 devices = ["pool.img"]
+approval_directory = "approval"
 control_socket = "run/native.sock"
 [auth]
 bind = "127.0.0.1:0"
@@ -457,13 +465,21 @@ join_candidates = ["pool.img"]
     #[test]
     fn durable_attempt_governs_live_and_reopened_retries() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let image = directory.path().join("pool.img");
-        let pool = pool::Pool::create_image(&image, 16 << 20, volume::Limits::default())?;
-        let configuration = directory.path().join("native.toml");
+        let base = directory.path().canonicalize()?;
+        let image = base.join("pool.img");
+        let approval = base.join("approval");
+        let pool = pool::Pool::create_image_with_approval(
+            &image,
+            16 << 20,
+            Some(&approval),
+            volume::Limits::default(),
+        )?;
+        let configuration = base.join("native.toml");
         fs::write(
             &configuration,
             r#"
 devices = ["pool.img"]
+approval_directory = "approval"
 control_socket = "run/native.sock"
 [auth]
 bind = "127.0.0.1:0"

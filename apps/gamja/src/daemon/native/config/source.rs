@@ -95,6 +95,11 @@ impl Settings {
                 *device = device.canonicalize()?;
             }
         }
+        if let Some(path) = &mut settings.approval_directory
+            && !path.as_os_str().is_empty()
+        {
+            *path = resolve(base, path);
+        }
         settings.control_socket = resolve(base, &settings.control_socket);
         if let Some(path) = &mut settings.control_plane {
             *path = resolve(base, path);
@@ -129,12 +134,20 @@ impl Settings {
                     *path = path.canonicalize()?;
                 }
             }
+            if let Some(path) = &mut placement.approval_directory
+                && !path.as_os_str().is_empty()
+            {
+                *path = resolve(base, path);
+            }
         }
         if let Some(routing) = &mut settings.object_routing {
             routing.resolve_paths(base);
         }
         if let Some(registry) = &mut settings.registry {
             registry.work_directory = resolve(base, &registry.work_directory);
+        }
+        if let Some(replication) = &mut settings.replication {
+            replication.resolve_paths(base);
         }
         for mapping in &mut settings.auth.mapping_files {
             *mapping = resolve(base, mapping);

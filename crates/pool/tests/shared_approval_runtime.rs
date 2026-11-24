@@ -16,7 +16,7 @@ use filesystem::{
 use model::{ChunkId, DatasetId, Error, ObjectCondition, PublicationRequest, Result, io::Class};
 use pool::{
     OfflinePool, Pool, SYSTEM_DATASET,
-    approval::{DrainedOwner, Owner, Runtime},
+    approval::{Owner, Runtime},
     block::{ColdConfig, RelocationAdmin},
 };
 use std::{
@@ -116,10 +116,7 @@ fn mixed_batch_checkpoint_splits_cleanly_under_tight_write_limit_and_wakes_condv
     };
     let image = create_image(dir.path(), "pool.img", 128 << 20, limits.clone())?;
     let paths = [image];
-    let owner = Owner::open_for_serving(&paths, limits.clone(), true)?;
-    let Owner::Shared(runtime) = owner else {
-        panic!("expected regular image to auto-bind");
-    };
+    let runtime = Owner::open_for_serving(&paths, None, limits.clone())?.into_runtime();
     let workers = Workers::start(&runtime, 2, false);
 
     let shard = ShardId(1);
@@ -252,9 +249,7 @@ fn runtime_user_objects_supports_projected_reads_listing_streaming_clone_cas_and
         cow.put_object_bytes(BUCKET, "e", b"cow-e", ObjectCondition::Missing, b"ce")?;
     }
 
-    let Owner::Shared(runtime) = Owner::open_for_serving(&paths, limits.clone(), true)? else {
-        panic!("expected Shared owner");
-    };
+    let runtime = Owner::open_for_serving(&paths, None, limits.clone())?.into_runtime();
     let workers = Workers::start(&runtime, 2, false);
     let objects = runtime.user_objects();
 
@@ -457,9 +452,7 @@ fn filesystem_via_runtime_projects_reads_falls_back_on_open_unlinked_and_barrier
     let image = create_image(dir.path(), "fs.img", 128 << 20, limits.clone())?;
     let paths = [image];
 
-    let Owner::Shared(runtime) = Owner::open_for_serving(&paths, limits.clone(), true)? else {
-        panic!("expected Shared owner");
-    };
+    let runtime = Owner::open_for_serving(&paths, None, limits.clone())?.into_runtime();
     let workers = Workers::start(&runtime, 2, false);
 
     // Pool::filesystem attaches Weak<Runtime> bridge with zero Arc<Runtime> cycles!
@@ -610,9 +603,7 @@ fn filesystem_via_runtime_projects_reads_falls_back_on_open_unlinked_and_barrier
     drop(runtime);
 
     // Reopen and verify projected read replays the uncheckpointed write transparently.
-    let Owner::Shared(runtime) = Owner::open_for_serving(&paths, limits, true)? else {
-        panic!("expected Shared owner on reopen");
-    };
+    let runtime = Owner::open_for_serving(&paths, None, limits)?.into_runtime();
     let files = runtime.filesystem(DATASET, false)?;
     let mut replayed = [0u8; 11];
     assert_eq!(
@@ -638,12 +629,8 @@ fn block_approval_supports_cold_bar1_sweep_write_and_flush_and_shared_relocation
     let src_path = create_image(dir.path(), "src.img", 256 << 20, limits.clone())?;
     let dst_path = create_image(dir.path(), "dst.img", 256 << 20, limits.clone())?;
 
-    let Owner::Shared(src_rt) = Owner::open_for_serving(&[src_path], limits.clone(), true)? else {
-        panic!("expected Shared source");
-    };
-    let Owner::Shared(dst_rt) = Owner::open_for_serving(&[dst_path], limits.clone(), true)? else {
-        panic!("expected Shared destination");
-    };
+    let src_rt = Owner::open_for_serving(&[src_path], None, limits.clone())?.into_runtime();
+    let dst_rt = Owner::open_for_serving(&[dst_path], None, limits.clone())?.into_runtime();
     let src_workers = Workers::start(&src_rt, 2, true);
     let dst_workers = Workers::start(&dst_rt, 2, true);
 
@@ -711,7 +698,7 @@ fn block_approval_supports_cold_bar1_sweep_write_and_flush_and_shared_relocation
 
     // Live COW relocation from shared `approval::Block` source to shared `approval::Block` target!
     let target_import: Arc<dyn BlockImport> = dst_block.clone();
-    let admin = RelocationAdmin::new_shared(src_block.clone(), target_import)?;
+    let admin = RelocationAdmin::new(src_block.clone(), target_import)?;
     let req = RelocationRequest {
         id: [7; 16],
         source: access,
@@ -814,25 +801,15 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
     let image = create_image(dir.path(), "owner.img", 512 << 20, limits.clone())?;
     let paths = [image];
 
-    // 1. bind_shared = false leaves an unbound image on Owner::Direct; device 0 replacement allowed.
-    let direct = Owner::open_for_serving(&paths, limits.clone(), false)?;
-    assert!(!direct.is_shared());
-    direct.validate_device_replacement(0)?;
-    direct.validate_device_replacement(1)?;
-    let drained_direct = direct.drain_for_maintenance(Duration::from_secs(5))?;
-    assert!(matches!(drained_direct, DrainedOwner::Direct { .. }));
-    drop(drained_direct);
-
-    // 2. bind_shared = true auto-binds in ONE exclusive Group open!
-    let shared = Owner::open_for_serving(&paths, limits.clone(), true)?;
-    assert!(shared.is_shared());
+    // 1. Implicit approval_directory binds at creation time and rejects device 0 replacement.
+    let shared = Owner::open_for_serving(&paths, None, limits.clone())?;
     assert!(matches!(
         shared.validate_device_replacement(0),
         Err(Error::Conflict(_))
     ));
     shared.validate_device_replacement(1)?;
 
-    let runtime = shared.runtime().expect("shared runtime").clone();
+    let runtime = shared.runtime().clone();
     let workers = Workers::start(&runtime, 2, false);
     let objects = shared.user_objects();
     let files = shared.filesystem(FILES, true)?;
@@ -857,14 +834,14 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
     )?;
     assert_eq!(runtime.pending_status()?.total, 2);
 
-    // Drain via Owner::drain_for_maintenance -> DrainedOwner keeps Pool + journal_segments open!
+    // Drain via Owner::drain_for_maintenance -> DrainedShared keeps Pool + journal_segments open!
     drop((files, objects));
     workers.shutdown()?;
     drop(runtime);
     let drained = shared.drain_for_maintenance(Duration::from_secs(5))?;
-    assert!(matches!(drained, DrainedOwner::Shared(_)));
     assert!(drained.generation() > 0);
-    // DrainedOwner keeps the bound Pool open for maintenance while rejecting device 0 replacement.
+    // DrainedShared keeps the bound Pool open for maintenance while rejecting device 0 replacement
+    // when using implicit `<control.path>.store-approval`.
     assert!(matches!(
         drained.replace_device(
             0,
@@ -883,12 +860,10 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
     pool::evacuation::remove(&drained, device_id, |_, _| Ok(()))?;
     drop(drained);
 
-    // 3. Reopening a bound Pool with bind_shared = false STILL opens Owner::Shared (fail-closed)!
-    let reopened = Owner::open_for_serving(&paths, limits.clone(), false)?;
-    assert!(reopened.is_shared());
-    let rt2 = reopened.runtime().unwrap().clone();
+    // 2. Reopening leaves an uncheckpointed write; raw Pool::open fails closed while unsettled.
+    let reopened = Owner::open_for_serving(&paths, None, limits.clone())?;
+    let rt2 = reopened.runtime().clone();
     let workers2 = Workers::start(&rt2, 1, false);
-    // Leave an uncheckpointed write in the journal before closing cleanly without checkpointing.
     let obj2 = reopened.user_objects().put_object_bytes(
         BUCKET,
         "pending-before-offline",
@@ -900,28 +875,15 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
     workers2.shutdown()?;
     drop((rt2, reopened));
 
-    // 4. Raw Pool::open* stays strictly fail-closed on a bound Pool!
+    // Raw Pool::open MUST fail closed whenever uncheckpointed approvals remain!
     assert!(matches!(
         Pool::open(&paths, limits.clone()),
         Err(Error::Conflict(_))
     ));
-    assert!(matches!(
-        Pool::open_for_maintenance(&paths, limits.clone()),
-        Err(Error::Conflict(_))
-    ));
-    assert!(matches!(
-        Pool::open_for_physical_maintenance(&paths, limits.clone()),
-        Err(Error::Conflict(_))
-    ));
-    assert!(matches!(
-        Pool::open_for_store_move(&paths, limits.clone(), None),
-        Err(Error::Conflict(_))
-    ));
 
-    // 5. OfflinePool::open settles pending approvals and reads zero-copy journal segments!
+    // 3. OfflinePool::open settles pending approvals and reads zero-copy journal segments!
     {
-        let offline = OfflinePool::open(&paths, limits.clone())?;
-        assert!(offline.is_shared());
+        let offline = OfflinePool::open(&paths, None, limits.clone())?;
         let mut out = Vec::new();
         offline
             .user_objects()
@@ -942,27 +904,23 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
 
     // OfflinePool::open_for_maintenance and open_for_physical_maintenance work cleanly.
     {
-        let maint = OfflinePool::open_for_maintenance(&paths, limits.clone())?;
-        assert!(maint.is_shared());
+        let maint = OfflinePool::open_for_maintenance(&paths, None, limits.clone())?;
         assert!(matches!(
             maint.validate_device_replacement(0),
             Err(Error::Conflict(_))
         ));
     }
     {
-        let phys = OfflinePool::open_for_physical_maintenance(&paths, limits.clone())?;
-        assert!(phys.is_shared());
+        let phys = OfflinePool::open_for_physical_maintenance(&paths, None, limits.clone())?;
         pool::gc::sweep_indexed(&phys)?;
     }
 
-    // 6. OfflinePool::move_files_to transfers a settled bound Files dataset (with NFS2 journal blocks!)
+    // 4. OfflinePool::move_files_to transfers a settled bound Files dataset (with NFS2 journal blocks!)
     let target_img = create_image(dir.path(), "target.img", 128 << 20, limits.clone())?;
     let target_paths = [target_img];
-    // Bind target as well to test Shared -> Shared offline Files move!
-    Pool::bind_shared_approval(&target_paths, limits.clone())?;
     {
-        let src = OfflinePool::open_for_store_move(&paths, limits.clone(), None)?;
-        let dst = OfflinePool::open_for_store_move(&target_paths, limits.clone(), None)?;
+        let src = OfflinePool::open_for_store_move(&paths, None, limits.clone(), None)?;
+        let dst = OfflinePool::open_for_store_move(&target_paths, None, limits.clone(), None)?;
         src.validate_files_move(&dst, FILES)?;
         src.move_files_to(&dst, FILES)?;
         let moved = dst.filesystem(FILES, false)?;
@@ -975,6 +933,57 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
         );
         assert_eq!(data, vec![0x55; BLOCK_BYTES]);
     }
+
+    // 5. Explicit approval_directory allows control member (device 0) replacement and keeps
+    //    journaled zero-copy payloads intact after device 0 moves to a new path!
+    let explicit_approval = dir.path().join("explicit-approval");
+    let explicit_src = dir.path().join("explicit-src.img");
+    let explicit_dst = dir.path().join("explicit-dst.img");
+    drop(Pool::create_image_with_approval(
+        &explicit_src,
+        128 << 20,
+        Some(&explicit_approval),
+        limits.clone(),
+    )?);
+    // Implicit sidecar does not exist, so opening without explicit approval_dir fails closed.
+    assert!(
+        Owner::open_for_serving(std::slice::from_ref(&explicit_src), None, limits.clone()).is_err()
+    );
+
+    let explicit_owner = Owner::open_for_serving(
+        std::slice::from_ref(&explicit_src),
+        Some(&explicit_approval),
+        limits.clone(),
+    )?;
+    explicit_owner.validate_device_replacement(0)?;
+    let explicit_rt = explicit_owner.runtime().clone();
+    let explicit_workers = Workers::start(&explicit_rt, 1, false);
+    let kept_payload = vec![0x7Au8; 16 * 1024];
+    let kept = explicit_owner.user_objects().put_object_bytes(
+        BUCKET,
+        "survives-device0-replace",
+        &kept_payload,
+        ObjectCondition::Missing,
+        b"explicit-dir",
+    )?;
+    assert_eq!(explicit_rt.pending_status()?.total, 1);
+    explicit_workers.shutdown()?;
+    drop(explicit_rt);
+    let drained_explicit = explicit_owner.drain_for_maintenance(Duration::from_secs(5))?;
+    drained_explicit.replace_device(0, &explicit_dst, Some(128 << 20), |_, _| Ok(()))?;
+    drop(drained_explicit);
+    std::fs::remove_file(&explicit_src)?;
+
+    let reopened_explicit = OfflinePool::open(
+        std::slice::from_ref(&explicit_dst),
+        Some(&explicit_approval),
+        limits,
+    )?;
+    let mut readback = Vec::new();
+    reopened_explicit
+        .user_objects()
+        .get_range(&kept, 0, kept.size, &mut readback)?;
+    assert_eq!(readback, kept_payload);
     Ok(())
 }
 
@@ -984,9 +993,7 @@ fn settle_pending_retries_cleanly_under_concurrent_checkpoint_contention() -> Re
     let dir = tempfile::tempdir()?;
     let limits = Limits::default();
     let image = create_image(dir.path(), "contention.img", 128 << 20, limits.clone())?;
-    let Owner::Shared(runtime) = Owner::open_for_serving(&[image], limits.clone(), true)? else {
-        panic!("expected Shared");
-    };
+    let runtime = Owner::open_for_serving(&[image], None, limits.clone())?.into_runtime();
     let workers = Workers::start(&runtime, 2, true);
     let objects = runtime.user_objects();
     let credits = Credits::new(4, limits.memory_bytes, limits.max_transfer_bytes, [true; 3])?;

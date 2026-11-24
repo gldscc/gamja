@@ -2,7 +2,7 @@
 
 2026-11-13. 논문과 수학적 모델을 검토한 연구 노트다. 아래 후보는 기존 코드베이스 설계를 대체하는 확정안이 아니며, 이 연구에서 코드·캐시 설정을 변경하지 않았다.
 
-2026-11-14 구현 현황: 아래의 짧은 Manifest handle과 디스크 상주 인덱스·allocation 상태 방향은 native Pool에 반영했다. 현재 기준선은 raw COW tree이고 redb는 reference 경로다. Static base+delta hash index와 Bloom/MPHF는 채택하지 않았다. 아래 redb 언급과 당시 채택 판단은 연구 시점의 비교 기록이며, 최신 배치·실험 상태는 [아키텍처](architecture.md)와 [로드맵](roadmap.md)을 따른다.
+2026-11-14 구현 현황: 아래의 짧은 Manifest handle과 디스크 상주 인덱스·allocation 상태 방향은 native Pool에 반영했다(이후 데이터 플레인의 구 file/redb reference 백엔드는 제거됨). 현재 기준선은 raw COW tree다. Static base+delta hash index와 Bloom/MPHF는 채택하지 않았다. 아래 redb 언급과 당시 채택 판단은 연구 시점의 역사적 비교 기록이며, 최신 배치·실험 상태는 [아키텍처](architecture.md)와 [로드맵](roadmap.md)을 따른다.
 
 목표는 idle RSS 30,000,000 bytes 이하를 지향하면서 공간 효율과 부하 중 p99를 함께 개선하는 것이다. 한 지표를 최소화한 구조가 다른 지표도 최적이라는 가정은 두지 않는다. RAM·디스크·I/O의 실제 비용을 분리하고, 저장 데이터의 분포와 내구성 조건을 고정해 비교한다.
 

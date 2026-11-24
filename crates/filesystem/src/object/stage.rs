@@ -1,7 +1,6 @@
 use crate::{FileSystem, directory::common::save_node, format::*, model::*};
 use ::model::{ChunkId, validate_application_metadata};
 use contracts::{BlobPort, NamespacePort};
-use kv::Durability;
 use std::{
     io::Read,
     sync::atomic::{AtomicUsize, Ordering},
@@ -22,8 +21,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
 
     fn begin_stage(&self) -> Result<u64> {
-        let mut tx = self.begin_write()?;
-        tx.set_durability(Durability::Immediate).map_err(backend)?;
+        let tx = self.begin_write()?;
         Self::admit_intent(&tx)?;
         if tx
             .open_table(STAGES)
@@ -84,8 +82,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let _inode = self.locks[inode as usize % 64]
             .write()
             .map_err(|_| Error::Resource)?;
-        let mut tx = self.begin_write()?;
-        tx.set_durability(Durability::Immediate).map_err(backend)?;
+        let tx = self.begin_write()?;
         let removed = tx
             .open_table(STAGES)
             .map_err(backend)?
@@ -211,8 +208,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 let prepared = (|| {
                     let operation = self.allocator.allocate_operation(self.dataset)?;
                     let intent = operation_key(self.dataset, operation);
-                    let mut tx = self.begin_write()?;
-                    tx.set_durability(Durability::Immediate).map_err(backend)?;
+                    let tx = self.begin_write()?;
                     Self::admit_intent(&tx)?;
                     tx.open_table(PREPARING)
                         .map_err(backend)?

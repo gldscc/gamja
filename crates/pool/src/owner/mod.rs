@@ -4,7 +4,7 @@ use model::{DatasetId, Error, Result};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak, atomic::AtomicBool},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use volume::{Limits, Store, device::Group};
@@ -41,24 +41,75 @@ pub struct Pool {
     files: Mutex<BTreeMap<DatasetId, Weak<Files>>>,
     files_approval: Mutex<Option<FilesApprovalFactory>>,
     records: Mutex<BTreeMap<String, Weak<crate::protocol::Records>>>,
-    shared_bound: AtomicBool,
+    explicit_approval_dir: Option<PathBuf>,
 }
 
 impl Pool {
     pub fn create_image(path: impl AsRef<Path>, capacity: u64, limits: Limits) -> Result<Self> {
-        Self::initialize(Group::create_image(path, capacity)?, limits)
+        Self::create_image_with_approval(path, capacity, None, limits)
+    }
+
+    pub fn create_image_with_approval(
+        path: impl AsRef<Path>,
+        capacity: u64,
+        approval_dir: Option<&Path>,
+        limits: Limits,
+    ) -> Result<Self> {
+        let explicit_approval_dir = approval_dir
+            .map(|dir| shared_approval::validate_explicit_approval_dir(dir, false))
+            .transpose()?;
+        Self::initialize(
+            Group::create_image(path, capacity)?,
+            explicit_approval_dir,
+            limits,
+        )
     }
 
     /// Destructive raw-device formatting is explicit; callers must obtain operator authorization.
-    pub fn format_device(path: impl AsRef<Path>, limits: Limits) -> Result<Self> {
-        Self::initialize(Group::format_raw(path)?, limits)
+    pub fn format_device(
+        path: impl AsRef<Path>,
+        approval_dir: &Path,
+        limits: Limits,
+    ) -> Result<Self> {
+        let explicit_approval_dir = Some(shared_approval::validate_explicit_approval_dir(
+            approval_dir,
+            false,
+        )?);
+        Self::initialize(Group::format_raw(path)?, explicit_approval_dir, limits)
     }
 
-    pub fn format_device_if_blank(path: impl AsRef<Path>, limits: Limits) -> Result<Self> {
-        Self::initialize(Group::format_raw_if_blank(path)?, limits)
+    pub fn format_device_if_blank(
+        path: impl AsRef<Path>,
+        approval_dir: &Path,
+        limits: Limits,
+    ) -> Result<Self> {
+        let explicit_approval_dir = Some(shared_approval::validate_explicit_approval_dir(
+            approval_dir,
+            false,
+        )?);
+        Self::initialize(
+            Group::format_raw_if_blank(path)?,
+            explicit_approval_dir,
+            limits,
+        )
     }
 
-    fn initialize(group: Group, limits: Limits) -> Result<Self> {
+    fn initialize(
+        group: Group,
+        explicit_approval_dir: Option<PathBuf>,
+        limits: Limits,
+    ) -> Result<Self> {
+        let pool = Self::initialize_store(group, explicit_approval_dir, limits)?;
+        let lanes = pool.bind_to_shared()?;
+        drop(lanes);
+        Ok(pool)
+    }
+
+    pub(crate) fn initialize_store(
+        group: Group,
+        explicit_approval_dir: Option<PathBuf>,
+        limits: Limits,
+    ) -> Result<Self> {
         if group.root().is_some() {
             return Err(Error::Conflict(
                 "volume already contains application data".into(),
@@ -85,41 +136,34 @@ impl Pool {
             files: Mutex::new(BTreeMap::new()),
             files_approval: Mutex::new(None),
             records: Mutex::new(BTreeMap::new()),
-            shared_bound: AtomicBool::new(false),
+            explicit_approval_dir,
         })
     }
 
+    /// Open a settled regular-image Pool for direct COW tests and benchmarks.
+    /// Fails closed if `BINDING` is missing or any uncheckpointed approval remains.
     pub fn open(paths: &[PathBuf], limits: Limits) -> Result<Self> {
-        Self::open_unbound(paths, limits, true, None)
+        Self::open_with_approval(paths, None, limits)
     }
 
-    /// Check Group backings before opening an offline move participant.
-    pub fn open_for_store_move(
+    /// Open a settled Pool with an optional explicit approval directory.
+    /// Fails closed if `BINDING` is missing, approval lanes are missing, or approvals are unsettled.
+    pub fn open_with_approval(
         paths: &[PathBuf],
+        approval_dir: Option<&Path>,
         limits: Limits,
-        approved: Option<&std::collections::BTreeSet<String>>,
     ) -> Result<Self> {
-        Self::open_unbound(paths, limits, true, approved)
-    }
-
-    /// Read committed Pool metadata before an offline operation without applying recovery.
-    pub fn open_for_inspection(paths: &[PathBuf], limits: Limits) -> Result<Self> {
-        let store = Self::open_store(Group::open_without_repair(paths)?, limits)?;
-        Self::require_unbound(&store)?;
-        Self::from_open_store(store)
-    }
-
-    /// Open a drained owner for offline logical maintenance without replaying the outbox.
-    pub fn open_for_maintenance(paths: &[PathBuf], limits: Limits) -> Result<Self> {
-        let pool = Self::open_unbound(paths, limits, false, None)?;
-        pool.drain(Duration::from_secs(60))?;
-        Ok(pool)
-    }
-
-    /// Open a permanently drained owner for growth or conservative physical maintenance.
-    pub fn open_for_physical_maintenance(paths: &[PathBuf], limits: Limits) -> Result<Self> {
-        let pool = Self::open_unbound(paths, limits, false, None)?;
-        pool.store.drain(Duration::from_secs(60))?;
+        let store = Self::open_store(Group::open(paths)?, limits)?;
+        if !Self::has_shared_binding_in(&store)? {
+            return Err(Error::Conflict(
+                "Pool has no shared approval binding".into(),
+            ));
+        }
+        let pool = Self::from_open_store(store, approval_dir)?;
+        let instance = pool.shared_binding()?;
+        let lanes = pool.open_settled_lanes(instance)?;
+        drop(lanes);
+        pool.reconcile_publication_outbox()?;
         Ok(pool)
     }
 
@@ -129,8 +173,10 @@ impl Pool {
         Ok(store)
     }
 
-    pub(crate) fn from_open_store(store: Arc<Store>) -> Result<Self> {
-        let shared_bound = Self::has_shared_binding_in(&store)?;
+    pub(crate) fn from_open_store(store: Arc<Store>, approval_dir: Option<&Path>) -> Result<Self> {
+        let explicit_approval_dir = approval_dir
+            .map(|dir| shared_approval::validate_explicit_approval_dir(dir, true))
+            .transpose()?;
         let blob = Arc::new(NativeBlob::open(store.clone())?);
         let metadata = Arc::new(
             MetadataStore::open_database(kv::Database::raw(store.clone(), b"metadata")?)?
@@ -150,26 +196,8 @@ impl Pool {
             files: Mutex::new(BTreeMap::new()),
             files_approval: Mutex::new(None),
             records: Mutex::new(BTreeMap::new()),
-            shared_bound: AtomicBool::new(shared_bound),
+            explicit_approval_dir,
         })
-    }
-
-    fn open_unbound(
-        paths: &[PathBuf],
-        limits: Limits,
-        reconcile_outbox: bool,
-        approved: Option<&std::collections::BTreeSet<String>>,
-    ) -> Result<Self> {
-        let store = Self::open_store(Group::open(paths)?, limits)?;
-        Self::require_unbound(&store)?;
-        if let Some(approved) = approved {
-            store.approve_backings(approved)?;
-        }
-        let pool = Self::from_open_store(store)?;
-        if reconcile_outbox {
-            pool.reconcile_publication_outbox()?;
-        }
-        Ok(pool)
     }
 
     pub(crate) fn reconcile_publication_outbox(&self) -> Result<()> {
@@ -357,9 +385,9 @@ impl Pool {
     }
 
     pub fn validate_device_replacement(&self, device: u32) -> Result<()> {
-        if device == 0 && self.has_shared_binding()? {
+        if device == 0 && self.explicit_approval_dir.is_none() {
             return Err(Error::Conflict(
-                "control member replacement is unavailable while shared approval is bound".into(),
+                "control member replacement requires an explicit approval_directory".into(),
             ));
         }
         Ok(())

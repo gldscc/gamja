@@ -65,9 +65,6 @@ pub trait AtomicBlockWriter: Send + Sync {
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn with_atomic_writer(mut self, writer: Arc<dyn AtomicBlockWriter>) -> Result<Self> {
-        if !self.database.is_native() {
-            return Err(Error::Invalid);
-        }
         self.atomic_writer = Some(writer);
         Ok(self)
     }
@@ -115,7 +112,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             } else {
                 let count =
                     ((offset % BLOCK_BYTES as u64) as usize + input.len()).div_ceil(BLOCK_BYTES);
-                let store = self.database.raw_store().ok_or(Error::Invalid)?;
+                let store = self.database.raw_store();
                 let partial = (usize::from(!offset.is_multiple_of(BLOCK_BYTES as u64))
                     + usize::from(!end.is_multiple_of(BLOCK_BYTES as u64)))
                 .min(count);

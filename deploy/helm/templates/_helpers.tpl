@@ -19,6 +19,10 @@ app.kubernetes.io/component: owner
 {{- else if eq .Values.storage.claimMode "template" -}}{{- printf "data-%s-0" (include "gamja.fullname" .) -}}
 {{- else -}}{{- printf "%s-data" (include "gamja.fullname" .) -}}{{- end -}}
 {{- end -}}
+{{- define "gamja.approvalClaim" -}}
+{{- if .Values.storage.existingApprovalClaim -}}{{- .Values.storage.existingApprovalClaim -}}
+{{- else -}}{{- printf "%s-approval" (include "gamja.fullname" .) -}}{{- end -}}
+{{- end -}}
 {{- define "gamja.devices" -}}
 {{- $devices := list (include "gamja.primaryPath" .) -}}
 {{- range .Values.storage.additionalDevices }}{{- $devices = append $devices .devicePath }}{{ end -}}
@@ -84,6 +88,11 @@ capabilities:
 {{- if and (not (empty .Values.auth.mappingFiles)) (empty .Values.auth.mappingConfigMap) }}{{ fail "auth.mappingFiles requires auth.mappingConfigMap" }}{{ end -}}
 {{- $paths := dict "/dev/gamja0" true -}}
 {{- $claims := dict (include "gamja.claim" .) true -}}
+{{- if eq .Values.storage.volumeMode "Block" -}}
+{{- $approvalClaim := include "gamja.approvalClaim" . -}}
+{{- if hasKey $claims $approvalClaim }}{{ fail "storage.existingApprovalClaim must name a distinct Filesystem PVC" }}{{ end -}}
+{{- $_ := set $claims $approvalClaim true -}}
+{{- end -}}
 {{- if gt (add (len .Values.storage.additionalDevices) (len .Values.storage.candidateDevices)) 31 }}{{ fail "total members and candidates cannot exceed 32 devices including the primary" }}{{ end -}}
 {{- range concat .Values.storage.additionalDevices .Values.storage.candidateDevices -}}
 {{- if or (hasKey $paths .devicePath) (hasKey $claims .claimName) }}{{ fail "additionalDevices and candidateDevices must use distinct PVC names and device paths, including the primary member" }}{{ end -}}
@@ -145,6 +154,7 @@ capabilities:
 {{- end -}}
 {{- end -}}
 {{- $required := list "GAMJA_CONFIG__DEVICES" "GAMJA_CONFIG__CONTROL_SOCKET" "GAMJA_CONFIG__DRAIN_TIMEOUT_SECONDS" "GAMJA_CONFIG__HEALTH__BIND" "GAMJA_CONFIG__AUTH__BIND" -}}
+{{- if eq .Values.storage.volumeMode "Block" -}}{{- $required = append $required "GAMJA_CONFIG__APPROVAL_DIRECTORY" -}}{{- end -}}
 {{- if .Values.auth.loopbackOnly -}}
 {{- $required = concat $required (list "GAMJA_CONFIG__AUTH__ALLOW_INSECURE_LOOPBACK" "GAMJA_CONFIG__AUTH__PUBLIC_ORIGIN" "GAMJA_CONFIG__AUTH__TRUSTED_PROXY_IPS" "GAMJA_CONFIG__AUTH__TRUSTED_PROXY_CIDRS" "GAMJA_CONFIG__AUTH__OIDC") -}}
 {{- end -}}

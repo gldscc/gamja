@@ -318,6 +318,15 @@ mod tests {
         Pool::create_image(path, 64 << 20, volume::Limits::default())
     }
 
+    fn create_offline(path: &Path) -> Result<pool::OfflinePool> {
+        drop(create(path)?);
+        pool::OfflinePool::open(
+            std::slice::from_ref(&path.to_path_buf()),
+            None,
+            volume::Limits::default(),
+        )
+    }
+
     #[test]
     fn interrupted_forward_binding_resumes_only_the_same_pair() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -367,8 +376,8 @@ mod tests {
     fn files_publication_fences_stale_witness_even_when_route_bytes_match() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let primary = create(&directory.path().join("primary"))?;
-        let target = pool::OfflinePool::Direct(create(&directory.path().join("target"))?);
-        let source = pool::OfflinePool::Direct(create(&directory.path().join("source"))?);
+        let target = create_offline(&directory.path().join("target"))?;
+        let source = create_offline(&directory.path().join("source"))?;
         bind(&primary, Some(&target), Some(DATASET))?;
         assert!(matches!(
             move_owner(&primary, &source, &target, DATASET, None),
@@ -403,8 +412,7 @@ mod tests {
         assert!(final_records.target == Some(route));
         assert_eq!(final_records.publication, Some(advanced));
         assert_eq!(primary.raw_store().generation()?, generation);
-        let unrelated_source =
-            pool::OfflinePool::Direct(create(&directory.path().join("unrelated"))?);
+        let unrelated_source = create_offline(&directory.path().join("unrelated"))?;
         assert!(matches!(
             move_owner(&primary, &unrelated_source, &target, DATASET, None),
             Err(Error::Conflict(message)) if message == "Files move differs from the durable owner publication"

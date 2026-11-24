@@ -1,6 +1,5 @@
 use crate::{FileSystem, format::*, model::*};
 use contracts::{BlobPort, NamespacePort};
-use kv::Durability;
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn has_active_references(&self) -> Result<bool> {
@@ -143,8 +142,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return Ok(());
         }
         loop {
-            let mut tx = self.begin_write()?;
-            tx.set_durability(Durability::Immediate).map_err(backend)?;
+            let tx = self.begin_write()?;
             let keys = {
                 let table = tx.open_table(BLOCKS).map_err(backend)?;
                 let start = block_key(inode, 0);

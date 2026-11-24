@@ -1,6 +1,5 @@
 use crate::{FileSystem, format::*, model::*};
 use contracts::{BlobPort, NamespacePort};
-use kv::Durability;
 
 use super::common::*;
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
@@ -28,8 +27,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return Err(Error::Invalid);
         }
         let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
-        let mut tx = self.begin_write()?;
-        tx.set_durability(Durability::Immediate).map_err(backend)?;
+        let tx = self.begin_write()?;
         let mut parent_node = directory(&tx, parent)?;
         if let Some((inode, _)) = entry(&tx, parent, name)? {
             let node = node_in(&tx, inode)?;

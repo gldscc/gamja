@@ -1,5 +1,7 @@
 # Chunk Index·메모리·I/O·p99 설계
 
+> 기록 참고: 초기 설계 및 크기 모델링 문서다. 데이터 플레인의 구 file-pack/redb reference 백엔드는 제거되었으며 현재 구현은 `crates/pool` + `crates/volume` 단일 native COW 엔진을 따른다.
+
 상태: native 구현과 후속 비교 계획. 현재 `pool/blob`은 FastCDC·BLAKE3·Zstd, 정확한 dataset별 Chunk Index, 짧은 handle Manifest와 범위 읽기를 구현한다. 인덱스는 자체 raw COW tree에 상주하며 bounded 페이지 캐시를 사용한다. Bloom/partitioned filter와 공정한 I/O scheduler는 아직 도입하지 않았다. 기본 운영은 하나의 내장 Pool과 drain이며 외장 Storage Agent는 없다.
 
 목표는 제한된 RAM에서 데이터 공간 절약률을 높이면서 명시한 부하 범위의 p99를 예측 가능하게 유지하는 것이다. 데이터가 늘어도 RAM을 무제한 늘리지 않는다. 대신 cold lookup I/O, 처리량, admission control과 지연시간의 관계를 측정한다. 같은 메모리로 임의의 용량·부하에서 동일 p99를 보장하지 않는다.

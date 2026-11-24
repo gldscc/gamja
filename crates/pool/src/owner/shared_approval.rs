@@ -6,6 +6,7 @@ use super::{
 use crate::approval::Shared;
 use model::{Error, Result};
 use std::{
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -26,6 +27,64 @@ fn decode_binding(bytes: &[u8]) -> Result<u128> {
         return Err(invalid_binding());
     }
     Ok(instance)
+}
+
+pub(crate) fn validate_explicit_approval_dir(dir: &Path, must_exist: bool) -> Result<PathBuf> {
+    if dir.as_os_str().is_empty()
+        || dir.as_os_str().len() > 4096
+        || !dir.is_absolute()
+        || is_dev_path(dir)
+    {
+        return Err(Error::InvalidArgument(
+            "approval directory must be an explicit absolute persistent directory outside /dev",
+        ));
+    }
+    let resolved = match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(Error::InvalidArgument(
+                    "approval directory path must be a real directory",
+                ));
+            }
+            dir.canonicalize()?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !must_exist => {
+            let parent = dir
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .ok_or(Error::InvalidArgument(
+                    "approval directory must have a parent directory",
+                ))?;
+            let parent_meta = fs::metadata(parent)
+                .map_err(|_| Error::InvalidArgument("approval directory parent does not exist"))?;
+            if !parent_meta.is_dir() {
+                return Err(Error::InvalidArgument(
+                    "approval directory parent is not a directory",
+                ));
+            }
+            let name = dir.file_name().ok_or(Error::InvalidArgument(
+                "approval directory must have a valid directory name",
+            ))?;
+            parent.canonicalize()?.join(name)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::InvalidArgument("approval directory does not exist"));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if is_dev_path(&resolved) {
+        return Err(Error::InvalidArgument(
+            "approval directory must reside outside /dev",
+        ));
+    }
+    Ok(resolved)
+}
+
+fn is_dev_path(path: &Path) -> bool {
+    path == Path::new("/dev")
+        || path.starts_with("/dev")
+        || path == Path::new("/private/dev")
+        || path.starts_with("/private/dev")
 }
 
 /// Owns the bound backend and its recovered execution state together.
@@ -58,22 +117,7 @@ impl Pool {
         Ok(store.get(BINDING)?.is_some())
     }
 
-    pub(crate) fn has_shared_binding(&self) -> Result<bool> {
-        if self.shared_bound.load(std::sync::atomic::Ordering::Acquire) {
-            return Ok(true);
-        }
-        if self.store.is_draining() {
-            return Ok(false);
-        }
-        let bound = Self::has_shared_binding_in(&self.store)?;
-        if bound {
-            self.shared_bound
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
-        Ok(bound)
-    }
-
-    pub(crate) fn check_no_existing_shard_bindings(&self) -> Result<()> {
+    pub(crate) fn bind_to_shared(&self) -> Result<[Shard; 2]> {
         if Shard::has_binding(&self.store, SHARDS[0])?
             || Shard::has_binding(&self.store, SHARDS[1])?
         {
@@ -81,40 +125,8 @@ impl Pool {
                 "Pool already has existing approval shard bindings".into(),
             ));
         }
-        Ok(())
-    }
-
-    pub(super) fn require_unbound(store: &Store) -> Result<()> {
-        if Self::has_shared_binding_in(store)? {
-            return Err(Error::Conflict(
-                "Pool requires its bound shared approval journal".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Bind an unbound regular-image Pool to its shared approval journal pair.
-    /// The Group owner lock excludes another writer for the binding commit.
-    pub fn bind_shared_approval(paths: &[PathBuf], limits: Limits) -> Result<()> {
-        let store = Self::open_store(Group::open(paths)?, limits)?;
-        if Self::has_shared_binding_in(&store)? {
-            // Previous publication may have returned OutcomeUnknown. Reopen
-            // the exact pair and fail closed if either member is missing.
-            let pool = Self::from_open_store(store)?;
-            let instance = pool.shared_binding()?;
-            pool.open_shared_lanes(instance)?;
-            return Ok(());
-        }
-        let pool = Self::from_open_store(store)?;
-        pool.check_no_existing_shard_bindings()?;
-        pool.reconcile_publication_outbox()?;
-        pool.bind_to_shared()?;
-        Ok(())
-    }
-
-    pub(crate) fn bind_to_shared(&self) -> Result<[Shard; 2]> {
         let anchor = self.shared_anchor()?;
-        let lanes = Shard::create_segmented_pair_with_binding(
+        Shard::create_segmented_pair_with_binding(
             &anchor,
             self.store.clone(),
             SHARDS,
@@ -126,73 +138,77 @@ impl Pool {
                 }
                 tx.put(BINDING, &instance.to_be_bytes())
             },
-        )?;
-        self.shared_bound
-            .store(true, std::sync::atomic::Ordering::Release);
-        Ok(lanes)
-    }
-
-    pub(crate) fn bind_and_open_shared<D, const SLOTS: usize>(
-        pool: Pool,
-    ) -> Result<SharedPool<D, SLOTS>> {
-        pool.check_no_existing_shard_bindings()?;
-        let lanes = pool.bind_to_shared()?;
-        let shared = Shared::recover(&pool, lanes)?;
-        Ok(SharedPool { pool, shared })
+        )
     }
 
     /// Open and replay a Pool with its committed shared approval binding.
     pub fn open_shared<D, const SLOTS: usize>(
         paths: &[PathBuf],
+        approval_dir: Option<&Path>,
         limits: Limits,
     ) -> Result<SharedPool<D, SLOTS>> {
         let store = Self::open_store(Group::open(paths)?, limits)?;
-        if !Self::has_shared_binding_in(&store)? {
-            return Err(Error::Conflict(
-                "Pool has no shared approval binding".into(),
-            ));
-        }
-        Self::open_bound_shared(store)
+        Self::open_bound_shared(store, approval_dir)
     }
 
-    /// Reopen the offline owner according to its durable binding, settle pending
-    /// approvals, then run logical GC under the same exclusive Group lock.
+    /// Reopen the offline owner, settle pending approvals, then run logical GC
+    /// under the same exclusive Group lock.
     pub fn collect_offline(
         paths: &[PathBuf],
+        approval_dir: Option<&Path>,
         limits: Limits,
         options: crate::gc::Options,
         timeout: std::time::Duration,
     ) -> Result<crate::gc::Stats> {
         crate::gc::validate_options(options)?;
         let store = Self::open_store(Group::open(paths)?, limits)?;
-        if Self::has_shared_binding_in(&store)? {
-            let mut bound = Self::open_bound_shared::<(), 1>(store)?;
-            let batch = super::checkpoint_batch_limit(&bound.pool.store);
-            while bound.checkpoint(batch)?.count() != 0 {}
-            return bound.collect(options, timeout);
-        }
-        let pool = Self::from_open_store(store)?;
-        pool.drain(timeout)?;
-        crate::gc::collect(&pool, options)
+        let mut bound = Self::open_bound_shared::<(), 1>(store, approval_dir)?;
+        let batch = super::checkpoint_batch_limit(&bound.pool.store);
+        while bound.checkpoint(batch)?.count() != 0 {}
+        bound.collect(options, timeout)
     }
 
     pub(crate) fn open_bound_shared<D, const SLOTS: usize>(
         store: Arc<Store>,
+        approval_dir: Option<&Path>,
     ) -> Result<SharedPool<D, SLOTS>> {
-        let pool = Self::from_open_store(store)?;
+        if !Self::has_shared_binding_in(&store)? {
+            return Err(Error::Conflict(
+                "Pool has no shared approval binding".into(),
+            ));
+        }
+        let pool = Self::from_open_store(store, approval_dir)?;
         let instance = pool.shared_binding()?;
         let shared = Shared::recover(&pool, pool.open_shared_lanes(instance)?)?;
         Ok(SharedPool { pool, shared })
     }
 
-    fn shared_anchor(&self) -> Result<PathBuf> {
+    pub(crate) fn open_bound_settled<D, const SLOTS: usize>(
+        store: Arc<Store>,
+        approval_dir: Option<&Path>,
+    ) -> Result<SharedPool<D, SLOTS>> {
+        if !Self::has_shared_binding_in(&store)? {
+            return Err(Error::Conflict(
+                "Pool has no shared approval binding".into(),
+            ));
+        }
+        let pool = Self::from_open_store(store, approval_dir)?;
+        let instance = pool.shared_binding()?;
+        let shared = Shared::recover(&pool, pool.open_settled_lanes(instance)?)?;
+        Ok(SharedPool { pool, shared })
+    }
+
+    pub(crate) fn shared_anchor(&self) -> Result<PathBuf> {
+        if let Some(dir) = &self.explicit_approval_dir {
+            return Ok(dir.clone());
+        }
         self.control_image_sidecar_path(
             SIDECAR_SUFFIX,
-            "shared approval journal requires a regular control image",
+            "raw block device requires an explicit absolute approval_directory",
         )
     }
 
-    fn shared_binding(&self) -> Result<u128> {
+    pub(crate) fn shared_binding(&self) -> Result<u128> {
         let value = self.store.get(BINDING)?.ok_or_else(invalid_binding)?;
         decode_binding(&value)
     }
@@ -202,6 +218,14 @@ impl Pool {
         Ok([
             Shard::open(&directory.join("0"), self.store.clone(), SHARDS[0])?,
             Shard::open(&directory.join("1"), self.store.clone(), SHARDS[1])?,
+        ])
+    }
+
+    pub(crate) fn open_settled_lanes(&self, instance: u128) -> Result<[Shard; 2]> {
+        let directory = Shard::instance_directory(&self.shared_anchor()?, instance);
+        Ok([
+            Shard::open_settled(&directory.join("0"), self.store.clone(), SHARDS[0])?,
+            Shard::open_settled(&directory.join("1"), self.store.clone(), SHARDS[1])?,
         ])
     }
 }
@@ -228,12 +252,16 @@ mod tests {
     use volume::device::{FaultAction, FaultInjection};
 
     #[test]
-    fn interrupted_binding_leaves_unbound_pool_authoritative_and_retry_ignores_orphans()
-    -> Result<()> {
+    fn interrupted_binding_leaves_unbound_root_fail_closed_and_retry_ignores_orphans() -> Result<()>
+    {
         let dir = tempfile::tempdir()?;
         let image = dir.path().join("pool");
         let paths = [image.clone()];
-        let pool = Pool::create_image(&image, 256 << 20, Limits::default())?;
+        let pool = Pool::initialize_store(
+            Group::create_image(&image, 256 << 20)?,
+            None,
+            Limits::default(),
+        )?;
         let original_id = pool.id();
         let anchor = pool.shared_anchor()?;
         let mut writer = pool.store.begin_write()?;
@@ -250,41 +278,26 @@ mod tests {
             .expect("private attempt")?
             .path();
         assert!(matches!(
-            Pool::open_shared::<(), 4>(&paths, Limits::default()),
+            Pool::open_shared::<(), 4>(&paths, None, Limits::default()),
             Err(Error::Conflict(_))
         ));
-        let pool = Pool::open(&paths, Limits::default())?;
-        assert_eq!(pool.id(), original_id);
-        assert!(pool.store.get(BINDING)?.is_none());
-        for shard in SHARDS {
-            assert!(!Shard::has_binding(&pool.store, shard)?);
-        }
-        drop(pool);
-
-        Pool::bind_shared_approval(&paths, Limits::default())?;
-        Pool::bind_shared_approval(&paths, Limits::default())?;
         assert!(matches!(
             Pool::open(&paths, Limits::default()),
             Err(Error::Conflict(_))
         ));
-        assert!(matches!(
-            Pool::open_for_inspection(&paths, Limits::default()),
-            Err(Error::Conflict(_))
-        ));
-        assert!(matches!(
-            Pool::open_for_maintenance(&paths, Limits::default()),
-            Err(Error::Conflict(_))
-        ));
-        assert!(matches!(
-            Pool::open_for_physical_maintenance(&paths, Limits::default()),
-            Err(Error::Conflict(_))
-        ));
-        assert!(matches!(
-            Pool::open_for_object_owner_copy(&paths, Limits::default()),
-            Err(Error::Conflict(_))
-        ));
 
-        let SharedPool { pool, shared } = Pool::open_shared::<(), 4>(&paths, Limits::default())?;
+        // Complete binding on a clean reopen of the raw Store.
+        let store = Pool::open_store(Group::open(&paths)?, Limits::default())?;
+        assert!(store.get(BINDING)?.is_none());
+        for shard in SHARDS {
+            assert!(!Shard::has_binding(&store, shard)?);
+        }
+        let pool = Pool::from_open_store(store, None)?;
+        let lanes = pool.bind_to_shared()?;
+        drop((lanes, pool));
+
+        let SharedPool { pool, shared } =
+            Pool::open_shared::<(), 4>(&paths, None, Limits::default())?;
         assert_eq!(pool.id(), original_id);
         let bound = pool.store.get(BINDING)?.expect("published binding");
         assert_eq!(bound.len(), 16);
@@ -294,6 +307,7 @@ mod tests {
 
         Pool::collect_offline(
             &paths,
+            None,
             Limits::default(),
             crate::gc::Options::default(),
             Duration::from_secs(2),
@@ -301,14 +315,56 @@ mod tests {
 
         let bound_dir = Shard::instance_directory(&anchor, id);
         std::fs::rename(bound_dir.join("1"), bound_dir.join("missing-lane"))?;
-        assert!(Pool::open_shared::<(), 4>(&paths, Limits::default()).is_err());
-        assert!(Pool::bind_shared_approval(&paths, Limits::default()).is_err());
+        assert!(Pool::open_shared::<(), 4>(&paths, None, Limits::default()).is_err());
+        assert!(Pool::open(&paths, Limits::default()).is_err());
         assert!(!bound_dir.join("1").exists());
         assert!(orphan.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_approval_directory_validation_fails_closed_on_invalid_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("not-a-dir");
+        fs::write(&file, b"file")?;
+        let real_dir = dir.path().join("approval");
+        fs::create_dir(&real_dir)?;
+        let link = dir.path().join("approval-link");
+        std::os::unix::fs::symlink(&real_dir, &link)?;
+
         assert!(matches!(
-            Pool::open_for_inspection(&paths, Limits::default()),
-            Err(Error::Conflict(_))
+            validate_explicit_approval_dir(Path::new("relative/approval"), false),
+            Err(Error::InvalidArgument(_))
         ));
+        assert!(matches!(
+            validate_explicit_approval_dir(Path::new("/dev"), false),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_explicit_approval_dir(Path::new("/dev/gamja-approval"), false),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_explicit_approval_dir(&file, false),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_explicit_approval_dir(&link, false),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_explicit_approval_dir(&dir.path().join("missing-parent/child"), false),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_explicit_approval_dir(&dir.path().join("not-yet-created"), true),
+            Err(Error::InvalidArgument(_))
+        ));
+        let created_candidate =
+            validate_explicit_approval_dir(&dir.path().join("not-yet-created"), false)?;
+        assert!(created_candidate.is_absolute());
+        let existing = validate_explicit_approval_dir(&real_dir, true)?;
+        assert_eq!(existing, real_dir.canonicalize()?);
         Ok(())
     }
 }

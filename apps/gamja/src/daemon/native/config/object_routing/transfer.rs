@@ -294,13 +294,20 @@ mod tests {
         let source = pool::Pool::create_image(&source_path, 16 << 20, limits.clone())?;
         validate_bindings(Some(&prior), &source, &BTreeMap::new())?;
         let seal = freeze_source(&prior, &source, 4)?;
+        drop(source);
+        let source = pool::OfflinePool::open_for_object_owner_copy(
+            std::slice::from_ref(&source_path),
+            None,
+            limits.clone(),
+        )?;
         let copy = |path: &Path| {
             source
                 .prepare_object_owner_copy(path, |pool| mark_prepared_copy(&seal, pool).map(|_| ()))
         };
         let copied = [copy(&copied_path)?];
         let alternate = [copy(&other_path)?];
-        let destination = pool::Pool::open_for_object_owner_transfer(&copied, limits.clone())?;
+        let destination =
+            pool::OfflinePool::open_for_object_owner_transfer(&copied, None, limits.clone())?;
         fail_first_write(&source)?;
         assert!(transfer(&prior, &source, &next, &destination).is_err());
         assert!(
@@ -311,8 +318,9 @@ mod tests {
         );
         drop((destination, source));
 
-        let source = pool::Pool::open_for_object_owner_transfer(
+        let source = pool::OfflinePool::open_for_object_owner_transfer(
             std::slice::from_ref(&source_path),
+            None,
             limits.clone(),
         )?;
         assert!(
@@ -321,16 +329,23 @@ mod tests {
                 .load(CLAIM_KEY)?
                 .is_none()
         );
-        let destination = pool::Pool::open_for_object_owner_transfer(&copied, limits.clone())?;
+        let destination =
+            pool::OfflinePool::open_for_object_owner_transfer(&copied, None, limits.clone())?;
         let store = destination.raw_store();
         fail_first_write(&destination)?;
         assert!(transfer(&prior, &source, &next, &destination).is_err());
         assert!(store.is_fenced());
         drop((store, destination, source));
 
-        let source = pool::Pool::open_for_object_owner_transfer(&[source_path], limits.clone())?;
-        let destination = pool::Pool::open_for_object_owner_transfer(&copied, limits.clone())?;
-        let alternate = pool::Pool::open_for_object_owner_transfer(&alternate, limits.clone())?;
+        let source = pool::OfflinePool::open_for_object_owner_transfer(
+            &[source_path],
+            None,
+            limits.clone(),
+        )?;
+        let destination =
+            pool::OfflinePool::open_for_object_owner_transfer(&copied, None, limits.clone())?;
+        let alternate =
+            pool::OfflinePool::open_for_object_owner_transfer(&alternate, None, limits.clone())?;
         assert!(matches!(ensure_unfrozen(&source), Err(Error::Conflict(_))));
         assert!(matches!(
             ensure_unfrozen(&destination),
@@ -376,7 +391,7 @@ mod tests {
         let last = destination.prepare_object_owner_copy(&root.path().join("last"), |pool| {
             mark_prepared_copy(&second_seal, pool).map(|_| ())
         })?;
-        let last = pool::Pool::open_for_object_owner_transfer(&[last], limits)?;
+        let last = pool::OfflinePool::open_for_object_owner_transfer(&[last], None, limits)?;
         let final_owner = owner(6);
         let second = transfer(&next, &destination, &final_owner, &last)?;
         assert_eq!(second.prepared.copy_id, last.object_store_instance()?);
@@ -397,6 +412,8 @@ mod tests {
         let source = pool::Pool::create_image(&image, 16 << 20, limits.clone())?;
         validate_bindings(Some(&prior), &source, &BTreeMap::new())?;
         let frozen = freeze_source(&prior, &source, 4)?;
+        drop(source);
+        let source = pool::OfflinePool::open_for_object_owner_copy(paths, None, limits.clone())?;
         let mut prepared = None;
         source.prepare_object_owner_copy(&root.path().join("destination"), |copy| {
             prepared = Some(mark_prepared_copy(&frozen, copy)?);
@@ -409,7 +426,8 @@ mod tests {
         drop(source);
         fs::copy(&image, &seed)?;
 
-        let source = pool::Pool::open_for_object_owner_transfer(paths, limits.clone())?;
+        let source =
+            pool::OfflinePool::open_for_object_owner_transfer(paths, None, limits.clone())?;
         inject(&source, usize::MAX)?;
         let store = source.raw_store();
         let count = || {
@@ -423,7 +441,8 @@ mod tests {
         drop((store, source));
         fs::copy(seed, &image)?;
 
-        let source = pool::Pool::open_for_object_owner_transfer(paths, limits.clone())?;
+        let source =
+            pool::OfflinePool::open_for_object_owner_transfer(paths, None, limits.clone())?;
         // Fault injection uses the sequential witness path, so last - 1 stops before witness B.
         inject(&source, last - 1)?;
         assert!(matches!(
@@ -431,8 +450,10 @@ mod tests {
             Err(Error::OutcomeUnknown(_))
         ));
         drop(source);
-        assert!(pool::Pool::open_for_object_owner_copy(paths, limits.clone()).is_err());
-        let source = pool::Pool::open_for_object_owner_transfer(paths, limits)?;
+        assert!(
+            pool::OfflinePool::open_for_object_owner_copy(paths, None, limits.clone()).is_err()
+        );
+        let source = pool::OfflinePool::open_for_object_owner_transfer(paths, None, limits)?;
         assert!(matches!(ensure_unfrozen(&source), Err(Error::Conflict(_))));
         let generation = source.raw_store().generation()?;
         let mut other = receipt;

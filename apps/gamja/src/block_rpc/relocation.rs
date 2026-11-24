@@ -81,11 +81,7 @@ pub(crate) fn configure_admin(
     let source = target
         .map(|target| {
             let client = Arc::new(target.connect(owner.shard())?);
-            match owner {
-                BlockHandle::Direct(direct) => RelocationAdmin::new(direct.clone(), client),
-                BlockHandle::Shared(shared) => RelocationAdmin::new_shared(shared.clone(), client),
-            }
-            .map(Arc::new)
+            RelocationAdmin::new(owner.block().clone(), client).map(Arc::new)
         })
         .transpose()?;
     config.block_admin = Some(BlockAdminPeer {

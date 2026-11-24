@@ -198,13 +198,10 @@ name = "bench"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "blob",
- "metadata",
  "model",
  "pool",
  "serde",
  "serde_json",
- "storage",
  "tempfile",
  "volume",
 ]
@@ -242,10 +239,8 @@ name = "blob"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "contracts",
  "fastcdc",
  "model",
- "tempfile",
  "zstd",
 ]
 
@@ -368,13 +363,14 @@ name = "control-plane"
 version = "0.1.0"
 dependencies = [
  "constant_time_eq",
+ "kv",
  "model",
  "placement",
- "redb",
  "serde",
  "serde_json",
  "tokio",
  "transport",
+ "volume",
 ]
 
 [[package]]
@@ -749,7 +745,6 @@ name = "filesystem"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "blob",
  "contracts",
  "getrandom 0.4.3",
  "kv",
@@ -875,7 +870,6 @@ dependencies = [
  "async-trait",
  "auth",
  "base64 0.22.1",
- "blob",
  "contracts",
  "control-plane",
  "dashboard",
@@ -902,7 +896,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "storage",
  "tempfile",
  "tokio",
  "toml",
@@ -920,6 +913,7 @@ dependencies = [
  "base64 0.22.1",
  "contracts",
  "hyper-util",
+ "kv",
  "model",
  "node",
  "placement",
@@ -928,7 +922,6 @@ dependencies = [
  "prost-build",
  "prost-types",
  "protoc-bin-vendored",
- "redb",
  "rustix",
  "serde",
  "serde_json",
@@ -1498,7 +1491,6 @@ name = "kv"
 version = "0.1.0"
 dependencies = [
  "model",
- "redb",
  "tempfile",
  "volume",
 ]
@@ -1698,12 +1690,13 @@ checksum = "a3c00a0c9600379bd32f8972de90676a7672cba3bf4886986bc05902afc1e093"
 name = "objects"
 version = "0.1.0"
 dependencies = [
- "blob",
  "contracts",
  "filesystem",
+ "kv",
  "metadata",
  "model",
  "tempfile",
+ "volume",
 ]
 
 [[package]]
@@ -1935,13 +1928,17 @@ dependencies = [
  "blob",
  "bytes",
  "contracts",
+ "erasure",
  "filesystem",
  "getrandom 0.4.3",
  "kv",
  "metadata",
  "model",
  "objects",
+ "placement",
  "rustix",
+ "serde",
+ "serde_json",
  "storage",
  "tempfile",
  "tokio",
@@ -2279,15 +2276,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "redb"
-version = "4.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b317ef681e18f6091efbfab532eaf924a135c492d9d0299d0fbfae07e92a39b"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2331,7 +2319,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
- "blob",
  "bytes",
  "contracts",
  "futures-util",
@@ -2524,7 +2511,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
- "blob",
  "bytes",
  "constant_time_eq",
  "contracts",
@@ -2539,7 +2525,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "md-5",
- "metadata",
  "model",
  "objects",
  "pool",
@@ -3317,7 +3302,6 @@ name = "transport"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "blob",
  "bytes",
  "constant_time_eq",
  "contracts",

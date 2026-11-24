@@ -174,7 +174,6 @@ fn block_rpc_reads_shared_approval_writes_after_restart() -> Result<()> {
     owner.create_volume(access.volume, access.owner_epoch, (2 * SECTOR_BYTES) as u64)?;
     owner.attach(access.volume, access.owner_epoch, access.attachment)?;
     drop((owner, pool));
-    Pool::bind_shared_approval(&paths, limits.clone())?;
     let runtime = Runtime::open(&paths, limits.clone())?;
 
     thread::scope(|scope| -> Result<()> {

@@ -27,6 +27,9 @@ storage:
   capacity: 100Gi
   accessMode: ReadWriteOncePod
   storageClass: null # null: cluster default; "": no dynamic provisioner
+  approvalSize: 1Gi
+  approvalStorageClass: null # null: cluster default; "": no dynamic provisioner
+  existingApprovalClaim: ""
 
 native:
   maxBlockingWorkers: 4

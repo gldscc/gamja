@@ -39,9 +39,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return Ok(None);
         }
         let (transaction, pending) = self.read_transaction_for_dataset()?;
-        if transaction.native_snapshot().is_none() {
-            return Err(Error::Invalid);
-        }
         if self.node_at(&transaction, self.root())?.attrs.kind != Kind::Directory {
             return Err(Error::NotDirectory);
         }

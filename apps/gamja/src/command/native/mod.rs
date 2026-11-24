@@ -10,7 +10,7 @@ use model::{Error, Result};
 use std::{ffi::OsString, path::Path};
 
 const USAGE: &str = "Usage:
-  gamja native create-image <NEW-image> <capacity-bytes>
+  gamja native create-image <NEW-image> <capacity-bytes> [--approval-directory <DIR>]
   gamja native freeze-object-owner <config.toml> <expected-epoch>
   gamja native prepare-object-owner-copy <config.toml> <expected-epoch> <NEW-directory>
   gamja native transfer-object-owner <frozen-source.toml> <prepared-destination.toml>
@@ -19,9 +19,12 @@ const USAGE: &str = "Usage:
   gamja native verify-object-owner-transfer <candidate-gateway.toml> <dataset> <shard> <authorization.json> <source-public.pem>
   gamja native publish-object-owner-transfer <gateway-socket> <candidate-gateway.toml> <dataset> <shard> <authorization.json> <source-public.pem>
   gamja native rebase-object-owner-copy <prepared-destination.toml>
-  gamja native format-device <Linux-block-device> --destroy-existing-data [--require-blank-device]
+  gamja native format-device <Linux-block-device> --approval-directory <DIR> --destroy-existing-data [--require-blank-device]
   gamja native inspect-devices <config.toml>
+  gamja native inspect-stripes <config.toml>
   gamja native plan-placement <inventory.json>
+  gamja native plan-quorum <inventory.json>
+  gamja native plan-stripe <inventory.json>
   gamja native execute-cold-moves <inventory.json> <approval.json>
   gamja native execute-placement <inventory.json> <approval.json>
   gamja native activate-object-range <gateway-socket> <candidate-gateway.toml> <placement.json>
@@ -30,7 +33,8 @@ const USAGE: &str = "Usage:
   gamja native serve [config.toml] [handoff-token-128hex]
   gamja native check-config [config.toml]
   gamja native probe <http://127.0.0.1:9090/readyz>
-  gamja native control <socket> status|nfs-pairing|nfs-batching|frame-reads|drain|handoff|restart
+  gamja native control <socket> status|nfs-pairing|nfs-batching|frame-reads|replication-status|reconcile|drain|handoff|restart
+  gamja native control <socket> seal-segment <segment-32hex> <source-file>
   gamja native control <socket> commit-metrics [phase]
   gamja native replace-device <config.toml> <device-id> <approved-target> [new-image-capacity]
   gamja native remove-device <config.toml> <device-id>
@@ -71,6 +75,15 @@ pub fn run(args: &[OsString]) -> Result<()> {
         }
         [command, inventory] if command == "plan-placement" => {
             println!("{}", native::plan_placement(Path::new(inventory))?);
+        }
+        [command, inventory] if command == "plan-quorum" => {
+            println!("{}", native::plan_quorum(Path::new(inventory))?);
+        }
+        [command, inventory] if command == "plan-stripe" => {
+            println!("{}", native::plan_stripe(Path::new(inventory))?);
+        }
+        [command, configuration] if command == "inspect-stripes" => {
+            println!("{}", native::inspect_stripes(Path::new(configuration))?);
         }
         [command, inventory, approval]
             if command == "execute-cold-moves" || command == "execute-placement" =>
@@ -252,12 +265,36 @@ pub fn run(args: &[OsString]) -> Result<()> {
                 serde_json::to_string(&reply).map_err(|e| Error::Backend(Box::new(e)))?
             );
         }
+        [command, socket, action, segment, source]
+            if command == "control" && action == "seal-segment" =>
+        {
+            let segment = contracts::replication::SegmentId::from_hex(text(segment)?)?;
+            let reply = native::control(
+                Path::new(socket),
+                &native::ControlRequest::SealSegment {
+                    segment,
+                    source: std::path::absolute(source)?,
+                    scheme: None,
+                },
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string(&reply).map_err(|e| Error::Backend(Box::new(e)))?
+            );
+            if !reply.ok {
+                return Err(Error::ResourceExhausted(reply.error.unwrap_or_else(|| {
+                    "owner did not complete segment sealing".into()
+                })));
+            }
+        }
         [command, socket, action] if command == "control" => {
             let request = match text(action)? {
                 "status" => native::ControlRequest::Status,
                 "nfs-pairing" => native::ControlRequest::NfsPairing,
                 "nfs-batching" => native::ControlRequest::NfsBatching,
                 "frame-reads" => native::ControlRequest::FrameReads,
+                "replication-status" => native::ControlRequest::ReplicationStatus,
+                "reconcile" => native::ControlRequest::TriggerReconcile,
                 "commit-metrics" => native::ControlRequest::CommitMetrics {
                     phase: Default::default(),
                 },
@@ -285,12 +322,20 @@ pub fn run(args: &[OsString]) -> Result<()> {
 
 fn open(configuration: &OsString) -> Result<pool::OfflinePool> {
     let settings = native::Settings::read(Path::new(configuration))?;
-    pool::OfflinePool::open(&settings.recovered_members()?, settings.limits()?)
+    pool::OfflinePool::open(
+        &settings.recovered_members()?,
+        settings.approval_directory.as_deref(),
+        settings.limits()?,
+    )
 }
 
 fn open_maintenance(configuration: &OsString) -> Result<pool::OfflinePool> {
     let settings = native::Settings::read(Path::new(configuration))?;
-    pool::OfflinePool::open_for_maintenance(&settings.recovered_members()?, settings.limits()?)
+    pool::OfflinePool::open_for_maintenance(
+        &settings.recovered_members()?,
+        settings.approval_directory.as_deref(),
+        settings.limits()?,
+    )
 }
 
 fn handoff(value: &str) -> Result<nfs::HandoffToken> {
@@ -337,6 +382,61 @@ mod tests {
         args.pop();
         volume::run(&args)?;
         drop(pool::Pool::open(&[path], ::volume::Limits::default())?);
+
+        // Explicit --approval-directory on create-image requires an absolute dir outside /dev.
+        let explicit_img = dir.path().join("explicit.img");
+        let explicit_dir = dir.path().join("approval");
+        assert!(matches!(
+            volume::run(&[
+                OsString::from("create-image"),
+                explicit_img.as_os_str().to_owned(),
+                OsString::from((64u64 << 20).to_string()),
+                OsString::from("--approval-directory"),
+                OsString::from("relative/approval"),
+            ]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(!explicit_img.exists());
+        volume::run(&[
+            OsString::from("create-image"),
+            explicit_img.as_os_str().to_owned(),
+            OsString::from((64u64 << 20).to_string()),
+            OsString::from("--approval-directory"),
+            explicit_dir.as_os_str().to_owned(),
+        ])?;
+        assert!(
+            pool::OfflinePool::open(
+                std::slice::from_ref(&explicit_img),
+                None,
+                ::volume::Limits::default()
+            )
+            .is_err()
+        );
+        drop(pool::OfflinePool::open(
+            &[explicit_img],
+            Some(&explicit_dir),
+            ::volume::Limits::default(),
+        )?);
+
+        // format-device fails closed without --approval-directory or with /dev / relative paths.
+        assert!(matches!(
+            volume::run(&[
+                OsString::from("format-device"),
+                OsString::from("/dev/null"),
+                OsString::from("--destroy-existing-data"),
+            ]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            volume::run(&[
+                OsString::from("format-device"),
+                OsString::from("/dev/null"),
+                OsString::from("--approval-directory"),
+                OsString::from("/dev/approval"),
+                OsString::from("--destroy-existing-data"),
+            ]),
+            Err(Error::InvalidArgument(_))
+        ));
         Ok(())
     }
 
@@ -348,7 +448,6 @@ mod tests {
         let pool = pool::Pool::create_image(&paths[0], 256 << 20, limits.clone())?;
         let id = pool.id();
         drop(pool);
-        pool::Pool::bind_shared_approval(&paths, limits.clone())?;
         let settings = dir.path().join("native.toml");
         std::fs::write(
             &settings,
@@ -359,7 +458,10 @@ mod tests {
             ),
         )?;
         volume::run(&[OsString::from("gc"), settings.into_os_string()])?;
-        assert_eq!(pool::Pool::open_shared::<(), 1>(&paths, limits)?.id(), id);
+        assert_eq!(
+            pool::Pool::open_shared::<(), 1>(&paths, None, limits)?.id(),
+            id
+        );
         Ok(())
     }
 }

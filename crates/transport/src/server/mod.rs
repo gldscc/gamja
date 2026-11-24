@@ -1,10 +1,10 @@
 pub(crate) mod auth;
 mod blob;
 mod block;
-mod limits;
+pub(crate) mod limits;
 mod metadata;
 mod objects;
-mod work;
+pub(crate) mod work;
 
 use crate::wire;
 use bytes::Bytes;
@@ -96,9 +96,13 @@ enum Backend {
     Blob(Arc<dyn BlobPort + Send + Sync>),
     Objects(Arc<dyn ObjectService>, NonZeroU64),
     Block(Arc<dyn contracts::block::BlockOwner>, Option<[u8; 16]>),
+    Replication {
+        quorum: Option<Arc<dyn contracts::replication::QuorumReplica>>,
+        shards: Option<Arc<dyn contracts::replication::ShardStore>>,
+    },
 }
-struct ServerState {
-    config: ServerConfig,
+pub(crate) struct ServerState {
+    pub(crate) config: ServerConfig,
     authorization: auth::Authorization,
     workers: Arc<Semaphore>,
     backend: Backend,
@@ -106,7 +110,7 @@ struct ServerState {
     attachment_recovery: Option<Arc<Notify>>,
     block_ready: Option<Arc<block::ReadyLane>>,
 }
-type ResponseBody = UnsyncBoxBody<Bytes, Infallible>;
+pub(crate) type ResponseBody = UnsyncBoxBody<Bytes, Infallible>;
 
 pub struct ServerHandle {
     address: SocketAddr,
@@ -218,6 +222,25 @@ pub fn start_block_tls(
 ) -> Result<ServerHandle> {
     let tls = crate::tls::server(certificate_pem, key_pem, client_ca_pem)?;
     start(config, Backend::Block(service, None), Some(tls))
+}
+
+pub(crate) fn start_replication_server(
+    config: ServerConfig,
+    quorum: Option<Arc<dyn contracts::replication::QuorumReplica>>,
+    shards: Option<Arc<dyn contracts::replication::ShardStore>>,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> Result<ServerHandle> {
+    if quorum.is_none() && shards.is_none() {
+        return Err(Error::InvalidArgument(
+            "replication server requires at least a quorum or shard service",
+        ));
+    }
+    if tls.is_none() && !config.bind.ip().is_loopback() {
+        return Err(Error::InvalidArgument(
+            "non-loopback replication RPC requires TLS",
+        ));
+    }
+    start(config, Backend::Replication { quorum, shards }, tls)
 }
 
 fn start(
@@ -365,7 +388,10 @@ async fn serve_connection(
     identity: Option<[u8; 16]>,
 ) {
     let timeout = state.config.request_timeout;
-    let keep_alive = matches!(&state.backend, Backend::Objects(..) | Backend::Block(..));
+    let keep_alive = matches!(
+        &state.backend,
+        Backend::Objects(..) | Backend::Block(..) | Backend::Replication { .. }
+    );
     let deadline = Mutex::new(tokio::time::Instant::now() + timeout);
     let service = service_fn(|mut request: Request<Incoming>| {
         *deadline.lock().unwrap() = tokio::time::Instant::now() + timeout;
@@ -477,6 +503,15 @@ async fn handle(request: Request<Incoming>, state: Arc<ServerState>) -> Response
             block::read(request, owner.clone(), *local, &state).await
         }
         (Backend::Block(..), "/v1/block/admin") => block::admin(request, &state).await,
+        (Backend::Replication { quorum, shards }, path) if path.starts_with("/v1/repl/") => {
+            crate::replication::server::handle(
+                request,
+                quorum.clone(),
+                shards.clone(),
+                state.clone(),
+            )
+            .await
+        }
         _ => reply_error(Error::InvalidArgument("unknown RPC service path")),
     }
 }
@@ -489,7 +524,7 @@ fn response(status: u16, bytes: impl Into<Bytes>) -> Response<ResponseBody> {
     );
     response
 }
-fn reply_error(error: Error) -> Response<ResponseBody> {
+pub(crate) fn reply_error(error: Error) -> Response<ResponseBody> {
     let status = match &error {
         Error::Unauthorized => 401,
         Error::InvalidArgument(_) => 400,

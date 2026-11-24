@@ -1,0 +1,266 @@
+//! Persistent file handle with optional shared device-queue admission and drop-time flock release.
+
+use super::{
+    scheduler::{DeviceIoStats, DeviceQueue, IoDomain, IoLimits, IoOp},
+    trace::{JournalPhase, JournalTrace, journal_phase_probe_enabled},
+};
+#[cfg(target_os = "linux")]
+use crate::Error;
+use crate::Result;
+use std::{fs::File, io, ops::Deref, sync::Arc};
+
+#[cfg(target_os = "linux")]
+fn backing_id(file: &File) -> Option<u64> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let metadata = file.metadata().ok()?;
+    Some(if metadata.file_type().is_block_device() {
+        metadata.rdev()
+    } else {
+        metadata.dev()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn domain(dev: Option<u64>) -> IoDomain {
+    crate::device::backing::linux_device(dev)
+        .map(|device| device.domain)
+        .unwrap_or(IoDomain::Unknown)
+}
+
+/// Persistent handle with optional shared queue admission. Activation is visible to cached clones.
+pub(crate) struct IoFile {
+    file: File,
+    pub(super) queue: Arc<DeviceQueue>,
+    restrict_members: bool,
+    locked: bool,
+    #[cfg(target_os = "linux")]
+    backing_id: Option<u64>,
+}
+
+impl IoFile {
+    /// Classify only the enclosed durable I/O.
+    pub(crate) fn observe_journal_phase<T>(
+        &self,
+        phase: JournalPhase,
+        io: impl FnOnce() -> T,
+    ) -> T {
+        if !journal_phase_probe_enabled() {
+            return io();
+        }
+        JournalTrace {
+            phase,
+            commit_stage: None,
+        }
+        .observe(io)
+    }
+
+    pub fn new(file: File) -> Self {
+        #[cfg(target_os = "linux")]
+        let backing_id = backing_id(&file);
+        #[cfg(target_os = "linux")]
+        let queue = DeviceQueue::for_domain(domain(backing_id));
+        #[cfg(not(target_os = "linux"))]
+        let queue = DeviceQueue::for_domain(IoDomain::Unknown);
+        Self {
+            file,
+            queue,
+            restrict_members: false,
+            locked: false,
+            #[cfg(target_os = "linux")]
+            backing_id,
+        }
+    }
+
+    pub fn from_directory(file: File, directory: &Self) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        let backing_id = if directory.restrict_members {
+            use std::os::unix::fs::MetadataExt;
+
+            let metadata = file.metadata()?;
+            let device = Some(metadata.dev());
+            if device != directory.backing_id || !metadata.is_file() {
+                return Err(Error::Conflict(
+                    "journal member differs from its approved directory backing".into(),
+                ));
+            }
+            device
+        } else {
+            backing_id(&file)
+        };
+        #[cfg(target_os = "linux")]
+        let queue = if backing_id.is_some() && backing_id == directory.backing_id {
+            directory.queue.clone()
+        } else {
+            let queue = DeviceQueue::for_domain(domain(backing_id));
+            if let Some(limits) = directory.queue.limits() {
+                queue.enable(limits)?;
+            }
+            queue
+        };
+        #[cfg(not(target_os = "linux"))]
+        let queue = directory.queue.clone();
+        Ok(Self {
+            file,
+            queue,
+            restrict_members: directory.restrict_members,
+            locked: false,
+            #[cfg(target_os = "linux")]
+            backing_id,
+        })
+    }
+
+    pub(crate) fn mark_locked(&mut self) {
+        self.locked = true;
+    }
+
+    pub(crate) fn restricts_members(&self) -> bool {
+        self.restrict_members
+    }
+
+    pub(crate) fn restrict_members(&mut self) {
+        self.restrict_members = true;
+    }
+
+    pub(crate) fn directory_path<'a>(
+        &self,
+        configured: &'a std::path::Path,
+    ) -> std::borrow::Cow<'a, std::path::Path> {
+        #[cfg(target_os = "linux")]
+        if self.restrict_members {
+            use std::os::fd::AsRawFd;
+            return std::borrow::Cow::Owned(
+                format!("/proc/self/fd/{}", self.file.as_raw_fd()).into(),
+            );
+        }
+        std::borrow::Cow::Borrowed(configured)
+    }
+
+    pub(in crate::device) fn stable_backing_id(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            let device = crate::device::backing::linux_device(self.backing_id)?;
+            if device.domain == self.queue.domain() {
+                return device.stable_id();
+            }
+        }
+        None
+    }
+
+    pub fn enable_queue(&self, limits: IoLimits) -> Result<()> {
+        self.queue.enable(limits)
+    }
+
+    pub(crate) fn queue_stats(&self) -> Option<DeviceIoStats> {
+        self.queue.stats()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn isolate_queue_for_test(&mut self, transfer: usize) -> Result<()> {
+        let queue = Arc::new(DeviceQueue::new_for_test(self.queue.domain()));
+        queue.enable(IoLimits::new(1, transfer)?)?;
+        self.queue = queue;
+        Ok(())
+    }
+
+    pub fn max_transfer(&self) -> usize {
+        self.queue
+            .limits()
+            .map_or(usize::MAX, |limits| limits.transfer)
+    }
+
+    pub fn queued(
+        &self,
+        op: IoOp,
+        bytes: usize,
+        io: impl FnOnce() -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        self.queue.run(op, bytes, Some(&self.file), io)
+    }
+
+    #[cfg(unix)]
+    pub fn read_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<usize> {
+        let len = bytes.len().min(self.max_transfer());
+        self.queued(IoOp::Read, len, || {
+            crate::device::direct_io::read_at(self, offset, &mut bytes[..len])
+        })
+    }
+
+    #[cfg(unix)]
+    pub fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<usize> {
+        let len = bytes.len().min(self.max_transfer());
+        self.queued(IoOp::Write, len, || {
+            crate::device::direct_io::write_at(self, offset, &bytes[..len])
+        })
+    }
+
+    #[cfg(unix)]
+    pub fn read_exact_at(&self, mut bytes: &mut [u8], mut offset: u64) -> io::Result<()> {
+        while !bytes.is_empty() {
+            match self.read_at(bytes, offset) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(count) => {
+                    bytes = &mut bytes[count..];
+                    offset = offset
+                        .checked_add(count as u64)
+                        .ok_or(io::ErrorKind::InvalidInput)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub fn write_all_at(&self, mut bytes: &[u8], mut offset: u64) -> io::Result<()> {
+        while !bytes.is_empty() {
+            match self.write_at(bytes, offset) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(count) => {
+                    bytes = &bytes[count..];
+                    offset = offset
+                        .checked_add(count as u64)
+                        .ok_or(io::ErrorKind::InvalidInput)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn sync_all(&self) -> io::Result<()> {
+        self.queued(IoOp::Flush, 0, || {
+            crate::device::direct_io::sync_file(self, false).map(|()| 0)
+        })
+        .map(|_| ())
+    }
+
+    pub fn sync_data(&self) -> io::Result<()> {
+        self.queued(IoOp::Flush, 0, || {
+            crate::device::direct_io::sync_file(self, true).map(|()| 0)
+        })
+        .map(|_| ())
+    }
+
+    pub fn set_len(&self, len: u64) -> io::Result<()> {
+        self.queued(IoOp::Write, 0, || self.file.set_len(len).map(|()| 0))
+            .map(|_| ())
+    }
+}
+
+impl Deref for IoFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+
+impl Drop for IoFile {
+    fn drop(&mut self) {
+        if self.locked {
+            let _ = self.file.unlock();
+        }
+    }
+}

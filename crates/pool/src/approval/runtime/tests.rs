@@ -1,4 +1,5 @@
 use super::*;
+use crate::block;
 use contracts::{
     admission::Credits,
     block::{Attachment, SECTOR_BYTES, VolumeId},
@@ -42,7 +43,6 @@ fn server_workers_settle_mixed_jobs_and_wait_for_preparing_block_before_flush() 
     owner.create_volume(access.volume, access.owner_epoch, SECTOR_BYTES as u64)?;
     owner.attach(access.volume, access.owner_epoch, access.attachment)?;
     drop((files, owner, pool));
-    Pool::bind_shared_approval(&paths, limits.clone())?;
     let runtime = Runtime::open(&paths, limits.clone())?;
     let owner = runtime.block_owner(access.shard);
     let credits = Credits::new(4, limits.memory_bytes, limits.max_transfer_bytes, [true; 3])?;
@@ -215,7 +215,6 @@ fn uncertain_publication_completes_waiters_without_dispatching_them() -> Result<
     let paths = [dir.path().join("pool")];
     let limits = Limits::default();
     drop(Pool::create_image(&paths[0], 128 << 20, limits.clone())?);
-    Pool::bind_shared_approval(&paths, limits.clone())?;
     let runtime = Runtime::open(&paths, limits)?;
     let credits = Credits::new(2, 1024 * 1024, 32 * 1024, [false, true, false])?;
     let dataset = DatasetId(6);
@@ -271,7 +270,6 @@ fn files_range_replay_and_checkpoint_preserve_partial_blocks() -> Result<()> {
         )
         .map_err(|error| Error::Backend(Box::new(error)))?;
     drop((files, pool));
-    Pool::bind_shared_approval(&paths, limits.clone())?;
 
     let runtime = Runtime::open(&paths, limits.clone())?;
     let credits = Credits::new(
@@ -355,7 +353,6 @@ fn write_and_flush_orders_behind_prior_write_on_disjoint_range() -> Result<()> {
     native.create_volume(access.volume, access.owner_epoch, (2 * SECTOR_BYTES) as u64)?;
     native.attach(access.volume, access.owner_epoch, access.attachment)?;
     drop((native, pool));
-    Pool::bind_shared_approval(&paths, limits.clone())?;
 
     let runtime = Runtime::open(&paths, limits.clone())?;
     let owner = runtime.block_owner(access.shard);
@@ -431,7 +428,6 @@ fn group_commit_batches_mixed_block_files_and_s3_with_single_proof_barrier() -> 
     native.create_volume(access.volume, access.owner_epoch, (8 * SECTOR_BYTES) as u64)?;
     native.attach(access.volume, access.owner_epoch, access.attachment)?;
     drop((files, native, pool));
-    Pool::bind_shared_approval(&paths, limits.clone())?;
 
     let runtime = Runtime::open(&paths, limits.clone())?;
     let owner = runtime.block_owner(access.shard);
@@ -588,7 +584,6 @@ fn group_commit_rejects_stale_item_2_of_4_and_preserves_s3_operation_id() -> Res
     native.create_volume(access.volume, access.owner_epoch, (2 * SECTOR_BYTES) as u64)?;
     native.attach(access.volume, access.owner_epoch, access.attachment)?;
     drop((files, native, pool));
-    Pool::bind_shared_approval(&paths, limits.clone())?;
 
     let runtime = Runtime::open(&paths, limits.clone())?;
     let owner = runtime.block_owner(access.shard);

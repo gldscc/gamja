@@ -307,8 +307,9 @@ end="t"
     assert_eq!(readback.stdout, body);
 
     let source_generation = || {
-        pool::Pool::open_for_object_owner_copy(
+        pool::OfflinePool::open_for_object_owner_copy(
             std::slice::from_ref(&image),
+            None,
             volume::Limits::default(),
         )
         .unwrap()
@@ -710,15 +711,9 @@ token_file="sibling.token"
             std::thread::sleep(Duration::from_millis(5));
         }
         drop(stalled);
-        assert!(
-            pool::Pool::open(
-                &[root.path().join("gateway.img")],
-                volume::Limits::default(),
-            )
-            .is_err()
-        );
         let pool = pool::OfflinePool::open(
             &[root.path().join("gateway.img")],
+            None,
             volume::Limits::default(),
         )
         .unwrap();
@@ -1212,8 +1207,7 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     wait_ready(&mut owner, &socket);
     drain(&mut owner);
     let dataset = model::DatasetId(7);
-    assert!(pool::Pool::open(&source_devices, volume::Limits::default()).is_err());
-    let pool = pool::OfflinePool::open(&source_devices, volume::Limits::default()).unwrap();
+    let pool = pool::OfflinePool::open(&source_devices, None, volume::Limits::default()).unwrap();
     let files = pool.filesystem(dataset, false).unwrap();
     let inode = files
         .create_node(
@@ -1287,17 +1281,17 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     let generations = || {
         let limits = volume::Limits::default();
         [
-            pool::OfflinePool::open(&[base.join("primary.img")], limits.clone())
+            pool::OfflinePool::open(&[base.join("primary.img")], None, limits.clone())
                 .unwrap()
                 .raw_store()
                 .generation()
                 .unwrap(),
-            pool::OfflinePool::open(&source_devices, limits.clone())
+            pool::OfflinePool::open(&source_devices, None, limits.clone())
                 .unwrap()
                 .raw_store()
                 .generation()
                 .unwrap(),
-            pool::OfflinePool::open(&[base.join("new.img")], limits)
+            pool::OfflinePool::open(&[base.join("new.img")], None, limits)
                 .unwrap()
                 .raw_store()
                 .generation()
@@ -1354,8 +1348,8 @@ fn cold_files_pool_cutover_preserves_the_nfs_filehandle_and_content() {
     let after = read_nfs(wait_ready(&mut owner, &socket).nfs.unwrap());
     assert_eq!(after, before);
     drain(&mut owner);
-    assert!(pool::Pool::open(&source_devices, volume::Limits::default()).is_err());
-    let retired = pool::OfflinePool::open(&source_devices, volume::Limits::default()).unwrap();
+    let retired =
+        pool::OfflinePool::open(&source_devices, None, volume::Limits::default()).unwrap();
     assert!(retired.filesystem(dataset, false).is_err());
 }
 fn read_nfs_payload(address: std::net::SocketAddr, maximum: u32) -> (Vec<u8>, Vec<u8>) {
@@ -1540,9 +1534,12 @@ fn native_daemon_raw_image_listeners_control_handoff_and_exclusive_owner() {
     assert!(reply.ok, "{:?}", reply.error);
     assert_eq!(reply.handoff_token.as_ref().unwrap().len(), 128);
     assert!(owner.0.wait().unwrap().success());
-    assert!(pool::Pool::open(std::slice::from_ref(&image), volume::Limits::default()).is_err());
-    let reopened =
-        pool::OfflinePool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
+    let reopened = pool::OfflinePool::open(
+        std::slice::from_ref(&image),
+        None,
+        volume::Limits::default(),
+    )
+    .unwrap();
     assert_eq!(reopened.id(), group);
     drop(reopened);
     let mut successor = spawn_owner(&config, reply.handoff_token.as_deref());
@@ -1982,10 +1979,7 @@ shard=1
         assert!(reply.ok, "{:?}", reply.error);
         assert!(owner.0.wait().unwrap().success());
         for (index, image) in images.into_iter().enumerate() {
-            assert!(
-                pool::Pool::open(std::slice::from_ref(&image), volume::Limits::default()).is_err()
-            );
-            let pool = pool::OfflinePool::open(&[image], volume::Limits::default()).unwrap();
+            let pool = pool::OfflinePool::open(&[image], None, volume::Limits::default()).unwrap();
             let objects = pool.user_objects();
             let expected = objects
                 .head_object(model::DatasetId(7), keys[index])
@@ -2041,16 +2035,8 @@ shard=1
         } else {
             image.clone()
         };
-        if embedded {
-            assert!(
-                pool::Pool::open(
-                    std::slice::from_ref(&files_image),
-                    volume::Limits::default()
-                )
-                .is_err()
-            );
-        }
-        let pool = pool::OfflinePool::open(&[files_image], volume::Limits::default()).unwrap();
+        let pool =
+            pool::OfflinePool::open(&[files_image], None, volume::Limits::default()).unwrap();
         let files = pool.filesystem(model::DatasetId(7), true).unwrap();
         let objects = objects::FileObjects::new(files.clone()).unwrap();
         objects
@@ -2325,10 +2311,8 @@ shard=1
             assert!(owner.0.wait().unwrap().success());
         });
         if embedded {
-            assert!(
-                pool::Pool::open(std::slice::from_ref(&image), volume::Limits::default()).is_err()
-            );
-            let primary = pool::OfflinePool::open(&[image], volume::Limits::default()).unwrap();
+            let primary =
+                pool::OfflinePool::open(&[image], None, volume::Limits::default()).unwrap();
             assert!(!primary.contains_filesystem(model::DatasetId(7)).unwrap());
             drop(primary);
             let old = fs::read_to_string(&config).unwrap();
@@ -2738,7 +2722,14 @@ fn automatic_control_replacement_reexecutes_and_recovers_after_source_unplug() {
     let base = directory.path().canonicalize().unwrap();
     let source = base.join("pool.img");
     let target = base.join("replacement.img");
-    let pool = pool::Pool::create_image(&source, 16 << 20, volume::Limits::default()).unwrap();
+    let approval = base.join("approval");
+    let pool = pool::Pool::create_image_with_approval(
+        &source,
+        16 << 20,
+        Some(&approval),
+        volume::Limits::default(),
+    )
+    .unwrap();
     let info = pool
         .objects()
         .put_object(
@@ -2753,7 +2744,7 @@ fn automatic_control_replacement_reexecutes_and_recovers_after_source_unplug() {
     drop(pool);
     let config = base.join("native.toml");
     let socket = base.join("run/native.sock");
-    fs::write(&config,"devices=[\"pool.img\"]\ncontrol_socket=\"run/native.sock\"\n[auth]\nbind=\"127.0.0.1:0\"\npublic_origin=\"http://127.0.0.1:33333\"\nallow_insecure_loopback=true\nbootstrap_admin_password_env=\"GAMJA_NATIVE_ADMIN_PASSWORD\"\n[console]\ninterval_seconds=1\njoin_candidates=[\"replacement.img\"]\n").unwrap();
+    fs::write(&config,"devices=[\"pool.img\"]\napproval_directory=\"approval\"\ncontrol_socket=\"run/native.sock\"\n[auth]\nbind=\"127.0.0.1:0\"\npublic_origin=\"http://127.0.0.1:33333\"\nallow_insecure_loopback=true\nbootstrap_admin_password_env=\"GAMJA_NATIVE_ADMIN_PASSWORD\"\n[console]\ninterval_seconds=1\njoin_candidates=[\"replacement.img\"]\n").unwrap();
     let mut owner = spawn_owner(&config, None);
     wait_ready(&mut owner, &socket);
     let pid = owner.0.id();
@@ -2787,7 +2778,8 @@ fn automatic_control_replacement_reexecutes_and_recovers_after_source_unplug() {
             .ok
     );
     assert!(owner.0.wait().unwrap().success());
-    let pool = pool::Pool::open(&[target], volume::Limits::default()).unwrap();
+    let pool =
+        pool::OfflinePool::open(&[target], Some(&approval), volume::Limits::default()).unwrap();
     assert_eq!(pool.id(), group);
     let mut result = Vec::new();
     pool.objects()
@@ -2862,22 +2854,29 @@ fn reinstall_reconnects_only_the_pinned_pool_and_preserves_both_images() {
     let base = dir.path().canonicalize().unwrap();
     let original = base.join("pool.img");
     let relocated = base.join("relocated.img");
+    let approval = base.join("approval");
     let config = base.join("native.toml");
     let socket = base.join("run/native.sock");
     let capacity = 16 << 20;
-    let formatted = |path: &Path, value: &[u8]| {
-        let pool = pool::Pool::create_image(path, capacity, volume::Limits::default()).unwrap();
+    let formatted = |path: &Path, approval_dir: Option<&Path>, value: &[u8]| {
+        let pool = pool::Pool::create_image_with_approval(
+            path,
+            capacity,
+            approval_dir,
+            volume::Limits::default(),
+        )
+        .unwrap();
         pool.raw_store()
             .transaction(|tx| tx.put(b"retained", value))
             .unwrap();
         pool.id()
     };
-    let group = formatted(&original, b"original acknowledged data");
+    let group = formatted(&original, Some(&approval), b"original acknowledged data");
     let group = group.iter().map(|b| format!("{b:02x}")).collect::<String>();
     fs::write(
         &config,
         format!(
-            "devices=[\"pool.img\"]\nexpected_pool_id=\"{group}\"\ncontrol_socket=\"run/native.sock\"\n[auth]\nbind=\"127.0.0.1:0\"\npublic_origin=\"http://127.0.0.1\"\nallow_insecure_loopback=true\n[console]\njoin_candidates=[\"relocated.img\"]\n"
+            "devices=[\"pool.img\"]\napproval_directory=\"approval\"\nexpected_pool_id=\"{group}\"\ncontrol_socket=\"run/native.sock\"\n[auth]\nbind=\"127.0.0.1:0\"\npublic_origin=\"http://127.0.0.1\"\nallow_insecure_loopback=true\n[console]\njoin_candidates=[\"relocated.img\"]\n"
         ),
     )
     .unwrap();
@@ -2893,7 +2892,7 @@ fn reinstall_reconnects_only_the_pinned_pool_and_preserves_both_images() {
     };
     start_and_drain();
     fs::rename(&original, &relocated).unwrap();
-    let foreign_id = formatted(&original, b"another Pool's acknowledged data");
+    let foreign_id = formatted(&original, None, b"another Pool's acknowledged data");
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_gamja"))
         .args(["native", "inspect-devices"])
         .arg(&config)
@@ -2909,11 +2908,20 @@ fn reinstall_reconnects_only_the_pinned_pool_and_preserves_both_images() {
     assert_eq!(inventory["candidates"][0]["state"], "foreign_pool");
     assert_eq!(inventory["candidates"][1]["state"], "matching_member");
     start_and_drain();
-    for (path, expected) in [
-        (relocated, b"original acknowledged data".as_slice()),
-        (original, b"another Pool's acknowledged data".as_slice()),
+    for (path, approval_dir, expected) in [
+        (
+            relocated,
+            Some(approval.as_path()),
+            b"original acknowledged data".as_slice(),
+        ),
+        (
+            original,
+            None,
+            b"another Pool's acknowledged data".as_slice(),
+        ),
     ] {
-        let pool = pool::Pool::open(&[path], volume::Limits::default()).unwrap();
+        let pool =
+            pool::OfflinePool::open(&[path], approval_dir, volume::Limits::default()).unwrap();
         assert_eq!(
             pool.raw_store()
                 .get(b"retained")
@@ -2936,7 +2944,14 @@ fn interrupted_replacement_resumes_from_raw_intent_without_private_journal() {
         let base = directory.path().canonicalize().unwrap();
         let source = base.join("pool.img");
         let target = base.join("replacement.img");
-        let pool = pool::Pool::create_image(&source, 16 << 20, volume::Limits::default()).unwrap();
+        let approval = base.join("approval");
+        let pool = pool::Pool::create_image_with_approval(
+            &source,
+            16 << 20,
+            Some(&approval),
+            volume::Limits::default(),
+        )
+        .unwrap();
         let info = pool
             .objects()
             .put_object(
@@ -2985,7 +3000,7 @@ fn interrupted_replacement_resumes_from_raw_intent_without_private_journal() {
         drop(pool);
         let config = base.join("native.toml");
         let socket = base.join("run/native.sock");
-        fs::write(&config,"devices=[\"pool.img\"]\ncontrol_socket=\"run/native.sock\"\n[auth]\nbind=\"127.0.0.1:0\"\npublic_origin=\"http://127.0.0.1:33333\"\nallow_insecure_loopback=true\nbootstrap_admin_password_env=\"GAMJA_NATIVE_ADMIN_PASSWORD\"\n[console]\ninterval_seconds=1\njoin_candidates=[\"replacement.img\"]\n").unwrap();
+        fs::write(&config,"devices=[\"pool.img\"]\napproval_directory=\"approval\"\ncontrol_socket=\"run/native.sock\"\n[auth]\nbind=\"127.0.0.1:0\"\npublic_origin=\"http://127.0.0.1:33333\"\nallow_insecure_loopback=true\nbootstrap_admin_password_env=\"GAMJA_NATIVE_ADMIN_PASSWORD\"\n[console]\ninterval_seconds=1\njoin_candidates=[\"replacement.img\"]\n").unwrap();
         assert!(!socket.with_extension("operation.json").exists());
         let mut owner = spawn_owner(&config, None);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -3008,7 +3023,8 @@ fn interrupted_replacement_resumes_from_raw_intent_without_private_journal() {
                 .ok
         );
         assert!(owner.0.wait().unwrap().success());
-        let pool = pool::Pool::open(&[target], volume::Limits::default()).unwrap();
+        let pool =
+            pool::OfflinePool::open(&[target], Some(&approval), volume::Limits::default()).unwrap();
         let mut result = Vec::new();
         pool.objects()
             .get_range(&info, 0, info.size, &mut result)

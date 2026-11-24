@@ -47,7 +47,7 @@ impl Pool {
     }
 
     pub fn validate_cow_files_move(&self, target: &Self, dataset: DatasetId) -> Result<()> {
-        self.validate_files_move_inner(target, dataset, true)
+        self.validate_files_move_inner(target, dataset)
     }
 
     pub(super) fn validate_settled_files_move(
@@ -55,19 +55,14 @@ impl Pool {
         target: &Self,
         dataset: DatasetId,
     ) -> Result<()> {
-        self.validate_files_move_inner(target, dataset, false)
+        self.validate_files_move_inner(target, dataset)
     }
 
     pub(super) fn move_settled_files_to(&self, target: &Self, dataset: DatasetId) -> Result<()> {
-        self.move_files_inner(target, dataset, false, || Ok(()))
+        self.move_files(target, dataset, || Ok(()))
     }
 
-    fn validate_files_move_inner(
-        &self,
-        target: &Self,
-        dataset: DatasetId,
-        require_unbound: bool,
-    ) -> Result<()> {
+    fn validate_files_move_inner(&self, target: &Self, dataset: DatasetId) -> Result<()> {
         if self.id() == target.id() || dataset == crate::SYSTEM_DATASET {
             return Err(Error::InvalidArgument(
                 "Files move requires distinct Pools and a user dataset",
@@ -75,10 +70,6 @@ impl Pool {
         }
         format::check(self.store.get(FORMAT_KEY)?.as_deref())?;
         format::check(target.store.get(FORMAT_KEY)?.as_deref())?;
-        if require_unbound {
-            Self::require_unbound(&self.store)?;
-            Self::require_unbound(&target.store)?;
-        }
         if !self.contains_filesystem(dataset)? {
             return Err(Error::NotFound);
         }
@@ -89,19 +80,9 @@ impl Pool {
         &self,
         target: &Self,
         dataset: DatasetId,
-        boundary: impl FnMut() -> Result<()>,
-    ) -> Result<()> {
-        self.move_files_inner(target, dataset, true, boundary)
-    }
-
-    fn move_files_inner(
-        &self,
-        target: &Self,
-        dataset: DatasetId,
-        require_unbound: bool,
         mut boundary: impl FnMut() -> Result<()>,
     ) -> Result<()> {
-        self.validate_files_move_inner(target, dataset, require_unbound)?;
+        self.validate_files_move_inner(target, dataset)?;
         let from = self.id();
         let to = target.id();
         let incoming = key(IN, dataset);

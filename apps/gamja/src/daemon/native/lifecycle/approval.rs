@@ -60,7 +60,7 @@ impl Drop for PanicGuard<'_> {
 
 impl ApprovalWorkers {
     /// Start dedicated OS dispatch (`1..=2`) and checkpoint (`1`) threads for every
-    /// `Owner::Shared` in `owners`. Never uses Tokio `spawn_blocking`.
+    /// `Owner` in `owners`. Never uses Tokio `spawn_blocking`.
     pub(crate) fn start(owners: &[(&Owner, usize)]) -> Result<Self> {
         let failed = Arc::new(AtomicBool::new(false));
         let mut set = Self {
@@ -68,9 +68,7 @@ impl ApprovalWorkers {
             failed: failed.clone(),
         };
         for (index, (owner, requested_dispatch)) in owners.iter().enumerate() {
-            let Some(runtime) = owner.runtime() else {
-                continue;
-            };
+            let runtime = owner.runtime();
             let dispatch_count = (*requested_dispatch).clamp(1, 2);
             let memory = runtime
                 .pool()
@@ -323,10 +321,9 @@ mod tests {
         )?);
         let owner = Arc::new(Owner::open_for_serving(
             std::slice::from_ref(&image),
+            None,
             volume::Limits::default(),
-            true,
         )?);
-        assert!(owner.is_shared());
         let mut workers = ApprovalWorkers::start(&[(&owner, 8)])?;
         assert!(workers.is_active());
         assert!(!workers.has_failed());
@@ -343,7 +340,7 @@ mod tests {
         drop(objects);
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while owner.runtime().unwrap().pending_status()?.total > 0 {
+        while owner.runtime().pending_status()?.total > 0 {
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(Duration::from_millis(10));
         }
@@ -352,8 +349,11 @@ mod tests {
         let drained = Owner::drain_arc_for_maintenance(owner, Duration::from_secs(5))?;
         assert!(drained.generation() > 0);
         drop(drained);
-        let offline =
-            pool::OfflinePool::open(std::slice::from_ref(&image), volume::Limits::default())?;
+        let offline = pool::OfflinePool::open(
+            std::slice::from_ref(&image),
+            None,
+            volume::Limits::default(),
+        )?;
         assert_eq!(
             offline
                 .user_objects()

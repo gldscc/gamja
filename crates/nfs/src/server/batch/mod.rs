@@ -236,9 +236,11 @@ fn coordinate(
     let mut credits = Default::default();
     let result = prepare(
         input,
-        first,
-        first_write,
-        first_digest,
+        FirstWrite {
+            frame: first,
+            parsed: first_write,
+            digest: first_digest,
+        },
         limit.min(MAX_RECORDS),
         peer,
         shared,
@@ -250,16 +252,26 @@ fn coordinate(
         credits,
     }))
 }
+
+struct FirstWrite<'a> {
+    frame: &'a [u8],
+    parsed: pair::shape::Write<'a>,
+    digest: [u8; 32],
+}
+
 fn prepare(
     input: &mut impl receive::Input,
-    first: &[u8],
-    first_write: pair::shape::Write<'_>,
-    first_digest: [u8; 32],
+    first: FirstWrite<'_>,
     limit: usize,
     peer: IpAddr,
     shared: &Shared,
     credits: &mut [Option<contracts::admission::Credit>; MAX_RECORDS - 1],
 ) -> io::Result<Vec<Vec<u8>>> {
+    let FirstWrite {
+        frame: first,
+        parsed: first_write,
+        digest: first_digest,
+    } = first;
     let inode = u64::from_be_bytes(first_write.handle[..8].try_into().unwrap());
     // Only this connection reads the socket. Keep the first preview unconsumed,
     // and defer its result until the first RPC has passed replay and state checks.

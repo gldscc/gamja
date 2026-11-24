@@ -21,7 +21,7 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 
-pub(super) struct Work {
+pub(crate) struct Work {
     _worker: OwnedSemaphorePermit,
     credit: Option<contracts::admission::Credit>,
     memory: Vec<Box<dyn Send + Sync>>,
@@ -31,7 +31,7 @@ pub(super) struct Work {
 }
 
 impl Work {
-    pub(super) fn extend(&mut self, state: &ServerState, bytes: usize) -> Result<()> {
+    pub(crate) fn extend(&mut self, state: &ServerState, bytes: usize) -> Result<()> {
         let delta = bytes.saturating_sub(self.bytes);
         if delta == 0 {
             return Ok(());
@@ -47,7 +47,7 @@ impl Work {
     }
 }
 
-pub(super) async fn admit(state: &ServerState, bytes: usize) -> Result<Work> {
+pub(crate) async fn admit(state: &ServerState, bytes: usize) -> Result<Work> {
     let class = match &state.backend {
         Backend::Block(..) => Class::Block,
         Backend::Objects(..) => Class::S3,
@@ -89,7 +89,7 @@ pub(super) async fn admit(state: &ServerState, bytes: usize) -> Result<Work> {
     })
 }
 
-pub(super) async fn message(
+pub(crate) async fn message(
     body: Incoming,
     state: &ServerState,
     dispatch: impl FnOnce(&[u8]) -> Result<Vec<u8>> + Send + 'static,
@@ -213,7 +213,7 @@ fn trace_header(response: &mut Response<ResponseBody>, trace: Option<&Trace>) {
     }
 }
 
-pub(super) async fn upload(
+pub(crate) async fn upload(
     body: Incoming,
     state: &ServerState,
     prefix_limit: usize,
@@ -255,7 +255,7 @@ fn finish(
     }
 }
 
-pub(super) fn stream(
+pub(crate) fn stream(
     permit: Work,
     length: u64,
     read: impl FnOnce(&mut dyn Write) -> Result<()> + Send + 'static,

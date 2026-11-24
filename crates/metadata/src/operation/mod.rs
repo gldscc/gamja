@@ -1,7 +1,6 @@
 use crate::MetadataStore;
 use crate::{error::*, format::*};
 use contracts::{MAX_DECISION_BATCH, MetadataPort};
-use kv::Durability;
 use model::*;
 use std::ops::Bound;
 impl MetadataPort for MetadataStore {
@@ -12,10 +11,7 @@ impl MetadataPort for MetadataStore {
     fn begin_upload(&self, request: &UploadRequest) -> Result<()> {
         request.validate()?;
         let key = operation_key(request.dataset_id, request.operation_id);
-        let mut transaction = self.database.begin_write().map_err(backend)?;
-        transaction
-            .set_durability(Durability::Immediate)
-            .map_err(backend)?;
+        let transaction = self.database.begin_write().map_err(backend)?;
         {
             let mut table = transaction.open_table(OPERATIONS).map_err(backend)?;
             let existing = table
@@ -56,10 +52,7 @@ impl MetadataPort for MetadataStore {
         operation: OperationId,
     ) -> Result<OperationDecision> {
         let key = operation_key(dataset, operation);
-        let mut transaction = self.database.begin_write().map_err(backend)?;
-        transaction
-            .set_durability(Durability::Immediate)
-            .map_err(backend)?;
+        let transaction = self.database.begin_write().map_err(backend)?;
         let decision;
         {
             let mut table = transaction.open_table(OPERATIONS).map_err(backend)?;
@@ -159,10 +152,7 @@ impl MetadataStore {
         }
         let key = operation_key(request.dataset_id, request.operation_id);
         let namespace_key = object_key(request.dataset_id, &request.key)?;
-        let mut transaction = self.database.begin_write().map_err(backend)?;
-        transaction
-            .set_durability(Durability::Immediate)
-            .map_err(backend)?;
+        let transaction = self.database.begin_write().map_err(backend)?;
         let committed;
         {
             let mut operations = transaction.open_table(OPERATIONS).map_err(backend)?;

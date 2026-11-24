@@ -1,5 +1,5 @@
 use super::*;
-use blob::BlobStore;
+use crate::tests::blob::TestBlob;
 use metadata::MetadataStore;
 
 struct ExactPayload(&'static [u8]);
@@ -17,13 +17,10 @@ impl ApprovedPayload for ExactPayload {
     }
 }
 
-type TestFiles = FileSystem<MetadataStore, BlobStore>;
+type TestFiles = FileSystem<MetadataStore, TestBlob>;
 
 fn native_files(path: &std::path::Path) -> (Arc<volume::Store>, TestFiles) {
-    native_files_with_blob(
-        path,
-        Arc::new(BlobStore::create(path.join("blob")).unwrap()),
-    )
+    native_files_with_blob(path, Arc::new(TestBlob::create(path.join("blob.img"))))
 }
 
 fn native_files_with_blob<B: BlobPort>(
@@ -43,7 +40,10 @@ fn native_files_with_blob<B: BlobPort>(
     let files = FileSystem::initialize(
         kv::Database::raw(store.clone(), b"journal-projection").unwrap(),
         ::model::DatasetId(2),
-        Arc::new(MetadataStore::create(path.join("metadata"), 1 << 20).unwrap()),
+        Arc::new(
+            MetadataStore::initialize(kv::Database::raw(store.clone(), b"metadata").unwrap())
+                .unwrap(),
+        ),
         blob,
     )
     .unwrap();

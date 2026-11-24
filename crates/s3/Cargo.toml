@@ -34,8 +34,6 @@ constant_time_eq = "0.4"
 hmac = "0.13"
 objects = { path = "../objects" }
 filesystem = { path = "../filesystem" }
-metadata = { path = "../metadata" }
-blob = { path = "../blob" }
 pool = { path = "../pool" }
 volume = { path = "../volume" }
 

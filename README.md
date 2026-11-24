@@ -58,7 +58,7 @@ Linux VM의 [S3/NFS 부하·최적화](dev/verification/2026-11-14-load.md), [�
 
 이전 macOS arm64 측정에서 빈 512 MiB 이미지에 S3·NFS·auth와 admin 초기화를 켠 release 메인은 반복 측정에서 RSS 25.58–25.78 MiB, Darwin physical footprint 약 21.58 MiB였다. 다른 실행의 늦은 RSS 표본 6.8 MiB는 재현되지 않았다. 같은 기능의 debug 시작 표본은 34,352 KiB였다. **release의 이 빈 이미지 조건에서는 30 MB 아래지만 대용량·고부하의 상한을 증명하지는 않는다.** ps RSS와 physical footprint·peak·cgroup 전체 사용량은 구분한다. 수억 청크·실제 NVMe 혼합 부하의 p99 역시 아직 측정하지 않았다. [원시 측정값·재현 코드](apps/gamja/src/daemon/native/measurements/README.md)를 제공하며 reference benchmark 결과를 native 결과로 대체하지 않는다.
 
-기존 파일/redb 구현은 비교·복구 테스트용 reference backend로 보존한다. `gamja init/put/get/serve` 등 `native` 접두어가 없는 명령과 `gamja-bench` 기본값은 이 reference 경로를 사용한다. `gamja-bench --native`는 별도의 새 이미지에서 실제 Pool 쓰기·읽기·재시작을 측정하며, 실행 방법과 한도는 [bench 문서](apps/bench/README.md)를 따른다.
+데이터 플레인과 제어면(`apps/block-csi`·`apps/control-plane`)은 모두 단일 native `volume::Store`로 통합되어 있으며, 별도의 파일/`redb` 의존성은 워크스페이스 전체에서 제거했다. CLI는 `gamja native ...` 경로를 사용하고, `gamja-bench`는 새 sparse 이미지에서 실제 `pool::Pool` 쓰기·읽기·재시작을 측정한다(`--native` 플래그는 호환성 no-op으로 허용). 실행 방법과 한도는 [bench 문서](apps/bench/README.md)를 따른다.
 
 [후속 업로드·다운로드 검증](dev/verification/2026-11-14-transfers.md)은 고정 payload 풀과 RAW 복사 제거·요청 내 decoder 재사용을 확인했다. 기본 전송 RSS peak는 기존20.41→20.32 MB로 차이가 작았고 idle RSS는 증가했다. 개선 범위는 정확한 동시 payload 상한과 할당 재사용이며 전체 RSS 절감 보증과 구분한다.
 

@@ -592,9 +592,8 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
     block_owner.create_volume(access.volume, access.owner_epoch, SECTOR_BYTES as u64)?;
     block_owner.attach(access.volume, access.owner_epoch, access.attachment)?;
     drop((files, block_owner, pool));
-    Pool::bind_shared_approval(&paths, limits.clone())?;
 
-    let mut bound = Pool::open_shared::<Command, 4>(&paths, limits.clone())?;
+    let mut bound = Pool::open_shared::<Command, 4>(&paths, None, limits.clone())?;
     let pool = &bound.pool;
     let shared = &bound.shared;
     let executor = &shared.executor;
@@ -801,7 +800,7 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
     ));
     drop(bound);
 
-    let bound = Pool::open_shared::<Command, 4>(&paths, limits)?;
+    let bound = Pool::open_shared::<Command, 4>(&paths, None, limits)?;
     let pool = &bound.pool;
     let owner = NativeBlockShard::new(pool.raw_store(), access.shard);
     let mut sector = [0; SECTOR_BYTES];

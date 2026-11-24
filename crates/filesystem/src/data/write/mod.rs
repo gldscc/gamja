@@ -6,7 +6,6 @@ use crate::{
 };
 use ::model::PreparedReceipt;
 use contracts::{BlobPort, NamespacePort};
-use kv::Durability;
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub(crate) fn publish_blocks(
@@ -17,8 +16,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         attributes: Option<&SetAttributes>,
         truncate: Option<u64>,
     ) -> Result<()> {
-        let mut tx = self.begin_write()?;
-        tx.set_durability(Durability::Immediate).map_err(backend)?;
+        let tx = self.begin_write()?;
         let mut node = node_in(&tx, inode)?;
         let old_size = node.attrs.size;
         if let Some(size) = size {

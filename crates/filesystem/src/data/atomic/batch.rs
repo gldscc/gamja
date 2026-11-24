@@ -8,7 +8,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return None;
         }
         let writer = self.atomic_writer.as_ref()?;
-        let store = self.database.raw_store()?;
+        let store = self.database.raw_store();
         let limits = store.limits();
         if limits.memory_bytes < 32 * 1024 * 1024
             || limits.max_write_operations < 512
@@ -34,7 +34,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if bytes == 0 || self.max_write_group_blocks().is_none() {
             return Ok(None);
         }
-        let store = self.database.raw_store().ok_or(Error::Invalid)?;
+        let store = self.database.raw_store();
         let budget = store.limits().memory_bytes;
         let half = budget.div_ceil(2);
         if bytes

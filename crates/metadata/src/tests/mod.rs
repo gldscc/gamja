@@ -2,8 +2,31 @@ use crate::{MetadataStore, error::*, format::*};
 use contracts::*;
 use kv::{Database, TableDefinition};
 use model::*;
+use std::{path::Path, sync::Arc};
 
-const CACHE: usize = 1024 * 1024;
+fn create_raw_database(path: &Path) -> Result<Database> {
+    let raw = Arc::new(volume::Store::new(
+        volume::device::Group::create_image(path, 64 << 20)?,
+        volume::Limits::default(),
+    )?);
+    Database::raw(raw, b"metadata")
+}
+
+fn open_raw_database(path: &Path) -> Result<Database> {
+    let raw = Arc::new(volume::Store::new(
+        volume::device::Group::open(&[path.to_path_buf()])?,
+        volume::Limits::default(),
+    )?);
+    Database::raw(raw, b"metadata")
+}
+
+fn create_store(path: &Path) -> Result<MetadataStore> {
+    MetadataStore::initialize(create_raw_database(path)?)
+}
+
+fn open_store(path: &Path) -> Result<MetadataStore> {
+    MetadataStore::open_database(open_raw_database(path)?)
+}
 
 fn request(dataset: u64, operation: u128, key: &str, expected_generation: u64) -> UploadRequest {
     UploadRequest {
@@ -26,12 +49,12 @@ fn receipt(request: &UploadRequest, content: &[u8]) -> PreparedReceipt {
 #[test]
 fn publishes_atomically_and_preserves_retry_identity_after_reopen() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("metadata.redb");
+    let path = dir.path().join("metadata.img");
     let upload = request(7, 11, "hello", 0);
     let prepared = receipt(&upload, b"one");
     let expected;
     {
-        let store = MetadataStore::create(&path, CACHE)?;
+        let store = create_store(&path)?;
         store.begin_upload(&upload)?;
         assert!(matches!(
             store.head(DatasetId(7), "hello"),
@@ -44,7 +67,7 @@ fn publishes_atomically_and_preserves_retry_identity_after_reopen() -> Result<()
         expected = store.commit_upload(&upload, &prepared)?;
         assert_eq!(expected.generation, 1);
     }
-    let store = MetadataStore::open(&path, CACHE)?;
+    let store = open_store(&path)?;
     store.begin_upload(&upload)?;
     assert_eq!(store.commit_upload(&upload, &prepared)?, expected);
     assert_eq!(store.head(DatasetId(7), "hello")?, expected);
@@ -72,7 +95,7 @@ fn publishes_atomically_and_preserves_retry_identity_after_reopen() -> Result<()
 #[test]
 fn checks_generation_and_keeps_conflicting_preparation_pending() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let store = MetadataStore::create(dir.path().join("db"), CACHE)?;
+    let store = create_store(&dir.path().join("db.img"))?;
     let first = request(1, 1, "same", 0);
     let competing = request(1, 2, "same", 0);
     store.begin_upload(&first)?;
@@ -103,17 +126,17 @@ fn checks_generation_and_keeps_conflicting_preparation_pending() -> Result<()> {
 #[test]
 fn abort_is_durable_and_dataset_boundaries_are_independent() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("db");
+    let path = dir.path().join("db.img");
     let aborted = request(1, 1, "key", 0);
     {
-        let store = MetadataStore::create(&path, CACHE)?;
+        let store = create_store(&path)?;
         store.begin_upload(&aborted)?;
         assert_eq!(
             store.abort_upload(DatasetId(1), OperationId(1))?,
             OperationDecision::Aborted(aborted.clone())
         );
     }
-    let store = MetadataStore::open(&path, CACHE)?;
+    let store = open_store(&path)?;
     assert!(matches!(
         store.begin_upload(&aborted),
         Err(Error::Conflict(_))
@@ -136,7 +159,7 @@ fn abort_is_durable_and_dataset_boundaries_are_independent() -> Result<()> {
 #[test]
 fn scans_in_binary_order_with_exclusive_cursor_and_bounded_batches() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let store = MetadataStore::create(dir.path().join("db"), CACHE)?;
+    let store = create_store(&dir.path().join("db.img"))?;
     for (dataset, operation) in [(2, 0), (1, 256), (1, 255), (1, u128::MAX)] {
         store.begin_upload(&request(dataset, operation, "key", 0))?;
     }
@@ -174,22 +197,14 @@ fn scans_in_binary_order_with_exclusive_cursor_and_bounded_batches() -> Result<(
 #[test]
 fn refuses_existing_missing_or_unknown_store() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("db");
-    assert!(MetadataStore::open(&path, CACHE).is_err());
+    let path = dir.path().join("db.img");
+    assert!(open_store(&path).is_err());
     assert!(!path.exists());
-    assert!(MetadataStore::create(&path, 0).is_err());
-    assert!(!path.exists());
-    drop(MetadataStore::create(&path, CACHE)?);
-    assert!(MetadataStore::create(&path, CACHE).is_err());
-    assert_eq!(
-        MetadataStore::open(&path, CACHE)?.schema_version()?,
-        SCHEMA_VERSION
-    );
+    drop(create_store(&path)?);
+    assert!(create_store(&path).is_err());
+    assert_eq!(open_store(&path)?.schema_version()?, SCHEMA_VERSION);
     {
-        let db = Database::builder()
-            .set_cache_size(CACHE)
-            .open(&path)
-            .map_err(backend)?;
+        let db = open_raw_database(&path)?;
         let tx = db.begin_write().map_err(backend)?;
         tx.open_table(SYSTEM)
             .map_err(backend)?
@@ -197,10 +212,7 @@ fn refuses_existing_missing_or_unknown_store() -> Result<()> {
             .map_err(backend)?;
         tx.commit().map_err(unknown_commit)?;
     }
-    assert!(matches!(
-        MetadataStore::open(&path, CACHE),
-        Err(Error::Corruption(_))
-    ));
+    assert!(matches!(open_store(&path), Err(Error::Corruption(_))));
     Ok(())
 }
 
@@ -226,12 +238,9 @@ fn decoders_reject_truncation_oversize_unknown_states_and_trailing_bytes() {
 #[test]
 fn rejects_missing_tables_and_wrong_table_types_as_corruption() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("db");
+    let path = dir.path().join("db.img");
     {
-        let db = Database::builder()
-            .set_cache_size(CACHE)
-            .create(&path)
-            .map_err(backend)?;
+        let db = create_raw_database(&path)?;
         let tx = db.begin_write().map_err(backend)?;
         tx.open_table(SYSTEM)
             .map_err(backend)?
@@ -239,32 +248,23 @@ fn rejects_missing_tables_and_wrong_table_types_as_corruption() -> Result<()> {
             .map_err(backend)?;
         tx.commit().map_err(unknown_commit)?;
     }
-    assert!(matches!(
-        MetadataStore::open(&path, CACHE),
-        Err(Error::Corruption(_))
-    ));
+    assert!(matches!(open_store(&path), Err(Error::Corruption(_))));
     {
-        let db = Database::builder()
-            .set_cache_size(CACHE)
-            .open(&path)
-            .map_err(backend)?;
+        let db = open_raw_database(&path)?;
         let tx = db.begin_write().map_err(backend)?;
         let wrong: TableDefinition<u64, u64> = TableDefinition::new("operations");
         tx.open_table(wrong).map_err(backend)?;
         tx.open_table(OBJECTS).map_err(backend)?;
         tx.commit().map_err(unknown_commit)?;
     }
-    assert!(matches!(
-        MetadataStore::open(&path, CACHE),
-        Err(Error::Corruption(_))
-    ));
+    assert!(matches!(open_store(&path), Err(Error::Corruption(_))));
     Ok(())
 }
 
 #[test]
 fn publication_mapping_replays_original_after_overwrite_unlink_and_reopen() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("metadata");
+    let path = dir.path().join("metadata.img");
     let publication = PublicationRequest {
         dataset_id: DatasetId(7),
         key: "key".into(),
@@ -275,7 +275,7 @@ fn publication_mapping_replays_original_after_overwrite_unlink_and_reopen() -> R
     };
     let original;
     {
-        let store = MetadataStore::create(&path, CACHE)?;
+        let store = create_store(&path)?;
         assert!(store.lookup_publication(&publication)?.is_none());
         let upload = store.reserve_publication(&publication)?;
         assert_eq!(store.reserve_publication(&publication)?, upload);
@@ -296,7 +296,7 @@ fn publication_mapping_replays_original_after_overwrite_unlink_and_reopen() -> R
             original.content_hash.unwrap()
         );
     }
-    let store = MetadataStore::open(&path, CACHE)?;
+    let store = open_store(&path)?;
     assert_eq!(
         store.lookup_publication(&publication)?,
         Some(original.clone())
@@ -324,10 +324,10 @@ fn publication_mapping_replays_original_after_overwrite_unlink_and_reopen() -> R
 #[test]
 fn publication_schema_rejects_missing_and_unknown_feature() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("metadata");
-    drop(MetadataStore::create(&path, CACHE)?);
+    let path = dir.path().join("metadata.img");
+    drop(create_store(&path)?);
     {
-        let database = Database::open(&path).map_err(backend)?;
+        let database = open_raw_database(&path)?;
         let tx = database.begin_write().map_err(backend)?;
         tx.open_table(SYSTEM)
             .map_err(backend)?
@@ -335,12 +335,9 @@ fn publication_schema_rejects_missing_and_unknown_feature() -> Result<()> {
             .map_err(backend)?;
         tx.commit().map_err(backend)?;
     }
-    assert!(matches!(
-        MetadataStore::open(&path, CACHE),
-        Err(Error::Corruption(_))
-    ));
+    assert!(matches!(open_store(&path), Err(Error::Corruption(_))));
     {
-        let database = Database::open(&path).map_err(backend)?;
+        let database = open_raw_database(&path)?;
         let tx = database.begin_write().map_err(backend)?;
         tx.open_table(SYSTEM)
             .map_err(backend)?
@@ -348,18 +345,15 @@ fn publication_schema_rejects_missing_and_unknown_feature() -> Result<()> {
             .map_err(backend)?;
         tx.commit().map_err(backend)?;
     }
-    assert!(matches!(
-        MetadataStore::open(&path, CACHE),
-        Err(Error::Corruption(_))
-    ));
+    assert!(matches!(open_store(&path), Err(Error::Corruption(_))));
     Ok(())
 }
 
 #[test]
 fn corrupt_publication_record_fails_closed_before_allocation() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("metadata");
-    let store = MetadataStore::create(&path, CACHE)?;
+    let path = dir.path().join("metadata.img");
+    let store = create_store(&path)?;
     let publication = PublicationRequest {
         dataset_id: DatasetId(7),
         key: "key".into(),
@@ -372,7 +366,7 @@ fn corrupt_publication_record_fails_closed_before_allocation() -> Result<()> {
     key[..8].copy_from_slice(&7u64.to_be_bytes());
     key[8..].copy_from_slice(&publication.request_id.0);
     let table = TableDefinition::<&[u8], &[u8]>::new("object_publications");
-    for value in [vec![0; 48], vec![2; 49], vec![0; 70_000]] {
+    for value in [vec![0; 48], vec![2; 49], vec![0; 65_536]] {
         {
             let tx = store.database.begin_write().map_err(backend)?;
             tx.open_table(table)
@@ -393,17 +387,18 @@ fn corrupt_publication_record_fails_closed_before_allocation() -> Result<()> {
 fn terminal_outbox_is_atomic_bounded_acknowledged_and_retries_reenqueue() -> Result<()> {
     use crate::outbox::OUTBOX;
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("metadata");
-    let store = MetadataStore::create(&path, CACHE)?;
+    let path = dir.path().join("metadata.img");
+    let store = create_store(&path)?;
     let target = request(7, 10_000, "target", 0);
     let prepared = receipt(&target, b"target");
     store.begin_upload(&target)?;
-    // A complete valid bounded queue, filled in one reference transaction to keep the test cheap.
-    {
+    // Fill a complete valid bounded queue in small native transactions within the write op limit.
+    let ids: Vec<usize> = (1..=MAX_DECISION_OUTBOX).collect();
+    for chunk in ids.chunks(64) {
         let tx = store.database.begin_write().map_err(backend)?;
         let mut operations = tx.open_table(OPERATIONS).map_err(backend)?;
         let mut queue = tx.open_table(OUTBOX).map_err(backend)?;
-        for id in 1..=MAX_DECISION_OUTBOX {
+        for &id in chunk {
             let mut record =
                 OperationRecord::pending(request(7, id as u128, &format!("old/{id}"), 0));
             record.outcome = Outcome::Aborted;
@@ -487,7 +482,7 @@ fn terminal_outbox_is_atomic_bounded_acknowledged_and_retries_reenqueue() -> Res
     let next = store.scan_outbox(Some(after), 1)?;
     assert_ne!(next.first(), first.last());
     drop(store);
-    let store = MetadataStore::open(&path, CACHE)?;
+    let store = open_store(&path)?;
     assert_eq!(
         store.scan_outbox(Some((DatasetId(7), OperationId(9999))), 128)?,
         vec![decision]
@@ -499,16 +494,16 @@ fn terminal_outbox_is_atomic_bounded_acknowledged_and_retries_reenqueue() -> Res
 fn abort_outbox_and_required_feature_survive_reopen_and_reject_corruption() -> Result<()> {
     use crate::outbox::OUTBOX;
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("metadata");
+    let path = dir.path().join("metadata.img");
     let upload = request(9, 2, "aborted", 0);
     {
-        let store = MetadataStore::create(&path, CACHE)?;
+        let store = create_store(&path)?;
         store.begin_upload(&upload)?;
         assert!(store.scan_outbox(None, 128)?.is_empty());
         store.abort_upload(upload.dataset_id, upload.operation_id)?;
     }
     {
-        let store = MetadataStore::open(&path, CACHE)?;
+        let store = open_store(&path)?;
         assert_eq!(
             store.scan_outbox(None, 128)?,
             vec![OperationDecision::Aborted(upload.clone())]
@@ -532,7 +527,7 @@ fn abort_outbox_and_required_feature_survive_reopen_and_reject_corruption() -> R
         ));
     }
     {
-        let database = Database::open(&path).map_err(backend)?;
+        let database = open_raw_database(&path)?;
         let tx = database.begin_write().map_err(backend)?;
         tx.open_table(SYSTEM)
             .map_err(backend)?
@@ -540,10 +535,7 @@ fn abort_outbox_and_required_feature_survive_reopen_and_reject_corruption() -> R
             .map_err(backend)?;
         tx.commit().map_err(backend)?;
     }
-    assert!(matches!(
-        MetadataStore::open(&path, CACHE),
-        Err(Error::Corruption(_))
-    ));
+    assert!(matches!(open_store(&path), Err(Error::Corruption(_))));
     Ok(())
 }
 
@@ -551,10 +543,7 @@ fn abort_outbox_and_required_feature_survive_reopen_and_reject_corruption() -> R
 fn describe_uses_the_current_namespace_record_for_identity_and_attributes_without_history_lookup()
 -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let store = std::sync::Arc::new(MetadataStore::create(
-        directory.path().join("describe"),
-        CACHE,
-    )?);
+    let store = Arc::new(create_store(&directory.path().join("describe.img"))?);
     let upload = request(7, 42, "source", 0);
     store.begin_upload(&upload)?;
     store.commit_object(
@@ -595,7 +584,7 @@ fn describe_uses_the_current_namespace_record_for_identity_and_attributes_withou
 #[test]
 fn list_objects_at_isolates_snapshot_and_matches_pagination_and_metadata_semantics() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let raw = std::sync::Arc::new(volume::Store::new(
+    let raw = Arc::new(volume::Store::new(
         volume::device::Group::create_image(dir.path().join("pool.img"), 64 << 20)?,
         volume::Limits::default(),
     )?);
@@ -704,7 +693,7 @@ fn list_objects_at_isolates_snapshot_and_matches_pagination_and_metadata_semanti
     ));
 
     // Rejects snapshot belonging to another Store.
-    let other_raw = std::sync::Arc::new(volume::Store::new(
+    let other_raw = Arc::new(volume::Store::new(
         volume::device::Group::create_image(dir.path().join("other.img"), 64 << 20)?,
         volume::Limits::default(),
     )?);

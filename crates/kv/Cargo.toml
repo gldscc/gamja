@@ -7,7 +7,6 @@ publish = false
 [dependencies]
 model = { path = "../model" }
 volume = { path = "../volume" }
-redb = "4.5.0"
 
 [dev-dependencies]
 tempfile = "3"

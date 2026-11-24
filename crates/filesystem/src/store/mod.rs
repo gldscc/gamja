@@ -1,11 +1,9 @@
 use crate::{format::*, model::*, object::ledger::OBJECT_OPERATIONS};
 use ::model::{CommittedObject, DatasetId, OperationDecision, PreparedReceipt};
 use contracts::{BlobPort, NamespacePort};
-use kv::{Database, Durability, backends::FileBackend};
+use kv::Database;
 use std::{
     collections::HashMap,
-    fs::{File, OpenOptions},
-    path::Path,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -73,53 +71,6 @@ pub(crate) fn export_identity_in(
 }
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
-    pub fn stored_dataset(path: impl AsRef<Path>, cache: usize) -> Result<DatasetId> {
-        if cache == 0 {
-            return Err(Error::Invalid);
-        }
-        let database = Database::builder()
-            .set_cache_size(cache)
-            .open(path)
-            .map_err(backend)?;
-        let tx = database.begin_read().map_err(backend)?;
-        let table = tx.open_table(SYSTEM).map_err(backend)?;
-        let dataset = table
-            .get("dataset")
-            .map_err(backend)?
-            .ok_or_else(|| corrupt("missing filesystem dataset"))?
-            .value();
-        Ok(DatasetId(dataset))
-    }
-    pub fn create(
-        path: impl AsRef<Path>,
-        dataset: DatasetId,
-        allocator: Arc<M>,
-        blob: Arc<B>,
-        cache: usize,
-    ) -> Result<Self> {
-        if cache == 0 {
-            return Err(Error::Invalid);
-        }
-        let path = path.as_ref();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path)?;
-        let database = Database::builder()
-            .set_cache_size(cache)
-            .create_with_backend(FileBackend::new(file).map_err(backend)?)
-            .map_err(backend)?;
-        let fs = Self::initialize(database, dataset, allocator, blob)?;
-        File::open(
-            path.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        )?
-        .sync_all()?;
-        Ok(fs)
-    }
-
     pub fn initialize(
         database: Database,
         dataset: DatasetId,
@@ -137,8 +88,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         blob: Arc<B>,
         publish: impl FnOnce(&kv::WriteTransaction<'_>) -> Result<()>,
     ) -> Result<Self> {
-        let mut tx = database.begin_write().map_err(backend)?;
-        tx.set_durability(Durability::Immediate).map_err(backend)?;
+        let tx = database.begin_write().map_err(backend)?;
         {
             let mut system = tx.open_table(SYSTEM).map_err(backend)?;
             if system.len().map_err(backend)? != 0 {
@@ -218,23 +168,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             native_reads: None,
             approval: None,
         })
-    }
-
-    pub fn open(
-        path: impl AsRef<Path>,
-        dataset: DatasetId,
-        allocator: Arc<M>,
-        blob: Arc<B>,
-        cache: usize,
-    ) -> Result<Self> {
-        if cache == 0 {
-            return Err(Error::Invalid);
-        }
-        let database = Database::builder()
-            .set_cache_size(cache)
-            .open(path)
-            .map_err(backend)?;
-        Self::open_database(database, dataset, allocator, blob)
     }
 
     pub fn open_database(
@@ -379,8 +312,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         };
         self.blob
             .apply_decision(&OperationDecision::Committed(object))?;
-        let mut tx = self.begin_write()?;
-        tx.set_durability(Durability::Immediate).map_err(backend)?;
+        let tx = self.begin_write()?;
         tx.open_table(DECISIONS)
             .map_err(backend)?
             .remove(operation_key(receipt.dataset_id, receipt.operation_id).as_slice())

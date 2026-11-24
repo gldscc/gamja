@@ -257,6 +257,10 @@ mod tests {
             nfs_batching: None,
             commit_metrics: Some(status),
             frame_reads: None,
+            replication_rpc: None,
+            replication: None,
+            reconcile: None,
+            stripe_manifest: None,
         };
         let encoded = serde_json::to_vec(&reply).unwrap();
         assert!(encoded.len() < 8192);

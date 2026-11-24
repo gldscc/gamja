@@ -32,8 +32,8 @@ fn exact_key_orders_conditions_without_holding_another_key_and_recovers() -> Res
     let view = View::new(pool.store.clone())?;
     let journal = ApprovalJournal::recover(
         [
-            Shard::create_segmented(&a, pool.store.clone(), 0)?,
-            Shard::create_segmented(&b, pool.store.clone(), 1)?,
+            Shard::create_segmented(&a, pool.store.clone(), 2)?,
+            Shard::create_segmented(&b, pool.store.clone(), 3)?,
         ],
         |_, _, _| unreachable!("new journal"),
     )?;
@@ -170,8 +170,8 @@ fn exact_key_orders_conditions_without_holding_another_key_and_recovers() -> Res
     let view = View::new(pool.store.clone())?;
     let journal = ApprovalJournal::recover(
         [
-            Shard::open(&a, pool.store.clone(), 0)?,
-            Shard::open(&b, pool.store.clone(), 1)?,
+            Shard::open(&a, pool.store.clone(), 2)?,
+            Shard::open(&b, pool.store.clone(), 3)?,
         ],
         |payload, record, decision| view.project(payload, record, decision),
     )?;

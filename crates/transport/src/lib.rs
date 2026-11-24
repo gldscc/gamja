@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod control;
+pub mod replication;
 pub mod server;
 mod tls;
 mod wire;
@@ -9,6 +10,7 @@ mod wire;
 pub use client::{
     BlobClient, BlockAdminClient, BlockClient, ClientConfig, MetadataClient, ObjectClient,
 };
+pub use replication::{ReplicationClient, start_replication, start_replication_tls};
 pub use server::{
     BlockAdminPeer, ServerConfig, ServerHandle, start_blob, start_block, start_block_tls,
     start_metadata, start_objects, start_objects_tls,

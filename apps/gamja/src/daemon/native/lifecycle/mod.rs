@@ -1,7 +1,9 @@
 //! Incremental maintenance; stop waits actual blocking work rather than aborting its future.
 
 mod approval;
+mod replication;
 pub(crate) use approval::ApprovalWorkers;
+pub(crate) use replication::ReplicationHandle;
 
 use contracts::containers::{Directory, Kind};
 use model::{Error, Result};

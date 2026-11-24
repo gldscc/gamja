@@ -78,8 +78,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
                 let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
                 let _ns = self.namespace.lock().map_err(|_| Error::Resource)?;
-                let mut tx = self.begin_write()?;
-                tx.set_durability(Durability::Immediate).map_err(backend)?;
+                let tx = self.begin_write()?;
                 if epoch_in(&tx)? != epoch {
                     return Err(Error::Conflict);
                 }
@@ -197,8 +196,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                         )?;
                         {
                             let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
-                            let mut tx = self.begin_write()?;
-                            tx.set_durability(Durability::Immediate).map_err(backend)?;
+                            let tx = self.begin_write()?;
                             tx.open_table(TREE_OWNERS)
                                 .map_err(backend)?
                                 .insert(child_target, root)
@@ -245,8 +243,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                         )?;
                         {
                             let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
-                            let mut tx = self.begin_write()?;
-                            tx.set_durability(Durability::Immediate).map_err(backend)?;
+                            let tx = self.begin_write()?;
                             let mut n = node_in(&tx, created.inode)?;
                             n.attrs.mode = a.mode & 0o777;
                             n.attrs.uid = a.uid;
@@ -269,8 +266,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let result = self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
             let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
             let _ns = self.namespace.lock().map_err(|_| Error::Resource)?;
-            let mut tx = self.begin_write()?;
-            tx.set_durability(Durability::Immediate).map_err(backend)?;
+            let tx = self.begin_write()?;
             if epoch_in(&tx)? != epoch || cancel.load(Ordering::Acquire) {
                 return Err(Error::Conflict);
             }

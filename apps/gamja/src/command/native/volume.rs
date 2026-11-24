@@ -5,8 +5,50 @@ fn open_physical(configuration: &std::ffi::OsString) -> Result<pool::OfflinePool
     let settings = super::native::Settings::read(Path::new(configuration))?;
     pool::OfflinePool::open_for_physical_maintenance(
         &settings.recovered_members()?,
+        settings.approval_directory.as_deref(),
         settings.limits()?,
     )
+}
+
+fn parse_format_device(rest: &[OsString]) -> Result<(&Path, bool)> {
+    let mut approval_dir: Option<&Path> = None;
+    let mut destroy = false;
+    let mut require_blank = false;
+    let mut index = 0;
+    while index < rest.len() {
+        let flag = text(&rest[index])?;
+        match flag {
+            "--approval-directory" => {
+                if approval_dir.is_some() || index + 1 >= rest.len() {
+                    return Err(Error::InvalidArgument(USAGE));
+                }
+                approval_dir = Some(Path::new(&rest[index + 1]));
+                index += 2;
+            }
+            "--destroy-existing-data" => {
+                if destroy {
+                    return Err(Error::InvalidArgument(USAGE));
+                }
+                destroy = true;
+                index += 1;
+            }
+            "--require-blank-device" => {
+                if require_blank {
+                    return Err(Error::InvalidArgument(USAGE));
+                }
+                require_blank = true;
+                index += 1;
+            }
+            _ => return Err(Error::InvalidArgument(USAGE)),
+        }
+    }
+    let approval_dir = approval_dir.ok_or(Error::InvalidArgument(
+        "format-device requires --approval-directory <DIR>",
+    ))?;
+    if !destroy {
+        return Err(Error::InvalidArgument(USAGE));
+    }
+    Ok((approval_dir, require_blank))
 }
 
 pub fn handles(command: &str) -> bool {
@@ -28,13 +70,21 @@ pub fn run(args: &[OsString]) -> Result<()> {
         [command, configuration] if command == "inspect-devices" => {
             println!("{}", native::inspect_devices(Path::new(configuration))?);
         }
-        [command, path, confirm, guard]
-            if command == "format-device"
-                && confirm == "--destroy-existing-data"
-                && guard == "--require-blank-device" =>
-        {
-            let pool =
-                pool::Pool::format_device_if_blank(Path::new(path), ::volume::Limits::default())?;
+        [command, path, rest @ ..] if command == "format-device" && !rest.is_empty() => {
+            let (approval_dir, require_blank) = parse_format_device(rest)?;
+            let pool = if require_blank {
+                pool::Pool::format_device_if_blank(
+                    Path::new(path),
+                    approval_dir,
+                    ::volume::Limits::default(),
+                )?
+            } else {
+                pool::Pool::format_device(
+                    Path::new(path),
+                    approval_dir,
+                    ::volume::Limits::default(),
+                )?
+            };
             println!("{:?}", pool.stats()?);
         }
         [command, path, capacity] if command == "create-image" => {
@@ -45,10 +95,15 @@ pub fn run(args: &[OsString]) -> Result<()> {
             )?;
             println!("{:?}", pool.stats()?);
         }
-        [command, path, confirm]
-            if command == "format-device" && confirm == "--destroy-existing-data" =>
+        [command, path, capacity, flag, approval_dir]
+            if command == "create-image" && flag == "--approval-directory" =>
         {
-            let pool = pool::Pool::format_device(Path::new(path), ::volume::Limits::default())?;
+            let pool = pool::Pool::create_image_with_approval(
+                Path::new(path),
+                number(capacity)?,
+                Some(Path::new(approval_dir)),
+                ::volume::Limits::default(),
+            )?;
             println!("{:?}", pool.stats()?);
         }
         [command, configuration] if command == "info" => {
@@ -81,6 +136,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
                 "{:?}",
                 pool::Pool::collect_offline(
                     &settings.recovered_members()?,
+                    settings.approval_directory.as_deref(),
                     settings.limits()?,
                     options,
                     Duration::from_secs(60),

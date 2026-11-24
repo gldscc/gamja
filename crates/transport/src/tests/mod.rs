@@ -32,12 +32,18 @@ fn config() -> ServerConfig {
 }
 fn blob_server() -> (
     tempfile::TempDir,
-    Arc<blob::BlobStore>,
+    Arc<pool::blob::NativeBlob>,
     ServerHandle,
     BlobClient,
 ) {
     let parent = tempfile::tempdir().unwrap();
-    let backend = Arc::new(blob::BlobStore::create(parent.path().join("blob")).unwrap());
+    let pool = pool::Pool::create_image(
+        parent.path().join("pool.img"),
+        128 << 20,
+        volume::Limits::default(),
+    )
+    .unwrap();
+    let backend = pool.blob();
     let server = start_blob(config(), backend.clone()).unwrap();
     let client = BlobClient::new(server.address(), TOKEN).unwrap();
     (parent, backend, server, client)
@@ -49,9 +55,13 @@ fn metadata_server() -> (
     MetadataClient,
 ) {
     let parent = tempfile::tempdir().unwrap();
-    let backend = Arc::new(
-        metadata::MetadataStore::create(parent.path().join("metadata.redb"), 1024 * 1024).unwrap(),
-    );
+    let pool = pool::Pool::create_image(
+        parent.path().join("pool.img"),
+        128 << 20,
+        volume::Limits::default(),
+    )
+    .unwrap();
+    let backend = pool.metadata();
     let server = start_metadata(config(), backend.clone()).unwrap();
     let client = MetadataClient::new(server.address(), TOKEN).unwrap();
     (parent, backend, server, client)

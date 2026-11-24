@@ -44,7 +44,7 @@ restricted. To isolate host CPU and disk contention, reserve nodes and use
 `nodeSelector` and `tolerations` for authority placement.
 
 If moving an existing authority, stop the old process before copying its closed
-`topology.redb` to the new retained claim. Reuse the authority credentials or
+`topology.img` to the new retained claim. Reuse the authority credentials or
 update the clients' trust material and Service address. Keep published gateway
 routes and existing CSI grants in place during the migration. Start the
 authority before bootstrapping a new managed gateway. A gateway with published

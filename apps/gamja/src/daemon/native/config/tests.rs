@@ -974,3 +974,123 @@ fn removed_storage_options_are_rejected_before_devices_open() {
         assert!(Settings::check_env_with(config).is_err(), "{key}");
     }
 }
+
+#[test]
+fn replication_config_validates_mtls_directories_ports_and_env_overlays() {
+    let mut env = required();
+    assert!(
+        Settings::check_env_with(env.clone())
+            .unwrap()
+            .replication
+            .is_none()
+    );
+
+    env.extend(pairs(&[
+        (
+            "GAMJA_CONFIG__REPLICATION__REPLICA_ID",
+            "00000000000000000000000000000001",
+        ),
+        (
+            "GAMJA_CONFIG__REPLICATION__GROUP_ID",
+            "000000000000000000000000000000aa",
+        ),
+        ("GAMJA_CONFIG__REPLICATION__NODE", "node-a"),
+        ("GAMJA_CONFIG__REPLICATION__RACK", "rack-1"),
+        ("GAMJA_CONFIG__REPLICATION__ROLE", "primary"),
+        ("GAMJA_CONFIG__REPLICATION__TERM", "3"),
+        ("GAMJA_CONFIG__REPLICATION__BIND", "127.0.0.1:19501"),
+        ("GAMJA_CONFIG__REPLICATION__TOKEN_FILE", "repl.token"),
+        ("GAMJA_CONFIG__REPLICATION__SHARD_DIRECTORY", "shards"),
+        ("GAMJA_CONFIG__REPLICATION__CATCHUP_DIRECTORY", "catchup"),
+        ("GAMJA_CONFIG__REPLICATION__RPC_TIMEOUT_MS", "2500"),
+        ("GAMJA_CONFIG__REPLICATION__ERASURE__KIND", "rs"),
+        ("GAMJA_CONFIG__REPLICATION__ERASURE__DATA_SHARDS", "2"),
+        ("GAMJA_CONFIG__REPLICATION__ERASURE__PARITY_SHARDS", "1"),
+        ("GAMJA_CONFIG__REPLICATION__RECONCILE__GRACE_WINDOW_SECS", "120"),
+        (
+            "GAMJA_CONFIG__REPLICATION__RECONCILE__VERIFY_CHECKSUMS_ON_SCRUB",
+            "true",
+        ),
+        (
+            "GAMJA_CONFIG__REPLICATION__PEERS",
+            r#"[{"replica_id":"00000000000000000000000000000002","node":"node-b","rack":"rack-2","address":"127.0.0.1:19502"}]"#,
+        ),
+    ]));
+    let settings = Settings::check_env_with(env.clone()).unwrap();
+    let repl = settings.replication.as_ref().unwrap();
+    assert_eq!(repl.role, ReplicationRole::Primary);
+    assert_eq!(repl.term, 3);
+    assert_eq!(repl.rpc_timeout_ms, 2500);
+    assert_eq!(repl.reconcile.grace_window_secs, 120);
+    assert_eq!(repl.peers.len(), 1);
+    assert!(repl.shard_directory.is_absolute());
+    assert!(repl.catchup_directory.is_absolute());
+
+    // Non-loopback bind without mTLS fails closed.
+    let mut remote_bind = env.clone();
+    remote_bind.retain(|(k, _)| k != "GAMJA_CONFIG__REPLICATION__BIND");
+    remote_bind.extend(pairs(&[(
+        "GAMJA_CONFIG__REPLICATION__BIND",
+        "192.0.2.10:19501",
+    )]));
+    assert!(Settings::check_env_with(remote_bind.clone()).is_err());
+
+    // Providing mTLS allows non-loopback bind.
+    remote_bind.extend(pairs(&[
+        ("GAMJA_CONFIG__REPLICATION__TLS__CA_FILE", "ca.crt"),
+        (
+            "GAMJA_CONFIG__REPLICATION__TLS__CERTIFICATE_FILE",
+            "node.crt",
+        ),
+        ("GAMJA_CONFIG__REPLICATION__TLS__KEY_FILE", "node.key"),
+    ]));
+    assert!(Settings::check_env_with(remote_bind).is_ok());
+
+    // Overlapping shard_directory and catchup_directory fails closed.
+    let mut overlap = env.clone();
+    overlap.retain(|(k, _)| k != "GAMJA_CONFIG__REPLICATION__CATCHUP_DIRECTORY");
+    overlap.extend(pairs(&[(
+        "GAMJA_CONFIG__REPLICATION__CATCHUP_DIRECTORY",
+        "shards/catchup",
+    )]));
+    assert!(Settings::check_env_with(overlap).is_err());
+
+    // Sharing listener port with health listener fails closed.
+    let mut port_clash = env.clone();
+    port_clash.extend(pairs(&[("GAMJA_CONFIG__HEALTH__BIND", "127.0.0.1:19501")]));
+    assert!(Settings::check_env_with(port_clash).is_err());
+
+    // Primary with term 0 fails closed.
+    let mut zero_term = env.clone();
+    zero_term.retain(|(k, _)| k != "GAMJA_CONFIG__REPLICATION__TERM");
+    zero_term.extend(pairs(&[("GAMJA_CONFIG__REPLICATION__TERM", "0")]));
+    assert!(Settings::check_env_with(zero_term).is_err());
+
+    // Explicit approval_directory accepted via env and rejected when overlapping
+    // replication shard_directory/catchup_directory or residing under /dev.
+    let mut with_approval = env.clone();
+    with_approval.extend(pairs(&[(
+        "GAMJA_CONFIG__APPROVAL_DIRECTORY",
+        "/var/lib/gamja/approval",
+    )]));
+    let parsed = Settings::check_env_with(with_approval).unwrap();
+    assert_eq!(
+        parsed.approval_directory.as_deref(),
+        Some(Path::new("/var/lib/gamja/approval"))
+    );
+
+    for bad in [
+        "/dev",
+        "/dev/gamja-approval",
+        "shards",
+        "shards/sub",
+        "catchup",
+    ] {
+        let mut clash = env.clone();
+        clash.extend(pairs(&[("GAMJA_CONFIG__APPROVAL_DIRECTORY", bad)]));
+        assert!(
+            Settings::check_env_with(clash).is_err(),
+            "expected approval_directory={bad} to be rejected"
+        );
+    }
+}

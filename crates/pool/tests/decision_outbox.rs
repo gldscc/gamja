@@ -1,7 +1,7 @@
 use contracts::{BlobPort, DecisionOutbox, MetadataPort, NamespacePort};
 use metadata::MetadataStore;
 use model::{DatasetId, OperationId, UploadRequest};
-use pool::{Pool, SYSTEM_DATASET, blob::StageKind};
+use pool::{OfflinePool, Pool, SYSTEM_DATASET, blob::StageKind};
 use std::io::Cursor;
 
 #[test]
@@ -31,9 +31,12 @@ fn emergency_owner_is_drained_and_preserves_queued_work_until_normal_reopen() {
         metadata.commit_upload(&request, &receipt).unwrap();
     }
     {
-        let pool =
-            Pool::open_for_maintenance(std::slice::from_ref(&image), volume::Limits::default())
-                .unwrap();
+        let pool = OfflinePool::open_for_maintenance(
+            std::slice::from_ref(&image),
+            None,
+            volume::Limits::default(),
+        )
+        .unwrap();
         assert!(
             pool.raw_store().snapshot().is_err(),
             "maintenance open must never admit requests"

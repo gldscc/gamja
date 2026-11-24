@@ -1,21 +1,20 @@
 use crate::{
-    AccessGuard, Key, Result, Value, backend,
+    AccessGuard, Key, Result, Value,
     encoding::{self, Kind},
     transaction::Source,
 };
 use std::{
     borrow::Borrow,
+    marker::PhantomData,
     ops::{Bound, RangeBounds},
     sync::Arc,
 };
 
 pub struct Range<'range, 'db, K: Key + 'static, V: Value + 'static> {
-    inner: Inner<'range, 'db, K, V>,
+    inner: RawRange<'range, 'db>,
+    _types: PhantomData<(K, V)>,
 }
-enum Inner<'range, 'db, K: Key + 'static, V: Value + 'static> {
-    File(Box<redb::Range<'range, K, V>>),
-    Raw(RawRange<'range, 'db>),
-}
+
 struct RawRange<'range, 'db> {
     source: Source<'range, 'db>,
     prefix: Arc<volume::Value>,
@@ -25,6 +24,7 @@ struct RawRange<'range, 'db> {
     value: Kind,
     finished: bool,
 }
+
 struct Row {
     key: Arc<volume::Value>,
     value: RowValue,
@@ -32,17 +32,13 @@ struct Row {
     key_kind: Kind,
     value_kind: Kind,
 }
+
 enum RowValue {
     Value(volume::Value),
     Scan(Arc<volume::Scan>),
 }
 
 impl<'range, 'db, K: Key + 'static, V: Value + 'static> Range<'range, 'db, K, V> {
-    pub(crate) fn file(range: redb::Range<'range, K, V>) -> Self {
-        Self {
-            inner: Inner::File(Box::new(range)),
-        }
-    }
     pub(crate) fn raw<'k, KR>(
         source: Source<'range, 'db>,
         prefix: Arc<volume::Value>,
@@ -79,7 +75,7 @@ impl<'range, 'db, K: Key + 'static, V: Value + 'static> Range<'range, 'db, K, V>
             value => value,
         };
         Ok(Self {
-            inner: Inner::Raw(RawRange {
+            inner: RawRange {
                 source,
                 prefix,
                 lower,
@@ -87,10 +83,12 @@ impl<'range, 'db, K: Key + 'static, V: Value + 'static> Range<'range, 'db, K, V>
                 key,
                 value,
                 finished: false,
-            }),
+            },
+            _types: PhantomData,
         })
     }
-    fn raw_row(row: Row) -> Result<(AccessGuard<'range, K>, AccessGuard<'range, V>)> {
+
+    fn raw_row(row: Row) -> Result<(AccessGuard<K>, AccessGuard<V>)> {
         let key = AccessGuard::raw_key(row.key, row.prefix, row.key_kind)?;
         let value = match row.value {
             RowValue::Value(value) => AccessGuard::raw_value(value, row.value_kind)?,
@@ -99,48 +97,37 @@ impl<'range, 'db, K: Key + 'static, V: Value + 'static> Range<'range, 'db, K, V>
         Ok((key, value))
     }
 }
-impl<'range, 'db, K: Key + 'static, V: Value + 'static> Iterator for Range<'range, 'db, K, V> {
-    type Item = Result<(AccessGuard<'range, K>, AccessGuard<'range, V>)>;
+
+impl<K: Key + 'static, V: Value + 'static> Iterator for Range<'_, '_, K, V> {
+    type Item = Result<(AccessGuard<K>, AccessGuard<V>)>;
+
     fn next(&mut self) -> Option<Self::Item> {
-        match &mut self.inner {
-            Inner::File(range) => range.next().map(|entry| {
-                entry
-                    .map(|(k, v)| (AccessGuard::file(k), AccessGuard::file(v)))
-                    .map_err(backend)
-            }),
-            Inner::Raw(range) => match range.next(false) {
-                Ok(None) => None,
-                Ok(Some(row)) => {
-                    let result = Self::raw_row(row);
-                    if result.is_err() {
-                        range.finished = true;
-                    }
-                    Some(result)
+        match self.inner.next(false) {
+            Ok(None) => None,
+            Ok(Some(row)) => {
+                let result = Self::raw_row(row);
+                if result.is_err() {
+                    self.inner.finished = true;
                 }
-                Err(error) => Some(Err(error)),
-            },
+                Some(result)
+            }
+            Err(error) => Some(Err(error)),
         }
     }
 }
+
 impl<K: Key + 'static, V: Value + 'static> DoubleEndedIterator for Range<'_, '_, K, V> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        match &mut self.inner {
-            Inner::File(range) => range.next_back().map(|entry| {
-                entry
-                    .map(|(k, v)| (AccessGuard::file(k), AccessGuard::file(v)))
-                    .map_err(backend)
-            }),
-            Inner::Raw(range) => match range.next(true) {
-                Ok(None) => None,
-                Ok(Some(row)) => {
-                    let result = Self::raw_row(row);
-                    if result.is_err() {
-                        range.finished = true;
-                    }
-                    Some(result)
+        match self.inner.next(true) {
+            Ok(None) => None,
+            Ok(Some(row)) => {
+                let result = Self::raw_row(row);
+                if result.is_err() {
+                    self.inner.finished = true;
                 }
-                Err(error) => Some(Err(error)),
-            },
+                Some(result)
+            }
+            Err(error) => Some(Err(error)),
         }
     }
 }
@@ -159,6 +146,7 @@ impl RawRange<'_, '_> {
         };
         lower && upper && key.starts_with(self.prefix.as_slice())
     }
+
     fn next(&mut self, reverse: bool) -> Result<Option<Row>> {
         if self.finished {
             return Ok(None);
@@ -169,6 +157,7 @@ impl RawRange<'_, '_> {
         }
         result
     }
+
     fn advance(&mut self, reverse: bool) -> Result<Option<Row>> {
         let chosen = if reverse { &self.upper } else { &self.lower };
         let (cursor, inclusive) = match chosen {

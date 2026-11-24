@@ -220,7 +220,7 @@ try:
         (directory/'ca.crt').write_bytes(ca.read_bytes())
         write(directory/'peer-token', 's' * 48)
     cp_tls = dict(ca_file='/test/ca.crt',certificate_file='/test/tls.crt',key_file='/test/tls.key')
-    write(work/'control/server.json',dict(bind='0.0.0.0:9444',state='/state/topology.redb',
+    write(work/'control/server.json',dict(bind='0.0.0.0:9444',state='/state/topology.img',
                                          token_file='/test/control-token',admin_token_file='/test/admin-token',tls=cp_tls))
     write(work/'control/control-token','c' * 48)
     write(work/'control/admin-token','a' * 48)

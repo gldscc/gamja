@@ -1,9 +1,8 @@
 # Shared object view over the persistent filesystem
 
 `FileObjects::new(Arc<FileSystem<M,B>>)` implements `contracts::ObjectService`
-for exactly one dataset. The same filesystem instance can be exported by NFS.
-This is the file/redb reference backend; it does not implement or claim the
-future direct Block PVC engine.
+for exactly one dataset over the native COW `FileSystem`. The same filesystem
+instance can be exported by NFS and WebDAV.
 
 S3 keys map to POSIX path components: nonempty, at most 255 UTF-8 bytes per
 component and 4096 bytes in total. Leading/trailing slash, empty components,
@@ -30,11 +29,11 @@ transaction as the target name. It is attached to the exact content revision.
 The gateway therefore needs no separately committed object sidecar.
 
 Reads protect inode lifetime and check the requested generation/change under the
-same filesystem stripe lock as each 64 KiB frame. A concurrent mutation returns
-Conflict rather than successful mixed-version data. A caller may have received
-an old-version prefix before the error; HTTP must terminate that body as a
-failed stream. This reference implementation does not retain full immutable
-file snapshots across arbitrary mutations.
+same filesystem stripe lock as each 64 KiB frame (or use pinned native snapshots
+when native read hooks are attached). A concurrent mutation on the unpinned path
+returns Conflict rather than successful mixed-version data. A caller may have
+received an old-version prefix before the error; HTTP must terminate that body
+as a failed stream.
 
 Listings return at most 128 objects, sorted by the complete key, with exclusive
 cursors. The current baseline streams the tree with bounded path/depth state and

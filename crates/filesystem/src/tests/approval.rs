@@ -1,3 +1,4 @@
+use super::blob::TestBlob;
 use crate::{
     ApprovedBatch, ApprovedEdit, ApprovedPayload, ApprovedView, ApprovedWrite, ApprovedWriteCheck,
     ApprovedWriteOutcome, AtomicBlockPlan, AtomicBlockWriter, BLOCK_BYTES, CowBarrierScope,
@@ -9,7 +10,6 @@ use ::model::{
     ChunkId, CommittedObject, DatasetId, ObjectCondition, OperationDecision, OperationId,
     PreparedReceipt, PublicationRequest,
 };
-use blob::BlobStore;
 use contracts::{
     BlobPort, FileProperty,
     frames::{Bytes, CopyWriter, FrameCredit, FrameSink, VerifiedBlobSource},
@@ -42,7 +42,7 @@ impl ApprovedPayload for VecPayload {
 }
 
 struct MockBlob {
-    inner: BlobStore,
+    inner: TestBlob,
     next_op: AtomicU64,
     atomic_encodes: AtomicUsize,
 }
@@ -50,7 +50,7 @@ struct MockBlob {
 impl MockBlob {
     fn new(path: &std::path::Path) -> Arc<Self> {
         Arc::new(Self {
-            inner: BlobStore::create(path).unwrap(),
+            inner: TestBlob::create(path),
             next_op: AtomicU64::new(10_000),
             atomic_encodes: AtomicUsize::new(0),
         })
@@ -458,8 +458,10 @@ fn fixture(
         )
         .unwrap(),
     );
-    let metadata = Arc::new(MetadataStore::create(dir.join("metadata"), 1 << 20).unwrap());
-    let blob = MockBlob::new(&dir.join("blob"));
+    let metadata = Arc::new(
+        MetadataStore::initialize(kv::Database::raw(store.clone(), b"metadata").unwrap()).unwrap(),
+    );
+    let blob = MockBlob::new(&dir.join("blob.img"));
     let approval = MockApproval::new(store.clone(), blob.clone());
     let files = Arc::new(
         FileSystem::initialize(
@@ -1135,8 +1137,10 @@ fn publish_prepared_and_unbound_write_checked_enforce_barriers_and_generation() 
         )
         .unwrap(),
     );
-    let metadata = Arc::new(MetadataStore::create(dir.path().join("metadata"), 1 << 20).unwrap());
-    let blob = MockBlob::new(&dir.path().join("blob"));
+    let metadata = Arc::new(
+        MetadataStore::initialize(kv::Database::raw(store.clone(), b"metadata").unwrap()).unwrap(),
+    );
+    let blob = MockBlob::new(&dir.path().join("blob.img"));
     let unbound = FileSystem::initialize(
         kv::Database::raw(store.clone(), b"prep-ns").unwrap(),
         DATASET,

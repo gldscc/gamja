@@ -1,20 +1,52 @@
 use crate::{FileSystem, model::*};
 use ::model::DatasetId;
-use blob::BlobStore;
 use contracts::NamespacePort;
 use metadata::MetadataStore;
 use std::sync::Arc;
 
-type Fs = FileSystem<MetadataStore, BlobStore>;
+pub(crate) mod blob;
+
+type Fs = FileSystem<MetadataStore, blob::TestBlob>;
+
 fn setup(path: &std::path::Path) -> Fs {
-    let metadata = Arc::new(MetadataStore::create(path.join("metadata"), 1024 * 1024).unwrap());
-    let blob = Arc::new(BlobStore::create(path.join("blob")).unwrap());
-    FileSystem::create(
-        path.join("filesystem"),
+    let store = Arc::new(
+        volume::Store::new(
+            volume::device::Group::create_image(path.join("pool.img"), 64 << 20).unwrap(),
+            volume::Limits::default(),
+        )
+        .unwrap(),
+    );
+    let metadata = Arc::new(
+        MetadataStore::initialize(kv::Database::raw(store.clone(), b"metadata").unwrap()).unwrap(),
+    );
+    let blob = Arc::new(blob::TestBlob::new(store.clone()));
+    FileSystem::initialize(
+        kv::Database::raw(store, b"filesystem").unwrap(),
         DatasetId(2),
         metadata,
         blob,
-        1024 * 1024,
+    )
+    .unwrap()
+}
+
+fn reopen(path: &std::path::Path) -> Fs {
+    let store = Arc::new(
+        volume::Store::new(
+            volume::device::Group::open(&[path.join("pool.img")]).unwrap(),
+            volume::Limits::default(),
+        )
+        .unwrap(),
+    );
+    let metadata = Arc::new(
+        MetadataStore::open_database(kv::Database::raw(store.clone(), b"metadata").unwrap())
+            .unwrap(),
+    );
+    let blob = Arc::new(blob::TestBlob::new(store.clone()));
+    FileSystem::open_database(
+        kv::Database::raw(store, b"filesystem").unwrap(),
+        DatasetId(2),
+        metadata,
+        blob,
     )
     .unwrap()
 }
@@ -23,20 +55,23 @@ fn setup(path: &std::path::Path) -> Fs {
 fn full_recovery_backlog_rejects_new_work_before_blob_preparation() {
     let dir = tempfile::tempdir().unwrap();
     let fs = setup(dir.path());
-    let tx = fs.database.begin_write().unwrap();
-    {
-        let mut pending = tx.open_table(crate::format::PREPARING).unwrap();
-        for operation in 1..=4096 {
-            pending
-                .insert(
-                    crate::format::operation_key(DatasetId(2), ::model::OperationId(operation))
-                        .as_slice(),
-                    crate::format::block_key(1, operation as u64).as_slice(),
-                )
-                .unwrap();
+    let operations: Vec<u128> = (1..=4096).collect();
+    for chunk in operations.chunks(128) {
+        let tx = fs.database.begin_write().unwrap();
+        {
+            let mut pending = tx.open_table(crate::format::PREPARING).unwrap();
+            for &operation in chunk {
+                pending
+                    .insert(
+                        crate::format::operation_key(DatasetId(2), ::model::OperationId(operation))
+                            .as_slice(),
+                        crate::format::block_key(1, operation as u64).as_slice(),
+                    )
+                    .unwrap();
+            }
         }
+        tx.commit().unwrap();
     }
-    tx.commit().unwrap();
     assert!(matches!(
         fs.prepare_block(1, 0, b"must not prepare"),
         Err(Error::Resource)
@@ -104,16 +139,7 @@ fn sparse_ranges_truncate_reextension_and_reopen() {
     assert!(tail[3..].iter().all(|v| *v == 0));
     let export = fs.export_id().unwrap();
     drop(fs);
-    let metadata = Arc::new(MetadataStore::open(dir.path().join("metadata"), 1024 * 1024).unwrap());
-    let blob = Arc::new(BlobStore::open(dir.path().join("blob")).unwrap());
-    let fs = FileSystem::open(
-        dir.path().join("filesystem"),
-        DatasetId(2),
-        metadata,
-        blob,
-        1024 * 1024,
-    )
-    .unwrap();
+    let fs = reopen(dir.path());
     assert_eq!(fs.export_id().unwrap(), export);
     assert_eq!(fs.lookup(1, "file").unwrap(), inode);
     fs.read(inode, 65530, &mut tail).unwrap();
@@ -217,8 +243,10 @@ fn native_export_identity_is_loaded_once_and_reopen_rejects_missing_or_malformed
         )
         .unwrap(),
     );
-    let metadata = Arc::new(MetadataStore::create(dir.path().join("metadata"), 1 << 20).unwrap());
-    let blob = Arc::new(BlobStore::create(dir.path().join("blob")).unwrap());
+    let metadata = Arc::new(
+        MetadataStore::initialize(kv::Database::raw(store.clone(), b"metadata").unwrap()).unwrap(),
+    );
+    let blob = Arc::new(blob::TestBlob::new(store.clone()));
     let database = || kv::Database::raw(store.clone(), b"identity-test").unwrap();
     let fs = Fs::initialize_with_commit(
         database(),

@@ -1,0 +1,370 @@
+//! Linux hard-cut backend: `O_DIRECT` + `io_uring` (fail-closed, no buffered fallback).
+#![allow(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use super::super::IoFile;
+use super::{
+    DIRECT_ALIGN, MAX_BATCH_OPS,
+    aligned::{AlignedBuf, AlignedPage, is_aligned_ptr, is_aligned_range},
+    ops::{BatchResults, DirectOp, validate_batch_ops},
+};
+use crate::{Error, Result};
+use io_uring::{IoUring, opcode, squeue, types};
+use rustix::fs::{AtFlags, Mode, OFlags, StatxFlags, openat, statx};
+use std::{
+    cell::RefCell,
+    fs::{File, OpenOptions},
+    io,
+    os::unix::{fs::OpenOptionsExt, io::AsRawFd},
+    path::Path,
+};
+
+const RING_ENTRIES: u32 = MAX_BATCH_OPS as u32;
+const BOUNCE_CHUNK_BYTES: usize = 256 * 1024;
+
+thread_local! {
+    static RING: RefCell<Option<IoUring>> = const { RefCell::new(None) };
+}
+
+fn with_ring<T>(f: impl FnOnce(&mut IoUring) -> io::Result<T>) -> io::Result<T> {
+    RING.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(IoUring::new(RING_ENTRIES)?);
+        }
+        f(slot.as_mut().expect("initialized thread-local io_uring"))
+    })
+}
+
+pub(super) fn verify_io_backend() -> Result<()> {
+    with_ring(|_| Ok(())).map_err(|error| {
+        Error::Io(io::Error::new(
+            error.kind(),
+            format!("Linux io_uring initialization failed (no buffered fallback): {error}"),
+        ))
+    })
+}
+
+fn validate_direct_alignment(file: &File) -> Result<()> {
+    match statx(file, c"", AtFlags::EMPTY_PATH, StatxFlags::DIOALIGN) {
+        Ok(st) if st.stx_mask & StatxFlags::DIOALIGN.bits() != 0 => {
+            if st.stx_dio_mem_align == 0 || st.stx_dio_offset_align == 0 {
+                return Err(Error::InvalidArgument(
+                    "backing filesystem or device does not support O_DIRECT",
+                ));
+            }
+            if st.stx_dio_mem_align > DIRECT_ALIGN as u32
+                || st.stx_dio_offset_align > DIRECT_ALIGN as u32
+            {
+                return Err(Error::InvalidArgument(
+                    "O_DIRECT alignment requirement exceeds 4 KiB page size",
+                ));
+            }
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+        Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => Ok(()),
+        Err(error) => Err(io::Error::from(error).into()),
+    }
+}
+
+pub(super) fn open_device_file(
+    path: &Path,
+    writable: bool,
+    create_new: bool,
+    block_excl: bool,
+) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(writable).create_new(create_new);
+    let mut flags = OFlags::DIRECT;
+    if !create_new {
+        flags |= OFlags::NONBLOCK;
+    }
+    if block_excl {
+        flags |= OFlags::EXCL;
+    }
+    options.custom_flags(flags.bits() as i32);
+    let file = options.open(path)?;
+    validate_direct_alignment(&file)?;
+    Ok(file)
+}
+
+pub(super) fn open_journal_file(path: &Path, create: bool, directory: &IoFile) -> Result<IoFile> {
+    let file = if directory.restricts_members() {
+        let name = path
+            .file_name()
+            .ok_or(Error::InvalidArgument("invalid journal member"))?;
+        let mut flags =
+            OFlags::RDWR | OFlags::DIRECT | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        if create {
+            flags |= OFlags::CREATE | OFlags::EXCL;
+        }
+        let fd = openat(&**directory, name, flags, Mode::from_bits_truncate(0o666))
+            .map_err(io::Error::from)?;
+        File::from(fd)
+    } else {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(create);
+        options.custom_flags(OFlags::DIRECT.bits() as i32);
+        options.open(path)?
+    };
+    validate_direct_alignment(&file)?;
+    IoFile::from_directory(file, directory)
+}
+
+pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults> {
+    validate_batch_ops(ops)?;
+    let count = ops.len();
+    if count == 0 {
+        return Ok(BatchResults::new([0; MAX_BATCH_OPS], 0));
+    }
+    with_ring(|ring| {
+        let last = count - 1;
+        {
+            let mut sq = ring.submission();
+            for (idx, op) in ops.iter_mut().enumerate() {
+                let (mut sqe, link) = match op {
+                    DirectOp::Read {
+                        file,
+                        offset,
+                        buf,
+                        link,
+                    } => (
+                        opcode::Read::new(
+                            types::Fd(file.as_raw_fd()),
+                            buf.as_mut_ptr(),
+                            buf.len() as u32,
+                        )
+                        .offset(*offset)
+                        .build(),
+                        *link,
+                    ),
+                    DirectOp::Write {
+                        file,
+                        offset,
+                        buf,
+                        link,
+                    } => (
+                        opcode::Write::new(
+                            types::Fd(file.as_raw_fd()),
+                            buf.as_ptr(),
+                            buf.len() as u32,
+                        )
+                        .offset(*offset)
+                        .build(),
+                        *link,
+                    ),
+                    DirectOp::Fsync {
+                        file,
+                        datasync,
+                        link,
+                    } => (
+                        opcode::Fsync::new(types::Fd(file.as_raw_fd()))
+                            .flags(if *datasync {
+                                types::FsyncFlags::DATASYNC
+                            } else {
+                                types::FsyncFlags::empty()
+                            })
+                            .build(),
+                        *link,
+                    ),
+                };
+                if link && idx < last {
+                    sqe = sqe.flags(squeue::Flags::IO_LINK);
+                }
+                sqe = sqe.user_data(idx as u64);
+                // SAFETY: Every `DirectOp` buffer slice and file descriptor stays alive and
+                // pinned in place for the entire duration of `submit_batch`, and the loop
+                // below reaps all `count` CQEs before returning (even across `EINTR`).
+                unsafe {
+                    sq.push(&sqe).map_err(|_| {
+                        io::Error::new(io::ErrorKind::WouldBlock, "io_uring SQ full")
+                    })?;
+                }
+            }
+        }
+
+        let mut codes = [0i32; MAX_BATCH_OPS];
+        let mut reaped = 0usize;
+        while reaped < count {
+            match ring.submit_and_wait(count - reaped) {
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(error) => {
+                    // Drain any completed entries first before retrying wait if ops remain in kernel.
+                    let mut cq = ring.completion();
+                    for cqe in &mut cq {
+                        let idx = cqe.user_data() as usize;
+                        if idx < count {
+                            codes[idx] = cqe.result();
+                        }
+                        reaped += 1;
+                    }
+                    if reaped >= count {
+                        break;
+                    }
+                    // Safety: never return while submitted SQEs referencing borrowed buffers
+                    // remain in-flight in the kernel; retry reaping on transient errors,
+                    // and abort only if the kernel refuses wait entirely.
+                    if error.raw_os_error() == Some(rustix::io::Errno::BUSY.raw_os_error()) {
+                        continue;
+                    }
+                    panic!(
+                        "io_uring_enter failed while {count} direct SQEs were in-flight: {error}"
+                    );
+                }
+            }
+            let mut cq = ring.completion();
+            for cqe in &mut cq {
+                let idx = cqe.user_data() as usize;
+                if idx < count {
+                    codes[idx] = cqe.result();
+                }
+                reaped += 1;
+            }
+        }
+        Ok(BatchResults::new(codes, count))
+    })
+}
+
+pub(super) fn read_at(file: &IoFile, offset: u64, output: &mut [u8]) -> io::Result<usize> {
+    if output.is_empty() {
+        return Ok(0);
+    }
+    let max_len = output.len().min(file.max_transfer());
+    if is_aligned_range(offset, max_len) && is_aligned_ptr(output.as_ptr()) {
+        let mut ops = [DirectOp::Read {
+            file,
+            offset,
+            buf: &mut output[..max_len],
+            link: false,
+        }];
+        return submit_batch(&mut ops)?.result(0);
+    }
+
+    let aligned_start = offset & !(DIRECT_ALIGN as u64 - 1);
+    let lead = (offset - aligned_start) as usize;
+    let max_transfer = file.max_transfer();
+    let max_chunk = if max_transfer >= DIRECT_ALIGN {
+        (max_transfer / DIRECT_ALIGN * DIRECT_ALIGN).min(BOUNCE_CHUNK_BYTES)
+    } else {
+        DIRECT_ALIGN
+    };
+    let aligned_len = (lead + max_len)
+        .checked_next_multiple_of(DIRECT_ALIGN)
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .min(max_chunk);
+    if aligned_len == DIRECT_ALIGN {
+        let mut page = AlignedPage::zeroed();
+        let mut ops = [DirectOp::Read {
+            file,
+            offset: aligned_start,
+            buf: page.as_mut_slice(),
+            link: false,
+        }];
+        let read = submit_batch(&mut ops)?.result(0)?;
+        if read <= lead {
+            return Ok(0);
+        }
+        let avail = (read - lead).min(max_len);
+        output[..avail].copy_from_slice(&page[lead..lead + avail]);
+        return Ok(avail);
+    }
+
+    let mut bounce =
+        AlignedBuf::new_zeroed(aligned_len, None).map_err(|e| io::Error::other(e.to_string()))?;
+    let mut ops = [DirectOp::Read {
+        file,
+        offset: aligned_start,
+        buf: bounce.as_mut_slice(),
+        link: false,
+    }];
+    let read = submit_batch(&mut ops)?.result(0)?;
+    if read <= lead {
+        return Ok(0);
+    }
+    let avail = (read - lead).min(max_len);
+    output[..avail].copy_from_slice(&bounce[lead..lead + avail]);
+    Ok(avail)
+}
+
+pub(super) fn write_at(file: &IoFile, offset: u64, input: &[u8]) -> io::Result<usize> {
+    if input.is_empty() {
+        return Ok(0);
+    }
+    let max_len = input.len().min(file.max_transfer());
+    if is_aligned_range(offset, max_len) && is_aligned_ptr(input.as_ptr()) {
+        let mut ops = [DirectOp::Write {
+            file,
+            offset,
+            buf: &input[..max_len],
+            link: false,
+        }];
+        return submit_batch(&mut ops)?.result(0);
+    }
+
+    // Aligned offset + >= 1 full page: bounce the largest aligned prefix (zero RMW).
+    if offset.is_multiple_of(DIRECT_ALIGN as u64) && max_len >= DIRECT_ALIGN {
+        let aligned_len = (max_len / DIRECT_ALIGN * DIRECT_ALIGN).min(BOUNCE_CHUNK_BYTES);
+        if aligned_len == DIRECT_ALIGN {
+            let mut page = AlignedPage::zeroed();
+            page.copy_from_slice(&input[..DIRECT_ALIGN]);
+            let mut ops = [DirectOp::Write {
+                file,
+                offset,
+                buf: page.as_slice(),
+                link: false,
+            }];
+            return submit_batch(&mut ops)?.result(0);
+        }
+        let mut bounce = AlignedBuf::new_zeroed(aligned_len, None)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        bounce.copy_from_slice(&input[..aligned_len]);
+        let mut ops = [DirectOp::Write {
+            file,
+            offset,
+            buf: bounce.as_slice(),
+            link: false,
+        }];
+        return submit_batch(&mut ops)?.result(0);
+    }
+
+    // Sub-page or unaligned write (e.g., FaultAction::Tear or test corruption):
+    // perform one 4 KiB-aligned read-modify-write so O_DIRECT never sees EINVAL.
+    let aligned_start = offset & !(DIRECT_ALIGN as u64 - 1);
+    let lead = (offset - aligned_start) as usize;
+    let take = (DIRECT_ALIGN - lead).min(max_len);
+    let mut page = AlignedPage::zeroed();
+    {
+        let mut read_ops = [DirectOp::Read {
+            file,
+            offset: aligned_start,
+            buf: page.as_mut_slice(),
+            link: false,
+        }];
+        // Ignore short EOF read on a fresh file; unread tail remains zeroed.
+        let _ = submit_batch(&mut read_ops)?.result(0)?;
+    }
+    page[lead..lead + take].copy_from_slice(&input[..take]);
+    let mut write_ops = [DirectOp::Write {
+        file,
+        offset: aligned_start,
+        buf: page.as_slice(),
+        link: false,
+    }];
+    submit_batch(&mut write_ops)?.check_exact(0, DIRECT_ALIGN)?;
+    Ok(take)
+}
+
+pub(super) fn sync_file(file: &IoFile, datasync: bool) -> io::Result<()> {
+    let mut ops = [DirectOp::Fsync {
+        file,
+        datasync,
+        link: false,
+    }];
+    submit_batch(&mut ops)?.result(0).map(|_| ())
+}

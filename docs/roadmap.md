@@ -46,7 +46,7 @@ Linux VM의 S3/NFS 부하와 root 발행 축소, 조회 페이지의 borrowed de
 
 전체 index·전역 filter·device segment 목록을 RAM에 전부 보관하지 않는 구조, 명시적 예약·bounded 작업/캐시/세션은 구현했다. macOS 빈 이미지·전체 daemon의 release 반복 측정은 RSS 25.58–25.78 MiB, Darwin physical footprint 약 21.58 MiB로 이 조건의 idle 목표 아래였다. 다른 실행의 늦은 RSS 6.8 MiB는 재현되지 않아 기준으로 일반화하지 않는다. debug 시작 표본은 34,352 KiB였다. 그러나 대용량·고부하·Linux의 전체 RSS 30 MB 상한을 증명한 것은 아니다. ps RSS는 압축 메모리·cgroup·peak 전체를 뜻하지 않는다.
 
-다음 규모 검증은 백만→수억 청크의 동일 예산·장기 혼합 부하, p50/p95/p99/p99.9, 물리 읽기·쓰기와 peak disk amplification이다. OS cache·cgroup·allocator를 별도 수집한다. `gamja-bench --native`는 실제 Pool 이미지의 직렬 closed-loop 쓰기·읽기·범위 조회·재시작을 측정하고 raw geometry·요청 메모리·sparse 할당 공간을 구분한다. 기본값은 reference 파일/redb다. 이 작은 benchmark를 대규모 open-loop p99 검증으로 해석하지 않는다.
+다음 규모 검증은 백만→수억 청크의 동일 예산·장기 혼합 부하, p50/p95/p99/p99.9, 물리 읽기·쓰기와 peak disk amplification이다. OS cache·cgroup·allocator를 별도 수집한다. `gamja-bench`는 실제 native `pool::Pool` 이미지의 직렬 closed-loop 쓰기·읽기·범위 조회·재시작을 측정하고 raw geometry·요청 메모리·sparse 할당 공간을 구분한다(`--native` 플래그는 호환용 no-op). 이 작은 benchmark를 대규모 open-loop p99 검증으로 해석하지 않는다.
 
 ## M7. OCI Distribution — 주요 경로 구현·로컬 표준 검증
 

@@ -3,12 +3,12 @@ use serde::Serialize;
 use std::{env, ffi::OsString, path::PathBuf};
 
 pub const MAX_ITERATIONS: usize = 100_000;
-pub const USAGE: &str = "Usage: gamja-bench <NEW-directory> [--iterations N] [--bytes N] [--groups N]\n  [--range-bytes N] [--seed N] [--cache-bytes N] [--json]\n  [--native [--capacity-bytes N]]\n\nSerial closed-loop storage API benchmark; default=file/redb reference. --native uses a NEW regular image only.\nExisting paths are always refused. Real block devices, network and production SLOs are not measured.";
+pub const USAGE: &str = "Usage: gamja-bench <NEW-directory> [--iterations N] [--bytes N] [--groups N]\n  [--range-bytes N] [--seed N] [--cache-bytes N] [--capacity-bytes N] [--json] [--native]\n\nSerial closed-loop native storage API benchmark over a NEW regular sparse image.\nExisting paths are always refused. Real block devices, network and production SLOs are not measured.";
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Settings {
     pub native: bool,
-    pub capacity_bytes: Option<u64>,
+    pub capacity_bytes: u64,
     pub iterations: usize,
     pub object_bytes: u64,
     pub unique_groups: usize,
@@ -50,7 +50,6 @@ fn parse(arguments: Vec<OsString>) -> Result<Option<Args>> {
     let mut seed = 1;
     let mut metadata_cache_bytes = 4 * 1024 * 1024;
     let mut json = false;
-    let mut native = false;
     let mut capacity_bytes = None;
     let mut i = 1;
     let mut seen = std::collections::BTreeSet::new();
@@ -60,9 +59,7 @@ fn parse(arguments: Vec<OsString>) -> Result<Option<Args>> {
             return Err("duplicate option".into());
         }
         if option == "--json" || option == "--native" {
-            if option == "--native" {
-                native = true;
-            } else {
+            if option == "--json" {
                 json = true;
             }
             i += 1;
@@ -81,16 +78,9 @@ fn parse(arguments: Vec<OsString>) -> Result<Option<Args>> {
         }
         i += 2;
     }
-    if !native && capacity_bytes.is_some() {
-        return Err("--capacity-bytes requires --native".into());
-    }
     let settings = Settings {
-        native,
-        capacity_bytes: if native {
-            Some(capacity_bytes.unwrap_or(1024 * 1024 * 1024))
-        } else {
-            None
-        },
+        native: true,
+        capacity_bytes: capacity_bytes.unwrap_or(1024 * 1024 * 1024),
         iterations,
         object_bytes,
         unique_groups: groups.unwrap_or(iterations),
@@ -118,17 +108,14 @@ impl Settings {
         Ok(limits)
     }
     pub fn validate(&self) -> Result<()> {
-        if self.native {
-            let capacity = self.capacity_bytes.ok_or("native image capacity missing")?;
-            if !(256 * 1024 * 1024..=1024u64.pow(4)).contains(&capacity)
-                || capacity % volume::PAGE_BYTES as u64 != 0
-            {
-                return Err("native capacity must be page-aligned and256MiB..=1TiB".into());
-            }
-            self.native_limits()?;
-        } else if self.capacity_bytes.is_some() {
-            return Err("reference mode cannot set native capacity".into());
+        if !(256 * 1024 * 1024..=1024u64.pow(4)).contains(&self.capacity_bytes)
+            || !self
+                .capacity_bytes
+                .is_multiple_of(volume::PAGE_BYTES as u64)
+        {
+            return Err("native capacity must be page-aligned and 256MiB..=1TiB".into());
         }
+        self.native_limits()?;
         if self.iterations == 0 || self.iterations > MAX_ITERATIONS {
             return Err("iterations must be 1..=100000".into());
         }

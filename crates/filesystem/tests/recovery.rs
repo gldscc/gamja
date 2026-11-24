@@ -1,6 +1,5 @@
 mod support;
 
-use blob::BlobStore;
 use contracts::BlobPort;
 use filesystem::{
     FileSystem,
@@ -20,7 +19,7 @@ use std::{
 use support::*;
 
 struct BoundaryBlob {
-    inner: BlobStore,
+    inner: TestBlob,
     point: String,
     ready: PathBuf,
 }
@@ -71,14 +70,23 @@ impl BlobPort for BoundaryBlob {
 fn crash_worker() {
     let root = PathBuf::from(env::var_os("GAMJA_FS_CRASH_ROOT").unwrap());
     let point = env::var("GAMJA_FS_CRASH_POINT").unwrap();
-    let metadata = Arc::new(MetadataStore::open(root.join("allocator.redb"), CACHE).unwrap());
+    let store = open_store(&root);
+    let metadata = Arc::new(
+        MetadataStore::open_database(kv::Database::raw(store.clone(), b"metadata").unwrap())
+            .unwrap(),
+    );
     let blob = Arc::new(BoundaryBlob {
-        inner: BlobStore::open(root.join("blob")).unwrap(),
+        inner: TestBlob::new(store.clone()),
         point: point.clone(),
         ready: root.join("ready"),
     });
-    let filesystem =
-        FileSystem::open(root.join("filesystem.redb"), DATASET, metadata, blob, CACHE).unwrap();
+    let filesystem = FileSystem::open_database(
+        kv::Database::raw(store, b"filesystem").unwrap(),
+        DATASET,
+        metadata,
+        blob,
+    )
+    .unwrap();
     let inode = filesystem.lookup(1, "file").unwrap();
     if point == "truncate" {
         filesystem

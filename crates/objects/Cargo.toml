@@ -10,8 +10,9 @@ model = { path = "../model" }
 filesystem = { path = "../filesystem" }
 
 [dev-dependencies]
-blob = { path = "../blob" }
+kv = { path = "../kv" }
 metadata = { path = "../metadata" }
+volume = { path = "../volume" }
 tempfile = "3"
 
 [lints.rust]
