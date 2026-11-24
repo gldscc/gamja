@@ -59,7 +59,7 @@ pub(crate) struct Connection {
 }
 impl Connection {
     fn new(config: ClientConfig) -> Result<Self> {
-        Self::build(config, false, None, None)
+        Self::build(config, 0, None, None)
     }
 
     fn peer(config: ClientConfig, tls: Option<ureq::tls::TlsConfig>) -> Result<Self> {
@@ -68,7 +68,23 @@ impl Connection {
                 "non-loopback owner RPC requires TLS",
             ));
         }
-        Self::build(config, true, tls, None)
+        Self::build(config, 2, tls, None)
+    }
+
+    pub(crate) fn replication_peer(
+        config: ClientConfig,
+        tls: Option<ureq::tls::TlsConfig>,
+    ) -> Result<Self> {
+        if tls.is_none() && !config.address.ip().is_loopback() {
+            return Err(Error::InvalidArgument(
+                "non-loopback replication RPC requires TLS",
+            ));
+        }
+        Self::build(config, 8, tls, None)
+    }
+
+    pub(crate) fn max_stream_bytes(&self) -> u64 {
+        self.max_stream_bytes
     }
 
     pub(crate) fn control(
@@ -88,12 +104,12 @@ impl Connection {
         let mut config =
             ClientConfig::new(socket.unwrap_or_else(|| ([0, 0, 0, 0], 0).into()), token);
         config.timeout = Duration::from_secs(2);
-        Self::build(config, false, tls, Some(authority))
+        Self::build(config, 0, tls, Some(authority))
     }
 
     fn build(
         config: ClientConfig,
-        keep_alive: bool,
+        max_idle_connections: usize,
         tls: Option<ureq::tls::TlsConfig>,
         authority: Option<ureq::http::uri::Authority>,
     ) -> Result<Self> {
@@ -111,7 +127,7 @@ impl Connection {
             .http_status_as_error(false)
             .max_redirects(0)
             .proxy(None)
-            .max_idle_connections(if keep_alive { 2 } else { 0 })
+            .max_idle_connections(max_idle_connections)
             .max_response_header_size(16 * 1024)
             .timeout_global(Some(config.timeout))
             .timeout_connect(Some(config.timeout));
@@ -127,7 +143,7 @@ impl Connection {
             object_owner_epoch: None,
         })
     }
-    fn post(
+    pub(crate) fn post(
         &self,
         path: &str,
         body: impl ureq::AsSendBody,
@@ -135,7 +151,7 @@ impl Connection {
         self.post_body(path, body, None)
     }
 
-    fn post_body(
+    pub(crate) fn post_body(
         &self,
         path: &str,
         body: impl ureq::AsSendBody,
@@ -197,7 +213,7 @@ impl Connection {
         self.decode(response, parse)
     }
 
-    fn upload(
+    pub(crate) fn upload(
         &self,
         path: &str,
         prefix: Vec<u8>,
@@ -260,7 +276,7 @@ impl Connection {
             *hash.finalize().as_bytes(),
         ))
     }
-    fn decode<T>(
+    pub(crate) fn decode<T>(
         &self,
         response: ureq::http::Response<ureq::Body>,
         parse: impl FnOnce(&mut Decoder<'_>) -> Result<T>,
