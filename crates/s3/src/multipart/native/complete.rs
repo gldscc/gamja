@@ -8,8 +8,7 @@ use crate::{
     Gateway,
     authentication::authorize,
     object::{
-        CompletionMarker, condition_matches, encode_meta, full_checksums, now, read_meta,
-        reject_unsupported_headers,
+        condition_matches, encode_meta, full_checksums, now, read_meta, reject_unsupported_headers,
     },
 };
 
@@ -31,7 +30,7 @@ pub(crate) async fn complete(
     if parts.is_empty() || parts.len() > 10000 {
         return Err(s3s::s3_error!(InvalidPart));
     }
-    let (signature, legacy_signature) = signature(
+    let signature = signature(
         &parts,
         &[
             &req.input.checksum_crc32,
@@ -57,21 +56,6 @@ pub(crate) async fn complete(
             let _web_memory = web_memory;
             let _request_lease = request_lease;
             let mut upload = load_upload(&state, &id, &bucket, &key, &principal)?;
-            let old_signature = upload
-                .value
-                .session
-                .completed
-                .as_ref()
-                .map(|value| value.signature.as_str())
-                .or(match &upload.value.phase {
-                    Phase::Completing { signature, .. } => Some(signature.as_str()),
-                    _ => None,
-                });
-            let signature = if old_signature.is_some_and(|value| value.len() == 32) {
-                legacy_signature
-            } else {
-                signature
-            };
             if matches!(upload.value.phase, Phase::Aborting) {
                 return Err(s3s::s3_error!(NoSuchUpload));
             }
@@ -93,46 +77,25 @@ pub(crate) async fn complete(
                 if previous != &signature {
                     return Err(s3s::s3_error!(InvalidPart));
                 }
-                let object = if let Some(publication_signature) = publication_signature {
-                    let request =
-                        publication_request(&upload.value, *publication_signature, condition)?;
-                    let receiver = state.storage.publication().ok_or_else(|| {
-                        s3s::s3_error!(NotImplemented, "Durable publication receiver required")
-                    })?;
-                    // Query before constructing/reading parts: acknowledged results outlive part cleanup and current namespace contents.
-                    match receiver.lookup_publication(&request).map_err(error)? {
-                        Some(object) => object,
-                        None => receiver
-                            .put_object_once(
-                                &request,
-                                &mut PartsReader::new(
-                                    state.clone(),
-                                    id.clone(),
-                                    upload.value.dataset,
-                                    parts.clone(),
-                                ),
-                            )
-                            .map_err(error)?,
-                    }
-                } else {
-                    // Old marker-only records can be reconciled only while their original target remains visible.
-                    let object = state.storage.head_object(dataset, &key).map_err(|_| {
-                        s3s::s3_error!(
-                            ServiceUnavailable,
-                            "Legacy completion outcome requires reconciliation"
+                let request =
+                    publication_request(&upload.value, *publication_signature, condition)?;
+                let receiver = state.storage.publication().ok_or_else(|| {
+                    s3s::s3_error!(NotImplemented, "Durable publication receiver required")
+                })?;
+                // Query before constructing/reading parts: acknowledged results outlive part cleanup and current namespace contents.
+                let object = match receiver.lookup_publication(&request).map_err(error)? {
+                    Some(object) => object,
+                    None => receiver
+                        .put_object_once(
+                            &request,
+                            &mut PartsReader::new(
+                                state.clone(),
+                                id.clone(),
+                                upload.value.dataset,
+                                parts.clone(),
+                            ),
                         )
-                    })?;
-                    if !read_meta(&object)?
-                        .completion
-                        .as_ref()
-                        .is_some_and(|marker| marker.upload == id && marker.signature == signature)
-                    {
-                        return Err(s3s::s3_error!(
-                            ServiceUnavailable,
-                            "Legacy completion has no durable receiver result"
-                        ));
-                    }
-                    object
+                        .map_err(error)?,
                 };
                 upload.value.session.metadata = read_meta(&object)?;
                 finish(&state, &mut upload, signature, object.generation)?;
@@ -242,10 +205,6 @@ pub(crate) async fn complete(
             };
             upload.value.session.metadata.etag =
                 format!("{}-{}", hex::encode(composite.finalize()), parts.len());
-            upload.value.session.metadata.completion = Some(CompletionMarker {
-                upload: id.clone(),
-                signature: signature.clone(),
-            });
             upload.value.session.metadata.modified = now();
             let publication_signature: [u8; 32] = publication_hash.finalize().into();
             if state.storage.publication().is_none() {
@@ -257,7 +216,7 @@ pub(crate) async fn complete(
             upload.value.phase = Phase::Completing {
                 signature: signature.clone(),
                 condition: condition.clone(),
-                publication_signature: Some(publication_signature),
+                publication_signature,
             };
             upload.value.session.touched = now();
             save_upload(&state, &mut upload, &[])?;
@@ -346,13 +305,8 @@ fn freeze(
         Err(failure) => Err(error(failure)),
     }
 }
-fn signature(parts: &[CompletedPart], checksums: &[&Option<String>]) -> S3Result<(String, String)> {
+fn signature(parts: &[CompletedPart], checksums: &[&Option<String>]) -> S3Result<String> {
     let mut hash = sha2::Sha256::new();
-    let mut legacy = Md5::new();
-    let mut update = |bytes: &[u8]| {
-        hash.update(bytes);
-        legacy.update(bytes);
-    };
     let mut previous = 0;
     for part in parts {
         let number = part
@@ -367,8 +321,8 @@ fn signature(parts: &[CompletedPart], checksums: &[&Option<String>]) -> S3Result
             .as_ref()
             .and_then(ETag::as_strong)
             .ok_or_else(|| s3s::s3_error!(InvalidPart))?;
-        update(&number.to_be_bytes());
-        update(etag.as_bytes());
+        hash.update(number.to_be_bytes());
+        hash.update(etag.as_bytes());
         for value in [
             &part.checksum_crc32,
             &part.checksum_crc32c,
@@ -376,15 +330,15 @@ fn signature(parts: &[CompletedPart], checksums: &[&Option<String>]) -> S3Result
             &part.checksum_md5,
             &part.checksum_sha256,
         ] {
-            update(value.as_deref().unwrap_or("").as_bytes());
-            update(&[0]);
+            hash.update(value.as_deref().unwrap_or("").as_bytes());
+            hash.update([0]);
         }
     }
     for value in checksums {
-        update(value.as_deref().unwrap_or("").as_bytes());
-        update(&[0]);
+        hash.update(value.as_deref().unwrap_or("").as_bytes());
+        hash.update([0]);
     }
-    Ok((hex::encode(hash.finalize()), hex::encode(legacy.finalize())))
+    Ok(hex::encode(hash.finalize()))
 }
 
 fn publication_request(

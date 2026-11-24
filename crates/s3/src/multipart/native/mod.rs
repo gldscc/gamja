@@ -57,8 +57,7 @@ enum Phase {
     Completing {
         signature: String,
         condition: Frozen,
-        #[serde(default)]
-        publication_signature: Option<[u8; 32]>,
+        publication_signature: [u8; 32],
     },
     Done,
     Aborting,

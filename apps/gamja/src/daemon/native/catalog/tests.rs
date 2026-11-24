@@ -228,7 +228,7 @@ fn dataset_alias_indexes_survive_individual_delete_and_reopen() {
         let root = catalog.share("dataset-2").unwrap();
         assert!(
             catalog.enter_route(DatasetId(2)).unwrap().route.is_none(),
-            "legacy stays on the caller's existing route"
+            "shared root NFS export stays on the caller's existing route"
         );
         assert!(
             catalog

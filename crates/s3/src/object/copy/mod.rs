@@ -75,7 +75,6 @@ pub(crate) async fn copy(
     let size = object.size;
     let spool = gateway.download_spool(object, 0, size).await?;
     meta.modified = now();
-    meta.completion = None;
     let modified = meta.modified;
     let etag = meta.etag.clone();
     gateway

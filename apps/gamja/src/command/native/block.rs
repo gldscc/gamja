@@ -56,9 +56,6 @@ struct Config {
     #[serde(default)]
     approval_directory: Option<PathBuf>,
     shard: u32,
-    #[serde(default)]
-    #[allow(dead_code)]
-    coalesce_writes: bool,
     rpc: Option<Rpc>,
     cold: Option<crate::block_rpc::ColdSettings>,
 }
@@ -110,7 +107,7 @@ impl Config {
             if let Some(target) = &mut rpc.relocation_target {
                 target.resolve_paths(base);
                 target.validate(
-                    Some(&rpc.security),
+                    &rpc.security,
                     rpc.admin_identity.as_deref(),
                     rpc.max_workers.unwrap_or(2),
                 )?;
@@ -144,7 +141,7 @@ impl Rpc {
         }
         if let Some(target) = &self.relocation_target {
             target.validate(
-                Some(&self.security),
+                &self.security,
                 self.admin_identity.as_deref(),
                 settings.max_workers,
             )?;

@@ -38,12 +38,12 @@ impl RelocationPeer {
 
     pub(crate) fn validate(
         &self,
-        security: Option<&Security>,
+        security: &Security,
         admin: Option<&str>,
         workers: usize,
     ) -> Result<()> {
         identity(&self.pool)?;
-        if admin.is_none() || workers < 2 || !matches!(security, Some(Security::Mtls { .. })) {
+        if admin.is_none() || workers < 2 || !matches!(security, Security::Mtls { .. }) {
             return Err(Error::InvalidArgument(
                 "outbound Block relocation requires mTLS administration and two existing workers",
             ));

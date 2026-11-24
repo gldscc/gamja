@@ -8,4 +8,4 @@ __pycache__/
 .DS_Store
 
 # Keep raw measurement archives locally; version reports and checksum manifests.
-/dev/verification/*-raw.tar.gz
+/dev/verification/*.tar.gz

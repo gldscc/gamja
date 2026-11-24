@@ -17,13 +17,6 @@ pub(crate) struct ObjectMeta {
     pub modified: u64,
     #[serde(default)]
     pub checksums: HashMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub completion: Option<CompletionMarker>,
-}
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct CompletionMarker {
-    pub upload: String,
-    pub signature: String,
 }
 
 pub(crate) fn storage_error(error: model::Error) -> s3s::S3Error {
@@ -112,7 +105,6 @@ pub(crate) fn read_meta(object: &ObjectInfo) -> S3Result<ObjectMeta> {
         metadata: HashMap::new(),
         modified: object.modified_unix_seconds.unwrap_or(0),
         checksums: HashMap::new(),
-        completion: None,
     })
 }
 

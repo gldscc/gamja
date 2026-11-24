@@ -1,6 +1,6 @@
 # Immutable raw-page B+Tree
 
-This module stores logical metadata on the native `PageRead`/`PageWrite` interface. It does not use redb, filesystem paths, all-key maps, free-page bitmaps, or a private unbounded cache. Tree mutations append immutable pages and return a new root; the volume transaction owns durable root publication and reclamation.
+This module stores logical metadata on the native `PageRead`/`PageWrite` interface. It does not use an external metadata database, filesystem paths, all-key maps, free-page bitmaps, or a private unbounded cache. Tree mutations append immutable pages and return a new root; the volume transaction owns durable root publication and reclamation.
 
 ## API
 

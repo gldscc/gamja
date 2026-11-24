@@ -69,7 +69,7 @@ pub(super) fn kind(path: &[String]) -> Option<Kind> {
         ["block" | "nfs", "pool", "devices"] => Array,
         ["block" | "nfs", "pool", "approval_directory"] => String,
         ["block" | "nfs", "pool", "memory_bytes"] => Number,
-        ["block", "bind" | "token_file" | "writer" | "admin_identity"] => String,
+        ["block", "bind" | "token_file" | "admin_identity"] => String,
         ["block", "security" | "relocation_target"] => Object,
         [
             "block",
@@ -85,7 +85,6 @@ pub(super) fn kind(path: &[String]) -> Option<Kind> {
         ["block", "cold"] => Object,
         ["block", "cold", "adaptive"] => Bool,
         ["block", "cold", "frame_bytes" | "min_idle_seconds"] => Number,
-        ["block", "coalesce_writes"] => Bool,
         ["object_routing", "epoch"] => Number,
         ["object_routing", "datasets" | "pools"] => Array,
         ["object_routing", "owner"] => Object,

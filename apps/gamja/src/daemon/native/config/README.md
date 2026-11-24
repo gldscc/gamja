@@ -104,8 +104,8 @@ client_ca_file = "/run/gamja/block-client-ca.crt"
 
 Without `[block.pool]`, Block uses the same Store instance as Files and S3.
 The endpoint uses the existing node credits and Store reservations when
-coordinated I/O is enabled. Existing loopback endpoints use `block.writer`
-instead of `block.security`.
+coordinated I/O is enabled. Loopback endpoints configure `[block.security]`
+with `mode = "loopback"` and `writer`.
 
 Online lane relocation supports COW sources with a COW
 destination. Set `[block.relocation_target]` for an embedded Block source or
@@ -154,12 +154,6 @@ Enrollment requires distinct, empty homes for the selected dataset, with
 pair for restart and offline Files move commands.
 Environment overlays use `GAMJA_CONFIG__NFS__POOL__DEVICES` as a JSON array
 and `GAMJA_CONFIG__NFS__POOL__MEMORY_BYTES` as an integer.
-
-`block.coalesce_writes` defaults to false and is available through
-`GAMJA_CONFIG__BLOCK__COALESCE_WRITES`. For direct COW, same-volume 4 KiB
-`WRITE_AND_FLUSH` requests can share one commit. The second request waits for
-its reply asynchronously, and the first owner worker takes it after acquiring
-the Store writer. Both requests retain their normal admission reservations.
 
 `health` defaults to absent; deployment templates configure `health.bind=0.0.0.0:9090`. The main owner implements `/livez` and `/readyz`.
 
@@ -419,7 +413,7 @@ rewrite configuration. An empty/omitted bucket map is valid in native mode.
 Reapplying a seed does not resurrect a deleted name or change its dataset. The
 NFS root dataset becomes part of the persistent handle identity and cannot be
 changed by editing configuration. New shares use independent datasets/filesystems;
-mount paths are `/NAME`, while the legacy default remains `/`.
+mount paths are `/NAME`, while the shared root export remains `/`.
 
 ```toml
 [console]

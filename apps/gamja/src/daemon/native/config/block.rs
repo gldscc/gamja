@@ -1,5 +1,5 @@
 use super::PoolPlacement;
-use crate::block_rpc::{self, BlockHandle, RelocationPeer, Security, loopback_writer};
+use crate::block_rpc::{self, BlockHandle, RelocationPeer, Security};
 use contracts::{admission::Credits, routing::ShardId};
 use model::{Error, Result};
 use pool::block::RelocationAdmin;
@@ -12,42 +12,22 @@ pub struct Block {
     pub bind: SocketAddr,
     pub token_file: PathBuf,
     pub shard: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub writer: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub security: Option<Security>,
+    pub(crate) security: Security,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admin_identity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub relocation_target: Option<RelocationPeer>,
-    #[serde(default)]
-    pub coalesce_writes: bool,
-    pub cold: Option<crate::block_rpc::ColdSettings>,
+    pub(crate) relocation_target: Option<RelocationPeer>,
+    pub(crate) cold: Option<crate::block_rpc::ColdSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool: Option<PoolPlacement>,
 }
 
 impl Block {
     pub(super) fn validate(&self, workers: usize) -> Result<()> {
-        match (&self.security, &self.writer) {
-            (Some(security), None) => {
-                security.validate(self.bind, self.admin_identity.as_deref())?
-            }
-            (None, Some(writer)) if self.admin_identity.is_none() => {
-                loopback_writer(self.bind, writer)?;
-            }
-            _ => {
-                return Err(Error::InvalidArgument(
-                    "embedded Block requires security or a legacy loopback writer; administration requires mTLS",
-                ));
-            }
-        }
+        self.security
+            .validate(self.bind, self.admin_identity.as_deref())?;
         if let Some(target) = &self.relocation_target {
-            target.validate(
-                self.security.as_ref(),
-                self.admin_identity.as_deref(),
-                workers,
-            )?;
+            target.validate(&self.security, self.admin_identity.as_deref(), workers)?;
         }
         if let Some(cold) = &self.cold {
             cold.resolve()?;
@@ -92,19 +72,7 @@ impl Block {
             self.admin_identity.as_deref(),
             self.relocation_target.as_ref(),
         )?;
-        let server = if let Some(security) = &self.security {
-            security.start(config, handle.block_owner())?
-        } else {
-            let writer = self
-                .writer
-                .as_deref()
-                .ok_or(Error::InvalidArgument("embedded Block writer is missing"))?;
-            transport::start_block(
-                config,
-                handle.block_owner(),
-                loopback_writer(self.bind, writer)?,
-            )?
-        };
+        let server = self.security.start(config, handle.block_owner())?;
         Ok((server, handle, relocation))
     }
 }

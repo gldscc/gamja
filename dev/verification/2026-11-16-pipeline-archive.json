@@ -1,8 +1,0 @@
-{
-  "archive": "2026-11-16-pipeline-raw.tar.gz",
-  "bytes": 165441201,
-  "sha256": "9f3eb8bd47ced8086e828007b9d65390e09c37d9ba712e5b939e84fcd5f8b688",
-  "members": 5182,
-  "actual_fixture_secret_scan": "PASS; credentials/JWT/private key/password excluded",
-  "readback_all_member_SHA256": "PASS"
-}

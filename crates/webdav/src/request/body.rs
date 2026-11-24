@@ -6,10 +6,13 @@ use std::{
     pin::Pin,
     task::{Context as TaskContext, Poll},
 };
-#[allow(dead_code)]
 pub(crate) enum TreeGuard {
-    Read(tokio::sync::OwnedRwLockReadGuard<()>),
-    Write(tokio::sync::OwnedRwLockWriteGuard<()>),
+    Read {
+        _guard: tokio::sync::OwnedRwLockReadGuard<()>,
+    },
+    Write {
+        _guard: tokio::sync::OwnedRwLockWriteGuard<()>,
+    },
 }
 pub(crate) struct Mutation {
     pub _tree: Option<TreeGuard>,

@@ -14,7 +14,7 @@ pub const MIN_AUTO_MEMORY_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_AUTO_HOST_MEMORY_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 /// Linux cgroup v1 reports sentinel values near `i64::MAX` when no limit is configured.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 const CGROUP_V1_UNLIMITED_THRESHOLD: u64 = 1u64 << 60;
 
 /// Detected system and container memory bounds.
@@ -78,7 +78,7 @@ impl SystemMemory {
 
 /// Parse Linux cgroup v2 `memory.max` content, ignoring `"max"` and invalid/zero entries.
 #[forbid(unsafe_code)]
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_cgroup_v2_memory_max(content: &str) -> Option<u64> {
     let trimmed = content.trim();
     if trimmed.is_empty() || trimmed == "max" {
@@ -89,7 +89,7 @@ pub(crate) fn parse_cgroup_v2_memory_max(content: &str) -> Option<u64> {
 
 /// Parse Linux cgroup v1 `memory.limit_in_bytes` content, ignoring unlimited sentinels (`>= 1 << 60`).
 #[forbid(unsafe_code)]
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_cgroup_v1_memory_limit(content: &str) -> Option<u64> {
     let trimmed = content.trim();
     if trimmed.is_empty() {
@@ -103,7 +103,7 @@ pub(crate) fn parse_cgroup_v1_memory_limit(content: &str) -> Option<u64> {
 
 /// Parse Linux `/proc/meminfo`, preferring `MemAvailable` and falling back to `MemTotal`.
 #[forbid(unsafe_code)]
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_proc_meminfo(content: &str) -> Option<u64> {
     let mut available: Option<u64> = None;
     let mut total: Option<u64> = None;
@@ -118,7 +118,7 @@ pub(crate) fn parse_proc_meminfo(content: &str) -> Option<u64> {
 }
 
 #[forbid(unsafe_code)]
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 fn parse_meminfo_bytes(rest: &str) -> Option<u64> {
     let mut parts = rest.split_whitespace();
     let value = parts.next()?.parse::<u64>().ok()?;
@@ -137,7 +137,7 @@ fn parse_meminfo_bytes(rest: &str) -> Option<u64> {
 
 /// Extract the unified cgroup v2 relative path (`0::<path>`) from `/proc/self/cgroup`.
 #[forbid(unsafe_code)]
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_cgroup_v2_relative_path(proc_self_cgroup: &str) -> Option<&str> {
     for line in proc_self_cgroup.lines() {
         if let Some(path) = line.strip_prefix("0::") {

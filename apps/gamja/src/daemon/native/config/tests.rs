@@ -47,9 +47,9 @@ fn native_block_can_authenticate_csi_without_a_separate_pool() {
     let settings = Settings::check_env_with(env.clone()).unwrap();
     let plan = settings.pool_plan(&settings.limits().unwrap()).unwrap();
     assert!(plan.block.is_none());
-    let Some(crate::block_rpc::Security::Mtls {
+    let crate::block_rpc::Security::Mtls {
         certificate_file, ..
-    }) = settings.block.unwrap().security
+    } = settings.block.unwrap().security
     else {
         panic!("expected mTLS security");
     };
@@ -63,14 +63,26 @@ fn native_block_can_authenticate_csi_without_a_separate_pool() {
     ));
     assert!(
         Settings::check_env_with(env).is_err(),
-        "plain writer and explicit security conflict"
+        "removed top-level block.writer override must be rejected"
     );
 
-    let mut legacy = required();
-    legacy.extend(pairs(&[("GAMJA_CONFIG__BLOCK",
-        r#"{"bind":"127.0.0.1:19080","shard":2,"writer":"1234567890abcdef1234567890abcdef","token_file":"block.token","admin_identity":"0123456789abcdef0123456789abcdef"}"#)]));
+    let mut bare_writer = required();
+    bare_writer.extend(pairs(&[(
+        "GAMJA_CONFIG__BLOCK",
+        r#"{"bind":"127.0.0.1:19080","shard":2,"writer":"1234567890abcdef1234567890abcdef","token_file":"block.token"}"#,
+    )]));
     assert!(
-        Settings::check_env_with(legacy).is_err(),
+        Settings::check_env_with(bare_writer).is_err(),
+        "top-level block.writer without block.security must be rejected"
+    );
+
+    let mut loopback_admin = required();
+    loopback_admin.extend(pairs(&[(
+        "GAMJA_CONFIG__BLOCK",
+        r#"{"bind":"127.0.0.1:19080","shard":2,"security":{"mode":"loopback","writer":"1234567890abcdef1234567890abcdef"},"token_file":"block.token","admin_identity":"0123456789abcdef0123456789abcdef"}"#,
+    )]));
+    assert!(
+        Settings::check_env_with(loopback_admin).is_err(),
         "Block administration requires mTLS"
     );
 }
@@ -232,7 +244,7 @@ fn env_only_typed_overrides_cover_every_current_settings_field() {
             r#"{"bind":"127.0.0.1:0","buckets":{"shared":7},"work_directory":"/tmp/gamja-spool"}"#,
         ),
         ("GAMJA_CONFIG__NFS", r#"{"bind":"127.0.0.1:0","dataset":7}"#),
-        ("GAMJA_CONFIG__BLOCK", r#"{"bind":"127.0.0.1:0","shard":0,"writer":"0123456789abcdef0123456789abcdef","token_file":"/tmp/block-token","pool":{"devices":["/unformatted/block.img"],"memory_bytes":8388608}}"#),
+        ("GAMJA_CONFIG__BLOCK", r#"{"bind":"127.0.0.1:0","shard":0,"security":{"mode":"loopback","writer":"0123456789abcdef0123456789abcdef"},"token_file":"/tmp/block-token","pool":{"devices":["/unformatted/block.img"],"memory_bytes":8388608}}"#),
         ("GAMJA_CONFIG__LIMITS__MEMORY_BYTES", "33554432"),
         ("GAMJA_CONFIG__STORAGE__COORDINATED_IO", "true"),
         ("GAMJA_CONFIG__HEALTH__BIND", "127.0.0.1:9090"),
@@ -943,7 +955,7 @@ fn removed_storage_options_are_rejected_before_devices_open() {
     base.extend(pairs(&[
         (
             "GAMJA_CONFIG__BLOCK",
-            r#"{"bind":"127.0.0.1:19080","shard":2,"writer":"1234567890abcdef1234567890abcdef","token_file":"block.token"}"#,
+            r#"{"bind":"127.0.0.1:19080","shard":2,"security":{"mode":"loopback","writer":"1234567890abcdef1234567890abcdef"},"token_file":"block.token"}"#,
         ),
         (
             "GAMJA_CONFIG__S3",
@@ -953,6 +965,11 @@ fn removed_storage_options_are_rejected_before_devices_open() {
     assert!(Settings::check_env_with(base.clone()).is_ok());
 
     for (key, value) in [
+        (
+            "GAMJA_CONFIG__BLOCK__WRITER",
+            "1234567890abcdef1234567890abcdef",
+        ),
+        ("GAMJA_CONFIG__BLOCK__COALESCE_WRITES", "true"),
         ("GAMJA_CONFIG__BLOCK__PIPELINE_JOURNAL", "true"),
         ("GAMJA_CONFIG__BLOCK__SHARE_READY_EXECUTION", "true"),
         ("GAMJA_CONFIG__BLOCK__BACKGROUND_CHECKPOINT", "true"),
@@ -1263,7 +1280,7 @@ fn memory_limits_rejects_below_min_memory_bytes_and_accepts_exact_minimum() {
 
 #[test]
 fn pool_plan_carves_block_share_across_floor_and_large_memory_budgets() {
-    let block_json = r#"{"bind":"127.0.0.1:0","shard":0,"writer":"0123456789abcdef0123456789abcdef","token_file":"/tmp/block-token","pool":{"devices":["/unformatted/block.img"],"memory_bytes":8388608}}"#;
+    let block_json = r#"{"bind":"127.0.0.1:0","shard":0,"security":{"mode":"loopback","writer":"0123456789abcdef0123456789abcdef"},"token_file":"/tmp/block-token","pool":{"devices":["/unformatted/block.img"],"memory_bytes":8388608}}"#;
 
     // 1. At 20 MiB auto-floor, an 8 MiB block share leaves 12 MiB for the main Pool.
     let mut floor_env = required();

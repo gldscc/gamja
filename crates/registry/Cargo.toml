@@ -9,7 +9,6 @@ contracts = { path = "../contracts" }
 model = { path = "../model" }
 streaming = { path = "../streaming" }
 async-trait = "0.1"
-base64 = "0.22"
 bytes = "1"
 getrandom = "0.4"
 hyper = { version = "1", features = ["http1", "server", "client"] }

@@ -39,7 +39,7 @@ pub(super) struct Catalog {
     uploads: Mutex<Vec<Arc<dyn contracts::containers::UploadActivity>>>,
     gates: [admission::Gate; 64],
     epoch: std::sync::atomic::AtomicU64,
-    legacy: Option<u64>,
+    root_nfs_dataset: Option<u64>,
     buckets_enabled: bool,
     shares_enabled: bool,
     control_plane: Option<std::path::PathBuf>,
@@ -64,7 +64,7 @@ impl Catalog {
     pub fn open(
         pool: Arc<pool::approval::Owner>,
         settings: &super::Settings,
-        legacy: Option<Arc<pool::Files>>,
+        root_nfs_files: Option<Arc<pool::Files>>,
     ) -> Result<Arc<Self>> {
         let records = pool.protocol_records("containers")?;
         if records.load("control")?.is_none() {
@@ -101,12 +101,12 @@ impl Catalog {
             epoch: std::sync::atomic::AtomicU64::new(
                 decode::<Control>(&records.load("control")?.ok_or(Error::NotFound)?)?.epoch,
             ),
-            legacy: settings.nfs.as_ref().map(|n| n.dataset),
+            root_nfs_dataset: settings.nfs.as_ref().map(|n| n.dataset),
             buckets_enabled: settings.s3.is_some(),
             control_plane: settings.control_plane.clone(),
             shares_enabled: settings.nfs.is_some(),
         });
-        if let Some(f) = legacy {
+        if let Some(f) = root_nfs_files {
             f.set_inode_limit(INODE_MAX).map_err(map)?;
             this.files
                 .lock()
@@ -234,20 +234,20 @@ impl Catalog {
     fn initialize(&self, r: &Record) -> Result<()> {
         if r.container.kind == Kind::Share {
             if r.container.slot != 0
-                && let Some(dataset) = self.legacy
+                && let Some(dataset) = self.root_nfs_dataset
             {
-                let legacy = self
+                let root_files = self
                     .files
                     .lock()
                     .unwrap()
                     .get(&dataset)
                     .map(|entry| entry.files.clone())
                     .ok_or(Error::NotFound)?;
-                match legacy.lookup(legacy.root(), &r.container.name) {
+                match root_files.lookup(root_files.root(), &r.container.name) {
                     Err(filesystem::model::Error::NotFound) => {}
                     Ok(_) => {
                         return Err(Error::Conflict(
-                            "share name conflicts with a legacy root entry".into(),
+                            "share name conflicts with a root NFS export entry".into(),
                         ));
                     }
                     Err(e) => return Err(map(e)),
@@ -480,8 +480,8 @@ impl Catalog {
         active: &'a Active,
         dataset: DatasetId,
     ) -> Result<Option<&'a Arc<node::RangeObjects>>> {
-        // The legacy shared export continues through the caller's shared adapter.
-        if self.legacy == Some(dataset.0) {
+        // The shared root NFS export continues through the caller's shared adapter.
+        if self.root_nfs_dataset == Some(dataset.0) {
             return Ok(None);
         }
         active
@@ -595,8 +595,8 @@ impl Catalog {
     pub fn reserved(&self, name: &str) -> bool {
         self.active.read().unwrap().reserved(name)
     }
-    pub fn legacy_dataset(&self) -> Option<u64> {
-        self.legacy
+    pub fn root_nfs_dataset(&self) -> Option<u64> {
+        self.root_nfs_dataset
     }
     pub fn suspend_reclamation(&self) {
         for files in self.files.lock().unwrap().values() {

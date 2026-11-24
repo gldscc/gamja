@@ -7,7 +7,7 @@ use std::{
     io::{Read, Write},
     sync::Arc,
 };
-/// The ordinary object namespace and its legacy shared export.
+/// The ordinary object namespace and its shared root NFS export.
 pub(crate) struct Routes {
     pub ordinary: Arc<dyn ObjectService>,
     pub shared: Option<(DatasetId, Arc<dyn ObjectService>)>,

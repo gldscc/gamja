@@ -1,4 +1,4 @@
-//! Main-owner administration only. This is not a storage-agent protocol.
+//! Main-owner administration over a private local Unix socket.
 mod commit_metrics;
 pub(super) use commit_metrics::ObjectStoreMetrics;
 pub use commit_metrics::{CommitMetricPhase, CommitMetricsStatus};
@@ -484,7 +484,7 @@ fn reply_bound(request: &ControlRequest) -> usize {
 }
 use std::io::Read;
 use tokio::io::AsyncReadExt;
-pub(crate) fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 pub(crate) fn handoff_path(socket: &Path) -> PathBuf {

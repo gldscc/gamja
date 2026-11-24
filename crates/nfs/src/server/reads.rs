@@ -126,7 +126,7 @@ fn serve(
         None
     };
     // Unlink, CLOSE and expiry can run while immutable bodies retain the authorized root.
-    // Legacy reads keep their original state exclusion.
+    // Fallback/locked reads (budget backpressure, non-regular inodes, or non-pinned backends) keep state exclusion.
     let state = (!first_reply.can_release_state()
         || second
             .as_ref()

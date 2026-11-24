@@ -307,6 +307,8 @@ def main():
     cfg = check_daemon(split)
     assert cfg["storage"]["coordinated_io"] is True
     assert cfg["block"]["bind"] == "127.0.0.1:19080"
+    assert "writer" not in cfg["block"]
+    assert cfg["block"]["security"] == {"mode": "loopback", "writer": block["writer"]}
     assert cfg["block"]["pool"] == {
         "devices": ["/var/lib/gamja/block/pool.img"], "memory_bytes": 8388608}
     volumes = {volume["name"]: volume for volume in pod(split)["volumes"]}

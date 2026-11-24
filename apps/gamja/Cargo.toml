@@ -21,7 +21,6 @@ volume = { path = "../../crates/volume" }
 auth = { path = "../../crates/auth" }
 registry = { path = "../../crates/registry" }
 http = "1"
-getrandom = "0.4"
 base64 = "0.22"
 ed25519-dalek = { version = "3", default-features = false, features = ["pem", "zeroize"] }
 url = "2"

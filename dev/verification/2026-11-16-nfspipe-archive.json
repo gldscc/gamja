@@ -1,8 +1,0 @@
-{
-  "archive": "2026-11-16-nfspipe-raw.tar.gz",
-  "bytes": 8213874,
-  "sha256": "127b7c14ac8fca033d9f0c5c27d26ed6b161ac38707a98d92969ffd5c57a448b",
-  "members": 2132,
-  "actual_fixture_secret_scan": "PASS; credentials/JWT/private key/password excluded",
-  "readback_all_member_SHA256": "PASS"
-}

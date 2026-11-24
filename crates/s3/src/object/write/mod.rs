@@ -98,7 +98,6 @@ pub(crate) async fn put(
                 metadata,
                 modified: now(),
                 checksums,
-                completion: None,
             },
             expected,
         )

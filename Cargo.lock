@@ -875,7 +875,6 @@ dependencies = [
  "dashboard",
  "ed25519-dalek",
  "filesystem",
- "getrandom 0.4.3",
  "hmac 0.12.1",
  "http",
  "ipnet",
@@ -2318,7 +2317,6 @@ name = "registry"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
  "bytes",
  "contracts",
  "futures-util",
@@ -3579,7 +3577,6 @@ dependencies = [
  "percent-encoding",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
  "url",
  "xmltree",

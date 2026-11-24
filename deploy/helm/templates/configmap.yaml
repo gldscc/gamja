@@ -149,8 +149,11 @@ data:
     [block]
     bind = "127.0.0.1:19080"
     shard = 0
-    writer = {{ .Values.block.writer | toJson }}
     token_file = "/etc/gamja-block-token/token"
+
+    [block.security]
+    mode = "loopback"
+    writer = {{ .Values.block.writer | toJson }}
 
     [block.pool]
     devices = ["/var/lib/gamja/block/pool.img"]

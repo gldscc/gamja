@@ -1104,7 +1104,7 @@ fn prepared_hook_is_published_once_and_prepare_error_never_runs_sync_fallback() 
         let fixture = fixture();
         fixture.fs.prepare_enabled.store(true, Ordering::Relaxed);
         fixture.fs.prepare_failure.store(failure, Ordering::Relaxed);
-        // A successful test cannot accidentally use the legacy batch implementation.
+        // Reject synchronous write_batch fallback so the test proves prepared publication ran directly.
         fixture.fs.batch_decline.store(true, Ordering::Relaxed);
         let mut incoming = Incoming::new((1..4).map(|i| call(&fixture, i)));
         let replies = run(&fixture, first(&call(&fixture, 0), &fixture), &mut incoming);

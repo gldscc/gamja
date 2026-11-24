@@ -67,9 +67,7 @@ transaction. Records retain metadata results, not body GC roots. Result records
 currently live as long as the owner's durable operation history; session TTL
 cleanup does not discard the receiver result.
 
-Older marker-only Completing records remain conservatively supported while
-their original marker is visible. An overwritten legacy target remains an
-explicit ServiceUnavailable outcome; new records always use the receiver ledger.
+All Completing records use the durable receiver ledger (`publication_signature`).
 Backends without this capability reject native complete with NotImplemented.
 
 ## Validation
