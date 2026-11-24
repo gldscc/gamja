@@ -111,7 +111,7 @@ The example creates an isolated temporary image and uses real authentication/tel
 node --test crates/dashboard/tests/ui.mjs
 cargo test -p dashboard -p auth -p filesystem -p nfs -p s3 -p registry
 cargo test -p volume -p pool
-cargo test -p gamja --test native_daemon_config -- --test-threads=1
+cargo test -p gamja --test integration native_daemon_config -- --test-threads=1
 ```
 
 These checks exercise counters, bounded history, immutable readers during expansion, membership restart, auth/Origin/CSRF, manual analysis and private-token handoff. Data regressions additionally cover native file/object copy/move/replace, symlink confinement, ownership/mode preservation, cancellation and memory leases, authentication responsiveness with stalled transfers, real Distribution metadata/deletion revisions and registry-only session isolation. Linux raw-block and production tail-latency/RSS validation require the deployment environment.

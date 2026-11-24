@@ -42,7 +42,7 @@ run = "cargo test --locked -p gamja"
 
 [tasks."test:control-plane"]
 description = "Test the placement authority and its outage boundary"
-run = ["cargo test --locked -p control-plane", "cargo test --locked -p gamja --test native_daemon_config control_outage"]
+run = ["cargo test --locked -p control-plane", "cargo test --locked -p gamja --test integration control_outage"]
 
 [tasks."test:block-csi"]
 description = "Run the Block CSI package tests"

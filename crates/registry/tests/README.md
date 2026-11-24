@@ -1,6 +1,6 @@
 # Registry protocol regression coverage
 
-`cargo test -p registry --test conformance` runs a targeted HTTP/1.1 suite against
+`cargo test -p registry --test integration conformance` runs a targeted HTTP/1.1 suite against
 real TCP listeners, native image-backed ObjectService/StateStore and independent
 test authorization. It is not the upstream official certification suite and does
 not verify the production OIDC/TLS adapter.

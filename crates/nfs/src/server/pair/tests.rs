@@ -14,7 +14,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-#[path = "../../../tests/support/mod.rs"]
+#[allow(dead_code)]
+#[path = "../../../tests/integration/support/mod.rs"]
 pub(in crate::server) mod support;
 use support::{MemoryFs, WriteGate};
 
