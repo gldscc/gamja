@@ -78,11 +78,11 @@ impl Physical {
                 "image capacity must be page-aligned and contain header plus payload",
             ));
         }
-        let file = direct_io::open_device_file(path, true, true, false)?;
-        lock(&file)?;
-        file.set_len(capacity)?;
+        let mut file = IoFile::new(direct_io::open_device_file(path, true, true, false)?);
+        lock(&mut file)?;
+        File::set_len(&file, capacity)?;
         Ok(Self {
-            file: Arc::new(IoFile::new(file)),
+            file: Arc::new(file),
             path: path.to_owned(),
             capacity,
             logical_sector: PAGE_BYTES as u32,
@@ -112,8 +112,10 @@ impl Physical {
             ));
         }
         let block_excl = is_block(&metadata);
-        let file = direct_io::open_device_file(path, writable, false, block_excl)?;
-        lock(&file)?;
+        let mut file = IoFile::new(direct_io::open_device_file(
+            path, writable, false, block_excl,
+        )?);
+        lock(&mut file)?;
         let (image, capacity, logical_sector, physical_sector) = geometry(&file)?;
         if image != metadata.is_file() {
             return Err(Error::Conflict(
@@ -121,7 +123,7 @@ impl Physical {
             ));
         }
         Ok(Self {
-            file: Arc::new(IoFile::new(file)),
+            file: Arc::new(file),
             path: path.to_owned(),
             capacity,
             logical_sector,
@@ -173,10 +175,12 @@ fn is_block(metadata: &fs::Metadata) -> bool {
         false
     }
 }
-fn lock(file: &File) -> Result<()> {
+fn lock(file: &mut IoFile) -> Result<()> {
     file.try_lock().map_err(|error| {
         Error::Conflict(format!("device already owned or cannot be locked: {error}"))
-    })
+    })?;
+    file.mark_locked();
+    Ok(())
 }
 fn geometry(file: &File) -> Result<(bool, u64, u32, u32)> {
     let metadata = file.metadata()?;

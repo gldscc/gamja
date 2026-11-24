@@ -112,9 +112,11 @@ fn open_file(path: &Path, create: bool, directory: &IoFile) -> Result<IoFile> {
     direct_io::open_journal_file(path, create, directory)
 }
 
-fn lock(file: &File) -> Result<()> {
+fn lock(file: &mut IoFile) -> Result<()> {
     file.try_lock()
-        .map_err(|e| Error::Conflict(format!("shard journal already owned: {e}")))
+        .map_err(|e| Error::Conflict(format!("shard journal already owned: {e}")))?;
+    file.mark_locked();
+    Ok(())
 }
 
 fn sync_parent(path: &Path) -> Result<()> {
@@ -311,8 +313,8 @@ impl Shard {
         };
         let (io_directory, parent) = create_directory(directory, &store)?;
         let log_path = directory.join("publication");
-        let log = open_file(&log_path, true, &io_directory)?;
-        lock(&log)?;
+        let mut log = open_file(&log_path, true, &io_directory)?;
+        lock(&mut log)?;
         log.set_len(LOG_LENGTH)?;
         // Pre-allocate all 2 * SLOTS proof pages so first-cycle writes never allocate extents.
         let header = identity.encode(LOG_MAGIC);
@@ -355,8 +357,8 @@ impl Shard {
         let mut io_directory = IoFile::new(File::open(directory)?);
         store.attach_journal_io_file(&mut io_directory)?;
         let log_path = directory.join("publication");
-        let log = open_file(&log_path, false, &io_directory)?;
-        lock(&log)?;
+        let mut log = open_file(&log_path, false, &io_directory)?;
+        lock(&mut log)?;
         let header = page_at(&log, 0)?;
         let identity = Identity::decode(&header, LOG_MAGIC)?;
         if identity.pool != store.id()

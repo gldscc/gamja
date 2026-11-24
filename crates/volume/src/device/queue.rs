@@ -619,6 +619,7 @@ pub(crate) struct IoFile {
     file: File,
     queue: Arc<DeviceQueue>,
     restrict_members: bool,
+    locked: bool,
     #[cfg(target_os = "linux")]
     backing_id: Option<u64>,
 }
@@ -651,6 +652,7 @@ impl IoFile {
             file,
             queue,
             restrict_members: false,
+            locked: false,
             #[cfg(target_os = "linux")]
             backing_id,
         }
@@ -688,9 +690,14 @@ impl IoFile {
             file,
             queue,
             restrict_members: directory.restrict_members,
+            locked: false,
             #[cfg(target_os = "linux")]
             backing_id,
         })
+    }
+
+    pub(crate) fn mark_locked(&mut self) {
+        self.locked = true;
     }
 
     pub(crate) fn restricts_members(&self) -> bool {
@@ -840,6 +847,14 @@ impl Deref for IoFile {
 
     fn deref(&self) -> &File {
         &self.file
+    }
+}
+
+impl Drop for IoFile {
+    fn drop(&mut self) {
+        if self.locked {
+            let _ = self.file.unlock();
+        }
     }
 }
 
@@ -1108,5 +1123,37 @@ mod tests {
         let file = File::create(dir.path().join("segment")).unwrap();
         let file = IoFile::from_directory(file, &directory).unwrap();
         assert!(Arc::ptr_eq(&directory.queue, &file.queue));
+    }
+
+    #[test]
+    fn locked_io_file_holds_flock_until_final_arc_clone_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.img");
+        let file = File::create_new(&path).unwrap();
+        file.try_lock().unwrap();
+        let mut locked = IoFile::new(file);
+        locked.mark_locked();
+        let primary = Arc::new(locked);
+        let clone = Arc::clone(&primary);
+
+        let contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+
+        drop(primary);
+        assert!(matches!(
+            contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+
+        drop(clone);
+        contender.try_lock().unwrap();
+        contender.unlock().unwrap();
     }
 }

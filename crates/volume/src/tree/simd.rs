@@ -83,11 +83,11 @@ pub(super) fn scan_tags<T, E>(
         #[cfg(target_feature = "sse2")]
         {
             // SAFETY: `cfg(target_feature = "sse2")` guarantees SSE2 is enabled on this target.
-            return unsafe { scan_tags_sse2(tags, count, needle, on_hit) };
+            unsafe { scan_tags_sse2(tags, count, needle, on_hit) }
         }
         #[cfg(not(target_feature = "sse2"))]
         {
-            return scan_tags_scalar_from(tags, count, 0, needle, on_hit);
+            scan_tags_scalar_from(tags, count, 0, needle, on_hit)
         }
     }
 

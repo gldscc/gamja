@@ -98,13 +98,12 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
                 }
                 frame.exhausted = frame.next.is_none();
             }
-            if frame.deferred.last().is_some_and(|entry| {
+            if let Some(entry) = frame.deferred.pop_if(|entry| {
                 frame
                     .next
                     .as_ref()
                     .is_none_or(|next| directory_before(&entry.name, &next.name))
             }) {
-                let entry = frame.deferred.pop().unwrap();
                 if push_directory(&mut path, &entry.name, prefix, after) {
                     let Some(child) = open_frame(&view, entry.inode, &path, lower, &mut work)?
                     else {
