@@ -12,160 +12,41 @@ on:
 permissions:
   contents: read
 
+# Serialize runs on the single shared M1 Pro self-hosted runner so concurrent PR
+# pushes never collide on the persistent local Cargo cache volume.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: gamja-m1pro-ci
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-
 jobs:
-  fmt-clippy:
-    name: Format & Clippy
-    runs-on: ubuntu-latest
+  ci:
+    name: CI (Linux ARM64 on m1pro-ci)
+    if: >-
+      github.event_name != 'schedule' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on:
+      group: m1pro-ci
+      labels: [macOS, ARM64, m1pro]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install lld linker
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
-
-      - uses: dtolnay/rust-toolchain@1.99.1
-        with:
-          components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Check formatting
-        run: cargo fmt --all --check
-
-      - name: Run Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
-  fast-tests:
-    name: Fast Workspace Tests & Dashboard UI
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install lld linker
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
-
-      - uses: dtolnay/rust-toolchain@1.99.1
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install cargo-nextest 0.9.152
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.152
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      # Linux volume engine hard-cuts to O_DIRECT + io_uring with no buffered fallback;
-      # tmpfs (/dev/shm) rejects O_DIRECT with EINVAL, so fast-tests uses runner ext4
-      # TMPDIR while GAMJA_TEST_FAST_SYNC=1 elides fsync via io_uring Nop.
-      - name: Run fast workspace tests (dev/test fast-sync)
-        env:
-          GAMJA_TEST_FAST_SYNC: "1"
-          TMPDIR: ${{ runner.temp }}/gamja-fast
-        run: |
-          mkdir -p "$TMPDIR"
-          cargo nextest run --locked --workspace --profile fast
-
-      - name: Run dashboard UI tests
-        run: node --test crates/dashboard/tests/ui.mjs
-
-  durability-linux:
-    name: Durability & Crash Recovery (Real OS Sync)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install lld linker
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
-
-      - uses: dtolnay/rust-toolchain@1.99.1
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install cargo-nextest 0.9.152
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.152
-
-      # Real ext4 disk TMPDIR (never /dev/shm) with real OS sync barriers.
-      - name: Run durability, SIGKILL, and recovery suite
-        env:
-          GAMJA_TEST_FAST_SYNC: "0"
-          TMPDIR: ${{ runner.temp }}/gamja-durability
-        run: |
-          mkdir -p "$TMPDIR"
-          cargo nextest run --locked --workspace --profile durability
-
-  deploy-check:
-    name: Deploy Render Check (Helm & Compose)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install lld linker
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
-
-      - uses: dtolnay/rust-toolchain@1.99.1
-
-      - uses: Swatinem/rust-cache@v2
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - name: Install Helm 4.3.1
-        uses: azure/setup-helm@v4
-        with:
-          version: "v4.3.1"
-
-      - name: Build gamja binary
-        run: cargo build --locked -p gamja
-
-      - name: Validate Helm and Docker Compose renders (no cluster mutation)
-        env:
-          GAMJA_BIN: ${{ github.workspace }}/target/debug/gamja
-        run: python3 .config/checks/deploy.py
+      - name: Run containerized Linux ARM64 CI pipeline
+        run: ./.github/ci/run.sh ci
 
   heavy-nightly:
-    name: Heavy Nightly Soak & Real-Disk Durability
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    name: Heavy Nightly Soak & Real-Disk Durability (m1pro-ci)
+    needs: [ci]
+    if: >-
+      always() && !cancelled() &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && needs.ci.result == 'success')) &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on:
+      group: m1pro-ci
+      labels: [macOS, ARM64, m1pro]
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install lld linker
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lld
-
-      - uses: dtolnay/rust-toolchain@1.99.1
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install cargo-nextest 0.9.152
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.152
-
-      - name: Run heavy stress tests (real OS sync)
-        env:
-          GAMJA_TEST_FAST_SYNC: "0"
-          TMPDIR: ${{ runner.temp }}/gamja-heavy
-        run: |
-          mkdir -p "$TMPDIR"
-          cargo nextest run --locked --workspace --profile heavy --run-ignored only
-
-      - name: Run real-disk durability soak (real OS sync)
-        env:
-          GAMJA_TEST_FAST_SYNC: "0"
-          TMPDIR: ${{ runner.temp }}/gamja-heavy-durability
-        run: |
-          mkdir -p "$TMPDIR"
-          cargo nextest run --locked --workspace --profile durability
+      - name: Run containerized Linux ARM64 nightly heavy soak
+        run: ./.github/ci/run.sh nightly
