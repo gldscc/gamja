@@ -67,7 +67,8 @@ def check_daemon(docs):
     assert len(names) == len(set(names)), "duplicate env names"
     raw = {entry["name"]: entry["value"] for entry in container["env"] if "value" in entry}
     cfg = config(docs)
-    assert all(isinstance(value,int) for value in cfg["limits"].values()), "TOML integer fields must not render as scientific floats"
+    if "limits" in cfg:
+        assert all(isinstance(value, int) and not isinstance(value, bool) for value in cfg["limits"].values()), "TOML integer fields must not render as scientific floats"
     if "s3" in cfg:
         assert isinstance(cfg["s3"]["max_object_bytes"],int) and isinstance(cfg["s3"]["max_spool_bytes"],int)
     assert cfg["devices"] == json.loads(raw["GAMJA_CONFIG__DEVICES"])
@@ -252,6 +253,7 @@ def main():
     run(["helm", "lint", "--strict", str(CHART)])
     check_storage_control(binary)
     default = render()
+    assert "limits" not in config(default), "default native.limits: {} must omit [limits] for cgroup/RAM auto-sizing"
     assert config(default)["s3"]["stream_buffer_bytes"] == 65536
     assert config(default)["s3"]["stream_buffer_count"] == 2
     check_daemon(default)
@@ -272,6 +274,11 @@ def main():
     assert default_volumes["data"]["persistentVolumeClaim"]["claimName"] == claim["metadata"]["name"]
     assert default_volumes["approval"]["persistentVolumeClaim"]["claimName"] == approval_claim["metadata"]["name"]
     check_with_binary(binary, default)
+
+    explicit_limits = render({"native": {"limits": {"memory_bytes": 20971520, "cache_bytes": 12582912}}})
+    assert check_daemon(explicit_limits)["limits"] == {
+        "memory_bytes": 20971520, "cache_bytes": 12582912}
+    check_with_binary(binary, explicit_limits)
 
     template = render({"storage": {"claimMode": "template", "storageClass": "", "approvalSize": "2Gi", "approvalStorageClass": "fast-fs"}})
     check_daemon(template)
@@ -313,8 +320,16 @@ def main():
     assert all(port["port"] != 19080 for svc in split if svc["kind"] == "Service"
                for port in svc["spec"].get("ports", []))
     check_with_binary(binary, split)
+    assert "limits" not in cfg
+    split_explicit = render({"block": block, "native": {"limits": {"memory_bytes": 20971520}}})
+    assert check_daemon(split_explicit)["limits"] == {"memory_bytes": 20971520}
+    check_with_binary(binary, split_explicit)
+    # Without explicit native.limits.memory_bytes, Helm defers sizing to runtime auto-sizing.
+    split_auto_large_block = render({"block": {**block, "memoryBytes": 33554432}})
+    assert "limits" not in check_daemon(split_auto_large_block)
     render({"block": block, "storage": {"existingClaim": "block-filesystem"}}, ok=False)
-    render({"block": {**block, "memoryBytes": 33554432}}, ok=False)
+    render({"block": {**block, "memoryBytes": 33554432},
+            "native": {"limits": {"memory_bytes": 33554432}}}, ok=False)
     render({"block": block, "extraEnv": [
         {"name": "GAMJA_CONFIG__BLOCK__POOL__DEVICES", "value": '["/dev/other"]'}]}, ok=False)
 
@@ -459,6 +474,7 @@ def main():
         {"storage": {"existingClaim": "same-claim", "existingApprovalClaim": "same-claim"}},
         {"storage": {"existingApprovalClaim": "same-member", "additionalDevices": [{"claimName": "same-member", "devicePath": "/dev/gamja1"}]}},
         {"block": block, "storage": {"existingApprovalClaim": "block-filesystem"}},
+        {"block": {**block, "memoryBytes": 33554433}, "native": {"limits": {"memory_bytes": 33554432}}},
         {"extraEnv": [{"name": "GAMJA_CONFIG__AUTH", "value": "{}"}]},
         {"extraEnv": [{"name": "GAMJA_CONFIG__LIMITS", "value": "{}"}, {"name": "GAMJA_CONFIG__LIMITS__CACHE_BYTES", "value": "0"}]},
         {"extraEnv": [{"name": "RUST_LOG", "value": "info"}, {"name": "RUST_LOG", "value": "debug"}]},

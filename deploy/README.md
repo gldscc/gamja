@@ -19,8 +19,8 @@ Gamja의 컨테이너 빌드·Docker Compose·Kubernetes Helm 구성을 이 디�
 ```sh
 export GAMJA_CONFIG__DEVICES='["/dev/gamja0"]'
 export GAMJA_CONFIG__CONTROL_SOCKET=/run/gamja/control/owner.sock
-export GAMJA_CONFIG__LIMITS__MEMORY_BYTES=33554432
-export GAMJA_CONFIG__LIMITS__CACHE_BYTES=2097152
+# [limits]를 생략하면 cgroup v2/v1 memory.max(65%) 또는 호스트 RAM(25%, 최대 2 GiB)에서
+# 20 MiB 하한으로 자동 산정된다. 고정 예산이 필요할 때만 GAMJA_CONFIG__LIMITS__*를 지정한다.
 export GAMJA_CONFIG__AUTH__BIND=0.0.0.0:9400
 export GAMJA_CONFIG__AUTH__PUBLIC_ORIGIN=https://storage.example.com
 export GAMJA_CONFIG__AUTH__TRUSTED_PROXY_CIDRS='["10.42.0.0/16"]'
@@ -78,7 +78,7 @@ helm upgrade --install gamja deploy/helm \
 
 SIGTERM과 `native control <socket> drain`은 같은 종료 경로를 사용한다. readiness를 내리고 요청·실제 blocking worker·reader를 정리한 뒤 checkpoint와 디바이스 핸들 해제를 완료한다. Helm preStop도 drain을 호출한다. 종료 grace에는 **preStop 시간과 프로세스 종료 시간을 합쳐** 확보해야 한다. 기본은 drain 60초 / 종료 grace 120초이며 차트는 최소 `drain + 35초`를 요구한다. 강제 종료를 정상 drain 성공으로 취급하지 않는다.
 
-Store의 요청 메모리 예산과 컨테이너 memory limit는 별개다. S3 spool은 disk-backed 볼륨으로 분리하고 ephemeral storage도 할당한다. NFS AUTH_SYS는 신뢰 네트워크·UID/GID 기반으로 제한하며 OIDC와 자동 결합하지 않는다. Ingress는 Host·path·query를 바꾸지 않아야 SigV4 서명이 유지된다.
+`[limits]`를 생략하면 Store 요청 메모리 예산은 컨테이너 cgroup `memory.max`(유효 한도의 65%, 20 MiB 하한) 또는 비제한 호스트 RAM(25%, 최대 2 GiB)에서 자동 산정되며 약 60%가 탄력 S3-FIFO + B+Tree 브랜치 우선 페이지 캐시에 배정된다. 다만 Store의 요청 메모리 회계와 실제 프로세스 RSS·컨테이너 memory limit는 별개다. S3 spool은 disk-backed 볼륨으로 분리하고 ephemeral storage도 할당한다. NFS AUTH_SYS는 신뢰 네트워크·UID/GID 기반으로 제한하며 OIDC와 자동 결합하지 않는다. Ingress는 Host·path·query를 바꾸지 않아야 SigV4 서명이 유지된다.
 
 Linux 이미지의 glibc 기본값은 `GLIBC_TUNABLES=glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=131072:glibc.malloc.trim_threshold=131072`다. 큰 인증·압축 작업 공간을 해제한 뒤 allocator가 계속 보관하는 메모리를 제한한다. 요청 수·Store 예산·캐시 한도나 비밀번호 해싱 비용을 낮추는 설정은 아니다. Compose의 `.env` 또는 Helm `extraEnv`에서 같은 표준 환경변수를 덮어쓸 수 있다. 이미지를 쓰지 않는 GNU libc 환경은 실행 전에 이 변수를 설정해야 하며 다른 allocator에는 적용되지 않는다. 실제 RSS·p99 결과는 [1 MiB 쓰기 검증](../dev/verification/2026-11-15-largewrite.md)에 프로필별로 기록한다.
 

@@ -5,16 +5,22 @@ control_socket = "../run/native.sock"
 max_blocking_workers = 4
 drain_timeout_seconds = 60
 
-[limits]
-# Requested-memory accounting, not an allocator, RSS, cgroup or page-cache ceiling.
-memory_bytes = 33554432
-cache_bytes = 2097152
-max_read_views = 16
-max_write_waiters = 16
-max_write_operations = 512
-max_write_bytes = 4194304
-max_result_bytes = 16777216
-max_transfer_bytes = 1048576
+# [limits]
+# Requested-memory accounting, not an allocator, RSS, cgroup or kernel page-cache ceiling.
+# Omit [limits] (or memory_bytes) to auto-size from container cgroup v2/v1 memory.max
+# (65% of effective limit) or host RAM (25%, soft-capped at 2 GiB), with a 20 MiB floor.
+# Setting memory_bytes (>= 2195584) scales all omitted fields proportionally, including
+# the ~60% sharded S3-FIFO + B+Tree branch-priority elastic page cache (which yields
+# unpinned entries under general memory pressure). Uncomment individual keys only when
+# you need fixed overrides:
+# memory_bytes = 33554432
+# cache_bytes = 20131840
+# max_read_views = 16
+# max_write_waiters = 16
+# max_write_operations = 512
+# max_write_bytes = 4194304
+# max_result_bytes = 16777216
+# max_transfer_bytes = 1048576
 
 [auth]
 bind = "127.0.0.1:9400"

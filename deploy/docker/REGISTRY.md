@@ -83,8 +83,8 @@ fit the owner drain timeout.
 `GAMJA_CONFIG__REGISTRY__STREAM_BUFFER_BYTES` defaults to65,536 and
 `GAMJA_CONFIG__REGISTRY__STREAM_BUFFER_COUNT` to2, with4KiB..256KiB and1..8 limits.
 The reusable bridge counts queued and in-flight frames together and reserves
-payload plus bounded bookkeeping from the existing shared32MiB native owner
-budget before allocation. Short known-length transfers use fewer/smaller slots;
+payload plus bounded bookkeeping from the existing shared native owner Store
+budget (auto-sized from cgroup/host memory unless overridden) before allocation. Short known-length transfers use fewer/smaller slots;
 the charge remains until the last frame owner drops. S3 uses its own corresponding
 knobs but the same memory budget. These are resource policies, not OCI constants;
 HTTP/runtime/allocator overhead is measured separately from this admission limit.

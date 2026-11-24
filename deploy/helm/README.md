@@ -286,7 +286,11 @@ Enable `block.enabled` and set `block.existingClaim` to a separate Filesystem
 PVC. Set `block.writer` to the nonzero 32-digit hex writer ID and reference the
 existing token Secret with `block.tokenSecretName` and `block.tokenSecretKey`.
 The chart mounts the PVC at `/var/lib/gamja/block` for `pool.img`.
-`block.memoryBytes` is a share of `native.limits.memory_bytes`.
+`block.memoryBytes` is carved from the node Store memory budget (auto-sized from
+Pod cgroup `memory.max` when `native.limits.memory_bytes` is omitted, or the
+explicit `native.limits.memory_bytes` override). When `native.limits.memory_bytes`
+is explicitly configured, Helm template validation rejects
+`block.memoryBytes >= native.limits.memory_bytes`.
 The Block endpoint listens on `127.0.0.1:19080` inside the owner Pod.
 
 Before enabling the owner, prepare the new image on the Block PVC with
@@ -348,9 +352,21 @@ The control parent and transient S3 spool are disk-backed emptyDirs. The app
 creates /run/gamja/control privately as mode0700; the chart never precreates the
 control directory with broad permissions. Native acknowledged data, multipart
 parts, auth records and replay state remain on the raw Pool. Spool size and
-resources include explicit ephemeral storage settings. Native requested-memory
-accounting (32 MiB by default) is separate from RSS and the container memory
-limit (256 MiB default); the chart claims neither a 30 MB idle ceiling nor a p99.
+resources include explicit ephemeral storage settings. `native.limits` defaults to
+`{}` so `[limits]` is omitted from `native.toml` and the daemon auto-sizes its
+requested-memory Store budget from the Pod's cgroup memory limit (cgroup v2
+`memory.max` / v1 `memory.limit_in_bytes`, falling back to host RAM): 65% of the
+effective container limit with a 20 MiB auto floor (clamping down safely to the
+2,195,584-byte store minimum only when the cgroup limit itself is below 20 MiB),
+and ~60% of that budget assigned to the sharded S3-FIFO + B+Tree branch-priority
+elastic page cache (which automatically yields unpinned cache pages under general
+allocation pressure). With the chart's default 256 MiB container memory limit
+(`resources.limits.memory: 256Mi`), auto-sizing derives ~166 MiB of Store budget
+(~100 MiB elastic cache) with no manual tuning; setting explicit keys under
+`native.limits` (or `GAMJA_CONFIG__LIMITS__*` in `extraEnv`) overrides the
+auto-sized values. Native requested-memory accounting remains separate from
+process RSS and the container memory limit; the chart claims neither a 30 MB idle
+ceiling nor a p99.
 
 NFS is opt-in TCP/2049 with explicit client IPs, root squash, POSIX ownership and
 separate NetworkPolicy CIDRs. AUTH_SYS clients must be on a trusted network.

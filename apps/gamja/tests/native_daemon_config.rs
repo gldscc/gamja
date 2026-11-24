@@ -26,10 +26,16 @@ fn native_config_resolves_paths_and_rejects_unbounded_or_reference_fields() {
     fs::write(&path, base).unwrap();
     let settings = native::Settings::read(&path).unwrap();
     assert_eq!(settings.devices(), [device.canonicalize().unwrap()]);
+    let before = volume::Limits::from_system();
+    let limits = settings.limits().unwrap();
+    let after = volume::Limits::from_system();
     assert_eq!(
-        settings.limits().unwrap().memory_bytes,
-        volume::Limits::default().memory_bytes
+        limits,
+        volume::Limits::for_memory_budget(limits.memory_bytes).unwrap()
     );
+    if before == after {
+        assert_eq!(limits, before);
+    }
     fs::write(&path, format!("{base}\nusers=[]\n")).unwrap();
     assert!(native::Settings::read(&path).is_err());
     fs::write(
@@ -1835,6 +1841,8 @@ mod external_identity {
                 r#"devices=["primary.img"]
 control_socket="run/native.sock"
 max_blocking_workers=4
+[limits]
+memory_bytes=33554432
 [storage]
 coordinated_io=true
 journal_wait_ms=8

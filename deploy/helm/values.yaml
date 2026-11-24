@@ -34,15 +34,9 @@ storage:
 native:
   maxBlockingWorkers: 4
   drainTimeoutSeconds: 60
-  limits:
-    memory_bytes: 33554432
-    cache_bytes: 2097152
-    max_read_views: 16
-    max_write_waiters: 16
-    max_write_operations: 512
-    max_write_bytes: 4194304
-    max_result_bytes: 16777216
-    max_transfer_bytes: 1048576
+  # Auto-sized from Pod cgroup memory.max (65% of effective limit, 20 MiB floor) when omitted.
+  # Set explicit keys (e.g. memory_bytes, cache_bytes) only to override auto-sizing.
+  limits: {}
 terminationGracePeriodSeconds: 120 # Must be >= drainTimeoutSeconds + 35.
 
 auth:
@@ -119,7 +113,7 @@ nfs:
 block:
   enabled: false
   existingClaim: "" # Existing filesystem PVC for the independent Block Pool image.
-  memoryBytes: 8388608 # Share of native.limits.memory_bytes.
+  memoryBytes: 8388608 # Share of the node Store memory budget (auto-sized or native.limits.memory_bytes).
   writer: ""
   tokenSecretName: ""
   tokenSecretKey: token
