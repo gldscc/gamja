@@ -1,6 +1,6 @@
 //! Canonical shard payload. Segment ordinals and offsets are never recycled.
 use super::{Identity, corrupt, format::HEADER, open_file, page_at};
-use crate::device::{DeviceIoStats, IoFile, IoLimits};
+use crate::device::{AlignedPage, DeviceIoStats, IoFile, IoLimits};
 use crate::format::FIRST_JOURNAL_DEVICE;
 pub(crate) use crate::format::JOURNAL_DEVICE_SLOTS as DEVICES;
 use crate::{Address, Error, PAGE_BYTES, Result, SEGMENT_BYTES, Store};
@@ -78,19 +78,28 @@ impl Segments {
     }
 
     pub(super) fn position(tail: u64, bytes: u64) -> Result<u64> {
-        if bytes > SEGMENT_BYTES - HEADER {
+        let padded = bytes
+            .checked_next_multiple_of(HEADER)
+            .ok_or(Error::InvalidArgument(
+                "journal record exceeds segment capacity",
+            ))?;
+        if padded > SEGMENT_BYTES - HEADER {
             return Err(Error::InvalidArgument(
                 "journal record exceeds segment capacity",
             ));
         }
-        let offset = tail % SEGMENT_BYTES;
+        let aligned = tail
+            .checked_next_multiple_of(HEADER)
+            .ok_or(Error::InvalidArgument("journal segment address exhausted"))?;
+        let offset = aligned % SEGMENT_BYTES;
         if offset < HEADER {
-            Ok(tail - offset + HEADER)
-        } else if offset + bytes > SEGMENT_BYTES {
-            tail.checked_add(SEGMENT_BYTES - offset + HEADER)
+            Ok(aligned - offset + HEADER)
+        } else if offset + padded > SEGMENT_BYTES {
+            aligned
+                .checked_add(SEGMENT_BYTES - offset + HEADER)
                 .ok_or(Error::InvalidArgument("journal segment address exhausted"))
         } else {
-            Ok(tail)
+            Ok(aligned)
         }
     }
 
@@ -119,7 +128,8 @@ impl Segments {
                 let temp = self.directory.join(TEMPORARY_NAME);
                 remove_if_present(&temp)?;
                 let file = open_file(&temp, true, &self.sync)?;
-                file.write_all_at(&self.header(segment), 0)?;
+                let header = AlignedPage::from_array(self.header(segment));
+                file.write_all_at(header.as_slice(), 0)?;
                 file.sync_data()?;
                 fs::rename(temp, path)?;
                 self.sync.sync_all()?;
@@ -146,19 +156,6 @@ impl Segments {
         self.sync.enable_queue(limits)
     }
 
-    #[cfg(test)]
-    pub(super) fn isolate_cached_queue_for_test(&self, max_transfer: usize) -> Result<()> {
-        let mut guard = self
-            .cached
-            .lock()
-            .map_err(|_| corrupt("journal segment cache poisoned"))?;
-        let (ordinal, file) = guard.take().expect("cached segment");
-        let mut file = Arc::try_unwrap(file).ok().expect("sole segment handle");
-        file.isolate_queue_for_test(max_transfer)?;
-        *guard = Some((ordinal, Arc::new(file)));
-        Ok(())
-    }
-
     pub(crate) fn device_io_stats(&self) -> Option<DeviceIoStats> {
         self.sync.queue_stats()
     }
@@ -173,7 +170,7 @@ impl Segments {
 
     pub(super) fn recover_tail(&self, tail: u64) -> Result<()> {
         let segment = (tail - 1) / SEGMENT_BYTES;
-        let offset = tail - segment * SEGMENT_BYTES;
+        let offset = (tail - segment * SEGMENT_BYTES).next_multiple_of(HEADER);
         match open_file(&self.path(segment), false, &self.sync) {
             Ok(file) if file.metadata()?.len() > offset => file.set_len(offset)?,
             Ok(_) => {}

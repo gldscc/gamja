@@ -1,8 +1,8 @@
 use super::PoolPlacement;
-use crate::block_rpc::{self, RelocationPeer, Security, loopback_writer};
+use crate::block_rpc::{self, BlockHandle, RelocationPeer, Security, loopback_writer};
 use contracts::{admission::Credits, routing::ShardId};
 use model::{Error, Result};
-use pool::block::{NativeBlockShard, RelocationAdmin};
+use pool::block::RelocationAdmin;
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -57,51 +57,61 @@ impl Block {
 
     pub(crate) fn start(
         &self,
-        pool: &pool::Pool,
+        owner: &pool::approval::Owner,
         workers: usize,
         credits: Option<Arc<Credits>>,
     ) -> Result<(
         transport::ServerHandle,
-        Arc<NativeBlockShard>,
+        Arc<BlockHandle>,
         Option<Arc<RelocationAdmin>>,
     )> {
         let mut config = crate::block_rpc::settings(self.bind, &self.token_file)?;
         config.max_workers = workers;
         if credits.is_some() {
-            let store = pool.raw_store();
+            let store = owner.raw_store();
             config.memory_reserve = Some(Arc::new(move |bytes| {
                 Ok(Box::new(store.reserve_memory(bytes)?))
             }));
         }
         config.node_credits = credits;
-        let mut owner = pool.block_owner(ShardId(self.shard));
-        if let Some(cold) = &self.cold {
-            if workers < 2 {
-                return Err(Error::InvalidArgument(
-                    "Cold Block storage requires at least two RPC workers",
-                ));
+        let cold = match &self.cold {
+            Some(cold) => {
+                if workers < 2 {
+                    return Err(Error::InvalidArgument(
+                        "Cold Block storage requires at least two RPC workers",
+                    ));
+                }
+                Some(cold.resolve()?)
             }
-            owner = owner.with_cold_storage(cold.resolve()?)?;
-        }
-        if self.coalesce_writes {
-            owner = owner.with_coalesced_writes();
-        }
-        let owner = Arc::new(owner);
+            None => None,
+        };
+        let handle = Arc::new(BlockHandle::open(
+            owner,
+            ShardId(self.shard),
+            cold,
+            self.coalesce_writes,
+            false,
+            false,
+        )?);
         let relocation = block_rpc::configure_admin(
             &mut config,
-            &owner,
+            &handle,
             self.admin_identity.as_deref(),
             self.relocation_target.as_ref(),
         )?;
         let server = if let Some(security) = &self.security {
-            security.start(config, owner.clone())?
+            security.start(config, handle.block_owner())?
         } else {
             let writer = self
                 .writer
                 .as_deref()
                 .ok_or(Error::InvalidArgument("embedded Block writer is missing"))?;
-            transport::start_block(config, owner.clone(), loopback_writer(self.bind, writer)?)?
+            transport::start_block(
+                config,
+                handle.block_owner(),
+                loopback_writer(self.bind, writer)?,
+            )?
         };
-        Ok((server, owner, relocation))
+        Ok((server, handle, relocation))
     }
 }

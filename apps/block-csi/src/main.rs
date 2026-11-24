@@ -172,6 +172,8 @@ async fn live_relocation(
     intent: &Path,
     grant: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = grant;
     let intent = gamja_block_csi::config::read_config(intent)?;
     match role.to_str() {
         Some("fence-relocation") => {

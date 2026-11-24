@@ -11,6 +11,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         second_offset: u64,
         second: &[u8],
     ) -> Result<Option<[usize; 2]>> {
+        if self.approval.is_some() {
+            return Ok(None);
+        }
         let writes = [(first_offset, first), (second_offset, second)];
         let Some(end) = self.atomic_batch_end(&writes) else {
             return Ok(None);

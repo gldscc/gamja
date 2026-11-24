@@ -1,5 +1,6 @@
 use super::*;
 use crate::{Limits, device::Group};
+use std::fs::OpenOptions;
 use std::{
     sync::mpsc,
     thread,
@@ -488,7 +489,7 @@ fn payload_hashing_leaves_the_other_node_slot_available() -> Result<()> {
                 body
             });
             preparing
-                .append_parts_checked(parts, body.len() as u64, AppendMode::Buffered)?
+                .append_parts_checked(parts, body.len() as u64)?
                 .publish(b"prepared")
         });
         hashing.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -581,11 +582,7 @@ fn one_torn_publication_page_preserves_the_payload_and_missing_payload_fails_clo
         .publish(b"mutation")
         .unwrap()
         .extent();
-    let first_copy = if shard.compact_proof.is_some() {
-        compact_offset(1) + proof::COMPACT_START
-    } else {
-        offsets(1)[0]
-    };
+    let first_copy = offsets(1)[0];
     shard.log.write_all_at(b"torn", first_copy).unwrap();
     shard.log.sync_data().unwrap();
     drop((shard, store));
@@ -613,15 +610,7 @@ fn full_proof_reads_coalesce_adjacent_copies_with_the_existing_transfer_limit() 
     let dir = tempfile::tempdir()?;
     let store = create_pool(dir.path());
     let path = dir.path().join("journal");
-    let shard = Shard::create_segmented(&path, store.clone(), 0)?;
-    // Exercise the full-page proof path (used on non-4 KiB filesystems).
-    shard.log.set_len(LOG_LENGTH)?;
-    shard
-        .log
-        .write_all_at(&shard.identity.encode(SEGMENTED_LOG_MAGIC), 0)?;
-    shard.log.sync_all()?;
-    drop((shard, store));
-    let mut shard = Shard::open(&path, reopen_pool(dir.path()), 0)?;
+    let mut shard = Shard::create_segmented(&path, store.clone(), 0)?;
     let prior = shard.append(&[])?.publish(b"first")?;
     let newest = shard.append(&[])?.publish(b"second")?;
     let sequence = newest.sequence();
@@ -660,34 +649,18 @@ fn full_proof_reads_coalesce_adjacent_copies_with_the_existing_transfer_limit() 
 }
 
 #[test]
-fn mixed_publication_recovers_either_size_and_ignores_the_reused_slot_occupant() -> Result<()> {
+fn unified_ring_recovers_small_and_large_mutations_and_wraps_cleanly() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let path = root.join("journal");
     let store = create_pool(root);
     let shard = Shard::create_segmented(&path, store.clone(), 0)?;
-    assert_eq!(&page_at(&shard.log, 0)?[..8], MIXED_LOG_MAGIC);
-    let limit = Record::mutation_limit(proof::COMPACT_BYTES);
-    let small = vec![7; limit];
-    let large = vec![8; limit + 1];
+    assert_eq!(&page_at(&shard.log, 0)?[..8], LOG_MAGIC);
+    let small = vec![7; 64];
+    let large = vec![8; MAX_MUTATION_BYTES];
     let first = shard.append(b"first")?.publish(&small)?;
     let second = shard.append(b"second")?.publish(&large)?;
-    assert!(
-        ProofIo::Full
-            .read(&shard.log, offsets(1)[0], shard.identity, 0)?
-            .is_none()
-    );
-    assert!(
-        shard
-            .compact_proof
-            .as_ref()
-            .unwrap()
-            .read(&shard.log, compact_offset(2), shard.identity, 0)?
-            .is_none()
-    );
-    shard
-        .log
-        .write_all_at(&[0xFD; PAGE_BYTES], compact_offset(1))?;
+    shard.log.write_all_at(&[0xFD; PAGE_BYTES], offsets(1)[0])?;
     shard.log.write_all_at(&[0xFD; PAGE_BYTES], offsets(2)[1])?;
     shard.log.sync_all()?;
     drop(shard.append(b"unapproved")?);
@@ -705,8 +678,8 @@ fn mixed_publication_recovers_either_size_and_ignores_the_reused_slot_occupant()
     let start = shard.state()?.checkpointed;
     store.transaction(|tx| shard.stage_checkpoint_cursor(tx, start, committed))?;
     shard.state()?.checkpointed = committed;
-    let third = shard.append(b"full over compact")?.publish(&large)?;
-    let fourth = shard.append(b"compact over full")?.publish(&small)?;
+    let third = shard.append(b"wrap large")?.publish(&large)?;
+    let fourth = shard.append(b"wrap small")?.publish(&small)?;
     assert_eq!(third.sequence(), SLOTS + 1);
     assert_eq!(fourth.sequence(), SLOTS + 2);
     drop((third, fourth, shard, store));
@@ -741,15 +714,6 @@ fn recovery_refuses_a_gap_in_live_certificates_and_shard_rebinding() {
     shard.append(b"b").unwrap().publish(b"entry").unwrap();
     for offset in offsets(1) {
         shard.log.write_all_at(&[0; PAGE_BYTES], offset).unwrap();
-    }
-    if shard.compact_proof.is_some() {
-        shard
-            .log
-            .write_all_at(
-                &[0; 2 * proof::COMPACT_BYTES],
-                compact_offset(1) + proof::COMPACT_START,
-            )
-            .unwrap();
     }
     shard.log.sync_data().unwrap();
     drop(shard);
@@ -831,7 +795,7 @@ fn segmented_payload_replays_across_rotation_and_discards_only_the_unpublished_t
     store.transaction(|tx| shard.stage_checkpoint_cursor(tx, start, committed))?;
     shard.state()?.checkpointed = committed;
     drop(shard.append(&data[..325])?);
-    let committed_length = fs::metadata(path.join("payload-0000000000000001"))?.len() - 325;
+    let committed_length = fs::metadata(path.join("payload-0000000000000001"))?.len() - HEADER;
     drop(shard);
     drop(store);
 
@@ -876,11 +840,7 @@ fn empty_append_preserves_segment_cut_without_creating_payload() -> Result<()> {
     assert_eq!(empty.payload_bytes(), 0);
     let next = path.join("payload-0000000000000001");
     assert!(!next.exists());
-    let tear_at = if shard.compact_proof.is_some() {
-        compact_offset(2) + proof::COMPACT_START
-    } else {
-        offsets(2)[0]
-    };
+    let tear_at = offsets(2)[0];
     shard.log.write_all_at(b"torn", tear_at)?;
     shard.log.sync_data()?;
     drop((empty, shard, store));
@@ -896,58 +856,194 @@ fn empty_append_preserves_segment_cut_without_creating_payload() -> Result<()> {
     assert_eq!(recovered.extent().hash(), *blake3::hash(b"").as_bytes());
     let data = shard.append(b"data")?.publish(b"next")?;
     assert_eq!(data.extent().offset, tail);
-    assert_eq!(fs::metadata(next)?.len(), HEADER + 4);
+    assert_eq!(fs::metadata(next)?.len(), 2 * HEADER);
     Ok(())
 }
 
 #[test]
-fn stable_sector_without_approval_is_invisible_and_its_offset_can_be_reused() -> Result<()> {
+fn batch_publish_uses_single_proof_barrier_and_wraps_ring_cleanly() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("sector");
+    let path = dir.path().join("batch");
     let store = create_pool(dir.path());
-    let shard = Shard::create_segmented(&path, store.clone(), 0)?;
-    let old = shard
-        .append_single_transfer(&[3; PAGE_BYTES])?
-        .publish(b"old")?
-        .extent();
-    let staged = shard.append_single_transfer(&[5; PAGE_BYTES])?;
-    assert!(staged.payload_stable);
-    let offset = staged.offset;
-    drop(staged);
-    drop((shard, store));
+    let mut shard = Shard::create_segmented(&path, store.clone(), 0)?;
+
+    // Advance to slot SLOTS - 2 so a 4-item batch wraps across slot 63 -> slot 0.
+    for _ in 0..SLOTS - 2 {
+        shard.append(&[])?.publish(b"seed")?;
+    }
+    let committed = shard.state()?.committed;
+    let start = shard.state()?.checkpointed;
+    store.transaction(|tx| shard.stage_checkpoint_cursor(tx, start, committed))?;
+    shard.state()?.checkpointed = committed;
+
+    shard.log.isolate_queue_for_test(16 * PAGE_BYTES)?;
+    let mut m0 = *b"m0";
+    let mut m1 = *b"m1";
+    let mut m2 = *b"m2";
+    let mut m3 = *b"m3";
+    let b0 = [1u8; 13];
+    let b2 = [2u8; PAGE_BYTES + 7];
+    let b3 = [3u8; 5];
+    let f0 = [b0.as_slice()];
+    let f2 = [b2.as_slice()];
+    let f3 = [b3.as_slice()];
+    let mut items = [
+        BatchPayload {
+            encoded: &mut m0,
+            descriptor: &[],
+            frames: &f0,
+        },
+        BatchPayload {
+            encoded: &mut m1,
+            descriptor: &[],
+            frames: &[],
+        },
+        BatchPayload {
+            encoded: &mut m2,
+            descriptor: &[],
+            frames: &f2,
+        },
+        BatchPayload {
+            encoded: &mut m3,
+            descriptor: &[],
+            frames: &f3,
+        },
+    ];
+    let published = shard.publish_batch(&mut items, |_| Ok(()))?;
+    assert_eq!(published.len(), 4);
+    for (idx, record) in published.iter().enumerate() {
+        assert_eq!(record.sequence(), SLOTS - 1 + idx as u64);
+        assert_eq!(record.batch_start(), SLOTS - 1);
+        assert_eq!(record.batch_len(), 4);
+        assert_eq!(record.extent().offset % HEADER, 0);
+    }
+    let stats = shard.log.queue_stats().unwrap();
+    let proof_barriers = stats.by_op[crate::device::IoOp::Flush as usize].operations
+        + stats.by_op[crate::device::IoOp::DurableWrite as usize].operations;
+    assert_eq!(
+        proof_barriers, 1,
+        "4-item wrapping batch must execute exactly one proof durability barrier"
+    );
+    drop((published, shard, store));
 
     let store = reopen_pool(dir.path());
-    let shard = Shard::open(&path, store, 0)?;
-    assert_eq!(shard.state()?.committed.sequence, 1);
-    let new = shard.append(&[7; PAGE_BYTES])?.publish(b"new")?.extent();
-    assert_eq!(new.offset, offset);
-    let mut page = [0; PAGE_BYTES];
-    shard.read_payload(old, &mut page)?;
-    assert_eq!(page, [3; PAGE_BYTES]);
-    shard.read_payload(new, &mut page)?;
-    assert_eq!(page, [7; PAGE_BYTES]);
+    let reopened = Shard::open(&path, store, 0)?;
+    assert_eq!(reopened.state()?.committed.sequence, SLOTS + 2);
+    let mut read0 = [0u8; 13];
+    let mut read2 = [0u8; PAGE_BYTES + 7];
+    let mut read3 = [0u8; 5];
+    reopened.read_payload(
+        reopened.record(SLOTS - 1, SLOTS - 2)?.unwrap().extent(),
+        &mut read0,
+    )?;
+    assert_eq!(read0, b0);
+    assert_eq!(
+        reopened.record(SLOTS, SLOTS - 2)?.unwrap().payload_bytes(),
+        0
+    );
+    reopened.read_payload(
+        reopened.record(SLOTS + 1, SLOTS - 2)?.unwrap().extent(),
+        &mut read2,
+    )?;
+    assert_eq!(read2, b2);
+    reopened.read_payload(
+        reopened.record(SLOTS + 2, SLOTS - 2)?.unwrap().extent(),
+        &mut read3,
+    )?;
+    assert_eq!(read3, b3);
     Ok(())
 }
 
 #[test]
-fn single_transfer_path_buffers_a_payload_larger_than_the_device_limit() -> Result<()> {
+fn torn_tail_batch_truncates_cleanly_while_mid_gap_fails_closed() -> Result<()> {
+    // Missing any slot (first, middle, or last) of an unacknowledged tail batch [2, 3, 4]
+    // truncates cleanly back to sequence 1, zeroes orphans, and allows a fresh smaller batch.
+    for missing_seq in [2u64, 3, 4] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("torn-tail");
+        let store = create_pool(dir.path());
+        let shard = Shard::create_segmented(&path, store.clone(), 0)?;
+        let committed = shard.append(b"committed-1")?.publish(b"c1")?;
+        assert_eq!(committed.sequence(), 1);
+        let committed_tail = committed.cut.tail;
+
+        let mut m2 = *b"m2";
+        let mut m3 = *b"m3";
+        let mut m4 = *b"m4";
+        let f2 = [b"pay2".as_slice()];
+        let f3 = [b"pay3".as_slice()];
+        let f4 = [b"pay4".as_slice()];
+        let mut batch = [
+            BatchPayload {
+                encoded: &mut m2,
+                descriptor: &[],
+                frames: &f2,
+            },
+            BatchPayload {
+                encoded: &mut m3,
+                descriptor: &[],
+                frames: &f3,
+            },
+            BatchPayload {
+                encoded: &mut m4,
+                descriptor: &[],
+                frames: &f4,
+            },
+        ];
+        shard.publish_batch(&mut batch, |_| Ok(()))?;
+        for off in offsets(missing_seq) {
+            shard.log.write_all_at(&[0; PAGE_BYTES], off)?;
+        }
+        shard.log.sync_data()?;
+        drop((committed, shard, store));
+
+        let store = reopen_pool(dir.path());
+        let shard = Shard::open(&path, store.clone(), 0)?;
+        assert_eq!(shard.state()?.committed.sequence, 1);
+        assert_eq!(shard.state()?.committed.tail, committed_tail);
+        // Publish a fresh single-item batch at seq 2 and reopen again: must NOT see ghost slot 4!
+        let fresh = shard.append(b"fresh-2")?.publish(b"f2")?;
+        assert_eq!(fresh.sequence(), 2);
+        drop((fresh, shard, store));
+
+        let store = reopen_pool(dir.path());
+        let shard = Shard::open(&path, store, 0)?;
+        assert_eq!(shard.state()?.committed.sequence, 2);
+        assert_eq!(shard.record(2, 0)?.unwrap().mutation(), b"f2");
+    }
+
+    // Wiping slot 2 of committed batch [1, 2] when a later batch [3] exists MUST fail closed.
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("journal");
+    let path = dir.path().join("mid-gap");
     let store = create_pool(dir.path());
     let shard = Shard::create_segmented(&path, store.clone(), 0)?;
-    // Populate segment 0 and isolate its queue to a 4 KiB max transfer.
-    let _ = shard.append(b"seed")?.publish(b"seed")?;
-    shard.segments.isolate_cached_queue_for_test(PAGE_BYTES)?;
-    let payload = [7; 2 * PAGE_BYTES];
-    let staged = shard.append_single_transfer(&payload)?;
-    assert!(!staged.payload_stable);
-    let extent = staged
-        .publish(b"visible only after the payload barrier")?
-        .extent();
+    let mut m1 = *b"m1";
+    let mut m2 = *b"m2";
+    let f1 = [b"p1".as_slice()];
+    let f2 = [b"p2".as_slice()];
+    let mut first_batch = [
+        BatchPayload {
+            encoded: &mut m1,
+            descriptor: &[],
+            frames: &f1,
+        },
+        BatchPayload {
+            encoded: &mut m2,
+            descriptor: &[],
+            frames: &f2,
+        },
+    ];
+    shard.publish_batch(&mut first_batch, |_| Ok(()))?;
+    shard.append(b"p3")?.publish(b"m3")?;
+    for off in offsets(2) {
+        shard.log.write_all_at(&[0; PAGE_BYTES], off)?;
+    }
+    shard.log.sync_data()?;
     drop((shard, store));
-    let reopened = Shard::open(&path, reopen_pool(dir.path()), 0)?;
-    let mut recovered = [0; 2 * PAGE_BYTES];
-    reopened.read_payload(extent, &mut recovered)?;
-    assert_eq!(recovered, payload);
+
+    assert!(matches!(
+        Shard::open(&path, reopen_pool(dir.path()), 0),
+        Err(Error::Corruption(_))
+    ));
     Ok(())
 }

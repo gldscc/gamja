@@ -145,11 +145,13 @@ impl Group {
     /// Discover the recoverable membership from a control member before acquiring the group.
     /// A retired control uses the header recorded in its replacement proof.
     pub fn inspect_authoritative_root(path: &Path, header: &DeviceHeader) -> Result<Root> {
-        let file = IoFile::new(std::fs::File::open(path)?);
+        direct_io::verify_io_backend()?;
+        let file = IoFile::new(direct_io::open_device_file(path, false, false, false)?);
         RootSelection::read(&file, header).map(|selection| selection.committed)
     }
 
     fn open_with_repair(paths: &[PathBuf], repair: Repair) -> Result<Self> {
+        direct_io::verify_io_backend()?;
         if paths.is_empty() || paths.len() > format::MAX_DEVICES {
             return Err(Error::InvalidArgument("open requires 1..=32 local devices"));
         }
@@ -161,8 +163,8 @@ impl Group {
             } else {
                 Physical::open(path)?
             };
-            let mut bytes = [0; PAGE_BYTES];
-            io::read(&physical.file, 0, &mut bytes)?;
+            let mut bytes = AlignedPage::zeroed();
+            io::read(&physical.file, 0, bytes.as_mut_slice())?;
             let header = DeviceHeader::decode(&bytes)?;
             if physical.capacity < header.initial_capacity {
                 return Err(Error::Corruption(

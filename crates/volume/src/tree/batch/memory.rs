@@ -1,7 +1,7 @@
 //! Conservative requested-heap bound for descriptors retained along a maximum-depth batch path.
 use super::super::{
     MAX_DEPTH, MAX_KEY_BYTES, MAX_VALUE_BYTES, WORKING_BYTES, codec,
-    node::{Child, Entry, INLINE},
+    node::{Child, Entry, INLINE, LEAF_MAX_ENTRIES},
 };
 use super::pack::Tail;
 use crate::{Address, PAGE_BYTES};
@@ -19,7 +19,7 @@ const PER_HEIGHT: usize = DECODED_BRANCH
     + 4 * (size_of::<Child>() + INLINE);
 // Old/merged/packed leaf descriptor vectors, rounded for their bounded geometric capacity growth.
 const LEAF: usize =
-    3 * (codec::BODY_BYTES / 8).next_power_of_two() * size_of::<Entry>() + 3 * codec::BODY_BYTES;
+    3 * LEAF_MAX_ENTRIES.next_power_of_two() * size_of::<Entry>() + 3 * codec::BODY_BYTES;
 const FIXED: usize = MAX_DEPTH * PER_HEIGHT
     + LEAF
     + MAX_VALUE_BYTES

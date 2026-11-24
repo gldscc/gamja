@@ -1,125 +1,123 @@
-use super::{Identity, IoFile, JournalPhase, PAGE_BYTES, Record, Result, corrupt, frames};
-use std::{io, path::Path};
+//! Unified 4 KiB dual-copy proof ring with contiguous batch publication and one durable barrier.
+use super::{
+    Identity, IoFile, JournalPhase, PAGE_BYTES, Page, Record, Result, SLOTS, corrupt, frames,
+    offsets, proof_slot,
+};
+use crate::device::{AlignedBuf, AlignedPair, DirectOp, IoOp, direct_io};
+use std::io;
 
-pub(super) const COMPACT_BYTES: usize = 512;
-pub(super) const COMPACT_START: u64 = (PAGE_BYTES - COMPACT_BYTES) as u64;
+static ZERO_SLOT: AlignedPair = AlignedPair::zeroed();
 
-pub(super) enum ProofIo {
-    Full,
-    Compact { direct: Option<IoFile> },
-}
-
-impl ProofIo {
-    pub(super) fn supports_compact(file: &IoFile) -> bool {
-        rustix::fs::fstatvfs(&**file).is_ok_and(|fs| fs.f_frsize == PAGE_BYTES as u64)
-    }
-
-    pub(super) fn compact(path: &Path, file: &IoFile) -> Self {
-        Self::Compact {
-            #[cfg(target_os = "linux")]
-            direct: open_direct(path, file),
-            #[cfg(not(target_os = "linux"))]
-            direct: {
-                let _ = (path, file);
-                None
-            },
-        }
-    }
-
-    pub(super) fn mutation_limit(&self) -> usize {
-        match self {
-            Self::Full => Record::mutation_limit(PAGE_BYTES),
-            Self::Compact { .. } => Record::mutation_limit(COMPACT_BYTES),
-        }
-    }
-
-    pub(super) fn publish(
-        &self,
-        file: &IoFile,
-        at: u64,
-        record: &Record,
-        reused_slot: bool,
-    ) -> io::Result<()> {
-        match self {
-            Self::Full => {
-                let proof = record.encode();
-                file.observe_journal_phase(JournalPhase::Proof, || {
-                    frames::write_durable(file, at, [proof.as_slice(); 2].into_iter())
-                })
-            }
-            Self::Compact { direct } => {
-                let copy = record.encode_sized::<COMPACT_BYTES>();
-                let proof = AlignedProof([copy; 2]);
-                // First writes can allocate extents. Direct I/O is reserved
-                // for slots whose proof sectors were written in an earlier cycle.
-                let file = if reused_slot {
-                    direct.as_ref().unwrap_or(file)
-                } else {
-                    file
-                };
-                // Adjacent sectors straddle distinct 4 KiB failure domains.
-                file.observe_journal_phase(JournalPhase::Proof, || {
-                    frames::write_durable(
-                        file,
-                        at + COMPACT_START,
-                        std::iter::once(proof.0.as_flattened()),
-                    )
-                })
-            }
-        }
-    }
-
-    pub(super) fn read(
-        &self,
-        file: &IoFile,
-        at: u64,
-        identity: Identity,
-        minimum: u64,
-    ) -> Result<Option<Record>> {
-        match self {
-            Self::Full => {
-                let mut copies = [[0; PAGE_BYTES]; 2];
-                file.read_exact_at(copies.as_flattened_mut(), at)?;
-                decode(&copies[0], &copies[1], identity, minimum)
-            }
-            Self::Compact { .. } => {
-                let mut copies = [[0; COMPACT_BYTES]; 2];
-                let at = at + COMPACT_START;
-                if file.read_exact_at(copies.as_flattened_mut(), at).is_ok() {
-                    return decode(&copies[0], &copies[1], identity, minimum);
-                }
-                let [a, b] = &mut copies;
-                let first = file.read_exact_at(a, at);
-                let second = file.read_exact_at(b, at + COMPACT_BYTES as u64);
-                match (first, second) {
-                    (Ok(()), Ok(())) => decode(a, b, identity, minimum),
-                    (Err(error), Ok(())) => recover_one(b, error, identity, minimum),
-                    (Ok(()), Err(error)) => recover_one(a, error, identity, minimum),
-                    (Err(error), Err(_)) => Err(error.into()),
-                }
-            }
-        }
+/// Encode 1..=SLOTS records into contiguous 8 KiB dual-copy slots inside `out`.
+pub(super) fn encode_batch_into(records: &[Record], out: &mut [u8]) {
+    debug_assert_eq!(out.len(), records.len() * 2 * PAGE_BYTES);
+    for (idx, record) in records.iter().enumerate() {
+        let encoded = record.encode();
+        let base = idx * 2 * PAGE_BYTES;
+        out[base..base + PAGE_BYTES].copy_from_slice(&encoded);
+        out[base + PAGE_BYTES..base + 2 * PAGE_BYTES].copy_from_slice(&encoded);
     }
 }
 
-fn recover_one(
-    copy: &[u8],
-    error: io::Error,
+/// Persist 1..=SLOTS contiguous proof records (two 4 KiB copies each) with exactly one
+/// durability barrier for the entire batch, handling ring wrap cleanly via `direct_io::submit_batch`.
+pub(super) fn publish_batch(file: &IoFile, records: &[Record]) -> io::Result<()> {
+    debug_assert!(!records.is_empty() && records.len() <= SLOTS as usize);
+    let total_bytes = records.len() * 2 * PAGE_BYTES;
+    let mut buf =
+        AlignedBuf::new_zeroed(total_bytes, None).map_err(|e| io::Error::other(e.to_string()))?;
+    encode_batch_into(records, buf.as_mut_slice());
+
+    let start_slot = proof_slot(records[0].sequence()) as usize;
+    let first_run = records.len().min(SLOTS as usize - start_slot);
+    let second_run = records.len() - first_run;
+    let first_bytes = first_run * 2 * PAGE_BYTES;
+    let second_bytes = second_run * 2 * PAGE_BYTES;
+    let at0 = offsets(records[0].sequence())[0];
+
+    if total_bytes <= file.max_transfer() {
+        return file
+            .observe_journal_phase(JournalPhase::Proof, || {
+                file.queued(IoOp::DurableWrite, total_bytes, || {
+                    if second_run == 0 {
+                        let mut ops = [
+                            DirectOp::Write {
+                                file,
+                                offset: at0,
+                                buf: buf.as_slice(),
+                                link: true,
+                            },
+                            DirectOp::Fsync {
+                                file,
+                                datasync: true,
+                                link: false,
+                            },
+                        ];
+                        let res = direct_io::submit_batch(&mut ops)?;
+                        res.check_exact(0, total_bytes)?;
+                        res.result(1)?;
+                    } else {
+                        let at1 = offsets(records[first_run].sequence())[0];
+                        let mut ops = [
+                            DirectOp::Write {
+                                file,
+                                offset: at0,
+                                buf: &buf.as_slice()[..first_bytes],
+                                link: true,
+                            },
+                            DirectOp::Write {
+                                file,
+                                offset: at1,
+                                buf: &buf.as_slice()[first_bytes..],
+                                link: true,
+                            },
+                            DirectOp::Fsync {
+                                file,
+                                datasync: true,
+                                link: false,
+                            },
+                        ];
+                        let res = direct_io::submit_batch(&mut ops)?;
+                        res.check_exact(0, first_bytes)?;
+                        res.check_exact(1, second_bytes)?;
+                        res.result(2)?;
+                    }
+                    Ok(total_bytes)
+                })
+            })
+            .map(|_| ());
+    }
+
+    frames::write(file, at0, std::iter::once(&buf.as_slice()[..first_bytes]))?;
+    if second_run != 0 {
+        let at1 = offsets(records[first_run].sequence())[0];
+        frames::write(file, at1, std::iter::once(&buf.as_slice()[first_bytes..]))?;
+    }
+    file.observe_journal_phase(JournalPhase::Proof, || file.sync_data())
+}
+
+pub(super) fn read(
+    file: &IoFile,
+    at: u64,
     identity: Identity,
     minimum: u64,
 ) -> Result<Option<Record>> {
-    match Record::decode_sized(copy, identity)? {
-        Some(record) if record.sequence() > minimum => Ok(Some(record)),
-        _ => Err(error.into()),
-    }
+    let mut copies = AlignedPair::zeroed();
+    file.read_exact_at(copies.as_mut_slice(), at)?;
+    let (a, b) = copies.split_pages();
+    decode(a, b, identity, minimum)
 }
 
-fn decode(a: &[u8], b: &[u8], identity: Identity, minimum: u64) -> Result<Option<Record>> {
-    let first = Record::decode_sized(a, identity)?;
+pub(super) fn clear_slot(file: &IoFile, at: u64) -> io::Result<()> {
+    frames::write(file, at, std::iter::once(ZERO_SLOT.as_slice()))
+}
+
+fn decode(a: &Page, b: &Page, identity: Identity, minimum: u64) -> Result<Option<Record>> {
+    let first = Record::decode(a, identity)?;
     let second = if first.is_some() && a == b {
         None
     } else {
-        Record::decode_sized(b, identity)?
+        Record::decode(b, identity)?
     };
     if first.is_none()
         && second.is_none()
@@ -138,37 +136,4 @@ fn decode(a: &[u8], b: &[u8], identity: Identity, minimum: u64) -> Result<Option
         return Err(corrupt("conflicting journal approval copies"));
     }
     Ok(first.or(second))
-}
-
-#[repr(align(4096))]
-struct AlignedProof([[u8; COMPACT_BYTES]; 2]);
-
-#[cfg(target_os = "linux")]
-fn open_direct(path: &Path, file: &IoFile) -> Option<IoFile> {
-    use rustix::fs::{AtFlags, Mode, OFlags, StatxFlags, open, statx};
-    use std::{fs::File, os::unix::fs::MetadataExt};
-
-    let geometry = statx(&**file, "", AtFlags::EMPTY_PATH, StatxFlags::DIOALIGN).ok()?;
-    if geometry.stx_mask & StatxFlags::DIOALIGN.bits() == 0
-        || geometry.stx_dio_mem_align == 0
-        || !PAGE_BYTES.is_multiple_of(geometry.stx_dio_mem_align as usize)
-        || geometry.stx_dio_offset_align == 0
-        || !COMPACT_BYTES.is_multiple_of(geometry.stx_dio_offset_align as usize)
-    {
-        return None;
-    }
-    let direct = File::from(
-        open(
-            path,
-            OFlags::RDWR | OFlags::DIRECT | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .ok()?,
-    );
-    let expected = file.metadata().ok()?;
-    let actual = direct.metadata().ok()?;
-    if (expected.dev(), expected.ino()) != (actual.dev(), actual.ino()) {
-        return None;
-    }
-    IoFile::from_directory(direct, file).ok()
 }

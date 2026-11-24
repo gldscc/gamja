@@ -1,5 +1,5 @@
 //! Resume a paused kernel device using the exact successor grant.
-use super::{Device, Node, Record, State, attachment::status, kernel, record::KernelRelocation};
+use super::{Node, Record, State, attachment::status, kernel, record::KernelRelocation};
 use crate::{
     config,
     controller::{HeldLane, LaneRelocation, LiveRelocation, ResumedLane},
@@ -145,7 +145,7 @@ impl State {
         let mut record = Record::load(&path)
             .map_err(status)?
             .ok_or_else(|| Status::failed_precondition("stage the kernel Block volume first"))?;
-        if record.kernel_writer != Some(self.writer)
+        if record.kernel_writer != self.writer
             || record.grant.generation != intent.generation
             || !record.grant.routes.contains(&intent.change.source)
         {
@@ -231,7 +231,7 @@ impl State {
         let mut record = Record::load(&path)
             .map_err(status)?
             .ok_or_else(|| Status::failed_precondition("stage the kernel Block volume first"))?;
-        if record.kernel_writer != Some(self.writer) {
+        if record.kernel_writer != self.writer {
             return Err(Status::failed_precondition(
                 "relocation does not match the staged kernel writer",
             ));
@@ -310,8 +310,7 @@ impl State {
         .map_err(status)?;
         record.relocation = None;
         record.save(&path).map_err(status)?;
-        self.devices
-            .insert(intent.change.volume, Device::Kernel(device));
+        self.devices.insert(intent.change.volume, device);
         Ok(())
     }
 }

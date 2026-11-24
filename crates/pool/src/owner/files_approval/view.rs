@@ -113,10 +113,72 @@ impl View {
         Ok(())
     }
 
+    pub fn has_pending_inode(&self, dataset: DatasetId, inode: u64) -> Result<bool> {
+        let slots = self.slots.lock().map_err(|_| poisoned())?;
+        Ok(slots
+            .iter()
+            .flatten()
+            .any(|row| row.dataset == dataset && row.inode == inode))
+    }
+
+    pub fn has_pending_dataset(&self, dataset: DatasetId) -> Result<bool> {
+        let slots = self.slots.lock().map_err(|_| poisoned())?;
+        Ok(slots.iter().flatten().any(|row| row.dataset == dataset))
+    }
+
     pub fn capture(
         &self,
         dataset: DatasetId,
         inode: u64,
+    ) -> Result<(Snapshot, Option<ApprovedView>)> {
+        self.capture_matching(|row| row.dataset == dataset && row.inode == inode)
+    }
+
+    pub fn capture_dataset(&self, dataset: DatasetId) -> Result<(Snapshot, Option<ApprovedView>)> {
+        self.capture_matching(|row| row.dataset == dataset)
+    }
+
+    /// Snapshot-atomic `(snapshot, pending_edit_count)` for `FileSystem::live_epoch`.
+    pub fn pending_dataset_count(&self, dataset: DatasetId) -> Result<(Snapshot, u64)> {
+        let (snapshot, readers, entries, len) = {
+            let slots = self.slots.lock().map_err(|_| poisoned())?;
+            let snapshot = self.store.snapshot()?;
+            let mut readers = [None; LANES];
+            let mut entries = [(0usize, 0u64); WINDOW];
+            let mut len = 0usize;
+            for (slot, row) in slots.iter().enumerate() {
+                let Some(row) = row.as_ref().filter(|row| row.dataset == dataset) else {
+                    continue;
+                };
+                let lane = slot / SLOTS as usize;
+                if readers[lane].is_some_and(|reader| reader != row.reader) {
+                    return Err(corrupt());
+                }
+                readers[lane] = Some(row.reader);
+                entries[len] = (lane, row.sequence);
+                len += 1;
+            }
+            (snapshot, readers, entries, len)
+        };
+        if len == 0 {
+            return Ok((snapshot, 0));
+        }
+        let mut cuts = [0u64; LANES];
+        for (cut, reader) in cuts.iter_mut().zip(readers) {
+            if let Some(reader) = reader {
+                *cut = reader.sequence(&self.store, &snapshot)?;
+            }
+        }
+        let count = entries[..len]
+            .iter()
+            .filter(|&&(lane, sequence)| sequence > cuts[lane])
+            .count() as u64;
+        Ok((snapshot, count))
+    }
+
+    fn capture_matching(
+        &self,
+        predicate: impl Fn(&Installed) -> bool,
     ) -> Result<(Snapshot, Option<ApprovedView>)> {
         type Batch = (usize, u64, u64, ApprovedBatch);
         let (snapshot, readers, mut pending, mut memory) = {
@@ -125,7 +187,7 @@ impl View {
             let matching = || {
                 slots.iter().enumerate().filter_map(|(slot, row)| {
                     row.as_ref()
-                        .filter(|row| row.dataset == dataset && row.inode == inode)
+                        .filter(|row| predicate(row))
                         .map(|row| (slot / SLOTS as usize, row))
                 })
             };

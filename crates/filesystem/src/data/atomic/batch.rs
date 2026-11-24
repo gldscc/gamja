@@ -4,6 +4,9 @@ pub(super) const MAX_BATCH_BLOCKS: usize = 4;
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// Existing native transaction capacity; no setting or admission limit is increased.
     pub fn max_atomic_write_blocks(&self) -> Option<usize> {
+        if self.approval.is_some() {
+            return None;
+        }
         let writer = self.atomic_writer.as_ref()?;
         let store = self.database.raw_store()?;
         let limits = store.limits();
@@ -95,38 +98,40 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         writes: &[(u64, &[u8])],
         end: u64,
     ) -> Result<()> {
-        let writer = self.atomic_writer.as_ref().ok_or(Error::Invalid)?;
-        let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
-        let _inode = self.locks[inode as usize % 64]
-            .write()
-            .map_err(|_| Error::Resource)?;
-        self.finish_truncate(inode)?;
-        let node = self.node(inode)?;
-        if node.attrs.kind != Kind::File {
-            return Err(if node.attrs.kind == Kind::Directory {
-                Error::IsDirectory
-            } else {
-                Error::Invalid
-            });
-        }
-        let mut hashes = [model::ChunkId([0; 32]); MAX_BATCH_BLOCKS];
-        let mut views = [&[][..]; MAX_BATCH_BLOCKS];
-        for (index, &(_, bytes)) in writes.iter().enumerate() {
-            hashes[index] = model::ChunkId::from_bytes(bytes);
-            views[index] = bytes;
-        }
-        let plan = writer.encode(self.dataset, &views[..writes.len()])?;
-        let mut offsets = [0; MAX_BATCH_BLOCKS];
-        for (index, (offset, _)) in writes.iter().enumerate() {
-            offsets[index] = *offset;
-        }
-        self.commit_atomic_plan(
-            inode,
-            end,
-            &offsets[..writes.len()],
-            &hashes[..writes.len()],
-            plan.as_ref(),
-        )
+        self.with_cow_barrier(crate::CowBarrierScope::Inode(inode), || {
+            let writer = self.atomic_writer.as_ref().ok_or(Error::Invalid)?;
+            let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
+            let _inode = self.locks[inode as usize % 64]
+                .write()
+                .map_err(|_| Error::Resource)?;
+            self.finish_truncate(inode)?;
+            let node = self.node(inode)?;
+            if node.attrs.kind != Kind::File {
+                return Err(if node.attrs.kind == Kind::Directory {
+                    Error::IsDirectory
+                } else {
+                    Error::Invalid
+                });
+            }
+            let mut hashes = [model::ChunkId([0; 32]); MAX_BATCH_BLOCKS];
+            let mut views = [&[][..]; MAX_BATCH_BLOCKS];
+            for (index, &(_, bytes)) in writes.iter().enumerate() {
+                hashes[index] = model::ChunkId::from_bytes(bytes);
+                views[index] = bytes;
+            }
+            let plan = writer.encode(self.dataset, &views[..writes.len()])?;
+            let mut offsets = [0; MAX_BATCH_BLOCKS];
+            for (index, (offset, _)) in writes.iter().enumerate() {
+                offsets[index] = *offset;
+            }
+            self.commit_atomic_plan(
+                inode,
+                end,
+                &offsets[..writes.len()],
+                &hashes[..writes.len()],
+                plan.as_ref(),
+            )
+        })
     }
     pub(super) fn commit_atomic_plan(
         &self,

@@ -4,7 +4,7 @@
 
 단일 버킷과 단일 export 분산에도 같은 논리 Pool과 owner 맵을 쓴다. [S3·NFS 분산 설계](distributed-s3-nfs.md)
 
-블록 접수와 ublk·장치 큐는 노드 예산에서 S3·NFS와 함께 관리한다. 장치별 제출 한도, FLUSH 완료 몫과 PVC별 물리 격리 조건은 [공유 자원과 p99 격리](shared-resource-isolation.md)에 정의한다.
+블록 접수와 커널 블록 장치 큐는 노드 예산에서 S3·NFS와 함께 관리한다. 장치별 제출 한도, FLUSH 완료 몫과 PVC별 물리 격리 조건은 [공유 자원과 p99 격리](shared-resource-isolation.md)에 정의한다.
 
 ## 현재 구현
 
@@ -12,7 +12,7 @@
 - `NativeBlockShard`는 기존 Volume COW를 이용해 쓰기·폐기 및 writer 세대 변경을 영속화한다. `gamja native block`은 기존 Pool에서 샤드를 준비하고 연결·차단하거나 직접 RPC를 기동한다. [Volume owner](../../crates/pool/src/block/mod.rs) · [native 블록 명령](../../apps/gamja/src/command/native/block.rs)
 - 원격 블록 RPC는 인증된 owner와 직접 통신한다. 원격 모드는 mTLS의 클라이언트 인증서에서 writer identity를 확인하고, 전송 가능 크기를 시작 시 확인해 캐시한다. 두 실제 Pool에 걸쳐 한 볼륨을 읽고 쓰며 잘못된 writer 차단, FLUSH와 재오픈을 테스트한다. [블록 RPC](../../crates/transport/src/client/block.rs) · [두 owner 통합 테스트](../../crates/transport/tests/owner_paths.rs)
 
-- CSI Controller는 독립 COW owner 두 곳에 용량을 예약하고, writer 부여·회수와 삭제 의도를 별도 PVC의 ledger에 영속화한다. CSI Node는 Linux ublk 장치를 만들고 kubelet에 원시 블록 장치로 게시한다. [CSI 설치](../../deploy/helm/charts/block-csi/README.md)
+- CSI Controller는 독립 COW owner 두 곳에 용량을 예약하고, writer 부여·회수와 삭제 의도를 별도 PVC의 ledger에 영속화한다. CSI Node는 Linux 커널 블록 드라이버(`drivers/block`, `/dev/gamja-block-control`·`/dev/gamja{minor}`) 장치를 연결하고 kubelet에 원시 블록 장치로 게시한다. [CSI 설치](../../deploy/helm/charts/block-csi/README.md)
 - 현재 CSI는 PVC당 두 owner의 고정 스트라이프와 단일 워커 쓰기를 지원한다. 기존 PVC의 온라인 라우트 변경, Filesystem 모드, 확장, snapshot은 후속 범위다.
 
 Linux 혼합 ABBA는 같은 실행 파일과 한도에서 COW와 실험용 Block
@@ -143,18 +143,18 @@ Ceph의 PG와 캐시한 클러스터 맵은 제어면 주소 질의를 정상 I/
 
 ## CSI와 워커 장치
 
-v1은 Linux 워커에 ublk 장치를 열고 Kubernetes CSI raw block 경로로 게시한다. `NodeStageVolume`에서 볼륨당 하나의 호스트 장치를 생성하거나 동일 연결을 재사용한다. `NodePublishVolume`은 장치 경로를 kubelet이 지정한 target에 노출한다. PVC는 `volumeMode: Block`을 사용하고 컨테이너는 `volumeDevices`로 받는다. StorageClass는 Pool을 지정하며, `WaitForFirstConsumer`는 사용 가능한 워커의 스케줄링 제약을 먼저 반영한다. topology는 ublk와 Pool 연결을 제공하는 워커를 표현한다. [CSI 명세](https://github.com/container-storage-interface/spec/blob/v1.11.0/spec.md) · [Kubernetes raw block](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#raw-block-volume-support) · [StorageClass 바인딩](https://kubernetes.io/docs/concepts/storage/storage-classes/#volume-binding-mode)
+v1은 Linux 워커에 커널 블록 드라이버(`drivers/block`) 장치를 열고 Kubernetes CSI raw block 경로로 게시한다. `NodeStageVolume`에서 볼륨당 하나의 호스트 장치(`/dev/gamja{minor}`)를 생성하거나 동일 연결을 재사용한다. `NodePublishVolume`은 장치 경로를 kubelet이 지정한 target에 노출한다. PVC는 `volumeMode: Block`을 사용하고 컨테이너는 `volumeDevices`로 받는다. StorageClass는 Pool을 지정하며, `WaitForFirstConsumer`는 사용 가능한 워커의 스케줄링 제약을 먼저 반영한다. topology는 커널 블록 드라이버와 Pool 연결을 제공하는 워커를 표현한다. [CSI 명세](https://github.com/container-storage-interface/spec/blob/v1.11.0/spec.md) · [Kubernetes raw block](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#raw-block-volume-support) · [StorageClass 바인딩](https://kubernetes.io/docs/concepts/storage/storage-classes/#volume-binding-mode)
 
 | CSI 경계 | 제품 책임 |
 |---|---|
 | `CreateVolume` | Pool 예약과 안정된 볼륨 ID·레이아웃을 영속화. 이름 재시도는 같은 결과 반환 |
 | `ControllerPublishVolume` | 지정 워커에 단일 writer 연결 발급. 안정된 볼륨·워커 identity와 attachment generation을 node 플러그인에 전달 |
-| `NodeStageVolume` / `NodePublishVolume` | 연결 권한과 맵 검증, ublk 열기, 지정 target 노출. 같은 연결·target에 대한 재시도는 멱등 |
+| `NodeStageVolume` / `NodePublishVolume` | 연결 권한과 맵 검증, 커널 블록 장치(`/dev/gamja{minor}`) 열기 및 kTLS 소켓 인계, 지정 target 노출. 같은 연결·target에 대한 재시도는 멱등 |
 | `NodeUnpublishVolume` / `NodeUnstageVolume` | target 접근 차단, 큐 접수 종료, 진행 중 I/O·FLUSH 완료 후 장치 해제 |
 | `ControllerUnpublishVolume` | 기존 writer의 권한 철회와 owner별 fence 확인. 중단된 워커의 디바이스 경로만 정리한 사실로 권한을 이전하지 않음 |
 | `DeleteVolume` | 연결이 끊기고 관련 owner의 삭제 결정이 영속화될 때까지 해당 ID와 예약을 보호 |
 
-ublk의 queue depth와 byte credit은 워커 예산에서 차감한다. CSI RPC와 ublk 데이터 루프는 역할이 다르며, CSI 컨트롤러는 I/O를 전달하지 않는다. v1 제품 검증에는 목표 Linux의 ublk 기능, 장치 권한, kubelet mount namespace에서 raw 장치 게시와 해제를 포함한다. 파일시스템 volume, 온라인 확장, snapshot·clone, 멀티 writer는 각 후속 계약으로 둔다. [Linux ublk](https://docs.kernel.org/block/ublk.html)
+커널 `blk-mq`의 queue depth와 버퍼 한도는 워커 예산에서 차감한다. CSI RPC와 커널 데이터 경로는 역할이 다르며, CSI 컨트롤러는 I/O를 전달하지 않는다. v1 제품 검증에는 목표 Linux의 커널 블록 모듈·kTLS 기능, 장치 권한, kubelet mount namespace에서 raw 장치 게시와 해제를 포함한다. 파일시스템 volume, 온라인 확장, snapshot·clone, 멀티 writer는 각 후속 계약으로 둔다. [Linux blk-mq](https://docs.kernel.org/block/blk-mq.html)
 
 ### 커널 직결 경로의 배치 계약
 
@@ -296,7 +296,7 @@ FLUSH의 앞쪽 요청은 접수 시점의 제출 순서로 결정한다. 보류
 커널 구현 검증은 공통 레이아웃과 동일한 offset 분할과 경계 조건,
 CSI Node 종료 뒤의 I/O, 같은 PVC를 통한 실제 샤드 이전, 교체 중
 FLUSH와 이전 fence, 강제 종료 뒤 ACK 데이터 보존을 포함한다. 시험은 같은
-SSD·부하·메모리·동시성에서 ublk의 처리량·p99와 비교한다.
+SSD·부하·메모리·동시성에서 직접 owner RPC 기준선과 처리량·p99를 비교한다.
 
 ## 내구성과 writer 이동
 
@@ -331,12 +331,12 @@ v1 WRITE의 성공은 조각의 데이터와 참조 상태가 owner에서 안정
 | `crates/node/src/execute/block/` | 같은 명령의 로컬 owner 실행. 현재 `owner`의 Pool 소유권과 drain을 재사용 |
 | `crates/pool/src/block/` | extent 인덱스, 작은 덮어쓰기, 정확한 hole과 버전. `volume`의 주소·트랜잭션·예산·복구를 재사용 |
 | `crates/transport/src/block/` | 인증된 직접 RPC와 bounded multiplexing. 현재 codec·오류·credit 패턴을 재사용 |
-| `apps/gamja/src/block/{frontend,csi}/` | ublk 요청 디스패치와 CSI Controller/Node. 로컬 맵·queue·장치 수명 소유. 엔진에 kubelet 경로를 전달하지 않음 |
+| `apps/block-csi/` · `drivers/block/` | CSI Controller/Node와 Linux 커널 `blk-mq`/kTLS 블록 클라이언트. 로컬 맵·queue·장치 수명 소유. 엔진에 kubelet 경로를 전달하지 않음 |
 | `deploy/helm/charts/block-csi/` | 별도 CSI 드라이버 배포, Controller와 워커 Node 플러그인, StorageClass. 기존 Gamja Helm이 자체 디스크를 받는 경로는 기존 구성으로 실행 |
 
 1. 로컬 Volume 위에서 정렬·부분 덮어쓰기·hole·FUA·재시작 및 오류 계약을 만든다.
 2. 가중 Pool·layout과 저장 노드 두 곳에 걸친 직접 블록 RPC를 연결한다. warm 정상 경로의 Catalog RPC 0과 owner별 바이트·메모리 한도를 확인한다.
-3. ublk/CSI Controller·Node를 붙이고 같은 PVC 하나의 실제 I/O가 두 저장 노드 이상에 도달하는지 검증한다. Raw Block, idempotency, 워커 이동, stale writer와 FLUSH를 포함한다.
+3. 커널 블록 드라이버(`drivers/block`)와 CSI Controller·Node를 붙이고 같은 PVC 하나의 실제 I/O가 두 저장 노드 이상에 도달하는지 검증한다. Raw Block, idempotency, 워커 이동, stale writer와 FLUSH를 포함한다.
 4. 노드 다운·디스크 손실·연결 분할과 live rebalance를 검증한다. 데이터, volume ID, 세대와 예약이 일치하는지 확인한다. 단일 저장 노드만 쓰는 초기 release는 이 v1 완료 조건을 만족하지 않는다.
 
 

@@ -54,8 +54,38 @@ impl<D, const SLOTS: usize> SharedPool<D, SLOTS> {
 }
 
 impl Pool {
+    pub(crate) fn has_shared_binding_in(store: &Store) -> Result<bool> {
+        Ok(store.get(BINDING)?.is_some())
+    }
+
+    pub(crate) fn has_shared_binding(&self) -> Result<bool> {
+        if self.shared_bound.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(true);
+        }
+        if self.store.is_draining() {
+            return Ok(false);
+        }
+        let bound = Self::has_shared_binding_in(&self.store)?;
+        if bound {
+            self.shared_bound
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(bound)
+    }
+
+    pub(crate) fn check_no_existing_shard_bindings(&self) -> Result<()> {
+        if Shard::has_binding(&self.store, SHARDS[0])?
+            || Shard::has_binding(&self.store, SHARDS[1])?
+        {
+            return Err(Error::Conflict(
+                "Pool already has existing approval shard bindings".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn require_unbound(store: &Store) -> Result<()> {
-        if store.get(BINDING)?.is_some() {
+        if Self::has_shared_binding_in(store)? {
             return Err(Error::Conflict(
                 "Pool requires its bound shared approval journal".into(),
             ));
@@ -67,7 +97,7 @@ impl Pool {
     /// The Group owner lock excludes another writer for the binding commit.
     pub fn bind_shared_approval(paths: &[PathBuf], limits: Limits) -> Result<()> {
         let store = Self::open_store(Group::open(paths)?, limits)?;
-        if store.get(BINDING)?.is_some() {
+        if Self::has_shared_binding_in(&store)? {
             // Previous publication may have returned OutcomeUnknown. Reopen
             // the exact pair and fail closed if either member is missing.
             let pool = Self::from_open_store(store)?;
@@ -75,19 +105,16 @@ impl Pool {
             pool.open_shared_lanes(instance)?;
             return Ok(());
         }
-        if Shard::has_binding(&store, SHARDS[0])? || Shard::has_binding(&store, SHARDS[1])? {
-            return Err(Error::Conflict(
-                "Pool already has existing approval shard bindings".into(),
-            ));
-        }
         let pool = Self::from_open_store(store)?;
+        pool.check_no_existing_shard_bindings()?;
         pool.reconcile_publication_outbox()?;
-        pool.bind_to_shared()
+        pool.bind_to_shared()?;
+        Ok(())
     }
 
-    fn bind_to_shared(&self) -> Result<()> {
+    pub(crate) fn bind_to_shared(&self) -> Result<[Shard; 2]> {
         let anchor = self.shared_anchor()?;
-        Shard::create_segmented_pair_with_binding(
+        let lanes = Shard::create_segmented_pair_with_binding(
             &anchor,
             self.store.clone(),
             SHARDS,
@@ -100,7 +127,18 @@ impl Pool {
                 tx.put(BINDING, &instance.to_be_bytes())
             },
         )?;
-        Ok(())
+        self.shared_bound
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(lanes)
+    }
+
+    pub(crate) fn bind_and_open_shared<D, const SLOTS: usize>(
+        pool: Pool,
+    ) -> Result<SharedPool<D, SLOTS>> {
+        pool.check_no_existing_shard_bindings()?;
+        let lanes = pool.bind_to_shared()?;
+        let shared = Shared::recover(&pool, lanes)?;
+        Ok(SharedPool { pool, shared })
     }
 
     /// Open and replay a Pool with its committed shared approval binding.
@@ -109,7 +147,7 @@ impl Pool {
         limits: Limits,
     ) -> Result<SharedPool<D, SLOTS>> {
         let store = Self::open_store(Group::open(paths)?, limits)?;
-        if store.get(BINDING)?.is_none() {
+        if !Self::has_shared_binding_in(&store)? {
             return Err(Error::Conflict(
                 "Pool has no shared approval binding".into(),
             ));
@@ -127,9 +165,10 @@ impl Pool {
     ) -> Result<crate::gc::Stats> {
         crate::gc::validate_options(options)?;
         let store = Self::open_store(Group::open(paths)?, limits)?;
-        if store.get(BINDING)?.is_some() {
+        if Self::has_shared_binding_in(&store)? {
             let mut bound = Self::open_bound_shared::<(), 1>(store)?;
-            while bound.checkpoint(1)?.count() != 0 {}
+            let batch = super::checkpoint_batch_limit(&bound.pool.store);
+            while bound.checkpoint(batch)?.count() != 0 {}
             return bound.collect(options, timeout);
         }
         let pool = Self::from_open_store(store)?;
@@ -137,7 +176,9 @@ impl Pool {
         crate::gc::collect(&pool, options)
     }
 
-    fn open_bound_shared<D, const SLOTS: usize>(store: Arc<Store>) -> Result<SharedPool<D, SLOTS>> {
+    pub(crate) fn open_bound_shared<D, const SLOTS: usize>(
+        store: Arc<Store>,
+    ) -> Result<SharedPool<D, SLOTS>> {
         let pool = Self::from_open_store(store)?;
         let instance = pool.shared_binding()?;
         let shared = Shared::recover(&pool, pool.open_shared_lanes(instance)?)?;

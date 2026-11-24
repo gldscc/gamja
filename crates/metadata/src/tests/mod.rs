@@ -591,3 +591,127 @@ fn describe_uses_the_current_namespace_record_for_identity_and_attributes_withou
     ));
     Ok(())
 }
+
+#[test]
+fn list_objects_at_isolates_snapshot_and_matches_pagination_and_metadata_semantics() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let raw = std::sync::Arc::new(volume::Store::new(
+        volume::device::Group::create_image(dir.path().join("pool.img"), 64 << 20)?,
+        volume::Limits::default(),
+    )?);
+    let store = MetadataStore::initialize(Database::raw(raw.clone(), b"metadata")?)?;
+
+    let put = |dataset: u64, op: u128, key: &str, expected_gen: u64, body: &[u8], meta: &[u8]| {
+        let upload = request(dataset, op, key, expected_gen);
+        store.begin_upload(&upload)?;
+        store.commit_object(&upload, &receipt(&upload, body), ObjectCondition::Any, meta)
+    };
+
+    put(7, 1, "a/1", 0, b"one", b"meta-a1")?;
+    put(7, 2, "a/2", 0, b"two", b"meta-a2")?;
+    put(7, 3, "a/3", 0, b"three", b"meta-a3")?;
+    put(7, 4, "b/1", 0, b"b-one", b"meta-b1")?;
+    put(8, 5, "a/1", 0, b"other-ds", b"meta-other")?;
+
+    // Capture a snapshot before later inserts, overwrites, deletes, and renames.
+    let before = raw.snapshot()?;
+
+    put(7, 6, "a/1", 1, b"one-v2", b"meta-a1-v2")?;
+    put(7, 7, "a/2.5", 0, b"mid", b"meta-mid")?;
+    store.delete_object(DatasetId(7), "a/2", ObjectCondition::Any)?;
+    store.rename_object(DatasetId(7), "a/3", "a/3-renamed")?;
+    let after = raw.snapshot()?;
+
+    // Snapshot isolation: `before` sees the original keys, generations, sizes, and metadata.
+    let page1 = store.list_objects_at(&before, DatasetId(7), "a/", None, 2)?;
+    assert_eq!(
+        page1
+            .objects
+            .iter()
+            .map(|o| (
+                o.key.as_str(),
+                o.generation,
+                o.application_metadata.as_slice()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            ("a/1", 1, b"meta-a1".as_slice()),
+            ("a/2", 1, b"meta-a2".as_slice()),
+        ]
+    );
+    assert_eq!(page1.next_cursor.as_deref(), Some("a/2"));
+
+    let page2 =
+        store.list_objects_at(&before, DatasetId(7), "a/", page1.next_cursor.as_deref(), 2)?;
+    assert_eq!(
+        page2
+            .objects
+            .iter()
+            .map(|o| (
+                o.key.as_str(),
+                o.generation,
+                o.application_metadata.as_slice()
+            ))
+            .collect::<Vec<_>>(),
+        vec![("a/3", 1, b"meta-a3".as_slice())]
+    );
+    assert_eq!(page2.next_cursor, None);
+
+    // Cursor before prefix starts at prefix; dataset boundary excludes dataset 8.
+    let b_page = store.list_objects_at(&before, DatasetId(7), "b/", Some("a/9"), 10)?;
+    assert_eq!(
+        b_page
+            .objects
+            .iter()
+            .map(|o| (o.key.as_str(), o.application_metadata.as_slice()))
+            .collect::<Vec<_>>(),
+        vec![("b/1", b"meta-b1".as_slice())]
+    );
+    assert_eq!(b_page.next_cursor, None);
+
+    // Newer snapshot sees the updated generation/metadata, inserted key, deletion, and rename.
+    let updated = store.list_objects_at(&after, DatasetId(7), "a/", None, 10)?;
+    assert_eq!(
+        updated
+            .objects
+            .iter()
+            .map(|o| (
+                o.key.as_str(),
+                o.generation,
+                o.application_metadata.as_slice()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            ("a/1", 2, b"meta-a1-v2".as_slice()),
+            ("a/2.5", 1, b"meta-mid".as_slice()),
+            ("a/3-renamed", 1, b"meta-a3".as_slice()),
+        ]
+    );
+    assert_eq!(updated.next_cursor, None);
+
+    // Invalid bounds match `list_objects`.
+    assert!(matches!(
+        store.list_objects_at(&before, DatasetId(7), "", None, 0),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        store.list_objects_at(&before, DatasetId(7), "", None, MAX_OBJECT_BATCH + 1),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        store.list_objects_at(&before, DatasetId(7), "", Some(""), 1),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    // Rejects snapshot belonging to another Store.
+    let other_raw = std::sync::Arc::new(volume::Store::new(
+        volume::device::Group::create_image(dir.path().join("other.img"), 64 << 20)?,
+        volume::Limits::default(),
+    )?);
+    let foreign = other_raw.snapshot()?;
+    assert!(matches!(
+        store.list_objects_at(&foreign, DatasetId(7), "", None, 1),
+        Err(Error::InvalidArgument(_))
+    ));
+    Ok(())
+}

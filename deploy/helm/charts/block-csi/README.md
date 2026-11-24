@@ -14,12 +14,12 @@ to those owners using the route and writer generation issued by the controller.
    SAN, a peer token, and the controller certificate's fingerprint in
    `rpc.admin_identity`. Obtain the fingerprint with
    `gamja native block peer-writer controller.crt`.
-2. On eligible Linux workers, load the module from `drivers/block` and verify
-   `/dev/gamja-block-control`. For ublk fallback, load `ublk_drv` and verify
-   `/dev/ublk-control`. Place the worker's own `tls.crt` and `tls.key`, the
-   server CA `ca.crt` and the token in `/etc/gamja-block-csi`. Use a different
-   leaf certificate per worker. Give the node DaemonSet permission for a
-   privileged container and bidirectional kubelet mount propagation.
+2. On eligible Linux workers, load the module from `drivers/block` with kTLS
+   enabled and verify `/dev/gamja-block-control`. Place the worker's own
+   `tls.crt` and `tls.key`, the server CA `ca.crt` and the token in
+   `/etc/gamja-block-csi`. Use a different leaf certificate per worker. Give
+   the node DaemonSet permission for a privileged container and bidirectional
+   kubelet mount propagation.
 3. In the release namespace, create a Secret with the controller's own
    `tls.crt` and `tls.key`, the server CA `ca.crt` and the token. Configure each
    owner's client CA to trust the relevant controller and worker certificates.
@@ -52,13 +52,12 @@ with `gamja native inspect-devices <native-config.toml>` while that Pool is offl
 Use separate capacity budgets for the owners, leaving space for metadata and COW
 rewrites.
 
-The default chart prefers the kernel path. The Node pod uses the worker network
-for its owner sockets and validates the existing grant before adopting a staged
-kernel device. A new attachment falls back to ublk when kernel control or kTLS
-is unavailable. The worker must have `ublk_drv` loaded for this fallback.
-Authentication and owner errors are returned to Kubernetes. Existing
-attachments retain their recorded backend. Set
-`node.kernelBackend=false` to select ublk for new attachments.
+The Node plugin uses the Linux kernel block driver (`/dev/gamja-block-control`
+and `/dev/gamja{minor}`) exclusively. The Node pod runs on the worker network
+for its kTLS owner sockets and validates the existing grant before adopting a
+staged kernel device. If kernel control or kTLS is unavailable, staging fails
+closed and returns the error to Kubernetes. Authentication and owner errors are
+returned to Kubernetes.
 
 ## Install
 
@@ -98,7 +97,7 @@ controller:
       capacityBytes: 10737418240
 node:
   selector:
-    storage.gamja.io/ublk: "true"
+    storage.gamja.io/gamja-block: "true"
 ```
 
 Apply that label to the prepared workers before installing with this example.
@@ -114,7 +113,7 @@ uses the existing storage owners; it can run in a separate namespace from them.
 
 ## Move one lane of an attached volume
 
-Use the kernel backend for lane relocation between COW Block owners. Add the exact successor to the
+Online lane relocation moves one stripe lane between COW Block owners. Add the exact successor to the
 controller owner list and configure the source's relocation target under
 `[block.relocation_target]` for an embedded owner or `[rpc.relocation_target]`
 for a standalone owner. Preserve the controller ledger when updating its owner
@@ -262,10 +261,9 @@ controller restarts. `Retain` is the default reclaim policy. When explicitly usi
 `Delete`, the controller fences the volume and removes its COW sector records
 before releasing the reservation.
 
-The worker adapter uses one bounded queue per device. Kernel attachments can
-continue I/O while the CSI Node is stopped. On restart the Node adopts the exact
-staged grant. An ublk attachment may require unpublish and restage after Node
-process loss. The CSI driver supports single-node writer access and raw Block.
+The worker kernel driver uses bounded queues per device and continues I/O while
+the CSI Node is stopped. On restart the Node adopts the exact staged grant. The
+CSI driver supports single-node writer access and raw Block.
 
 ### Move a mounted kernel volume
 

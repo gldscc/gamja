@@ -10,7 +10,6 @@ base64 = "0.22"
 contracts = { path = "../../crates/contracts" }
 hyper-util = { version = "0.1", features = ["tokio"] }
 model = { path = "../../crates/model" }
-node = { path = "../../crates/node" }
 transport = { path = "../../crates/transport" }
 prost = "0.14"
 prost-types = "0.14"
@@ -33,11 +32,9 @@ protoc-bin-vendored = "3"
 tonic-prost-build = "0.14"
 
 [dev-dependencies]
+node = { path = "../../crates/node" }
 pool = { path = "../../crates/pool" }
 volume = { path = "../../crates/volume" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-io-uring = "0.7"
-libc = "0.2"
-libublk = "=0.4.8"
-rustix = { version = "1", features = ["fs", "mount"] }
+rustix = { version = "1", features = ["mount"] }

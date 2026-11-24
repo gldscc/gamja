@@ -77,6 +77,12 @@ impl<T: AsRef<[u8]>> KeyData<T> {
             Self::External { .. } => 32 + Address::ENCODED_BYTES,
         }
     }
+    pub fn tag(&self) -> u8 {
+        match self {
+            Self::Inline(bytes) => crate::tree::simd::inline_key_tag(bytes.as_ref()),
+            Self::External { digest, .. } => digest[0],
+        }
+    }
     pub fn read<R: PageRead + ?Sized>(&self, reader: &R) -> Result<Vec<u8>> {
         match self {
             Self::Inline(bytes) => {

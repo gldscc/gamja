@@ -33,9 +33,10 @@ impl BulkEstimate {
     }
     pub(super) fn add_encoded(&mut self, length: usize, copied_pages: usize) -> Result<()> {
         self.entries = self.entries.checked_add(1).ok_or_else(exhausted)?;
+        let leaf_entry = (length as u64).checked_add(3).ok_or_else(exhausted)?;
         self.leaf_bytes = self
             .leaf_bytes
-            .checked_add(length as u64)
+            .checked_add(leaf_entry)
             .ok_or_else(exhausted)?;
         self.overflow_pages = self
             .overflow_pages
@@ -57,8 +58,9 @@ impl BulkEstimate {
         if self.entries == 0 {
             return Ok(0);
         }
-        // Every flushed nonfinal leaf occupies >BODY-max_entry bytes. Branch fanout is at least14.
-        let min_leaf = codec::BODY_BYTES - (3 + INLINE + 5 + INLINE);
+        // Every flushed nonfinal leaf fails leaf_encoded_bytes(c + 1, kv + s) > BODY_BYTES,
+        // so kv + 3*c > BODY_BYTES - 31 - (max_entry + 3). Branch fanout is at least 14.
+        let min_leaf = codec::BODY_BYTES - 31 - (3 + INLINE + 5 + INLINE + 3);
         let mut nodes = self
             .leaf_bytes
             .div_ceil(min_leaf as u64)

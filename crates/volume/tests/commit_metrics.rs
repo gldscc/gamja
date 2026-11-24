@@ -42,16 +42,15 @@ fn one_app_commit_records_banked_barriers_and_noop_has_no_device_commit() {
         assert_eq!(timing.errors, 0);
     }
     assert_eq!(first.io.flush_errors, 0);
+    // Both witness copies and their barrier execute as one batched `direct_io::submit_batch`
+    // call under `Stage::WitnessB` on all platforms.
+    assert_eq!(first.witness_a.count, 0);
+    assert_eq!(first.io.flush_calls, 2);
     if cfg!(target_os = "linux") {
-        // Banked Linux images combine both witness copies into one durable range write.
-        assert_eq!(first.witness_a.count, 0);
-        assert_eq!(first.io.flush_calls, 1);
-        assert_eq!(first.io.data_flush_calls, 1);
+        assert_eq!(first.io.data_flush_calls, 2);
         assert_eq!(first.io.all_flush_calls, 0);
     } else {
-        observed_once(&first.witness_a);
-        assert_eq!(first.witness_a.errors, 0);
-        assert_eq!(first.io.flush_calls, 2);
+        assert_eq!(first.io.data_flush_calls, 0);
         assert_eq!(first.io.all_flush_calls, 2);
     }
     assert!(first.io.write_calls >= 3);

@@ -47,100 +47,103 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     ) -> Result<super::StageOutcome> {
         let (publication, properties) = extra;
         let (parent, name) = target;
-        let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
-        let mut tx = self.begin_write()?;
-        tx.set_durability(Durability::Immediate).map_err(backend)?;
-        if let Some(request) = publication
-            && let Some(object) = super::ledger::lookup_in(&tx, request)?
-        {
-            return Ok(super::StageOutcome::Replay(object));
-        }
-        if tx
-            .open_table(STAGES)
-            .map_err(backend)?
-            .get(inode)
-            .map_err(backend)?
-            .is_none()
-        {
-            return Err(Error::Stale);
-        }
-        let mut parent_node = directory(&tx, parent)?;
-        let old = entry(&tx, parent, name)?;
-        let current = old.map(|(id, _)| node_in(&tx, id)).transpose()?;
-        check_condition(condition, current.as_ref())?;
-        if current.as_ref().is_some_and(|n| n.attrs.kind != Kind::File) {
-            return Err(Error::IsDirectory);
-        }
-        let ownership = current
-            .as_ref()
-            .map(|n| (n.attrs.uid, n.attrs.gid, n.attrs.mode));
-        let mut node = node_in(&tx, inode)?;
-        if let Some(properties) = properties {
-            let bytes = crate::properties::encode(properties)?;
-            tx.open_table(PROPERTIES)
+        self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
+            let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
+            let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
+            let mut tx = self.begin_write()?;
+            tx.set_durability(Durability::Immediate).map_err(backend)?;
+            if let Some(request) = publication
+                && let Some(object) = super::ledger::lookup_in(&tx, request)?
+            {
+                return Ok(super::StageOutcome::Replay(object));
+            }
+            if tx
+                .open_table(STAGES)
                 .map_err(backend)?
-                .insert(inode, bytes.as_slice())
+                .get(inode)
+                .map_err(backend)?
+                .is_none()
+            {
+                return Err(Error::Stale);
+            }
+            let mut parent_node = directory(&tx, parent)?;
+            let old = entry(&tx, parent, name)?;
+            let current = old.map(|(id, _)| node_in(&tx, id)).transpose()?;
+            check_condition(condition, current.as_ref())?;
+            if current.as_ref().is_some_and(|n| n.attrs.kind != Kind::File) {
+                return Err(Error::IsDirectory);
+            }
+            let ownership = current
+                .as_ref()
+                .map(|n| (n.attrs.uid, n.attrs.gid, n.attrs.mode));
+            let mut node = node_in(&tx, inode)?;
+            if let Some(properties) = properties {
+                let bytes = crate::properties::encode(properties)?;
+                tx.open_table(PROPERTIES)
+                    .map_err(backend)?
+                    .insert(inode, bytes.as_slice())
+                    .map_err(backend)?;
+            } else if let Some((old, _)) = old {
+                crate::properties::copy_in(&tx, old, inode)?;
+            }
+            if let Some((old_id, cookie)) = old {
+                let mut old_node = current.unwrap();
+                old_node.attrs.nlink = old_node
+                    .attrs
+                    .nlink
+                    .checked_sub(1)
+                    .ok_or_else(|| corrupt("link count underflow"))?;
+                old_node.touch(false)?;
+                save_node(&tx, &old_node)?;
+                erase_entry(&tx, parent, name, cookie)?;
+                let _ = old_id;
+            }
+            node.parent = parent;
+            node.attrs.nlink = 1;
+            let (uid, gid, mode) = ownership.unwrap_or((
+                parent_node.attrs.uid,
+                parent_node.attrs.gid,
+                node.attrs.mode,
+            ));
+            node.attrs.uid = uid;
+            node.attrs.gid = gid;
+            node.attrs.mode = mode & 0o777;
+            node.touch(false)?;
+            save_node(&tx, &node)?;
+            add_entry(&tx, parent, name, inode)?;
+            parent_node.touch(true)?;
+            save_node(&tx, &parent_node)?;
+            tx.open_table(STAGES)
+                .map_err(backend)?
+                .remove(inode)
                 .map_err(backend)?;
-        } else if let Some((old, _)) = old {
-            crate::properties::copy_in(&tx, old, inode)?;
-        }
-        if let Some((old_id, cookie)) = old {
-            let mut old_node = current.unwrap();
-            old_node.attrs.nlink = old_node
-                .attrs
-                .nlink
-                .checked_sub(1)
-                .ok_or_else(|| corrupt("link count underflow"))?;
-            old_node.touch(false)?;
-            save_node(&tx, &old_node)?;
-            erase_entry(&tx, parent, name, cookie)?;
-            let _ = old_id;
-        }
-        node.parent = parent;
-        node.attrs.nlink = 1;
-        let (uid, gid, mode) = ownership.unwrap_or((
-            parent_node.attrs.uid,
-            parent_node.attrs.gid,
-            node.attrs.mode,
-        ));
-        node.attrs.uid = uid;
-        node.attrs.gid = gid;
-        node.attrs.mode = mode & 0o777;
-        node.touch(false)?;
-        save_node(&tx, &node)?;
-        add_entry(&tx, parent, name, inode)?;
-        parent_node.touch(true)?;
-        save_node(&tx, &parent_node)?;
-        tx.open_table(STAGES)
-            .map_err(backend)?
-            .remove(inode)
-            .map_err(backend)?;
-        tx.open_table(OBJECT_META)
-            .map_err(backend)?
-            .insert(
-                inode,
-                encode_metadata(node.data_change, hash, metadata).as_slice(),
-            )
-            .map_err(backend)?;
-        let attributes = node.attrs;
-        let result = if let Some(request) = publication {
-            super::StageOutcome::Published(super::ledger::commit_in(
-                &tx,
-                self.export_id()?,
-                request,
-                &attributes,
-                hash,
-            )?)
-        } else {
-            super::StageOutcome::New(attributes, hash)
-        };
-        tx.commit().map_err(uncertain)?;
-        if let Some((id, _)) = old {
-            let _inode = self.locks[id as usize % 64]
-                .write()
-                .map_err(|_| Error::Resource)?;
-            self.reclaim_unlinked(id)?;
-        }
-        Ok(result)
+            tx.open_table(OBJECT_META)
+                .map_err(backend)?
+                .insert(
+                    inode,
+                    encode_metadata(node.data_change, hash, metadata).as_slice(),
+                )
+                .map_err(backend)?;
+            let attributes = node.attrs;
+            let result = if let Some(request) = publication {
+                super::StageOutcome::Published(super::ledger::commit_in(
+                    &tx,
+                    self.export_id()?,
+                    request,
+                    &attributes,
+                    hash,
+                )?)
+            } else {
+                super::StageOutcome::New(attributes, hash)
+            };
+            tx.commit().map_err(uncertain)?;
+            if let Some((id, _)) = old {
+                let _inode = self.locks[id as usize % 64]
+                    .write()
+                    .map_err(|_| Error::Resource)?;
+                self.reclaim_unlinked(id)?;
+            }
+            Ok(result)
+        })
     }
 }

@@ -1,9 +1,12 @@
 use super::*;
 use std::time::Duration;
 
-fn open_physical(configuration: &std::ffi::OsString) -> Result<pool::Pool> {
+fn open_physical(configuration: &std::ffi::OsString) -> Result<pool::OfflinePool> {
     let settings = super::native::Settings::read(Path::new(configuration))?;
-    pool::Pool::open_for_physical_maintenance(&settings.recovered_members()?, settings.limits()?)
+    pool::OfflinePool::open_for_physical_maintenance(
+        &settings.recovered_members()?,
+        settings.limits()?,
+    )
 }
 
 pub fn handles(command: &str) -> bool {

@@ -148,7 +148,7 @@ R1의 `ReadEpoch`는 base와 exact delta를 같은 committed index로 보여 줘
 
 NFS state는 단순 `ObjectService`가 아니다. lease·replay·locks·permission과 file mutation을 분리 RPC로 만들지 않는다. filesystem executor와 protocol-state authority를 연결하는 typed command가 필요하다. first-error/seqid/grace/reclaim과 실제 blocking worker 종료를 기존 시험으로 보존한다.
 
-블록 v1은 `contracts/block`의 volume·extent 명령과 `node/execute/block`의 owner 실행을 사용한다. 워커의 ublk 프런트엔드가 오프셋으로 샤드를 계산하고 원격 owner에 직접 호출한다. 공통 Pool 배치·authority·byte credit과 로컬 Volume 내구성을 재사용한다. Kubernetes CSI와 ublk는 앱 경계에서 조립한다. 블록 데이터 정책은 단일 복사본이며 제어 상태만 합의로 영속화한다. 자세한 책임과 구현 순서는 [분산 블록과 CSI 설계](distributed-block-csi.md)에 있다. 객체·파일 M1의 검증 범위는 기존 읽기·객체 실행 계약이다.
+블록 v1은 `contracts/block`의 volume·extent 명령과 `node/execute/block`의 owner 실행을 사용한다. 워커의 Linux 커널 블록 드라이버(`drivers/block`)가 오프셋으로 샤드를 계산하고 kTLS 소켓으로 원격 owner에 직접 호출한다. 공통 Pool 배치·authority·byte credit과 로컬 Volume 내구성을 재사용한다. Kubernetes CSI는 `apps/block-csi` 경계에서 조립한다. 블록 데이터 정책은 단일 복사본이며 제어 상태만 합의로 영속화한다. 자세한 책임과 구현 순서는 [분산 블록과 CSI 설계](distributed-block-csi.md)에 있다. 객체·파일 M1의 검증 범위는 기존 읽기·객체 실행 계약이다.
 
 ## 5. 구현 순서와 완료 gate
 

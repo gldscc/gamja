@@ -58,7 +58,6 @@ data:
   {{- end }}
   node.toml: |
     socket = "/plugin/csi.sock"
-    kernel_backend = {{ .Values.node.kernelBackend }}
     state_directory = "/state"
     kubelet_root = {{ .Values.node.kubeletRoot | quote }}
     [credentials]

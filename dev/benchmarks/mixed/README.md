@@ -22,7 +22,7 @@ Block client runs outside the server container in its own process in the
 server VM because the plaintext listener uses loopback. All trials keep that
 CPU placement. The test intentionally uses an isolated plaintext S3
 endpoint and an ephemeral local OIDC issuer. It measures native Block RPC
-through the owner, before the Linux ublk or Kubernetes CSI layers.
+through the owner, before the Linux kernel block driver or Kubernetes CSI layers.
 
 ## Run
 

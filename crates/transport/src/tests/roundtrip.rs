@@ -185,7 +185,7 @@ fn block_rpc_reads_shared_approval_writes_after_restart() -> Result<()> {
                     Instant::now() < deadline,
                     "shared Block worker did not quiesce"
                 );
-                runtime.dispatch(Duration::from_millis(20))?;
+                runtime.dispatch_batch(Duration::from_millis(20))?;
             }
             Ok(())
         });

@@ -154,7 +154,7 @@ impl SmallObjects {
     }
 }
 
-fn read_bounded_prefix(
+pub(crate) fn read_bounded_prefix(
     input: &mut dyn Read,
     threshold: usize,
     store: &volume::Store,

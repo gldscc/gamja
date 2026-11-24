@@ -294,8 +294,8 @@ fn incremental_hash_and_append_splits_keep_bounded_leaf_fill_and_cow_pages() -> 
     );
     assert!(batch.2 <= point.2 * 11 / 10, "random COW pages: {batch:?}");
     // Preserve the existing dense append behavior, rather than imposing 50% fill on every split.
-    assert_eq!((sequential.0, sequential.1), (61, 1));
-    assert!(sequential.2 <= 4027);
+    assert_eq!((sequential.0, sequential.1), (63, 1));
+    assert!(sequential.2 <= 4030);
     Ok(())
 }
 
@@ -311,8 +311,8 @@ fn legacy_nonroot_thin_spines_remain_readable_and_explicit_rewrite_is_dense() ->
             payload.extend_from_slice(&address.encode());
         }
         let mut page = [0; PAGE_BYTES];
-        page[..8].copy_from_slice(b"GAMJAT01");
-        page[8..10].copy_from_slice(&1u16.to_le_bytes());
+        page[..8].copy_from_slice(b"GAMJAT02");
+        page[8..10].copy_from_slice(&2u16.to_le_bytes());
         page[10] = 2;
         page[11] = level;
         page[12..14].copy_from_slice(&(children.len() as u16).to_le_bytes());

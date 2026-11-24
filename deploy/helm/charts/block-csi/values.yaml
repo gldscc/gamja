@@ -24,7 +24,6 @@ failover:
   credentialsSecret: "" # ca.crt and the read-only Redfish username/password keys for each managed worker.
   nodes: [] # [{name: worker-a, nodeUid: K8s-Node-UID, systemUuid: Redfish-System-UUID, redfishUrl: https://bmc/redfish/v1/Systems/1, usernameKey: worker-a-user, passwordKey: worker-a-password}]
 node:
-  kernelBackend: true
   kubeletRoot: /var/lib/kubelet
   credentialsDirectory: /etc/gamja-block-csi # Per-worker mTLS material with the same four filenames.
   selector: {}

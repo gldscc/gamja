@@ -3,9 +3,9 @@ use crate::{Error, PAGE_BYTES, Result, Transaction};
 
 pub(super) type Page = [u8; PAGE_BYTES];
 const PROOF: usize = PAGE_BYTES - 32;
-const MUTATION: usize = 84;
+const MUTATION: usize = 96;
 pub const MAX_MUTATION_BYTES: usize = PROOF - MUTATION;
-const RECORD_MAGIC: &[u8; 8] = b"GJREC001";
+const RECORD_MAGIC: &[u8; 8] = b"GJREC002";
 pub(super) const HEADER: u64 = PAGE_BYTES as u64;
 pub(super) const MAX_PAYLOAD_OFFSET: u64 = i64::MAX as u64;
 
@@ -36,6 +36,8 @@ pub struct Record {
     pub(super) bytes: u64,
     pub(super) payload_hash: [u8; 32],
     pub(super) mutation: Vec<u8>,
+    pub(super) batch_start: u64,
+    pub(super) batch_len: u16,
     pub(super) cut: Cursor,
 }
 
@@ -80,6 +82,7 @@ impl Extent {
         };
         if extent.incarnation == [0; 16]
             || extent.offset < PAGE_BYTES as u64
+            || !extent.offset.is_multiple_of(HEADER)
             || extent
                 .offset
                 .checked_add(extent.bytes)
@@ -94,6 +97,14 @@ impl Extent {
 impl Record {
     pub fn sequence(&self) -> u64 {
         self.cut.sequence
+    }
+
+    pub fn batch_start(&self) -> u64 {
+        self.batch_start
+    }
+
+    pub fn batch_len(&self) -> u16 {
+        self.batch_len
     }
 
     pub fn payload_bytes(&self) -> u64 {
@@ -171,7 +182,10 @@ impl Identity {
             sequence: number(bytes, 16),
             tail: number(bytes, 24),
         };
-        if !Self::fits(cursor.tail) || (cursor.sequence == 0 && cursor != Cursor::EMPTY) {
+        if !Self::fits(cursor.tail)
+            || !cursor.tail.is_multiple_of(HEADER)
+            || (cursor.sequence == 0 && cursor != Cursor::EMPTY)
+        {
             return Err(corrupt("invalid shard checkpoint cursor"));
         }
         Ok(cursor)
@@ -206,15 +220,7 @@ impl Identity {
 
 impl Record {
     pub(super) fn encode(&self) -> Page {
-        self.encode_sized()
-    }
-
-    pub(super) const fn mutation_limit(bytes: usize) -> usize {
-        bytes - 32 - MUTATION
-    }
-
-    pub(super) fn encode_sized<const N: usize>(&self) -> [u8; N] {
-        let mut page = [0; N];
+        let mut page = [0; PAGE_BYTES];
         page[..8].copy_from_slice(RECORD_MAGIC);
         page[8..24].copy_from_slice(&self.incarnation);
         page[24..32].copy_from_slice(&self.sequence().to_be_bytes());
@@ -222,11 +228,14 @@ impl Record {
         page[40..48].copy_from_slice(&self.bytes.to_be_bytes());
         page[48..80].copy_from_slice(&self.payload_hash);
         page[80..84].copy_from_slice(&(self.mutation.len() as u32).to_be_bytes());
+        page[84..92].copy_from_slice(&self.batch_start.to_be_bytes());
+        page[92..94].copy_from_slice(&self.batch_len.to_be_bytes());
+        // Bytes 94..96 are reserved zero padding.
         page[MUTATION..MUTATION + self.mutation.len()].copy_from_slice(&self.mutation);
         seal(page)
     }
 
-    pub(super) fn decode_sized(p: &[u8], identity: Identity) -> Result<Option<Self>> {
+    pub(super) fn decode(p: &Page, identity: Identity) -> Result<Option<Self>> {
         if !valid(p, RECORD_MAGIC) {
             return Ok(None);
         }
@@ -234,8 +243,13 @@ impl Record {
             return Err(corrupt("publication belongs to another shard"));
         }
         let size = u32::from_be_bytes(p[80..84].try_into().unwrap()) as usize;
-        if size == 0 || size > Self::mutation_limit(p.len()) {
+        if size == 0 || size > MAX_MUTATION_BYTES {
             return Err(corrupt("publication mutation exceeds page"));
+        }
+        let batch_start = number(p, 84);
+        let batch_len = u16::from_be_bytes(p[92..94].try_into().unwrap());
+        if p[94..96] != [0, 0] {
+            return Err(corrupt("nonzero reserved publication header field"));
         }
         let record = Self {
             incarnation: identity.incarnation,
@@ -243,18 +257,26 @@ impl Record {
             bytes: number(p, 40),
             payload_hash: p[48..80].try_into().unwrap(),
             mutation: p[MUTATION..MUTATION + size].to_vec(),
+            batch_start,
+            batch_len,
             cut: Cursor {
                 sequence: number(p, 24),
                 ..Cursor::EMPTY
             },
         };
         if record.sequence() == 0
+            || record.batch_len == 0
+            || u64::from(record.batch_len) > super::SLOTS
+            || record.batch_start == 0
+            || record.sequence() < record.batch_start
+            || record.sequence() - record.batch_start >= u64::from(record.batch_len)
             || record.offset < HEADER
+            || !record.offset.is_multiple_of(HEADER)
             || record
                 .offset
                 .checked_add(record.bytes)
                 .is_none_or(|end| end > MAX_PAYLOAD_OFFSET)
-            || p[MUTATION + size..p.len() - 32].iter().any(|&v| v != 0)
+            || p[MUTATION + size..PROOF].iter().any(|&v| v != 0)
         {
             return Err(corrupt("invalid publication range or sequence"));
         }

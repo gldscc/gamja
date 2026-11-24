@@ -10,8 +10,11 @@ blake3 = "1.8.7"
 getrandom = "0.4"
 rustix = { version="1", features=["fs", "thread", "time"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7"
+
 [dev-dependencies]
 tempfile = "3"
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"

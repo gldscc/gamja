@@ -124,15 +124,15 @@ impl Publisher {
 
     pub(super) async fn retire(
         &self,
-        pool: Arc<pool::Pool>,
+        owner: Arc<pool::approval::Owner>,
         address: std::net::SocketAddr,
     ) -> Result<()> {
         let current = self.current.clone();
         let control = self.control.clone();
         tokio::task::spawn_blocking(move || {
             probe(control.as_deref())?;
-            let records = pool.protocol_records(routing::gateway::RECORD_SCOPE)?;
-            let catalog = pool.protocol_records("containers")?;
+            let records = owner.protocol_records(routing::gateway::RECORD_SCOPE)?;
+            let catalog = owner.protocol_records("containers")?;
             let mut effective = Some(current.as_ref().clone());
             let detached =
                 routing::gateway::enrollment::restore(&mut effective, catalog.as_ref(), true)?;
@@ -228,11 +228,11 @@ impl Publisher {
     pub(super) async fn publish(
         &mut self,
         catalog: Arc<Catalog>,
-        pool: Arc<pool::Pool>,
+        owner: Arc<pool::approval::Owner>,
         prepared: Prepared,
     ) -> Result<()> {
         self.current = tokio::task::spawn_blocking(move || {
-            let records = pool.protocol_records(routing::gateway::RECORD_SCOPE)?;
+            let records = owner.protocol_records(routing::gateway::RECORD_SCOPE)?;
             let next = match prepared {
                 Prepared::Activation {
                     next,

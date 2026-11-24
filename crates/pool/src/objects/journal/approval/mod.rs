@@ -25,7 +25,7 @@ use volume::{
     budget::{MemoryLease, WriteCost},
     journal::{
         Record,
-        approval::{Access, Decision, Payload, Publication},
+        approval::{Access, BatchPublication, Decision, Payload},
     },
 };
 
@@ -95,14 +95,60 @@ pub struct Mutation {
     encoded: EncodedBlob,
 }
 
+/// Validated S3 PUT split into staging buffers and projection context for group commit.
+pub struct PreparedStage {
+    encoded_blob: EncodedBlob,
+    descriptor: Vec<u8>,
+    encoded: [u8; Decision::HEADER_BYTES + MUTATION_BYTES],
+    epoch: u64,
+    _memory: MemoryLease,
+}
+
+pub struct PreparedContext {
+    object: Option<ObjectInfo>,
+}
+
+impl PreparedStage {
+    pub fn batch_parts(
+        &mut self,
+    ) -> (
+        u64,
+        &mut [u8],
+        &[u8],
+        impl Iterator<Item = &[u8]> + Clone + '_,
+    ) {
+        (
+            self.epoch,
+            &mut self.encoded,
+            &self.descriptor,
+            self.encoded_blob.payload_frames(),
+        )
+    }
+}
+
+impl PreparedContext {
+    pub fn project(&self, view: &View, payload: Payload<'_>, record: &Record) -> Result<()> {
+        view.project(payload, record, Decision::decode(record)?)
+    }
+
+    pub fn take_object(&mut self) -> Result<ObjectInfo> {
+        self.object
+            .take()
+            .ok_or_else(|| Error::Conflict("S3 approval result already consumed".into()))
+    }
+}
+
 impl Mutation {
-    pub fn approve(
+    /// Phase 1: check object condition and `validate_epoch` BEFORE deriving `operation_id`
+    /// at `survivor_offset` so rejected items never skew sibling sequence identities.
+    pub fn prepare_batch(
         self,
         pool: &Pool,
         view: &View,
-        publication: Publication<'_>,
+        publication: &BatchPublication<'_>,
+        survivor_offset: usize,
         validate_epoch: impl FnOnce() -> Result<u64>,
-    ) -> Result<ObjectInfo> {
+    ) -> Result<(PreparedStage, PreparedContext)> {
         let target = &self.target;
         if !publication.belongs_to(&pool.store)
             || !view.belongs_to(pool)
@@ -125,13 +171,14 @@ impl Mutation {
             .checked_add(1)
             .ok_or_else(|| Error::Conflict("namespace generation exhausted".into()))?;
         drop(current);
+        let epoch = validate_epoch()?;
         let receipt = PreparedReceipt {
             dataset_id: target.dataset,
-            operation_id: OperationId(publication.operation_id(0)?),
+            operation_id: OperationId(publication.operation_id(survivor_offset, 0)?),
             content_hash: self.encoded.content_hash(),
             logical_bytes: self.encoded.logical_bytes(),
         };
-        let _memory = pool.store.reserve_memory(DESCRIPTOR_MEMORY)?;
+        let memory = pool.store.reserve_memory(DESCRIPTOR_MEMORY)?;
         let object = ObjectInfo::from_blob(
             CommittedObject {
                 dataset_id: target.dataset,
@@ -147,15 +194,7 @@ impl Mutation {
             .iter()
             .map(Frame::decode)
             .collect::<Result<Vec<_>>>()?;
-        let (registry, object_cost) = pool.metadata.checkpoint_object_cost(&object)?;
-        let cost = registry
-            + object_cost
-            + journal::checkpoint_cost(&receipt, &frames)
-            + journal::checkpoint_counter_cost(target.dataset)
-            + WriteCost {
-                operations: 3,
-                bytes: 256,
-            };
+        let cost = checkpoint_cost(pool, &object, &receipt, &frames)?;
         if !cost.fits(pool.store.limits().write_limit()) {
             return Err(Error::ResourceExhausted(
                 "S3 approval does not fit a checkpoint".into(),
@@ -165,18 +204,40 @@ impl Mutation {
         let mut encoded = [0; Decision::HEADER_BYTES + MUTATION_BYTES];
         encoded[Decision::HEADER_BYTES..]
             .copy_from_slice(&Entry::mutation(key_hash(target.dataset, key), &descriptor));
-        publication.approve(
-            &mut encoded,
-            |lane| lane.append_frames(&descriptor, self.encoded.payload_frames()),
-            validate_epoch,
-            |payload, record| view.project(payload, record, Decision::decode(record)?),
-        )?;
-        Ok(object)
+        Ok((
+            PreparedStage {
+                encoded_blob: self.encoded,
+                descriptor,
+                encoded,
+                epoch,
+                _memory: memory,
+            },
+            PreparedContext {
+                object: Some(object),
+            },
+        ))
     }
 }
 
 pub fn matches(decision: &Decision<'_>) -> bool {
     decision.mutation.starts_with(b"OBJ2")
+}
+
+fn checkpoint_cost(
+    pool: &Pool,
+    object: &ObjectInfo,
+    receipt: &PreparedReceipt,
+    frames: &[Frame],
+) -> Result<WriteCost> {
+    let (registry, object_cost) = pool.metadata.checkpoint_object_cost(object)?;
+    Ok(registry
+        + object_cost
+        + journal::checkpoint_cost(receipt, frames)
+        + journal::checkpoint_counter_cost(object.dataset_id)
+        + WriteCost {
+            operations: 3,
+            bytes: 256,
+        })
 }
 
 pub fn checkpoint<'store>(
@@ -185,7 +246,7 @@ pub fn checkpoint<'store>(
     payload: Payload<'_>,
     record: &Record,
     decision: Decision<'_>,
-) -> Result<Transaction<'store>> {
+) -> Result<(Transaction<'store>, bool)> {
     if !payload.belongs_to(&pool.store) {
         return Err(entry::corrupt(
             "S3 checkpoint received proof from another Store",
@@ -195,6 +256,10 @@ pub fn checkpoint<'store>(
     let ObjectReference::Blob(receipt) = &description.object.reference else {
         return Err(entry::corrupt("S3 approval has no Blob receipt"));
     };
+    let cost = checkpoint_cost(pool, &description.object, receipt, &description.frames)?;
+    if !(tx.write_cost() + cost).fits(tx.limits().write_limit()) {
+        return Ok((tx, false));
+    }
     let address = |offset, bytes| payload.segment_address(entry.body_offset() + offset, bytes);
     let encoded = pool.blob.restore_encoded(
         receipt,
@@ -207,6 +272,7 @@ pub fn checkpoint<'store>(
             pool.blob
                 .prepare_named_encoded_in(raw, &[&encoded], Some(&[receipt.operation_id]))
         })
+        .map(|tx| (tx, true))
 }
 
 fn describe(

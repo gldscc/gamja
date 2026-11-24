@@ -283,14 +283,14 @@ pub fn run(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-fn open(configuration: &OsString) -> Result<pool::Pool> {
+fn open(configuration: &OsString) -> Result<pool::OfflinePool> {
     let settings = native::Settings::read(Path::new(configuration))?;
-    pool::Pool::open(&settings.recovered_members()?, settings.limits()?)
+    pool::OfflinePool::open(&settings.recovered_members()?, settings.limits()?)
 }
 
-fn open_maintenance(configuration: &OsString) -> Result<pool::Pool> {
+fn open_maintenance(configuration: &OsString) -> Result<pool::OfflinePool> {
     let settings = native::Settings::read(Path::new(configuration))?;
-    pool::Pool::open_for_maintenance(&settings.recovered_members()?, settings.limits()?)
+    pool::OfflinePool::open_for_maintenance(&settings.recovered_members()?, settings.limits()?)
 }
 
 fn handoff(value: &str) -> Result<nfs::HandoffToken> {

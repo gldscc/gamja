@@ -4,7 +4,7 @@ use model::{DatasetId, Error, Result};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, Weak, atomic::AtomicBool},
     time::Duration,
 };
 use volume::{Limits, Store, device::Group};
@@ -13,13 +13,23 @@ pub mod files_approval;
 mod files_move;
 pub(crate) mod format;
 mod object_copy;
+mod offline;
 mod shared_approval;
 mod sparse_copy;
 use format::{FORMAT, FORMAT_KEY};
+pub use offline::OfflinePool;
 pub use shared_approval::SharedPool;
 
 pub type Files = filesystem::FileSystem<MetadataStore, NativeBlob>;
 pub type Objects = storage::Storage<Arc<MetadataStore>, Arc<NativeBlob>>;
+pub(crate) type FilesApprovalFactory =
+    Arc<dyn Fn(DatasetId) -> Arc<dyn filesystem::FilesApproval> + Send + Sync>;
+
+pub(crate) fn checkpoint_batch_limit(store: &Store) -> usize {
+    16usize
+        .min(store.limits().max_write_operations.saturating_sub(3))
+        .max(1)
+}
 
 /// One embedded owner. Every service role uses namespaces in this exact same raw COW root.
 pub struct Pool {
@@ -29,7 +39,9 @@ pub struct Pool {
     pub(crate) blob: Arc<NativeBlob>,
     pub(crate) objects: Arc<Objects>,
     files: Mutex<BTreeMap<DatasetId, Weak<Files>>>,
+    files_approval: Mutex<Option<FilesApprovalFactory>>,
     records: Mutex<BTreeMap<String, Weak<crate::protocol::Records>>>,
+    shared_bound: AtomicBool,
 }
 
 impl Pool {
@@ -71,7 +83,9 @@ impl Pool {
             blob,
             objects,
             files: Mutex::new(BTreeMap::new()),
+            files_approval: Mutex::new(None),
             records: Mutex::new(BTreeMap::new()),
+            shared_bound: AtomicBool::new(false),
         })
     }
 
@@ -109,13 +123,14 @@ impl Pool {
         Ok(pool)
     }
 
-    fn open_store(group: Group, limits: Limits) -> Result<Arc<Store>> {
+    pub(crate) fn open_store(group: Group, limits: Limits) -> Result<Arc<Store>> {
         let store = Arc::new(Store::new(group, limits)?);
         format::check(store.get(FORMAT_KEY)?.as_deref())?;
         Ok(store)
     }
 
-    fn from_open_store(store: Arc<Store>) -> Result<Self> {
+    pub(crate) fn from_open_store(store: Arc<Store>) -> Result<Self> {
+        let shared_bound = Self::has_shared_binding_in(&store)?;
         let blob = Arc::new(NativeBlob::open(store.clone())?);
         let metadata = Arc::new(
             MetadataStore::open_database(kv::Database::raw(store.clone(), b"metadata")?)?
@@ -133,7 +148,9 @@ impl Pool {
             blob,
             objects,
             files: Mutex::new(BTreeMap::new()),
+            files_approval: Mutex::new(None),
             records: Mutex::new(BTreeMap::new()),
+            shared_bound: AtomicBool::new(shared_bound),
         })
     }
 
@@ -155,7 +172,7 @@ impl Pool {
         Ok(pool)
     }
 
-    fn reconcile_publication_outbox(&self) -> Result<()> {
+    pub(crate) fn reconcile_publication_outbox(&self) -> Result<()> {
         let system = storage::Storage::new(self.system_metadata.clone(), self.blob.clone());
         for role in [self.objects.as_ref(), &system] {
             let mut recovered = 0usize;
@@ -339,7 +356,12 @@ impl Pool {
         self.store.stats()
     }
 
-    pub fn validate_device_replacement(&self, _device: u32) -> Result<()> {
+    pub fn validate_device_replacement(&self, device: u32) -> Result<()> {
+        if device == 0 && self.has_shared_binding()? {
+            return Err(Error::Conflict(
+                "control member replacement is unavailable while shared approval is bound".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -378,6 +400,13 @@ impl Pool {
             ));
         }
         self.check_files_move(dataset)?;
+        let approval_factory = self
+            .files_approval
+            .lock()
+            .map_err(|_| {
+                Error::ResourceExhausted("filesystem approval registry is poisoned".into())
+            })?
+            .clone();
         let mut files = self
             .files
             .lock()
@@ -426,9 +455,24 @@ impl Pool {
                 },
                 NativeBlob::read_frames_at,
             );
+        let filesystem = if let Some(factory) = approval_factory {
+            filesystem.with_approval(factory(dataset))
+        } else {
+            filesystem
+        };
         let filesystem = Arc::new(filesystem);
         files.insert(dataset, Arc::downgrade(&filesystem));
         Ok(filesystem)
+    }
+
+    /// Install a `Weak<Runtime>`-backed factory so `Pool::filesystem` attaches `FilesApproval`
+    /// without forming any `Arc<Runtime>` reference cycle.
+    pub(crate) fn set_files_approval_factory(&self, factory: FilesApprovalFactory) -> Result<()> {
+        let mut slot = self.files_approval.lock().map_err(|_| {
+            Error::ResourceExhausted("filesystem approval registry is poisoned".into())
+        })?;
+        *slot = Some(factory);
+        Ok(())
     }
 
     /// A live checkpoint checks the move fence inside its admitted writer.

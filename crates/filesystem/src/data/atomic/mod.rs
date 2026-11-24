@@ -74,6 +74,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub(crate) fn write_atomic(
         &self,
         inode: u64,
+        generation: Option<u64>,
         offset: u64,
         input: &[u8],
         stage: bool,
@@ -95,13 +96,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         } else {
             self.node(inode)?
         };
-        if node.attrs.kind != Kind::File {
-            return Err(if node.attrs.kind == Kind::Directory {
-                Error::IsDirectory
-            } else {
-                Error::Invalid
-            });
-        }
+        crate::data::write::check_write_target(&node.attrs, generation)?;
         if input.is_empty() {
             return Ok(0);
         }
@@ -194,6 +189,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             }
         }
         let mut node = node_in(&transaction, inode)?;
+        crate::data::write::check_write_target(&node.attrs, generation)?;
         node.attrs.size = node.attrs.size.max(end);
         node.touch(true)?;
         save_node(&transaction, &node)?;

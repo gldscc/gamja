@@ -13,7 +13,7 @@ use std::{
 pub(super) struct Native {
     pub store: Weak<volume::Store>,
     pub blob: Weak<pool::blob::NativeBlob>,
-    pub pool: Weak<pool::Pool>,
+    pub owner: Weak<pool::approval::Owner>,
     pub commands: tokio::sync::mpsc::Sender<super::super::control::Command>,
     pub candidates: Vec<PathBuf>,
     pub handoff: bool,
@@ -229,7 +229,7 @@ impl Manager for Native {
                         target,
                         image_capacity,
                     } => {
-                        self.pool
+                        self.owner
                             .upgrade()
                             .ok_or(Error::NotFound)?
                             .validate_device_replacement(*device)?;

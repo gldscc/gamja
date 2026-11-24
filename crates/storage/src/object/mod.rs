@@ -1,7 +1,105 @@
 use crate::Storage;
-use contracts::{BlobPort, NamespacePort, ObjectPublication, ObjectService};
+use contracts::{BlobPort, NamespacePort, NamespacePublication, ObjectPublication, ObjectService};
 use model::*;
 use std::io::{Read, Write};
+
+impl<M: NamespacePort, B: BlobPort> Storage<M, B> {
+    /// Put an object using caller-supplied visibility for precondition checks
+    /// and a caller-supplied commit hook around the final metadata publication.
+    ///
+    /// `begin_upload` and streaming `blob.prepare` execute before `commit`, while
+    /// preserving private-upload abort and `OutcomeUnknown` recovery semantics.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_object_committing(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        input: &mut dyn Read,
+        condition: ObjectCondition,
+        metadata: &[u8],
+        current: Option<&ObjectInfo>,
+        commit: impl FnOnce(&M, &UploadRequest, &PreparedReceipt) -> Result<CommittedObject>,
+    ) -> Result<ObjectInfo> {
+        validate_application_metadata(metadata)?;
+        match condition {
+            ObjectCondition::Any => {}
+            ObjectCondition::Missing => {
+                if current.is_some() {
+                    return Err(Error::Conflict("object exists".into()));
+                }
+            }
+            ObjectCondition::Version(version) => {
+                if current.is_none_or(|object| object.version != version) {
+                    return Err(Error::Conflict("object version changed".into()));
+                }
+            }
+        }
+        let request = UploadRequest {
+            dataset_id: dataset,
+            operation_id: self.metadata.allocate_operation(dataset)?,
+            key: key.to_owned(),
+            expected_generation: current.map_or(0, |object| object.generation),
+        };
+        let outcome = self.upload_committing(&request, input, |receipt| {
+            commit(&self.metadata, &request, receipt)
+        });
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // This operation ID is private to this call, unlike explicit upload().
+                // Never abort an uncertain publication or reverse a terminal decision.
+                if !matches!(error, Error::OutcomeUnknown(_)) {
+                    match self.decision(dataset, request.operation_id) {
+                        Ok(OperationDecision::Pending(ref pending)) if pending == &request => {
+                            self.abort(dataset, request.operation_id)?;
+                        }
+                        Ok(_) | Err(Error::NotFound) => {}
+                        Err(_) => {
+                            return Err(Error::OutcomeUnknown(
+                                "private upload cleanup decision unavailable; recovery required"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        };
+        ObjectInfo::from_blob(outcome.object, metadata.to_vec())
+    }
+
+    /// Idempotently publish an object with caller-supplied hooks around
+    /// reservation and final publication commit, keeping streaming `blob.prepare`
+    /// outside both hooks.
+    pub fn put_object_once_committing(
+        &self,
+        request: &PublicationRequest,
+        input: &mut dyn Read,
+        reserve: impl FnOnce(&dyn NamespacePublication) -> Result<UploadRequest>,
+        commit: impl FnOnce(
+            &dyn NamespacePublication,
+            &UploadRequest,
+            &PreparedReceipt,
+        ) -> Result<CommittedObject>,
+    ) -> Result<ObjectInfo> {
+        let publication = self
+            .metadata
+            .publication_metadata()
+            .ok_or(Error::InvalidArgument("publication ledger unavailable"))?;
+        if let Some(object) = publication.lookup_publication(request)? {
+            return Ok(object);
+        }
+        let upload = reserve(publication)?;
+        // Check again after reservation: another writer may already have completed this identity.
+        if let Some(object) = publication.lookup_publication(request)? {
+            return Ok(object);
+        }
+        let outcome = self.upload_committing(&upload, input, |receipt| {
+            commit(publication, &upload, receipt)
+        })?;
+        ObjectInfo::from_blob(outcome.object, request.application_metadata.clone())
+    }
+}
 
 fn checked_range_receipt(
     object: &ObjectInfo,
@@ -67,54 +165,17 @@ where
             Err(Error::NotFound) => None,
             Err(error) => return Err(error),
         };
-        match condition {
-            ObjectCondition::Any => {}
-            ObjectCondition::Missing => {
-                if current.is_some() {
-                    return Err(Error::Conflict("object exists".into()));
-                }
-            }
-            ObjectCondition::Version(version) => {
-                if current
-                    .as_ref()
-                    .is_none_or(|object| object.version != version)
-                {
-                    return Err(Error::Conflict("object version changed".into()));
-                }
-            }
-        }
-        let request = UploadRequest {
-            dataset_id: dataset,
-            operation_id: self.metadata.allocate_operation(dataset)?,
-            key: key.to_owned(),
-            expected_generation: current.map_or(0, |object| object.generation),
-        };
-        let outcome = self.upload_committing(&request, input, |receipt| {
-            self.metadata
-                .commit_object(&request, receipt, condition, metadata)
-        });
-        let outcome =
-            match outcome {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    // This operation ID is private to this call, unlike explicit upload().
-                    // Never abort an uncertain publication or reverse a terminal decision.
-                    if !matches!(error, Error::OutcomeUnknown(_)) {
-                        match self.decision(dataset, request.operation_id) {
-                            Ok(OperationDecision::Pending(ref pending)) if pending == &request => {
-                                self.abort(dataset, request.operation_id)?;
-                            }
-                            Ok(_) | Err(Error::NotFound) => {}
-                            Err(_) => return Err(Error::OutcomeUnknown(
-                                "private upload cleanup decision unavailable; recovery required"
-                                    .into(),
-                            )),
-                        }
-                    }
-                    return Err(error);
-                }
-            };
-        ObjectInfo::from_blob(outcome.object, metadata.to_vec())
+        self.put_object_committing(
+            dataset,
+            key,
+            input,
+            condition,
+            metadata,
+            current.as_ref(),
+            |namespace, request, receipt| {
+                namespace.commit_object(request, receipt, condition, metadata)
+            },
+        )
     }
     fn get_range(
         &self,
@@ -195,21 +256,11 @@ where
         request: &PublicationRequest,
         input: &mut dyn Read,
     ) -> Result<ObjectInfo> {
-        let publication = self
-            .metadata
-            .publication_metadata()
-            .ok_or(Error::InvalidArgument("publication ledger unavailable"))?;
-        if let Some(object) = publication.lookup_publication(request)? {
-            return Ok(object);
-        }
-        let upload = publication.reserve_publication(request)?;
-        // Check again after reservation: another writer may already have completed this identity.
-        if let Some(object) = publication.lookup_publication(request)? {
-            return Ok(object);
-        }
-        let outcome = self.upload_committing(&upload, input, |receipt| {
-            publication.commit_publication(request, &upload, receipt)
-        })?;
-        ObjectInfo::from_blob(outcome.object, request.application_metadata.clone())
+        self.put_object_once_committing(
+            request,
+            input,
+            |publication| publication.reserve_publication(request),
+            |publication, upload, receipt| publication.commit_publication(request, upload, receipt),
+        )
     }
 }

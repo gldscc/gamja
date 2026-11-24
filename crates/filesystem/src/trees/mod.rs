@@ -48,13 +48,23 @@ pub(crate) fn retire_in(tx: &WriteTransaction, inode: u64) -> Result<()> {
 }
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn live_epoch(&self) -> Result<u64> {
-        let tx = self.database.begin_read().map_err(backend)?;
-        Ok(tx
+        let (tx, pending) = if let Some(approval) = &self.approval {
+            approval.require_healthy()?;
+            let (snapshot, pending) = approval.pending_dataset_count()?;
+            (
+                self.database.begin_read_at(snapshot).map_err(backend)?,
+                pending,
+            )
+        } else {
+            (self.database.begin_read().map_err(backend)?, 0)
+        };
+        let base = tx
             .open_table(SYSTEM)
             .map_err(backend)?
             .get("live_epoch")
             .map_err(backend)?
-            .map_or(0, |v| v.value()))
+            .map_or(0, |v| v.value());
+        base.checked_add(pending).ok_or(Error::Resource)
     }
     pub(crate) fn recover_trees(&self) -> Result<()> {
         let mut after = None;

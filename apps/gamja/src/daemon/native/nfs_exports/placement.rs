@@ -168,8 +168,8 @@ fn verify_enrolled(
 /// is the final write, after the successor has verified its independent copy.
 pub(crate) fn move_owner(
     primary: &Pool,
-    source: &Pool,
-    target: &Pool,
+    source: &pool::OfflinePool,
+    target: &pool::OfflinePool,
     dataset: DatasetId,
     expected: Option<PublishedOwner>,
 ) -> Result<()> {
@@ -207,7 +207,7 @@ pub(crate) fn move_owner(
         ));
     }
     verify_enrolled(primary, &records, source, dataset)?;
-    source.validate_cow_files_move(target, dataset)?;
+    source.validate_files_move(target, dataset)?;
     let recipient = Records::open(target)?;
     if recipient.target.is_some() || recipient.primary.is_some_and(|owner| owner != reverse) {
         return Err(conflict("Files destination belongs to another placement"));
@@ -246,7 +246,7 @@ pub(crate) fn move_owner(
             "complete the frozen NFS handoff before a cold move",
         ));
     }
-    source.move_cow_files_to(target, dataset)?;
+    source.move_files_to(target, dataset)?;
     nfs::copy_cold_identity(state, target.protocol_records(&scope)?, export)
         .map_err(|error| Error::Backend(Box::new(error)))?;
     records.publish_move(prior, next, publication)
@@ -367,8 +367,8 @@ mod tests {
     fn files_publication_fences_stale_witness_even_when_route_bytes_match() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let primary = create(&directory.path().join("primary"))?;
-        let target = create(&directory.path().join("target"))?;
-        let source = create(&directory.path().join("source"))?;
+        let target = pool::OfflinePool::Direct(create(&directory.path().join("target"))?);
+        let source = pool::OfflinePool::Direct(create(&directory.path().join("source"))?);
         bind(&primary, Some(&target), Some(DATASET))?;
         assert!(matches!(
             move_owner(&primary, &source, &target, DATASET, None),
@@ -403,7 +403,8 @@ mod tests {
         assert!(final_records.target == Some(route));
         assert_eq!(final_records.publication, Some(advanced));
         assert_eq!(primary.raw_store().generation()?, generation);
-        let unrelated_source = create(&directory.path().join("unrelated"))?;
+        let unrelated_source =
+            pool::OfflinePool::Direct(create(&directory.path().join("unrelated"))?);
         assert!(matches!(
             move_owner(&primary, &unrelated_source, &target, DATASET, None),
             Err(Error::Conflict(message)) if message == "Files move differs from the durable owner publication"

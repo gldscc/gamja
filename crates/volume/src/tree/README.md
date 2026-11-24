@@ -53,17 +53,23 @@ Nodes validate strict key ordering. A visited child must have the level and exac
 `WORKING_BYTES = 2 MiB` is a conservative requested-heap work allowance, excluding caller-owned input, returned values, backend buffers/cache, and allocator overhead. It is not a proof of process RSS.
 
 Point lookup uses a separate `POINT_WORKING_BYTES = 32 KiB` requested-heap
-allowance. It borrows inline key/value fields from one checked page and uses a
-fixed stack table of at most 504 field offsets for binary search. It retains only
-the next child's minimum/upper bounds and a stack of at most 64 ancestor
-addresses, never ancestor pages or all decoded node entries. The entire page is
-parsed and checked before returning a value or a miss, including unselected
-fields, ordering, parent boundaries, level, checksum and padding. Overflow
-descriptors use the same bounded decoder and digest/chain checks as mutation and
-cursor paths; only the selected value becomes an owned result. A compile-time
-bound covers two maximum-key scratch buffers, their overflow-walk address lists,
-old/new inline bounds and margin. Returned values and backend/cache memory are
-separately accounted. This allowance is not an RSS cap or a tunable format field.
+allowance. Leaves store a 32-byte-padded 1-byte key tag array followed by a
+`u16` offset directory and sorted entries (`GAMJAT02`, up to 364 entries per
+leaf). Verified inline leaves cache structural, tag, offset, and key-order
+checks once per cached page, allowing point lookups to perform an O(1) parent
+bounds check followed by SIMD tag filtering and O(1) offset jumps for exact key
+comparison only on tag matches. Branch pages borrow inline separators with a
+fixed stack table of at most 149 field offsets for binary search. Point lookup
+retains only the next child's minimum/upper bounds and a stack of at most 64
+ancestor addresses, never ancestor pages or all decoded node entries. The
+entire page is parsed and checked before returning a value or a miss, including
+unselected fields, tags, offsets, ordering, parent boundaries, level, checksum
+and padding. Overflow descriptors use the same bounded decoder and digest/chain
+checks as mutation and cursor paths; only the selected value becomes an owned
+result. A compile-time bound covers two maximum-key scratch buffers, their
+overflow-walk address lists, old/new inline bounds and margin. Returned values
+and backend/cache memory are separately accounted. This allowance is not an RSS
+cap or a tunable format field.
 
 Ancestor frames retain one encoded 4 KiB page and bounded descriptors. A decoded node keeps indirect large-key descriptors rather than fanout × 8 KiB materialized keys. Comparisons materialize at most two bounded key scratch buffers. Point mutation and cursor paths decode one current node at a time. Batch updates decode each visited branch once and retain its bounded child descriptors across recursion; large keys remain indirect rather than materialized per child. Bulk loading keeps only one packed leaf and an encoded page/minimum descriptor per height. All these working sets are independent of total key count.
 

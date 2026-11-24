@@ -39,7 +39,7 @@ NFS 상태까지 계획적으로 넘길 때는 `control ... handoff` 응답의 t
 | NFS | 실제 NFSv4.0 TCP/RPC, OPEN·lock·재전송·lease/grace, FILE_SYNC, 계획적 상태 동결·복원 |
 | WebDAV | 인증 HTTP 리스너의 `/dav/SHARE/`, OIDC Bearer·단기 자격 증명·세션 인증, NFS와 동일 파일시스템 공유, 영속 lock·조건부 게시·사용자 속성 |
 | OCI Registry | Distribution v1.1.1 대상 push/pull·resumable upload·SHA-256·manifest/index/tag·mount·referrers·삭제, 별도 OIDC repository 권한 |
-| Block·CSI | 독립 COW Block owner(`block::cold` 유휴 구간 불변 Zstd 압축 포함), `apps/block-csi` Controller·Node(Redfish 전원 장애 복구·온라인 lane 이전), `drivers/block` Linux 커널 `blk-mq`/kTLS 경로 및 `ublk` fallback |
+| Block·CSI | 독립 COW Block owner(`block::cold` 유휴 구간 불변 Zstd 압축 포함), `apps/block-csi` Controller·Node(Redfish 전원 장애 복구·온라인 lane 이전), `drivers/block` Linux 커널 `blk-mq`/kTLS 단일 경로 |
 | 배치·제어면 | `crates/placement` 용량·가중치 기반 배치 계산, `apps/control-plane` 독립 토폴로지 제어면(데이터 I/O 경로와 분리) |
 | 인증 | 외부 OIDC claim→RBAC 역할·리소스 범위, 일반 사용자/관리자 대시보드, 제한된 수명의 S3 STS 자격 증명, 로컬 admin 하나의 초기화·복구 API |
 | 복구·GC | 결정 outbox, 디스크 기반 생존 표시, drain 후 세그먼트 재사용·제한된 재배치, 실제 subprocess 종료와 I/O 오류·torn-write 시험 |

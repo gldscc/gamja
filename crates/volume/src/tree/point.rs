@@ -4,15 +4,14 @@ use super::{
     codec::{self, Decoder, Header, corrupt},
     node::{self, KeyRef, ValueRef},
     path::Bounds,
+    simd,
 };
 use crate::{
     Address, Result,
     page::{PageRead, VerifiedPage},
 };
-use std::cmp::Ordering;
+use std::{cmp::Ordering, ops::ControlFlow};
 
-// Even empty inline key/value descriptors occupy eight bytes on disk.
-const MAX_FIELDS: usize = codec::BODY_BYTES / 8;
 // Two external-key scratch buffers and overflow walks, old/new inline bounds and margin.
 const _: () = assert!(
     2 * super::MAX_KEY_BYTES
@@ -22,24 +21,28 @@ const _: () = assert!(
         <= super::POINT_WORKING_BYTES
 );
 
-struct Page<'a> {
+struct BranchPage<'a> {
     body: &'a [u8],
     header: Header,
-    offsets: [u16; MAX_FIELDS],
+    offsets: [u16; node::BRANCH_MAX_CHILDREN],
 }
-const _: () = assert!(std::mem::size_of::<Page<'static>>() <= 2048);
-impl<'a> Page<'a> {
+const _: () = assert!(std::mem::size_of::<BranchPage<'static>>() <= 2048);
+
+impl<'a> BranchPage<'a> {
     fn checked<R: PageRead + ?Sized>(
         reader: &R,
         bytes: &'a VerifiedPage,
         bounds: &Bounds,
     ) -> Result<Self> {
         let header = node::header(bytes)?;
+        if header.kind != codec::BRANCH {
+            return Err(corrupt("expected branch page"));
+        }
         let body = &bytes.bytes()[codec::HEADER_BYTES..codec::HEADER_BYTES + header.used];
         let mut page = Self {
             body,
             header,
-            offsets: [0; MAX_FIELDS],
+            offsets: [0; node::BRANCH_MAX_CHILDREN],
         };
         let mut decoder = Decoder::new(body);
         let mut first = None;
@@ -54,53 +57,137 @@ impl<'a> Page<'a> {
             }
             first.get_or_insert(key);
             previous = Some(key);
-            if header.kind == codec::LEAF {
-                ValueRef::decode(&mut decoder)?;
-            } else {
-                decoder.address()?;
-            }
+            decoder.address()?;
         }
         decoder.finish()?;
         bounds.validate_keys(reader, &first.unwrap(), &previous.unwrap())?;
         Ok(page)
     }
+
     fn at(&self, index: usize) -> Decoder<'a> {
         Decoder::new(&self.body[self.offsets[index] as usize..])
     }
+
     fn key(&self, index: usize) -> Result<KeyRef<'a>> {
         KeyRef::decode(&mut self.at(index))
     }
-    fn value<R: PageRead + ?Sized>(
-        &self,
-        reader: &R,
-        target: &[u8],
-    ) -> Result<Option<ValueRef<'a>>> {
-        let index = self.position(reader, target)?;
-        if index == self.header.count {
-            return Ok(None);
-        }
-        let mut decoder = self.at(index);
-        if KeyRef::decode(&mut decoder)?.compare(reader, target)? != Ordering::Equal {
-            return Ok(None);
-        }
-        Ok(Some(ValueRef::decode(&mut decoder)?))
-    }
 
-    // First key >= target for leaves; first key > target for branch child selection.
+    // First separator key > target for branch child selection.
     fn position<R: PageRead + ?Sized>(&self, reader: &R, target: &[u8]) -> Result<usize> {
         let (mut low, mut high) = (0, self.header.count);
         while low < high {
             let middle = low + (high - low) / 2;
             let order = self.key(middle)?.compare(reader, target)?;
-            if order == Ordering::Less
-                || (order == Ordering::Equal && self.header.kind == codec::BRANCH)
-            {
+            if order != Ordering::Greater {
                 low = middle + 1;
             } else {
                 high = middle;
             }
         }
         Ok(low)
+    }
+}
+
+struct LeafView<'a> {
+    count: usize,
+    tags_padded: &'a [u8],
+    offsets_bytes: &'a [u8],
+    kv_data: &'a [u8],
+}
+const _: () = assert!(std::mem::size_of::<LeafView<'static>>() <= 256);
+
+impl<'a> LeafView<'a> {
+    fn checked<R: PageRead + ?Sized>(
+        reader: &R,
+        bytes: &'a VerifiedPage,
+        bounds: &Bounds,
+    ) -> Result<Self> {
+        let header = node::header(bytes)?;
+        if header.kind != codec::LEAF {
+            return Err(corrupt("expected leaf page"));
+        }
+        let count = header.count;
+        let tags_len = codec::leaf_tags_len(count);
+        let kv_start = tags_len + 2 * count;
+        let body = &bytes.bytes()[codec::HEADER_BYTES..codec::HEADER_BYTES + header.used];
+        if body.len() < kv_start {
+            return Err(corrupt("leaf body shorter than tag/offset directory"));
+        }
+        let view = Self {
+            count,
+            tags_padded: &body[..tags_len],
+            offsets_bytes: &body[tags_len..kv_start],
+            kv_data: &body[kv_start..],
+        };
+        if bytes.inline_leaf_verified() {
+            // Structure, tags, offsets, and strict inline key ordering were already verified
+            // once in `VerifiedPage::new` / `MemoizedPage::verified`; only O(1) parent bounds remain.
+            if bounds.minimum.is_some() || bounds.upper.is_some() {
+                let first = view.key(0)?;
+                let last = view.key(count - 1)?;
+                bounds.validate_keys(reader, &first, &last)?;
+            }
+        } else {
+            // Leaf contains at least one `Key::External`: validate full key ordering with `reader`.
+            let first = view.key(0)?;
+            let mut previous = first;
+            for index in 1..count {
+                let key = view.key(index)?;
+                if key.compare_key(reader, &previous)? != Ordering::Greater {
+                    return Err(corrupt("node keys are not strictly ordered"));
+                }
+                previous = key;
+            }
+            bounds.validate_keys(reader, &first, &previous)?;
+        }
+        Ok(view)
+    }
+
+    #[inline]
+    fn offset(&self, index: usize) -> usize {
+        let start = 2 * index;
+        u16::from_le_bytes([self.offsets_bytes[start], self.offsets_bytes[start + 1]]) as usize
+    }
+
+    #[inline]
+    fn decoder_at(&self, index: usize) -> Decoder<'a> {
+        Decoder::new(&self.kv_data[self.offset(index)..])
+    }
+
+    #[inline]
+    fn key(&self, index: usize) -> Result<KeyRef<'a>> {
+        KeyRef::decode(&mut self.decoder_at(index))
+    }
+
+    fn value<R: PageRead + ?Sized>(
+        &self,
+        reader: &R,
+        target: &[u8],
+    ) -> Result<Option<ValueRef<'a>>> {
+        let target_tag = simd::target_key_tag(target);
+        let flow = simd::scan_tags(
+            self.tags_padded,
+            self.count,
+            target_tag,
+            |index| -> Result<ControlFlow<ValueRef<'a>>> {
+                let mut decoder = self.decoder_at(index);
+                let key = KeyRef::decode(&mut decoder)?;
+                let matched = match key {
+                    KeyRef::Inline(bytes) => bytes == target,
+                    KeyRef::External { length, .. } => {
+                        length == target.len() && key.compare(reader, target)? == Ordering::Equal
+                    }
+                };
+                if matched {
+                    return Ok(ControlFlow::Break(ValueRef::decode(&mut decoder)?));
+                }
+                Ok(ControlFlow::Continue(()))
+            },
+        )?;
+        Ok(match flow {
+            ControlFlow::Break(value) => Some(value),
+            ControlFlow::Continue(()) => None,
+        })
     }
 }
 
@@ -121,12 +208,13 @@ pub(super) fn get<R: PageRead + ?Sized>(
         }
         ancestors[depth] = Some(address);
         let bytes = reader.read_verified_page(address)?;
-        let page = Page::checked(reader, &bytes, &bounds)?;
-        if expected.is_some_and(|level| level != page.header.level) {
+        let header = node::header(&bytes)?;
+        if expected.is_some_and(|level| level != header.level) {
             return Err(corrupt("child level does not follow parent"));
         }
-        if page.header.kind == codec::LEAF {
-            let Some(value) = page.value(reader, target)? else {
+        if header.kind == codec::LEAF {
+            let leaf = LeafView::checked(reader, &bytes, &bounds)?;
+            let Some(value) = leaf.value(reader, target)? else {
                 return Ok(None);
             };
             let length = match value {
@@ -137,13 +225,13 @@ pub(super) fn get<R: PageRead + ?Sized>(
             reserve_value(length)?;
             return Ok(Some(value.read(reader)?));
         }
-        let index = page.position(reader, target)?;
-        let index = index.saturating_sub(1);
-        let mut decoder = page.at(index);
+        let branch = BranchPage::checked(reader, &bytes, &bounds)?;
+        let index = branch.position(reader, target)?.saturating_sub(1);
+        let mut decoder = branch.at(index);
         let minimum = KeyRef::decode(&mut decoder)?.owned();
         address = decoder.address()?;
-        let upper = if index + 1 < page.header.count {
-            Some(page.key(index + 1)?.owned())
+        let upper = if index + 1 < branch.header.count {
+            Some(branch.key(index + 1)?.owned())
         } else {
             bounds.upper.take()
         };
@@ -151,7 +239,7 @@ pub(super) fn get<R: PageRead + ?Sized>(
             minimum: Some(minimum),
             upper,
         };
-        expected = Some(page.header.level - 1);
+        expected = Some(branch.header.level - 1);
     }
     Err(corrupt("tree depth limit or child-pointer cycle"))
 }
@@ -184,19 +272,20 @@ pub(super) fn visit_sorted<R: PageRead + ?Sized>(
     while let Some(job) = pending.pop() {
         codec::address(job.address)?;
         let bytes = reader.read_verified_page(job.address)?;
-        let page = Page::checked(reader, &bytes, &job.bounds)?;
+        let header = node::header(&bytes)?;
         // Valid children decrease a bounded level, which also rules out cycles.
-        if job.level.is_some_and(|level| level != page.header.level) {
+        if job.level.is_some_and(|level| level != header.level) {
             return Err(corrupt("child level does not follow parent"));
         }
-        if page.header.kind == codec::LEAF {
+        if header.kind == codec::LEAF {
+            let leaf = LeafView::checked(reader, &bytes, &job.bounds)?;
             for (i, key) in keys
                 .iter()
                 .enumerate()
                 .take(job.keys.end)
                 .skip(job.keys.start)
             {
-                let value = match page.value(reader, key)? {
+                let value = match leaf.value(reader, key)? {
                     Some(ValueRef::Inline(bytes)) => SortedValue::Inline(bytes),
                     None => SortedValue::Missing,
                     Some(ValueRef::External { .. } | ValueRef::Packed { .. }) => {
@@ -208,16 +297,17 @@ pub(super) fn visit_sorted<R: PageRead + ?Sized>(
             continue;
         }
 
+        let branch = BranchPage::checked(reader, &bytes, &job.bounds)?;
         let frontier = pending.len();
         let limit = job.keys.end;
         let mut start = job.keys.start;
         while start < limit {
-            let child = page.position(reader, keys[start])?.saturating_sub(1);
-            let mut decoder = page.at(child);
+            let child = branch.position(reader, keys[start])?.saturating_sub(1);
+            let mut decoder = branch.at(child);
             let minimum = KeyRef::decode(&mut decoder)?.owned();
             let address = decoder.address()?;
-            let (end, upper) = if child + 1 < page.header.count {
-                let boundary = page.key(child + 1)?;
+            let (end, upper) = if child + 1 < branch.header.count {
+                let boundary = branch.key(child + 1)?;
                 let mut low = start + 1;
                 let mut high = limit;
                 while low < high {
@@ -238,7 +328,7 @@ pub(super) fn visit_sorted<R: PageRead + ?Sized>(
                     minimum: Some(minimum),
                     upper,
                 },
-                level: Some(page.header.level - 1),
+                level: Some(branch.header.level - 1),
                 keys: start..end,
             });
             start = end;

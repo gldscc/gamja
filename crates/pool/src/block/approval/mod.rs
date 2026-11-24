@@ -16,7 +16,7 @@ use volume::{
     budget::{MemoryLease, WriteCost},
     journal::{
         Record, SLOTS,
-        approval::{Access as RangeAccess, Checkpoint, Decision, Payload, Publication},
+        approval::{Access as RangeAccess, BatchPublication, Checkpoint, Decision, Payload},
     },
 };
 
@@ -124,11 +124,7 @@ impl Request {
                 "Block body length differs from admitted range",
             ));
         }
-        let cost = WriteCost {
-            operations: self.span.count + 3,
-            // Two cursor keys/values and the paired order key/value use fewer than 256 bytes.
-            bytes: self.span.count * (SECTOR_KEY_BYTES + REFERENCE_BYTES) + 256,
-        };
+        let cost = range_checkpoint_cost(self.span.count);
         if !cost.fits(owner.store.limits().write_limit()) {
             return Err(Error::ResourceExhausted(
                 "Block approval does not fit a checkpoint".into(),
@@ -159,13 +155,48 @@ pub struct Mutation {
     memory: MemoryLease,
 }
 
+/// Validated Block mutation split into staging buffers and projection context for group commit.
+pub struct PreparedStage {
+    body: Option<Bytes>,
+    encoded: Vec<u8>,
+    epoch: u64,
+    _memory: MemoryLease,
+}
+
+pub struct PreparedContext {
+    access: Access,
+    offset: u64,
+    bytes: usize,
+}
+
+impl PreparedStage {
+    pub fn batch_parts(&mut self) -> (u64, &mut [u8], &[u8]) {
+        (
+            self.epoch,
+            &mut self.encoded,
+            self.body.as_deref().unwrap_or_default(),
+        )
+    }
+}
+
+impl PreparedContext {
+    pub fn project(&self, view: &View, payload: Payload<'_>, record: &Record) -> Result<()> {
+        view.project(payload, record, Decision::decode(record)?)
+    }
+
+    pub fn record_access(&self, owner: &NativeBlockShard) {
+        owner.record_access(self.access, self.offset, self.bytes);
+    }
+}
+
 impl Mutation {
-    pub fn approve(
-        mut self,
+    /// Validate ownership, attachment/epoch scope, and capacity before lane sequence assignment.
+    pub fn prepare_batch(
+        self,
         owner: &NativeBlockShard,
         view: &View,
-        publication: Publication<'_>,
-    ) -> Result<()> {
+        publication: &BatchPublication<'_>,
+    ) -> Result<(PreparedStage, PreparedContext)> {
         view.check_owner(owner)?;
         if !publication.belongs_to(&owner.store) || !owner.store.owns_memory_lease(&self.memory) {
             return Err(Error::Conflict(
@@ -174,17 +205,20 @@ impl Mutation {
         }
         let bytes = self.request.span.count * SECTOR_BYTES;
         let offset = self.request.span.first * SECTOR_BYTES as u64;
-        publication.approve(
-            &mut self.encoded,
-            |lane| lane.append(self.body.as_deref().unwrap_or_default()),
-            || {
-                let (_, capacity) = owner.checked_journal_scope(self.request.access)?;
-                checked_end(capacity, offset, bytes)?;
-                Ok(self.request.access.owner_epoch.0)
-            },
-            |payload, record| view.project(payload, record, Decision::decode(record)?),
-        )?;
-        Ok(())
+        let (_, capacity) = owner.checked_journal_scope(self.request.access)?;
+        checked_end(capacity, offset, bytes)?;
+        let stage = PreparedStage {
+            body: self.body,
+            encoded: self.encoded,
+            epoch: self.request.access.owner_epoch.0,
+            _memory: self.memory,
+        };
+        let context = PreparedContext {
+            access: self.request.access,
+            offset,
+            bytes,
+        };
+        Ok((stage, context))
     }
 }
 
@@ -224,9 +258,9 @@ impl View {
     }
 
     fn check_owner(&self, owner: &NativeBlockShard) -> Result<()> {
-        if !Arc::ptr_eq(&self.store, &owner.store) || owner.cold.is_some() {
+        if !Arc::ptr_eq(&self.store, &owner.store) {
             return Err(Error::Conflict(
-                "Block approval view requires this Store's unbound Block owner".into(),
+                "Block approval view requires this Store's Block owner".into(),
             ));
         }
         Ok(())
@@ -329,6 +363,7 @@ impl View {
         let state = owner.load_state(snapshot.get(scope.key())?)?;
         state.check_access(access)?;
         checked_end(state.bytes, offset, output.len())?;
+        owner.record_read_access(access, offset, output.len());
         let capacity = state.bytes / SECTOR_BYTES as u64;
         let mut cold = cold::ReadFrames::default();
         for (index, sector) in output
@@ -360,16 +395,31 @@ impl View {
     }
 }
 
+fn range_checkpoint_cost(sectors: usize) -> WriteCost {
+    WriteCost {
+        operations: sectors + 3,
+        // Two cursor keys/values and the paired order key/value use fewer than 256 bytes.
+        bytes: sectors * (SECTOR_KEY_BYTES + REFERENCE_BYTES) + 256,
+    }
+}
+
 /// Materialize the approved range using canonical payload addresses. Both
 /// lane cursors and these edits advance in the executor's same transaction.
+/// Returns `Ok((tx, false))` without mutating `tx` when the next record would
+/// exceed the transaction write budget, allowing clean batch splits.
 pub fn checkpoint<'store>(
     mut tx: Transaction<'store>,
     payload: Payload<'_>,
     record: &Record,
     decision: Decision<'_>,
-) -> Result<Transaction<'store>> {
-    Entry::decode(&payload, record, decision)?.checkpoint(&mut tx)?;
-    Ok(tx)
+) -> Result<(Transaction<'store>, bool)> {
+    let entry = Entry::decode(&payload, record, decision)?;
+    if !(tx.write_cost() + range_checkpoint_cost(entry.span.count)).fits(tx.limits().write_limit())
+    {
+        return Ok((tx, false));
+    }
+    entry.checkpoint(&mut tx)?;
+    Ok((tx, true))
 }
 
 fn poisoned() -> Error {

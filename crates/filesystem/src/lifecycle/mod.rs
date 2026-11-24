@@ -31,35 +31,38 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if limit == 0 || limit > 128 {
             return Err(Error::Invalid);
         }
-        self.reap_trees(limit.min(32))?;
-        let batch = {
-            let tx = self.database.begin_read().map_err(backend)?;
-            let table = tx.open_table(NODES).map_err(backend)?;
-            let lower = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
-            let mut rows = Vec::with_capacity(limit);
-            for row in table
-                .range((lower, std::ops::Bound::Unbounded))
-                .map_err(backend)?
-                .take(limit)
-            {
-                let (k, v) = row.map_err(backend)?;
-                let node = decode_node(v.value())?;
-                rows.push((k.value(), node.attrs.nlink));
+        self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
+            self.reap_trees(limit.min(32))?;
+            let batch = {
+                let tx = self.database.begin_read().map_err(backend)?;
+                let table = tx.open_table(NODES).map_err(backend)?;
+                let lower = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
+                let mut rows = Vec::with_capacity(limit);
+                for row in table
+                    .range((lower, std::ops::Bound::Unbounded))
+                    .map_err(backend)?
+                    .take(limit)
+                {
+                    let (k, v) = row.map_err(backend)?;
+                    let node = decode_node(v.value())?;
+                    rows.push((k.value(), node.attrs.nlink));
+                }
+                rows
+            };
+            let next = batch.last().map(|(id, _)| *id);
+            for (id, links) in batch {
+                if id != 1 && links == 0 {
+                    let _inode = self.locks[id as usize % 64]
+                        .write()
+                        .map_err(|_| Error::Resource)?;
+                    self.reclaim_unlinked(id)?;
+                }
             }
-            rows
-        };
-        let next = batch.last().map(|(id, _)| *id);
-        for (id, links) in batch {
-            if id != 1 && links == 0 {
-                let _inode = self.locks[id as usize % 64]
-                    .write()
-                    .map_err(|_| Error::Resource)?;
-                self.reclaim_unlinked(id)?;
-            }
-        }
-        Ok(next)
+            Ok(next)
+        })
     }
     pub fn open_inode(&self, inode: u64) -> Result<()> {
+        self.require_approval_healthy()?;
         let _inode = self.locks[inode as usize % 64]
             .write()
             .map_err(|_| Error::Resource)?;
@@ -73,18 +76,29 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         Ok(())
     }
     pub fn close_inode(&self, inode: u64) -> Result<()> {
-        let _inode = self.locks[inode as usize % 64]
-            .write()
-            .map_err(|_| Error::Resource)?;
-        {
+        let dropped_to_zero = {
+            let _inode = self.locks[inode as usize % 64]
+                .write()
+                .map_err(|_| Error::Resource)?;
             let mut opened = self.opened.lock().map_err(|_| Error::Resource)?;
             let count = opened.get_mut(&inode).ok_or(Error::Stale)?;
             *count -= 1;
             if *count == 0 {
                 opened.remove(&inode);
+                true
+            } else {
+                false
             }
+        };
+        if !dropped_to_zero {
+            return Ok(());
         }
-        self.reclaim_unlinked(inode)
+        self.with_cow_barrier(crate::CowBarrierScope::Inode(inode), || {
+            let _inode = self.locks[inode as usize % 64]
+                .write()
+                .map_err(|_| Error::Resource)?;
+            self.reclaim_unlinked(inode)
+        })
     }
     pub(crate) fn reclaim_unlinked(&self, inode: u64) -> Result<()> {
         self.reclaim_unlinked_inner(inode, false)

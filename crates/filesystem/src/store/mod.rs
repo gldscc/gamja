@@ -27,6 +27,7 @@ pub struct FileSystem<M, B> {
     pub(crate) inode_limit: std::sync::atomic::AtomicU64,
     pub(crate) atomic_writer: Option<Arc<dyn crate::AtomicBlockWriter>>,
     pub(crate) native_reads: Option<crate::object::NativeReads<B>>,
+    pub(crate) approval: Option<Arc<dyn crate::FilesApproval>>,
 }
 
 impl<M, B> FileSystem<M, B> {
@@ -215,6 +216,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             inode_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
             atomic_writer: None,
             native_reads: None,
+            approval: None,
         })
     }
 
@@ -275,6 +277,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             inode_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
             atomic_writer: None,
             native_reads: None,
+            approval: None,
         };
         fs.reconcile()?;
         Ok(fs)
@@ -346,9 +349,12 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         self.dataset
     }
     pub fn getattr(&self, inode: u64) -> Result<Attributes> {
-        Ok(self.node(inode)?.attrs)
+        let (tx, pending) = self.read_transaction_for_inode(inode)?;
+        let (node, _) = self.projected_node_at(&tx, inode, pending)?;
+        Ok(node.attrs)
     }
     pub fn parent(&self, inode: u64) -> Result<u64> {
+        self.require_approval_healthy()?;
         let node = self.node(inode)?;
         if node.attrs.kind != Kind::Directory {
             return Err(Error::NotDirectory);
@@ -356,6 +362,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         Ok(node.parent)
     }
     pub fn readlink(&self, inode: u64) -> Result<String> {
+        self.require_approval_healthy()?;
         let node = self.node(inode)?;
         if node.attrs.kind != Kind::Symlink {
             return Err(Error::Invalid);
@@ -382,45 +389,50 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
 
     pub fn reconcile(&self) -> Result<usize> {
-        let _recovery = self.recovery.try_write().map_err(|_| Error::Resource)?;
-        self.recover_intents()?;
-        self.recover_truncates()?;
-        self.recover_stages()?;
-        self.recover_trees()?;
-        let mut cursor: Option<Vec<u8>> = None;
-        let mut applied = 0;
-        loop {
-            let batch = {
-                let tx = self.database.begin_read().map_err(backend)?;
-                let table = tx.open_table(DECISIONS).map_err(backend)?;
-                tx.open_table(STAGES).map_err(backend)?;
-                tx.open_table(OBJECT_META).map_err(backend)?;
-                tx.open_table(PREPARING).map_err(backend)?;
-                tx.open_table(TRUNCATES).map_err(backend)?;
-                let lower = cursor
-                    .as_deref()
-                    .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
-                let mut batch = Vec::new();
-                for row in table
-                    .range::<&[u8]>((lower, std::ops::Bound::Unbounded))
-                    .map_err(backend)?
-                    .take(128)
-                {
-                    let (k, v) = row.map_err(backend)?;
-                    batch.push((k.value().to_vec(), decode_receipt(v.value())?));
+        self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
+            let _recovery = self.recovery.try_write().map_err(|_| Error::Resource)?;
+            if self.stages_active.load(Ordering::Acquire) > 0 {
+                return Err(Error::Resource);
+            }
+            self.recover_intents()?;
+            self.recover_truncates()?;
+            self.recover_stages()?;
+            self.recover_trees()?;
+            let mut cursor: Option<Vec<u8>> = None;
+            let mut applied = 0;
+            loop {
+                let batch = {
+                    let tx = self.database.begin_read().map_err(backend)?;
+                    let table = tx.open_table(DECISIONS).map_err(backend)?;
+                    tx.open_table(STAGES).map_err(backend)?;
+                    tx.open_table(OBJECT_META).map_err(backend)?;
+                    tx.open_table(PREPARING).map_err(backend)?;
+                    tx.open_table(TRUNCATES).map_err(backend)?;
+                    let lower = cursor
+                        .as_deref()
+                        .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
+                    let mut batch = Vec::new();
+                    for row in table
+                        .range::<&[u8]>((lower, std::ops::Bound::Unbounded))
+                        .map_err(backend)?
+                        .take(128)
+                    {
+                        let (k, v) = row.map_err(backend)?;
+                        batch.push((k.value().to_vec(), decode_receipt(v.value())?));
+                    }
+                    batch
+                };
+                if batch.is_empty() {
+                    break;
                 }
-                batch
-            };
-            if batch.is_empty() {
-                break;
+                for (key, receipt) in batch {
+                    self.finalize(&receipt)?;
+                    cursor = Some(key);
+                    applied += 1;
+                }
             }
-            for (key, receipt) in batch {
-                self.finalize(&receipt)?;
-                cursor = Some(key);
-                applied += 1;
-            }
-        }
-        Ok(applied)
+            Ok(applied)
+        })
     }
 
     pub fn scan_roots(

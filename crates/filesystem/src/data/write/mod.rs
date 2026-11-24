@@ -82,8 +82,20 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
 
     pub fn write(&self, inode: u64, offset: u64, input: &[u8]) -> Result<usize> {
-        self.write_internal(inode, offset, input, false)
+        self.write_with_generation(inode, None, offset, input, false)
     }
+
+    /// Write bytes to `inode`, verifying `attrs.kind == Kind::File` and `attrs.generation == generation`.
+    pub fn write_checked(
+        &self,
+        inode: u64,
+        generation: u64,
+        offset: u64,
+        input: &[u8],
+    ) -> Result<usize> {
+        self.write_with_generation(inode, Some(generation), offset, input, false)
+    }
+
     pub(crate) fn write_internal(
         &self,
         inode: u64,
@@ -91,8 +103,63 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         input: &[u8],
         stage: bool,
     ) -> Result<usize> {
+        self.write_with_generation(inode, None, offset, input, stage)
+    }
+
+    fn write_with_generation(
+        &self,
+        inode: u64,
+        generation: Option<u64>,
+        offset: u64,
+        input: &[u8],
+        stage: bool,
+    ) -> Result<usize> {
+        if input.len() > MAX_IO {
+            return Err(Error::Invalid);
+        }
+        let end = offset
+            .checked_add(input.len() as u64)
+            .ok_or(Error::Invalid)?;
+        if !stage && let Some(approval) = &self.approval {
+            if input.is_empty() {
+                let (tx, pending) = self.read_transaction_for_inode(inode)?;
+                let (node, _) = self.projected_node_at(&tx, inode, pending)?;
+                check_write_target(&node.attrs, generation)?;
+                return Ok(0);
+            }
+            if input.len() <= crate::ApprovedWrite::MAX_BYTES {
+                if end > i64::MAX as u64 {
+                    return Err(Error::Invalid);
+                }
+                approval.require_healthy()?;
+                let check: crate::ApprovedWriteCheck =
+                    Box::new(move |attrs| check_write_target(attrs, generation));
+                match approval.write_approved(inode, offset, input, check)? {
+                    crate::ApprovedWriteOutcome::Written(written) => return Ok(written),
+                    crate::ApprovedWriteOutcome::FallbackCow => {
+                        return self.with_cow_barrier(crate::CowBarrierScope::Inode(inode), || {
+                            self.write_cow(inode, generation, offset, input, false)
+                        });
+                    }
+                }
+            }
+            return self.with_cow_barrier(crate::CowBarrierScope::Inode(inode), || {
+                self.write_cow(inode, generation, offset, input, false)
+            });
+        }
+        self.write_cow(inode, generation, offset, input, stage)
+    }
+
+    fn write_cow(
+        &self,
+        inode: u64,
+        generation: Option<u64>,
+        offset: u64,
+        input: &[u8],
+        stage: bool,
+    ) -> Result<usize> {
         if self.atomic_writer.is_some() {
-            return self.write_atomic(inode, offset, input, stage);
+            return self.write_atomic(inode, generation, offset, input, stage);
         }
         if input.len() > MAX_IO {
             return Err(Error::Invalid);
@@ -110,13 +177,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         } else {
             self.node(inode)?
         };
-        if node.attrs.kind != Kind::File {
-            return Err(if node.attrs.kind == Kind::Directory {
-                Error::IsDirectory
-            } else {
-                Error::Invalid
-            });
-        }
+        check_write_target(&node.attrs, generation)?;
         if input.is_empty() {
             return Ok(0);
         }
@@ -144,5 +205,21 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         // An ambiguous DB commit must retain intents/decisions for restart recovery.
         self.publish_blocks(inode, &prepared, Some(node.attrs.size.max(end)), None, None)?;
         Ok(input.len())
+    }
+}
+
+pub(crate) fn check_write_target(
+    attrs: &Attributes,
+    expected_generation: Option<u64>,
+) -> Result<()> {
+    if let Some(generation) = expected_generation
+        && attrs.generation != generation
+    {
+        return Err(Error::Stale);
+    }
+    match attrs.kind {
+        Kind::File => Ok(()),
+        Kind::Directory => Err(Error::IsDirectory),
+        Kind::Symlink => Err(Error::Invalid),
     }
 }

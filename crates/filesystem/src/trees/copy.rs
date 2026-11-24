@@ -67,85 +67,87 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             epoch,
             recursive,
         } = edit;
+        self.require_approval_healthy()?;
         self.stages_active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < 4).then_some(n + 1)
             })
             .map_err(|_| Error::Resource)?;
         let _active = Active(&self.stages_active);
-        let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
-        let (root, source_attrs) = {
-            let _ns = self.namespace.lock().map_err(|_| Error::Resource)?;
-            let mut tx = self.begin_write()?;
-            tx.set_durability(Durability::Immediate).map_err(backend)?;
-            if epoch_in(&tx)? != epoch {
-                return Err(Error::Conflict);
-            }
-            let source_id = entry(&tx, from, source)?.ok_or(Error::NotFound)?.0;
-            let src = node_in(&tx, source_id)?;
-            crate::object::check_condition(source_condition, Some(&src))?;
-            if src.attrs.kind != Kind::Directory {
-                return Err(Error::NotDirectory);
-            }
-            directory(&tx, to)?;
-            let existing = entry(&tx, to, target)?
-                .map(|(id, _)| node_in(&tx, id))
-                .transpose()?;
-            crate::object::check_condition(target_condition, existing.as_ref())?;
-            if let Some(existing) = existing {
-                if existing.attrs.kind != Kind::Directory {
+        let (root, source_attrs) =
+            self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
+                let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
+                let _ns = self.namespace.lock().map_err(|_| Error::Resource)?;
+                let mut tx = self.begin_write()?;
+                tx.set_durability(Durability::Immediate).map_err(backend)?;
+                if epoch_in(&tx)? != epoch {
+                    return Err(Error::Conflict);
+                }
+                let source_id = entry(&tx, from, source)?.ok_or(Error::NotFound)?.0;
+                let src = node_in(&tx, source_id)?;
+                crate::object::check_condition(source_condition, Some(&src))?;
+                if src.attrs.kind != Kind::Directory {
                     return Err(Error::NotDirectory);
                 }
-                let mut ancestor = source_id;
-                for _ in 0..4096 {
-                    if ancestor == existing.attrs.inode {
-                        return Err(Error::Invalid);
+                directory(&tx, to)?;
+                let existing = entry(&tx, to, target)?
+                    .map(|(id, _)| node_in(&tx, id))
+                    .transpose()?;
+                crate::object::check_condition(target_condition, existing.as_ref())?;
+                if let Some(existing) = existing {
+                    if existing.attrs.kind != Kind::Directory {
+                        return Err(Error::NotDirectory);
                     }
-                    let n = node_in(&tx, ancestor)?;
-                    if n.parent == ancestor {
-                        break;
+                    let mut ancestor = source_id;
+                    for _ in 0..4096 {
+                        if ancestor == existing.attrs.inode {
+                            return Err(Error::Invalid);
+                        }
+                        let n = node_in(&tx, ancestor)?;
+                        if n.parent == ancestor {
+                            break;
+                        }
+                        ancestor = n.parent;
                     }
-                    ancestor = n.parent;
                 }
-            }
-            let inode = {
-                let mut sys = tx.open_table(SYSTEM).map_err(backend)?;
-                let id = sys
-                    .get("next_inode")
+                let inode = {
+                    let mut sys = tx.open_table(SYSTEM).map_err(backend)?;
+                    let id = sys
+                        .get("next_inode")
+                        .map_err(backend)?
+                        .ok_or(Error::Invalid)?
+                        .value()
+                        .checked_add(1)
+                        .ok_or(Error::Resource)?;
+                    if id > self.inode_limit.load(Ordering::Acquire) {
+                        return Err(Error::Resource);
+                    }
+                    sys.insert("next_inode", id).map_err(backend)?;
+                    id
+                };
+                tx.open_table(TREE_STAGES)
                     .map_err(backend)?
-                    .ok_or(Error::Invalid)?
-                    .value()
-                    .checked_add(1)
-                    .ok_or(Error::Resource)?;
-                if id > self.inode_limit.load(Ordering::Acquire) {
-                    return Err(Error::Resource);
-                }
-                sys.insert("next_inode", id).map_err(backend)?;
-                id
-            };
-            tx.open_table(TREE_STAGES)
-                .map_err(backend)?
-                .insert(inode, 1)
-                .map_err(backend)?;
-            tx.open_table(TREE_OWNERS)
-                .map_err(backend)?
-                .insert(inode, inode)
-                .map_err(backend)?;
-            let mut node = src.clone();
-            node.attrs.inode = inode;
-            node.attrs.generation = 1;
-            node.attrs.change = 1;
-            node.attrs.nlink = 2;
-            node.attrs.mode &= 0o777;
-            node.parent = to;
-            node.base = None;
-            node.base_visible = 0;
-            node.data_change = 1;
-            save_node(&tx, &node)?;
-            crate::properties::copy_in(&tx, source_id, inode)?;
-            tx.commit().map_err(uncertain)?;
-            (inode, src.attrs)
-        };
+                    .insert(inode, 1)
+                    .map_err(backend)?;
+                tx.open_table(TREE_OWNERS)
+                    .map_err(backend)?
+                    .insert(inode, inode)
+                    .map_err(backend)?;
+                let mut node = src.clone();
+                node.attrs.inode = inode;
+                node.attrs.generation = 1;
+                node.attrs.change = 1;
+                node.attrs.nlink = 2;
+                node.attrs.mode &= 0o777;
+                node.parent = to;
+                node.base = None;
+                node.base_visible = 0;
+                node.data_change = 1;
+                save_node(&tx, &node)?;
+                crate::properties::copy_in(&tx, source_id, inode)?;
+                tx.commit().map_err(uncertain)?;
+                Ok((inode, src.attrs))
+            })?;
         let build = (|| {
             let mut stack = if recursive {
                 vec![Frame {
@@ -193,25 +195,28 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                             },
                             None,
                         )?;
-                        let mut tx = self.begin_write()?;
-                        tx.set_durability(Durability::Immediate).map_err(backend)?;
-                        tx.open_table(TREE_OWNERS)
-                            .map_err(backend)?
-                            .insert(child_target, root)
-                            .map_err(backend)?;
-                        let count = tx
-                            .open_table(TREE_STAGES)
-                            .map_err(backend)?
-                            .get(root)
-                            .map_err(backend)?
-                            .ok_or(Error::Stale)?
-                            .value();
-                        tx.open_table(TREE_STAGES)
-                            .map_err(backend)?
-                            .insert(root, count.checked_add(1).ok_or(Error::Resource)?)
-                            .map_err(backend)?;
-                        crate::properties::copy_in(&tx, a.inode, child_target)?;
-                        tx.commit().map_err(uncertain)?;
+                        {
+                            let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
+                            let mut tx = self.begin_write()?;
+                            tx.set_durability(Durability::Immediate).map_err(backend)?;
+                            tx.open_table(TREE_OWNERS)
+                                .map_err(backend)?
+                                .insert(child_target, root)
+                                .map_err(backend)?;
+                            let count = tx
+                                .open_table(TREE_STAGES)
+                                .map_err(backend)?
+                                .get(root)
+                                .map_err(backend)?
+                                .ok_or(Error::Stale)?
+                                .value();
+                            tx.open_table(TREE_STAGES)
+                                .map_err(backend)?
+                                .insert(root, count.checked_add(1).ok_or(Error::Resource)?)
+                                .map_err(backend)?;
+                            crate::properties::copy_in(&tx, a.inode, child_target)?;
+                            tx.commit().map_err(uncertain)?;
+                        }
                         stack.push(Frame {
                             source: a.inode,
                             target: child_target,
@@ -238,25 +243,31 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                             &metadata,
                             &props,
                         )?;
-                        let mut tx = self.begin_write()?;
-                        tx.set_durability(Durability::Immediate).map_err(backend)?;
-                        let mut n = node_in(&tx, created.inode)?;
-                        n.attrs.mode = a.mode & 0o777;
-                        n.attrs.uid = a.uid;
-                        n.attrs.gid = a.gid;
-                        n.attrs.mtime = a.mtime;
-                        save_node(&tx, &n)?;
-                        tx.commit().map_err(uncertain)?;
+                        {
+                            let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
+                            let mut tx = self.begin_write()?;
+                            tx.set_durability(Durability::Immediate).map_err(backend)?;
+                            let mut n = node_in(&tx, created.inode)?;
+                            n.attrs.mode = a.mode & 0o777;
+                            n.attrs.uid = a.uid;
+                            n.attrs.gid = a.gid;
+                            n.attrs.mtime = a.mtime;
+                            save_node(&tx, &n)?;
+                            tx.commit().map_err(uncertain)?;
+                        }
                     }
                 }
             }
             Ok(())
         })();
         if let Err(error) = build {
-            let _ = self.retire_stage(root);
+            if let Ok(_recovery) = self.recovery.read() {
+                let _ = self.retire_stage(root);
+            }
             return Err(error);
         }
-        let result = (|| {
+        let result = self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
+            let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
             let _ns = self.namespace.lock().map_err(|_| Error::Resource)?;
             let mut tx = self.begin_write()?;
             tx.set_durability(Durability::Immediate).map_err(backend)?;
@@ -295,12 +306,13 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             save_node(&tx, &parent)?;
             tx.commit().map_err(uncertain)?;
             Ok(node.attrs)
-        })();
+        });
         if result.is_err()
             && !matches!(
                 result,
                 Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
             )
+            && let Ok(_recovery) = self.recovery.read()
         {
             let _ = self.retire_stage(root);
         }

@@ -17,32 +17,18 @@ pub(super) struct Device {
     path: PathBuf,
 }
 
-pub(super) fn configure(prefer_kernel: bool) -> io::Result<bool> {
-    if prefer_kernel {
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/gamja-block-control")
-        {
-            Ok(control)
-                if control.metadata()?.file_type().is_char_device()
-                    && fs::metadata(HELPER)?.is_file() =>
-            {
-                return Ok(true);
-            }
-            Ok(_) => {
-                return Err(io::Error::other(
-                    "invalid Gamja kernel control or connection helper",
-                ));
-            }
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound
-                    || matches!(error.raw_os_error(), Some(libc::ENODEV | libc::ENXIO)) => {}
-            Err(error) => return Err(error),
-        }
+pub(super) fn configure() -> io::Result<()> {
+    let control = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/gamja-block-control")?;
+    if control.metadata()?.file_type().is_char_device() && fs::metadata(HELPER)?.is_file() {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "invalid Gamja kernel control or connection helper",
+        ))
     }
-    fs::metadata("/dev/ublk-control")?;
-    Ok(false)
 }
 
 fn map_file(
@@ -86,7 +72,7 @@ impl Device {
         grant: &PublishGrant,
         writer: [u8; 16],
         credentials: &Credentials,
-    ) -> io::Result<Option<Self>> {
+    ) -> io::Result<Self> {
         let map = map_file(root, volume, grant, writer)?;
         let output = Command::new(HELPER)
             .arg("open")
@@ -98,14 +84,11 @@ impl Device {
                 &credentials.key,
             ])
             .output()?;
-        if output.status.code() == Some(4) {
-            return Ok(None);
-        }
         let device = Self::from_output("open", output)?;
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             match fs::metadata(&device.path) {
-                Ok(metadata) if metadata.file_type().is_block_device() => return Ok(Some(device)),
+                Ok(metadata) if metadata.file_type().is_block_device() => return Ok(device),
                 Err(error)
                     if error.kind() == io::ErrorKind::NotFound && Instant::now() < deadline =>
                 {

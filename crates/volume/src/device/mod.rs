@@ -1,22 +1,40 @@
 //! Single-owner local device group with immutable extents, quiescent reuse and witnessed COW roots.
-//! Pool member I/O is buffered. The compact journal can submit direct proof writes through the same queue.
+//! Linux uses hard-cut `O_DIRECT` + `io_uring` via `direct_io`; non-Linux uses positional fallback.
+#[forbid(unsafe_code)]
 mod allocation;
+#[forbid(unsafe_code)]
 mod scratch;
 pub(crate) use scratch::scratch_read;
+#[forbid(unsafe_code)]
 mod append;
+#[forbid(unsafe_code)]
 mod backing;
+#[forbid(unsafe_code)]
 mod commit;
+pub(crate) mod direct_io;
+#[forbid(unsafe_code)]
 pub(crate) mod frame_io;
+#[forbid(unsafe_code)]
 mod gc;
+#[forbid(unsafe_code)]
 mod image;
+#[forbid(unsafe_code)]
 mod io;
+#[forbid(unsafe_code)]
 mod lifecycle;
+#[forbid(unsafe_code)]
 mod metadata_pair;
+#[forbid(unsafe_code)]
 mod probe;
+#[forbid(unsafe_code)]
 mod queue;
+#[forbid(unsafe_code)]
 mod read;
+#[forbid(unsafe_code)]
 mod state;
+#[forbid(unsafe_code)]
 mod transition;
+pub(crate) use direct_io::{AlignedBuf, AlignedPage, AlignedPair, AlignedPool, DirectOp};
 pub use gc::CollectionStats;
 pub use probe::{DeviceProbe, inspect_device};
 pub use queue::{DeviceIoCounters, DeviceIoStats, IoDomain, IoOp};
@@ -116,7 +134,7 @@ struct Pending {
     device: usize,
     offset: u64,
     used: usize,
-    bytes: [u8; PAGE_BYTES],
+    bytes: AlignedPage,
 }
 
 /// Deterministic I/O fault API for recovery tests. Event numbers are one-based after injection.

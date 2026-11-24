@@ -123,8 +123,15 @@ def check_block_csi():
     assert node["containers"][0]["securityContext"]["privileged"]
     assert any(m.get("mountPropagation") == "Bidirectional" for m in node["containers"][0]["volumeMounts"])
     config = one(docs, "ConfigMap")["data"]
-    assert tomllib.loads(config["node.toml"])["kernel_backend"] is True
-    assert any(m["mountPath"] == "/run/ublksrvd" for m in node["containers"][0]["volumeMounts"])
+    assert set(tomllib.loads(config["node.toml"])) == {
+        "socket", "state_directory", "kubelet_root", "credentials"
+    }
+    assert {m["name"] for m in node["containers"][0]["volumeMounts"]} == {
+        "config", "credentials", "plugin", "state", "devices", "kubelet"
+    }
+    assert {v["name"] for v in node["volumes"]} == {
+        "config", "credentials", "plugin", "state", "registration", "kubelet", "devices"
+    }
     tags = tomllib.loads(config["controller.toml"])["owners"]
     assert [owner["route"]["shard"] for owner in tags] == [1, 2]
     rejected = run(["helm", "template", "csi", str(chart), "-f", str(values),

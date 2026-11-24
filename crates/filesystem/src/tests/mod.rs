@@ -349,5 +349,6 @@ fn receipt_scan_checks_the_owner_after_each_inode_run() {
     assert_ne!(emitted[0], emitted[1]);
 }
 
+mod approval;
 mod properties_trees;
 mod retirement;

@@ -165,9 +165,11 @@ impl Sweep {
         let start = index / sectors as u64 * sectors as u64;
         self.after
             .copy_from_slice(&scope.sector(start + sectors as u64 - 1));
+        let convertible = row.value().len() == SECTOR_BYTES
+            || crate::block::approval::ApprovedSector::decode(row.value())?.is_some();
         if start >= state.bytes / SECTOR_BYTES as u64
             || sectors as u64 > state.bytes / SECTOR_BYTES as u64 - start
-            || row.value().len() != SECTOR_BYTES
+            || !convertible
             || view.get(&scope.sector(FRAME_FLAG | start))?.is_some()
         {
             return Ok(());
@@ -250,17 +252,26 @@ impl Sweep {
 
 trait ReadRows {
     fn value(&mut self, key: &[u8]) -> Result<Option<volume::Value>>;
+    fn read_bytes(&mut self, address: volume::Address, output: &mut [u8]) -> Result<()>;
 }
 
 impl ReadRows for &Snapshot {
     fn value(&mut self, key: &[u8]) -> Result<Option<volume::Value>> {
         self.get(key)
     }
+
+    fn read_bytes(&mut self, address: volume::Address, output: &mut [u8]) -> Result<()> {
+        Snapshot::read_bytes(self, address, output)
+    }
 }
 
 impl ReadRows for &mut Transaction<'_> {
     fn value(&mut self, key: &[u8]) -> Result<Option<volume::Value>> {
         self.get(key)
+    }
+
+    fn read_bytes(&mut self, address: volume::Address, output: &mut [u8]) -> Result<()> {
+        Transaction::read_bytes(self, address, output)
     }
 }
 
@@ -289,6 +300,7 @@ fn fingerprint(
 ) -> Result<Option<(ChunkId, u16)>> {
     let mut hasher = blake3::Hasher::new();
     let mut mask = 0u16;
+    let mut scratch = [0u8; SECTOR_BYTES];
     for i in 0..count {
         let data = rows.value(&scope.sector(start + i as u64))?;
         match data.as_deref() {
@@ -300,7 +312,17 @@ fn fingerprint(
                 }
             }
             Some(data) if data.len() == 8 => return Ok(None),
-            Some(_) => return Err(super::corrupt()),
+            Some(data) => {
+                let reference = crate::block::approval::ApprovedSector::decode(data)?
+                    .ok_or_else(super::corrupt)?;
+                let target = match raw.as_deref_mut() {
+                    Some(raw) => &mut raw[i * SECTOR_BYTES..(i + 1) * SECTOR_BYTES],
+                    None => &mut scratch,
+                };
+                reference.read_with(|address, out| rows.read_bytes(address, out), target)?;
+                mask |= 1 << i;
+                hasher.update(target);
+            }
             None => {}
         }
     }

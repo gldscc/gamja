@@ -16,7 +16,7 @@ use volume::{
     device::Group,
     journal::{
         Shard,
-        approval::{ApprovalJournal, Executor, Work},
+        approval::{ApprovalJournal, BatchOutcomes, BatchRecord, Executor, Receipt, Work},
     },
 };
 
@@ -59,17 +59,51 @@ fn approve_block_writes(dir: &Path, acknowledged: impl FnOnce() -> Result<()>) -
     )?;
     let executor = Executor::<_, _, 4>::new(journal)?;
     let view = View::new(store.clone())?;
+    let dispatch_one = || -> Result<(Receipt, Result<()>)> {
+        let outcomes = executor
+            .dispatch_batch(Duration::ZERO, |work: Work<'_, Mutation>| match work {
+                Work::Mutations(items, publication) => {
+                    assert_eq!(items.len(), 1);
+                    let (receipt, mutation) = items.into_iter().next().unwrap();
+                    let outcome = match mutation.prepare_batch(&owner, &view, &publication) {
+                        Ok((mut stage, ctx)) => {
+                            let (epoch, encoded, body) = stage.batch_parts();
+                            let frames = if body.is_empty() {
+                                &[][..]
+                            } else {
+                                std::slice::from_ref(&body)
+                            };
+                            let mut records = [BatchRecord {
+                                batch_index: 0,
+                                epoch,
+                                encoded,
+                                descriptor: &[],
+                                frames,
+                            }];
+                            match publication.commit_batch(&mut records, |_, payload, record| {
+                                ctx.project(&view, payload, record)
+                            }) {
+                                Ok(_) => {
+                                    ctx.record_access(&owner);
+                                    Ok(())
+                                }
+                                Err(err) => Err(err),
+                            }
+                        }
+                        Err(err) => Err(err),
+                    };
+                    BatchOutcomes::single((receipt, outcome))
+                }
+                Work::Barrier(..) => unreachable!(),
+            })?
+            .expect("ready Block command");
+        assert_eq!(outcomes.len(), 1);
+        Ok(outcomes.into_iter().next().unwrap())
+    };
     let submit = |request: Request, body: Option<Bytes>| -> Result<()> {
         let receipt = executor.register(request.footprint())?;
         executor.prepared(receipt, request.prepare(&owner, body)?)?;
-        let (actual, result) = executor
-            .dispatch(Duration::ZERO, |_, work| match work {
-                Work::Mutation(mutation, publication) => {
-                    mutation.approve(&owner, &view, publication)
-                }
-                Work::Barrier(_) => unreachable!(),
-            })?
-            .expect("ready Block command");
+        let (actual, result) = dispatch_one()?;
         assert_eq!(actual, receipt);
         result
     };
@@ -85,7 +119,12 @@ fn approve_block_writes(dir: &Path, acknowledged: impl FnOnce() -> Result<()>) -
     assert_eq!(read[SECTOR_BYTES..], [19; 2 * SECTOR_BYTES]);
     writer.abort()?;
 
-    let cut = executor.checkpoint(1, checkpoint, |cut| view.retire(cut))?;
+    let cut = executor.checkpoint_prepared(
+        1,
+        |_| Ok(()),
+        |_, tx, payload, record, decision| checkpoint(tx, payload, record, decision),
+        |cut| view.retire(cut),
+    )?;
     assert_eq!(cut.count(), 1);
     owner.read(access, 0, &mut read)?;
     assert_eq!(read[SECTOR_BYTES..], [19; 2 * SECTOR_BYTES]);
@@ -101,12 +140,7 @@ fn approve_block_writes(dir: &Path, acknowledged: impl FnOnce() -> Result<()>) -
         attachment: REPLACEMENT,
         ..access
     };
-    let (processed, outcome) = executor
-        .dispatch(Duration::ZERO, |_, work| match work {
-            Work::Mutation(mutation, publication) => mutation.approve(&owner, &view, publication),
-            Work::Barrier(_) => unreachable!(),
-        })?
-        .expect("stale request is ready for its final grant check");
+    let (processed, outcome) = dispatch_one()?;
     assert_eq!(processed, receipt);
     assert!(matches!(outcome, Err(Error::Unauthorized)));
     submit(
@@ -179,7 +213,12 @@ fn block_range_recovers_acknowledged_discard_after_sigkill() -> Result<()> {
     assert_eq!(read[2 * SECTOR_BYTES..], [19; SECTOR_BYTES]);
 
     let executor = Executor::<Footprint, Mutation, 4>::new(journal)?;
-    let cut = executor.checkpoint(1, checkpoint, |cut| view.retire(cut))?;
+    let cut = executor.checkpoint_prepared(
+        1,
+        |_| Ok(()),
+        |_, tx, payload, record, decision| checkpoint(tx, payload, record, decision),
+        |cut| view.retire(cut),
+    )?;
     assert_eq!(cut.count(), 1);
     owner.read(access, 0, &mut read)?;
     assert_eq!(read[SECTOR_BYTES..2 * SECTOR_BYTES], [0; SECTOR_BYTES]);

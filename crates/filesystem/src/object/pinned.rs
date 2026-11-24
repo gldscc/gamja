@@ -58,6 +58,17 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         Ok((node, pending.filter(|_| matched)))
     }
 
+    pub(crate) fn projected_node_ref_at(
+        &self,
+        transaction: &kv::ReadTransaction,
+        inode: u64,
+        pending: Option<&ApprovedView>,
+    ) -> Result<Node> {
+        let mut node = self.node_at(transaction, inode)?;
+        project_pending_node(&mut node, pending)?;
+        Ok(node)
+    }
+
     /// Read the file state supplied by the shared approval owner.
     pub fn read_approved_at(
         &self,
@@ -87,6 +98,13 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         };
         if output.len() > MAX_IO {
             return Err(Error::Invalid);
+        }
+        if node.attrs.kind != Kind::File {
+            return Err(if node.attrs.kind == Kind::Directory {
+                Error::IsDirectory
+            } else {
+                Error::Invalid
+            });
         }
         let length = node
             .attrs
@@ -141,11 +159,11 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 
 impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
     pub fn pin_file(&self, inode: u64) -> Result<PinnedFile> {
-        let transaction = self.database.begin_read().map_err(backend)?;
-        let node = self.node_at(&transaction, inode)?;
+        let (transaction, pending) = self.read_transaction_for_inode(inode)?;
+        let (node, pending) = self.projected_node_at(&transaction, inode, pending)?;
         let body = match &self.native_reads {
             Some(native) if node.attrs.kind == Kind::File => {
-                Some(self.pin_body(transaction, &node, native, false, None)?)
+                Some(self.pin_body(transaction, &node, native, false, pending)?)
             }
             _ => None,
         };
@@ -153,13 +171,14 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
     }
 
     pub fn pin_object(&self, validated_key: &str) -> Result<Option<PinnedObject>> {
+        self.require_approval_healthy()?;
         let Some(native) = &self.native_reads else {
             return Ok(None);
         };
-        let transaction = self.database.begin_read().map_err(backend)?;
-        let node = self.object_node_at(&transaction, validated_key)?;
+        let (transaction, pending) = self.read_transaction_for_dataset()?;
+        let (node, pending) = self.object_node_at(&transaction, validated_key, pending)?;
         let (hash, metadata) = metadata_at(&transaction, &node)?;
-        let body = self.pin_body(transaction, &node, native, true, None)?;
+        let body = self.pin_body(transaction, &node, native, true, pending)?;
         Ok(Some(PinnedObject {
             attributes: node.attrs,
             hash,
@@ -170,14 +189,15 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
 
     /// Select the same native version as a pinned object read, without preparing its body.
     pub fn head_native_object(&self, validated_key: &str) -> Result<Option<NativeObjectHead>> {
+        self.require_approval_healthy()?;
         if self.native_reads.is_none() {
             return Ok(None);
         }
-        let transaction = self.database.begin_read().map_err(backend)?;
+        let (transaction, pending) = self.read_transaction_for_dataset()?;
         if transaction.native_snapshot().is_none() {
             return Err(Error::Invalid);
         }
-        let node = self.object_node_at(&transaction, validated_key)?;
+        let (node, _) = self.object_node_at(&transaction, validated_key, pending)?;
         let (hash, metadata) = metadata_at(&transaction, &node)?;
         Ok(Some((node.attrs, hash, metadata)))
     }
@@ -186,7 +206,8 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
         &self,
         transaction: &kv::ReadTransaction,
         validated_key: &str,
-    ) -> Result<Node> {
+        pending: Option<ApprovedView>,
+    ) -> Result<(Node, Option<ApprovedView>)> {
         let mut inode = self.root();
         for component in validated_key.split('/') {
             // S3 has already validated the key. Keep the Files API confined to leaf names.
@@ -195,11 +216,11 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
             }
             inode = self.lookup_at(transaction, inode, component)?;
         }
-        let node = self.node_at(transaction, inode)?;
+        let (node, pending) = self.projected_node_at(transaction, inode, pending)?;
         if node.attrs.kind != Kind::File {
             return Err(Error::NotFound);
         }
-        Ok(node)
+        Ok((node, pending))
     }
 
     fn pin_body(

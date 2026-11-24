@@ -433,7 +433,7 @@ pub(crate) fn mark_prepared_copy(
 pub(crate) fn validate_bindings(
     placement: Option<&Settings>,
     primary: &pool::Pool,
-    embedded: &BTreeMap<ShardId, Arc<pool::Pool>>,
+    embedded: &BTreeMap<ShardId, &pool::Pool>,
 ) -> Result<()> {
     let mut primary_scopes = Vec::new();
     let mut embedded_scopes: BTreeMap<_, Vec<_>> =
@@ -522,6 +522,10 @@ pub(crate) fn validate_bindings(
 }
 
 impl Settings {
+    pub(crate) fn has_datasets(&self) -> bool {
+        !self.datasets.is_empty()
+    }
+
     fn check_embedded<T>(&self, embedded: &BTreeMap<ShardId, T>) -> Result<()> {
         if embedded.len() != self.pools.len()
             || self
@@ -1249,7 +1253,11 @@ mod tests {
                 Ok((ShardId(placement.shard), Arc::new(store)))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
-        validate_bindings(Some(routing), &primary, &embedded)?;
+        let embedded_refs: BTreeMap<_, _> = embedded
+            .iter()
+            .map(|(&shard, pool)| (shard, pool.as_ref()))
+            .collect();
+        validate_bindings(Some(routing), &primary, &embedded_refs)?;
         let record = |store: &pool::Pool| store.protocol_records(BINDING_SCOPE)?.load(BINDING_KEY);
         let manifest = record(&primary)?.unwrap();
         let value: Value = serde_json::from_slice(&manifest).unwrap();
@@ -1266,14 +1274,14 @@ mod tests {
         local_layout["epoch"] = json!(2);
         let changed = native(temp.path(), local_layout, Value::Null)?;
         assert!(matches!(
-            validate_bindings(changed.object_routing.as_ref(), &primary, &embedded),
+            validate_bindings(changed.object_routing.as_ref(), &primary, &embedded_refs),
             Err(Error::Conflict(_))
         ));
         let fresh =
             pool::Pool::create_image(temp.path().join("fresh.img"), 128 << 20, limits.clone())?;
         let moved = BTreeMap::from([
-            (ShardId(1), embedded[&ShardId(2)].clone()),
-            (ShardId(2), embedded[&ShardId(1)].clone()),
+            (ShardId(1), embedded[&ShardId(2)].as_ref()),
+            (ShardId(2), embedded[&ShardId(1)].as_ref()),
         ]);
         assert!(matches!(
             validate_bindings(Some(routing), &fresh, &moved),
@@ -1303,7 +1311,8 @@ mod tests {
         assert!(record(&fresh)?.is_none());
 
         let generation = primary.raw_store().generation()?;
-        drop((primary, embedded, moved));
+        drop((embedded_refs, moved));
+        drop((primary, embedded));
         let primary = pool::Pool::open(config.devices(), limits.clone())?;
         let embedded = routing
             .pools
@@ -1313,7 +1322,11 @@ mod tests {
                 Ok((ShardId(placement.shard), Arc::new(store)))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
-        validate_bindings(Some(routing), &primary, &embedded)?;
+        let embedded_refs: BTreeMap<_, _> = embedded
+            .iter()
+            .map(|(&shard, pool)| (shard, pool.as_ref()))
+            .collect();
+        validate_bindings(Some(routing), &primary, &embedded_refs)?;
         assert_eq!(primary.raw_store().generation()?, generation);
         assert_eq!(record(&primary)?, Some(manifest));
         Ok(())

@@ -200,7 +200,7 @@ impl Group {
         let result = if matches!(action, Some(FaultAction::FailBefore)) {
             Err(io_error())
         } else if let Some(FaultAction::Tear { bytes: n }) = action {
-            io::write(file, offset, &bytes[..n.min(bytes.len())]).and_then(|_| Err(io_error()))
+            io::tear_write(file, offset, &bytes[..n.min(bytes.len())]).and_then(|_| Err(io_error()))
         } else {
             io::write(file, offset, bytes).and_then(|_| {
                 if matches!(action, Some(FaultAction::FailAfter)) {
@@ -298,8 +298,8 @@ fn copy_verified_ranges(
     group: Option<&mut Group>,
     progress: Option<&mut dyn FnMut(u64, u64) -> Result<()>>,
 ) -> Result<u64> {
-    let mut buffer = vec![0; COPY_BUFFER_BYTES];
-    let mut verify = vec![0; COPY_BUFFER_BYTES];
+    let mut buffer = AlignedBuf::new_zeroed(COPY_BUFFER_BYTES, None)?;
+    let mut verify = AlignedBuf::new_zeroed(COPY_BUFFER_BYTES, None)?;
     // The control bytes contain the selected bank. Use them both to select
     // the data ranges and to populate the target, without a separate disk read.
     for range in CONTROL_RANGES {

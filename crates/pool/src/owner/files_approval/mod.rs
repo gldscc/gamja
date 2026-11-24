@@ -14,12 +14,23 @@ use std::sync::Arc;
 pub use view::View;
 use volume::{
     Transaction,
-    budget::WriteCost,
+    budget::{MemoryLease, WriteCost},
     journal::{
         Record,
-        approval::{Access, Decision, Payload, Publication},
+        approval::{Access, BatchPublication, Decision, Payload},
     },
 };
+
+#[derive(Debug)]
+pub(crate) struct ApprovedWriteFallback;
+
+impl std::fmt::Display for ApprovedWriteFallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Files inode requires COW write fallback")
+    }
+}
+
+impl std::error::Error for ApprovedWriteFallback {}
 
 pub(super) fn file_error(error: filesystem::model::Error) -> Error {
     match error {
@@ -28,21 +39,57 @@ pub(super) fn file_error(error: filesystem::model::Error) -> Error {
     }
 }
 
-pub(crate) fn commit_barrier(dataset: DatasetId, inode: u64) -> Footprint {
-    Footprint::Single([inode_access(dataset, inode, false)])
+pub(crate) fn unbox_file_error(error: Error) -> filesystem::model::Error {
+    match error {
+        Error::Backend(inner) => match inner.downcast::<filesystem::model::Error>() {
+            Ok(fs_error) => *fs_error,
+            Err(inner) => filesystem::model::Error::Storage(Error::Backend(inner)),
+        },
+        other => filesystem::model::Error::Storage(other),
+    }
+}
+
+pub(crate) fn commit_barrier(dataset: DatasetId, inode: u64) -> Result<Footprint> {
+    Ok(Footprint::Single([inode_access(dataset, inode, false)?]))
+}
+
+pub(crate) fn inode_cow_barrier(dataset: DatasetId, inode: u64) -> Result<Footprint> {
+    Ok(Footprint::InodeAndData([
+        inode_access(dataset, inode, true)?,
+        Access {
+            resource: Resource::FilesData(dataset.0, inode),
+            start: 0,
+            end: u64::MAX,
+            write: true,
+        },
+    ]))
+}
+
+pub(crate) fn dataset_cow_barrier(dataset: DatasetId) -> Footprint {
+    Footprint::Single([Access {
+        resource: Resource::FilesInode(dataset.0),
+        start: 0,
+        end: u64::MAX,
+        write: true,
+    }])
 }
 
 pub(crate) fn validate_commit(files: &Files, inode: u64, offset: u64, count: u32) -> Result<()> {
-    files.commit(inode, offset, count).map_err(file_error)
+    files
+        .validate_commit(inode, offset, count)
+        .map_err(file_error)
 }
 
-fn inode_access(dataset: DatasetId, inode: u64, write: bool) -> Access<Resource> {
-    Access {
-        resource: Resource::FilesInode(dataset.0, inode),
-        start: 0,
-        end: 1,
-        write,
+fn inode_access(dataset: DatasetId, inode: u64, write: bool) -> Result<Access<Resource>> {
+    if dataset == crate::SYSTEM_DATASET || inode == 0 || inode == u64::MAX {
+        return Err(Error::InvalidArgument("invalid Files approval inode"));
     }
+    Ok(Access {
+        resource: Resource::FilesInode(dataset.0),
+        start: inode,
+        end: inode + 1,
+        write,
+    })
 }
 
 pub struct Request {
@@ -54,7 +101,7 @@ pub struct Request {
 
 impl Request {
     pub fn new(dataset: DatasetId, inode: u64, offset: u64, bytes: usize) -> Result<Self> {
-        if dataset == crate::SYSTEM_DATASET || inode == 0 {
+        if dataset == crate::SYSTEM_DATASET || inode == 0 || inode == u64::MAX {
             return Err(Error::InvalidArgument("invalid Files approval inode"));
         }
         range::check_range(offset, bytes)?;
@@ -68,7 +115,12 @@ impl Request {
 
     pub fn footprint(&self) -> Footprint {
         Footprint::InodeAndData([
-            inode_access(self.dataset, self.inode, true),
+            Access {
+                resource: Resource::FilesInode(self.dataset.0),
+                start: self.inode,
+                end: self.inode + 1,
+                write: true,
+            },
             Access {
                 resource: Resource::FilesData(self.dataset.0, self.inode),
                 start: self.offset,
@@ -110,15 +162,59 @@ pub struct Mutation {
     hashes: [ChunkId; range::FRAGMENTS],
 }
 
+/// Validated Files mutation split into staging buffers and projection context for group commit.
+pub struct PreparedStage {
+    body: Bytes,
+    encoded: [u8; Decision::HEADER_BYTES + range::MAX_DESCRIPTOR],
+    encoded_len: usize,
+    epoch: u64,
+}
+
+pub struct PreparedContext {
+    memory: Option<MemoryLease>,
+}
+
+impl PreparedStage {
+    pub fn batch_parts(&mut self) -> (u64, &mut [u8], &[u8]) {
+        (
+            self.epoch,
+            &mut self.encoded[..self.encoded_len],
+            &self.body,
+        )
+    }
+}
+
+impl PreparedContext {
+    pub fn project(&mut self, view: &View, payload: Payload<'_>, record: &Record) -> Result<()> {
+        let memory = self
+            .memory
+            .take()
+            .ok_or_else(|| Error::Conflict("Files projection already consumed".into()))?;
+        view.install(payload, record, Decision::decode(record)?, memory)
+    }
+}
+
 impl Mutation {
-    pub fn approve(
+    pub fn prepare_batch(
         self,
         pool: &Pool,
         files: &Files,
         view: &View,
-        publication: Publication<'_>,
+        publication: &BatchPublication<'_>,
         check: impl Fn(&Attributes) -> filesystem::model::Result<()>,
-    ) -> Result<()> {
+    ) -> Result<(PreparedStage, PreparedContext)> {
+        self.prepare_batch_with_fallback(pool, files, view, publication, check, false)
+    }
+
+    pub(crate) fn prepare_batch_with_fallback(
+        self,
+        pool: &Pool,
+        files: &Files,
+        view: &View,
+        publication: &BatchPublication<'_>,
+        check: impl Fn(&Attributes) -> filesystem::model::Result<()>,
+        allow_fallback: bool,
+    ) -> Result<(PreparedStage, PreparedContext)> {
         let request = &self.request;
         if request.dataset != files.dataset_id()
             || !publication.belongs_to(&pool.store)
@@ -129,21 +225,26 @@ impl Mutation {
             ));
         }
         let now = Time::now();
-        let describe = || {
-            let (snapshot, pending) = view.capture(request.dataset, request.inode)?;
-            Pool::check_files_move_with(request.dataset, |key| snapshot.get(key))?;
+        let (snapshot, pending) = view.capture(request.dataset, request.inode)?;
+        Pool::check_files_move_with(request.dataset, |key| snapshot.get(key))?;
+        let range = request.offset..request.offset + request.bytes as u64;
+        let edit = if allow_fallback {
             files
-                .describe_approved_write(
+                .describe_approved_write_or_fallback(
                     snapshot,
                     pending,
                     request.inode,
-                    request.offset..request.offset + request.bytes as u64,
+                    range,
                     now,
                     &check,
                 )
-                .map_err(file_error)
+                .map_err(file_error)?
+                .ok_or_else(|| Error::Backend(Box::new(ApprovedWriteFallback)))?
+        } else {
+            files
+                .describe_approved_write(snapshot, pending, request.inode, range, now, &check)
+                .map_err(file_error)?
         };
-        let edit = describe()?;
         let fragments = range::count(request.offset, request.bytes);
         let cost = range::checkpoint_cost(files, edit)?;
         if !cost.fits(pool.store.limits().write_limit()) {
@@ -152,28 +253,25 @@ impl Mutation {
             ));
         }
         let memory = view::reserve_range(&pool.store)?;
+        let encoded_len = Decision::HEADER_BYTES + range::descriptor_bytes(fragments);
         let mut encoded = [0; Decision::HEADER_BYTES + range::MAX_DESCRIPTOR];
-        let encoded = &mut encoded[..Decision::HEADER_BYTES + range::descriptor_bytes(fragments)];
         range::encode(
             request.dataset,
             edit,
             &self.hashes[..range::stored_hashes(fragments)],
-            &mut encoded[Decision::HEADER_BYTES..],
+            &mut encoded[Decision::HEADER_BYTES..encoded_len],
         );
-        publication.approve(
-            encoded,
-            |lane| lane.append_single_transfer(&self.body),
-            || {
-                if describe()? != edit {
-                    return Err(Error::Conflict(
-                        "Files approval changed while staging its body".into(),
-                    ));
-                }
-                Ok(edit.generation)
+        Ok((
+            PreparedStage {
+                body: self.body,
+                encoded,
+                encoded_len,
+                epoch: edit.generation,
             },
-            |payload, record| view.install(payload, record, Decision::decode(record)?, memory),
-        )?;
-        Ok(())
+            PreparedContext {
+                memory: Some(memory),
+            },
+        ))
     }
 }
 
