@@ -33,6 +33,14 @@ pub enum ControlRequest {
         #[serde(default)]
         phase: CommitMetricPhase,
     },
+    ReplicationStatus,
+    TriggerReconcile,
+    SealSegment {
+        segment: contracts::replication::SegmentId,
+        source: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scheme: Option<contracts::replication::ErasureScheme>,
+    },
     PublishObjectOwner(ObjectRouteChange),
     EnrollObjectBucket(ObjectBucketEnrollment),
     ActivateObjectRange {
@@ -231,6 +239,14 @@ pub struct ControlReply {
     pub commit_metrics: Option<CommitMetricsStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_reads: Option<FrameReadsStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication_rpc: Option<std::net::SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication: Option<contracts::replication::ReplicationStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile: Option<contracts::replication::ReconcileReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stripe_manifest: Option<contracts::replication::StripeManifest>,
 }
 impl ControlReply {
     pub(super) fn rejected(error: Error) -> Self {
@@ -249,6 +265,10 @@ impl ControlReply {
             nfs_batching: None,
             commit_metrics: None,
             frame_reads: None,
+            replication_rpc: None,
+            replication: None,
+            reconcile: None,
+            stripe_manifest: None,
         }
     }
 }
@@ -456,6 +476,9 @@ pub fn control(socket: &Path, request: &ControlRequest) -> Result<ControlReply> 
 fn reply_bound(request: &ControlRequest) -> usize {
     match request {
         ControlRequest::CommitMetrics { .. } => 256 * 1024,
+        ControlRequest::ReplicationStatus
+        | ControlRequest::TriggerReconcile
+        | ControlRequest::SealSegment { .. } => 64 * 1024,
         _ => 8192,
     }
 }

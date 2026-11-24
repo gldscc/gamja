@@ -5,9 +5,11 @@ mod endpoints;
 mod environment;
 pub(super) mod object_routing;
 mod registry;
+pub(crate) mod replication;
 #[cfg(test)]
 pub use registry::RepositoryGrant;
 pub use registry::{Registry, RegistryRole};
+pub use replication::{Replication, ReplicationPeer, ReplicationRole};
 mod secrets;
 mod source;
 #[cfg(test)]
@@ -47,6 +49,8 @@ pub struct Settings {
     pub nfs: Option<Nfs>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block: Option<block::Block>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication: Option<replication::Replication>,
     pub health: Option<Health>,
     #[serde(default)]
     pub console: Console,
@@ -639,6 +643,9 @@ impl Settings {
         if let Some(routing) = &self.object_routing {
             routing.validate(self)?;
         }
+        if let Some(replication) = &self.replication {
+            replication.validate(self)?;
+        }
         if self.console.enabled && (self.s3.is_some() || self.nfs.is_some()) {
             let web = registry::normalized_directory(&self.upload_work_directory());
             for path in [
@@ -656,7 +663,7 @@ impl Settings {
                 }
             }
         }
-        let mut listeners = Vec::<SocketAddr>::with_capacity(7);
+        let mut listeners = Vec::<SocketAddr>::with_capacity(8);
         for address in [
             Some(self.auth.bind),
             self.s3.as_ref().map(|s| s.bind),
@@ -664,6 +671,7 @@ impl Settings {
             self.nfs.as_ref().map(|s| s.bind),
             self.health.as_ref().map(|s| s.bind),
             self.block.as_ref().map(|s| s.bind),
+            self.replication.as_ref().map(|r| r.bind),
             self.object_routing
                 .as_ref()
                 .and_then(|routing| routing.bind()),

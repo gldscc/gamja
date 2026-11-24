@@ -28,7 +28,43 @@ pub(super) fn kind(path: &[String]) -> Option<Kind> {
         ["limits" | "storage" | "auth" | "s3" | "registry" | "nfs" | "health" | "console"] => {
             Object
         }
-        ["block" | "object_routing"] => Object,
+        ["block" | "object_routing" | "replication"] => Object,
+        [
+            "replication",
+            "replica_id" | "group_id" | "node" | "rack" | "role" | "bind" | "token_file"
+            | "shard_directory" | "catchup_directory",
+        ] => String,
+        [
+            "replication",
+            "term" | "max_catchup_bytes" | "rpc_timeout_ms",
+        ] => Number,
+        ["replication", "peers" | "backing_devices"] => Array,
+        ["replication", "tls" | "erasure" | "reconcile"] => Object,
+        [
+            "replication",
+            "tls",
+            "ca_file"
+            | "certificate_file"
+            | "key_file"
+            | "client_certificate_file"
+            | "client_key_file",
+        ] => String,
+        ["replication", "erasure", "kind"] => String,
+        [
+            "replication",
+            "erasure",
+            "data_shards" | "parity_shards" | "local_parities" | "global_parities",
+        ] => Number,
+        [
+            "replication",
+            "reconcile",
+            "grace_window_secs"
+            | "max_repair_bytes_per_sec"
+            | "max_unhealthy_node_bps"
+            | "max_stripes_per_sweep"
+            | "sweep_interval_ms",
+        ] => Number,
+        ["replication", "reconcile", "verify_checksums_on_scrub"] => Bool,
         ["block" | "nfs", "pool"] => Object,
         ["block" | "nfs", "pool", "devices"] => Array,
         ["block" | "nfs", "pool", "memory_bytes"] => Number,

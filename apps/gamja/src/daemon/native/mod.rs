@@ -33,6 +33,75 @@ pub fn inspect_devices(configuration: &Path) -> Result<String> {
 pub fn plan_placement(inventory: &Path) -> Result<String> {
     placement::plan_json(inventory)
 }
+pub fn plan_quorum(inventory: &Path) -> Result<String> {
+    placement::replication::plan_quorum_json(inventory)
+}
+pub fn plan_stripe(inventory: &Path) -> Result<String> {
+    placement::replication::plan_stripe_json(inventory)
+}
+pub fn inspect_stripes(configuration: &Path) -> Result<String> {
+    let settings = Settings::read(configuration)?;
+    let offline = pool::OfflinePool::open(&settings.recovered_members()?, settings.limits()?)?;
+    let state = pool::replication::ReplState::new(offline.raw_store());
+    let meta = state.load_meta()?;
+    let mut stripes = Vec::new();
+    let mut cursor = None;
+    while stripes.len() < 4096 {
+        let page = state.list_stripe_manifests(cursor, 256)?;
+        if page.is_empty() {
+            break;
+        }
+        cursor = page.last().map(|manifest| manifest.segment);
+        stripes.extend(page);
+        if stripes.len() % 256 != 0 {
+            break;
+        }
+    }
+    let (local_shards, local_shard_bytes) = settings
+        .replication
+        .as_ref()
+        .map(|repl| inspect_shard_directory(&repl.shard_directory))
+        .transpose()?
+        .unwrap_or((0, 0));
+    let summary = serde_json::json!({
+        "group": control::hex(&offline.id()),
+        "meta": meta,
+        "stripe_count": stripes.len(),
+        "local_shards": local_shards,
+        "local_shard_bytes": local_shard_bytes,
+        "stripes": stripes,
+    });
+    serde_json::to_string_pretty(&summary).map_err(|error| Error::Backend(Box::new(error)))
+}
+
+fn inspect_shard_directory(root: &Path) -> Result<(u64, u64)> {
+    const SHARD_HEADER_BYTES: u64 = 4096;
+    if !root.is_dir() {
+        return Ok((0, 0));
+    }
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    for bucket in std::fs::read_dir(root)? {
+        let bucket = bucket?;
+        if !bucket.file_type()?.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(bucket.path())? {
+            let entry = entry?;
+            if let Some(name) = entry.file_name().to_str()
+                && name.ends_with(".shard")
+                && !name.starts_with(".tmp-")
+            {
+                let len = entry.metadata()?.len();
+                if len >= SHARD_HEADER_BYTES {
+                    count = count.saturating_add(1);
+                    bytes = bytes.saturating_add(len - SHARD_HEADER_BYTES);
+                }
+            }
+        }
+    }
+    Ok((count, bytes))
+}
 
 pub fn move_files_pool(current: &Path, candidate: &Path) -> Result<()> {
     move_files_pool_checked(current, candidate, None, None)
@@ -290,6 +359,7 @@ fn run_settings(
     let bind_primary_shared = settings.s3.is_some()
         || settings.nfs.is_some()
         || settings.block.is_some()
+        || settings.replication.is_some()
         || settings
             .object_routing
             .as_ref()
@@ -523,6 +593,17 @@ async fn serve(
     } else {
         None
     };
+    let mut replication_handle = settings
+        .replication
+        .as_ref()
+        .map(|replication| lifecycle::ReplicationHandle::start(settings, replication, &pool))
+        .transpose()?;
+    let replication_address = replication_handle
+        .as_ref()
+        .map(lifecycle::ReplicationHandle::address);
+    if let Some(address) = replication_address {
+        eprintln!("Native replication RPC listening on {address}");
+    }
     let mut approval_workers = {
         let mut specs = Vec::new();
         specs.push((pool.as_ref(), settings.max_blocking_workers));
@@ -883,9 +964,11 @@ async fn serve(
             eprintln!("Native {name} owner RPC listening on {}", owner.address());
         }
     }
-    let mut owner_watch =
-        (object_owner.is_some() || block_owner.is_some() || approval_workers.is_active())
-            .then(|| tokio::time::interval(Duration::from_secs(1)));
+    let mut owner_watch = (object_owner.is_some()
+        || block_owner.is_some()
+        || replication_handle.is_some()
+        || approval_workers.is_active())
+    .then(|| tokio::time::interval(Duration::from_secs(1)));
     let maintenance = lifecycle::Maintenance::start(
         authority.clone(),
         files.clone(),
@@ -946,6 +1029,10 @@ async fn serve(
             nfs_batching: None,
             commit_metrics: None,
             frame_reads: None,
+            replication_rpc: replication_address,
+            replication: None,
+            reconcile: None,
+            stripe_manifest: None,
         }
     };
     loop {
@@ -956,6 +1043,10 @@ async fn serve(
                 }
                 if [&object_owner, &block_owner].iter().any(|owner| owner.as_ref().is_some_and(transport::ServerHandle::is_finished)) {
                     capture(&mut failure, Err(Error::ResourceExhausted("native owner RPC stopped".into())));
+                    break;
+                }
+                if replication_handle.as_ref().is_some_and(lifecycle::ReplicationHandle::is_server_finished) {
+                    capture(&mut failure, Err(Error::ResourceExhausted("native replication RPC stopped".into())));
                     break;
                 }
                 if approval_workers.has_failed() {
@@ -1091,14 +1182,187 @@ async fn serve(
                             }).transpose()?;
                             Ok::<_, Error>((store.generation()?, metrics))
                         }).await.map_err(|_|Error::ResourceExhausted("status worker failed".into()))??;
-                        let reply = ControlReply { ok:true, phase:"serving".into(), group:control::hex(&pool.id()), generation,
-                            handoff_token:None,error:None,s3:s3_address,nfs:nfs_address,registry:registry_address,auth:Some(auth_address),nfs_pairing:if matches!(request,ControlRequest::NfsPairing){nfs.as_ref().map(|server|server.pair_stats().into())}else{None},nfs_batching:if matches!(request,ControlRequest::NfsBatching){nfs.as_ref().map(|server|server.batch_stats().into())}else{None},commit_metrics,frame_reads:if matches!(request,ControlRequest::FrameReads){Some(pool.pool().blob().frame_read_stats().into())}else{None} };
+                        let reply = ControlReply {
+                            ok: true,
+                            phase: "serving".into(),
+                            group: control::hex(&pool.id()),
+                            generation,
+                            handoff_token: None,
+                            error: None,
+                            s3: s3_address,
+                            nfs: nfs_address,
+                            registry: registry_address,
+                            auth: Some(auth_address),
+                            nfs_pairing: if matches!(request, ControlRequest::NfsPairing) {
+                                nfs.as_ref().map(|server| server.pair_stats().into())
+                            } else {
+                                None
+                            },
+                            nfs_batching: if matches!(request, ControlRequest::NfsBatching) {
+                                nfs.as_ref().map(|server| server.batch_stats().into())
+                            } else {
+                                None
+                            },
+                            commit_metrics,
+                            frame_reads: if matches!(request, ControlRequest::FrameReads) {
+                                Some(pool.pool().blob().frame_read_stats().into())
+                            } else {
+                                None
+                            },
+                            replication_rpc: replication_address,
+                            replication: None,
+                            reconcile: None,
+                            stripe_manifest: None,
+                        };
+                        let _ = command.reply.send(reply);
+                    },
+                    ControlRequest::ReplicationStatus => {
+                        let Some(repl) = &replication_handle else {
+                            let _ = command.reply.send(route_reply(
+                                control::hex(&pool.id()),
+                                Err(Error::InvalidArgument("replication is not configured")),
+                            ));
+                            continue;
+                        };
+                        let controller = match repl.controller() {
+                            Ok(controller) => controller,
+                            Err(error) => {
+                                let _ = command.reply.send(route_reply(control::hex(&pool.id()), Err(error)));
+                                continue;
+                            }
+                        };
+                        let store = pool.raw_store();
+                        let result = tokio::task::spawn_blocking(move || {
+                            Ok::<_, Error>((store.generation()?, controller.status()?))
+                        })
+                        .await
+                        .map_err(|_| Error::ResourceExhausted("replication status worker failed".into()))
+                        .and_then(|inner| inner);
+                        let reply = match result {
+                            Ok((generation, status)) => ControlReply {
+                                ok: true,
+                                phase: "serving".into(),
+                                group: control::hex(&pool.id()),
+                                generation,
+                                handoff_token: None,
+                                error: None,
+                                s3: s3_address,
+                                nfs: nfs_address,
+                                registry: registry_address,
+                                auth: Some(auth_address),
+                                nfs_pairing: None,
+                                nfs_batching: None,
+                                commit_metrics: None,
+                                frame_reads: None,
+                                replication_rpc: replication_address,
+                                replication: Some(status),
+                                reconcile: None,
+                                stripe_manifest: None,
+                            },
+                            Err(error) => route_reply(control::hex(&pool.id()), Err(error)),
+                        };
+                        let _ = command.reply.send(reply);
+                    },
+                    ControlRequest::TriggerReconcile => {
+                        let Some(repl) = &replication_handle else {
+                            let _ = command.reply.send(route_reply(
+                                control::hex(&pool.id()),
+                                Err(Error::InvalidArgument("replication is not configured")),
+                            ));
+                            continue;
+                        };
+                        let controller = match repl.controller() {
+                            Ok(controller) => controller,
+                            Err(error) => {
+                                let _ = command.reply.send(route_reply(control::hex(&pool.id()), Err(error)));
+                                continue;
+                            }
+                        };
+                        let store = pool.raw_store();
+                        let result = tokio::task::spawn_blocking(move || {
+                            let report = controller.trigger_reconcile()?;
+                            Ok::<_, Error>((store.generation()?, report))
+                        })
+                        .await
+                        .map_err(|_| Error::ResourceExhausted("reconcile worker failed".into()))
+                        .and_then(|inner| inner);
+                        let reply = match result {
+                            Ok((generation, report)) => ControlReply {
+                                ok: true,
+                                phase: "serving".into(),
+                                group: control::hex(&pool.id()),
+                                generation,
+                                handoff_token: None,
+                                error: None,
+                                s3: s3_address,
+                                nfs: nfs_address,
+                                registry: registry_address,
+                                auth: Some(auth_address),
+                                nfs_pairing: None,
+                                nfs_batching: None,
+                                commit_metrics: None,
+                                frame_reads: None,
+                                replication_rpc: replication_address,
+                                replication: None,
+                                reconcile: Some(report),
+                                stripe_manifest: None,
+                            },
+                            Err(error) => route_reply(control::hex(&pool.id()), Err(error)),
+                        };
+                        let _ = command.reply.send(reply);
+                    },
+                    ControlRequest::SealSegment { segment, source, scheme } => {
+                        let Some(repl) = &replication_handle else {
+                            let _ = command.reply.send(route_reply(
+                                control::hex(&pool.id()),
+                                Err(Error::InvalidArgument("replication is not configured")),
+                            ));
+                            continue;
+                        };
+                        let controller = match repl.controller() {
+                            Ok(controller) => controller,
+                            Err(error) => {
+                                let _ = command.reply.send(route_reply(control::hex(&pool.id()), Err(error)));
+                                continue;
+                            }
+                        };
+                        let store = pool.raw_store();
+                        let result = tokio::task::spawn_blocking(move || {
+                            let manifest = controller.seal_segment(segment, &source, scheme)?;
+                            Ok::<_, Error>((store.generation()?, manifest))
+                        })
+                        .await
+                        .map_err(|_| Error::ResourceExhausted("seal segment worker failed".into()))
+                        .and_then(|inner| inner);
+                        let reply = match result {
+                            Ok((generation, manifest)) => ControlReply {
+                                ok: true,
+                                phase: "serving".into(),
+                                group: control::hex(&pool.id()),
+                                generation,
+                                handoff_token: None,
+                                error: None,
+                                s3: s3_address,
+                                nfs: nfs_address,
+                                registry: registry_address,
+                                auth: Some(auth_address),
+                                nfs_pairing: None,
+                                nfs_batching: None,
+                                commit_metrics: None,
+                                frame_reads: None,
+                                replication_rpc: replication_address,
+                                replication: None,
+                                reconcile: None,
+                                stripe_manifest: Some(manifest),
+                            },
+                            Err(error) => route_reply(control::hex(&pool.id()), Err(error)),
+                        };
                         let _ = command.reply.send(reply);
                     },
                     request @ (ControlRequest::Restart|ControlRequest::ReplaceDevice{..}|ControlRequest::RemoveDevice{..}) => {
                         match operation::begin(settings, pool.pool(), request) {
                             Ok(record)=>operation_record=Some(record),
-                            Err(error)=>{let _=command.reply.send(ControlReply{ok:false,phase:"rejected".into(),group:control::hex(&pool.id()),generation:0,handoff_token:None,error:Some(error.to_string()),s3:s3_address,nfs:nfs_address,registry:registry_address,auth:Some(auth_address),nfs_pairing:None,nfs_batching:None,commit_metrics:None,frame_reads:None});continue;}
+                            Err(error)=>{let _=command.reply.send(ControlReply{ok:false,phase:"rejected".into(),group:control::hex(&pool.id()),generation:0,handoff_token:None,error:Some(error.to_string()),s3:s3_address,nfs:nfs_address,registry:registry_address,auth:Some(auth_address),nfs_pairing:None,nfs_batching:None,commit_metrics:None,frame_reads:None,replication_rpc:replication_address,replication:None,reconcile:None,stripe_manifest:None});continue;}
                         }
                         restart_owner=true;planned=settings.nfs.is_some();drain_reply=Some(command.reply);break;
                     },
@@ -1127,6 +1391,26 @@ async fn serve(
         files.suspend_reclamation();
     }
     let _ = stop.send(true);
+    // Clean replication drain stage 1: stop SelfHealer, then drain replication RPC server.
+    if let Some(mut repl) = replication_handle.take() {
+        match tokio::task::spawn_blocking(move || {
+            let result = repl.stop_ingress();
+            (repl, result)
+        })
+        .await
+        {
+            Ok((repl, result)) => {
+                replication_handle = Some(repl);
+                capture(&mut failure, result);
+            }
+            Err(_) => capture(
+                &mut failure,
+                Err(Error::ResourceExhausted(
+                    "replication ingress shutdown failed".into(),
+                )),
+            ),
+        }
+    }
     let auth_stopping = tokio::spawn(auth_server.shutdown());
     if let Some(relocation) = &block_relocation {
         relocation.begin_drain();
@@ -1271,6 +1555,19 @@ async fn serve(
             )),
         ),
     }
+    // Clean replication drain stage 2: shut down QuorumCoordinator peer threads and release
+    // all remaining Arc<Runtime> / Arc<Store> handles before Owner::drain_arc_for_maintenance.
+    if let Some(repl) = replication_handle.take() {
+        match tokio::task::spawn_blocking(move || repl.shutdown_coordinator()).await {
+            Ok(result) => capture(&mut failure, result),
+            Err(_) => capture(
+                &mut failure,
+                Err(Error::ResourceExhausted(
+                    "replication coordinator shutdown failed".into(),
+                )),
+            ),
+        }
+    }
     let group = control::hex(&pool.id());
     let maintenance_allowed = failure.is_none();
     let maintenance_settings = settings.console.clone();
@@ -1400,6 +1697,10 @@ async fn serve(
             nfs_batching: None,
             commit_metrics: None,
             frame_reads: None,
+            replication_rpc: None,
+            replication: None,
+            reconcile: None,
+            stripe_manifest: None,
         };
         let _ = reply.send(response);
     }

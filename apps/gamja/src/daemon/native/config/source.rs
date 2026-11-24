@@ -136,6 +136,9 @@ impl Settings {
         if let Some(registry) = &mut settings.registry {
             registry.work_directory = resolve(base, &registry.work_directory);
         }
+        if let Some(replication) = &mut settings.replication {
+            replication.resolve_paths(base);
+        }
         for mapping in &mut settings.auth.mapping_files {
             *mapping = resolve(base, mapping);
         }
