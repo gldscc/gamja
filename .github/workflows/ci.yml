@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Nightly soak at 18:00 UTC (03:00 KST).
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Serialize runs on the single shared M1 Pro self-hosted runner so concurrent PR
+# pushes never collide on the persistent local Cargo cache volume.
+concurrency:
+  group: gamja-m1pro-ci
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    name: CI (Linux ARM64 on m1pro-ci)
+    if: >-
+      github.event_name != 'schedule' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on:
+      group: m1pro-ci
+      labels: [macOS, ARM64, m1pro]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run containerized Linux ARM64 CI pipeline
+        run: ./.github/ci/run.sh ci
+
+  heavy-nightly:
+    name: Heavy Nightly Soak & Real-Disk Durability (m1pro-ci)
+    needs: [ci]
+    if: >-
+      always() && !cancelled() &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && needs.ci.result == 'success')) &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on:
+      group: m1pro-ci
+      labels: [macOS, ARM64, m1pro]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run containerized Linux ARM64 nightly heavy soak
+        run: ./.github/ci/run.sh nightly

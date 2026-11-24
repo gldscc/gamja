@@ -10,6 +10,7 @@ volume = { path = "../volume" }
 
 [dev-dependencies]
 tempfile = "3"
+volume = { path = "../volume", features = ["test-fast-sync"] }
 
 [lints.rust]
 unsafe_code = "forbid"

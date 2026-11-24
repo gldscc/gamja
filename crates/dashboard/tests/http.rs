@@ -279,7 +279,7 @@ async fn console_reuses_real_auth_and_serves_only_cached_bounded_snapshots() -> 
 }
 
 #[test]
-fn telemetry_rejects_nonfinite_metrics_oversized_fields_and_unbounded_history() {
+fn telemetry_rejects_nonfinite_metrics_oversized_fields_and_unbounded_history() -> Result<()> {
     let mut s: Snapshot =
         serde_json::from_str(include_str!("../examples/fixtures/overview.json")).unwrap();
     s.validate().unwrap();
@@ -291,10 +291,8 @@ fn telemetry_rejects_nonfinite_metrics_oversized_fields_and_unbounded_history() 
     s.runtime.name = "Gamja".into();
     s.history.resize(121, s.history[0].clone());
     assert!(s.validate().is_err());
-}
 
-#[test]
-fn native_telemetry_is_read_only_and_does_not_invent_performance_measurements() -> Result<()> {
+    // Native telemetry is read-only and never invents performance measurements.
     let directory = tempfile::tempdir()?;
     let group = volume::device::Group::create_image(
         directory.path().join("volume.image"),

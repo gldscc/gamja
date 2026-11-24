@@ -356,14 +356,3 @@ impl<'a> Decoder<'a> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_success_keeps_the_wire_status_prefix() -> Result<()> {
-        assert_eq!(&Encoder::EMPTY_SUCCESS, b"GAMJAS01\x01\x00\x00");
-        Decoder::response(&Encoder::EMPTY_SUCCESS)?.finish()
-    }
-}

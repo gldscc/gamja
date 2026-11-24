@@ -66,8 +66,8 @@ impl Directory for Catalog {
                         "pending creation has different settings".into(),
                     ));
                 }
-                let _legacy = if r.kind == Kind::Share {
-                    self.legacy
+                let _root_nfs_gate = if r.kind == Kind::Share {
+                    self.root_nfs_dataset
                         .map(|d| self.gates[d as usize % 64].close())
                         .transpose()?
                 } else {
@@ -99,15 +99,15 @@ impl Directory for Catalog {
                 return Ok(pending.container);
             }
         }
-        let _legacy = if r.kind == Kind::Share {
-            self.legacy
+        let _root_nfs_gate = if r.kind == Kind::Share {
+            self.root_nfs_dataset
                 .map(|d| self.gates[d as usize % 64].close())
                 .transpose()?
         } else {
             None
         };
         if r.kind == Kind::Share
-            && let Some(d) = self.legacy
+            && let Some(d) = self.root_nfs_dataset
         {
             let cache = self.files.lock().unwrap();
             let f = &cache.get(&d).ok_or(Error::NotFound)?.files;
@@ -115,7 +115,7 @@ impl Directory for Catalog {
                 Err(filesystem::model::Error::NotFound) => {}
                 Ok(_) => {
                     return Err(Error::Conflict(
-                        "share name conflicts with a legacy root entry".into(),
+                        "share name conflicts with a root NFS export entry".into(),
                     ));
                 }
                 Err(e) => return Err(map(e)),
@@ -264,7 +264,7 @@ impl Directory for Catalog {
             {
                 return Err(Error::Conflict("bucket is not empty".into()));
             }
-            if self.legacy == Some(c.dataset) {
+            if self.root_nfs_dataset == Some(c.dataset) {
                 let f = self
                     .files
                     .lock()

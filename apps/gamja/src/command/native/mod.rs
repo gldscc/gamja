@@ -355,8 +355,9 @@ fn handoff(value: &str) -> Result<nfs::HandoffToken> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn token_rejects_length_unicode_and_nonhex() {
+    fn create_image_creates_canonical_pool_and_validates_flags_and_tokens() -> Result<()> {
         for value in [
             String::new(),
             "a".repeat(127),
@@ -365,10 +366,7 @@ mod tests {
         ] {
             assert!(handoff(&value).is_err());
         }
-    }
 
-    #[test]
-    fn create_image_creates_canonical_pool_and_rejects_extra_format_flags() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("pool.img");
         let mut args = vec![
@@ -418,7 +416,7 @@ mod tests {
             ::volume::Limits::default(),
         )?);
 
-        // format-device fails closed without --approval-directory or with /dev / relative paths.
+        // format-device fails closed without --approval-directory or with /dev paths.
         assert!(matches!(
             volume::run(&[
                 OsString::from("format-device"),
@@ -437,31 +435,6 @@ mod tests {
             ]),
             Err(Error::InvalidArgument(_))
         ));
-        Ok(())
-    }
-
-    #[test]
-    fn native_gc_reopens_the_shared_approval_format() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let paths = [dir.path().join("pool.img")];
-        let limits = ::volume::Limits::default();
-        let pool = pool::Pool::create_image(&paths[0], 256 << 20, limits.clone())?;
-        let id = pool.id();
-        drop(pool);
-        let settings = dir.path().join("native.toml");
-        std::fs::write(
-            &settings,
-            concat!(
-                "devices=[\"pool.img\"]\ncontrol_socket=\"run/native.sock\"\n",
-                "[auth]\nbind=\"127.0.0.1:0\"\npublic_origin=\"http://127.0.0.1\"\n",
-                "allow_insecure_loopback=true\n",
-            ),
-        )?;
-        volume::run(&[OsString::from("gc"), settings.into_os_string()])?;
-        assert_eq!(
-            pool::Pool::open_shared::<(), 1>(&paths, None, limits)?.id(),
-            id
-        );
         Ok(())
     }
 }

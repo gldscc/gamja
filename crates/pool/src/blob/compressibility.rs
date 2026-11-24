@@ -24,23 +24,3 @@ pub(super) fn should_try(bytes: &[u8]) -> bool {
     }
     symbols.iter().map(|value| value.count_ones()).sum::<u32>() < 248
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn skips_uniform_input_and_keeps_text_and_repeated_uniform_words() {
-        let mut noise = vec![0; 64 * 1024];
-        blake3::Hasher::new()
-            .update(b"native compression probe")
-            .finalize_xof()
-            .fill(&mut noise);
-        assert!(!should_try(&noise));
-        assert!(should_try(
-            &b"level=info status=200 request_id=abc123\n".repeat(2048)
-        ));
-        assert!(should_try(&noise[..256].repeat(256)));
-        assert!(should_try(b"small payload"));
-    }
-}

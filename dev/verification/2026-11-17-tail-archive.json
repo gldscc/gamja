@@ -1,8 +1,0 @@
-{
-  "archive": "2026-11-17-tail-raw.tar.gz",
-  "bytes": 333103329,
-  "sha256": "b01a0cf078109ecade4b813d8f19ad88aecf39b12405e4250da16ce80b510742",
-  "members": 9426,
-  "actual_fixture_secret_scan": "PASS; credentials/JWT/private key/password excluded",
-  "readback_all_member_SHA256": "PASS"
-}

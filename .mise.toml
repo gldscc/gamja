@@ -3,6 +3,7 @@ rust = "1.99.1"
 python = "3.13.18"
 helm = "4.3.1"
 docker-compose = "2.40.3"
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.152"
 
 [tasks.build]
 description = "Build a component or the Docker images"
@@ -42,15 +43,31 @@ run = "cargo test --locked -p gamja"
 
 [tasks."test:control-plane"]
 description = "Test the placement authority and its outage boundary"
-run = ["cargo test --locked -p control-plane", "cargo test --locked -p gamja --test native_daemon_config control_outage"]
+run = ["cargo test --locked -p control-plane", "cargo test --locked -p gamja --test integration control_outage"]
 
 [tasks."test:block-csi"]
 description = "Run the Block CSI package tests"
 run = "cargo test --locked -p gamja-block-csi"
 
+[tasks."test:p0"]
+description = "Run ~100 curated P0 spine tests across every subsystem with dev/test-only fast-sync"
+run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked --workspace --profile p0"
+
+[tasks."test:fast"]
+description = "Run standard workspace tests with dev/test-only fast-sync"
+run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked --workspace --profile fast"
+
+[tasks."test:durability"]
+description = "Run crash, SIGKILL, flush-barrier, and recovery tests with real OS sync"
+run = "GAMJA_TEST_FAST_SYNC=0 cargo nextest run --locked --workspace --profile durability"
+
+[tasks."test:heavy"]
+description = "Run heavy soak and throughput stress tests with real OS sync"
+run = "GAMJA_TEST_FAST_SYNC=0 cargo nextest run --locked --workspace --profile heavy --run-ignored only"
+
 [tasks."test:all"]
-description = "Run the workspace tests, excluding ignored manual tests"
-run = "cargo test --locked --workspace"
+description = "Run fast workspace tests followed by real-sync durability tests"
+run = ["mise run test:fast", "mise run test:durability"]
 
 [tasks.check]
 description = "Check Rust, Docker Compose, Helm, or all"

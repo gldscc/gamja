@@ -41,20 +41,54 @@ fn scoped_claims_inheritance_and_deny_override_do_not_trust_role_named_claims() 
     );
 }
 #[test]
-fn s3_requires_whole_bucket_list_permission_but_catalog_can_filter() {
-    let a=policy("g, groups:developers, role:viewer\np, role:viewer, buckets, get, data, allow\np, role:viewer, objects, get, data/team/*, allow").bind(&identity());
+fn s3_bucket_listing_provisioning_and_subtree_coverage_enforce_denies() {
+    let id = identity();
+    let a = policy(
+        "g, groups:developers, role:viewer\np, role:viewer, buckets, get, data, allow\np, role:viewer, objects, get, data/team/*, allow",
+    )
+    .bind(&id);
     assert!(a.s3("s3:ListBucket", "arn:aws:s3:::data", false));
     assert!(!a.s3("s3:ListBucket", "arn:aws:s3:::data", true));
     assert!(a.s3("s3:GetObject", "arn:aws:s3:::data/team/file", true));
     assert!(!a.s3("s3:DeleteObject", "arn:aws:s3:::data/team/file", true));
-    let a=policy("g, developers, role:all\np, role:all, buckets, get, *, allow\np, role:all, objects, get, data/*, allow").bind(&identity());
+    let a = policy(
+        "g, developers, role:all\np, role:all, buckets, get, *, allow\np, role:all, objects, get, data/*, allow",
+    )
+    .bind(&id);
     assert!(a.s3("s3:ListBucket", "arn:aws:s3:::data", true));
     assert!(a.s3("s3:ListAllMyBuckets", "*", true));
-    let a = policy("g, developers, role:all\np, role:all, buckets, get, data, allow\np, role:all, objects, get, data/*, allow\np, role:all, objects, get, other/private/*, deny").bind(&identity());
+    let a = policy(
+        "g, developers, role:all\np, role:all, buckets, get, data, allow\np, role:all, objects, get, data/*, allow\np, role:all, objects, get, other/private/*, deny",
+    )
+    .bind(&id);
     assert!(a.s3("s3:ListBucket", "arn:aws:s3:::data", true));
+
+    let a = policy(
+        "g, groups:developers, role:team\np, role:team, buckets, create, team-*, allow\np, role:team, buckets, create, team-private, deny\np, role:team, shares, create, team-*, allow",
+    )
+    .bind(&id);
+    assert!(a.can_attempt("buckets", "create"));
+    assert!(a.can_attempt("shares", "create"));
+    assert!(!a.can_attempt("buckets", "delete"));
+    assert!(a.s3("s3:CreateBucket", "arn:aws:s3:::team-data", true));
+    assert!(!a.s3("s3:CreateBucket", "arn:aws:s3:::other-data", true));
+    assert!(!a.s3("s3:CreateBucket", "arn:aws:s3:::team-private", true));
+
+    assert!(covers_prefix("team-*/docs/*", "team-a/docs/"));
+    assert!(covers_prefix("team-*/*", "team-a/docs/deep/"));
+    assert!(!covers_prefix("team-*/docs/*.txt", "team-a/docs/"));
+    assert!(!covers_prefix("team-a/docs/", "team-a/docs/"));
+    let a = policy(
+        "g, groups:developers, role:dav\np, role:dav, files, *, team-*/*, allow\np, role:dav, files, *, team-a/private/*, deny",
+    )
+    .bind(&id);
+    assert!(a.subtree("files", "delete", "team-a/docs/"));
+    assert!(!a.subtree("files", "delete", "team-a/"));
+    assert!(!a.subtree("files", "delete", "other/"));
 }
+
 #[test]
-fn default_role_is_explicit_and_settings_are_bounded() {
+fn claims_capture_glob_csv_and_policy_settings_validation() {
     let mut settings = Settings {
         scopes: vec!["groups".into()],
         default_role: Some("role:viewer".into()),
@@ -65,15 +99,25 @@ fn default_role_is_explicit_and_settings_are_bounded() {
             .bind(&identity())
             .allows("buckets", "get", "public")
     );
-    settings.policy_csv = "p, role:viewer, objects, get, [anything], allow".into();
-    assert!(Policy::new(settings.clone()).is_err());
-    settings.policy_csv = "g, developers, administrator".into();
-    assert!(Policy::new(settings.clone()).is_err());
-    settings.policy_csv = "g, developers, role:viewer\n".repeat(513);
-    assert!(Policy::new(settings).is_err());
-}
-#[test]
-fn captures_only_selected_signed_claims_and_verified_email() {
+    for bad_csv in [
+        "p, role:viewer, objects, get, [anything], allow".into(),
+        "g, developers, administrator".into(),
+        "g, developers, role:viewer\n".repeat(513),
+        "g, \"unclosed, role:viewer".into(),
+        "g, \"group\"junk, role:viewer".into(),
+        "g, group, role:viewer, extra".into(),
+    ] {
+        settings.policy_csv = bad_csv;
+        assert!(Policy::new(settings.clone()).is_err());
+    }
+
+    let mut dn_id = identity();
+    dn_id.groups = vec!["CN=Storage,OU=Engineering".into()];
+    let p = policy(
+        "g, \"groups:CN=Storage,OU=Engineering\", role:viewer\np, role:viewer, buckets, get, data, allow",
+    );
+    assert!(p.bind(&dn_id).allows("buckets", "get", "data"));
+
     let extra = BTreeMap::from([
         ("realm_access".into(), json!({"roles":["storage-readers"]})),
         ("https://claims.example/team".into(), json!("team-a")),
@@ -97,9 +141,7 @@ fn captures_only_selected_signed_claims_and_verified_email() {
         claims::capture(&scopes, &verified).unwrap()["email"],
         vec!["alice@example.com"]
     );
-}
-#[test]
-fn glob_is_literal_except_for_star_and_handles_repeated_segments() {
+
     for (p, t, expected) in [
         ("a*b*c", "abc", true),
         ("a*b*c", "axbyc", true),
@@ -117,51 +159,4 @@ fn glob_is_literal_except_for_star_and_handles_repeated_segments() {
         Some(("devices", "replace", "group/2".into()))
     );
     assert!(operation("replace", "group", Some(u64::MAX)).is_none());
-}
-
-#[test]
-fn csv_accepts_quoted_group_dns_and_rejects_malformed_columns() {
-    let mut id = identity();
-    id.groups = vec!["CN=Storage,OU=Engineering".into()];
-    let p = policy(
-        "g, \"groups:CN=Storage,OU=Engineering\", role:viewer\np, role:viewer, buckets, get, data, allow",
-    );
-    assert!(p.bind(&id).allows("buckets", "get", "data"));
-    for csv in [
-        "g, \"unclosed, role:viewer",
-        "g, \"group\"junk, role:viewer",
-        "g, group, role:viewer, extra",
-    ] {
-        assert!(
-            Policy::new(Settings {
-                scopes: vec!["groups".into()],
-                default_role: None,
-                policy_csv: csv.into()
-            })
-            .is_err()
-        );
-    }
-}
-
-#[test]
-fn scoped_provisioning_button_is_a_hint_and_actual_names_still_obey_denies() {
-    let a=policy("g, groups:developers, role:team\np, role:team, buckets, create, team-*, allow\np, role:team, buckets, create, team-private, deny\np, role:team, shares, create, team-*, allow").bind(&identity());
-    assert!(a.can_attempt("buckets", "create"));
-    assert!(a.can_attempt("shares", "create"));
-    assert!(!a.can_attempt("buckets", "delete"));
-    assert!(a.s3("s3:CreateBucket", "arn:aws:s3:::team-data", true));
-    assert!(!a.s3("s3:CreateBucket", "arn:aws:s3:::other-data", true));
-    assert!(!a.s3("s3:CreateBucket", "arn:aws:s3:::team-private", true));
-}
-
-#[test]
-fn subtree_authorization_proves_full_coverage_and_rejects_hidden_descendants() {
-    assert!(covers_prefix("team-*/docs/*", "team-a/docs/"));
-    assert!(covers_prefix("team-*/*", "team-a/docs/deep/"));
-    assert!(!covers_prefix("team-*/docs/*.txt", "team-a/docs/"));
-    assert!(!covers_prefix("team-a/docs/", "team-a/docs/"));
-    let a=policy("g, groups:developers, role:dav\np, role:dav, files, *, team-*/*, allow\np, role:dav, files, *, team-a/private/*, deny").bind(&identity());
-    assert!(a.subtree("files", "delete", "team-a/docs/"));
-    assert!(!a.subtree("files", "delete", "team-a/"));
-    assert!(!a.subtree("files", "delete", "other/"));
 }

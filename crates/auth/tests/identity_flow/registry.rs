@@ -74,14 +74,17 @@ impl Registry for Catalog {
     }
 }
 #[tokio::test]
-async fn registry_only_sessions_do_not_gain_s3_or_admin_and_native_grants_are_not_bypassed() {
+async fn registry_sessions_enforce_native_grants_and_rbac_intersection() {
     let idp = Idp::start().await;
     let catalog = Arc::new(Catalog::new());
-    let mut config = idp.config();
-    config.initial_mappings.clear();
-    config.console = Some(Arc::new(ShellFixture));
-    config.user_registry = Some(catalog.clone());
-    let authority = Authority::new(Arc::new(Memory::default()), config)
+    let base_config = || {
+        let mut config = idp.config();
+        config.initial_mappings.clear();
+        config.console = Some(Arc::new(ShellFixture));
+        config.user_registry = Some(catalog.clone());
+        config
+    };
+    let authority = Authority::new(Arc::new(Memory::default()), base_config())
         .await
         .unwrap();
     let session = oidc_session(&idp, &authority).await;
@@ -100,7 +103,7 @@ async fn registry_only_sessions_do_not_gain_s3_or_admin_and_native_grants_are_no
         .unwrap();
     let root = format!("http://{}/console/api/user/registry", server.local_addr());
     let client = reqwest::Client::new();
-    let post = |suffix: &str, body: Value| {
+    let post = |root: &str, session: &auth::ConsoleSession, suffix: &str, body: Value| {
         client
             .post(format!("{root}/{suffix}"))
             .header("Origin", "http://127.0.0.1:33333")
@@ -108,40 +111,43 @@ async fn registry_only_sessions_do_not_gain_s3_or_admin_and_native_grants_are_no
             .header("X-CSRF-Token", &session.csrf_token)
             .json(&body)
     };
-    let page: Value = post("query", json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let page = json_resp(post(&root, &session, "query", json!({}))).await;
     assert_eq!(page["items"], json!(["team/app"]));
     let cursor = page["next_cursor"].as_str().unwrap();
     assert!(!cursor.contains("private"));
     let before = catalog.calls.load(Ordering::SeqCst);
     assert_eq!(
-        post("query", json!({"prefix":"team/","after":cursor}))
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        status(post(
+            &root,
+            &session,
+            "query",
+            json!({"prefix":"team/","after":cursor})
+        ))
+        .await,
         400
     );
     assert_eq!(catalog.calls.load(Ordering::SeqCst), before);
-    let tags: Value = post("query", json!({"repository":"team/app"}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let tags = json_resp(post(
+        &root,
+        &session,
+        "query",
+        json!({"repository":"team/app"}),
+    ))
+    .await;
     assert_eq!(tags["items"][0]["reference"], "latest");
     assert_eq!(tags["can_delete"], false);
+    let delete_body = json!({"operation":"delete","repository":"team/app","reference":"latest","revision":"b".repeat(64)});
     let before = catalog.calls.load(Ordering::SeqCst);
-    assert_eq!(post("command",json!({"operation":"delete","repository":"team/app","reference":"latest","revision":"b".repeat(64)})).send().await.unwrap().status(),401);
+    assert_eq!(
+        status(post(&root, &session, "command", delete_body.clone())).await,
+        401
+    );
     assert_eq!(catalog.calls.load(Ordering::SeqCst), before);
     catalog.native_delete.store(true, Ordering::SeqCst);
-    assert_eq!(post("command",json!({"operation":"delete","repository":"team/app","reference":"latest","revision":"b".repeat(64)})).send().await.unwrap().status(),200);
+    assert_eq!(
+        status(post(&root, &session, "command", delete_body.clone())).await,
+        200
+    );
     catalog.enabled.store(false, Ordering::SeqCst);
     assert!(authority.user_session(&session.cookie).await.is_err());
     authority
@@ -150,18 +156,15 @@ async fn registry_only_sessions_do_not_gain_s3_or_admin_and_native_grants_are_no
         .unwrap();
     server.shutdown().await.unwrap();
     authority.quiesce(Duration::from_secs(2)).await.unwrap();
-}
-#[tokio::test]
-async fn registry_claim_rbac_is_intersected_with_native_permissions() {
-    let idp = Idp::start().await;
-    let catalog = Arc::new(Catalog::new());
-    catalog.native_delete.store(true, Ordering::SeqCst);
-    let mut config = idp.config();
-    config.initial_mappings.clear();
-    config.console = Some(Arc::new(ShellFixture));
-    config.user_registry = Some(catalog.clone());
-    config.rbac=Some(Arc::new(auth::rbac::Policy::new(auth::rbac::Settings{scopes:vec!["groups".into()],default_role:None,policy_csv:"g, groups:operators, role:reader\np, role:reader, registry, catalog, *, allow\np, role:reader, registry, pull, team/*, allow\np, role:reader, registry, delete, *, deny".into()}).unwrap()));
-    let authority = Authority::new(Arc::new(Memory::default()), config)
+
+    // Claim RBAC intersects native permissions: RBAC denies create/delete even when native allows delete.
+    catalog.enabled.store(true, Ordering::SeqCst);
+    let mut rbac_config = base_config();
+    rbac_config.rbac = Some(rbac_policy(
+        &["groups"],
+        "g, groups:operators, role:reader\np, role:reader, registry, catalog, *, allow\np, role:reader, registry, pull, team/*, allow\np, role:reader, registry, delete, *, deny",
+    ));
+    let authority = Authority::new(Arc::new(Memory::default()), rbac_config)
         .await
         .unwrap();
     let session = oidc_session(&idp, &authority).await;
@@ -171,44 +174,33 @@ async fn registry_claim_rbac_is_intersected_with_native_permissions() {
         .await
         .unwrap();
     let root = format!("http://{}/console/api/user/registry", server.local_addr());
-    let client = reqwest::Client::new();
-    let post = |suffix: &str, body: Value| {
-        client
-            .post(format!("{root}/{suffix}"))
-            .header("Origin", "http://127.0.0.1:33333")
-            .header("Cookie", format!("gamja_session={}", session.cookie))
-            .header("X-CSRF-Token", &session.csrf_token)
-            .json(&body)
-    };
-    let page: Value = post("query", json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let page = json_resp(post(&root, &session, "query", json!({}))).await;
     assert_eq!(page["items"], json!(["team/app"]));
     assert_eq!(page["can_create"], false);
     let before = catalog.calls.load(Ordering::SeqCst);
     assert_eq!(
-        post(
+        status(post(
+            &root,
+            &session,
             "command",
             json!({"operation":"create","repository":"team/app"})
-        )
-        .send()
-        .await
-        .unwrap()
-        .status(),
+        ))
+        .await,
         401
     );
-    assert_eq!(post("command",json!({"operation":"delete","repository":"team/app","reference":"latest","revision":"b".repeat(64)})).send().await.unwrap().status(),401);
+    assert_eq!(
+        status(post(&root, &session, "command", delete_body)).await,
+        401
+    );
     assert_eq!(catalog.calls.load(Ordering::SeqCst), before);
     assert_eq!(
-        post("query", json!({"repository":"private","is_admin":true}))
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        status(post(
+            &root,
+            &session,
+            "query",
+            json!({"repository":"private","is_admin":true})
+        ))
+        .await,
         400
     );
     server.shutdown().await.unwrap();

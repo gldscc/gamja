@@ -135,7 +135,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn relocation_uses_pool_identity_instead_of_its_hex_spelling() {
+    fn placement_preserves_lane_order_and_relocation_uses_pool_identity() {
         let source = Route {
             shard: 7,
             epoch: 2,
@@ -150,10 +150,7 @@ mod tests {
         assert!(is_route_successor(&source, &next));
         next.shard += 1;
         assert!(!is_route_successor(&source, &next));
-    }
 
-    #[test]
-    fn placement_preserves_lane_order_and_advances_for_any_relocated_lane() {
         let stripe = config::STRIPE_BYTES;
         let mut grant = PublishGrant {
             bytes: stripe * 8,

@@ -3,7 +3,15 @@ use model::Error;
 
 #[test]
 fn unauthorized_mutations_are_rejected_before_backend_state_changes() -> Result<()> {
+    let address = SocketAddr::from(([127, 0, 0, 1], 1));
+    assert!(MetadataClient::new(address, "short").is_err());
+    assert!(BlobClient::new(address, format!("{TOKEN}\r\nInjected: value")).is_err());
+
     let (_parent, backend, server, _client) = metadata_server();
+    let mut bad_config = config();
+    bad_config.max_connections = 0;
+    assert!(start_metadata(bad_config, backend.clone()).is_err());
+
     assert!(matches!(
         MetadataClient::new(server.address(), "ffffffffffffffffffffffffffffffff"),
         Err(Error::Unauthorized)
@@ -17,47 +25,8 @@ fn unauthorized_mutations_are_rejected_before_backend_state_changes() -> Result<
     e.request_value(&r)?;
     let response = raw(server.address(), "/v1/metadata", &e.finish()?, None)?;
     assert!(response.starts_with(b"HTTP/1.1 401"));
-    server.shutdown()?;
-    Ok(())
-}
 
-#[test]
-fn malformed_fields_and_trailing_bytes_do_not_execute_mutations() -> Result<()> {
-    let (_parent, backend, server, _client) = metadata_server();
-    let r = request(OperationId(92), "file");
-    let mut e = Encoder::request(wire::BEGIN);
-    e.request_value(&r)?;
-    e.u8(255);
-    let response = raw(server.address(), "/v1/metadata", &e.finish()?, Some(TOKEN))?;
-    assert!(response.starts_with(b"HTTP/1.1 400"));
-    assert!(matches!(
-        backend.decision(DatasetId(7), OperationId(92)),
-        Err(Error::NotFound)
-    ));
-    let mut e = Encoder::request(wire::HEAD);
-    e.dataset(DatasetId(7));
-    e.u32(u32::MAX);
-    let response = raw(server.address(), "/v1/metadata", &e.finish()?, Some(TOKEN))?;
-    assert!(response.starts_with(b"HTTP/1.1 400"));
-    server.shutdown()?;
-    Ok(())
-}
-
-#[test]
-fn token_and_configuration_limits_reject_unsafe_header_values() -> Result<()> {
-    let address = SocketAddr::from(([127, 0, 0, 1], 1));
-    assert!(MetadataClient::new(address, "short").is_err());
-    assert!(BlobClient::new(address, format!("{}\r\nInjected: value", TOKEN)).is_err());
-    let (_parent, backend, _server, _client) = metadata_server();
-    let mut config = config();
-    config.max_connections = 0;
-    assert!(start_metadata(config, backend).is_err());
-    Ok(())
-}
-
-#[test]
-fn authentication_does_not_wait_for_an_untrusted_request_body() -> Result<()> {
-    let (_parent, _backend, server, _client) = metadata_server();
+    // Auth rejects without waiting for an untrusted 1 GiB body.
     let mut stream = TcpStream::connect(server.address())?;
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
     write!(
@@ -67,31 +36,8 @@ fn authentication_does_not_wait_for_an_untrusted_request_body() -> Result<()> {
     let mut first = [0; 64];
     let count = stream.read(&mut first)?;
     assert!(first[..count].starts_with(b"HTTP/1.1 401"));
-    server.shutdown()?;
-    Ok(())
-}
 
-#[test]
-fn unsupported_wire_versions_do_not_execute_operations() -> Result<()> {
-    let (_parent, backend, server, _client) = metadata_server();
-    let r = request(OperationId(94), "version");
-    let mut e = Encoder::request(wire::BEGIN);
-    e.request_value(&r)?;
-    let mut bytes = e.finish()?;
-    bytes[8..10].copy_from_slice(&2u16.to_le_bytes());
-    let response = raw(server.address(), "/v1/metadata", &bytes, Some(TOKEN))?;
-    assert!(response.starts_with(b"HTTP/1.1 400"));
-    assert!(matches!(
-        backend.decision(r.dataset_id, r.operation_id),
-        Err(Error::NotFound)
-    ));
-    server.shutdown()?;
-    Ok(())
-}
-
-#[test]
-fn duplicate_authorization_and_excess_header_count_are_rejected() -> Result<()> {
-    let (_parent, backend, server, _client) = metadata_server();
+    // Duplicate Authorization headers are rejected.
     let mut stream = TcpStream::connect(server.address())?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     write!(
@@ -101,6 +47,58 @@ fn duplicate_authorization_and_excess_header_count_are_rejected() -> Result<()> 
     let mut response = Vec::new();
     stream.read_to_end(&mut response)?;
     assert!(response.starts_with(b"HTTP/1.1 401"));
+    assert!(matches!(
+        backend.decision(DatasetId(7), OperationId(91)),
+        Err(Error::NotFound)
+    ));
+
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn malformed_wire_versions_trailing_bytes_and_excess_headers_do_not_execute_mutations() -> Result<()>
+{
+    let (_parent, backend, server, _client) = metadata_server();
+
+    // Trailing bytes on BEGIN do not mutate backend state.
+    let r = request(OperationId(92), "file");
+    let mut e = Encoder::request(wire::BEGIN);
+    e.request_value(&r)?;
+    e.u8(255);
+    assert!(
+        raw(server.address(), "/v1/metadata", &e.finish()?, Some(TOKEN))?
+            .starts_with(b"HTTP/1.1 400")
+    );
+    assert!(matches!(
+        backend.decision(DatasetId(7), OperationId(92)),
+        Err(Error::NotFound)
+    ));
+
+    // Oversized length field on HEAD is rejected.
+    let mut e = Encoder::request(wire::HEAD);
+    e.dataset(DatasetId(7));
+    e.u32(u32::MAX);
+    assert!(
+        raw(server.address(), "/v1/metadata", &e.finish()?, Some(TOKEN))?
+            .starts_with(b"HTTP/1.1 400")
+    );
+
+    // Unsupported wire version does not execute mutations.
+    let r = request(OperationId(94), "version");
+    let mut e = Encoder::request(wire::BEGIN);
+    e.request_value(&r)?;
+    let mut bytes = e.finish()?;
+    bytes[8..10].copy_from_slice(&2u16.to_le_bytes());
+    assert!(
+        raw(server.address(), "/v1/metadata", &bytes, Some(TOKEN))?.starts_with(b"HTTP/1.1 400")
+    );
+    assert!(matches!(
+        backend.decision(r.dataset_id, r.operation_id),
+        Err(Error::NotFound)
+    ));
+
+    // Excess header count does not execute mutations.
     let r = request(OperationId(95), "headers");
     let mut e = Encoder::request(wire::BEGIN);
     e.request_value(&r)?;
@@ -124,6 +122,7 @@ fn duplicate_authorization_and_excess_header_count_are_rejected() -> Result<()> 
         backend.decision(r.dataset_id, r.operation_id),
         Err(Error::NotFound)
     ));
+
     server.shutdown()?;
     Ok(())
 }

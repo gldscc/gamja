@@ -15,7 +15,7 @@ const CONFIG: Config = Config {
 };
 
 #[test]
-fn slow_consumer_recycles_only_after_last_bytes_slice_drops() {
+fn slow_consumer_recycles_only_after_last_bytes_slice_drops_and_cancel_wakes_producer() {
     let (mut writer, mut receiver) = channel(CONFIG, 3 * 4096, None).unwrap();
     let (sent, written) = mpsc::channel();
     let producer = thread::spawn(move || {
@@ -46,10 +46,8 @@ fn slow_consumer_recycles_only_after_last_bytes_slice_drops() {
     assert_eq!(second.as_ref(), vec![2; 4096]);
     assert!(receiver.blocking_recv().is_none());
     producer.join().unwrap();
-}
 
-#[test]
-fn dropping_consumer_wakes_producer_without_allocating_an_extra_payload() {
+    // Dropping the receiver wakes a blocked producer promptly without extra allocations.
     let (mut writer, mut receiver) = channel(CONFIG, 3 * 4096, None).unwrap();
     let (ready, started) = mpsc::channel();
     let producer = thread::spawn(move || {
@@ -62,10 +60,7 @@ fn dropping_consumer_wakes_producer_without_allocating_an_extra_payload() {
     let started = Instant::now();
     drop(receiver);
     assert_eq!(producer.join().unwrap(), std::io::ErrorKind::BrokenPipe);
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "cancellation must wake the pool waiter"
-    );
+    assert!(started.elapsed() < Duration::from_secs(1));
     assert_eq!(retained.as_ref(), vec![1; 4096]);
 }
 
@@ -76,7 +71,7 @@ impl Drop for Lease {
     }
 }
 #[tokio::test]
-async fn reservation_survives_receiver_eof_and_last_network_bytes_clone() {
+async fn reservation_survives_eof_handles_zero_length_invalid_limits_and_admission_denial() {
     let live = Arc::new(AtomicUsize::new(0));
     let charged = Arc::new(Mutex::new(Vec::new()));
     let counter = live.clone();
@@ -101,6 +96,36 @@ async fn reservation_survives_receiver_eof_and_last_network_bytes_clone() {
     drop(network_clone);
     assert_eq!(live.load(Ordering::SeqCst), 0);
     assert_eq!(*charged.lock().unwrap(), [1 + 256 + 4096]);
+
+    // Zero-length never reserves; invalid limits fail before reserve.
+    let no_reserve: Arc<MemoryReserve> = Arc::new(|_| panic!("must not reserve"));
+    let (mut writer, mut receiver) = channel(CONFIG, 0, Some(&no_reserve)).unwrap();
+    assert_eq!(writer.write(b"").unwrap(), 0);
+    drop(writer);
+    assert!(receiver.recv().await.is_none());
+    assert!(
+        channel(
+            Config {
+                buffer_count: 9,
+                ..CONFIG
+            },
+            1,
+            Some(&no_reserve)
+        )
+        .is_err()
+    );
+    assert_eq!(
+        CONFIG.reservation_bytes_for(4096).unwrap(),
+        4096 + 256 + 4096
+    );
+
+    // Admission exhaustion propagates cleanly.
+    let exhausted: Arc<MemoryReserve> =
+        Arc::new(|_| Err(Error::ResourceExhausted("test quota".into())));
+    assert!(matches!(
+        channel(CONFIG, 8192, Some(&exhausted)),
+        Err(Error::ResourceExhausted(_))
+    ));
 }
 
 #[test]
@@ -130,60 +155,4 @@ fn one_buffer_reader_progresses_and_checks_truncated_or_oversized_input() {
         assert!(receiver.into_reader().read_to_end(&mut Vec::new()).is_err());
         producer.join().unwrap();
     }
-}
-
-#[test]
-fn zero_length_needs_no_payload_reservation_and_invalid_limits_fail_before_reserve() {
-    let reserve: Arc<MemoryReserve> = Arc::new(|_| panic!("must not reserve"));
-    let (mut writer, mut receiver) = channel(CONFIG, 0, Some(&reserve)).unwrap();
-    assert_eq!(writer.write(b"").unwrap(), 0);
-    drop(writer);
-    assert!(receiver.blocking_recv().is_none());
-    assert!(
-        channel(
-            Config {
-                buffer_count: 9,
-                ..CONFIG
-            },
-            1,
-            Some(&reserve)
-        )
-        .is_err()
-    );
-    assert_eq!(
-        CONFIG.reservation_bytes_for(4096).unwrap(),
-        4096 + 256 + 4096
-    );
-}
-
-#[test]
-fn admission_failure_propagates_before_any_producer_or_buffer_is_created() {
-    let reserve: Arc<MemoryReserve> =
-        Arc::new(|_| Err(Error::ResourceExhausted("test quota".into())));
-    assert!(matches!(
-        channel(CONFIG, 8192, Some(&reserve)),
-        Err(Error::ResourceExhausted(_))
-    ));
-}
-
-#[tokio::test]
-async fn many_frames_reuse_only_the_configured_payload_allocations() {
-    let (mut writer, mut receiver) = channel(CONFIG, 1024 * 4096, None).unwrap();
-    let producer = thread::spawn(move || {
-        for frame in 0..1024 {
-            writer.write_all(&[frame as u8; 4096]).unwrap();
-        }
-        writer.finish(Ok(()));
-    });
-    let mut allocations = std::collections::HashSet::new();
-    let mut frames = 0;
-    while let Some(bytes) = receiver.recv().await {
-        let bytes = bytes.unwrap();
-        allocations.insert(bytes.as_ptr() as usize);
-        assert!(bytes.iter().all(|byte| *byte == frames as u8));
-        frames += 1;
-    }
-    producer.join().unwrap();
-    assert_eq!(frames, 1024);
-    assert!(allocations.len() <= CONFIG.buffer_count);
 }

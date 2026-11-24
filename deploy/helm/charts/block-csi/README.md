@@ -42,11 +42,6 @@ key_file = "/run/gamja/tls/server.key"
 client_ca_file = "/run/gamja/tls/ca.crt"
 ```
 
-The standalone owner accepts `coalesce_writes = true` at the top level of its
-configuration. Two ready 4 KiB COW writes can share publication while the
-leader acquires the Store writer. Each volume's attachment is checked
-independently under that writer.
-
 Set a distinct shard and endpoint in the second owner. Read the physical Pool UUID
 with `gamja native inspect-devices <native-config.toml>` while that Pool is offline.
 Use separate capacity budgets for the owners, leaving space for metadata and COW

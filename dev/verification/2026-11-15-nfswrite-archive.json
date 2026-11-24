@@ -1,8 +1,0 @@
-{
-  "archive": "2026-11-15-nfswrite-raw.tar.gz",
-  "bytes": 4671822,
-  "sha256": "b5f43b9be1320b9c83215632987e6449726b685332a98603be392066aa46ab9e",
-  "members": 1448,
-  "actual_fixture_secret_scan": "PASS; credentials/JWT/private key/password excluded",
-  "readback_all_member_SHA256": "PASS"
-}

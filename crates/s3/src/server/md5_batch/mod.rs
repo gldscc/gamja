@@ -263,8 +263,9 @@ mod tests {
     use super::*;
     use md5::Digest;
 
-    #[test]
-    fn a_batch_peer_exists_only_while_another_body_is_active() {
+    #[tokio::test]
+    async fn md5_batch_tracks_peers_fragment_independence_parallel_lanes_and_cancellation()
+    -> io::Result<()> {
         let queue = Queue::default();
         let first = queue.begin_body();
         assert!(!first.has_peer());
@@ -273,11 +274,8 @@ mod tests {
             assert!(first.has_peer() && second.has_peer());
         }
         assert!(!first.has_peer());
-    }
+        drop(first);
 
-    #[tokio::test]
-    async fn digest_and_single_preparation_are_independent_of_fragment_size() -> io::Result<()> {
-        let queue = Queue::default();
         let bytes: Vec<_> = (0..(2 * WINDOW + 57))
             .map(|i| (i * 13 % 253) as u8)
             .collect();
@@ -293,12 +291,7 @@ mod tests {
             assert_eq!(calls, bytes.len().div_ceil(step));
             assert_eq!(batched.finish().0, expected);
         }
-        Ok(())
-    }
 
-    #[tokio::test]
-    async fn pending_peers_batch_and_canceled_windows_are_removed() -> io::Result<()> {
-        let queue = Queue::default();
         for count in [2, 4] {
             let bytes: Vec<_> = (0..count).map(|lane| vec![lane as u8; WINDOW]).collect();
             let jobs: Vec<_> = bytes

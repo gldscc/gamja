@@ -231,54 +231,88 @@ mod tests {
     }
 
     #[test]
-    fn app_commit_flushes_written_members_and_recovers_if_a_member_barrier_fails() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let paths = ["control", "payload", "idle"].map(|name| dir.path().join(name));
-        let mut group = Group::create_image(&paths[0], format::minimum_capacity())?;
-        group.join_image(&paths[1], 1 << 20)?;
-        group.join_image(&paths[2], 1 << 20)?;
+    fn app_commit_member_barriers_torn_bank_fallback_and_single_copy_repair() -> Result<()> {
+        // 1. App commit flushes only written members and recovers when a member barrier fails.
+        {
+            let dir = tempfile::tempdir()?;
+            let paths = ["control", "payload", "idle"].map(|name| dir.path().join(name));
+            let mut group = Group::create_image(&paths[0], format::minimum_capacity())?;
+            group.join_image(&paths[1], 1 << 20)?;
+            group.join_image(&paths[2], 1 << 20)?;
 
-        let control = group.append_page(&[1; PAGE_BYTES])?;
-        assert_eq!(control.device, 0);
-        let before = group.io_events();
-        group.commit_app_data(Some(control))?;
-        // Root, control flush, and three logical witness events.
-        assert_eq!(group.io_events() - before, 5);
+            let control = group.append_page(&[1; PAGE_BYTES])?;
+            assert_eq!(control.device, 0);
+            let before = group.io_events();
+            group.commit_app_data(Some(control))?;
+            assert_eq!(group.io_events() - before, 5);
 
-        let payload = group.append_page(&[2; PAGE_BYTES])?;
-        assert_eq!(payload.device, 1);
-        let before = group.io_events();
-        group.commit_app_data(Some(payload))?;
-        assert_eq!(group.io_events() - before, 6);
-        assert_eq!(group.read_page(payload)?, [2; PAGE_BYTES]);
+            let payload = group.append_page(&[2; PAGE_BYTES])?;
+            assert_eq!(payload.device, 1);
+            let before = group.io_events();
+            group.commit_app_data(Some(payload))?;
+            assert_eq!(group.io_events() - before, 6);
 
-        let appended = group.append_page(&[3; PAGE_BYTES])?;
-        assert_eq!(appended.device, 1);
-        group.rollback_uncommitted()?;
-        let before = group.io_events();
-        group.commit_app_data(Some(payload))?;
-        assert_eq!(group.io_events() - before, 6);
+            let appended = group.append_page(&[3; PAGE_BYTES])?;
+            assert_eq!(appended.device, 1);
+            group.rollback_uncommitted()?;
+            let before = group.io_events();
+            group.commit_app_data(Some(payload))?;
+            assert_eq!(group.io_events() - before, 6);
 
-        let appended = group.append_page(&[4; PAGE_BYTES])?;
-        assert_eq!(appended.device, 1);
+            let appended = group.append_page(&[4; PAGE_BYTES])?;
+            group.inject_fault(Some(FaultInjection {
+                event: 3,
+                action: FaultAction::FailBefore,
+            }))?;
+            assert!(matches!(
+                group.commit_app_data(Some(appended)),
+                Err(Error::Io(_))
+            ));
+            assert!(group.is_fenced());
+            assert!(!group.devices[0].needs_flush);
+            assert!(group.devices[1].needs_flush);
+            assert!(!group.devices[2].needs_flush);
+            drop(group);
+
+            let group = Group::open(&paths)?;
+            assert_eq!(group.root(), Some(payload));
+            assert_eq!(group.read_page(control)?, [1; PAGE_BYTES]);
+            assert_eq!(group.read_page(payload)?, [2; PAGE_BYTES]);
+        }
+
+        // 2. Banked recovery falls back to previous cut if both new witness pages are torn, and repairs only an invalid copy.
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("banked.img");
+        let mut group = Group::create_image(&path, 1024 * 1024)?;
+        let old = group.append_page(&[1; PAGE_BYTES])?;
+        group.commit_app_data(Some(old))?;
+        let next_bank = format::WITNESS_BANKS[1 - group.root_slot];
+        let new = group.append_page(&[2; PAGE_BYTES])?;
         group.inject_fault(Some(FaultInjection {
             event: 3,
             action: FaultAction::FailBefore,
         }))?;
-        assert!(matches!(
-            group.commit_app_data(Some(appended)),
-            Err(Error::Io(_))
-        ));
-        assert!(group.is_fenced());
-        assert!(!group.devices[0].needs_flush);
-        assert!(group.devices[1].needs_flush);
-        assert!(!group.devices[2].needs_flush);
+        assert!(group.commit_app_data(Some(new)).is_err());
+        drop(group);
+        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        for offset in next_bank {
+            file.write_all_at(&[0xff; 777], offset)?;
+        }
+        direct_io::sync_raw_file(&file)?;
+        let mut group = Group::open(std::slice::from_ref(&path))?;
+        assert_eq!(group.root(), Some(old));
+        let newest = group.append_page(&[7; PAGE_BYTES])?;
+        group.commit_app_data(Some(newest))?;
+        let [first, second] = format::WITNESS_BANKS[group.root_slot];
         drop(group);
 
-        let group = Group::open(&paths)?;
-        assert_eq!(group.root(), Some(payload));
-        assert_eq!(group.read_page(control)?, [1; PAGE_BYTES]);
-        assert_eq!(group.read_page(payload)?, [2; PAGE_BYTES]);
+        for offset in [first, second] {
+            file.write_all_at(&[0; PAGE_BYTES], offset)?;
+            direct_io::sync_raw_file(&file)?;
+            let group = Group::open(std::slice::from_ref(&path))?;
+            assert_eq!(group.root(), Some(newest));
+            assert_eq!(group.io_events(), 2);
+        }
         Ok(())
     }
 
@@ -335,58 +369,5 @@ mod tests {
             drop(file);
             assert_recovered_app_commit(path, old, new, fault);
         }
-    }
-
-    #[test]
-    fn banked_recovery_uses_previous_cut_when_both_new_pages_are_torn() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("banked.img");
-        let mut group = Group::create_image(&path, 1024 * 1024).unwrap();
-        let old = group.append_page(&[1; PAGE_BYTES]).unwrap();
-        group.commit_app_data(Some(old)).unwrap();
-        let next_bank = format::WITNESS_BANKS[1 - group.root_slot];
-        let new = group.append_page(&[2; PAGE_BYTES]).unwrap();
-        group
-            .inject_fault(Some(FaultInjection {
-                event: 3,
-                action: FaultAction::FailBefore,
-            }))
-            .unwrap();
-        assert!(group.commit_app_data(Some(new)).is_err());
-        drop(group);
-        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        for offset in next_bank {
-            file.write_all_at(&[0xff; 777], offset).unwrap();
-        }
-        file.sync_all().unwrap();
-        let mut group = Group::open(std::slice::from_ref(&path)).unwrap();
-        assert_eq!(group.root(), Some(old));
-        let new = group.append_page(&[3; PAGE_BYTES]).unwrap();
-        group.commit_app_data(Some(new)).unwrap();
-        drop(group);
-        assert_eq!(Group::open(&[path]).unwrap().root(), Some(new));
-    }
-
-    #[test]
-    fn banked_reopen_repairs_only_the_invalid_copy() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("banked.img");
-        let mut group = Group::create_image(&path, 1024 * 1024).unwrap();
-        let root = group.append_page(&[7; PAGE_BYTES]).unwrap();
-        group.commit_app_data(Some(root)).unwrap();
-        let [first, second] = format::WITNESS_BANKS[group.root_slot];
-        drop(group);
-        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        file.write_all_at(&[0; PAGE_BYTES], first).unwrap();
-        file.sync_all().unwrap();
-        let group = Group::open(std::slice::from_ref(&path)).unwrap();
-        assert_eq!(group.root(), Some(root));
-        assert_eq!(group.io_events(), 2); // Repair the bad page and flush it.
-        drop(group);
-        file.write_all_at(&[0; PAGE_BYTES], second).unwrap();
-        file.sync_all().unwrap();
-        let group = Group::open(&[path]).unwrap();
-        assert_eq!(group.root(), Some(root));
-        assert_eq!(group.io_events(), 2);
     }
 }

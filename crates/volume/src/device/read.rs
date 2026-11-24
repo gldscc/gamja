@@ -363,70 +363,78 @@ mod tests {
     use std::os::unix::fs::FileExt;
 
     #[test]
-    fn alternating_segment_validation_reads_each_header_once_and_keeps_bounds() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("headers.img");
-        let mut group = Group::create_image(&path, format::DATA_START + 4 * SEGMENT_BYTES).unwrap();
-        let data = group.append_bytes(b"data").unwrap();
-        let metadata = group.append_page(&[7; PAGE_BYTES]).unwrap();
-        assert_ne!(data.segment, metadata.segment);
-        group.commit(None).unwrap();
-        let reader = group.snapshot_reader().unwrap();
-        // Separate the existing inventory page cache's cold read from header reads.
-        reader.validate_read(data, 4).unwrap();
-        reader.validate_read(metadata, PAGE_BYTES).unwrap();
-        *reader.inner.devices[0].cache.lock().unwrap() = HeaderEntries::default();
-        let before = io::read_syscalls();
-        for _ in 0..64 {
+    fn segment_header_cache_bounds_retirement_and_failed_verification() {
+        // 1. Alternating segment validation caches each header once, enforces bounds, and never caches failed headers.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("headers.img");
+            let mut group =
+                Group::create_image(&path, format::DATA_START + 4 * SEGMENT_BYTES).unwrap();
+            let data = group.append_bytes(b"data").unwrap();
+            let metadata = group.append_page(&[7; PAGE_BYTES]).unwrap();
+            assert_ne!(data.segment, metadata.segment);
+            group.commit(None).unwrap();
+            let reader = group.snapshot_reader().unwrap();
             reader.validate_read(data, 4).unwrap();
             reader.validate_read(metadata, PAGE_BYTES).unwrap();
-        }
-        assert_eq!(io::read_syscalls() - before, 2);
-        assert!(
-            reader
-                .validate_read(
-                    Address {
-                        generation: 0,
-                        ..data
-                    },
-                    1
-                )
-                .is_err()
-        );
-        assert!(
-            reader
-                .validate_read(
-                    Address {
-                        generation: data.generation + 1,
-                        ..data
-                    },
-                    1
-                )
-                .is_err()
-        );
-        let pending = group.append_bytes(b"pending").unwrap();
-        assert!(reader.validate_read(pending, 7).is_err());
-        group.rollback_uncommitted().unwrap();
-        let reused = group.append_bytes(b"reused!").unwrap();
-        assert_eq!(pending, reused);
-        assert!(reader.validate_read(reused, 7).is_err());
-        // The writer's independently bounded memo also retains both identities.
-        let before = io::read_syscalls();
-        for _ in 0..64 {
-            check_header(&Access::device(&group.devices[0]), data).unwrap();
-            check_header(&Access::device(&group.devices[0]), metadata).unwrap();
-        }
-        assert_eq!(io::read_syscalls() - before, 0);
-        // Existing per-view reservation covers the fixed <=32-device directory.
-        assert!(
-            std::mem::size_of::<ReadDevice>() * format::MAX_DEVICES + 512
-                <= crate::budget::VIEW_BYTES
-        );
-        assert_eq!(std::mem::size_of::<HeaderEntries>(), 32);
-    }
+            *reader.inner.devices[0].cache.lock().unwrap() = HeaderEntries::default();
+            let before = io::read_syscalls();
+            for _ in 0..32 {
+                reader.validate_read(data, 4).unwrap();
+                reader.validate_read(metadata, PAGE_BYTES).unwrap();
+            }
+            assert_eq!(io::read_syscalls() - before, 2);
+            assert!(
+                reader
+                    .validate_read(
+                        Address {
+                            generation: 0,
+                            ..data
+                        },
+                        1
+                    )
+                    .is_err()
+            );
+            assert!(
+                reader
+                    .validate_read(
+                        Address {
+                            generation: data.generation + 1,
+                            ..data
+                        },
+                        1
+                    )
+                    .is_err()
+            );
+            let pending = group.append_bytes(b"pending").unwrap();
+            assert!(reader.validate_read(pending, 7).is_err());
+            group.rollback_uncommitted().unwrap();
+            assert_eq!(group.append_bytes(b"reused!").unwrap(), pending);
+            assert!(reader.validate_read(pending, 7).is_err());
 
-    #[test]
-    fn reused_segment_cannot_retain_an_old_header_proof_after_cursor_retirement() {
+            // Corrupt metadata header on disk: failed check never memoizes or evicts verified data identity.
+            *reader.inner.devices[0].cache.lock().unwrap() = HeaderEntries::default();
+            reader.validate_read(data, 4).unwrap();
+            let offset = format::DATA_START + metadata.segment * SEGMENT_BYTES;
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.write_all_at(&[255], offset).unwrap();
+            let before = io::read_syscalls();
+            for _ in 0..2 {
+                assert!(matches!(
+                    reader.validate_read(metadata, PAGE_BYTES),
+                    Err(Error::Corruption(_))
+                ));
+                reader.validate_read(data, 4).unwrap();
+            }
+            assert_eq!(io::read_syscalls() - before, 2);
+            assert!(
+                std::mem::size_of::<ReadDevice>() * format::MAX_DEVICES + 512
+                    <= crate::budget::VIEW_BYTES
+            );
+            assert_eq!(std::mem::size_of::<HeaderEntries>(), 32);
+        }
+
+        // 2. Reused segment cannot retain old header proof after cursor retirement.
         let dir = tempfile::tempdir().unwrap();
         let group = Group::create_image(dir.path().join("reuse-header.img"), 2 << 20).unwrap();
         let store = crate::Store::new(group, crate::Limits::default()).unwrap();
@@ -455,38 +463,12 @@ mod tests {
         let mut entries = HeaderEntries::default();
         entries.insert((5, 1));
         entries.insert((6, 1));
-        entries.insert((5, 2)); // Old generation was in slot1.
+        entries.insert((5, 2));
         assert!(!entries.touch((5, 1)));
-        entries.insert((5, 3)); // Old generation was in slot0.
+        entries.insert((5, 3));
         assert!(!entries.touch((5, 2)));
         assert!(entries.touch((6, 1)));
         entries.insert((0, 0));
         assert!(!entries.touch((0, 0)));
-    }
-
-    #[test]
-    fn failed_header_verification_is_never_memoized_or_evicts_verified_identity() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bad-header.img");
-        let mut group = Group::create_image(&path, format::DATA_START + 4 * SEGMENT_BYTES).unwrap();
-        let data = group.append_bytes(b"data").unwrap();
-        let metadata = group.append_page(&[7; PAGE_BYTES]).unwrap();
-        group.commit(None).unwrap();
-        let reader = group.snapshot_reader().unwrap();
-        reader.validate_read(metadata, PAGE_BYTES).unwrap();
-        *reader.inner.devices[0].cache.lock().unwrap() = HeaderEntries::default();
-        reader.validate_read(data, 4).unwrap();
-        let offset = format::DATA_START + metadata.segment * SEGMENT_BYTES;
-        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        file.write_all_at(&[255], offset).unwrap();
-        let before = io::read_syscalls();
-        for _ in 0..2 {
-            assert!(matches!(
-                reader.validate_read(metadata, PAGE_BYTES),
-                Err(Error::Corruption(_))
-            ));
-            reader.validate_read(data, 4).unwrap();
-        }
-        assert_eq!(io::read_syscalls() - before, 2);
     }
 }

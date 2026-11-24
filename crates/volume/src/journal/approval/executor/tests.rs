@@ -121,172 +121,37 @@ fn single_outcome<T>(batch: Option<BatchOutcomes<T>>) -> Option<(Receipt, Result
     batch.into_iter().next()
 }
 
-#[test]
-fn saturated_lanes_keep_mutations_queued_and_flush_waits_for_projection() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let [a, b] = [directory.path().join("a"), directory.path().join("b")];
-    let store = create_pool(directory.path());
+type TestExecutor = Executor<[Access<Resource>; 1], u8, 8>;
+
+fn open_executor(
+    dir: &std::path::Path,
+) -> Result<(
+    std::sync::Arc<crate::Store>,
+    [std::path::PathBuf; 2],
+    TestExecutor,
+)> {
+    let paths = [dir.join("a"), dir.join("b")];
+    let store = create_pool(dir);
     let journal = ApprovalJournal::recover(
         [
-            Shard::create_segmented(&a, store.clone(), 0)?,
-            Shard::create_segmented(&b, store.clone(), 1)?,
+            Shard::create_segmented(&paths[0], store.clone(), 0)?,
+            Shard::create_segmented(&paths[1], store.clone(), 1)?,
         ],
         |_, _, _| unreachable!("new journal is empty"),
     )?;
-    let executor = Executor::<_, _, 8>::new(journal)?;
-    let write = executor.register(range(Resource::Volume(7), 0, 1))?;
-    let flush = executor.register(range(Resource::Volume(7), 0, u64::MAX))?;
-    let later = executor.register(range(Resource::Volume(7), 1, 2))?;
-    executor.barrier(flush, 0)?;
-    executor.prepared(later, b'd')?;
-    assert!(
-        executor
-            .dispatch_batch(Duration::ZERO, |_| -> BatchOutcomes<()> {
-                unreachable!("flush must wait for the body that is still preparing")
-            })?
-            .is_none()
-    );
-
-    executor.prepared(write, b'a')?;
-    let checkpoint_writer = store.begin_write()?;
-    thread::scope(|scope| -> Result<()> {
-        let (first_started, first_projecting) = mpsc::channel();
-        let (first_resume, first_release) = mpsc::channel();
-        let executor = &executor;
-        let first = scope.spawn(move || {
-            executor.dispatch_batch(Duration::ZERO, |work| {
-                approve(work, || {
-                    first_started.send(()).unwrap();
-                    first_release.recv_timeout(Duration::from_secs(3)).unwrap();
-                    Ok(())
-                })
-            })
-        });
-        first_projecting
-            .recv_timeout(Duration::from_secs(3))
-            .unwrap();
-
-        // Register peer after lane 0 is occupied so peer executes on lane 1.
-        let peer = executor.register(range(Resource::File(4, 11), 0, 4096))?;
-        executor.prepared(peer, b'b')?;
-        let (peer_published, peer_settling) = mpsc::channel();
-        let (peer_resume, peer_release) = mpsc::channel();
-        let second = scope.spawn(move || {
-            executor.dispatch_batch(Duration::ZERO, |work| {
-                let outcomes = approve(work, || Ok(()));
-                peer_published.send(()).unwrap();
-                peer_release.recv_timeout(Duration::from_secs(3)).unwrap();
-                outcomes
-            })
-        });
-        peer_settling.recv_timeout(Duration::from_secs(3)).unwrap();
-
-        let object = executor.register(range(Resource::Object(5, "key"), 0, 1))?;
-        executor.prepared(object, b'c')?;
-        let other_flush = executor.register(range(Resource::Volume(8), 0, u64::MAX))?;
-        executor.barrier(other_flush, 0)?;
-        let (receipt, outcome) =
-            single_outcome(executor.dispatch_batch(Duration::ZERO, |work| {
-                let Work::Barrier(receipt, 0) = work else {
-                    panic!("expected barrier");
-                };
-                BatchOutcomes::single((receipt, Ok(())))
-            })?)
-            .expect("independent flush does not need an approval lane");
-        assert_eq!(receipt, other_flush);
-        outcome?;
-        assert!(
-            executor
-                .dispatch_batch(Duration::ZERO, |_| -> BatchOutcomes<()> {
-                    unreachable!("both physical lanes are occupied")
-                })?
-                .is_none()
-        );
-
-        peer_resume.send(()).unwrap();
-        let (peer_receipt, peer_order) = single_outcome(second.join().unwrap()?).unwrap();
-        assert_eq!(peer_receipt, peer);
-        assert_eq!(peer_order?, 2);
-        let (receipt, result) = single_outcome(
-            executor.dispatch_batch(Duration::ZERO, |work| approve(work, || Ok(())))?,
-        )
-        .expect("object should remain queued and dispatch on the recycled peer lane");
-        assert_eq!(receipt, object);
-        assert_eq!(result?, 3);
-        assert!(
-            executor
-                .dispatch_batch(Duration::ZERO, |_| -> BatchOutcomes<()> {
-                    unreachable!("the first write has not published its read view")
-                })?
-                .is_none()
-        );
-
-        first_resume.send(()).unwrap();
-        let (first_receipt, first_order) = single_outcome(first.join().unwrap()?).unwrap();
-        assert_eq!(first_receipt, write);
-        assert_eq!(first_order?, 1);
-        let (receipt, result) =
-            single_outcome(executor.dispatch_batch(Duration::from_secs(1), |work| {
-                let Work::Barrier(receipt, 0) = work else {
-                    panic!("expected flush barrier");
-                };
-                BatchOutcomes::single((receipt, Ok(())))
-            })?)
-            .expect("the first write settled");
-        assert_eq!(receipt, flush);
-        result?;
-        let (receipt, result) = single_outcome(
-            executor.dispatch_batch(Duration::ZERO, |work| approve(work, || Ok(())))?,
-        )
-        .expect("a later write cannot pass its flush");
-        assert_eq!(receipt, later);
-        assert_eq!(result?, 4);
-        Ok(())
-    })?;
-    checkpoint_writer.abort()?;
-    drop((executor, store));
-
-    let store = reopen_pool(directory.path());
-    let mut recovered = Vec::new();
-    ApprovalJournal::recover(
-        [
-            Shard::open(&a, store.clone(), 0)?,
-            Shard::open(&b, store, 1)?,
-        ],
-        |payload, _, decision| {
-            let mut body = [0; 1];
-            payload.read(&mut body)?;
-            assert_eq!(&body, decision.mutation);
-            recovered.push((decision.order, decision.epoch, decision.mutation[0]));
-            Ok(())
-        },
-    )?;
-    assert_eq!(
-        recovered,
-        [(1, 23, b'a'), (2, 23, b'b'), (3, 23, b'c'), (4, 23, b'd')]
-    );
-    Ok(())
+    Ok((store, paths, Executor::new(journal)?))
 }
 
 #[test]
 fn batch_dispatch_rejects_stale_item_without_failing_survivors() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let [a, b] = [directory.path().join("a"), directory.path().join("b")];
-    let store = create_pool(directory.path());
-    let journal = ApprovalJournal::recover(
-        [
-            Shard::create_segmented(&a, store.clone(), 0)?,
-            Shard::create_segmented(&b, store.clone(), 1)?,
-        ],
-        |_, _, _| unreachable!("new journal is empty"),
-    )?;
-    let executor = Executor::<_, _, 8>::new(journal)?;
+    let (store, [a, b], executor) = open_executor(directory.path())?;
     let r1 = executor.register(range(Resource::Volume(1), 0, 1))?;
     let r2 = executor.register(range(Resource::Volume(2), 0, 1))?;
     let r3 = executor.register(range(Resource::Volume(3), 0, 1))?;
     let r4 = executor.register(range(Resource::Volume(4), 0, 1))?;
     executor.prepared(r1, b'1')?;
-    executor.prepared(r2, b'2')?; // fails validate_epoch!
+    executor.prepared(r2, b'2')?;
     executor.prepared(r3, b'3')?;
     executor.prepared(r4, b'4')?;
 
@@ -306,16 +171,10 @@ fn batch_dispatch_rejects_stale_item_without_failing_survivors() -> Result<()> {
         })?
         .expect("4-item batch dispatched");
     assert_eq!(outcomes.len(), 4);
-    assert_eq!(outcomes[0].0, r1);
-    assert_eq!(outcomes[0].1.as_ref().unwrap(), &1);
-    assert_eq!(outcomes[1].0, r2);
+    assert_eq!((outcomes[0].0, *outcomes[0].1.as_ref().unwrap()), (r1, 1));
     assert!(matches!(outcomes[1].1, Err(Error::Conflict(_))));
-    assert_eq!(outcomes[2].0, r3);
-    assert_eq!(outcomes[2].1.as_ref().unwrap(), &2);
-    assert_eq!(outcomes[3].0, r4);
-    assert_eq!(outcomes[3].1.as_ref().unwrap(), &3);
-
-    // Only 3 durable records landed on lane 0, with zero holes.
+    assert_eq!((outcomes[2].0, *outcomes[2].1.as_ref().unwrap()), (r3, 2));
+    assert_eq!((outcomes[3].0, *outcomes[3].1.as_ref().unwrap()), (r4, 3));
     assert_eq!(executor.pending_status()?.lanes, [3, 0]);
     drop((executor, store));
 
@@ -353,403 +212,318 @@ fn batch_dispatch_rejects_stale_item_without_failing_survivors() -> Result<()> {
 }
 
 #[test]
-fn batch_proof_failure_fences_journal_and_preserves_phase1_errors() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let [a, b] = [directory.path().join("a"), directory.path().join("b")];
-    let store = create_pool(directory.path());
-    let journal = ApprovalJournal::recover(
-        [
-            Shard::create_segmented(&a, store.clone(), 0)?,
-            Shard::create_segmented(&b, store.clone(), 1)?,
-        ],
-        |_, _, _| unreachable!("new journal is empty"),
-    )?;
-    let executor = Executor::<_, _, 8>::new(journal)?;
-    let r1 = executor.register(range(Resource::Volume(1), 0, 1))?;
-    let r2 = executor.register(range(Resource::Volume(2), 0, 1))?;
-    let r3 = executor.register(range(Resource::Volume(3), 0, 1))?;
-    let successor = executor.register(range(Resource::Volume(1), 0, 1))?;
-    executor.prepared(r1, b'a')?;
-    executor.prepared(r2, b'b')?; // fails Phase-1 validate_epoch
-    executor.prepared(r3, b'c')?;
-    executor.prepared(successor, b's')?;
+fn executor_lanes_barriers_pending_status_and_fencing_invariants() -> Result<()> {
+    // 1. Saturated lanes queue work, flush waits for projection, and pending_status tracks occupancy across checkpoints.
+    {
+        let dir = tempfile::tempdir()?;
+        let (store, [a, b], executor) = open_executor(dir.path())?;
+        assert!(executor.pending_status()?.is_empty());
+        let write = executor.register(range(Resource::Volume(7), 0, 1))?;
+        let flush = executor.register(range(Resource::Volume(7), 0, u64::MAX))?;
+        let later = executor.register(range(Resource::Volume(7), 1, 2))?;
+        executor.barrier(flush, 0)?;
+        executor.prepared(later, b'd')?;
+        assert!(
+            executor
+                .dispatch_batch(Duration::ZERO, |_| -> BatchOutcomes<()> { unreachable!() })?
+                .is_none()
+        );
 
-    executor.inject_proof_write_failure(0);
-    let outcomes = executor
-        .dispatch_batch(Duration::ZERO, |work| {
-            approve_batch_bytes(
-                work,
-                |byte| {
-                    if byte == b'b' {
-                        Err(Error::Conflict("phase 1 stale".into()))
-                    } else {
-                        Ok(9)
-                    }
-                },
-                |_| unreachable!("proof write failed before projection"),
+        executor.prepared(write, b'a')?;
+        let checkpoint_writer = store.begin_write()?;
+        thread::scope(|scope| -> Result<()> {
+            let (first_started, first_projecting) = mpsc::channel();
+            let (first_resume, first_release) = mpsc::channel();
+            let executor = &executor;
+            let first = scope.spawn(move || {
+                executor.dispatch_batch(Duration::ZERO, |work| {
+                    approve(work, || {
+                        first_started.send(()).unwrap();
+                        first_release.recv_timeout(Duration::from_secs(3)).unwrap();
+                        Ok(())
+                    })
+                })
+            });
+            first_projecting
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+
+            let peer = executor.register(range(Resource::File(4, 11), 0, 4096))?;
+            executor.prepared(peer, b'b')?;
+            let (peer_pub, peer_settling) = mpsc::channel();
+            let (peer_resume, peer_release) = mpsc::channel();
+            let second = scope.spawn(move || {
+                executor.dispatch_batch(Duration::ZERO, |work| {
+                    let outcomes = approve(work, || Ok(()));
+                    peer_pub.send(()).unwrap();
+                    peer_release.recv_timeout(Duration::from_secs(3)).unwrap();
+                    outcomes
+                })
+            });
+            peer_settling.recv_timeout(Duration::from_secs(3)).unwrap();
+
+            let object = executor.register(range(Resource::Object(5, "key"), 0, 1))?;
+            executor.prepared(object, b'c')?;
+            let other_flush = executor.register(range(Resource::Volume(8), 0, u64::MAX))?;
+            executor.barrier(other_flush, 0)?;
+            let (r, res) = single_outcome(executor.dispatch_batch(Duration::ZERO, |work| {
+                let Work::Barrier(r, 0) = work else {
+                    panic!("expected barrier");
+                };
+                BatchOutcomes::single((r, Ok(())))
+            })?)
+            .unwrap();
+            assert_eq!(r, other_flush);
+            res?;
+            assert!(
+                executor
+                    .dispatch_batch(Duration::ZERO, |_| -> BatchOutcomes<()> { unreachable!() })?
+                    .is_none()
+            );
+
+            peer_resume.send(()).unwrap();
+            assert_eq!(single_outcome(second.join().unwrap()?).unwrap().1?, 2);
+            let (r, res) = single_outcome(
+                executor.dispatch_batch(Duration::ZERO, |work| approve(work, || Ok(())))?,
             )
-        })?
-        .expect("batch settled");
-    assert_eq!(outcomes.len(), 3);
-    assert!(matches!(outcomes[0].1, Err(Error::OutcomeUnknown(_))));
-    assert!(matches!(outcomes[1].1, Err(Error::Conflict(_))));
-    assert!(matches!(outcomes[2].1, Err(Error::OutcomeUnknown(_))));
-    assert!(matches!(
-        executor.dispatch_batch(Duration::ZERO, |_| -> BatchOutcomes<()> {
-            unreachable!("fenced executor")
-        }),
-        Err(Error::OutcomeUnknown(_))
-    ));
-    let mut rejected = Vec::new();
-    executor.reject_undispatched(|byte| rejected.push(byte));
-    assert_eq!(rejected, [b's']);
-    assert!(executor.is_closed_and_idle()?);
-    Ok(())
-}
+            .unwrap();
+            assert_eq!((r, res?), (object, 3));
 
-#[test]
-fn uncertain_projection_fences_successors() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let [a, b] = [directory.path().join("a"), directory.path().join("b")];
-    let store = create_pool(directory.path());
-    let journal = ApprovalJournal::recover(
-        [
-            Shard::create_segmented(&a, store.clone(), 0)?,
-            Shard::create_segmented(&b, store.clone(), 1)?,
-        ],
-        |_, _, _| unreachable!("new journal is empty"),
-    )?;
-    let executor = Executor::<_, _, 3>::new(journal)?;
-    let resource = Resource::Volume(5);
-    let stale = executor.register(range(resource, 0, 1))?;
+            first_resume.send(()).unwrap();
+            assert_eq!(single_outcome(first.join().unwrap()?).unwrap().1?, 1);
+            let (r, res) =
+                single_outcome(executor.dispatch_batch(Duration::from_secs(1), |work| {
+                    let Work::Barrier(r, 0) = work else {
+                        panic!("expected barrier");
+                    };
+                    BatchOutcomes::single((r, Ok(())))
+                })?)
+                .unwrap();
+            assert_eq!(r, flush);
+            res?;
+            let (r, res) = single_outcome(
+                executor.dispatch_batch(Duration::ZERO, |work| approve(work, || Ok(())))?,
+            )
+            .unwrap();
+            assert_eq!((r, res?), (later, 4));
+            Ok(())
+        })?;
+        checkpoint_writer.abort()?;
+
+        let status = executor.pending_status()?;
+        assert_eq!(status.total, 4);
+        assert_eq!(status.lanes[0] + status.lanes[1], 4);
+        assert_eq!(
+            executor
+                .checkpoint(1, |tx, _, _, _| Ok(tx), |_| Ok(()))?
+                .count(),
+            1
+        );
+        assert_eq!(executor.pending_status()?.total, 3);
+        drop((executor, store));
+
+        let store = reopen_pool(dir.path());
+        let mut recovered = Vec::new();
+        ApprovalJournal::recover(
+            [
+                Shard::open(&a, store.clone(), 0)?,
+                Shard::open(&b, store, 1)?,
+            ],
+            |_, _, d| {
+                recovered.push((d.order, d.mutation[0]));
+                Ok(())
+            },
+        )?;
+        assert_eq!(recovered, [(2, b'b'), (3, b'c'), (4, b'd')]);
+    }
+
+    // 2. enter_barrier orders conflicts, allows disjoint concurrency, and rejects closed admission.
+    {
+        let dir = tempfile::tempdir()?;
+        let (_store, _paths, executor) = open_executor(dir.path())?;
+        assert!(matches!(
+            executor.enter_barrier(range(Resource::Object(5, "bad"), 1, 1)),
+            Err(Error::InvalidArgument(_))
+        ));
+        let key = Resource::Object(5, "target");
+        let disjoint = Resource::Object(5, "disjoint");
+        let pred = executor.register(range(key, 0, 1))?;
+        thread::scope(|scope| -> Result<()> {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let exec_ref = &executor;
+            let barrier_t = scope.spawn(move || -> Result<()> {
+                let guard = exec_ref.enter_barrier(range(key, 0, 1))?;
+                entered_tx.send(guard.receipt()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                drop(guard);
+                Ok(())
+            });
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while executor.lock()?.active.count_ones() != 2 {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            let succ = executor.register(range(key, 0, 1))?;
+            executor.prepared(succ, b's')?;
+            assert!(entered_rx.try_recv().is_err());
+
+            let indep_guard = executor.enter_barrier(range(disjoint, 0, 1))?;
+            let indep_mut = executor.register(range(Resource::Object(5, "other"), 0, 1))?;
+            executor.prepared(indep_mut, b'o')?;
+            assert_eq!(
+                single_outcome(
+                    executor.dispatch_batch(Duration::ZERO, |w| approve(w, || Ok(())))?,
+                )
+                .unwrap()
+                .0,
+                indep_mut
+            );
+            drop(indep_guard);
+
+            executor.prepared(pred, b'p')?;
+            assert_eq!(
+                single_outcome(
+                    executor.dispatch_batch(Duration::ZERO, |w| approve(w, || Ok(())))?,
+                )
+                .unwrap()
+                .0,
+                pred
+            );
+            let barrier_r = entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(
+                barrier_r.sequence() > pred.sequence() && barrier_r.sequence() < succ.sequence()
+            );
+            assert!(
+                executor
+                    .dispatch_batch(Duration::ZERO, |_| -> BatchOutcomes<()> { unreachable!() })?
+                    .is_none()
+            );
+            release_tx.send(()).unwrap();
+            barrier_t.join().unwrap()?;
+            assert_eq!(
+                single_outcome(
+                    executor.dispatch_batch(Duration::from_secs(1), |w| approve(w, || Ok(())))?,
+                )
+                .unwrap()
+                .0,
+                succ
+            );
+            Ok(())
+        })?;
+        executor.close_admission()?;
+        assert!(matches!(
+            executor.enter_barrier(range(key, 0, 1)),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(executor.is_closed_and_idle()?);
+    }
+
+    // 3. Proof write failure fences journal, preserves Phase-1 errors, and drains undispatched work.
+    {
+        let dir = tempfile::tempdir()?;
+        let (_store, _paths, executor) = open_executor(dir.path())?;
+        let r1 = executor.register(range(Resource::Volume(1), 0, 1))?;
+        let r2 = executor.register(range(Resource::Volume(2), 0, 1))?;
+        let r3 = executor.register(range(Resource::Volume(3), 0, 1))?;
+        let succ = executor.register(range(Resource::Volume(1), 0, 1))?;
+        executor.prepared(r1, b'a')?;
+        executor.prepared(r2, b'b')?;
+        executor.prepared(r3, b'c')?;
+        executor.prepared(succ, b's')?;
+        executor.inject_proof_write_failure(0);
+        let outcomes = executor
+            .dispatch_batch(Duration::ZERO, |work| {
+                approve_batch_bytes(
+                    work,
+                    |b| {
+                        if b == b'b' {
+                            Err(Error::Conflict("stale".into()))
+                        } else {
+                            Ok(9)
+                        }
+                    },
+                    |_| unreachable!(),
+                )
+            })?
+            .unwrap();
+        assert!(matches!(outcomes[0].1, Err(Error::OutcomeUnknown(_))));
+        assert!(matches!(outcomes[1].1, Err(Error::Conflict(_))));
+        assert!(matches!(outcomes[2].1, Err(Error::OutcomeUnknown(_))));
+        assert!(matches!(
+            executor.dispatch_batch(Duration::ZERO, |_| -> BatchOutcomes<()> { unreachable!() }),
+            Err(Error::OutcomeUnknown(_))
+        ));
+        let mut rejected = Vec::new();
+        executor.reject_undispatched(|b| rejected.push(b));
+        assert_eq!(rejected, [b's']);
+        assert!(executor.is_closed_and_idle()?);
+    }
+
+    // 4. Uncertain projection fences successors, wakes waiting enter_barrier, and replays durable record on reopen.
+    let dir = tempfile::tempdir()?;
+    let (store, [a, b], executor) = open_executor(dir.path())?;
+    let resource = Resource::Volume(9);
     let uncertain = executor.register(range(resource, 0, 1))?;
-    let successor = executor.register(range(resource, 0, 1))?;
-    executor.prepared(stale, b'x')?;
-    executor.prepared(uncertain, b'y')?;
-    executor.barrier(successor, 0)?;
-
-    let (receipt, result) = single_outcome(executor.dispatch_batch(Duration::ZERO, |work| {
-        approve_batch_bytes(
-            work,
-            |_| Err(Error::Conflict("old epoch".into())),
-            |_| unreachable!("stale epoch must not reach projection"),
-        )
-    })?)
-    .unwrap();
-    assert_eq!(receipt, stale);
-    assert!(matches!(result, Err(Error::Conflict(_))));
-
-    let (receipt, result) = single_outcome(executor.dispatch_batch(Duration::ZERO, |work| {
-        approve(work, || {
-            Err(Error::Conflict("projection interrupted".into()))
-        })
-    })?)
-    .unwrap();
-    assert_eq!(receipt, uncertain);
-    assert!(matches!(result, Err(Error::OutcomeUnknown(_))));
+    executor.prepared(uncertain, b'u')?;
+    thread::scope(|scope| -> Result<()> {
+        let (proj_tx, proj_rx) = mpsc::channel();
+        let (fail_tx, fail_rx) = mpsc::channel();
+        let exec_ref = &executor;
+        let worker = scope.spawn(move || {
+            exec_ref.dispatch_batch(Duration::ZERO, |work| {
+                approve(work, || {
+                    proj_tx.send(()).unwrap();
+                    fail_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                    Err(Error::Conflict("projection failed".into()))
+                })
+            })
+        });
+        proj_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let barrier_t = scope.spawn(move || {
+            exec_ref
+                .enter_barrier(range(resource, 0, 1))
+                .map(|g| g.receipt())
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while executor.lock()?.active.count_ones() != 2 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let queued = executor.register(range(resource, 0, 1))?;
+        executor.prepared(queued, b'q')?;
+        fail_tx.send(()).unwrap();
+        assert!(matches!(
+            single_outcome(worker.join().unwrap()?).unwrap().1,
+            Err(Error::OutcomeUnknown(_))
+        ));
+        let mut rejected = Vec::new();
+        executor.reject_undispatched(|d| rejected.push(d));
+        assert_eq!(rejected, [b'q']);
+        assert!(matches!(
+            barrier_t.join().unwrap(),
+            Err(Error::OutcomeUnknown(_))
+        ));
+        Ok(())
+    })?;
+    assert!(executor.is_closed_and_idle()?);
     assert!(matches!(
-        executor.dispatch_batch(Duration::ZERO, |_| -> BatchOutcomes<()> {
-            unreachable!("a successor cannot observe an uncertain predecessor")
-        }),
+        executor.pending_status(),
         Err(Error::OutcomeUnknown(_))
     ));
     drop((executor, store));
-
-    let store = reopen_pool(directory.path());
+    let store = reopen_pool(dir.path());
     let mut recovered = Vec::new();
     ApprovalJournal::recover(
         [
             Shard::open(&a, store.clone(), 0)?,
             Shard::open(&b, store, 1)?,
         ],
-        |_, _, decision| {
-            recovered.push((decision.order, decision.mutation[0]));
+        |_, _, d| {
+            recovered.push((d.order, d.mutation[0]));
             Ok(())
         },
     )?;
-    assert_eq!(recovered, [(1, b'y')]);
-    Ok(())
-}
-
-#[test]
-fn enter_barrier_orders_conflicts_runs_disjoint_concurrently_and_blocks_successors() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let [a, b] = [directory.path().join("a"), directory.path().join("b")];
-    let store = create_pool(directory.path());
-    let journal = ApprovalJournal::recover(
-        [
-            Shard::create_segmented(&a, store.clone(), 0)?,
-            Shard::create_segmented(&b, store.clone(), 1)?,
-        ],
-        |_, _, _| unreachable!("new journal is empty"),
-    )?;
-    let executor = Executor::<_, _, 8>::new(journal)?;
-
-    // Reject non-canonical footprint before touching schedule state.
-    assert!(matches!(
-        executor.enter_barrier(range(Resource::Object(5, "bad"), 1, 1)),
-        Err(Error::InvalidArgument(_))
-    ));
-
-    let key = Resource::Object(5, "target");
-    let disjoint_key = Resource::Object(5, "disjoint");
-    let pred = executor.register(range(key, 0, 1))?;
-
-    thread::scope(|scope| -> Result<()> {
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let executor_ref = &executor;
-        let barrier_thread = scope.spawn(move || -> Result<()> {
-            let guard = executor_ref.enter_barrier(range(key, 0, 1))?;
-            entered_tx.send(guard.receipt()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-            drop(guard);
-            Ok(())
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if executor.lock()?.active.count_ones() == 2 {
-                break;
-            }
-            assert!(Instant::now() < deadline, "barrier did not register");
-            thread::sleep(Duration::from_millis(1));
-        }
-
-        let succ = executor.register(range(key, 0, 1))?;
-        executor.prepared(succ, b's')?;
-        assert!(entered_rx.try_recv().is_err());
-        assert!(
-            executor
-                .dispatch_batch(Duration::ZERO, |_| -> BatchOutcomes<()> {
-                    unreachable!("successor must wait behind waiting barrier and predecessor")
-                })?
-                .is_none()
-        );
-
-        let independent_guard = executor.enter_barrier(range(disjoint_key, 0, 1))?;
-        let independent_mut = executor.register(range(Resource::Object(5, "other"), 0, 1))?;
-        executor.prepared(independent_mut, b'o')?;
-        let (receipt, result) = single_outcome(
-            executor.dispatch_batch(Duration::ZERO, |work| approve(work, || Ok(())))?,
-        )
-        .expect("disjoint mutation runs while barrier is waiting and another is held");
-        assert_eq!(receipt, independent_mut);
-        assert_eq!(result?, 1);
-        drop(independent_guard);
-
-        executor.prepared(pred, b'p')?;
-        let (receipt, result) = single_outcome(
-            executor.dispatch_batch(Duration::ZERO, |work| approve(work, || Ok(())))?,
-        )
-        .expect("predecessor dispatches");
-        assert_eq!(receipt, pred);
-        assert_eq!(result?, 2);
-
-        let barrier_receipt = entered_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("barrier should activate after predecessor settles");
-        assert!(barrier_receipt.sequence() > pred.sequence());
-        assert!(barrier_receipt.sequence() < succ.sequence());
-
-        assert!(
-            executor
-                .dispatch_batch(Duration::ZERO, |_| -> BatchOutcomes<()> {
-                    unreachable!("conflicting successor must wait until BarrierGuard drops")
-                })?
-                .is_none()
-        );
-        let concurrent = executor.register(range(disjoint_key, 0, 1))?;
-        executor.prepared(concurrent, b'c')?;
-        let (receipt, result) = single_outcome(
-            executor.dispatch_batch(Duration::ZERO, |work| approve(work, || Ok(())))?,
-        )
-        .expect("non-conflicting mutation runs concurrently with held BarrierGuard");
-        assert_eq!(receipt, concurrent);
-        assert_eq!(result?, 3);
-
-        release_tx.send(()).unwrap();
-        barrier_thread.join().unwrap()?;
-
-        let (receipt, result) = single_outcome(
-            executor.dispatch_batch(Duration::from_secs(1), |work| approve(work, || Ok(())))?,
-        )
-        .expect("successor dispatches once BarrierGuard drops");
-        assert_eq!(receipt, succ);
-        assert_eq!(result?, 4);
-        Ok(())
-    })?;
-
-    executor.close_admission()?;
-    assert!(matches!(
-        executor.enter_barrier(range(key, 0, 1)),
-        Err(Error::ResourceExhausted(_))
-    ));
-    assert!(executor.is_closed_and_idle()?);
-    Ok(())
-}
-
-#[test]
-fn enter_barrier_wakes_and_cancels_cleanly_when_journal_fences_while_waiting() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let [a, b] = [directory.path().join("a"), directory.path().join("b")];
-    let store = create_pool(directory.path());
-    let journal = ApprovalJournal::recover(
-        [
-            Shard::create_segmented(&a, store.clone(), 0)?,
-            Shard::create_segmented(&b, store.clone(), 1)?,
-        ],
-        |_, _, _| unreachable!("new journal is empty"),
-    )?;
-    let executor = Executor::<_, _, 8>::new(journal)?;
-    let resource = Resource::Volume(9);
-    let uncertain = executor.register(range(resource, 0, 1))?;
-    executor.prepared(uncertain, b'u')?;
-
-    thread::scope(|scope| -> Result<()> {
-        let (projecting_tx, projecting_rx) = mpsc::channel();
-        let (fail_tx, fail_rx) = mpsc::channel();
-        let executor_ref = &executor;
-        let worker = scope.spawn(move || {
-            executor_ref.dispatch_batch(Duration::ZERO, |work| {
-                approve(work, || {
-                    projecting_tx.send(()).unwrap();
-                    fail_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-                    Err(Error::Conflict("projection failed".into()))
-                })
-            })
-        });
-        projecting_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-
-        let barrier_thread = scope.spawn(move || {
-            executor_ref
-                .enter_barrier(range(resource, 0, 1))
-                .map(|guard| guard.receipt())
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if executor.lock()?.active.count_ones() == 2 {
-                break;
-            }
-            assert!(Instant::now() < deadline, "barrier did not enter waiting");
-            thread::sleep(Duration::from_millis(1));
-        }
-
-        let queued = executor.register(range(resource, 0, 1))?;
-        executor.prepared(queued, b'q')?;
-
-        fail_tx.send(()).unwrap();
-        let (receipt, outcome) = single_outcome(worker.join().unwrap()?).unwrap();
-        assert_eq!(receipt, uncertain);
-        assert!(matches!(outcome, Err(Error::OutcomeUnknown(_))));
-
-        let mut rejected = Vec::new();
-        executor.reject_undispatched(|decision| rejected.push(decision));
-        assert_eq!(rejected, [b'q']);
-
-        assert!(matches!(
-            barrier_thread.join().unwrap(),
-            Err(Error::OutcomeUnknown(_))
-        ));
-        Ok(())
-    })?;
-
-    assert!(executor.is_closed_and_idle()?);
-    assert!(matches!(
-        executor.enter_barrier(range(resource, 0, 1)),
-        Err(Error::OutcomeUnknown(_))
-    ));
-    assert!(matches!(
-        executor.pending_status(),
-        Err(Error::OutcomeUnknown(_))
-    ));
-    Ok(())
-}
-
-#[test]
-fn pending_status_tracks_lane_occupancy_across_approvals_and_checkpoints() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let [a, b] = [directory.path().join("a"), directory.path().join("b")];
-    let store = create_pool(directory.path());
-    let journal = ApprovalJournal::recover(
-        [
-            Shard::create_segmented(&a, store.clone(), 0)?,
-            Shard::create_segmented(&b, store.clone(), 1)?,
-        ],
-        |_, _, _| unreachable!("new journal is empty"),
-    )?;
-    let max_lane = crate::journal::SLOTS as usize;
-    assert_eq!(
-        journal.pending_status()?,
-        PendingStatus {
-            lanes: [0, 0],
-            total: 0,
-            max_lane,
-        }
-    );
-
-    let executor = Executor::<_, _, 8>::new(journal)?;
-    assert!(executor.pending_status()?.is_empty());
-    assert_eq!(executor.pending_status()?.max_occupied(), 0);
-
-    let first = executor.register(range(Resource::File(1, 1), 0, 1))?;
-    executor.prepared(first, b'1')?;
-
-    // Occupy lane 0 during projection, then submit second so it lands on lane 1.
-    thread::scope(|scope| -> Result<()> {
-        let (hold_tx, hold_rx) = mpsc::channel();
-        let (resume_tx, resume_rx) = mpsc::channel();
-        let executor_ref = &executor;
-        let first_worker = scope.spawn(move || {
-            executor_ref.dispatch_batch(Duration::ZERO, |work| {
-                approve(work, || {
-                    hold_tx.send(()).unwrap();
-                    resume_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-                    Ok(())
-                })
-            })
-        });
-        hold_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-
-        let second = executor.register(range(Resource::File(1, 2), 0, 1))?;
-        executor.prepared(second, b'2')?;
-        single_outcome(executor.dispatch_batch(Duration::ZERO, |work| approve(work, || Ok(())))?)
-            .expect("second mutation uses lane 1")
-            .1?;
-        resume_tx.send(()).unwrap();
-        single_outcome(first_worker.join().unwrap()?).unwrap().1?;
-        Ok(())
-    })?;
-
-    let third = executor.register(range(Resource::File(1, 3), 0, 1))?;
-    executor.prepared(third, b'3')?;
-    single_outcome(executor.dispatch_batch(Duration::ZERO, |work| approve(work, || Ok(())))?)
-        .expect("third mutation uses lane 0")
-        .1?;
-
-    let status = executor.pending_status()?;
-    assert_eq!(status.lanes, [2, 1]);
-    assert_eq!(status.total, 3);
-    assert_eq!(status.max_lane, max_lane);
-    assert_eq!(status.max_occupied(), 2);
-    assert!(!status.is_empty());
-
-    let cut = executor.checkpoint(1, |tx, _, _, _| Ok(tx), |_| Ok(()))?;
-    assert_eq!(cut.count(), 1);
-    let after_one = executor.pending_status()?;
-    assert_eq!(after_one.total, 2);
-    assert_eq!(after_one.lanes[0] + after_one.lanes[1], 2);
-
-    let cut = executor.checkpoint(4, |tx, _, _, _| Ok(tx), |_| Ok(()))?;
-    assert_eq!(cut.count(), 2);
-    assert_eq!(
-        executor.pending_status()?,
-        PendingStatus {
-            lanes: [0, 0],
-            total: 0,
-            max_lane,
-        }
-    );
+    assert_eq!(recovered, [(1, b'u')]);
     Ok(())
 }

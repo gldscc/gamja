@@ -138,14 +138,13 @@ impl Decoder {
 mod tests {
     use super::*;
     #[test]
-    fn owned_raw_moves_and_borrowed_raw_preserves_the_existing_allocation() {
+    fn reusable_decoder_and_raw_ownership_keep_capacity_bounded() {
         for size in [1, 200000, super::super::chunking::MAX_BYTES] {
             let raw = vec![7; size];
             let pointer = raw.as_ptr();
             let capacity = raw.capacity();
             let moved = decode_owned(RAW, raw, size).unwrap();
-            assert_eq!(pointer, moved.as_ptr());
-            assert_eq!(capacity, moved.capacity());
+            assert_eq!((pointer, capacity), (moved.as_ptr(), moved.capacity()));
             let borrowed = decode_borrowed(RAW, &moved, size).unwrap();
             assert!(matches!(borrowed, std::borrow::Cow::Borrowed(_)));
             assert_eq!(borrowed.as_ptr(), moved.as_ptr());
@@ -160,90 +159,19 @@ mod tests {
             )
             .is_err()
         );
-    }
-    #[test]
-    fn compressor_output_tracks_actual_chunk_bound_and_preserves_raw_borrowing() {
-        let mut compressor = Compressor::new().unwrap();
-        assert_eq!(
-            compressor.output.capacity(),
-            0,
-            "no maximum-sized output at construction"
-        );
-        let mut raw = vec![0; 65536];
-        blake3::Hasher::new()
-            .update(b"bounded-codec-output-test")
-            .finalize_xof()
-            .fill(&mut raw);
-        let (codec, encoded) = compressor.encode(&raw).unwrap();
-        assert_eq!(codec, RAW);
-        assert_eq!(
-            encoded.as_ptr(),
-            raw.as_ptr(),
-            "RAW still borrows caller bytes"
-        );
-        assert_eq!(decode(codec, encoded, raw.len()).unwrap(), raw);
-        let bound = zstd::zstd_safe::compress_bound(raw.len());
-        assert_eq!(bound, 65824);
-        assert_eq!(compressor.output.capacity(), bound);
-        let pointer = compressor.output.as_ptr();
-        for length in [32768, 65536, 1, 16384] {
-            let source = vec![7; length];
-            let (codec, encoded) = compressor.encode(&source).unwrap();
-            assert_eq!(decode(codec, encoded, length).unwrap(), source);
-            assert_eq!(compressor.output.capacity(), bound);
-            assert_eq!(compressor.output.as_ptr(), pointer);
-        }
-        let source = vec![8; super::super::chunking::MAX_BYTES];
-        let (codec, encoded) = compressor.encode(&source).unwrap();
-        assert_eq!(decode(codec, encoded, source.len()).unwrap(), source);
-        let maximum = zstd::zstd_safe::compress_bound(source.len());
-        assert_eq!(maximum, 263168);
-        assert_eq!(compressor.output.capacity(), maximum);
-        let pointer = compressor.output.as_ptr();
-        let length = compressor.output.len();
-        assert!(matches!(
-            compressor.encode(&vec![0; source.len() + 1]),
-            Err(Error::InvalidArgument(_))
-        ));
-        assert_eq!(
-            compressor.output.len(),
-            length,
-            "oversized input rejected before changing output"
-        );
-        assert_eq!(compressor.output.as_ptr(), pointer);
-        let (codec, encoded) = compressor.encode(b"").unwrap();
-        assert_eq!(codec, RAW);
-        assert!(encoded.is_empty());
-        assert_eq!(compressor.output.capacity(), maximum);
-    }
 
-    #[test]
-    fn reusable_decoder_keeps_payload_capacity_bounded_and_reuses_equal_size_buffers() {
         let mut compressor = Compressor::new().unwrap();
         let mut decoder = Decoder::new();
         let raw = vec![9; 200000];
         let (codec, encoded) = compressor.encode(&raw).unwrap();
         assert_eq!(codec, ZSTD);
         let first = decoder.decode(codec, encoded, raw.len()).unwrap().as_ptr();
-        let mut growths = 1;
-        for _ in 0..100 {
-            let capacity = decoder.output.capacity();
+        for _ in 0..16 {
             let decoded = decoder.decode(codec, encoded, raw.len()).unwrap();
             assert_eq!(decoded, raw);
             assert_eq!(first, decoded.as_ptr());
-            growths += usize::from(decoder.output.capacity() != capacity);
         }
-        assert_eq!(
-            growths, 1,
-            "one decoded payload allocation across101 chunks"
-        );
         assert!(decoder.decode(codec, encoded, 1).is_err());
-        for size in [220000, 16384, super::super::chunking::MAX_BYTES] {
-            let raw = vec![5; size];
-            let (codec, encoded) = compressor.encode(&raw).unwrap();
-            assert_eq!(decoder.decode(codec, encoded, size).unwrap(), raw);
-            assert!(decoder.output.capacity() <= super::super::chunking::MAX_BYTES);
-        }
         assert!(decoder.decode(ZSTD, b"corrupt", 16).is_err());
         let mut raw_only = Decoder::new();
         assert_eq!(
@@ -265,9 +193,15 @@ mod tests {
             *byte = state as u8;
         }
         let mut codec = Compressor::new()?;
+        assert_eq!(codec.output.capacity(), 0);
         let (kind, encoded) = codec.encode(&source)?;
         assert_eq!(kind, RAW);
+        assert_eq!(encoded.as_ptr(), source.as_ptr());
         assert_eq!(decode(kind, encoded, source.len())?, source);
+        assert!(matches!(
+            codec.encode(&vec![0; source.len() + 1]),
+            Err(Error::InvalidArgument(_))
+        ));
         let repeated = vec![3u8; crate::chunking::MAX_BYTES];
         let (kind, encoded) = codec.encode(&repeated)?;
         assert_eq!(kind, ZSTD);

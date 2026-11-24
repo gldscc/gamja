@@ -92,65 +92,65 @@ mod tests {
     };
 
     #[test]
-    fn inline_bounds_and_values_avoid_actual_vec_copy_sites_without_extra_reads_or_pages() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut group = Group::create_image(directory.path().join("inline"), 32 << 20).unwrap();
-        let tree = Tree::bulk_load(
-            &mut group,
-            (0u32..5000).map(|key| Ok((key.to_be_bytes().to_vec(), vec![7; 8]))),
-        )
-        .unwrap();
-        let page = group.read_verified_page(tree.root().unwrap()).unwrap();
-        let Node::Branch { children, .. } = Node::decode(&group, &page).unwrap() else {
-            panic!("expected branch")
-        };
-        let before = Key::inline_read_copies();
-        // These are the actual Vec::to_vec calls used by the previous boundary path.
-        for child in children.iter().skip(1) {
-            std::hint::black_box(child.min.read(&group).unwrap());
-        }
-        assert_eq!(Key::inline_read_copies() - before, children.len() - 1);
-        let value = Value::Inline(vec![7; 8]);
-        let before = Value::inline_read_copies();
-        std::hint::black_box(value.read(&group).unwrap());
-        assert_eq!(Value::inline_read_copies() - before, 1);
-        let keys_before = Key::inline_read_copies();
-        let values_before = Value::inline_read_copies();
-        let reads_before = crate::device::read_syscalls();
-        let tail = group.stats().devices[0].append_tail;
-        let changed = tree
-            .apply_batch(
+    fn batch_branch_avoids_inline_copies_and_repeated_external_key_reads() {
+        // 1. Inline bounds & values avoid extra Vec copies, reads, and pages during apply_batch.
+        {
+            let directory = tempfile::tempdir().unwrap();
+            let mut group = Group::create_image(directory.path().join("inline"), 32 << 20).unwrap();
+            let tree = Tree::bulk_load(
                 &mut group,
-                &[Mutation {
-                    key: &1u32.to_be_bytes(),
-                    value: Some(&[9; 8]),
-                }],
+                (0u32..5000).map(|key| Ok((key.to_be_bytes().to_vec(), vec![7; 8]))),
             )
             .unwrap();
-        assert_eq!(Key::inline_read_copies() - keys_before, 0);
-        assert_eq!(Value::inline_read_copies() - values_before, 0);
-        assert_eq!(crate::device::read_syscalls() - reads_before, 3);
-        assert_eq!(
-            group.stats().devices[0].append_tail - tail,
-            2 * PAGE_BYTES as u64
-        );
-        assert_eq!(
-            tree.get(&group, &1u32.to_be_bytes()).unwrap(),
-            Some(vec![7; 8])
-        );
-        assert_eq!(
-            changed.get(&group, &1u32.to_be_bytes()).unwrap(),
-            Some(vec![9; 8])
-        );
-    }
+            let page = group.read_verified_page(tree.root().unwrap()).unwrap();
+            let Node::Branch { children, .. } = Node::decode(&group, &page).unwrap() else {
+                panic!("expected branch")
+            };
+            let before = Key::inline_read_copies();
+            for child in children.iter().skip(1) {
+                std::hint::black_box(child.min.read(&group).unwrap());
+            }
+            assert_eq!(Key::inline_read_copies() - before, children.len() - 1);
+            let value = Value::Inline(vec![7; 8]);
+            let before = Value::inline_read_copies();
+            std::hint::black_box(value.read(&group).unwrap());
+            assert_eq!(Value::inline_read_copies() - before, 1);
+            let keys_before = Key::inline_read_copies();
+            let values_before = Value::inline_read_copies();
+            let reads_before = crate::device::read_syscalls();
+            let tail = group.stats().devices[0].append_tail;
+            let changed = tree
+                .apply_batch(
+                    &mut group,
+                    &[Mutation {
+                        key: &1u32.to_be_bytes(),
+                        value: Some(&[9; 8]),
+                    }],
+                )
+                .unwrap();
+            assert_eq!(Key::inline_read_copies() - keys_before, 0);
+            assert_eq!(Value::inline_read_copies() - values_before, 0);
+            assert_eq!(crate::device::read_syscalls() - reads_before, 3);
+            assert_eq!(
+                group.stats().devices[0].append_tail - tail,
+                2 * PAGE_BYTES as u64
+            );
+            assert_eq!(
+                tree.get(&group, &1u32.to_be_bytes()).unwrap(),
+                Some(vec![7; 8])
+            );
+            assert_eq!(
+                changed.get(&group, &1u32.to_be_bytes()).unwrap(),
+                Some(vec![9; 8])
+            );
+        }
 
-    #[test]
-    fn equal_external_key_is_compared_once_and_overflow_value_errors_are_preserved() {
+        // 2. Equal external key is compared once and overflow value read errors are preserved.
         let directory = tempfile::tempdir().unwrap();
         let mut group = Group::create_image(directory.path().join("external"), 32 << 20).unwrap();
         let key = vec![b'x'; 8192];
         let tree = Tree::empty().insert(&mut group, &key, b"same").unwrap();
-        group.read_page(tree.root().unwrap()).unwrap(); // Prime the fixed allocation/header cache.
+        group.read_page(tree.root().unwrap()).unwrap();
         let reads = crate::device::read_syscalls();
         let tail = group.stats().devices[0].append_tail;
         assert_eq!(
@@ -158,14 +158,12 @@ mod tests {
                 &mut group,
                 &[Mutation {
                     key: &key,
-                    value: Some(b"same")
-                }]
+                    value: Some(b"same"),
+                }],
             )
             .unwrap(),
             tree
         );
-        // One leaf + two three-page key walks (append-boundary and the one merge comparison).
-        // The prior loop performed a third three-page key walk for its equality check.
         assert_eq!(crate::device::read_syscalls() - reads, 7);
         assert_eq!(group.stats().devices[0].append_tail, tail);
         struct Fail;

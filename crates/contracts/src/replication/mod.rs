@@ -461,17 +461,12 @@ mod tests {
             bad_bytes.validate(),
             Err(Error::InvalidArgument(_))
         ));
-        Ok(())
-    }
 
-    #[test]
-    fn reconcile_policy_brake_ratios_use_exact_integer_math() -> Result<()> {
+        // ReconcilePolicy brake ratios use exact integer math.
         let policy = ReconcilePolicy::default();
         policy.validate()?;
-        // Default 3334 bps (33.34%): 1/3 down = 3333.33 bps -> allowed; 2/3 down = 6666.66 bps -> brake!
         assert!(!policy.exceeds_unhealthy_ratio(1, 3));
         assert!(policy.exceeds_unhealthy_ratio(2, 3));
-        // 5/16 down = 3125 bps -> allowed; 6/16 down = 3750 bps -> brake!
         assert!(!policy.exceeds_unhealthy_ratio(5, 16));
         assert!(policy.exceeds_unhealthy_ratio(6, 16));
         assert!(!policy.exceeds_unhealthy_ratio(0, 0));

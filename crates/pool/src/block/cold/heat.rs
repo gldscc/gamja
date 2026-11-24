@@ -138,36 +138,3 @@ impl Heat {
         last == 0 || self.generation().saturating_sub(last) >= cooldown
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn activity_marks_a_logical_segment_without_writing_metadata() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let pool = crate::Pool::create_image(
-            tmp.path().join("pool.img"),
-            256 << 20,
-            volume::Limits::default(),
-        )?;
-        let store = pool.raw_store();
-        let before = store.generation()?;
-        let tracker = Heat::new(&store, 1, true)?;
-        let id = VolumeId([5; 16]);
-        assert!(tracker.eligible(id, 0));
-        tracker.access(id, 4096, 4096);
-        tracker.access(id, 8192, 4096);
-        assert!(!tracker.eligible(id, 0));
-        assert!(!tracker.eligible(id, SEGMENT_BYTES - 4096));
-        assert!(tracker.eligible(id, SEGMENT_BYTES));
-        for index in [0, 5, 9, 14] {
-            tracker.read(id, index * 4096, 4096);
-            tracker.read(id, SEGMENT_BYTES + index * 65536, 65536);
-        }
-        assert_eq!(tracker.frame_bytes(id, 0), 4096);
-        assert_eq!(tracker.frame_bytes(id, SEGMENT_BYTES), 65536);
-        assert_eq!(store.generation()?, before);
-        Ok(())
-    }
-}

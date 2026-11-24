@@ -263,9 +263,13 @@ pub(super) async fn handle(
         let collection =
             directory && matches!(method.as_str(), "DELETE" | "COPY" | "MOVE" | "LOCK");
         let tree = if collection {
-            body::TreeGuard::Write(state.operations.clone().write_owned().await)
+            body::TreeGuard::Write {
+                _guard: state.operations.clone().write_owned().await,
+            }
         } else {
-            body::TreeGuard::Read(state.operations.clone().read_owned().await)
+            body::TreeGuard::Read {
+                _guard: state.operations.clone().read_owned().await,
+            }
         };
         let shard = |path: &str| {
             use std::hash::{Hash, Hasher};

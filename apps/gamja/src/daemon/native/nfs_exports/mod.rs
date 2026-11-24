@@ -18,7 +18,7 @@ const VIRTUAL_COOKIE: u64 = 1 << 63;
 
 pub(super) struct Exports {
     catalog: Arc<Catalog>,
-    legacy: Arc<pool::Files>,
+    root_nfs: Arc<pool::Files>,
     id: [u8; 16],
 }
 
@@ -34,14 +34,14 @@ fn error(e: model::Error) -> NfsError {
 impl Exports {
     pub fn new(
         catalog: Arc<Catalog>,
-        legacy: Arc<pool::Files>,
+        root_nfs: Arc<pool::Files>,
     ) -> model::Result<RoutedFileSystem<Self>> {
-        let id = legacy
+        let id = root_nfs
             .export_id()
             .map_err(|e| model::Error::Backend(Box::new(e)))?;
         Ok(RoutedFileSystem::from_router(Self {
             catalog,
-            legacy,
+            root_nfs,
             id,
         }))
     }
@@ -62,7 +62,7 @@ impl MountRouter for Exports {
     }
 
     fn root_attributes(&self) -> Result<Attributes> {
-        let mut attributes = Export::new(self.legacy.clone())
+        let mut attributes = Export::new(self.root_nfs.clone())
             .map_err(|_| NfsError(IO))?
             .getattr(EXPORT_ROOT)?;
         attributes.change = attributes

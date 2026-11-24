@@ -385,40 +385,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn replacement_uses_control_copy_as_the_inventory_read() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let source = dir.path().join("source");
-        let target = dir.path().join("target");
-        let capacity = 64 << 20;
-        let mut group = Group::create_image(&source, capacity)?;
-        let acknowledged = group.append_page(&[11; PAGE_BYTES])?;
-        group.commit_app_data(Some(acknowledged))?;
-        group.maintenance = true;
-        assert_eq!(group.committed.members[0].free_cursor, 0);
-        let before = io::read_syscalls();
-        let mut reads_at_completion = None;
-        let stats = group.replace_device(0, &target, Some(capacity), |done, total| {
-            if done == total {
-                reads_at_completion = Some(io::read_syscalls() - before);
-            }
-            Ok(())
-        })?;
-        assert_eq!(reads_at_completion, Some(6));
-        assert_eq!(stats.copied_bytes, format::DATA_START - PAGE_BYTES as u64);
-        drop(group);
-
-        assert!(Group::open(&[source]).is_err());
-        let destination = Group::open(&[target])?;
-        let mut actual = [0; PAGE_BYTES];
-        destination.read_at(acknowledged, &mut actual)?;
-        assert_eq!(actual, [11; PAGE_BYTES]);
-        Ok(())
-    }
-
-    #[test]
-    fn replacement_rejects_a_valid_inventory_page_from_an_older_epoch() -> Result<()> {
+    fn replacement_reuses_control_inventory_read_and_rejects_stale_epoch() -> Result<()> {
         use std::os::unix::fs::FileExt;
 
+        // 1. Replacement reuses control copy as inventory read without extra disk passes.
+        {
+            let dir = tempfile::tempdir()?;
+            let source = dir.path().join("source");
+            let target = dir.path().join("target");
+            let capacity = 64 << 20;
+            let mut group = Group::create_image(&source, capacity)?;
+            let acknowledged = group.append_page(&[11; PAGE_BYTES])?;
+            group.commit_app_data(Some(acknowledged))?;
+            group.maintenance = true;
+            assert_eq!(group.committed.members[0].free_cursor, 0);
+            let before = io::read_syscalls();
+            let mut reads_at_completion = None;
+            let stats = group.replace_device(0, &target, Some(capacity), |done, total| {
+                if done == total {
+                    reads_at_completion = Some(io::read_syscalls() - before);
+                }
+                Ok(())
+            })?;
+            assert_eq!(reads_at_completion, Some(6));
+            assert_eq!(stats.copied_bytes, format::DATA_START - PAGE_BYTES as u64);
+            drop(group);
+            assert!(Group::open(&[source]).is_err());
+            let destination = Group::open(&[target])?;
+            let mut actual = [0; PAGE_BYTES];
+            destination.read_at(acknowledged, &mut actual)?;
+            assert_eq!(actual, [11; PAGE_BYTES]);
+        }
+
+        // 2. Stale-epoch allocation inventory page is rejected before reaching copy.
         let dir = tempfile::tempdir()?;
         let source = dir.path().join("source");
         let target = dir.path().join("target");
@@ -432,13 +431,13 @@ mod tests {
         let older = crate::space::blank(member.id, member.bank, 1, 0);
         let file = std::fs::OpenOptions::new().write(true).open(&source)?;
         file.write_all_at(&older, crate::space::offset(member.bank, 0)?)?;
-        file.sync_all()?;
+        direct_io::sync_raw_file(&file)?;
 
         let result = group.replace_device(0, &target, Some(capacity), |_, _| {
-            panic!("an inventory outside the committed root must not reach copy")
+            panic!("inventory outside committed root must not reach copy")
         });
         assert!(
-            matches!(result, Err(Error::Corruption(message)) if message == "allocation inventory digest mismatch")
+            matches!(result, Err(Error::Corruption(msg)) if msg == "allocation inventory digest mismatch")
         );
         let mut page = [0; PAGE_BYTES];
         io::read(&group.devices[0].physical.file, 0, &mut page)?;

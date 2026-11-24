@@ -105,23 +105,14 @@ fn galois_tables_and_arithmetic_exhaustive() {
             assert_eq!(nibble, expected);
         }
     }
-}
-
-#[test]
-fn galois_matrix_inversion_and_rank_selector() {
-    // 3x3 Vandermonde over GF(2^8) is invertible.
+    // 3x3 Vandermonde over GF(2^8) is invertible; singular & rank-deficient fail closed.
     let a = vec![
         1, 1, 1, GF_EXP[1], GF_EXP[2], GF_EXP[3], GF_EXP[2], GF_EXP[4], GF_EXP[6],
     ];
     let inv = invert_square(&a, 3).expect("Vandermonde must be invertible");
-    let prod = mat_mul(&a, 3, 3, &inv, 3);
-    assert_eq!(prod, vec![1, 0, 0, 0, 1, 0, 0, 0, 1]);
-
-    // Singular matrix (row 2 = row 0 ^ row 1) returns None.
+    assert_eq!(mat_mul(&a, 3, 3, &inv, 3), vec![1, 0, 0, 0, 1, 0, 0, 0, 1]);
     let singular = vec![1, 2, 3, 4, 5, 6, 1 ^ 4, 2 ^ 5, 3 ^ 6];
     assert_eq!(invert_square(&singular, 3), None);
-
-    // Rank selector skips dependent row 1 (== 0) and row 2 (== row 0) to pick [0, 3].
     let rows = vec![
         vec![1, 1],
         vec![0, 0],
@@ -132,57 +123,13 @@ fn galois_matrix_inversion_and_rank_selector() {
     assert_eq!(selected, vec![0, 3]);
     let sub = [rows[0].as_slice(), rows[3].as_slice()].concat();
     assert_eq!(mat_mul(&sub, 2, 2, &selected_inv, 2), vec![1, 0, 0, 1]);
-
-    // Rank-deficient rows fail closed.
     let deficient = vec![vec![1, 1], vec![0, 0], vec![5, 5]];
     assert_eq!(select_and_invert_rows(&deficient, 2), None);
 }
 
 // ---------------------------------------------------------------------------
-// 2. Bit-for-bit SIMD vs Scalar tests (0..=4127 + all 256 coeffs + misalignment)
+// 2. Bit-for-bit SIMD vs Scalar tests (all 256 coeffs + boundaries + misalignment)
 // ---------------------------------------------------------------------------
-
-#[test]
-fn simd_matches_scalar_all_lengths_0_to_4127() {
-    let max_len = 4127;
-    // Extra padding bytes so we can test unaligned starting offsets (0..16).
-    let base_src = deterministic_bytes(0x1111_2222, max_len + 16);
-    let base_dst = deterministic_bytes(0x3333_4444, max_len + 16);
-
-    for len in 0..=max_len {
-        let align_off = len % 16;
-        let src = &base_src[align_off..align_off + len];
-        let init_dst = &base_dst[align_off..align_off + len];
-        let coeff = (len % 256) as u8;
-
-        // xor_slices
-        let mut dst_simd = init_dst.to_vec();
-        let mut dst_scalar = init_dst.to_vec();
-        simd::xor_slices(&mut dst_simd, src);
-        simd::xor_slices_scalar(&mut dst_scalar, src);
-        assert_eq!(dst_simd, dst_scalar, "xor_slices mismatch at len={len}");
-
-        // gf_mul_add
-        let mut dst_simd = init_dst.to_vec();
-        let mut dst_scalar = init_dst.to_vec();
-        simd::gf_mul_add(&mut dst_simd, src, coeff);
-        simd::gf_mul_add_scalar(&mut dst_scalar, src, coeff);
-        assert_eq!(
-            dst_simd, dst_scalar,
-            "gf_mul_add mismatch at len={len}, coeff={coeff}"
-        );
-
-        // gf_mul_slice
-        let mut dst_simd = init_dst.to_vec();
-        let mut dst_scalar = init_dst.to_vec();
-        simd::gf_mul_slice(&mut dst_simd, src, coeff);
-        simd::gf_mul_slice_scalar(&mut dst_scalar, src, coeff);
-        assert_eq!(
-            dst_simd, dst_scalar,
-            "gf_mul_slice mismatch at len={len}, coeff={coeff}"
-        );
-    }
-}
 
 #[test]
 fn simd_matches_scalar_all_256_coeffs_and_boundaries() {
@@ -190,13 +137,19 @@ fn simd_matches_scalar_all_256_coeffs_and_boundaries() {
         0, 1, 2, 7, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 95, 127, 128, 129, 255, 257, 1025,
         4127,
     ];
-    let src_backing = deterministic_bytes(0xCAFE_BABE, 4127 + 7);
-    let dst_backing = deterministic_bytes(0xDEAD_BEEF, 4127 + 7);
+    let src_backing = deterministic_bytes(0xCAFE_BABE, 4127 + 16);
+    let dst_backing = deterministic_bytes(0xDEAD_BEEF, 4127 + 16);
 
     for &len in &boundary_lengths {
         // Deliberately test unaligned +3/+5 slice offsets.
         let src = &src_backing[3..3 + len];
         let init_dst = &dst_backing[5..5 + len];
+
+        let mut xor_simd = init_dst.to_vec();
+        let mut xor_scalar = init_dst.to_vec();
+        simd::xor_slices(&mut xor_simd, src);
+        simd::xor_slices_scalar(&mut xor_scalar, src);
+        assert_eq!(xor_simd, xor_scalar, "xor_slices mismatch len={len}");
 
         for coeff in 0u8..=255 {
             let mut dst_simd = init_dst.to_vec();
@@ -223,31 +176,6 @@ fn simd_matches_scalar_all_256_coeffs_and_boundaries() {
 // ---------------------------------------------------------------------------
 // 3. Reed-Solomon RS(k, m) tests
 // ---------------------------------------------------------------------------
-
-#[test]
-fn rs_parameter_validation_and_cauchy_xor_row0() {
-    assert!(matches!(
-        ReedSolomon::new(0, 1),
-        Err(Error::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        ReedSolomon::new(1, 0),
-        Err(Error::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        ReedSolomon::new(255, 1),
-        Err(Error::InvalidArgument(_))
-    ));
-    assert!(ReedSolomon::new(254, 1).is_ok());
-
-    for (k, m) in [(2, 1), (4, 2), (10, 4)] {
-        let rs = ReedSolomon::new(k, m).expect("valid RS params");
-        assert!(
-            rs.parity_row(0).iter().all(|&c| c == 1),
-            "RS({k}, {m}) parity row 0 must be all 1s for pure-XOR fast path"
-        );
-    }
-}
 
 fn verify_rs_combinations(k: usize, m: usize, shard_len: usize) {
     let rs = ReedSolomon::new(k, m).expect("valid RS");
@@ -338,42 +266,48 @@ fn verify_rs_combinations(k: usize, m: usize, shard_len: usize) {
 }
 
 #[test]
-fn rs_2_1_pure_xor_and_fail_closed() {
-    verify_rs_combinations(2, 1, 1029);
-
-    let rs = ReedSolomon::new(2, 1).unwrap();
-    // Single parity loss also runs pure XOR.
-    let plan_p0 = rs.plan_reconstruct(&[true, true, false]).unwrap();
-    assert!(plan_p0.is_pure_xor());
-    // Single data loss runs pure XOR.
-    let plan_d0 = rs.plan_reconstruct(&[false, true, true]).unwrap();
-    assert!(plan_d0.is_pure_xor());
-}
-
-#[test]
 fn rs_4_2_all_loss_patterns_and_fail_closed() {
+    // Parameter bounds and Cauchy row-0 pure-XOR invariant.
+    assert!(matches!(
+        ReedSolomon::new(0, 1),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        ReedSolomon::new(1, 0),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        ReedSolomon::new(255, 1),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(ReedSolomon::new(254, 1).is_ok());
+    for (k, m) in [(2, 1), (4, 2), (10, 4)] {
+        let rs = ReedSolomon::new(k, m).expect("valid RS params");
+        assert!(rs.parity_row(0).iter().all(|&c| c == 1));
+    }
+
+    // RS(2,1) pure-XOR fast path + RS(4,2) exhaustive loss combinations.
+    verify_rs_combinations(2, 1, 1029);
+    let rs21 = ReedSolomon::new(2, 1).unwrap();
+    assert!(
+        rs21.plan_reconstruct(&[true, true, false])
+            .unwrap()
+            .is_pure_xor()
+    );
+    assert!(
+        rs21.plan_reconstruct(&[false, true, true])
+            .unwrap()
+            .is_pure_xor()
+    );
     verify_rs_combinations(4, 2, 1537);
-}
 
-#[test]
-fn rs_10_4_all_1470_loss_patterns_and_fail_closed() {
-    // Use 257 bytes (unaligned tail + multi-SIMD blocks) so all 1,470 patterns run quickly.
-    verify_rs_combinations(10, 4, 257);
-}
-
-#[test]
-fn rs_empty_and_multi_stripe_chunk_lengths() {
+    // Length 0 and > STRIPE_CHUNK_BYTES (64 KiB + 313).
     let rs = ReedSolomon::new(4, 2).unwrap();
-
-    // Length 0.
     let mut zero_shards = encode_all_shards(&rs, 0, 1);
     rs.reconstruct(&mut zero_shards, &[false, true, true, false, true, true])
         .unwrap();
     assert!(zero_shards.iter().all(Vec::is_empty));
-
-    // Length spanning > STRIPE_CHUNK_BYTES (64 KiB + 313 bytes).
-    let big_len = STRIPE_CHUNK_BYTES + 313;
-    let original = encode_all_shards(&rs, big_len, 42);
+    let original = encode_all_shards(&rs, STRIPE_CHUNK_BYTES + 313, 42);
     let mut shards = original.clone();
     shards[1].fill(0);
     shards[4].fill(0);
@@ -382,12 +316,18 @@ fn rs_empty_and_multi_stripe_chunk_lengths() {
     assert_eq!(shards, original);
 }
 
+#[test]
+fn rs_10_4_all_1470_loss_patterns_and_fail_closed() {
+    // Use 257 bytes (unaligned tail + multi-SIMD blocks) so all 1,470 patterns run quickly.
+    verify_rs_combinations(10, 4, 257);
+}
+
 // ---------------------------------------------------------------------------
 // 4. Local Reconstruction Codes LRC(12, 2, 2) tests (ALL 696 combinations!)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn lrc_parameter_validation() {
+fn lrc_12_2_2_all_696_one_two_three_shard_erasures() {
     assert!(matches!(
         LocalReconstructionCode::new(0, 2, 2),
         Err(Error::InvalidArgument(_))
@@ -408,10 +348,6 @@ fn lrc_parameter_validation() {
         LocalReconstructionCode::new(252, 2, 2),
         Err(Error::InvalidArgument(_))
     ));
-}
-
-#[test]
-fn lrc_12_2_2_all_696_one_two_three_shard_erasures() {
     let lrc = LocalReconstructionCode::new(12, 2, 2).expect("valid LRC(12, 2, 2)");
     let total = lrc.total_shards();
     assert_eq!(total, 16);

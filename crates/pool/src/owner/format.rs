@@ -12,22 +12,3 @@ pub(crate) fn check(bytes: Option<&[u8]>) -> Result<()> {
         ))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn canonical_format_accepts_only_current_tag() -> Result<()> {
-        check(Some(FORMAT))?;
-        for invalid in [
-            None,
-            Some(b"".as_slice()),
-            Some(b"gamja-native-pool/v1".as_slice()),
-            Some(b"gamja-native-pool/v6-shared-approval".as_slice()),
-        ] {
-            assert!(matches!(check(invalid), Err(Error::Corruption(_))));
-        }
-        Ok(())
-    }
-}

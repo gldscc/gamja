@@ -1,9 +1,11 @@
 # 개발과 검증
 
 루트의 `.mise.toml`이 도구 버전과 작업 이름을 관리한다. 저장소 루트에서
-`mise install`로 Rust, Python, Helm, Docker Compose를 준비한다.
+`mise install`로 Rust, Python, Helm, Docker Compose, `cargo-nextest`를 준비한다.
 Helm 검사에는 시스템 Ruby와 표준 YAML 라이브러리가 필요하다. Docker 이미지
 빌드에는 Docker CLI와 실행 중인 데몬이 필요하다.
+
+## 작업 명령
 
 | 명령 | 범위 |
 | --- | --- |
@@ -13,7 +15,11 @@ Helm 검사에는 시스템 Ruby와 표준 YAML 라이브러리가 필요하다.
 | `mise run build block-csi` | Block CSI 바이너리 |
 | `mise run build all` | Rust 워크스페이스 빌드 |
 | `mise run test server` / `mise run test block-csi` | 선택한 패키지 테스트 |
-| `mise run test all` | 워크스페이스 테스트. `#[ignore]`로 표시한 수동 부하 시험은 범위 밖이다. |
+| `mise run test p0` (`mise run test:p0`) | **Tier 1 (P0 Spine)**: 전 서브시스템 핵심 P0 테스트 ~100개를 `GAMJA_TEST_FAST_SYNC=1`으로 초고속 실행 |
+| `mise run test fast` (`mise run test:fast`) | **Tier 2 (Full Fast)**: 일반 워크스페이스 전체 테스트를 `GAMJA_TEST_FAST_SYNC=1` + `cargo-nextest`로 병렬 실행 |
+| `mise run test durability` (`mise run test:durability`) | **Tier 3 (Durability)**: 실제 OS sync(`GAMJA_TEST_FAST_SYNC=0`)로 장애·SIGKILL·flush 경계·복구 테스트 실행 |
+| `mise run test heavy` (`mise run test:heavy`) | **Tier 4 (Heavy Soak)**: 실제 OS sync(`GAMJA_TEST_FAST_SYNC=0`)로 `#[ignore = "heavy: ..."]` 장기·고부하 스트레스 테스트 실행 |
+| `mise run test all` (`mise run test:all`) | `test:fast`와 `test:durability` 순차 실행 (`#[ignore]` 수동/heavy 시험 제외) |
 | `mise run check rust` | Rust 워크스페이스 컴파일 검사 |
 | `mise run check format` | Rust 워크스페이스 포맷 검사 |
 | `mise run check docker` | Compose 기본 구성과 Block·NFS·Registry 오버레이의 렌더링 및 native 설정 검사 |
@@ -21,6 +27,39 @@ Helm 검사에는 시스템 Ruby와 표준 YAML 라이브러리가 필요하다.
 | `mise run check deploy` | Docker와 Helm 설정 검사 |
 | `mise run check all` | Rust 포맷·컴파일 검사와 배포 설정 검사 |
 | `mise run build docker` | 현재 Docker 컨텍스트에 서버·제어면·Block CSI 이미지 빌드 |
+
+## 4-Tier 테스트 체계 (`.config/nextest.toml`)
+
+테스트 프로파일은 개발 내부 루프 속도와 영속성·내결함성 검증을 모두 보장하도록 4단계로 분리한다.
+
+| Tier | 명령 / 프로파일 | `GAMJA_TEST_FAST_SYNC` | 범위 및 실행 시점 |
+| --- | --- | --- | --- |
+| **Tier 1 — P0 Spine** | `mise run test:p0` (`--profile p0`) | `1` (dev/test 전용) | `volume`(B+Tree·SIMD·저널·체크섬·탄력 예산·S3-FIFO·`O_DIRECT`), `erasure`(RS/LRC SIMD), `pool`(공통 승인·2-Tier 쿼럼/EC 복제·자체 치유·GC·블록 펜싱), `placement`/`control-plane`/`gamja-block-csi`, `s3`/`nfs`/`registry`/`webdav`/`auth`/`dashboard`/`gamja`의 핵심 P0 스파인(~106개). **코드 편집 직후 초고속 내부 루프 확인용.** |
+| **Tier 2 — Full Fast** | `mise run test:fast` (`--profile fast`) | `1` (dev/test 전용) | 워크스페이스 일반 테스트 전체(~393개). **커밋·PR 준비 전 전체 기능·보안·경계 회귀 확인용.** |
+| **Tier 3 — Durability** | `mise run test:durability` (`--profile durability`) | `0` (실제 OS sync) | 크래시·`SIGKILL`·flush 배리어·커밋 계측·교체·GC·장애 복구 스위트(~113개). **쓰기 승인, `FLUSH`, writer 차단, 장애 복구 계약 변경 시 및 PR 통합 전 필수 검증.** |
+| **Tier 4 — Heavy Soak** | `mise run test:heavy` (`--profile heavy --run-ignored only`) | `0` (실제 OS sync) | `#[ignore = "heavy: ..."]`로 분리된 대용량 병렬 업로드·장기 랜덤 B+Tree 변형 등 고부하 스트레스 테스트. **야간 CI(`schedule`) 및 대규모 저장 엔진 변경 시 수동 실행.** |
+
+### `GAMJA_TEST_FAST_SYNC` 비프로덕션 안전 경계
+
+- `GAMJA_TEST_FAST_SYNC=1`은 **로컬 개발·테스트 빌드 전용 최적화**이며, 프로덕션/릴리스 바이너리에서는 컴파일 시점에 완전히 배제된다.
+- `crates/volume`의 `test-fast-sync` 피처는 워크스페이스 크레이트의 `[dev-dependencies]`에서만 활성화되며, 일반(`normal`) 의존성 그래프에는 포함되지 않는다.
+- `crates/volume/src/device/direct_io/mod.rs`는 `#[cfg(all(feature = "test-fast-sync", not(debug_assertions)))] compile_error!(...)`로 릴리스 빌드 활성화를 컴파일 오류로 차단한다.
+- 환경 변수가 지정되지 않거나 `0`이면 테스트 빌드에서도 항상 실제 OS `fsync`/`fdatasync`(`io_uring` Fsync)를 수행한다. 또한 fast-sync 활성 시에도 장애 주입 훅과 flush 계측 회계는 그대로 유지된다.
+
+### GitHub Actions CI 연계 (`.github/workflows/ci.yml`)
+
+CI는 조직 셀프 호스트 러너 그룹 `m1pro-ci`(`[macOS, ARM64, m1pro]`)의 Colima Linux ARM64 Docker 데몬 위에서 `.github/ci/Dockerfile`과 `.github/ci/run.sh`를 통해 단일 Linux 컨테이너 파이프라인으로 실행된다. `gamja-m1pro-ci` 동시성 그룹으로 러너 충돌을 방지하고, 외부 포크 PR 실행은 차단하며, 브랜치별 영속 Cargo 캐시 볼륨(`gamja-ci-cargo-v1-main` / `gamja-ci-cargo-v1-review`)과 실행별 임시 ext4 `/tmp` 볼륨(실제 Linux `O_DIRECT` + `statx(DIOALIGN)` + `io_uring`)을 사용한다.
+
+1. **`ci`** (`push` `main` / 동일 저장소 `pull_request` / `workflow_dispatch`): 단일 Linux ARM64 컨테이너 안에서 중복 빌드 없이 순차 검증.
+   - `cargo fmt --all --check`
+   - `cargo clippy --locked --workspace --all-targets -- -D warnings`
+   - `GAMJA_TEST_FAST_SYNC=1` + `cargo nextest run --locked --workspace --profile fast` (ext4 `/tmp`, `io_uring` `Nop` 기반 fast-sync)
+   - `node --test crates/dashboard/tests/ui.mjs`
+   - `GAMJA_TEST_FAST_SYNC=0` + `cargo nextest run --locked --workspace --profile durability` (ext4 `/tmp`, 실제 OS sync)
+   - `cargo build --locked -p gamja` 후 `.config/checks/deploy.py`로 Helm·Docker Compose 렌더링 및 `native check-config` 검증(클러스터 변경 없음)
+2. **`heavy-nightly`** (`schedule` / `workflow_dispatch`): 실제 ext4 디스크 + `GAMJA_TEST_FAST_SYNC=0`으로 `heavy`(`--run-ignored only`) 및 `durability` 소크 검증 실행.
+
+## Docker 및 배포 설정 검사
 
 Docker 빌드는 `gamja:local`, `gamja-control-plane:local`, `gamja-block-csi:local`을 기본 이미지 태그로
 사용한다. `GAMJA_IMAGE`, `GAMJA_CONTROL_PLANE_IMAGE`, `GAMJA_BLOCK_CSI_IMAGE`로 바꿀 수 있다.

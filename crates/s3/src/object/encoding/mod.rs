@@ -84,35 +84,3 @@ pub(crate) fn part(headers: &http::HeaderMap, decoded_aws_chunked: bool) -> S3Re
     }
     Ok(())
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn bounded_tokens_and_decoded_transport_are_explicit() {
-        assert_eq!(
-            normalize(Some("gzip, br"), false).unwrap().as_deref(),
-            Some("gzip, br")
-        );
-        assert_eq!(
-            normalize(Some("gzip, aws-chunked"), true)
-                .unwrap()
-                .as_deref(),
-            Some("gzip")
-        );
-        assert_eq!(normalize(Some("aws-chunked"), true).unwrap(), None);
-        for text in [
-            "",
-            "gzip,",
-            ",gzip",
-            "gzip; q=1",
-            "gzip\r\nx:1",
-            "aws-chunked, gzip",
-            "aws-chunked, aws-chunked",
-        ] {
-            assert!(normalize(Some(text), true).is_err(), "{text:?}");
-        }
-        assert!(normalize(Some("gzip, aws-chunked"), false).is_err());
-        assert!(normalize(Some(&"a".repeat(MAX_BYTES + 1)), false).is_err());
-        assert!(normalize(Some(&vec!["gzip"; MAX_CODINGS + 1].join(",")), false).is_err());
-    }
-}

@@ -283,11 +283,10 @@ mod tests {
 
     #[test]
     fn simd_matches_scalar_across_all_leaf_counts_and_edge_patterns() {
-        // Test every count 0..=364 with both 32-byte padded slices (zero tail) and exact-length slices.
+        // 1. Exhaustive parity across every leaf count 0..=364 (32B-padded and exact slices).
         for count in 0..=LEAF_MAX_ENTRIES {
             let padded_len = count.next_multiple_of(32);
             let mut tags = vec![0u8; padded_len];
-            // Deterministic pseudo-random fill containing duplicates, zeros, and 0xFF.
             let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ (count as u64);
             for slot in &mut tags[..count] {
                 state ^= state << 13;
@@ -295,8 +294,6 @@ mod tests {
                 state ^= state << 17;
                 *slot = (state >> 56) as u8;
             }
-            // Test needle == 0 (must ignore zero padding in [count..padded_len]!),
-            // needle == 0xFF, and the first/last entry's tag.
             let mut needles = vec![0u8, 1, 0x55, 0xAA, 0xFF];
             if count > 0 {
                 needles.push(tags[0]);
@@ -315,30 +312,25 @@ mod tests {
                 );
             }
         }
-    }
 
-    #[test]
-    fn simd_handles_all_zeros_last_lane_hit_and_all_duplicates() {
+        // 2. All-zeros, last-lane hit, early Break, and immediate callback error propagation.
         for count in [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 363, 364] {
             let padded_len = count.next_multiple_of(32);
-            // All-zero entries + zero padding: needle == 0 must hit exactly 0..count.
             let zeros = vec![0u8; padded_len];
-            let expected: Vec<usize> = (0..count).collect();
-            assert_eq!(collect_simd(&zeros, count, 0), expected);
+            assert_eq!(
+                collect_simd(&zeros, count, 0),
+                (0..count).collect::<Vec<_>>()
+            );
             assert!(collect_simd(&zeros, count, 1).is_empty());
-
             if count > 0 {
-                // Single hit on the exact last valid lane.
                 let mut last_only = vec![0x77u8; padded_len];
                 last_only[count..].fill(0);
                 last_only[count - 1] = 0;
                 assert_eq!(collect_simd(&last_only, count, 0), vec![count - 1]);
-
                 last_only[count - 1] = 0x42;
                 assert_eq!(collect_simd(&last_only, count, 0x42), vec![count - 1]);
                 assert!(collect_simd(&last_only, count, 0).is_empty());
 
-                // Duplicate tags at every position, verifying early Break stops immediately.
                 let mut dup = vec![0xABu8; padded_len];
                 dup[count..].fill(0);
                 let target_idx = count / 2;
@@ -346,20 +338,16 @@ mod tests {
                 let res: std::result::Result<ControlFlow<usize>, ()> =
                     scan_tags(&dup, count, 0xAB, |idx| {
                         visited.push(idx);
-                        if idx == target_idx {
-                            Ok(ControlFlow::Break(idx))
+                        Ok(if idx == target_idx {
+                            ControlFlow::Break(idx)
                         } else {
-                            Ok(ControlFlow::Continue(()))
-                        }
+                            ControlFlow::Continue(())
+                        })
                     });
                 assert_eq!(res, Ok(ControlFlow::Break(target_idx)));
                 assert_eq!(visited, (0..=target_idx).collect::<Vec<_>>());
             }
         }
-    }
-
-    #[test]
-    fn simd_propagates_callback_errors_immediately() {
         let mut tags = vec![0x11u8; 64];
         tags[35..].fill(0);
         let mut visited = Vec::new();
@@ -373,11 +361,8 @@ mod tests {
         });
         assert_eq!(res, Err(19));
         assert_eq!(visited, (0..=19).collect::<Vec<_>>());
-    }
 
-    #[test]
-    fn key_tag_matches_inline_and_external_conventions() {
-        // Sequential big-endian keys should spread across many distinct tags (avalanche check).
+        // 3. Inline FNV+SplitMix avalanche and external blake3[0] tag conventions.
         let mut seen = [false; 256];
         for n in 0u32..512 {
             let mut key = [0u8; 16];
@@ -385,10 +370,7 @@ mod tests {
             seen[usize::from(inline_key_tag(&key))] = true;
             assert_eq!(target_key_tag(&key), inline_key_tag(&key));
         }
-        let distinct = seen.iter().filter(|&&hit| hit).count();
-        assert!(distinct > 180, "poor inline_key_tag avalanche: {distinct}");
-
-        // External key (> 256 B) uses blake3(key)[0].
+        assert!(seen.iter().filter(|&&hit| hit).count() > 180);
         let external = vec![0x5Au8; super::super::node::INLINE + 1];
         assert_eq!(
             target_key_tag(&external),

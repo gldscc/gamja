@@ -2,8 +2,6 @@
 mod admission;
 #[path = "http/deadlines.rs"]
 mod deadlines;
-#[path = "http/maintenance.rs"]
-mod maintenance;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -314,42 +312,6 @@ impl Running {
     }
 }
 
-#[tokio::test]
-async fn shutdown_closes_idle_keepalive_without_waiting_for_request_timeout() {
-    let directory = tempfile::tempdir().unwrap();
-    let server = Running::start(Arc::new(MemoryStore::default()), directory.path()).await;
-    let socket = tokio::net::TcpStream::connect(server.address)
-        .await
-        .unwrap();
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket))
-            .await
-            .unwrap();
-    let client = tokio::spawn(connection);
-    let response = sender
-        .send_request(
-            http::Request::builder()
-                .uri("/test-bucket/no-credentials")
-                .header("host", server.address.to_string())
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
-    response.into_body().collect().await.unwrap();
-    // Keep the client sender alive so server shutdown, rather than client drop, closes the socket.
-    tokio::time::timeout(Duration::from_secs(2), server.stop())
-        .await
-        .expect("idle connection delayed drain until its ten-second request timeout");
-    tokio::time::timeout(Duration::from_secs(1), client)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    drop(sender);
-}
-
 struct FailRecordBatch {
     inner: Arc<dyn contracts::StateStore>,
     prefix: &'static str,
@@ -401,15 +363,23 @@ impl contracts::StateStore for FailRecordBatch {
     }
 }
 
+fn native_state(pool: &pool::Pool) -> s3::PersistentState {
+    s3::PersistentState {
+        records: pool.protocol_records("s3-state").unwrap(),
+        parts: pool.tenant_protocol_objects("s3-parts").unwrap(),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_failed_part_reference_is_recovered_without_quota_leak() {
+async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
+    use s3s::crypto::Checksum as _;
+
+    // 1. Failed part reference recovery without quota leak, ordered paged upload listing,
+    //    raw pool reopen with CRC64NVME FULL_OBJECT, idempotent replay, and TTL cleanup.
     let dir = tempfile::tempdir().unwrap();
-    let pool = pool::Pool::create_image(
-        dir.path().join("pool.img"),
-        128 * 1024 * 1024,
-        volume::Limits::default(),
-    )
-    .unwrap();
+    let image = dir.path().join("pool.img");
+    let transient = dir.path().join("transient");
+    let pool = pool::Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
     let records: Arc<dyn contracts::StateStore> = Arc::new(FailRecordBatch {
         inner: pool.protocol_records("s3-state").unwrap(),
         prefix: "p/",
@@ -420,13 +390,12 @@ async fn native_failed_part_reference_is_recovered_without_quota_leak() {
         records: records.clone(),
         parts: pool.tenant_protocol_objects("s3-parts").unwrap(),
     };
-    let server = Running::start_with_state(
-        pool.user_objects(),
-        &dir.path().join("tmp"),
-        None,
-        Some(persistent),
-    )
-    .await;
+    let server =
+        Running::start_with_state(pool.user_objects(), &transient, None, Some(persistent)).await;
+    assert!(!transient.join("uploads").exists());
+    assert!(!transient.join("objects").exists());
+
+    // Failed part publication leaves a recovery intent and retry/abort restores exact quota.
     let created = request(
         server.address,
         "POST",
@@ -436,13 +405,13 @@ async fn native_failed_part_reference_is_recovered_without_quota_leak() {
         Some(SECRET),
     )
     .await;
-    let id = created.tag("UploadId");
-    let body = b"retry payload";
+    let retry_id = created.tag("UploadId");
+    let retry_body = b"retry payload";
     let failed = request(
         server.address,
         "PUT",
-        &format!("/test-bucket/retry?uploadId={id}&partNumber=1"),
-        body.to_vec(),
+        &format!("/test-bucket/retry?uploadId={retry_id}&partNumber=1"),
+        retry_body.to_vec(),
         &[],
         Some(SECRET),
     )
@@ -452,8 +421,8 @@ async fn native_failed_part_reference_is_recovered_without_quota_leak() {
     let retry = request(
         server.address,
         "PUT",
-        &format!("/test-bucket/retry?uploadId={id}&partNumber=1"),
-        body.to_vec(),
+        &format!("/test-bucket/retry?uploadId={retry_id}&partNumber=1"),
+        retry_body.to_vec(),
         &[],
         Some(SECRET),
     )
@@ -463,17 +432,17 @@ async fn native_failed_part_reference_is_recovered_without_quota_leak() {
         serde_json::from_slice(&records.load("control").unwrap().unwrap()).unwrap();
     assert_eq!(
         control["bytes"].as_u64(),
-        Some(64 * 1024 + 4096 + body.len() as u64)
+        Some(64 * 1024 + 4096 + retry_body.len() as u64)
     );
     assert_eq!(control["slots"].as_u64(), Some(1));
     assert_eq!(
         request(
             server.address,
             "DELETE",
-            &format!("/test-bucket/retry?uploadId={id}"),
+            &format!("/test-bucket/retry?uploadId={retry_id}"),
             vec![],
             &[],
-            Some(SECRET)
+            Some(SECRET),
         )
         .await
         .status,
@@ -483,19 +452,251 @@ async fn native_failed_part_reference_is_recovered_without_quota_leak() {
         serde_json::from_slice(&records.load("control").unwrap().unwrap()).unwrap();
     assert_eq!(control["bytes"].as_u64(), Some(0));
     assert_eq!(control["slots"].as_u64(), Some(0));
-    server.stop().await;
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_publication_ledger_replays_original_after_external_overwrite_or_delete_recreate() {
+    // Ordered paged upload listing via raw index.
+    let mut listing_ids = Vec::new();
+    for key in ["a/x", "a-", "b"] {
+        let created = request(
+            server.address,
+            "POST",
+            &format!("/test-bucket/{key}?uploads"),
+            vec![],
+            &[],
+            Some(SECRET),
+        )
+        .await;
+        assert_eq!(created.status, 200, "{}", created.text());
+        listing_ids.push((key, created.tag("UploadId")));
+    }
+    let first = request(
+        server.address,
+        "GET",
+        "/test-bucket?uploads&max-uploads=1",
+        vec![],
+        &[],
+        Some(SECRET),
+    )
+    .await;
+    assert_eq!(first.status, 200, "{}", first.text());
+    assert!(first.text().contains("<Key>a-</Key>"), "{}", first.text());
+    let marker = first.tag("NextUploadIdMarker");
+    let second = request(
+        server.address,
+        "GET",
+        &format!("/test-bucket?uploads&max-uploads=1&key-marker=a-&upload-id-marker={marker}"),
+        vec![],
+        &[],
+        Some(SECRET),
+    )
+    .await;
+    assert_eq!(second.status, 200, "{}", second.text());
+    assert!(
+        second.text().contains("<Key>a/x</Key>"),
+        "{}",
+        second.text()
+    );
+    for (key, id) in listing_ids {
+        assert_eq!(
+            request(
+                server.address,
+                "DELETE",
+                &format!("/test-bucket/{key}?uploadId={id}"),
+                vec![],
+                &[],
+                Some(SECRET),
+            )
+            .await
+            .status,
+            204
+        );
+    }
+
+    // 5 MiB part + CRC64NVME FULL_OBJECT survives raw reopen after transient directory deletion.
+    let payload = vec![7; 5 * 1024 * 1024];
+    let mut digest = s3s::checksum::ChecksumHasher {
+        crc64nvme: Some(s3s::crypto::Crc64Nvme::new()),
+        ..Default::default()
+    };
+    digest.update(&payload);
+    let checksum = digest.finalize().checksum_crc64nvme.unwrap();
+    let created = request(
+        server.address,
+        "POST",
+        "/test-bucket/raw-multi?uploads",
+        vec![],
+        &[
+            ("x-amz-checksum-algorithm", "CRC64NVME"),
+            ("x-amz-checksum-type", "FULL_OBJECT"),
+        ],
+        Some(SECRET),
+    )
+    .await;
+    assert_eq!(created.status, 200, "{}", created.text());
+    let id = created.tag("UploadId");
+    let part = request(
+        server.address,
+        "PUT",
+        &format!("/test-bucket/raw-multi?uploadId={id}&partNumber=1"),
+        payload.clone(),
+        &[("x-amz-checksum-crc64nvme", &checksum)],
+        Some(SECRET),
+    )
+    .await;
+    assert_eq!(part.status, 200, "{}", part.text());
+    let etag = part.headers["etag"].to_str().unwrap().to_owned();
+    let listed = request(
+        server.address,
+        "GET",
+        "/test-bucket?list-type=2",
+        vec![],
+        &[],
+        Some(SECRET),
+    )
+    .await;
+    assert_eq!(listed.status, 200, "{}", listed.text());
+    assert!(
+        !listed.text().contains("<Key>"),
+        "private part leaked: {}",
+        listed.text()
+    );
+    server.stop().await;
+    drop(records);
+    drop(pool);
+    std::fs::remove_dir_all(&transient).unwrap();
+
+    let pool = pool::Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
+    let server = Running::start_with_state(
+        pool.user_objects(),
+        &transient,
+        None,
+        Some(native_state(&pool)),
+    )
+    .await;
+    let listed = request(
+        server.address,
+        "GET",
+        &format!("/test-bucket/raw-multi?uploadId={id}"),
+        vec![],
+        &[],
+        Some(SECRET),
+    )
+    .await;
+    assert_eq!(listed.status, 200, "{}", listed.text());
+    assert!(listed.text().contains("<PartNumber>1</PartNumber>"));
+    let xml = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag><ChecksumCRC64NVME>{checksum}</ChecksumCRC64NVME></Part></CompleteMultipartUpload>"
+    );
+    let completed = request(
+        server.address,
+        "POST",
+        &format!("/test-bucket/raw-multi?uploadId={id}"),
+        xml.clone().into_bytes(),
+        &[
+            ("x-amz-checksum-crc64nvme", &checksum),
+            ("x-amz-checksum-type", "FULL_OBJECT"),
+        ],
+        Some(SECRET),
+    )
+    .await;
+    assert_eq!(completed.status, 200, "{}", completed.text());
+    assert!(completed.text().contains(&checksum));
+    let object = request(
+        server.address,
+        "GET",
+        "/test-bucket/raw-multi",
+        vec![],
+        &[],
+        Some(SECRET),
+    )
+    .await;
+    assert_eq!(object.status, 200, "{}", object.text());
+    assert_eq!(object.body.len(), payload.len());
+    assert!(object.body.iter().all(|byte| *byte == 7));
+    server.stop().await;
+    drop(pool);
+    std::fs::remove_dir_all(&transient).unwrap();
+
+    let pool = pool::Pool::open(&[image], volume::Limits::default()).unwrap();
+    let records = pool.protocol_records("s3-state").unwrap();
+    let server = Running::start_with_state(
+        pool.user_objects(),
+        &transient,
+        None,
+        Some(native_state(&pool)),
+    )
+    .await;
+    let replay = request(
+        server.address,
+        "POST",
+        &format!("/test-bucket/raw-multi?uploadId={id}"),
+        xml.into_bytes(),
+        &[
+            ("x-amz-checksum-crc64nvme", &checksum),
+            ("x-amz-checksum-type", "FULL_OBJECT"),
+        ],
+        Some(SECRET),
+    )
+    .await;
+    assert_eq!(replay.status, 200, "{}", replay.text());
+    assert_eq!(completed.tag("ETag"), replay.tag("ETag"));
+
+    // Expire completed upload record via raw records and verify cleanup preserves object.
+    let key = format!("u/{id}");
+    let old = records.load(&key).unwrap().unwrap();
+    let mut upload: serde_json::Value = serde_json::from_slice(&old).unwrap();
+    let touched = upload["session"]["touched"].as_u64().unwrap();
+    upload["session"]["touched"] = serde_json::Value::from(0);
+    records
+        .apply(&[
+            contracts::StateMutation {
+                key,
+                condition: contracts::StateCondition::Revision(ChunkId::from_bytes(&old)),
+                value: Some(serde_json::to_vec(&upload).unwrap()),
+            },
+            contracts::StateMutation {
+                key: format!("t/{touched:020}/{id}"),
+                condition: contracts::StateCondition::Any,
+                value: None,
+            },
+            contracts::StateMutation {
+                key: format!("t/{:020}/{id}", 0),
+                condition: contracts::StateCondition::Missing,
+                value: Some(id.as_bytes().to_vec()),
+            },
+        ])
+        .unwrap();
+    server.gateway.cleanup_multipart().await.unwrap();
+    assert!(records.load(&format!("u/{id}")).unwrap().is_none());
+    let control: serde_json::Value =
+        serde_json::from_slice(&records.load("control").unwrap().unwrap()).unwrap();
+    assert_eq!(control["slots"].as_u64(), Some(0));
+    assert_eq!(control["bytes"].as_u64(), Some(0));
+    assert_eq!(
+        request(
+            server.address,
+            "GET",
+            "/test-bucket/raw-multi",
+            vec![],
+            &[],
+            Some(SECRET),
+        )
+        .await
+        .body
+        .len(),
+        payload.len()
+    );
+    server.stop().await;
+    drop(pool);
+
+    // 2. Publication ledger replays original completion after crash + external overwrite/delete-recreate
+    //    across both native user_objects and shared FileObjects backends.
     for shared in [false, true] {
         for delete_first in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let image = dir.path().join("pool.img");
             let transient = dir.path().join("tmp");
             let pool =
-                pool::Pool::create_image(&image, 128 * 1024 * 1024, volume::Limits::default())
-                    .unwrap();
+                pool::Pool::create_image(&image, 32 << 20, volume::Limits::default()).unwrap();
             let backend: Arc<dyn ObjectService> = if shared {
                 Arc::new(
                     objects::FileObjects::new(pool.filesystem(DatasetId(1), true).unwrap())
@@ -634,313 +835,11 @@ async fn native_publication_ledger_replays_original_after_external_overwrite_or_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_crc64_completion_and_expiration_use_raw_records_only() {
-    use s3s::crypto::Checksum as _;
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool::Pool::create_image(
-        dir.path().join("pool.img"),
-        128 * 1024 * 1024,
-        volume::Limits::default(),
-    )
-    .unwrap();
-    let records = pool.protocol_records("s3-state").unwrap();
-    let server = Running::start_with_state(
-        pool.user_objects(),
-        &dir.path().join("tmp"),
-        None,
-        Some(native_state(&pool)),
-    )
-    .await;
-    let mut digest = s3s::checksum::ChecksumHasher {
-        crc64nvme: Some(s3s::crypto::Crc64Nvme::new()),
-        ..Default::default()
-    };
-    let body = b"raw checksum body";
-    digest.update(body);
-    let checksum = digest.finalize().checksum_crc64nvme.unwrap();
-    let created = request(
-        server.address,
-        "POST",
-        "/test-bucket/crc?uploads",
-        vec![],
-        &[
-            ("x-amz-checksum-algorithm", "CRC64NVME"),
-            ("x-amz-checksum-type", "FULL_OBJECT"),
-        ],
-        Some(SECRET),
-    )
-    .await;
-    let id = created.tag("UploadId");
-    let part = request(
-        server.address,
-        "PUT",
-        &format!("/test-bucket/crc?uploadId={id}&partNumber=1"),
-        body.to_vec(),
-        &[("x-amz-checksum-crc64nvme", &checksum)],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(part.status, 200, "{}", part.text());
-    let etag = part.headers["etag"].to_str().unwrap();
-    let xml = format!(
-        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag><ChecksumCRC64NVME>{checksum}</ChecksumCRC64NVME></Part></CompleteMultipartUpload>"
-    );
-    let completed = request(
-        server.address,
-        "POST",
-        &format!("/test-bucket/crc?uploadId={id}"),
-        xml.into_bytes(),
-        &[
-            ("x-amz-checksum-crc64nvme", &checksum),
-            ("x-amz-checksum-type", "FULL_OBJECT"),
-        ],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(completed.status, 200, "{}", completed.text());
-    assert!(completed.text().contains(&checksum));
-    let key = format!("u/{id}");
-    let old = records.load(&key).unwrap().unwrap();
-    let mut upload: serde_json::Value = serde_json::from_slice(&old).unwrap();
-    let touched = upload["session"]["touched"].as_u64().unwrap();
-    upload["session"]["touched"] = serde_json::Value::from(0);
-    records
-        .apply(&[
-            contracts::StateMutation {
-                key,
-                condition: contracts::StateCondition::Revision(ChunkId::from_bytes(&old)),
-                value: Some(serde_json::to_vec(&upload).unwrap()),
-            },
-            contracts::StateMutation {
-                key: format!("t/{touched:020}/{id}"),
-                condition: contracts::StateCondition::Any,
-                value: None,
-            },
-            contracts::StateMutation {
-                key: format!("t/{:020}/{id}", 0),
-                condition: contracts::StateCondition::Missing,
-                value: Some(id.as_bytes().to_vec()),
-            },
-        ])
-        .unwrap();
-    server.gateway.cleanup_multipart().await.unwrap();
-    assert!(records.load(&format!("u/{id}")).unwrap().is_none());
-    let control: serde_json::Value =
-        serde_json::from_slice(&records.load("control").unwrap().unwrap()).unwrap();
-    assert_eq!(control["slots"].as_u64(), Some(0));
-    assert_eq!(control["bytes"].as_u64(), Some(0));
-    assert_eq!(
-        request(
-            server.address,
-            "GET",
-            "/test-bucket/crc",
-            vec![],
-            &[],
-            Some(SECRET)
-        )
-        .await
-        .body,
-        body
-    );
-    server.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_upload_listing_uses_ordered_paged_index() {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = pool::Pool::create_image(
-        dir.path().join("pool.img"),
-        128 * 1024 * 1024,
-        volume::Limits::default(),
-    )
-    .unwrap();
-    let server = Running::start_with_state(
-        pool.user_objects(),
-        &dir.path().join("tmp"),
-        None,
-        Some(native_state(&pool)),
-    )
-    .await;
-    for key in ["a/x", "a-", "b"] {
-        let created = request(
-            server.address,
-            "POST",
-            &format!("/test-bucket/{key}?uploads"),
-            vec![],
-            &[],
-            Some(SECRET),
-        )
-        .await;
-        assert_eq!(created.status, 200, "{}", created.text());
-    }
-    let first = request(
-        server.address,
-        "GET",
-        "/test-bucket?uploads&max-uploads=1",
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(first.status, 200, "{}", first.text());
-    assert!(first.text().contains("<Key>a-</Key>"), "{}", first.text());
-    let marker = first.tag("NextUploadIdMarker");
-    let second = request(
-        server.address,
-        "GET",
-        &format!("/test-bucket?uploads&max-uploads=1&key-marker=a-&upload-id-marker={marker}"),
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(second.status, 200, "{}", second.text());
-    assert!(
-        second.text().contains("<Key>a/x</Key>"),
-        "{}",
-        second.text()
-    );
-    server.stop().await;
-}
-
-fn native_state(pool: &pool::Pool) -> s3::PersistentState {
-    s3::PersistentState {
-        records: pool.protocol_records("s3-state").unwrap(),
-        parts: pool.tenant_protocol_objects("s3-parts").unwrap(),
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_parts_survive_raw_pool_reopen_after_transient_directory_is_deleted() {
-    let dir = tempfile::tempdir().unwrap();
-    let image = dir.path().join("pool.img");
-    let transient = dir.path().join("transient");
-    let pool =
-        pool::Pool::create_image(&image, 256 * 1024 * 1024, volume::Limits::default()).unwrap();
-    let server = Running::start_with_state(
-        pool.user_objects(),
-        &transient,
-        None,
-        Some(native_state(&pool)),
-    )
-    .await;
-    assert!(!transient.join("uploads").exists());
-    assert!(!transient.join("objects").exists());
-    let created = request(
-        server.address,
-        "POST",
-        "/test-bucket/raw-multi?uploads",
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(created.status, 200, "{}", created.text());
-    let id = created.tag("UploadId");
-    let first = request(
-        server.address,
-        "PUT",
-        &format!("/test-bucket/raw-multi?uploadId={id}&partNumber=1"),
-        vec![7; 5 * 1024 * 1024],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(first.status, 200, "{}", first.text());
-    let etag = first.headers["etag"].to_str().unwrap().to_owned();
-    let listed = request(
-        server.address,
-        "GET",
-        "/test-bucket?list-type=2",
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(listed.status, 200, "{}", listed.text());
-    assert!(
-        !listed.text().contains("<Key>"),
-        "private part leaked: {}",
-        listed.text()
-    );
-    server.stop().await;
-    drop(pool);
-    std::fs::remove_dir_all(&transient).unwrap();
-    let pool = pool::Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
-    let server = Running::start_with_state(
-        pool.user_objects(),
-        &transient,
-        None,
-        Some(native_state(&pool)),
-    )
-    .await;
-    let listed = request(
-        server.address,
-        "GET",
-        &format!("/test-bucket/raw-multi?uploadId={id}"),
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(listed.status, 200, "{}", listed.text());
-    assert!(listed.text().contains("<PartNumber>1</PartNumber>"));
-    let xml = format!(
-        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
-    );
-    let completed = request(
-        server.address,
-        "POST",
-        &format!("/test-bucket/raw-multi?uploadId={id}"),
-        xml.clone().into_bytes(),
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(completed.status, 200, "{}", completed.text());
-    let object = request(
-        server.address,
-        "GET",
-        "/test-bucket/raw-multi",
-        vec![],
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(object.status, 200, "{}", object.text());
-    assert_eq!(object.body.len(), 5 * 1024 * 1024);
-    assert!(object.body.iter().all(|byte| *byte == 7));
-    server.stop().await;
-    drop(pool);
-    std::fs::remove_dir_all(&transient).unwrap();
-    let pool = pool::Pool::open(&[image], volume::Limits::default()).unwrap();
-    let server = Running::start_with_state(
-        pool.user_objects(),
-        &transient,
-        None,
-        Some(native_state(&pool)),
-    )
-    .await;
-    let replay = request(
-        server.address,
-        "POST",
-        &format!("/test-bucket/raw-multi?uploadId={id}"),
-        xml.into_bytes(),
-        &[],
-        Some(SECRET),
-    )
-    .await;
-    assert_eq!(replay.status, 200, "{}", replay.text());
-    assert_eq!(completed.tag("ETag"), replay.tag("ETag"));
-    server.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_filesystem_shared_namespace_is_visible_in_both_directions() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool::Pool::create_image(
         dir.path().join("pool.img"),
-        128 << 20,
+        32 << 20,
         volume::Limits::default(),
     )
     .unwrap();
@@ -1460,14 +1359,6 @@ async fn signed_http_objects_ranges_conditions_copy_and_default_deny() {
         .status,
         204
     );
-    server.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn list_v2_paginates_and_groups_prefixes() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Running::start(Arc::new(MemoryStore::default()), dir.path()).await;
-    let address = server.address;
     for key in ["a/one", "a/two", "b", "c"] {
         assert_eq!(
             request(

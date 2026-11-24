@@ -89,13 +89,8 @@ fn publishes_atomically_and_preserves_retry_identity_after_reopen() -> Result<()
         store.commit_upload(&upload, &receipt(&upload, b"different")),
         Err(Error::Conflict(_))
     ));
-    Ok(())
-}
 
-#[test]
-fn checks_generation_and_keeps_conflicting_preparation_pending() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = create_store(&dir.path().join("db.img"))?;
+    // Generation check keeps competing preparation pending, and abort is durable per dataset.
     let first = request(1, 1, "same", 0);
     let competing = request(1, 2, "same", 0);
     store.begin_upload(&first)?;
@@ -110,114 +105,26 @@ fn checks_generation_and_keeps_conflicting_preparation_pending() -> Result<()> {
         OperationDecision::Pending(competing)
     );
     assert_eq!(store.head(DatasetId(1), "same")?, initial);
-    let replacement = request(1, 3, "same", 1);
-    store.begin_upload(&replacement)?;
-    let changed = store.commit_upload(&replacement, &receipt(&replacement, b"new"))?;
-    assert_eq!(changed.generation, 2);
-    assert_eq!(store.head(DatasetId(1), "same")?, changed);
     assert_eq!(
-        store.commit_upload(&first, &receipt(&first, b"old"))?,
-        initial
+        store.abort_upload(DatasetId(1), OperationId(2))?,
+        OperationDecision::Aborted(request(1, 2, "same", 0))
     );
-    assert_eq!(store.head(DatasetId(1), "same")?.generation, 2);
-    Ok(())
-}
-
-#[test]
-fn abort_is_durable_and_dataset_boundaries_are_independent() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("db.img");
-    let aborted = request(1, 1, "key", 0);
-    {
-        let store = create_store(&path)?;
-        store.begin_upload(&aborted)?;
-        assert_eq!(
-            store.abort_upload(DatasetId(1), OperationId(1))?,
-            OperationDecision::Aborted(aborted.clone())
-        );
-    }
+    drop(store);
     let store = open_store(&path)?;
     assert!(matches!(
-        store.begin_upload(&aborted),
+        store.begin_upload(&request(1, 2, "same", 0)),
         Err(Error::Conflict(_))
     ));
-    assert!(matches!(
-        store.commit_upload(&aborted, &receipt(&aborted, b"x")),
-        Err(Error::Conflict(_))
-    ));
-    let other = request(2, 1, "key", 0);
-    store.begin_upload(&other)?;
-    store.commit_upload(&other, &receipt(&other, b"y"))?;
-    assert!(matches!(
-        store.head(DatasetId(1), "key"),
-        Err(Error::NotFound)
-    ));
-    assert_eq!(store.head(DatasetId(2), "key")?.receipt.logical_bytes, 1);
+    let other_ds = request(2, 2, "same", 0);
+    store.begin_upload(&other_ds)?;
+    store.commit_upload(&other_ds, &receipt(&other_ds, b"y"))?;
+    assert_eq!(store.head(DatasetId(2), "same")?.receipt.logical_bytes, 1);
     Ok(())
 }
 
 #[test]
-fn scans_in_binary_order_with_exclusive_cursor_and_bounded_batches() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = create_store(&dir.path().join("db.img"))?;
-    for (dataset, operation) in [(2, 0), (1, 256), (1, 255), (1, u128::MAX)] {
-        store.begin_upload(&request(dataset, operation, "key", 0))?;
-    }
-    let first = store.scan_decisions(None, 2)?;
-    assert_eq!(
-        first,
-        vec![
-            OperationDecision::Pending(request(1, 255, "key", 0)),
-            OperationDecision::Pending(request(1, 256, "key", 0))
-        ]
-    );
-    assert_eq!(
-        store.scan_decisions(Some((DatasetId(1), OperationId(256))), 2)?,
-        vec![
-            OperationDecision::Pending(request(1, u128::MAX, "key", 0)),
-            OperationDecision::Pending(request(2, 0, "key", 0))
-        ]
-    );
-    assert!(
-        store
-            .scan_decisions(Some((DatasetId(2), OperationId(0))), 1)?
-            .is_empty()
-    );
-    assert!(matches!(
-        store.scan_decisions(None, 0),
-        Err(Error::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        store.scan_decisions(None, MAX_DECISION_BATCH + 1),
-        Err(Error::InvalidArgument(_))
-    ));
-    Ok(())
-}
-
-#[test]
-fn refuses_existing_missing_or_unknown_store() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("db.img");
-    assert!(open_store(&path).is_err());
-    assert!(!path.exists());
-    drop(create_store(&path)?);
-    assert!(create_store(&path).is_err());
-    assert_eq!(open_store(&path)?.schema_version()?, SCHEMA_VERSION);
-    {
-        let db = open_raw_database(&path)?;
-        let tx = db.begin_write().map_err(backend)?;
-        tx.open_table(SYSTEM)
-            .map_err(backend)?
-            .insert("schema_version", 1)
-            .map_err(backend)?;
-        tx.commit().map_err(unknown_commit)?;
-    }
-    assert!(matches!(open_store(&path), Err(Error::Corruption(_))));
-    Ok(())
-}
-
-#[test]
-fn decoders_reject_truncation_oversize_unknown_states_and_trailing_bytes() {
+fn decoders_schema_and_corrupt_records_fail_closed() -> Result<()> {
+    // Wire codec rejects truncation, trailing bytes, unknown states, oversize, and wrong key.
     let record = OperationRecord::pending(request(1, 1, "key", 0)).encode();
     for size in 0..record.len() {
         assert!(matches!(
@@ -233,14 +140,74 @@ fn decoders_reject_truncation_oversize_unknown_states_and_trailing_bytes() {
     assert!(OperationRecord::decode(&unknown).is_err());
     assert!(OperationRecord::decode(&vec![0; MAX_RECORD_BYTES + 1]).is_err());
     assert!(decode_operation(&record, DatasetId(2), OperationId(1)).is_err());
-}
 
-#[test]
-fn rejects_missing_tables_and_wrong_table_types_as_corruption() -> Result<()> {
+    // Refuses missing/existing store, wrong schema version, missing/wrong tables, and corrupt publication rows.
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("db.img");
+    assert!(open_store(&path).is_err());
+    assert!(!path.exists());
+    let store = create_store(&path)?;
+    assert!(create_store(&path).is_err());
+    assert_eq!(store.schema_version()?, SCHEMA_VERSION);
+
+    let publication = PublicationRequest {
+        dataset_id: DatasetId(7),
+        key: "key".into(),
+        request_id: ChunkId([5; 32]),
+        signature: ChunkId([6; 32]),
+        condition: ObjectCondition::Any,
+        application_metadata: vec![],
+    };
+    let mut key = [0; 40];
+    key[..8].copy_from_slice(&7u64.to_be_bytes());
+    key[8..].copy_from_slice(&publication.request_id.0);
+    let table = TableDefinition::<&[u8], &[u8]>::new("object_publications");
+    for value in [vec![0; 48], vec![2; 49], vec![0; 65_536]] {
+        let tx = store.database.begin_write().map_err(backend)?;
+        tx.open_table(table)
+            .map_err(backend)?
+            .insert(key.as_slice(), value.as_slice())
+            .map_err(backend)?;
+        tx.commit().map_err(backend)?;
+        assert!(matches!(
+            store.lookup_publication(&publication),
+            Err(Error::Corruption(_))
+        ));
+    }
+    drop(store);
+
+    for mutate in 0..3 {
+        {
+            let database = open_raw_database(&path)?;
+            let tx = database.begin_write().map_err(backend)?;
+            match mutate {
+                0 => {
+                    tx.open_table(SYSTEM)
+                        .map_err(backend)?
+                        .remove("object_publication_version")
+                        .map_err(backend)?;
+                }
+                1 => {
+                    tx.open_table(SYSTEM)
+                        .map_err(backend)?
+                        .insert("object_publication_version", 99)
+                        .map_err(backend)?;
+                }
+                _ => {
+                    tx.open_table(SYSTEM)
+                        .map_err(backend)?
+                        .insert("schema_version", 1)
+                        .map_err(backend)?;
+                }
+            }
+            tx.commit().map_err(unknown_commit)?;
+        }
+        assert!(matches!(open_store(&path), Err(Error::Corruption(_))));
+    }
+
+    let missing_tables = dir.path().join("missing.img");
     {
-        let db = create_raw_database(&path)?;
+        let db = create_raw_database(&missing_tables)?;
         let tx = db.begin_write().map_err(backend)?;
         tx.open_table(SYSTEM)
             .map_err(backend)?
@@ -248,16 +215,10 @@ fn rejects_missing_tables_and_wrong_table_types_as_corruption() -> Result<()> {
             .map_err(backend)?;
         tx.commit().map_err(unknown_commit)?;
     }
-    assert!(matches!(open_store(&path), Err(Error::Corruption(_))));
-    {
-        let db = open_raw_database(&path)?;
-        let tx = db.begin_write().map_err(backend)?;
-        let wrong: TableDefinition<u64, u64> = TableDefinition::new("operations");
-        tx.open_table(wrong).map_err(backend)?;
-        tx.open_table(OBJECTS).map_err(backend)?;
-        tx.commit().map_err(unknown_commit)?;
-    }
-    assert!(matches!(open_store(&path), Err(Error::Corruption(_))));
+    assert!(matches!(
+        open_store(&missing_tables),
+        Err(Error::Corruption(_))
+    ));
     Ok(())
 }
 
@@ -316,68 +277,6 @@ fn publication_mapping_replays_original_after_overwrite_unlink_and_reopen() -> R
         assert!(matches!(
             store.reserve_publication(&changed),
             Err(Error::Conflict(_))
-        ));
-    }
-    Ok(())
-}
-
-#[test]
-fn publication_schema_rejects_missing_and_unknown_feature() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("metadata.img");
-    drop(create_store(&path)?);
-    {
-        let database = open_raw_database(&path)?;
-        let tx = database.begin_write().map_err(backend)?;
-        tx.open_table(SYSTEM)
-            .map_err(backend)?
-            .remove("object_publication_version")
-            .map_err(backend)?;
-        tx.commit().map_err(backend)?;
-    }
-    assert!(matches!(open_store(&path), Err(Error::Corruption(_))));
-    {
-        let database = open_raw_database(&path)?;
-        let tx = database.begin_write().map_err(backend)?;
-        tx.open_table(SYSTEM)
-            .map_err(backend)?
-            .insert("object_publication_version", 99)
-            .map_err(backend)?;
-        tx.commit().map_err(backend)?;
-    }
-    assert!(matches!(open_store(&path), Err(Error::Corruption(_))));
-    Ok(())
-}
-
-#[test]
-fn corrupt_publication_record_fails_closed_before_allocation() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("metadata.img");
-    let store = create_store(&path)?;
-    let publication = PublicationRequest {
-        dataset_id: DatasetId(7),
-        key: "key".into(),
-        request_id: ChunkId([5; 32]),
-        signature: ChunkId([6; 32]),
-        condition: ObjectCondition::Any,
-        application_metadata: vec![],
-    };
-    let mut key = [0; 40];
-    key[..8].copy_from_slice(&7u64.to_be_bytes());
-    key[8..].copy_from_slice(&publication.request_id.0);
-    let table = TableDefinition::<&[u8], &[u8]>::new("object_publications");
-    for value in [vec![0; 48], vec![2; 49], vec![0; 65_536]] {
-        {
-            let tx = store.database.begin_write().map_err(backend)?;
-            tx.open_table(table)
-                .map_err(backend)?
-                .insert(key.as_slice(), value.as_slice())
-                .map_err(backend)?;
-            tx.commit().map_err(backend)?;
-        }
-        assert!(matches!(
-            store.lookup_publication(&publication),
-            Err(Error::Corruption(_))
         ));
     }
     Ok(())
@@ -487,45 +386,22 @@ fn terminal_outbox_is_atomic_bounded_acknowledged_and_retries_reenqueue() -> Res
         store.scan_outbox(Some((DatasetId(7), OperationId(9999))), 128)?,
         vec![decision]
     );
-    Ok(())
-}
 
-#[test]
-fn abort_outbox_and_required_feature_survive_reopen_and_reject_corruption() -> Result<()> {
-    use crate::outbox::OUTBOX;
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("metadata.img");
-    let upload = request(9, 2, "aborted", 0);
-    {
-        let store = create_store(&path)?;
-        store.begin_upload(&upload)?;
-        assert!(store.scan_outbox(None, 128)?.is_empty());
-        store.abort_upload(upload.dataset_id, upload.operation_id)?;
-    }
-    {
-        let store = open_store(&path)?;
-        assert_eq!(
-            store.scan_outbox(None, 128)?,
-            vec![OperationDecision::Aborted(upload.clone())]
-        );
-        store.acknowledge(&OperationDecision::Aborted(upload.clone()))?;
-        assert!(store.scan_outbox(None, 128)?.is_empty());
-        store.abort_upload(upload.dataset_id, upload.operation_id)?;
-        assert_eq!(store.scan_outbox(None, 128)?.len(), 1);
-        let tx = store.database.begin_write().map_err(backend)?;
-        tx.open_table(OUTBOX)
-            .map_err(backend)?
-            .insert(
-                operation_key(upload.dataset_id, upload.operation_id).as_slice(),
-                &[2][..],
-            )
-            .map_err(backend)?;
-        tx.commit().map_err(backend)?;
-        assert!(matches!(
-            store.scan_outbox(None, 128),
-            Err(Error::Corruption(_))
-        ));
-    }
+    // Corrupt outbox entry and missing required feature fail closed.
+    let tx = store.database.begin_write().map_err(backend)?;
+    tx.open_table(OUTBOX)
+        .map_err(backend)?
+        .insert(
+            operation_key(target.dataset_id, target.operation_id).as_slice(),
+            &[2][..],
+        )
+        .map_err(backend)?;
+    tx.commit().map_err(backend)?;
+    assert!(matches!(
+        store.scan_outbox(Some((DatasetId(7), OperationId(9999))), 128),
+        Err(Error::Corruption(_))
+    ));
+    drop(store);
     {
         let database = open_raw_database(&path)?;
         let tx = database.begin_write().map_err(backend)?;

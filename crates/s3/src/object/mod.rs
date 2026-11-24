@@ -7,8 +7,7 @@ pub(crate) mod read;
 mod validation;
 pub(crate) mod write;
 pub(crate) use metadata::{
-    CompletionMarker, ObjectMeta, encode_meta, now, publish_object, read_meta, storage_error,
-    timestamp,
+    ObjectMeta, encode_meta, now, publish_object, read_meta, storage_error, timestamp,
 };
 pub(crate) use validation::{
     condition_matches, full_checksums, reject_unsupported_headers, validate_body, validate_metadata,
@@ -34,7 +33,6 @@ pub fn console_upload_metadata(content_type: &str) -> model::Result<Vec<u8>> {
         metadata: Default::default(),
         modified: now(),
         checksums: Default::default(),
-        completion: None,
     };
     encode_meta(&attributes).map_err(|e| model::Error::Backend(Box::new(e)))
 }
@@ -42,7 +40,6 @@ pub fn console_upload_metadata(content_type: &str) -> model::Result<Vec<u8>> {
 pub fn console_copy_metadata(source: &model::ObjectInfo) -> model::Result<Vec<u8>> {
     let mut attributes = read_meta(source).map_err(|e| model::Error::Backend(Box::new(e)))?;
     attributes.modified = now();
-    attributes.completion = None;
     encode_meta(&attributes).map_err(|e| model::Error::Backend(Box::new(e)))
 }
 

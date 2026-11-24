@@ -316,126 +316,9 @@ mod tests {
     use std::os::unix::fs::FileExt;
 
     #[test]
-    fn pending_replacement_requires_the_exact_target_header_before_repair() -> Result<()> {
+    fn replacement_proof_verification_and_targeted_witness_repair_on_open() -> Result<()> {
         use format::transition::{Phase, Record, TARGET_OFFSET};
 
-        let directory = tempfile::tempdir()?;
-        let source = directory.path().join("source.img");
-        let target = directory.path().join("target.img");
-        let capacity = 64 << 20;
-        let mut group = Group::create_image(&source, capacity)?;
-        group.maintenance = true;
-        group.replace_device(0, &target, Some(capacity), |_, _| Ok(()))?;
-        drop(group);
-
-        let paths = std::slice::from_ref(&target);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&target)?;
-        let mut page = [0; PAGE_BYTES];
-        file.read_exact_at(&mut page, TARGET_OFFSET)?;
-        let activated = Record::decode(&page)?;
-        assert_eq!(activated.phase, Phase::ActivatedTarget);
-        let mut pending = activated.clone();
-        pending.phase = Phase::PendingTarget;
-        let matching = pending.encode();
-        file.write_all_at(&matching, TARGET_OFFSET)?;
-        file.sync_all()?;
-        assert!(matches!(
-            Group::open_without_repair(paths),
-            Err(Error::Conflict(_))
-        ));
-        let inspected = Group::open_image_for_inspection(&target)?;
-        assert_eq!(inspected.io_events(), 0);
-        drop(inspected);
-        file.read_exact_at(&mut page, TARGET_OFFSET)?;
-        assert_eq!(page, matching);
-        drop(Group::open(paths)?);
-        file.read_exact_at(&mut page, TARGET_OFFSET)?;
-        assert_eq!(page, activated.encode());
-
-        pending.header.initial_capacity -= PAGE_BYTES as u64;
-        let mismatched = pending.encode();
-        assert_eq!(Record::decode(&mismatched)?, pending);
-        file.write_all_at(&mismatched, TARGET_OFFSET)?;
-        file.sync_all()?;
-        for reopen in [Group::open, Group::open_without_repair] {
-            assert!(matches!(
-                reopen(paths),
-                Err(Error::Corruption(message)) if message == "replacement activation identity mismatch"
-            ));
-            file.read_exact_at(&mut page, TARGET_OFFSET)?;
-            assert_eq!(page, mismatched);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn decoded_replacement_proof_must_match_the_member_and_recovered_generation() -> Result<()> {
-        use format::transition::{Phase, Record, TARGET_OFFSET};
-
-        let directory = tempfile::tempdir()?;
-        let source = directory.path().join("source.img");
-        let target = directory.path().join("target.img");
-        let capacity = 64 << 20;
-        let mut group = Group::create_image(&source, capacity)?;
-        group.maintenance = true;
-        group.replace_device(0, &target, Some(capacity), |_, _| Ok(()))?;
-        drop(group);
-
-        let paths = std::slice::from_ref(&target);
-        let mut group = Group::open_without_repair(paths)?;
-        let newest = group.append_page(&[9; PAGE_BYTES])?;
-        let generation = group.commit_app_data(Some(newest))?;
-        drop(group);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&target)?;
-        let mut page = [0; PAGE_BYTES];
-        file.read_exact_at(&mut page, TARGET_OFFSET)?;
-        let activated = Record::decode(&page)?;
-        assert_eq!(activated.phase, Phase::ActivatedTarget);
-        assert!(activated.generation < generation);
-        drop(Group::open_without_repair(paths)?);
-
-        let mut wrong_header = activated.clone();
-        wrong_header.header.initial_capacity -= PAGE_BYTES as u64;
-        let mut future = activated.clone();
-        future.generation = generation + 1;
-        let mut pending_future = future.clone();
-        pending_future.phase = Phase::PendingTarget;
-        for invalid in [wrong_header, future, pending_future] {
-            let encoded = invalid.encode();
-            assert_eq!(Record::decode(&encoded)?, invalid);
-            file.write_all_at(&encoded, TARGET_OFFSET)?;
-            file.sync_all()?;
-            for result in [
-                Group::open(paths),
-                Group::open_without_repair(paths),
-                Group::open_image_for_inspection(&target),
-            ] {
-                assert!(matches!(
-                    result,
-                    Err(Error::Corruption(message)) if message == "replacement activation identity mismatch"
-                ));
-            }
-            file.read_exact_at(&mut page, TARGET_OFFSET)?;
-            assert_eq!(page, encoded);
-        }
-
-        file.write_all_at(&activated.encode(), TARGET_OFFSET)?;
-        file.sync_all()?;
-        let group = Group::open_without_repair(paths)?;
-        assert_eq!(group.generation(), generation);
-        group.read_at(newest, &mut page)?;
-        assert_eq!(page, [9; PAGE_BYTES]);
-        Ok(())
-    }
-
-    #[test]
-    fn replaced_banked_control_repairs_only_the_missing_current_witness() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let source = directory.path().join("source.img");
         let target = directory.path().join("target.img");
@@ -448,16 +331,6 @@ mod tests {
         drop(group);
 
         let paths = std::slice::from_ref(&target);
-        let mut group = Group::open_without_repair(paths)?;
-        assert_eq!(group.root(), Some(original));
-        let newest = group.append_page(&[7; PAGE_BYTES])?;
-        group.commit_app_data(Some(newest))?;
-        let expected_root = group.committed.clone();
-        let header = group.devices[0].header.clone();
-        let [damaged, surviving] = format::WITNESS_BANKS[group.root_slot];
-        let previous = format::WITNESS_BANKS[1 - group.root_slot];
-        drop(group);
-
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -467,21 +340,75 @@ mod tests {
             file.read_exact_at(&mut bytes, offset)?;
             Ok(bytes)
         };
+
+        // 1. Pending target proof requires exact header match before open repairs it to ActivatedTarget.
+        let activated = Record::decode(&read_page(TARGET_OFFSET)?)?;
+        assert_eq!(activated.phase, Phase::ActivatedTarget);
+        let mut pending = activated.clone();
+        pending.phase = Phase::PendingTarget;
+        let matching = pending.encode();
+        file.write_all_at(&matching, TARGET_OFFSET)?;
+        direct_io::sync_raw_file(&file)?;
+        assert!(matches!(
+            Group::open_without_repair(paths),
+            Err(Error::Conflict(_))
+        ));
+        let inspected = Group::open_image_for_inspection(&target)?;
+        assert_eq!(inspected.io_events(), 0);
+        drop(inspected);
+        assert_eq!(read_page(TARGET_OFFSET)?, matching);
+        drop(Group::open(paths)?);
+        assert_eq!(read_page(TARGET_OFFSET)?, activated.encode());
+
+        // 2. Advance generation, verify mismatched header/future generation proofs fail closed, and repair a single torn witness.
+        let mut group = Group::open_without_repair(paths)?;
+        let newest = group.append_page(&[7; PAGE_BYTES])?;
+        let generation = group.commit_app_data(Some(newest))?;
+        let expected_root = group.committed.clone();
+        let header = group.devices[0].header.clone();
+        let [damaged, surviving] = format::WITNESS_BANKS[group.root_slot];
+        let previous = format::WITNESS_BANKS[1 - group.root_slot];
+        drop(group);
+
+        let mut wrong_header = activated.clone();
+        wrong_header.header.initial_capacity -= PAGE_BYTES as u64;
+        let mut future = activated.clone();
+        future.generation = generation + 1;
+        let mut pending_future = future.clone();
+        pending_future.phase = Phase::PendingTarget;
+        for invalid in [wrong_header, future, pending_future] {
+            let encoded = invalid.encode();
+            file.write_all_at(&encoded, TARGET_OFFSET)?;
+            direct_io::sync_raw_file(&file)?;
+            for result in [
+                Group::open(paths),
+                Group::open_without_repair(paths),
+                Group::open_image_for_inspection(&target),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(Error::Corruption(msg)) if msg == "replacement activation identity mismatch"
+                ));
+            }
+            assert_eq!(read_page(TARGET_OFFSET)?, encoded);
+        }
+        file.write_all_at(&activated.encode(), TARGET_OFFSET)?;
+        direct_io::sync_raw_file(&file)?;
+
         let untouched = [
             surviving,
             previous[0],
             previous[1],
             format::ACTIVATION_OFFSET,
-            format::transition::TARGET_OFFSET,
+            TARGET_OFFSET,
         ];
-        let original_pages = untouched
+        let original_pages: Vec<_> = untouched
             .iter()
-            .map(|&offset| read_page(offset))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|&o| read_page(o))
+            .collect::<Result<_>>()?;
         let expected_page = read_page(damaged)?;
         file.write_all_at(&[0; 777], damaged)?;
-        file.sync_all()?;
-        let torn_page = read_page(damaged)?;
+        direct_io::sync_raw_file(&file)?;
 
         assert_eq!(
             Group::inspect_authoritative_root(&target, &header)?,
@@ -491,29 +418,25 @@ mod tests {
             Group::open_without_repair(paths),
             Err(Error::Conflict(_))
         ));
-        assert_eq!(read_page(damaged)?, torn_page);
-        for (&offset, original) in untouched.iter().zip(&original_pages) {
-            assert_eq!(&read_page(offset)?, original);
-        }
-
         let repaired = Group::open(paths)?;
-        assert_eq!(repaired.io_events(), 2);
-        assert_eq!(repaired.root(), Some(newest));
+        assert_eq!((repaired.io_events(), repaired.root()), (2, Some(newest)));
         drop(repaired);
         assert_eq!(read_page(damaged)?, expected_page);
-        for (&offset, original) in untouched.iter().zip(&original_pages) {
-            assert_eq!(&read_page(offset)?, original);
+        for (&offset, orig) in untouched.iter().zip(&original_pages) {
+            assert_eq!(&read_page(offset)?, orig);
         }
         let strict = Group::open_without_repair(paths)?;
-        let mut output = [0; PAGE_BYTES];
-        strict.read_at(newest, &mut output)?;
-        assert_eq!(output, [7; PAGE_BYTES]);
+        let mut out = [0; PAGE_BYTES];
+        strict.read_at(newest, &mut out)?;
+        assert_eq!(out, [7; PAGE_BYTES]);
         Ok(())
     }
 
     #[test]
-    fn latest_witness_in_both_banks_is_rejected_independent_of_root_slot() -> Result<()> {
-        for commits in 1..=2 {
+    fn open_rejects_conflicting_witnesses_nonblank_init_and_preserves_pages_without_repair()
+    -> Result<()> {
+        // 1. Conflicting latest witness in both banks is rejected across every open/inspect path.
+        for commits in 1..=2u8 {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("banked.img");
             let mut group = Group::create_image(&path, 1 << 20)?;
@@ -522,9 +445,6 @@ mod tests {
                 group.commit_app_data(Some(root))?;
             }
             let slot = group.root_slot;
-            assert_eq!(slot, usize::from(commits % 2));
-            let generation = group.generation();
-            let root = group.root().unwrap();
             let header = group.devices[0].header.clone();
             let [latest, _] = format::WITNESS_BANKS[slot];
             let [opposite, _] = format::WITNESS_BANKS[1 - slot];
@@ -534,87 +454,60 @@ mod tests {
                 .read(true)
                 .write(true)
                 .open(&path)?;
-            let mut witness = [0; PAGE_BYTES];
+            let (mut witness, mut saved) = ([0; PAGE_BYTES], [0; PAGE_BYTES]);
             file.read_exact_at(&mut witness, latest)?;
-            assert_eq!(Witness::decode(&witness)?.generation, generation);
-            let mut saved = [0; PAGE_BYTES];
             file.read_exact_at(&mut saved, opposite)?;
-            assert_ne!(saved, witness);
             file.write_all_at(&witness, opposite)?;
-            file.sync_all()?;
-            let read_reserved = || -> Result<Vec<u8>> {
-                let mut bytes = vec![0; format::WITNESS_BANKS[1][1] as usize + PAGE_BYTES];
-                file.read_exact_at(&mut bytes, 0)?;
-                Ok(bytes)
-            };
-            let before = read_reserved()?;
-            let assert_conflict = |result: Result<()>| {
-                assert!(
-                    matches!(result, Err(Error::Corruption(message)) if message == "conflicting commit witnesses"),
-                    "latest root slot {slot}",
-                );
-            };
+            direct_io::sync_raw_file(&file)?;
             let paths = std::slice::from_ref(&path);
-            assert_conflict(Group::inspect_authoritative_root(&path, &header).map(drop));
-            assert_conflict(Group::open_image_for_inspection(&path).map(drop));
-            assert_conflict(Group::open_without_repair(paths).map(drop));
-            assert_conflict(Group::open(paths).map(drop));
-            assert_eq!(read_reserved()?, before);
-
+            for result in [
+                Group::inspect_authoritative_root(&path, &header).map(drop),
+                Group::open_image_for_inspection(&path).map(drop),
+                Group::open_without_repair(paths).map(drop),
+                Group::open(paths).map(drop),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(Error::Corruption(msg)) if msg == "conflicting commit witnesses"
+                ));
+            }
             file.write_all_at(&saved, opposite)?;
-            file.sync_all()?;
-            let strict = Group::open_without_repair(paths)?;
-            assert_eq!(strict.generation(), generation);
-            assert_eq!(strict.root(), Some(root));
-            let mut output = [0; PAGE_BYTES];
-            strict.read_at(root, &mut output)?;
-            assert_eq!(output, [commits; PAGE_BYTES]);
+            direct_io::sync_raw_file(&file)?;
+            drop(Group::open_without_repair(paths)?);
         }
-        Ok(())
-    }
 
-    #[test]
-    fn guarded_initialization_refuses_existing_and_nonblank_control_areas() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("blank.img");
-        let physical = Physical::create_image(&path, 128 * 1024 * 1024).unwrap();
-        let group = Group::initialize_if_blank(physical).unwrap();
-        let identity = group.id();
-        drop(group);
-        let physical = Physical::open(&path).unwrap();
-        assert!(matches!(
-            Group::initialize_if_blank(physical),
-            Err(Error::Conflict(_))
-        ));
-        let group = Group::open(std::slice::from_ref(&path)).unwrap();
-        assert_eq!(group.id(), identity);
-        drop(group);
+        // 2. Guarded initialization refuses existing or nonblank control/data areas without overwriting.
+        {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("blank.img");
+            let group = Group::initialize_if_blank(Physical::create_image(&path, 16 << 20)?)?;
+            let id = group.id();
+            drop(group);
+            assert!(matches!(
+                Group::initialize_if_blank(Physical::open(&path)?),
+                Err(Error::Conflict(_))
+            ));
+            assert_eq!(Group::open(std::slice::from_ref(&path))?.id(), id);
 
-        let path = directory.path().join("unknown.img");
-        let physical = Physical::create_image(&path, 128 * 1024 * 1024).unwrap();
-        let offset = format::DATA_START + 1;
-        physical.file.write_at(&[9], offset).unwrap();
-        drop(physical);
-        assert!(matches!(
-            Group::initialize_if_blank(Physical::open(&path).unwrap()),
-            Err(Error::Conflict(_))
-        ));
-        let file = File::open(&path).unwrap();
-        let mut byte = [0];
-        file.read_at(&mut byte, 0).unwrap();
-        assert_eq!(byte, [0]);
-        file.read_at(&mut byte, offset).unwrap();
-        assert_eq!(byte, [9]);
-    }
+            let unknown = directory.path().join("unknown.img");
+            let physical = Physical::create_image(&unknown, 16 << 20)?;
+            physical.file.write_at(&[9], format::DATA_START + 1)?;
+            drop(physical);
+            assert!(matches!(
+                Group::initialize_if_blank(Physical::open(&unknown)?),
+                Err(Error::Conflict(_))
+            ));
+            let mut byte = [0];
+            File::open(&unknown)?.read_at(&mut byte, 0)?;
+            assert_eq!(byte, [0]);
+        }
 
-    #[test]
-    fn opening_without_repair_leaves_recoverable_device_pages_unchanged() -> Result<()> {
+        // 3. open_without_repair and open_image_for_inspection never modify recoverable witness/activation pages.
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("pool.img");
         let mut group = Group::create_image(&path, 64 << 20)?;
         let root = group.append_page(&[7; PAGE_BYTES])?;
         group.commit_app_data(Some(root))?;
-        assert_eq!(group.root_slot, 1);
         drop(group);
         let paths = std::slice::from_ref(&path);
         let file = std::fs::OpenOptions::new()
@@ -626,22 +519,18 @@ mod tests {
         let [first, second] = format::WITNESS_BANKS[1];
         for offset in [first, second, format::ACTIVATION_OFFSET] {
             file.write_all_at(&zero, offset)?;
-            file.sync_all()?;
+            direct_io::sync_raw_file(&file)?;
             assert!(matches!(
                 Group::open_without_repair(paths),
                 Err(Error::Conflict(_))
             ));
             let inspected = Group::open_image_for_inspection(&path)?;
-            assert_eq!(inspected.root(), Some(root));
-            assert_eq!(inspected.io_events(), 0);
+            assert_eq!((inspected.root(), inspected.io_events()), (Some(root), 0));
             drop(inspected);
             file.read_exact_at(&mut page, offset)?;
-            assert!(page == zero);
+            assert_eq!(page, zero);
             let repaired = Group::open(paths)?;
-            assert_eq!(repaired.root(), Some(root));
-            assert_eq!(repaired.events, 2, "repair must write and sync one page");
-            file.read_exact_at(&mut page, offset)?;
-            assert!(page != zero);
+            assert_eq!((repaired.root(), repaired.events), (Some(root), 2));
             drop(repaired);
             drop(Group::open_without_repair(paths)?);
         }

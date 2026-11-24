@@ -111,7 +111,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_oversubscribed_or_overflowing_budgets() {
+    fn rejects_invalid_budgets_chunk_sizes_and_concurrency() {
         let mut config = Config::default();
         config.memory.total_bytes = MIB;
         assert!(config.validate().is_err());
@@ -121,11 +121,7 @@ mod tests {
             config.validate(),
             Err(ConfigError("memory budget sum overflow"))
         );
-    }
-
-    #[test]
-    fn rejects_invalid_chunk_sizes_and_concurrency() {
-        let mut config = Config::default();
+        config = Config::default();
         config.chunking.target_bytes = config.chunking.max_bytes + 1;
         assert!(config.validate().is_err());
         config = Config::default();

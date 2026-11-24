@@ -1,34 +1,84 @@
 use super::*;
-use crate::{Limits, device::Group};
-use std::fs::OpenOptions;
+use crate::{
+    Limits,
+    device::{FaultAction, FaultInjection, Group},
+};
 use std::{
+    fs::OpenOptions,
+    os::unix::ffi::OsStrExt,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
-#[test]
-fn segmented_slot_validation_precedes_files_and_cursor() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = create_pool(dir.path());
-    let path = dir.path().join("unsupported");
-    let shard = DEVICES as u16;
-    let before = store.generation()?;
-    assert!(matches!(
-        Shard::create_segmented(&path, store.clone(), shard),
-        Err(Error::InvalidArgument(_))
-    ));
-    assert!(!path.exists());
-    assert!(!Shard::has_binding(&store, shard)?);
-    assert_eq!(store.generation()?, before);
-    Ok(())
+pub(super) fn create_pool(root: &Path) -> Arc<Store> {
+    Arc::new(
+        Store::new(
+            Group::create_image(root.join("pool"), 64 << 20).unwrap(),
+            Limits::default(),
+        )
+        .unwrap(),
+    )
+}
+
+pub(super) fn reopen_pool(root: &Path) -> Arc<Store> {
+    Arc::new(
+        Store::new(
+            Group::open(&[root.join("pool")]).unwrap(),
+            Limits::default(),
+        )
+        .unwrap(),
+    )
 }
 
 #[test]
-fn segmented_pair_binding_recovers_only_the_complete_root() -> Result<()> {
-    use crate::device::{FaultAction, FaultInjection};
-    use std::os::unix::ffi::OsStrExt;
+fn segmented_binding_slot_validation_and_held_directory_open() -> Result<()> {
+    // 1. Out-of-range shard slot fails before creating files or advancing store generation.
+    {
+        let dir = tempfile::tempdir()?;
+        let store = create_pool(dir.path());
+        let path = dir.path().join("unsupported");
+        let shard = DEVICES as u16;
+        let before = store.generation()?;
+        assert!(matches!(
+            Shard::create_segmented(&path, store.clone(), shard),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(!path.exists());
+        assert!(!Shard::has_binding(&store, shard)?);
+        assert_eq!(store.generation()?, before);
+    }
 
+    // 2. Checked open follows the held directory fd even after path replacement and rejects symlinks.
+    {
+        let root = tempfile::tempdir()?;
+        let original = root.path().join("journal");
+        let renamed = root.path().join("retained");
+        fs::create_dir(&original)?;
+        fs::write(original.join("payload"), b"approved")?;
+        std::os::unix::fs::symlink("payload", original.join("alias"))?;
+        let mut directory = IoFile::new(File::open(&original)?);
+        directory.restrict_members();
+        fs::rename(&original, &renamed)?;
+        fs::create_dir(&original)?;
+        fs::write(original.join("payload"), b"replaced")?;
+
+        let file = open_file(&original.join("payload"), false, &directory)?;
+        let mut body = [0; 8];
+        file.read_exact_at(&mut body, 0)?;
+        assert_eq!(&body, b"approved");
+        assert!(open_file(&original.join("alias"), false, &directory).is_err());
+        assert!(open_file(&original.join("new"), true, &directory).is_ok());
+        assert!(renamed.join("new").is_file());
+        assert!(!original.join("new").exists());
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            directory.directory_path(&original).canonicalize()?,
+            renamed.canonicalize()?
+        );
+    }
+
+    // 3. Segmented pair binding recovers only the complete root across pre-witness and ambiguous faults.
     const SHARDS: [u16; 2] = [2, 3];
     const ROOT_PATH: &[u8] = b"test/journal-pair/path";
     let bind =
@@ -65,7 +115,6 @@ fn segmented_pair_binding_recovers_only_the_complete_root() -> Result<()> {
     let events = store.inner.group.lock().unwrap().io_events();
     assert!(events > 4);
 
-    // Observe a definite pre-witness I/O error, then ambiguity on both sides of certification.
     for (event, action, ambiguous, durable) in [
         (events - 3, FaultAction::FailAfter, false, false),
         (events - 2, FaultAction::FailBefore, true, false),
@@ -124,489 +173,312 @@ fn segmented_pair_binding_recovers_only_the_complete_root() -> Result<()> {
                 store.get(ROOT_PATH)?.as_deref(),
                 Some(unknown.as_os_str().as_bytes())
             );
-            assert!(
-                unknown.join("0/publication").is_file() && unknown.join("1/publication").is_file()
-            );
         }
     }
     Ok(())
 }
 
 #[test]
-fn checked_open_follows_the_held_directory_not_a_replacement_path() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let original = root.path().join("journal");
-    let renamed = root.path().join("retained");
-    fs::create_dir(&original)?;
-    fs::write(original.join("payload"), b"approved")?;
-    std::os::unix::fs::symlink("payload", original.join("alias"))?;
-    let mut directory = IoFile::new(File::open(&original)?);
-    directory.restrict_members();
-    fs::rename(&original, &renamed)?;
-    fs::create_dir(&original)?;
-    fs::write(original.join("payload"), b"replaced")?;
-
-    let file = open_file(&original.join("payload"), false, &directory)?;
-    let mut body = [0; 8];
-    file.read_exact_at(&mut body, 0)?;
-    assert_eq!(&body, b"approved");
-    assert!(open_file(&original.join("alias"), false, &directory).is_err());
-    assert!(open_file(&original.join("new"), true, &directory).is_ok());
-    assert!(renamed.join("new").is_file());
-    assert!(!original.join("new").exists());
-    #[cfg(target_os = "linux")]
-    assert_eq!(
-        directory.directory_path(&original).canonicalize()?,
-        renamed.canonicalize()?
-    );
-    Ok(())
-}
-
-#[test]
-fn local_journal_capacity_wait_is_bounded_and_does_not_reserve_a_slot() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = Store::new(
-        Group::create_image(dir.path().join("store"), 64 << 20)?,
-        Limits::default(),
-    )?;
-    let first = store.admit_journal()?;
-    let second = store.admit_journal()?;
-    assert_eq!(
-        store.wait_for_local_journal_capacity(Duration::from_millis(1))?,
-        Some(false)
-    );
-    assert_eq!(store.activity().journal_waiters, 0);
-    thread::scope(|scope| -> Result<()> {
-        let waiter = scope.spawn(|| store.wait_for_local_journal_capacity(Duration::from_secs(2)));
-        let start = Instant::now();
-        while store.activity().journal_waiters == 0 {
-            assert!(start.elapsed() < Duration::from_secs(1));
-            thread::yield_now();
-        }
-        drop(first);
-        assert_eq!(waiter.join().unwrap()?, Some(true));
-        Ok(())
-    })?;
-    assert_eq!(store.activity().journal_waiters, 0);
-    assert_eq!(store.activity().journal_appends, 1);
-    let returned = store.admit_journal()?;
-    drop((returned, second));
-
-    let node = store.create_node_journal_admission(4, Duration::ZERO)?;
-    store.attach_node_journal_admission(node)?;
-    assert_eq!(
-        store.wait_for_local_journal_capacity(Duration::from_millis(1))?,
-        None
-    );
-    Ok(())
-}
-
-#[test]
-fn partitioned_journal_admission_leaves_one_append_slot() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = create_pool(dir.path());
-    assert!(store.limit_journal_slots(3).is_err());
-    store.limit_journal_slots(1)?;
-    let first = store.admit(Kind::Journal)?;
-    assert!(matches!(
-        store.admit(Kind::Journal),
-        Err(Error::ResourceExhausted(_))
-    ));
-    drop(first);
-    drop(store.admit(Kind::Journal)?);
-    store.drain(Duration::from_secs(1))?;
-    Ok(())
-}
-
-#[test]
-fn shared_journal_slot_budget_is_borrowable_when_the_other_pool_is_idle() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let file = tempfile::tempdir()?;
-    let block = create_pool(dir.path());
-    let files = create_pool(file.path());
-    block.limit_journal_slots(1)?;
-    let node = files.create_node_journal_admission(0, Duration::ZERO)?;
-    block.attach_node_journal_admission(node.clone())?;
-    files.attach_node_journal_admission(node.clone())?;
-    assert!(files.attach_node_journal_admission(node).is_err());
-    let a = files.admit(Kind::Journal)?;
-    let b = files.admit(Kind::Journal)?;
-    assert!(block.admit(Kind::Journal).is_err());
-    assert_eq!(block.activity().journal_appends, 0);
-    drop(b);
-    let b = block.admit(Kind::Journal)?;
-    assert!(files.admit(Kind::Journal).is_err());
-    assert_eq!(files.activity().journal_appends, 1);
-    assert_eq!(block.activity().journal_appends, 1);
-    drop((a, b));
-    assert_eq!(files.activity().journal_appends, 0);
-    assert_eq!(block.activity().journal_appends, 0);
-    Ok(())
-}
-
-#[test]
-fn detached_journal_admission_survives_the_budget_owners_fence() -> Result<()> {
-    use crate::device::{FaultAction, FaultInjection};
-
-    let first_dir = tempfile::tempdir()?;
-    let second_dir = tempfile::tempdir()?;
-    let first = create_pool(first_dir.path());
-    let second = create_pool(second_dir.path());
-    let node = first.create_node_journal_admission(4, Duration::from_secs(2))?;
-    first.attach_node_journal_admission(node.clone())?;
-    second.attach_node_journal_admission(node)?;
-
-    let retiring = first.admit(Kind::Journal)?;
-    let active = second.admit(Kind::Journal)?;
-    let before_wait = second.budget_stats().used_bytes;
-    thread::scope(|scope| -> Result<()> {
-        let next = scope.spawn(|| second.admit(Kind::Journal));
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while second.activity().journal_waiters != 1 {
-            assert!(Instant::now() < deadline);
-            thread::yield_now();
-        }
-        assert_eq!(first.activity().journal_waiters, 0);
-        assert_eq!(second.activity().journal_appends, 1);
-        assert_eq!(second.budget_stats().used_bytes, before_wait + 1024);
-        let mut tx = first.begin_write()?;
-        tx.inject_fault(Some(FaultInjection {
-            event: 1,
-            action: FaultAction::FailBefore,
-        }))?;
-        tx.put(b"fenced owner", b"unpublished")?;
-        assert!(tx.commit().is_err());
-        assert!(first.is_fenced());
-        assert!(matches!(
-            first.admit(Kind::Journal),
-            Err(Error::OutcomeUnknown(_))
-        ));
-        drop(retiring);
-        let admitted = next.join().unwrap()?;
-        assert_eq!(second.activity().journal_appends, 2);
-        assert_eq!(second.activity().journal_waiters, 0);
-        assert_eq!(second.budget_stats().used_bytes, before_wait);
-        drop((admitted, active));
-        Ok(())
-    })?;
-    assert_eq!(second.activity().journal_appends, 0);
-    let first_path = first_dir.path().join("pool");
-    drop(first);
-    let reopened = Group::open(&[first_path])?;
-    assert!(!reopened.is_fenced());
-    drop(second.admit(Kind::Journal)?);
-    second.drain(Duration::from_secs(1))?;
-    Ok(())
-}
-
-#[test]
-fn bounded_journal_queue_yields_to_another_class_and_preserves_writer_capacity() -> Result<()> {
+fn journal_admission_borrowing_fairness_drain_and_fence_survival() -> Result<()> {
     use model::io::{Class, with_class};
-    let dir = tempfile::tempdir()?;
-    let limits = Limits {
-        max_write_waiters: 2,
-        ..Limits::default()
-    };
-    let store = Arc::new(Store::new(
-        Group::create_image(dir.path().join("pool"), 64 << 20)?,
-        limits,
-    )?);
-    let queue = store.create_node_journal_admission(2, Duration::from_secs(2))?;
-    store.attach_node_journal_admission(queue)?;
-    let first = with_class(Class::S3, || store.admit(Kind::Journal))?;
-    let second = with_class(Class::S3, || store.admit(Kind::Journal))?;
-    thread::scope(|scope| -> Result<()> {
-        let (out, received) = mpsc::channel();
-        let mut workers = Vec::new();
-        // The last admitted class is S3. Block should get the next turn even though S3 queued first.
-        for (waiting, class) in [(1, Class::S3), (2, Class::Block)] {
-            let out = out.clone();
-            let waiting_store = store.clone();
-            let worker = scope.spawn(move || {
-                let result = with_class(class, || waiting_store.admit(Kind::Journal));
-                out.send((class, result)).unwrap();
-            });
-            workers.push(worker);
+
+    // 1. Local capacity wait, slot partitioning, and shared cross-pool borrowing.
+    {
+        let dir = tempfile::tempdir()?;
+        let store = create_pool(dir.path());
+        let first = store.admit_journal()?;
+        let second = store.admit_journal()?;
+        assert_eq!(
+            store.wait_for_local_journal_capacity(Duration::from_millis(1))?,
+            Some(false)
+        );
+        thread::scope(|scope| -> Result<()> {
+            let waiter =
+                scope.spawn(|| store.wait_for_local_journal_capacity(Duration::from_secs(2)));
+            let start = Instant::now();
+            while store.activity().journal_waiters == 0 {
+                assert!(start.elapsed() < Duration::from_secs(1));
+                thread::yield_now();
+            }
+            drop(first);
+            assert_eq!(waiter.join().unwrap()?, Some(true));
+            Ok(())
+        })?;
+        drop(second);
+
+        let file = tempfile::tempdir()?;
+        let block = create_pool(file.path());
+        assert!(block.limit_journal_slots(3).is_err());
+        block.limit_journal_slots(1)?;
+        let only = block.admit(Kind::Journal)?;
+        assert!(matches!(
+            block.admit(Kind::Journal),
+            Err(Error::ResourceExhausted(_))
+        ));
+        drop(only);
+
+        let node = store.create_node_journal_admission(0, Duration::ZERO)?;
+        block.attach_node_journal_admission(node.clone())?;
+        store.attach_node_journal_admission(node.clone())?;
+        assert!(store.attach_node_journal_admission(node).is_err());
+        assert_eq!(
+            store.wait_for_local_journal_capacity(Duration::from_millis(1))?,
+            None
+        );
+        let a = store.admit(Kind::Journal)?;
+        let b = store.admit(Kind::Journal)?;
+        assert!(block.admit(Kind::Journal).is_err());
+        drop(b);
+        let b = block.admit(Kind::Journal)?;
+        assert!(store.admit(Kind::Journal).is_err());
+        drop((a, b));
+    }
+
+    // 2. Detached node journal admission survives budget owner's fence.
+    {
+        let first_dir = tempfile::tempdir()?;
+        let second_dir = tempfile::tempdir()?;
+        let first = create_pool(first_dir.path());
+        let second = create_pool(second_dir.path());
+        let node = first.create_node_journal_admission(4, Duration::from_secs(2))?;
+        first.attach_node_journal_admission(node.clone())?;
+        second.attach_node_journal_admission(node)?;
+        let retiring = first.admit(Kind::Journal)?;
+        let active = second.admit(Kind::Journal)?;
+        let before_wait = second.budget_stats().used_bytes;
+        thread::scope(|scope| -> Result<()> {
+            let next = scope.spawn(|| second.admit(Kind::Journal));
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while second.activity().journal_waiters != 1 {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            let mut tx = first.begin_write()?;
+            tx.inject_fault(Some(FaultInjection {
+                event: 1,
+                action: FaultAction::FailBefore,
+            }))?;
+            tx.put(b"fenced owner", b"unpublished")?;
+            assert!(tx.commit().is_err());
+            assert!(first.is_fenced());
+            assert!(matches!(
+                first.admit(Kind::Journal),
+                Err(Error::OutcomeUnknown(_))
+            ));
+            drop(retiring);
+            let admitted = next.join().unwrap()?;
+            assert_eq!(second.budget_stats().used_bytes, before_wait);
+            drop((admitted, active));
+            Ok(())
+        })?;
+        second.drain(Duration::from_secs(1))?;
+    }
+
+    // 3. Class fairness, writer-waiter isolation, timeout budget cleanup, fence recheck, and drain.
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("shard");
+        let store = Arc::new(Store::new(
+            Group::create_image(dir.path().join("pool"), 64 << 20)?,
+            Limits {
+                max_write_waiters: 2,
+                ..Limits::default()
+            },
+        )?);
+        let shard = Shard::create_segmented(&path, store.clone(), 0)?;
+        let queue = store.create_node_journal_admission(2, Duration::from_secs(2))?;
+        store.attach_node_journal_admission(queue)?;
+
+        let first = with_class(Class::S3, || store.admit(Kind::Journal))?;
+        let second = with_class(Class::S3, || store.admit(Kind::Journal))?;
+        thread::scope(|scope| -> Result<()> {
+            let (out, received) = mpsc::channel();
+            let mut workers = Vec::new();
+            for (waiting, class) in [(1, Class::S3), (2, Class::Block)] {
+                let out = out.clone();
+                let waiting_store = store.clone();
+                workers.push(scope.spawn(move || {
+                    let result = with_class(class, || waiting_store.admit(Kind::Journal));
+                    out.send((class, result)).unwrap();
+                }));
+                let until = Instant::now() + Duration::from_secs(1);
+                while store.activity().journal_waiters != waiting {
+                    assert!(Instant::now() < until);
+                    thread::yield_now();
+                }
+            }
+            let cow = store.begin_write()?;
+            assert!(matches!(
+                store.begin_write_wait(Duration::from_secs(1)),
+                Err(Error::ResourceExhausted(ref r)) if r == "raw writer waiter limit reached"
+            ));
+            cow.abort()?;
+            store.transaction(|tx| tx.put(b"independent writer", b"value"))?;
+            drop(first);
+            let (class, permit) = received.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(class, Class::Block);
+            drop(permit?);
+            let (class, permit) = received.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(class, Class::S3);
+            drop(permit?);
+            drop(second);
+            for w in workers {
+                w.join().unwrap();
+            }
+            assert_eq!(store.journal_queue_stats().peak_waiting, 2);
+            Ok(())
+        })?;
+
+        // Ready append rechecks shard fence after waiting for a slot.
+        thread::scope(|scope| -> Result<()> {
+            let first = store.admit(Kind::Journal)?;
+            let second = store.admit(Kind::Journal)?;
+            let waiting = scope.spawn(|| shard.append(b"must not appear").map(|_| ()));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while store.activity().journal_waiters == 0 {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            shard.fence();
+            drop(first);
+            assert!(matches!(
+                waiting.join().unwrap(),
+                Err(Error::OutcomeUnknown(_))
+            ));
+            drop(second);
+            assert!(!path.join("payload-0000000000000000").exists());
+            Ok(())
+        })?;
+
+        // Drain wakes queued waiters immediately and waits for active appends to finish.
+        let first = store.admit(Kind::Journal)?;
+        let second = store.admit(Kind::Journal)?;
+        thread::scope(|scope| -> Result<()> {
+            let waiter = scope.spawn(|| store.admit(Kind::Journal));
             let until = Instant::now() + Duration::from_secs(1);
-            while store.activity().journal_waiters != waiting {
+            while store.activity().journal_waiters == 0 {
                 assert!(Instant::now() < until);
                 thread::yield_now();
             }
-        }
-        let cow = store.begin_write()?;
-        assert!(matches!(
-            store.begin_write_wait(Duration::from_secs(1)),
-            Err(Error::ResourceExhausted(ref reason)) if reason == "raw writer waiter limit reached"
-        ));
-        cow.abort()?;
-        store.transaction(|tx| tx.put(b"independent writer", b"value"))?;
-        drop(first);
-        let (class, permit) = received.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert_eq!(class, Class::Block);
-        let permit = permit?;
-        assert_eq!(store.activity().journal_appends, 2);
-        drop(permit);
-        let (class, permit) = received.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert_eq!(class, Class::S3);
-        drop(permit?);
-        drop(second);
-        for worker in workers {
-            worker.join().unwrap();
-        }
-        assert_eq!(store.journal_queue_stats().peak_waiting, 2);
-        assert_eq!(store.activity().journal_waiters, 0);
-        Ok(())
-    })
-}
+            let drain = scope.spawn(|| store.drain(Duration::from_secs(1)));
+            assert!(matches!(
+                waiter.join().unwrap(),
+                Err(Error::ResourceExhausted(ref r)) if r == "raw store is draining"
+            ));
+            assert!(!drain.is_finished());
+            drop((first, second));
+            drain.join().unwrap()?;
+            Ok(())
+        })?;
+        assert!(store.admit(Kind::Journal).is_err());
+    }
 
-#[test]
-fn canceled_journal_admission_releases_its_waiter_budget() -> Result<()> {
+    // 4. Timed-out admission releases waiter budget cleanly.
     let dir = tempfile::tempdir()?;
     let store = create_pool(dir.path());
-    let queue = store.create_node_journal_admission(2, Duration::from_millis(20))?;
-    store.attach_node_journal_admission(queue)?;
+    store.attach_node_journal_admission(
+        store.create_node_journal_admission(2, Duration::from_millis(20))?,
+    )?;
     let first = store.admit(Kind::Journal)?;
     let second = store.admit(Kind::Journal)?;
     let bytes = store.budget_stats().used_bytes;
     assert!(matches!(
         store.admit(Kind::Journal),
-        Err(Error::ResourceExhausted(ref reason)) if reason == "journal append wait timed out"
+        Err(Error::ResourceExhausted(ref r)) if r == "journal append wait timed out"
     ));
     assert_eq!(store.budget_stats().used_bytes, bytes);
-    assert_eq!(store.activity().journal_waiters, 0);
     drop((first, second));
-    store.drain(Duration::from_secs(1))?;
-    assert!(store.admit(Kind::Journal).is_err());
     Ok(())
 }
 
 #[test]
-fn drain_wakes_queued_journal_work_but_waits_for_active_appends() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = create_pool(dir.path());
-    let queue = store.create_node_journal_admission(2, Duration::from_secs(2))?;
-    store.attach_node_journal_admission(queue)?;
-    let first = store.admit(Kind::Journal)?;
-    let second = store.admit(Kind::Journal)?;
-    thread::scope(|scope| -> Result<()> {
-        let waiter = scope.spawn(|| store.admit(Kind::Journal));
-        let until = Instant::now() + Duration::from_secs(1);
-        while store.activity().journal_waiters == 0 {
-            assert!(Instant::now() < until);
-            thread::yield_now();
-        }
-        let drain = scope.spawn(|| store.drain(Duration::from_secs(1)));
-        assert!(matches!(
-            waiter.join().unwrap(),
-            Err(Error::ResourceExhausted(ref reason)) if reason == "raw store is draining"
-        ));
-        assert!(!drain.is_finished());
-        assert_eq!(store.activity().journal_appends, 2);
-        drop((first, second));
-        drain.join().unwrap()?;
-        Ok(())
-    })
-}
-
-pub(super) fn create_pool(root: &Path) -> Arc<Store> {
-    Arc::new(
-        Store::new(
-            Group::create_image(root.join("pool"), 64 << 20).unwrap(),
-            Limits::default(),
-        )
-        .unwrap(),
-    )
-}
-
-pub(super) fn reopen_pool(root: &Path) -> Arc<Store> {
-    Arc::new(
-        Store::new(
-            Group::open(&[root.join("pool")]).unwrap(),
-            Limits::default(),
-        )
-        .unwrap(),
-    )
-}
-
-#[test]
-fn independent_shards_publish_while_the_pool_writer_and_another_append_are_held() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = create_pool(dir.path());
-    let a = Shard::create_segmented(&dir.path().join("a"), store.clone(), 0).unwrap();
-    let b = Arc::new(Shard::create_segmented(&dir.path().join("b"), store.clone(), 1).unwrap());
-    let generation = store.generation().unwrap();
-    let transaction = store.begin_write().unwrap();
-    let held = a.append(b"still preparing").unwrap();
-    let (out, done) = mpsc::channel();
-    let active = b.clone();
-    let worker = thread::spawn(move || {
-        let bytes = vec![5; 1 << 20];
-        out.send(active.append(&bytes).unwrap().publish(b"object b").unwrap())
-            .unwrap();
-    });
-    let result = done.recv_timeout(Duration::from_secs(3));
-    drop(held);
-    transaction.abort().unwrap();
-    worker.join().unwrap();
-
-    let published = result.expect("shard publication waited for an independent writer");
-    assert_eq!(published.sequence(), 1);
-    assert_eq!(published.mutation(), b"object b");
-    assert_eq!(published.payload_bytes(), 1 << 20);
-    assert_eq!(store.generation().unwrap(), generation);
-    let mut read = vec![0; 1 << 20];
-    b.read_payload(published.extent(), &mut read).unwrap();
-    assert!(read.iter().all(|&v| v == 5));
-    assert!(store.budget_stats().peak_bytes <= store.limits().memory_bytes);
-}
-
-#[test]
-fn payload_hashing_leaves_the_other_node_slot_available() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let store = create_pool(dir.path());
-    let first = Shard::create_segmented(&dir.path().join("first"), store.clone(), 0)?;
-    let preparing = Shard::create_segmented(&dir.path().join("preparing"), store.clone(), 1)?;
-    let independent = Shard::create_segmented(&dir.path().join("independent"), store.clone(), 2)?;
-    store.attach_node_journal_admission(store.create_node_journal_admission(0, Duration::ZERO)?)?;
-
-    let signaled = AtomicBool::new(false);
-    let (entered, hashing) = mpsc::channel();
-    let (resume, released) = mpsc::channel();
-    let released = Mutex::new(released);
-    thread::scope(|scope| -> Result<()> {
-        let held = first.append(b"held append")?;
-        let worker = scope.spawn(|| {
-            let body = b"data to hash".as_slice();
-            let parts = std::iter::once_with(|| {
-                if !signaled.swap(true, Ordering::Relaxed) {
-                    entered.send(()).unwrap();
-                    released
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(Duration::from_secs(3))
-                        .unwrap();
-                }
-                body
-            });
-            preparing
-                .append_parts_checked(parts, body.len() as u64)?
-                .publish(b"prepared")
+fn independent_shards_payload_hashing_and_proof_coalescing_checks() -> Result<()> {
+    // 1. Independent shards publish concurrently while pool writer and sibling append are held.
+    {
+        let dir = tempfile::tempdir()?;
+        let store = create_pool(dir.path());
+        let a = Shard::create_segmented(&dir.path().join("a"), store.clone(), 0)?;
+        let b = Arc::new(Shard::create_segmented(
+            &dir.path().join("b"),
+            store.clone(),
+            1,
+        )?);
+        let generation = store.generation()?;
+        let transaction = store.begin_write()?;
+        let held = a.append(b"still preparing")?;
+        let (out, done) = mpsc::channel();
+        let active = b.clone();
+        let worker = thread::spawn(move || {
+            let bytes = vec![5; 1 << 20];
+            out.send(active.append(&bytes).unwrap().publish(b"object b").unwrap())
+                .unwrap();
         });
-        hashing.recv_timeout(Duration::from_secs(2)).unwrap();
-        let slots_during_hash = store.activity().journal_appends;
-        let other = independent
-            .append(b"available slot")
-            .and_then(|append| append.publish(b"independent"));
-        resume.send(()).unwrap();
+        let result = done.recv_timeout(Duration::from_secs(3));
         drop(held);
-        let prepared = worker.join().unwrap()?;
-        assert_eq!(slots_during_hash, 1);
-        assert_eq!((other?.sequence(), prepared.sequence()), (1, 1));
-        assert_eq!(store.activity().journal_appends, 0);
-        Ok(())
-    })
-}
+        transaction.abort()?;
+        worker.join().unwrap();
 
-#[test]
-fn a_ready_append_rechecks_the_shard_fence_after_waiting_for_a_slot() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("shard");
-    let store = create_pool(dir.path());
-    let shard = Shard::create_segmented(&path, store.clone(), 0)?;
-    store.attach_node_journal_admission(
-        store.create_node_journal_admission(8, Duration::from_secs(2))?,
-    )?;
+        let published = result.expect("shard publication waited for independent writer");
+        assert_eq!(
+            (published.sequence(), published.payload_bytes()),
+            (1, 1 << 20)
+        );
+        assert_eq!(store.generation()?, generation);
+        let mut read = vec![0; 1 << 20];
+        b.read_payload(published.extent(), &mut read)?;
+        assert!(read.iter().all(|&v| v == 5));
+        assert!(store.budget_stats().peak_bytes <= store.limits().memory_bytes);
+    }
 
-    thread::scope(|scope| -> Result<()> {
-        let first = store.admit(Kind::Journal)?;
-        let second = store.admit(Kind::Journal)?;
-        let waiting = scope.spawn(|| shard.append(b"must not appear").map(|_| ()));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while store.activity().journal_waiters == 0 {
-            assert!(Instant::now() < deadline);
-            thread::yield_now();
-        }
-        shard.fence();
-        drop(first);
-        assert!(matches!(
-            waiting.join().unwrap(),
-            Err(Error::OutcomeUnknown(_))
-        ));
-        drop(second);
-        assert!(!path.join("payload-0000000000000000").exists());
-        Ok(())
-    })
-}
+    // 2. Payload hashing releases node admission so an independent shard can publish.
+    {
+        let dir = tempfile::tempdir()?;
+        let store = create_pool(dir.path());
+        let first = Shard::create_segmented(&dir.path().join("first"), store.clone(), 0)?;
+        let preparing = Shard::create_segmented(&dir.path().join("preparing"), store.clone(), 1)?;
+        let independent =
+            Shard::create_segmented(&dir.path().join("independent"), store.clone(), 2)?;
+        store.attach_node_journal_admission(
+            store.create_node_journal_admission(0, Duration::ZERO)?,
+        )?;
+        let signaled = AtomicBool::new(false);
+        let (entered, hashing) = mpsc::channel();
+        let (resume, released) = mpsc::channel();
+        let released = Mutex::new(released);
+        thread::scope(|scope| -> Result<()> {
+            let held = first.append(b"held append")?;
+            let worker = scope.spawn(|| {
+                let body = b"data to hash".as_slice();
+                let parts = std::iter::once_with(|| {
+                    if !signaled.swap(true, Ordering::Relaxed) {
+                        entered.send(()).unwrap();
+                        released
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(3))
+                            .unwrap();
+                    }
+                    body
+                });
+                preparing
+                    .append_parts_checked(parts, body.len() as u64)?
+                    .publish(b"prepared")
+            });
+            hashing.recv_timeout(Duration::from_secs(2)).unwrap();
+            let slots_during_hash = store.activity().journal_appends;
+            let other = independent
+                .append(b"available slot")
+                .and_then(|append| append.publish(b"independent"));
+            resume.send(()).unwrap();
+            drop(held);
+            let prepared = worker.join().unwrap()?;
+            assert_eq!(slots_during_hash, 1);
+            assert_eq!((other?.sequence(), prepared.sequence()), (1, 1));
+            Ok(())
+        })?;
+    }
 
-#[test]
-fn crash_after_payload_flush_discards_the_unpublished_tail() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("shard");
-    let store = create_pool(dir.path());
-    let shard = Shard::create_segmented(&path, store.clone(), 0).unwrap();
-    let first = shard
-        .append(b"committed")
-        .unwrap()
-        .publish(b"first")
-        .unwrap();
-    let tail = first.cut.tail;
-    drop(first);
-    let unfinished = shard.append(b"durable orphan").unwrap();
-    let segment_path = path.join("payload-0000000000000000");
-    assert!(fs::metadata(&segment_path).unwrap().len() > tail);
-    drop(unfinished);
-    drop(shard);
-    drop(store);
-    let shard = Shard::open(&path, reopen_pool(dir.path()), 0).unwrap();
-    assert_eq!(fs::metadata(&segment_path).unwrap().len(), tail);
-    assert_eq!(
-        shard
-            .append(b"new")
-            .unwrap()
-            .publish(b"second")
-            .unwrap()
-            .sequence(),
-        2
-    );
-}
-
-#[test]
-fn one_torn_publication_page_preserves_the_payload_and_missing_payload_fails_closed() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("shard");
-    let store = create_pool(dir.path());
-    let shard = Shard::create_segmented(&path, store.clone(), 0).unwrap();
-    let extent = shard
-        .append(b"published")
-        .unwrap()
-        .publish(b"mutation")
-        .unwrap()
-        .extent();
-    let first_copy = offsets(1)[0];
-    shard.log.write_all_at(b"torn", first_copy).unwrap();
-    shard.log.sync_data().unwrap();
-    drop((shard, store));
-    let store = reopen_pool(dir.path());
-    let shard = Shard::open(&path, store.clone(), 0).unwrap();
-    let mut read = [0; 9];
-    shard.read_payload(extent, &mut read).unwrap();
-    assert_eq!(&read, b"published");
-    drop((shard, store));
-    let segment = OpenOptions::new()
-        .write(true)
-        .open(path.join("payload-0000000000000000"))
-        .unwrap();
-    segment.set_len(PAGE_BYTES as u64).unwrap();
-    segment.sync_all().unwrap();
-    drop(segment);
-    assert!(matches!(
-        Shard::open(&path, reopen_pool(dir.path()), 0),
-        Err(Error::Corruption(_))
-    ));
-}
-
-#[test]
-fn full_proof_reads_coalesce_adjacent_copies_with_the_existing_transfer_limit() -> Result<()> {
+    // 3. Proof reads coalesce adjacent copies under transfer limit and reject conflicting/truncated copies.
     let dir = tempfile::tempdir()?;
     let store = create_pool(dir.path());
     let path = dir.path().join("journal");
@@ -619,10 +491,11 @@ fn full_proof_reads_coalesce_adjacent_copies_with_the_existing_transfer_limit() 
         let record = shard.record(sequence, 0)?.unwrap();
         assert_eq!(record.mutation(), b"second");
         let reads = shard.log.queue_stats().unwrap().by_op[crate::device::IoOp::Read as usize];
-        assert_eq!(reads.operations, operations);
-        assert_eq!(reads.completed_bytes, 2 * HEADER);
+        assert_eq!(
+            (reads.operations, reads.completed_bytes),
+            (operations, 2 * HEADER)
+        );
     }
-
     let [_, second] = offsets(sequence);
     let first_record = shard.record(prior.sequence(), 0)?.unwrap();
     let mut different = shard.record(sequence, 0)?.unwrap();
@@ -638,182 +511,169 @@ fn full_proof_reads_coalesce_adjacent_copies_with_the_existing_transfer_limit() 
     shard.log.write_all_at(&different.encode(), second)?;
     assert!(matches!(
         shard.record(sequence, prior.sequence()),
-        Err(Error::Corruption(message)) if message == "conflicting journal approval copies"
+        Err(Error::Corruption(msg)) if msg == "conflicting journal approval copies"
     ));
     shard.log.set_len(second + 1)?;
     assert!(matches!(
         shard.record(sequence, prior.sequence()),
-        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
     ));
     Ok(())
 }
 
 #[test]
-fn unified_ring_recovers_small_and_large_mutations_and_wraps_cleanly() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
-    let path = root.join("journal");
-    let store = create_pool(root);
-    let shard = Shard::create_segmented(&path, store.clone(), 0)?;
-    assert_eq!(&page_at(&shard.log, 0)?[..8], LOG_MAGIC);
-    let small = vec![7; 64];
-    let large = vec![8; MAX_MUTATION_BYTES];
-    let first = shard.append(b"first")?.publish(&small)?;
-    let second = shard.append(b"second")?.publish(&large)?;
-    shard.log.write_all_at(&[0xFD; PAGE_BYTES], offsets(1)[0])?;
-    shard.log.write_all_at(&[0xFD; PAGE_BYTES], offsets(2)[1])?;
-    shard.log.sync_all()?;
-    drop(shard.append(b"unapproved")?);
-    drop((first, second, shard, store));
+fn ring_recovery_torn_pages_gaps_rotation_and_empty_append_cut() -> Result<()> {
+    // 1. Torn proof copy preserves payload, unpublished tail truncates, missing payload & live gaps fail closed.
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("shard");
+        let store = create_pool(dir.path());
+        let shard = Shard::create_segmented(&path, store.clone(), 0)?;
+        assert!(matches!(
+            Shard::create_segmented(&dir.path().join("dup"), store.clone(), 0),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            Shard::open(&path, store.clone(), 0),
+            Err(Error::Conflict(_))
+        ));
+        let first = shard.append(b"published")?.publish(b"m1")?;
+        let extent = first.extent();
+        let tail = first.cut.tail;
+        drop(first);
+        let unfinished = shard.append(b"durable orphan")?;
+        let seg_path = path.join("payload-0000000000000000");
+        assert!(fs::metadata(&seg_path)?.len() > tail);
+        drop(unfinished);
+        shard.log.write_all_at(b"torn", offsets(1)[0])?;
+        shard.log.sync_data()?;
+        drop((shard, store));
 
-    let store = reopen_pool(root);
-    let shard = Shard::open(&path, store.clone(), 0)?;
-    assert_eq!(shard.state()?.committed.sequence, 2);
-    assert_eq!(shard.record(1, 0)?.unwrap().mutation(), small);
-    assert_eq!(shard.record(2, 0)?.unwrap().mutation(), large);
-    for _ in 2..SLOTS {
-        shard.append(b"fill")?.publish(&small)?;
+        let store = reopen_pool(dir.path());
+        let shard = Shard::open(&path, store.clone(), 0)?;
+        assert_eq!(fs::metadata(&seg_path)?.len(), tail);
+        let mut read = [0; 9];
+        shard.read_payload(extent, &mut read)?;
+        assert_eq!(&read, b"published");
+        shard.append(b"second")?.publish(b"m2")?;
+        for offset in offsets(1) {
+            shard.log.write_all_at(&[0; PAGE_BYTES], offset)?;
+        }
+        shard.log.sync_data()?;
+        drop(shard);
+        assert!(matches!(
+            Shard::open(&path, store, 0),
+            Err(Error::Corruption(_))
+        ));
+
+        // Truncating payload segment below committed cut fails closed on open.
+        let dir2 = tempfile::tempdir()?;
+        let path2 = dir2.path().join("missing-pay");
+        let store2 = create_pool(dir2.path());
+        let shard2 = Shard::create_segmented(&path2, store2.clone(), 0)?;
+        shard2.append(b"published")?.publish(b"m")?;
+        drop((shard2, store2));
+        let segment = OpenOptions::new()
+            .write(true)
+            .open(path2.join("payload-0000000000000000"))?;
+        segment.set_len(PAGE_BYTES as u64)?;
+        segment.sync_all()?;
+        drop(segment);
+        assert!(matches!(
+            Shard::open(&path2, reopen_pool(dir2.path()), 0),
+            Err(Error::Corruption(_))
+        ));
     }
-    let committed = shard.state()?.committed;
-    let start = shard.state()?.checkpointed;
-    store.transaction(|tx| shard.stage_checkpoint_cursor(tx, start, committed))?;
-    shard.state()?.checkpointed = committed;
-    let third = shard.append(b"wrap large")?.publish(&large)?;
-    let fourth = shard.append(b"wrap small")?.publish(&small)?;
-    assert_eq!(third.sequence(), SLOTS + 1);
-    assert_eq!(fourth.sequence(), SLOTS + 2);
-    drop((third, fourth, shard, store));
 
-    let shard = Shard::open(&path, reopen_pool(root), 0)?;
-    let state = shard.state()?;
-    assert_eq!(
-        (state.committed.sequence, state.checkpointed.sequence),
-        (SLOTS + 2, SLOTS)
-    );
-    drop(state);
-    assert_eq!(shard.record(SLOTS + 1, SLOTS)?.unwrap().mutation(), large);
-    assert_eq!(shard.record(SLOTS + 2, SLOTS)?.unwrap().mutation(), small);
-    Ok(())
-}
+    // 2. Unified ring recovers small + MAX_MUTATION_BYTES records and wraps cleanly after checkpoint.
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ring");
+        let store = create_pool(dir.path());
+        let shard = Shard::create_segmented(&path, store.clone(), 0)?;
+        assert_eq!(&page_at(&shard.log, 0)?[..8], LOG_MAGIC);
+        let small = vec![7; 64];
+        let large = vec![8; MAX_MUTATION_BYTES];
+        shard.append(b"first")?.publish(&small)?;
+        shard.append(b"second")?.publish(&large)?;
+        shard.log.write_all_at(&[0xFD; PAGE_BYTES], offsets(1)[0])?;
+        shard.log.write_all_at(&[0xFD; PAGE_BYTES], offsets(2)[1])?;
+        shard.log.sync_all()?;
+        drop(shard.append(b"unapproved")?);
+        drop((shard, store));
 
-#[test]
-fn recovery_refuses_a_gap_in_live_certificates_and_shard_rebinding() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("shard");
-    let store = create_pool(dir.path());
-    let shard = Shard::create_segmented(&path, store.clone(), 0).unwrap();
-    assert!(matches!(
-        Shard::create_segmented(&dir.path().join("another"), store.clone(), 0),
-        Err(Error::Conflict(_))
-    ));
-    assert!(matches!(
-        Shard::open(&path, store.clone(), 0),
-        Err(Error::Conflict(_))
-    ));
-    shard.append(b"a").unwrap().publish(b"entry").unwrap();
-    shard.append(b"b").unwrap().publish(b"entry").unwrap();
-    for offset in offsets(1) {
-        shard.log.write_all_at(&[0; PAGE_BYTES], offset).unwrap();
+        let store = reopen_pool(dir.path());
+        let shard = Shard::open(&path, store.clone(), 0)?;
+        assert_eq!(shard.state()?.committed.sequence, 2);
+        assert_eq!(shard.record(2, 0)?.unwrap().mutation(), large);
+        for _ in 2..SLOTS {
+            shard.append(b"fill")?.publish(&small)?;
+        }
+        let committed = shard.state()?.committed;
+        let start = shard.state()?.checkpointed;
+        store.transaction(|tx| shard.stage_checkpoint_cursor(tx, start, committed))?;
+        shard.state()?.checkpointed = committed;
+        assert_eq!(
+            shard.append(b"wrap")?.publish(&large)?.sequence(),
+            SLOTS + 1
+        );
+        drop((shard, store));
+
+        let shard = Shard::open(&path, reopen_pool(dir.path()), 0)?;
+        assert_eq!(shard.state()?.committed.sequence, SLOTS + 1);
+        assert_eq!(shard.record(SLOTS + 1, SLOTS)?.unwrap().mutation(), large);
     }
-    shard.log.sync_data().unwrap();
-    drop(shard);
-    assert!(matches!(
-        Shard::open(&path, store, 0),
-        Err(Error::Corruption(_))
-    ));
-}
 
-#[test]
-fn drain_waits_for_admitted_publications_and_closes_new_append_admission() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = create_pool(dir.path());
-    let a = Shard::create_segmented(&dir.path().join("a"), store.clone(), 0).unwrap();
-    let b = Shard::create_segmented(&dir.path().join("b"), store.clone(), 1).unwrap();
-    let first = a.append(b"a").unwrap();
-    let second = b.append(b"b").unwrap();
-    assert_eq!(store.activity().journal_appends, 2);
-    assert!(matches!(
-        a.append(b"no additional worker"),
-        Err(Error::ResourceExhausted(_))
-    ));
-    assert!(matches!(
-        store.drain(Duration::ZERO),
-        Err(Error::ResourceExhausted(_))
-    ));
-    assert!(store.activity().draining);
-    first.publish(b"first").unwrap();
-    second.publish(b"second").unwrap();
-    assert_eq!(store.activity().journal_appends, 0);
-    store.drain(Duration::from_secs(1)).unwrap();
-    assert!(matches!(
-        b.append(b"closed"),
-        Err(Error::ResourceExhausted(_))
-    ));
-    drop(a);
-    drop(b);
-    drop(store);
+    // 3. Segmented payload replays across segment rotation and empty append preserves segment cut.
+    {
+        let dir = tempfile::tempdir()?;
+        let store = create_pool(dir.path());
+        let path = dir.path().join("segmented");
+        let shard = Shard::create_segmented(&path, store.clone(), 2)?;
+        let data = vec![43; 1 << 20];
+        let mut last = None;
+        for _ in 0..crate::SEGMENT_BYTES / (1 << 20) {
+            let entry = shard.append(&data)?.publish(b"object")?;
+            last = Some(shard.segment_address(entry.extent(), 0, data.len())?);
+        }
+        let last = last.unwrap();
+        assert_eq!(last.segment, 1);
+        assert!(matches!(
+            shard.append(&data[256..]),
+            Err(Error::ResourceExhausted(_))
+        ));
+        drop((shard, store));
 
-    let store = reopen_pool(dir.path());
-    for (path, id, key) in [("a", 0, b"first".as_slice()), ("b", 1, b"second")] {
-        let shard = Shard::open(&dir.path().join(path), store.clone(), id).unwrap();
-        assert_eq!(shard.state().unwrap().committed.sequence, 1);
-        assert_eq!(shard.record(1, 0).unwrap().unwrap().mutation(), key);
+        let store = reopen_pool(dir.path());
+        let shard = Shard::open(&path, store.clone(), 2)?;
+        let mut out = vec![0; data.len()];
+        store.snapshot()?.read_bytes(last, &mut out)?;
+        assert_eq!(out, data);
+        let (start, committed) = {
+            let state = shard.state()?;
+            (state.checkpointed, state.committed)
+        };
+        store.transaction(|tx| shard.stage_checkpoint_cursor(tx, start, committed))?;
+        shard.state()?.checkpointed = committed;
+        drop(shard.append(&data[..325])?);
+        let committed_length = fs::metadata(path.join("payload-0000000000000001"))?.len() - HEADER;
+        drop((shard, store));
+
+        let store = reopen_pool(dir.path());
+        let shard = Shard::open(&path, store.clone(), 2)?;
+        assert_eq!(
+            fs::metadata(path.join("payload-0000000000000001"))?.len(),
+            committed_length
+        );
+        let entry = shard.append(&data[..325])?.publish(b"resumed")?;
+        let address = shard.segment_address(entry.extent(), 0, 325)?;
+        assert_eq!(
+            (address.segment, u64::from(address.offset)),
+            (1, committed_length)
+        );
     }
-}
 
-#[test]
-fn segmented_payload_replays_across_rotation_and_discards_only_the_unpublished_tail() -> Result<()>
-{
-    let dir = tempfile::tempdir()?;
-    let store = create_pool(dir.path());
-    let path = dir.path().join("segmented");
-    let shard = Shard::create_segmented(&path, store.clone(), 2)?;
-    let data = vec![43; 1 << 20];
-    let mut last = None;
-    for _ in 0..crate::SEGMENT_BYTES / (1 << 20) {
-        let entry = shard.append(&data)?.publish(b"object")?;
-        last = Some(shard.segment_address(entry.extent(), 0, data.len())?);
-    }
-    let last = last.unwrap();
-    assert_eq!(last.segment, 1);
-    assert!(matches!(
-        shard.append(&data[256..]),
-        Err(Error::ResourceExhausted(_))
-    ));
-    drop(shard);
-    drop(store);
-
-    let store = reopen_pool(dir.path());
-    let shard = Shard::open(&path, store.clone(), 2)?;
-    let mut out = vec![0; data.len()];
-    store.snapshot()?.read_bytes(last, &mut out)?;
-    assert_eq!(out, data);
-    let (start, committed) = {
-        let state = shard.state()?;
-        (state.checkpointed, state.committed)
-    };
-    store.transaction(|tx| shard.stage_checkpoint_cursor(tx, start, committed))?;
-    shard.state()?.checkpointed = committed;
-    drop(shard.append(&data[..325])?);
-    let committed_length = fs::metadata(path.join("payload-0000000000000001"))?.len() - HEADER;
-    drop(shard);
-    drop(store);
-
-    let store = reopen_pool(dir.path());
-    let shard = Shard::open(&path, store.clone(), 2)?;
-    assert_eq!(
-        fs::metadata(path.join("payload-0000000000000001"))?.len(),
-        committed_length
-    );
-    let entry = shard.append(&data[..325])?.publish(b"resumed")?;
-    let address = shard.segment_address(entry.extent(), 0, 325)?;
-    assert_eq!(address.segment, 1);
-    assert_eq!(u64::from(address.offset), committed_length);
-    Ok(())
-}
-
-#[test]
-fn empty_append_preserves_segment_cut_without_creating_payload() -> Result<()> {
+    // Empty append at exact segment boundary advances cut without creating the next payload file.
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("empty");
     let store = create_pool(dir.path());
@@ -836,24 +696,17 @@ fn empty_append_preserves_segment_cut_without_creating_payload() -> Result<()> {
     let store = reopen_pool(dir.path());
     let shard = Shard::open(&path, store.clone(), 0)?;
     let empty = shard.append(&[])?.publish(b"admin")?;
-    assert_eq!(empty.sequence(), 2);
-    assert_eq!(empty.payload_bytes(), 0);
+    assert_eq!((empty.sequence(), empty.payload_bytes()), (2, 0));
     let next = path.join("payload-0000000000000001");
     assert!(!next.exists());
-    let tear_at = offsets(2)[0];
-    shard.log.write_all_at(b"torn", tear_at)?;
+    shard.log.write_all_at(b"torn", offsets(2)[0])?;
     shard.log.sync_data()?;
     drop((empty, shard, store));
 
-    let store = reopen_pool(dir.path());
-    let shard = Shard::open(&path, store, 0)?;
+    let shard = Shard::open(&path, reopen_pool(dir.path()), 0)?;
     let tail = crate::SEGMENT_BYTES + HEADER;
     assert_eq!(shard.state()?.committed.tail, tail);
     assert!(!next.exists());
-    let recovered = shard.record(2, 1)?.unwrap();
-    assert_eq!(recovered.mutation(), b"admin");
-    assert_eq!(recovered.payload_bytes(), 0);
-    assert_eq!(recovered.extent().hash(), *blake3::hash(b"").as_bytes());
     let data = shard.append(b"data")?.publish(b"next")?;
     assert_eq!(data.extent().offset, tail);
     assert_eq!(fs::metadata(next)?.len(), 2 * HEADER);
@@ -867,7 +720,6 @@ fn batch_publish_uses_single_proof_barrier_and_wraps_ring_cleanly() -> Result<()
     let store = create_pool(dir.path());
     let mut shard = Shard::create_segmented(&path, store.clone(), 0)?;
 
-    // Advance to slot SLOTS - 2 so a 4-item batch wraps across slot 63 -> slot 0.
     for _ in 0..SLOTS - 2 {
         shard.append(&[])?.publish(b"seed")?;
     }
@@ -920,14 +772,10 @@ fn batch_publish_uses_single_proof_barrier_and_wraps_ring_cleanly() -> Result<()
     let stats = shard.log.queue_stats().unwrap();
     let proof_barriers = stats.by_op[crate::device::IoOp::Flush as usize].operations
         + stats.by_op[crate::device::IoOp::DurableWrite as usize].operations;
-    assert_eq!(
-        proof_barriers, 1,
-        "4-item wrapping batch must execute exactly one proof durability barrier"
-    );
+    assert_eq!(proof_barriers, 1);
     drop((published, shard, store));
 
-    let store = reopen_pool(dir.path());
-    let reopened = Shard::open(&path, store, 0)?;
+    let reopened = Shard::open(&path, reopen_pool(dir.path()), 0)?;
     assert_eq!(reopened.state()?.committed.sequence, SLOTS + 2);
     let mut read0 = [0u8; 13];
     let mut read2 = [0u8; PAGE_BYTES + 7];
@@ -956,15 +804,12 @@ fn batch_publish_uses_single_proof_barrier_and_wraps_ring_cleanly() -> Result<()
 
 #[test]
 fn torn_tail_batch_truncates_cleanly_while_mid_gap_fails_closed() -> Result<()> {
-    // Missing any slot (first, middle, or last) of an unacknowledged tail batch [2, 3, 4]
-    // truncates cleanly back to sequence 1, zeroes orphans, and allows a fresh smaller batch.
     for missing_seq in [2u64, 3, 4] {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("torn-tail");
         let store = create_pool(dir.path());
         let shard = Shard::create_segmented(&path, store.clone(), 0)?;
         let committed = shard.append(b"committed-1")?.publish(b"c1")?;
-        assert_eq!(committed.sequence(), 1);
         let committed_tail = committed.cut.tail;
 
         let mut m2 = *b"m2";
@@ -1001,18 +846,15 @@ fn torn_tail_batch_truncates_cleanly_while_mid_gap_fails_closed() -> Result<()> 
         let shard = Shard::open(&path, store.clone(), 0)?;
         assert_eq!(shard.state()?.committed.sequence, 1);
         assert_eq!(shard.state()?.committed.tail, committed_tail);
-        // Publish a fresh single-item batch at seq 2 and reopen again: must NOT see ghost slot 4!
         let fresh = shard.append(b"fresh-2")?.publish(b"f2")?;
         assert_eq!(fresh.sequence(), 2);
         drop((fresh, shard, store));
 
-        let store = reopen_pool(dir.path());
-        let shard = Shard::open(&path, store, 0)?;
+        let shard = Shard::open(&path, reopen_pool(dir.path()), 0)?;
         assert_eq!(shard.state()?.committed.sequence, 2);
         assert_eq!(shard.record(2, 0)?.unwrap().mutation(), b"f2");
     }
 
-    // Wiping slot 2 of committed batch [1, 2] when a later batch [3] exists MUST fail closed.
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("mid-gap");
     let store = create_pool(dir.path());

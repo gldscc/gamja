@@ -115,9 +115,7 @@ impl Settings {
         }
         if let Some(block) = &mut settings.block {
             block.token_file = resolve(base, &block.token_file);
-            if let Some(security) = &mut block.security {
-                security.resolve_paths(base);
-            }
+            block.security.resolve_paths(base);
             if let Some(target) = &mut block.relocation_target {
                 target.resolve_paths(base);
             }

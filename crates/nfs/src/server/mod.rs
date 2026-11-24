@@ -142,7 +142,7 @@ impl Config {
             || self.max_io_bytes as usize + 1024 > self.max_reply_bytes
             || self.max_replay_bytes > 64 * 1024 * 1024
             || self.connection_timeout.is_zero()
-            || self.lease.as_secs() == 0
+            || self.lease.as_millis() == 0
             || self.lease.as_secs() > u32::MAX as u64
         {
             return Err(io::Error::new(

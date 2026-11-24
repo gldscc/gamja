@@ -15,7 +15,7 @@ pub(super) fn resolve(kubelet: &Path, path: &str) -> Result<PathBuf, Status> {
         .parent()
         .and_then(|p| p.canonicalize().ok())
         .ok_or_else(|| Status::invalid_argument("kubelet target parent must exist"))?;
-    if !path.is_absolute() || parent == kubelet || !parent.starts_with(&kubelet) {
+    if !path.is_absolute() || parent == kubelet || !parent.starts_with(kubelet) {
         return Err(Status::invalid_argument(
             "target must be under the configured kubelet root",
         ));

@@ -351,8 +351,9 @@ impl<
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn transient_admission_is_not_reported_as_disk_full() {
+    fn native_nfs_prepared_hook_checks_authoritative_mode_and_maps_admission_errors() {
         assert_eq!(
             error(fs::Error::Storage(model::Error::ResourceExhausted(
                 "busy".into()
@@ -367,70 +368,7 @@ mod tests {
             .0,
             nfs::wire::NOSPC
         );
-    }
-}
 
-#[cfg(test)]
-mod prepared_tests {
-    use super::*;
-    use contracts::ObjectService;
-
-    #[test]
-    fn native_nfs_base_and_overlay_pins_survive_unlink_and_close() {
-        let directory = tempfile::tempdir().unwrap();
-        let pool = pool::Pool::create_image(
-            directory.path().join("nfs-base-pin.img"),
-            256 << 20,
-            volume::Limits::default(),
-        )
-        .unwrap();
-        let dataset = model::DatasetId(9);
-        let files = pool.filesystem(dataset, true).unwrap();
-        let objects = objects::FileObjects::new(files.clone()).unwrap();
-        let mut input = b"immutable body".as_slice();
-        objects
-            .put_object(
-                dataset,
-                "base",
-                &mut input,
-                model::ObjectCondition::Any,
-                &[],
-            )
-            .unwrap();
-        let inode = files.lookup(1, "base").unwrap();
-        let export = Export::native(files.clone()).unwrap();
-        let pinned = nfs::FileSystem::prepare_read(&export, inode)
-            .unwrap()
-            .unwrap();
-        assert_eq!(pinned.attributes.size, 14);
-        let body = pinned.body.expect("whole base is eligible");
-        assert_eq!(pool.raw_store().activity().read_views, 1);
-
-        files.open_inode(inode).unwrap();
-        files.write(inode, 0, b"updated").unwrap();
-        let overlay = nfs::FileSystem::prepare_read(&export, inode)
-            .unwrap()
-            .unwrap();
-        assert_ne!(overlay.attributes.change, pinned.attributes.change);
-        let overlay = overlay.body.expect("overlay is eligible");
-        assert_eq!(pool.raw_store().activity().read_views, 2);
-        files.remove(1, "base").unwrap();
-        files.close_inode(inode).unwrap();
-        assert!(files.getattr(inode).is_err());
-
-        let mut bytes = [0; 14];
-        let mut output = std::io::Cursor::new(&mut bytes[..]);
-        body.copy(0, 14, &mut output).unwrap();
-        assert_eq!(&bytes, b"immutable body");
-        assert_eq!(pool.raw_store().activity().read_views, 1);
-        let mut output = std::io::Cursor::new(&mut bytes[..]);
-        overlay.copy(0, 14, &mut output).unwrap();
-        assert_eq!(&bytes, b"updatedle body");
-        assert_eq!(pool.raw_store().activity().read_views, 0);
-    }
-
-    #[test]
-    fn native_nfs_prepared_hook_checks_authoritative_mode_and_publishes_one_root() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("nfs-prepared.img");
         let pool = pool::Pool::create_image(&path, 256 << 20, volume::Limits::default()).unwrap();

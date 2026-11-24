@@ -207,8 +207,11 @@ class Lab:
 [block]
 bind = "127.0.0.1:{PORTS['block']}"
 shard = 0
-writer = "{WRITER}"
 token_file = "/test-secrets/block"
+
+[block.security]
+mode = "loopback"
+writer = "{WRITER}"
 """
         journal = f"journaled_file_writes = {str(online_files).lower()}\n" if self.files_journal else ""
         bootstrap = 'bootstrap_admin_password_env = "GAMJA_ADMIN_BOOTSTRAP_PASSWORD"\n'

@@ -35,7 +35,7 @@ impl BlobPort for Failing {
     }
 }
 #[test]
-fn all_domain_error_variants_cross_tcp_without_backend_secret_details() -> Result<()> {
+fn domain_errors_late_read_failures_and_bad_receipts_fail_closed() -> Result<()> {
     let server = start_blob(config(), Arc::new(Failing))?;
     let client = BlobClient::new(server.address(), TOKEN)?;
     for kind in 1..=9u128 {
@@ -57,13 +57,7 @@ fn all_domain_error_variants_cross_tcp_without_backend_secret_details() -> Resul
         assert!(!error.to_string().contains("/secret"));
         assert!(!error.to_string().contains("private backend"));
     }
-    server.shutdown()?;
-    Ok(())
-}
-#[test]
-fn late_backend_read_failure_is_not_reported_as_success_after_exact_byte_count() -> Result<()> {
-    let server = start_blob(config(), Arc::new(Failing))?;
-    let client = BlobClient::new(server.address(), TOKEN)?;
+
     let receipt = PreparedReceipt {
         dataset_id: DatasetId(7),
         operation_id: OperationId(1),
@@ -77,11 +71,7 @@ fn late_backend_read_failure_is_not_reported_as_success_after_exact_byte_count()
     ));
     assert_eq!(bytes, b"data");
     server.shutdown()?;
-    Ok(())
-}
 
-#[test]
-fn client_rejects_a_successful_but_incorrect_prepare_receipt() -> Result<()> {
     struct Wrong;
     impl BlobPort for Wrong {
         fn prepare(
@@ -105,12 +95,12 @@ fn client_rejects_a_successful_but_incorrect_prepare_receipt() -> Result<()> {
             Ok(())
         }
     }
-    let server = start_blob(config(), Arc::new(Wrong))?;
-    let client = BlobClient::new(server.address(), TOKEN)?;
+    let wrong_server = start_blob(config(), Arc::new(Wrong))?;
+    let wrong_client = BlobClient::new(wrong_server.address(), TOKEN)?;
     assert!(matches!(
-        client.prepare(DatasetId(7), OperationId(1), &mut std::io::empty()),
+        wrong_client.prepare(DatasetId(7), OperationId(1), &mut std::io::empty()),
         Err(Error::Corruption(_))
     ));
-    server.shutdown()?;
+    wrong_server.shutdown()?;
     Ok(())
 }

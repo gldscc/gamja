@@ -15,6 +15,7 @@ tokio = { version = "1", features = ["rt", "macros", "time", "sync", "signal"] }
 [dev-dependencies]
 contracts = { path = "../contracts" }
 pool = { path = "../pool" }
+volume = { path = "../volume", features = ["test-fast-sync"] }
 tempfile = "3"
 reqwest = { version = "0.12.28", default-features = false, features = ["json"] }
 zeroize = "1"

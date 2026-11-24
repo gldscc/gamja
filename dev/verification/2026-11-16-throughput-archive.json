@@ -1,8 +1,0 @@
-{
-  "archive": "2026-11-16-throughput-raw.tar.gz",
-  "bytes": 50922336,
-  "sha256": "b81ff11461986493b0e52b5cbe2c6340288fc5611e6422a5a7e4d48244c5931a",
-  "members": 2978,
-  "actual_fixture_secret_scan": "PASS; credentials/JWT/private key/password excluded",
-  "readback_all_member_SHA256": "PASS"
-}

@@ -178,7 +178,7 @@ mod tests {
         }
     }
     #[test]
-    fn folder_seek_is_exact_at_unicode_and_maximum_key_boundaries() {
+    fn folder_seek_bounds_filtering_and_denied_scan_budget() {
         for prefix in ["docs/", "한글/", &format!("{}/", "a".repeat(4094))] {
             let bound = prefix_upper_bound(prefix);
             assert_eq!(bound.len(), 4096);
@@ -190,9 +190,7 @@ mod tests {
             let sibling = format!("{}0", prefix.trim_end_matches('/'));
             assert!(bound < sibling);
         }
-    }
-    #[test]
-    fn folders_do_not_repeat_and_denied_names_do_not_leak_across_pages() {
+
         let mut rows = vec!["hidden/secret".into(), "z.txt".into()];
         rows.extend((0..1000).map(|i| format!("docs/{i:04}.txt")));
         rows.sort();
@@ -221,16 +219,14 @@ mod tests {
         let inside = list(&catalog, &access, "data", "docs/", None, 20, true).unwrap();
         assert_eq!(inside.objects.len(), 20);
         assert!(inside.prefixes.is_empty());
-    }
-    #[test]
-    fn denied_scans_have_a_fixed_budget_and_a_progressing_cursor() {
-        let catalog = Rows {
+
+        let denied_only = Rows {
             rows: (0..1000).map(|i| format!("hidden/{i:04}")).collect(),
             calls: Mutex::new(Vec::new()),
         };
-        let page = list(&catalog, &access(), "data", "", None, 20, true).unwrap();
+        let page = list(&denied_only, &access, "data", "", None, 20, true).unwrap();
         assert!(page.objects.is_empty() && page.prefixes.is_empty());
         assert!(page.next_cursor.is_some());
-        assert_eq!(catalog.calls.lock().unwrap().len(), 4);
+        assert_eq!(denied_only.calls.lock().unwrap().len(), 4);
     }
 }

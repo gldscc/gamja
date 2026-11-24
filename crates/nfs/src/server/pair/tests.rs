@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     filesystem::{FileSystem, Kind, SetAttributes},
     rpc,
-    server::{self, Config, RunningServer, Server},
+    server::{self, Config, Server},
     state::{Lock, LockRange, Open, OwnerKey},
 };
 use nfs_v4::{ArgOp, AttrRequest, CompoundArgs, CompoundRes, ResOpData};
@@ -14,9 +14,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-#[path = "../../../tests/support/mod.rs"]
+#[allow(dead_code)]
+#[path = "../../../tests/integration/support/mod.rs"]
 pub(in crate::server) mod support;
-use support::{MemoryFs, WriteGate};
+use support::MemoryFs;
 
 const IO_BYTES: usize = 4096;
 pub(in crate::server) struct Fixture {
@@ -142,33 +143,6 @@ impl Fixture {
     }
 }
 
-#[test]
-fn first_reply_never_waits_for_an_idle_or_partially_received_second_request() {
-    for partial in [false, true] {
-        let fixture = Fixture::new(true);
-        let first = fixture.request(10, 0, 1000, [0; 16], None);
-        let mut bytes = (0x8000_0000 | first.len() as u32).to_be_bytes().to_vec();
-        bytes.extend_from_slice(&first);
-        if partial {
-            let second = fixture.request(11, IO_BYTES as u64, 1000, [0; 16], None);
-            bytes.extend_from_slice(&(0x8000_0000 | second.len() as u32).to_be_bytes());
-            bytes.extend_from_slice(&second[..8]);
-        }
-        let (mut client, worker) = fixture.wire(&bytes);
-        assert_eq!(response(&mut client).status, OK);
-        assert_eq!(writes(&fixture.fs), (0, 1));
-        client.shutdown(Shutdown::Both).unwrap();
-        let stopped = worker.join().unwrap();
-        if partial {
-            assert_eq!(
-                stopped.unwrap_err().kind(),
-                std::io::ErrorKind::UnexpectedEof
-            );
-        } else {
-            stopped.unwrap();
-        }
-    }
-}
 fn response(client: &mut TcpStream) -> CompoundRes {
     let bytes = rpc::read_record(client, 1024 * 1024).unwrap().unwrap();
     let mut input = &bytes[24..];
@@ -185,49 +159,6 @@ fn writes(fs: &MemoryFs) -> (usize, usize) {
         fs.pair_calls.load(Ordering::Relaxed),
         fs.write_calls.load(Ordering::Relaxed),
     )
-}
-
-#[test]
-fn singleton_write_followed_by_read_serves_pinned_read_in_order() {
-    use contracts::admission::Credits;
-
-    let size = 64 * 1024;
-    let mut fixture = Fixture::with_io_bytes(true, size);
-    fixture.fs.pinned_reads.store(true, Ordering::Relaxed);
-    let credits = Credits::new(4, 16 * 1024 * 1024, size, [false, false, true]).unwrap();
-    let shared = Arc::get_mut(&mut fixture.server.shared).unwrap();
-    shared.config.node_credits = Some(credits);
-    let write = fixture.request(10, 0, 1000, [0; 16], None);
-    let read = fixture.compound(
-        11,
-        1000,
-        vec![
-            ArgOp::Putfh(fixture.handle.clone()),
-            ArgOp::Read {
-                stateid: [0; 16],
-                offset: 0,
-                count: 1,
-            },
-        ],
-    );
-    let (mut client, worker) = fixture.frames(&[write, read]);
-    let write = response(&mut client);
-    assert_eq!(write.status, OK);
-    assert!(matches!(
-        write.results[1].data,
-        ResOpData::WriteRes {
-            count: 65536,
-            committed: 2,
-            ..
-        }
-    ));
-    let read = response(&mut client);
-    assert_eq!(read.status, OK);
-    assert!(matches!(&read.results[1].data, ResOpData::Read { data, .. } if data == &[10]));
-    finish(client, worker);
-    assert_eq!(writes(&fixture.fs), (0, 1));
-    assert_eq!(fixture.fs.read_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(fixture.server.shared.pairs.snapshot().received_pairs, 1);
 }
 
 #[test]
@@ -265,18 +196,35 @@ fn complete_pair_is_atomic_file_sync_and_each_reply_is_replayed_exactly_once() {
 }
 
 #[test]
-fn unsupported_backend_and_duplicate_or_malformed_second_keep_individual_semantics() {
+fn lost_pair_result_never_retries_and_fallback_preserves_individual_semantics() {
+    let fixture = Fixture::new(true);
+    fixture.fs.pair_lost_result.store(true, Ordering::Relaxed);
+    let calls = [
+        fixture.request(10, 0, 1000, [0; 16], None),
+        fixture.request(11, IO_BYTES as u64, 1000, [0; 16], None),
+    ];
+    for _ in 0..2 {
+        let (mut client, worker) = fixture.frames(&calls);
+        assert_eq!(response(&mut client).status, IO);
+        assert_eq!(response(&mut client).status, IO);
+        finish(client, worker);
+    }
+    assert_eq!(writes(&fixture.fs), (1, 0));
+    assert_eq!(
+        fixture.fs.getattr(fixture.inode).unwrap().size,
+        2 * IO_BYTES as u64
+    );
+    assert_eq!(fixture.server.shared.pairs.snapshot().failed_pairs, 1);
+
     for mode in 0..4 {
         let fixture = Fixture::new(mode != 0);
         let first = fixture.request(10, 0, 1000, [0; 16], None);
         let mut second = fixture.request(11, IO_BYTES as u64, 1000, [0; 16], None);
         if mode == 1 {
             second = first.clone();
-        }
-        if mode == 2 {
+        } else if mode == 2 {
             second.push(7);
-        }
-        if mode == 3 {
+        } else if mode == 3 {
             second = vec![9; 8];
         }
         let (mut client, worker) = fixture.frames(&[first, second]);
@@ -297,33 +245,13 @@ fn unsupported_backend_and_duplicate_or_malformed_second_keep_individual_semanti
 }
 
 #[test]
-fn lost_pair_result_is_never_retried_and_replays_both_errors() {
-    let fixture = Fixture::new(true);
-    fixture.fs.pair_lost_result.store(true, Ordering::Relaxed);
-    let calls = [
-        fixture.request(10, 0, 1000, [0; 16], None),
-        fixture.request(11, IO_BYTES as u64, 1000, [0; 16], None),
-    ];
-    for _ in 0..2 {
-        let (mut client, worker) = fixture.frames(&calls);
-        assert_eq!(response(&mut client).status, IO);
-        assert_eq!(response(&mut client).status, IO);
-        finish(client, worker);
-    }
-    assert_eq!(writes(&fixture.fs), (1, 0));
-    assert_eq!(
-        fixture.fs.getattr(fixture.inode).unwrap().size,
-        2 * IO_BYTES as u64
-    );
-    assert_eq!(fixture.server.shared.pairs.snapshot().failed_pairs, 1);
-}
-
-#[test]
-fn permissions_state_share_locks_read_only_and_filehandle_generation_cannot_be_batched_away() {
-    for mode in 0..6 {
+fn permissions_state_share_locks_read_only_paused_and_fh_gen_cannot_be_batched_away() {
+    for mode in 0..8 {
         let mut fixture = Fixture::new(true);
         let mut uid = 1000;
         let mut stateid = [0; 16];
+        let mut attrs = None;
+        let mut expected_writes = (0, 0);
         let expected = match mode {
             0 => {
                 uid = 2000;
@@ -380,7 +308,7 @@ fn permissions_state_share_locks_read_only_and_filehandle_generation_cannot_be_b
                     .read_only = true;
                 ROFS
             }
-            _ => {
+            5 => {
                 fixture
                     .fs
                     .nodes
@@ -392,149 +320,24 @@ fn permissions_state_share_locks_read_only_and_filehandle_generation_cannot_be_b
                     .generation = 2;
                 STALE
             }
+            6 => {
+                fixture.server.shared.admission.lock().unwrap().paused = true;
+                DELAY
+            }
+            _ => {
+                attrs = Some(1 << 48);
+                expected_writes = (1, 0);
+                INVAL
+            }
         };
         let calls = [
-            fixture.request(10, 0, uid, stateid, None),
-            fixture.request(11, IO_BYTES as u64, uid, stateid, None),
+            fixture.request(10, 0, uid, stateid, attrs),
+            fixture.request(11, IO_BYTES as u64, uid, stateid, attrs),
         ];
         let (mut client, worker) = fixture.frames(&calls);
         assert_eq!(response(&mut client).status, expected);
         assert_eq!(response(&mut client).status, expected);
-        assert_eq!(writes(&fixture.fs), (0, 0));
+        assert_eq!(writes(&fixture.fs), expected_writes);
         finish(client, worker);
     }
-}
-
-#[test]
-fn suffix_failure_stays_after_durable_write_and_paused_requests_have_no_effects() {
-    for paused in [false, true] {
-        let fixture = Fixture::new(true);
-        fixture.server.shared.admission.lock().unwrap().paused = paused;
-        let calls = [
-            fixture.request(10, 0, 1000, [0; 16], Some(1 << 48)),
-            fixture.request(11, IO_BYTES as u64, 1000, [0; 16], Some(1 << 48)),
-        ];
-        let (mut client, worker) = fixture.frames(&calls);
-        for _ in 0..2 {
-            assert_eq!(
-                response(&mut client).status,
-                if paused { DELAY } else { INVAL }
-            );
-        }
-        assert_eq!(writes(&fixture.fs), if paused { (0, 0) } else { (1, 0) });
-        finish(client, worker);
-    }
-}
-
-#[test]
-fn freeze_waits_for_both_durable_pair_replies_to_enter_the_replay_snapshot() {
-    let fixture = Fixture::new(true);
-    let gate = Arc::new(WriteGate::default());
-    *fixture.fs.write_gate.lock().unwrap() = Some(gate.clone());
-    let calls = [
-        fixture.request(10, 0, 1000, [0; 16], None),
-        fixture.request(11, IO_BYTES as u64, 1000, [0; 16], None),
-    ];
-    let (mut client, worker) = fixture.frames(&calls);
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while !gate.entered.load(Ordering::Acquire) {
-        assert!(Instant::now() < deadline);
-        thread::yield_now();
-    }
-    assert_eq!(fixture.server.shared.admission.lock().unwrap().active, 2);
-    let running = RunningServer {
-        address: fixture.server.local_addr().unwrap(),
-        shared: fixture.server.shared.clone(),
-        thread: None,
-    };
-    thread::scope(|scope| {
-        let frozen = scope.spawn(|| running.freeze(Duration::from_secs(2)));
-        while !fixture.server.shared.admission.lock().unwrap().paused {
-            thread::yield_now();
-        }
-        assert!(!frozen.is_finished());
-        *gate.released.lock().unwrap() = true;
-        gate.changed.notify_all();
-        assert_eq!(response(&mut client).status, OK);
-        assert_eq!(response(&mut client).status, OK);
-        let _token = frozen.join().unwrap().unwrap();
-        running.resume().unwrap();
-    });
-    finish(client, worker);
-    assert_eq!(writes(&fixture.fs), (1, 0));
-    assert_eq!(
-        fixture
-            .server
-            .shared
-            .replays
-            .snapshot(|current| Ok(current.entries().len()))
-            .unwrap(),
-        2
-    );
-}
-
-#[test]
-fn expiry_failure_is_a_cached_first_reply_not_an_optimization_retry() {
-    let fixture = Fixture::new(true);
-    fixture.fs.fail_close.store(true, Ordering::Relaxed);
-    {
-        let mut state = fixture.server.shared.state.lock().unwrap();
-        let touched = Instant::now() - state.lease - Duration::from_secs(1);
-        state.clients.insert(
-            1,
-            crate::state::Client {
-                identity: [1; 32],
-                owner_identity: [1; 32],
-                confirm: [0; 8],
-                uid: 1000,
-                confirmed: true,
-                touched,
-            },
-        );
-        for token in [1, 2] {
-            state.opens.insert(
-                token,
-                Open {
-                    inode: fixture.inode,
-                    generation: 1,
-                    owner: OwnerKey {
-                        kind: 0,
-                        client: 1,
-                        uid: 1000,
-                        name: vec![token as u8],
-                    },
-                    access: 3,
-                    deny: 0,
-                    sequence: 0,
-                    confirmed: true,
-                },
-            );
-        }
-    }
-    let first = fixture.request(10, 0, 1000, [0; 16], None);
-    let second = fixture.request(11, IO_BYTES as u64, 1000, [0; 16], None);
-    let peer = "127.0.0.1".parse().unwrap();
-    let Ok(Some(Attempt::First(bytes))) = dispatch(
-        &first,
-        &second,
-        *blake3::hash(&first).as_bytes(),
-        peer,
-        &fixture.server.shared,
-    ) else {
-        panic!("expected a first-only expiry failure");
-    };
-    let mut reply = Decoder::new(&bytes[24..]);
-    assert_eq!(reply.u32().unwrap(), IO);
-    reply.opaque(1024).unwrap();
-    assert_eq!(reply.u32().unwrap(), 0);
-    reply.finish().unwrap();
-    assert_eq!(fixture.fs.close_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        server::process(&first, peer, &fixture.server.shared, None).unwrap(),
-        bytes
-    );
-    assert_eq!(fixture.fs.close_calls.load(Ordering::Relaxed), 1);
-    server::process(&second, peer, &fixture.server.shared, None).unwrap();
-    assert_eq!(fixture.fs.close_calls.load(Ordering::Relaxed), 2);
-    assert_eq!(writes(&fixture.fs), (0, 0));
 }

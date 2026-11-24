@@ -79,17 +79,11 @@ fn admission(workers: usize, connections: usize) -> Result<()> {
     Ok(())
 }
 #[test]
-fn active_backend_workers_are_bounded_and_excess_requests_do_not_enter_backend() -> Result<()> {
-    admission(1, 4)
-}
-#[test]
-fn active_connections_are_bounded_even_when_more_backend_workers_are_available() -> Result<()> {
-    admission(2, 1)
-}
-
-#[test]
-fn reuse_does_not_expire_an_active_request_at_the_connection_start_deadline() -> Result<()> {
+fn admission_bounds_workers_connections_and_keepalive_request_deadlines() -> Result<()> {
     use model::ObjectCondition;
+
+    admission(1, 4)?;
+    admission(2, 1)?;
 
     let parent = tempfile::tempdir()?;
     let pool = pool::Pool::create_image(
@@ -103,7 +97,7 @@ fn reuse_does_not_expire_an_active_request_at_the_connection_start_deadline() ->
     objects.put_object_bytes(dataset, key, b"content", ObjectCondition::Any, &[])?;
 
     let mut config = config();
-    config.request_timeout = Duration::from_secs(1);
+    config.request_timeout = Duration::from_millis(300);
     let server = crate::start_objects(config, objects, 1)?;
     let address = server.address();
     let mut stream = TcpStream::connect(address)?;
@@ -122,10 +116,10 @@ fn reuse_does_not_expire_an_active_request_at_the_connection_start_deadline() ->
     let first = fixed_response(&mut stream)?;
     assert!(first.starts_with(b"HTTP/1.1 200"));
 
-    std::thread::sleep(Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(180));
     stream.write_all(headers.as_bytes())?;
     stream.write_all(&request[..1])?;
-    std::thread::sleep(Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(180));
     stream.write_all(&request[1..])?;
     assert!(fixed_response(&mut stream)?.starts_with(b"HTTP/1.1 200"));
 

@@ -1,9 +1,0 @@
-{
-  "archive": "2026-11-15-largewrite-raw.tar.gz",
-  "bytes": 17299686,
-  "sha256": "108abda9b898845fea5812dbffa21b3e4a4cc88869311a477b54cb5608aa37b0",
-  "members": 1971,
-  "actual_fixture_secret_scan": "PASS; credentials/JWT/private key/password excluded",
-  "readback_all_member_SHA256": "PASS",
-  "cleanup_permissions_fix": "owned fixture directories writable before rmtree"
-}

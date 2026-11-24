@@ -170,7 +170,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keeps_only_the_latest_records_and_limits_capture_rate() {
+    fn tail_bounds_records_retains_evicted_peaks_and_never_stalls_on_blocked_sink() {
+        use std::sync::mpsc;
+
+        // 1. Bounded recent ring + cooldown rate limiting.
         let mut tail = Tail::new();
         let now = Instant::now();
         for id in 0..=RECORDS as u64 {
@@ -186,48 +189,20 @@ mod tests {
                 .is_none()
             );
         }
-        let slow = |id| Record {
-            id,
-            total_us: 100,
-            ..Record::default()
-        };
-        let capture = tail.push(slow(200), 100, now).unwrap();
-        assert_eq!(capture.trigger_id, 200);
-        assert_eq!(capture.records.len(), RECENT);
-        assert_eq!(
-            capture.records.front().unwrap().id,
-            (RECORDS - RECENT + 2) as u64
-        );
-        assert_eq!(capture.records.back().unwrap().id, 200);
-        tail.recycle(capture);
-        assert!(tail.push(slow(201), 100, now).is_none());
-        let capture = tail.push(slow(202), 100, now + COOLDOWN).unwrap();
-        assert_eq!(
-            capture
-                .records
-                .iter()
-                .map(|item| item.id)
-                .collect::<Vec<_>>(),
-            [201, 202]
-        );
-    }
-
-    #[test]
-    fn retains_each_classes_slowest_evicted_request_until_the_next_capture() {
-        let mut tail = Tail::new();
-        let now = Instant::now();
         let slow = |id, class, total_us| Record {
             id,
             class,
             total_us,
             ..Record::default()
         };
-        let capture = tail.push(slow(1, Class::Nfs, 100), 100, now).unwrap();
+        let capture = tail.push(slow(200, Class::Nfs, 100), 100, now).unwrap();
+        assert_eq!(capture.trigger_id, 200);
+        assert_eq!(capture.records.len(), RECENT);
         tail.recycle(capture);
-        assert!(tail.push(slow(2, Class::S3, 740), 100, now).is_none());
-        assert!(tail.push(slow(3, Class::S3, 280), 100, now).is_none());
-        assert!(tail.push(slow(4, Class::Nfs, 900), 100, now).is_none());
-        for id in 5..=RECORDS as u64 + 5 {
+        assert!(tail.push(slow(201, Class::S3, 740), 100, now).is_none());
+        assert!(tail.push(slow(202, Class::S3, 280), 100, now).is_none());
+        assert!(tail.push(slow(203, Class::Nfs, 900), 100, now).is_none());
+        for id in 204..=204 + RECORDS as u64 {
             assert!(
                 tail.push(
                     Record {
@@ -241,29 +216,15 @@ mod tests {
             );
         }
         let capture = tail.push(Record::default(), 100, now + COOLDOWN).unwrap();
-        assert_eq!(capture.trigger_id, 4);
+        assert_eq!(capture.trigger_id, 203);
         assert_eq!(capture.records.len(), RECENT + 2);
-        assert!(capture.records.iter().any(|record| record.id == 2));
-        assert!(!capture.records.iter().any(|record| record.id == 3));
+        assert!(capture.records.iter().any(|r| r.id == 201));
+        assert!(!capture.records.iter().any(|r| r.id == 202));
         tail.recycle(capture);
-        assert!(
-            tail.push(Record::default(), 100, now + COOLDOWN * 2)
-                .is_none()
-        );
-    }
 
-    #[test]
-    fn a_blocked_capture_sink_cannot_stall_request_threads_or_allocate_another_batch() {
-        use std::sync::mpsc;
-
+        // 2. Blocked capture sink never stalls request threads or allocates another batch.
         let recorder = Recorder::new();
-        let slow = |id, total_us| Record {
-            id,
-            total_us,
-            ..Record::default()
-        };
-        let now = Instant::now();
-        recorder.record(slow(1, 200), 100, now);
+        recorder.record(slow(1, Class::Nfs, 200), 100, now);
         thread::scope(|scope| {
             let (entered, blocked) = mpsc::channel();
             let (release, resume) = mpsc::channel();
@@ -279,7 +240,7 @@ mod tests {
             blocked.recv_timeout(Duration::from_secs(2)).unwrap();
             scope.spawn(move || {
                 for id in 2..=200 {
-                    recorder.record(slow(id, 1000 - id), 100, now + COOLDOWN);
+                    recorder.record(slow(id, Class::Nfs, 1000 - id), 100, now + COOLDOWN);
                 }
                 let state = recorder.state.lock().unwrap();
                 completed

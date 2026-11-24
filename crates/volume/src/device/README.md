@@ -53,7 +53,7 @@ Tiny image groups share one cursor and have no segment reserve. Trusted drained 
 
 ## Membership and capacity
 
-Changes are local and managed through the upper layer's drain/checkpoint protocol. There are no external storage agents or hot-attach availability guarantees.
+Changes are local and managed through the upper layer's drain/checkpoint protocol. There are no external attachment daemons or hot-attach availability guarantees.
 
 `join_image`/`join_device` prepares and flushes a UUID-bearing device header, publishes authoritative membership in the control root, then activates the member. UUID retry is idempotent, acknowledged IDs are never reused, missing members are errors, and extra paths are not implicitly joined. Interrupted preparation can be retried explicitly; committed membership with a torn activation marker is repaired on open.
 

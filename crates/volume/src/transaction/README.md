@@ -1,8 +1,8 @@
 # Raw Owner transactions
 
 `Store` owns exactly one embedded local `Group`. Metadata keys and values live in
-its copy-on-write tree; there is no redb, filesystem metadata file, Storage Agent,
-or network registration in this layer. Device descriptors are bounded by the
+its copy-on-write tree; there is no external metadata database, filesystem metadata
+file, or network registration in this layer. Device descriptors are bounded by the
 Group membership limit. Public operations do not expose a device pathname as a
 physical address.
 

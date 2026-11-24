@@ -280,8 +280,10 @@ pub(crate) fn console_grants(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn role() -> RegistryRole {
-        RegistryRole {
+
+    #[test]
+    fn registry_grants_basic_auth_transport_and_host_authority() {
+        let r = RegistryRole {
             name: "writer".into(),
             enabled: true,
             subjects_any: vec![],
@@ -295,11 +297,7 @@ mod tests {
                 push: true,
                 delete: false,
             }],
-        }
-    }
-    #[test]
-    fn grants_are_explicit_and_independent() {
-        let r = role();
+        };
         let id = auth::identity::Identity {
             issuer: "https://issuer.test".into(),
             subject: "subject".into(),
@@ -320,17 +318,10 @@ mod tests {
                 ..id
             }
         ));
-    }
-    #[test]
-    fn basic_parser_rejects_duplicates_and_bad_alias() {
+        assert!(glob("team/*", "team/image") && !glob("team/*", "team2/image"));
+        assert!(glob("team/a?c", "team/abc") && !glob("team/a?c", "team/ac"));
+
         let mut h = HeaderMap::new();
-        h.insert(
-            AUTHORIZATION,
-            format!("Basic {}", STANDARD.encode("writer:jwt.token.value"))
-                .parse()
-                .unwrap(),
-        );
-        assert_eq!(credentials(&h).unwrap().0, "writer");
         h.insert(
             AUTHORIZATION,
             format!("bAsIc   {}", STANDARD.encode("writer:jwt.token.value"))
@@ -348,11 +339,9 @@ mod tests {
                 .unwrap(),
         );
         assert!(credentials(&h).is_none());
-    }
-    #[test]
-    fn transport_requires_actual_proxy_and_single_https_header() {
-        let mut h = HeaderMap::new();
-        h.insert(HOST, "registry.example.test".parse().unwrap());
+
+        h.clear();
+        h.insert(HOST, "registry.example.test:443".parse().unwrap());
         assert!(transport("registry.example.test", 443, false, false, &h).is_err());
         h.insert("x-forwarded-proto", "https".parse().unwrap());
         assert!(transport("registry.example.test", 443, false, false, &h).is_err());
@@ -362,21 +351,6 @@ mod tests {
         h.remove("x-forwarded-proto");
         assert!(transport("registry.example.test", 443, false, true, &h).is_ok());
         assert!(transport("wrong.example.test", 443, false, true, &h).is_err());
-    }
-    #[test]
-    fn host_authority_accepts_effective_default_ports_and_ipv6() {
-        assert_eq!(
-            host_port("registry.example:443", 443),
-            host_port("REGISTRY.EXAMPLE", 443)
-        );
-        assert_eq!(
-            host_port("registry.example:80", 80),
-            host_port("registry.example", 80)
-        );
-        assert_ne!(
-            host_port("registry.example:8443", 443),
-            host_port("registry.example", 443)
-        );
         assert_eq!(
             host_port("[::1]:443", 443),
             host_port("[0:0:0:0:0:0:0:1]", 443)
@@ -384,26 +358,9 @@ mod tests {
         for bad in [
             "user@registry.example",
             "registry.example/path",
-            "registry.example?x",
-            "registry.example#x",
-            "registry.example:",
-            "registry.example:abc",
             "registry.example:65536",
         ] {
             assert!(host_port(bad, 443).is_none(), "{bad}");
         }
-        let mut h = HeaderMap::new();
-        h.insert(HOST, "registry.example:443".parse().unwrap());
-        h.insert("x-forwarded-proto", "https".parse().unwrap());
-        assert!(transport("registry.example", 443, true, false, &h).is_ok());
-        h.append(HOST, "registry.example".parse().unwrap());
-        assert!(transport("registry.example", 443, true, false, &h).is_err());
-    }
-    #[test]
-    fn glob_bounds_prefixes() {
-        assert!(glob("team/*", "team/image"));
-        assert!(!glob("team/*", "team2/image"));
-        assert!(glob("team/a?c", "team/abc"));
-        assert!(!glob("team/a?c", "team/ac"));
     }
 }

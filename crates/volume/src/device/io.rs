@@ -206,7 +206,7 @@ fn geometry(file: &File) -> Result<(bool, u64, u32, u32)> {
                 || physical < logical
                 || !physical.is_power_of_two()
                 || physical > PAGE_BYTES as u32
-                || PAGE_BYTES as u32 % logical != 0
+                || !(PAGE_BYTES as u32).is_multiple_of(logical)
             {
                 return Err(Error::InvalidArgument(
                     "unsupported raw block sector geometry",

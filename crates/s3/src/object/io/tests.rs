@@ -141,7 +141,8 @@ fn gateway() -> (tempfile::TempDir, Arc<Backend>, Gateway) {
     (dir, backend, gateway)
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn read_admission_precedes_open_and_header_failures_drop_snapshot_before_permit() {
+async fn read_admission_bounds_opens_drops_bad_headers_withholds_terminal_error_and_drains_cancel()
+{
     let (_dir, backend, gateway) = gateway();
     let (first, _) = gateway
         .open_with_meta(DatasetId(7), "one".into())
@@ -169,10 +170,8 @@ async fn read_admission_precedes_open_and_header_failures_drop_snapshot_before_p
     );
     assert_eq!(backend.live.load(Ordering::SeqCst), 0);
     assert_eq!(gateway.state.read_workers.available_permits(), 2);
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn terminal_copy_error_withholds_last_frame_and_cancel_drains_actual_body() {
-    let (_dir, backend, gateway) = gateway();
+
+    backend.bad_meta.store(false, Ordering::SeqCst);
     backend.late.store(true, Ordering::SeqCst);
     let (read, _) = gateway
         .open_with_meta(DatasetId(7), "late".into())
@@ -193,4 +192,42 @@ async fn terminal_copy_error_withholds_last_frame_and_cancel_drains_actual_body(
     gateway.quiesce(Duration::from_secs(2)).await.unwrap();
     assert_eq!(backend.live.load(Ordering::SeqCst), 0);
     assert_eq!(gateway.state.read_workers.available_permits(), 2);
+
+    // Content-Encoding normalization bounds and backward-compatible v2 metadata encoding.
+    use crate::object::{ObjectMeta, encode_meta, encoding::normalize};
+    assert_eq!(
+        normalize(Some("gzip, br"), false).unwrap().as_deref(),
+        Some("gzip, br")
+    );
+    assert_eq!(
+        normalize(Some("gzip, aws-chunked"), true)
+            .unwrap()
+            .as_deref(),
+        Some("gzip")
+    );
+    assert_eq!(normalize(Some("aws-chunked"), true).unwrap(), None);
+    for text in [
+        "",
+        "gzip,",
+        ",gzip",
+        "gzip; q=1",
+        "gzip\r\nx:1",
+        "aws-chunked, gzip",
+        "aws-chunked, aws-chunked",
+    ] {
+        assert!(normalize(Some(text), true).is_err(), "{text:?}");
+    }
+    assert!(normalize(Some("gzip, aws-chunked"), false).is_err());
+    assert!(normalize(Some(&"a".repeat(513)), false).is_err());
+    assert!(normalize(Some(&vec!["gzip"; 17].join(",")), false).is_err());
+    let v2 = serde_json::json!({"version":2,"etag":"old","content_type":"application/octet-stream","metadata":{},"modified":0});
+    let meta: ObjectMeta = serde_json::from_value(v2).unwrap();
+    assert!(meta.content_encoding.is_none());
+    assert!(
+        serde_json::to_value(&meta)
+            .unwrap()
+            .get("content_encoding")
+            .is_none()
+    );
+    assert!(encode_meta(&meta).is_ok());
 }

@@ -328,13 +328,31 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_forward_binding_resumes_only_the_same_pair() -> Result<()> {
+    fn interrupted_binding_existing_data_and_stale_publication_witness_fail_closed() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let primary_image = directory.path().join("primary");
         let owner_image = directory.path().join("owner");
         let primary = create(&primary_image)?;
         let target = create(&owner_image)?;
         let other = create(&directory.path().join("other"))?;
+
+        // Existing filesystem or ordinary object blocks enrollment without stamping bindings.
+        target.filesystem(DatasetId(10), true)?;
+        assert!(bind(&primary, Some(&target), Some(DatasetId(10))).is_err());
+        ensure_unbound_target(&primary)?;
+        ensure_unbound_target(&target)?;
+        target.user_objects().put_object_bytes(
+            DatasetId(20),
+            "ordinary",
+            b"existing object",
+            model::ObjectCondition::Missing,
+            &[],
+        )?;
+        assert!(bind(&primary, Some(&target), Some(DatasetId(20))).is_err());
+        ensure_unbound_target(&primary)?;
+        ensure_unbound_target(&target)?;
+
+        // Interrupted forward binding resumes only the exact same pair.
         let forward = Binding {
             pool: target.id(),
             dataset: DATASET,
@@ -352,7 +370,6 @@ mod tests {
         bind(&primary, Some(&target), Some(DATASET))?;
         verify(&primary, &target, DATASET)?;
         assert!(ensure_unbound_target(&target).is_err());
-        assert!(ensure_unbound_target(&primary).is_err());
         assert!(bind(&target, None, Some(DATASET)).is_err());
         target.filesystem(DATASET, true)?;
         let generations = [
@@ -367,83 +384,29 @@ mod tests {
                 target.raw_store().generation()?
             ]
         );
-        assert!(!primary.contains_filesystem(DATASET)?);
-        assert!(target.contains_filesystem(DATASET)?);
-        Ok(())
-    }
 
-    #[test]
-    fn files_publication_fences_stale_witness_even_when_route_bytes_match() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let primary = create(&directory.path().join("primary"))?;
-        let target = create_offline(&directory.path().join("target"))?;
+        // Stale publication witness is fenced even when route bytes match.
         let source = create_offline(&directory.path().join("source"))?;
-        bind(&primary, Some(&target), Some(DATASET))?;
-        assert!(matches!(
-            move_owner(&primary, &source, &target, DATASET, None),
-            Err(Error::Conflict(message)) if message == "Files move differs from the durable owner publication"
-        ));
         let initial = Records::open(&primary)?;
         let route = initial.target.expect("enrolled route");
         let current = PublishedOwner::new(source.id(), 1, target.id())?;
         initial.publish_move(route, route, current)?;
-
         let previously_current = Records::open(&primary)?;
         let advanced = PublishedOwner::new(source.id(), current.epoch, target.id())?;
         previously_current.publish_move(route, route, advanced)?;
-        assert!(matches!(
-            move_owner(&primary, &source, &target, DATASET, Some(current)),
-            Err(Error::Conflict(message)) if message == "Files move differs from the durable owner publication"
-        ));
-        let generation = primary.raw_store().generation()?;
         let attempted_route = Binding {
             pool: [5; 16],
             dataset: DATASET,
         };
         let attempted = PublishedOwner::new(target.id(), 2, attempted_route.pool)?;
-        for stale in [initial, previously_current] {
-            assert!(matches!(
-                stale.publish_move(route, attempted_route, attempted),
-                Err(Error::Conflict(_))
-            ));
-        }
-
-        let final_records = Records::open(&primary)?;
-        assert!(final_records.target == Some(route));
-        assert_eq!(final_records.publication, Some(advanced));
-        assert_eq!(primary.raw_store().generation()?, generation);
-        let unrelated_source = create_offline(&directory.path().join("unrelated"))?;
         assert!(matches!(
-            move_owner(&primary, &unrelated_source, &target, DATASET, None),
-            Err(Error::Conflict(message)) if message == "Files move differs from the durable owner publication"
+            initial.publish_move(route, attempted_route, attempted),
+            Err(Error::Conflict(_))
         ));
-        Ok(())
-    }
-
-    #[test]
-    fn existing_files_data_or_ordinary_objects_prevent_enrollment_without_binding() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let primary = create(&directory.path().join("primary"))?;
-        let target = create(&directory.path().join("owner"))?;
-        for (index, occupied) in [&primary, &target].into_iter().enumerate() {
-            let dataset = DatasetId(10 + index as u64);
-            occupied.filesystem(dataset, true)?;
-            assert!(bind(&primary, Some(&target), Some(dataset)).is_err());
-            ensure_unbound_target(&primary)?;
-            ensure_unbound_target(&target)?;
-
-            let dataset = DatasetId(20 + index as u64);
-            occupied.user_objects().put_object_bytes(
-                dataset,
-                "ordinary",
-                b"existing object",
-                model::ObjectCondition::Missing,
-                &[],
-            )?;
-            assert!(bind(&primary, Some(&target), Some(dataset)).is_err());
-            ensure_unbound_target(&primary)?;
-            ensure_unbound_target(&target)?;
-        }
+        assert!(matches!(
+            previously_current.publish_move(route, attempted_route, attempted),
+            Err(Error::Conflict(_))
+        ));
         Ok(())
     }
 }

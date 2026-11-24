@@ -1,6 +1,6 @@
 # Authentication authority
 
-`auth` is an embedded authority backed by `contracts::StateStore`. Native mode passes the raw pool's protocol store, so this crate creates no files or independent user database. The console serves ordinary user and administrator routes at the same address. [OIDC RBAC](RBAC.md) controls claim-to-role bindings, resource actions and viewer ranges. A separate service can implement the same store and S3 provider interfaces later; no remote storage agent is involved.
+`auth` is an embedded authority backed by `contracts::StateStore`. Native mode passes the raw pool's protocol store, so this crate creates no files or independent user database. The console serves ordinary user and administrator routes at the same address. [OIDC RBAC](RBAC.md) controls claim-to-role bindings, resource actions and viewer ranges. A separate service can implement the same store and S3 provider interfaces later; no separate remote metadata daemon is required.
 
 The default grant is **deny**. Configure an external OIDC issuer and explicit claim-to-resource mappings. There is exactly one optional local account named `admin` for console/API recovery. It has no S3 credential or NFS identity. There is no local users/groups/roles directory or generic IAM CRUD.
 

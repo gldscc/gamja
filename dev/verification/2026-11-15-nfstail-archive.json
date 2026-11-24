@@ -1,8 +1,0 @@
-{
-  "archive": "2026-11-15-nfstail-raw.tar.gz",
-  "bytes": 29593106,
-  "sha256": "213c32194a965cad135e7688b51904ebdec55d4c08324560b32197af8b3a5253",
-  "members": 4700,
-  "actual_fixture_secret_scan": "PASS; credentials/JWT/private key/password excluded",
-  "readback_all_member_SHA256": "PASS"
-}

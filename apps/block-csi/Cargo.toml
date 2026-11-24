@@ -35,6 +35,7 @@ tonic-prost-build = "0.14"
 [dev-dependencies]
 node = { path = "../../crates/node" }
 pool = { path = "../../crates/pool" }
+volume = { path = "../../crates/volume", features = ["test-fast-sync"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["mount"] }

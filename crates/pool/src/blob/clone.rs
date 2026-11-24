@@ -168,7 +168,4 @@ impl NativeBlob {
 }
 
 #[cfg(test)]
-mod cost;
-
-#[cfg(test)]
 mod cache_tests;

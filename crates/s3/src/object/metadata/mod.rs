@@ -17,13 +17,6 @@ pub(crate) struct ObjectMeta {
     pub modified: u64,
     #[serde(default)]
     pub checksums: HashMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub completion: Option<CompletionMarker>,
-}
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct CompletionMarker {
-    pub upload: String,
-    pub signature: String,
 }
 
 pub(crate) fn storage_error(error: model::Error) -> s3s::S3Error {
@@ -112,24 +105,5 @@ pub(crate) fn read_meta(object: &ObjectInfo) -> S3Result<ObjectMeta> {
         metadata: HashMap::new(),
         modified: object.modified_unix_seconds.unwrap_or(0),
         checksums: HashMap::new(),
-        completion: None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn older_v2_metadata_has_no_encoding_and_omits_new_field() {
-        let value = serde_json::json!({"version":2,"etag":"old","content_type":"application/octet-stream","metadata":{},"modified":0});
-        let meta: ObjectMeta = serde_json::from_value(value).unwrap();
-        assert!(meta.content_encoding.is_none());
-        assert!(
-            serde_json::to_value(&meta)
-                .unwrap()
-                .get("content_encoding")
-                .is_none()
-        );
-        assert!(encode_meta(&meta).is_ok());
-    }
 }

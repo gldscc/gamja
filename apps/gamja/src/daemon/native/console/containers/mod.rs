@@ -58,7 +58,7 @@ impl Dynamic {
                     .into_iter()
                     .map(|c| (c.name, c.dataset))
                     .collect(),
-                shared_dataset: self.catalog.legacy_dataset(),
+                shared_dataset: self.catalog.root_nfs_dataset(),
             })
         }
     }
@@ -68,7 +68,7 @@ impl Dynamic {
         } else {
             self.catalog.bucket(share)?.0
         };
-        if Some(dataset) == self.catalog.legacy_dataset()
+        if Some(dataset) == self.catalog.root_nfs_dataset()
             && self.catalog.reserved(path.split('/').next().unwrap_or(""))
         {
             return Err(Error::Conflict("path is an NFS share mountpoint".into()));

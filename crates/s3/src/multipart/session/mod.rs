@@ -120,7 +120,6 @@ pub(crate) async fn create(
                     metadata,
                     modified: created,
                     checksums: Default::default(),
-                    completion: None,
                 },
                 completed: None,
                 checksum_algorithm: req

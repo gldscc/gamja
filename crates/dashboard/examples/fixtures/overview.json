@@ -15,13 +15,13 @@
     "generation": 8032145,
     "capacity_bytes": 4398046511104,
     "committed_bytes": 2594847441551,
-    "append_only": true,
-    "buffered_io": true
+    "append_only": false,
+    "buffered_io": false
   },
   "memory": {
     "accounted_bytes": 8388608,
-    "cache_bytes": 1572864,
-    "budget_bytes": 33554432,
+    "cache_bytes": 6291456,
+    "budget_bytes": 20971520,
     "rss_bytes": 24800000,
     "idle_target_bytes": 30000000
   },
@@ -101,21 +101,9 @@
       "state": "running",
       "progress": 0.64,
       "detail": "Generation 8032145"
-    },
-    {
-      "name": "Garbage collection",
-      "state": "not_supported",
-      "progress": null,
-      "detail": "Physical reclamation unavailable."
     }
   ],
-  "notices": [
-    {
-      "level": "info",
-      "title": "Append-only",
-      "detail": "Physical reclamation unavailable."
-    }
-  ],
+  "notices": [],
   "history": [
     {
       "at_ms": 1794581100000,

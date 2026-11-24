@@ -100,7 +100,7 @@ impl Objects {
         Ok((lease, route.unwrap_or_else(|| self.inner.clone())))
     }
     fn check(&self, dataset: DatasetId, key: &str) -> Result<()> {
-        if Some(dataset.0) == self.catalog.legacy_dataset()
+        if Some(dataset.0) == self.catalog.root_nfs_dataset()
             && self.catalog.reserved(key.split('/').next().unwrap_or(""))
         {
             return Err(model::Error::Conflict(

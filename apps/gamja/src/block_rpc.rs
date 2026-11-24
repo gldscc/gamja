@@ -70,7 +70,7 @@ pub(crate) enum Security {
     },
 }
 
-pub(crate) fn loopback_writer(bind: SocketAddr, writer: &str) -> Result<[u8; 16]> {
+fn loopback_writer(bind: SocketAddr, writer: &str) -> Result<[u8; 16]> {
     if !bind.ip().is_loopback() {
         return Err(Error::InvalidArgument(
             "plaintext block RPC requires a loopback bind",
