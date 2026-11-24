@@ -1,13 +1,39 @@
 use model::io::{Class, with_class};
-use std::sync::Arc;
+use std::{process::Command, sync::Arc};
 use volume::{
     Limits, PAGE_BYTES, Store,
     device::{FaultAction, FaultInjection, Group, IoOp},
     journal::Shard,
 };
 
+const ISOLATED_ENV: &str = "GAMJA_DEVICE_QUEUE_ISOLATED";
+
 #[test]
 fn queue_shares_backing_and_reopens_acknowledged_volume_and_journal_data() {
+    // `DeviceQueue` is process-local per backing device (`IoDomain`); isolate this
+    // test in its own child process so multi-threaded `cargo test` runs on the same
+    // filesystem do not share inflight counters or queue caps with sibling tests.
+    if std::env::var_os(ISOLATED_ENV).is_none() {
+        let exe = std::env::current_exe().unwrap();
+        let output = Command::new(exe)
+            .env(ISOLATED_ENV, "1")
+            .args([
+                "--exact",
+                "device_queue::queue_shares_backing_and_reopens_acknowledged_volume_and_journal_data",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated device_queue subprocess failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status,
+        );
+        return;
+    }
+
     let fixture = tempfile::tempdir().unwrap();
     let image = fixture.path().join("volume");
     let journal_path = fixture.path().join("journal");
