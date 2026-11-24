@@ -1,0 +1,69 @@
+//! Isolated physical I/O backend: Linux hard-cut `O_DIRECT` + `io_uring`, minimal positional
+//! fallback on non-Linux hosts (macOS dev/test), plus 4 KiB-aligned buffers charged to `MemoryLease`.
+#![deny(unsafe_code)]
+
+mod aligned;
+#[cfg(not(target_os = "linux"))]
+mod fallback;
+#[cfg(target_os = "linux")]
+mod linux;
+mod ops;
+#[cfg(test)]
+mod tests;
+
+use super::IoFile;
+use crate::{PAGE_BYTES, Result};
+use std::{fs::File, io, path::Path};
+
+pub(crate) const DIRECT_ALIGN: usize = PAGE_BYTES;
+pub(crate) const MAX_BATCH_OPS: usize = 64;
+
+#[cfg(not(target_os = "linux"))]
+use fallback as platform;
+#[cfg(target_os = "linux")]
+use linux as platform;
+
+#[cfg(target_os = "linux")]
+pub(crate) use aligned::is_aligned_range;
+pub(crate) use aligned::{AlignedBuf, AlignedPage, AlignedPair, AlignedPool};
+pub(crate) use ops::{BatchResults, DirectOp, tear_write};
+
+#[forbid(unsafe_code)]
+pub(crate) fn verify_io_backend() -> Result<()> {
+    platform::verify_io_backend()
+}
+
+#[forbid(unsafe_code)]
+pub(crate) fn open_device_file(
+    path: &Path,
+    writable: bool,
+    create_new: bool,
+    block_excl: bool,
+) -> Result<File> {
+    platform::open_device_file(path, writable, create_new, block_excl)
+}
+
+#[forbid(unsafe_code)]
+pub(crate) fn open_journal_file(path: &Path, create: bool, directory: &IoFile) -> Result<IoFile> {
+    platform::open_journal_file(path, create, directory)
+}
+
+#[forbid(unsafe_code)]
+pub(crate) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults> {
+    platform::submit_batch(ops)
+}
+
+#[forbid(unsafe_code)]
+pub(crate) fn read_at(file: &IoFile, offset: u64, output: &mut [u8]) -> io::Result<usize> {
+    platform::read_at(file, offset, output)
+}
+
+#[forbid(unsafe_code)]
+pub(crate) fn write_at(file: &IoFile, offset: u64, input: &[u8]) -> io::Result<usize> {
+    platform::write_at(file, offset, input)
+}
+
+#[forbid(unsafe_code)]
+pub(crate) fn sync_file(file: &IoFile, datasync: bool) -> io::Result<()> {
+    platform::sync_file(file, datasync)
+}

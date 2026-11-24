@@ -1,0 +1,508 @@
+//! Fair per-backing-device I/O submission scheduler, counters, and limits.
+
+#[cfg(target_os = "linux")]
+use super::trace::journal_thread_cpu_ns;
+use super::trace::{
+    JournalPhase, JournalTrace, current_journal_trace, journal_guest_clock_ns,
+    journal_phase_probe_enabled, journal_phase_slow_ns, record_request_device,
+};
+use crate::{Error, Result};
+use model::io::{self as owner, Class};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io,
+    sync::{Arc, Condvar, Mutex, OnceLock, Weak},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IoDomain {
+    LinuxBlock {
+        major: u32,
+        minor: u32,
+    },
+    /// The process cannot distinguish the physical backing of these handles.
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum IoOp {
+    Read,
+    Write,
+    Flush,
+    DurableWrite,
+}
+
+impl IoOp {
+    pub const ALL: [Self; 4] = [Self::Read, Self::Write, Self::Flush, Self::DurableWrite];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Flush => "flush",
+            Self::DurableWrite => "durable_write",
+        }
+    }
+
+    pub(super) fn flush(self) -> bool {
+        matches!(self, Self::Flush | Self::DurableWrite)
+    }
+}
+
+pub(super) const FILES_FLUSH: usize = Class::ALL.len() * IoOp::ALL.len();
+const LANES: usize = FILES_FLUSH + 1;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeviceIoCounters {
+    pub operations: u64,
+    pub failures: u64,
+    pub requested_bytes: u64,
+    pub completed_bytes: u64,
+    pub waited: u64,
+    pub wakeups: u64,
+    pub reparks: u64,
+    pub blocked_by_durable: u64,
+    pub wait_ns: u64,
+    pub max_wait_ns: u64,
+    pub service_ns: u64,
+}
+
+impl DeviceIoCounters {
+    fn merge(&mut self, sample: Self) {
+        self.operations = self.operations.saturating_add(sample.operations);
+        self.failures = self.failures.saturating_add(sample.failures);
+        self.requested_bytes = self.requested_bytes.saturating_add(sample.requested_bytes);
+        self.completed_bytes = self.completed_bytes.saturating_add(sample.completed_bytes);
+        self.waited = self.waited.saturating_add(sample.waited);
+        self.wakeups = self.wakeups.saturating_add(sample.wakeups);
+        self.reparks = self.reparks.saturating_add(sample.reparks);
+        self.blocked_by_durable = self
+            .blocked_by_durable
+            .saturating_add(sample.blocked_by_durable);
+        self.wait_ns = self.wait_ns.saturating_add(sample.wait_ns);
+        self.max_wait_ns = self.max_wait_ns.max(sample.max_wait_ns);
+        self.service_ns = self.service_ns.saturating_add(sample.service_ns);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DeviceIoStats {
+    pub domain: IoDomain,
+    pub max_inflight: usize,
+    pub max_transfer_bytes: usize,
+    pub max_inflight_bytes: usize,
+    pub inflight: usize,
+    pub inflight_bytes: usize,
+    pub waiters: usize,
+    pub peak_inflight: usize,
+    pub peak_inflight_bytes: usize,
+    pub peak_waiters: usize,
+    pub durable_busy_ns: u64,
+    pub by_class: [DeviceIoCounters; Class::ALL.len()],
+    pub by_op: [DeviceIoCounters; IoOp::ALL.len()],
+    lanes: [[DeviceIoCounters; IoOp::ALL.len()]; Class::ALL.len()],
+}
+
+impl DeviceIoStats {
+    pub fn lane(&self, class: Class, op: IoOp) -> DeviceIoCounters {
+        self.lanes[class as usize][op as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IoLimits {
+    depth: usize,
+    pub(super) transfer: usize,
+    bytes: usize,
+}
+
+impl IoLimits {
+    pub(super) fn new(depth: usize, transfer: usize) -> Result<Self> {
+        if depth == 0 || transfer == 0 {
+            return Err(Error::InvalidArgument("invalid device queue limits"));
+        }
+        // Preserve complete positional metadata-page transfers even when the
+        // application-level body limit is smaller than a metadata page.
+        let transfer = transfer.max(crate::PAGE_BYTES) / crate::PAGE_BYTES * crate::PAGE_BYTES;
+        let bytes = depth
+            .checked_mul(transfer)
+            .ok_or(Error::InvalidArgument("device queue byte budget overflow"))?;
+        Ok(Self {
+            depth,
+            transfer,
+            bytes,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    inflight: usize,
+    bytes: usize,
+    backgrounds: usize,
+    flushes: usize,
+    pub(super) waiting: [usize; LANES],
+    waiters: usize,
+    pub(super) next: usize,
+    pub(super) files_flush_yielded: bool,
+    peak_inflight: usize,
+    peak_bytes: usize,
+    peak_waiters: usize,
+    durable_busy_since: Option<Instant>,
+    durable_busy_ns: u64,
+    lanes: [[DeviceIoCounters; IoOp::ALL.len()]; Class::ALL.len()],
+}
+
+impl State {
+    fn can_start(&self, class: Class, op: IoOp, limits: IoLimits) -> bool {
+        self.inflight < limits.depth
+            && (!op.flush() || self.flushes == 0)
+            && (class != Class::Background
+                || self.backgrounds < limits.depth.saturating_sub(1).max(1))
+    }
+
+    pub(super) fn turn(&self, limits: IoLimits) -> Option<usize> {
+        let files_ready =
+            self.waiting[FILES_FLUSH] != 0 && self.can_start(Class::Control, IoOp::Flush, limits);
+        if files_ready && self.files_flush_yielded {
+            return Some(FILES_FLUSH);
+        }
+        let eligible = || {
+            (0..LANES)
+                .map(|step| (self.next + step) % LANES)
+                .filter(|&lane| {
+                    if lane == FILES_FLUSH {
+                        return files_ready;
+                    }
+                    self.waiting[lane] > 0
+                        && self.can_start(
+                            Class::ALL[lane / IoOp::ALL.len()],
+                            IoOp::ALL[lane % IoOp::ALL.len()],
+                            limits,
+                        )
+                })
+        };
+        match eligible().next()? {
+            FILES_FLUSH => eligible()
+                .find(|&lane| foreground_durable(lane))
+                .or(Some(FILES_FLUSH)),
+            lane => Some(lane),
+        }
+    }
+
+    pub(super) fn advance(&mut self, lane: usize) {
+        self.next = (lane + 1) % LANES;
+        if lane == FILES_FLUSH {
+            self.files_flush_yielded = false;
+        } else if self.waiting[FILES_FLUSH] != 0 && foreground_durable(lane) {
+            self.files_flush_yielded = true;
+        }
+    }
+}
+
+fn foreground_durable(lane: usize) -> bool {
+    lane < FILES_FLUSH
+        && matches!(
+            Class::ALL[lane / IoOp::ALL.len()],
+            Class::Block | Class::S3 | Class::Nfs
+        )
+        && IoOp::ALL[lane % IoOp::ALL.len()].flush()
+}
+
+pub(crate) struct DeviceQueue {
+    domain: IoDomain,
+    limits: OnceLock<IoLimits>,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+static DOMAINS: OnceLock<Mutex<HashMap<IoDomain, Weak<DeviceQueue>>>> = OnceLock::new();
+
+impl DeviceQueue {
+    #[cfg(test)]
+    pub(super) fn new_for_test(domain: IoDomain) -> Self {
+        Self {
+            domain,
+            limits: OnceLock::new(),
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn domain(&self) -> IoDomain {
+        self.domain
+    }
+
+    pub(super) fn limits(&self) -> Option<IoLimits> {
+        self.limits.get().copied()
+    }
+
+    pub(super) fn for_domain(domain: IoDomain) -> Arc<Self> {
+        let mut domains = DOMAINS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(queue) = domains.get(&domain).and_then(Weak::upgrade) {
+            return queue;
+        }
+        domains.retain(|_, queue| queue.strong_count() != 0);
+        let queue = Arc::new(Self {
+            domain,
+            limits: OnceLock::new(),
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        });
+        domains.insert(domain, Arc::downgrade(&queue));
+        queue
+    }
+
+    pub(super) fn enable(&self, limits: IoLimits) -> Result<()> {
+        if *self.limits.get_or_init(|| limits) != limits {
+            return Err(Error::Conflict(
+                "incompatible limits on a shared device queue".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn run(
+        &self,
+        op: IoOp,
+        bytes: usize,
+        file: Option<&File>,
+        io: impl FnOnce() -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        let Some(&limits) = self.limits.get() else {
+            if owner::trace::enabled()
+                && let Some(trace) = owner::trace::current()
+            {
+                let start = Instant::now();
+                let result = io();
+                record_request_device(&trace, op, Duration::ZERO, start.elapsed());
+                return result;
+            }
+            return io();
+        };
+        // A caller must split a transfer before admission, including vectored writes.
+        if bytes > limits.transfer {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "device transfer exceeds queue cap",
+            ));
+        }
+        let class = owner::current();
+        let lane = if class == Class::Control
+            && op == IoOp::Flush
+            && current_journal_trace().is_some_and(|trace| {
+                matches!(trace.phase, JournalPhase::FilesCheckpoint)
+                    && matches!(
+                        trace.commit_stage,
+                        Some(crate::telemetry::Stage::PayloadFlush)
+                    )
+            }) {
+            FILES_FLUSH
+        } else {
+            class as usize * IoOp::ALL.len() + op as usize
+        };
+        let since = Instant::now();
+        let journal_trace = journal_phase_probe_enabled()
+            .then(|| {
+                current_journal_trace().or_else(|| {
+                    let phase = if op.flush() {
+                        JournalPhase::Durable
+                    } else if class == Class::Nfs && op == IoOp::Read {
+                        JournalPhase::NfsRead
+                    } else {
+                        return None;
+                    };
+                    Some(JournalTrace {
+                        phase,
+                        commit_stage: None,
+                    })
+                })
+            })
+            .flatten()
+            .map(|trace| (trace, owner::trace::monotonic_ns()));
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let blocked_by_durable = op.flush() && state.flushes != 0;
+        let mut wakeups: u64 = 0;
+        if state.waiters != 0 || !state.can_start(class, op, limits) {
+            state.waiting[lane] += 1;
+            state.waiters += 1;
+            while state.turn(limits) != Some(lane) {
+                state.peak_waiters = state.peak_waiters.max(state.waiters);
+                state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+                wakeups = wakeups.saturating_add(1);
+            }
+            state.waiting[lane] -= 1;
+            state.waiters -= 1;
+        }
+        state.advance(lane);
+        state.inflight += 1;
+        state.bytes += bytes;
+        state.backgrounds += usize::from(class == Class::Background);
+        state.flushes += usize::from(op.flush());
+        state.peak_inflight = state.peak_inflight.max(state.inflight);
+        state.peak_bytes = state.peak_bytes.max(state.bytes);
+        debug_assert!(state.bytes <= limits.bytes);
+        if state.waiters != 0 && state.inflight < limits.depth {
+            self.changed.notify_all();
+        }
+        let started = Instant::now();
+        if op.flush() && state.flushes == 1 {
+            state.durable_busy_since = Some(started);
+        }
+        let granted_ns = journal_trace.map(|_| owner::trace::monotonic_ns());
+        drop(state);
+        let mut permit = Submit {
+            queue: self,
+            class,
+            op,
+            bytes,
+            wakeups,
+            blocked_by_durable,
+            wait: started.duration_since(since),
+            started,
+            completed: None,
+        };
+        let guest_start_ns = journal_trace.map(|_| journal_guest_clock_ns()).unwrap_or(0);
+        #[cfg(target_os = "linux")]
+        let cpu_start = journal_trace
+            .filter(|_| op.flush())
+            .map(|_| journal_thread_cpu_ns());
+        let result = io();
+        #[cfg(target_os = "linux")]
+        let cpu_end = cpu_start.map(|start| journal_thread_cpu_ns().saturating_sub(start));
+        permit.completed = result.as_ref().ok().copied();
+        if let Some(((trace, ready_ns), granted_ns)) = journal_trace.zip(granted_ns) {
+            let guest_end_ns = journal_guest_clock_ns();
+            let done_ns = owner::trace::monotonic_ns();
+            drop(permit);
+            if done_ns - ready_ns < journal_phase_slow_ns() {
+                return result;
+            }
+            let request = owner::trace::current().map_or(0, |trace| trace.id());
+            let domain = match self.domain {
+                IoDomain::LinuxBlock { major, minor } => {
+                    (u64::from(major) << 32) | u64::from(minor)
+                }
+                IoDomain::Unknown => u64::MAX,
+            };
+            let completed_bytes = result.as_ref().copied().unwrap_or(0);
+            let commit_stage = trace.commit_stage;
+            use std::os::unix::fs::MetadataExt;
+            let (dev, inode) = file
+                .and_then(|file| file.metadata().ok())
+                .map_or((0, 0), |metadata| (metadata.dev(), metadata.ino()));
+            #[cfg(target_os = "linux")]
+            let tid = rustix::thread::gettid().as_raw_pid();
+            #[cfg(not(target_os = "linux"))]
+            let tid = 0;
+            #[cfg(target_os = "linux")]
+            let thread_cpu_ns = cpu_end.unwrap_or(0);
+            #[cfg(not(target_os = "linux"))]
+            let thread_cpu_ns = 0;
+            eprintln!(
+                "journal_durable_phase pid={} class={} phase={} op={} domain={domain} dev={dev} inode={inode} ready_ns={ready_ns} granted_ns={granted_ns} done_ns={done_ns} guest_start_ns={guest_start_ns} guest_end_ns={guest_end_ns} tid={tid} thread_cpu_ns={thread_cpu_ns} request={request} bytes={bytes} completed_bytes={completed_bytes} commit_stage={commit_stage:?} ok={}",
+                std::process::id(),
+                class.name(),
+                trace.phase.name(),
+                op.name(),
+                u8::from(result.is_ok()),
+            );
+        }
+        result
+    }
+
+    pub(super) fn stats(&self) -> Option<DeviceIoStats> {
+        let limits = self.limits.get()?;
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = DeviceIoStats {
+            domain: self.domain,
+            max_inflight: limits.depth,
+            max_transfer_bytes: limits.transfer,
+            max_inflight_bytes: limits.bytes,
+            inflight: state.inflight,
+            inflight_bytes: state.bytes,
+            waiters: state.waiters,
+            peak_inflight: state.peak_inflight,
+            peak_inflight_bytes: state.peak_bytes,
+            peak_waiters: state.peak_waiters,
+            durable_busy_ns: state.durable_busy_ns.saturating_add(
+                state
+                    .durable_busy_since
+                    .map_or(0, |start| nanos(start.elapsed())),
+            ),
+            by_class: Default::default(),
+            by_op: Default::default(),
+            lanes: state.lanes,
+        };
+        drop(state);
+        for (class, lanes) in snapshot.lanes.iter().enumerate() {
+            for (op, &sample) in lanes.iter().enumerate() {
+                snapshot.by_class[class].merge(sample);
+                snapshot.by_op[op].merge(sample);
+            }
+        }
+        Some(snapshot)
+    }
+}
+
+struct Submit<'a> {
+    queue: &'a DeviceQueue,
+    class: Class,
+    op: IoOp,
+    bytes: usize,
+    wakeups: u64,
+    blocked_by_durable: bool,
+    wait: Duration,
+    started: Instant,
+    completed: Option<usize>,
+}
+
+impl Drop for Submit<'_> {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed();
+        let service = nanos(elapsed);
+        let wait = nanos(self.wait);
+        if owner::trace::enabled()
+            && let Some(trace) = owner::trace::current()
+        {
+            record_request_device(&trace, self.op, self.wait, elapsed);
+        }
+        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.inflight -= 1;
+        state.bytes -= self.bytes;
+        state.backgrounds -= usize::from(self.class == Class::Background);
+        state.flushes -= usize::from(self.op.flush());
+        if state.flushes == 0
+            && let Some(start) = state.durable_busy_since.take()
+        {
+            state.durable_busy_ns = state.durable_busy_ns.saturating_add(nanos(start.elapsed()));
+        }
+        state.lanes[self.class as usize][self.op as usize].merge(DeviceIoCounters {
+            operations: 1,
+            failures: u64::from(self.completed.is_none()),
+            requested_bytes: self.bytes as u64,
+            completed_bytes: self.completed.unwrap_or(0) as u64,
+            waited: u64::from(self.wakeups != 0),
+            wakeups: self.wakeups,
+            reparks: self.wakeups.saturating_sub(1),
+            blocked_by_durable: u64::from(self.blocked_by_durable),
+            wait_ns: wait,
+            max_wait_ns: wait,
+            service_ns: service,
+        });
+        if state.waiters != 0 {
+            self.queue.changed.notify_all();
+        }
+    }
+}
+
+fn nanos(time: Duration) -> u64 {
+    time.as_nanos().min(u64::MAX as u128) as u64
+}

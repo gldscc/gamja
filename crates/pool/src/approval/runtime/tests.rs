@@ -1,4 +1,5 @@
 use super::*;
+use crate::block;
 use contracts::{
     admission::Credits,
     block::{Attachment, SECTOR_BYTES, VolumeId},
