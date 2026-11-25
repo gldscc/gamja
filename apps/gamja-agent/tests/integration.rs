@@ -1,0 +1,274 @@
+#[path = "integration/asymmetric_replication.rs"]
+mod asymmetric_replication;
+#[path = "integration/shared_approval.rs"]
+mod shared_approval;
+
+use contracts::{
+    ObjectService, StateStore,
+    agent::{AgentAdmin, DeviceOpRequest, NodeState, NodeStateRequest, OnlineGcRequest},
+    containers::{Create, Directory, Kind as ContainerKind, UploadActivity},
+    files::{FileKind, FileSetAttributes, FilesPort},
+};
+use gamja_agent::{
+    AgentConfig, AgentNode,
+    config::{BlockConfig, MemoryLimits, NfsRootConfig, StorageSettings},
+};
+use model::{DatasetId, Error, ObjectCondition, Result};
+use std::{
+    collections::BTreeMap,
+    io::{Read, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
+    time::Duration,
+};
+use transport::{
+    AgentClient, CatalogClient, ClientConfig, FilesClient, ObjectClient, StateClient,
+    bootstrap::write_pki_files_atomic,
+    pki::{
+        CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop,
+        unix_now_secs,
+    },
+};
+
+fn http_get(addr: SocketAddr, path: &str) -> Result<(u16, String)> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes())?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw)?;
+    let status = raw
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = raw
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_owned())
+        .unwrap_or_default();
+    Ok((status, body))
+}
+
+#[test]
+fn standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("agent.img");
+    let pool = pool::Pool::create_image(&image, 32 << 20, volume::Limits::default())?;
+    drop(pool);
+
+    let token = "gamja-agent-standalone-test-token-32b";
+    let cfg = AgentConfig {
+        node_id: "agent-standalone-1".into(),
+        rack: "rack-a".into(),
+        replica_id: None,
+        devices: vec![image],
+        approval_directory: None,
+        expected_pool_id: None,
+        rpc_bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        advertise_addr: None,
+        metrics_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        heartbeat_interval_ms: 1_000,
+        limits: MemoryLimits::default(),
+        storage: StorageSettings::default(),
+        max_blocking_workers: 2,
+        drain_timeout_seconds: 15,
+        join_candidates: Vec::new(),
+        cluster: None,
+        tls_dir: None,
+        token: Some(token.into()),
+        token_file: None,
+        allow_console_admin: true,
+        buckets_enabled: true,
+        shares_enabled: true,
+        buckets: BTreeMap::from([("photos".into(), 10)]),
+        nfs_root: Some(NfsRootConfig {
+            dataset: 20,
+            create: true,
+            read_only: false,
+            root_mode: Some(0o755),
+            root_uid: Some(0),
+            root_gid: Some(0),
+        }),
+        block: Some(BlockConfig {
+            shard: 1,
+            local_writer: Some("11".repeat(16)),
+            admin_identity: None,
+            cold: None,
+            standalone_attachment_recovery: false,
+        }),
+        replication: None,
+    };
+
+    let node = AgentNode::start(cfg)?;
+    let rpc_addr = node.rpc_addr();
+    let metrics_addr = node.metrics_addr().expect("metrics listener");
+
+    // 1. Catalog create/list + Objects put/get + State save/load + FilesPort CRUD.
+    let catalog = CatalogClient::with_config(ClientConfig::new(rpc_addr, token))?;
+    let buckets = catalog.containers(ContainerKind::Bucket)?;
+    assert_eq!(buckets.len(), 1);
+    assert_eq!(buckets[0].name, "photos");
+    assert!(!catalog.has_pending(DatasetId(10))?);
+
+    let created_bucket = catalog.create(Create {
+        kind: ContainerKind::Bucket,
+        name: "logs".into(),
+        read_only: false,
+        uid: None,
+        gid: None,
+        mode: None,
+    })?;
+    let objects =
+        ObjectClient::with_config(ClientConfig::new(rpc_addr, token), 1)?.with_scope("user")?;
+    let put = objects.put_object_bytes(
+        DatasetId(created_bucket.dataset),
+        "hello.txt",
+        b"gamja-agent-payload",
+        ObjectCondition::Missing,
+        b"",
+    )?;
+    let mut got = Vec::new();
+    objects.get_range(&put, 0, put.size, &mut got)?;
+    assert_eq!(got, b"gamja-agent-payload");
+
+    let state = StateClient::with_config(ClientConfig::new(rpc_addr, token), "identity")?;
+    state.save("k1", b"v1")?;
+    assert_eq!(state.load("k1")?.as_deref(), Some(&b"v1"[..]));
+
+    let files = FilesClient::with_config(ClientConfig::new(rpc_addr, token), Some(DatasetId(20)))?;
+    let export = files.export_info().expect("export_info");
+    assert_eq!(export.dataset, 20);
+    let ino = files
+        .create(
+            export.root,
+            "note.txt",
+            FileKind::File,
+            &FileSetAttributes {
+                mode: Some(0o644),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("files create");
+    assert_eq!(files.write(ino, 0, b"hello-nfs").expect("files write"), 9);
+    let mut buf = [0u8; 9];
+    assert_eq!(files.read(ino, 0, &mut buf).expect("files read"), 9);
+    assert_eq!(&buf, b"hello-nfs");
+
+    // 2. AgentAdmin RPCs (status, telemetry, GC, capacity analysis, node state).
+    let admin = AgentClient::with_config(ClientConfig::new(rpc_addr, token))?;
+    let status = admin.status()?;
+    assert_eq!(status.node_id, "agent-standalone-1");
+    assert_eq!(status.node_state, NodeState::Active);
+    let telemetry = admin.telemetry()?;
+    assert_eq!(telemetry.devices.len(), 1);
+    let gc = admin.trigger_online_gc(OnlineGcRequest::default())?;
+    assert!(gc.generation > 0);
+    let cap = admin.analyze_capacity()?;
+    assert!(cap.generation > 0);
+    let drain_res = admin.device_op(DeviceOpRequest::Drain { timeout_ms: None })?;
+    assert!(drain_res.submitted);
+    assert_eq!(admin.status()?.node_state, NodeState::Draining);
+
+    // 3. :9090 /livez, /readyz, /metrics + maintenance readiness flip.
+    assert_eq!(http_get(metrics_addr, "/livez")?.0, 200);
+    assert_eq!(http_get(metrics_addr, "/readyz")?.0, 200);
+    let (code, prom) = http_get(metrics_addr, "/metrics")?;
+    assert_eq!(code, 200);
+    assert!(prom.contains("gamja_agent_info"));
+    assert!(prom.contains("gamja_rpc_requests_total"));
+
+    let maint = admin.set_node_state(NodeStateRequest {
+        state: NodeState::Maintenance,
+        reason: "planned inspection".into(),
+    })?;
+    assert_eq!(maint, NodeState::Maintenance);
+    assert_eq!(http_get(metrics_addr, "/readyz")?.0, 503);
+
+    node.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn static_mtls_agent_enforces_spiffe_role_rbac_and_config_guards() -> Result<()> {
+    // Non-loopback without TLS must fail closed.
+    assert!(
+        AgentConfig::from_env_with(|k| match k {
+            "GAMJA_DEVICES" => Some("/tmp/does-not-matter.img".into()),
+            "GAMJA_AGENT_BIND" => Some("0.0.0.0:7000".into()),
+            "GAMJA_AGENT_TOKEN" => Some("a".repeat(32)),
+            _ => None,
+        })
+        .is_err()
+    );
+
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("mtls-agent.img");
+    drop(pool::Pool::create_image(
+        &image,
+        32 << 20,
+        volume::Limits::default(),
+    )?);
+
+    let now = unix_now_secs();
+    let (_, ca) = CaAuthority::generate("agent-test-ca", now)?;
+    let ca_pem = ca.cert_pem().as_bytes().to_vec();
+
+    let sign = |serial: u64, role: PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
+        let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+        let leaf = ca.sign_leaf(&LeafCertSpec {
+            serial,
+            role,
+            node_id,
+            dns_names: &["localhost".into()],
+            ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            pubkey_sec1: &kp.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
+            now_unix_secs: now,
+        })?;
+        Ok((leaf.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
+    };
+
+    let (agent_cert, agent_key) = sign(2, PeerRole::Agent, "agent-mtls-1")?;
+    let (s3_cert, s3_key) = sign(3, PeerRole::GatewayS3, "gw-s3-1")?;
+    let (admin_cert, admin_key) = sign(4, PeerRole::CliAdmin, "cli-1")?;
+
+    let tls_dir = dir.path().join("pki");
+    write_pki_files_atomic(&tls_dir, &ca_pem, &agent_cert, &agent_key)?;
+
+    let cfg = AgentConfig::from_env_with(|k| match k {
+        "GAMJA_NODE_ID" => Some("agent-mtls-1".into()),
+        "GAMJA_DEVICES" => Some(image.to_string_lossy().into_owned()),
+        "GAMJA_AGENT_BIND" => Some("127.0.0.1:0".into()),
+        "GAMJA_METRICS_BIND" => Some("off".into()),
+        "GAMJA_TLS_DIR" => Some(tls_dir.to_string_lossy().into_owned()),
+        "GAMJA_BUCKETS" => Some("archive=10".into()),
+        _ => None,
+    })?;
+    let node = AgentNode::start(cfg)?;
+    let addr = node.rpc_addr();
+
+    // GatewayS3 allowed on user objects & s3-state, denied on protocol:registry & AgentAdmin.
+    let s3_obj = ObjectClient::with_tls(ClientConfig::mtls(addr), 1, &ca_pem, &s3_cert, &s3_key)?
+        .with_scope("user")?;
+    s3_obj.put_object_bytes(DatasetId(10), "obj", b"ok", ObjectCondition::Missing, b"")?;
+    let s3_reg = ObjectClient::with_tls(ClientConfig::mtls(addr), 1, &ca_pem, &s3_cert, &s3_key)?
+        .with_scope("protocol:registry")?;
+    assert!(matches!(
+        s3_reg.head_object(DatasetId(10), "obj"),
+        Err(Error::Unauthorized)
+    ));
+    let s3_admin = AgentClient::with_tls(ClientConfig::mtls(addr), &ca_pem, &s3_cert, &s3_key)?;
+    assert!(matches!(
+        s3_admin.trigger_online_gc(OnlineGcRequest::default()),
+        Err(Error::Unauthorized)
+    ));
+
+    // CliAdmin allowed on AgentAdmin.
+    let cli_admin =
+        AgentClient::with_tls(ClientConfig::mtls(addr), &ca_pem, &admin_cert, &admin_key)?;
+    assert_eq!(cli_admin.status()?.node_id, "agent-mtls-1");
+
+    node.shutdown()?;
+    Ok(())
+}

@@ -142,7 +142,18 @@ default-filter = """
   | test(=audit_chain::blake3_audit_chain_integrity_immutability_and_tamper_detection)
   | test(=bootstrap::cluster_bootstrap_auto_enroll_discovery_hot_updates_agent_pool_and_direct_bypass)
 ))
-| (package(gamja-block-csi) & (
+| (package(gamja-agent) & binary(integration) & (
+    test(=standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics)
+  | test(=static_mtls_agent_enforces_spiffe_role_rbac_and_config_guards)
+  | test(=asymmetric_replication::split_brain_stale_term_write_rejection_and_read_fence_durable_step_down)
+  | test(=shared_approval::sigkill_recovery_across_block_files_objects_and_state_on_one_agent)
+))
+| (package(gamja-console) & binary(integration) & test(=stateless_console_serves_cluster_ui_remote_storage_and_4layer_guarded_admin_ops))
+| (package(gamja-gw-s3) & binary(integration) & test(=s3_gateway_serves_sigv4_put_get_delete_over_remote_agent_and_drains_cleanly))
+| (package(gamja-gw-nfs) & binary(integration) & test(=nfs_gateway_enforces_cidr_allowlist_and_serves_nfsv4_over_remote_agent))
+| (package(gamja-gw-registry) & binary(integration) & test(=registry_gateway_serves_v2_discover_and_blob_upload_over_remote_agent))
+| (package(gamja-gw-webdav) & binary(integration) & test(=webdav_remote_storage_and_gateway_serve_over_remote_agent))
+| (package(gamja-csi) & (
     test(=controller::tests::durable_attach_retry_fences_an_interrupted_writer_on_both_pools)
   | test(=controller::tests::relocated_stripe_keeps_its_data_and_previous_grant_stays_fenced)
   | test(=kernel_map::tests::kernel_decoder_matches_published_placement_and_relocated_lane)
@@ -190,23 +201,21 @@ default-filter = """
     test(=console_reuses_real_auth_and_serves_only_cached_bounded_snapshots)
   | test(=telemetry_rejects_nonfinite_metrics_oversized_fields_and_unbounded_history)
 ))
-| (package(gamja) & kind(lib) & (
-    test(=daemon::native::config::tests::env_only_typed_overrides_cover_every_current_settings_field)
-  | test(=daemon::native::config::tests::memory_limits_omitted_uses_system_auto_sizing_and_allows_field_overrides)
-  | test(=daemon::native::config::tests::replication_config_validates_mtls_directories_ports_and_env_overlays)
-  | test(=daemon::native::catalog::tests::admission_nonempty_buckets_and_mountpoint_collisions_prevent_deletion_or_aliasing)
-  | test(=command::native::block::tests::plaintext_block_endpoint_requires_loopback)
-))
 | (package(gamja) & binary(integration) & (
-    test(=native_daemon_config::control_plane::control_outage_preserves_s3_and_reserved_range_activation_survives_restart)
-  | test(=asymmetric_replication::split_brain_stale_term_write_rejection_and_read_fence_durable_step_down)
-  | test(=native_shared_approval::linearizability_s3_nfs_truncate_open_unlinked_and_webdav_over_shared_runtime)
+    test(=native_serve_and_block_serve_are_hard_cut_removed)
+  | test(=slim_cli_offline_storage_and_topology_commands_work)
+  | test(=msa_e2e::msa_direct_single_node_agent_bypass)
+  | test(=msa_e2e::msa_controller_3node_quorum_leader_kill_and_control_outage)
 ))
 """
 
 [profile.fast]
 default-filter = "all()"
-slow-timeout = { period = "3s", terminate-after = 20 }
+slow-timeout = { period = "5s", terminate-after = 20 }
+
+[profile.msa]
+slow-timeout = { period = "15s", terminate-after = 12 }
+default-filter = "package(gamja) & binary(integration) & test(/^msa_e2e::/)"
 
 [profile.durability]
 slow-timeout = { period = "15s", terminate-after = 12 }
@@ -269,12 +278,11 @@ default-filter = """
     test(/^quorum_ha::/)
   | test(/^audit_chain::/)
 ))
-| (package(gamja) & binary(integration) & (
-    test(/^native_shared_approval::/)
-  | test(/^asymmetric_replication::/)
-  | test(/^native_daemon_config::control_plane::/)
-  | test(/^native_daemon_config::.*(freeze|handoff|recover|replacement|removal|reinstall)/)
+| (package(gamja-agent) & binary(integration) & (
+    test(/^asymmetric_replication::/)
+  | test(/^shared_approval::/)
 ))
+| (package(gamja) & binary(integration) & test(/^msa_e2e::/))
 """
 
 [profile.heavy]

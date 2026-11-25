@@ -942,3 +942,143 @@ test('WebDAV connection instructions use the public origin and current directory
   assert(html.includes('data-copy-dav'));
   assert.equal(davConnection({ id: 'team' }, null), '');
 });
+
+test('cluster view renders controller quorum, agent GC/S3-FIFO/EC metrics, audit log, and escapes untrusted fields', async () => {
+  const { cluster, buildAdminOp, previewSummary } = await import('../ui/app/views/cluster.mjs');
+  const { navigation } = await import('../ui/app/user/navigation.mjs');
+
+  assert.deepEqual(navigation('#/admin/cluster', true), {
+    mode: 'admin',
+    page: 'cluster',
+    denied: false,
+  });
+  assert.equal(navigation('#/admin/cluster', false).denied, true);
+  assert.equal(navigation('#/cluster', false).denied, true);
+
+  const clusterSnapshot = {
+    mode: 'cluster',
+    cluster_id: 'prod-<script>',
+    revision: 7,
+    term: 3,
+    committed_order: 42,
+    applied_order: 42,
+    quorum_size: 2,
+    ca_sha256_pin: 'abcdef0123456789abcdef0123456789',
+    active_join_tokens: 2,
+    issued_certs_count: 9,
+    controllers: [
+      {
+        node_id: 'ctrl-1',
+        addr: 'https://10.0.0.1:7443',
+        is_leader: true,
+        reachable: true,
+        durable_order: 42,
+      },
+      {
+        node_id: 'ctrl-2',
+        addr: 'https://10.0.0.2:7443',
+        is_leader: false,
+        reachable: true,
+        durable_order: 42,
+      },
+    ],
+    agents: [
+      {
+        node_id: 'agent-<img>',
+        rack: 'rack-a',
+        rpc_addr: '10.0.0.11:7000',
+        node_state: 'active',
+        disk: {
+          capacity_bytes: 1073741824,
+          committed_bytes: 268435456,
+          reusable_bytes: 16777216,
+          oldest_pinned_snapshot_age_secs: 12,
+          pending_free_segments: 4,
+          gc_runs_total: 3,
+          gc_reclaimed_bytes_total: 33554432,
+        },
+        memory: {
+          used_bytes: 16777216,
+          budget_bytes: 67108864,
+          cache_bytes: 8388608,
+          s3_fifo_small_entries: 12,
+          s3_fifo_main_entries: 80,
+          s3_fifo_ghost_entries: 5,
+          s3_fifo_hits_total: 90,
+          s3_fifo_misses_total: 10,
+          s3_fifo_promotions_total: 14,
+          elastic_reclaims_total: 2,
+          elastic_reclaimed_bytes_total: 4194304,
+          memory_denials_total: 0,
+        },
+        replication: {
+          role: 'primary',
+          term: 2,
+          committed_order: 100,
+          applied_order: 100,
+          fenced: false,
+          local_shards: 6,
+          local_shard_bytes: 1048576,
+          stripe_manifests: 2,
+          last_reconcile: {
+            stripes_scanned: 2,
+            stripes_repaired: 1,
+            brake_triggered: null,
+          },
+        },
+      },
+    ],
+  };
+  const auditLog = {
+    head_seq: 1,
+    entries: [
+      {
+        seq: 1,
+        timestamp_ms: 1700000000000,
+        actor: 'admin',
+        actor_role: 'console',
+        action: 'gc_trigger',
+        target: 'agent-1',
+        outcome: 'ok',
+        detail: 'swept <script>',
+        entry_hash: '0123456789abcdef',
+      },
+    ],
+  };
+
+  const html = cluster(snapshot, { clusterSnapshot, auditLog });
+  assert(!html.includes('<script>'));
+  assert(!html.includes('<img>'));
+  assert(html.includes('prod-&lt;script&gt;'));
+  assert(html.includes('agent-&lt;img&gt;'));
+  assert(html.includes('ctrl-1') && html.includes('ctrl-2'));
+  assert(html.includes('leader') && html.includes('follower'));
+  assert(html.includes('90.0%') && html.includes('12 / 80 / 5'));
+  assert(html.includes('2 stripes') && html.includes('repaired 1'));
+  assert(html.includes('data-cluster-op="gc_trigger"'));
+  assert(html.includes('data-cluster-op="join_token_issue"'));
+  assert(html.includes('swept &lt;script&gt;'));
+
+  const directHtml = cluster(snapshot, {
+    clusterSnapshot: { mode: 'direct', agents: [] },
+    auditLog: { head_seq: 0, entries: [] },
+  });
+  assert(directHtml.includes('Direct single-agent mode active'));
+  assert(directHtml.includes('No storage agents connected'));
+
+  assert.deepEqual(buildAdminOp('gc_trigger', 'agent-1', { dry_run: true }), {
+    action: 'gc_trigger',
+    target_node_id: 'agent-1',
+    mark_timeout_ms: 5000,
+    dry_run: true,
+  });
+  const modal = previewSummary({
+    action: 'node_drain',
+    target: 'agent-1',
+    ttl_seconds: 60,
+    confirmation_digest: 'deadbeefcafebabe0000',
+    impact: 'Drain <agent-1>',
+  });
+  assert(modal.includes('node_drain') && modal.includes('60s'));
+  assert(!modal.includes('<agent-1>') && modal.includes('&lt;agent-1&gt;'));
+});

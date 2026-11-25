@@ -242,6 +242,8 @@
         <nav>
           <a data-nav="overview" href="#/admin/overview"
             ><svg class="icon"><use href="#i-grid" /></svg><span>Overview</span></a
+          ><a data-nav="cluster" href="#/admin/cluster"
+            ><svg class="icon"><use href="#i-package" /></svg><span>Cluster</span></a
           ><a data-nav="volumes" href="#/admin/volumes"
             ><svg class="icon"><use href="#i-disk" /></svg><span>Volumes</span
             ><span id="nav-device-count" class="nav-count">—</span></a
@@ -457,6 +459,21 @@
         <input id="operation-confirmation" name="confirmation" autocomplete="off" required />
         <p id="operation-error" class="form-error" role="alert" hidden></p>
         <button id="operation-submit" class="button primary" type="submit">Confirm</button>
+      </form>
+    </dialog>
+    <dialog id="admin-op-dialog" class="device-dialog" aria-labelledby="admin-op-title">
+      <div class="dialog-heading">
+        <h2 id="admin-op-title">Confirm administrative action</h2>
+        <button id="admin-op-close" class="icon-button" aria-label="Close confirmation">×</button>
+      </div>
+      <form id="admin-op-form">
+        <div id="admin-op-preview"></div>
+        <label id="admin-op-confirm-label" for="admin-op-confirmation"
+          >Type the target to confirm:<span id="admin-op-expected" class="mono"></span
+        ></label>
+        <input id="admin-op-confirmation" name="confirm_target" autocomplete="off" required />
+        <p id="admin-op-error" class="form-error" role="alert" hidden></p>
+        <button id="admin-op-submit" class="button primary" type="submit">Execute</button>
       </form>
     </dialog>
     <dialog id="quick-open" class="device-dialog quick-dialog" aria-labelledby="quick-title">

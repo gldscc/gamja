@@ -19,7 +19,8 @@ pub use bootstrap::{
 pub use client::{
     AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, BlobClient, BlockAdminClient,
     BlockClient, CatalogClient, ClientConfig, CloneCapabilities, FilesClient, MetadataClient,
-    ObjectClient, StateClient,
+    ObjectClient, PooledAgentClient, PooledCatalogClient, PooledFilesClient, PooledObjectClient,
+    PooledStateClient, StateClient,
 };
 pub use control::ControllerClient;
 pub use metrics::{

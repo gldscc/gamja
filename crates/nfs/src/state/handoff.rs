@@ -721,7 +721,7 @@ fn decode(
         };
         let digest = input.fixed(32)?.try_into().unwrap();
         let response = input.opaque(config.max_reply_bytes + 24)?;
-        if response.len() < 20 || !config.allowed_peers.contains(&peer) {
+        if response.len() < 20 || !config.allows_peer(peer) {
             return Err(NfsError(SERVERFAULT));
         }
         if !replays.restore(peer, digest, response) {

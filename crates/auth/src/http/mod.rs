@@ -293,6 +293,59 @@ impl Authority {
             console::security(&mut response);
             return Ok(response);
         }
+        if method == http::Method::POST
+            && matches!(
+                path.as_str(),
+                "/console/api/admin/ops/preview" | "/console/api/admin/ops"
+            )
+        {
+            let (session_id, access) = self.admin_context(&cookie, Some(&csrf)).await?;
+            let console = self.config.console.as_ref().ok_or(Error::NotFound)?;
+            let bytes = body(request).await?;
+            if bytes.len() > 16 * 1024 {
+                return Err(Error::InvalidArgument("admin op request exceeds 16 KiB"));
+            }
+            if self.config.rbac.is_some() {
+                let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| Error::InvalidArgument("invalid admin op request JSON"))?;
+                let op = &parsed["op"];
+                let action_name = op["action"].as_str().unwrap_or("");
+                let target = op["target_node_id"]
+                    .as_str()
+                    .or_else(|| op["token_id"].as_str())
+                    .or(self.config.console_group.as_deref())
+                    .unwrap_or("*");
+                let (resource, action, object) = crate::rbac::operation(action_name, target, None)
+                    .ok_or(Error::InvalidArgument("unknown admin operation"))?;
+                if !access.resource(resource, action, &object) {
+                    return Err(Error::Unauthorized);
+                }
+            }
+            let reply = if path == "/console/api/admin/ops/preview" {
+                console
+                    .preview_admin_op(access.principal, session_id, bytes.to_vec())
+                    .await?
+            } else {
+                console
+                    .execute_admin_op(access.principal, session_id, bytes.to_vec())
+                    .await?
+            };
+            if reply.len() > 64 * 1024 {
+                return Err(Error::ResourceExhausted(
+                    "admin op reply exceeds 64 KiB".into(),
+                ));
+            }
+            let mut response = Response::new(Full::new(Bytes::from(reply)));
+            response.headers_mut().insert(
+                "content-type",
+                "application/json; charset=utf-8".parse().unwrap(),
+            );
+            response
+                .headers_mut()
+                .insert("cache-control", "no-store".parse().unwrap());
+            console::security(&mut response);
+            return Ok(response);
+        }
         if path == "/console/api/user/containers" && method == http::Method::POST {
             return self.containers_response(request, &cookie, &csrf).await;
         }
@@ -319,7 +372,10 @@ impl Authority {
         {
             return self.user_catalog(request, &cookie, &csrf, &query).await;
         }
-        if let Some(response) = self.console_response(&method, &path, &cookie).await? {
+        if let Some(response) = self
+            .console_response(&method, &path, &query, &cookie)
+            .await?
+        {
             return Ok(response);
         }
         match (method.as_str(), path.as_str()) {

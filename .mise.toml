@@ -21,9 +21,41 @@ run = "cargo build --locked -p gamja-controller"
 description = "Build the gamja-controller executable"
 run = "cargo build --locked -p gamja-controller"
 
+[tasks."build:agent"]
+description = "Build the gamja-agent storage data-plane executable"
+run = "cargo build --locked -p gamja-agent"
+
+[tasks."build:gw-s3"]
+description = "Build the gamja-gw-s3 S3 gateway executable"
+run = "cargo build --locked -p gamja-gw-s3"
+
+[tasks."build:gw-nfs"]
+description = "Build the gamja-gw-nfs NFSv4 gateway executable"
+run = "cargo build --locked -p gamja-gw-nfs"
+
+[tasks."build:gw-registry"]
+description = "Build the gamja-gw-registry OCI registry gateway executable"
+run = "cargo build --locked -p gamja-gw-registry"
+
+[tasks."build:gw-webdav"]
+description = "Build the gamja-gw-webdav WebDAV gateway executable"
+run = "cargo build --locked -p gamja-gw-webdav"
+
+[tasks."build:console"]
+description = "Build the stateless gamja-console UI and guarded admin executable"
+run = "cargo build --locked -p gamja-console"
+
+[tasks."build:csi"]
+description = "Build the gamja-csi Block CSI executable"
+run = "cargo build --locked -p gamja-csi"
+
 [tasks."build:block-csi"]
-description = "Build the Block CSI executable"
-run = "cargo build --locked -p gamja-block-csi"
+description = "Build the Block CSI executable (alias for build:csi)"
+run = "cargo build --locked -p gamja-csi"
+
+[tasks."build:msa-bins"]
+description = "Build all 9 MSA binaries required for multi-process E2E suites"
+run = "cargo build --locked -p gamja-controller -p gamja-agent -p gamja-gw-s3 -p gamja-gw-nfs -p gamja-gw-registry -p gamja-gw-webdav -p gamja-console -p gamja-csi -p gamja"
 
 [tasks."build:all"]
 description = "Build the Rust workspace"
@@ -47,22 +79,59 @@ run = "cargo test --locked -p gamja"
 
 [tasks."test:control-plane"]
 description = "Test gamja-controller HA/CA/audit and the control-outage boundary"
+depends = ["build:msa-bins"]
 run = ["cargo test --locked -p gamja-controller", "cargo test --locked -p gamja --test integration control_outage"]
 
+[tasks."test:agent"]
+description = "Run the gamja-agent package tests"
+run = "cargo test --locked -p gamja-agent"
+
+[tasks."test:gw-s3"]
+description = "Run the gamja-gw-s3 package tests"
+run = "cargo test --locked -p gamja-gw-s3"
+
+[tasks."test:gw-nfs"]
+description = "Run the gamja-gw-nfs package tests"
+run = "cargo test --locked -p gamja-gw-nfs"
+
+[tasks."test:gw-registry"]
+description = "Run the gamja-gw-registry package tests"
+run = "cargo test --locked -p gamja-gw-registry"
+
+[tasks."test:gw-webdav"]
+description = "Run the gamja-gw-webdav package tests"
+run = "cargo test --locked -p gamja-gw-webdav"
+
+[tasks."test:console"]
+description = "Run the gamja-console package tests"
+run = "cargo test --locked -p gamja-console"
+
+[tasks."test:csi"]
+description = "Run the gamja-csi Block CSI package tests"
+run = "cargo test --locked -p gamja-csi"
+
 [tasks."test:block-csi"]
-description = "Run the Block CSI package tests"
-run = "cargo test --locked -p gamja-block-csi"
+description = "Run the Block CSI package tests (alias for test:csi)"
+run = "cargo test --locked -p gamja-csi"
+
+[tasks."test:msa"]
+description = "Run all 4 real multi-process MSA E2E tests"
+depends = ["build:msa-bins"]
+run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked -p gamja --profile msa"
 
 [tasks."test:p0"]
 description = "Run ~100 curated P0 spine tests across every subsystem with dev/test-only fast-sync"
+depends = ["build:msa-bins"]
 run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked --workspace --profile p0"
 
 [tasks."test:fast"]
 description = "Run standard workspace tests with dev/test-only fast-sync"
+depends = ["build:msa-bins"]
 run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked --workspace --profile fast"
 
 [tasks."test:durability"]
 description = "Run crash, SIGKILL, flush-barrier, and recovery tests with real OS sync"
+depends = ["build:msa-bins"]
 run = "GAMJA_TEST_FAST_SYNC=0 cargo nextest run --locked --workspace --profile durability"
 
 [tasks."test:heavy"]
@@ -85,6 +154,10 @@ run = "cargo check --locked --workspace"
 description = "Check Rust workspace formatting"
 run = "cargo fmt --all --check"
 
+[tasks."check:dag"]
+description = "Verify strict Cargo dependency DAG isolation across all 9 MSA binaries"
+run = "bash .config/checks/dag.sh"
+
 [tasks."check:docker"]
 description = "Render Docker Compose and validate the native configuration"
 depends = ["build:server"]
@@ -101,5 +174,5 @@ depends = ["build:server"]
 run = "python3 .config/checks/deploy.py"
 
 [tasks."check:all"]
-description = "Check Rust formatting, compilation and both deployment formats"
-run = ["mise run check:format", "mise run check:rust", "mise run check:deploy"]
+description = "Check Rust formatting, DAG isolation, compilation and both deployment formats"
+run = ["mise run check:format", "mise run check:dag", "mise run check:rust", "mise run check:deploy"]

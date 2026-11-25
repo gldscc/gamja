@@ -1,0 +1,746 @@
+use contracts::{
+    ObjectService, StateCondition, StateMutation, StatePage, StateStore, StateValue,
+    agent::{
+        AgentAdmin, AgentStatus, AgentTelemetry, CapacityAnalysisDto, DeviceOpOutcome,
+        DeviceOpRequest, DeviceTelemetry, DiskGcStats, ElasticMemoryStats, IoTelemetryCounters,
+        NodeState, NodeStateRequest, OnlineGcReport, OnlineGcRequest, PromoteTermReply,
+        PromoteTermRequest, SealSegmentReport, SealSegmentRequest, StepDownReply, StepDownRequest,
+        StoreActivity,
+    },
+    containers::{Container, Create, Directory, Kind as ContainerKind},
+    controller::{AuditListReply, verify_audit_chain},
+    replication::{AuthorityTerm, ReconcileReport, ReplicaId, ReplicaRole, ReplicationStatus},
+    state::RecordVisit,
+};
+use gamja_console::{
+    ConsoleConfig, ConsoleNode,
+    config::{AuthSettings, BootstrapSettings},
+};
+use model::{ChunkId, DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, Result};
+use std::{
+    collections::BTreeMap,
+    io::{Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpStream},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use transport::{
+    CatalogServices, MultiplexServices, ObjectServices, ServerConfig, StateServices,
+    start_multiplex,
+};
+
+const AGENT_TOKEN: &str = "gamja-console-integration-token-32b";
+
+type ObjectMap = BTreeMap<(u64, String), (ObjectInfo, Vec<u8>)>;
+
+#[derive(Default)]
+struct MemObjects {
+    data: Mutex<ObjectMap>,
+}
+
+impl ObjectService for MemObjects {
+    fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
+        self.data
+            .lock()
+            .unwrap()
+            .get(&(dataset.0, key.to_owned()))
+            .map(|(i, _)| i.clone())
+            .ok_or(Error::NotFound)
+    }
+
+    fn put_object(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        input: &mut dyn Read,
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        let mut buf = Vec::new();
+        input.read_to_end(&mut buf)?;
+        self.put_object_bytes(dataset, key, &buf, condition, metadata)
+    }
+
+    fn put_object_bytes(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        input: &[u8],
+        _condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        let hash = ChunkId::from_bytes(input);
+        let mut map = self.data.lock().unwrap();
+        let next_gen = map.len() as u64 + 1;
+        let info = ObjectInfo::from_file(
+            dataset,
+            key.to_owned(),
+            model::FileReference {
+                export_id: [1; 16],
+                inode: next_gen,
+                generation: next_gen,
+                change: next_gen,
+            },
+            input.len() as u64,
+            Some(hash),
+            metadata.to_vec(),
+            Some(1_700_000_000),
+        )?;
+        map.insert((dataset.0, key.to_owned()), (info.clone(), input.to_vec()));
+        Ok(info)
+    }
+
+    fn get_range(
+        &self,
+        object: &ObjectInfo,
+        offset: u64,
+        length: u64,
+        output: &mut dyn Write,
+    ) -> Result<()> {
+        let map = self.data.lock().unwrap();
+        let (_, bytes) = map
+            .get(&(object.dataset_id.0, object.key.clone()))
+            .ok_or(Error::NotFound)?;
+        let start = offset as usize;
+        let end = start + length as usize;
+        output.write_all(&bytes[start..end])?;
+        Ok(())
+    }
+
+    fn delete_object(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        _condition: ObjectCondition,
+    ) -> Result<()> {
+        self.data
+            .lock()
+            .unwrap()
+            .remove(&(dataset.0, key.to_owned()))
+            .ok_or(Error::NotFound)?;
+        Ok(())
+    }
+
+    fn list_objects(
+        &self,
+        dataset: DatasetId,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ObjectPage> {
+        let map = self.data.lock().unwrap();
+        let mut items: Vec<ObjectInfo> = map
+            .iter()
+            .filter(|((ds, k), _)| {
+                *ds == dataset.0 && k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a)
+            })
+            .map(|(_, (info, _))| info.clone())
+            .take(limit + 1)
+            .collect();
+        let next_cursor = if items.len() > limit {
+            items.pop();
+            items.last().map(|i| i.key.clone())
+        } else {
+            None
+        };
+        Ok(ObjectPage {
+            objects: items,
+            next_cursor,
+        })
+    }
+
+    fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
+        let mut map = self.data.lock().unwrap();
+        let entry = map
+            .remove(&(dataset.0, source.to_owned()))
+            .ok_or(Error::NotFound)?;
+        map.insert((dataset.0, destination.to_owned()), entry);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct MemState {
+    map: Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+impl StateStore for MemState {
+    fn load(&self, key: &str) -> Result<Option<StateValue>> {
+        Ok(self.map.lock().unwrap().get(key).cloned().map(Into::into))
+    }
+
+    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        self.map
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), bytes.to_vec());
+        Ok(())
+    }
+
+    fn remove(&self, key: &str) -> Result<()> {
+        self.map.lock().unwrap().remove(key);
+        Ok(())
+    }
+
+    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
+        let guard = self.map.lock().unwrap();
+        let mut keys: Vec<String> = guard
+            .keys()
+            .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
+            .take(limit + 1)
+            .cloned()
+            .collect();
+        let next_cursor = if keys.len() > limit {
+            keys.pop();
+            keys.last().cloned()
+        } else {
+            None
+        };
+        Ok(StatePage { keys, next_cursor })
+    }
+
+    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
+        let mut guard = self.map.lock().unwrap();
+        for c in changes {
+            let current = guard.get(&c.key);
+            let ok = match c.condition {
+                StateCondition::Any => true,
+                StateCondition::Missing => current.is_none(),
+                StateCondition::Revision(rev) => {
+                    current.is_some_and(|v| ChunkId::from_bytes(v) == rev)
+                }
+            };
+            if !ok {
+                return Err(Error::Conflict("CAS conflict".into()));
+            }
+        }
+        for c in changes {
+            match &c.value {
+                Some(v) => {
+                    guard.insert(c.key.clone(), v.clone());
+                }
+                None => {
+                    guard.remove(&c.key);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()> {
+        let guard = self.map.lock().unwrap();
+        let map = guard.clone();
+        drop(guard);
+        visit(&mut |k| Ok(map.get(k).cloned().map(Into::into)))
+    }
+}
+
+struct MemCatalog {
+    buckets: Mutex<Vec<Container>>,
+}
+
+impl Default for MemCatalog {
+    fn default() -> Self {
+        Self {
+            buckets: Mutex::new(vec![Container {
+                kind: ContainerKind::Bucket,
+                id: "photos".into(),
+                name: "photos".into(),
+                dataset: 10,
+                slot: 1,
+                revision: 1,
+                read_only: false,
+            }]),
+        }
+    }
+}
+
+impl Directory for MemCatalog {
+    fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
+        Ok(self
+            .buckets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.kind == kind)
+            .cloned()
+            .collect())
+    }
+
+    fn create(&self, request: Create) -> Result<Container> {
+        let mut guard = self.buckets.lock().unwrap();
+        let next = 100 + guard.len() as u64;
+        let c = Container {
+            kind: request.kind,
+            id: request.name.clone(),
+            name: request.name,
+            dataset: next,
+            slot: guard.len() as u32 + 1,
+            revision: 1,
+            read_only: request.read_only,
+        };
+        guard.push(c.clone());
+        Ok(c)
+    }
+
+    fn delete(&self, kind: ContainerKind, id: &str, _revision: u64) -> Result<()> {
+        let mut guard = self.buckets.lock().unwrap();
+        let before = guard.len();
+        guard.retain(|c| !(c.kind == kind && (c.id == id || c.name == id)));
+        if guard.len() == before {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+
+    fn enter(&self, _dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
+        Ok(Box::new(()))
+    }
+}
+
+struct MockAgent {
+    rpc_addr: String,
+    node_state: Mutex<NodeState>,
+    gc_runs: AtomicU64,
+}
+
+impl MockAgent {
+    fn new(rpc_addr: String) -> Self {
+        Self {
+            rpc_addr,
+            node_state: Mutex::new(NodeState::Active),
+            gc_runs: AtomicU64::new(0),
+        }
+    }
+}
+
+impl AgentAdmin for MockAgent {
+    fn status(&self) -> Result<AgentStatus> {
+        Ok(self.telemetry()?.status)
+    }
+
+    fn telemetry(&self) -> Result<AgentTelemetry> {
+        let state = *self.node_state.lock().unwrap();
+        let gc_runs = self.gc_runs.load(Ordering::Relaxed);
+        Ok(AgentTelemetry {
+            status: AgentStatus {
+                replica_id: ReplicaId([1; 16]),
+                pool_id: "01".repeat(16),
+                node_id: "agent-mock-1".into(),
+                rack: "rack-a".into(),
+                node_state: state,
+                role: ReplicaRole::Standalone,
+                group_id: None,
+                last_term: AuthorityTerm(1),
+                last_order: 10,
+                committed_order: 10,
+                applied_order: 10,
+                generation: 4,
+                uptime_secs: 42,
+                version: "0.1.0".into(),
+                disk: DiskGcStats {
+                    capacity_bytes: 64 << 20,
+                    committed_bytes: 8 << 20,
+                    reusable_bytes: 2 << 20,
+                    unallocated_bytes: 56 << 20,
+                    append_only: false,
+                    oldest_pinned_snapshot_age_secs: 3,
+                    pending_free_segments: 1,
+                    gc_runs_total: gc_runs,
+                    gc_reclaimed_bytes_total: gc_runs * (4 << 20),
+                },
+                memory: ElasticMemoryStats {
+                    budget_bytes: 32 << 20,
+                    used_bytes: 4 << 20,
+                    peak_bytes: 8 << 20,
+                    cache_bytes: 2 << 20,
+                    rss_bytes: Some(16 << 20),
+                    s3_fifo_small_entries: 4,
+                    s3_fifo_main_entries: 16,
+                    s3_fifo_ghost_entries: 2,
+                    s3_fifo_hits_total: 95,
+                    s3_fifo_misses_total: 5,
+                    s3_fifo_promotions_total: 3,
+                    elastic_reclaims_total: 1,
+                    elastic_reclaimed_bytes_total: 1 << 20,
+                    memory_denials_total: 0,
+                },
+                replication: None,
+                activity: StoreActivity::default(),
+                rpc_addr: self.rpc_addr.clone(),
+                metrics_addr: None,
+            },
+            io: IoTelemetryCounters::default(),
+            devices: vec![DeviceTelemetry {
+                id: 0,
+                uuid: "ab".repeat(16),
+                path: Some("/var/lib/gamja/pool.img".into()),
+                error: None,
+                kind: "image".into(),
+                state: "ready".into(),
+                capacity_bytes: 64 << 20,
+                observed_capacity_bytes: 64 << 20,
+                committed_bytes: 8 << 20,
+                pending_bytes: 0,
+                logical_sector_bytes: 4096,
+                physical_sector_bytes: 4096,
+            }],
+        })
+    }
+
+    fn replication_status(&self) -> Result<Option<ReplicationStatus>> {
+        Ok(None)
+    }
+
+    fn trigger_online_gc(&self, request: OnlineGcRequest) -> Result<OnlineGcReport> {
+        request.validate()?;
+        let runs = self.gc_runs.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(OnlineGcReport {
+            ran: !request.dry_run,
+            generation: 4 + runs,
+            free_segments: 1,
+            retained_segments: 0,
+            reclaimed_bytes: 4 << 20,
+            detail: "mock online GC completed".into(),
+        })
+    }
+
+    fn trigger_reconcile(&self) -> Result<ReconcileReport> {
+        Ok(ReconcileReport::default())
+    }
+
+    fn set_node_state(&self, request: NodeStateRequest) -> Result<NodeState> {
+        request.validate()?;
+        *self.node_state.lock().unwrap() = request.state;
+        Ok(request.state)
+    }
+
+    fn planned_step_down(&self, _: StepDownRequest) -> Result<StepDownReply> {
+        Err(Error::InvalidArgument("not replicated"))
+    }
+
+    fn promote_term(&self, _: PromoteTermRequest) -> Result<PromoteTermReply> {
+        Err(Error::InvalidArgument("not replicated"))
+    }
+
+    fn seal_segment(&self, _: SealSegmentRequest) -> Result<SealSegmentReport> {
+        Ok(SealSegmentReport::default())
+    }
+
+    fn analyze_capacity(&self) -> Result<CapacityAnalysisDto> {
+        Ok(CapacityAnalysisDto {
+            generation: 4,
+            allocated_extent_bytes: 8 << 20,
+            ..Default::default()
+        })
+    }
+
+    fn device_op(&self, _: DeviceOpRequest) -> Result<DeviceOpOutcome> {
+        Ok(DeviceOpOutcome {
+            detail: "ok".into(),
+            analysis: None,
+            submitted: false,
+        })
+    }
+}
+
+fn http_get_raw(addr: SocketAddr, path: &str) -> Result<(u16, String)> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes())?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw)?;
+    let status = raw
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = raw
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_owned())
+        .unwrap_or_default();
+    Ok((status, body))
+}
+
+#[tokio::test]
+async fn stateless_console_serves_cluster_ui_remote_storage_and_4layer_guarded_admin_ops()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let objects = Arc::new(MemObjects::default());
+    let identity_state = Arc::new(MemState::default());
+    let web_state = Arc::new(MemState::default());
+    let catalog = Arc::new(MemCatalog::default());
+    let agent = Arc::new(MockAgent::new("127.0.0.1:7000".into()));
+
+    let mut srv_cfg = ServerConfig::loopback(0, AGENT_TOKEN);
+    srv_cfg.allow_console_admin = true;
+    let services = MultiplexServices::default()
+        .with_objects(
+            ObjectServices::scoped()
+                .with_scope("user", objects.clone())
+                .with_scope(
+                    "tenant:web-multipart-parts",
+                    Arc::new(MemObjects::default()),
+                ),
+        )
+        .with_state(
+            StateServices::new()
+                .with_namespace("identity", identity_state)
+                .with_namespace("web-multipart", web_state),
+        )
+        .with_catalog(CatalogServices::new(catalog))
+        .with_agent_admin(agent.clone());
+    let rpc_server = start_multiplex(srv_cfg, services)?;
+    let rpc_addr = rpc_server.address();
+
+    let reserve = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let bind = reserve.local_addr()?;
+    drop(reserve);
+    let origin = format!("http://{bind}");
+
+    let cfg = ConsoleConfig {
+        bind,
+        metrics_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        public_origin: origin.clone(),
+        allow_insecure_loopback: true,
+        upload_work_directory: dir.path().join("uploads"),
+        interval_seconds: 1,
+        allow_direct_admin: true,
+        auth: AuthSettings {
+            bootstrap_admin_password: Some("console-test-admin-password-123".into()),
+            ..Default::default()
+        },
+        bootstrap: Some(BootstrapSettings {
+            controller_seeds: Vec::new(),
+            join_token: None,
+            pki_dir: None,
+            node_id: Some("console-1".into()),
+            agent_addr: Some(rpc_addr),
+            tls_dir: None,
+            agent_token: Some(AGENT_TOKEN.into()),
+            agent_token_file: None,
+        }),
+        ..Default::default()
+    };
+
+    let node = ConsoleNode::start(cfg).await?;
+    let metrics_addr = node.metrics_addr().expect("metrics listener");
+    assert_eq!(http_get_raw(metrics_addr, "/livez")?.0, 200);
+    assert_eq!(http_get_raw(metrics_addr, "/readyz")?.0, 200);
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Cluster JS view asset is embedded and served cleanly.
+    let cluster_js = client
+        .get(format!("{origin}/console/assets/app/views/cluster.mjs"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cluster_js.status(), 200);
+
+    // Layer 1: unauthenticated access to cluster snapshot & admin ops fails closed (401).
+    assert_eq!(
+        client
+            .get(format!("{origin}/console/api/cluster/snapshot"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // Authenticate local admin.
+    let login = client
+        .post(format!("{origin}/auth/local/login"))
+        .header("Origin", &origin)
+        .json(&serde_json::json!({
+            "username": "admin",
+            "password": "console-test-admin-password-123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let session: serde_json::Value = login.json().await.unwrap();
+    let csrf = session["csrf_token"].as_str().unwrap().to_owned();
+
+    // Snapshot & Cluster Snapshot both succeed with live remote agent telemetry.
+    let snap: serde_json::Value = client
+        .get(format!("{origin}/console/api/snapshot"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap["source"], "agent");
+    assert_eq!(snap["devices"].as_array().unwrap().len(), 1);
+
+    let cluster_snap: serde_json::Value = client
+        .get(format!("{origin}/console/api/cluster/snapshot"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cluster_snap["mode"], "direct");
+    assert_eq!(cluster_snap["agents"][0]["node_id"], "agent-mock-1");
+
+    // Layer 2: missing Origin or bad X-CSRF-Token fails closed (401).
+    let gc_op = serde_json::json!({
+        "action": "gc_trigger",
+        "target_node_id": "agent-mock-1",
+        "mark_timeout_ms": 5000,
+        "dry_run": false
+    });
+    assert_eq!(
+        client
+            .post(format!("{origin}/console/api/admin/ops/preview"))
+            .header("Cookie", &cookie)
+            .header("X-CSRF-Token", &csrf)
+            .json(&serde_json::json!({ "op": gc_op }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .post(format!("{origin}/console/api/admin/ops/preview"))
+            .header("Origin", &origin)
+            .header("Cookie", &cookie)
+            .header("X-CSRF-Token", "wrong-csrf")
+            .json(&serde_json::json!({ "op": gc_op }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // Layer 3 Step 1: Preview returns HMAC confirmation token (60s TTL) + impact summary.
+    let preview: serde_json::Value = client
+        .post(format!("{origin}/console/api/admin/ops/preview"))
+        .header("Origin", &origin)
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .json(&serde_json::json!({ "op": gc_op }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preview["action"], "gc_trigger");
+    assert_eq!(preview["expected_confirmation"], "agent-mock-1");
+    assert_eq!(preview["ttl_seconds"], 60);
+    let token = preview["confirmation_token"].as_str().unwrap().to_owned();
+
+    // Layer 3 negative checks: wrong target (400) and forged token (401) rejected!
+    assert_eq!(
+        client
+            .post(format!("{origin}/console/api/admin/ops"))
+            .header("Origin", &origin)
+            .header("Cookie", &cookie)
+            .header("X-CSRF-Token", &csrf)
+            .json(&serde_json::json!({
+                "op": gc_op,
+                "confirmation_token": token,
+                "confirm_target": "wrong-node"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        client
+            .post(format!("{origin}/console/api/admin/ops"))
+            .header("Origin", &origin)
+            .header("Cookie", &cookie)
+            .header("X-CSRF-Token", &csrf)
+            .json(&serde_json::json!({
+                "op": gc_op,
+                "confirmation_token": "v1.9999999999.bad.sig",
+                "confirm_target": "agent-mock-1"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // Layer 3+4 execute: succeeds, runs real AgentAdmin::trigger_online_gc, appends BLAKE3 audit!
+    let exec_resp = client
+        .post(format!("{origin}/console/api/admin/ops"))
+        .header("Origin", &origin)
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .json(&serde_json::json!({
+            "op": gc_op,
+            "confirmation_token": token,
+            "confirm_target": "agent-mock-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exec_resp.status(), 200);
+    let exec_json: serde_json::Value = exec_resp.json().await.unwrap();
+    assert_eq!(exec_json["ok"], true);
+    assert_eq!(exec_json["audit_seq"], 1);
+    assert_eq!(agent.gc_runs.load(Ordering::Relaxed), 1);
+
+    // Verify immutable BLAKE3 hash-chained audit log endpoint.
+    let audit: AuditListReply = client
+        .get(format!(
+            "{origin}/console/api/admin/audit?after_seq=0&limit=32"
+        ))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(audit.head_seq, 1);
+    assert_eq!(audit.entries.len(), 1);
+    assert_eq!(audit.entries[0].action, "gc_trigger");
+    verify_audit_chain(&audit.entries, Some([0; 32]))?;
+
+    // Remote S3 bucket catalog lists buckets via :7000 CatalogClient.
+    let catalog_json: serde_json::Value = client
+        .get(format!("{origin}/console/api/user/catalog"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(catalog_json["buckets"], serde_json::json!(["photos"]));
+
+    node.shutdown().await?;
+    rpc_server.shutdown()?;
+    Ok(())
+}

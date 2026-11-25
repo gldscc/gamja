@@ -3,6 +3,7 @@ import { restorePageFocus } from './controls/pagination.mjs';
 import * as api from './api.mjs';
 import { age } from './format.mjs';
 import { overview } from './views/overview.mjs';
+import { buildAdminOp, cluster, previewSummary } from './views/cluster.mjs';
 import { volumes, deviceDetails } from './views/volumes.mjs';
 import { activity } from './views/activity.mjs';
 import { access } from './views/access.mjs';
@@ -21,6 +22,12 @@ const pages = {
     title: 'Overview',
     subtitle: '',
     render: overview,
+  },
+  cluster: {
+    label: 'Cluster',
+    title: 'Cluster',
+    subtitle: '',
+    render: cluster,
   },
   volumes: {
     label: 'Volumes',
@@ -53,6 +60,9 @@ const state = {
   refreshController: null,
   authStatus: null,
   snapshot: null,
+  clusterSnapshot: null,
+  auditLog: null,
+  pendingAdminOp: null,
   minutes: 15,
   query: '',
   devicePage: 1,
@@ -120,6 +130,9 @@ function updateSession(session) {
     state.refreshController?.abort();
     state.loading = false;
     state.snapshot = null;
+    state.clusterSnapshot = null;
+    state.auditLog = null;
+    state.pendingAdminOp = null;
     state.denied = false;
     state.devicePage = 1;
     state.operationPage = 1;
@@ -168,6 +181,7 @@ async function activateRoute() {
     clearTimeout(state.timer);
     if ($('device-dialog').open) $('device-dialog').close();
     if ($('operation-dialog').open) $('operation-dialog').close();
+    if ($('admin-op-dialog')?.open) $('admin-op-dialog').close();
     await portal.show(route.page, state.session);
   }
 }
@@ -352,6 +366,18 @@ async function refresh() {
     } catch {
       state.authStatus = null;
     }
+    if (page() === 'cluster') {
+      try {
+        state.clusterSnapshot = await api.getClusterSnapshot({ signal: controller.signal });
+      } catch {
+        state.clusterSnapshot = null;
+      }
+      try {
+        state.auditLog = await api.getAuditLog({}, { signal: controller.signal });
+      } catch {
+        state.auditLog = null;
+      }
+    }
     if (epoch !== state.authEpoch || !adminRoute()) return;
     state.offline = false;
     render();
@@ -517,6 +543,41 @@ $('mobile-menu').addEventListener('click', () => {
 $('sidebar-overlay').addEventListener('click', closeMenu);
 $('close-device').addEventListener('click', () => $('device-dialog').close());
 $('operation-close').addEventListener('click', () => $('operation-dialog').close());
+$('admin-op-close')?.addEventListener('click', () => {
+  state.pendingAdminOp = null;
+  $('admin-op-dialog').close();
+});
+$('admin-op-form')?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (!state.session || !state.pendingAdminOp) return;
+  $('admin-op-submit').disabled = true;
+  $('admin-op-error').hidden = true;
+  try {
+    const { op, preview } = state.pendingAdminOp;
+    const reply = await api.executeAdminOp(
+      op,
+      preview.confirmation_token,
+      $('admin-op-confirmation').value.trim(),
+      state.session.csrf_token,
+    );
+    state.pendingAdminOp = null;
+    $('admin-op-dialog').close();
+    toast(
+      reply.ok
+        ? `Executed (audit #${reply.audit_seq}).`
+        : `Completed with error (audit #${reply.audit_seq}): ${reply.detail}`,
+    );
+    await refresh();
+  } catch (error) {
+    $('admin-op-error').textContent =
+      error.status === 401 || error.status === 403
+        ? 'Permission denied or expired confirmation token.'
+        : 'Operation rejected. Check the typed confirmation target.';
+    $('admin-op-error').hidden = false;
+  } finally {
+    $('admin-op-submit').disabled = false;
+  }
+});
 function imageCapacity() {
   const field = $('operation-capacity');
   if (!field) return;
@@ -691,6 +752,31 @@ $('view').addEventListener('click', (event) => {
       state[key] = page;
       render();
     }
+    return;
+  }
+  const clusterOp = event.target.closest('[data-cluster-op]');
+  if (clusterOp && state.session) {
+    const action = clusterOp.dataset.clusterOp;
+    const target = clusterOp.dataset.target || '';
+    const op = buildAdminOp(action, target);
+    clusterOp.disabled = true;
+    api
+      .previewAdminOp(op, state.session.csrf_token)
+      .then((preview) => {
+        state.pendingAdminOp = { op, preview };
+        $('admin-op-title').textContent = `Confirm ${preview.action}`;
+        $('admin-op-preview').innerHTML = previewSummary(preview);
+        $('admin-op-expected').textContent = preview.expected_confirmation;
+        $('admin-op-confirmation').value = '';
+        $('admin-op-error').hidden = true;
+        $('admin-op-dialog').showModal();
+      })
+      .catch(() => {
+        toast('Could not prepare operation preview.');
+      })
+      .finally(() => {
+        clusterOp.disabled = false;
+      });
     return;
   }
   const manage = event.target.closest('[data-manage]');

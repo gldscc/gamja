@@ -588,3 +588,64 @@
 @media (max-width: 760px) {
   .operations-layout { grid-template-columns: minmax(0, 1fr); }
 }
+
+.cluster-layout {
+  display: grid;
+  gap: 20px;
+}
+.cluster-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.agent-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 16px;
+}
+.agent-card h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 550;
+}
+.agent-metrics-block + .agent-metrics-block {
+  margin-top: 14px;
+}
+.agent-metrics-block h4 {
+  margin: 0 0 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: #666;
+}
+.agent-card .key-values {
+  padding: 0;
+}
+.agent-card .management-actions {
+  margin-top: 16px;
+  margin-bottom: 0;
+}
+#admin-op-dialog {
+  width: min(520px, calc(100% - 32px));
+}
+#admin-op-confirmation {
+  width: 100%;
+  min-height: 40px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: white;
+  padding: 8px 10px;
+}
+#admin-op-confirm-label {
+  display: block;
+  margin-top: 16px;
+  margin-bottom: 6px;
+  font-size: 11px;
+}
+#admin-op-expected {
+  display: block;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+#admin-op-form .button {
+  margin-top: 18px;
+}

@@ -454,6 +454,28 @@ fn role_str(role: ReplicaRole) -> &'static str {
 pub fn render_prometheus(snapshot: &MetricsSnapshot) -> String {
     let mut out = String::with_capacity(8192);
 
+    let _ = writeln!(
+        out,
+        "# HELP gamja_node_ready Whether this Gamja node is ready to serve requests (1=ready, 0=not ready)."
+    );
+    let _ = writeln!(out, "# TYPE gamja_node_ready gauge");
+    let _ = writeln!(
+        out,
+        "gamja_node_ready {}",
+        if snapshot.is_ready() { 1 } else { 0 }
+    );
+    let _ = writeln!(
+        out,
+        "# HELP gamja_node_state Current node lifecycle state (0=active,1=cordoned,2=draining,3=maintenance,4=fenced)."
+    );
+    let _ = writeln!(out, "# TYPE gamja_node_state gauge");
+    let _ = writeln!(
+        out,
+        "gamja_node_state{{state=\"{}\"}} {}",
+        snapshot.node_state.as_str(),
+        snapshot.node_state.code()
+    );
+
     if let Some(telemetry) = &snapshot.telemetry {
         let st = &telemetry.status;
         let _ = writeln!(

@@ -159,4 +159,64 @@ fn claims_capture_glob_csv_and_policy_settings_validation() {
         Some(("devices", "replace", "group/2".into()))
     );
     assert!(operation("replace", "group", Some(u64::MAX)).is_none());
+
+    for (name, target, expected) in [
+        (
+            "join_token_issue",
+            "*",
+            ("cluster", "create", "join_tokens"),
+        ),
+        (
+            "join_token_revoke",
+            "*",
+            ("cluster", "delete", "join_tokens"),
+        ),
+        ("node_cordon", "agent-1", ("nodes", "cordon", "agent-1")),
+        ("node_uncordon", "agent-1", ("nodes", "uncordon", "agent-1")),
+        ("node_drain", "agent-1", ("nodes", "drain", "agent-1")),
+        (
+            "node_maintenance",
+            "agent-1",
+            ("nodes", "maintenance", "agent-1"),
+        ),
+        (
+            "repl_step_down",
+            "agent-1",
+            ("replication", "step_down", "agent-1"),
+        ),
+        (
+            "repl_promote",
+            "agent-1",
+            ("replication", "promote", "agent-1"),
+        ),
+        (
+            "repl_reconcile",
+            "agent-1",
+            ("replication", "reconcile", "agent-1"),
+        ),
+        ("gc_trigger", "agent-1", ("storage", "gc", "agent-1")),
+        ("audit_list", "*", ("audit", "get", "log")),
+    ] {
+        assert_eq!(
+            operation(name, target, None),
+            Some((expected.0, expected.1, expected.2.into())),
+            "unexpected RBAC mapping for {name}"
+        );
+    }
+
+    let ops_policy = policy(
+        "g, groups:developers, role:ops\n\
+         p, role:ops, storage, gc, agent-*, allow\n\
+         p, role:ops, storage, gc, agent-prod, deny\n\
+         p, role:ops, audit, get, log, allow",
+    );
+    let ops_access = ops_policy.bind(&identity());
+    let (r, a, o) = operation("gc_trigger", "agent-1", None).unwrap();
+    assert!(ops_access.allows(r, a, &o));
+    let (r, a, o) = operation("gc_trigger", "agent-prod", None).unwrap();
+    assert!(!ops_access.allows(r, a, &o));
+    let (r, a, o) = operation("audit_list", "*", None).unwrap();
+    assert!(ops_access.allows(r, a, &o));
+    let (r, a, o) = operation("join_token_issue", "*", None).unwrap();
+    assert!(!ops_access.allows(r, a, &o));
 }

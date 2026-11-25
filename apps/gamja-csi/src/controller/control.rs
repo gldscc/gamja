@@ -1,0 +1,428 @@
+//! Durable reservations and writer transitions, independent of the CSI transport.
+mod relocation;
+pub use relocation::{HeldLane, LaneRelocation, LiveRelocation, ResumedLane, RouteChange};
+
+use super::ledger::{Attachment, Ledger, MAX_VOLUMES, Phase, Volume};
+use crate::{
+    config::{self, Route, STRIPE_BYTES},
+    protocol::{PublishGrant, WriterIdentity},
+};
+use contracts::{
+    block::{Attachment as Grant, BlockAdmin, VolumeId, VolumeLayout, stripe_lane_bytes},
+    routing::{OwnerEpoch, ShardId},
+};
+use model::{ChunkId, Error};
+use std::{collections::BTreeMap, sync::Arc};
+use transport::{
+    ControllerClient,
+    control::{Client, Request},
+};
+
+pub(super) enum ControlPlaneProbe {
+    Legacy(Box<Client>),
+    Controller(ControllerClient),
+}
+
+impl ControlPlaneProbe {
+    fn probe(&self) -> model::Result<()> {
+        match self {
+            Self::Legacy(client) => client.call(&Request::Probe).map(|_| ()),
+            Self::Controller(client) => client.cluster_snapshot().map(|_| ()),
+        }
+    }
+}
+
+pub(super) struct Target {
+    pub route: Route,
+    pub capacity: u64,
+    pub node: Option<String>,
+    pub weight: u8,
+    pub admin: Arc<dyn BlockAdmin>,
+}
+
+pub(super) trait DetachAuthority: Send + Sync {
+    fn authorize_revoke(&self, node: &str) -> model::Result<()>;
+}
+
+pub(super) struct Control {
+    ledger: Ledger,
+    cluster: [u8; 16],
+    targets: BTreeMap<String, Target>,
+    failover: Option<Arc<dyn DetachAuthority>>,
+    control_plane: Option<ControlPlaneProbe>,
+    rendezvous: bool,
+}
+
+#[derive(Debug)]
+pub(super) enum Rejection {
+    ReservationConflict,
+    UnknownVolume,
+    Precondition(&'static str),
+    Limit(&'static str),
+    Backend(Error),
+}
+
+impl From<Error> for Rejection {
+    fn from(error: Error) -> Self {
+        Self::Backend(error)
+    }
+}
+
+impl Control {
+    pub(super) fn new(
+        ledger: Ledger,
+        cluster: [u8; 16],
+        targets: BTreeMap<String, Target>,
+        failover: Option<Arc<dyn DetachAuthority>>,
+        control_plane: Option<ControlPlaneProbe>,
+        rendezvous: bool,
+    ) -> model::Result<Self> {
+        let control = Self {
+            ledger,
+            cluster,
+            targets,
+            failover,
+            control_plane,
+            rendezvous,
+        };
+        control.ledger.visit(|volume| {
+            if volume.phase != Phase::Deleted {
+                control.verify(&volume)?;
+            }
+            Ok(())
+        })?;
+        Ok(control)
+    }
+}
+
+impl Control {
+    fn admit_mutation(&self) -> model::Result<()> {
+        if let Some(control) = &self.control_plane {
+            control.probe()?;
+        }
+        Ok(())
+    }
+
+    fn layout(record: &Volume) -> model::Result<VolumeLayout> {
+        VolumeLayout::new(
+            VolumeId(config::identity(&record.id)?),
+            record.bytes,
+            STRIPE_BYTES,
+            record
+                .routes
+                .iter()
+                .map(|route| ShardId(route.shard))
+                .collect(),
+        )
+    }
+
+    fn verify(&self, record: &Volume) -> model::Result<VolumeLayout> {
+        let layout = Self::layout(record)?;
+        for route in &record.routes {
+            if !self
+                .targets
+                .get(&route.pool)
+                .is_some_and(|target| target.route == *route)
+            {
+                return Err(Error::Conflict(
+                    "CSI route changed for a reserved volume".into(),
+                ));
+            }
+        }
+        Ok(layout)
+    }
+
+    fn volume_id(&self, name: &str) -> String {
+        let mut body = self.cluster.to_vec();
+        body.extend_from_slice(name.as_bytes());
+        let hash = ChunkId::from_bytes(&body);
+        config::hex(hash.0[..16].try_into().expect("volume ID prefix"))
+    }
+
+    fn reserved(&self) -> model::Result<(usize, BTreeMap<String, u64>)> {
+        let mut used = BTreeMap::<String, u64>::new();
+        let count = self.ledger.visit(|volume| {
+            if volume.phase != Phase::Deleted {
+                let layout = Self::layout(&volume)?;
+                let staging = match &volume.attachment {
+                    Attachment::MovingLane { request, phase }
+                        if *phase != super::ledger::LanePhase::Published =>
+                    {
+                        Some(&request.intent.change.destination)
+                    }
+                    _ => None,
+                };
+                for route in volume.routes.iter().chain(staging) {
+                    let entry = used.entry(route.pool.clone()).or_default();
+                    *entry = entry
+                        .checked_add(
+                            layout
+                                .shard_bytes(ShardId(route.shard))
+                                .expect("validated layout"),
+                        )
+                        .ok_or_else(|| Error::Corruption("CSI reservations overflow".into()))?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok((count, used))
+    }
+
+    fn select(
+        &self,
+        volume: [u8; 16],
+        size: u64,
+        used: &BTreeMap<String, u64>,
+    ) -> Result<[Route; 2], Rejection> {
+        let first = stripe_lane_bytes(size, STRIPE_BYTES, 2, 0).expect("two-lane layout");
+        let candidates = |lane, bytes| {
+            let mut eligible = self
+                .targets
+                .values()
+                .filter_map(|target| {
+                    let projected = used
+                        .get(&target.route.pool)
+                        .copied()
+                        .unwrap_or(0)
+                        .checked_add(bytes)?;
+                    (projected <= target.capacity).then_some((projected, target))
+                })
+                .collect::<Vec<_>>();
+            if self.rendezvous {
+                let key = placement::block_key(volume, lane);
+                eligible.sort_by_cached_key(|(_, target)| {
+                    let pool = config::identity(&target.route.pool).expect("validated CSI Pool");
+                    std::cmp::Reverse((placement::score(key, pool, target.weight), pool))
+                });
+            } else {
+                eligible.sort_unstable_by(|(a, left), (b, right)| {
+                    (u128::from(*a) * u128::from(right.capacity))
+                        .cmp(&(u128::from(*b) * u128::from(left.capacity)))
+                        .then_with(|| left.route.shard.cmp(&right.route.shard))
+                        .then_with(|| left.route.pool.cmp(&right.route.pool))
+                });
+            }
+            eligible
+        };
+        let second = candidates(1, size - first);
+        for (_, a) in candidates(0, first) {
+            if let Some((_, b)) = second.iter().find(|(_, b)| {
+                a.route.shard != b.route.shard && (a.node.is_none() || a.node != b.node)
+            }) {
+                return Ok([a.route.clone(), b.route.clone()]);
+            }
+        }
+        Err(Rejection::Limit(
+            "two independent Block owners need space for the requested volume",
+        ))
+    }
+
+    pub(super) fn create(
+        &self,
+        name: String,
+        size: u64,
+        limit: u64,
+    ) -> Result<(String, u64), Rejection> {
+        let id = self.volume_id(&name);
+        let mut record = match self.ledger.find(&id)? {
+            Some(record) => {
+                if record.name != name
+                    || record.bytes < size
+                    || (limit > 0 && record.bytes > limit)
+                    || matches!(record.phase, Phase::Deleting | Phase::Deleted)
+                {
+                    return Err(Rejection::ReservationConflict);
+                }
+                if record.phase == Phase::Creating {
+                    self.admit_mutation()?;
+                }
+                record
+            }
+            None => {
+                self.admit_mutation()?;
+                let (count, used) = self.reserved()?;
+                if count >= MAX_VOLUMES {
+                    return Err(Rejection::Limit(
+                        "CSI reservation ledger has reached its record limit",
+                    ));
+                }
+                let routes = self.select(config::identity(&id)?, size, &used)?;
+                let record = Volume {
+                    name,
+                    id,
+                    bytes: size,
+                    routes,
+                    phase: Phase::Creating,
+                    generation: 0,
+                    attachment: Attachment::Detached,
+                };
+                self.ledger.save(&record)?;
+                record
+            }
+        };
+        if record.phase == Phase::Creating {
+            self.each(&record, |route, owner, layout| {
+                owner.create(
+                    layout.volume(),
+                    OwnerEpoch(route.epoch),
+                    layout
+                        .shard_bytes(ShardId(route.shard))
+                        .expect("validated layout"),
+                )
+            })?;
+            record.phase = Phase::Ready;
+            self.ledger.save(&record)?;
+        }
+        Ok((record.id, record.bytes))
+    }
+
+    fn each(
+        &self,
+        record: &Volume,
+        mut action: impl FnMut(&Route, &dyn BlockAdmin, &VolumeLayout) -> model::Result<()>,
+    ) -> model::Result<()> {
+        let layout = self.verify(record)?;
+        for route in &record.routes {
+            action(route, self.targets[&route.pool].admin.as_ref(), &layout)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn delete(&self, id: &str) -> Result<(), Rejection> {
+        let Some(mut record) = self.find(id)? else {
+            return Ok(());
+        };
+        if record.phase == Phase::Deleted {
+            return Ok(());
+        }
+        if record.attachment != Attachment::Detached {
+            return Err(Rejection::Precondition(
+                "detach every writer before deleting the volume",
+            ));
+        }
+        self.admit_mutation()?;
+        record.phase = Phase::Deleting;
+        self.ledger.save(&record)?;
+        self.each(&record, |route, owner, layout| {
+            owner.delete(layout.volume(), OwnerEpoch(route.epoch))
+        })?;
+        record.phase = Phase::Deleted;
+        self.ledger.save(&record).map_err(Into::into)
+    }
+
+    pub(super) fn is_ready(&self, id: &str) -> Result<bool, Rejection> {
+        Ok(self
+            .find(id)?
+            .is_some_and(|record| record.phase == Phase::Ready))
+    }
+
+    fn find(&self, id: &str) -> Result<Option<Volume>, Rejection> {
+        config::identity(id)?;
+        self.ledger.find(id).map_err(Into::into)
+    }
+
+    pub(super) fn publish(&self, id: &str, node: String) -> Result<PublishGrant, Rejection> {
+        let writer = WriterIdentity::parse(&node)?.writer;
+        let mut record = self.find(id)?.ok_or(Rejection::UnknownVolume)?;
+        if record.phase != Phase::Ready {
+            return Err(Rejection::Precondition("Block volume is not ready"));
+        }
+        match &record.attachment {
+            Attachment::Detached => {
+                self.admit_mutation()?;
+                record.generation = record
+                    .generation
+                    .checked_add(1)
+                    .ok_or_else(|| Rejection::Limit("writer generations exhausted"))?;
+                record.attachment = Attachment::Attaching(node.clone());
+                self.ledger.save(&record)?;
+            }
+            Attachment::Attaching(previous) if previous == &node => self.admit_mutation()?,
+            Attachment::Active(previous) if previous == &node => {}
+            _ => {
+                return Err(Rejection::Precondition(
+                    "detach or finish fencing the prior writer",
+                ));
+            }
+        }
+        if matches!(record.attachment, Attachment::Attaching(_)) {
+            self.activate(&mut record, node, writer)?;
+        }
+        Ok(Self::grant(record))
+    }
+
+    fn activate(&self, record: &mut Volume, node: String, writer: [u8; 16]) -> model::Result<()> {
+        let attachment = Grant {
+            generation: record.generation,
+            writer,
+        };
+        self.each(record, |route, owner, layout| {
+            owner.grant(layout.volume(), OwnerEpoch(route.epoch), attachment)
+        })?;
+        record.attachment = Attachment::Active(node);
+        self.ledger.save(record)?;
+        eprintln!(
+            "csi_writer granted volume={} generation={}",
+            record.id, record.generation
+        );
+        Ok(())
+    }
+
+    fn grant(record: Volume) -> PublishGrant {
+        PublishGrant {
+            bytes: record.bytes,
+            routes: record.routes.into(),
+            generation: record.generation,
+        }
+    }
+
+    pub(super) fn unpublish(&self, id: &str, node: &str) -> Result<(), Rejection> {
+        let Some(mut record) = self.find(id)? else {
+            return Ok(());
+        };
+        let attached = match &record.attachment {
+            Attachment::Detached => return Ok(()),
+            Attachment::Attaching(attached)
+            | Attachment::Active(attached)
+            | Attachment::Revoking(attached) => attached,
+            Attachment::Relocating { .. } | Attachment::MovingLane { .. } => {
+                return Err(Rejection::Precondition(
+                    "finish the Block relocation before detaching",
+                ));
+            }
+        };
+        if !node.is_empty() && attached != node {
+            return Ok(());
+        }
+        let writer = WriterIdentity::parse(attached)?;
+        if let Some(failover) = &self.failover {
+            failover.authorize_revoke(writer.name)?;
+        }
+        let attachment = Grant {
+            writer: writer.writer,
+            generation: record.generation,
+        };
+        self.admit_mutation()?;
+        record.attachment = Attachment::Revoking(attached.clone());
+        self.ledger.save(&record)?;
+        self.revoke(&record, attachment)?;
+        record.attachment = Attachment::Detached;
+        self.ledger.save(&record)?;
+        eprintln!(
+            "csi_writer detached volume={} generation={}",
+            record.id, record.generation
+        );
+        Ok(())
+    }
+
+    fn revoke(&self, record: &Volume, attachment: Grant) -> model::Result<()> {
+        self.each(record, |route, owner, layout| {
+            owner.revoke(layout.volume(), OwnerEpoch(route.epoch), attachment)?;
+            eprintln!(
+                "csi_writer owner_revoked volume={} generation={} shard={}",
+                record.id, record.generation, route.shard,
+            );
+            Ok(())
+        })
+    }
+}
