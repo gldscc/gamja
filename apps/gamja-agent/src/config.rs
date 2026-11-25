@@ -71,6 +71,72 @@ const fn default_peer_capacity_bytes() -> u64 {
 const fn default_peer_weight() -> u8 {
     1
 }
+const fn default_gc_interval_secs() -> u64 {
+    60
+}
+const fn default_gc_bandwidth_mib_s() -> u64 {
+    64
+}
+const fn default_gc_snapshot_pin_ttl_secs() -> u64 {
+    volume::DEFAULT_SNAPSHOT_PIN_TTL.as_secs()
+}
+const fn default_gc_high_pressure_pin_ttl_secs() -> u64 {
+    volume::DEFAULT_HIGH_PRESSURE_PIN_TTL.as_secs()
+}
+
+/// Online background GC & snapshot pin starvation guard configuration (`[gc]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GcSettings {
+    /// Periodic background GC sweep interval in seconds (`0` disables timer; RPC stays enabled).
+    #[serde(default = "default_gc_interval_secs")]
+    pub interval_secs: u64,
+    /// Maximum background compaction bandwidth ceiling in MiB/s.
+    #[serde(default = "default_gc_bandwidth_mib_s")]
+    pub bandwidth_mib_s: u64,
+    /// Snapshot pin TTL in seconds under normal disk usage (`< 90%`).
+    #[serde(default = "default_gc_snapshot_pin_ttl_secs")]
+    pub snapshot_pin_ttl_secs: u64,
+    /// Tightened snapshot pin TTL in seconds under high disk usage (`>= 90%`).
+    #[serde(default = "default_gc_high_pressure_pin_ttl_secs")]
+    pub high_pressure_pin_ttl_secs: u64,
+}
+
+impl Default for GcSettings {
+    fn default() -> Self {
+        Self {
+            interval_secs: default_gc_interval_secs(),
+            bandwidth_mib_s: default_gc_bandwidth_mib_s(),
+            snapshot_pin_ttl_secs: default_gc_snapshot_pin_ttl_secs(),
+            high_pressure_pin_ttl_secs: default_gc_high_pressure_pin_ttl_secs(),
+        }
+    }
+}
+
+impl GcSettings {
+    pub fn validate(&self) -> Result<()> {
+        if self.interval_secs > 86_400
+            || !(1..=4096).contains(&self.bandwidth_mib_s)
+            || !(1..=86_400).contains(&self.snapshot_pin_ttl_secs)
+            || self.high_pressure_pin_ttl_secs == 0
+            || self.high_pressure_pin_ttl_secs > self.snapshot_pin_ttl_secs
+        {
+            return Err(Error::InvalidArgument(
+                "invalid gamja-agent online GC settings",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn to_online_gc_config(&self) -> pool::gc::OnlineGcConfig {
+        pool::gc::OnlineGcConfig {
+            max_bytes_per_sec: self.bandwidth_mib_s.saturating_mul(1024 * 1024),
+            snapshot_pin_ttl: Duration::from_secs(self.snapshot_pin_ttl_secs),
+            high_pressure_pin_ttl: Duration::from_secs(self.high_pressure_pin_ttl_secs),
+            ..pool::gc::OnlineGcConfig::default()
+        }
+    }
+}
 
 /// Storage engine tuning parameters for `gamja-agent`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -416,6 +482,8 @@ pub struct AgentConfig {
     pub limits: MemoryLimits,
     #[serde(default)]
     pub storage: StorageSettings,
+    #[serde(default)]
+    pub gc: GcSettings,
     #[serde(default = "default_workers")]
     pub max_blocking_workers: usize,
     #[serde(default = "default_drain_secs")]
@@ -492,6 +560,7 @@ impl AgentConfig {
             heartbeat_interval_ms: default_heartbeat_ms(),
             limits: MemoryLimits::default(),
             storage: StorageSettings::default(),
+            gc: GcSettings::default(),
             max_blocking_workers: default_workers(),
             drain_timeout_seconds: default_drain_secs(),
             join_candidates: Vec::new(),
@@ -600,6 +669,26 @@ impl AgentConfig {
             self.drain_timeout_seconds = v
                 .parse()
                 .map_err(|_| Error::InvalidArgument("invalid GAMJA_DRAIN_TIMEOUT_SECS"))?;
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_GC_INTERVAL_SECS") {
+            self.gc.interval_secs = v
+                .parse()
+                .map_err(|_| Error::InvalidArgument("invalid GAMJA_GC_INTERVAL_SECS"))?;
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_GC_BANDWIDTH_MIB_S") {
+            self.gc.bandwidth_mib_s = v
+                .parse()
+                .map_err(|_| Error::InvalidArgument("invalid GAMJA_GC_BANDWIDTH_MIB_S"))?;
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_GC_SNAPSHOT_PIN_TTL_SECS") {
+            self.gc.snapshot_pin_ttl_secs = v
+                .parse()
+                .map_err(|_| Error::InvalidArgument("invalid GAMJA_GC_SNAPSHOT_PIN_TTL_SECS"))?;
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_GC_HIGH_PRESSURE_PIN_TTL_SECS") {
+            self.gc.high_pressure_pin_ttl_secs = v.parse().map_err(|_| {
+                Error::InvalidArgument("invalid GAMJA_GC_HIGH_PRESSURE_PIN_TTL_SECS")
+            })?;
         }
         if let Some(v) = non_empty(&get, "GAMJA_JOIN_CANDIDATES") {
             self.join_candidates = v
@@ -788,6 +877,7 @@ impl AgentConfig {
         }
         self.expected_group()?;
         self.limits.build()?;
+        self.gc.validate()?;
         if self.devices.is_empty()
             || self.devices.len() > 32
             || self.devices.iter().collect::<BTreeSet<_>>().len() != self.devices.len()

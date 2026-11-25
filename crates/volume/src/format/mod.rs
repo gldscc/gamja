@@ -406,19 +406,33 @@ pub fn check_segment(
     id: u64,
     generation: u64,
 ) -> Result<()> {
+    let found = decode_segment_generation(p, header, id)?;
+    if found != generation {
+        return Err(invalid("stale or foreign segment identity"));
+    }
+    Ok(())
+}
+
+/// Validate a physical segment header page and return its positive allocation generation.
+pub fn decode_segment_generation(
+    p: &[u8; PAGE_BYTES],
+    header: &DeviceHeader,
+    id: u64,
+) -> Result<u64> {
     verify(p, SEGMENT_MAGIC)?;
+    let generation = get64(p, 64);
     if p[16..32] != header.group
         || p[32..48] != header.uuid
         || get32(p, 48) != header.id
         || get64(p, 56) != id
-        || get64(p, 64) != generation
         || generation == 0
     {
         return Err(invalid("stale or foreign segment identity"));
     }
     zero(&p[12..16])?;
     zero(&p[52..56])?;
-    zero(&p[72..CHECKSUM_OFFSET])
+    zero(&p[72..CHECKSUM_OFFSET])?;
+    Ok(generation)
 }
 
 pub fn physical(address: Address) -> Result<u64> {

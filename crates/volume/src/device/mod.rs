@@ -35,7 +35,7 @@ mod state;
 #[forbid(unsafe_code)]
 mod transition;
 pub(crate) use direct_io::{AlignedBuf, AlignedPage, AlignedPair, AlignedPool, DirectOp};
-pub use gc::CollectionStats;
+pub use gc::{CollectionStats, OnlineReclaimStats};
 pub use probe::{DeviceProbe, inspect_device};
 pub use queue::{DeviceIoCounters, DeviceIoStats, IoDomain, IoOp};
 pub(crate) use queue::{IoFile, IoLimits, JournalPhase, journal_phase_probe_enabled};
@@ -167,6 +167,27 @@ pub struct Group {
     metadata_headroom: Option<bool>,
     excluded: Option<u32>,
     scratch_serial: Arc<AtomicU64>,
+    prev_root_slot_gen: u64,
+    prev_root_slot_bank_differs: bool,
+    last_bank_swap_gen: u64,
+}
+
+/// Identifies one immutable physical segment allocation on a member device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SegmentRef {
+    pub device: u32,
+    pub segment: u64,
+    pub generation: u64,
+}
+
+impl SegmentRef {
+    pub const fn from_address(address: Address) -> Self {
+        Self {
+            device: address.device,
+            segment: address.segment,
+            generation: address.generation,
+        }
+    }
 }
 struct ReadDevice {
     file: Arc<IoFile>,

@@ -1,6 +1,11 @@
 //! Exact on-disk membership/counters: 25-byte full keys, no probabilistic deletion decisions.
 use model::{Error, Result};
-use volume::{PAGE_BYTES, device::Group, space::ScratchPages};
+use std::{
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+use volume::{PAGE_BYTES, Store, budget::MemoryLease, device::Group, space::ScratchPages};
 const HEADER: usize = 64;
 const SLOT: usize = 32;
 const PER_PAGE: usize = (PAGE_BYTES - HEADER) / SLOT;
@@ -171,6 +176,200 @@ pub(crate) fn pinned_block_segment(address: volume::Address) -> Key {
     let mut key = segment(address);
     key[0] = 6;
     key
+}
+
+pub(crate) fn tree_segment(address: volume::Address) -> Key {
+    let mut key = segment(address);
+    key[0] = 7;
+    key
+}
+
+/// Non-blocking exact on-disk mark table for online GC: identical `GCMARK01` 4 KiB page format,
+/// 25-byte exact keys, 48-bit counters, and per-page BLAKE3 checksums, backed by an unlinked
+/// scratch file so Phase 1 Mark uses `O(1)` RAM without ever taking `volume::Group` locks.
+pub(crate) struct OnlineMarks {
+    file: File,
+    cleanup_path: Option<PathBuf>,
+    slots: u64,
+    probes: u64,
+    _memory: MemoryLease,
+}
+
+impl Drop for OnlineMarks {
+    fn drop(&mut self) {
+        if let Some(path) = self.cleanup_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl OnlineMarks {
+    pub(crate) fn create(
+        store: &Store,
+        pages: u64,
+        max_probes: u64,
+        scratch_dir: Option<&Path>,
+    ) -> Result<Self> {
+        let slots = pages
+            .checked_mul(PER_PAGE as u64)
+            .ok_or(Error::InvalidArgument("GC mark capacity overflow"))?;
+        if slots == 0 || max_probes == 0 {
+            return Err(Error::InvalidArgument(
+                "invalid GC mark capacity/probe limit",
+            ));
+        }
+        let memory = store.reserve_memory(2 * PAGE_BYTES)?;
+        let dir = scratch_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let (mut file, path) = create_unique_scratch_file(&dir)?;
+        #[cfg(unix)]
+        let cleanup_path = {
+            // Unlink immediately on Unix so even SIGKILL leaves zero temp files behind.
+            let _ = std::fs::remove_file(&path);
+            None
+        };
+        #[cfg(not(unix))]
+        let cleanup_path = Some(path);
+
+        let mut page = [0u8; PAGE_BYTES];
+        for ordinal in 0..pages {
+            page.fill(0);
+            page[..8].copy_from_slice(b"GCMARK01");
+            page[8..16].copy_from_slice(&ordinal.to_be_bytes());
+            page[16..24].copy_from_slice(&slots.to_be_bytes());
+            seal(&mut page);
+            file.write_all(&page)?;
+        }
+
+        Ok(Self {
+            file,
+            cleanup_path,
+            slots,
+            probes: max_probes.min(slots),
+            _memory: memory,
+        })
+    }
+
+    fn read_page(&mut self, ordinal: u64) -> Result<[u8; PAGE_BYTES]> {
+        let offset = ordinal
+            .checked_mul(PAGE_BYTES as u64)
+            .ok_or(Error::InvalidArgument("GC mark page offset overflow"))?;
+        self.file.seek(SeekFrom::Start(offset))?;
+        let mut page = [0u8; PAGE_BYTES];
+        self.file.read_exact(&mut page)?;
+        verify(&page, ordinal, self.slots)?;
+        Ok(page)
+    }
+
+    fn write_page(&mut self, ordinal: u64, page: &[u8; PAGE_BYTES]) -> Result<()> {
+        let offset = ordinal
+            .checked_mul(PAGE_BYTES as u64)
+            .ok_or(Error::InvalidArgument("GC mark page offset overflow"))?;
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(page)?;
+        Ok(())
+    }
+
+    pub(crate) fn get(&mut self, key: &Key) -> Result<Option<u64>> {
+        self.find(key).map(|found| found.1)
+    }
+
+    fn find(&mut self, key: &Key) -> Result<(u64, Option<u64>)> {
+        let hash = blake3::hash(key);
+        let start = u64::from_be_bytes(hash.as_bytes()[..8].try_into().unwrap()) % self.slots;
+        let mut ordinal = u64::MAX;
+        let mut page = [0u8; PAGE_BYTES];
+        for probe in 0..self.probes {
+            let slot = (start + probe) % self.slots;
+            let wanted = slot / PER_PAGE as u64;
+            if wanted != ordinal {
+                page = self.read_page(wanted)?;
+                ordinal = wanted;
+            }
+            let offset = HEADER + (slot % PER_PAGE as u64) as usize * SLOT;
+            let stored = &page[offset..offset + SLOT];
+            match stored[0] {
+                0 => {
+                    if stored[1..].iter().any(|byte| *byte != 0) {
+                        return Err(Error::Corruption("nonzero empty GC mark slot".into()));
+                    }
+                    return Ok((slot, None));
+                }
+                1 => {
+                    if stored[1..26] == key[..] {
+                        let mut bytes = [0u8; 8];
+                        bytes[2..].copy_from_slice(&stored[26..]);
+                        return Ok((slot, Some(u64::from_be_bytes(bytes))));
+                    }
+                }
+                _ => return Err(Error::Corruption("unknown GC mark slot state".into())),
+            }
+        }
+        Err(Error::ResourceExhausted(
+            "GC exact mark probe budget exhausted".into(),
+        ))
+    }
+
+    pub(crate) fn insert(&mut self, key: &Key, value: u64) -> Result<bool> {
+        let (slot, old) = self.find(key)?;
+        if old.is_some() {
+            return Ok(false);
+        }
+        self.write_slot(slot, key, value)?;
+        Ok(true)
+    }
+
+    pub(crate) fn add(&mut self, key: &Key, value: u64) -> Result<u64> {
+        let (slot, old) = self.find(key)?;
+        let value = old
+            .unwrap_or(0)
+            .checked_add(value)
+            .filter(|value| *value <= MAX_VALUE)
+            .ok_or_else(|| Error::Corruption("GC mark counter overflow".into()))?;
+        self.write_slot(slot, key, value)?;
+        Ok(value)
+    }
+
+    fn write_slot(&mut self, slot: u64, key: &Key, value: u64) -> Result<()> {
+        if value > MAX_VALUE {
+            return Err(Error::InvalidArgument("GC mark value exceeds 48 bits"));
+        }
+        let ordinal = slot / PER_PAGE as u64;
+        let mut page = self.read_page(ordinal)?;
+        let offset = HEADER + (slot % PER_PAGE as u64) as usize * SLOT;
+        page[offset] = 1;
+        page[offset + 1..offset + 26].copy_from_slice(key);
+        page[offset + 26..offset + SLOT].copy_from_slice(&value.to_be_bytes()[2..]);
+        seal(&mut page);
+        self.write_page(ordinal, &page)
+    }
+}
+
+fn create_unique_scratch_file(dir: &Path) -> Result<(File, PathBuf)> {
+    for _ in 0..16 {
+        let mut random = [0u8; 12];
+        getrandom::fill(&mut random).map_err(|error| Error::Backend(Box::new(error)))?;
+        let mut hex = String::with_capacity(24);
+        for byte in random {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        let path = dir.join(format!("gamja-online-gc-mark-{hex}.tmp"));
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((file, path)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(Error::ResourceExhausted(
+        "failed to create unique online GC mark scratch file".into(),
+    ))
 }
 
 #[cfg(test)]

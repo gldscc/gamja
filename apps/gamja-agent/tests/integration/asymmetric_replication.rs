@@ -487,6 +487,7 @@ fn prepare_agent_node(base: &Path, spec: AgentNodeSpec<'_>) -> AgentNodeFixture 
         heartbeat_interval_ms: 5_000,
         limits: MemoryLimits::default(),
         storage: StorageSettings::default(),
+        gc: gamja_agent::config::GcSettings::default(),
         max_blocking_workers: 4,
         drain_timeout_seconds: 15,
         join_candidates: Vec::new(),

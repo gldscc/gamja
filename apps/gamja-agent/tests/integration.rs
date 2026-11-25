@@ -11,7 +11,7 @@ use contracts::{
 };
 use gamja_agent::{
     AgentConfig, AgentNode,
-    config::{BlockConfig, MemoryLimits, NfsRootConfig, StorageSettings},
+    config::{BlockConfig, GcSettings, MemoryLimits, NfsRootConfig, StorageSettings},
 };
 use model::{DatasetId, Error, ObjectCondition, Result};
 use std::{
@@ -70,6 +70,7 @@ fn standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics() ->
         heartbeat_interval_ms: 1_000,
         limits: MemoryLimits::default(),
         storage: StorageSettings::default(),
+        gc: GcSettings::default(),
         max_blocking_workers: 2,
         drain_timeout_seconds: 15,
         join_candidates: Vec::new(),
@@ -269,6 +270,148 @@ fn static_mtls_agent_enforces_spiffe_role_rbac_and_config_guards() -> Result<()>
         AgentClient::with_tls(ClientConfig::mtls(addr), &ca_pem, &admin_cert, &admin_key)?;
     assert_eq!(cli_admin.status()?.node_id, "agent-mtls-1");
 
+    node.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn online_gc_rpc_prometheus_metrics_and_env_overrides() -> Result<()> {
+    // 1. Verify GAMJA_GC_* environment variable overrides and validation bounds.
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("online-gc-agent.img");
+    drop(pool::Pool::create_image(
+        &image,
+        384 << 20,
+        volume::Limits::default(),
+    )?);
+    let token = "gamja-agent-online-gc-token-32bytes!";
+    let cfg = AgentConfig::from_env_with(|k| match k {
+        "GAMJA_NODE_ID" => Some("agent-gc-1".into()),
+        "GAMJA_DEVICES" => Some(image.to_string_lossy().into_owned()),
+        "GAMJA_AGENT_BIND" => Some("127.0.0.1:0".into()),
+        "GAMJA_METRICS_BIND" => Some("127.0.0.1:0".into()),
+        "GAMJA_AGENT_TOKEN" => Some(token.into()),
+        "GAMJA_AGENT_ALLOW_CONSOLE_ADMIN" => Some("true".into()),
+        "GAMJA_BUCKETS" => Some("data=10".into()),
+        "GAMJA_GC_INTERVAL_SECS" => Some("300".into()),
+        "GAMJA_GC_BANDWIDTH_MIB_S" => Some("32".into()),
+        "GAMJA_GC_SNAPSHOT_PIN_TTL_SECS" => Some("900".into()),
+        "GAMJA_GC_HIGH_PRESSURE_PIN_TTL_SECS" => Some("120".into()),
+        _ => None,
+    })?;
+    assert_eq!(cfg.gc.interval_secs, 300);
+    assert_eq!(cfg.gc.bandwidth_mib_s, 32);
+    assert_eq!(cfg.gc.snapshot_pin_ttl_secs, 900);
+    assert_eq!(cfg.gc.high_pressure_pin_ttl_secs, 120);
+
+    // Invalid high_pressure_pin_ttl > snapshot_pin_ttl must fail closed.
+    assert!(
+        AgentConfig::from_env_with(|k| match k {
+            "GAMJA_DEVICES" => Some(image.to_string_lossy().into_owned()),
+            "GAMJA_AGENT_TOKEN" => Some(token.into()),
+            "GAMJA_GC_SNAPSHOT_PIN_TTL_SECS" => Some("60".into()),
+            "GAMJA_GC_HIGH_PRESSURE_PIN_TTL_SECS" => Some("120".into()),
+            _ => None,
+        })
+        .is_err()
+    );
+
+    // 2. Start live gamja-agent with background `gamja-online-gc` thread + :7000 + :9090.
+    let node = AgentNode::start(cfg)?;
+    let rpc_addr = node.rpc_addr();
+    let metrics_addr = node.metrics_addr().expect("metrics listener");
+    let store = node.raw_store().expect("live store");
+
+    let objects =
+        ObjectClient::with_config(ClientConfig::new(rpc_addr, token), 1)?.with_scope("user")?;
+    let admin = AgentClient::with_config(ClientConfig::new(rpc_addr, token))?;
+
+    // Write > 1 MiB dead object (streaming path -> volume data segment) + live object, then delete dead.
+    let mut dead_payload = vec![0u8; 1_500_000];
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    for b in &mut dead_payload {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        *b = seed as u8;
+    }
+    let live_payload = vec![0x42u8; 256 * 1024];
+    objects.put_object(
+        DatasetId(10),
+        "dead-stream",
+        &mut std::io::Cursor::new(&dead_payload),
+        ObjectCondition::Missing,
+        &[],
+    )?;
+    let live_info = objects.put_object_bytes(
+        DatasetId(10),
+        "live-keep",
+        &live_payload,
+        ObjectCondition::Missing,
+        &[],
+    )?;
+    objects.delete_object(DatasetId(10), "dead-stream", ObjectCondition::Any)?;
+    store.seal_active_data_segments()?;
+
+    // Hold an active snapshot across the first trigger to verify epoch-deferred pending_free metric!
+    let pinned = store.snapshot()?;
+    let dry = admin.trigger_online_gc(OnlineGcRequest {
+        mark_timeout_ms: 10_000,
+        dry_run: true,
+    })?;
+    assert!(!dry.ran);
+    assert!(dry.detail.contains("dry_run"));
+
+    let first = admin.trigger_online_gc(OnlineGcRequest {
+        mark_timeout_ms: 30_000,
+        dry_run: false,
+    })?;
+    assert!(first.ran);
+    assert_eq!(first.reclaimed_bytes, 0);
+    assert!(store.queued_pending_free_segments() >= 1);
+
+    let (code, prom_pinned) = http_get(metrics_addr, "/metrics")?;
+    assert_eq!(code, 200);
+    assert!(prom_pinned.contains("gamja_gc_runs_total 1"));
+    assert!(prom_pinned.contains("gamja_gc_pending_free_segments "));
+    assert!(prom_pinned.contains("gamja_gc_oldest_pinned_snapshot_age_seconds "));
+    assert!(prom_pinned.contains("gamja_gc_adaptive_threshold_percent 50"));
+
+    // Drop pinned snapshot and trigger again -> physically reclaims >= 64 MiB segment!
+    drop(pinned);
+    let second = admin.trigger_online_gc(OnlineGcRequest {
+        mark_timeout_ms: 30_000,
+        dry_run: false,
+    })?;
+    assert!(second.ran);
+    assert!(
+        second.reclaimed_bytes >= volume::SEGMENT_BYTES,
+        "expected >= 1 segment reclaimed after dropping pinned snapshot: {second:?}"
+    );
+
+    let status = admin.status()?;
+    assert_eq!(status.disk.gc_runs_total, 2);
+    assert!(status.disk.gc_reclaimed_bytes_total >= volume::SEGMENT_BYTES);
+    assert_eq!(status.disk.gc_adaptive_threshold_percent, 50);
+
+    let (code, prom_after) = http_get(metrics_addr, "/metrics")?;
+    assert_eq!(code, 200);
+    assert!(prom_after.contains("gamja_gc_runs_total 2"));
+    assert!(prom_after.contains(&format!(
+        "gamja_gc_reclaimed_bytes_total {}",
+        status.disk.gc_reclaimed_bytes_total
+    )));
+    assert!(prom_after.contains("gamja_gc_adaptive_threshold_percent 50"));
+    assert!(prom_after.contains("gamja_gc_oldest_pinned_snapshot_age_seconds 0"));
+    assert!(prom_after.contains("gamja_gc_pending_free_segments "));
+
+    // Verify surviving live object is 100% intact after online compaction & reclamation.
+    let mut got = Vec::new();
+    objects.get_range(&live_info, 0, live_info.size, &mut got)?;
+    assert_eq!(got, live_payload);
+
+    // Clean shutdown stops & joins `gamja-online-gc` without stalling drain.
+    drop(store);
     node.shutdown()?;
     Ok(())
 }

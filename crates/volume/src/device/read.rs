@@ -106,6 +106,33 @@ impl Group {
         }
         Ok(total)
     }
+
+    /// Active append cursor segments (both data and metadata) currently open across all devices.
+    pub fn active_cursor_segments(&self) -> Vec<SegmentRef> {
+        let mut active = Vec::new();
+        for d in &self.devices {
+            for cursor in [d.data.as_ref(), d.metadata.as_ref()].into_iter().flatten() {
+                active.push(SegmentRef {
+                    device: d.header.id,
+                    segment: cursor.segment,
+                    generation: cursor.generation,
+                });
+            }
+        }
+        active
+    }
+
+    pub(crate) fn last_bank_swap_gen(&self) -> u64 {
+        self.last_bank_swap_gen
+    }
+
+    /// True when the inactive recovery root slot may still reference the opposite allocation bank
+    /// or an older root prior to `max_retired_at`, requiring a root-same checkpoint commit first.
+    pub(crate) fn needs_pre_reclaim_commit(&self, max_retired_at: u64) -> bool {
+        self.prev_root_slot_bank_differs
+            || self.prev_root_slot_gen < max_retired_at
+            || self.generation() <= max_retired_at
+    }
 }
 
 impl SnapshotReader {
@@ -167,6 +194,72 @@ impl SnapshotReader {
             total = total.saturating_add(free);
         }
         Ok(total)
+    }
+
+    /// Active append cursor segments (both data and metadata) captured by this immutable snapshot.
+    pub fn active_cursor_segments(&self) -> Vec<SegmentRef> {
+        let mut active = Vec::new();
+        for d in &self.inner.devices {
+            for cursor in [d.data.as_ref(), d.metadata.as_ref()].into_iter().flatten() {
+                active.push(SegmentRef {
+                    device: d.header.id,
+                    segment: cursor.segment,
+                    generation: cursor.generation,
+                });
+            }
+        }
+        active
+    }
+
+    /// Enumerate allocated, non-free, closed physical segments whose on-disk allocation generation
+    /// is strictly less than `allocated_before_gen` (excludes active write cursors and free extents).
+    pub fn allocated_closed_segments(&self, allocated_before_gen: u64) -> Result<Vec<SegmentRef>> {
+        let mut closed = Vec::new();
+        let mut header_page = AlignedPage::zeroed();
+        for d in &self.inner.devices {
+            let high = (d.tail - format::DATA_START).div_ceil(SEGMENT_BYTES);
+            let mut page_cache: Option<(usize, [u8; PAGE_BYTES])> = None;
+            for segment in 0..high {
+                if d.data.as_ref().is_some_and(|c| c.segment == segment)
+                    || d.metadata.as_ref().is_some_and(|c| c.segment == segment)
+                {
+                    continue;
+                }
+                if segment >= d.free_cursor {
+                    let ordinal = (segment / crate::space::BITS_PER_PAGE) as usize;
+                    if page_cache.as_ref().is_none_or(|(i, _)| *i != ordinal) {
+                        page_cache = Some((
+                            ordinal,
+                            d.inventory.read(
+                                &d.file,
+                                d.header.id,
+                                d.bank,
+                                d.bank_digest,
+                                ordinal,
+                            )?,
+                        ));
+                    }
+                    if crate::space::bit(
+                        &page_cache.as_ref().unwrap().1,
+                        segment % crate::space::BITS_PER_PAGE,
+                    ) {
+                        continue;
+                    }
+                }
+                let base = format::DATA_START + segment * SEGMENT_BYTES;
+                io::read(&d.file, base, header_page.as_mut_slice())?;
+                let generation =
+                    format::decode_segment_generation(&header_page, &d.header, segment)?;
+                if generation < allocated_before_gen {
+                    closed.push(SegmentRef {
+                        device: d.header.id,
+                        segment,
+                        generation,
+                    });
+                }
+            }
+        }
+        Ok(closed)
     }
     pub fn root(&self) -> Option<Address> {
         self.inner.root.app_root

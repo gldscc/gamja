@@ -286,6 +286,7 @@ impl NativeBlob {
             chunks,
             body_backing: None,
             _verified_view: None,
+            _journal_reuse: None,
             _memory: memory,
         })
     }

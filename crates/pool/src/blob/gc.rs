@@ -4,7 +4,7 @@ pub(crate) use super::format::{
 };
 pub(crate) use super::keys::{
     INDEX, LOCATOR, MANIFEST, PREFIX, SHARED_MANIFEST, STAGE, decode_locator,
-    decode_shared_manifest_key, decode_stage, index, kind_prefix, manifest_prefix, offset,
+    decode_shared_manifest_key, decode_stage, index, kind_prefix, locator, manifest_prefix, offset,
     shared_manifest, stage,
 };
 pub(crate) use super::read::{chunk, locator as read_locator};

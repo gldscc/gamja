@@ -1,16 +1,20 @@
-use std::{fmt, mem::size_of, ops::Deref, sync::Arc};
+use std::{fmt, mem::size_of, ops::Deref, sync::Arc, time::Instant};
 
-use super::{Inner, Kind, Permit, Store, fenced, lock_error};
+use super::{Inner, Permit, SnapshotPin, Store, fenced, lock_error};
 use crate::{
     Address, Error, PAGE_BYTES, Result,
     budget::{Class, Lease, VIEW_BYTES},
-    device::{Group, SnapshotReader},
+    device::{Group, SegmentRef, SnapshotReader},
     page::PageRead,
     tree::{self, Tree},
 };
 mod cached;
 
 pub(super) const ALLOCATION_OVERHEAD: usize = 128;
+
+pub(super) fn pin_expired() -> Error {
+    Error::Conflict("snapshot pin expired; retry on a fresh snapshot".into())
+}
 
 pub(super) fn reserve_cursor(inner: &Inner) -> Result<Lease> {
     inner.reserve(
@@ -24,16 +28,21 @@ pub struct Snapshot {
     pub(super) reader: SnapshotReader,
     pub(super) tree: Tree,
     pub(super) inner: Arc<Inner>,
+    pub(super) pin: Arc<SnapshotPin>,
     _view_memory: Lease,
     _permit: Permit,
 }
 
 impl Store {
     pub fn snapshot(&self) -> Result<Snapshot> {
-        let permit = self.admit(Kind::View)?;
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        let (reader, permit, pin) = self
+            .admit_published_view(None)?
+            .expect("unconditional view");
         let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
-        let reader = self.inner.published_reader()?;
-        Ok(self.snapshot_from_reader(permit, memory, reader))
+        Ok(self.snapshot_from_reader(permit, memory, reader, pin))
     }
 
     /// Return no new value when the caller cached this key at the exact published generation.
@@ -43,16 +52,57 @@ impl Store {
         key: &[u8],
         generation: u64,
     ) -> Result<Option<(u64, Option<Value>)>> {
-        let permit = self.admit(Kind::View)?;
-        let Some(reader) = self.inner.with_published_reader(|reader| {
-            (reader.generation() != generation).then(|| reader.clone())
-        })?
-        else {
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        let Some((reader, permit, pin)) = self.admit_published_view(Some(generation))? else {
             return Ok(None);
         };
         let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
-        let view = self.snapshot_from_reader(permit, memory, reader);
+        let view = self.snapshot_from_reader(permit, memory, reader, pin);
         Ok(Some((view.generation(), view.get(key)?)))
+    }
+
+    /// Atomically clone the published `SnapshotReader` and record its pinned generation in
+    /// `admission.active_views` while holding `published` (lock order: `published` -> `admission`).
+    /// This eliminates any TOCTOU window where an in-flight reader holds a pre-commit generation
+    /// that is not yet visible to `min_active_reader_gen()`.
+    fn admit_published_view(
+        &self,
+        skip_if_generation: Option<u64>,
+    ) -> Result<Option<(SnapshotReader, Permit, Arc<SnapshotPin>)>> {
+        let published = self.inner.published.lock().map_err(|_| lock_error())?;
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        let mut admission = self
+            .inner
+            .admission
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if admission.is_closed() {
+            return Err(Error::ResourceExhausted("raw store is draining".to_owned()));
+        }
+        if admission.views >= self.limits().max_read_views {
+            return Err(Error::ResourceExhausted(
+                "raw read-view limit reached".to_owned(),
+            ));
+        }
+        let reader = published
+            .as_ref()
+            .ok_or_else(|| Error::ResourceExhausted("raw store is draining".into()))?;
+        if skip_if_generation == Some(reader.generation()) {
+            return Ok(None);
+        }
+        let reader = reader.clone();
+        let (view_id, pin) = admission.admit_view(reader.generation(), Instant::now());
+        drop(admission);
+        drop(published);
+        Ok(Some((
+            reader,
+            Permit::new_view(self.inner.clone(), view_id),
+            pin,
+        )))
     }
 
     fn snapshot_from_reader(
@@ -60,12 +110,14 @@ impl Store {
         permit: Permit,
         memory: Lease,
         reader: SnapshotReader,
+        pin: Arc<SnapshotPin>,
     ) -> Snapshot {
         let tree = Tree::new(reader.root());
         Snapshot {
             reader,
             tree,
             inner: self.inner.clone(),
+            pin,
             _view_memory: memory,
             _permit: permit,
         }
@@ -121,9 +173,47 @@ impl Snapshot {
     pub fn belongs_to(&self, store: &Store) -> bool {
         Arc::ptr_eq(&self.inner, &store.inner)
     }
+
+    /// True if this snapshot's pin was revoked by the starvation guard under disk pressure.
+    pub fn is_pin_revoked(&self) -> bool {
+        self.pin.is_revoked()
+    }
+
+    pub(crate) fn check_pin(&self) -> Result<()> {
+        if self.pin.is_revoked() {
+            return Err(pin_expired());
+        }
+        Ok(())
+    }
+
+    pub(super) fn enter_read_epoch(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>> {
+        let guard = self
+            .inner
+            .read_epoch
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.pin.is_revoked() {
+            return Err(pin_expired());
+        }
+        Ok(guard)
+    }
+
     pub fn space_stats(&self) -> Result<crate::device::SpaceStats> {
+        let _epoch = self.enter_read_epoch()?;
         self.reader.space_stats()
     }
+
+    /// Active append cursor segments (data and metadata) captured by this immutable snapshot.
+    pub fn active_cursor_segments(&self) -> Vec<SegmentRef> {
+        self.reader.active_cursor_segments()
+    }
+
+    /// Enumerate allocated, non-free, closed physical segments with allocation generation `< allocated_before_gen`.
+    pub fn allocated_closed_segments(&self, allocated_before_gen: u64) -> Result<Vec<SegmentRef>> {
+        let _epoch = self.enter_read_epoch()?;
+        self.reader.allocated_closed_segments(allocated_before_gen)
+    }
+
     pub(super) fn from_reader(inner: Arc<Inner>, reader: SnapshotReader) -> Result<Self> {
         let memory = inner.reserve(VIEW_BYTES, Class::General)?;
         let mut admission = inner.admission.lock().map_err(|_| lock_error())?;
@@ -132,11 +222,12 @@ impl Snapshot {
                 "raw read-view limit reached".into(),
             ));
         }
-        let view_id = admission.admit_view();
+        let (view_id, pin) = admission.admit_view(reader.generation(), Instant::now());
         drop(admission);
         Ok(Self {
             tree: Tree::new(reader.root()),
             reader,
+            pin,
             _view_memory: memory,
             _permit: Permit::new_view(inner.clone(), view_id),
             inner,
@@ -144,23 +235,29 @@ impl Snapshot {
     }
     /// Fork this exact protected root, including during an owner drain. Never admits a newer root.
     pub fn try_clone(&self) -> Result<Self> {
+        self.check_pin()?;
         let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
+        let _epoch = self.enter_read_epoch()?;
         let mut admission = self
             .inner
             .admission
             .lock()
             .map_err(|_| super::lock_error())?;
+        // Re-check under admission lock so a concurrent revocation cannot be bypassed by cloning.
+        self.check_pin()?;
         if admission.views >= self.inner.budget.limits().max_read_views {
             return Err(Error::ResourceExhausted(
                 "raw read-view limit reached".into(),
             ));
         }
-        let view_id = admission.admit_view();
+        let (view_id, pin) = admission.admit_view(self.reader.generation(), self.pin.created);
         drop(admission);
+        drop(_epoch);
         Ok(Self {
             reader: self.reader.clone(),
             tree: self.tree,
             inner: self.inner.clone(),
+            pin,
             _view_memory: memory,
             _permit: Permit::new_view(self.inner.clone(), view_id),
         })
@@ -192,6 +289,8 @@ impl Snapshot {
         prefix: &[u8],
         visit: impl FnMut(&[u8], Option<&[u8]>) -> Result<()>,
     ) -> Result<()> {
+        self.check_pin()?;
+        previous.check_pin()?;
         if !Arc::ptr_eq(&self.inner, &previous.inner) || previous.generation() > self.generation() {
             return Err(Error::InvalidArgument(
                 "delta needs ordered snapshots of the same Store",
@@ -219,6 +318,7 @@ impl Snapshot {
         result
     }
     fn get_measured(&self, key: &[u8]) -> Result<Option<Value>> {
+        self.check_pin()?;
         let _working = self.inner.reserve(
             tree::POINT_WORKING_BYTES + crate::budget::BACKEND_WORKING_BYTES,
             Class::General,
@@ -232,6 +332,7 @@ impl Snapshot {
         mut visit: impl FnMut(usize, Option<&[u8]>) -> Result<()>,
     ) -> Result<()> {
         let started = std::time::Instant::now();
+        self.check_pin()?;
         let _working = self.inner.reserve(
             Tree::inline_batch_working_bytes(keys.len())? + crate::budget::BACKEND_WORKING_BYTES,
             Class::General,
@@ -248,18 +349,22 @@ impl Snapshot {
     }
 
     pub fn scan(&self, after: Option<&[u8]>, limit: usize) -> Result<Scan> {
+        self.check_pin()?;
         let _working = reserve_cursor(&self.inner)?;
         collect_scan(&self.tree, self, &self.inner, after, limit, false)
     }
     pub fn scan_reverse(&self, before: Option<&[u8]>, limit: usize) -> Result<Scan> {
+        self.check_pin()?;
         let _working = reserve_cursor(&self.inner)?;
         collect_scan(&self.tree, self, &self.inner, before, limit, true)
     }
     pub fn journal_segment_bytes(&self, address: Address) -> Result<u64> {
+        self.check_pin()?;
         self.inner.journal_segment_bytes(address)
     }
 
     pub fn read_bytes(&self, address: Address, output: &mut [u8]) -> Result<()> {
+        let _epoch = self.enter_read_epoch()?;
         read_payload(&self.inner, &self.reader, address, output)
     }
 }
@@ -297,11 +402,13 @@ pub(super) fn read_payload(
 }
 impl PageRead for Snapshot {
     fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
+        let _epoch = self.enter_read_epoch()?;
         self.inner
             .cache
             .read(&self.reader, &self.inner.budget, address)
     }
     fn read_verified_page(&self, address: Address) -> Result<crate::page::VerifiedPage> {
+        let _epoch = self.enter_read_epoch()?;
         self.inner
             .cache
             .read_verified(&self.reader, &self.inner.budget, address)

@@ -63,6 +63,7 @@ default-filter = """
   | test(/^owner::files_approval::tests::/)
   | test(/^replication::tests::/)
   | test(/^gc::tests::/)
+  | test(/^gc::online::tests::/)
   | test(/^protocol::state::tests::/)
 ))
 | (package(filesystem) & binary(integration) & (
@@ -89,6 +90,7 @@ default-filter = """
 | (package(gamja-agent) & binary(integration) & (
     test(/^asymmetric_replication::/)
   | test(/^shared_approval::/)
+  | test(=online_gc_rpc_prometheus_metrics_and_env_overrides)
 ))
 | (package(gamja) & binary(integration) & test(/^msa_e2e::/))
 """

@@ -14,16 +14,16 @@ mod write;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crate::{
     Address, Error, Result,
     budget::{Budget, BudgetTelemetry, Class, Limits, Stats},
-    device::{Group, SnapshotReader},
+    device::{Group, OnlineReclaimStats, SegmentRef, SnapshotReader},
 };
 
 pub use cache::CacheTelemetry;
@@ -31,6 +31,73 @@ pub use export::{Export, Row};
 pub use journal_admission::NodeJournalAdmission;
 pub use read::{Scan, Snapshot, Value};
 pub use write::Transaction;
+
+/// Default maximum lifetime of a pinned read `Snapshot` under normal disk usage (30 minutes).
+pub const DEFAULT_SNAPSHOT_PIN_TTL: Duration = Duration::from_secs(1800);
+/// Default tightened snapshot pin lifetime when disk usage reaches `HIGH_PRESSURE_DISK_USAGE_PCT` (5 minutes).
+pub const DEFAULT_HIGH_PRESSURE_PIN_TTL: Duration = Duration::from_secs(300);
+/// Disk usage percentage at/above which `high_pressure_pin_ttl` is enforced.
+pub const HIGH_PRESSURE_DISK_USAGE_PCT: u8 = 90;
+
+/// Policy governing snapshot pin starvation protection under normal and high disk pressure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotPinPolicy {
+    pub snapshot_pin_ttl: Duration,
+    pub high_pressure_pin_ttl: Duration,
+    pub high_pressure_disk_usage_pct: u8,
+}
+
+impl Default for SnapshotPinPolicy {
+    fn default() -> Self {
+        Self {
+            snapshot_pin_ttl: DEFAULT_SNAPSHOT_PIN_TTL,
+            high_pressure_pin_ttl: DEFAULT_HIGH_PRESSURE_PIN_TTL,
+            high_pressure_disk_usage_pct: HIGH_PRESSURE_DISK_USAGE_PCT,
+        }
+    }
+}
+
+impl SnapshotPinPolicy {
+    pub fn validate(&self) -> Result<()> {
+        if self.snapshot_pin_ttl.is_zero()
+            || self.high_pressure_pin_ttl.is_zero()
+            || self.high_pressure_pin_ttl > self.snapshot_pin_ttl
+            || self.high_pressure_disk_usage_pct == 0
+            || self.high_pressure_disk_usage_pct > 100
+        {
+            return Err(Error::InvalidArgument("invalid snapshot pin TTL policy"));
+        }
+        Ok(())
+    }
+
+    pub const fn effective_ttl(&self, disk_usage_pct: u8) -> Duration {
+        if disk_usage_pct >= self.high_pressure_disk_usage_pct {
+            self.high_pressure_pin_ttl
+        } else {
+            self.snapshot_pin_ttl
+        }
+    }
+}
+
+pub(crate) struct SnapshotPin {
+    pub generation: u64,
+    pub created: Instant,
+    pub revoked: AtomicBool,
+}
+
+impl SnapshotPin {
+    pub(crate) fn new(generation: u64, created: Instant) -> Self {
+        Self {
+            generation,
+            created,
+            revoked: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemoryTelemetry {
@@ -62,6 +129,14 @@ pub(crate) struct Inner {
     pub budget: Budget,
     pub cache: Arc<cache::Cache>,
     pub admission: Mutex<Admission>,
+    /// Epoch read-guard: physical snapshot reads hold a shared read lock while checking
+    /// `SnapshotPin::revoked`; pin revocation acquires and releases the write lock so no
+    /// revoked snapshot can have an in-flight physical read when segments are reclaimed.
+    pub(crate) read_epoch: RwLock<()>,
+    pub(crate) pin_policy: Mutex<SnapshotPinPolicy>,
+    /// Closed segments verified unreachable at `retired_at` generation, awaiting epoch advancement.
+    pub(crate) pending_free: Mutex<BTreeMap<SegmentRef, u64>>,
+    pub(crate) pending_free_count: AtomicU64,
     pub changed: Condvar,
     pub fenced: AtomicBool,
     pub last_pending_free_segments: AtomicU64,
@@ -83,18 +158,40 @@ pub(crate) struct Admission {
     journal_slots: Option<usize>,
     pub views: usize,
     next_view_id: u64,
-    pub(crate) active_views: BTreeMap<u64, Instant>,
+    pub(crate) active_views: BTreeMap<u64, Arc<SnapshotPin>>,
     pub waiters: usize,
     queue: Option<Box<queue::CommitQueue>>,
     journal_waiters: usize,
 }
 impl Admission {
-    pub(crate) fn admit_view(&mut self) -> u64 {
+    pub(crate) fn admit_view(
+        &mut self,
+        generation: u64,
+        created: Instant,
+    ) -> (u64, Arc<SnapshotPin>) {
         self.views += 1;
         let id = self.next_view_id;
         self.next_view_id = self.next_view_id.wrapping_add(1);
-        self.active_views.insert(id, Instant::now());
-        id
+        let pin = Arc::new(SnapshotPin::new(generation, created));
+        self.active_views.insert(id, pin.clone());
+        (id, pin)
+    }
+
+    pub(crate) fn min_active_reader_gen(&self) -> Option<u64> {
+        self.active_views
+            .values()
+            .filter(|pin| !pin.is_revoked())
+            .map(|pin| pin.generation)
+            .min()
+    }
+
+    pub(crate) fn oldest_pinned_age_secs(&self, now: Instant) -> u64 {
+        self.active_views
+            .values()
+            .filter(|pin| !pin.is_revoked())
+            .map(|pin| now.saturating_duration_since(pin.created).as_secs())
+            .max()
+            .unwrap_or(0)
     }
 
     fn release_view(&mut self, view_id: Option<u64>) {
@@ -285,6 +382,10 @@ impl Store {
                 budget,
                 cache,
                 admission: Mutex::new(Admission::default()),
+                read_epoch: RwLock::new(()),
+                pin_policy: Mutex::new(SnapshotPinPolicy::default()),
+                pending_free: Mutex::new(BTreeMap::new()),
+                pending_free_count: AtomicU64::new(0),
                 changed: Condvar::new(),
                 fenced: AtomicBool::new(false),
                 last_pending_free_segments: AtomicU64::new(0),
@@ -345,8 +446,51 @@ impl Store {
             cache: self.inner.cache.telemetry(),
         }
     }
-    /// Age in seconds of the oldest currently pinned read `Snapshot` (`0` if none active).
+    /// Configure normal and high-pressure snapshot pin TTLs for starvation protection.
+    pub fn set_snapshot_pin_policy(&self, policy: SnapshotPinPolicy) -> Result<()> {
+        policy.validate()?;
+        *self
+            .inner
+            .pin_policy
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = policy;
+        Ok(())
+    }
+
+    /// Return the currently configured snapshot pin TTL policy.
+    pub fn snapshot_pin_policy(&self) -> SnapshotPinPolicy {
+        *self
+            .inner
+            .pin_policy
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Lowest root generation pinned by any currently active, un-revoked read `Snapshot`.
+    /// Returns `None` when no live un-revoked read snapshots exist.
+    pub fn min_active_reader_gen(&self) -> Option<u64> {
+        let admission = self
+            .inner
+            .admission
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        admission.min_active_reader_gen()
+    }
+
+    /// Age in seconds of the oldest currently pinned un-revoked read `Snapshot` (`0` if none active).
     pub fn oldest_pinned_snapshot_age_secs(&self) -> u64 {
+        let admission = self
+            .inner
+            .admission
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        admission.oldest_pinned_age_secs(Instant::now())
+    }
+
+    /// Count active un-revoked read snapshots whose age at `now` exceeds the effective pin TTL
+    /// for `disk_usage_pct` (tightened at/above `high_pressure_disk_usage_pct`, default `90%`).
+    pub fn snapshot_pin_pressure_expired(&self, now: Instant, disk_usage_pct: u8) -> usize {
+        let ttl = self.snapshot_pin_policy().effective_ttl(disk_usage_pct);
         let admission = self
             .inner
             .admission
@@ -355,11 +499,279 @@ impl Store {
         admission
             .active_views
             .values()
-            .min()
-            .map_or(0, |started| started.elapsed().as_secs())
+            .filter(|pin| !pin.is_revoked() && now.saturating_duration_since(pin.created) >= ttl)
+            .count()
     }
-    /// Count of previously allocated segments marked reusable across devices without taking writer lock.
-    pub fn pending_free_segments(&self) -> u64 {
+
+    /// Revoke zombie read `Snapshot` pins exceeding their effective TTL for `disk_usage_pct`.
+    ///
+    /// Acquires the `read_epoch` write barrier after marking pins revoked so every in-flight
+    /// physical read on a revoked snapshot finishes before this method returns. Subsequent reads
+    /// through any revoked `Snapshot` fail closed with `Error::Conflict` and never touch freed
+    /// or reused segments, allowing `min_active_reader_gen` to advance safely.
+    pub fn expire_stale_snapshot_pins(&self, disk_usage_pct: u8) -> u64 {
+        self.expire_stale_snapshot_pins_at(Instant::now(), disk_usage_pct)
+    }
+
+    /// Deterministic variant of [`Self::expire_stale_snapshot_pins`] evaluated at `now`.
+    pub fn expire_stale_snapshot_pins_at(&self, now: Instant, disk_usage_pct: u8) -> u64 {
+        let ttl = self.snapshot_pin_policy().effective_ttl(disk_usage_pct);
+        let mut expired = 0u64;
+        {
+            let mut admission = self
+                .inner
+                .admission
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let mut revoked_ids = Vec::new();
+            for (&id, pin) in &admission.active_views {
+                if !pin.is_revoked() && now.saturating_duration_since(pin.created) >= ttl {
+                    pin.revoked.store(true, Ordering::Release);
+                    revoked_ids.push(id);
+                    expired = expired.saturating_add(1);
+                }
+            }
+            for id in revoked_ids {
+                admission.active_views.remove(&id);
+            }
+        }
+        if expired > 0 {
+            // Barrier: wait for all in-flight physical reads (which hold `read_epoch.read()`)
+            // to complete so no revoked snapshot can ever observe a subsequently reclaimed extent.
+            let barrier = self
+                .inner
+                .read_epoch
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            drop(barrier);
+        }
+        expired
+    }
+
+    /// Enqueue verified unreachable closed physical segments into the epoch-deferred `pending_free`
+    /// queue at `retired_at_gen`. Active write cursors are conservatively excluded.
+    ///
+    /// Segments remain un-freed until [`Self::reclaim_eligible_segments`] observes
+    /// `min_active_reader_gen > retired_at_gen` (or no active un-revoked readers hold `<= retired_at_gen`).
+    pub fn retire_closed_segments(
+        &self,
+        segments: &[SegmentRef],
+        retired_at_gen: u64,
+    ) -> Result<usize> {
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        if retired_at_gen == 0 {
+            return Err(Error::InvalidArgument("retired_at_gen must be nonzero"));
+        }
+        if segments.is_empty() {
+            return Ok(0);
+        }
+        let active_cursors = self
+            .inner
+            .published
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(SnapshotReader::active_cursor_segments)
+            .unwrap_or_default();
+
+        let mut queue = self
+            .inner
+            .pending_free
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut newly_queued = 0usize;
+        for &seg in segments {
+            if seg.generation == 0 || seg.generation > retired_at_gen {
+                continue;
+            }
+            if active_cursors
+                .iter()
+                .any(|c| c.device == seg.device && c.segment == seg.segment)
+            {
+                continue;
+            }
+            match queue.entry(seg) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(retired_at_gen);
+                    newly_queued += 1;
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    if retired_at_gen < *slot.get() {
+                        *slot.get_mut() = retired_at_gen;
+                    }
+                }
+            }
+        }
+        self.inner
+            .pending_free_count
+            .store(queue.len() as u64, Ordering::Release);
+        Ok(newly_queued)
+    }
+
+    /// Release epoch-eligible `pending_free` segments into the on-disk free-segment bank via
+    /// the 3-bank atomic swap without draining concurrent readers or writers.
+    pub fn reclaim_eligible_segments(&self) -> Result<OnlineReclaimStats> {
+        self.reclaim_eligible_segments_wait(Duration::from_secs(2))
+    }
+
+    /// Bounded-wait variant of [`Self::reclaim_eligible_segments`].
+    pub fn reclaim_eligible_segments_wait(&self, timeout: Duration) -> Result<OnlineReclaimStats> {
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        if self.inner.pending_free_count.load(Ordering::Acquire) == 0 {
+            return Ok(OnlineReclaimStats::default());
+        }
+
+        // Fast lock-free check before taking writer admission: skip if no entry is epoch-eligible.
+        {
+            let min_reader = self.min_active_reader_gen();
+            let queue = self
+                .inner
+                .pending_free
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let any_eligible = queue
+                .values()
+                .any(|&retired_at| min_reader.is_none_or(|g| g > retired_at));
+            if !any_eligible {
+                return Ok(OnlineReclaimStats::default());
+            }
+        }
+
+        let _permit = self.wait_writer_permit(timeout)?;
+        let _working = reserve_working(&self.inner)?;
+        let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
+        if group.is_fenced() {
+            self.inner.fenced.store(true, Ordering::Release);
+            return Err(fenced());
+        }
+
+        let last_swap = group.last_bank_swap_gen();
+        let pre_min_reader = self.min_active_reader_gen();
+        if pre_min_reader.is_some_and(|g| g < last_swap) {
+            return Ok(OnlineReclaimStats::default());
+        }
+        let max_pre_retired = {
+            let queue = self
+                .inner
+                .pending_free
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            queue
+                .values()
+                .copied()
+                .filter(|&retired_at| pre_min_reader.is_none_or(|g| g > retired_at))
+                .max()
+        };
+        let Some(max_pre_retired) = max_pre_retired else {
+            return Ok(OnlineReclaimStats::default());
+        };
+
+        // Ensure both recovery root slots reference the active bank and generations >= max_pre_retired,
+        // and advance `published` strictly past `max_pre_retired` BEFORE the final reader check so no
+        // new reader can obtain a generation `<= max_pre_retired` after this point.
+        if group.needs_pre_reclaim_commit(max_pre_retired) {
+            let root = group.root();
+            let commit = group.commit(root);
+            self.inner.finish_online_commit(&group, commit)?;
+        }
+
+        let min_reader = self.min_active_reader_gen();
+        if min_reader.is_some_and(|g| g < group.last_bank_swap_gen()) {
+            return Ok(OnlineReclaimStats::default());
+        }
+
+        let active_cursors = group.active_cursor_segments();
+        let eligible: Vec<(SegmentRef, u64)> = {
+            let queue = self
+                .inner
+                .pending_free
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            queue
+                .iter()
+                .filter(|&(&seg, &retired_at)| {
+                    min_reader.is_none_or(|g| g > retired_at)
+                        && !active_cursors
+                            .iter()
+                            .any(|c| c.device == seg.device && c.segment == seg.segment)
+                })
+                .map(|(&seg, &retired_at)| (seg, retired_at))
+                .collect()
+        };
+        if eligible.is_empty() {
+            return Ok(OnlineReclaimStats::default());
+        }
+
+        let seg_refs: Vec<SegmentRef> = eligible.iter().map(|&(seg, _)| seg).collect();
+        let reclaim_res = group.reclaim_closed_segments_online(&seg_refs);
+        let stats = match reclaim_res {
+            Ok(stats) => {
+                if stats.reclaimed_segments > 0 {
+                    self.inner.finish_online_commit(&group, Ok(()))?;
+                    if let Ok(free) = group.pending_free_segments() {
+                        self.inner
+                            .last_pending_free_segments
+                            .store(free, Ordering::Relaxed);
+                    }
+                }
+                stats
+            }
+            Err(error) => {
+                if group.is_fenced() {
+                    self.inner.fenced.store(true, Ordering::Release);
+                }
+                return Err(error);
+            }
+        };
+
+        {
+            let mut queue = self
+                .inner
+                .pending_free
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for (seg, _) in eligible {
+                queue.remove(&seg);
+            }
+            self.inner
+                .pending_free_count
+                .store(queue.len() as u64, Ordering::Release);
+        }
+        Ok(stats)
+    }
+
+    /// Close active payload append cursors online (0ms reader pause) so partially written segments
+    /// become closed and eligible for background compaction/reclamation.
+    pub fn seal_active_data_segments(&self) -> Result<u64> {
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        let _permit = self.wait_writer_permit(Duration::from_secs(2))?;
+        let _working = reserve_working(&self.inner)?;
+        let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
+        if group.is_fenced() {
+            self.inner.fenced.store(true, Ordering::Release);
+            return Err(fenced());
+        }
+        if !group.seal_active_data_segments()? {
+            return Ok(group.generation());
+        }
+        let root = group.root();
+        let result = group.commit(root);
+        self.inner.finish_online_commit(&group, result)
+    }
+
+    /// Segments currently queued in the epoch-deferred `pending_free` buffer awaiting reader release.
+    pub fn queued_pending_free_segments(&self) -> u64 {
+        self.inner.pending_free_count.load(Ordering::Acquire)
+    }
+
+    /// Previously allocated segments already marked reusable in the active on-disk free-segment bank.
+    pub fn reusable_free_segments(&self) -> u64 {
         let reader = self
             .inner
             .published
@@ -377,6 +789,13 @@ impl Store {
         self.inner
             .last_pending_free_segments
             .load(Ordering::Relaxed)
+    }
+
+    /// Count of segments awaiting reclamation (`pending_free` epoch queue) plus segments marked
+    /// reusable in the on-disk free bank, without taking the writer lock.
+    pub fn pending_free_segments(&self) -> u64 {
+        self.reusable_free_segments()
+            .saturating_add(self.queued_pending_free_segments())
     }
     pub fn is_fenced(&self) -> bool {
         self.inner.fenced.load(Ordering::Acquire)
@@ -424,16 +843,7 @@ impl Store {
                 }
                 admission.writers = 1;
             }
-            Kind::Journal | Kind::Collection => unreachable!("separate admission"),
-            Kind::View => {
-                if admission.views >= self.limits().max_read_views {
-                    return Err(Error::ResourceExhausted(
-                        "raw read-view limit reached".to_owned(),
-                    ));
-                }
-                let view_id = admission.admit_view();
-                return Ok(Permit::new_view(self.inner.clone(), view_id));
-            }
+            Kind::Journal | Kind::Collection | Kind::View => unreachable!("separate admission"),
         }
         Ok(Permit::new(self.inner.clone(), kind))
     }
@@ -492,7 +902,10 @@ mod observability_tests {
             assert_eq!(admission.active_views.len(), 2);
             let oldest_id = *admission.active_views.keys().next().unwrap();
             if let Some(backdated) = Instant::now().checked_sub(Duration::from_secs(7)) {
-                admission.active_views.insert(oldest_id, backdated);
+                let pinned_gen = admission.active_views[&oldest_id].generation;
+                admission
+                    .active_views
+                    .insert(oldest_id, Arc::new(SnapshotPin::new(pinned_gen, backdated)));
             }
         }
         assert!(store.oldest_pinned_snapshot_age_secs() >= 7);

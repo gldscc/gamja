@@ -666,6 +666,17 @@ pub fn render_prometheus(snapshot: &MetricsSnapshot) -> String {
             disk.gc_reclaimed_bytes_total
         );
 
+        let _ = writeln!(
+            out,
+            "# HELP gamja_gc_adaptive_threshold_percent Active adaptive live-ratio compaction threshold percent (50/70/85)."
+        );
+        let _ = writeln!(out, "# TYPE gamja_gc_adaptive_threshold_percent gauge");
+        let _ = writeln!(
+            out,
+            "gamja_gc_adaptive_threshold_percent {}",
+            disk.gc_adaptive_threshold_percent
+        );
+
         // Memory, S3-FIFO cache, and elastic reclaim metrics
         let mem = &st.memory;
         let _ = writeln!(

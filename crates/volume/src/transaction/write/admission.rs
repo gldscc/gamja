@@ -42,7 +42,7 @@ impl Store {
         self.write_with_permit(permit)
     }
 
-    fn wait_writer_permit(&self, timeout: Duration) -> Result<Permit> {
+    pub(in crate::transaction) fn wait_writer_permit(&self, timeout: Duration) -> Result<Permit> {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or(Error::InvalidArgument("writer timeout overflow"))?;

@@ -74,6 +74,8 @@ pub struct DiskGcStats {
     pub pending_free_segments: u64,
     pub gc_runs_total: u64,
     pub gc_reclaimed_bytes_total: u64,
+    #[serde(default)]
+    pub gc_adaptive_threshold_percent: u8,
 }
 
 /// Bounded memory accounting, S3-FIFO page cache, and elastic reclaim telemetry.

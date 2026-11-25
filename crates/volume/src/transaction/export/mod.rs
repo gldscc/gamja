@@ -33,6 +33,7 @@ impl<S: Borrow<Snapshot>> Export<S> {
     /// Walk an owned or borrowed admitted view without taking another read permit.
     pub fn from_snapshot(snapshot: S, after: Option<&[u8]>) -> Result<Self> {
         let view = snapshot.borrow();
+        view.check_pin()?;
         let working = reserve_cursor(&view.inner)?;
         let cursor = view.tree.cursor(after)?;
         Ok(Self {
@@ -46,6 +47,7 @@ impl<S: Borrow<Snapshot>> Export<S> {
     }
     pub fn next_row(&mut self) -> Result<Option<Row>> {
         let view = self.snapshot.borrow();
+        view.check_pin()?;
         super::read::next_row(view, &view.inner, &mut self.cursor)
     }
     pub fn snapshot(&self) -> &Snapshot {
