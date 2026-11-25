@@ -940,6 +940,61 @@ pub fn render_prometheus(snapshot: &MetricsSnapshot) -> String {
                 "gamja_ec_reconcile_brake_active {}",
                 u8::from(report.brake_triggered.is_some())
             );
+
+            let _ = writeln!(
+                out,
+                "# HELP gamja_ec_auto_sealed_segments_total Total closed segments asynchronously auto-sealed into Tier 2 EC."
+            );
+            let _ = writeln!(out, "# TYPE gamja_ec_auto_sealed_segments_total counter");
+            let _ = writeln!(
+                out,
+                "gamja_ec_auto_sealed_segments_total {}",
+                repl.auto_seal.sealed_segments_total
+            );
+
+            let _ = writeln!(
+                out,
+                "# HELP gamja_ec_auto_sealed_bytes_total Total segment bytes asynchronously auto-sealed into Tier 2 EC."
+            );
+            let _ = writeln!(out, "# TYPE gamja_ec_auto_sealed_bytes_total counter");
+            let _ = writeln!(
+                out,
+                "gamja_ec_auto_sealed_bytes_total {}",
+                repl.auto_seal.sealed_bytes_total
+            );
+
+            let _ = writeln!(
+                out,
+                "# HELP gamja_ec_orphan_pending_deletes Pending obsolete Tier 2 shards awaiting grace-window deletion."
+            );
+            let _ = writeln!(out, "# TYPE gamja_ec_orphan_pending_deletes gauge");
+            let _ = writeln!(
+                out,
+                "gamja_ec_orphan_pending_deletes {}",
+                repl.orphan_gc.pending_deletes
+            );
+
+            let orphan_deleted_total = repl
+                .orphan_gc
+                .deleted_remote_shards_total
+                .saturating_add(repl.orphan_gc.deleted_local_orphans_total);
+            let _ = writeln!(
+                out,
+                "# HELP gamja_ec_orphan_deleted_total Total obsolete Tier 2 shards deleted via grace-window sweep and local reverse-scrub."
+            );
+            let _ = writeln!(out, "# TYPE gamja_ec_orphan_deleted_total counter");
+            let _ = writeln!(out, "gamja_ec_orphan_deleted_total {orphan_deleted_total}");
+
+            let _ = writeln!(
+                out,
+                "# HELP gamja_ec_orphan_reclaimed_bytes_total Total Tier 2 shard payload bytes reclaimed by orphan shard GC."
+            );
+            let _ = writeln!(out, "# TYPE gamja_ec_orphan_reclaimed_bytes_total counter");
+            let _ = writeln!(
+                out,
+                "gamja_ec_orphan_reclaimed_bytes_total {}",
+                repl.orphan_gc.reclaimed_shard_bytes_total
+            );
         }
     }
 

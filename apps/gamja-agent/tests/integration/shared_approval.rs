@@ -156,6 +156,7 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
         limits: MemoryLimits::default(),
         storage: StorageSettings::default(),
         gc: gamja_agent::config::GcSettings::default(),
+        ec: gamja_agent::config::EcSettings::default(),
         max_blocking_workers: 4,
         drain_timeout_seconds: 15,
         join_candidates: Vec::new(),

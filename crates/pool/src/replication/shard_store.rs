@@ -15,12 +15,37 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::UNIX_EPOCH,
 };
 use volume::Store;
 
 const HEADER_BYTES: usize = 4096;
 const HEADER_MAGIC: &[u8; 8] = b"GJSHD001";
 const LOCK_STRIPES: usize = 64;
+
+/// Metadata snapshot of one committed `.shard` file discovered on disk by
+/// [`LocalShardStore::list_local_shards`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalShardEntry {
+    pub key: ShardKey,
+    /// Payload byte length excluding the 4 KiB `GJSHD001` header.
+    pub payload_bytes: u64,
+    /// Total on-disk file length in bytes (header + payload).
+    pub file_bytes: u64,
+    /// File modification timestamp in milliseconds since `UNIX_EPOCH` (`0` if unavailable).
+    pub mtime_unix_ms: u64,
+    /// BLAKE3 digest stored in the verified header (`None` if header is corrupt/truncated).
+    pub digest: Option<ShardDigest>,
+    /// Manifest epoch stored in the verified header (`None` if header is corrupt/truncated).
+    pub manifest_epoch: Option<u64>,
+}
+
+impl LocalShardEntry {
+    /// Age of this local shard in milliseconds relative to `now_unix_ms` (saturating at 0).
+    pub const fn age_ms(&self, now_unix_ms: u64) -> u64 {
+        now_unix_ms.saturating_sub(self.mtime_unix_ms)
+    }
+}
 
 /// Content-addressed local disk shard store for Tier 2 erasure-coded segments.
 pub struct LocalShardStore {
@@ -48,12 +73,73 @@ impl LocalShardStore {
         &self.root
     }
 
+    pub fn replica(&self) -> ReplicaId {
+        self.replica
+    }
+
     /// Return the exact on-disk path for `key` (`<root>/<seg[0..2]>/<seg>-<idx:02x>.shard`).
     pub fn shard_path(&self, key: ShardKey) -> PathBuf {
         let hex = key.segment.to_hex();
         self.root
             .join(&hex[..2])
             .join(format!("{hex}-{:02x}.shard", key.shard_index))
+    }
+
+    /// Enumerate all committed `.shard` files currently stored on disk, returning their
+    /// [`ShardKey`], payload/file size, modification timestamp, and parsed header identity.
+    pub fn list_local_shards(&self) -> Result<Vec<LocalShardEntry>> {
+        let mut entries = Vec::new();
+        for bucket in fs::read_dir(&self.root)? {
+            let bucket = bucket?;
+            if !bucket.file_type()?.is_dir() {
+                continue;
+            }
+            for item in fs::read_dir(bucket.path())? {
+                let item = item?;
+                let file_name = item.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                if name.starts_with(".tmp-") || !name.ends_with(".shard") {
+                    continue;
+                }
+                let Some(key) = parse_shard_filename(name) else {
+                    continue;
+                };
+                let _stripe_lock = self.lock_stripe(key)?;
+                let path = item.path();
+                let mut file = match File::open(&path) {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err.into()),
+                };
+                let metadata = file.metadata()?;
+                if !metadata.is_file() {
+                    continue;
+                }
+                let file_bytes = metadata.len();
+                let mtime_unix_ms = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64);
+                let (payload_bytes, digest, manifest_epoch) =
+                    match self.read_header_and_check_len(&mut file, key) {
+                        Ok(hdr) => (hdr.len, Some(hdr.digest), Some(hdr.manifest_epoch)),
+                        Err(_) => (file_bytes.saturating_sub(HEADER_BYTES as u64), None, None),
+                    };
+                entries.push(LocalShardEntry {
+                    key,
+                    payload_bytes,
+                    file_bytes,
+                    mtime_unix_ms,
+                    digest,
+                    manifest_epoch,
+                });
+            }
+        }
+        entries.sort_by_key(|entry| entry.key);
+        Ok(entries)
     }
 
     /// Count stored `.shard` files and their aggregate payload bytes without reading payloads.
@@ -369,6 +455,28 @@ impl ShardStore for LocalShardStore {
             Err(err) => Err(err.into()),
         }
     }
+}
+
+fn parse_shard_filename(name: &str) -> Option<ShardKey> {
+    let stem = name.strip_suffix(".shard")?;
+    let (seg_hex, idx_hex) = stem.split_once('-')?;
+    if seg_hex.len() != 32 || idx_hex.len() != 2 {
+        return None;
+    }
+    if !idx_hex
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let segment = SegmentId::from_hex(seg_hex).ok()?;
+    let shard_index = u8::from_str_radix(idx_hex, 16).ok()?;
+    let key = ShardKey {
+        segment,
+        shard_index,
+    };
+    key.validate().ok()?;
+    Some(key)
 }
 
 fn encode_header(meta: &ShardMeta) -> [u8; HEADER_BYTES] {

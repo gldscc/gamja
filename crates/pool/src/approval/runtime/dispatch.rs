@@ -179,6 +179,15 @@ impl Runtime {
                                                 PreparedContext::Manifest(ctx),
                                             )
                                         }),
+                                    Action::DeleteStripeManifest(segment, expected_epoch) => shared
+                                        .manifests
+                                        .prepare_delete_batch(segment, expected_epoch)
+                                        .map(|(stage, ctx)| {
+                                            (
+                                                PreparedStage::Manifest(Box::new(stage)),
+                                                PreparedContext::Manifest(ctx),
+                                            )
+                                        }),
                                     _ => Err(Error::Corruption(
                                         "approval command and reservation differ".into(),
                                     )),
@@ -260,13 +269,18 @@ impl Runtime {
                                     }
                                     PreparedStage::Manifest(stage) => {
                                         let (epoch, encoded, payload) = stage.batch_parts();
-                                        frame_buf[0] = payload;
+                                        let frames: &[&[u8]] = if payload.is_empty() {
+                                            &[]
+                                        } else {
+                                            frame_buf[0] = payload;
+                                            &frame_buf[..1]
+                                        };
                                         records.push(BatchRecord {
                                             batch_index,
                                             epoch,
                                             encoded,
                                             descriptor: &[],
-                                            frames: &frame_buf[..1],
+                                            frames,
                                         });
                                     }
                                 }

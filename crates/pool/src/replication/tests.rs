@@ -9,7 +9,7 @@ use contracts::{
         AuthorityTerm, BrakeReason, ErasureScheme, FetchLogReply, FetchLogRequest, QuorumReplica,
         ReadFenceReply, ReadFenceRequest, ReconcilePolicy, ReplicaGroupId, ReplicaId,
         ReplicateReply, ReplicatedBatch, SegmentId, ShardDigest, ShardKey, ShardMeta, ShardStore,
-        StripeHealth, StripeState,
+        StripeHealth, StripeManifest, StripeState,
     },
     routing::{OwnerEpoch, ShardId},
 };
@@ -1987,5 +1987,798 @@ fn tier2_self_healer_enforces_all_three_safety_brakes_deterministically() -> Res
     assert!(!rep1.degraded);
     assert!(!rep2.degraded);
     assert!(!rep3.degraded);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6 Slice 6B: Tier 2 Async Auto-Sealing & Grace-Window Orphan Shard GC
+// ---------------------------------------------------------------------------
+
+struct FailingManifestStore;
+
+impl ManifestStore for FailingManifestStore {
+    fn get_manifest(&self, _segment: SegmentId) -> Result<Option<StripeManifest>> {
+        Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "simulated manifest store lookup outage",
+        )))
+    }
+
+    fn list_manifests(
+        &self,
+        _after: Option<SegmentId>,
+        _limit: usize,
+    ) -> Result<Vec<StripeManifest>> {
+        Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "simulated manifest store list outage",
+        )))
+    }
+
+    fn commit_manifest(
+        &self,
+        _manifest: &StripeManifest,
+        _expected_epoch: Option<u64>,
+    ) -> Result<()> {
+        Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "simulated manifest store commit outage",
+        )))
+    }
+
+    fn delete_manifest(&self, _segment: SegmentId, _expected_epoch: Option<u64>) -> Result<bool> {
+        Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "simulated manifest store delete outage",
+        )))
+    }
+
+    fn count_manifests(&self) -> Result<u64> {
+        Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "simulated manifest store count outage",
+        )))
+    }
+}
+
+#[test]
+fn tier2_auto_sealer_seals_closed_segment_idempotently_and_skips_insufficient_domains() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let group = id_group(61);
+
+    let img_p = create_pool_image(dir.path(), "auto-p.img")?;
+    let img_f1 = create_pool_image(dir.path(), "auto-f1.img")?;
+    let rt_p = open_shared_runtime(&img_p)?;
+    let rt_f1 = open_shared_runtime(&img_f1)?;
+
+    let state_p = Arc::new(ReplState::new(rt_p.pool().raw_store()));
+    let log_p = Arc::new(CatchupLog::open(
+        dir.path().join("clog-p"),
+        rt_p.pool().raw_store(),
+        DEFAULT_MAX_CATCHUP_BYTES,
+    )?);
+    let applier_f1 = Arc::new(ReplicaApplier::new(
+        group,
+        id_replica(2),
+        rt_f1.clone(),
+        Arc::new(ReplState::new(rt_f1.pool().raw_store())),
+        Arc::new(CatchupLog::open(
+            dir.path().join("clog-f1"),
+            rt_f1.pool().raw_store(),
+            DEFAULT_MAX_CATCHUP_BYTES,
+        )?),
+    )?);
+    let coord = QuorumCoordinator::new(
+        QuorumConfig::new(group, id_replica(1), AuthorityTerm(1)),
+        vec![QuorumPeer {
+            replica: id_replica(2),
+            node: "node-02".into(),
+            client: applier_f1,
+        }],
+        state_p,
+        log_p,
+        0,
+        AuthorityTerm::ZERO,
+    )?;
+    rt_p.attach_quorum(coord.clone())?;
+    let workers = DispatchWorkers::start(&rt_p, 1);
+
+    // Populate a real closed physical segment in primary Store via Put + seal_active_data_segments().
+    let store = rt_p.pool().raw_store();
+    let obj_payload = pattern_bytes(192 * 1024 + 19, 0x3b);
+    rt_p.pool()
+        .user_objects_with_threshold(0)?
+        .put_object_bytes(
+            DatasetId(10),
+            "cold-candidate.bin",
+            &obj_payload,
+            ObjectCondition::Missing,
+            &[],
+        )?;
+    store.seal_active_data_segments()?;
+
+    let snap = store.snapshot()?;
+    let closed = snap.allocated_closed_segments(snap.generation().saturating_add(1))?;
+    assert!(
+        !closed.is_empty(),
+        "expected at least one closed immutable segment after seal_active_data_segments"
+    );
+    let expected_by_seg: BTreeMap<SegmentId, Vec<u8>> = closed
+        .iter()
+        .map(|&seg| {
+            let id = segment_id_for_ref(group, seg);
+            let bytes = read_closed_segment_bytes(&snap, seg).unwrap();
+            (id, bytes)
+        })
+        .collect();
+    drop(snap);
+
+    // Build 3 failure-domain-disjoint LocalShardStores.
+    let mut targets = Vec::new();
+    let mut local_stores = BTreeMap::new();
+    let mut shard_stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
+    for idx in 1..=3u8 {
+        targets.push(make_target(idx, &format!("rack-{idx}")));
+        let local = Arc::new(LocalShardStore::open(
+            id_replica(idx),
+            dir.path().join(format!("shards-{idx}")),
+            store.clone(),
+        )?);
+        local_stores.insert(id_replica(idx), local.clone());
+        shard_stores.insert(id_replica(idx), local);
+    }
+
+    let sealer = Arc::new(SegmentSealer::new(
+        store.clone(),
+        dir.path().join("seal-tmp"),
+    )?);
+    let clock = ManualClock::new(1_000_000);
+    let mut cfg = AutoSealerConfig::new(group, id_replica(1), ErasureScheme::RS_2_1);
+    cfg.sleep_on_throttle = false;
+    cfg.max_bytes_per_sec = 4 * 1024 * 1024;
+    let auto_sealer = AutoSealer::new(
+        store.clone(),
+        sealer,
+        dir.path().join("auto-seal-tmp"),
+        cfg,
+        clock.clone(),
+    )?;
+
+    // 1. Single-node cluster (< 3 disjoint domains for RS(2,1)) -> clean skip with ZERO errors!
+    let single_node = ClusterSnapshot {
+        targets: vec![targets[0].clone()],
+        stores: BTreeMap::from([(id_replica(1), shard_stores[&id_replica(1)].clone())]),
+    };
+    let skip_single = auto_sealer.sweep_store(
+        rt_p.as_ref(),
+        &single_node,
+        Some(&local_stores[&id_replica(1)]),
+    )?;
+    assert_eq!(skip_single.segments_sealed, 0);
+    assert_eq!(skip_single.errors, 0);
+    assert!(skip_single.skipped_insufficient_domains >= 1);
+    assert_eq!(auto_sealer.stats().errors_total, 0);
+    assert_eq!(auto_sealer.stats().skipped_insufficient_domains_total, 1);
+
+    // 2. 3-node cluster under LRC(12,2,2) (needs 16 domains) -> clean skip with ZERO errors!
+    let full_cluster = ClusterSnapshot {
+        targets: targets.clone(),
+        stores: shard_stores.clone(),
+    };
+    let skip_lrc = auto_sealer.sweep_store_with_options(
+        rt_p.as_ref(),
+        &full_cluster,
+        Some(&local_stores[&id_replica(1)]),
+        None,
+        Some(ErasureScheme::LRC_12_2_2),
+        false,
+    )?;
+    assert_eq!(skip_lrc.segments_sealed, 0);
+    assert_eq!(skip_lrc.errors, 0);
+    assert!(skip_lrc.skipped_insufficient_domains >= 1);
+    assert_eq!(auto_sealer.stats().skipped_insufficient_domains_total, 2);
+
+    // 3. 3-node RS(2,1) with 1 unhealthy domain -> clean skip with ZERO errors!
+    let mut degraded_targets = targets.clone();
+    degraded_targets[2].unhealthy = true;
+    let degraded_cluster = ClusterSnapshot {
+        targets: degraded_targets,
+        stores: shard_stores.clone(),
+    };
+    let skip_unhealthy = auto_sealer.sweep_store(
+        rt_p.as_ref(),
+        &degraded_cluster,
+        Some(&local_stores[&id_replica(1)]),
+    )?;
+    assert_eq!(skip_unhealthy.segments_sealed, 0);
+    assert_eq!(skip_unhealthy.errors, 0);
+    assert!(skip_unhealthy.skipped_insufficient_domains >= 1);
+
+    // 4. Healthy 3-node RS(2,1) cluster -> seals closed segment(s) + commits via RPL1 to Follower!
+    let sealed_report = auto_sealer.sweep_store(
+        rt_p.as_ref(),
+        &full_cluster,
+        Some(&local_stores[&id_replica(1)]),
+    )?;
+    assert_eq!(sealed_report.errors, 0);
+    assert_eq!(sealed_report.segments_sealed, expected_by_seg.len() as u64);
+    assert!(sealed_report.bytes_sealed > 0);
+    assert_eq!(sealed_report.sealed_manifests.len(), expected_by_seg.len());
+
+    let reader = ErasureReader::new(store.clone(), shard_stores.clone());
+    for manifest in &sealed_report.sealed_manifests {
+        assert!(manifest.hot_local_released);
+        assert_eq!(manifest.state, StripeState::Sealed);
+        assert_eq!(
+            rt_p.get_stripe_manifest(manifest.segment)?,
+            Some(manifest.clone())
+        );
+        assert_eq!(
+            rt_f1.get_stripe_manifest(manifest.segment)?,
+            Some(manifest.clone())
+        );
+        let (reconstructed, rrep) = reader.read_segment_to_vec(manifest)?;
+        assert_eq!(reconstructed, expected_by_seg[&manifest.segment]);
+        assert!(!rrep.degraded);
+    }
+
+    // 5. Idempotent re-run skips all already-sealed segments cleanly with 0 new seals and 0 errors!
+    let second = auto_sealer.sweep_store(
+        rt_p.as_ref(),
+        &full_cluster,
+        Some(&local_stores[&id_replica(1)]),
+    )?;
+    assert_eq!(second.segments_sealed, 0);
+    assert_eq!(second.segments_already_sealed, expected_by_seg.len() as u64);
+    assert_eq!(second.errors, 0);
+
+    // 6. Staged local file sealing reclaims the redundant local copy + any stray local shard,
+    //    retaining ONLY the single shard assigned to `local_replica` (replica 1).
+    let staged_seg = id_segment(0x91);
+    let staged_bytes = pattern_bytes(131_072, 0x77);
+    let staged_path = dir.path().join("staged-hot.seg");
+    std::fs::write(&staged_path, &staged_bytes)?;
+    // Pre-plant a stray shard at index 0, 1, 2 on replica 1 before commit to prove cleanup.
+    for stray_idx in 0..3u8 {
+        let dummy = vec![0xee; 65_536];
+        local_stores[&id_replica(1)].put_shard(
+            ShardMeta {
+                key: ShardKey {
+                    segment: staged_seg,
+                    shard_index: stray_idx,
+                },
+                len: dummy.len() as u64,
+                digest: ShardDigest::from_bytes(&dummy),
+                manifest_epoch: 1,
+            },
+            &mut Cursor::new(&dummy),
+        )?;
+    }
+    clock.advance_secs(5);
+    let staged_manifest = auto_sealer
+        .seal_staged_file(
+            staged_seg,
+            &staged_path,
+            rt_p.as_ref(),
+            &full_cluster,
+            Some(&local_stores[&id_replica(1)]),
+        )?
+        .expect("staged file must seal");
+    assert!(
+        !staged_path.exists(),
+        "redundant local full-segment file must be reclaimed after commit"
+    );
+    let local_for_staged: Vec<_> = local_stores[&id_replica(1)]
+        .list_local_shards()?
+        .into_iter()
+        .filter(|e| e.key.segment == staged_seg)
+        .collect();
+    let assigned_on_1 = staged_manifest
+        .shards
+        .iter()
+        .find(|p| p.replica == id_replica(1))
+        .map(|p| p.shard_index);
+    assert_eq!(
+        local_for_staged.len(),
+        usize::from(assigned_on_1.is_some()),
+        "replica 1 must retain ONLY its single assigned shard for staged_seg"
+    );
+    if let Some(expected_idx) = assigned_on_1 {
+        assert_eq!(local_for_staged[0].key.shard_index, expected_idx);
+    }
+    let (staged_read, _) = reader.read_segment_to_vec(&staged_manifest)?;
+    assert_eq!(staged_read, staged_bytes);
+
+    let stats = auto_sealer.stats();
+    assert_eq!(
+        stats.sealed_segments_total,
+        expected_by_seg.len() as u64 + 1
+    );
+    assert_eq!(
+        stats.sealed_bytes_total,
+        sealed_report.bytes_sealed + staged_bytes.len() as u64
+    );
+    assert_eq!(stats.errors_total, 0);
+    assert!(stats.last_seal_unix_ms > 0);
+
+    // 7. Deterministic token-bucket throttling (non-sleep mode) pauses when budget is exhausted
+    //    and resumes cleanly once ManualClock refills tokens.
+    let mut tight_cfg = AutoSealerConfig::new(group, id_replica(1), ErasureScheme::RS_2_1);
+    tight_cfg.sleep_on_throttle = false;
+    tight_cfg.max_bytes_per_sec = 64 * 1024;
+    let tight_sealer = AutoSealer::new(
+        store,
+        Arc::new(SegmentSealer::new(
+            rt_p.pool().raw_store(),
+            dir.path().join("seal-tmp-tight"),
+        )?),
+        dir.path().join("auto-seal-tight"),
+        tight_cfg,
+        clock.clone(),
+    )?;
+    let p_a = dir.path().join("tight-a.seg");
+    let p_b = dir.path().join("tight-b.seg");
+    std::fs::write(&p_a, pattern_bytes(64 * 1024, 0x11))?;
+    std::fs::write(&p_b, pattern_bytes(64 * 1024, 0x22))?;
+    assert!(
+        tight_sealer
+            .seal_staged_file(id_segment(0x92), &p_a, rt_p.as_ref(), &full_cluster, None)?
+            .is_some()
+    );
+    // Budget is now 0 -> immediately throttled without sleep!
+    assert!(
+        tight_sealer
+            .seal_staged_file(id_segment(0x93), &p_b, rt_p.as_ref(), &full_cluster, None)?
+            .is_none()
+    );
+    assert!(p_b.exists(), "throttled staged file must remain intact");
+    // Advance clock +1s -> 64 KiB refilled -> second segment seals cleanly!
+    clock.advance_secs(1);
+    assert!(
+        tight_sealer
+            .seal_staged_file(id_segment(0x93), &p_b, rt_p.as_ref(), &full_cluster, None)?
+            .is_some()
+    );
+    assert!(!p_b.exists());
+
+    coord.shutdown();
+    workers.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn self_healer_relocation_enqueues_pending_delete_and_orphan_gc_respects_grace_window() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let img = create_pool_image(dir.path(), "orphan-reloc.img")?;
+    let pool = Pool::open(&[img], Limits::default())?;
+    let store = pool.raw_store();
+    let repl_state = Arc::new(ReplState::new(store.clone()));
+
+    // 4 nodes: 3 hold initial RS(2,1) stripe + 1 spare target for SelfHealer relocation.
+    let mut targets = Vec::new();
+    let mut raw_stores = BTreeMap::new();
+    let mut inst_stores = BTreeMap::new();
+    let mut shard_stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
+    for idx in 1..=4u8 {
+        targets.push(make_target(idx, &format!("rack-{idx}")));
+        let local = Arc::new(LocalShardStore::open(
+            id_replica(idx),
+            dir.path().join(format!("shards-{idx}")),
+            store.clone(),
+        )?);
+        let inst = InstrumentedShardStore::new(local.clone());
+        raw_stores.insert(id_replica(idx), local);
+        inst_stores.insert(id_replica(idx), inst.clone());
+        shard_stores.insert(id_replica(idx), inst);
+    }
+
+    let sealer = SegmentSealer::new(store.clone(), dir.path().join("seal-tmp"))?;
+    let seg_id = id_segment(0x51);
+    let data = pattern_bytes(128 * 1024, 0x4c);
+    let old_manifest = sealer.seal_bytes(
+        &data,
+        SealRequest {
+            group: id_group(5),
+            segment: seg_id,
+            scheme: ErasureScheme::RS_2_1,
+            targets: &targets,
+            exclude_replicas: &BTreeSet::new(),
+            stores: &shard_stores,
+            manifests: repl_state.as_ref(),
+        },
+    )?;
+    assert_eq!(old_manifest.manifest_epoch, 1);
+
+    // Pick shard 2's replica to suffer a transient outage -> SelfHealer relocates it to the 4th spare!
+    let relocated_idx = 2u8;
+    let old_replica = old_manifest.shards[usize::from(relocated_idx)].replica;
+    let old_key = ShardKey {
+        segment: seg_id,
+        shard_index: relocated_idx,
+    };
+
+    let mut outage_targets = targets.clone();
+    for target in &mut outage_targets {
+        if target.replica == old_replica {
+            target.unhealthy = true;
+        }
+    }
+    inst_stores[&old_replica].set_offline(true);
+
+    let clock = ManualClock::new(10_000);
+    let policy = ReconcilePolicy {
+        grace_window_secs: 0,
+        max_unhealthy_node_bps: 3334,
+        ..ReconcilePolicy::default()
+    };
+    let healer = SelfHealer::new(store.clone(), policy, clock.clone())?;
+    assert_eq!(
+        healer.orphan_delete_grace_ms(),
+        DEFAULT_ORPHAN_DELETE_GRACE_MS
+    );
+
+    let outage_cluster = ClusterSnapshot {
+        targets: outage_targets,
+        stores: shard_stores.clone(),
+    };
+    let heal_rep = healer.sweep(repl_state.as_ref(), &outage_cluster)?;
+    assert_eq!(heal_rep.shards_repaired, 1);
+
+    let new_manifest = repl_state
+        .get_stripe_manifest(seg_id)?
+        .expect("updated manifest");
+    assert_eq!(new_manifest.manifest_epoch, 2);
+    let new_replica = new_manifest.shards[usize::from(relocated_idx)].replica;
+    assert_ne!(
+        new_replica, old_replica,
+        "shard 2 must relocate to the healthy 4th spare node"
+    );
+
+    // Durable pending_shard_delete entry MUST exist with exact 300_000 ms (5 min) grace window!
+    let pending = repl_state.list_pending_shard_deletes(16)?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0],
+        PendingShardDelete {
+            key: old_key,
+            target_replica: old_replica,
+            enqueued_at_ms: 10_000,
+            grace_until_ms: 10_000 + DEFAULT_ORPHAN_DELETE_GRACE_MS,
+            reason: OrphanReason::HealerRelocated,
+        }
+    );
+
+    // Old node recovers and comes back online while in-flight readers still hold `old_manifest`!
+    inst_stores[&old_replica].set_offline(false);
+
+    let orphan_gc = OrphanShardGc::new(repl_state.clone(), OrphanShardGcConfig::default())?;
+
+    // Before grace window expires (+299s): old shard MUST survive and in-flight read succeeds!
+    clock.advance_secs(299);
+    let early = orphan_gc.sweep_pending_deletes(&shard_stores, clock.now_ms())?;
+    assert_eq!(early.inspected, 1);
+    assert_eq!(early.deferred_grace, 1);
+    assert_eq!(early.deleted, 0);
+    assert_eq!(repl_state.count_pending_shard_deletes()?, 1);
+    assert!(
+        raw_stores[&old_replica].head_shard(old_key, true).is_ok(),
+        "obsolete shard must survive on old replica during grace window"
+    );
+    let reader = ErasureReader::new(store.clone(), shard_stores.clone());
+    let (inflight_bytes, inflight_rep) = reader.read_segment_to_vec(&old_manifest)?;
+    assert_eq!(inflight_bytes, data);
+    assert!(!inflight_rep.degraded);
+
+    // Advance past 300s grace window while old node has a transient failure -> entry stays for retry!
+    clock.advance_secs(1);
+    inst_stores[&old_replica].set_offline(true);
+    let transient = orphan_gc.sweep_pending_deletes(&shard_stores, clock.now_ms())?;
+    assert_eq!(transient.deleted, 0);
+    assert_eq!(transient.retryable_failures, 1);
+    assert_eq!(repl_state.count_pending_shard_deletes()?, 1);
+
+    // Old node comes back online -> DeleteShard RPC succeeds and removes pending entry!
+    inst_stores[&old_replica].set_offline(false);
+    let swept = orphan_gc.sweep_pending_deletes(&shard_stores, clock.now_ms())?;
+    assert_eq!(swept.deleted, 1);
+    assert_eq!(swept.retryable_failures, 0);
+    assert_eq!(swept.reclaimed_bytes, old_manifest.shard_bytes);
+    assert_eq!(repl_state.count_pending_shard_deletes()?, 0);
+    assert!(matches!(
+        raw_stores[&old_replica].head_shard(old_key, false),
+        Err(Error::NotFound)
+    ));
+
+    // New epoch 2 manifest continues serving exact bytes cleanly from replacement target.
+    let (fresh_bytes, fresh_rep) = reader.read_segment_to_vec(&new_manifest)?;
+    assert_eq!(fresh_bytes, data);
+    assert!(!fresh_rep.degraded);
+
+    let stats = orphan_gc.stats()?;
+    assert_eq!(stats.pending_deletes, 0);
+    assert_eq!(stats.deleted_remote_shards_total, 1);
+    assert_eq!(stats.reclaimed_shard_bytes_total, old_manifest.shard_bytes);
+    Ok(())
+}
+
+#[test]
+fn orphan_gc_retire_stripe_rpl1_delete_and_fail_closed_local_reverse_scrub() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let group = id_group(62);
+
+    let img_p = create_pool_image(dir.path(), "retire-p.img")?;
+    let img_f1 = create_pool_image(dir.path(), "retire-f1.img")?;
+    let rt_p = open_shared_runtime(&img_p)?;
+    let rt_f1 = open_shared_runtime(&img_f1)?;
+
+    let state_p = Arc::new(ReplState::new(rt_p.pool().raw_store()));
+    let log_p = Arc::new(CatchupLog::open(
+        dir.path().join("clog-p"),
+        rt_p.pool().raw_store(),
+        DEFAULT_MAX_CATCHUP_BYTES,
+    )?);
+    let applier_f1 = Arc::new(ReplicaApplier::new(
+        group,
+        id_replica(2),
+        rt_f1.clone(),
+        Arc::new(ReplState::new(rt_f1.pool().raw_store())),
+        Arc::new(CatchupLog::open(
+            dir.path().join("clog-f1"),
+            rt_f1.pool().raw_store(),
+            DEFAULT_MAX_CATCHUP_BYTES,
+        )?),
+    )?);
+    let coord = QuorumCoordinator::new(
+        QuorumConfig::new(group, id_replica(1), AuthorityTerm(1)),
+        vec![QuorumPeer {
+            replica: id_replica(2),
+            node: "node-02".into(),
+            client: applier_f1,
+        }],
+        state_p.clone(),
+        log_p,
+        0,
+        AuthorityTerm::ZERO,
+    )?;
+    rt_p.attach_quorum(coord.clone())?;
+    let workers = DispatchWorkers::start(&rt_p, 1);
+
+    let store = rt_p.pool().raw_store();
+    let mut targets = Vec::new();
+    let mut local_stores = BTreeMap::new();
+    let mut shard_stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
+    for idx in 1..=3u8 {
+        targets.push(make_target(idx, &format!("rack-{idx}")));
+        let local = Arc::new(LocalShardStore::open(
+            id_replica(idx),
+            dir.path().join(format!("shards-{idx}")),
+            store.clone(),
+        )?);
+        local_stores.insert(id_replica(idx), local.clone());
+        shard_stores.insert(id_replica(idx), local);
+    }
+
+    let sealer = SegmentSealer::new(store.clone(), dir.path().join("seal-tmp"))?;
+    let seg_active = id_segment(0xa1);
+    let seg_retired = id_segment(0xa2);
+    let seg_mismatch = id_segment(0xa3);
+    let payload_active = pattern_bytes(128 * 1024, 0x11);
+    let payload_retired = pattern_bytes(128 * 1024, 0x22);
+    let payload_mismatch = pattern_bytes(128 * 1024, 0x33);
+
+    let m_active = sealer.seal_bytes(
+        &payload_active,
+        SealRequest {
+            group,
+            segment: seg_active,
+            scheme: ErasureScheme::RS_2_1,
+            targets: &targets,
+            exclude_replicas: &BTreeSet::new(),
+            stores: &shard_stores,
+            manifests: rt_p.as_ref(),
+        },
+    )?;
+    let m_retired = sealer.seal_bytes(
+        &payload_retired,
+        SealRequest {
+            group,
+            segment: seg_retired,
+            scheme: ErasureScheme::RS_2_1,
+            targets: &targets,
+            exclude_replicas: &BTreeSet::new(),
+            stores: &shard_stores,
+            manifests: rt_p.as_ref(),
+        },
+    )?;
+    let m_mismatch = sealer.seal_bytes(
+        &payload_mismatch,
+        SealRequest {
+            group,
+            segment: seg_mismatch,
+            scheme: ErasureScheme::RS_2_1,
+            targets: &targets,
+            exclude_replicas: &BTreeSet::new(),
+            stores: &shard_stores,
+            manifests: rt_p.as_ref(),
+        },
+    )?;
+    assert_eq!(rt_p.count_stripe_manifests()?, 3);
+    assert_eq!(rt_f1.count_stripe_manifests()?, 3);
+
+    // 1. Retire `seg_retired` via `OrphanShardGc::retire_stripe` -> replicated `RPL1` delete on
+    //    Primary AND Follower + 3 obsolete shards durably queued in `pending_shard_delete`.
+    let orphan_gc = OrphanShardGc::new(state_p.clone(), OrphanShardGcConfig::default())?;
+    let retire_now_ms = 50_000u64;
+    let retire_rep = orphan_gc.retire_stripe(rt_p.as_ref(), seg_retired, retire_now_ms)?;
+    assert!(retire_rep.retired);
+    assert_eq!(retire_rep.enqueued_shards, 3);
+    assert_eq!(
+        retire_rep.grace_until_ms,
+        retire_now_ms + DEFAULT_ORPHAN_GRACE_WINDOW_MS
+    );
+    assert_eq!(rt_p.get_stripe_manifest(seg_retired)?, None);
+    assert_eq!(rt_f1.get_stripe_manifest(seg_retired)?, None);
+    assert_eq!(rt_p.count_stripe_manifests()?, 2);
+    assert_eq!(rt_f1.count_stripe_manifests()?, 2);
+    assert_eq!(state_p.count_pending_shard_deletes()?, 3);
+    // Checkpoint both runtimes to confirm OP_DELETE_MANIFEST persists cleanly to B+Tree.
+    while rt_p.checkpoint(rt_p.checkpoint_batch_limit())? != 0 {}
+    while rt_f1.checkpoint(rt_f1.checkpoint_batch_limit())? != 0 {}
+    assert_eq!(rt_p.get_stripe_manifest(seg_retired)?, None);
+    assert_eq!(rt_f1.get_stripe_manifest(seg_retired)?, None);
+
+    // 2. Inject three distinct orphan classes onto replica 1's LocalShardStore:
+    //    (a) missing manifest (`seg_ghost`),
+    //    (b) shard index assigned to a DIFFERENT replica (`seg_active`, other index),
+    //    (c) BLAKE3 digest mismatch against committed manifest (`seg_mismatch`, replica 1's index).
+    let local1 = &local_stores[&id_replica(1)];
+    let active_idx_on_1 = m_active
+        .shards
+        .iter()
+        .find(|p| p.replica == id_replica(1))
+        .expect("RS(2,1) on 3 nodes places one shard on replica 1")
+        .shard_index;
+    let active_other_idx = (active_idx_on_1 + 1) % 3;
+    let retired_idx_on_1 = m_retired
+        .shards
+        .iter()
+        .find(|p| p.replica == id_replica(1))
+        .unwrap()
+        .shard_index;
+    let mismatch_idx_on_1 = m_mismatch
+        .shards
+        .iter()
+        .find(|p| p.replica == id_replica(1))
+        .unwrap()
+        .shard_index;
+
+    let ghost_key = ShardKey {
+        segment: id_segment(0xff),
+        shard_index: 0,
+    };
+    let wrong_replica_key = ShardKey {
+        segment: seg_active,
+        shard_index: active_other_idx,
+    };
+    let mismatch_key = ShardKey {
+        segment: seg_mismatch,
+        shard_index: mismatch_idx_on_1,
+    };
+
+    let orphan_blob = pattern_bytes(64 * 1024, 0xee);
+    for key in [ghost_key, wrong_replica_key] {
+        local1.put_shard(
+            ShardMeta {
+                key,
+                len: orphan_blob.len() as u64,
+                digest: ShardDigest::from_bytes(&orphan_blob),
+                manifest_epoch: 1,
+            },
+            &mut Cursor::new(&orphan_blob),
+        )?;
+    }
+    // Overwrite `mismatch_key` with a different valid payload + higher epoch -> BLAKE3 mismatch!
+    let stale_mismatch_blob = pattern_bytes(m_mismatch.shard_bytes as usize, 0xdd);
+    assert_ne!(
+        ShardDigest::from_bytes(&stale_mismatch_blob),
+        m_mismatch.shards[usize::from(mismatch_idx_on_1)].digest
+    );
+    local1.put_shard(
+        ShardMeta {
+            key: mismatch_key,
+            len: stale_mismatch_blob.len() as u64,
+            digest: ShardDigest::from_bytes(&stale_mismatch_blob),
+            manifest_epoch: 2,
+        },
+        &mut Cursor::new(&stale_mismatch_blob),
+    )?;
+
+    let listed = local1.list_local_shards()?;
+    assert_eq!(listed.len(), 5, "1 active + 1 retired + 3 injected orphans");
+    let max_mtime_ms = listed.iter().map(|e| e.mtime_unix_ms).max().unwrap_or(0);
+    assert!(max_mtime_ms > 0);
+    for entry in &listed {
+        assert!(entry.file_bytes > entry.payload_bytes);
+        assert!(entry.digest.is_some());
+    }
+
+    // 3. Before grace window expires: reverse-scrub preserves EVERY fresh shard (0 deleted)!
+    let fresh_scrub =
+        orphan_gc.reverse_scrub_local(local1, rt_p.as_ref(), max_mtime_ms + 10_000)?;
+    assert_eq!(fresh_scrub.scanned_shards, 5);
+    assert_eq!(fresh_scrub.kept_referenced, 1);
+    assert_eq!(fresh_scrub.deferred_grace, 4);
+    assert_eq!(fresh_scrub.deleted_orphans, 0);
+    assert_eq!(local1.list_local_shards()?.len(), 5);
+
+    // 4. Fail-closed manifest lookup outage: reverse-scrub deletes NOTHING even past grace window!
+    let aged_now_ms = max_mtime_ms.saturating_add(DEFAULT_ORPHAN_GRACE_WINDOW_MS + 1);
+    assert!(
+        orphan_gc
+            .reverse_scrub_local(local1, &FailingManifestStore, aged_now_ms)
+            .is_err()
+    );
+    assert_eq!(
+        local1.list_local_shards()?.len(),
+        5,
+        "fail-closed reverse-scrub must delete ZERO files when manifest lookup fails"
+    );
+
+    // 5. Healthy manifest view past grace window -> deletes ONLY the 4 aged orphans and preserves
+    //    `seg_active`'s manifest-referenced shard intact!
+    let aged_scrub = orphan_gc.reverse_scrub_local(local1, rt_p.as_ref(), aged_now_ms)?;
+    assert_eq!(aged_scrub.scanned_shards, 5);
+    assert_eq!(aged_scrub.kept_referenced, 1);
+    assert_eq!(aged_scrub.deferred_grace, 0);
+    assert_eq!(aged_scrub.deleted_orphans, 4);
+    assert!(aged_scrub.reclaimed_bytes >= 4 * 64 * 1024);
+
+    let remaining = local1.list_local_shards()?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        remaining[0].key,
+        ShardKey {
+            segment: seg_active,
+            shard_index: active_idx_on_1,
+        }
+    );
+    assert!(matches!(
+        local1.head_shard(
+            ShardKey {
+                segment: seg_retired,
+                shard_index: retired_idx_on_1,
+            },
+            false
+        ),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        local1.head_shard(ghost_key, false),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        local1.head_shard(wrong_replica_key, false),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        local1.head_shard(mismatch_key, false),
+        Err(Error::NotFound)
+    ));
+
+    // Active stripe remains 100% readable via ErasureReader.
+    let reader = ErasureReader::new(store, shard_stores);
+    let (active_read, active_rep) = reader.read_segment_to_vec(&m_active)?;
+    assert_eq!(active_read, payload_active);
+    assert!(!active_rep.degraded);
+
+    let stats = orphan_gc.stats()?;
+    assert_eq!(stats.deleted_local_orphans_total, 4);
+    assert_eq!(stats.reverse_scrub_runs_total, 2);
+    assert!(stats.reclaimed_shard_bytes_total >= 4 * 64 * 1024);
+
+    coord.shutdown();
+    workers.shutdown()?;
     Ok(())
 }

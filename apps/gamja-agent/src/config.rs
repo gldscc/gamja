@@ -83,6 +83,75 @@ const fn default_gc_snapshot_pin_ttl_secs() -> u64 {
 const fn default_gc_high_pressure_pin_ttl_secs() -> u64 {
     volume::DEFAULT_HIGH_PRESSURE_PIN_TTL.as_secs()
 }
+const fn default_ec_auto_seal_interval_secs() -> u64 {
+    60
+}
+const fn default_ec_auto_seal_bandwidth_mib_s() -> u64 {
+    64
+}
+const fn default_ec_orphan_grace_secs() -> u64 {
+    pool::replication::DEFAULT_ORPHAN_GRACE_WINDOW_MS / 1000
+}
+const fn default_ec_orphan_scrub_interval_secs() -> u64 {
+    60
+}
+
+/// Tier 2 asynchronous erasure auto-sealing & orphan shard GC configuration (`[ec]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EcSettings {
+    /// Enable asynchronous background Tier 2 auto-sealing of closed immutable segments.
+    /// Automatically skips cleanly with zero errors when healthy disjoint domains are insufficient.
+    #[serde(default = "default_true")]
+    pub auto_seal_enabled: bool,
+    /// Periodic background auto-sealing sweep interval in seconds (`0` disables timer).
+    #[serde(default = "default_ec_auto_seal_interval_secs")]
+    pub auto_seal_interval_secs: u64,
+    /// Maximum background auto-sealing bandwidth ceiling in MiB/s.
+    #[serde(default = "default_ec_auto_seal_bandwidth_mib_s")]
+    pub auto_seal_bandwidth_mib_s: u64,
+    /// Grace window in seconds before deleting obsolete remote or aged local orphan shards.
+    #[serde(default = "default_ec_orphan_grace_secs")]
+    pub orphan_grace_secs: u64,
+    /// Periodic background orphan shard sweep & local reverse-scrub interval in seconds (`0` disables timer).
+    #[serde(default = "default_ec_orphan_scrub_interval_secs")]
+    pub orphan_scrub_interval_secs: u64,
+}
+
+impl Default for EcSettings {
+    fn default() -> Self {
+        Self {
+            auto_seal_enabled: true,
+            auto_seal_interval_secs: default_ec_auto_seal_interval_secs(),
+            auto_seal_bandwidth_mib_s: default_ec_auto_seal_bandwidth_mib_s(),
+            orphan_grace_secs: default_ec_orphan_grace_secs(),
+            orphan_scrub_interval_secs: default_ec_orphan_scrub_interval_secs(),
+        }
+    }
+}
+
+impl EcSettings {
+    pub fn validate(&self) -> Result<()> {
+        if self.auto_seal_interval_secs > 86_400
+            || !(1..=4096).contains(&self.auto_seal_bandwidth_mib_s)
+            || self.orphan_grace_secs > 86_400
+            || self.orphan_scrub_interval_secs > 86_400
+        {
+            return Err(Error::InvalidArgument(
+                "invalid gamja-agent Tier 2 EC auto-seal or orphan GC settings",
+            ));
+        }
+        Ok(())
+    }
+
+    pub const fn auto_seal_max_bytes_per_sec(&self) -> u64 {
+        self.auto_seal_bandwidth_mib_s.saturating_mul(1024 * 1024)
+    }
+
+    pub const fn orphan_grace_ms(&self) -> u64 {
+        self.orphan_grace_secs.saturating_mul(1000)
+    }
+}
 
 /// Online background GC & snapshot pin starvation guard configuration (`[gc]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -484,6 +553,8 @@ pub struct AgentConfig {
     pub storage: StorageSettings,
     #[serde(default)]
     pub gc: GcSettings,
+    #[serde(default)]
+    pub ec: EcSettings,
     #[serde(default = "default_workers")]
     pub max_blocking_workers: usize,
     #[serde(default = "default_drain_secs")]
@@ -561,6 +632,7 @@ impl AgentConfig {
             limits: MemoryLimits::default(),
             storage: StorageSettings::default(),
             gc: GcSettings::default(),
+            ec: EcSettings::default(),
             max_blocking_workers: default_workers(),
             drain_timeout_seconds: default_drain_secs(),
             join_candidates: Vec::new(),
@@ -688,6 +760,29 @@ impl AgentConfig {
         if let Some(v) = non_empty(&get, "GAMJA_GC_HIGH_PRESSURE_PIN_TTL_SECS") {
             self.gc.high_pressure_pin_ttl_secs = v.parse().map_err(|_| {
                 Error::InvalidArgument("invalid GAMJA_GC_HIGH_PRESSURE_PIN_TTL_SECS")
+            })?;
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_EC_AUTO_SEAL_ENABLED") {
+            self.ec.auto_seal_enabled = parse_bool(&v)?;
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_EC_AUTO_SEAL_INTERVAL_SECS") {
+            self.ec.auto_seal_interval_secs = v
+                .parse()
+                .map_err(|_| Error::InvalidArgument("invalid GAMJA_EC_AUTO_SEAL_INTERVAL_SECS"))?;
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_EC_AUTO_SEAL_BANDWIDTH_MIB_S") {
+            self.ec.auto_seal_bandwidth_mib_s = v.parse().map_err(|_| {
+                Error::InvalidArgument("invalid GAMJA_EC_AUTO_SEAL_BANDWIDTH_MIB_S")
+            })?;
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_EC_ORPHAN_GRACE_SECS") {
+            self.ec.orphan_grace_secs = v
+                .parse()
+                .map_err(|_| Error::InvalidArgument("invalid GAMJA_EC_ORPHAN_GRACE_SECS"))?;
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_EC_ORPHAN_SCRUB_INTERVAL_SECS") {
+            self.ec.orphan_scrub_interval_secs = v.parse().map_err(|_| {
+                Error::InvalidArgument("invalid GAMJA_EC_ORPHAN_SCRUB_INTERVAL_SECS")
             })?;
         }
         if let Some(v) = non_empty(&get, "GAMJA_JOIN_CANDIDATES") {
@@ -878,6 +973,7 @@ impl AgentConfig {
         self.expected_group()?;
         self.limits.build()?;
         self.gc.validate()?;
+        self.ec.validate()?;
         if self.devices.is_empty()
             || self.devices.len() > 32
             || self.devices.iter().collect::<BTreeSet<_>>().len() != self.devices.len()
