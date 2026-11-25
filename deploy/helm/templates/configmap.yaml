@@ -1,165 +1,267 @@
 {{- if or .Values.daemon.enabled .Values.inspectionJob.enabled }}
+{{- $fullname := include "gamja.fullname" . }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "gamja.fullname" . }}-config
+  name: {{ $fullname }}-config
   labels:
     {{- include "gamja.labels" . | nindent 4 }}
 data:
-  native.toml: |
+  agent.toml: |
+    node_id = {{ printf "%s-agent" $fullname | quote }}
+    {{- if .Values.agent.rack }}
+    rack = {{ .Values.agent.rack | quote }}
+    {{- end }}
     devices = {{ include "gamja.devices" . }}
     {{- if eq .Values.storage.volumeMode "Block" }}
     approval_directory = "/var/lib/gamja/approval"
     {{- end }}
     {{- if .Values.storage.expectedPoolId }}
-    expected_pool_id = {{ .Values.storage.expectedPoolId | lower | toJson }}
+    expected_pool_id = {{ .Values.storage.expectedPoolId | lower | quote }}
     {{- end }}
-    control_socket = "/run/gamja/control/owner.sock"
-    {{- if .Values.controlPlane.clientSecret }}
-    control_plane = "/etc/gamja-control-client/client.json"
-    {{- end }}
-    max_blocking_workers = {{ .Values.native.maxBlockingWorkers | int64 }}
-    drain_timeout_seconds = {{ .Values.native.drainTimeoutSeconds | int64 }}
+    rpc_bind = {{ printf "0.0.0.0:%d" (int .Values.agent.rpcPort) | quote }}
+    metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.agent.metricsPort) | quote }}
+    max_blocking_workers = {{ int .Values.agent.maxBlockingWorkers }}
+    drain_timeout_seconds = {{ int .Values.agent.drainTimeoutSeconds }}
     {{- if .Values.storage.candidateDevices }}
-
-    [console]
     join_candidates = {{ include "gamja.candidatePaths" . }}
     {{- end }}
+    allow_console_admin = {{ .Values.agent.allowConsoleAdmin }}
+    {{- if eq .Values.connection.mode "direct" }}
+    tls_dir = "/etc/gamja/tls"
+    {{- end }}
 
-    [health]
-    bind = "0.0.0.0:9090"
-    {{- with .Values.native.limits }}
-
+    {{- if .Values.agent.limits }}
     [limits]
-    {{- range $key, $value := . }}
-    {{ $key }} = {{ $value | int64 }}
+    {{- range $k, $v := .Values.agent.limits }}
+    {{ $k }} = {{ int64 $v }}
     {{- end }}
     {{- end }}
-    {{- if .Values.block.enabled }}
 
     [storage]
-    coordinated_io = true
+    small_object_threshold_bytes = {{ int64 .Values.agent.storageSettings.smallObjectThresholdBytes }}
+    coordinated_io = {{ .Values.agent.storageSettings.coordinatedIo }}
+    journal_wait_ms = {{ int64 .Values.agent.storageSettings.journalWaitMs }}
+
+    {{- if eq .Values.connection.mode "cluster" }}
+    [cluster]
+    controller_seeds = {{ .Values.connection.controllerSeeds | toJson }}
+    pki_dir = "/run/gamja/pki"
+    dns_names = [{{ printf "%s-agent" $fullname | quote }}, {{ printf "%s-agent-headless" $fullname | quote }}]
     {{- end }}
+
+    {{- if and .Values.s3.enabled .Values.s3.buckets }}
+    [buckets]
+    {{- range $name, $id := .Values.s3.buckets }}
+    {{ $name | quote }} = {{ int64 $id }}
+    {{- end }}
+    {{- end }}
+
+    {{- if or .Values.nfs.enabled .Values.webdav.enabled }}
+    [nfs_root]
+    dataset = {{ int64 .Values.nfs.dataset }}
+    create = {{ .Values.nfs.create }}
+    read_only = {{ .Values.nfs.readOnly }}
+    root_mode = {{ int .Values.nfs.rootMode }}
+    root_uid = {{ int .Values.nfs.rootUid }}
+    root_gid = {{ int .Values.nfs.rootGid }}
+    {{- end }}
+
+    {{- if .Values.agent.block.enabled }}
+    [block]
+    shard = {{ int .Values.agent.block.shard }}
+    {{- end }}
+
+  {{- if and .Values.daemon.enabled .Values.console.enabled }}
+  console.toml: |
+    bind = {{ printf "%s:%d" (ternary "127.0.0.1" "0.0.0.0" .Values.console.loopbackOnly) (int .Values.console.port) | quote }}
+    metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.console.metricsPort) | quote }}
+    public_origin = {{ .Values.auth.publicOrigin | quote }}
+    allow_insecure_loopback = {{ .Values.console.loopbackOnly }}
+    trusted_proxy_ips = {{ .Values.auth.trustedProxyIPs | toJson }}
+    trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
+    {{- if .Values.ingress.enabled }}
+    s3_endpoint = {{ printf "https://%s" .Values.ingress.s3Host | quote }}
+    {{- end }}
+    nfs_public_host = {{ printf "%s-gw-nfs" $fullname | quote }}
+    nfs_public_port = {{ int .Values.nfs.port }}
+    {{- if .Values.registry.enabled }}
+    registry_endpoint = {{ .Values.registry.publicOrigin | quote }}
+    {{- end }}
+    upload_work_directory = "/var/spool/gamja/console"
+    allow_direct_admin = {{ .Values.console.allowDirectAdmin }}
+    drain_timeout_seconds = {{ int .Values.console.drainTimeoutSeconds }}
 
     [auth]
-    bind = {{ include "gamja.authBind" . | quote }}
-    public_origin = {{ .Values.auth.publicOrigin | toJson }}
-    {{- if .Values.auth.loopbackOnly }}
-    allow_insecure_loopback = true
-    {{- end }}
-    trusted_proxy_ips = {{ .Values.auth.trustedProxyIPs | toJson }}
-    {{- if .Values.auth.trustedProxyCIDRs }}
-    trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
-    {{- end }}
-    session_ttl_seconds = {{ .Values.auth.sessionTTLSeconds | int64 }}
-    credential_max_ttl_seconds = {{ .Values.auth.credentialMaxTTLSeconds | int64 }}
     {{- if .Values.auth.bootstrapAdminPasswordEnv }}
-    bootstrap_admin_password_env = {{ .Values.auth.bootstrapAdminPasswordEnv | toJson }}
+    bootstrap_admin_password_env = {{ .Values.auth.bootstrapAdminPasswordEnv | quote }}
     {{- end }}
-    {{- $files := list }}
-    {{- range .Values.auth.mappingFiles }}{{- $files = append $files (printf "/etc/gamja-mappings/%s" .) }}{{- end }}
-    mapping_files = {{ $files | toJson }}
-    {{- if .Values.auth.oidc.enabled }}
+    {{- if .Values.auth.mappingFiles }}
+    mapping_files = [{{ range $i, $f := .Values.auth.mappingFiles }}{{ if $i }}, {{ end }}{{ printf "/etc/gamja/mappings/%s" $f | quote }}{{ end }}]
+    {{- end }}
+    session_ttl_seconds = {{ int64 .Values.auth.sessionTTLSeconds }}
+    credential_max_ttl_seconds = {{ int64 .Values.auth.credentialMaxTTLSeconds }}
 
+    {{- if .Values.auth.oidc.enabled }}
     [auth.oidc]
-    issuer = {{ .Values.auth.oidc.issuer | toJson }}
-    client_id = {{ .Values.auth.oidc.clientId | toJson }}
+    issuer = {{ .Values.auth.oidc.issuer | quote }}
+    client_id = {{ .Values.auth.oidc.clientId | quote }}
     {{- if .Values.auth.oidc.clientSecretEnv }}
-    client_secret_env = {{ .Values.auth.oidc.clientSecretEnv | toJson }}
+    client_secret_env = {{ .Values.auth.oidc.clientSecretEnv | quote }}
     {{- end }}
     client_secret_post = {{ .Values.auth.oidc.clientSecretPost }}
     allowed_algorithms = {{ .Values.auth.oidc.allowedAlgorithms | toJson }}
     scopes = {{ .Values.auth.oidc.scopes | toJson }}
     approved_endpoint_origins = {{ .Values.auth.oidc.approvedEndpointOrigins | toJson }}
-    cache_ttl_seconds = {{ .Values.auth.oidc.cacheTTLSeconds | int64 }}
-    refresh_cooldown_seconds = {{ .Values.auth.oidc.refreshCooldownSeconds | int64 }}
     {{- end }}
-    {{- if .Values.s3.enabled }}
 
-    [s3]
-    bind = "0.0.0.0:9000"
+    {{- include "gamja.bootstrapToml" (list . (printf "%s-console" $fullname)) | nindent 4 }}
+  {{- end }}
+
+  {{- if and .Values.daemon.enabled .Values.s3.enabled }}
+  gw-s3.toml: |
+    bind = {{ printf "0.0.0.0:%d" (int .Values.s3.port) | quote }}
+    metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.s3.metricsPort) | quote }}
     work_directory = "/var/spool/gamja/s3"
-    max_connections = {{ .Values.s3.maxConnections | int64 }}
-    max_active_requests = {{ .Values.s3.maxActiveRequests | int64 }}
-    stream_buffer_bytes = {{ .Values.s3.streamBufferBytes | int64 }}
-    stream_buffer_count = {{ .Values.s3.streamBufferCount | int64 }}
-    request_timeout_seconds = {{ .Values.s3.requestTimeoutSeconds | int64 }}
-    max_object_bytes = {{ .Values.s3.maxObjectBytes | int64 }}
-    max_spool_bytes = {{ .Values.s3.maxSpoolBytes | int64 }}
-    max_multipart_uploads = {{ .Values.s3.maxMultipartUploads | int64 }}
-    multipart_ttl_seconds = {{ .Values.s3.multipartTTLSeconds | int64 }}
-    [s3.buckets]
-    {{- range $name, $dataset := .Values.s3.buckets }}
-    {{ $name | toJson }} = {{ $dataset | int64 }}
-    {{- end }}
-    {{- end }}
-    {{- if .Values.registry.enabled }}
+    use_identity_authority = true
+    max_connections = {{ int .Values.s3.maxConnections }}
+    max_active_requests = {{ int .Values.s3.maxActiveRequests }}
+    storage_workers = {{ int .Values.s3.storageWorkers }}
+    read_workers = {{ int .Values.s3.readWorkers }}
+    max_blocking_workers = {{ int .Values.s3.maxBlockingWorkers }}
+    stream_buffer_bytes = {{ int .Values.s3.streamBufferBytes }}
+    stream_buffer_count = {{ int .Values.s3.streamBufferCount }}
+    max_object_bytes = {{ int64 .Values.s3.maxObjectBytes }}
+    max_spool_bytes = {{ int64 .Values.s3.maxSpoolBytes }}
+    request_timeout_seconds = {{ int64 .Values.s3.requestTimeoutSeconds }}
+    drain_timeout_seconds = {{ int64 .Values.s3.drainTimeoutSeconds }}
+    max_multipart_uploads = {{ int .Values.s3.maxMultipartUploads }}
+    multipart_ttl_seconds = {{ int64 .Values.s3.multipartTTLSeconds }}
 
-    [registry]
-    bind = "0.0.0.0:5000"
-    public_origin = {{ .Values.registry.publicOrigin | toJson }}
-    work_directory = "/var/spool/gamja/registry"
-    trusted_proxy_ips = {{ .Values.registry.trustedProxyIPs | toJson }}
-    trusted_proxy_cidrs = {{ .Values.registry.trustedProxyCIDRs | toJson }}
-    {{- range $field, $key := dict "max_connections" "maxConnections" "max_active_requests" "maxActiveRequests" "storage_workers" "storageWorkers" "stream_buffer_bytes" "streamBufferBytes" "stream_buffer_count" "streamBufferCount" "request_timeout_seconds" "requestTimeoutSeconds" "max_blob_bytes" "maxBlobBytes" "max_manifest_bytes" "maxManifestBytes" "manifest_memory_bytes" "manifestMemoryBytes" "max_patch_bytes" "maxPatchBytes" "max_uploads" "maxUploads" "max_spool_bytes" "maxSpoolBytes" "upload_ttl_seconds" "uploadTTLSeconds" }}
-    {{ $field }} = {{ index $.Values.registry $key | int64 }}
-    {{- end }}
-    {{- range .Values.registry.roles }}
-    [[registry.roles]]
-    name = {{ .name | toJson }}
-    enabled = {{ .enabled | default false }}
-    subjects_any = {{ .subjects_any | default list | toJson }}
-    groups_any = {{ .groups_any | default list | toJson }}
-    roles_any = {{ .roles_any | default list | toJson }}
-    allow_any_authenticated = {{ .allow_any_authenticated | default false }}
-    catalog = {{ .catalog | default false }}
-    {{- range .repositories }}
-    [[registry.roles.repositories]]
-    repository = {{ .repository | toJson }}
-    pull = {{ .pull | default false }}
-    push = {{ .push | default false }}
-    delete = {{ .delete | default false }}
+    {{- if .Values.s3.buckets }}
+    [buckets]
+    {{- range $name, $id := .Values.s3.buckets }}
+    {{ $name | quote }} = {{ int64 $id }}
     {{- end }}
     {{- end }}
-    {{- end }}
-    {{- if .Values.nfs.enabled }}
 
-    [nfs]
-    bind = "0.0.0.0:2049"
-    dataset = {{ .Values.nfs.dataset | int64 }}
-    create = {{ .Values.nfs.create }}
+    [auth]
+    public_origin = {{ .Values.auth.publicOrigin | quote }}
+    allow_insecure_loopback = {{ .Values.console.loopbackOnly }}
+    trusted_proxy_ips = {{ .Values.auth.trustedProxyIPs | toJson }}
+    trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
+    {{- if .Values.auth.mappingFiles }}
+    mapping_files = [{{ range $i, $f := .Values.auth.mappingFiles }}{{ if $i }}, {{ end }}{{ printf "/etc/gamja/mappings/%s" $f | quote }}{{ end }}]
+    {{- end }}
+
+    {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-s3" $fullname)) | nindent 4 }}
+  {{- end }}
+
+  {{- if and .Values.daemon.enabled .Values.nfs.enabled }}
+  gw-nfs.toml: |
+    bind = {{ printf "0.0.0.0:%d" (int .Values.nfs.port) | quote }}
+    metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.nfs.metricsPort) | quote }}
+    state_dataset = {{ int64 .Values.nfs.dataset }}
+    root_dataset = {{ int64 .Values.nfs.dataset }}
     allowed_peers = {{ .Values.nfs.allowedPeers | toJson }}
     root_squash = {{ .Values.nfs.rootSquash }}
     read_only = {{ .Values.nfs.readOnly }}
-    root_uid = {{ .Values.nfs.rootUid | int64 }}
-    root_gid = {{ .Values.nfs.rootGid | int64 }}
-    root_mode = {{ .Values.nfs.rootMode | int64 }}
-    max_connections = {{ .Values.nfs.maxConnections | int64 }}
-    max_clients = {{ .Values.nfs.maxClients | int64 }}
-    max_states = {{ .Values.nfs.maxStates | int64 }}
-    max_io_bytes = {{ .Values.nfs.maxIOBytes | int64 }}
-    max_replay_bytes = {{ .Values.nfs.maxReplayBytes | int64 }}
-    lease_seconds = {{ .Values.nfs.leaseSeconds | int64 }}
-    {{- end }}
-    {{- with .Values.objectRouting.toml }}
-    {{- . | trim | nindent 4 }}
-    {{- end }}
-    {{- if .Values.block.enabled }}
+    max_connections = {{ int .Values.nfs.maxConnections }}
+    max_clients = {{ int .Values.nfs.maxClients }}
+    max_states = {{ int .Values.nfs.maxStates }}
+    max_io_bytes = {{ int .Values.nfs.maxIOBytes }}
+    max_replay_bytes = {{ int .Values.nfs.maxReplayBytes }}
+    lease_seconds = {{ int64 .Values.nfs.leaseSeconds }}
+    drain_timeout_seconds = {{ int64 .Values.nfs.drainTimeoutSeconds }}
 
-    [block]
-    bind = "127.0.0.1:19080"
-    shard = 0
-    token_file = "/etc/gamja-block-token/token"
+    {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-nfs" $fullname)) | nindent 4 }}
+  {{- end }}
 
-    [block.security]
-    mode = "loopback"
-    writer = {{ .Values.block.writer | toJson }}
+  {{- if and .Values.daemon.enabled .Values.registry.enabled }}
+  gw-registry.toml: |
+    bind = {{ printf "0.0.0.0:%d" (int .Values.registry.port) | quote }}
+    metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.registry.metricsPort) | quote }}
+    public_origin = {{ .Values.registry.publicOrigin | quote }}
+    work_directory = "/var/spool/gamja/registry"
+    trusted_proxy_ips = {{ .Values.registry.trustedProxyIPs | toJson }}
+    trusted_proxy_cidrs = {{ .Values.registry.trustedProxyCIDRs | toJson }}
+    max_connections = {{ int .Values.registry.maxConnections }}
+    max_active_requests = {{ int .Values.registry.maxActiveRequests }}
+    storage_workers = {{ int .Values.registry.storageWorkers }}
+    max_blocking_workers = {{ int .Values.registry.maxBlockingWorkers }}
+    stream_buffer_bytes = {{ int .Values.registry.streamBufferBytes }}
+    stream_buffer_count = {{ int .Values.registry.streamBufferCount }}
+    request_timeout_seconds = {{ int64 .Values.registry.requestTimeoutSeconds }}
+    drain_timeout_seconds = {{ int64 .Values.registry.drainTimeoutSeconds }}
+    max_blob_bytes = {{ int64 .Values.registry.maxBlobBytes }}
+    max_patch_bytes = {{ int64 .Values.registry.maxPatchBytes }}
+    max_manifest_bytes = {{ int .Values.registry.maxManifestBytes }}
+    manifest_memory_bytes = {{ int .Values.registry.manifestMemoryBytes }}
+    max_uploads = {{ int .Values.registry.maxUploads }}
+    max_spool_bytes = {{ int64 .Values.registry.maxSpoolBytes }}
+    upload_ttl_seconds = {{ int64 .Values.registry.uploadTTLSeconds }}
 
-    [block.pool]
-    devices = ["/var/lib/gamja/block/pool.img"]
-    memory_bytes = {{ .Values.block.memoryBytes | int64 }}
-  block-owner.toml: |
-    devices = ["/var/lib/gamja/block/pool.img"]
-    shard = 0
+    {{- range .Values.registry.roles }}
+    [[roles]]
+    name = {{ .name | quote }}
+    enabled = {{ default false .enabled }}
+    {{- if .allow_any_authenticated }}
+    allow_any_authenticated = true
     {{- end }}
+    {{- if .subjects_any }}
+    subjects_any = {{ .subjects_any | toJson }}
+    {{- end }}
+    {{- if .groups_any }}
+    groups_any = {{ .groups_any | toJson }}
+    {{- end }}
+    {{- if .roles_any }}
+    roles_any = {{ .roles_any | toJson }}
+    {{- end }}
+    {{- if .catalog }}
+    catalog = true
+    {{- end }}
+    {{- range .repositories }}
+    [[roles.repositories]]
+    repository = {{ .repository | quote }}
+    pull = {{ default false .pull }}
+    push = {{ default false .push }}
+    delete = {{ default false .delete }}
+    {{- end }}
+    {{- end }}
+
+    {{- if .Values.auth.oidc.enabled }}
+    [auth.oidc]
+    issuer = {{ .Values.auth.oidc.issuer | quote }}
+    client_id = {{ .Values.auth.oidc.clientId | quote }}
+    allowed_algorithms = {{ .Values.auth.oidc.allowedAlgorithms | toJson }}
+    approved_endpoint_origins = {{ .Values.auth.oidc.approvedEndpointOrigins | toJson }}
+    {{- end }}
+
+    {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-registry" $fullname)) | nindent 4 }}
+  {{- end }}
+
+  {{- if and .Values.daemon.enabled .Values.webdav.enabled }}
+  gw-webdav.toml: |
+    bind = {{ printf "0.0.0.0:%d" (int .Values.webdav.port) | quote }}
+    metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.webdav.metricsPort) | quote }}
+    public_origin = {{ .Values.auth.publicOrigin | quote }}
+    trusted_proxy_ips = {{ .Values.auth.trustedProxyIPs | toJson }}
+    trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
+    share_public_host = {{ printf "%s-gw-nfs" $fullname | quote }}
+    share_public_port = {{ int .Values.nfs.port }}
+    read_only = {{ .Values.webdav.readOnly }}
+    max_file_bytes = {{ int64 .Values.webdav.maxFileBytes }}
+    max_blocking_workers = {{ int .Values.webdav.maxBlockingWorkers }}
+    drain_timeout_seconds = {{ int64 .Values.webdav.drainTimeoutSeconds }}
+
+    {{- if .Values.auth.oidc.enabled }}
+    [auth.oidc]
+    issuer = {{ .Values.auth.oidc.issuer | quote }}
+    client_id = {{ .Values.auth.oidc.clientId | quote }}
+    allowed_algorithms = {{ .Values.auth.oidc.allowedAlgorithms | toJson }}
+    approved_endpoint_origins = {{ .Values.auth.oidc.approvedEndpointOrigins | toJson }}
+    {{- end }}
+
+    {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-webdav" $fullname)) | nindent 4 }}
+  {{- end }}
 {{- end }}

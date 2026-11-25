@@ -1,10 +1,11 @@
 {{- if .Values.formatJob.enabled }}
+{{- $fullname := include "gamja.fullname" . }}
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ printf "%s-fmt-%s" (include "gamja.fullname" .) .Values.formatJob.operationId }}
+  name: {{ printf "%s-fmt-%s" $fullname .Values.formatJob.operationId }}
   labels:
-    {{- include "gamja.labels" . | nindent 4 }}
+    {{- include "gamja.componentLabels" (list . "format") | nindent 4 }}
 spec:
   completions: 1
   parallelism: 1
@@ -14,33 +15,31 @@ spec:
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: {{ include "gamja.name" . }}
-        app.kubernetes.io/instance: {{ .Release.Name }}
-        app.kubernetes.io/component: format
+        {{- include "gamja.componentLabels" (list . "format") | nindent 8 }}
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 30
       securityContext:
-        {{- include "gamja.podSecurity" . | nindent 8 }}
+        {{- include "gamja.agentPodSecurity" . | nindent 8 }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       containers:
         - name: format
-          image: {{ include "gamja.image" . | quote }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: {{ include "gamja.imageRef" .Values.images.cli | quote }}
+          imagePullPolicy: {{ .Values.images.cli.pullPolicy }}
           command: [/usr/local/bin/gamja]
           {{- if eq .Values.storage.volumeMode "Block" }}
-          args: [native, format-device, /dev/gamja0, --approval-directory, /var/lib/gamja/approval, --destroy-existing-data, --require-blank-device]
+          args: [storage, format-device, /dev/gamja0, --approval-directory, /var/lib/gamja/approval, --destroy-existing-data, --require-blank-device]
           {{- else }}
-          args: [native, create-image, {{ include "gamja.primaryPath" . | quote }}, {{ .Values.storage.imageCapacityBytes | int64 | toString | quote }}]
+          args: [storage, create-image, {{ include "gamja.primaryPath" . | quote }}, {{ .Values.storage.imageCapacityBytes | int64 | toString | quote }}]
           {{- end }}
           securityContext:
             {{- include "gamja.containerSecurity" . | nindent 12 }}
           resources:
-            {{- toYaml .Values.resources | nindent 12 }}
+            {{- toYaml .Values.agent.resources | nindent 12 }}
           {{- if eq .Values.storage.volumeMode "Block" }}
           volumeDevices:
             - {name: data, devicePath: /dev/gamja0}
@@ -59,15 +58,15 @@ spec:
           persistentVolumeClaim:
             claimName: {{ include "gamja.approvalClaim" . }}
         {{- end }}
-      {{- with .Values.nodeSelector }}
+      {{- with (default .Values.nodeSelector .Values.agent.nodeSelector) }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- with (default .Values.affinity .Values.agent.affinity) }}
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.tolerations }}
+      {{- with (default .Values.tolerations .Values.agent.tolerations) }}
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}

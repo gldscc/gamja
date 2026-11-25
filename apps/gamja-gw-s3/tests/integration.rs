@@ -398,7 +398,7 @@ async fn s3_gateway_serves_sigv4_put_get_delete_over_remote_agent_and_drains_cle
             join_token: None,
             pki_dir: None,
             node_id: None,
-            agent_addr: Some(agent.address()),
+            agent_addr: Some(agent.address().to_string()),
             tls_dir: None,
             agent_token: Some(AGENT_TOKEN.into()),
             agent_token_file: None,

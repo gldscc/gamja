@@ -1,0 +1,124 @@
+{{- if not .Values.controller.stateClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "gamja-block.claim" . }}
+  annotations: {helm.sh/resource-policy: keep}
+spec:
+  accessModes: [ReadWriteOnce]
+  volumeMode: Filesystem
+  {{- if ne .Values.controller.stateStorageClass nil }}
+  storageClassName: {{ .Values.controller.stateStorageClass | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.controller.stateSize | quote }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "gamja-block.name" . }}-controller
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels:
+      {{- include "gamja-block.selector" . | nindent 6 }}
+      app.kubernetes.io/component: controller
+  template:
+    metadata:
+      labels:
+        {{- include "gamja-block.selector" . | nindent 8 }}
+        app.kubernetes.io/component: controller
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/config.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "gamja-block.name" . }}-controller
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: csi
+          image: {{ include "gamja-block.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [controller, /etc/gamja-csi/controller.toml]
+          {{- if .Values.controller.metricsPort }}
+          ports:
+            - name: metrics
+              containerPort: {{ int .Values.controller.metricsPort }}
+              protocol: TCP
+          readinessProbe:
+            httpGet: {path: /readyz, port: metrics}
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet: {path: /livez, port: metrics}
+            periodSeconds: 10
+            timeoutSeconds: 2
+          {{- end }}
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: socket, mountPath: /socket}
+            - {name: state, mountPath: /state}
+            - {name: config, mountPath: /etc/gamja-csi, readOnly: true}
+            - {name: credentials, mountPath: /credentials, readOnly: true}
+            {{- if .Values.controller.controlPlaneSecret }}
+            - {name: authority-client, mountPath: /etc/gamja-control-client, readOnly: true}
+            {{- end }}
+            {{- if .Values.failover.enabled }}
+            - {name: api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+            - {name: power, mountPath: /power, readOnly: true}
+            {{- end }}
+        - name: provisioner
+          image: {{ .Values.sidecars.provisioner | quote }}
+          args: [--csi-address=/socket/csi.sock, --timeout=60s, --worker-threads=1]
+          volumeMounts:
+            - {name: socket, mountPath: /socket}
+            - {name: api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+        - name: attacher
+          image: {{ .Values.sidecars.attacher | quote }}
+          args: [--csi-address=/socket/csi.sock, --timeout=60s, --worker-threads=1]
+          volumeMounts:
+            - {name: socket, mountPath: /socket}
+            - {name: api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+      volumes:
+        - name: socket
+          emptyDir: {sizeLimit: 4Mi}
+        - name: state
+          persistentVolumeClaim: {claimName: {{ include "gamja-block.claim" . }}}
+        - name: config
+          configMap: {name: {{ include "gamja-block.name" . }}}
+        {{- if .Values.controller.controlPlaneSecret }}
+        - name: authority-client
+          secret: {secretName: {{ .Values.controller.controlPlaneSecret | quote }}}
+        {{- end }}
+        - name: credentials
+          secret: {secretName: {{ .Values.controller.credentialsSecret | quote }}}
+        {{- if .Values.failover.enabled }}
+        - name: power
+          secret: {secretName: {{ .Values.failover.credentialsSecret | quote }}}
+        {{- end }}
+        - name: api
+          projected:
+            sources:
+              - serviceAccountToken: {path: token}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef: {fieldPath: metadata.namespace}

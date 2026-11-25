@@ -1,0 +1,22 @@
+{{- if and .Values.daemon.enabled .Values.webdav.enabled }}
+{{- $fullname := include "gamja.fullname" . }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-gw-webdav
+  labels:
+    {{- include "gamja.componentLabels" (list . "gw-webdav") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "gamja.componentSelector" (list . "gw-webdav") | nindent 4 }}
+  ports:
+    - name: webdav
+      port: {{ int .Values.webdav.port }}
+      targetPort: webdav
+      protocol: TCP
+    - name: metrics
+      port: {{ int .Values.webdav.metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+{{- end }}

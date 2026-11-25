@@ -1,3 +1,0 @@
-# Offline tools mount the independent Block volume at this path.
-devices = ["/var/lib/gamja/data/pool.img"]
-shard = 0

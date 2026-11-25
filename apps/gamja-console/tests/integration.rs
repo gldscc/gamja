@@ -520,7 +520,7 @@ async fn stateless_console_serves_cluster_ui_remote_storage_and_4layer_guarded_a
             join_token: None,
             pki_dir: None,
             node_id: Some("console-1".into()),
-            agent_addr: Some(rpc_addr),
+            agent_addr: Some(rpc_addr.to_string()),
             tls_dir: None,
             agent_token: Some(AGENT_TOKEN.into()),
             agent_token_file: None,

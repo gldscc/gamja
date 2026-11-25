@@ -1,0 +1,7 @@
+apiVersion: v2
+name: gamja-controller
+description: Gamja 1-node or 3-node quorum HA controller, embedded ECDSA P-256 CA, discovery, and immutable BLAKE3 audit log
+type: application
+version: 0.2.0
+appVersion: "0.2.0"
+kubeVersion: ">=1.29.0-0"

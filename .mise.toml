@@ -9,21 +9,17 @@ docker-compose = "2.40.3"
 description = "Build a component or the Docker images"
 run = "sh .config/checks/run.sh build"
 
-[tasks."build:server"]
-description = "Build the Gamja storage server"
-run = "cargo build --locked -p gamja"
-
-[tasks."build:control-plane"]
-description = "Build the gamja-controller placement, CA, and quorum HA executable"
-run = "cargo build --locked -p gamja-controller"
-
 [tasks."build:controller"]
-description = "Build the gamja-controller executable"
+description = "Build the gamja-controller quorum HA/CA/audit executable"
 run = "cargo build --locked -p gamja-controller"
 
 [tasks."build:agent"]
 description = "Build the gamja-agent storage data-plane executable"
 run = "cargo build --locked -p gamja-agent"
+
+[tasks."build:console"]
+description = "Build the stateless gamja-console UI and guarded admin executable"
+run = "cargo build --locked -p gamja-console"
 
 [tasks."build:gw-s3"]
 description = "Build the gamja-gw-s3 S3 gateway executable"
@@ -41,20 +37,16 @@ run = "cargo build --locked -p gamja-gw-registry"
 description = "Build the gamja-gw-webdav WebDAV gateway executable"
 run = "cargo build --locked -p gamja-gw-webdav"
 
-[tasks."build:console"]
-description = "Build the stateless gamja-console UI and guarded admin executable"
-run = "cargo build --locked -p gamja-console"
-
 [tasks."build:csi"]
 description = "Build the gamja-csi Block CSI executable"
 run = "cargo build --locked -p gamja-csi"
 
-[tasks."build:block-csi"]
-description = "Build the Block CSI executable (alias for build:csi)"
-run = "cargo build --locked -p gamja-csi"
+[tasks."build:cli"]
+description = "Build the slim gamja operator CLI executable"
+run = "cargo build --locked -p gamja"
 
 [tasks."build:msa-bins"]
-description = "Build all 9 MSA binaries required for multi-process E2E suites"
+description = "Build all 9 MSA binaries required for E2E and deploy validation"
 run = "cargo build --locked -p gamja-controller -p gamja-agent -p gamja-gw-s3 -p gamja-gw-nfs -p gamja-gw-registry -p gamja-gw-webdav -p gamja-console -p gamja-csi -p gamja"
 
 [tasks."build:all"]
@@ -62,80 +54,85 @@ description = "Build the Rust workspace"
 run = "cargo build --locked --workspace"
 
 [tasks."build:docker"]
-description = "Build the deployment images on the current Docker daemon"
+description = "Build all 9 per-component MSA Docker images on the current Docker daemon"
 run = [
-  'docker build -f deploy/docker/server/Dockerfile -t "${GAMJA_IMAGE:-gamja:local}" .',
-  'docker build -f deploy/docker/control-plane/Dockerfile -t "${GAMJA_CONTROL_PLANE_IMAGE:-gamja-control-plane:local}" .',
-  'docker build -f deploy/docker/block-csi/Dockerfile -t "${GAMJA_BLOCK_CSI_IMAGE:-gamja-block-csi:local}" .',
+  'docker build -f deploy/docker/controller/Dockerfile -t "${GAMJA_CONTROLLER_IMAGE:-gamja-controller:local}" .',
+  'docker build -f deploy/docker/agent/Dockerfile -t "${GAMJA_AGENT_IMAGE:-gamja-agent:local}" .',
+  'docker build -f deploy/docker/console/Dockerfile -t "${GAMJA_CONSOLE_IMAGE:-gamja-console:local}" .',
+  'docker build -f deploy/docker/gw-s3/Dockerfile -t "${GAMJA_GW_S3_IMAGE:-gamja-gw-s3:local}" .',
+  'docker build -f deploy/docker/gw-nfs/Dockerfile -t "${GAMJA_GW_NFS_IMAGE:-gamja-gw-nfs:local}" .',
+  'docker build -f deploy/docker/gw-registry/Dockerfile -t "${GAMJA_GW_REGISTRY_IMAGE:-gamja-gw-registry:local}" .',
+  'docker build -f deploy/docker/gw-webdav/Dockerfile -t "${GAMJA_GW_WEBDAV_IMAGE:-gamja-gw-webdav:local}" .',
+  'docker build -f deploy/docker/csi/Dockerfile -t "${GAMJA_CSI_IMAGE:-gamja-csi:local}" .',
+  'docker build -f deploy/docker/cli/Dockerfile -t "${GAMJA_CLI_IMAGE:-gamja-cli:local}" .',
 ]
 
 [tasks.test]
-description = "Run tests for a component, or the workspace with all"
+description = "Run tests for a component, affected crates, or workspace gate"
 run = "sh .config/checks/run.sh test"
 
-[tasks."test:server"]
-description = "Run the server package tests"
-run = "cargo test --locked -p gamja"
-
-[tasks."test:control-plane"]
-description = "Test gamja-controller HA/CA/audit and the control-outage boundary"
-depends = ["build:msa-bins"]
-run = ["cargo test --locked -p gamja-controller", "cargo test --locked -p gamja --test integration control_outage"]
+[tasks."test:controller"]
+description = "Run gamja-controller HA/CA/audit tests"
+run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked -p gamja-controller --profile fast"
 
 [tasks."test:agent"]
-description = "Run the gamja-agent package tests"
-run = "cargo test --locked -p gamja-agent"
-
-[tasks."test:gw-s3"]
-description = "Run the gamja-gw-s3 package tests"
-run = "cargo test --locked -p gamja-gw-s3"
-
-[tasks."test:gw-nfs"]
-description = "Run the gamja-gw-nfs package tests"
-run = "cargo test --locked -p gamja-gw-nfs"
-
-[tasks."test:gw-registry"]
-description = "Run the gamja-gw-registry package tests"
-run = "cargo test --locked -p gamja-gw-registry"
-
-[tasks."test:gw-webdav"]
-description = "Run the gamja-gw-webdav package tests"
-run = "cargo test --locked -p gamja-gw-webdav"
+description = "Run gamja-agent storage owner and replication tests"
+run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked -p gamja-agent --profile fast"
 
 [tasks."test:console"]
-description = "Run the gamja-console package tests"
-run = "cargo test --locked -p gamja-console"
+description = "Run stateless gamja-console tests"
+run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked -p gamja-console --profile fast"
+
+[tasks."test:gw-s3"]
+description = "Run gamja-gw-s3 gateway tests"
+run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked -p gamja-gw-s3 --profile fast"
+
+[tasks."test:gw-nfs"]
+description = "Run gamja-gw-nfs gateway tests"
+run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked -p gamja-gw-nfs --profile fast"
+
+[tasks."test:gw-registry"]
+description = "Run gamja-gw-registry gateway tests"
+run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked -p gamja-gw-registry --profile fast"
+
+[tasks."test:gw-webdav"]
+description = "Run gamja-gw-webdav gateway tests"
+run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked -p gamja-gw-webdav --profile fast"
 
 [tasks."test:csi"]
-description = "Run the gamja-csi Block CSI package tests"
-run = "cargo test --locked -p gamja-csi"
+description = "Run gamja-csi Block CSI tests"
+run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked -p gamja-csi --profile fast"
 
-[tasks."test:block-csi"]
-description = "Run the Block CSI package tests (alias for test:csi)"
-run = "cargo test --locked -p gamja-csi"
+[tasks."test:cli"]
+description = "Run slim gamja CLI and MSA E2E tests"
+depends = ["build:msa-bins"]
+run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked -p gamja --profile fast"
 
 [tasks."test:msa"]
 description = "Run all 4 real multi-process MSA E2E tests"
 depends = ["build:msa-bins"]
 run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked -p gamja --profile msa"
 
-[tasks."test:p0"]
-description = "Run ~100 curated P0 spine tests across every subsystem with dev/test-only fast-sync"
-depends = ["build:msa-bins"]
-run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked --workspace --profile p0"
+[tasks."test:affected"]
+description = "Test changed crates and transitive workspace reverse-dependents (fast-sync)"
+run = "python3 .config/checks/affected.py test"
+
+[tasks."test:affected:changed"]
+description = "Test strictly directly edited crate(s) only (fast-sync)"
+run = "python3 .config/checks/affected.py test --changed-only"
 
 [tasks."test:fast"]
-description = "Run standard workspace tests with dev/test-only fast-sync"
+description = "Workspace Gate 1: Run all standard workspace tests with dev/test-only fast-sync"
 depends = ["build:msa-bins"]
 run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked --workspace --profile fast"
 
 [tasks."test:durability"]
-description = "Run crash, SIGKILL, flush-barrier, and recovery tests with real OS sync"
+description = "Workspace Gate 2: Run crash, SIGKILL, flush-barrier, and recovery tests with real OS sync"
 depends = ["build:msa-bins"]
 run = "GAMJA_TEST_FAST_SYNC=0 cargo nextest run --locked --workspace --profile durability"
 
 [tasks."test:heavy"]
-description = "Run heavy soak and throughput stress tests with real OS sync"
+description = "Workspace Gate 3: Run heavy soak and throughput stress tests with real OS sync"
 run = "GAMJA_TEST_FAST_SYNC=0 cargo nextest run --locked --workspace --profile heavy --run-ignored only"
 
 [tasks."test:all"]
@@ -143,7 +140,7 @@ description = "Run fast workspace tests followed by real-sync durability tests"
 run = ["mise run test:fast", "mise run test:durability"]
 
 [tasks.check]
-description = "Check Rust, Docker Compose, Helm, or all"
+description = "Check Rust, affected crates, DAG isolation, Docker Compose, Helm, or all"
 run = "sh .config/checks/run.sh check"
 
 [tasks."check:rust"]
@@ -158,21 +155,25 @@ run = "cargo fmt --all --check"
 description = "Verify strict Cargo dependency DAG isolation across all 9 MSA binaries"
 run = "bash .config/checks/dag.sh"
 
+[tasks."check:affected"]
+description = "Run clippy (-D warnings) only on changed crates and their reverse-dependents"
+run = "python3 .config/checks/affected.py clippy"
+
 [tasks."check:docker"]
-description = "Render Docker Compose and validate the native configuration"
-depends = ["build:server"]
+description = "Render all MSA Docker Compose profiles and validate component configs"
+depends = ["build:msa-bins"]
 run = "python3 .config/checks/deploy.py docker"
 
 [tasks."check:helm"]
-description = "Lint and render Helm charts and validate the native configuration"
-depends = ["build:server"]
+description = "Lint and render deploy/controller, deploy/helm, and charts/csi with real binary config validation"
+depends = ["build:msa-bins"]
 run = "python3 .config/checks/deploy.py helm"
 
 [tasks."check:deploy"]
-description = "Run both render-only deployment checks"
-depends = ["build:server"]
+description = "Run both render-only MSA deployment checks (Helm + Docker Compose)"
+depends = ["build:msa-bins"]
 run = "python3 .config/checks/deploy.py"
 
 [tasks."check:all"]
-description = "Check Rust formatting, DAG isolation, compilation and both deployment formats"
+description = "Check Rust formatting, DAG isolation, compilation, and both deployment formats"
 run = ["mise run check:format", "mise run check:dag", "mise run check:rust", "mise run check:deploy"]

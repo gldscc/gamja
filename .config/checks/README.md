@@ -9,35 +9,58 @@ Helm 검사에는 시스템 Ruby와 표준 YAML 라이브러리가 필요하다.
 
 | 명령 | 범위 |
 | --- | --- |
-| `mise run build server` | 저장소 서버 바이너리 |
-| `mise run build control-plane` | 저장 배치 제어면 바이너리 |
-| `mise run test control-plane` | 제어면 패키지와 장애 격리 회귀 검사 |
-| `mise run build block-csi` | Block CSI 바이너리 |
-| `mise run build all` | Rust 워크스페이스 빌드 |
-| `mise run test server` / `mise run test block-csi` | 선택한 패키지 테스트 |
-| `mise run test p0` (`mise run test:p0`) | **Tier 1 (P0 Spine)**: 전 서브시스템 핵심 P0 테스트 ~100개를 `GAMJA_TEST_FAST_SYNC=1`으로 초고속 실행 |
-| `mise run test fast` (`mise run test:fast`) | **Tier 2 (Full Fast)**: 일반 워크스페이스 전체 테스트를 `GAMJA_TEST_FAST_SYNC=1` + `cargo-nextest`로 병렬 실행 |
-| `mise run test durability` (`mise run test:durability`) | **Tier 3 (Durability)**: 실제 OS sync(`GAMJA_TEST_FAST_SYNC=0`)로 장애·SIGKILL·flush 경계·복구 테스트 실행 |
-| `mise run test heavy` (`mise run test:heavy`) | **Tier 4 (Heavy Soak)**: 실제 OS sync(`GAMJA_TEST_FAST_SYNC=0`)로 `#[ignore = "heavy: ..."]` 장기·고부하 스트레스 테스트 실행 |
-| `mise run test all` (`mise run test:all`) | `test:fast`와 `test:durability` 순차 실행 (`#[ignore]` 수동/heavy 시험 제외) |
-| `mise run check rust` | Rust 워크스페이스 컴파일 검사 |
-| `mise run check format` | Rust 워크스페이스 포맷 검사 |
-| `mise run check docker` | Compose 기본 구성과 Block·NFS·Registry 오버레이의 렌더링 및 native 설정 검사 |
-| `mise run check helm` | 서버·제어면·Block CSI 차트의 lint·렌더링 및 native 설정 검사 |
-| `mise run check deploy` | Docker와 Helm 설정 검사 |
-| `mise run check all` | Rust 포맷·컴파일 검사와 배포 설정 검사 |
-| `mise run build docker` | 현재 Docker 컨텍스트에 서버·제어면·Block CSI 이미지 빌드 |
+| `mise run build <component>` | 개별 MSA 바이너리 (`controller`, `agent`, `console`, `gw-s3`, `gw-nfs`, `gw-registry`, `gw-webdav`, `csi`, `cli`) |
+| `mise run build:msa-bins` | 9개 MSA 바이너리 전체 빌드 |
+| `mise run build all` | Rust 워크스페이스 전체 빌드 |
+| `mise run build docker` | 현재 Docker 컨텍스트에 9개 컴포넌트별 MSA 이미지 빌드 |
+| `mise run test:affected` | **개발 내부 루프(기본)**: 변경된 크레이트와 전이적 역의존 워크스페이스 크레이트만 `GAMJA_TEST_FAST_SYNC=1`으로 테스트 |
+| `mise run test:affected:changed` | **초고속 편집 루프**: 직접 수정된 크레이트만 `GAMJA_TEST_FAST_SYNC=1`으로 테스트 |
+| `mise run test <component>` | 개별 컴포넌트 테스트 (`controller`, `agent`, `console`, `gw-s3`, `gw-nfs`, `gw-registry`, `gw-webdav`, `csi`, `cli`) |
+| `mise run test:msa` | 9개 실 바이너리 멀티프로세스 MSA E2E 스위트 실행 |
+| `mise run test:fast` | **Gate 1 (Full Fast)**: 워크스페이스 일반 테스트 전체를 `GAMJA_TEST_FAST_SYNC=1` + `cargo-nextest`로 병렬 실행 |
+| `mise run test:durability` | **Gate 2 (Durability)**: 실제 OS sync(`GAMJA_TEST_FAST_SYNC=0`)로 크래시·`SIGKILL`·flush 경계·복구·MSA E2E 실행 |
+| `mise run test:heavy` | **Gate 3 (Heavy Soak)**: 실제 OS sync(`GAMJA_TEST_FAST_SYNC=0`)로 `#[ignore = "heavy: ..."]` 장기·고부하 스트레스 실행 |
+| `mise run test:all` | `test:fast`와 `test:durability` 순차 실행 (`#[ignore]` heavy 시험 제외) |
+| `mise run check:affected` | 변경된 크레이트와 역의존 크레이트에만 `cargo clippy --all-targets -- -D warnings` 실행 |
+| `mise run check:format` | Rust 워크스페이스 포맷 검사 (`cargo fmt --all --check`) |
+| `mise run check:dag` | 9개 MSA 바이너리의 Cargo 의존성 DAG 격리 증명 (`.config/checks/dag.sh`) |
+| `mise run check:rust` | Rust 워크스페이스 전체 컴파일 검사 |
+| `mise run check:docker` | 2-Zone Docker Compose 모든 프로파일(`default`, `init`, `nfs`, `registry`, `webdav`, `direct`, `ha`) 렌더링 및 실 바이너리 `check-config` 검증 |
+| `mise run check:helm` | `deploy/controller`, `deploy/helm`, `deploy/helm/charts/csi` 차트의 lint·렌더링·거부 매트릭스 및 실 바이너리 `check-config` 검증 |
+| `mise run check:deploy` | Docker와 Helm 렌더링 검증 일괄 실행 |
+| `mise run check:all` | 포맷·DAG·컴파일·배포 검증 일괄 실행 |
 
-## 4-Tier 테스트 체계 (`.config/nextest.toml`)
+## 컴포넌트 기반 개발 루프 (`.config/checks/affected.py`)
 
-테스트 프로파일은 개발 내부 루프 속도와 영속성·내결함성 검증을 모두 보장하도록 4단계로 분리한다.
+모놀리스 시절의 수동 큐레이션 프로파일 대신, `.config/checks/affected.py`(순수 Python 3 표준 라이브러리)가 `git diff --name-only <base>...HEAD`, staged/unstaged 변경, untracked 파일과 `cargo metadata --no-deps --format-version=1`을 결합해 영향받는 컴포넌트만 정확히 선택한다.
 
-| Tier | 명령 / 프로파일 | `GAMJA_TEST_FAST_SYNC` | 범위 및 실행 시점 |
+```sh
+# 영향받는 크레이트 목록 확인
+python3 .config/checks/affected.py list
+
+# 변경된 크레이트 + 전이적 역의존 크레이트 테스트 (기본 개발 루프)
+mise run test:affected
+
+# 직접 수정한 크레이트만 초고속 테스트
+mise run test:affected:changed
+
+# 영향받는 크레이트만 clippy -D warnings 실행
+mise run check:affected
+```
+
+- 루트 `Cargo.toml`, `Cargo.lock`, `.config/nextest.toml`이 변경된 경우에는 `--changed-only`를 주지 않는 한 안전하게 `--workspace`로 폴백한다.
+- 문서·배포 파일만 변경되어 영향받는 Rust 크레이트가 0개이면 오류 없이 즉시 종료(`exit 0`)한다.
+- 특정 바이너리나 크레이트만 집중 검증할 때는 `mise run test <component>`(예: `mise run test gw-s3`, `mise run test agent`)를 사용한다.
+
+## 3-Gate 워크스페이스 및 CI 검증 체계 (`.config/nextest.toml`)
+
+커밋·PR 준비 및 CI에서는 아래 3개의 워크스페이스 게이트를 사용한다.
+
+| Gate | 명령 / 프로파일 | `GAMJA_TEST_FAST_SYNC` | 범위 및 실행 시점 |
 | --- | --- | --- | --- |
-| **Tier 1 — P0 Spine** | `mise run test:p0` (`--profile p0`) | `1` (dev/test 전용) | `volume`(B+Tree·SIMD·저널·체크섬·탄력 예산·S3-FIFO·`O_DIRECT`), `erasure`(RS/LRC SIMD), `pool`(공통 승인·2-Tier 쿼럼/EC 복제·자체 치유·GC·블록 펜싱), `placement`/`control-plane`/`gamja-block-csi`, `s3`/`nfs`/`registry`/`webdav`/`auth`/`dashboard`/`gamja`의 핵심 P0 스파인(~106개). **코드 편집 직후 초고속 내부 루프 확인용.** |
-| **Tier 2 — Full Fast** | `mise run test:fast` (`--profile fast`) | `1` (dev/test 전용) | 워크스페이스 일반 테스트 전체(~393개). **커밋·PR 준비 전 전체 기능·보안·경계 회귀 확인용.** |
-| **Tier 3 — Durability** | `mise run test:durability` (`--profile durability`) | `0` (실제 OS sync) | 크래시·`SIGKILL`·flush 배리어·커밋 계측·교체·GC·장애 복구 스위트(~113개). **쓰기 승인, `FLUSH`, writer 차단, 장애 복구 계약 변경 시 및 PR 통합 전 필수 검증.** |
-| **Tier 4 — Heavy Soak** | `mise run test:heavy` (`--profile heavy --run-ignored only`) | `0` (실제 OS sync) | `#[ignore = "heavy: ..."]`로 분리된 대용량 병렬 업로드·장기 랜덤 B+Tree 변형 등 고부하 스트레스 테스트. **야간 CI(`schedule`) 및 대규모 저장 엔진 변경 시 수동 실행.** |
+| **Gate 1 — Full Fast** | `mise run test:fast` (`--profile fast`) | `1` (dev/test 전용) | 워크스페이스 일반 테스트 및 멀티프로세스 MSA E2E 전체. **커밋·PR 준비 전 전체 기능·보안·경계 회귀 확인용.** |
+| **Gate 2 — Durability** | `mise run test:durability` (`--profile durability`) | `0` (실제 OS sync) | 크래시·`SIGKILL`·flush 배리어·커밋 계측·교체·GC·장애 복구·MSA E2E 스위트. **쓰기 승인, `FLUSH`, writer 차단, 장애 복구 계약 변경 시 및 PR 통합 전 필수 검증.** |
+| **Gate 3 — Heavy Soak** | `mise run test:heavy` (`--profile heavy --run-ignored only`) | `0` (실제 OS sync) | `#[ignore = "heavy: ..."]`로 분리된 대용량 병렬 업로드·장기 랜덤 B+Tree 변형 등 고부하 스트레스 테스트. **야간 CI(`schedule`) 및 대규모 저장 엔진 변경 시 실행.** |
 
 ### `GAMJA_TEST_FAST_SYNC` 비프로덕션 안전 경계
 
@@ -52,25 +75,21 @@ CI는 조직 셀프 호스트 러너 그룹 `m1pro-ci`(`[macOS, ARM64, m1pro]`)�
 
 1. **`ci`** (`push` `main` / 동일 저장소 `pull_request` / `workflow_dispatch`): 단일 Linux ARM64 컨테이너 안에서 중복 빌드 없이 순차 검증.
    - `cargo fmt --all --check`
+   - `bash .config/checks/dag.sh` (9개 MSA 바이너리 Cargo DAG 격리 증명)
    - `cargo clippy --locked --workspace --all-targets -- -D warnings`
-   - `GAMJA_TEST_FAST_SYNC=1` + `cargo nextest run --locked --workspace --profile fast` (ext4 `/tmp`, `io_uring` `Nop` 기반 fast-sync)
+   - 9개 MSA 바이너리 빌드 + `GAMJA_TEST_FAST_SYNC=1` `cargo nextest run --locked --workspace --profile fast` (ext4 `/tmp`)
    - `node --test crates/dashboard/tests/ui.mjs`
-   - `GAMJA_TEST_FAST_SYNC=0` + `cargo nextest run --locked --workspace --profile durability` (ext4 `/tmp`, 실제 OS sync)
-   - `cargo build --locked -p gamja` 후 `.config/checks/deploy.py`로 Helm·Docker Compose 렌더링 및 `native check-config` 검증(클러스터 변경 없음)
+   - `GAMJA_TEST_FAST_SYNC=0` `cargo nextest run --locked --workspace --profile durability` (ext4 `/tmp`, 실제 OS sync)
+   - `python3 .config/checks/deploy.py`로 2-Zone Compose 프로파일 및 `deploy/controller`·`deploy/helm`·`charts/csi` 렌더링과 실 바이너리 `check-config` 검증(클러스터 변경 없음)
 2. **`heavy-nightly`** (`schedule` / `workflow_dispatch`): 실제 ext4 디스크 + `GAMJA_TEST_FAST_SYNC=0`으로 `heavy`(`--run-ignored only`) 및 `durability` 소크 검증 실행.
 
 ## Docker 및 배포 설정 검사
 
-Docker 빌드는 `gamja:local`, `gamja-control-plane:local`, `gamja-block-csi:local`을 기본 이미지 태그로
-사용한다. `GAMJA_IMAGE`, `GAMJA_CONTROL_PLANE_IMAGE`, `GAMJA_BLOCK_CSI_IMAGE`로 바꿀 수 있다.
+`mise run build docker`는 9개 컴포넌트별 이미지(`gamja-controller:local`, `gamja-agent:local`, `gamja-console:local`, `gamja-gw-s3:local`, `gamja-gw-nfs:local`, `gamja-gw-registry:local`, `gamja-gw-webdav:local`, `gamja-csi:local`, `gamja-cli:local`)를 빌드한다. 각 태그는 `GAMJA_*_IMAGE` 환경변수로 바꿀 수 있다.
 
-배포 설정 검사는 서버를 빌드한 뒤 실제 `native check-config`로 렌더링 결과를
-검증한다. Compose 렌더링은 mise가 제공한 standalone CLI를 우선 사용하며
-`GAMJA_COMPOSE_BIN`으로 다른 CLI를 지정할 수 있다. 서버 바이너리를 직접
-지정하려면 `GAMJA_BIN=/path/to/gamja mise exec -- python3 .config/checks/deploy.py`
-를 실행한다.
+배포 설정 검사는 9개 MSA 바이너리를 빌드한 뒤 각 컴포넌트의 실제 `check-config` 명령으로 렌더링 결과를 검증한다. Compose 렌더링은 mise가 제공한 standalone CLI를 우선 사용하며 `GAMJA_COMPOSE_BIN`으로 다른 CLI를 지정할 수 있다. 바이너리 디렉터리를 직접 지정하려면 `GAMJA_BIN_DIR=/path/to/target/debug mise exec -- python3 .config/checks/deploy.py`를 실행한다.
 
 설정 검사에서는 컨테이너를 실행하거나 클러스터에 리소스를 적용하지 않는다.
 실제 PVC 연결·장애 전환·Ingress 검증은 별도의 배포 환경에서 수행한다.
 
-별도 lint 검사는 `mise exec -- cargo clippy --workspace --all-targets --locked -- -D warnings`로 실행할 수 있다.
+전체 lint 검사는 `mise exec -- cargo clippy --workspace --all-targets --locked -- -D warnings`로 실행할 수 있다.

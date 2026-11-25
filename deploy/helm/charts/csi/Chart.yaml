@@ -1,0 +1,7 @@
+apiVersion: v2
+name: csi
+description: Gamja CSI driver for Kubernetes raw Block PVCs over gamja-agent:7000 mTLS
+type: application
+version: 0.2.0
+appVersion: "0.2.0"
+kubeVersion: ">=1.29.0-0"

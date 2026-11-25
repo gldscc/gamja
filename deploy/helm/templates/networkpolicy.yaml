@@ -1,17 +1,70 @@
 {{- if and .Values.daemon.enabled .Values.networkPolicy.enabled }}
+{{- $fullname := include "gamja.fullname" . }}
+{{- $hasHttp := or .Values.networkPolicy.httpCIDRs (ne .Values.networkPolicy.httpNamespaceSelector nil) (ne .Values.networkPolicy.httpPodSelector nil) }}
+{{- $hasMetrics := or .Values.networkPolicy.metricsCIDRs (ne .Values.networkPolicy.metricsNamespaceSelector nil) (ne .Values.networkPolicy.metricsPodSelector nil) }}
+# Zone 2 (gamja-internal): gamja-agent :7000 mTLS is STRICTLY internal-only — NEVER allows external HTTP Ingress.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "gamja.fullname" . }}
+  name: {{ $fullname }}-agent-internal
+  labels:
+    {{- include "gamja.componentLabels" (list . "agent") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "gamja.componentSelector" (list . "agent") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/part-of: gamja
+        {{- with .Values.networkPolicy.internalPeers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - port: {{ int .Values.agent.rpcPort }}
+          protocol: TCP
+    {{- if $hasMetrics }}
+    - from:
+        {{- range .Values.networkPolicy.metricsCIDRs }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+        {{- if or (ne .Values.networkPolicy.metricsNamespaceSelector nil) (ne .Values.networkPolicy.metricsPodSelector nil) }}
+        - {{- if ne .Values.networkPolicy.metricsNamespaceSelector nil }}
+          namespaceSelector:
+            {{- toYaml .Values.networkPolicy.metricsNamespaceSelector | nindent 12 }}
+          {{- end }}
+          {{- if ne .Values.networkPolicy.metricsPodSelector nil }}
+          podSelector:
+            {{- toYaml .Values.networkPolicy.metricsPodSelector | nindent 12 }}
+          {{- end }}
+        {{- end }}
+      ports:
+        - port: {{ int .Values.agent.metricsPort }}
+          protocol: TCP
+    {{- end }}
+---
+# Zone 1 (gamja-public edge): HTTP ingress allowed ONLY to stateless console / gw-s3 / gw-registry / gw-webdav.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-public-http
   labels:
     {{- include "gamja.labels" . | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
-      {{- include "gamja.selector" . | nindent 6 }}
+      app.kubernetes.io/name: {{ include "gamja.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values: [console, gw-s3, gw-registry, gw-webdav]
   policyTypes: [Ingress]
   ingress:
-    {{- if or .Values.networkPolicy.httpCIDRs (ne .Values.networkPolicy.httpNamespaceSelector nil) (ne .Values.networkPolicy.httpPodSelector nil) }}
+    {{- if $hasHttp }}
     - from:
         {{- range .Values.networkPolicy.httpCIDRs }}
         - ipBlock: {cidr: {{ . | quote }}}
@@ -27,34 +80,64 @@ spec:
           {{- end }}
         {{- end }}
       ports:
-        - {port: 9400, protocol: TCP}
-        {{- if .Values.registry.enabled }}
-        - {port: 5000, protocol: TCP}
+        {{- if and .Values.console.enabled (not .Values.console.loopbackOnly) }}
+        - {port: {{ int .Values.console.port }}, protocol: TCP}
         {{- end }}
         {{- if .Values.s3.enabled }}
-        - {port: 9000, protocol: TCP}
+        - {port: {{ int .Values.s3.port }}, protocol: TCP}
+        {{- end }}
+        {{- if .Values.registry.enabled }}
+        - {port: {{ int .Values.registry.port }}, protocol: TCP}
+        {{- end }}
+        {{- if .Values.webdav.enabled }}
+        - {port: {{ int .Values.webdav.port }}, protocol: TCP}
         {{- end }}
     {{- end }}
-    {{- if and .Values.nfs.enabled .Values.networkPolicy.nfsCIDRs }}
+    {{- if $hasMetrics }}
+    - from:
+        {{- range .Values.networkPolicy.metricsCIDRs }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+        {{- if or (ne .Values.networkPolicy.metricsNamespaceSelector nil) (ne .Values.networkPolicy.metricsPodSelector nil) }}
+        - {{- if ne .Values.networkPolicy.metricsNamespaceSelector nil }}
+          namespaceSelector:
+            {{- toYaml .Values.networkPolicy.metricsNamespaceSelector | nindent 12 }}
+          {{- end }}
+          {{- if ne .Values.networkPolicy.metricsPodSelector nil }}
+          podSelector:
+            {{- toYaml .Values.networkPolicy.metricsPodSelector | nindent 12 }}
+          {{- end }}
+        {{- end }}
+      ports:
+        - {port: 9090, protocol: TCP}
+    {{- end }}
+    {{- if not (or $hasHttp $hasMetrics) }}
+    []
+    {{- end }}
+{{- if .Values.nfs.enabled }}
+---
+# Zone 1 (trusted NFS CIDR only): NFS TCP :2049 is never inherited from HTTP Ingress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-gw-nfs
+  labels:
+    {{- include "gamja.componentLabels" (list . "gw-nfs") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "gamja.componentSelector" (list . "gw-nfs") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    {{- if .Values.networkPolicy.nfsCIDRs }}
     - from:
         {{- range .Values.networkPolicy.nfsCIDRs }}
         - ipBlock: {cidr: {{ . | quote }}}
         {{- end }}
-      ports: [{port: 2049, protocol: TCP}]
-    {{- end }}
-    {{- with .Values.networkPolicy.healthCIDRs }}
-    - from:
-        {{- range . }}
-        - ipBlock: {cidr: {{ . | quote }}}
-        {{- end }}
-      ports: [{port: 9090, protocol: TCP}]
-    {{- end }}
-    {{- if .Values.objectRouting.ownerServicePort }}
-    - from:
-        {{- toYaml .Values.objectRouting.ingressPeers | nindent 8 }}
-      ports: [{port: {{ int .Values.objectRouting.ownerServicePort }}, protocol: TCP}]
-    {{- end }}
-    {{- if not (or .Values.objectRouting.ownerServicePort .Values.networkPolicy.httpCIDRs (ne .Values.networkPolicy.httpNamespaceSelector nil) (ne .Values.networkPolicy.httpPodSelector nil) (and .Values.nfs.enabled .Values.networkPolicy.nfsCIDRs) .Values.networkPolicy.healthCIDRs) }}
+      ports:
+        - {port: {{ int .Values.nfs.port }}, protocol: TCP}
+    {{- else }}
     []
     {{- end }}
+{{- end }}
 {{- end }}

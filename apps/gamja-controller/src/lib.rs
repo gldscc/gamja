@@ -203,8 +203,17 @@ pub fn run(args: &[OsString]) -> Result<()> {
             Ok(())
         }
         [op, config] if op == "init" => init_cli(Path::new(config)),
+        [op, config] if op == "check-config" => check_config_cli(Path::new(config)),
         [op, config] if op == "serve" => serve(Path::new(config)),
-        [op, config] if op == "probe" => Client::load(Path::new(config))?.call(&Request::Probe),
+        [op, target] if op == "probe" => {
+            if let Some(url) = target.to_str()
+                && url.starts_with("http://")
+            {
+                transport::probe_loopback(url)
+            } else {
+                Client::load(Path::new(target))?.call(&Request::Probe)
+            }
+        }
         [op, config, record, admin] if op == "register" || op == "place" => {
             let client = Client::load(Path::new(config))?;
             let admin = control::read_token(Path::new(admin))?;
@@ -225,9 +234,38 @@ pub fn run(args: &[OsString]) -> Result<()> {
         }
         [op, sub, rest @ ..] if op == "join-token" => run_join_token_cli(sub, rest),
         _ => Err(Error::InvalidArgument(
-            "gamja-controller plan|plan-quorum|plan-stripe <inventory.json> | init <config.json> | serve <config.json> | probe <client.json> | register|place <client.json> <record.json> <admin-token-file> | join-token issue|list|revoke ...",
+            "gamja-controller plan|plan-quorum|plan-stripe <inventory.json> | init <config.json> | check-config <config.json> | serve <config.json> | probe <http://127.0.0.1:9090/readyz|client.json> | register|place <client.json> <record.json> <admin-token-file> | join-token issue|list|revoke ...",
         )),
     }
+}
+
+fn check_config_cli(path: &Path) -> Result<()> {
+    let raw = control::read_file(path, 64 * 1024)?;
+    let configs: Vec<ControllerConfig> = if let Ok(single) = serde_json::from_slice(&raw) {
+        vec![single]
+    } else {
+        serde_json::from_slice(&raw)
+            .map_err(|_| Error::InvalidArgument("invalid controller JSON configuration"))?
+    };
+    if configs.is_empty() {
+        return Err(Error::InvalidArgument(
+            "controller configuration array must not be empty",
+        ));
+    }
+    let cluster_id = &configs[0].cluster_id;
+    for cfg in &configs {
+        cfg.validate()?;
+        if &cfg.cluster_id != cluster_id {
+            return Err(Error::InvalidArgument(
+                "all controllers in an ensemble must share cluster_id",
+            ));
+        }
+    }
+    println!(
+        "gamja-controller configuration is valid ({} node(s)).",
+        configs.len()
+    );
+    Ok(())
 }
 
 fn init_cli(path: &Path) -> Result<()> {

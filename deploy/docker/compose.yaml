@@ -1,67 +1,214 @@
-name: gamja-local
-x-image: &image
-  image: ${GAMJA_IMAGE:-gamja:local}
-  build:
-    context: ../..
-    dockerfile: deploy/docker/server/Dockerfile
-x-owner-security: &owner-security
+name: gamja-msa
+
+x-security: &security
   user: "10001:10001"
   read_only: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
-  mem_limit: ${GAMJA_CONTAINER_MEMORY:-256m}
   pids_limit: ${GAMJA_PIDS_LIMIT:-64}
+
 services:
-  init:
-    <<: [*image, *owner-security]
+  # ---------------------------------------------------------------------------
+  # One-off explicit initializers (`--profile init`) — never run automatically
+  # ---------------------------------------------------------------------------
+  init-storage:
+    <<: *security
+    image: ${GAMJA_CLI_IMAGE:-gamja-cli:local}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/cli/Dockerfile
     profiles: [init]
-    command: [native, create-image, /var/lib/gamja/data/pool.img, "${GAMJA_IMAGE_CAPACITY_BYTES:-1073741824}"]
+    mem_limit: ${GAMJA_AGENT_MEMORY:-256m}
+    command:
+      - storage
+      - create-image
+      - /var/lib/gamja/data/pool.img
+      - "${GAMJA_IMAGE_CAPACITY_BYTES:-1073741824}"
     volumes:
-      - data:/var/lib/gamja/data
+      - agent-data:/var/lib/gamja/data
     restart: "no"
     network_mode: none
 
-  gamja:
-    <<: [*image, *owner-security]
-    env_file:
-      - .env.example
-      - path: .env
-        required: false
+  init-controller:
+    <<: *security
+    image: ${GAMJA_CONTROLLER_IMAGE:-gamja-controller:local}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/controller/Dockerfile
+    profiles: [init]
+    mem_limit: ${GAMJA_CONTROLLER_MEMORY:-128m}
+    command:
+      - init
+      - /etc/gamja-controller/controller.json
+    volumes:
+      - ./controller/controller.json:/etc/gamja-controller/controller.json:ro
+      - controller-state:/var/lib/gamja/controller
+    restart: "no"
+    network_mode: none
+
+  # ---------------------------------------------------------------------------
+  # Zone 2 (gamja-internal: internal: true — NEVER published externally)
+  # ---------------------------------------------------------------------------
+  gamja-controller:
+    <<: *security
+    image: ${GAMJA_CONTROLLER_IMAGE:-gamja-controller:local}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/controller/Dockerfile
+    mem_limit: ${GAMJA_CONTROLLER_MEMORY:-128m}
+    command:
+      - serve
+      - /etc/gamja-controller/controller.json
+    volumes:
+      - ./controller/controller.json:/etc/gamja-controller/controller.json:ro
+      - controller-state:/var/lib/gamja/controller
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    networks:
+      gamja-internal:
+        ipv4_address: ${GAMJA_CONTROLLER_IP:-172.30.95.2}
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-controller, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  gamja-agent:
+    <<: *security
+    image: ${GAMJA_AGENT_IMAGE:-gamja-agent:local}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/agent/Dockerfile
+    mem_limit: ${GAMJA_AGENT_MEMORY:-256m}
     environment:
-      GAMJA_CONFIG__DEVICES: '["/var/lib/gamja/data/pool.img"]'
-      GAMJA_CONFIG__CONTROL_SOCKET: /run/gamja/control/native.sock
-      GAMJA_CONFIG__AUTH__BIND: 0.0.0.0:9400
-      GAMJA_CONFIG__ENDPOINTS__PUBLIC_ORIGIN: https://localhost:${GAMJA_HTTPS_PORT:-9443}
-      GAMJA_CONFIG__ENDPOINTS__TRUSTED_PROXY_IPS: '["${GAMJA_PROXY_IP:-172.30.94.2}"]'
-      GAMJA_CONFIG__AUTH__ALLOW_INSECURE_LOOPBACK: 'false'
-      GAMJA_CONFIG__AUTH__BOOTSTRAP_ADMIN_PASSWORD_ENV: GAMJA_ADMIN_BOOTSTRAP_PASSWORD
+      GAMJA_NODE_ID: ${GAMJA_AGENT_NODE_ID:-gamja-agent-1}
+      GAMJA_RACK: ${GAMJA_AGENT_RACK:-rack-local}
+      GAMJA_DEVICES: /var/lib/gamja/data/pool.img
+      GAMJA_AGENT_BIND: 0.0.0.0:7000
+      GAMJA_AGENT_ADVERTISE: ${GAMJA_AGENT_IP:-172.30.95.10}:7000
+      GAMJA_METRICS_BIND: 0.0.0.0:9090
+      GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
+      GAMJA_JOIN_TOKEN: ${GAMJA_AGENT_JOIN_TOKEN:-}
+      GAMJA_PKI_DIR: /run/gamja/pki
+      GAMJA_CERT_DNS: gamja-agent,gamja-agent-1
+      GAMJA_CERT_IPS: ${GAMJA_AGENT_IP:-172.30.95.10}
+      GAMJA_BUCKETS: ${GAMJA_BUCKETS:-shared=1,objects=2}
+      GAMJA_NFS_DATASET: ${GAMJA_NFS_DATASET:-1}
+      GAMJA_NFS_CREATE: "true"
+      GAMJA_NFS_ROOT_UID: ${GAMJA_NFS_ROOT_UID:-1000}
+      GAMJA_NFS_ROOT_GID: ${GAMJA_NFS_ROOT_GID:-1000}
+      GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
+    volumes:
+      - agent-data:/var/lib/gamja/data
+      - agent-pki:/run/gamja/pki
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    networks:
+      gamja-internal:
+        ipv4_address: ${GAMJA_AGENT_IP:-172.30.95.10}
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-agent, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 25s
+    stop_grace_period: ${GAMJA_STOP_GRACE_PERIOD:-90s}
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Default Stateless Services (bridging gamja-public <-> gamja-internal)
+  # ---------------------------------------------------------------------------
+  gamja-console:
+    <<: *security
+    image: ${GAMJA_CONSOLE_IMAGE:-gamja-console:local}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/console/Dockerfile
+    mem_limit: ${GAMJA_CONSOLE_MEMORY:-128m}
+    environment:
+      GAMJA_NODE_ID: ${GAMJA_CONSOLE_NODE_ID:-gamja-console-1}
+      GAMJA_CONSOLE_BIND: 0.0.0.0:8080
+      GAMJA_METRICS_BIND: 0.0.0.0:9090
+      GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
+      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_PROXY_IP:-172.30.94.2}
+      GAMJA_S3_ENDPOINT: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
+      GAMJA_NFS_HOST: ${GAMJA_PUBLIC_HOST:-localhost}
+      GAMJA_NFS_PORT: ${GAMJA_NFS_PORT:-2049}
+      GAMJA_REGISTRY_ENDPOINT: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
+      GAMJA_CONSOLE_UPLOAD_WORK_DIR: /var/spool/gamja/console
       GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE: /run/secrets/bootstrap_admin
-      GAMJA_CONFIG__S3__BIND: 0.0.0.0:9000
-      GAMJA_CONFIG__S3__MAX_CONNECTIONS: ${GAMJA_CONFIG__S3__MAX_CONNECTIONS:-16}
-      GAMJA_CONFIG__S3__WORK_DIRECTORY: /var/lib/gamja/data/spool
-      GAMJA_CONFIG__HEALTH__BIND: 0.0.0.0:9090
+      GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
+      GAMJA_JOIN_TOKEN: ${GAMJA_CONSOLE_JOIN_TOKEN:-}
+      GAMJA_PKI_DIR: /run/gamja/pki
+      GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
     secrets:
       - source: bootstrap_admin
         target: bootstrap_admin
     volumes:
-      - data:/var/lib/gamja/data
-      - spool:/var/lib/gamja/data/spool
+      - console-spool:/var/spool/gamja/console
+      - console-pki:/run/gamja/pki
     tmpfs:
-      - /run/gamja:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
       - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
     networks:
-      private:
-        ipv4_address: ${GAMJA_OWNER_IP:-172.30.94.3}
+      gamja-public:
+        ipv4_address: ${GAMJA_CONSOLE_PUBLIC_IP:-172.30.94.10}
+      gamja-internal:
+        ipv4_address: ${GAMJA_CONSOLE_INTERNAL_IP:-172.30.95.40}
     healthcheck:
-      test: [CMD, /usr/local/bin/gamja, native, probe, "http://127.0.0.1:9090/readyz"]
+      test: [CMD, /usr/local/bin/gamja-console, probe, "http://127.0.0.1:9090/readyz"]
       interval: 10s
       timeout: 3s
       retries: 3
-      start_period: 30s
-    stop_grace_period: ${GAMJA_STOP_GRACE_PERIOD:-120s}
+      start_period: 20s
+    stop_grace_period: 45s
     restart: unless-stopped
 
-  proxy:
+  gamja-gw-s3:
+    <<: *security
+    image: ${GAMJA_GW_S3_IMAGE:-gamja-gw-s3:local}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/gw-s3/Dockerfile
+    mem_limit: ${GAMJA_GATEWAY_MEMORY:-128m}
+    environment:
+      GAMJA_NODE_ID: ${GAMJA_GW_S3_NODE_ID:-gamja-gw-s3-1}
+      GAMJA_S3_BIND: 0.0.0.0:9000
+      GAMJA_METRICS_BIND: 0.0.0.0:9090
+      GAMJA_S3_WORK_DIR: /var/spool/gamja/s3
+      GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
+      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_PROXY_IP:-172.30.94.2}
+      GAMJA_S3_MAX_CONNECTIONS: ${GAMJA_S3_MAX_CONNECTIONS:-16}
+      GAMJA_S3_BUCKETS: ${GAMJA_BUCKETS:-shared=1,objects=2}
+      GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
+      GAMJA_JOIN_TOKEN: ${GAMJA_GW_S3_JOIN_TOKEN:-}
+      GAMJA_PKI_DIR: /run/gamja/pki
+      GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
+    volumes:
+      - s3-spool:/var/spool/gamja/s3
+      - gw-s3-pki:/run/gamja/pki
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    networks:
+      gamja-public:
+        ipv4_address: ${GAMJA_GW_S3_PUBLIC_IP:-172.30.94.11}
+      gamja-internal:
+        ipv4_address: ${GAMJA_GW_S3_INTERNAL_IP:-172.30.95.41}
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-gw-s3, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+    stop_grace_period: 45s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Zone 1 Public Edge Proxy (`:443` HTTPS ONLY — no access to gamja-internal)
+  # ---------------------------------------------------------------------------
+  gamja-proxy:
     image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     read_only: true
     cap_drop: [ALL]
@@ -69,36 +216,176 @@ services:
     mem_limit: ${GAMJA_PROXY_MEMORY:-128m}
     pids_limit: ${GAMJA_PROXY_PIDS_LIMIT:-128}
     environment:
+      GAMJA_PUBLIC_HOST: ${GAMJA_PUBLIC_HOST:-localhost}
       GAMJA_EXPECT_CONTINUE_TIMEOUT: ${GAMJA_EXPECT_CONTINUE_TIMEOUT:-1s}
-      GAMJA_S3_UPSTREAM_MAX_CONNECTIONS: ${GAMJA_CONFIG__S3__MAX_CONNECTIONS:-16}
+      GAMJA_S3_UPSTREAM_MAX_CONNECTIONS: ${GAMJA_S3_MAX_CONNECTIONS:-16}
     depends_on:
-      gamja:
+      gamja-console:
+        condition: service_healthy
+      gamja-gw-s3:
         condition: service_healthy
     ports:
-      - "127.0.0.1:${GAMJA_HTTPS_PORT:-9443}:8443"
+      - "${GAMJA_PUBLIC_BIND:-127.0.0.1}:${GAMJA_HTTPS_PORT:-443}:8443"
     volumes:
       - ./proxy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
     tmpfs:
-      # Cover the image's /config volume declaration without creating an anonymous volume.
       - /config:ro,noexec,nosuid,nodev,size=1m
       - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=0700
     networks:
-      private:
+      gamja-public:
         ipv4_address: ${GAMJA_PROXY_IP:-172.30.94.2}
     stop_grace_period: 15s
     restart: unless-stopped
 
+  # ---------------------------------------------------------------------------
+  # Optional Protocol Gateways (`--profile nfs|registry|webdav`)
+  # ---------------------------------------------------------------------------
+  gamja-gw-nfs:
+    <<: *security
+    image: ${GAMJA_GW_NFS_IMAGE:-gamja-gw-nfs:local}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/gw-nfs/Dockerfile
+    profiles: [nfs]
+    mem_limit: ${GAMJA_GATEWAY_MEMORY:-128m}
+    environment:
+      GAMJA_NODE_ID: ${GAMJA_GW_NFS_NODE_ID:-gamja-gw-nfs-1}
+      GAMJA_NFS_BIND: 0.0.0.0:2049
+      GAMJA_METRICS_BIND: 0.0.0.0:9090
+      GAMJA_NFS_DATASET: ${GAMJA_NFS_DATASET:-1}
+      GAMJA_NFS_ALLOWED_PEERS: ${GAMJA_NFS_ALLOWED_PEERS:-172.30.94.1/32}
+      GAMJA_NFS_ROOT_SQUASH: ${GAMJA_NFS_ROOT_SQUASH:-true}
+      GAMJA_NFS_READ_ONLY: ${GAMJA_NFS_READ_ONLY:-false}
+      GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
+      GAMJA_JOIN_TOKEN: ${GAMJA_GW_NFS_JOIN_TOKEN:-}
+      GAMJA_PKI_DIR: /run/gamja/pki
+      GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
+    ports:
+      - "${GAMJA_NFS_BIND_HOST:-127.0.0.1}:${GAMJA_NFS_PORT:-2049}:2049"
+    volumes:
+      - gw-nfs-pki:/run/gamja/pki
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    networks:
+      gamja-public:
+        ipv4_address: ${GAMJA_GW_NFS_PUBLIC_IP:-172.30.94.12}
+      gamja-internal:
+        ipv4_address: ${GAMJA_GW_NFS_INTERNAL_IP:-172.30.95.42}
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-gw-nfs, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+    stop_grace_period: 45s
+    restart: unless-stopped
+
+  gamja-gw-registry:
+    <<: *security
+    image: ${GAMJA_GW_REGISTRY_IMAGE:-gamja-gw-registry:local}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/gw-registry/Dockerfile
+    profiles: [registry]
+    mem_limit: ${GAMJA_GATEWAY_MEMORY:-128m}
+    environment:
+      GAMJA_NODE_ID: ${GAMJA_GW_REGISTRY_NODE_ID:-gamja-gw-registry-1}
+      GAMJA_REGISTRY_BIND: 0.0.0.0:5000
+      GAMJA_METRICS_BIND: 0.0.0.0:9090
+      GAMJA_REGISTRY_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
+      GAMJA_REGISTRY_WORK_DIR: /var/spool/gamja/registry
+      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_PROXY_IP:-172.30.94.2}
+      GAMJA_REGISTRY_ROLES_JSON: ${GAMJA_REGISTRY_ROLES_JSON:-[]}
+      GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
+      GAMJA_JOIN_TOKEN: ${GAMJA_GW_REGISTRY_JOIN_TOKEN:-}
+      GAMJA_PKI_DIR: /run/gamja/pki
+      GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
+    volumes:
+      - registry-spool:/var/spool/gamja/registry
+      - gw-registry-pki:/run/gamja/pki
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    networks:
+      gamja-public:
+        ipv4_address: ${GAMJA_GW_REGISTRY_PUBLIC_IP:-172.30.94.13}
+      gamja-internal:
+        ipv4_address: ${GAMJA_GW_REGISTRY_INTERNAL_IP:-172.30.95.43}
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-gw-registry, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+    stop_grace_period: 45s
+    restart: unless-stopped
+
+  gamja-gw-webdav:
+    <<: *security
+    image: ${GAMJA_GW_WEBDAV_IMAGE:-gamja-gw-webdav:local}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/gw-webdav/Dockerfile
+    profiles: [webdav]
+    mem_limit: ${GAMJA_GATEWAY_MEMORY:-128m}
+    environment:
+      GAMJA_NODE_ID: ${GAMJA_GW_WEBDAV_NODE_ID:-gamja-gw-webdav-1}
+      GAMJA_WEBDAV_BIND: 0.0.0.0:8081
+      GAMJA_METRICS_BIND: 0.0.0.0:9090
+      GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
+      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_PROXY_IP:-172.30.94.2}
+      GAMJA_WEBDAV_READ_ONLY: ${GAMJA_WEBDAV_READ_ONLY:-false}
+      GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
+      GAMJA_JOIN_TOKEN: ${GAMJA_GW_WEBDAV_JOIN_TOKEN:-}
+      GAMJA_PKI_DIR: /run/gamja/pki
+      GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
+    volumes:
+      - gw-webdav-pki:/run/gamja/pki
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    networks:
+      gamja-public:
+        ipv4_address: ${GAMJA_GW_WEBDAV_PUBLIC_IP:-172.30.94.14}
+      gamja-internal:
+        ipv4_address: ${GAMJA_GW_WEBDAV_INTERNAL_IP:-172.30.95.44}
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-gw-webdav, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+    stop_grace_period: 45s
+    restart: unless-stopped
+
 networks:
-  private:
+  gamja-public:
+    driver: bridge
     ipam:
       config:
-        - subnet: ${GAMJA_NETWORK_SUBNET:-172.30.94.0/24}
-          gateway: ${GAMJA_NETWORK_GATEWAY:-172.30.94.1}
+        - subnet: ${GAMJA_PUBLIC_SUBNET:-172.30.94.0/24}
+          gateway: ${GAMJA_PUBLIC_GATEWAY:-172.30.94.1}
+  gamja-internal:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: ${GAMJA_INTERNAL_SUBNET:-172.30.95.0/24}
+          gateway: ${GAMJA_INTERNAL_GATEWAY:-172.30.95.1}
+
 volumes:
-  data:
-  spool:
+  controller-state:
+  agent-data:
+  agent-pki:
+  console-spool:
+  console-pki:
+  s3-spool:
+  gw-s3-pki:
+  gw-nfs-pki:
+  registry-spool:
+  gw-registry-pki:
+  gw-webdav-pki:
   caddy-data:
+
 secrets:
   bootstrap_admin:
     file: ${GAMJA_BOOTSTRAP_PASSWORD_FILE:-./secrets/admin-password}

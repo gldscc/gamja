@@ -1,0 +1,187 @@
+{{- if .Values.daemon.enabled }}
+{{- $fullname := include "gamja.fullname" . }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}-agent
+  labels:
+    {{- include "gamja.componentLabels" (list . "agent") | nindent 4 }}
+spec:
+  serviceName: {{ $fullname }}-agent-headless
+  replicas: {{ int .Values.agent.replicaCount }}
+  updateStrategy:
+    type: OnDelete
+  selector:
+    matchLabels:
+      {{- include "gamja.componentSelector" (list . "agent") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gamja.componentLabels" (list . "agent") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.agent.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ int .Values.agent.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- include "gamja.agentPodSecurity" . | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (default .Values.nodeSelector .Values.agent.nodeSelector) }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (default .Values.affinity .Values.agent.affinity) }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (default .Values.tolerations .Values.agent.tolerations) }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: agent
+          image: {{ include "gamja.imageRef" .Values.images.agent | quote }}
+          imagePullPolicy: {{ .Values.images.agent.pullPolicy }}
+          command: [/usr/local/bin/gamja-agent]
+          args: [serve, /etc/gamja/agent.toml]
+          securityContext:
+            {{- include "gamja.containerSecurity" . | nindent 12 }}
+          ports:
+            - name: rpc
+              containerPort: {{ int .Values.agent.rpcPort }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ int .Values.agent.metricsPort }}
+              protocol: TCP
+          env:
+            - name: GAMJA_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: GAMJA_CERT_IPS
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            {{- if and (eq .Values.connection.mode "cluster") .Values.connection.joinTokenSecrets.agent }}
+            - name: GAMJA_JOIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.connection.joinTokenSecrets.agent | quote }}
+                  key: join-token
+                  optional: true
+            {{- end }}
+            {{- range .Values.agent.extraEnv }}
+            - name: {{ .name }}
+              value: {{ .value | quote }}
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: metrics
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          resources:
+            {{- toYaml .Values.agent.resources | nindent 12 }}
+          {{- with (include "gamja.rawDevices" . | trim) }}
+          volumeDevices:
+            {{- . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/gamja
+              readOnly: true
+            - name: pki
+              mountPath: /run/gamja/pki
+            - name: tmp
+              mountPath: /tmp
+            {{- if eq .Values.storage.volumeMode "Filesystem" }}
+            - name: data
+              mountPath: /var/lib/gamja/data
+            {{- else }}
+            - name: approval
+              mountPath: /var/lib/gamja/approval
+            {{- end }}
+            {{- if eq .Values.connection.mode "direct" }}
+            - name: direct-tls
+              mountPath: /etc/gamja/tls
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}-config
+            items:
+              - key: agent.toml
+                path: agent.toml
+        - name: pki
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+        {{- if or .Values.storage.existingClaim (eq .Values.storage.claimMode "standalone") }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "gamja.claim" . }}
+        {{- end }}
+        {{- if and (eq .Values.storage.volumeMode "Block") (or .Values.storage.existingApprovalClaim (eq .Values.storage.claimMode "standalone") (eq (int .Values.agent.replicaCount) 1)) }}
+        - name: approval
+          persistentVolumeClaim:
+            claimName: {{ include "gamja.approvalClaim" . }}
+        {{- end }}
+        {{- include "gamja.memberClaims" . | trim | nindent 8 }}
+        {{- if eq .Values.connection.mode "direct" }}
+        - name: direct-tls
+          secret:
+            secretName: {{ .Values.connection.directTlsSecret | quote }}
+            defaultMode: 288
+        {{- end }}
+  {{- if and (empty .Values.storage.existingClaim) (eq .Values.storage.claimMode "template") }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        volumeMode: {{ .Values.storage.volumeMode }}
+        accessModes: [{{ .Values.storage.accessMode }}]
+        {{- if ne .Values.storage.storageClass nil }}
+        storageClassName: {{ .Values.storage.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.storage.capacity | quote }}
+    {{- if and (eq .Values.storage.volumeMode "Block") (gt (int .Values.agent.replicaCount) 1) (empty .Values.storage.existingApprovalClaim) }}
+    - metadata:
+        name: approval
+      spec:
+        volumeMode: Filesystem
+        accessModes: [{{ .Values.storage.accessMode }}]
+        {{- if ne .Values.storage.approvalStorageClass nil }}
+        storageClassName: {{ .Values.storage.approvalStorageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.storage.approvalSize | quote }}
+    {{- end }}
+  {{- end }}
+{{- end }}

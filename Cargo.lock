@@ -853,7 +853,6 @@ dependencies = [
  "contracts",
  "ed25519-dalek",
  "hmac 0.12.1",
- "ipnet",
  "jsonwebtoken",
  "model",
  "nfs-v4",
@@ -868,7 +867,6 @@ dependencies = [
  "tokio",
  "toml",
  "transport",
- "url",
  "volume",
  "zeroize",
 ]

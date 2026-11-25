@@ -28,6 +28,17 @@ fn native_serve_and_block_serve_are_hard_cut_removed() {
         stderr_blk.contains("hard-cut removed") && stderr_blk.contains("gamja-agent"),
         "unexpected stderr: {stderr_blk}"
     );
+
+    let out_chk = Command::new(env!("CARGO_BIN_EXE_gamja"))
+        .args(["native", "check-config"])
+        .output()
+        .unwrap();
+    assert!(!out_chk.status.success());
+    let stderr_chk = String::from_utf8_lossy(&out_chk.stderr);
+    assert!(
+        stderr_chk.contains("hard-cut removed") && stderr_chk.contains("gamja-agent"),
+        "unexpected stderr: {stderr_chk}"
+    );
 }
 
 #[test]

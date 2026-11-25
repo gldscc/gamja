@@ -1,0 +1,285 @@
+# 3-node HA local lab override: 3x gamja-controller (r=3/q=2) + 3x gamja-agent on gamja-internal.
+# Usage:
+#   docker compose --env-file .env -f compose.yaml -f compose.ha.yaml --profile init run --rm init-ha-controllers
+#   docker compose --env-file .env -f compose.yaml -f compose.ha.yaml --profile init run --rm init-ha-storage-1
+#   docker compose --env-file .env -f compose.yaml -f compose.ha.yaml --profile init run --rm init-ha-storage-2
+#   docker compose --env-file .env -f compose.yaml -f compose.ha.yaml --profile init run --rm init-ha-storage-3
+#   docker compose --env-file .env -f compose.yaml -f compose.ha.yaml up -d
+
+x-ha-security: &ha-security
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: ${GAMJA_PIDS_LIMIT:-64}
+
+x-ha-seeds: &ha-seeds
+  GAMJA_CONTROLLER: https://gamja-controller-1:7443,https://gamja-controller-2:7443,https://gamja-controller-3:7443
+
+services:
+  # Disable single-node controller/agent when HA ensemble is active.
+  gamja-controller:
+    profiles: [disabled-ha]
+  gamja-agent:
+    profiles: [disabled-ha]
+  init-controller:
+    profiles: [disabled-ha]
+  init-storage:
+    profiles: [disabled-ha]
+
+  # ---------------------------------------------------------------------------
+  # 3-Node HA Initializers (`--profile init`)
+  # ---------------------------------------------------------------------------
+  init-ha-controllers:
+    <<: *ha-security
+    image: ${GAMJA_CONTROLLER_IMAGE:-gamja-controller:local}
+    profiles: [init]
+    mem_limit: ${GAMJA_CONTROLLER_MEMORY:-128m}
+    command:
+      - init
+      - /etc/gamja-controller/ha-cluster.json
+    volumes:
+      - ./controller/ha-cluster.json:/etc/gamja-controller/ha-cluster.json:ro
+      - controller-state-1:/var/lib/gamja/controller-1
+      - controller-state-2:/var/lib/gamja/controller-2
+      - controller-state-3:/var/lib/gamja/controller-3
+    restart: "no"
+    network_mode: none
+
+  init-ha-storage-1:
+    <<: *ha-security
+    image: ${GAMJA_CLI_IMAGE:-gamja-cli:local}
+    profiles: [init]
+    mem_limit: ${GAMJA_AGENT_MEMORY:-256m}
+    command: [storage, create-image, /var/lib/gamja/data/pool.img, "${GAMJA_IMAGE_CAPACITY_BYTES:-1073741824}"]
+    volumes: [agent-data-1:/var/lib/gamja/data]
+    restart: "no"
+    network_mode: none
+
+  init-ha-storage-2:
+    <<: *ha-security
+    image: ${GAMJA_CLI_IMAGE:-gamja-cli:local}
+    profiles: [init]
+    mem_limit: ${GAMJA_AGENT_MEMORY:-256m}
+    command: [storage, create-image, /var/lib/gamja/data/pool.img, "${GAMJA_IMAGE_CAPACITY_BYTES:-1073741824}"]
+    volumes: [agent-data-2:/var/lib/gamja/data]
+    restart: "no"
+    network_mode: none
+
+  init-ha-storage-3:
+    <<: *ha-security
+    image: ${GAMJA_CLI_IMAGE:-gamja-cli:local}
+    profiles: [init]
+    mem_limit: ${GAMJA_AGENT_MEMORY:-256m}
+    command: [storage, create-image, /var/lib/gamja/data/pool.img, "${GAMJA_IMAGE_CAPACITY_BYTES:-1073741824}"]
+    volumes: [agent-data-3:/var/lib/gamja/data]
+    restart: "no"
+    network_mode: none
+
+  # ---------------------------------------------------------------------------
+  # 3-Node Quorum Controller Ensemble (r=3 / q=2, gamja-internal ONLY)
+  # ---------------------------------------------------------------------------
+  gamja-controller-1:
+    <<: *ha-security
+    image: ${GAMJA_CONTROLLER_IMAGE:-gamja-controller:local}
+    mem_limit: ${GAMJA_CONTROLLER_MEMORY:-128m}
+    command: [serve, /etc/gamja-controller/controller.json]
+    volumes:
+      - ./controller/ha-1.json:/etc/gamja-controller/controller.json:ro
+      - controller-state-1:/var/lib/gamja/controller
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    networks:
+      gamja-internal:
+        ipv4_address: 172.30.95.21
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-controller, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  gamja-controller-2:
+    <<: *ha-security
+    image: ${GAMJA_CONTROLLER_IMAGE:-gamja-controller:local}
+    mem_limit: ${GAMJA_CONTROLLER_MEMORY:-128m}
+    command: [serve, /etc/gamja-controller/controller.json]
+    volumes:
+      - ./controller/ha-2.json:/etc/gamja-controller/controller.json:ro
+      - controller-state-2:/var/lib/gamja/controller
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    networks:
+      gamja-internal:
+        ipv4_address: 172.30.95.22
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-controller, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  gamja-controller-3:
+    <<: *ha-security
+    image: ${GAMJA_CONTROLLER_IMAGE:-gamja-controller:local}
+    mem_limit: ${GAMJA_CONTROLLER_MEMORY:-128m}
+    command: [serve, /etc/gamja-controller/controller.json]
+    volumes:
+      - ./controller/ha-3.json:/etc/gamja-controller/controller.json:ro
+      - controller-state-3:/var/lib/gamja/controller
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    networks:
+      gamja-internal:
+        ipv4_address: 172.30.95.23
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-controller, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # 3-Node Storage Agents (gamja-internal ONLY)
+  # ---------------------------------------------------------------------------
+  gamja-agent-1:
+    <<: *ha-security
+    image: ${GAMJA_AGENT_IMAGE:-gamja-agent:local}
+    mem_limit: ${GAMJA_AGENT_MEMORY:-256m}
+    environment:
+      <<: *ha-seeds
+      GAMJA_NODE_ID: gamja-agent-1
+      GAMJA_RACK: rack-1
+      GAMJA_DEVICES: /var/lib/gamja/data/pool.img
+      GAMJA_AGENT_BIND: 0.0.0.0:7000
+      GAMJA_AGENT_ADVERTISE: 172.30.95.31:7000
+      GAMJA_METRICS_BIND: 0.0.0.0:9090
+      GAMJA_JOIN_TOKEN: ${GAMJA_AGENT_1_JOIN_TOKEN:-}
+      GAMJA_PKI_DIR: /run/gamja/pki
+      GAMJA_CERT_DNS: gamja-agent-1
+      GAMJA_CERT_IPS: 172.30.95.31
+      GAMJA_BUCKETS: ${GAMJA_BUCKETS:-shared=1,objects=2}
+      GAMJA_NFS_DATASET: ${GAMJA_NFS_DATASET:-1}
+      GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
+    volumes:
+      - agent-data-1:/var/lib/gamja/data
+      - agent-pki-1:/run/gamja/pki
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    networks:
+      gamja-internal:
+        ipv4_address: 172.30.95.31
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-agent, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 25s
+    stop_grace_period: ${GAMJA_STOP_GRACE_PERIOD:-90s}
+    restart: unless-stopped
+
+  gamja-agent-2:
+    <<: *ha-security
+    image: ${GAMJA_AGENT_IMAGE:-gamja-agent:local}
+    mem_limit: ${GAMJA_AGENT_MEMORY:-256m}
+    environment:
+      <<: *ha-seeds
+      GAMJA_NODE_ID: gamja-agent-2
+      GAMJA_RACK: rack-2
+      GAMJA_DEVICES: /var/lib/gamja/data/pool.img
+      GAMJA_AGENT_BIND: 0.0.0.0:7000
+      GAMJA_AGENT_ADVERTISE: 172.30.95.32:7000
+      GAMJA_METRICS_BIND: 0.0.0.0:9090
+      GAMJA_JOIN_TOKEN: ${GAMJA_AGENT_2_JOIN_TOKEN:-}
+      GAMJA_PKI_DIR: /run/gamja/pki
+      GAMJA_CERT_DNS: gamja-agent-2
+      GAMJA_CERT_IPS: 172.30.95.32
+      GAMJA_BUCKETS: ${GAMJA_BUCKETS:-shared=1,objects=2}
+      GAMJA_NFS_DATASET: ${GAMJA_NFS_DATASET:-1}
+      GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
+    volumes:
+      - agent-data-2:/var/lib/gamja/data
+      - agent-pki-2:/run/gamja/pki
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    networks:
+      gamja-internal:
+        ipv4_address: 172.30.95.32
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-agent, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 25s
+    stop_grace_period: ${GAMJA_STOP_GRACE_PERIOD:-90s}
+    restart: unless-stopped
+
+  gamja-agent-3:
+    <<: *ha-security
+    image: ${GAMJA_AGENT_IMAGE:-gamja-agent:local}
+    mem_limit: ${GAMJA_AGENT_MEMORY:-256m}
+    environment:
+      <<: *ha-seeds
+      GAMJA_NODE_ID: gamja-agent-3
+      GAMJA_RACK: rack-3
+      GAMJA_DEVICES: /var/lib/gamja/data/pool.img
+      GAMJA_AGENT_BIND: 0.0.0.0:7000
+      GAMJA_AGENT_ADVERTISE: 172.30.95.33:7000
+      GAMJA_METRICS_BIND: 0.0.0.0:9090
+      GAMJA_JOIN_TOKEN: ${GAMJA_AGENT_3_JOIN_TOKEN:-}
+      GAMJA_PKI_DIR: /run/gamja/pki
+      GAMJA_CERT_DNS: gamja-agent-3
+      GAMJA_CERT_IPS: 172.30.95.33
+      GAMJA_BUCKETS: ${GAMJA_BUCKETS:-shared=1,objects=2}
+      GAMJA_NFS_DATASET: ${GAMJA_NFS_DATASET:-1}
+      GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
+    volumes:
+      - agent-data-3:/var/lib/gamja/data
+      - agent-pki-3:/run/gamja/pki
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    networks:
+      gamja-internal:
+        ipv4_address: 172.30.95.33
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-agent, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 25s
+    stop_grace_period: ${GAMJA_STOP_GRACE_PERIOD:-90s}
+    restart: unless-stopped
+
+  # Point all stateless gateways and console to the 3-node controller ensemble.
+  gamja-console:
+    environment:
+      <<: *ha-seeds
+  gamja-gw-s3:
+    environment:
+      <<: *ha-seeds
+  gamja-gw-nfs:
+    environment:
+      <<: *ha-seeds
+  gamja-gw-registry:
+    environment:
+      <<: *ha-seeds
+  gamja-gw-webdav:
+    environment:
+      <<: *ha-seeds
+
+volumes:
+  controller-state-1:
+  controller-state-2:
+  controller-state-3:
+  agent-data-1:
+  agent-data-2:
+  agent-data-3:
+  agent-pki-1:
+  agent-pki-2:
+  agent-pki-3:

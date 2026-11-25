@@ -1,0 +1,20 @@
+{
+  "cluster_id": "gamja-local",
+  "group_id": "10000000000000000000000000000001",
+  "replica_id": "20000000000000000000000000000001",
+  "node_id": "gamja-controller-1",
+  "bind": "0.0.0.0:7443",
+  "advertise_addr": "https://gamja-controller:7443",
+  "metrics_bind": "0.0.0.0:9090",
+  "state_dir": "/var/lib/gamja/controller",
+  "peers": [],
+  "cert_dns_names": [
+    "gamja-controller",
+    "gamja-controller-1",
+    "localhost"
+  ],
+  "cert_ip_addrs": [
+    "172.30.95.2",
+    "127.0.0.1"
+  ]
+}

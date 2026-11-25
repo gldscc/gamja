@@ -280,6 +280,38 @@ async fn main() -> ExitCode {
             }
         };
     }
+    if let [cmd, url] = args.as_slice()
+        && cmd == "probe"
+    {
+        let Some(url) = url.to_str() else {
+            eprintln!("gamja-csi: probe URL must be UTF-8");
+            return ExitCode::FAILURE;
+        };
+        return match transport::probe_loopback(url) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("gamja-csi: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let [cmd, role, config_path] = args.as_slice()
+        && cmd == "check-config"
+        && role == "controller"
+    {
+        return match ControllerConfig::read(Path::new(config_path))
+            .and_then(|cfg| cfg.effective_metrics_bind().map(|_| ()))
+        {
+            Ok(()) => {
+                println!("gamja-csi controller configuration is valid.");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("gamja-csi: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let [role, configuration, relocation] = args.as_slice()
         && role == "publish-relocation"
     {

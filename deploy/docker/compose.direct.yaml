@@ -1,0 +1,64 @@
+# Single-node direct bypass override (`GAMJA_AGENT=gamja-agent:7000`, ZERO gamja-controller).
+# Usage: docker compose --env-file .env -f compose.yaml -f compose.direct.yaml up -d
+
+services:
+  gamja-controller:
+    profiles: [disabled-direct]
+
+  init-controller:
+    profiles: [disabled-direct]
+
+  gamja-agent:
+    environment:
+      GAMJA_CONTROLLER: ""
+      GAMJA_JOIN_TOKEN: ""
+      GAMJA_TLS_DIR: /etc/gamja/tls
+      GAMJA_AGENT_ALLOW_CONSOLE_ADMIN: "true"
+    volumes:
+      - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}:/etc/gamja/tls:ro
+
+  gamja-console:
+    environment:
+      GAMJA_CONTROLLER: ""
+      GAMJA_JOIN_TOKEN: ""
+      GAMJA_AGENT: gamja-agent:7000
+      GAMJA_TLS_DIR: /etc/gamja/tls
+      GAMJA_CONSOLE_ALLOW_DIRECT_ADMIN: "true"
+    volumes:
+      - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}:/etc/gamja/tls:ro
+
+  gamja-gw-s3:
+    environment:
+      GAMJA_CONTROLLER: ""
+      GAMJA_JOIN_TOKEN: ""
+      GAMJA_AGENT: gamja-agent:7000
+      GAMJA_TLS_DIR: /etc/gamja/tls
+    volumes:
+      - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}:/etc/gamja/tls:ro
+
+  gamja-gw-nfs:
+    environment:
+      GAMJA_CONTROLLER: ""
+      GAMJA_JOIN_TOKEN: ""
+      GAMJA_AGENT: gamja-agent:7000
+      GAMJA_TLS_DIR: /etc/gamja/tls
+    volumes:
+      - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}:/etc/gamja/tls:ro
+
+  gamja-gw-registry:
+    environment:
+      GAMJA_CONTROLLER: ""
+      GAMJA_JOIN_TOKEN: ""
+      GAMJA_AGENT: gamja-agent:7000
+      GAMJA_TLS_DIR: /etc/gamja/tls
+    volumes:
+      - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}:/etc/gamja/tls:ro
+
+  gamja-gw-webdav:
+    environment:
+      GAMJA_CONTROLLER: ""
+      GAMJA_JOIN_TOKEN: ""
+      GAMJA_AGENT: gamja-agent:7000
+      GAMJA_TLS_DIR: /etc/gamja/tls
+    volumes:
+      - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}:/etc/gamja/tls:ro

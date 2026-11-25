@@ -71,7 +71,7 @@ pub struct BootstrapSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_addr: Option<SocketAddr>,
+    pub agent_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -297,7 +297,8 @@ impl NfsGatewayConfig {
                 },
             }),
             (false, true) => {
-                let agent_addr = boot.agent_addr.expect("checked");
+                let agent_addr = boot.agent_addr.clone().expect("checked");
+                let _ = transport::bootstrap::parse_direct_agent_endpoint(&agent_addr)?;
                 let bearer_token = if let Some(tok) = &boot.agent_token {
                     Some(Zeroizing::new(tok.clone()))
                 } else if let Some(file) = &boot.agent_token_file {

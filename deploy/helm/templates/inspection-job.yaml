@@ -1,10 +1,11 @@
 {{- if .Values.inspectionJob.enabled }}
+{{- $fullname := include "gamja.fullname" . }}
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ printf "%s-ins-%s" (include "gamja.fullname" .) .Values.inspectionJob.operationId }}
+  name: {{ printf "%s-ins-%s" $fullname .Values.inspectionJob.operationId }}
   labels:
-    {{- include "gamja.labels" . | nindent 4 }}
+    {{- include "gamja.componentLabels" (list . "inspection") | nindent 4 }}
 spec:
   backoffLimit: 0
   activeDeadlineSeconds: 120
@@ -12,34 +13,32 @@ spec:
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: {{ include "gamja.name" . }}
-        app.kubernetes.io/instance: {{ .Release.Name }}
-        app.kubernetes.io/component: inspection
+        {{- include "gamja.componentLabels" (list . "inspection") | nindent 8 }}
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
       securityContext:
-        {{- include "gamja.podSecurity" . | nindent 8 }}
+        {{- include "gamja.agentPodSecurity" . | nindent 8 }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       containers:
         - name: inspect
-          image: {{ include "gamja.image" . | quote }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: {{ include "gamja.imageRef" .Values.images.cli | quote }}
+          imagePullPolicy: {{ .Values.images.cli.pullPolicy }}
           command: [/usr/local/bin/gamja]
-          args: [native, inspect-devices, /etc/gamja/native.toml]
+          args: [storage, inspect-devices, /etc/gamja/agent.toml]
           securityContext:
             {{- include "gamja.containerSecurity" . | nindent 12 }}
           resources:
-            {{- toYaml .Values.resources | nindent 12 }}
+            {{- toYaml .Values.agent.resources | nindent 12 }}
           {{- with (include "gamja.rawDevices" . | trim) }}
           volumeDevices:
             {{- . | nindent 12 }}
           {{- end }}
           volumeMounts:
-            - {name: configuration, mountPath: /etc/gamja, readOnly: true}
+            - {name: config, mountPath: /etc/gamja, readOnly: true}
             {{- if eq .Values.storage.volumeMode "Filesystem" }}
             - {name: data, mountPath: /var/lib/gamja/data, readOnly: true}
             {{- else }}
@@ -55,17 +54,21 @@ spec:
             claimName: {{ include "gamja.approvalClaim" . }}
         {{- end }}
         {{- include "gamja.memberClaims" . | trim | nindent 8 }}
-        - name: configuration
-          configMap: {name: {{ include "gamja.fullname" . }}-config}
-      {{- with .Values.nodeSelector }}
+        - name: config
+          configMap:
+            name: {{ $fullname }}-config
+            items:
+              - key: agent.toml
+                path: agent.toml
+      {{- with (default .Values.nodeSelector .Values.agent.nodeSelector) }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- with (default .Values.affinity .Values.agent.affinity) }}
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.tolerations }}
+      {{- with (default .Values.tolerations .Values.agent.tolerations) }}
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}

@@ -1,7 +1,8 @@
-# Local admin access through kubectl port-forward to the owner Pod.
-auth:
+# Local admin console access through kubectl port-forward to gamja-console Pod.
+console:
   loopbackOnly: true
-  publicOrigin: http://127.0.0.1:9400
+auth:
+  publicOrigin: http://127.0.0.1:8080
   trustedProxyIPs: []
   trustedProxyCIDRs: []
   oidc:
