@@ -15,7 +15,10 @@ pub use catalog::CatalogClient;
 pub use files::FilesClient;
 pub use metadata::MetadataClient;
 pub use objects::{CloneCapabilities, ObjectClient};
-pub use pool::{AgentEndpoint, AgentPool, AgentPoolConfig};
+pub use pool::{
+    AgentEndpoint, AgentPool, AgentPoolConfig, PooledAgentClient, PooledCatalogClient,
+    PooledFilesClient, PooledObjectClient, PooledStateClient,
+};
 pub use state::StateClient;
 
 use crate::{

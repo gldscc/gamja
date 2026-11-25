@@ -1,5 +1,5 @@
 //! Local lane administration on the existing private CSI Unix socket.
-use gamja_block_csi::{
+use gamja_csi::{
     config,
     controller::{Controller, LaneRelocation},
     lane::{self, Step, lane_control_client::LaneControlClient, lane_control_server::LaneControl},
@@ -16,7 +16,7 @@ pub(super) const MESSAGE_LIMIT: usize = 2 * DOCUMENT_LIMIT + 128;
 pub(super) enum Service {
     Controller(Arc<Controller>),
     #[cfg(target_os = "linux")]
-    Node(Arc<gamja_block_csi::node::Node>),
+    Node(Arc<gamja_csi::node::Node>),
 }
 
 fn read<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Status> {

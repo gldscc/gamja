@@ -161,7 +161,9 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
                 cluster,
                 targets(),
                 Some(power_off.clone()),
-                Some(transport::control::Client::connect(&settings)?),
+                Some(super::control::ControlPlaneProbe::Legacy(Box::new(
+                    transport::control::Client::connect(&settings)?,
+                ))),
                 false,
             )?),
         })

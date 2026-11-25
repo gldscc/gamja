@@ -308,7 +308,7 @@ pub fn sweep_indexed(pool: &Pool) -> Result<volume::device::CollectionStats> {
         .collect_segments(|source, emit| visit_group_payloads(source, source.root(), emit))
 }
 
-pub(crate) fn try_sweep_indexed(
+pub fn try_sweep_indexed(
     store: &volume::Store,
     mark_time: std::time::Duration,
 ) -> Result<Option<volume::device::CollectionStats>> {

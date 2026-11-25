@@ -1,0 +1,28 @@
+[package]
+name = "gamja-gw-nfs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+contracts = { path = "../../crates/contracts" }
+model = { path = "../../crates/model" }
+nfs = { path = "../../crates/nfs" }
+transport = { path = "../../crates/transport" }
+blake3 = "1.8.7"
+ipnet = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "net", "time", "signal", "sync", "macros"] }
+toml = "0.9"
+zeroize = "1"
+
+[dev-dependencies]
+bytes = "1"
+nfs-v4 = "1.3.1"
+onc-rpc-client = "1.3.1"
+onc-xdr = "1.3.1"
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"

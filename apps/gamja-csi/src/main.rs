@@ -1,4 +1,4 @@
-use gamja_block_csi::{DRIVER, config::ControllerConfig, controller::Controller, csi};
+use gamja_csi::{DRIVER, config::ControllerConfig, controller::Controller, csi};
 use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions},
@@ -6,12 +6,29 @@ use std::{
     os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status, transport::Server};
+use transport::metrics::{MetricsSnapshot, MetricsSource, start_metrics_server};
 mod lane_rpc;
+
+struct CsiMetricsSource {
+    ready: Arc<AtomicBool>,
+}
+
+impl MetricsSource for CsiMetricsSource {
+    fn snapshot(&self) -> MetricsSnapshot {
+        MetricsSnapshot {
+            ready: self.ready.load(Ordering::Acquire),
+            ..MetricsSnapshot::default()
+        }
+    }
+}
 
 struct Identity {
     controller: bool,
@@ -112,11 +129,20 @@ async fn controller(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let failover = config
         .failover_config
         .as_deref()
-        .map(gamja_block_csi::failover::Failover::open)
+        .map(gamja_csi::failover::Failover::open)
         .transpose()?
         .map(Arc::new);
     let owner = Arc::new(Controller::open(&config, failover.clone())?);
     let (_socket, incoming) = CsiSocket::bind(&config.socket)?;
+    let ready = Arc::new(AtomicBool::new(true));
+    let metrics = if let Some(bind) = config.effective_metrics_bind()? {
+        let source = Arc::new(CsiMetricsSource {
+            ready: ready.clone(),
+        });
+        Some(start_metrics_server(bind, source)?)
+    } else {
+        None
+    };
     let watcher = failover.map(|policy| tokio::spawn(policy.watch()));
     let result = Server::builder()
         .add_service(csi::identity_server::IdentityServer::new(Identity {
@@ -127,15 +153,19 @@ async fn controller(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 .max_decoding_message_size(64 * 1024),
         )
         .add_service(
-            gamja_block_csi::lane::lane_control_server::LaneControlServer::new(
+            gamja_csi::lane::lane_control_server::LaneControlServer::new(
                 lane_rpc::Service::Controller(owner),
             )
             .max_decoding_message_size(lane_rpc::MESSAGE_LIMIT),
         )
         .serve_with_incoming_shutdown(incoming, shutdown())
         .await;
+    ready.store(false, Ordering::Release);
     if let Some(watcher) = watcher {
         watcher.abort();
+    }
+    if let Some(metrics) = metrics {
+        let _ = metrics.shutdown();
     }
     result?;
     Ok(())
@@ -143,9 +173,9 @@ async fn controller(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(target_os = "linux")]
 async fn node(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let config: gamja_block_csi::node::WorkerConfig = gamja_block_csi::config::read_config(config)?;
+    let config: gamja_csi::node::WorkerConfig = gamja_csi::config::read_config(config)?;
     let path = config.socket.clone();
-    let worker = Arc::new(gamja_block_csi::node::Node::open(config)?);
+    let worker = Arc::new(gamja_csi::node::Node::open(config)?);
     let (_socket, incoming) = CsiSocket::bind(&path)?;
     Server::builder()
         .add_service(csi::identity_server::IdentityServer::new(Identity {
@@ -156,9 +186,9 @@ async fn node(config: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 .max_decoding_message_size(64 * 1024),
         )
         .add_service(
-            gamja_block_csi::lane::lane_control_server::LaneControlServer::new(
-                lane_rpc::Service::Node(worker),
-            )
+            gamja_csi::lane::lane_control_server::LaneControlServer::new(lane_rpc::Service::Node(
+                worker,
+            ))
             .max_decoding_message_size(lane_rpc::MESSAGE_LIMIT),
         )
         .serve_with_incoming_shutdown(incoming, shutdown())
@@ -174,7 +204,7 @@ async fn live_relocation(
 ) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(target_os = "linux"))]
     let _ = grant;
-    let intent = gamja_block_csi::config::read_config(intent)?;
+    let intent = gamja_csi::config::read_config(intent)?;
     match role.to_str() {
         Some("fence-relocation") => {
             Controller::fence_relocation(&ControllerConfig::read(config)?, intent)?
@@ -185,19 +215,15 @@ async fn live_relocation(
         }
         #[cfg(target_os = "linux")]
         Some("hold-relocation" | "hold-lane-relocation") => {
-            let node =
-                gamja_block_csi::node::Node::open(gamja_block_csi::config::read_config(config)?)?;
+            let node = gamja_csi::node::Node::open(gamja_csi::config::read_config(config)?)?;
             node.hold_relocation(intent, role == "hold-lane-relocation")
                 .await?;
         }
         #[cfg(target_os = "linux")]
         Some("resume-relocation") => {
-            let node =
-                gamja_block_csi::node::Node::open(gamja_block_csi::config::read_config(config)?)?;
-            let grant = gamja_block_csi::config::read_file(
-                grant.ok_or("missing successor grant")?,
-                16 * 1024,
-            )?;
+            let node = gamja_csi::node::Node::open(gamja_csi::config::read_config(config)?)?;
+            let grant =
+                gamja_csi::config::read_file(grant.ok_or("missing successor grant")?, 16 * 1024)?;
             node.finish_relocation(intent, serde_json::from_slice(&grant)?)
                 .await?;
         }
@@ -215,7 +241,7 @@ async fn main() -> ExitCode {
         return match lane_rpc::command(request).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("gamja-block-csi: {error}");
+                eprintln!("gamja-csi: {error}");
                 ExitCode::FAILURE
             }
         };
@@ -249,7 +275,7 @@ async fn main() -> ExitCode {
         return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("gamja-block-csi: {error}");
+                eprintln!("gamja-csi: {error}");
                 ExitCode::FAILURE
             }
         };
@@ -258,20 +284,20 @@ async fn main() -> ExitCode {
         && role == "publish-relocation"
     {
         let result = ControllerConfig::read(Path::new(configuration)).and_then(|config| {
-            let change = gamja_block_csi::config::read_config(Path::new(relocation))?;
+            let change = gamja_csi::config::read_config(Path::new(relocation))?;
             Controller::rebind(&config, change)
         });
         return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("gamja-block-csi: {error}");
+                eprintln!("gamja-csi: {error}");
                 ExitCode::FAILURE
             }
         };
     }
     let [role, config] = args.as_slice() else {
         eprintln!(
-            "usage: gamja-block-csi controller|node <config.toml> | relocate-lane <socket> <prepare|catch-up|hold|cut-over|resume|complete> <document> [grant.json] | publish-relocation <config.toml> <move.toml> | hold-relocation|hold-lane-relocation|fence-relocation|publish-live-relocation <config.toml> <intent.toml> | resume-relocation <config.toml> <intent.toml> <grant.json>"
+            "usage: gamja-csi controller|node <config.toml> | relocate-lane <socket> <prepare|catch-up|hold|cut-over|resume|complete> <document> [grant.json] | publish-relocation <config.toml> <move.toml> | hold-relocation|hold-lane-relocation|fence-relocation|publish-live-relocation <config.toml> <intent.toml> | resume-relocation <config.toml> <intent.toml> <grant.json>"
         );
         return ExitCode::FAILURE;
     };
@@ -284,7 +310,7 @@ async fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("gamja-block-csi: {error}");
+            eprintln!("gamja-csi: {error}");
             ExitCode::FAILURE
         }
     }

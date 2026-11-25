@@ -1,8 +1,11 @@
 [package]
-name = "gamja-block-csi"
+name = "gamja-csi"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
 
 [dependencies]
 placement = { path = "../../crates/placement" }

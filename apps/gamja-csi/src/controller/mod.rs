@@ -10,14 +10,14 @@ use crate::{
     failover::Failover,
 };
 use contracts::routing::ShardId;
-use control::{Control, DetachAuthority, Target};
+use control::{Control, ControlPlaneProbe, DetachAuthority, Target};
 use ledger::Ledger;
 use model::Error;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-use transport::BlockAdminClient;
+use transport::{BlockAdminClient, ControllerClient};
 
 pub use crate::protocol::{PublishGrant, check_capabilities, parse_node_id};
 pub use control::{HeldLane, LaneRelocation, LiveRelocation, ResumedLane, RouteChange};
@@ -125,16 +125,26 @@ impl Controller {
             );
         }
         let authority = failover.map(|policy| policy as Arc<dyn DetachAuthority>);
+        let control_plane = if let Some(path) = config.control_plane.as_deref() {
+            Some(ControlPlaneProbe::Legacy(Box::new(
+                transport::control::Client::load(path)?,
+            )))
+        } else {
+            let seeds = config.effective_controller_seeds();
+            if seeds.is_empty() {
+                None
+            } else {
+                Some(ControlPlaneProbe::Controller(
+                    ControllerClient::connect_mtls(seeds, &tls.ca, &tls.certificate, &tls.key)?,
+                ))
+            }
+        };
         Control::new(
             ledger,
             cluster,
             targets,
             authority,
-            config
-                .control_plane
-                .as_deref()
-                .map(transport::control::Client::load)
-                .transpose()?,
+            control_plane,
             config.rendezvous,
         )
     }

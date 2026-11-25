@@ -888,7 +888,54 @@ dependencies = [
 ]
 
 [[package]]
-name = "gamja-block-csi"
+name = "gamja-agent"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "contracts",
+ "erasure",
+ "filesystem",
+ "kv",
+ "metadata",
+ "model",
+ "node",
+ "objects",
+ "placement",
+ "pool",
+ "serde",
+ "serde_json",
+ "storage",
+ "tempfile",
+ "tokio",
+ "toml",
+ "transport",
+ "volume",
+ "zeroize",
+]
+
+[[package]]
+name = "gamja-controller"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "constant_time_eq",
+ "contracts",
+ "getrandom 0.4.3",
+ "kv",
+ "model",
+ "placement",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "transport",
+ "volume",
+ "zeroize",
+]
+
+[[package]]
+name = "gamja-csi"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
@@ -921,23 +968,94 @@ dependencies = [
 ]
 
 [[package]]
-name = "gamja-controller"
+name = "gamja-gw-nfs"
 version = "0.1.0"
 dependencies = [
  "blake3",
  "bytes",
- "constant_time_eq",
  "contracts",
- "getrandom 0.4.3",
- "kv",
+ "ipnet",
  "model",
- "placement",
+ "nfs",
+ "nfs-v4",
+ "onc-rpc-client",
+ "onc-xdr",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
  "transport",
- "volume",
+ "zeroize",
+]
+
+[[package]]
+name = "gamja-gw-registry"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "auth",
+ "base64 0.22.1",
+ "bytes",
+ "contracts",
+ "http",
+ "ipnet",
+ "model",
+ "registry",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "transport",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "gamja-gw-s3"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "auth",
+ "bytes",
+ "contracts",
+ "hmac 0.12.1",
+ "ipnet",
+ "model",
+ "node",
+ "reqwest",
+ "s3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml",
+ "transport",
+ "zeroize",
+]
+
+[[package]]
+name = "gamja-gw-webdav"
+version = "0.1.0"
+dependencies = [
+ "auth",
+ "bytes",
+ "contracts",
+ "getrandom 0.4.3",
+ "ipnet",
+ "model",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "transport",
+ "url",
+ "webdav",
  "zeroize",
 ]
 

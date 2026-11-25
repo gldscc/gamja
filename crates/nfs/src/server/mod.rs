@@ -31,8 +31,10 @@ pub struct Config {
     pub state_directory: PathBuf,
     pub state_store: Option<Arc<dyn contracts::StateStore>>,
     pub node_credits: Option<Arc<contracts::admission::Credits>>,
-    /// AUTH_SYS has no cryptographic authentication; only these exact peer IPs are exported.
+    /// AUTH_SYS has no cryptographic authentication; only these exact peer IPs or CIDRs are exported.
     pub allowed_peers: Vec<IpAddr>,
+    /// Optional explicit CIDR allowlist (`(network_ip, prefix_len)`) paired with `allowed_peers`.
+    pub allowed_peer_cidrs: Vec<(IpAddr, u8)>,
     pub root_squash: bool,
     pub read_only: bool,
     pub cross_inode_write_groups: bool,
@@ -55,6 +57,7 @@ impl std::fmt::Debug for Config {
                 &self.state_store.as_ref().map(|_| "configured"),
             )
             .field("allowed_peers", &self.allowed_peers)
+            .field("allowed_peer_cidrs", &self.allowed_peer_cidrs)
             .field("root_squash", &self.root_squash)
             .field("read_only", &self.read_only)
             .field("cross_inode_write_groups", &self.cross_inode_write_groups)
@@ -80,6 +83,7 @@ impl Config {
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
             ],
+            allowed_peer_cidrs: Vec::new(),
             root_squash: true,
             read_only: false,
             cross_inode_write_groups: false,
@@ -126,11 +130,43 @@ impl Config {
                 }
             }
         }
+        let mut cidrs = self.allowed_peer_cidrs.clone();
+        cidrs.sort_unstable();
+        cidrs.dedup();
+        for (net, prefix) in cidrs {
+            match net {
+                IpAddr::V4(ip) => {
+                    hash.update(&[14, prefix]);
+                    hash.update(&ip.octets());
+                }
+                IpAddr::V6(ip) => {
+                    hash.update(&[16, prefix]);
+                    hash.update(&ip.octets());
+                }
+            }
+        }
         *hash.finalize().as_bytes()
     }
+    pub fn allows_peer(&self, peer: IpAddr) -> bool {
+        if self.allowed_peers.contains(&peer) {
+            return true;
+        }
+        self.allowed_peer_cidrs
+            .iter()
+            .any(|&(net, prefix)| cidr_contains(net, prefix, peer))
+    }
     fn validate(&self) -> io::Result<()> {
-        if self.allowed_peers.is_empty()
-            || self.allowed_peers.len() > 256
+        let total_peers = self.allowed_peers.len() + self.allowed_peer_cidrs.len();
+        let bad_cidr = self
+            .allowed_peer_cidrs
+            .iter()
+            .any(|&(net, prefix)| match net {
+                IpAddr::V4(_) => prefix > 32,
+                IpAddr::V6(_) => prefix > 128,
+            });
+        if total_peers == 0
+            || total_peers > 256
+            || bad_cidr
             || self.max_connections == 0
             || self.max_connections > 128
             || self.max_record_bytes < 4096
@@ -339,7 +375,7 @@ impl Server {
             }
             match self.listener.accept() {
                 Ok((stream, peer)) => {
-                    if !self.shared.config.allowed_peers.contains(&peer.ip())
+                    if !self.shared.config.allows_peer(peer.ip())
                         || self.shared.active.load(Ordering::Acquire)
                             >= self.shared.config.max_connections
                     {
@@ -858,5 +894,31 @@ fn persistence(
     } else {
         crate::state::persistence::Persistence::files(&config.state_directory)
             .map_err(io::Error::other)
+    }
+}
+
+fn cidr_contains(net: IpAddr, prefix: u8, peer: IpAddr) -> bool {
+    match (net, peer) {
+        (IpAddr::V4(net), IpAddr::V4(peer)) => {
+            if prefix > 32 {
+                return false;
+            }
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u32::MAX << (32 - prefix);
+            (u32::from(net) & mask) == (u32::from(peer) & mask)
+        }
+        (IpAddr::V6(net), IpAddr::V6(peer)) => {
+            if prefix > 128 {
+                return false;
+            }
+            if prefix == 0 {
+                return true;
+            }
+            let mask = u128::MAX << (128 - prefix);
+            (u128::from(net) & mask) == (u128::from(peer) & mask)
+        }
+        _ => false,
     }
 }

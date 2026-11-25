@@ -21,9 +21,33 @@ run = "cargo build --locked -p gamja-controller"
 description = "Build the gamja-controller executable"
 run = "cargo build --locked -p gamja-controller"
 
+[tasks."build:agent"]
+description = "Build the gamja-agent storage data-plane executable"
+run = "cargo build --locked -p gamja-agent"
+
+[tasks."build:gw-s3"]
+description = "Build the gamja-gw-s3 S3 gateway executable"
+run = "cargo build --locked -p gamja-gw-s3"
+
+[tasks."build:gw-nfs"]
+description = "Build the gamja-gw-nfs NFSv4 gateway executable"
+run = "cargo build --locked -p gamja-gw-nfs"
+
+[tasks."build:gw-registry"]
+description = "Build the gamja-gw-registry OCI registry gateway executable"
+run = "cargo build --locked -p gamja-gw-registry"
+
+[tasks."build:gw-webdav"]
+description = "Build the gamja-gw-webdav WebDAV gateway executable"
+run = "cargo build --locked -p gamja-gw-webdav"
+
+[tasks."build:csi"]
+description = "Build the gamja-csi Block CSI executable"
+run = "cargo build --locked -p gamja-csi"
+
 [tasks."build:block-csi"]
-description = "Build the Block CSI executable"
-run = "cargo build --locked -p gamja-block-csi"
+description = "Build the Block CSI executable (alias for build:csi)"
+run = "cargo build --locked -p gamja-csi"
 
 [tasks."build:all"]
 description = "Build the Rust workspace"
@@ -49,9 +73,33 @@ run = "cargo test --locked -p gamja"
 description = "Test gamja-controller HA/CA/audit and the control-outage boundary"
 run = ["cargo test --locked -p gamja-controller", "cargo test --locked -p gamja --test integration control_outage"]
 
+[tasks."test:agent"]
+description = "Run the gamja-agent package tests"
+run = "cargo test --locked -p gamja-agent"
+
+[tasks."test:gw-s3"]
+description = "Run the gamja-gw-s3 package tests"
+run = "cargo test --locked -p gamja-gw-s3"
+
+[tasks."test:gw-nfs"]
+description = "Run the gamja-gw-nfs package tests"
+run = "cargo test --locked -p gamja-gw-nfs"
+
+[tasks."test:gw-registry"]
+description = "Run the gamja-gw-registry package tests"
+run = "cargo test --locked -p gamja-gw-registry"
+
+[tasks."test:gw-webdav"]
+description = "Run the gamja-gw-webdav package tests"
+run = "cargo test --locked -p gamja-gw-webdav"
+
+[tasks."test:csi"]
+description = "Run the gamja-csi Block CSI package tests"
+run = "cargo test --locked -p gamja-csi"
+
 [tasks."test:block-csi"]
-description = "Run the Block CSI package tests"
-run = "cargo test --locked -p gamja-block-csi"
+description = "Run the Block CSI package tests (alias for test:csi)"
+run = "cargo test --locked -p gamja-csi"
 
 [tasks."test:p0"]
 description = "Run ~100 curated P0 spine tests across every subsystem with dev/test-only fast-sync"

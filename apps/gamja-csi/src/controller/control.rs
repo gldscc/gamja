@@ -13,7 +13,24 @@ use contracts::{
 };
 use model::{ChunkId, Error};
 use std::{collections::BTreeMap, sync::Arc};
-use transport::control::{Client, Request};
+use transport::{
+    ControllerClient,
+    control::{Client, Request},
+};
+
+pub(super) enum ControlPlaneProbe {
+    Legacy(Box<Client>),
+    Controller(ControllerClient),
+}
+
+impl ControlPlaneProbe {
+    fn probe(&self) -> model::Result<()> {
+        match self {
+            Self::Legacy(client) => client.call(&Request::Probe).map(|_| ()),
+            Self::Controller(client) => client.cluster_snapshot().map(|_| ()),
+        }
+    }
+}
 
 pub(super) struct Target {
     pub route: Route,
@@ -32,7 +49,7 @@ pub(super) struct Control {
     cluster: [u8; 16],
     targets: BTreeMap<String, Target>,
     failover: Option<Arc<dyn DetachAuthority>>,
-    control_plane: Option<Client>,
+    control_plane: Option<ControlPlaneProbe>,
     rendezvous: bool,
 }
 
@@ -57,7 +74,7 @@ impl Control {
         cluster: [u8; 16],
         targets: BTreeMap<String, Target>,
         failover: Option<Arc<dyn DetachAuthority>>,
-        control_plane: Option<Client>,
+        control_plane: Option<ControlPlaneProbe>,
         rendezvous: bool,
     ) -> model::Result<Self> {
         let control = Self {
@@ -81,7 +98,7 @@ impl Control {
 impl Control {
     fn admit_mutation(&self) -> model::Result<()> {
         if let Some(control) = &self.control_plane {
-            control.call(&Request::Probe)?;
+            control.probe()?;
         }
         Ok(())
     }
