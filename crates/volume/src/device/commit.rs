@@ -78,6 +78,16 @@ impl Group {
         let generation = next.generation;
         let slot = 1 - self.root_slot;
         self.publish_commit(&next, slot, mode)?;
+        let bank_changed = self.committed.members.iter().any(|old| {
+            next.members
+                .iter()
+                .any(|new| new.id == old.id && new.bank != old.bank)
+        });
+        self.prev_root_slot_gen = self.committed.generation;
+        self.prev_root_slot_bank_differs = bank_changed;
+        if bank_changed {
+            self.last_bank_swap_gen = generation;
+        }
         self.committed = next;
         self.root_slot = slot;
         *self

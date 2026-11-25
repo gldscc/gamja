@@ -47,6 +47,12 @@ impl Store {
             Ok(result) => {
                 if let Ok(stats) = &result {
                     self.inner
+                        .pending_free
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .clear();
+                    self.inner.pending_free_count.store(0, Ordering::Release);
+                    self.inner
                         .last_pending_free_segments
                         .store(stats.free_segments, Ordering::Relaxed);
                 }
@@ -117,6 +123,15 @@ impl Store {
         }));
         let (result, remember) = match attempt {
             Ok(Ok(stats)) => {
+                self.inner
+                    .pending_free
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clear();
+                self.inner.pending_free_count.store(0, Ordering::Release);
+                self.inner
+                    .last_pending_free_segments
+                    .store(stats.free_segments, Ordering::Relaxed);
                 self.inner.finish_online_commit(&group, Ok(()))?;
                 (Ok(Some(stats)), Some(stats.generation))
             }

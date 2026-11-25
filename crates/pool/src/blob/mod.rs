@@ -44,6 +44,7 @@ pub(crate) struct Inner {
     frame_reads: Arc<read::FrameCounters>,
     pub store: Arc<Store>,
     active: AtomicUsize,
+    journal_reuses: AtomicUsize,
     stripes: [Mutex<()>; 64],
 }
 pub(crate) struct Active {
@@ -52,6 +53,14 @@ pub(crate) struct Active {
 impl Drop for Active {
     fn drop(&mut self) {
         self.inner.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+pub(crate) struct JournalReuseGuard {
+    inner: Arc<Inner>,
+}
+impl Drop for JournalReuseGuard {
+    fn drop(&mut self) {
+        self.inner.journal_reuses.fetch_sub(1, Ordering::AcqRel);
     }
 }
 impl NativeBlob {
@@ -88,12 +97,22 @@ impl NativeBlob {
                 frame_reads: Arc::new(read::FrameCounters::default()),
                 store,
                 active: AtomicUsize::new(0),
+                journal_reuses: AtomicUsize::new(0),
                 stripes: std::array::from_fn(|_| Mutex::new(())),
             }),
         })
     }
     pub fn store(&self) -> &Arc<Store> {
         &self.inner.store
+    }
+    pub(crate) fn active_journal_reuses(&self) -> usize {
+        self.inner.journal_reuses.load(Ordering::Acquire)
+    }
+    pub(crate) fn enter_journal_reuse(&self) -> JournalReuseGuard {
+        self.inner.journal_reuses.fetch_add(1, Ordering::AcqRel);
+        JournalReuseGuard {
+            inner: self.inner.clone(),
+        }
     }
     pub(crate) fn enter(&self) -> Result<Active> {
         self.inner

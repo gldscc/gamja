@@ -78,18 +78,31 @@ impl SharedObjects {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
-        let completion = self
-            .runtime
-            .admit_put_internal(
-                dataset,
-                key.to_owned(),
-                condition,
-                metadata.to_vec(),
-                None,
-                0,
-            )?
-            .submit(&body, || Ok(1))?;
-        completion.blocking_wait_object()
+        for attempt in 0..3 {
+            let completion = self
+                .runtime
+                .admit_put_internal(
+                    dataset,
+                    key.to_owned(),
+                    condition,
+                    metadata.to_vec(),
+                    None,
+                    0,
+                )?
+                .submit(&body, || Ok(1))?;
+            match completion.blocking_wait_object() {
+                Ok(object) => return Ok(object),
+                Err(Error::Conflict(ref message))
+                    if attempt < 2 && message.contains("verified native chunk was retired") =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::Conflict(
+            "verified native chunk was retired; retry exhausted".into(),
+        ))
     }
 
     fn put_streaming(

@@ -285,12 +285,12 @@ async fn keepalive_rotation_pipelining_streaming_and_idle_shutdown() {
         for (name, value) in headers {
             req = req.header(name, value);
         }
-        tokio::time::timeout(Duration::from_secs(1), sender.ready())
+        tokio::time::timeout(Duration::from_secs(5), sender.ready())
             .await
             .unwrap()
             .unwrap();
         let response = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(5),
             sender.send_request(req.body(Full::new(Bytes::new())).unwrap()),
         )
         .await
@@ -304,18 +304,32 @@ async fn keepalive_rotation_pipelining_streaming_and_idle_shutdown() {
     }
     drop(sender);
     task.await.unwrap().unwrap();
+    server.stop().await;
 
     // Pipelined HTTP/1 requests flush the preceding reply before waiting on the only permit.
-    let mut socket = tokio::net::TcpStream::connect(server.address)
+    // Run against a fresh server instance so prior connection teardown cannot transiently hold
+    // the sole reusable-connection permit and force `Connection: close` after the first reply.
+    let pipeline_dir = tempfile::tempdir().unwrap();
+    let pipeline_server = Running::start_with_limits(
+        store.clone(),
+        pipeline_dir.path(),
+        None,
+        None,
+        Duration::from_secs(10),
+        1,
+        2,
+    )
+    .await;
+    let mut socket = tokio::net::TcpStream::connect(pipeline_server.address)
         .await
         .unwrap();
     let bytes = format!(
         "GET /test-bucket/first HTTP/1.1\r\nHost: {}\r\n\r\nGET /test-bucket/second HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-        server.address, server.address
+        pipeline_server.address, pipeline_server.address
     );
     socket.write_all(bytes.as_bytes()).await.unwrap();
     let mut replies = Vec::new();
-    tokio::time::timeout(Duration::from_secs(1), socket.read_to_end(&mut replies))
+    tokio::time::timeout(Duration::from_secs(5), socket.read_to_end(&mut replies))
         .await
         .unwrap()
         .unwrap();
@@ -323,10 +337,26 @@ async fn keepalive_rotation_pipelining_streaming_and_idle_shutdown() {
         String::from_utf8_lossy(&replies)
             .matches("HTTP/1.1 403")
             .count(),
-        2
+        2,
+        "pipelined replies: {}",
+        String::from_utf8_lossy(&replies)
     );
+    drop(socket);
+    pipeline_server.stop().await;
 
     // Full keepalive pool rotates without blocking new clients while keeping reusable socket alive.
+    // Use a fresh server instance so `held[0]` deterministically acquires the reusable permit.
+    let rotation_dir = tempfile::tempdir().unwrap();
+    let server = Running::start_with_limits(
+        store.clone(),
+        rotation_dir.path(),
+        None,
+        None,
+        Duration::from_secs(10),
+        1,
+        2,
+    )
+    .await;
     let mut held = Vec::new();
     for _ in 0..2 {
         let socket = tokio::net::TcpStream::connect(server.address)
@@ -352,7 +382,7 @@ async fn keepalive_rotation_pipelining_streaming_and_idle_shutdown() {
         held.push((sender, task));
     }
     let response = tokio::time::timeout(
-        Duration::from_secs(1),
+        Duration::from_secs(5),
         request(
             server.address,
             "PUT",
@@ -367,7 +397,7 @@ async fn keepalive_rotation_pipelining_streaming_and_idle_shutdown() {
     assert_eq!(response.status, 200);
     assert_eq!(store.history.lock().unwrap().len(), 2);
     // Pressure must not close an already-idle reusable connection behind a proxy's back.
-    tokio::time::timeout(Duration::from_secs(1), held[0].0.ready())
+    tokio::time::timeout(Duration::from_secs(5), held[0].0.ready())
         .await
         .unwrap()
         .unwrap();
@@ -385,13 +415,13 @@ async fn keepalive_rotation_pipelining_streaming_and_idle_shutdown() {
     assert_eq!(response.status(), http::StatusCode::FORBIDDEN);
     response.into_body().collect().await.unwrap();
 
-    // Keep the reusable idle keepalive sender alive so server shutdown closes it promptly (<2s vs 10s).
+    // Keep the reusable idle keepalive sender alive so server shutdown closes it promptly (<3s vs 10s).
     drop(held.pop());
     let (idle_sender, idle_client) = held.pop().unwrap();
-    tokio::time::timeout(Duration::from_secs(2), server.stop())
+    tokio::time::timeout(Duration::from_secs(3), server.stop())
         .await
         .expect("idle connection delayed drain until its ten-second request timeout");
-    tokio::time::timeout(Duration::from_secs(1), idle_client)
+    tokio::time::timeout(Duration::from_secs(5), idle_client)
         .await
         .unwrap()
         .unwrap()

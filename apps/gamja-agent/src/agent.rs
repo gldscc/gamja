@@ -31,7 +31,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -44,6 +44,7 @@ use transport::{
 };
 
 const MAX_CACHED_STATE_NAMESPACES: usize = 256;
+const ONLINE_GC_WORKER_STATE_BYTES: usize = 4096;
 
 /// Live implementation of [`AgentAdmin`] backed by local `pool::approval::Owner` & `volume::Store`.
 pub struct AgentAdminService {
@@ -53,14 +54,13 @@ pub struct AgentAdminService {
     pool_id_hex: String,
     pool: Arc<pool::approval::Owner>,
     store: Arc<volume::Store>,
+    online_gc: Arc<pool::gc::OnlineGcEngine>,
     replication: Option<Arc<ReplicationCluster>>,
     join_candidates: Vec<PathBuf>,
     started: Instant,
     node_state: RwLock<NodeState>,
     rpc_addr: RwLock<String>,
     metrics_addr: RwLock<Option<String>>,
-    gc_runs_total: AtomicU64,
-    gc_reclaimed_bytes_total: AtomicU64,
     heartbeat_wake: Arc<(Mutex<bool>, Condvar)>,
 }
 
@@ -89,13 +89,19 @@ impl AgentAdminService {
         self.wake_heartbeat();
     }
 
+    pub fn online_gc_snapshot(&self) -> pool::gc::OnlineGcSnapshot {
+        self.online_gc.snapshot()
+    }
+
     fn build_telemetry(&self) -> Result<AgentTelemetry> {
         let stats = self.store.probe_stats()?;
         let mem = self.store.memory_telemetry();
         let activity = self.store.activity();
         let io_raw = self.store.telemetry();
-        let oldest_pinned = self.store.oldest_pinned_snapshot_age_secs();
-        let pending_free = self.store.pending_free_segments();
+        let gc_snap = self.online_gc.snapshot();
+        let oldest_pinned = gc_snap.oldest_pinned_snapshot_age_secs;
+        let pending_free = gc_snap.pending_free_segments;
+        let reusable_free = self.store.reusable_free_segments();
         let repl_status = self.replication.as_ref().map(|r| r.status()).transpose()?;
 
         let mut capacity_bytes = 0u64;
@@ -128,7 +134,7 @@ impl AgentAdminService {
                 physical_sector_bytes: d.physical_sector,
             });
         }
-        let reusable_bytes = pending_free.saturating_mul(volume::SEGMENT_BYTES);
+        let reusable_bytes = reusable_free.saturating_mul(volume::SEGMENT_BYTES);
         let unallocated_bytes = capacity_bytes.saturating_sub(committed_bytes);
 
         let is_fenced = self.store.is_fenced()
@@ -185,8 +191,11 @@ impl AgentAdminService {
                 append_only: stats.append_only,
                 oldest_pinned_snapshot_age_secs: oldest_pinned,
                 pending_free_segments: pending_free,
-                gc_runs_total: self.gc_runs_total.load(Ordering::Relaxed),
-                gc_reclaimed_bytes_total: self.gc_reclaimed_bytes_total.load(Ordering::Relaxed),
+                gc_runs_total: gc_snap.runs_total,
+                gc_reclaimed_bytes_total: gc_snap.reclaimed_bytes_total,
+                gc_adaptive_threshold_percent: gc_snap
+                    .adaptive_threshold_tier
+                    .live_ratio_threshold_pct(),
             },
             memory: ElasticMemoryStats {
                 budget_bytes: mem.budget.budget_bytes,
@@ -258,51 +267,7 @@ impl AgentAdmin for AgentAdminService {
         if self.store.is_fenced() {
             return Err(Error::Conflict("storage store is fenced".into()));
         }
-        if request.dry_run {
-            let generation = self.store.generation()?;
-            let free = self.store.pending_free_segments();
-            return Ok(OnlineGcReport {
-                ran: false,
-                generation,
-                free_segments: free,
-                retained_segments: 0,
-                reclaimed_bytes: 0,
-                detail: "dry_run: online GC not executed".into(),
-            });
-        }
-        match pool::gc::try_sweep_indexed(
-            &self.store,
-            Duration::from_millis(request.mark_timeout_ms),
-        )? {
-            Some(stats) => {
-                let reclaimed = stats.free_segments.saturating_mul(volume::SEGMENT_BYTES);
-                self.gc_runs_total.fetch_add(1, Ordering::Relaxed);
-                self.gc_reclaimed_bytes_total
-                    .fetch_add(reclaimed, Ordering::Relaxed);
-                Ok(OnlineGcReport {
-                    ran: true,
-                    generation: stats.generation,
-                    free_segments: stats.free_segments,
-                    retained_segments: stats.retained_segments,
-                    reclaimed_bytes: reclaimed,
-                    detail: format!(
-                        "online GC swept generation {} (free={} retained={})",
-                        stats.generation, stats.free_segments, stats.retained_segments
-                    ),
-                })
-            }
-            None => {
-                let generation = self.store.generation()?;
-                Ok(OnlineGcReport {
-                    ran: false,
-                    generation,
-                    free_segments: self.store.pending_free_segments(),
-                    retained_segments: 0,
-                    reclaimed_bytes: 0,
-                    detail: "skipped: store busy or generation already swept".into(),
-                })
-            }
-        }
+        self.online_gc.run_once(request)
     }
 
     fn trigger_reconcile(&self) -> Result<ReconcileReport> {
@@ -485,6 +450,8 @@ pub struct AgentNode {
     heartbeat_thread: Option<JoinHandle<()>>,
     maintenance_stop: Arc<(Mutex<bool>, Condvar)>,
     maintenance_thread: Option<JoinHandle<()>>,
+    online_gc_stop: Arc<(Mutex<bool>, Condvar)>,
+    online_gc_thread: Option<JoinHandle<()>>,
 }
 
 impl AgentNode {
@@ -679,6 +646,11 @@ impl AgentNode {
             .or(config.replica_id)
             .unwrap_or_else(|| derive_replica_id(pool_id, &config.node_id));
 
+        let online_gc = Arc::new(pool::gc::OnlineGcEngine::for_runtime(
+            owner.runtime().clone(),
+            config.gc.to_online_gc_config(),
+        )?);
+
         let heartbeat_wake = Arc::new((Mutex::new(false), Condvar::new()));
         let admin = Arc::new(AgentAdminService {
             node_id: config.node_id.clone(),
@@ -687,14 +659,13 @@ impl AgentNode {
             pool_id_hex: encode_hex(&pool_id),
             pool: owner.clone(),
             store: owner.raw_store(),
+            online_gc: online_gc.clone(),
             replication: replication.clone(),
             join_candidates: config.join_candidates.clone(),
             started: Instant::now(),
             node_state: RwLock::new(NodeState::Active),
             rpc_addr: RwLock::new(config.rpc_bind.to_string()),
             metrics_addr: RwLock::new(config.metrics_bind.map(|a| a.to_string())),
-            gc_runs_total: AtomicU64::new(0),
-            gc_reclaimed_bytes_total: AtomicU64::new(0),
             heartbeat_wake: heartbeat_wake.clone(),
         });
 
@@ -870,6 +841,24 @@ impl AgentNode {
                 .spawn(move || maintenance_loop(maint_catalog, maint_root, maint_stop))?,
         );
 
+        // Bounded background non-blocking epoch-guarded online GC thread (`gamja-online-gc`).
+        let online_gc_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let online_gc_thread = if config.gc.interval_secs > 0 {
+            let gc_lease = owner
+                .raw_store()
+                .reserve_memory(ONLINE_GC_WORKER_STATE_BYTES)?;
+            let gc_engine = online_gc.clone();
+            let gc_stop = online_gc_stop.clone();
+            let interval = Duration::from_secs(config.gc.interval_secs);
+            Some(
+                thread::Builder::new()
+                    .name("gamja-online-gc".into())
+                    .spawn(move || online_gc_loop(gc_engine, gc_stop, interval, gc_lease))?,
+            )
+        } else {
+            None
+        };
+
         Ok(Self {
             node_id: config.node_id,
             pool_id,
@@ -893,6 +882,8 @@ impl AgentNode {
             heartbeat_thread,
             maintenance_stop,
             maintenance_thread,
+            online_gc_stop,
+            online_gc_thread,
         })
     }
 
@@ -922,6 +913,14 @@ impl AgentNode {
 
     pub fn agent_admin(&self) -> Arc<AgentAdminService> {
         self.admin.clone()
+    }
+
+    pub fn raw_store(&self) -> Option<Arc<volume::Store>> {
+        self.pool.as_ref().map(|owner| owner.raw_store())
+    }
+
+    pub fn online_gc_snapshot(&self) -> pool::gc::OnlineGcSnapshot {
+        self.admin.online_gc_snapshot()
     }
 
     pub fn cold_stats(&self) -> Option<pool::block::ColdStats> {
@@ -1007,6 +1006,16 @@ impl AgentNode {
             let _ = handle.join();
         }
 
+        // Stop & join background online GC worker cleanly before closing ingress and draining Store.
+        self.admin.online_gc.request_stop();
+        if let Ok(mut stopped) = self.online_gc_stop.0.lock() {
+            *stopped = true;
+            self.online_gc_stop.1.notify_all();
+        }
+        if let Some(handle) = self.online_gc_thread.take() {
+            let _ = handle.join();
+        }
+
         // Stop replication self-healer before closing RPC ingress.
         if let Some(mut healer) = self.healer.take() {
             healer.stop();
@@ -1068,6 +1077,7 @@ impl Drop for AgentNode {
             || self.bootstrap.is_some()
             || self.heartbeat_thread.is_some()
             || self.maintenance_thread.is_some()
+            || self.online_gc_thread.is_some()
         {
             let _ = self.shutdown_inner();
         }
@@ -1156,6 +1166,38 @@ fn maintenance_loop(
     catalog.suspend_reclamation();
     if let Some(root) = &root_files {
         root.suspend_reclamation();
+    }
+}
+
+fn online_gc_loop(
+    engine: Arc<pool::gc::OnlineGcEngine>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    interval: Duration,
+    _lease: volume::budget::MemoryLease,
+) {
+    let (lock, cvar) = &*stop;
+    loop {
+        let guard = match lock.lock() {
+            Ok(g) => g,
+            Err(_) => break,
+        };
+        if *guard {
+            break;
+        }
+        let (guard, wait_res) = match cvar.wait_timeout(guard, interval) {
+            Ok(r) => r,
+            Err(_) => break,
+        };
+        if *guard {
+            break;
+        }
+        drop(guard);
+        if !wait_res.timed_out() {
+            continue;
+        }
+        if let Err(err) = engine.try_run_once(OnlineGcRequest::default()) {
+            eprintln!("gamja-agent: background online GC sweep skipped: {err}");
+        }
     }
 }
 

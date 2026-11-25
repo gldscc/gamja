@@ -108,6 +108,9 @@ impl Group {
             metadata_headroom: None,
             excluded: None,
             scratch_serial: Arc::new(AtomicU64::new(1)),
+            prev_root_slot_gen: 0,
+            prev_root_slot_bank_differs: false,
+            last_bank_swap_gen: 1,
         };
         result.write_page(0, 0, &header.encode())?;
         result.write_page(0, format::ACTIVATION_OFFSET, &[0; PAGE_BYTES])?;
@@ -230,6 +233,7 @@ impl Group {
             }
             device.restore_committed(member);
         }
+        let initial_gen = committed.generation;
         let mut result = Self {
             commit_metrics: None,
             devices,
@@ -247,6 +251,9 @@ impl Group {
             metadata_headroom: None,
             excluded: None,
             scratch_serial: Arc::new(AtomicU64::new(1)),
+            prev_root_slot_gen: 0,
+            prev_root_slot_bank_differs: true,
+            last_bank_swap_gen: initial_gen,
         };
         for i in 0..result.devices.len() {
             result.verify_bank(i)?;

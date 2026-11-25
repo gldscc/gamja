@@ -406,6 +406,7 @@ impl MockAgentAdmin {
                 pending_free_segments: 3,
                 gc_runs_total: gc_runs,
                 gc_reclaimed_bytes_total: gc_runs * 4096,
+                gc_adaptive_threshold_percent: 50,
             },
             memory: ElasticMemoryStats {
                 budget_bytes: 64 << 20,
@@ -1634,6 +1635,7 @@ fn metrics_9090_exposes_openmetrics_series_and_probe_readiness() -> Result<()> {
         "gamja_gc_pending_free_segments ",
         "gamja_gc_runs_total ",
         "gamja_gc_reclaimed_bytes_total ",
+        "gamja_gc_adaptive_threshold_percent ",
         "gamja_memory_bytes{kind=\"budget\"}",
         "gamja_cache_s3fifo_entries{queue=\"small\"}",
         "gamja_cache_s3fifo_events_total{event=\"hit\"}",

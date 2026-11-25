@@ -25,6 +25,7 @@ pub struct EncodedBlob {
     pub(crate) chunks: Vec<Chunk>,
     pub(super) body_backing: Option<bytes::Bytes>,
     pub(super) _verified_view: Option<Snapshot>,
+    pub(super) _journal_reuse: Option<super::JournalReuseGuard>,
     pub(super) _memory: MemoryLease,
 }
 impl EncodedBlob {
@@ -36,6 +37,9 @@ impl EncodedBlob {
     }
     pub fn logical_bytes(&self) -> u64 {
         self.logical
+    }
+    pub(crate) fn has_verified_reuse(&self) -> bool {
+        self.chunks.iter().any(|chunk| chunk.verified.is_some())
     }
 
     pub(super) fn resize_payload_memory(&mut self) -> Result<()> {
@@ -81,6 +85,7 @@ impl NativeBlob {
             }],
             body_backing: None,
             _verified_view: None,
+            _journal_reuse: None,
             _memory: memory,
         })
     }
@@ -198,6 +203,7 @@ impl NativeBlob {
             chunks,
             body_backing,
             _verified_view: None,
+            _journal_reuse: None,
             _memory: memory,
         };
         encoded.resize_payload_memory()?;
@@ -228,6 +234,28 @@ impl NativeBlob {
         blob.resize_payload_memory()?;
         if blob.chunks.iter().any(|chunk| chunk.verified.is_some()) {
             blob._verified_view = Some(snapshot);
+            blob._journal_reuse = Some(self.enter_journal_reuse());
+        }
+        Ok(())
+    }
+
+    /// Re-verify that every deduplicated chunk index referenced by `blob` still exists in the
+    /// current published root before emitting `Frame::Reused` into a shared approval lane.
+    pub(crate) fn verify_reused_indices(&self, blob: &EncodedBlob) -> Result<()> {
+        if !blob.has_verified_reuse() {
+            return Ok(());
+        }
+        let snapshot = self.inner.store.snapshot()?;
+        for chunk in &blob.chunks {
+            if chunk.verified.is_some()
+                && snapshot
+                    .get(&keys::index(blob.dataset, chunk.hash))?
+                    .is_none()
+            {
+                return Err(Error::Conflict(
+                    "verified native chunk was retired; encode again after GC".into(),
+                ));
+            }
         }
         Ok(())
     }

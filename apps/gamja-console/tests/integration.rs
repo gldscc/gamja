@@ -351,6 +351,7 @@ impl AgentAdmin for MockAgent {
                     pending_free_segments: 1,
                     gc_runs_total: gc_runs,
                     gc_reclaimed_bytes_total: gc_runs * (4 << 20),
+                    gc_adaptive_threshold_percent: 50,
                 },
                 memory: ElasticMemoryStats {
                     budget_bytes: 32 << 20,

@@ -1,5 +1,7 @@
-//! Offline typed reachability, immutable root rewrite, and sparse payload relocation.
+//! Offline and non-blocking online epoch-guarded GC, sparse relocation, and reclamation.
 mod mark;
+pub mod online;
+pub use online::{AdaptiveThresholdTier, OnlineGcConfig, OnlineGcEngine, OnlineGcSnapshot};
 mod repack;
 pub use repack::repack_indexed;
 mod rewrite;

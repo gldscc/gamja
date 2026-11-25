@@ -171,6 +171,7 @@ impl Mutation {
             .checked_add(1)
             .ok_or_else(|| Error::Conflict("namespace generation exhausted".into()))?;
         drop(current);
+        pool.blob.verify_reused_indices(&self.encoded)?;
         let epoch = validate_epoch()?;
         let receipt = PreparedReceipt {
             dataset_id: target.dataset,

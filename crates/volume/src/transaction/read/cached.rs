@@ -14,6 +14,7 @@ impl PageRead for Cached<'_> {
     }
 
     fn read_verified_page(&self, address: Address) -> Result<VerifiedPage> {
+        let _epoch = self.0.enter_read_epoch()?;
         self.0
             .inner
             .cache
@@ -26,6 +27,9 @@ impl Snapshot {
     /// A CPU-only scheduling hint. A miss, contended cache or invalid page is inconclusive.
     /// Reuse must still validate the current index entry and payload through an admitted reader.
     pub fn cached_key_absent(&self, key: &[u8]) -> bool {
+        if self.pin.is_revoked() {
+            return false;
+        }
         let Ok(_working) = self
             .inner
             .reserve(tree::POINT_WORKING_BYTES, Class::General)
