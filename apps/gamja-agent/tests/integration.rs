@@ -11,7 +11,7 @@ use contracts::{
 };
 use gamja_agent::{
     AgentConfig, AgentNode,
-    config::{BlockConfig, GcSettings, MemoryLimits, NfsRootConfig, StorageSettings},
+    config::{BlockConfig, EcSettings, GcSettings, MemoryLimits, NfsRootConfig, StorageSettings},
 };
 use model::{DatasetId, Error, ObjectCondition, Result};
 use std::{
@@ -71,6 +71,7 @@ fn standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics() ->
         limits: MemoryLimits::default(),
         storage: StorageSettings::default(),
         gc: GcSettings::default(),
+        ec: EcSettings::default(),
         max_blocking_workers: 2,
         drain_timeout_seconds: 15,
         join_candidates: Vec::new(),

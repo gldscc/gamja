@@ -3,19 +3,20 @@
 //! for Gamja's 2-Tier Asymmetric Replication Protocol on `gamja-agent`.
 
 use contracts::{
-    agent::AgentAdmin,
+    ObjectService,
+    agent::{AgentAdmin, SealSegmentRequest},
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
     replication::{
         AuthorityTerm, BrakeReason, ErasureScheme, QuorumReplica, ReadFenceReply, ReadFenceRequest,
-        ReconcilePolicy, ReplicaGroupId, ReplicaId, ReplicaRole, SegmentId, ShardKey, ShardMeta,
-        ShardStore, StripeState,
+        ReconcilePolicy, ReplicaGroupId, ReplicaId, ReplicaRole, SegmentId, ShardDigest, ShardKey,
+        ShardMeta, ShardStore, StripeState,
     },
     routing::{OwnerEpoch, ShardId},
 };
 use gamja_agent::{
     AgentConfig, AgentNode,
     config::{
-        BlockConfig, MemoryLimits, ReplicationConfig, ReplicationPeer, ReplicationRole,
+        BlockConfig, EcSettings, MemoryLimits, ReplicationConfig, ReplicationPeer, ReplicationRole,
         StorageSettings,
     },
 };
@@ -27,14 +28,14 @@ use pool::{
     replication::{
         CatchupLog, Clock, ClusterSnapshot, ErasureReader, LocalShardStore, ManifestStore,
         QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState, ReplicaApplier, SealRequest,
-        SegmentSealer, SelfHealer,
+        SegmentSealer, SelfHealer, read_closed_segment_bytes, segment_id_for_ref,
     },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -45,7 +46,8 @@ use std::{
     time::{Duration, Instant},
 };
 use transport::{
-    AgentClient, BlockClient, ClientConfig, ReplicationClient, ServerConfig, ServerHandle,
+    AgentClient, BlockClient, ClientConfig, ObjectClient, ReplicationClient, ServerConfig,
+    ServerHandle,
     bootstrap::write_pki_files_atomic,
     pki::{
         CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop,
@@ -426,6 +428,14 @@ struct AgentNodeSpec<'a> {
 }
 
 fn prepare_agent_node(base: &Path, spec: AgentNodeSpec<'_>) -> AgentNodeFixture {
+    prepare_agent_node_with_capacity(base, spec, 64 << 20)
+}
+
+fn prepare_agent_node_with_capacity(
+    base: &Path,
+    spec: AgentNodeSpec<'_>,
+    capacity_bytes: u64,
+) -> AgentNodeFixture {
     let AgentNodeSpec {
         idx,
         role,
@@ -439,7 +449,7 @@ fn prepare_agent_node(base: &Path, spec: AgentNodeSpec<'_>) -> AgentNodeFixture 
     fs::create_dir_all(&root).unwrap();
     let image = root.join("pool.img");
     {
-        let pool = Pool::create_image(&image, 64 << 20, small_limits()).unwrap();
+        let pool = Pool::create_image(&image, capacity_bytes, small_limits()).unwrap();
         let blk = pool.block_owner(ShardId(1));
         blk.create(VOLUME_ID, OwnerEpoch(1), (32 * SECTOR_BYTES) as u64)
             .unwrap();
@@ -488,6 +498,7 @@ fn prepare_agent_node(base: &Path, spec: AgentNodeSpec<'_>) -> AgentNodeFixture 
         limits: MemoryLimits::default(),
         storage: StorageSettings::default(),
         gc: gamja_agent::config::GcSettings::default(),
+        ec: gamja_agent::config::EcSettings::default(),
         max_blocking_workers: 4,
         drain_timeout_seconds: 15,
         join_candidates: Vec::new(),
@@ -1780,4 +1791,452 @@ fn mtls_three_node_daemon_e2e_and_unauthorized_rejection() {
         assert_eq!(actual, payload);
     }
     let _ = (&node1.root, &node2.catchup, &node3.shards);
+}
+
+fn scrape_metrics(addr: SocketAddr) -> (u16, String) {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let status = raw
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = raw
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_owned())
+        .unwrap_or_default();
+    (status, body)
+}
+
+#[test]
+fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Verify GAMJA_EC_* environment variable overrides and fail-closed validation bounds.
+    let probe_img = dir.path().join("env-probe.img");
+    create_pool_image(&probe_img).unwrap();
+    let env_cfg = AgentConfig::from_env_with(|k| match k {
+        "GAMJA_NODE_ID" => Some("agent-ec-env".into()),
+        "GAMJA_DEVICES" => Some(probe_img.to_string_lossy().into_owned()),
+        "GAMJA_AGENT_TOKEN" => Some(REPL_TOKEN.to_owned()),
+        "GAMJA_EC_AUTO_SEAL_ENABLED" => Some("true".into()),
+        "GAMJA_EC_AUTO_SEAL_INTERVAL_SECS" => Some("45".into()),
+        "GAMJA_EC_AUTO_SEAL_BANDWIDTH_MIB_S" => Some("32".into()),
+        "GAMJA_EC_ORPHAN_GRACE_SECS" => Some("180".into()),
+        "GAMJA_EC_ORPHAN_SCRUB_INTERVAL_SECS" => Some("90".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(env_cfg.ec.auto_seal_enabled);
+    assert_eq!(env_cfg.ec.auto_seal_interval_secs, 45);
+    assert_eq!(env_cfg.ec.auto_seal_bandwidth_mib_s, 32);
+    assert_eq!(env_cfg.ec.orphan_grace_secs, 180);
+    assert_eq!(env_cfg.ec.orphan_scrub_interval_secs, 90);
+    assert!(
+        AgentConfig::from_env_with(|k| match k {
+            "GAMJA_DEVICES" => Some(probe_img.to_string_lossy().into_owned()),
+            "GAMJA_AGENT_TOKEN" => Some(REPL_TOKEN.to_owned()),
+            "GAMJA_EC_AUTO_SEAL_BANDWIDTH_MIB_S" => Some("0".into()),
+            _ => None,
+        })
+        .is_err()
+    );
+
+    // 2. Single-node cluster with auto-sealing enabled skips cleanly with ZERO errors!
+    let single_addr = reserve_distinct_loopback_addrs(1)[0];
+    let mut single_fix = prepare_agent_node_with_capacity(
+        dir.path(),
+        AgentNodeSpec {
+            idx: 9,
+            role: ReplicationRole::Primary,
+            term: 1,
+            bind: single_addr,
+            writer_id: WRITER_ID,
+            peers: &[],
+            tls_dir: None,
+        },
+        320 << 20,
+    );
+    single_fix.config.buckets_enabled = true;
+    single_fix.config.buckets = BTreeMap::from([("solo".into(), 10)]);
+    single_fix.config.storage.small_object_threshold_bytes = 0;
+    single_fix.config.ec = EcSettings {
+        auto_seal_enabled: true,
+        auto_seal_interval_secs: 0,
+        auto_seal_bandwidth_mib_s: 64,
+        orphan_grace_secs: 1,
+        orphan_scrub_interval_secs: 0,
+    };
+    let single_node = AgentNode::start(single_fix.config.clone()).unwrap();
+    let solo_obj =
+        ObjectClient::with_config(ClientConfig::new(single_node.rpc_addr(), REPL_TOKEN), 1)
+            .unwrap()
+            .with_scope("user")
+            .unwrap();
+    solo_obj
+        .put_object_bytes(
+            DatasetId(10),
+            "solo.bin",
+            &pattern_bytes(96 * 1024, 0x2a),
+            ObjectCondition::Missing,
+            &[],
+        )
+        .unwrap();
+    let solo_rt = single_node.pool_runtime().unwrap();
+    while solo_rt
+        .checkpoint(solo_rt.checkpoint_batch_limit())
+        .unwrap()
+        != 0
+    {}
+    drop(solo_rt);
+    single_node
+        .raw_store()
+        .unwrap()
+        .seal_active_data_segments()
+        .unwrap();
+    let solo_rep = single_node.trigger_auto_seal().unwrap();
+    assert_eq!(solo_rep.segments_sealed, 0);
+    assert_eq!(solo_rep.errors, 0);
+    assert!(solo_rep.skipped_insufficient_domains >= 1);
+    let solo_stats = single_node.auto_seal_stats().unwrap();
+    assert_eq!(solo_stats.errors_total, 0);
+    assert!(solo_stats.skipped_insufficient_domains_total >= 1);
+    single_node.shutdown().unwrap();
+
+    // 3. Real 4-node TCP :7000 cluster (Primary + 2 Quorum Followers + 1 Spare Shard Follower)
+    //    with :9090 Prometheus metrics enabled on Primary and 1s orphan grace window.
+    let addrs = reserve_distinct_loopback_addrs(4);
+    let (addr1, addr2, addr3, addr4) = (addrs[0], addrs[1], addrs[2], addrs[3]);
+
+    let ec_cfg = EcSettings {
+        auto_seal_enabled: true,
+        auto_seal_interval_secs: 60,
+        auto_seal_bandwidth_mib_s: 64,
+        orphan_grace_secs: 1,
+        orphan_scrub_interval_secs: 60,
+    };
+
+    let mut n1 = prepare_agent_node_with_capacity(
+        dir.path(),
+        AgentNodeSpec {
+            idx: 1,
+            role: ReplicationRole::Primary,
+            term: 1,
+            bind: addr1,
+            writer_id: WRITER_ID,
+            peers: &[(2, addr2), (3, addr3), (4, addr4)],
+            tls_dir: None,
+        },
+        320 << 20,
+    );
+    // Mark node-4 as a non-quorum Tier 2 spare peer so quorum stays r=3 / q=2 while EC has 4 domains.
+    n1.config.replication.as_mut().unwrap().peers[2].quorum = false;
+    n1.config.metrics_bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    n1.config.buckets_enabled = true;
+    n1.config.buckets = BTreeMap::from([("archive".into(), 10)]);
+    n1.config.storage.small_object_threshold_bytes = 0;
+    n1.config.ec = ec_cfg;
+
+    let mut n2 = prepare_agent_node_with_capacity(
+        dir.path(),
+        AgentNodeSpec {
+            idx: 2,
+            role: ReplicationRole::Follower,
+            term: 1,
+            bind: addr2,
+            writer_id: WRITER_ID,
+            peers: &[(1, addr1), (3, addr3)],
+            tls_dir: None,
+        },
+        320 << 20,
+    );
+    n2.config.ec = ec_cfg;
+
+    let mut n3 = prepare_agent_node_with_capacity(
+        dir.path(),
+        AgentNodeSpec {
+            idx: 3,
+            role: ReplicationRole::Follower,
+            term: 1,
+            bind: addr3,
+            writer_id: WRITER_ID,
+            peers: &[(1, addr1), (2, addr2)],
+            tls_dir: None,
+        },
+        320 << 20,
+    );
+    n3.config.ec = ec_cfg;
+
+    let mut n4 = prepare_agent_node_with_capacity(
+        dir.path(),
+        AgentNodeSpec {
+            idx: 4,
+            role: ReplicationRole::Follower,
+            term: 1,
+            bind: addr4,
+            writer_id: WRITER_ID,
+            peers: &[(1, addr1)],
+            tls_dir: None,
+        },
+        320 << 20,
+    );
+    n4.config.ec = ec_cfg;
+
+    let mut node2 = Some(AgentNode::start(n2.config.clone()).unwrap());
+    let mut node3 = Some(AgentNode::start(n3.config.clone()).unwrap());
+    let mut node4 = Some(AgentNode::start(n4.config.clone()).unwrap());
+    let primary = AgentNode::start(n1.config.clone()).unwrap();
+    let metrics_addr = primary.metrics_addr().expect("metrics listener");
+
+    // Write real object payload over :7000, settle checkpoint into data segment, and seal active data segments.
+    let obj_client = ObjectClient::with_config(ClientConfig::new(addr1, REPL_TOKEN), 1)
+        .unwrap()
+        .with_scope("user")
+        .unwrap();
+    obj_client
+        .put_object_bytes(
+            DatasetId(10),
+            "tier2-auto.bin",
+            &pattern_bytes(160 * 1024 + 23, 0x6d),
+            ObjectCondition::Missing,
+            &[],
+        )
+        .unwrap();
+    let rt1 = primary.pool_runtime().unwrap();
+    while rt1.checkpoint(rt1.checkpoint_batch_limit()).unwrap() != 0 {}
+    drop(rt1);
+    let store1 = primary.raw_store().unwrap();
+    store1.seal_active_data_segments().unwrap();
+
+    // Capture expected closed segment bytes before sealing.
+    let snap = store1.snapshot().unwrap();
+    let closed_refs = snap
+        .allocated_closed_segments(snap.generation().saturating_add(1))
+        .unwrap();
+    assert!(!closed_refs.is_empty());
+    let target_seg_ref = closed_refs[0];
+    let target_seg_id = segment_id_for_ref(id_group(1), target_seg_ref);
+    let expected_seg_bytes = read_closed_segment_bytes(&snap, target_seg_ref).unwrap();
+    drop(snap);
+
+    // Trigger dry_run then real `/v1/agent/admin` `seal_segment` RPC over TCP :7000!
+    let admin = AgentClient::with_config(ClientConfig::new(addr1, REPL_TOKEN)).unwrap();
+    let dry = admin
+        .seal_segment(SealSegmentRequest {
+            segment: Some(target_seg_id),
+            scheme: None,
+            dry_run: true,
+        })
+        .unwrap();
+    assert_eq!(dry.segments_sealed, 0);
+    assert!(dry.detail.contains("dry_run ok"));
+
+    let sealed_rpc = admin
+        .seal_segment(SealSegmentRequest {
+            segment: Some(target_seg_id),
+            scheme: None,
+            dry_run: false,
+        })
+        .unwrap();
+    assert_eq!(sealed_rpc.segments_sealed, 1);
+    assert_eq!(sealed_rpc.bytes_sealed, expected_seg_bytes.len() as u64);
+
+    // Idempotent second seal RPC skips the already-committed segment cleanly!
+    let second_rpc = admin
+        .seal_segment(SealSegmentRequest {
+            segment: Some(target_seg_id),
+            scheme: None,
+            dry_run: false,
+        })
+        .unwrap();
+    assert_eq!(second_rpc.segments_sealed, 0);
+
+    // Verify committed StripeManifest exists on Primary AND Quorum Followers, and reads back
+    // byte-for-byte via ErasureReader over real TCP ReplicationClients!
+    let manifest_v1 = primary
+        .pool_runtime()
+        .unwrap()
+        .get_stripe_manifest(target_seg_id)
+        .unwrap()
+        .expect("auto-sealed StripeManifest committed on primary");
+    assert_eq!(manifest_v1.manifest_epoch, 1);
+    assert_eq!(
+        node2
+            .as_ref()
+            .unwrap()
+            .pool_runtime()
+            .unwrap()
+            .get_stripe_manifest(target_seg_id)
+            .unwrap(),
+        Some(manifest_v1.clone())
+    );
+
+    let build_tcp_stores = || -> BTreeMap<ReplicaId, Arc<dyn ShardStore>> {
+        let mut map: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
+        for (idx, addr) in [(1u8, addr1), (2, addr2), (3, addr3), (4, addr4)] {
+            let mut cfg = ClientConfig::new(addr, REPL_TOKEN);
+            cfg.timeout = Duration::from_secs(3);
+            map.insert(
+                id_replica(idx),
+                Arc::new(ReplicationClient::with_config(id_replica(idx), cfg).unwrap()),
+            );
+        }
+        map
+    };
+    let (read_back, read_rep) = ErasureReader::new(store1.clone(), build_tcp_stores())
+        .read_segment_to_vec(&manifest_v1)
+        .unwrap();
+    assert_eq!(read_back, expected_seg_bytes);
+    assert!(!read_rep.degraded);
+
+    // 4. Relocate one remote shard over real TCP via SelfHealer -> verify grace window protects
+    //    obsolete shard before 1s elapses, then DeleteShard RPC cleans it up after 1s!
+    let victim_placement = manifest_v1
+        .shards
+        .iter()
+        .find(|p| p.replica != id_replica(1))
+        .expect("RS(2,1) places at least 2 shards on remote peers")
+        .clone();
+    let victim_key = ShardKey {
+        segment: target_seg_id,
+        shard_index: victim_placement.shard_index,
+    };
+
+    // Plant an unreferenced local orphan shard on Primary BEFORE our single 1.1s sleep so both
+    // the remote grace-window DeleteShard AND local reverse-scrub mature together!
+    let local_orphan_key = ShardKey {
+        segment: id_segment(0xfe),
+        shard_index: 0,
+    };
+    let local_orphan_bytes = pattern_bytes(64 * 1024, 0xaa);
+    primary
+        .local_shards()
+        .unwrap()
+        .put_shard(
+            ShardMeta {
+                key: local_orphan_key,
+                len: local_orphan_bytes.len() as u64,
+                digest: ShardDigest::from_bytes(&local_orphan_bytes),
+                manifest_epoch: 1,
+            },
+            &mut std::io::Cursor::new(&local_orphan_bytes),
+        )
+        .unwrap();
+
+    // Stop the victim peer temporarily so SelfHealer relocates its shard onto the 4th spare!
+    let victim_idx = victim_placement.replica.0[15];
+    match victim_idx {
+        2 => node2.take().unwrap().shutdown().unwrap(),
+        3 => node3.take().unwrap().shutdown().unwrap(),
+        4 => node4.take().unwrap().shutdown().unwrap(),
+        other => panic!("unexpected victim replica {other}"),
+    }
+
+    let heal = admin.trigger_reconcile().unwrap();
+    assert_eq!(heal.shards_repaired, 1);
+    let manifest_v2 = primary
+        .pool_runtime()
+        .unwrap()
+        .get_stripe_manifest(target_seg_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(manifest_v2.manifest_epoch, 2);
+    assert_ne!(
+        manifest_v2.shards[usize::from(victim_placement.shard_index)].replica,
+        victim_placement.replica
+    );
+
+    // Bring victim peer back online on the exact same port!
+    match victim_idx {
+        2 => node2 = Some(AgentNode::start(n2.config.clone()).unwrap()),
+        3 => node3 = Some(AgentNode::start(n3.config.clone()).unwrap()),
+        4 => node4 = Some(AgentNode::start(n4.config.clone()).unwrap()),
+        _ => unreachable!(),
+    }
+
+    // Immediately (within 1s grace window): pending_deletes == 1 AND old shard still survives!
+    let (code_before, prom_before) = scrape_metrics(metrics_addr);
+    assert_eq!(code_before, 200);
+    assert!(
+        prom_before.contains("gamja_ec_orphan_pending_deletes 1"),
+        "expected pending delete gauge = 1 before grace expiry:\n{prom_before}"
+    );
+    let victim_local = match victim_idx {
+        2 => node2.as_ref().unwrap().local_shards().unwrap(),
+        3 => node3.as_ref().unwrap().local_shards().unwrap(),
+        4 => node4.as_ref().unwrap().local_shards().unwrap(),
+        _ => unreachable!(),
+    };
+    assert!(
+        victim_local.head_shard(victim_key, true).is_ok(),
+        "obsolete shard must survive on victim peer until grace window elapses"
+    );
+
+    // Sleep just past the 1s grace window, then run orphan GC sweep over real TCP :7000!
+    thread::sleep(Duration::from_millis(1_150));
+    let gc_tick = primary.trigger_orphan_gc().unwrap();
+    let sweep = gc_tick.pending_sweep.expect("primary runs pending sweep");
+    assert_eq!(sweep.deleted, 1);
+    assert_eq!(sweep.retryable_failures, 0);
+    assert_eq!(gc_tick.reverse_scrub.deleted_orphans, 1);
+
+    // Confirm real TCP DeleteShard removed the obsolete shard on victim AND reverse-scrub removed
+    // the local orphan on primary!
+    assert!(matches!(
+        victim_local.head_shard(victim_key, false),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        primary
+            .local_shards()
+            .unwrap()
+            .head_shard(local_orphan_key, false),
+        Err(Error::NotFound)
+    ));
+
+    // Confirm new epoch 2 stripe still reads back exact closed segment bytes!
+    let (read_v2, rep_v2) = ErasureReader::new(store1.clone(), build_tcp_stores())
+        .read_segment_to_vec(&manifest_v2)
+        .unwrap();
+    assert_eq!(read_v2, expected_seg_bytes);
+    assert!(!rep_v2.degraded);
+
+    // 5. Scrape `:9090/metrics` and assert all 5 Slice 6B Prometheus series!
+    let (code_after, prom_after) = scrape_metrics(metrics_addr);
+    assert_eq!(code_after, 200);
+    let expected_auto_bytes = expected_seg_bytes.len() as u64;
+    let expected_reclaimed = manifest_v1.shard_bytes + local_orphan_bytes.len() as u64;
+    for series in [
+        "gamja_ec_auto_sealed_segments_total 1",
+        &format!("gamja_ec_auto_sealed_bytes_total {expected_auto_bytes}"),
+        "gamja_ec_orphan_pending_deletes 0",
+        "gamja_ec_orphan_deleted_total 2",
+        &format!("gamja_ec_orphan_reclaimed_bytes_total {expected_reclaimed}"),
+    ] {
+        assert!(
+            prom_after.contains(series),
+            "missing expected Prometheus series `{series}` in /metrics:\n{prom_after}"
+        );
+    }
+
+    // 6. Cleanly shut down all 4 agents (verifying gamja-ec-auto-seal & gamja-orphan-gc join cleanly).
+    drop(store1);
+    primary.shutdown().unwrap();
+    if let Some(n) = node2.take() {
+        n.shutdown().unwrap();
+    }
+    if let Some(n) = node3.take() {
+        n.shutdown().unwrap();
+    }
+    if let Some(n) = node4.take() {
+        n.shutdown().unwrap();
+    }
 }

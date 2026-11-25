@@ -1,14 +1,15 @@
 //! Dedicated approval workers and 2-Tier Asymmetric Replication lifecycle for `gamja-agent`.
 
-use crate::config::{ReplicationConfig, ReplicationPeer, ReplicationRole, encode_hex};
+use crate::config::{EcSettings, ReplicationConfig, ReplicationPeer, ReplicationRole, encode_hex};
 use contracts::{
     agent::{
         PromoteTermReply, PromoteTermRequest, SealSegmentReport, SealSegmentRequest, StepDownReply,
         StepDownRequest,
     },
     replication::{
-        AuthorityTerm, ErasureScheme, MAX_SEGMENT_BYTES, PeerStatus, QuorumReplica,
-        ReconcileReport, ReplicationStatus, SegmentId, ShardKey, ShardStore, StripeManifest,
+        AuthorityTerm, AutoSealStats, ErasureScheme, MAX_SEGMENT_BYTES, OrphanShardGcStats,
+        PeerStatus, QuorumReplica, ReconcileReport, ReplicaId, ReplicationStatus, SegmentId,
+        ShardKey, ShardStore, StripeManifest,
     },
 };
 use model::{Error, Result, io};
@@ -16,8 +17,10 @@ use placement::replication::ReplicaTarget;
 use pool::{
     approval::{Owner, Runtime},
     replication::{
-        CatchupLog, ClusterSnapshot, LocalShardStore, QuorumConfig, QuorumCoordinator, QuorumPeer,
-        ReplState, ReplicaApplier, SegmentSealer, SelfHealer,
+        AutoSealReport, AutoSealer, AutoSealerConfig, CatchupLog, Clock, ClusterSnapshot,
+        LocalShardStore, OrphanShardGc, OrphanShardGcConfig, QuorumConfig, QuorumCoordinator,
+        QuorumPeer, ReplState, ReplicaApplier, RetireStripeReport, ReverseScrubReport,
+        SegmentSealer, SelfHealer, SweepPendingDeletesReport, SystemClock,
     },
 };
 use std::{
@@ -36,7 +39,16 @@ const DISPATCH_WAIT: Duration = Duration::from_millis(50);
 const CHECKPOINT_WAIT: Duration = Duration::from_millis(250);
 const WORKER_STATE_BYTES: usize = 4096;
 const HEALER_STATE_BYTES: usize = 4096;
+const AUTO_SEAL_STATE_BYTES: usize = 4096;
+const ORPHAN_GC_STATE_BYTES: usize = 4096;
 const MAX_STOPPING_CONTENTION_RETRIES: usize = 200;
+
+/// Combined summary of one orphan shard GC tick (remote `DeleteShard` sweep + local reverse-scrub).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OrphanGcTickReport {
+    pub pending_sweep: Option<SweepPendingDeletesReport>,
+    pub reverse_scrub: ReverseScrubReport,
+}
 
 const PROBE_KEY: ShardKey = ShardKey {
     segment: SegmentId([0xff; 16]),
@@ -331,17 +343,23 @@ struct PeerEndpoint {
 
 pub struct ReplicationCluster {
     config: ReplicationConfig,
+    ec: EcSettings,
     node_id: String,
     rack: Option<String>,
     pool_id_hex: String,
     runtime: Arc<Runtime>,
+    clock: Arc<dyn Clock>,
     local_shards: Arc<LocalShardStore>,
     healer: Arc<SelfHealer>,
     sealer: Arc<SegmentSealer>,
+    auto_sealer: Arc<AutoSealer>,
+    orphan_gc: Arc<OrphanShardGc>,
     coordinator: Option<Arc<QuorumCoordinator>>,
     applier: Arc<ReplicaApplier>,
     peers: Vec<PeerEndpoint>,
     reconcile_lock: Mutex<()>,
+    auto_seal_lock: Mutex<()>,
+    orphan_gc_lock: Mutex<()>,
 }
 
 impl ReplicationCluster {
@@ -349,6 +367,7 @@ impl ReplicationCluster {
         node_id: &str,
         rack: &str,
         config: &ReplicationConfig,
+        ec: &EcSettings,
         owner: &Owner,
         tls: Option<(&[u8], &[u8], &[u8])>,
         bearer: Option<&str>,
@@ -413,7 +432,7 @@ impl ReplicationCluster {
             let coord = QuorumCoordinator::new(
                 quorum_cfg,
                 quorum_peers,
-                state,
+                state.clone(),
                 catchup,
                 runtime.last_order(),
                 AuthorityTerm(runtime.last_term()),
@@ -425,25 +444,52 @@ impl ReplicationCluster {
             None
         };
 
-        let healer = Arc::new(SelfHealer::with_system_clock(
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
+        let healer = Arc::new(
+            SelfHealer::new(store.clone(), config.reconcile.clone(), clock.clone())?
+                .with_orphan_delete_grace_ms(ec.orphan_grace_ms())?,
+        );
+        let sealer = Arc::new(SegmentSealer::new(
             store.clone(),
-            config.reconcile.clone(),
+            config.shard_directory.clone(),
         )?);
-        let sealer = Arc::new(SegmentSealer::new(store, config.shard_directory.clone())?);
+        let mut auto_seal_cfg =
+            AutoSealerConfig::new(config.group_id, config.replica_id, config.erasure);
+        auto_seal_cfg.max_bytes_per_sec = ec.auto_seal_max_bytes_per_sec();
+        let auto_sealer = Arc::new(AutoSealer::new(
+            store,
+            sealer.clone(),
+            config.shard_directory.clone(),
+            auto_seal_cfg,
+            clock.clone(),
+        )?);
+        let orphan_gc = Arc::new(OrphanShardGc::new(
+            state,
+            OrphanShardGcConfig {
+                grace_window_ms: ec.orphan_grace_ms(),
+                ..OrphanShardGcConfig::default()
+            },
+        )?);
 
         Ok(Arc::new(Self {
             config: config.clone(),
+            ec: *ec,
             node_id: node_id.to_owned(),
             rack: (!rack.is_empty()).then(|| rack.to_owned()),
             pool_id_hex,
             runtime,
+            clock,
             local_shards,
             healer,
             sealer,
+            auto_sealer,
+            orphan_gc,
             coordinator,
             applier,
             peers,
             reconcile_lock: Mutex::new(()),
+            auto_seal_lock: Mutex::new(()),
+            orphan_gc_lock: Mutex::new(()),
         }))
     }
 
@@ -463,6 +509,34 @@ impl ReplicationCluster {
         (self.config.role == ReplicationRole::Primary
             && self.config.reconcile.sweep_interval_ms > 0)
             .then(|| Duration::from_millis(self.config.reconcile.sweep_interval_ms))
+    }
+
+    pub fn auto_seal_interval(&self) -> Option<Duration> {
+        (self.config.role == ReplicationRole::Primary
+            && self.ec.auto_seal_enabled
+            && self.ec.auto_seal_interval_secs > 0)
+            .then(|| Duration::from_secs(self.ec.auto_seal_interval_secs))
+    }
+
+    pub fn orphan_scrub_interval(&self) -> Option<Duration> {
+        (self.ec.orphan_scrub_interval_secs > 0)
+            .then(|| Duration::from_secs(self.ec.orphan_scrub_interval_secs))
+    }
+
+    pub fn request_auto_seal_stop(&self) {
+        self.auto_sealer.request_stop();
+    }
+
+    pub fn auto_seal_stats(&self) -> AutoSealStats {
+        self.auto_sealer.stats()
+    }
+
+    pub fn orphan_gc_stats(&self) -> OrphanShardGcStats {
+        self.orphan_gc.stats_snapshot()
+    }
+
+    pub fn local_shards(&self) -> &Arc<LocalShardStore> {
+        &self.local_shards
     }
 
     pub fn startup_follower_catchup(&self) -> Result<()> {
@@ -554,6 +628,8 @@ impl ReplicationCluster {
             local_shard_bytes,
             stripe_manifests,
             last_reconcile,
+            auto_seal: self.auto_sealer.stats(),
+            orphan_gc: self.orphan_gc.stats_snapshot(),
         })
     }
 
@@ -603,19 +679,134 @@ impl ReplicationCluster {
     pub fn seal_segment(&self, req: SealSegmentRequest) -> Result<SealSegmentReport> {
         req.validate()?;
         self.require_active_primary()?;
-        if req.dry_run {
+        let _guard = self
+            .auto_seal_lock
+            .lock()
+            .map_err(|_| Error::OutcomeUnknown("auto-seal mutex poisoned".into()))?;
+        let snapshot = self.build_cluster_snapshot()?;
+        let report = self.auto_sealer.sweep_store_with_options(
+            self.runtime.as_ref(),
+            &snapshot,
+            Some(self.local_shards.as_ref()),
+            req.segment,
+            req.scheme,
+            req.dry_run,
+        )?;
+        let detail = if req.dry_run {
             let manifests = self.runtime.count_stripe_manifests()?;
-            return Ok(SealSegmentReport {
-                segments_sealed: 0,
-                bytes_sealed: 0,
-                detail: format!("dry_run ok; existing stripe manifests={manifests}"),
-            });
-        }
+            format!(
+                "dry_run ok; existing stripe manifests={manifests} inspected={} already_sealed={} skipped_insufficient_domains={}",
+                report.segments_inspected,
+                report.segments_already_sealed,
+                report.skipped_insufficient_domains
+            )
+        } else if report.segments_sealed > 0 {
+            format!(
+                "sealed {} closed segment(s) ({} bytes)",
+                report.segments_sealed, report.bytes_sealed
+            )
+        } else if report.skipped_insufficient_domains > 0 {
+            format!(
+                "skipped {} closed segment(s): insufficient healthy disjoint failure domains",
+                report.skipped_insufficient_domains
+            )
+        } else {
+            "no unsealed closed segments queued".into()
+        };
         Ok(SealSegmentReport {
-            segments_sealed: 0,
-            bytes_sealed: 0,
-            detail: "no unsealed closed segments queued".into(),
+            segments_sealed: report.segments_sealed,
+            bytes_sealed: report.bytes_sealed,
+            detail,
         })
+    }
+
+    pub fn trigger_auto_seal(&self) -> Result<AutoSealReport> {
+        self.require_active_primary()?;
+        let _guard = self
+            .auto_seal_lock
+            .lock()
+            .map_err(|_| Error::OutcomeUnknown("auto-seal mutex poisoned".into()))?;
+        let snapshot = self.build_cluster_snapshot()?;
+        self.auto_sealer.sweep_store(
+            self.runtime.as_ref(),
+            &snapshot,
+            Some(self.local_shards.as_ref()),
+        )
+    }
+
+    pub fn try_auto_seal_tick(&self) -> Result<Option<AutoSealReport>> {
+        if self.require_active_primary().is_err() {
+            return Ok(None);
+        }
+        let Ok(_guard) = self.auto_seal_lock.try_lock() else {
+            return Ok(None);
+        };
+        let snapshot = self.build_cluster_snapshot()?;
+        self.auto_sealer
+            .sweep_store(
+                self.runtime.as_ref(),
+                &snapshot,
+                Some(self.local_shards.as_ref()),
+            )
+            .map(Some)
+    }
+
+    pub fn trigger_orphan_gc(&self) -> Result<OrphanGcTickReport> {
+        let _guard = self
+            .orphan_gc_lock
+            .lock()
+            .map_err(|_| Error::OutcomeUnknown("orphan-gc mutex poisoned".into()))?;
+        self.run_orphan_gc_locked()
+    }
+
+    pub fn try_orphan_gc_tick(&self) -> Result<Option<OrphanGcTickReport>> {
+        let Ok(_guard) = self.orphan_gc_lock.try_lock() else {
+            return Ok(None);
+        };
+        self.run_orphan_gc_locked().map(Some)
+    }
+
+    pub fn retire_stripe(&self, segment: SegmentId) -> Result<RetireStripeReport> {
+        self.require_active_primary()?;
+        let _guard = self
+            .orphan_gc_lock
+            .lock()
+            .map_err(|_| Error::OutcomeUnknown("orphan-gc mutex poisoned".into()))?;
+        self.orphan_gc
+            .retire_stripe(self.runtime.as_ref(), segment, self.clock.now_ms())
+    }
+
+    fn run_orphan_gc_locked(&self) -> Result<OrphanGcTickReport> {
+        self.runtime.require_healthy()?;
+        let now_ms = self.clock.now_ms();
+        let pending_sweep = if self.require_active_primary().is_ok() {
+            let stores = self.shard_store_map();
+            Some(self.orphan_gc.sweep_pending_deletes_checked(
+                &stores,
+                Some(self.runtime.as_ref()),
+                now_ms,
+            )?)
+        } else {
+            None
+        };
+        let reverse_scrub = self.orphan_gc.reverse_scrub_local(
+            &self.local_shards,
+            self.runtime.as_ref(),
+            now_ms,
+        )?;
+        Ok(OrphanGcTickReport {
+            pending_sweep,
+            reverse_scrub,
+        })
+    }
+
+    fn shard_store_map(&self) -> BTreeMap<ReplicaId, Arc<dyn ShardStore>> {
+        let mut stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
+        stores.insert(self.config.replica_id, self.local_shards.clone());
+        for peer in &self.peers {
+            stores.insert(peer.config.replica_id, peer.client.clone());
+        }
+        stores
     }
 
     pub fn seal_segment_bytes(
@@ -802,6 +993,142 @@ impl HealerWorker {
 }
 
 impl Drop for HealerWorker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub struct AutoSealWorker {
+    cluster: Arc<ReplicationCluster>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AutoSealWorker {
+    pub fn start(
+        cluster: Arc<ReplicationCluster>,
+        store: &volume::Store,
+        interval: Duration,
+    ) -> Result<Self> {
+        let lease = store.reserve_memory(AUTO_SEAL_STATE_BYTES)?;
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_stop = stop.clone();
+        let worker_cluster = cluster.clone();
+        let handle = thread::Builder::new()
+            .name("gamja-ec-auto-seal".into())
+            .spawn(move || {
+                let _lease = lease;
+                let (lock, cvar) = &*worker_stop;
+                loop {
+                    let guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    if *guard {
+                        break;
+                    }
+                    let (guard, timeout) = match cvar.wait_timeout(guard, interval) {
+                        Ok(r) => r,
+                        Err(_) => break,
+                    };
+                    if *guard {
+                        break;
+                    }
+                    drop(guard);
+                    if !timeout.timed_out() {
+                        continue;
+                    }
+                    if let Err(err) = worker_cluster.try_auto_seal_tick() {
+                        eprintln!("gamja-agent: tier-2 auto-seal tick skipped: {err}");
+                    }
+                }
+            })?;
+        Ok(Self {
+            cluster,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.cluster.request_auto_seal_stop();
+        if let Ok(mut stopped) = self.stop.0.lock() {
+            *stopped = true;
+            self.stop.1.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AutoSealWorker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub struct OrphanGcWorker {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl OrphanGcWorker {
+    pub fn start(
+        cluster: Arc<ReplicationCluster>,
+        store: &volume::Store,
+        interval: Duration,
+    ) -> Result<Self> {
+        let lease = store.reserve_memory(ORPHAN_GC_STATE_BYTES)?;
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_stop = stop.clone();
+        let handle = thread::Builder::new()
+            .name("gamja-orphan-gc".into())
+            .spawn(move || {
+                let _lease = lease;
+                let (lock, cvar) = &*worker_stop;
+                loop {
+                    let guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    if *guard {
+                        break;
+                    }
+                    let (guard, timeout) = match cvar.wait_timeout(guard, interval) {
+                        Ok(r) => r,
+                        Err(_) => break,
+                    };
+                    if *guard {
+                        break;
+                    }
+                    drop(guard);
+                    if !timeout.timed_out() {
+                        continue;
+                    }
+                    if let Err(err) = cluster.try_orphan_gc_tick() {
+                        eprintln!("gamja-agent: orphan shard GC tick skipped: {err}");
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        if let Ok(mut stopped) = self.stop.0.lock() {
+            *stopped = true;
+            self.stop.1.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for OrphanGcWorker {
     fn drop(&mut self) {
         self.stop();
     }

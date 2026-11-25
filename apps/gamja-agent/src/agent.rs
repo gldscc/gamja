@@ -5,7 +5,10 @@ use crate::{
     block::BlockHandle,
     catalog::{AdmittedObjects, Catalog, StateUploadActivity, UserObjectRouter},
     config::{AgentConfig, derive_replica_id, encode_hex, parse_hex16},
-    lifecycle::{ApprovalWorkers, HealerWorker, ReplicationCluster},
+    lifecycle::{
+        ApprovalWorkers, AutoSealWorker, HealerWorker, OrphanGcTickReport, OrphanGcWorker,
+        ReplicationCluster,
+    },
 };
 use contracts::{
     ObjectService, StateStore,
@@ -441,6 +444,8 @@ pub struct AgentNode {
     admin: Arc<AgentAdminService>,
     replication: Option<Arc<ReplicationCluster>>,
     healer: Option<HealerWorker>,
+    auto_seal_worker: Option<AutoSealWorker>,
+    orphan_gc_worker: Option<OrphanGcWorker>,
     approval_workers: Option<ApprovalWorkers>,
     server_slot: Arc<Mutex<Option<ServerHandle>>>,
     metrics: Option<MetricsServerHandle>,
@@ -541,6 +546,7 @@ impl AgentNode {
                     &config.node_id,
                     &config.rack,
                     repl_cfg,
+                    &config.ec,
                     owner.as_ref(),
                     tls_tuple,
                     bearer_token.as_deref().map(String::as_str),
@@ -772,6 +778,20 @@ impl AgentNode {
                 .transpose()?,
             None => None,
         };
+        let auto_seal_worker = match &replication {
+            Some(repl) => repl
+                .auto_seal_interval()
+                .map(|interval| AutoSealWorker::start(repl.clone(), &owner.raw_store(), interval))
+                .transpose()?,
+            None => None,
+        };
+        let orphan_gc_worker = match &replication {
+            Some(repl) => repl
+                .orphan_scrub_interval()
+                .map(|interval| OrphanGcWorker::start(repl.clone(), &owner.raw_store(), interval))
+                .transpose()?,
+            None => None,
+        };
 
         let metrics = if let Some(metrics_bind) = config.metrics_bind {
             let admin_for_metrics = admin.clone();
@@ -873,6 +893,8 @@ impl AgentNode {
             admin,
             replication,
             healer,
+            auto_seal_worker,
+            orphan_gc_worker,
             approval_workers: Some(approval_workers),
             server_slot,
             metrics,
@@ -938,6 +960,49 @@ impl AgentNode {
             .as_ref()
             .ok_or_else(|| Error::Conflict("replication is not enabled on this agent".into()))?;
         repl.seal_segment_bytes(segment, bytes, scheme)
+    }
+
+    pub fn auto_seal_stats(&self) -> Option<contracts::replication::AutoSealStats> {
+        self.replication.as_ref().map(|r| r.auto_seal_stats())
+    }
+
+    pub fn orphan_gc_stats(&self) -> Option<contracts::replication::OrphanShardGcStats> {
+        self.replication.as_ref().map(|r| r.orphan_gc_stats())
+    }
+
+    pub fn trigger_auto_seal(&self) -> Result<pool::replication::AutoSealReport> {
+        let repl = self
+            .replication
+            .as_ref()
+            .ok_or_else(|| Error::Conflict("replication is not enabled on this agent".into()))?;
+        repl.trigger_auto_seal()
+    }
+
+    pub fn trigger_orphan_gc(&self) -> Result<OrphanGcTickReport> {
+        let repl = self
+            .replication
+            .as_ref()
+            .ok_or_else(|| Error::Conflict("replication is not enabled on this agent".into()))?;
+        repl.trigger_orphan_gc()
+    }
+
+    pub fn retire_stripe(
+        &self,
+        segment: SegmentId,
+    ) -> Result<pool::replication::RetireStripeReport> {
+        let repl = self
+            .replication
+            .as_ref()
+            .ok_or_else(|| Error::Conflict("replication is not enabled on this agent".into()))?;
+        repl.retire_stripe(segment)
+    }
+
+    pub fn local_shards(&self) -> Option<Arc<pool::replication::LocalShardStore>> {
+        self.replication.as_ref().map(|r| r.local_shards().clone())
+    }
+
+    pub fn pool_runtime(&self) -> Option<Arc<pool::approval::Runtime>> {
+        self.pool.as_ref().map(|owner| owner.runtime().clone())
     }
 
     pub fn fatal_error(&self) -> Option<Error> {
@@ -1016,7 +1081,16 @@ impl AgentNode {
             let _ = handle.join();
         }
 
-        // Stop replication self-healer before closing RPC ingress.
+        // Stop replication auto-sealer, orphan shard GC, and self-healer cleanly before closing RPC ingress.
+        if let Some(repl) = &self.replication {
+            repl.request_auto_seal_stop();
+        }
+        if let Some(mut worker) = self.auto_seal_worker.take() {
+            worker.stop();
+        }
+        if let Some(mut worker) = self.orphan_gc_worker.take() {
+            worker.stop();
+        }
         if let Some(mut healer) = self.healer.take() {
             healer.stop();
         }
@@ -1078,6 +1152,8 @@ impl Drop for AgentNode {
             || self.heartbeat_thread.is_some()
             || self.maintenance_thread.is_some()
             || self.online_gc_thread.is_some()
+            || self.auto_seal_worker.is_some()
+            || self.orphan_gc_worker.is_some()
         {
             let _ = self.shutdown_inner();
         }

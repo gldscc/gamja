@@ -214,6 +214,13 @@ impl Snapshot {
         self.reader.allocated_closed_segments(allocated_before_gen)
     }
 
+    /// Return the exact readable payload byte length (`[PAGE_BYTES .. seg_end)`) of a closed,
+    /// allocated, non-free physical segment in this snapshot.
+    pub fn closed_segment_payload_len(&self, seg: SegmentRef) -> Result<u64> {
+        let _epoch = self.enter_read_epoch()?;
+        self.reader.closed_segment_payload_len(seg)
+    }
+
     pub(super) fn from_reader(inner: Arc<Inner>, reader: SnapshotReader) -> Result<Self> {
         let memory = inner.reserve(VIEW_BYTES, Class::General)?;
         let mut admission = inner.admission.lock().map_err(|_| lock_error())?;

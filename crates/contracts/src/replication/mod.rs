@@ -24,8 +24,8 @@ pub use quorum::{
     ReplicateReply, ReplicatedBatch, ReplicatedEntry,
 };
 pub use reconcile::{
-    BrakeReason, PeerStatus, ReconcilePolicy, ReconcileReport, ReplicaRole, ReplicationStatus,
-    StripeHealth,
+    AutoSealStats, BrakeReason, OrphanShardGcStats, PeerStatus, ReconcilePolicy, ReconcileReport,
+    ReplicaRole, ReplicationStatus, StripeHealth,
 };
 
 use model::{Error, Result};

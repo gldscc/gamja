@@ -72,6 +72,7 @@ pub(super) enum Action {
     FileCommit(Arc<Files>, u64, u64, u32),
     Put(Box<s3::Mutation>, EpochCheck),
     StripeManifest(Box<StripeManifest>, Option<u64>),
+    DeleteStripeManifest(SegmentId, Option<u64>),
 }
 
 pub(super) enum Control {
@@ -85,7 +86,9 @@ impl Action {
     fn class(&self) -> Class {
         match self {
             Self::Block(..) | Self::Flush(..) => Class::Block,
-            Self::Control(..) | Self::StripeManifest(..) => Class::Control,
+            Self::Control(..) | Self::StripeManifest(..) | Self::DeleteStripeManifest(..) => {
+                Class::Control
+            }
             Self::Files(..) | Self::FileCommit(..) => Class::Nfs,
             Self::Put(..) => Class::S3,
         }
@@ -288,6 +291,38 @@ impl Runtime {
     pub fn count_stripe_manifests(&self) -> Result<u64> {
         self.require_healthy()?;
         self.bound.shared.manifests.count()
+    }
+
+    /// Atomically delete a Tier 2 [`StripeManifest`] with optional CAS `expected_epoch`.
+    ///
+    /// Routes through Tier 1 Quorum `b"RPL1"` approval when quorum replication is attached so
+    /// all quorum followers drop the retired manifest deterministically.
+    pub fn delete_stripe_manifest(
+        &self,
+        segment: SegmentId,
+        expected_epoch: Option<u64>,
+    ) -> Result<bool> {
+        self.require_healthy()?;
+        segment.validate()?;
+        if self.quorum.get().is_none() {
+            return crate::replication::ReplState::new(self.bound.pool.store.clone())
+                .delete_stripe_manifest(segment, expected_epoch);
+        }
+        let footprint = Footprint::Single([volume::journal::approval::Access {
+            resource: Resource::StripeManifest(segment.0),
+            start: 0,
+            end: 1,
+            write: true,
+        }]);
+        let pending = self.admit(footprint, None, 0)?;
+        match pending
+            .submit(Action::DeleteStripeManifest(segment, expected_epoch), 0)?
+            .blocking_wait()
+        {
+            Ok(()) => Ok(true),
+            Err(Error::NotFound) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn notify_checkpoint_if_needed(&self) {
@@ -511,6 +546,10 @@ impl crate::replication::ManifestStore for Runtime {
         expected_epoch: Option<u64>,
     ) -> Result<()> {
         self.commit_stripe_manifest(manifest.clone(), expected_epoch)
+    }
+
+    fn delete_manifest(&self, segment: SegmentId, expected_epoch: Option<u64>) -> Result<bool> {
+        self.delete_stripe_manifest(segment, expected_epoch)
     }
 
     fn count_manifests(&self) -> Result<u64> {

@@ -7,7 +7,10 @@
 //! 3. **Repair Bandwidth Throttle** (`max_repair_bytes_per_sec`): token-bucket byte ceiling
 //!    preserving foreground p99 latency isolation.
 
-use super::{ErasureReader, ManifestStore, reader::is_recoverable};
+use super::{
+    ErasureReader, ManifestStore, OrphanReason, PendingShardDelete, ReplState,
+    reader::is_recoverable,
+};
 use contracts::replication::{
     BrakeReason, ReconcilePolicy, ReconcileReport, ReplicaId, STRIPE_CHUNK_BYTES, SegmentId,
     ShardKey, ShardMeta, ShardPlacement, ShardStore, StripeHealth, StripeManifest, StripeState,
@@ -20,12 +23,16 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use volume::{Store, budget::MemoryLease};
 
 const MAX_TRACKED_UNHEALTHY: usize = 4096;
 const MAX_IN_MEMORY_HEAL_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ORPHAN_DELETE_GRACE_MS: u64 = 86_400_000;
+
+/// Default grace window before deleting relocated obsolete shards (`5 minutes = 300_000 ms`).
+pub const DEFAULT_ORPHAN_DELETE_GRACE_MS: u64 = 300_000;
 
 /// Injectable monotonic millisecond clock enabling deterministic grace-window and
 /// token-bucket tests without wall-clock sleeps.
@@ -33,14 +40,25 @@ pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
 }
 
-/// Default production monotonic clock backed by [`std::time::Instant`].
+/// Production monotonic clock anchored to Unix epoch milliseconds at startup.
+///
+/// Advances strictly monotonically via [`Instant::elapsed`] (immune to NTP backward steps)
+/// while remaining comparable to persisted `PendingShardDelete` timestamps and local shard
+/// file modification times across process restarts.
 pub struct SystemClock {
+    base_unix_ms: u64,
     origin: Instant,
 }
 
 impl SystemClock {
     pub fn new() -> Self {
+        let base_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
         Self {
+            base_unix_ms,
             origin: Instant::now(),
         }
     }
@@ -54,7 +72,8 @@ impl Default for SystemClock {
 
 impl Clock for SystemClock {
     fn now_ms(&self) -> u64 {
-        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+        let elapsed = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.base_unix_ms.saturating_add(elapsed)
     }
 }
 
@@ -78,6 +97,7 @@ pub struct SelfHealer {
     store: Arc<Store>,
     policy: ReconcilePolicy,
     clock: Arc<dyn Clock>,
+    orphan_delete_grace_ms: u64,
     state: Mutex<HealerState>,
 }
 
@@ -89,6 +109,7 @@ impl SelfHealer {
             store,
             policy: policy.clone(),
             clock,
+            orphan_delete_grace_ms: DEFAULT_ORPHAN_DELETE_GRACE_MS,
             state: Mutex::new(HealerState {
                 first_unhealthy_seen: BTreeMap::new(),
                 tokens_bytes: policy.max_repair_bytes_per_sec,
@@ -101,6 +122,22 @@ impl SelfHealer {
 
     pub fn with_system_clock(store: Arc<Store>, policy: ReconcilePolicy) -> Result<Self> {
         Self::new(store, policy, Arc::new(SystemClock::new()))
+    }
+
+    /// Configure the grace window (in milliseconds) before relocated obsolete shards become
+    /// eligible for remote `DeleteShard` execution (default: `300_000 ms` = 5 minutes).
+    pub fn with_orphan_delete_grace_ms(mut self, grace_ms: u64) -> Result<Self> {
+        if grace_ms > MAX_ORPHAN_DELETE_GRACE_MS {
+            return Err(Error::InvalidArgument(
+                "orphan shard delete grace window exceeds 24 hours",
+            ));
+        }
+        self.orphan_delete_grace_ms = grace_ms;
+        Ok(self)
+    }
+
+    pub fn orphan_delete_grace_ms(&self) -> u64 {
+        self.orphan_delete_grace_ms
     }
 
     pub fn policy(&self) -> &ReconcilePolicy {
@@ -453,6 +490,35 @@ impl SelfHealer {
 
             updated_manifest.validate()?;
             manifests.commit_manifest(&updated_manifest, Some(manifest.manifest_epoch))?;
+
+            // Durably record relocated obsolete `(ShardKey, old_replica)` copies into
+            // `\x80repl/pending-shard-delete/v1/` with the configured grace window so
+            // in-flight readers referencing prior manifest epochs complete cleanly.
+            let enqueue_ms = self.clock.now_ms();
+            let grace_until_ms = enqueue_ms.saturating_add(self.orphan_delete_grace_ms);
+            let mut relocated = Vec::new();
+            for (shard_idx, dst_replica, _, _) in &assignments {
+                let old_replica = manifest.shards[usize::from(*shard_idx)].replica;
+                if *dst_replica != old_replica {
+                    relocated.push((
+                        PendingShardDelete {
+                            key: ShardKey {
+                                segment: manifest.segment,
+                                shard_index: *shard_idx,
+                            },
+                            target_replica: old_replica,
+                            enqueued_at_ms: enqueue_ms,
+                            grace_until_ms,
+                            reason: OrphanReason::HealerRelocated,
+                        },
+                        manifest.shard_bytes,
+                    ));
+                }
+            }
+            if !relocated.is_empty() {
+                ReplState::new(self.store.clone())
+                    .enqueue_pending_shard_deletes_with_bytes(&relocated)?;
+            }
 
             {
                 let mut state = self.state.lock().map_err(|_| poisoned())?;

@@ -261,6 +261,81 @@ impl SnapshotReader {
         }
         Ok(closed)
     }
+
+    /// Return the exact readable payload byte length (`[PAGE_BYTES .. seg_end)`) of a closed,
+    /// allocated, non-free physical segment captured by this immutable snapshot.
+    pub fn closed_segment_payload_len(&self, seg: SegmentRef) -> Result<u64> {
+        let device = self
+            .inner
+            .devices
+            .iter()
+            .find(|d| d.header.id == seg.device)
+            .ok_or(Error::NotFound)?;
+        let high = (device.tail - format::DATA_START).div_ceil(SEGMENT_BYTES);
+        if seg.segment >= high {
+            return Err(Error::NotFound);
+        }
+        if device
+            .data
+            .as_ref()
+            .is_some_and(|c| c.segment == seg.segment)
+            || device
+                .metadata
+                .as_ref()
+                .is_some_and(|c| c.segment == seg.segment)
+        {
+            return Err(Error::Conflict(
+                "segment is still an active append cursor".into(),
+            ));
+        }
+        if seg.segment >= device.free_cursor {
+            let ordinal = (seg.segment / crate::space::BITS_PER_PAGE) as usize;
+            let page = device.inventory.read(
+                &device.file,
+                device.header.id,
+                device.bank,
+                device.bank_digest,
+                ordinal,
+            )?;
+            if crate::space::bit(&page, seg.segment % crate::space::BITS_PER_PAGE) {
+                return Err(Error::NotFound);
+            }
+        }
+        let access = Access {
+            file: &device.file,
+            header: &device.header,
+            capacity: device.capacity,
+            tail: device.tail,
+            cache: &device.cache,
+            bank: device.bank,
+            free_cursor: device.free_cursor,
+            data: device.data.as_ref(),
+            metadata: device.metadata.as_ref(),
+            epoch: self.inner.root.generation,
+            bank_digest: device.bank_digest,
+            inventory: &device.inventory,
+        };
+        let header_addr = Address {
+            device: seg.device,
+            segment: seg.segment,
+            generation: seg.generation,
+            offset: PAGE_BYTES as u32,
+        };
+        check_header(&access, header_addr)?;
+        let base = format::DATA_START
+            .checked_add(
+                seg.segment
+                    .checked_mul(SEGMENT_BYTES)
+                    .ok_or(Error::InvalidArgument("segment offset overflow"))?,
+            )
+            .ok_or(Error::InvalidArgument("segment offset overflow"))?;
+        let seg_end = base
+            .saturating_add(SEGMENT_BYTES)
+            .min(device.tail)
+            .min(device.capacity);
+        let payload_start = base.saturating_add(PAGE_BYTES as u64);
+        Ok(seg_end.saturating_sub(payload_start))
+    }
     pub fn root(&self) -> Option<Address> {
         self.inner.root.app_root
     }

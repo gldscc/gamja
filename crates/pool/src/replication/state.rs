@@ -4,7 +4,9 @@
 //! All keys live under `b"\x80repl/"`, which is preserved untouched by logical GC
 //! rewrites (`crates/pool/src/gc/rewrite.rs`).
 
-use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, SegmentId, StripeManifest};
+use contracts::replication::{
+    AuthorityTerm, ReplicaGroupId, ReplicaId, SegmentId, ShardKey, StripeManifest,
+};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -22,14 +24,66 @@ use volume::{
 
 pub const META_KEY: &[u8] = b"\x80repl/meta/v1";
 pub const STRIPE_PREFIX: &[u8] = b"\x80repl/stripes/v1/";
+pub const PENDING_SHARD_DELETE_PREFIX: &[u8] = b"\x80repl/pending-shard-delete/v1/";
 pub const MANIFEST_MUTATION_MAGIC: &[u8; 4] = b"RPL1";
 pub const MANIFEST_MUTATION_BYTES: usize = 4 + 16 + 8 + 1;
 pub const MAX_MANIFEST_JSON_BYTES: usize = 64 * 1024;
 pub const MAX_MANIFEST_SCAN_LIMIT: usize = 1024;
+pub const MAX_PENDING_DELETE_JSON_BYTES: usize = 4 * 1024;
+pub const MAX_PENDING_DELETE_SCAN_LIMIT: usize = 4096;
 
+const PENDING_DELETE_KEY_BYTES: usize = PENDING_SHARD_DELETE_PREFIX.len() + 16 + 1 + 16;
 const OP_PUT_MANIFEST: u8 = 1;
+const OP_DELETE_MANIFEST: u8 = 2;
 const LANES: usize = 2;
 const WINDOW: usize = LANES * SLOTS as usize;
+
+/// Reason an obsolete Tier 2 shard was queued for grace-windowed deletion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrphanReason {
+    /// `SelfHealer` relocated the shard to a replacement failure-domain target.
+    HealerRelocated,
+    /// Online GC or an operator retired the parent `StripeManifest`.
+    StripeRetired,
+    /// A newer committed manifest epoch superseded this shard placement or digest.
+    ManifestSuperseded,
+    /// Local reverse-scrub detected an aged unreferenced shard.
+    ReverseScrub,
+}
+
+/// Durable entry in `\x80repl/pending-shard-delete/v1/` deferring `DeleteShard`
+/// until `grace_until_ms` so in-flight readers referencing prior manifest epochs complete cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingShardDelete {
+    pub key: ShardKey,
+    pub target_replica: ReplicaId,
+    pub enqueued_at_ms: u64,
+    pub grace_until_ms: u64,
+    pub reason: OrphanReason,
+}
+
+impl PendingShardDelete {
+    pub fn validate(&self) -> Result<()> {
+        self.key.validate()?;
+        self.target_replica.validate()?;
+        if self.grace_until_ms < self.enqueued_at_ms {
+            return Err(Error::InvalidArgument(
+                "pending shard delete grace_until_ms precedes enqueued_at_ms",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredPendingShardDelete {
+    entry: PendingShardDelete,
+    #[serde(default)]
+    shard_bytes: u64,
+}
 
 /// Durable Tier 1 replica authority and commit cursor stored at [`META_KEY`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,10 +348,148 @@ impl ReplState {
         }
         Ok(count)
     }
+
+    /// Durably enqueue one obsolete shard for grace-windowed deletion.
+    /// Idempotent: preserves the later `grace_until_ms` if already queued.
+    pub fn enqueue_pending_shard_delete(&self, entry: &PendingShardDelete) -> Result<()> {
+        self.enqueue_pending_shard_delete_with_bytes(entry, 0)
+    }
+
+    /// Durably enqueue one obsolete shard with its known payload byte size for telemetry.
+    pub fn enqueue_pending_shard_delete_with_bytes(
+        &self,
+        entry: &PendingShardDelete,
+        shard_bytes: u64,
+    ) -> Result<()> {
+        self.enqueue_pending_shard_deletes_with_bytes(&[(*entry, shard_bytes)])?;
+        Ok(())
+    }
+
+    /// Atomically enqueue a batch of obsolete shards into `\x80repl/pending-shard-delete/v1/`.
+    pub fn enqueue_pending_shard_deletes(&self, entries: &[PendingShardDelete]) -> Result<usize> {
+        let sized: Vec<(PendingShardDelete, u64)> = entries.iter().map(|e| (*e, 0)).collect();
+        self.enqueue_pending_shard_deletes_with_bytes(&sized)
+    }
+
+    /// Atomically enqueue a batch of obsolete shards together with their payload byte sizes.
+    pub fn enqueue_pending_shard_deletes_with_bytes(
+        &self,
+        entries: &[(PendingShardDelete, u64)],
+    ) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        for (entry, _) in entries {
+            entry.validate()?;
+        }
+        self.store.transaction(|tx| {
+            let mut written = 0usize;
+            for &(entry, shard_bytes) in entries {
+                let key = pending_delete_key(entry.key, entry.target_replica);
+                let merged = match tx.get(&key)? {
+                    Some(raw) => {
+                        let existing = decode_pending_delete(&raw)?;
+                        StoredPendingShardDelete {
+                            entry: PendingShardDelete {
+                                grace_until_ms: existing
+                                    .entry
+                                    .grace_until_ms
+                                    .max(entry.grace_until_ms),
+                                enqueued_at_ms: existing
+                                    .entry
+                                    .enqueued_at_ms
+                                    .min(entry.enqueued_at_ms),
+                                ..entry
+                            },
+                            shard_bytes: existing.shard_bytes.max(shard_bytes),
+                        }
+                    }
+                    None => StoredPendingShardDelete { entry, shard_bytes },
+                };
+                let encoded = encode_pending_delete(&merged)?;
+                tx.put(&key, &encoded)?;
+                written += 1;
+            }
+            Ok(written)
+        })
+    }
+
+    /// List up to `limit` pending shard deletions in lexicographic order.
+    pub fn list_pending_shard_deletes(&self, limit: usize) -> Result<Vec<PendingShardDelete>> {
+        Ok(self
+            .list_pending_shard_deletes_with_bytes(limit)?
+            .into_iter()
+            .map(|(entry, _)| entry)
+            .collect())
+    }
+
+    /// List up to `limit` pending shard deletions along with their recorded payload byte sizes.
+    pub(crate) fn list_pending_shard_deletes_with_bytes(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(PendingShardDelete, u64)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = limit.min(MAX_PENDING_DELETE_SCAN_LIMIT);
+        let snap = self.store.snapshot()?;
+        let mut export = snap.export(Some(PENDING_SHARD_DELETE_PREFIX))?;
+        let mut out = Vec::new();
+        while out.len() < capped {
+            let Some(row) = export.next_row()? else {
+                break;
+            };
+            if !row.key().starts_with(PENDING_SHARD_DELETE_PREFIX) {
+                break;
+            }
+            let (expected_shard, expected_replica) = decode_pending_delete_key(row.key())?;
+            let stored = decode_pending_delete(row.value())?;
+            if stored.entry.key != expected_shard || stored.entry.target_replica != expected_replica
+            {
+                return Err(Error::Corruption(
+                    "pending shard delete key disagrees with stored payload".into(),
+                ));
+            }
+            out.push((stored.entry, stored.shard_bytes));
+        }
+        Ok(out)
+    }
+
+    /// Remove one completed or superseded entry from `\x80repl/pending-shard-delete/v1/`.
+    pub fn remove_pending_shard_delete(
+        &self,
+        key: ShardKey,
+        target_replica: ReplicaId,
+    ) -> Result<bool> {
+        key.validate()?;
+        target_replica.validate()?;
+        let db_key = pending_delete_key(key, target_replica);
+        self.store.transaction(|tx| {
+            if tx.get(&db_key)?.is_none() {
+                return Ok(false);
+            }
+            tx.delete(&db_key)?;
+            Ok(true)
+        })
+    }
+
+    /// Count all persisted pending shard deletions in bounded streaming memory.
+    pub fn count_pending_shard_deletes(&self) -> Result<u64> {
+        let snap = self.store.snapshot()?;
+        let mut export = snap.export(Some(PENDING_SHARD_DELETE_PREFIX))?;
+        let mut count = 0u64;
+        while let Some(row) = export.next_row()? {
+            if !row.key().starts_with(PENDING_SHARD_DELETE_PREFIX) {
+                break;
+            }
+            count = count.saturating_add(1);
+        }
+        Ok(count)
+    }
 }
 
-/// Abstract Tier 1 manifest persistence port used by [`super::SegmentSealer`] and
-/// [`super::SelfHealer`].
+/// Abstract Tier 1 manifest persistence port used by [`super::SegmentSealer`],
+/// [`super::AutoSealer`], [`super::SelfHealer`], and [`super::OrphanShardGc`].
 ///
 /// Implemented directly by [`ReplState`] (standalone COW store) and by
 /// [`crate::approval::Runtime`] (routing through Tier 1 Quorum `b"RPL1"` approval
@@ -308,6 +500,7 @@ pub trait ManifestStore: Send + Sync {
     -> Result<Vec<StripeManifest>>;
     fn commit_manifest(&self, manifest: &StripeManifest, expected_epoch: Option<u64>)
     -> Result<()>;
+    fn delete_manifest(&self, segment: SegmentId, expected_epoch: Option<u64>) -> Result<bool>;
     fn count_manifests(&self) -> Result<u64>;
 }
 
@@ -330,6 +523,10 @@ impl ManifestStore for ReplState {
         expected_epoch: Option<u64>,
     ) -> Result<()> {
         self.put_stripe_manifest_cas(manifest, expected_epoch)
+    }
+
+    fn delete_manifest(&self, segment: SegmentId, expected_epoch: Option<u64>) -> Result<bool> {
+        self.delete_stripe_manifest(segment, expected_epoch)
     }
 
     fn count_manifests(&self) -> Result<u64> {
@@ -356,6 +553,10 @@ impl<T: ManifestStore + ?Sized> ManifestStore for Arc<T> {
         expected_epoch: Option<u64>,
     ) -> Result<()> {
         (**self).commit_manifest(manifest, expected_epoch)
+    }
+
+    fn delete_manifest(&self, segment: SegmentId, expected_epoch: Option<u64>) -> Result<bool> {
+        (**self).delete_manifest(segment, expected_epoch)
     }
 
     fn count_manifests(&self) -> Result<u64> {
@@ -402,7 +603,8 @@ struct InstalledManifest {
     sequence: u64,
     order: u64,
     reader: LaneCheckpoint,
-    manifest: StripeManifest,
+    segment: SegmentId,
+    manifest: Option<StripeManifest>,
     _memory: MemoryLease,
 }
 
@@ -446,6 +648,7 @@ impl ManifestView {
         encode_manifest_mutation(
             manifest.segment,
             manifest.manifest_epoch,
+            OP_PUT_MANIFEST,
             &mut encoded[Decision::HEADER_BYTES..],
         );
         Ok((
@@ -453,6 +656,51 @@ impl ManifestView {
                 payload,
                 encoded,
                 epoch: manifest.manifest_epoch,
+                _memory: memory,
+            },
+            ManifestPreparedContext,
+        ))
+    }
+
+    pub(crate) fn prepare_delete_batch(
+        &self,
+        segment: SegmentId,
+        expected_epoch: Option<u64>,
+    ) -> Result<(ManifestPreparedStage, ManifestPreparedContext)> {
+        segment.validate()?;
+        let Some(existing) = self.get(segment)? else {
+            return Err(Error::NotFound);
+        };
+        if let Some(expected) = expected_epoch
+            && existing.manifest_epoch != expected
+        {
+            return Err(Error::Conflict(
+                "stripe manifest epoch mismatch on delete".into(),
+            ));
+        }
+        let tombstone_epoch = existing
+            .manifest_epoch
+            .checked_add(1)
+            .ok_or_else(|| Error::Conflict("stripe manifest epoch exhausted".into()))?;
+        let cost = manifest_checkpoint_cost(0);
+        if !cost.fits(self.store.limits().write_limit()) {
+            return Err(Error::ResourceExhausted(
+                "stripe manifest delete approval does not fit a checkpoint".into(),
+            ));
+        }
+        let memory = self.store.reserve_memory(256)?;
+        let mut encoded = [0u8; Decision::HEADER_BYTES + MANIFEST_MUTATION_BYTES];
+        encode_manifest_mutation(
+            segment,
+            tombstone_epoch,
+            OP_DELETE_MANIFEST,
+            &mut encoded[Decision::HEADER_BYTES..],
+        );
+        Ok((
+            ManifestPreparedStage {
+                payload: Vec::new(),
+                encoded,
+                epoch: tombstone_epoch,
                 _memory: memory,
             },
             ManifestPreparedContext,
@@ -470,15 +718,15 @@ impl ManifestView {
                 "stripe manifest projection received proof from another Store".into(),
             ));
         }
-        let (manifest, _raw, memory) =
-            decode_manifest_record(&self.store, &payload, record, &decision)?;
+        let decoded = decode_manifest_record(&self.store, &payload, record, &decision)?;
         let row = Arc::new(InstalledManifest {
             incarnation: payload.incarnation(),
             sequence: record.sequence(),
             order: decision.order,
             reader: payload.checkpoint_reader(),
-            manifest,
-            _memory: memory,
+            segment: decoded.segment,
+            manifest: decoded.manifest,
+            _memory: decoded.memory,
         });
         let slot = payload.lane() * SLOTS as usize + ((record.sequence() - 1) % SLOTS) as usize;
         let mut guard = self.slots.lock().map_err(|_| poisoned())?;
@@ -540,7 +788,7 @@ impl ManifestView {
                     .slots
                     .iter()
                     .flatten()
-                    .filter(|row| row.manifest.segment == segment)
+                    .filter(|row| row.segment == segment)
                     .max_by_key(|row| row.order)
                     .cloned()
             });
@@ -552,7 +800,7 @@ impl ManifestView {
             selected = None;
         }
         if let Some(row) = selected {
-            return Ok(Some(row.manifest.clone()));
+            return Ok(row.manifest.clone());
         }
         let key = stripe_key(segment);
         match snapshot.get(&key)? {
@@ -570,15 +818,26 @@ impl ManifestView {
         }
         let capped = limit.min(MAX_MANIFEST_SCAN_LIMIT);
         let (snapshot, pending) = self.capture_pending()?;
+        let pending_deletes = pending.iter().filter(|r| r.manifest.is_none()).count();
+        let scan_limit = capped
+            .saturating_add(pending_deletes)
+            .min(MAX_MANIFEST_SCAN_LIMIT);
         let mut merged = BTreeMap::<SegmentId, StripeManifest>::new();
-        for manifest in list_manifests_in_snapshot(&snapshot, after, capped)? {
+        for manifest in list_manifests_in_snapshot(&snapshot, after, scan_limit)? {
             merged.insert(manifest.segment, manifest);
         }
         for row in pending {
-            if after.is_some_and(|cursor| row.manifest.segment <= cursor) {
+            if after.is_some_and(|cursor| row.segment <= cursor) {
                 continue;
             }
-            merged.insert(row.manifest.segment, row.manifest.clone());
+            match &row.manifest {
+                Some(manifest) => {
+                    merged.insert(row.segment, manifest.clone());
+                }
+                None => {
+                    merged.remove(&row.segment);
+                }
+            }
         }
         Ok(merged.into_values().take(capped).collect())
     }
@@ -596,7 +855,11 @@ impl ManifestView {
             }
         }
         for row in pending {
-            seen.insert(row.manifest.segment);
+            if row.manifest.is_some() {
+                seen.insert(row.segment);
+            } else {
+                seen.remove(&row.segment);
+            }
         }
         Ok(seen.len() as u64)
     }
@@ -632,7 +895,7 @@ impl ManifestView {
         candidates.sort_by_key(|(_, row)| row.order);
         let mut latest = BTreeMap::<SegmentId, Arc<InstalledManifest>>::new();
         for (_, row) in candidates {
-            latest.insert(row.manifest.segment, row);
+            latest.insert(row.segment, row);
         }
         Ok((snapshot, latest.into_values().collect()))
     }
@@ -650,21 +913,36 @@ pub(crate) fn checkpoint_manifest<'store>(
             "stripe manifest checkpoint belongs to another Store".into(),
         ));
     }
-    let (manifest, raw, _memory) = decode_manifest_record(store, &payload, record, &decision)?;
-    let cost = manifest_checkpoint_cost(raw.len());
+    let decoded = decode_manifest_record(store, &payload, record, &decision)?;
+    let cost = manifest_checkpoint_cost(decoded.raw.len());
     if !(tx.write_cost() + cost).fits(tx.limits().write_limit()) {
         return Ok((tx, false));
     }
-    let key = stripe_key(manifest.segment);
-    if let Some(existing_raw) = tx.get(&key)? {
-        let existing = decode_manifest(&existing_raw)?;
-        if existing.manifest_epoch > manifest.manifest_epoch {
-            return Err(Error::Corruption(
-                "stripe manifest checkpoint epoch regressed".into(),
-            ));
+    let key = stripe_key(decoded.segment);
+    match decoded.manifest {
+        Some(manifest) => {
+            if let Some(existing_raw) = tx.get(&key)? {
+                let existing = decode_manifest(&existing_raw)?;
+                if existing.manifest_epoch > manifest.manifest_epoch {
+                    return Err(Error::Corruption(
+                        "stripe manifest checkpoint epoch regressed".into(),
+                    ));
+                }
+            }
+            tx.put(&key, &decoded.raw)?;
+        }
+        None => {
+            if let Some(existing_raw) = tx.get(&key)? {
+                let existing = decode_manifest(&existing_raw)?;
+                if existing.manifest_epoch >= decoded.manifest_epoch {
+                    return Err(Error::Corruption(
+                        "stripe manifest delete checkpoint epoch regressed".into(),
+                    ));
+                }
+                tx.delete(&key)?;
+            }
         }
     }
-    tx.put(&key, &raw)?;
     Ok((tx, true))
 }
 
@@ -675,17 +953,17 @@ fn manifest_checkpoint_cost(payload_bytes: usize) -> WriteCost {
     }
 }
 
-fn encode_manifest_mutation(segment: SegmentId, manifest_epoch: u64, dst: &mut [u8]) {
+fn encode_manifest_mutation(segment: SegmentId, manifest_epoch: u64, op: u8, dst: &mut [u8]) {
     dst[..4].copy_from_slice(MANIFEST_MUTATION_MAGIC);
     dst[4..20].copy_from_slice(&segment.0);
     dst[20..28].copy_from_slice(&manifest_epoch.to_be_bytes());
-    dst[28] = OP_PUT_MANIFEST;
+    dst[28] = op;
 }
 
-fn decode_manifest_mutation(mutation: &[u8]) -> Result<(SegmentId, u64)> {
+fn decode_manifest_mutation(mutation: &[u8]) -> Result<(SegmentId, u64, u8)> {
     if mutation.len() != MANIFEST_MUTATION_BYTES
         || !mutation.starts_with(MANIFEST_MUTATION_MAGIC)
-        || mutation[28] != OP_PUT_MANIFEST
+        || !matches!(mutation[28], OP_PUT_MANIFEST | OP_DELETE_MANIFEST)
     {
         return Err(Error::Corruption(
             "invalid RPL1 stripe manifest mutation".into(),
@@ -699,7 +977,15 @@ fn decode_manifest_mutation(mutation: &[u8]) -> Result<(SegmentId, u64)> {
             "RPL1 stripe manifest epoch must be nonzero".into(),
         ));
     }
-    Ok((segment, manifest_epoch))
+    Ok((segment, manifest_epoch, mutation[28]))
+}
+
+struct DecodedManifestRecord {
+    segment: SegmentId,
+    manifest_epoch: u64,
+    manifest: Option<StripeManifest>,
+    raw: Vec<u8>,
+    memory: MemoryLease,
 }
 
 fn decode_manifest_record(
@@ -707,12 +993,27 @@ fn decode_manifest_record(
     payload: &Payload<'_>,
     record: &Record,
     decision: &Decision<'_>,
-) -> Result<(StripeManifest, Vec<u8>, MemoryLease)> {
-    let (segment, manifest_epoch) = decode_manifest_mutation(decision.mutation)?;
+) -> Result<DecodedManifestRecord> {
+    let (segment, manifest_epoch, op) = decode_manifest_mutation(decision.mutation)?;
     if decision.epoch != manifest_epoch {
         return Err(Error::Corruption(
             "RPL1 decision epoch disagrees with manifest epoch".into(),
         ));
+    }
+    if op == OP_DELETE_MANIFEST {
+        if record.payload_bytes() != 0 {
+            return Err(Error::Corruption(
+                "RPL1 stripe manifest delete must carry empty payload".into(),
+            ));
+        }
+        let memory = store.reserve_memory(256)?;
+        return Ok(DecodedManifestRecord {
+            segment,
+            manifest_epoch,
+            manifest: None,
+            raw: Vec::new(),
+            memory,
+        });
     }
     let len = usize::try_from(record.payload_bytes())
         .ok()
@@ -727,7 +1028,13 @@ fn decode_manifest_record(
             "RPL1 stripe manifest payload disagrees with mutation header".into(),
         ));
     }
-    Ok((manifest, raw, memory))
+    Ok(DecodedManifestRecord {
+        segment,
+        manifest_epoch,
+        manifest: Some(manifest),
+        raw,
+        memory,
+    })
 }
 
 fn check_manifest_cas(
@@ -851,6 +1158,56 @@ fn decode_manifest(bytes: &[u8]) -> Result<StripeManifest> {
         .map_err(|error| Error::Corruption(format!("corrupt stripe manifest: {error}")))?;
     manifest.validate()?;
     Ok(manifest)
+}
+
+fn pending_delete_key(key: ShardKey, target_replica: ReplicaId) -> [u8; PENDING_DELETE_KEY_BYTES] {
+    let mut out = [0u8; PENDING_DELETE_KEY_BYTES];
+    let p = PENDING_SHARD_DELETE_PREFIX.len();
+    out[..p].copy_from_slice(PENDING_SHARD_DELETE_PREFIX);
+    out[p..p + 16].copy_from_slice(&key.segment.0);
+    out[p + 16] = key.shard_index;
+    out[p + 17..p + 33].copy_from_slice(&target_replica.0);
+    out
+}
+
+fn decode_pending_delete_key(raw: &[u8]) -> Result<(ShardKey, ReplicaId)> {
+    if raw.len() != PENDING_DELETE_KEY_BYTES || !raw.starts_with(PENDING_SHARD_DELETE_PREFIX) {
+        return Err(Error::Corruption("invalid pending shard delete key".into()));
+    }
+    let p = PENDING_SHARD_DELETE_PREFIX.len();
+    let segment = SegmentId(raw[p..p + 16].try_into().unwrap());
+    let shard_index = raw[p + 16];
+    let key = ShardKey {
+        segment,
+        shard_index,
+    };
+    key.validate()?;
+    let target_replica = ReplicaId(raw[p + 17..p + 33].try_into().unwrap());
+    target_replica.validate()?;
+    Ok((key, target_replica))
+}
+
+fn encode_pending_delete(record: &StoredPendingShardDelete) -> Result<Vec<u8>> {
+    record.entry.validate()?;
+    let bytes = serde_json::to_vec(record).map_err(|error| Error::Backend(Box::new(error)))?;
+    if bytes.len() > MAX_PENDING_DELETE_JSON_BYTES {
+        return Err(Error::InvalidArgument(
+            "serialized pending shard delete exceeds 4 KiB bound",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn decode_pending_delete(bytes: &[u8]) -> Result<StoredPendingShardDelete> {
+    if bytes.len() > MAX_PENDING_DELETE_JSON_BYTES {
+        return Err(Error::Corruption(
+            "pending shard delete exceeds 4 KiB bound".into(),
+        ));
+    }
+    let record: StoredPendingShardDelete = serde_json::from_slice(bytes)
+        .map_err(|error| Error::Corruption(format!("corrupt pending shard delete: {error}")))?;
+    record.entry.validate()?;
+    Ok(record)
 }
 
 fn poisoned() -> Error {
