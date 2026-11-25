@@ -514,7 +514,7 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
             join_token: None,
             pki_dir: None,
             node_id: None,
-            agent_addr: Some(agent.address()),
+            agent_addr: Some(agent.address().to_string()),
             tls_dir: None,
             agent_token: Some(AGENT_TOKEN.into()),
             agent_token_file: None,

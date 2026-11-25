@@ -1,18 +1,24 @@
+Gamja 2-Zone MSA Deployment ({{ .Values.connection.mode }} mode)
 Pool claim: {{ include "gamja.claim" . }} ({{ .Values.storage.volumeMode }})
 
 {{- if .Values.daemon.enabled }}
-Once the Pod exists, check owner readiness:
-  kubectl -n {{ .Release.Namespace }} wait --for=condition=Ready pod/{{ include "gamja.fullname" . }}-0 --timeout=120s
-For an OnDelete upgrade, delete the old Pod. Its preStop hook drains the owner.
-Use Operations in the administrator console to copy the Pool UUID for your reinstall values.
+Zone 2 Storage Agent:
+  kubectl -n {{ .Release.Namespace }} wait --for=condition=Ready pod/{{ include "gamja.fullname" . }}-agent-0 --timeout=120s
+Zone 1 Stateless Workloads:
+  - Console:  {{ include "gamja.fullname" . }}-console ({{ ternary "enabled" "disabled" .Values.console.enabled }})
+  - S3 GW:    {{ include "gamja.fullname" . }}-gw-s3 ({{ ternary "enabled" "disabled" .Values.s3.enabled }})
+  - NFS GW:   {{ include "gamja.fullname" . }}-gw-nfs ({{ ternary "enabled" "disabled" .Values.nfs.enabled }})
+  - Registry: {{ include "gamja.fullname" . }}-gw-registry ({{ ternary "enabled" "disabled" .Values.registry.enabled }})
+  - WebDAV:   {{ include "gamja.fullname" . }}-gw-webdav ({{ ternary "enabled" "disabled" .Values.webdav.enabled }})
+For an OnDelete agent upgrade, cordon/drain via `gamja node drain` before deleting the agent Pod.
+Stateless gateways and console support zero-downtime rolling updates without touching gamja-agent.
 {{- end }}
 {{- if .Values.formatJob.enabled }}
 Check the explicit initialization Job:
   kubectl -n {{ .Release.Namespace }} logs job/{{ include "gamja.fullname" . }}-fmt-{{ .Values.formatJob.operationId }}
-Disable the Job before enabling the daemon.
+Disable formatJob before enabling daemon.enabled=true.
 {{- end }}
 {{- if .Values.inspectionJob.enabled }}
-Read the device classification and selection error, if any:
+Check the device inspection Job:
   kubectl -n {{ .Release.Namespace }} logs job/{{ include "gamja.fullname" . }}-ins-{{ .Values.inspectionJob.operationId }}
 {{- end }}
-See the chart README for initialization, retained claims and access configuration.

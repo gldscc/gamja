@@ -1,0 +1,134 @@
+{{- if and .Values.daemon.enabled .Values.s3.enabled }}
+{{- $fullname := include "gamja.fullname" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-gw-s3
+  labels:
+    {{- include "gamja.componentLabels" (list . "gw-s3") | nindent 4 }}
+spec:
+  replicas: {{ int .Values.s3.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "gamja.componentSelector" (list . "gw-s3") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gamja.componentLabels" (list . "gw-s3") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ add (int .Values.s3.drainTimeoutSeconds) 15 }}
+      securityContext:
+        {{- include "gamja.nonRootPodSecurity" . | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: gw-s3
+          image: {{ include "gamja.imageRef" .Values.images.gwS3 | quote }}
+          imagePullPolicy: {{ .Values.images.gwS3.pullPolicy }}
+          command: [/usr/local/bin/gamja-gw-s3]
+          args: [serve, /etc/gamja/gw-s3.toml]
+          securityContext:
+            {{- include "gamja.containerSecurity" . | nindent 12 }}
+          ports:
+            - name: s3
+              containerPort: {{ int .Values.s3.port }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ int .Values.s3.metricsPort }}
+              protocol: TCP
+          env:
+            - name: GAMJA_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- if and (eq .Values.connection.mode "cluster") .Values.connection.joinTokenSecrets.gwS3 }}
+            - name: GAMJA_JOIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.connection.joinTokenSecrets.gwS3 | quote }}
+                  key: join-token
+                  optional: true
+            {{- end }}
+            {{- range .Values.extraEnv }}
+            - name: {{ .name }}
+              value: {{ .value | quote }}
+            {{- end }}
+          startupProbe:
+            httpGet: {path: /readyz, port: metrics}
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          readinessProbe:
+            httpGet: {path: /readyz, port: metrics}
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          livenessProbe:
+            httpGet: {path: /livez, port: metrics}
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          resources:
+            {{- toYaml .Values.s3.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/gamja
+              readOnly: true
+            - name: pki
+              mountPath: /run/gamja/pki
+            - name: spool
+              mountPath: /var/spool/gamja/s3
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.auth.mappingConfigMap }}
+            - name: mappings
+              mountPath: /etc/gamja/mappings
+              readOnly: true
+            {{- end }}
+            {{- if eq .Values.connection.mode "direct" }}
+            - name: direct-tls
+              mountPath: /etc/gamja/tls
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}-config
+            items:
+              - key: gw-s3.toml
+                path: gw-s3.toml
+        - name: pki
+          emptyDir: {sizeLimit: 16Mi}
+        - name: spool
+          emptyDir: {sizeLimit: {{ .Values.s3.spoolSizeLimit | quote }}}
+        - name: tmp
+          emptyDir: {sizeLimit: 16Mi}
+        {{- if .Values.auth.mappingConfigMap }}
+        - name: mappings
+          configMap:
+            name: {{ .Values.auth.mappingConfigMap | quote }}
+        {{- end }}
+        {{- if eq .Values.connection.mode "direct" }}
+        - name: direct-tls
+          secret:
+            secretName: {{ .Values.connection.directTlsSecret | quote }}
+            defaultMode: 288
+        {{- end }}
+{{- end }}

@@ -8,7 +8,14 @@ case "$operation" in
 esac
 
 usage() {
-    printf 'Usage: mise run %s <component> [arguments...]\nList components: mise tasks\n' "$operation"
+    cat <<EOF
+Usage: mise run $operation <component> [arguments...]
+Components:
+  build: controller agent console gw-s3 gw-nfs gw-registry gw-webdav csi cli msa-bins all docker
+  test:  affected affected:changed controller agent console gw-s3 gw-nfs gw-registry gw-webdav csi cli msa fast durability heavy all
+  check: format dag affected rust docker helm deploy all
+List all tasks: mise tasks
+EOF
 }
 
 case "${1-}" in

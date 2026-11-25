@@ -93,7 +93,7 @@ pub struct BootstrapSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_addr: Option<SocketAddr>,
+    pub agent_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -307,6 +307,41 @@ impl S3GatewayConfig {
         if let Some(v) = non_empty(&get, "GAMJA_ALLOW_INSECURE_LOOPBACK") {
             self.auth.allow_insecure_loopback = parse_bool(&v)?;
         }
+        if let Some(v) = non_empty(&get, "GAMJA_TRUSTED_PROXY_IPS") {
+            self.auth.trusted_proxy_ips = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    s.parse()
+                        .map_err(|_| Error::InvalidArgument("invalid GAMJA_TRUSTED_PROXY_IPS"))
+                })
+                .collect::<Result<_>>()?;
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_TRUSTED_PROXY_CIDRS") {
+            self.auth.trusted_proxy_cidrs = v
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_S3_MAX_CONNECTIONS") {
+            self.max_connections = v
+                .parse()
+                .map_err(|_| Error::InvalidArgument("invalid GAMJA_S3_MAX_CONNECTIONS"))?;
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_S3_BUCKETS") {
+            for entry in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let (name, ds) = entry.split_once('=').ok_or(Error::InvalidArgument(
+                    "GAMJA_S3_BUCKETS entries must be <name>=<dataset_id>",
+                ))?;
+                let id = ds
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| Error::InvalidArgument("invalid bucket dataset id"))?;
+                self.buckets.insert(name.trim().to_owned(), id);
+            }
+        }
         if let Some(v) = non_empty(&get, "GAMJA_DRAIN_TIMEOUT_SECS") {
             self.drain_timeout_seconds = v
                 .parse()
@@ -381,7 +416,8 @@ impl S3GatewayConfig {
                 },
             }),
             (false, true) => {
-                let agent_addr = boot.agent_addr.expect("checked");
+                let agent_addr = boot.agent_addr.clone().expect("checked");
+                let _ = transport::bootstrap::parse_direct_agent_endpoint(&agent_addr)?;
                 let bearer_token = if let Some(tok) = &boot.agent_token {
                     Some(Zeroizing::new(tok.clone()))
                 } else if let Some(file) = &boot.agent_token_file {

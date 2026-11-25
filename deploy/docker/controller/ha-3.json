@@ -1,0 +1,31 @@
+{
+  "cluster_id": "gamja-ha-lab",
+  "group_id": "10000000000000000000000000000003",
+  "replica_id": "20000000000000000000000000000013",
+  "node_id": "gamja-controller-3",
+  "bind": "0.0.0.0:7443",
+  "advertise_addr": "https://gamja-controller-3:7443",
+  "metrics_bind": "0.0.0.0:9090",
+  "state_dir": "/var/lib/gamja/controller",
+  "peers": [
+    {
+      "replica_id": "20000000000000000000000000000011",
+      "node_id": "gamja-controller-1",
+      "addr": "https://gamja-controller-1:7443"
+    },
+    {
+      "replica_id": "20000000000000000000000000000012",
+      "node_id": "gamja-controller-2",
+      "addr": "https://gamja-controller-2:7443"
+    }
+  ],
+  "cert_dns_names": [
+    "gamja-controller-3",
+    "gamja-controller",
+    "localhost"
+  ],
+  "cert_ip_addrs": [
+    "172.30.95.23",
+    "127.0.0.1"
+  ]
+}

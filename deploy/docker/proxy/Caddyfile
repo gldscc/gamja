@@ -4,8 +4,9 @@
 	auto_https disable_redirects
 	skip_install_trust
 }
+
 (s3) {
-	reverse_proxy gamja:9000 {
+	reverse_proxy gamja-gw-s3:9000 {
 		transport http {
 			compression off
 			max_conns_per_host {$GAMJA_S3_UPSTREAM_MAX_CONNECTIONS:16}
@@ -16,9 +17,9 @@
 	}
 }
 
-https://localhost:8443 {
+https://{$GAMJA_PUBLIC_HOST:localhost}:8443 {
 	tls internal
-	# Literal ordering matters: signed S3 bucket names may overlap console/auth paths.
+	# Literal ordering matters: signed S3 bucket names may overlap console/auth/dav/v2 paths.
 	route {
 		@signed header_regexp s3_auth Authorization "Credential=[^ ,]+/s3/aws4_request[, ]"
 		handle @signed {
@@ -30,14 +31,26 @@ https://localhost:8443 {
 		}
 		@registry path /v2 /v2/*
 		handle @registry {
-			reverse_proxy gamja:5000 {
+			reverse_proxy gamja-gw-registry:5000 {
+				transport http {
+					compression off
+					expect_continue_timeout {$GAMJA_EXPECT_CONTINUE_TIMEOUT:1s}
+				}
 				header_up Host {http.request.hostport}
 				header_up X-Forwarded-Proto https
 			}
 		}
-		@console path /console /console/* /auth/* /sts /dav /dav/*
+		@webdav path /dav /dav/*
+		handle @webdav {
+			reverse_proxy gamja-gw-webdav:8081 {
+				header_up Host {http.request.hostport}
+				header_up X-Forwarded-Proto https
+				header_up X-Forwarded-Host {http.request.hostport}
+			}
+		}
+		@console path /console /console/* /auth/* /sts
 		handle @console {
-			reverse_proxy gamja:9400 {
+			reverse_proxy gamja-console:8080 {
 				header_up Host {http.request.hostport}
 				header_up X-Forwarded-Proto https
 				header_up X-Forwarded-Host {http.request.hostport}

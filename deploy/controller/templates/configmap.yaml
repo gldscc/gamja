@@ -1,0 +1,13 @@
+{{- include "controller.validate" . }}
+{{- $replicas := int .Values.replicas }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "controller.name" . }}-config
+  labels:
+    {{- include "controller.labels" . | nindent 4 }}
+data:
+  {{- range $idx := until $replicas }}
+  controller-{{ $idx }}.json: |
+    {{- include "controller.nodeConfigJson" (list $ $idx) | nindent 4 }}
+  {{- end }}

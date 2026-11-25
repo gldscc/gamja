@@ -161,8 +161,9 @@ docker run \
       GAMJA_TEST_FAST_SYNC=0 TMPDIR=/tmp/gamja-durability cargo nextest run --locked --workspace --profile durability
       rm -rf /tmp/gamja-durability
 
-      step "7/7 Deploy render checks (Helm & Docker Compose native check-config)"
-      GAMJA_BIN=/cargo-cache/target/debug/gamja \
+      step "7/7 MSA deploy render checks (Helm controller/helm/csi + Compose 2-Zone + affected.py smoke)"
+      python3 .config/checks/affected.py list --json >/dev/null
+      GAMJA_BIN_DIR=/cargo-cache/target/debug \
         GAMJA_COMPOSE_BIN=/usr/local/bin/docker-compose \
         python3 .config/checks/deploy.py
     elif [[ "${CI_MODE}" == "nightly" ]]; then

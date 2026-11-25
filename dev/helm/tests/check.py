@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Read-only Helm lint/render checks and native configuration validation."""
+"""Read-only Helm lint/render checks and real MSA binary config validation."""
+from __future__ import annotations
+
 import json
 import os
 from pathlib import Path
@@ -7,7 +9,10 @@ import subprocess
 import tempfile
 import tomllib
 
-CHART = Path(__file__).resolve().parents[3] / "deploy" / "helm"
+DEPLOY = Path(__file__).resolve().parents[3] / "deploy"
+HELM_CHART = DEPLOY / "helm"
+CTRL_CHART = DEPLOY / "controller"
+CSI_CHART = HELM_CHART / "charts" / "csi"
 RUBY_YAML_JSON = 'require "yaml"; require "json"; puts JSON.generate(YAML.load_stream(STDIN.read).compact)'
 
 
@@ -18,502 +23,468 @@ def run(args, *, source=None, env=None, ok=True):
     return result
 
 
-def render(values=None, *, ok=True, extra=(), chart=CHART, namespace="storage"):
+def clean_gamja_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if not k.startswith("GAMJA_")}
+
+
+def render(values=None, *, ok=True, extra=(), chart=HELM_CHART, namespace="storage"):
     with tempfile.TemporaryDirectory(prefix="gamja-helm-") as directory:
         path = Path(directory) / "values.json"
         path.write_text(json.dumps(values or {}))
-        result = run(["helm", "template", "test", str(chart), "--namespace", namespace,
-                      "--kube-version", "1.29.0", "-f", str(path), *extra], ok=ok)
+        result = run(
+            [
+                "helm", "template", "test", str(chart),
+                "--namespace", namespace,
+                "--kube-version", "1.29.0",
+                "-f", str(path),
+                *extra,
+            ],
+            ok=ok,
+        )
         if not ok:
             assert result.returncode, f"invalid values unexpectedly rendered: {values}"
             return result.stderr
         return json.loads(run(["ruby", "-e", RUBY_YAML_JSON], source=result.stdout).stdout)
 
 
-def one(docs, kind):
-    matches = [doc for doc in docs if doc["kind"] == kind]
-    assert len(matches) == 1, (kind, len(matches))
+def all_of(docs, kind):
+    return [doc for doc in docs if doc["kind"] == kind]
+
+
+def one(docs, kind, *, suffix=None):
+    matches = [
+        doc for doc in docs
+        if doc["kind"] == kind and (suffix is None or doc["metadata"]["name"].endswith(suffix))
+    ]
+    assert len(matches) == 1, (kind, suffix, [d["metadata"]["name"] for d in matches])
     return matches[0]
 
 
-def config(docs):
-    return tomllib.loads(one(docs, "ConfigMap")["data"]["native.toml"])
+def config_map(docs):
+    return one(docs, "ConfigMap", suffix="-config")["data"]
 
 
-def pod(docs):
-    return one(docs, "StatefulSet")["spec"]["template"]["spec"]
+def validate_all_msa_configs(bin_dir: Path, docs):
+    """Run EVERY standalone MSA binary's real `check-config` against rendered ConfigMap files."""
+    data = config_map(docs)
+    binary_for_file = {
+        "agent.toml": "gamja-agent",
+        "console.toml": "gamja-console",
+        "gw-s3.toml": "gamja-gw-s3",
+        "gw-nfs.toml": "gamja-gw-nfs",
+        "gw-registry.toml": "gamja-gw-registry",
+        "gw-webdav.toml": "gamja-gw-webdav",
+    }
+    env = clean_gamja_env()
+    with tempfile.TemporaryDirectory(prefix="gamja-msa-cfg-") as directory:
+        for filename, content in data.items():
+            binary_name = binary_for_file.get(filename)
+            if not binary_name:
+                continue
+            path = Path(directory) / filename
+            path.write_text(content)
+            result = run([str(bin_dir / binary_name), "check-config", str(path)], env=env)
+            assert "valid" in result.stdout.lower(), (binary_name, result.stdout)
+            if filename == "agent.toml":
+                assert "no device was opened or formatted" in result.stdout.lower()
 
 
-def check_daemon(docs):
-    stateful = one(docs, "StatefulSet")["spec"]
-    assert stateful["replicas"] == 1 and stateful["updateStrategy"] == {"type": "OnDelete"}
-    spec = pod(docs)
-    assert spec["automountServiceAccountToken"] is False
-    assert spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
-    assert not spec.get("hostNetwork", False) and not spec.get("hostPID", False)
-    assert "initContainers" not in spec
-    container = spec["containers"][0]
-    security = container["securityContext"]
-    assert security["allowPrivilegeEscalation"] is False
-    assert security["readOnlyRootFilesystem"] is True and security["capabilities"]["drop"] == ["ALL"]
-    assert not security.get("privileged", False)
-    assert container["command"] == ["/usr/local/bin/gamja"]
-    assert container["args"] == ["native", "serve", "/etc/gamja/native.toml"]
-    assert container["lifecycle"]["preStop"]["exec"]["command"] == [
-        "/usr/local/bin/gamja", "native", "control", "/run/gamja/control/owner.sock", "drain"]
-    for name, path in [("startupProbe", "/readyz"), ("readinessProbe", "/readyz"), ("livenessProbe", "/livez")]:
-        assert container[name]["httpGet"] == {"path": path, "port": "health"}
-    names = [entry["name"] for entry in container["env"]]
-    assert len(names) == len(set(names)), "duplicate env names"
-    raw = {entry["name"]: entry["value"] for entry in container["env"] if "value" in entry}
-    cfg = config(docs)
-    if "limits" in cfg:
-        assert all(isinstance(value, int) and not isinstance(value, bool) for value in cfg["limits"].values()), "TOML integer fields must not render as scientific floats"
-    if "s3" in cfg:
-        assert isinstance(cfg["s3"]["max_object_bytes"],int) and isinstance(cfg["s3"]["max_spool_bytes"],int)
-    assert cfg["devices"] == json.loads(raw["GAMJA_CONFIG__DEVICES"])
-    assert cfg["control_socket"] == raw["GAMJA_CONFIG__CONTROL_SOCKET"]
-    assert cfg["health"]["bind"] == raw["GAMJA_CONFIG__HEALTH__BIND"] == "0.0.0.0:9090"
-    assert spec["terminationGracePeriodSeconds"] >= int(raw["GAMJA_CONFIG__DRAIN_TIMEOUT_SECONDS"]) + 35
-    for volume in spec["volumes"]:
-        if "emptyDir" in volume:
-            assert volume["emptyDir"].get("medium", "") != "Memory"
-    if cfg["devices"][0] == "/var/lib/gamja/data/pool.img":
-        assert {"name": "data", "mountPath": "/var/lib/gamja/data"} in container["volumeMounts"]
-        assert not any(device["name"] == "data" for device in container.get("volumeDevices", []))
-        assert "approval_directory" not in cfg
-        assert "GAMJA_CONFIG__APPROVAL_DIRECTORY" not in raw
-        assert not any(mount["name"] == "approval" for mount in container["volumeMounts"])
-    else:
-        assert not any(mount["name"].startswith("data") for mount in container["volumeMounts"])
-        assert cfg["approval_directory"] == raw["GAMJA_CONFIG__APPROVAL_DIRECTORY"] == "/var/lib/gamja/approval"
-        assert {"name": "approval", "mountPath": "/var/lib/gamja/approval"} in container["volumeMounts"]
-    assert not any(doc["kind"] in {"Secret", "Role", "RoleBinding", "ClusterRole", "ServiceAccount", "HorizontalPodAutoscaler"} for doc in docs)
-    assert not any("helm.sh/hook" in doc.get("metadata", {}).get("annotations", {}) for doc in docs)
-    assert "Job" not in [doc["kind"] for doc in docs]
-    assert "client_secret" not in cfg["auth"].get("oidc", {})
-    return cfg
+def check_controller_chart(bin_dir: Path) -> int:
+    client = {"namespace": "storage", "podLabels": {"app.kubernetes.io/part-of": "gamja"}}
+    base_values = {"networkPolicy": {"ingressClients": [client]}}
+    run([
+        "helm", "lint", "--strict", str(CTRL_CHART), "--namespace", "gamja-control",
+        "--set", "networkPolicy.ingressClients[0].namespace=storage",
+        "--set", r"networkPolicy.ingressClients[0].podLabels.app\.kubernetes\.io/part-of=gamja",
+    ])
+
+    # 1. Single-node controller (replicas: 1)
+    single = render(base_values, chart=CTRL_CHART, namespace="gamja-control")
+    sts1 = one(single, "StatefulSet")["spec"]
+    assert sts1["replicas"] == 1
+    assert sts1["template"]["spec"]["automountServiceAccountToken"] is False
+    assert sts1["template"]["spec"]["securityContext"]["runAsNonRoot"] is True
+    assert sts1["template"]["spec"]["securityContext"]["runAsUser"] == 10001
+    c1 = sts1["template"]["spec"]["containers"][0]
+    assert c1["command"] == ["/usr/local/bin/gamja-controller"]
+    assert c1["args"] == ["serve", "/etc/gamja-controller/controller-0.json"]
+    assert {p["containerPort"] for p in c1["ports"]} == {7443, 9090}
+    svcs1 = all_of(single, "Service")
+    assert len(svcs1) == 2
+    assert any(s["spec"].get("clusterIP") == "None" for s in svcs1)
+    assert any(s["spec"].get("type") == "ClusterIP" for s in svcs1)
+    np1 = one(single, "NetworkPolicy")["spec"]
+    assert np1["policyTypes"] == ["Ingress", "Egress"]
+    assert np1["egress"] == []
+
+    cm1 = one(single, "ConfigMap")["data"]
+    assert list(cm1.keys()) == ["controller-0.json"]
+    with tempfile.TemporaryDirectory(prefix="gamja-ctrl-cfg-") as d:
+        p = Path(d) / "controller-0.json"
+        p.write_text(cm1["controller-0.json"])
+        run([str(bin_dir / "gamja-controller"), "check-config", str(p)])
+
+    # 2. 3-Node Quorum HA controller (replicas: 3)
+    ha = render({**base_values, "replicas": 3}, chart=CTRL_CHART, namespace="gamja-control")
+    sts3 = one(ha, "StatefulSet")["spec"]
+    assert sts3["replicas"] == 3
+    cm3 = one(ha, "ConfigMap")["data"]
+    assert sorted(cm3.keys()) == ["controller-0.json", "controller-1.json", "controller-2.json"]
+    np3 = one(ha, "NetworkPolicy")["spec"]
+    assert len(np3["egress"]) == 2  # peer :7443 mesh + DNS :53
+    with tempfile.TemporaryDirectory(prefix="gamja-ctrl-ha-") as d:
+        for name, content in cm3.items():
+            parsed = json.loads(content)
+            assert len(parsed["peers"]) == 2
+            p = Path(d) / name
+            p.write_text(content)
+            run([str(bin_dir / "gamja-controller"), "check-config", str(p)])
+
+    # 3. Controller rejection matrix
+    ctrl_invalid = [
+        {**base_values, "replicas": 2},
+        {**base_values, "replicas": 0},
+        {**base_values, "replicas": 4},
+        {"networkPolicy": {"enabled": True, "ingressClients": []}},
+        {"networkPolicy": {"enabled": True, "ingressClients": [{"namespace": "storage", "podLabels": {}}]}},
+        {**base_values, "groupId": "00000000000000000000000000000000"},
+        {**base_values, "ports": {"rpc": 9090, "metrics": 9090}},
+        {**base_values, "consensus": {"heartbeatIntervalMs": 2000, "electionTimeoutMinMs": 1200, "electionTimeoutMaxMs": 2400}},
+    ]
+    for bad in ctrl_invalid:
+        render(bad, chart=CTRL_CHART, namespace="gamja-control", ok=False)
+    return len(ctrl_invalid)
 
 
-def check_with_binary(binary, docs):
-    with tempfile.TemporaryDirectory(prefix="gamja-chart-config-") as directory:
-        path = Path(directory) / "native.toml"
-        path.write_text(one(docs, "ConfigMap")["data"]["native.toml"])
-        env = {key: value for key, value in os.environ.items() if not key.startswith("GAMJA_CONFIG__")}
-        for entry in pod(docs)["containers"][0]["env"]:
-            env[entry["name"]] = entry.get("value", "chart-test-only-secret-value")
-        result = run([binary, "native", "check-config", str(path)], env=env)
-        assert "no device was opened or formatted" in result.stdout.lower()
-
-
-def check_block_csi():
-    chart = CHART / "charts" / "block-csi"
+def check_csi_chart(bin_dir: Path) -> int:
     values = Path(__file__).with_name("block-values.yaml")
-    run(["helm", "lint", "--strict", str(chart), "-f", str(values)])
-    rendered = run(["helm", "template", "test", str(chart), "--namespace", "storage", "--kube-version", "1.29.0",
-                    "-f", str(values)]).stdout
+    run(["helm", "lint", "--strict", str(CSI_CHART), "-f", str(values)])
+    rendered = run([
+        "helm", "template", "test", str(CSI_CHART),
+        "--namespace", "storage", "--kube-version", "1.29.0", "-f", str(values),
+    ]).stdout
     docs = json.loads(run(["ruby", "-e", RUBY_YAML_JSON], source=rendered).stdout)
+
     driver = one(docs, "CSIDriver")
-    storage_class = one(docs, "StorageClass")
-    assert driver["metadata"]["name"] == storage_class["provisioner"] == "block.gamja.io"
-    assert driver["spec"]["attachRequired"] and storage_class["volumeBindingMode"] == "WaitForFirstConsumer"
+    sc = one(docs, "StorageClass")
+    assert driver["metadata"]["name"] == sc["provisioner"] == "block.gamja.io"
+    assert driver["spec"]["attachRequired"] and sc["volumeBindingMode"] == "WaitForFirstConsumer"
     claim = one(docs, "PersistentVolumeClaim")
     assert claim["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
     assert claim["spec"]["volumeMode"] == "Filesystem"
     controller = one(docs, "Deployment")["spec"]
     assert controller["replicas"] == 1 and controller["strategy"]["type"] == "Recreate"
+    csi_container = controller["template"]["spec"]["containers"][0]
+    assert csi_container["image"] == "gamja-csi:local"
     assert not any(c.get("securityContext", {}).get("privileged") for c in controller["template"]["spec"]["containers"])
+
     node = one(docs, "DaemonSet")["spec"]["template"]["spec"]
     assert node["nodeSelector"]["kubernetes.io/os"] == "linux" and not node["automountServiceAccountToken"]
     assert node["hostNetwork"] and node["dnsPolicy"] == "ClusterFirstWithHostNet"
     assert node["containers"][0]["securityContext"]["privileged"]
     assert any(m.get("mountPropagation") == "Bidirectional" for m in node["containers"][0]["volumeMounts"])
-    config = one(docs, "ConfigMap")["data"]
-    assert set(tomllib.loads(config["node.toml"])) == {
-        "socket", "state_directory", "kubelet_root", "credentials"
-    }
-    assert {m["name"] for m in node["containers"][0]["volumeMounts"]} == {
-        "config", "credentials", "plugin", "state", "devices", "kubelet"
-    }
-    assert {v["name"] for v in node["volumes"]} == {
-        "config", "credentials", "plugin", "state", "registration", "kubelet", "devices"
-    }
-    controller_cfg = tomllib.loads(config["controller.toml"])
-    assert controller_cfg["state"] == "/state/controller.img"
-    tags = controller_cfg["owners"]
-    assert [owner["route"]["shard"] for owner in tags] == [1, 2]
-    rejected = run(["helm", "template", "csi", str(chart), "-f", str(values),
-                    "--set", "controller.stateStorageClass=gamja-block"], ok=False)
+
+    cm = one(docs, "ConfigMap")["data"]
+    node_cfg = tomllib.loads(cm["node.toml"])
+    assert set(node_cfg) == {"socket", "state_directory", "kubelet_root", "credentials"}
+    assert "token" not in node_cfg["credentials"]  # pure SPIFFE mTLS default!
+    ctrl_cfg = tomllib.loads(cm["controller.toml"])
+    assert ctrl_cfg["state"] == "/state/controller.img"
+    assert [owner["route"]["shard"] for owner in ctrl_cfg["owners"]] == [1, 2]
+    assert [owner["route"]["address"] for owner in ctrl_cfg["owners"]] == ["192.0.2.11:7000", "192.0.2.12:7000"]
+
+    # Real `gamja-csi check-config controller` validation!
+    with tempfile.TemporaryDirectory(prefix="gamja-csi-cfg-") as d:
+        p = Path(d) / "controller.toml"
+        p.write_text(cm["controller.toml"])
+        run([str(bin_dir / "gamja-csi"), "check-config", "controller", str(p)])
+
+    rejected = run(
+        ["helm", "template", "csi", str(CSI_CHART), "-f", str(values), "--set", "controller.stateStorageClass=gamja-block"],
+        ok=False,
+    )
     assert rejected.returncode and "independent Filesystem StorageClass" in rejected.stderr
 
+    # Embedded subchart parity inside `deploy/helm` (`csi.enabled: true`)
     csi_values, = json.loads(run(["ruby", "-e", RUBY_YAML_JSON], source=values.read_text()).stdout)
-    combined = render({"blockCsi": {**csi_values, "enabled": True}})
-    one(combined, "StatefulSet")
+    combined = render({"csi": {**csi_values, "enabled": True}})
+    one(combined, "StatefulSet", suffix="-agent")
     by_identity = {(doc["kind"], doc["metadata"]["name"]): doc for doc in combined}
     for doc in docs:
         assert by_identity[(doc["kind"], doc["metadata"]["name"])] == doc
-    assert "controller needs clusterId" in render({"blockCsi": {"enabled": True}}, ok=False)
+    assert "controller needs clusterId" in render({"csi": {"enabled": True}}, ok=False)
+    return 2
 
 
-def check_storage_control(binary):
-    chart = CHART.with_name("control-plane")
-    client = {"namespace": "storage", "podLabels": {"app.kubernetes.io/component": "owner"}}
-    values = {"serverSecret": "control-server", "ingressClients": [client]}
-    args = ("--set", "serverSecret=control-server", "--set",
-            "ingressClients[0].namespace=storage,ingressClients[0].podLabels.role=gateway")
-    run(["helm", "lint", "--strict", str(chart), "--namespace", "authority", *args])
-    control = render(values, chart=chart, namespace="authority")
-    assert sorted(doc["kind"] for doc in control) == [
-        "ConfigMap", "Deployment", "NetworkPolicy", "PersistentVolumeClaim", "Service"]
-    claim = one(control, "PersistentVolumeClaim")
-    assert claim["spec"]["volumeMode"] == "Filesystem"
-    assert claim["spec"]["accessModes"] == ["ReadWriteOncePod"]
-    assert claim["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
-    deployment = one(control, "Deployment")["spec"]
-    assert deployment["replicas"] == 1 and deployment["strategy"] == {"type": "Recreate"}
-    selector = deployment["selector"]["matchLabels"]
-    service = one(control, "Service")["spec"]
-    assert service["type"] == "ClusterIP" and service["selector"] == selector
-    spec = deployment["template"]["spec"]
+def check_agent_pod_security(docs):
+    sts = one(docs, "StatefulSet", suffix="-agent")["spec"]
+    assert sts["updateStrategy"] == {"type": "OnDelete"}
+    spec = sts["template"]["spec"]
     assert spec["automountServiceAccountToken"] is False
-    assert spec["securityContext"]["runAsNonRoot"] is True
-    assert spec["containers"][0]["image"] == "gamja-control-plane:local"
-    assert spec["containers"][0]["args"] == ["serve", "/etc/gamja-control/server.json"]
-    assert json.loads(one(control, "ConfigMap")["data"]["server.json"])["state"] == "/state/topology.img"
-    assert {v["name"] for v in spec["volumes"]} == {"state", "config", "credentials"}
-    secret = next(v["secret"] for v in spec["volumes"] if v["name"] == "credentials")
-    assert secret["secretName"] == "control-server"
-    assert {item["key"] for item in secret["items"]} == {
-        "token", "admin-token", "ca.crt", "tls.crt", "tls.key"}
-    policy = one(control, "NetworkPolicy")["spec"]
-    assert policy["podSelector"]["matchLabels"] == selector
-    assert policy["policyTypes"] == ["Ingress", "Egress"] and policy["egress"] == []
-    assert policy["ingress"] == [{
-        "from": [{
-            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "storage"}},
-            "podSelector": {"matchLabels": client["podLabels"]},
-        }],
-        "ports": [{"port": 9444, "protocol": "TCP"}],
-    }]
-    render(values, chart=chart, namespace="storage", ok=False)
-    render({**values, "ingressClients": []}, chart=chart, namespace="authority", ok=False)
-    render({**values, "ingressClients": [{**client, "podLabels": {}}]},
-           chart=chart, namespace="authority", ok=False)
-    render({"controlPlane": {"enabled": True, "serverSecret": "control-server"}}, ok=False)
-    render({**values, "blockCsi": {"enabled": True}}, chart=chart, namespace="authority", ok=False)
-
-    gateway = render({"controlPlane": {"clientSecret": "control-client"}, "objectRouting": {"toml": """
-[object_routing]
-epoch = 1
-[[object_routing.datasets]]
-dataset = 1
-[[object_routing.datasets.ranges]]
-start = ""
-shard = 0
-[[object_routing.datasets.ranges]]
-start = "m"
-shard = 1
-reserved = true
-"""}})
-    assert not any(doc["kind"] == "Deployment" for doc in gateway)
-    assert config(gateway)["control_plane"] == "/etc/gamja-control-client/client.json"
-    assert {v["secret"]["secretName"] for v in pod(gateway)["volumes"] if "secret" in v} == {"control-client"}
-    check_with_binary(binary, gateway)
-    owner = render({"s3": {"enabled": False},
-                    "networkPolicy": {"enabled": True},
-                    "objectRouting": {"peerSecret": "owner-peer", "ownerServicePort": 19100,
-                                      "ingressPeers": [{"podSelector": {"matchLabels": {"io": "gateway"}}}],
-                                      "toml": """
-[object_routing]
-epoch = 1
-[object_routing.owner]
-bind = "0.0.0.0:19100"
-token_file = "/etc/gamja-object-peer/token"
-dataset = 1
-start = "m"
-[object_routing.owner.tls]
-ca_file = "/etc/gamja-object-peer/ca.crt"
-certificate_file = "/etc/gamja-object-peer/tls.crt"
-key_file = "/etc/gamja-object-peer/tls.key"
-"""}})
-    private = next(doc for doc in owner if doc["kind"] == "Service" and doc["metadata"]["name"].endswith("-object"))
-    assert private["spec"]["type"] == "ClusterIP"
-    assert private["spec"]["ports"][0]["targetPort"] == "object-rpc"
-    assert one(owner, "NetworkPolicy")["spec"]["ingress"] == [{
-        "from": [{"podSelector": {"matchLabels": {"io": "gateway"}}}],
-        "ports": [{"port": 19100, "protocol": "TCP"}],
-    }]
-    check_with_binary(binary, owner)
+    assert spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
+    assert not spec.get("hostNetwork", False) and not spec.get("hostPID", False)
+    c = spec["containers"][0]
+    sec = c["securityContext"]
+    assert sec["allowPrivilegeEscalation"] is False
+    assert sec["readOnlyRootFilesystem"] is True and sec["capabilities"]["drop"] == ["ALL"]
+    assert c["command"] == ["/usr/local/bin/gamja-agent"]
+    assert c["args"] == ["serve", "/etc/gamja/agent.toml"]
+    assert {p["containerPort"] for p in c["ports"]} == {7000, 9090}
+    for probe, path in [("startupProbe", "/readyz"), ("readinessProbe", "/readyz"), ("livenessProbe", "/livez")]:
+        assert c[probe]["httpGet"] == {"path": path, "port": "metrics"}
+    assert not any(d["kind"] in {"Secret", "Role", "RoleBinding", "ClusterRole", "ServiceAccount", "HorizontalPodAutoscaler"} for d in docs)
+    assert not any("helm.sh/hook" in d.get("metadata", {}).get("annotations", {}) for d in docs)
+    return tomllib.loads(config_map(docs)["agent.toml"])
 
 
 def main():
-    binary = os.environ.get("GAMJA_BIN")
-    if not binary:
-        raise SystemExit("Set GAMJA_BIN or use mise run check helm")
-    run(["helm", "lint", "--strict", str(CHART)])
-    check_storage_control(binary)
+    bin_dir_raw = os.environ.get("GAMJA_BIN_DIR")
+    if not bin_dir_raw:
+        raise SystemExit("Set GAMJA_BIN_DIR or use `mise run check:helm`")
+    bin_dir = Path(bin_dir_raw).resolve()
+
+    run(["helm", "lint", "--strict", str(HELM_CHART)])
+    ctrl_rejections = check_controller_chart(bin_dir)
+
+    # 1. Default MSA release: raw Block + approval PVC + Pod cgroup auto-sizing + agent/console/gw-s3
     default = render()
-    assert "limits" not in config(default), "default native.limits: {} must omit [limits] for cgroup/RAM auto-sizing"
-    assert config(default)["s3"]["stream_buffer_bytes"] == 65536
-    assert config(default)["s3"]["stream_buffer_count"] == 2
-    check_daemon(default)
-    claims = {doc["metadata"]["name"]: doc for doc in default if doc["kind"] == "PersistentVolumeClaim"}
+    agent_cfg = check_agent_pod_security(default)
+    assert "limits" not in agent_cfg, "default agent.limits: {} must omit [limits] for Pod cgroup auto-sizing"
+    assert agent_cfg["devices"] == ["/dev/gamja0"]
+    assert agent_cfg["approval_directory"] == "/var/lib/gamja/approval"
+    claims = {doc["metadata"]["name"]: doc for doc in all_of(default, "PersistentVolumeClaim")}
     assert set(claims) == {"test-gamja-data", "test-gamja-approval"}
-    claim = claims["test-gamja-data"]
-    assert claim["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
-    assert claim["spec"]["volumeMode"] == "Block"
-    assert claim["spec"]["accessModes"] == ["ReadWriteOncePod"]
-    assert "storageClassName" not in claim["spec"]
-    approval_claim = claims["test-gamja-approval"]
-    assert approval_claim["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
-    assert approval_claim["spec"]["volumeMode"] == "Filesystem"
-    assert approval_claim["spec"]["accessModes"] == ["ReadWriteOncePod"]
-    assert approval_claim["spec"]["resources"]["requests"]["storage"] == "1Gi"
-    assert "storageClassName" not in approval_claim["spec"]
-    default_volumes = {volume["name"]: volume for volume in pod(default)["volumes"]}
-    assert default_volumes["data"]["persistentVolumeClaim"]["claimName"] == claim["metadata"]["name"]
-    assert default_volumes["approval"]["persistentVolumeClaim"]["claimName"] == approval_claim["metadata"]["name"]
-    check_with_binary(binary, default)
+    assert claims["test-gamja-data"]["spec"]["volumeMode"] == "Block"
+    assert claims["test-gamja-data"]["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
+    assert claims["test-gamja-approval"]["spec"]["volumeMode"] == "Filesystem"
+    assert claims["test-gamja-approval"]["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
+    # Verify stateless Deployments exist and run non-root 10001
+    for comp in ("console", "gw-s3"):
+        dep = one(default, "Deployment", suffix=f"-{comp}")["spec"]["template"]["spec"]
+        assert dep["securityContext"]["runAsNonRoot"] is True
+        assert dep["securityContext"]["runAsUser"] == 10001
+        assert dep["automountServiceAccountToken"] is False
+    validate_all_msa_configs(bin_dir, default)
 
-    explicit_limits = render({"native": {"limits": {"memory_bytes": 20971520, "cache_bytes": 12582912}}})
-    assert check_daemon(explicit_limits)["limits"] == {
-        "memory_bytes": 20971520, "cache_bytes": 12582912}
-    check_with_binary(binary, explicit_limits)
+    # 2. Explicit elastic memory override
+    explicit_limits = render({"agent": {"limits": {"memory_bytes": 20971520, "cache_bytes": 12582912}}})
+    assert check_agent_pod_security(explicit_limits)["limits"] == {
+        "memory_bytes": 20971520, "cache_bytes": 12582912,
+    }
+    validate_all_msa_configs(bin_dir, explicit_limits)
 
-    template = render({"storage": {"claimMode": "template", "storageClass": "", "approvalSize": "2Gi", "approvalStorageClass": "fast-fs"}})
-    check_daemon(template)
-    template_claim = one(template, "PersistentVolumeClaim")
-    assert template_claim["metadata"]["name"] == "test-gamja-approval"
-    assert template_claim["spec"]["volumeMode"] == "Filesystem"
-    assert template_claim["spec"]["storageClassName"] == "fast-fs"
-    assert template_claim["spec"]["resources"]["requests"]["storage"] == "2Gi"
-    vct = one(template, "StatefulSet")["spec"]["volumeClaimTemplates"][0]
-    assert vct["spec"]["volumeMode"] == "Block" and vct["spec"]["storageClassName"] == ""
+    # 3. Direct single-node bypass mode (zero controller!)
+    direct = render({"connection": {"mode": "direct", "directTlsSecret": "gamja-direct-tls"}})
+    direct_agent = check_agent_pod_security(direct)
+    assert direct_agent["tls_dir"] == "/etc/gamja/tls"
+    assert "cluster" not in direct_agent
+    direct_s3 = tomllib.loads(config_map(direct)["gw-s3.toml"])
+    assert direct_s3["bootstrap"]["agent_addr"] == "test-gamja-agent:7000"
+    validate_all_msa_configs(bin_dir, direct)
 
-    members = render({"storage": {"existingClaim": "already-joined-primary", "existingApprovalClaim": "already-bound-approval", "additionalDevices": [
-        {"claimName": "already-joined-second", "devicePath": "/dev/gamja1"}]}})
-    cfg = check_daemon(members)
-    assert cfg["devices"] == ["/dev/gamja0", "/dev/gamja1"]
-    assert pod(members)["containers"][0]["volumeDevices"] == [
-        {"name": "data", "devicePath": "/dev/gamja0"}, {"name": "data-1", "devicePath": "/dev/gamja1"}]
-    member_volumes = {volume["name"]: volume for volume in pod(members)["volumes"]}
-    assert member_volumes["approval"]["persistentVolumeClaim"]["claimName"] == "already-bound-approval"
-    assert not any(doc["kind"] == "PersistentVolumeClaim" for doc in members)
-    check_with_binary(binary, members)
+    # 4. 3-node HA agents with template VCTs
+    ha_agents = render({"agent": {"replicaCount": 3}, "storage": {"claimMode": "template", "storageClass": "fast-block"}})
+    sts_ha = one(ha_agents, "StatefulSet", suffix="-agent")["spec"]
+    assert sts_ha["replicas"] == 3
+    assert len(sts_ha["volumeClaimTemplates"]) == 2  # data + approval VCTs
+    validate_all_msa_configs(bin_dir, ha_agents)
 
-    block = {"enabled": True, "existingClaim": "block-filesystem",
-             "writer": "a1" * 16, "tokenSecretName": "block-auth", "tokenSecretKey": "rpc-token"}
-    split = render({"block": block})
-    cfg = check_daemon(split)
-    assert cfg["storage"]["coordinated_io"] is True
-    assert cfg["block"]["bind"] == "127.0.0.1:19080"
-    assert "writer" not in cfg["block"]
-    assert cfg["block"]["security"] == {"mode": "loopback", "writer": block["writer"]}
-    assert cfg["block"]["pool"] == {
-        "devices": ["/var/lib/gamja/block/pool.img"], "memory_bytes": 8388608}
-    volumes = {volume["name"]: volume for volume in pod(split)["volumes"]}
-    assert volumes["block-pool"]["persistentVolumeClaim"]["claimName"] == "block-filesystem"
-    assert volumes["block-token"]["secret"]["items"] == [{"key": "rpc-token", "path": "token"}]
-    mounts = {volume["name"]: volume for volume in pod(split)["containers"][0]["volumeMounts"]}
-    assert mounts["block-pool"]["mountPath"] == "/var/lib/gamja/block"
-    assert cfg["block"]["token_file"] == mounts["block-token"]["mountPath"] + "/token"
-    offline = tomllib.loads(one(split, "ConfigMap")["data"]["block-owner.toml"])
-    assert offline["devices"] == cfg["block"]["pool"]["devices"]
-    assert all(port["port"] != 19080 for svc in split if svc["kind"] == "Service"
-               for port in svc["spec"].get("ports", []))
-    check_with_binary(binary, split)
-    assert "limits" not in cfg
-    split_explicit = render({"block": block, "native": {"limits": {"memory_bytes": 20971520}}})
-    assert check_daemon(split_explicit)["limits"] == {"memory_bytes": 20971520}
-    check_with_binary(binary, split_explicit)
-    # Without explicit native.limits.memory_bytes, Helm defers sizing to runtime auto-sizing.
-    split_auto_large_block = render({"block": {**block, "memoryBytes": 33554432}})
-    assert "limits" not in check_daemon(split_auto_large_block)
-    render({"block": block, "storage": {"existingClaim": "block-filesystem"}}, ok=False)
-    render({"block": {**block, "memoryBytes": 33554432},
-            "native": {"limits": {"memory_bytes": 33554432}}}, ok=False)
-    render({"block": block, "extraEnv": [
-        {"name": "GAMJA_CONFIG__BLOCK__POOL__DEVICES", "value": '["/dev/other"]'}]}, ok=False)
+    # 5. Additional + candidate raw devices + expectedPoolId
+    members = render({
+        "storage": {
+            "existingClaim": "primary-pvc",
+            "existingApprovalClaim": "approval-pvc",
+            "expectedPoolId": "ab" * 16,
+            "additionalDevices": [{"claimName": "member-1", "devicePath": "/dev/gamja1"}],
+            "candidateDevices": [{"claimName": "spare-1", "devicePath": "/dev/gamja-spare"}],
+        }
+    })
+    mem_cfg = check_agent_pod_security(members)
+    assert mem_cfg["devices"] == ["/dev/gamja0", "/dev/gamja1"]
+    assert mem_cfg["join_candidates"] == ["/dev/gamja-spare"]
+    assert mem_cfg["expected_pool_id"] == "ab" * 16
+    assert not all_of(members, "PersistentVolumeClaim")
+    validate_all_msa_configs(bin_dir, members)
 
-    production = render({"securityContext": {"runAsUser": 10001, "runAsGroup": 10001, "fsGroup": 10001},
-        "auth": {"publicOrigin": "https://gamja.example.com", "trustedProxyIPs": [], "trustedProxyCIDRs": ["10.240.10.0/24"],
-                 "oidc": {"issuer": "https://idp.example.com", "clientSecretEnv": "GAMJA_OIDC_CLIENT_SECRET"}},
-        "secrets": {"environment": [{"name": "GAMJA_OIDC_CLIENT_SECRET", "secretName": "gamja-oidc", "key": "client-secret"}], "envFrom": ["gamja-config-env"]},
-        "extraEnv": [{"name": "GAMJA_CONFIG__S3__BUCKETS", "value": '{"shared":7}'}, {"name": "GAMJA_CONFIG__LIMITS__CACHE_BYTES", "value": "1048576"}, {"name": "GLIBC_TUNABLES", "value": "glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=1048576:glibc.malloc.trim_threshold=131072"}],
-        "nfs": {"enabled": True, "allowedPeers": ["10.242.1.25"]},
-        "networkPolicy": {"enabled": True, "httpNamespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ingress-system"}},
-                          "httpPodSelector": {"matchLabels": {"app.kubernetes.io/name": "ingress-controller"}}, "nfsCIDRs": ["10.242.1.25/32"]}})
-    cfg = check_daemon(production)
-    assert cfg["auth"]["trusted_proxy_cidrs"] == ["10.240.10.0/24"]
-    assert pod(production)["securityContext"]["runAsNonRoot"] is True
-    policy = one(production, "NetworkPolicy")["spec"]["ingress"]
-    assert len(policy) == 2 and policy[0]["from"][0]["namespaceSelector"]["matchLabels"]
-    assert policy[1]["ports"] == [{"port": 2049, "protocol": "TCP"}]
-    env = pod(production)["containers"][0]["env"]
-    assert next(entry for entry in env if entry["name"] == "GLIBC_TUNABLES")["value"] == "glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=1048576:glibc.malloc.trim_threshold=131072"
-    secret = next(entry for entry in env if entry["name"] == "GAMJA_OIDC_CLIENT_SECRET")
-    assert secret["valueFrom"]["secretKeyRef"] == {"name": "gamja-oidc", "key": "client-secret"}
-    check_with_binary(binary, production)
+    # 6. Full Production 2-Zone MSA stack: S3 + NFS + Registry + WebDAV + Console + Ingress + 2-Zone NetworkPolicy
+    production = render({
+        "agent": {
+            "securityContext": {"runAsUser": 10001, "runAsGroup": 10001, "fsGroup": 10001},
+            "extraEnv": [{"name": "GLIBC_TUNABLES", "value": "glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=1048576:glibc.malloc.trim_threshold=131072"}],
+        },
+        "auth": {
+            "publicOrigin": "https://gamja.example.com",
+            "trustedProxyIPs": [],
+            "trustedProxyCIDRs": ["10.240.10.0/24"],
+            "oidc": {"issuer": "https://idp.example.com", "clientSecretEnv": "GAMJA_OIDC_CLIENT_SECRET"},
+        },
+        "secrets": {
+            "environment": [{"name": "GAMJA_OIDC_CLIENT_SECRET", "secretName": "gamja-oidc", "key": "client-secret"}],
+            "envFrom": ["gamja-extra-env"],
+        },
+        "nfs": {"enabled": True, "allowedPeers": ["10.242.1.25/32"]},
+        "registry": {
+            "enabled": True,
+            "publicOrigin": "https://registry.example.com",
+            "trustedProxyCIDRs": ["10.240.10.0/24"],
+            "roles": [{
+                "name": "writer",
+                "enabled": True,
+                "groups_any": ["engineering"],
+                "repositories": [{"repository": "engineering/*", "pull": True, "push": True}],
+            }],
+        },
+        "webdav": {"enabled": True},
+        "ingress": {
+            "enabled": True,
+            "className": "nginx",
+            "consoleHost": "gamja.example.com",
+            "s3Host": "s3.gamja.example.com",
+            "registryHost": "registry.example.com",
+            "tlsSecretName": "gamja-tls",
+        },
+        "networkPolicy": {
+            "enabled": True,
+            "httpNamespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ingress-system"}},
+            "httpPodSelector": {"matchLabels": {"app.kubernetes.io/name": "ingress-controller"}},
+            "nfsCIDRs": ["10.242.1.25/32"],
+            "metricsCIDRs": ["10.240.99.0/24"],
+        },
+    })
+    check_agent_pod_security(production)
+    assert set(config_map(production)) == {
+        "agent.toml", "console.toml", "gw-s3.toml", "gw-nfs.toml", "gw-registry.toml", "gw-webdav.toml",
+    }
+    for comp in ("console", "gw-s3", "gw-nfs", "gw-registry", "gw-webdav"):
+        one(production, "Deployment", suffix=f"-{comp}")
+        one(production, "Service", suffix=f"-{comp}")
+    # Verify Ingress exposes ONLY HTTP gateways/console — NEVER agent:7000, controller:7443, or nfs:2049
+    ing = one(production, "Ingress")["spec"]
+    backend_services = {
+        path["backend"]["service"]["name"]
+        for rule in ing["rules"]
+        for path in rule["http"]["paths"]
+    }
+    assert backend_services == {
+        "test-gamja-console", "test-gamja-gw-s3", "test-gamja-gw-registry", "test-gamja-gw-webdav",
+    }
+    # Verify 2-Zone NetworkPolicy: agent-internal NEVER allows ingress-system!
+    agent_np = one(production, "NetworkPolicy", suffix="-agent-internal")["spec"]
+    assert all(
+        "ingress-system" not in json.dumps(rule)
+        for rule in agent_np["ingress"]
+    ), "Zone 2 agent NetworkPolicy must NEVER allow external HTTP ingress"
+    assert agent_np["ingress"][0]["ports"] == [{"port": 7000, "protocol": "TCP"}]
+    public_np = one(production, "NetworkPolicy", suffix="-public-http")["spec"]
+    assert {p["port"] for p in public_np["ingress"][0]["ports"]} == {8080, 9000, 5000, 8081}
+    nfs_np = one(production, "NetworkPolicy", suffix="-gw-nfs")["spec"]
+    assert nfs_np["ingress"][0]["ports"] == [{"port": 2049, "protocol": "TCP"}]
+    validate_all_msa_configs(bin_dir, production)
 
-    ingress_values = {"ingress": {"enabled": True, "className": "nginx", "tlsSecretName": "existing-tls"},
-                      "auth": {"trustedProxyCIDRs": ["10.240.10.0/24"]}}
-    ingress = one(render(ingress_values), "Ingress")["spec"]
-    assert ingress["ingressClassName"] == "nginx" and ingress["tls"][0]["secretName"] == "existing-tls"
-    assert len(ingress["rules"]) == 2
-    for rule in ingress["rules"]:
-        path = rule["http"]["paths"][0]
-        assert path["path"] == "/" and path["pathType"] == "Prefix"
-        assert path["backend"]["service"]["port"]["name"] in {"auth", "s3"}
+    # 7. Filesystem profile + formatJob + inspectionJob (using slim CLI `gamja storage ...`)
+    filesystem = {"volumeMode": "Filesystem", "accessMode": "ReadWriteOnce", "imageCapacityBytes": 1073741824}
+    fs_docs = render({"storage": filesystem})
+    fs_agent = check_agent_pod_security(fs_docs)
+    assert fs_agent["devices"] == ["/var/lib/gamja/data/pool.img"]
+    assert "approval_directory" not in fs_agent
+    validate_all_msa_configs(bin_dir, fs_docs)
 
-    registry_values = {"registry": {"enabled": True, "trustedProxyCIDRs": ["10.240.10.0/24"],
-                        "roles": [{"name": "writer", "enabled": True, "groups_any": ["engineering"],
-                                   "repositories": [{"repository": "engineering/*", "pull": True, "push": True}]}]},
-                       "ingress": {"enabled": True, "className": "nginx", "tlsSecretName": "existing-tls"},
-                       "auth": {"trustedProxyCIDRs": ["10.240.10.0/24"]},
-                       "networkPolicy": {"enabled": True, "httpCIDRs": ["10.240.10.0/24"]}}
-    registry_docs = render(registry_values)
-    registry_config = check_daemon(registry_docs)["registry"]
-    assert registry_config["stream_buffer_bytes"] == 65536 and registry_config["stream_buffer_count"] == 2
-    assert registry_config["roles"][0]["repositories"][0] == {"repository": "engineering/*", "pull": True, "push": True, "delete": False}
-    assert registry_config["work_directory"] == "/var/spool/gamja/registry"
-    assert registry_config["trusted_proxy_cidrs"] == ["10.240.10.0/24"]
-    assert any(port["name"] == "registry" for port in next(doc for doc in registry_docs if doc["kind"] == "Service" and not doc["metadata"]["name"].endswith("headless"))["spec"]["ports"])
-    assert len(one(registry_docs, "Ingress")["spec"]["rules"]) == 3
-    assert {"port": 5000, "protocol": "TCP"} in one(registry_docs,"NetworkPolicy")["spec"]["ingress"][0]["ports"]
-    check_with_binary(binary, registry_docs)
-
-    deny = render({"networkPolicy": {"enabled": True}})
-    assert one(deny, "NetworkPolicy")["spec"]["ingress"] == []
-    auth_only = render({"s3": {"enabled": False}, "native": {"drainTimeoutSeconds": 5}, "terminationGracePeriodSeconds": 40})
-    assert "s3" not in check_daemon(auth_only)
-
-    formatting = {"daemon": {"enabled": False}, "formatJob": {"enabled": True, "acknowledgeDataDestruction": True, "operationId": "once1"}}
-    formatted = render(formatting)
-    assert not any(doc["kind"] in {"StatefulSet", "Service", "ConfigMap"} for doc in formatted)
-    job = one(formatted, "Job")
-    assert job["spec"]["parallelism"] == job["spec"]["completions"] == 1
-    assert job["spec"]["backoffLimit"] == 0 and job["spec"]["ttlSecondsAfterFinished"] > 0
-    container = job["spec"]["template"]["spec"]["containers"][0]
-    assert container["args"] == [
-        "native", "format-device", "/dev/gamja0",
+    fmt_block = render({
+        "daemon": {"enabled": False},
+        "formatJob": {"enabled": True, "acknowledgeDataDestruction": True, "operationId": "init01"},
+    })
+    assert not all_of(fmt_block, "StatefulSet") and not all_of(fmt_block, "Deployment")
+    job_blk = one(fmt_block, "Job")["spec"]["template"]["spec"]["containers"][0]
+    assert job_blk["command"] == ["/usr/local/bin/gamja"]
+    assert job_blk["args"] == [
+        "storage", "format-device", "/dev/gamja0",
         "--approval-directory", "/var/lib/gamja/approval",
         "--destroy-existing-data", "--require-blank-device",
     ]
-    assert {"name": "approval", "mountPath": "/var/lib/gamja/approval"} in container["volumeMounts"]
-    fmt_volumes = {volume["name"]: volume for volume in job["spec"]["template"]["spec"]["volumes"]}
-    assert fmt_volumes["data"]["persistentVolumeClaim"]["claimName"] == claim["metadata"]["name"]
-    assert fmt_volumes["approval"]["persistentVolumeClaim"]["claimName"] == approval_claim["metadata"]["name"]
-    assert "env" not in container and "envFrom" not in container
-    assert job["spec"]["template"]["metadata"]["labels"]["app.kubernetes.io/component"] == "format"
-    assert one(default,"StatefulSet")["spec"]["selector"]["matchLabels"]["app.kubernetes.io/component"] == "owner"
-    assert "annotations" not in job["metadata"]
-    stopped = render({"daemon": {"enabled": False}})
-    assert [doc["kind"] for doc in stopped] == ["PersistentVolumeClaim", "PersistentVolumeClaim"]
-    block_inspect = render({"daemon": {"enabled": False}, "inspectionJob": {"enabled": True, "operationId": "blk1"}})
-    block_inspect_container = one(block_inspect, "Job")["spec"]["template"]["spec"]["containers"][0]
-    assert {"name": "approval", "mountPath": "/var/lib/gamja/approval", "readOnly": True} in block_inspect_container["volumeMounts"]
 
-    filesystem = {"volumeMode": "Filesystem", "imageCapacityBytes": 1073741824}
-    image = render({"storage": filesystem})
-    assert check_daemon(image)["devices"] == ["/var/lib/gamja/data/pool.img"]
-    assert one(image, "PersistentVolumeClaim")["spec"]["volumeMode"] == "Filesystem"
-    check_with_binary(binary, image)
-    init = render({**formatting, "storage": filesystem})
-    init_container = one(init, "Job")["spec"]["template"]["spec"]["containers"][0]
-    assert init_container["args"] == ["native", "create-image", "/var/lib/gamja/data/pool.img", "1073741824"]
-    assert "volumeDevices" not in init_container
+    fmt_fs = render({
+        "daemon": {"enabled": False},
+        "storage": filesystem,
+        "formatJob": {"enabled": True, "acknowledgeDataDestruction": True, "operationId": "init02"},
+    })
+    job_fs = one(fmt_fs, "Job")["spec"]["template"]["spec"]["containers"][0]
+    assert job_fs["args"] == ["storage", "create-image", "/var/lib/gamja/data/pool.img", "1073741824"]
 
-    pinned = {
-        **filesystem, "expectedPoolId": "ab" * 16,
-        "candidateDevices": [{"claimName": "spare", "devicePath": "/dev/gamja-spare"}],
+    insp = render({
+        "daemon": {"enabled": False},
+        "inspectionJob": {"enabled": True, "operationId": "chk01"},
+    })
+    job_insp = one(insp, "Job")["spec"]["template"]["spec"]["containers"][0]
+    assert job_insp["args"] == ["storage", "inspect-devices", "/etc/gamja/agent.toml"]
+
+    # 8. Local loopback console profile (`deploy/helm/profiles/local-console.yaml`)
+    local_profile = HELM_CHART / "profiles" / "local-console.yaml"
+    local_docs = render({"s3": {"enabled": False}}, extra=("-f", str(local_profile)))
+    assert not [s for s in all_of(local_docs, "Service") if s["metadata"]["name"].endswith("-console")]
+    validate_all_msa_configs(bin_dir, local_docs)
+
+    # 9. Main chart rejection matrix
+    ingress_base = {
+        "ingress": {"enabled": True, "className": "nginx", "tlsSecretName": "tls"},
+        "auth": {"trustedProxyCIDRs": ["10.240.10.0/24"]},
     }
-    daemon = render({"storage": pinned})
-    cfg = check_daemon(daemon)
-    assert cfg["expected_pool_id"] == pinned["expectedPoolId"]
-    assert cfg["console"]["join_candidates"] == ["/dev/gamja-spare"]
-    assert cfg["devices"] == ["/var/lib/gamja/data/pool.img"]
-    check_with_binary(binary, daemon)
-    inspection = render({"storage": pinned, "daemon":{"enabled":False}, "inspectionJob":{"enabled":True,"operationId":"check1"}})
-    assert not any(doc["kind"] in {"StatefulSet", "Service"} for doc in inspection)
-    inspect = one(inspection, "Job")["spec"]["template"]["spec"]["containers"][0]
-    assert inspect["args"] == ["native", "inspect-devices", "/etc/gamja/native.toml"]
-    assert {"name":"data","mountPath":"/var/lib/gamja/data","readOnly":True} in inspect["volumeMounts"]
-    assert "env" not in inspect and "envFrom" not in inspect
-    assert inspect["volumeDevices"] == [{"name":"candidate-1","devicePath":"/dev/gamja-spare"}]
-    assert config(inspection)["expected_pool_id"] == pinned["expectedPoolId"]
-    local = render({"auth": {
-        "loopbackOnly": True, "publicOrigin": "http://127.0.0.1:19400",
-        "trustedProxyIPs": [], "oidc": {"enabled": False},
-        "bootstrapAdminPasswordEnv": "GAMJA_ADMIN_BOOTSTRAP_PASSWORD",
-    }, "s3":{"enabled":False}})
-    cfg = check_daemon(local)
-    assert cfg["auth"]["bind"] == "127.0.0.1:9400"
-    assert cfg["auth"]["allow_insecure_loopback"] is True
-    assert all(port["name"] != "auth" for port in one(local, "Service")["spec"]["ports"])
-    check_with_binary(binary, local)
-
     invalid = [
-        {"replicaCount": 2}, {"replicaCount": 0}, {"terminationGracePeriodSeconds": 94},
-        {"native": {"drainTimeoutSeconds": 10}}, {"nfs": {"enabled": True}},
-        {"auth": {"mappingFiles": ["s3.json"]}}, {"auth": {"mappingFiles": ["../secret.json"], "mappingConfigMap": "maps"}},
+        {"agent": {"replicaCount": 2}},
+        {"agent": {"replicaCount": 0}},
+        {"agent": {"replicaCount": 3}},  # requires storage.claimMode=template
+        {"agent": {"terminationGracePeriodSeconds": 94}},
+        {"agent": {"rpcPort": 9090, "metricsPort": 9090}},
+        {"connection": {"mode": "cluster", "controllerSeeds": []}},
+        {"connection": {"mode": "direct", "directTlsSecret": ""}},
+        {"s3": {"drainTimeoutSeconds": 10}},  # < requestTimeoutSeconds + 2
+        {"s3": {"maxSpoolBytes": 1024}},  # < maxObjectBytes
+        {"nfs": {"enabled": True}},  # missing allowedPeers
+        {"auth": {"mappingFiles": ["s3.json"]}},
+        {"auth": {"mappingFiles": ["../secret.json"], "mappingConfigMap": "maps"}},
         {"auth": {"trustedProxyIPs": [], "trustedProxyCIDRs": []}},
+        {"auth": {"publicOrigin": "http://127.0.0.1:8080"}},
+        {"console": {"loopbackOnly": True}},
+        {"console": {"loopbackOnly": True}, "webdav": {"enabled": True}},
         {"formatJob": {"enabled": True}},
-        {"inspectionJob": {"enabled": True, "operationId": "check1"}},
-        {"auth": {"loopbackOnly": True}},
-        {"auth": {"publicOrigin": "http://127.0.0.1:19400"}},
-        {**formatting, "storage": {"volumeMode": "Filesystem"}},
-        {**formatting, "storage": {"expectedPoolId": "ab" * 16}},
-        {"storage": {"additionalDevices": [{"claimName": "same", "devicePath": "/dev/a"}],
-                     "candidateDevices": [{"claimName": "same", "devicePath": "/dev/b"}]}},
         {"daemon": {"enabled": False}, "formatJob": {"enabled": True}},
         {"daemon": {"enabled": False}, "formatJob": {"enabled": True, "acknowledgeDataDestruction": True}},
-        {**formatting, "storage": {"claimMode": "template"}},
-        {**formatting, "storage": {"additionalDevices": [{"claimName": "extra", "devicePath": "/dev/gamja1"}]}},
+        {"daemon": {"enabled": False}, "formatJob": {"enabled": True, "acknowledgeDataDestruction": True, "operationId": "x1"}, "storage": {"volumeMode": "Filesystem"}},
+        {"daemon": {"enabled": False}, "formatJob": {"enabled": True, "acknowledgeDataDestruction": True, "operationId": "x2"}, "storage": {"claimMode": "template"}},
+        {"daemon": {"enabled": False}, "formatJob": {"enabled": True, "acknowledgeDataDestruction": True, "operationId": "x3"}, "storage": {"expectedPoolId": "ab" * 16}},
+        {"inspectionJob": {"enabled": True, "operationId": "check1"}},
+        {"storage": {"expectedPoolId": "00" * 16}},
+        {"storage": {"existingClaim": "same", "existingApprovalClaim": "same"}},
         {"storage": {"additionalDevices": [{"claimName": "other", "devicePath": "/dev/gamja0"}]}},
-        {"storage": {"additionalDevices": [{"claimName": "test-gamja-data", "devicePath": "/dev/gamja1"}]}},
-        {"extraEnv": [{"name": "GAMJA_CONFIG__DEVICES", "value": '["/dev/wrong"]'}]},
-        {"extraEnv": [{"name": "GAMJA_CONFIG__APPROVAL_DIRECTORY", "value": "/tmp/wrong"}]},
-        {"storage": {"existingClaim": "same-claim", "existingApprovalClaim": "same-claim"}},
-        {"storage": {"existingApprovalClaim": "same-member", "additionalDevices": [{"claimName": "same-member", "devicePath": "/dev/gamja1"}]}},
-        {"block": block, "storage": {"existingApprovalClaim": "block-filesystem"}},
-        {"block": {**block, "memoryBytes": 33554433}, "native": {"limits": {"memory_bytes": 33554432}}},
-        {"extraEnv": [{"name": "GAMJA_CONFIG__AUTH", "value": "{}"}]},
-        {"extraEnv": [{"name": "GAMJA_CONFIG__LIMITS", "value": "{}"}, {"name": "GAMJA_CONFIG__LIMITS__CACHE_BYTES", "value": "0"}]},
-        {"extraEnv": [{"name": "RUST_LOG", "value": "info"}, {"name": "RUST_LOG", "value": "debug"}]},
+        {"storage": {"additionalDevices": [{"claimName": "dup", "devicePath": "/dev/a"}], "candidateDevices": [{"claimName": "dup", "devicePath": "/dev/b"}]}},
         {"extraEnv": [{"name": "GAMJA_OIDC_CLIENT_SECRET", "value": "never-plaintext"}]},
-        {"secrets": {"environment": [{"name": "GAMJA_OIDC_CLIENT_SECRET", "secretName": "secret", "key": "key", "value": "never-plaintext"}]}},
-        {"secrets": {"environment": [{"name": "GAMJA_CONFIG__AUTH", "secretName": "secret", "key": "key"}]}},
-        {"secrets": {"environment": [{"name": "GAMJA_OIDC_CLIENT_SECRET", "secretName": "secret", "key": "a"}, {"name": "GAMJA_OIDC_CLIENT_SECRET_FILE", "secretName": "secret", "key": "b"}]}},
-        {"storage": {"claimMode": "template", "additionalDevices": [{"claimName": "data-test-gamja-0", "devicePath": "/dev/gamja1"}]}},
-        {"storage": {"additionalDevices": [{"claimName": f"member-{i}", "devicePath": f"/dev/gamja{i}"} for i in range(1,33)]}},
-        {"networkPolicy": {"httpNamespaceSelector": {}}}, {"autoscaling": {"enabled": True}},
+        {"extraEnv": [{"name": "RUST_LOG", "value": "info"}, {"name": "RUST_LOG", "value": "debug"}]},
+        {"secrets": {"environment": [{"name": "TOK", "secretName": "s", "key": "a"}, {"name": "TOK_FILE", "secretName": "s", "key": "b"}]}},
         {"ingress": {"enabled": True}},
         {"ingress": {"enabled": True, "className": "nginx", "tlsSecretName": "tls"}},
-        {**ingress_values, "ingress": {**ingress_values["ingress"], "authHost": "different.example.com"}},
-        {**ingress_values, "ingress": {**ingress_values["ingress"], "s3Host": "gamja.example.invalid"}},
-        {**ingress_values, "ingress": {**ingress_values["ingress"], "annotations": {"nginx.ingress.kubernetes.io/rewrite-target": "/"}}},
-    ]
-    for protocol in ["s3", "registry"]:
-        for field, value in [("streamBufferBytes",4095),("streamBufferBytes",262145),("streamBufferCount",0),("streamBufferCount",9)]:
-            invalid.append({protocol:{field:value}})
-    invalid.extend([
+        {**ingress_base, "ingress": {**ingress_base["ingress"], "consoleHost": "wrong.example.com"}},
+        {**ingress_base, "ingress": {**ingress_base["ingress"], "s3Host": "gamja.example.invalid"}},
+        {**ingress_base, "ingress": {**ingress_base["ingress"], "annotations": {"nginx.ingress.kubernetes.io/rewrite-target": "/"}}},
         {"registry": {"enabled": True}},
-        {"registry": {"enabled": True, "trustedProxyIPs": ["10.0.0.1"]}, "auth": {"oidc": {"enabled": False}}},
-        {"registry": {"roles": [{"name": "arn:bad"}]}},
-        {"registry": {"enabled": True, "trustedProxyIPs": ["10.0.0.1"], "publicOrigin": "http://registry.test"}},
-        {**registry_values, "registry": {**registry_values["registry"], "publicOrigin": "https://different.test"}},
-        {**registry_values, "extraEnv": [{"name": "GAMJA_CONFIG__REGISTRY", "value": "{}"}]},
-        {**registry_values, "registry": {**registry_values["registry"], "manifestMemoryBytes": 16777216, "maxManifestBytes": 8388608}},
-        {**registry_values, "registry": {**registry_values["registry"], "maxPatchBytes": 10737418240}},
-        {**registry_values, "registry": {**registry_values["registry"], "maxSpoolBytes": 1024}},
-    ])
-    for values in invalid:
-        render(values, ok=False)
-    render({"replicaCount": 2}, ok=False, extra=("--skip-schema-validation",))
+        {"registry": {"enabled": True, "trustedProxyCIDRs": ["10.0.0.0/8"]}, "auth": {"oidc": {"enabled": False}}},
+        {"registry": {"enabled": True, "trustedProxyCIDRs": ["10.0.0.0/8"], "manifestMemoryBytes": 8388608, "maxManifestBytes": 4194304}},
+        {"registry": {"enabled": True, "trustedProxyCIDRs": ["10.0.0.0/8"], "maxPatchBytes": 10737418240}},
+        {"registry": {"enabled": True, "trustedProxyCIDRs": ["10.0.0.0/8"], "maxSpoolBytes": 1024}},
+    ]
+    for proto in ("s3", "registry"):
+        for field, val in [("streamBufferBytes", 4095), ("streamBufferBytes", 262145), ("streamBufferCount", 0), ("streamBufferCount", 9)]:
+            invalid.append({proto: {field: val}})
+    for bad in invalid:
+        render(bad, ok=False)
+    render({"agent": {"replicaCount": 2}}, ok=False, extra=("--skip-schema-validation",))
     render({}, ok=False, extra=("--kube-version", "1.28.0"))
     render({"formatJob": {"enabled": True}}, ok=False, extra=("--show-only", "templates/format-job.yaml"))
-    check_block_csi()
-    print(f"Helm owner, authority and CSI checks passed for representative configurations and {len(invalid) + 10} rejection cases; no cluster mutation.")
+
+    csi_rejections = check_csi_chart(bin_dir)
+    total_rejections = ctrl_rejections + len(invalid) + 3 + csi_rejections
+    print(
+        f"Helm deploy/controller, deploy/helm (MSA) & charts/csi passed lint, render, real binary "
+        f"check-config, and {total_rejections} rejection cases; no cluster mutation."
+    )
 
 
 if __name__ == "__main__":

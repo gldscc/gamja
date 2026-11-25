@@ -5,6 +5,7 @@ use std::{env, ffi::OsString, path::Path, process::ExitCode};
 const USAGE: &str = "Usage:
   gamja-console serve [config.toml]
   gamja-console check-config [config.toml]
+  gamja-console probe <http://127.0.0.1:9090/readyz|livez>
 
 Stateless Gamja operations console, IAM/STS endpoint, user storage browser, and
 4-layer guarded cluster admin gateway (:8080 HTTP + :9090 probes/metrics).
@@ -32,6 +33,12 @@ fn run() -> Result<()> {
         [cmd, path] if cmd == "check-config" => {
             let _ = ConsoleConfig::read(Path::new(path))?;
             println!("gamja-console configuration is valid.");
+        }
+        [cmd, url] if cmd == "probe" => {
+            let url = url
+                .to_str()
+                .ok_or(Error::InvalidArgument("probe URL must be UTF-8"))?;
+            transport::probe_loopback(url)?;
         }
         [cmd] if cmd == "serve" => serve(ConsoleConfig::from_env()?)?,
         [cmd, path] if cmd == "serve" => serve(ConsoleConfig::read(Path::new(path))?)?,

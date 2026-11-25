@@ -25,8 +25,8 @@ pub use client::{
 pub use control::ControllerClient;
 pub use metrics::{
     MAX_METRICS_REPLY_BYTES, MetricsServerHandle, MetricsSnapshot, MetricsSource,
-    PROMETHEUS_CONTENT_TYPE, RpcMetrics, RpcMetricsSnapshot, RpcRouteSnapshot, render_prometheus,
-    start_metrics_server,
+    PROMETHEUS_CONTENT_TYPE, RpcMetrics, RpcMetricsSnapshot, RpcRouteSnapshot, probe_loopback,
+    render_prometheus, start_metrics_server,
 };
 pub use pki::{
     CaAuthority, CaRootMaterial, DEFAULT_RENEW_BEFORE_SECS, GeneratedKeypair, JOIN_TOKEN_PREFIX,

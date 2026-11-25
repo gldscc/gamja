@@ -6,7 +6,7 @@ metadata:
   annotations:
     helm.sh/resource-policy: keep
   labels:
-    {{- include "gamja.labels" . | nindent 4 }}
+    {{- include "gamja.componentLabels" (list . "agent") | nindent 4 }}
 spec:
   volumeMode: {{ .Values.storage.volumeMode }}
   accessModes: [{{ .Values.storage.accessMode }}]
@@ -17,7 +17,7 @@ spec:
     requests:
       storage: {{ .Values.storage.capacity | quote }}
 {{- end }}
-{{- if and (eq .Values.storage.volumeMode "Block") (empty .Values.storage.existingApprovalClaim) }}
+{{- if and (eq .Values.storage.volumeMode "Block") (empty .Values.storage.existingApprovalClaim) (eq .Values.storage.claimMode "standalone") }}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -26,7 +26,27 @@ metadata:
   annotations:
     helm.sh/resource-policy: keep
   labels:
-    {{- include "gamja.labels" . | nindent 4 }}
+    {{- include "gamja.componentLabels" (list . "agent") | nindent 4 }}
+spec:
+  volumeMode: Filesystem
+  accessModes: [{{ .Values.storage.accessMode }}]
+  {{- if ne .Values.storage.approvalStorageClass nil }}
+  storageClassName: {{ .Values.storage.approvalStorageClass | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.storage.approvalSize | quote }}
+{{- end }}
+{{- if and (eq .Values.storage.volumeMode "Block") (empty .Values.storage.existingApprovalClaim) (eq .Values.storage.claimMode "template") (eq (int .Values.agent.replicaCount) 1) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "gamja.approvalClaim" . }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    {{- include "gamja.componentLabels" (list . "agent") | nindent 4 }}
 spec:
   volumeMode: Filesystem
   accessModes: [{{ .Values.storage.accessMode }}]

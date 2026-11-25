@@ -384,6 +384,43 @@ fn resolve_first_addr(host: &str, port: u16) -> Result<SocketAddr> {
         .ok_or(Error::InvalidArgument("target address resolved to no IPs"))
 }
 
+pub fn parse_direct_agent_endpoint(raw: &str) -> Result<(String, u16)> {
+    let target = raw.trim();
+    if target.is_empty() || target.len() > 256 || target.contains('/') || target.contains('@') {
+        return Err(Error::InvalidArgument(
+            "GAMJA_AGENT must be formatted as <host>:<port>",
+        ));
+    }
+    if let Ok(addr) = target.parse::<SocketAddr>() {
+        if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast() {
+            return Err(Error::InvalidArgument("invalid GAMJA_AGENT socket address"));
+        }
+        return Ok((addr.ip().to_string(), addr.port()));
+    }
+    let (host, port_str) = if let Some(bracketed) = target.strip_prefix('[') {
+        bracketed
+            .split_once("]:")
+            .ok_or(Error::InvalidArgument("IPv6 GAMJA_AGENT requires :port"))?
+    } else {
+        target.rsplit_once(':').ok_or(Error::InvalidArgument(
+            "GAMJA_AGENT must be formatted as <host>:<port>",
+        ))?
+    };
+    let port = port_str
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or(Error::InvalidArgument("invalid GAMJA_AGENT port"))?;
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':'))
+    {
+        return Err(Error::InvalidArgument("invalid GAMJA_AGENT host"));
+    }
+    Ok((host.to_owned(), port))
+}
+
 // ---------------------------------------------------------------------------
 // Atomic 0600 PKI File Persistence
 // ---------------------------------------------------------------------------
@@ -502,7 +539,7 @@ pub enum BootstrapMode {
     /// Mode B (Direct Single-Node Bypass): connect directly to a single `gamja-agent:7000`
     /// without any `gamja-controller` dependency.
     DirectAgent {
-        agent_addr: SocketAddr,
+        agent_addr: String,
         tls_dir: Option<PathBuf>,
         bearer_token: Option<Zeroizing<String>>,
     },
@@ -631,19 +668,9 @@ impl BootstrapConfig {
             }
             (None, Some(agent_str)) => {
                 let target = agent_str.trim();
-                let agent_addr = if let Ok(addr) = target.parse::<SocketAddr>() {
-                    addr
-                } else {
-                    let (h, p) = target.rsplit_once(':').ok_or(Error::InvalidArgument(
-                        "GAMJA_AGENT must be formatted as <host>:<port>",
-                    ))?;
-                    let port = p
-                        .parse::<u16>()
-                        .ok()
-                        .filter(|&p| p > 0)
-                        .ok_or(Error::InvalidArgument("invalid GAMJA_AGENT port"))?;
-                    resolve_first_addr(h, port)?
-                };
+                let (host, port) = parse_direct_agent_endpoint(target)?;
+                let is_loopback =
+                    host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
                 let tls_dir = get("GAMJA_TLS_DIR")
                     .filter(|v| !v.trim().is_empty())
                     .map(PathBuf::from);
@@ -654,7 +681,7 @@ impl BootstrapConfig {
                         "GAMJA_TLS_DIR must be an absolute path",
                     ));
                 }
-                if tls_dir.is_none() && !agent_addr.ip().is_loopback() {
+                if tls_dir.is_none() && !is_loopback {
                     return Err(Error::InvalidArgument(
                         "non-loopback GAMJA_AGENT requires GAMJA_TLS_DIR",
                     ));
@@ -669,9 +696,14 @@ impl BootstrapConfig {
                     } else {
                         None
                     };
+                let normalized = if host.contains(':') {
+                    format!("[{host}]:{port}")
+                } else {
+                    format!("{host}:{port}")
+                };
                 Ok(Self {
                     mode: BootstrapMode::DirectAgent {
-                        agent_addr,
+                        agent_addr: normalized,
                         tls_dir,
                         bearer_token,
                     },
@@ -797,6 +829,12 @@ pub fn bootstrap(
             tls_dir,
             bearer_token,
         } => {
+            let resolved_addr = if let Ok(addr) = agent_addr.parse::<SocketAddr>() {
+                addr
+            } else {
+                let (h, p) = parse_direct_agent_endpoint(&agent_addr)?;
+                resolve_first_addr(&h, p)?
+            };
             let pool_cfg = if let Some(dir) = tls_dir {
                 let ca = read_file(&dir.join("ca.crt"), 128 * 1024)?;
                 let cert = read_file(&dir.join("tls.crt"), 128 * 1024)?;
@@ -812,7 +850,7 @@ pub fn bootstrap(
                 ))?;
                 AgentPoolConfig::loopback(token.as_str())
             };
-            let agent_pool = AgentPool::direct(AgentEndpoint::direct(agent_addr), pool_cfg)?;
+            let agent_pool = AgentPool::direct(AgentEndpoint::direct(resolved_addr), pool_cfg)?;
             Ok(BootstrapHandle {
                 mode: ActiveBootstrapMode::DirectAgent,
                 agent_pool,
@@ -1112,6 +1150,23 @@ mod tests {
             _ => None,
         })?;
         assert!(matches!(direct.mode, BootstrapMode::DirectAgent { .. }));
+
+        // Valid Mode B (Direct DNS Agent with mTLS — validates offline without live DNS).
+        let direct_dns = BootstrapConfig::from_env_with(|k| match k {
+            "GAMJA_AGENT" => Some("gamja-agent:7000".into()),
+            "GAMJA_TLS_DIR" => Some("/etc/gamja/tls".into()),
+            _ => None,
+        })?;
+        assert!(matches!(direct_dns.mode, BootstrapMode::DirectAgent { .. }));
+
+        // Direct DNS Agent without GAMJA_TLS_DIR -> fail closed!
+        assert!(
+            BootstrapConfig::from_env_with(|k| match k {
+                "GAMJA_AGENT" => Some("gamja-agent:7000".into()),
+                _ => None,
+            })
+            .is_err()
+        );
         Ok(())
     }
 

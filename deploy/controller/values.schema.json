@@ -1,0 +1,109 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string", "minLength": 1 },
+        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "imagePullSecrets": { "type": "array", "maxItems": 32 },
+    "fullnameOverride": {
+      "type": "string",
+      "maxLength": 48,
+      "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+    },
+    "replicas": {
+      "type": "integer",
+      "enum": [1, 3]
+    },
+    "clusterId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    },
+    "groupId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "replicaIdPrefix": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{30}$"
+    },
+    "clusterDomain": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "ports": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rpc": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "metrics": { "type": "integer", "minimum": 1, "maximum": 65535 }
+      }
+    },
+    "consensus": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "heartbeatIntervalMs": { "type": "integer", "minimum": 50, "maximum": 10000 },
+        "electionTimeoutMinMs": { "type": "integer", "minimum": 100, "maximum": 30000 },
+        "electionTimeoutMaxMs": { "type": "integer", "minimum": 200, "maximum": 60000 }
+      }
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "size": { "type": "string", "minLength": 1 },
+        "storageClass": { "type": ["string", "null"] },
+        "accessMode": { "enum": ["ReadWriteOnce", "ReadWriteOncePod"] }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "ingressClients": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["namespace", "podLabels"],
+            "properties": {
+              "namespace": {
+                "type": "string",
+                "maxLength": 63,
+                "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+              },
+              "podLabels": {
+                "type": "object",
+                "minProperties": 1,
+                "additionalProperties": { "type": "string" }
+              }
+            }
+          }
+        },
+        "metricsCIDRs": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "maxItems": 64
+        },
+        "metricsNamespaceSelector": { "type": ["object", "null"] },
+        "metricsPodSelector": { "type": ["object", "null"] },
+        "dnsNamespaceSelector": { "type": ["object", "null"] }
+      }
+    },
+    "nodeSelector": { "type": "object", "additionalProperties": { "type": "string" } },
+    "affinity": { "type": "object" },
+    "tolerations": { "type": "array", "maxItems": 64 },
+    "resources": { "type": "object" }
+  }
+}

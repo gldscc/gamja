@@ -2,6 +2,8 @@ controller:
   clusterId: a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
   credentialsSecret: test-csi-controller
   stateStorageClass: standard
+  controllerSeeds:
+    - https://gamja-controller.gamja-control.svc.cluster.local:7443
   owners:
-    - {shard: 1, pool: "111111111111111111111111111111aa", address: "192.0.2.11:19080", epoch: 1, capacityBytes: 1073741824}
-    - {shard: 2, pool: "222222222222222222222222222222bb", address: "192.0.2.12:19080", epoch: 1, capacityBytes: 1073741824}
+    - {shard: 1, pool: "111111111111111111111111111111aa", address: "192.0.2.11:7000", epoch: 1, capacityBytes: 1073741824}
+    - {shard: 2, pool: "222222222222222222222222222222bb", address: "192.0.2.12:7000", epoch: 1, capacityBytes: 1073741824}

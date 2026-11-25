@@ -1,7 +1,0 @@
-apiVersion: v2
-name: block-csi
-description: Gamja CSI driver for Kubernetes raw Block PVCs
-type: application
-version: 0.1.0
-appVersion: "0.1.0"
-kubeVersion: ">=1.29.0-0"

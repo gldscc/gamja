@@ -1,8 +1,9 @@
 {{- if and .Values.daemon.enabled .Values.ingress.enabled }}
+{{- $fullname := include "gamja.fullname" . }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: {{ include "gamja.fullname" . }}
+  name: {{ $fullname }}
   labels:
     {{- include "gamja.labels" . | nindent 4 }}
   {{- with .Values.ingress.annotations }}
@@ -14,23 +15,38 @@ spec:
   tls:
     - secretName: {{ .Values.ingress.tlsSecretName | quote }}
       hosts:
-        {{- if .Values.registry.enabled }}
-        - {{ .Values.ingress.registryHost | quote }}
+        {{- if .Values.console.enabled }}
+        - {{ .Values.ingress.consoleHost | quote }}
         {{- end }}
-        - {{ .Values.ingress.authHost | quote }}
         {{- if .Values.s3.enabled }}
         - {{ .Values.ingress.s3Host | quote }}
         {{- end }}
+        {{- if .Values.registry.enabled }}
+        - {{ .Values.ingress.registryHost | quote }}
+        {{- end }}
+        {{- if and .Values.webdav.enabled .Values.ingress.webdavHost (ne .Values.ingress.webdavHost .Values.ingress.consoleHost) }}
+        - {{ .Values.ingress.webdavHost | quote }}
+        {{- end }}
   rules:
-    - host: {{ .Values.ingress.authHost | quote }}
+    {{- if .Values.console.enabled }}
+    - host: {{ .Values.ingress.consoleHost | quote }}
       http:
         paths:
+          {{- if and .Values.webdav.enabled (or (empty .Values.ingress.webdavHost) (eq .Values.ingress.webdavHost .Values.ingress.consoleHost)) }}
+          - path: /dav
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-gw-webdav
+                port: {name: webdav}
+          {{- end }}
           - path: /
             pathType: Prefix
             backend:
               service:
-                name: {{ include "gamja.fullname" . }}
-                port: {name: auth}
+                name: {{ $fullname }}-console
+                port: {name: http}
+    {{- end }}
     {{- if .Values.s3.enabled }}
     - host: {{ .Values.ingress.s3Host | quote }}
       http:
@@ -39,7 +55,7 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ include "gamja.fullname" . }}
+                name: {{ $fullname }}-gw-s3
                 port: {name: s3}
     {{- end }}
     {{- if .Values.registry.enabled }}
@@ -50,7 +66,18 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ include "gamja.fullname" . }}
+                name: {{ $fullname }}-gw-registry
                 port: {name: registry}
+    {{- end }}
+    {{- if and .Values.webdav.enabled .Values.ingress.webdavHost (ne .Values.ingress.webdavHost .Values.ingress.consoleHost) }}
+    - host: {{ .Values.ingress.webdavHost | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-gw-webdav
+                port: {name: webdav}
     {{- end }}
 {{- end }}

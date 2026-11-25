@@ -15,7 +15,7 @@ pub use gateway::RegistryGatewayNode;
 use model::{Error, Result};
 use std::{ffi::OsString, path::Path, time::Duration};
 
-/// Execute the `gamja-gw-registry` CLI (`serve [config.toml]` | `check-config <config.toml>`).
+/// Execute the `gamja-gw-registry` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
 pub fn run(args: &[OsString]) -> Result<()> {
     match args.first().and_then(|arg| arg.to_str()) {
         Some("serve") => {
@@ -31,18 +31,32 @@ pub fn run(args: &[OsString]) -> Result<()> {
             serve_blocking(config)
         }
         Some("check-config") => {
-            let [_, path] = args else {
-                return Err(Error::InvalidArgument(
-                    "usage: gamja-gw-registry check-config <config.toml>",
-                ));
+            let config = match args.get(1) {
+                Some(path) if args.len() == 2 => RegistryGatewayConfig::read(Path::new(path))?,
+                None => RegistryGatewayConfig::from_env()?,
+                _ => {
+                    return Err(Error::InvalidArgument(
+                        "usage: gamja-gw-registry check-config [config.toml]",
+                    ));
+                }
             };
-            let config = RegistryGatewayConfig::read(Path::new(path))?;
             config.validate()?;
-            println!("ok");
+            println!("gamja-gw-registry configuration is valid.");
             Ok(())
         }
+        Some("probe") => {
+            let [_, url] = args else {
+                return Err(Error::InvalidArgument(
+                    "usage: gamja-gw-registry probe <http://127.0.0.1:9090/readyz|livez>",
+                ));
+            };
+            let url = url
+                .to_str()
+                .ok_or(Error::InvalidArgument("probe URL must be UTF-8"))?;
+            transport::probe_loopback(url)
+        }
         _ => Err(Error::InvalidArgument(
-            "usage: gamja-gw-registry <serve [config.toml] | check-config <config.toml>>",
+            "usage: gamja-gw-registry <serve [config.toml] | check-config [config.toml] | probe <url>>",
         )),
     }
 }

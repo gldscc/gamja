@@ -78,7 +78,7 @@ pub struct BootstrapSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_addr: Option<SocketAddr>,
+    pub agent_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,6 +145,8 @@ pub struct AuthSettings {
     pub oidc: Option<OidcSettings>,
     #[serde(default)]
     pub bootstrap_admin_password_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_admin_password_file: Option<PathBuf>,
     #[serde(default, skip_serializing)]
     pub bootstrap_admin_password: Option<String>,
     #[serde(default)]
@@ -161,6 +163,7 @@ impl Default for AuthSettings {
             rbac: None,
             oidc: None,
             bootstrap_admin_password_env: None,
+            bootstrap_admin_password_file: None,
             bootstrap_admin_password: None,
             mapping_files: Vec::new(),
             session_ttl_seconds: default_session_ttl_secs(),
@@ -367,7 +370,20 @@ impl ConsoleConfig {
                 .map_err(|_| Error::InvalidArgument("invalid GAMJA_CONSOLE_REGISTRY_ROLES_JSON"))?;
         }
         if let Some(v) = non_empty(&get, "GAMJA_ADMIN_BOOTSTRAP_PASSWORD") {
+            if non_empty(&get, "GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE").is_some() {
+                return Err(Error::InvalidArgument(
+                    "GAMJA_ADMIN_BOOTSTRAP_PASSWORD and GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE are mutually exclusive",
+                ));
+            }
             self.auth.bootstrap_admin_password = Some(v);
+        } else if let Some(v) = non_empty(&get, "GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE") {
+            let path = PathBuf::from(v);
+            if !path.is_absolute() {
+                return Err(Error::InvalidArgument(
+                    "GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE must be an absolute path",
+                ));
+            }
+            self.auth.bootstrap_admin_password_file = Some(path);
         }
         if let Some(v) = non_empty(&get, "GAMJA_RBAC_POLICY_CSV") {
             let scopes = non_empty(&get, "GAMJA_RBAC_SCOPES")
@@ -456,6 +472,22 @@ impl ConsoleConfig {
             && !pw.is_empty()
         {
             cfg.bootstrap_admin_password = Some(Zeroizing::new(pw.clone()));
+        } else if let Some(path) = &self.auth.bootstrap_admin_password_file {
+            if path.is_file() {
+                let mut raw = Zeroizing::new(Vec::new());
+                File::open(path)?.take(4097).read_to_end(&mut raw)?;
+                if raw.len() > 4096 {
+                    return Err(Error::InvalidArgument(
+                        "bootstrap admin password file exceeds 4 KiB",
+                    ));
+                }
+                let text = std::str::from_utf8(&raw)
+                    .map_err(|_| Error::InvalidArgument("bootstrap password file must be UTF-8"))?;
+                let trimmed = text.trim_end_matches(&['\r', '\n'][..]);
+                if !trimmed.is_empty() {
+                    cfg.bootstrap_admin_password = Some(Zeroizing::new(trimmed.to_owned()));
+                }
+            }
         } else if let Some(env_name) = &self.auth.bootstrap_admin_password_env
             && let Ok(secret) = std::env::var(env_name)
             && !secret.is_empty()
@@ -511,7 +543,8 @@ impl ConsoleConfig {
                 },
             }),
             (false, true) => {
-                let agent_addr = boot.agent_addr.expect("checked");
+                let agent_addr = boot.agent_addr.clone().expect("checked");
+                let _ = transport::bootstrap::parse_direct_agent_endpoint(&agent_addr)?;
                 let bearer_token = if let Some(tok) = &boot.agent_token {
                     Some(Zeroizing::new(tok.clone()))
                 } else if let Some(file) = &boot.agent_token_file {

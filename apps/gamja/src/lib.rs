@@ -1,17 +1,15 @@
 //! Slim Gamja Operator CLI (`gamja`).
 //!
-//! Monolithic all-in-one server mode (`gamja native serve` / `gamja native block serve`) has been
-//! hard-cut removed in Gamja MSA. Run standalone `gamja-controller`, `gamja-agent`,
-//! `gamja-gw-{s3,nfs,registry,webdav}`, `gamja-console`, and `gamja-csi` binaries instead.
+//! Monolithic all-in-one server mode (`gamja native serve` / `gamja native block serve` /
+//! `gamja native check-config`) has been hard-cut removed in Gamja MSA. Run standalone
+//! `gamja-controller`, `gamja-agent`, `gamja-gw-{s3,nfs,registry,webdav}`, `gamja-console`,
+//! and `gamja-csi` binaries instead.
 //!
 //! This binary provides:
 //! - Remote cluster & agent administration (`status`, `nodes`, `join-token`, `audit`, `node`,
 //!   `repl`, `gc`, `topology`, `probe`) over `ControllerClient` (`:7443`) and `AgentClient` (`:7000`).
 //! - Offline local storage maintenance (`storage ...`) over `pool` & `volume`.
-//! - Transitional `native` offline/check-config aliases (`native check-config` and offline
-//!   storage subcommands; `native serve` and `native block serve` fail closed with migration guidance).
 
-pub mod check_config;
 pub mod probe;
 pub mod remote;
 pub mod storage;
@@ -19,7 +17,7 @@ pub mod storage;
 use model::{Error, Result};
 use std::{env, ffi::OsString, path::Path, process::ExitCode, str::FromStr};
 
-pub const HARD_CUT_SERVE_ERROR: &str = "monolithic embedded server (`gamja native serve`) has been hard-cut removed in Gamja MSA; run standalone `gamja-controller`, `gamja-agent`, `gamja-gw-{s3,nfs,registry,webdav}`, `gamja-console`, and `gamja-csi` binaries instead";
+pub const HARD_CUT_SERVE_ERROR: &str = "monolithic embedded server (`gamja native serve` / `gamja native check-config`) has been hard-cut removed in Gamja MSA; run standalone `gamja-controller`, `gamja-agent`, `gamja-gw-{s3,nfs,registry,webdav}`, `gamja-console`, and `gamja-csi` binaries instead";
 
 const USAGE: &str = "Usage:
   gamja status [--controller <url> --pki-dir <dir> | --agent <host:port>]
@@ -33,14 +31,14 @@ const USAGE: &str = "Usage:
   gamja repl step-down <node-id> <group-32hex> <expected-term> [--timeout-ms <ms>]
   gamja repl promote <node-id> <group-32hex> <new-term> <min-order>
   gamja repl reconcile <node-id>
-  gamja gc <node-id> [--dry-run] [--max-pages <n>]
+  gamja gc <node-id> [--dry-run] [--timeout-ms <ms>]
   gamja topology <plan|plan-quorum|plan-stripe> <inventory.json>
   gamja probe <http://127.0.0.1:9090/readyz|livez>
   gamja storage <subcommand> [args...]
-  gamja native <offline-subcommand|check-config> [args...]
 
-Note: `gamja native serve` has been hard-cut removed; deploy standalone MSA binaries
-(`gamja-controller`, `gamja-agent`, `gamja-gw-*`, `gamja-console`, `gamja-csi`).";
+Note: `gamja native serve` and `gamja native check-config` have been hard-cut removed;
+deploy standalone MSA binaries (`gamja-controller`, `gamja-agent`, `gamja-gw-*`,
+`gamja-console`, `gamja-csi`) and validate configs with each binary's `check-config`.";
 
 pub fn cli_main() -> ExitCode {
     match run_args(&env::args_os().skip(1).collect::<Vec<_>>()) {
@@ -140,19 +138,11 @@ fn run_native_compat(args: &[OsString]) -> Result<()> {
             println!("{USAGE}");
             Ok(())
         }
-        [cmd, ..] if cmd == "serve" => Err(Error::InvalidArgument(HARD_CUT_SERVE_ERROR)),
-        [cmd, sub, ..] if cmd == "block" && sub == "serve" => {
+        [cmd, ..] if cmd == "serve" || cmd == "check-config" => {
             Err(Error::InvalidArgument(HARD_CUT_SERVE_ERROR))
         }
-        [cmd] if cmd == "check-config" => {
-            check_config::check_env()?;
-            println!("Native configuration is valid; no device was opened or formatted.");
-            Ok(())
-        }
-        [cmd, path] if cmd == "check-config" => {
-            check_config::check_file(Path::new(path))?;
-            println!("Native configuration is valid; no device was opened or formatted.");
-            Ok(())
+        [cmd, sub, ..] if cmd == "block" && sub == "serve" => {
+            Err(Error::InvalidArgument(HARD_CUT_SERVE_ERROR))
         }
         [cmd, url] if cmd == "probe" => probe::run(text(url)?),
         [cmd, inventory] if cmd == "plan-placement" => {

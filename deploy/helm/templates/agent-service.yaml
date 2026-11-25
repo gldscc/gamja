@@ -1,0 +1,43 @@
+{{- if .Values.daemon.enabled }}
+{{- $fullname := include "gamja.fullname" . }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-agent-headless
+  labels:
+    {{- include "gamja.componentLabels" (list . "agent") | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "gamja.componentSelector" (list . "agent") | nindent 4 }}
+  ports:
+    - name: rpc
+      port: {{ int .Values.agent.rpcPort }}
+      targetPort: rpc
+      protocol: TCP
+    - name: metrics
+      port: {{ int .Values.agent.metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-agent
+  labels:
+    {{- include "gamja.componentLabels" (list . "agent") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "gamja.componentSelector" (list . "agent") | nindent 4 }}
+  ports:
+    - name: rpc
+      port: {{ int .Values.agent.rpcPort }}
+      targetPort: rpc
+      protocol: TCP
+    - name: metrics
+      port: {{ int .Values.agent.metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+{{- end }}
