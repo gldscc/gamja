@@ -1,36 +1,322 @@
-#!/bin/sh
-set -eu
+#!/usr/bin/env bash
+# Unified 3-verb command dispatcher for Gamja (build | test | check).
+# Compatible with both macOS system bash (3.2+) and Linux bash (5+).
+set -euo pipefail
 
-operation=${1-}
-case "$operation" in
-    build|test|check) shift ;;
-    *) exit 2 ;;
-esac
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "${REPO_ROOT}"
 
 usage() {
-    cat <<EOF
-Usage: mise run $operation <component> [arguments...]
-Components:
-  build: controller agent console gw-s3 gw-nfs gw-registry gw-webdav csi cli msa-bins all docker
-  test:  affected affected:changed controller agent console gw-s3 gw-nfs gw-registry gw-webdav csi cli msa fast durability heavy all
-  check: format dag affected rust docker helm deploy all
-List all tasks: mise tasks
+  cat <<'EOF'
+Gamja Unified Dev/Test/Check Command Grammar (3 verbs: build | test | check)
+
+Usage:
+  mise run build [bins|affected|changed|<component|crate>|all|docker] [args...]
+  mise run test  [affected|changed|<component|crate>|e2e|fast|durability|heavy|all] [args...]
+  mise run check [affected|changed|fmt|lint|deploy [docker|helm]|<component|crate>|all] [args...]
+
+Defaults (bare verb):
+  mise run build     -> bins     (all 9 MSA binaries)
+  mise run test      -> affected (modified crates + transitive reverse dependents, fast-sync)
+  mise run check     -> affected (cargo fmt --check + affected clippy -D warnings)
+
+Explicit Workspace Gates (colon tasks in .mise.toml):
+  mise run test:e2e          Real multi-process 9-binary MSA E2E (--profile e2e)
+  mise run test:fast         Gate 1: full workspace tests (GAMJA_TEST_FAST_SYNC=1)
+  mise run test:durability   Gate 2: crash/SIGKILL/recovery/E2E (GAMJA_TEST_FAST_SYNC=0)
+  mise run test:heavy        Gate 3: nightly soak stress tests (--run-ignored only)
+  mise run check:fmt         Rust formatting check (cargo fmt --all --check)
+  mise run check:lint        9-binary Cargo DAG isolation + workspace clippy (-D warnings)
+  mise run check:deploy      MSA Helm & Compose render + real binary check-config
+  mise run check:all         Sequential check:fmt -> check:lint -> check:deploy
+
+MSA Short Aliases (<component> -> Cargo package; any workspace crate name also works):
+  controller   -> gamja-controller   (quorum HA / CA / audit)
+  agent        -> gamja-agent        (storage owner / replication / GC)
+  console      -> gamja-console      (stateless UI / guarded admin)
+  gw-s3        -> gamja-gw-s3        (S3 protocol gateway)
+  gw-nfs       -> gamja-gw-nfs       (NFSv4 protocol gateway)
+  gw-registry  -> gamja-gw-registry  (OCI registry gateway)
+  gw-webdav    -> gamja-gw-webdav    (WebDAV gateway)
+  csi          -> gamja-csi          (Block CSI controller & node)
+  cli          -> gamja              (slim operator CLI & MSA E2E)
+
+Examples:
+  mise run build                     # build all 9 MSA binaries
+  mise run build agent               # build gamja-agent only
+  mise run build docker              # build all 9 MSA Docker images
+  mise run test                      # test affected crates (default)
+  mise run test changed              # test strictly directly modified crate(s)
+  mise run test volume               # test any workspace crate directly
+  mise run test agent                # test gamja-agent via short alias
+  mise run test e2e                  # run 9-binary multi-process MSA E2E
+  mise run check                     # fmt + clippy on affected crates (default)
+  mise run check deploy              # validate Helm + Docker Compose with real binaries
+  mise run check deploy helm         # validate Helm charts only
+  mise run check deploy docker       # validate Docker Compose profiles only
+
+List all mise tasks: mise tasks
 EOF
 }
 
-case "${1-}" in
-    "") usage >&2; exit 2 ;;
-    -h|--help) usage; exit 0 ;;
-esac
+resolve_pkg() {
+  case "$1" in
+    controller)  echo "gamja-controller" ;;
+    agent)       echo "gamja-agent" ;;
+    console)     echo "gamja-console" ;;
+    gw-s3)       echo "gamja-gw-s3" ;;
+    gw-nfs)      echo "gamja-gw-nfs" ;;
+    gw-registry) echo "gamja-gw-registry" ;;
+    gw-webdav)   echo "gamja-gw-webdav" ;;
+    csi)         echo "gamja-csi" ;;
+    cli)         echo "gamja" ;;
+    *)           echo "$1" ;;
+  esac
+}
 
-component=$1
-shift
-case "$component" in
+validate_target() {
+  case "$1" in
     [a-z]*) ;;
-    *) usage >&2; exit 2 ;;
-esac
-case "$component" in
-    *[!a-z0-9:-]*) usage >&2; exit 2 ;;
-esac
+    *)
+      echo "error: invalid target '$1' (run 'bash .config/checks/run.sh --help' for usage)" >&2
+      exit 2
+      ;;
+  esac
+  case "$1" in
+    *[!a-z0-9_-]*)
+      echo "error: invalid target '$1' (run 'bash .config/checks/run.sh --help' for usage)" >&2
+      exit 2
+      ;;
+  esac
+}
 
-exec mise run "$operation:$component" "$@"
+build_msa_bins() {
+  cargo build --locked \
+    -p gamja-controller \
+    -p gamja-agent \
+    -p gamja-console \
+    -p gamja-gw-s3 \
+    -p gamja-gw-nfs \
+    -p gamja-gw-registry \
+    -p gamja-gw-webdav \
+    -p gamja-csi \
+    -p gamja \
+    ${1+"$@"}
+}
+
+docker_image_tag() {
+  case "$1" in
+    controller)  echo "${GAMJA_CONTROLLER_IMAGE:-gamja-controller:local}" ;;
+    agent)       echo "${GAMJA_AGENT_IMAGE:-gamja-agent:local}" ;;
+    console)     echo "${GAMJA_CONSOLE_IMAGE:-gamja-console:local}" ;;
+    gw-s3)       echo "${GAMJA_GW_S3_IMAGE:-gamja-gw-s3:local}" ;;
+    gw-nfs)      echo "${GAMJA_GW_NFS_IMAGE:-gamja-gw-nfs:local}" ;;
+    gw-registry) echo "${GAMJA_GW_REGISTRY_IMAGE:-gamja-gw-registry:local}" ;;
+    gw-webdav)   echo "${GAMJA_GW_WEBDAV_IMAGE:-gamja-gw-webdav:local}" ;;
+    csi)         echo "${GAMJA_CSI_IMAGE:-gamja-csi:local}" ;;
+    cli)         echo "${GAMJA_CLI_IMAGE:-gamja-cli:local}" ;;
+    *)           return 1 ;;
+  esac
+}
+
+build_docker() {
+  local components=(controller agent console gw-s3 gw-nfs gw-registry gw-webdav csi cli)
+  if [[ $# -gt 0 && "$1" != -* ]]; then
+    if docker_image_tag "$1" >/dev/null 2>&1; then
+      components=("$1")
+      shift
+    else
+      echo "error: unknown Docker MSA component '$1' (expected one of: ${components[*]})" >&2
+      exit 2
+    fi
+  fi
+  local comp tag
+  for comp in "${components[@]}"; do
+    tag="$(docker_image_tag "$comp")"
+    docker build ${1+"$@"} -f "deploy/docker/${comp}/Dockerfile" -t "${tag}" .
+  done
+}
+
+dispatch_build() {
+  if [[ $# -eq 0 ]]; then
+    build_msa_bins
+    return
+  fi
+
+  case "$1" in
+    -h|--help|help)
+      usage
+      exit 0
+      ;;
+    -*)
+      build_msa_bins "$@"
+      return
+      ;;
+  esac
+
+  local target="$1"
+  shift
+  case "${target}" in
+    bins)
+      build_msa_bins ${1+"$@"}
+      ;;
+    affected)
+      exec python3 .config/checks/affected.py build ${1+"$@"}
+      ;;
+    changed)
+      exec python3 .config/checks/affected.py build --changed-only ${1+"$@"}
+      ;;
+    all)
+      exec cargo build --locked --workspace ${1+"$@"}
+      ;;
+    docker)
+      build_docker ${1+"$@"}
+      ;;
+    *)
+      validate_target "${target}"
+      local pkg
+      pkg="$(resolve_pkg "${target}")"
+      exec cargo build --locked -p "${pkg}" ${1+"$@"}
+      ;;
+  esac
+}
+
+dispatch_test() {
+  if [[ $# -eq 0 ]]; then
+    exec python3 .config/checks/affected.py test
+  fi
+
+  case "$1" in
+    -h|--help|help)
+      usage
+      exit 0
+      ;;
+    -*)
+      exec python3 .config/checks/affected.py test "$@"
+      ;;
+  esac
+
+  local target="$1"
+  shift
+  case "${target}" in
+    affected)
+      exec python3 .config/checks/affected.py test ${1+"$@"}
+      ;;
+    changed)
+      exec python3 .config/checks/affected.py test --changed-only ${1+"$@"}
+      ;;
+    e2e)
+      build_msa_bins
+      exec env GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked -p gamja --profile e2e ${1+"$@"}
+      ;;
+    fast)
+      build_msa_bins
+      exec env GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked --workspace --profile fast ${1+"$@"}
+      ;;
+    durability)
+      build_msa_bins
+      exec env GAMJA_TEST_FAST_SYNC=0 cargo nextest run --locked --workspace --profile durability ${1+"$@"}
+      ;;
+    heavy)
+      exec env GAMJA_TEST_FAST_SYNC=0 cargo nextest run --locked --workspace --profile heavy --run-ignored only ${1+"$@"}
+      ;;
+    all)
+      build_msa_bins
+      env GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked --workspace --profile fast ${1+"$@"}
+      exec env GAMJA_TEST_FAST_SYNC=0 cargo nextest run --locked --workspace --profile durability ${1+"$@"}
+      ;;
+    *)
+      validate_target "${target}"
+      local pkg
+      pkg="$(resolve_pkg "${target}")"
+      if [[ "${pkg}" == "gamja" ]]; then
+        build_msa_bins
+      fi
+      exec env GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked -p "${pkg}" --profile fast ${1+"$@"}
+      ;;
+  esac
+}
+
+dispatch_check() {
+  if [[ $# -eq 0 ]]; then
+    cargo fmt --all --check
+    exec python3 .config/checks/affected.py lint
+  fi
+
+  case "$1" in
+    -h|--help|help)
+      usage
+      exit 0
+      ;;
+    -*)
+      cargo fmt --all --check
+      exec python3 .config/checks/affected.py lint "$@"
+      ;;
+  esac
+
+  local target="$1"
+  shift
+  case "${target}" in
+    affected)
+      cargo fmt --all --check
+      exec python3 .config/checks/affected.py lint ${1+"$@"}
+      ;;
+    changed)
+      cargo fmt --all --check
+      exec python3 .config/checks/affected.py lint --changed-only ${1+"$@"}
+      ;;
+    fmt)
+      exec cargo fmt --all --check ${1+"$@"}
+      ;;
+    lint)
+      bash .config/checks/dag.sh
+      exec cargo clippy --locked --workspace --all-targets ${1+"$@"} -- -D warnings
+      ;;
+    deploy)
+      build_msa_bins
+      exec python3 .config/checks/deploy.py ${1+"$@"}
+      ;;
+    all)
+      cargo fmt --all --check
+      bash .config/checks/dag.sh
+      cargo clippy --locked --workspace --all-targets -- -D warnings
+      build_msa_bins
+      exec python3 .config/checks/deploy.py
+      ;;
+    docker|helm)
+      echo "error: use 'mise run check deploy ${target}' instead of 'mise run check ${target}'" >&2
+      exit 2
+      ;;
+    *)
+      validate_target "${target}"
+      local pkg
+      pkg="$(resolve_pkg "${target}")"
+      exec cargo clippy --locked -p "${pkg}" --all-targets ${1+"$@"} -- -D warnings
+      ;;
+  esac
+}
+
+verb="${1-}"
+case "${verb}" in
+  ""|-h|--help|help)
+    usage
+    exit 0
+    ;;
+  build)
+    shift
+    dispatch_build ${1+"$@"}
+    ;;
+  test)
+    shift
+    dispatch_test ${1+"$@"}
+    ;;
+  check)
+    shift
+    dispatch_check ${1+"$@"}
+    ;;
+  *)
+    echo "error: unknown verb '${verb}' (expected: build, test, check)" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

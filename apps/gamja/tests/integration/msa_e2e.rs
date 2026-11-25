@@ -58,7 +58,7 @@ fn sibling_bin(name: &str) -> PathBuf {
     let candidate = debug_dir.join(name);
     assert!(
         candidate.is_file(),
-        "sibling MSA binary missing at {}; run `mise run build:msa-bins` first",
+        "sibling MSA binary missing at {}; run `mise run build` first",
         candidate.display()
     );
     candidate

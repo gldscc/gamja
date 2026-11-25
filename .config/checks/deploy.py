@@ -72,7 +72,7 @@ def resolve_bin_dir() -> Path:
     ]
     if missing:
         raise SystemExit(
-            f"Build all 9 MSA binaries first (`mise run build:msa-bins`) or set GAMJA_BIN_DIR; "
+            f"Build all 9 MSA binaries first (`mise run build`) or set GAMJA_BIN_DIR; "
             f"missing in {bin_dir}: {', '.join(missing)}"
         )
     return bin_dir

@@ -26,10 +26,10 @@ Gamja의 컴포넌트별 컨테이너 이미지, Docker Compose, Kubernetes Helm
 저장소 루트에서 아래 명령으로 모든 Compose 프로파일과 3개 Helm 차트를 렌더링하고, 각 MSA 바이너리의 실제 `check-config` 명령으로 검증할 수 있다 (컨테이너 실행·클러스터 변경 없음):
 
 ```sh
-mise run check:deploy
+mise run check deploy
 # 또는 개별 실행:
-mise run check:docker
-mise run check:helm
+mise run check deploy docker
+mise run check deploy helm
 ```
 
-컴포넌트별 전체 Docker 이미지 빌드는 `mise run build:docker`로 실행한다.
+컴포넌트별 전체 Docker 이미지 빌드는 `mise run build docker`로 실행한다.
