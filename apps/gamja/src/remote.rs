@@ -13,9 +13,10 @@ use contracts::{
         StepDownRequest,
     },
     controller::{
-        AdminOpKind, AdminOpRequest, AuditListRequest, JoinTokenSpec, PeerRole, validate_node_id,
+        AdminOpKind, AdminOpRequest, AuditListRequest, ForceRecoverRequest, JoinTokenSpec,
+        PeerRole, validate_node_id,
     },
-    replication::{AuthorityTerm, ReplicaGroupId},
+    replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
 };
 use model::{Error, Result};
 use serde::Serialize;
@@ -511,6 +512,7 @@ fn cmd_repl(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
                 new_term: AuthorityTerm(number(term_os)?),
                 min_required_order: number(min_order_os)?,
                 peers: Vec::new(),
+                force_subquorum: false,
             };
             if conn.has_controller() {
                 let ctrl = conn.connect_controller()?;
@@ -525,8 +527,76 @@ fn cmd_repl(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
                 print_json(&reply)
             }
         }
+        [sub, rest @ ..] if sub == "force-recover" => {
+            let mut group: Option<ReplicaGroupId> = None;
+            let mut target: Option<ReplicaId> = None;
+            let mut confirm_subquorum_recovery = false;
+            let mut reason = String::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match text(&rest[i])? {
+                    "--group" => {
+                        let v = rest
+                            .get(i + 1)
+                            .ok_or(Error::InvalidArgument("--group requires a 32-hex group ID"))?;
+                        group = Some(ReplicaGroupId(decode_hex::<16>(
+                            text(v)?,
+                            "invalid 32-hex replica group ID",
+                        )?));
+                        i += 2;
+                    }
+                    "--target" => {
+                        let v = rest.get(i + 1).ok_or(Error::InvalidArgument(
+                            "--target requires a 32-hex replica ID",
+                        ))?;
+                        target = Some(ReplicaId(decode_hex::<16>(
+                            text(v)?,
+                            "invalid 32-hex replica ID",
+                        )?));
+                        i += 2;
+                    }
+                    "--confirm-subquorum-recovery" => {
+                        confirm_subquorum_recovery = true;
+                        i += 1;
+                    }
+                    "--reason" => {
+                        let v = rest
+                            .get(i + 1)
+                            .ok_or(Error::InvalidArgument("--reason requires a value"))?;
+                        reason = text(v)?.to_owned();
+                        i += 2;
+                    }
+                    _ => {
+                        return Err(Error::InvalidArgument(
+                            "usage: gamja repl force-recover --group <id> --target <replica-id> --confirm-subquorum-recovery [--reason <text>]",
+                        ));
+                    }
+                }
+            }
+            let group_id = group.ok_or(Error::InvalidArgument(
+                "force-recover requires --group <32-hex-group-id>",
+            ))?;
+            let target_replica = target.ok_or(Error::InvalidArgument(
+                "force-recover requires --target <32-hex-replica-id>",
+            ))?;
+            if !confirm_subquorum_recovery {
+                return Err(Error::InvalidArgument(
+                    "force-recover requires explicit --confirm-subquorum-recovery flag",
+                ));
+            }
+            let ctrl = conn.connect_controller()?;
+            let req = ForceRecoverRequest {
+                group_id,
+                target_replica,
+                confirm_subquorum_recovery,
+                actor: "gamja-cli".into(),
+                reason,
+            };
+            let reply = ctrl.force_recover(&req)?;
+            print_json(&reply)
+        }
         _ => Err(Error::InvalidArgument(
-            "usage: gamja repl <status [node-id] | reconcile <node-id> | step-down <node-id> <group-32hex> <expected-term> | promote <node-id> <group-32hex> <new-term> <min-order>>",
+            "usage: gamja repl <status [node-id] | reconcile <node-id> | step-down <node-id> <group-32hex> <expected-term> | promote <node-id> <group-32hex> <new-term> <min-order> | force-recover --group <id> --target <replica-id> --confirm-subquorum-recovery>",
         )),
     }
 }

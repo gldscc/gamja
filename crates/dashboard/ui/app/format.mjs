@@ -89,6 +89,12 @@ export function badge(state) {
     not_supported: 'Unsupported',
     complete: 'Complete',
     configured: 'Configured',
+    sub_quorum_fail_closed: 'Sub-quorum fail-closed',
+    pin_warning: 'Pin TTL approaching',
+    pin_expired: 'Pin TTL exceeded',
+    brake_active: 'Brake active',
+    brakes_clear: 'Brakes clear',
+    blocked: 'Blocked',
   };
-  return `<span class="badge ${['fenced', 'failed', 'shrunk', 'unreachable'].includes(state) ? 'dark' : ['unavailable', 'disabled', 'not_supported'].includes(state) ? 'outline' : ''}"><span class="status-dot"></span>${escapeHtml(labels[state] || state || 'Unknown')}</span>`;
+  return `<span class="badge ${['fenced', 'failed', 'shrunk', 'unreachable', 'sub_quorum_fail_closed', 'pin_expired', 'brake_active', 'blocked'].includes(state) ? 'dark' : ['unavailable', 'disabled', 'not_supported', 'pin_warning'].includes(state) ? 'outline' : ''}"><span class="status-dot"></span>${escapeHtml(labels[state] || state || 'Unknown')}</span>`;
 }

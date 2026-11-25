@@ -313,6 +313,7 @@ impl ConsoleAdminOp {
                     new_term: AuthorityTerm(*new_term),
                     min_required_order: *min_required_order,
                     peers: peers.clone(),
+                    force_subquorum: false,
                 },
             },
             Self::ReplReconcile { target_node_id } => AdminOpKind::TriggerReconcile {

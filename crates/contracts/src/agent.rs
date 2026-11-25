@@ -327,6 +327,8 @@ pub struct PromoteTermRequest {
     pub min_required_order: u64,
     #[serde(default)]
     pub peers: Vec<PromotePeer>,
+    #[serde(default)]
+    pub force_subquorum: bool,
 }
 
 impl PromoteTermRequest {
@@ -598,6 +600,7 @@ mod tests {
                 node: "node-b".into(),
                 rpc_addr: "10.0.0.2:7000".into(),
             }],
+            force_subquorum: false,
         }
         .validate()?;
 

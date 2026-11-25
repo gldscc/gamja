@@ -67,6 +67,8 @@ pub fn build_single_node_cluster(
         heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
         election_timeout_min_ms: DEFAULT_ELECTION_TIMEOUT_MIN_MS,
         election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
+        failover_grace_ms: gamja_controller::config::DEFAULT_FAILOVER_GRACE_MS,
+        failover_check_interval_ms: gamja_controller::config::DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
     };
     let init = init_cluster(std::slice::from_ref(&cfg))?;
     Ok((cfg, init))
@@ -113,6 +115,9 @@ pub fn build_three_node_cluster(
             heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
             election_timeout_min_ms: DEFAULT_ELECTION_TIMEOUT_MIN_MS,
             election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
+            failover_grace_ms: gamja_controller::config::DEFAULT_FAILOVER_GRACE_MS,
+            failover_check_interval_ms:
+                gamja_controller::config::DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
         });
     }
     let init = init_cluster(&configs)?;

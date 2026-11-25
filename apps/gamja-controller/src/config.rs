@@ -21,6 +21,8 @@ use transport::{
 pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 300;
 pub const DEFAULT_ELECTION_TIMEOUT_MIN_MS: u64 = 1_200;
 pub const DEFAULT_ELECTION_TIMEOUT_MAX_MS: u64 = 2_400;
+pub const DEFAULT_FAILOVER_GRACE_MS: u64 = 15_000;
+pub const DEFAULT_FAILOVER_CHECK_INTERVAL_MS: u64 = 1_000;
 
 /// Peer controller endpoint descriptor in a 3-node (or 5/7-node) quorum ensemble.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +72,13 @@ pub struct ControllerConfig {
     pub election_timeout_min_ms: u64,
     #[serde(default = "default_election_max_ms")]
     pub election_timeout_max_ms: u64,
+    /// Grace window before declaring a Primary `gamja-agent` unreachable for Tier 1 auto-failover.
+    /// Set to `0` to disable automatic Tier 1 failover; default `15_000` ms.
+    #[serde(default = "default_failover_grace_ms")]
+    pub failover_grace_ms: u64,
+    /// Background Tier 1 failover reconciler check interval in milliseconds (default `1_000` ms).
+    #[serde(default = "default_failover_check_interval_ms")]
+    pub failover_check_interval_ms: u64,
 }
 
 const fn default_heartbeat_ms() -> u64 {
@@ -82,6 +91,14 @@ const fn default_election_min_ms() -> u64 {
 
 const fn default_election_max_ms() -> u64 {
     DEFAULT_ELECTION_TIMEOUT_MAX_MS
+}
+
+const fn default_failover_grace_ms() -> u64 {
+    DEFAULT_FAILOVER_GRACE_MS
+}
+
+const fn default_failover_check_interval_ms() -> u64 {
+    DEFAULT_FAILOVER_CHECK_INTERVAL_MS
 }
 
 impl ControllerConfig {
@@ -144,7 +161,40 @@ impl ControllerConfig {
                 "invalid controller heartbeat/election timeout bounds",
             ));
         }
+        if (self.failover_grace_ms != 0 && !(200..=600_000).contains(&self.failover_grace_ms))
+            || !(50..=60_000).contains(&self.failover_check_interval_ms)
+        {
+            return Err(Error::InvalidArgument(
+                "invalid controller failover grace or check interval bounds",
+            ));
+        }
         Ok(())
+    }
+
+    /// Apply process environment overrides (`GAMJA_CTRL_FAILOVER_GRACE_MS`, `GAMJA_CTRL_FAILOVER_CHECK_MS`).
+    pub fn apply_env(&mut self) -> Result<()> {
+        self.apply_env_with(|key| std::env::var(key).ok())
+    }
+
+    /// Deterministic environment override parser for unit testing without global env mutation.
+    pub fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
+        if let Some(raw) = get("GAMJA_CTRL_FAILOVER_GRACE_MS")
+            && !raw.trim().is_empty()
+        {
+            self.failover_grace_ms = raw
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| Error::InvalidArgument("invalid GAMJA_CTRL_FAILOVER_GRACE_MS"))?;
+        }
+        if let Some(raw) = get("GAMJA_CTRL_FAILOVER_CHECK_MS")
+            && !raw.trim().is_empty()
+        {
+            self.failover_check_interval_ms = raw
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| Error::InvalidArgument("invalid GAMJA_CTRL_FAILOVER_CHECK_MS"))?;
+        }
+        self.validate()
     }
 
     /// Return all controller seed URLs (self + peers) in deterministic order.

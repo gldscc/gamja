@@ -17,13 +17,18 @@ use crate::{
     audit::AuditInput,
     ca::{self, JoinTokenRecord},
     consensus::{ConsensusEngine, ProposeError},
+    failover,
     store::ControllerCommand,
 };
-use contracts::controller::{
-    AdminOpRequest, AgentRecord, AuditListReply, AuditListRequest, ClusterSnapshot,
-    ConsensusHeartbeat, DiscoverReply, DiscoverRequest, EnrollReply, EnrollRequest, HeartbeatReply,
-    HeartbeatRequest, IssuedJoinToken, JoinTokenSpec, LeaderRedirect, PeerRole, RenewReply,
-    RenewRequest, RevokeJoinTokenRequest, VoteRequest,
+use contracts::{
+    agent::NodeState,
+    controller::{
+        AdminOpRequest, AgentRecord, AuditListReply, AuditListRequest, ClusterSnapshot,
+        ConsensusHeartbeat, DiscoverReply, DiscoverRequest, EnrollReply, EnrollRequest,
+        ForceRecoverRequest, HeartbeatReply, HeartbeatRequest, IssuedJoinToken, JoinTokenSpec,
+        LeaderRedirect, PeerRole, RenewReply, RenewRequest, RevokeJoinTokenRequest, VoteRequest,
+    },
+    replication::ReplicaRole,
 };
 use model::Error;
 use serde::{Serialize, de::DeserializeOwned};
@@ -236,6 +241,27 @@ async fn handle_request(
             })
             .await
             .unwrap_or_else(|_| error_json(500, "admin execute worker failed"))
+        }
+        "/v1/ctrl/admin/force-recover" => {
+            let peer = match require_roles(
+                req.peer.as_ref(),
+                &[PeerRole::Controller, PeerRole::Console, PeerRole::CliAdmin],
+            ) {
+                Ok(p) => p.clone(),
+                Err(resp) => return resp,
+            };
+            let body: ForceRecoverRequest = match parse_json(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            tokio::task::spawn_blocking(move || {
+                match failover::execute_force_recover(&state.consensus, &peer, body) {
+                    Ok(reply) => ok_json(&reply),
+                    Err(err) => propose_error_response(err),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| error_json(500, "force-recover worker failed"))
         }
         "/v1/owners" => {
             let peer = match require_roles(
@@ -520,7 +546,34 @@ fn handle_agent_heartbeat(
         .find_agent_by_node_id(&req.status.node_id)
         .ok()
         .flatten();
+    let existing_group = req.status.group_id.and_then(|gid| {
+        state
+            .consensus
+            .store()
+            .find_replica_group(gid)
+            .ok()
+            .flatten()
+    });
     let desired_state = existing.as_ref().map(|a| a.node_state);
+    let effective_state = match (desired_state, req.status.node_state) {
+        (_, NodeState::Fenced) => NodeState::Fenced,
+        (Some(NodeState::Fenced), NodeState::Active) => {
+            // Allow a restarted/recovered Follower (or current leader) at >= group.term
+            // to clear a stale Fenced state once healthy again.
+            let valid_term = existing_group.as_ref().is_none_or(|g| {
+                req.status.last_term >= g.term
+                    && (req.status.role == ReplicaRole::Follower
+                        || req.status.replica_id == g.leader_replica)
+            });
+            if valid_term {
+                NodeState::Active
+            } else {
+                NodeState::Fenced
+            }
+        }
+        (Some(prev), _) => prev,
+        (None, reported) => reported,
+    };
     let record = AgentRecord {
         replica_id: req.status.replica_id,
         pool_id: req.status.pool_id.clone(),
@@ -529,7 +582,7 @@ fn handle_agent_heartbeat(
         rpc_addr: req.status.rpc_addr.clone(),
         metrics_addr: req.status.metrics_addr.clone(),
         role: req.status.role,
-        node_state: desired_state.unwrap_or(req.status.node_state),
+        node_state: effective_state,
         last_heartbeat_ms: now_ms,
         last_status: Some(req.status),
     };
@@ -549,7 +602,7 @@ fn handle_agent_heartbeat(
     ok_json(&HeartbeatReply {
         revision,
         server_time_ms: now_ms,
-        desired_state,
+        desired_state: desired_state.map(|_| effective_state),
     })
 }
 

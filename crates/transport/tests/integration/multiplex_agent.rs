@@ -1289,6 +1289,7 @@ fn single_port_7000_mtls_multiplexes_all_owner_services_and_enforces_spiffe_rbac
                     node: "agent-2".into(),
                     rpc_addr: "10.0.0.2:7000".into(),
                 }],
+                force_subquorum: false,
             })?
             .term,
         AuthorityTerm(5)

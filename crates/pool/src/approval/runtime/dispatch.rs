@@ -1,6 +1,6 @@
 //! Group-commit batch dispatch, protocol preparation, Tier 1 quorum fan-out, and projection.
 
-use super::{Action, Control, Outcome, Reply, Runtime};
+use super::{Action, Control, Outcome, QuorumMode, Reply, Runtime};
 use crate::{block, files_approval as files, object_approval as s3};
 use bytes::Bytes;
 use contracts::{block::BlockAdmin, replication::ReplicatedEntry};
@@ -49,44 +49,47 @@ impl Runtime {
                         replies[0] = Some(job.reply);
                         drop(job.queued);
                         let outcome = io::with_class(job.action.class(), || {
-                            trace::with_trace(job.trace, || match job.action {
-                                Action::Flush(owner, access) => {
-                                    block::approval::validate_barrier(
-                                        &owner,
-                                        &shared.block,
-                                        access,
-                                    )?;
-                                    Ok(Outcome::Complete)
-                                }
-                                Action::FileCommit(files, inode, offset, count) => {
-                                    files::validate_commit(&files, inode, offset, count)?;
-                                    Ok(Outcome::Complete)
-                                }
-                                Action::Control(owner, volume, epoch, control) => {
-                                    match control {
-                                        Control::Create(bytes) => {
-                                            owner.create(volume, epoch, bytes)?
-                                        }
-                                        Control::Grant(attachment) => {
-                                            owner.grant(volume, epoch, attachment)?
-                                        }
-                                        Control::Revoke(attachment) => {
-                                            owner.revoke(volume, epoch, attachment)?
-                                        }
-                                        Control::Delete => {
-                                            self.settle_pending(|| {
-                                                shared
-                                                    .block
-                                                    .has_pending_volume(owner.shard(), volume)
-                                            })?;
-                                            owner.delete(volume, epoch)?;
-                                        }
+                            trace::with_trace(job.trace, || {
+                                self.require_writable()?;
+                                match job.action {
+                                    Action::Flush(owner, access) => {
+                                        block::approval::validate_barrier(
+                                            &owner,
+                                            &shared.block,
+                                            access,
+                                        )?;
+                                        Ok(Outcome::Complete)
                                     }
-                                    Ok(Outcome::Complete)
+                                    Action::FileCommit(files, inode, offset, count) => {
+                                        files::validate_commit(&files, inode, offset, count)?;
+                                        Ok(Outcome::Complete)
+                                    }
+                                    Action::Control(owner, volume, epoch, control) => {
+                                        match control {
+                                            Control::Create(bytes) => {
+                                                owner.create(volume, epoch, bytes)?
+                                            }
+                                            Control::Grant(attachment) => {
+                                                owner.grant(volume, epoch, attachment)?
+                                            }
+                                            Control::Revoke(attachment) => {
+                                                owner.revoke(volume, epoch, attachment)?
+                                            }
+                                            Control::Delete => {
+                                                self.settle_pending(|| {
+                                                    shared
+                                                        .block
+                                                        .has_pending_volume(owner.shard(), volume)
+                                                })?;
+                                                owner.delete(volume, epoch)?;
+                                            }
+                                        }
+                                        Ok(Outcome::Complete)
+                                    }
+                                    _ => Err(Error::Corruption(
+                                        "approval command and reservation differ".into(),
+                                    )),
                                 }
-                                _ => Err(Error::Corruption(
-                                    "approval command and reservation differ".into(),
-                                )),
                             })
                         });
                         BatchOutcomes::single((receipt, outcome))
@@ -105,8 +108,8 @@ impl Runtime {
                         let mut batch_class = Class::Block;
 
                         // Pre-write Tier 1 authority check BEFORE assigning lane sequences or disk I/O.
-                        let active_quorum = match self.quorum.get() {
-                            Some(coord) => match coord.begin_batch_guard() {
+                        let active_quorum = match self.quorum_mode() {
+                            QuorumMode::Primary(coord) => match coord.begin_batch_guard() {
                                 Ok((term, guard)) => Some((coord, term, guard)),
                                 Err(error) => {
                                     let mut batch_outcomes = BatchOutcomes::new();
@@ -119,7 +122,21 @@ impl Runtime {
                                     return batch_outcomes;
                                 }
                             },
-                            None => None,
+                            QuorumMode::Follower => {
+                                let error = Error::Conflict(
+                                    "Tier 1 replica is a Follower; writes must route to the active Primary"
+                                        .into(),
+                                );
+                                let mut batch_outcomes = BatchOutcomes::new();
+                                for (idx, (receipt, job)) in items.into_iter().enumerate() {
+                                    replies[idx] = Some(job.reply);
+                                    drop(job.queued);
+                                    batch_outcomes
+                                        .push((receipt, Err(replicate_batch_error(&error))));
+                                }
+                                return batch_outcomes;
+                            }
+                            QuorumMode::Standalone => None,
                         };
 
                         // Phase 1: per-item protocol pre-checks & validate_epoch BEFORE

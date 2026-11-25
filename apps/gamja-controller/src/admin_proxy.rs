@@ -7,14 +7,14 @@ use crate::{
     audit::AuditInput,
     ca::JoinTokenRecord,
     consensus::{ConsensusEngine, ProposeError},
-    store::ControllerCommand,
+    store::{AgentRoleUpdate, ControllerCommand},
 };
 use contracts::{
-    agent::AgentAdmin,
+    agent::{AgentAdmin, NodeState, PromotePeer},
     controller::{
         AdminOpKind, AdminOpReply, AdminOpRequest, IssuedJoinToken, PeerRole, ReplicaGroupRecord,
     },
-    replication::ReplicaId,
+    replication::{ReplicaId, ReplicaRole},
 };
 use model::{Error, Result};
 use std::{
@@ -221,71 +221,20 @@ pub fn execute_admin_op(
             target_node_id,
             request,
         } => {
-            let (_, rpc_addr) = resolve_agent(consensus, &target_node_id)?;
+            let (replica_id, rpc_addr) = resolve_agent(consensus, &target_node_id)?;
             let client = build_agent_client(consensus, rpc_addr)?;
-            let (ok, outcome_label, detail, payload_json) = match client.planned_step_down(request)
-            {
-                Ok(reply) => (
-                    true,
-                    "ok".to_owned(),
-                    format!(
-                        "fenced_term={} final_order={}",
-                        reply.fenced_term, reply.final_order
+            let (ok, outcome_label, detail, payload_json, state_update) =
+                match client.planned_step_down(request) {
+                    Ok(reply) => (
+                        true,
+                        "ok".to_owned(),
+                        format!(
+                            "fenced_term={} final_order={}",
+                            reply.fenced_term, reply.final_order
+                        ),
+                        serde_json::to_string(&reply).ok(),
+                        Some((replica_id, NodeState::Fenced)),
                     ),
-                    serde_json::to_string(&reply).ok(),
-                ),
-                Err(err) => (false, "failed".to_owned(), err.to_string(), None),
-            };
-            record_agent_admin_audit(
-                consensus,
-                now_ms,
-                actor,
-                actor_role,
-                action,
-                target,
-                confirmation_digest,
-                ok,
-                outcome_label,
-                detail,
-                payload_json,
-                None,
-                None,
-            )
-        }
-        AdminOpKind::PromoteTerm {
-            target_node_id,
-            request,
-        } => {
-            let (_, rpc_addr) = resolve_agent(consensus, &target_node_id)?;
-            let client = build_agent_client(consensus, rpc_addr)?;
-            let (ok, outcome_label, detail, payload_json, group_update) =
-                match client.promote_term(request.clone()) {
-                    Ok(reply) => {
-                        let mut members = vec![reply.leader];
-                        for peer in &request.peers {
-                            if !members.contains(&peer.replica) {
-                                members.push(peer.replica);
-                            }
-                        }
-                        let group = ReplicaGroupRecord {
-                            group_id: request.group,
-                            leader_replica: reply.leader,
-                            term: reply.term,
-                            members,
-                            erasure: None,
-                            last_promotion_ms: now_ms,
-                        };
-                        (
-                            true,
-                            "ok".to_owned(),
-                            format!(
-                                "promoted leader={} term={} durable_order={}",
-                                reply.leader, reply.term, reply.durable_order
-                            ),
-                            serde_json::to_string(&reply).ok(),
-                            Some(group),
-                        )
-                    }
                     Err(err) => (false, "failed".to_owned(), err.to_string(), None, None),
                 };
             record_agent_admin_audit(
@@ -300,9 +249,129 @@ pub fn execute_admin_op(
                 outcome_label,
                 detail,
                 payload_json,
+                state_update,
                 None,
-                group_update,
             )
+        }
+        AdminOpKind::PromoteTerm {
+            target_node_id,
+            mut request,
+        } => {
+            let (target_replica, rpc_addr) = resolve_agent(consensus, &target_node_id)?;
+            let existing_group = consensus.store().find_replica_group(request.group)?;
+            let all_agents = consensus.store().list_agents()?;
+            if !request.force_subquorum
+                && request.peers.is_empty()
+                && let Some(ref grp) = existing_group
+            {
+                for &member_id in &grp.members {
+                    if member_id == target_replica {
+                        continue;
+                    }
+                    if let Some(rec) = all_agents.iter().find(|a| a.replica_id == member_id) {
+                        request.peers.push(PromotePeer {
+                            replica: member_id,
+                            node: rec.node_id.clone(),
+                            rpc_addr: rec.rpc_addr.clone(),
+                        });
+                    }
+                }
+            }
+            let client = build_agent_client(consensus, rpc_addr)?;
+            let (ok, outcome_label, detail, payload_json, group_update, agent_updates) =
+                match client.promote_term(request.clone()) {
+                    Ok(reply) => {
+                        let mut members = existing_group
+                            .as_ref()
+                            .map(|g| g.members.clone())
+                            .unwrap_or_default();
+                        if !members.contains(&reply.leader) {
+                            members.push(reply.leader);
+                        }
+                        for peer in &request.peers {
+                            if !members.contains(&peer.replica) {
+                                members.push(peer.replica);
+                            }
+                        }
+                        members.sort();
+                        let group = ReplicaGroupRecord {
+                            group_id: request.group,
+                            leader_replica: reply.leader,
+                            term: reply.term,
+                            members: members.clone(),
+                            erasure: existing_group.as_ref().and_then(|g| g.erasure),
+                            last_promotion_ms: now_ms,
+                            sub_quorum_fail_closed: false,
+                        };
+                        let mut updates = Vec::with_capacity(members.len());
+                        updates.push(AgentRoleUpdate {
+                            replica_id: reply.leader,
+                            role: ReplicaRole::Primary,
+                            node_state: Some(NodeState::Active),
+                            term: Some(reply.term),
+                            durable_order: Some(reply.durable_order),
+                            heartbeat_ms: Some(now_ms),
+                        });
+                        for member_id in members {
+                            if member_id != reply.leader {
+                                updates.push(AgentRoleUpdate {
+                                    replica_id: member_id,
+                                    role: ReplicaRole::Follower,
+                                    node_state: None,
+                                    term: None,
+                                    durable_order: None,
+                                    heartbeat_ms: None,
+                                });
+                            }
+                        }
+                        (
+                            true,
+                            "ok".to_owned(),
+                            format!(
+                                "promoted leader={} term={} durable_order={}",
+                                reply.leader, reply.term, reply.durable_order
+                            ),
+                            serde_json::to_string(&reply).ok(),
+                            Some(group),
+                            updates,
+                        )
+                    }
+                    Err(err) => (
+                        false,
+                        "failed".to_owned(),
+                        err.to_string(),
+                        None,
+                        None,
+                        Vec::new(),
+                    ),
+                };
+            let audit = AuditInput {
+                timestamp_ms: now_ms,
+                actor,
+                actor_role,
+                action,
+                target,
+                confirmation_digest,
+                outcome: outcome_label.clone(),
+                detail: detail.clone(),
+            };
+            let committed = consensus.propose(ControllerCommand::CommitFailoverUpdate {
+                group_update,
+                agent_updates,
+                audit: Some(audit),
+            })?;
+            let (_, entry) = committed.into_result()?;
+            let entry = entry.ok_or_else(|| {
+                Error::Corruption("missing audit entry after PromoteTerm commit".into())
+            })?;
+            Ok(AdminOpReply {
+                ok,
+                audit_seq: entry.seq,
+                audit_hash: entry.entry_hash,
+                outcome: outcome_label,
+                detail,
+                payload_json,
+            })
         }
         AdminOpKind::SealSegment {
             target_node_id,
@@ -414,29 +483,34 @@ fn record_agent_admin_audit(
     })
 }
 
+pub(crate) fn parse_agent_addr(rpc_addr: &str) -> Result<SocketAddr> {
+    rpc_addr
+        .parse::<SocketAddr>()
+        .ok()
+        .or_else(|| rpc_addr.to_socket_addrs().ok().and_then(|mut it| it.next()))
+        .ok_or(Error::InvalidArgument("invalid target agent rpc_addr"))
+}
+
 fn resolve_agent(consensus: &ConsensusEngine, node_id: &str) -> Result<(ReplicaId, SocketAddr)> {
     let agent = consensus
         .store()
         .find_agent_by_node_id(node_id)?
         .ok_or(Error::NotFound)?;
-    let addr = agent
-        .rpc_addr
-        .parse::<SocketAddr>()
-        .ok()
-        .or_else(|| {
-            agent
-                .rpc_addr
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut it| it.next())
-        })
-        .ok_or(Error::InvalidArgument("invalid target agent rpc_addr"))?;
+    let addr = parse_agent_addr(&agent.rpc_addr)?;
     Ok((agent.replica_id, addr))
 }
 
 fn build_agent_client(consensus: &ConsensusEngine, rpc_addr: SocketAddr) -> Result<AgentClient> {
+    build_agent_client_with_timeout(consensus, rpc_addr, Duration::from_secs(15))
+}
+
+pub(crate) fn build_agent_client_with_timeout(
+    consensus: &ConsensusEngine,
+    rpc_addr: SocketAddr,
+    timeout: Duration,
+) -> Result<AgentClient> {
     let tls = consensus.tls();
     let mut cfg = ClientConfig::mtls(rpc_addr);
-    cfg.timeout = Duration::from_secs(15);
+    cfg.timeout = timeout;
     AgentClient::with_tls(cfg, &tls.ca_pem, &tls.cert_pem, &tls.key_pem)
 }

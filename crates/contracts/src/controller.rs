@@ -324,6 +324,8 @@ pub struct ReplicaGroupRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub erasure: Option<ErasureScheme>,
     pub last_promotion_ms: u64,
+    #[serde(default)]
+    pub sub_quorum_fail_closed: bool,
 }
 
 impl ReplicaGroupRecord {
@@ -837,6 +839,51 @@ pub struct AdminOpReply {
     pub payload_json: Option<String>,
 }
 
+/// Emergency break-glass sub-quorum manual recovery request (`POST /v1/ctrl/admin/force-recover`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForceRecoverRequest {
+    pub group_id: ReplicaGroupId,
+    pub target_replica: ReplicaId,
+    pub confirm_subquorum_recovery: bool,
+    #[serde(default)]
+    pub actor: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+impl ForceRecoverRequest {
+    pub fn validate(&self) -> Result<()> {
+        self.group_id.validate()?;
+        self.target_replica.validate()?;
+        if !self.confirm_subquorum_recovery {
+            return Err(Error::InvalidArgument(
+                "force-recover requires confirm_subquorum_recovery = true",
+            ));
+        }
+        if self.actor.len() > MAX_AUDIT_FIELD_BYTES || self.reason.len() > MAX_AUDIT_DETAIL_BYTES {
+            return Err(Error::InvalidArgument(
+                "force-recover actor or reason exceeds allowed length",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Outcome of an audited emergency break-glass sub-quorum recovery (`POST /v1/ctrl/admin/force-recover`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForceRecoverReply {
+    pub ok: bool,
+    pub group: ReplicaGroupRecord,
+    pub durable_order: u64,
+    pub audit_seq: u64,
+    #[serde(with = "hex32_serde")]
+    pub audit_hash: [u8; 32],
+    #[serde(default)]
+    pub detail: String,
+}
+
 /// Raft-lite leader election vote request (`POST /v1/ctrl/consensus/vote`, `PeerRole::Controller` only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1078,6 +1125,40 @@ mod tests {
             .validate()
             .is_err()
         );
+
+        let group_id = ReplicaGroupId([0xaa; 16]);
+        let target_replica = ReplicaId([0xbb; 16]);
+        assert!(
+            ForceRecoverRequest {
+                group_id,
+                target_replica,
+                confirm_subquorum_recovery: false,
+                actor: "ops".into(),
+                reason: "break glass".into(),
+            }
+            .validate()
+            .is_err()
+        );
+        ForceRecoverRequest {
+            group_id,
+            target_replica,
+            confirm_subquorum_recovery: true,
+            actor: "ops".into(),
+            reason: "break glass".into(),
+        }
+        .validate()?;
+
+        let rec = ReplicaGroupRecord {
+            group_id,
+            leader_replica: target_replica,
+            term: AuthorityTerm(2),
+            members: vec![target_replica],
+            erasure: None,
+            last_promotion_ms: 1000,
+            sub_quorum_fail_closed: false,
+        };
+        assert!(!rec.sub_quorum_fail_closed);
+        rec.validate()?;
         Ok(())
     }
 }

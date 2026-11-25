@@ -86,6 +86,7 @@ default-filter = """
 | (package(gamja-controller) & binary(integration) & (
     test(/^quorum_ha::/)
   | test(/^audit_chain::/)
+  | test(/^failover::/)
 ))
 | (package(gamja-agent) & binary(integration) & (
     test(/^asymmetric_replication::/)

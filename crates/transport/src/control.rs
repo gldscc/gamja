@@ -13,9 +13,9 @@ use crate::{
 use contracts::controller::{
     AdminOpReply, AdminOpRequest, AuditListReply, AuditListRequest, ClusterSnapshot,
     ConsensusHeartbeat, ConsensusHeartbeatReply, DiscoverReply, DiscoverRequest, EnrollReply,
-    EnrollRequest, HeartbeatReply, HeartbeatRequest, IssuedJoinToken, JoinTokenSpec,
-    JoinTokenSummary, LeaderRedirect, RenewReply, RenewRequest, RevokeJoinTokenRequest, VoteReply,
-    VoteRequest,
+    EnrollRequest, ForceRecoverReply, ForceRecoverRequest, HeartbeatReply, HeartbeatRequest,
+    IssuedJoinToken, JoinTokenSpec, JoinTokenSummary, LeaderRedirect, RenewReply, RenewRequest,
+    RevokeJoinTokenRequest, VoteReply, VoteRequest,
 };
 use model::{ChunkId, Error, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -471,6 +471,15 @@ impl ControllerClient {
         request.validate()?;
         self.post_json(
             "/v1/ctrl/admin/execute",
+            request,
+            Some(Duration::from_secs(30)),
+        )
+    }
+
+    pub fn force_recover(&self, request: &ForceRecoverRequest) -> Result<ForceRecoverReply> {
+        request.validate()?;
+        self.post_json(
+            "/v1/ctrl/admin/force-recover",
             request,
             Some(Duration::from_secs(30)),
         )

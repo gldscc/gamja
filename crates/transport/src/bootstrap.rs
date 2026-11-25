@@ -13,7 +13,7 @@ use crate::{
 use constant_time_eq::constant_time_eq_32;
 use contracts::{
     agent::NodeState,
-    controller::{AgentRecord, DiscoverRequest, MAX_DISCOVER_WAIT_MS},
+    controller::{AgentRecord, DiscoverRequest, MAX_DISCOVER_WAIT_MS, ReplicaGroupRecord},
     replication::ReplicaRole,
 };
 use model::{Error, Result};
@@ -772,7 +772,7 @@ impl BootstrapHandle {
             since_revision: 0,
             wait_timeout_ms: 0,
         })?;
-        let endpoints = agents_to_endpoints(&reply.agents);
+        let endpoints = agents_to_endpoints_with_groups(&reply.agents, &reply.replica_groups);
         self.agent_pool
             .replace_endpoints(reply.revision, endpoints)?;
         Ok(reply.revision)
@@ -926,13 +926,13 @@ pub fn bootstrap(
                 since_revision: 0,
                 wait_timeout_ms: 0,
             })?;
-            let initial_endpoints = agents_to_endpoints(&initial_reply.agents);
-            let agent_pool = AgentPool::new(initial_endpoints, pool_cfg)?;
+            let initial_endpoints = agents_to_endpoints_with_groups(
+                &initial_reply.agents,
+                &initial_reply.replica_groups,
+            );
+            let agent_pool = AgentPool::new(initial_endpoints.clone(), pool_cfg)?;
             if initial_reply.revision > 0 {
-                let _ = agent_pool.replace_endpoints(
-                    initial_reply.revision,
-                    agents_to_endpoints(&initial_reply.agents),
-                );
+                let _ = agent_pool.replace_endpoints(initial_reply.revision, initial_endpoints);
             }
 
             let pki_slot = Arc::new(RwLock::new(pki_material));
@@ -959,7 +959,10 @@ pub fn bootstrap(
                                     Ok(reply) => {
                                         if reply.revision > rev {
                                             rev = reply.revision;
-                                            let eps = agents_to_endpoints(&reply.agents);
+                                            let eps = agents_to_endpoints_with_groups(
+                                                &reply.agents,
+                                                &reply.replica_groups,
+                                            );
                                             let _ = pool.replace_endpoints(rev, eps);
                                         }
                                     }
@@ -1065,6 +1068,16 @@ fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
 
 /// Convert controller `AgentRecord`s into deterministic [`AgentEndpoint`] entries for [`AgentPool`].
 pub fn agents_to_endpoints(agents: &[AgentRecord]) -> Vec<AgentEndpoint> {
+    agents_to_endpoints_with_groups(agents, &[])
+}
+
+/// Convert controller `AgentRecord`s + authoritative `ReplicaGroupRecord`s into deterministic
+/// [`AgentEndpoint`] entries for [`AgentPool`], prioritizing the current group leader Primary
+/// and deprioritizing stale/fenced or sub-quorum fail-closed endpoints.
+pub fn agents_to_endpoints_with_groups(
+    agents: &[AgentRecord],
+    replica_groups: &[ReplicaGroupRecord],
+) -> Vec<AgentEndpoint> {
     let mut endpoints = Vec::with_capacity(agents.len());
     for rec in agents {
         let addr = rec.rpc_addr.parse::<SocketAddr>().ok().or_else(|| {
@@ -1076,7 +1089,13 @@ pub fn agents_to_endpoints(agents: &[AgentRecord]) -> Vec<AgentEndpoint> {
         let Some(address) = addr else {
             continue;
         };
-        let is_primary = !matches!(rec.role, ReplicaRole::Follower);
+        let group = replica_groups
+            .iter()
+            .find(|g| g.members.contains(&rec.replica_id));
+        let is_primary = match group {
+            Some(g) => !g.sub_quorum_fail_closed && g.leader_replica == rec.replica_id,
+            None => !matches!(rec.role, ReplicaRole::Follower),
+        };
         let ready = matches!(rec.node_state, NodeState::Active | NodeState::Cordoned);
         endpoints.push(AgentEndpoint {
             node_id: rec.node_id.clone(),
@@ -1239,5 +1258,63 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn agents_to_endpoints_with_groups_prioritizes_group_leader_and_handles_subquorum() {
+        use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
+        let r1 = ReplicaId([1; 16]);
+        let r2 = ReplicaId([2; 16]);
+        let r3 = ReplicaId([3; 16]);
+        let mk_agent = |replica_id, node_id: &str, port: u16, role, node_state| AgentRecord {
+            replica_id,
+            pool_id: "01".repeat(16),
+            node_id: node_id.to_owned(),
+            rack: "rack-1".to_owned(),
+            rpc_addr: format!("127.0.0.1:{port}"),
+            metrics_addr: None,
+            role,
+            node_state,
+            last_heartbeat_ms: 1000,
+            last_status: None,
+        };
+        let agents = vec![
+            mk_agent(r1, "agent-1", 7001, ReplicaRole::Primary, NodeState::Active),
+            mk_agent(
+                r2,
+                "agent-2",
+                7002,
+                ReplicaRole::Follower,
+                NodeState::Active,
+            ),
+            mk_agent(
+                r3,
+                "agent-3",
+                7003,
+                ReplicaRole::Follower,
+                NodeState::Active,
+            ),
+        ];
+        // Controller promoted r2 at term 2 -> r2 must sort first even before r1's AgentRecord role flips.
+        let promoted_group = ReplicaGroupRecord {
+            group_id: ReplicaGroupId([9; 16]),
+            leader_replica: r2,
+            term: AuthorityTerm(2),
+            members: vec![r1, r2, r3],
+            erasure: None,
+            last_promotion_ms: 2000,
+            sub_quorum_fail_closed: false,
+        };
+        let eps = agents_to_endpoints_with_groups(&agents, std::slice::from_ref(&promoted_group));
+        assert_eq!(eps[0].node_id, "agent-2");
+        assert!(eps[0].is_primary && eps[0].ready);
+        assert!(!eps[1].is_primary);
+        assert!(!eps[2].is_primary);
+
+        // Under sub_quorum_fail_closed, no endpoint is advertised as Primary.
+        let mut subq = promoted_group;
+        subq.sub_quorum_fail_closed = true;
+        let eps_subq = agents_to_endpoints_with_groups(&agents, &[subq]);
+        assert!(eps_subq.iter().all(|ep| !ep.is_primary));
     }
 }

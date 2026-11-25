@@ -29,7 +29,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub use applier::{CatchupReport, ReplicaApplier};
+pub use applier::{CatchupReport, ReplicaApplier, StepDownHook};
 pub use auto_sealer::{
     AutoSealReport, AutoSealer, AutoSealerConfig, has_sufficient_domains,
     read_closed_segment_bytes, segment_id_for_ref,

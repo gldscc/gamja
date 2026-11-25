@@ -308,6 +308,9 @@ impl AgentAdmin for AgentAdminService {
             .as_ref()
             .ok_or(Error::InvalidArgument("replication is not configured"))?;
         let reply = repl.promote_term(request)?;
+        if !self.store.is_fenced() && self.current_node_state() == NodeState::Fenced {
+            *self.node_state.write().unwrap_or_else(|e| e.into_inner()) = NodeState::Active;
+        }
         self.wake_heartbeat();
         Ok(reply)
     }
@@ -467,13 +470,20 @@ impl AgentNode {
         let limits = config.limits.build()?;
 
         let server_slot: Arc<Mutex<Option<ServerHandle>>> = Arc::new(Mutex::new(None));
+        let repl_slot: Arc<Mutex<Option<Arc<ReplicationCluster>>>> = Arc::new(Mutex::new(None));
         let reload_slot = server_slot.clone();
+        let reload_repl = repl_slot.clone();
         let on_tls_reload: TlsReloadCallback = Arc::new(move |cert, key, ca| {
             let guard = reload_slot
                 .lock()
                 .map_err(|_| Error::ResourceExhausted("agent server slot poisoned".into()))?;
             if let Some(server) = guard.as_ref() {
                 server.reload_tls(cert, key, ca)?;
+            }
+            if let Ok(rguard) = reload_repl.lock()
+                && let Some(repl) = rguard.as_ref()
+            {
+                repl.update_tls(ca, cert, key);
             }
             Ok(())
         });
@@ -538,6 +548,7 @@ impl AgentNode {
                 .map(|s| (s.ca.as_slice(), s.cert.as_slice(), s.key.as_slice()))
         };
 
+        let heartbeat_wake = Arc::new((Mutex::new(false), Condvar::new()));
         let replication = config
             .replication
             .as_ref()
@@ -550,9 +561,13 @@ impl AgentNode {
                     owner.as_ref(),
                     tls_tuple,
                     bearer_token.as_deref().map(String::as_str),
+                    heartbeat_wake.clone(),
                 )
             })
             .transpose()?;
+        if let Some(repl) = &replication {
+            *repl_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(repl.clone());
+        }
 
         let approval_workers =
             ApprovalWorkers::start(&[(owner.as_ref(), config.max_blocking_workers)])?;
@@ -657,7 +672,6 @@ impl AgentNode {
             config.gc.to_online_gc_config(),
         )?);
 
-        let heartbeat_wake = Arc::new((Mutex::new(false), Condvar::new()));
         let admin = Arc::new(AgentAdminService {
             node_id: config.node_id.clone(),
             rack: config.rack.clone(),

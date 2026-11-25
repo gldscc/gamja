@@ -13,7 +13,8 @@ use contracts::{
     controller::{AgentRecord, AuditEntry, JoinTokenSummary, ReplicaGroupRecord},
     replication::{
         AuthorityTerm, FetchLogReply, FetchLogRequest, MAX_FETCH_LOG_BYTES, MAX_FETCH_LOG_ENTRIES,
-        ReplicaGroupId, ReplicaId, ReplicateReply, ReplicatedBatch, ReplicatedEntry,
+        MAX_REPLICAS_PER_GROUP, ReplicaGroupId, ReplicaId, ReplicaRole, ReplicateReply,
+        ReplicatedBatch, ReplicatedEntry,
     },
 };
 use kv::{Database, Table, TableDefinition};
@@ -70,6 +71,22 @@ pub struct RaftMeta {
     pub audit_head_hash: [u8; 32],
 }
 
+/// Atomic per-agent role/state update applied alongside a Tier 1 failover or recovery commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentRoleUpdate {
+    pub replica_id: ReplicaId,
+    pub role: ReplicaRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_state: Option<NodeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term: Option<AuthorityTerm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_order: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_ms: Option<u64>,
+}
+
 /// Deterministic state-machine command replicated inside `ReplicatedBatch`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
@@ -119,6 +136,16 @@ pub enum ControllerCommand {
         agent_state_update: Option<(ReplicaId, NodeState)>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         group_update: Option<ReplicaGroupRecord>,
+    },
+    /// Atomically commit Tier 1 failover/recovery group metadata, agent role/state flips,
+    /// and an optional immutable BLAKE3 audit entry, bumping discovery revision.
+    CommitFailoverUpdate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_update: Option<ReplicaGroupRecord>,
+        #[serde(default)]
+        agent_updates: Vec<AgentRoleUpdate>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit: Option<AuditInput>,
     },
 }
 
@@ -748,6 +775,31 @@ impl ControllerStore {
         Ok(agents.into_iter().find(|a| a.node_id == node_id))
     }
 
+    pub fn find_agent_by_replica_id(&self, replica_id: ReplicaId) -> Result<Option<AgentRecord>> {
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(AGENTS)?;
+        let Some(val) = table.get(replica_id.as_bytes().as_slice())? else {
+            return Ok(None);
+        };
+        let rec: AgentRecord = serde_json::from_slice(val.value())
+            .map_err(|_| Error::Corruption("corrupt agents record".into()))?;
+        Ok(Some(rec))
+    }
+
+    pub fn find_replica_group(
+        &self,
+        group_id: ReplicaGroupId,
+    ) -> Result<Option<ReplicaGroupRecord>> {
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(REPLICA_GROUPS)?;
+        let Some(val) = table.get(group_id.as_bytes().as_slice())? else {
+            return Ok(None);
+        };
+        let rec: ReplicaGroupRecord = serde_json::from_slice(val.value())
+            .map_err(|_| Error::Corruption("corrupt replica_groups record".into()))?;
+        Ok(Some(rec))
+    }
+
     pub fn list_replica_groups(&self) -> Result<Vec<ReplicaGroupRecord>> {
         let tx = self.db.begin_read()?;
         let table = tx.open_table(REPLICA_GROUPS)?;
@@ -1042,7 +1094,131 @@ fn apply_command_in_tx(
                 audit: Some(Box::new(entry)),
             })
         }
-        ControllerCommand::UpsertAgent { record } => {
+        ControllerCommand::UpsertAgent { mut record } => {
+            // Reconcile Tier 1 replica group registration & prevent stale-term Primary hijack.
+            let group_id = record
+                .last_status
+                .as_ref()
+                .and_then(|s| s.group_id)
+                .filter(|_| record.role != ReplicaRole::Standalone);
+            let reported_term = record
+                .last_status
+                .as_ref()
+                .map_or(AuthorityTerm(1), |s| s.last_term);
+            if let Some(gid) = group_id {
+                let existing_group = {
+                    let grp_tbl = tx.open_table(REPLICA_GROUPS)?;
+                    grp_tbl
+                        .get(gid.as_bytes().as_slice())?
+                        .map(|g| {
+                            serde_json::from_slice::<ReplicaGroupRecord>(g.value()).map_err(|_| {
+                                Error::Corruption("corrupt replica_groups record".into())
+                            })
+                        })
+                        .transpose()?
+                };
+                match existing_group {
+                    Some(mut grp) => {
+                        let mut grp_changed = false;
+                        if !grp.members.contains(&record.replica_id)
+                            && grp.members.len() < MAX_REPLICAS_PER_GROUP
+                        {
+                            grp.members.push(record.replica_id);
+                            grp.members.sort();
+                            grp_changed = true;
+                        }
+                        if reported_term < grp.term {
+                            // Returning stale-term replica MUST NOT reclaim Primary in discovery.
+                            if record.replica_id != grp.leader_replica {
+                                record.role = ReplicaRole::Follower;
+                                if let Some(st) = record.last_status.as_mut() {
+                                    st.role = ReplicaRole::Follower;
+                                }
+                                record.node_state = NodeState::Fenced;
+                            }
+                        } else if reported_term == grp.term {
+                            if record.role == ReplicaRole::Primary
+                                && record.replica_id != grp.leader_replica
+                            {
+                                if grp.last_promotion_ms == 0 {
+                                    let cur_leader_is_follower = {
+                                        let agents_tbl = tx.open_table(AGENTS)?;
+                                        agents_tbl
+                                            .get(grp.leader_replica.as_bytes().as_slice())?
+                                            .and_then(|g| {
+                                                serde_json::from_slice::<AgentRecord>(g.value())
+                                                    .ok()
+                                            })
+                                            .is_some_and(|a| a.role == ReplicaRole::Follower)
+                                    };
+                                    if cur_leader_is_follower {
+                                        grp.leader_replica = record.replica_id;
+                                        grp_changed = true;
+                                    } else {
+                                        record.role = ReplicaRole::Follower;
+                                    }
+                                } else {
+                                    record.role = ReplicaRole::Follower;
+                                }
+                            }
+                        } else {
+                            // Strictly higher term observed from a live agent.
+                            grp.term = reported_term;
+                            if record.role == ReplicaRole::Primary {
+                                grp.leader_replica = record.replica_id;
+                            }
+                            grp_changed = true;
+                        }
+                        if grp_changed {
+                            let mut grp_tbl = tx.open_table(REPLICA_GROUPS)?;
+                            let grp_bytes = encode(&grp)?;
+                            grp_tbl.insert(gid.as_bytes().as_slice(), grp_bytes.as_slice())?;
+                        }
+                    }
+                    None if record.role == ReplicaRole::Primary => {
+                        let init_term = if reported_term.0 == 0 {
+                            AuthorityTerm(1)
+                        } else {
+                            reported_term
+                        };
+                        // Gather any Followers for this group that already sent heartbeats
+                        // before the Primary finished booting.
+                        let mut members = vec![record.replica_id];
+                        let agents_tbl = tx.open_table(AGENTS)?;
+                        for row in agents_tbl.iter()? {
+                            let (_, val) = row?;
+                            if let Ok(existing) = serde_json::from_slice::<AgentRecord>(val.value())
+                                && existing.last_status.as_ref().and_then(|s| s.group_id)
+                                    == Some(gid)
+                                && !members.contains(&existing.replica_id)
+                                && members.len() < MAX_REPLICAS_PER_GROUP
+                            {
+                                members.push(existing.replica_id);
+                            }
+                        }
+                        drop(agents_tbl);
+                        members.sort();
+                        let new_grp = ReplicaGroupRecord {
+                            group_id: gid,
+                            leader_replica: record.replica_id,
+                            term: init_term,
+                            members,
+                            erasure: None,
+                            last_promotion_ms: 0,
+                            sub_quorum_fail_closed: false,
+                        };
+                        let mut grp_tbl = tx.open_table(REPLICA_GROUPS)?;
+                        let grp_bytes = encode(&new_grp)?;
+                        grp_tbl.insert(gid.as_bytes().as_slice(), grp_bytes.as_slice())?;
+                    }
+                    None => {
+                        // A Follower heartbeated before its Primary established the group:
+                        // store it in AGENTS and wait for the Primary to register the group so
+                        // FailoverReconciler never prematurely promotes during initial bootstrap.
+                    }
+                }
+            }
+
             let mut tbl = tx.open_table(AGENTS)?;
             if tbl.get(record.replica_id.as_bytes().as_slice())?.is_none()
                 && tbl.len()? >= MAX_RECORDS
@@ -1149,6 +1325,9 @@ fn apply_command_in_tx(
                     let mut rec: AgentRecord = serde_json::from_slice(&raw)
                         .map_err(|_| Error::Corruption("corrupt agents record".into()))?;
                     rec.node_state = new_state;
+                    if let Some(st) = rec.last_status.as_mut() {
+                        st.node_state = new_state;
+                    }
                     let bytes = encode(&rec)?;
                     tbl.insert(replica_id.as_bytes().as_slice(), bytes.as_slice())?;
                 }
@@ -1169,6 +1348,72 @@ fn apply_command_in_tx(
             Ok(ApplyOutcome::Ok {
                 revision: meta.revision,
                 audit: Some(Box::new(entry)),
+            })
+        }
+        ControllerCommand::CommitFailoverUpdate {
+            group_update,
+            agent_updates,
+            audit,
+        } => {
+            if let Some(group) = group_update {
+                let mut tbl = tx.open_table(REPLICA_GROUPS)?;
+                let bytes = encode(&group)?;
+                tbl.insert(group.group_id.as_bytes().as_slice(), bytes.as_slice())?;
+            }
+            if !agent_updates.is_empty() {
+                let mut tbl = tx.open_table(AGENTS)?;
+                for upd in agent_updates {
+                    if let Some(raw) = tbl
+                        .get(upd.replica_id.as_bytes().as_slice())?
+                        .map(|g| g.value().to_vec())
+                    {
+                        let mut rec: AgentRecord = serde_json::from_slice(&raw)
+                            .map_err(|_| Error::Corruption("corrupt agents record".into()))?;
+                        rec.role = upd.role;
+                        if let Some(state) = upd.node_state {
+                            rec.node_state = state;
+                        }
+                        if let Some(hb) = upd.heartbeat_ms {
+                            rec.last_heartbeat_ms = hb;
+                        }
+                        if let Some(st) = rec.last_status.as_mut() {
+                            st.role = upd.role;
+                            if let Some(state) = upd.node_state {
+                                st.node_state = state;
+                            }
+                            if let Some(term) = upd.term {
+                                st.last_term = term;
+                                if let Some(repl) = st.replication.as_mut() {
+                                    repl.role = upd.role;
+                                    repl.term = term;
+                                }
+                            }
+                            if let Some(ord) = upd.durable_order {
+                                st.last_order = st.last_order.max(ord);
+                                st.committed_order = st.committed_order.max(ord);
+                                st.applied_order = st.applied_order.max(ord);
+                            }
+                        }
+                        let bytes = encode(&rec)?;
+                        tbl.insert(upd.replica_id.as_bytes().as_slice(), bytes.as_slice())?;
+                    }
+                }
+            }
+            let entry = if let Some(audit_input) = audit {
+                let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
+                Some(Box::new(append_audit_entry(
+                    &mut audit_tbl,
+                    &mut meta.audit_head_seq,
+                    &mut meta.audit_head_hash,
+                    audit_input,
+                )?))
+            } else {
+                None
+            };
+            meta.revision = meta.revision.saturating_add(1);
+            Ok(ApplyOutcome::Ok {
+                revision: meta.revision,
+                audit: entry,
             })
         }
     }
