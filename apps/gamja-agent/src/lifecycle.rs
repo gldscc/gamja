@@ -7,8 +7,8 @@ use contracts::{
         StepDownRequest,
     },
     replication::{
-        AuthorityTerm, MAX_SEGMENT_BYTES, PeerStatus, QuorumReplica, ReconcileReport,
-        ReplicationStatus, SegmentId, ShardKey, ShardStore,
+        AuthorityTerm, ErasureScheme, MAX_SEGMENT_BYTES, PeerStatus, QuorumReplica,
+        ReconcileReport, ReplicationStatus, SegmentId, ShardKey, ShardStore, StripeManifest,
     },
 };
 use model::{Error, Result, io};
@@ -337,7 +337,7 @@ pub struct ReplicationCluster {
     runtime: Arc<Runtime>,
     local_shards: Arc<LocalShardStore>,
     healer: Arc<SelfHealer>,
-    _sealer: Arc<SegmentSealer>,
+    sealer: Arc<SegmentSealer>,
     coordinator: Option<Arc<QuorumCoordinator>>,
     applier: Arc<ReplicaApplier>,
     peers: Vec<PeerEndpoint>,
@@ -439,7 +439,7 @@ impl ReplicationCluster {
             runtime,
             local_shards,
             healer,
-            _sealer: sealer,
+            sealer,
             coordinator,
             applier,
             peers,
@@ -616,6 +616,33 @@ impl ReplicationCluster {
             bytes_sealed: 0,
             detail: "no unsealed closed segments queued".into(),
         })
+    }
+
+    pub fn seal_segment_bytes(
+        &self,
+        segment: SegmentId,
+        bytes: &[u8],
+        scheme: Option<ErasureScheme>,
+    ) -> Result<StripeManifest> {
+        self.require_active_primary()?;
+        let _guard = self
+            .reconcile_lock
+            .lock()
+            .map_err(|_| Error::OutcomeUnknown("reconcile mutex poisoned".into()))?;
+        let snapshot = self.build_cluster_snapshot()?;
+        let exclude = std::collections::BTreeSet::new();
+        self.sealer.seal_bytes(
+            bytes,
+            pool::replication::SealRequest {
+                group: self.config.group_id,
+                segment,
+                scheme: scheme.unwrap_or(self.config.erasure),
+                targets: &snapshot.targets,
+                exclude_replicas: &exclude,
+                stores: &snapshot.stores,
+                manifests: self.runtime.as_ref(),
+            },
+        )
     }
 
     pub fn shutdown_coordinator(&self) {

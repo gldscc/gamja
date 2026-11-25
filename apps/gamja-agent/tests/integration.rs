@@ -1,3 +1,8 @@
+#[path = "integration/asymmetric_replication.rs"]
+mod asymmetric_replication;
+#[path = "integration/shared_approval.rs"]
+mod shared_approval;
+
 use contracts::{
     ObjectService, StateStore,
     agent::{AgentAdmin, DeviceOpRequest, NodeState, NodeStateRequest, OnlineGcRequest},

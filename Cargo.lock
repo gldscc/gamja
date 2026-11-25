@@ -849,31 +849,18 @@ dependencies = [
 name = "gamja"
 version = "0.1.0"
 dependencies = [
- "async-trait",
- "auth",
  "base64 0.22.1",
  "contracts",
- "dashboard",
  "ed25519-dalek",
- "filesystem",
- "gamja-controller",
  "hmac 0.12.1",
- "http",
  "ipnet",
  "jsonwebtoken",
- "metadata",
  "model",
- "nfs",
  "nfs-v4",
- "node",
- "objects",
- "onc-rpc-client",
  "onc-xdr",
  "placement",
  "pool",
- "registry",
  "reqwest",
- "s3",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -883,7 +870,6 @@ dependencies = [
  "transport",
  "url",
  "volume",
- "webdav",
  "zeroize",
 ]
 
@@ -910,6 +896,35 @@ dependencies = [
  "toml",
  "transport",
  "volume",
+ "zeroize",
+]
+
+[[package]]
+name = "gamja-console"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "auth",
+ "base64 0.22.1",
+ "contracts",
+ "dashboard",
+ "getrandom 0.4.3",
+ "hmac 0.12.1",
+ "http",
+ "ipnet",
+ "model",
+ "placement",
+ "registry",
+ "reqwest",
+ "s3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml",
+ "transport",
+ "url",
  "zeroize",
 ]
 

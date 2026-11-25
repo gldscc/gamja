@@ -355,6 +355,16 @@ impl Authority {
             .await?
             .allows(action, resource))
     }
+    pub(crate) async fn admin_context(
+        &self,
+        cookie: &str,
+        csrf: Option<&str>,
+    ) -> Result<(String, crate::user::Access)> {
+        self.require_admin(cookie, csrf).await?;
+        let (session_key, session, _) = self.session(cookie).await?;
+        let access = self.principal_access(&session.principal).await?;
+        Ok((session_key, access))
+    }
     pub(crate) async fn require_resource(
         &self,
         cookie: &str,

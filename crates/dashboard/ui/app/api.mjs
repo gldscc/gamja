@@ -29,6 +29,31 @@ export async function request(path, options = {}) {
 export const getSession = (options) => request('/auth/session', options);
 export const getAuthStatus = (options) => request('/auth/status', options);
 export const getSnapshot = (options) => request('/console/api/snapshot', options);
+export const getClusterSnapshot = (options) => request('/console/api/cluster/snapshot', options);
+export const getAuditLog = ({ after_seq = 0, limit = 64 } = {}, options = {}) =>
+  request(
+    `/console/api/admin/audit?${new URLSearchParams({
+      after_seq: String(after_seq),
+      limit: String(limit),
+    })}`,
+    options,
+  );
+export const previewAdminOp = (op, csrf) =>
+  request('/console/api/admin/ops/preview', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify({ op }),
+  });
+export const executeAdminOp = (op, confirmationToken, confirmTarget, csrf) =>
+  request('/console/api/admin/ops', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify({
+      op,
+      confirmation_token: confirmationToken,
+      confirm_target: confirmTarget,
+    }),
+  });
 export const operate = (command, confirmation, csrf) =>
   request('/console/api/operations', {
     method: 'POST',

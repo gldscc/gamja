@@ -135,32 +135,42 @@ docker run \
     cargo nextest --version
 
     if [[ "${CI_MODE}" == "ci" ]]; then
-      step "1/6 Format check (cargo fmt --all --check)"
+      step "1/7 Format check (cargo fmt --all --check)"
       cargo fmt --all --check
 
-      step "2/6 Clippy workspace (--all-targets -D warnings)"
+      step "2/7 Strict 9-binary MSA Cargo DAG isolation proof"
+      bash .config/checks/dag.sh
+
+      step "3/7 Clippy workspace (--all-targets -D warnings)"
       cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      step "3/6 Fast workspace tests (GAMJA_TEST_FAST_SYNC=1, ext4 /tmp, nextest --profile fast)"
+      step "4/7 Build all 9 MSA binaries + Fast workspace & MSA E2E tests (GAMJA_TEST_FAST_SYNC=1, ext4 /tmp)"
+      cargo build --locked \
+        -p gamja-controller -p gamja-agent \
+        -p gamja-gw-s3 -p gamja-gw-nfs -p gamja-gw-registry -p gamja-gw-webdav \
+        -p gamja-console -p gamja-csi -p gamja
       rm -rf /tmp/gamja-fast && mkdir -p /tmp/gamja-fast
       GAMJA_TEST_FAST_SYNC=1 TMPDIR=/tmp/gamja-fast cargo nextest run --locked --workspace --profile fast
       rm -rf /tmp/gamja-fast
 
-      step "4/6 Dashboard UI tests (node --test crates/dashboard/tests/ui.mjs)"
+      step "5/7 Dashboard UI tests (node --test crates/dashboard/tests/ui.mjs)"
       node --test crates/dashboard/tests/ui.mjs
 
-      step "5/6 Durability & crash recovery tests (GAMJA_TEST_FAST_SYNC=0, real OS sync, ext4 /tmp)"
+      step "6/7 Durability, SIGKILL, 2-Tier replication & MSA real-sync tests (GAMJA_TEST_FAST_SYNC=0, ext4 /tmp)"
       rm -rf /tmp/gamja-durability && mkdir -p /tmp/gamja-durability
       GAMJA_TEST_FAST_SYNC=0 TMPDIR=/tmp/gamja-durability cargo nextest run --locked --workspace --profile durability
       rm -rf /tmp/gamja-durability
 
-      step "6/6 Deploy render checks (Helm & Docker Compose native check-config)"
-      cargo build --locked -p gamja
+      step "7/7 Deploy render checks (Helm & Docker Compose native check-config)"
       GAMJA_BIN=/cargo-cache/target/debug/gamja \
         GAMJA_COMPOSE_BIN=/usr/local/bin/docker-compose \
         python3 .config/checks/deploy.py
     elif [[ "${CI_MODE}" == "nightly" ]]; then
       step "1/2 Heavy stress tests (GAMJA_TEST_FAST_SYNC=0, real OS sync, ext4 /tmp)"
+      cargo build --locked \
+        -p gamja-controller -p gamja-agent \
+        -p gamja-gw-s3 -p gamja-gw-nfs -p gamja-gw-registry -p gamja-gw-webdav \
+        -p gamja-console -p gamja-csi -p gamja
       rm -rf /tmp/gamja-heavy && mkdir -p /tmp/gamja-heavy
       GAMJA_TEST_FAST_SYNC=0 TMPDIR=/tmp/gamja-heavy cargo nextest run --locked --workspace --profile heavy --run-ignored only
       rm -rf /tmp/gamja-heavy

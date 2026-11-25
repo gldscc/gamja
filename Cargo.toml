@@ -8,6 +8,7 @@ members = [
     "apps/gamja-gw-nfs",
     "apps/gamja-gw-registry",
     "apps/gamja-gw-webdav",
+    "apps/gamja-console",
     "apps/gamja-csi",
     "apps/bench",
     "crates/model",

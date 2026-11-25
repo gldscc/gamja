@@ -28,6 +28,36 @@ pub trait ConsoleUi: Send + Sync {
     fn asset(&self, path: &str) -> Option<ConsoleAsset>;
     /// Called only after the authority has authenticated a console administrator.
     fn snapshot(&self) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>>;
+    /// Optional cluster-wide observability snapshot (`GET /console/api/cluster/snapshot`).
+    fn cluster_snapshot(&self) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
+        Box::pin(async { Err(Error::NotFound) })
+    }
+    /// Optional paginated immutable audit log (`GET /console/api/admin/audit`).
+    fn audit_log(
+        &self,
+        _after_seq: u64,
+        _limit: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
+        Box::pin(async { Err(Error::NotFound) })
+    }
+    /// Optional 2-step confirmation preview (`POST /console/api/admin/ops/preview`).
+    fn preview_admin_op(
+        &self,
+        _actor: String,
+        _session_id: String,
+        _bytes: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
+        Box::pin(async { Err(Error::NotFound) })
+    }
+    /// Optional 2-step guarded & audited admin execution (`POST /console/api/admin/ops`).
+    fn execute_admin_op(
+        &self,
+        _actor: String,
+        _session_id: String,
+        _bytes: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
+        Box::pin(async { Err(Error::NotFound) })
+    }
     /// Wait for actual background work before the embedding owner releases its devices.
     fn quiesce(&self, _timeout: Duration) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
         Box::pin(async { Ok(()) })
@@ -39,6 +69,7 @@ impl Authority {
         &self,
         method: &Method,
         path: &str,
+        query: &str,
         cookie: &str,
     ) -> Result<Option<Response<Full<Bytes>>>> {
         let Some(console) = &self.config.console else {
@@ -49,6 +80,74 @@ impl Authority {
             response
                 .headers_mut()
                 .insert("location", "/console/".parse().unwrap());
+            return Ok(Some(response));
+        }
+        if method == Method::GET && path == "/console/api/cluster/snapshot" {
+            self.console_session(cookie).await?;
+            if self.config.rbac.is_some() {
+                let access = self.session_access(cookie, None).await?;
+                if !access.resource("system", "get", "status") {
+                    return Err(Error::Unauthorized);
+                }
+            }
+            let bytes = console.cluster_snapshot().await?;
+            if bytes.len() > 256 * 1024 {
+                return Err(Error::ResourceExhausted(
+                    "cluster snapshot exceeds 256 KiB".into(),
+                ));
+            }
+            let mut response = Response::new(Full::new(Bytes::from(bytes)));
+            response.headers_mut().insert(
+                "content-type",
+                "application/json; charset=utf-8".parse().unwrap(),
+            );
+            response
+                .headers_mut()
+                .insert("cache-control", "no-store".parse().unwrap());
+            security(&mut response);
+            return Ok(Some(response));
+        }
+        if method == Method::GET && path == "/console/api/admin/audit" {
+            self.console_session(cookie).await?;
+            if self.config.rbac.is_some() {
+                let access = self.session_access(cookie, None).await?;
+                let (resource, action, object) =
+                    crate::rbac::operation("audit_list", "*", None).ok_or(Error::Unauthorized)?;
+                if !access.resource(resource, action, &object) {
+                    return Err(Error::Unauthorized);
+                }
+            }
+            let params = super::form(query.as_bytes())?;
+            let after_seq = params
+                .get("after_seq")
+                .map(|v| v.parse::<u64>())
+                .transpose()
+                .map_err(|_| Error::InvalidArgument("invalid audit after_seq"))?
+                .unwrap_or(0);
+            let limit = params
+                .get("limit")
+                .map(|v| v.parse::<usize>())
+                .transpose()
+                .map_err(|_| Error::InvalidArgument("invalid audit limit"))?
+                .unwrap_or(64);
+            if limit == 0 || limit > 256 {
+                return Err(Error::InvalidArgument("audit limit outside 1..=256"));
+            }
+            let bytes = console.audit_log(after_seq, limit).await?;
+            if bytes.len() > 256 * 1024 {
+                return Err(Error::ResourceExhausted(
+                    "audit log page exceeds 256 KiB".into(),
+                ));
+            }
+            let mut response = Response::new(Full::new(Bytes::from(bytes)));
+            response.headers_mut().insert(
+                "content-type",
+                "application/json; charset=utf-8".parse().unwrap(),
+            );
+            response
+                .headers_mut()
+                .insert("cache-control", "no-store".parse().unwrap());
+            security(&mut response);
             return Ok(Some(response));
         }
         if method == Method::GET && path == "/console/api/snapshot" {

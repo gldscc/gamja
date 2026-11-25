@@ -18,7 +18,10 @@ use contracts::{
     },
     containers::{Directory, Kind as ContainerKind},
     controller::HeartbeatRequest,
-    replication::{AuthorityTerm, ReconcileReport, ReplicaId, ReplicaRole, ReplicationStatus},
+    replication::{
+        AuthorityTerm, ErasureScheme, ReconcileReport, ReplicaId, ReplicaRole, ReplicationStatus,
+        SegmentId, StripeManifest,
+    },
     routing::ShardId,
 };
 use model::{DatasetId, Error, Result};
@@ -469,6 +472,7 @@ pub struct AgentNode {
     pool: Option<Arc<pool::approval::Owner>>,
     catalog: Option<Arc<Catalog>>,
     root_files: Option<Arc<pool::Files>>,
+    block_handle: Option<BlockHandle>,
     admin: Arc<AgentAdminService>,
     replication: Option<Arc<ReplicationCluster>>,
     healer: Option<HealerWorker>,
@@ -702,6 +706,7 @@ impl AgentNode {
             .with_agent_admin(admin.clone());
 
         // Block owner + BlockAdmin.
+        let mut block_handle_slot = None;
         if let Some(block_cfg) = &config.block {
             let cold = block_cfg.cold.as_ref().map(|c| c.resolve()).transpose()?;
             let block_handle = BlockHandle::open(
@@ -735,6 +740,7 @@ impl AgentNode {
                 };
                 services = services.with_block_admin(block_admin_peer);
             }
+            block_handle_slot = Some(block_handle);
         }
 
         if let Some(repl) = &replication {
@@ -770,6 +776,10 @@ impl AgentNode {
             Ok(Box::new(store_for_mem.reserve_memory(bytes)?))
         }));
 
+        if let Some(repl) = &replication {
+            repl.startup_follower_catchup()?;
+        }
+
         let server = if let Some((ca, cert, key)) = tls_tuple {
             start_multiplex_tls(server_cfg, services, cert, key, ca)?
         } else {
@@ -784,9 +794,6 @@ impl AgentNode {
         admin.set_rpc_addr(advertised);
         *server_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(server);
 
-        if let Some(repl) = &replication {
-            repl.startup_follower_catchup()?;
-        }
         let healer = match &replication {
             Some(repl) => repl
                 .sweep_interval()
@@ -873,6 +880,7 @@ impl AgentNode {
             pool: Some(owner),
             catalog: Some(catalog),
             root_files,
+            block_handle: block_handle_slot,
             admin,
             replication,
             healer,
@@ -914,6 +922,23 @@ impl AgentNode {
 
     pub fn agent_admin(&self) -> Arc<AgentAdminService> {
         self.admin.clone()
+    }
+
+    pub fn cold_stats(&self) -> Option<pool::block::ColdStats> {
+        self.block_handle.as_ref().and_then(BlockHandle::cold_stats)
+    }
+
+    pub fn seal_segment_bytes(
+        &self,
+        segment: SegmentId,
+        bytes: &[u8],
+        scheme: Option<ErasureScheme>,
+    ) -> Result<StripeManifest> {
+        let repl = self
+            .replication
+            .as_ref()
+            .ok_or_else(|| Error::Conflict("replication is not enabled on this agent".into()))?;
+        repl.seal_segment_bytes(segment, bytes, scheme)
     }
 
     pub fn fatal_error(&self) -> Option<Error> {
@@ -1006,6 +1031,7 @@ impl AgentNode {
             capture(&mut failure, metrics.shutdown());
         }
 
+        drop(self.block_handle.take());
         drop(self.root_files.take());
         drop(self.catalog.take());
 
