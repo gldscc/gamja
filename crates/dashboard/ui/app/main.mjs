@@ -758,7 +758,14 @@ $('view').addEventListener('click', (event) => {
   if (clusterOp && state.session) {
     const action = clusterOp.dataset.clusterOp;
     const target = clusterOp.dataset.target || '';
-    const op = buildAdminOp(action, target);
+    const op = buildAdminOp(action, target, {
+      group: clusterOp.dataset.group,
+      expected_term: clusterOp.dataset.expectedTerm,
+      new_term: clusterOp.dataset.newTerm,
+      min_required_order: clusterOp.dataset.minOrder,
+      token_id: clusterOp.dataset.tokenId,
+      role: clusterOp.dataset.role,
+    });
     clusterOp.disabled = true;
     api
       .previewAdminOp(op, state.session.csrf_token)

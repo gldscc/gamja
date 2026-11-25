@@ -26,6 +26,9 @@ pub struct CatchupReport {
     pub term: AuthorityTerm,
 }
 
+/// Callback invoked when a strictly higher authority term forces step-down.
+pub type StepDownHook = Arc<dyn Fn(AuthorityTerm) + Send + Sync>;
+
 /// Deterministic Tier 1 follower applier and `QuorumReplica` RPC handler.
 ///
 /// Can be mounted on both Followers (applying replicated batches from the Primary)
@@ -38,6 +41,7 @@ pub struct ReplicaApplier {
     state: Arc<ReplState>,
     catchup: Arc<CatchupLog>,
     coordinator: Mutex<Option<Weak<QuorumCoordinator>>>,
+    on_step_down: Mutex<Option<StepDownHook>>,
     apply_lock: Mutex<()>,
     committed_order: AtomicU64,
 }
@@ -61,6 +65,7 @@ impl ReplicaApplier {
             state,
             catchup,
             coordinator: Mutex::new(None),
+            on_step_down: Mutex::new(None),
             apply_lock: Mutex::new(()),
             committed_order: AtomicU64::new(initial_committed),
         })
@@ -72,6 +77,13 @@ impl ReplicaApplier {
     pub fn attach_coordinator(&self, coordinator: &Arc<QuorumCoordinator>) {
         if let Ok(mut guard) = self.coordinator.lock() {
             *guard = Some(Arc::downgrade(coordinator));
+        }
+    }
+
+    /// Register a callback invoked whenever a strictly higher authority term deposes leadership.
+    pub fn set_step_down_hook(&self, hook: StepDownHook) {
+        if let Ok(mut guard) = self.on_step_down.lock() {
+            *guard = Some(hook);
         }
     }
 
@@ -241,10 +253,15 @@ impl ReplicaApplier {
     }
 
     fn notify_step_down(&self, higher_term: AuthorityTerm) {
+        let mut deposed = false;
         if let Some(coord) = self.coordinator_ref()
             && higher_term > coord.term()
         {
             coord.step_down(higher_term);
+            deposed = true;
+        }
+        if deposed && let Some(hook) = self.on_step_down.lock().ok().and_then(|g| g.clone()) {
+            hook(higher_term);
         }
     }
 

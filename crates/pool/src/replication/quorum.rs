@@ -456,6 +456,12 @@ impl QuorumCoordinator {
         self.shared.is_deposed()
     }
 
+    /// Whether this coordinator was deposed specifically by observing a strictly higher term
+    /// (as opposed to a same-term `planned_step_down`).
+    pub fn is_deposed_by_higher_term(&self) -> bool {
+        self.current_term() > self.shared.term
+    }
+
     pub fn catchup_log(&self) -> &Arc<CatchupLog> {
         &self.shared.catchup
     }
@@ -781,11 +787,16 @@ impl QuorumCoordinator {
         }
     }
 
-    /// Cleanly signal and join all `r - 1` persistent peer-sender threads (idempotent).
-    pub fn shutdown(&self) {
+    /// Signal all peer queues to close without blocking on thread join (for non-blocking demotion).
+    pub fn close_queues(&self) {
         for peer in &self.shared.peers {
             peer.queue.close();
         }
+    }
+
+    /// Cleanly signal and join all `r - 1` persistent peer-sender threads (idempotent).
+    pub fn shutdown(&self) {
+        self.close_queues();
         let handles = {
             let mut guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)

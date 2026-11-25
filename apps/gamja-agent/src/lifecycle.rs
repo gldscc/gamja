@@ -3,13 +3,13 @@
 use crate::config::{EcSettings, ReplicationConfig, ReplicationPeer, ReplicationRole, encode_hex};
 use contracts::{
     agent::{
-        PromoteTermReply, PromoteTermRequest, SealSegmentReport, SealSegmentRequest, StepDownReply,
-        StepDownRequest,
+        PromotePeer, PromoteTermReply, PromoteTermRequest, SealSegmentReport, SealSegmentRequest,
+        StepDownReply, StepDownRequest,
     },
     replication::{
         AuthorityTerm, AutoSealStats, ErasureScheme, MAX_SEGMENT_BYTES, OrphanShardGcStats,
-        PeerStatus, QuorumReplica, ReconcileReport, ReplicaId, ReplicationStatus, SegmentId,
-        ShardKey, ShardStore, StripeManifest,
+        PeerStatus, QuorumReplica, ReadFenceReply, ReadFenceRequest, ReconcileReport, ReplicaId,
+        ReplicationStatus, SegmentId, ShardKey, ShardStore, StripeManifest,
     },
 };
 use model::{Error, Result, io};
@@ -25,8 +25,9 @@ use pool::{
 };
 use std::{
     collections::BTreeMap,
+    net::{SocketAddr, ToSocketAddrs},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -34,6 +35,7 @@ use std::{
 };
 use transport::ReplicationClient;
 use volume::budget::MemoryLease;
+use zeroize::Zeroizing;
 
 const DISPATCH_WAIT: Duration = Duration::from_millis(50);
 const CHECKPOINT_WAIT: Duration = Duration::from_millis(250);
@@ -336,9 +338,23 @@ fn is_retryable_checkpoint(message: &str) -> bool {
 // 2-Tier Asymmetric Replication Cluster (mounted on :7000 MultiplexServices)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct PeerEndpoint {
     config: ReplicationPeer,
     client: Arc<ReplicationClient>,
+}
+
+#[derive(Clone)]
+struct PeerTls {
+    ca: Vec<u8>,
+    cert: Vec<u8>,
+    key: Zeroizing<Vec<u8>>,
+}
+
+struct ActiveRoleState {
+    role: ReplicationRole,
+    coordinator: Option<Arc<QuorumCoordinator>>,
+    peers: Vec<PeerEndpoint>,
 }
 
 pub struct ReplicationCluster {
@@ -348,21 +364,28 @@ pub struct ReplicationCluster {
     rack: Option<String>,
     pool_id_hex: String,
     runtime: Arc<Runtime>,
+    state: Arc<ReplState>,
+    catchup: Arc<CatchupLog>,
     clock: Arc<dyn Clock>,
     local_shards: Arc<LocalShardStore>,
     healer: Arc<SelfHealer>,
     sealer: Arc<SegmentSealer>,
     auto_sealer: Arc<AutoSealer>,
     orphan_gc: Arc<OrphanShardGc>,
-    coordinator: Option<Arc<QuorumCoordinator>>,
     applier: Arc<ReplicaApplier>,
-    peers: Vec<PeerEndpoint>,
+    role_state: RwLock<ActiveRoleState>,
+    retired_coordinators: Mutex<Vec<Arc<QuorumCoordinator>>>,
+    tls: RwLock<Option<PeerTls>>,
+    bearer: Option<Zeroizing<String>>,
+    heartbeat_wake: Arc<(Mutex<bool>, Condvar)>,
+    promote_lock: Mutex<()>,
     reconcile_lock: Mutex<()>,
     auto_seal_lock: Mutex<()>,
     orphan_gc_lock: Mutex<()>,
 }
 
 impl ReplicationCluster {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         node_id: &str,
         rack: &str,
@@ -371,6 +394,7 @@ impl ReplicationCluster {
         owner: &Owner,
         tls: Option<(&[u8], &[u8], &[u8])>,
         bearer: Option<&str>,
+        heartbeat_wake: Arc<(Mutex<bool>, Condvar)>,
     ) -> Result<Arc<Self>> {
         let runtime = owner.runtime().clone();
         let store = owner.raw_store();
@@ -388,21 +412,7 @@ impl ReplicationCluster {
             config.max_catchup_bytes,
         )?);
 
-        if config.role == ReplicationRole::Follower {
-            state.ensure_meta(
-                config.group_id,
-                config.replica_id,
-                AuthorityTerm(config.term),
-            )?;
-        }
-
-        let applier = Arc::new(ReplicaApplier::new(
-            config.group_id,
-            config.replica_id,
-            runtime.clone(),
-            state.clone(),
-            catchup.clone(),
-        )?);
+        let existing_meta = state.load_meta()?;
 
         let mut peers = Vec::with_capacity(config.peers.len());
         for peer_cfg in &config.peers {
@@ -413,7 +423,51 @@ impl ReplicationCluster {
             });
         }
 
-        let coordinator = if config.role == ReplicationRole::Primary {
+        // Determine live initial role safely:
+        // - Follower boots in Follower mode (rejecting direct client writes).
+        // - Primary whose durable ReplMeta OR live peers report a strictly higher term
+        //   is fenced immediately and steps down permanently to Follower before serving.
+        let mut live_role = config.role;
+        if live_role == ReplicationRole::Primary {
+            let configured_term = AuthorityTerm(config.term);
+            if let Some(meta) = existing_meta
+                && meta.current_term > configured_term
+            {
+                eprintln!(
+                    "gamja-agent: durable term {} exceeds configured primary term {}; booting as Follower",
+                    meta.current_term, configured_term
+                );
+                live_role = ReplicationRole::Follower;
+            } else if let Some(higher_term) =
+                probe_higher_peer_term(config, &peers, runtime.last_order())
+            {
+                eprintln!(
+                    "gamja-agent: startup ReadFence observed higher peer term {higher_term} (configured {}); stepping down to Follower",
+                    configured_term
+                );
+                state.ensure_meta(config.group_id, config.replica_id, higher_term)?;
+                live_role = ReplicationRole::Follower;
+            }
+        }
+
+        if live_role == ReplicationRole::Follower {
+            state.ensure_meta(
+                config.group_id,
+                config.replica_id,
+                AuthorityTerm(config.term),
+            )?;
+            runtime.set_follower_mode();
+        }
+
+        let applier = Arc::new(ReplicaApplier::new(
+            config.group_id,
+            config.replica_id,
+            runtime.clone(),
+            state.clone(),
+            catchup.clone(),
+        )?);
+
+        let coordinator = if live_role == ReplicationRole::Primary {
             let quorum_peers: Vec<QuorumPeer> = peers
                 .iter()
                 .filter(|peer| peer.config.quorum)
@@ -433,7 +487,7 @@ impl ReplicationCluster {
                 quorum_cfg,
                 quorum_peers,
                 state.clone(),
-                catchup,
+                catchup.clone(),
                 runtime.last_order(),
                 AuthorityTerm(runtime.last_term()),
             )?;
@@ -464,33 +518,124 @@ impl ReplicationCluster {
             clock.clone(),
         )?);
         let orphan_gc = Arc::new(OrphanShardGc::new(
-            state,
+            state.clone(),
             OrphanShardGcConfig {
                 grace_window_ms: ec.orphan_grace_ms(),
                 ..OrphanShardGcConfig::default()
             },
         )?);
 
-        Ok(Arc::new(Self {
+        let peer_tls = tls.map(|(ca, cert, key)| PeerTls {
+            ca: ca.to_vec(),
+            cert: cert.to_vec(),
+            key: Zeroizing::new(key.to_vec()),
+        });
+
+        let cluster = Arc::new(Self {
             config: config.clone(),
             ec: *ec,
             node_id: node_id.to_owned(),
             rack: (!rack.is_empty()).then(|| rack.to_owned()),
             pool_id_hex,
             runtime,
+            state,
+            catchup,
             clock,
             local_shards,
             healer,
             sealer,
             auto_sealer,
             orphan_gc,
-            coordinator,
             applier,
-            peers,
+            role_state: RwLock::new(ActiveRoleState {
+                role: live_role,
+                coordinator,
+                peers,
+            }),
+            retired_coordinators: Mutex::new(Vec::new()),
+            tls: RwLock::new(peer_tls),
+            bearer: bearer.map(|b| Zeroizing::new(b.to_owned())),
+            heartbeat_wake,
+            promote_lock: Mutex::new(()),
             reconcile_lock: Mutex::new(()),
             auto_seal_lock: Mutex::new(()),
             orphan_gc_lock: Mutex::new(()),
-        }))
+        });
+
+        // Permanently demote to Follower whenever an incoming higher-term ReadFence or
+        // ReplicateBatch arrives from a newly promoted Primary.
+        let weak = Arc::downgrade(&cluster);
+        cluster.applier.set_step_down_hook(Arc::new(move |higher| {
+            if let Some(c) = weak.upgrade() {
+                c.demote_to_follower_on_higher_term(higher);
+            }
+        }));
+
+        Ok(cluster)
+    }
+
+    pub fn update_tls(&self, ca: &[u8], cert: &[u8], key: &[u8]) {
+        if let Ok(mut guard) = self.tls.write() {
+            *guard = Some(PeerTls {
+                ca: ca.to_vec(),
+                cert: cert.to_vec(),
+                key: Zeroizing::new(key.to_vec()),
+            });
+        }
+    }
+
+    fn wake_heartbeat(&self) {
+        if let Ok(mut pending) = self.heartbeat_wake.0.lock() {
+            *pending = true;
+            self.heartbeat_wake.1.notify_all();
+        }
+    }
+
+    fn retire_coordinator(&self, coord: Arc<QuorumCoordinator>) {
+        coord.close_queues();
+        if let Ok(mut retired) = self.retired_coordinators.lock() {
+            retired.push(coord);
+        }
+    }
+
+    fn demote_to_follower_on_higher_term(&self, higher_term: AuthorityTerm) {
+        let detached = {
+            let mut guard = self.role_state.write().unwrap_or_else(|e| e.into_inner());
+            let should_demote = guard.role == ReplicationRole::Primary
+                && guard
+                    .coordinator
+                    .as_ref()
+                    .is_some_and(|c| higher_term > c.term());
+            if !should_demote {
+                return;
+            }
+            guard.role = ReplicationRole::Follower;
+            guard.coordinator.take()
+        };
+        let rt_old = self.runtime.demote_to_follower();
+        if let Some(coord) = detached {
+            coord.step_down(higher_term);
+            self.retire_coordinator(coord);
+        }
+        if let Some(coord) = rt_old {
+            coord.step_down(higher_term);
+            self.retire_coordinator(coord);
+        }
+        self.wake_heartbeat();
+    }
+
+    fn reconcile_deposed(&self) {
+        let deposed_term = {
+            let guard = self.role_state.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .coordinator
+                .as_ref()
+                .filter(|c| c.is_deposed_by_higher_term())
+                .map(|c| c.current_term())
+        };
+        if let Some(higher_term) = deposed_term {
+            self.demote_to_follower_on_higher_term(higher_term);
+        }
     }
 
     pub fn quorum_service(&self) -> Arc<dyn QuorumReplica> {
@@ -502,19 +647,20 @@ impl ReplicationCluster {
     }
 
     pub fn role(&self) -> ReplicationRole {
-        self.config.role
+        self.reconcile_deposed();
+        self.role_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .role
     }
 
     pub fn sweep_interval(&self) -> Option<Duration> {
-        (self.config.role == ReplicationRole::Primary
-            && self.config.reconcile.sweep_interval_ms > 0)
+        (self.config.reconcile.sweep_interval_ms > 0)
             .then(|| Duration::from_millis(self.config.reconcile.sweep_interval_ms))
     }
 
     pub fn auto_seal_interval(&self) -> Option<Duration> {
-        (self.config.role == ReplicationRole::Primary
-            && self.ec.auto_seal_enabled
-            && self.ec.auto_seal_interval_secs > 0)
+        (self.ec.auto_seal_enabled && self.ec.auto_seal_interval_secs > 0)
             .then(|| Duration::from_secs(self.ec.auto_seal_interval_secs))
     }
 
@@ -540,12 +686,18 @@ impl ReplicationCluster {
     }
 
     pub fn startup_follower_catchup(&self) -> Result<()> {
-        if self.config.role != ReplicationRole::Follower {
+        if self.role() != ReplicationRole::Follower {
             return Ok(());
         }
+        let peers = self
+            .role_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .peers
+            .clone();
         let initial_order = self.applier.applied_order();
         let mut pruned_conflict: Option<Error> = None;
-        for peer in self.peers.iter().filter(|peer| peer.config.quorum) {
+        for peer in peers.iter().filter(|peer| peer.config.quorum) {
             match self.applier.catch_up_from(peer.client.as_ref()) {
                 Ok(report) => {
                     if report.applied_entries > 0 {
@@ -577,13 +729,18 @@ impl ReplicationCluster {
     }
 
     pub fn status(&self) -> Result<ReplicationStatus> {
+        self.reconcile_deposed();
         let (local_shards, local_shard_bytes) = self.local_shards.stats()?;
         let stripe_manifests = self.runtime.count_stripe_manifests()?;
         let last_reconcile = self.healer.last_report();
         let applied_order = self.applier.applied_order();
-        let (term, committed_order, fenced, peers) = if let Some(coord) = &self.coordinator {
+        let (role, coordinator, peers_snapshot) = {
+            let guard = self.role_state.read().unwrap_or_else(|e| e.into_inner());
+            (guard.role, guard.coordinator.clone(), guard.peers.clone())
+        };
+        let (term, committed_order, fenced, peers) = if let Some(coord) = &coordinator {
             let mut statuses = coord.peer_statuses();
-            for peer in &self.peers {
+            for peer in &peers_snapshot {
                 if !peer.config.quorum {
                     statuses.push(PeerStatus {
                         replica: peer.config.replica_id,
@@ -603,8 +760,7 @@ impl ReplicationCluster {
             let term = self.applier.current_term()?;
             let committed_order = self.applier.committed_order();
             let fenced = self.runtime.require_healthy().is_err();
-            let peers = self
-                .peers
+            let peers = peers_snapshot
                 .iter()
                 .map(|peer| PeerStatus {
                     replica: peer.config.replica_id,
@@ -616,7 +772,7 @@ impl ReplicationCluster {
             (term, committed_order, fenced, peers)
         };
         Ok(ReplicationStatus {
-            role: self.config.role.to_contract(),
+            role: role.to_contract(),
             group: self.config.group_id,
             replica: self.config.replica_id,
             term,
@@ -648,9 +804,7 @@ impl ReplicationCluster {
         if req.group != self.config.group_id {
             return Err(Error::InvalidArgument("step-down group_id mismatch"));
         }
-        let coord = self.coordinator.as_ref().ok_or_else(|| {
-            Error::Conflict("planned_step_down requires a Primary replica".into())
-        })?;
+        let coord = self.require_active_primary()?;
         let (fenced_term, final_order) = coord.planned_step_down(
             req.expected_term,
             Duration::from_millis(req.drain_timeout_ms),
@@ -661,19 +815,183 @@ impl ReplicationCluster {
         })
     }
 
+    /// Complete Tier 1 promotion & fencing handshake:
+    /// 1. Resolve quorum peer endpoints (from `req.peers` or configured quorum peers).
+    /// 2. Execute `FetchLog` catch-up from surviving peers if local order < `min_required_order`.
+    /// 3. Persist `ReplMeta.term = new_term` and verify `durable_order >= min_required_order`.
+    /// 4. Build `QuorumCoordinator` at `new_term` and execute `ReadFence(new_term)` across quorum
+    ///    (fencing any returning stale Primary); fail closed without switching role if quorum fails.
+    /// 5. ONLY after `ReadFence` + catch-up succeed, attach/switch `Runtime` quorum and flip role
+    ///    to `Primary` (caller then wakes immediate heartbeat to `gamja-controller`).
     pub fn promote_term(&self, req: PromoteTermRequest) -> Result<PromoteTermReply> {
         req.validate()?;
         if req.group != self.config.group_id {
             return Err(Error::InvalidArgument("promote_term group_id mismatch"));
         }
+        let _promote_guard = self
+            .promote_lock
+            .lock()
+            .map_err(|_| Error::OutcomeUnknown("promote_term lock poisoned".into()))?;
+
+        let existing_peers = self
+            .role_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .peers
+            .clone();
+        let quorum_endpoints = self.resolve_promote_peers(&req, &existing_peers)?;
+
+        // 1. Pull missing log entries from surviving peers BEFORE advancing local term.
+        if self.applier.applied_order() < req.min_required_order {
+            let mut catchup_peers = quorum_endpoints.clone();
+            for existing in &existing_peers {
+                if existing.config.quorum
+                    && !catchup_peers
+                        .iter()
+                        .any(|p| p.config.replica_id == existing.config.replica_id)
+                {
+                    catchup_peers.push(existing.clone());
+                }
+            }
+            for _round in 0..4 {
+                let before = self.applier.applied_order();
+                if before >= req.min_required_order {
+                    break;
+                }
+                for peer in &catchup_peers {
+                    let _ = self.applier.catch_up_from(peer.client.as_ref());
+                    if self.applier.applied_order() >= req.min_required_order {
+                        break;
+                    }
+                }
+                if self.applier.applied_order() == before {
+                    break;
+                }
+            }
+        }
+
+        // 2. Persist `ReplMeta.term = new_term` and enforce `durable_order >= min_required_order`.
         let durable_order = self
             .applier
             .promote_to_term(req.new_term, req.min_required_order)?;
+
+        // 3. Connect `QuorumCoordinator` at `new_term` and execute quorum `ReadFence(new_term)`.
+        let quorum_peers: Vec<QuorumPeer> = quorum_endpoints
+            .iter()
+            .map(|peer| QuorumPeer {
+                replica: peer.config.replica_id,
+                node: peer.config.node.clone(),
+                client: peer.client.clone(),
+            })
+            .collect();
+        let mut quorum_cfg =
+            QuorumConfig::new(self.config.group_id, self.config.replica_id, req.new_term);
+        quorum_cfg.rpc_timeout = self.config.rpc_timeout();
+        let coord = QuorumCoordinator::new(
+            quorum_cfg,
+            quorum_peers,
+            self.state.clone(),
+            self.catchup.clone(),
+            self.runtime.last_order(),
+            AuthorityTerm(self.runtime.last_term()),
+        )?;
+
+        if let Err(err) = coord.read_fence(durable_order) {
+            // Fail closed: do NOT flip role or attach coordinator if quorum ReadFence failed!
+            coord.shutdown();
+            return Err(err);
+        }
+
+        // 4. Quorum ReadFence + catch-up succeeded -> switch Runtime quorum and flip to Primary!
+        self.applier.attach_coordinator(&coord);
+        let prev_rt_coord = self.runtime.replace_quorum(coord.clone());
+        let prev_role_coord = {
+            let mut guard = self.role_state.write().unwrap_or_else(|e| e.into_inner());
+            guard.role = ReplicationRole::Primary;
+            let mut next_peers: Vec<PeerEndpoint> = guard
+                .peers
+                .iter()
+                .filter(|p| !p.config.quorum)
+                .cloned()
+                .collect();
+            next_peers.extend(quorum_endpoints);
+            guard.peers = next_peers;
+            guard.coordinator.replace(coord)
+        };
+        if let Some(old) = prev_role_coord {
+            self.retire_coordinator(old);
+        }
+        if let Some(old) = prev_rt_coord {
+            self.retire_coordinator(old);
+        }
+
         Ok(PromoteTermReply {
             term: req.new_term,
             leader: self.config.replica_id,
             durable_order,
         })
+    }
+
+    fn resolve_promote_peers(
+        &self,
+        req: &PromoteTermRequest,
+        existing_peers: &[PeerEndpoint],
+    ) -> Result<Vec<PeerEndpoint>> {
+        if !req.force_subquorum && req.peers.is_empty() {
+            return Ok(existing_peers
+                .iter()
+                .filter(|p| p.config.quorum)
+                .cloned()
+                .collect());
+        }
+        let tls_guard = self.tls.read().unwrap_or_else(|e| e.into_inner());
+        let tls_tuple = tls_guard
+            .as_ref()
+            .map(|t| (t.ca.as_slice(), t.cert.as_slice(), t.key.as_slice()));
+        let bearer = self.bearer.as_deref().map(String::as_str);
+
+        let mut out = Vec::with_capacity(req.peers.len());
+        for promote_peer in &req.peers {
+            if promote_peer.replica == self.config.replica_id {
+                continue;
+            }
+            let addr = parse_promote_peer_addr(promote_peer)?;
+            if let Some(existing) = existing_peers
+                .iter()
+                .find(|p| p.config.replica_id == promote_peer.replica && p.config.address == addr)
+            {
+                let mut cloned = existing.clone();
+                cloned.config.quorum = true;
+                out.push(cloned);
+                continue;
+            }
+            let base = existing_peers
+                .iter()
+                .find(|p| p.config.replica_id == promote_peer.replica);
+            let peer_cfg = ReplicationPeer {
+                replica_id: promote_peer.replica,
+                node: promote_peer.node.clone(),
+                rack: base.and_then(|b| b.config.rack.clone()),
+                pool: base.and_then(|b| b.config.pool.clone()),
+                address: addr,
+                quorum: true,
+                backing_devices: base
+                    .map(|b| b.config.backing_devices.clone())
+                    .unwrap_or_default(),
+                capacity_bytes: base.map_or(100 << 30, |b| b.config.capacity_bytes),
+                unavailable_bytes: base.map_or(0, |b| b.config.unavailable_bytes),
+                weight: base.map_or(1, |b| b.config.weight),
+                draining: false,
+                unhealthy: false,
+            };
+            let client =
+                Arc::new(peer_cfg.connect(self.config.rpc_timeout(), tls_tuple, bearer)?);
+            out.push(PeerEndpoint {
+                config: peer_cfg,
+                client,
+            });
+        }
+        Ok(out)
     }
 
     pub fn seal_segment(&self, req: SealSegmentRequest) -> Result<SealSegmentReport> {
@@ -801,9 +1119,15 @@ impl ReplicationCluster {
     }
 
     fn shard_store_map(&self) -> BTreeMap<ReplicaId, Arc<dyn ShardStore>> {
+        let peers = self
+            .role_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .peers
+            .clone();
         let mut stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
         stores.insert(self.config.replica_id, self.local_shards.clone());
-        for peer in &self.peers {
+        for peer in &peers {
             stores.insert(peer.config.replica_id, peer.client.clone());
         }
         stores
@@ -837,15 +1161,40 @@ impl ReplicationCluster {
     }
 
     pub fn shutdown_coordinator(&self) {
-        if let Some(coord) = &self.coordinator {
+        let active = self
+            .role_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .coordinator
+            .take();
+        if let Some(coord) = active {
+            coord.shutdown();
+        }
+        let retired = {
+            let mut guard = self
+                .retired_coordinators
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for coord in retired {
             coord.shutdown();
         }
     }
 
-    fn require_active_primary(&self) -> Result<&Arc<QuorumCoordinator>> {
-        let coord = self.coordinator.as_ref().ok_or_else(|| {
-            Error::Conflict("operation requires an active primary replication role".into())
-        })?;
+    fn require_active_primary(&self) -> Result<Arc<QuorumCoordinator>> {
+        self.reconcile_deposed();
+        let coord = {
+            let guard = self.role_state.read().unwrap_or_else(|e| e.into_inner());
+            if guard.role != ReplicationRole::Primary {
+                return Err(Error::Conflict(
+                    "operation requires an active primary replication role".into(),
+                ));
+            }
+            guard.coordinator.clone().ok_or_else(|| {
+                Error::Conflict("operation requires an active primary replication role".into())
+            })?
+        };
         if coord.is_stepped_down() {
             return Err(Error::Conflict(
                 "primary replica has stepped down due to a higher authority term".into(),
@@ -856,6 +1205,12 @@ impl ReplicationCluster {
     }
 
     fn build_cluster_snapshot(&self) -> Result<ClusterSnapshot> {
+        let peers = self
+            .role_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .peers
+            .clone();
         let (_, local_shard_bytes) = self.local_shards.stats()?;
         let pool_capacity: u64 = self
             .runtime
@@ -867,8 +1222,7 @@ impl ReplicationCluster {
         let local_unavailable = local_shard_bytes.min(local_capacity.saturating_sub(1));
 
         let reachability: Vec<bool> = thread::scope(|scope| {
-            let handles: Vec<_> = self
-                .peers
+            let handles: Vec<_> = peers
                 .iter()
                 .map(|peer| {
                     let statically_unhealthy = peer.config.unhealthy;
@@ -890,7 +1244,7 @@ impl ReplicationCluster {
                 .collect()
         });
 
-        let mut targets = Vec::with_capacity(1 + self.peers.len());
+        let mut targets = Vec::with_capacity(1 + peers.len());
         let mut stores = BTreeMap::<_, Arc<dyn ShardStore>>::new();
         targets.push(ReplicaTarget {
             replica: self.config.replica_id,
@@ -906,7 +1260,7 @@ impl ReplicationCluster {
         });
         stores.insert(self.config.replica_id, self.local_shards.clone());
 
-        for (peer, reachable) in self.peers.iter().zip(reachability) {
+        for (peer, reachable) in peers.iter().zip(reachability) {
             targets.push(ReplicaTarget {
                 replica: peer.config.replica_id,
                 pool: peer.config.pool_id_hex(),
@@ -923,6 +1277,56 @@ impl ReplicationCluster {
         }
         Ok(ClusterSnapshot { targets, stores })
     }
+}
+
+fn probe_higher_peer_term(
+    config: &ReplicationConfig,
+    peers: &[PeerEndpoint],
+    read_order: u64,
+) -> Option<AuthorityTerm> {
+    let quorum_peers: Vec<&PeerEndpoint> = peers.iter().filter(|p| p.config.quorum).collect();
+    if quorum_peers.is_empty() {
+        return None;
+    }
+    let req = ReadFenceRequest {
+        group: config.group_id,
+        term: AuthorityTerm(config.term),
+        leader: config.replica_id,
+        read_order,
+    };
+    thread::scope(|scope| {
+        let handles: Vec<_> = quorum_peers
+            .iter()
+            .map(|peer| {
+                let client = peer.client.clone();
+                scope.spawn(move || match client.read_fence(req) {
+                    Ok(ReadFenceReply::StaleTerm { current_term })
+                        if current_term > AuthorityTerm(config.term) =>
+                    {
+                        Some(current_term)
+                    }
+                    _ => None,
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .max()
+    })
+}
+
+fn parse_promote_peer_addr(peer: &PromotePeer) -> Result<SocketAddr> {
+    peer.rpc_addr
+        .parse::<SocketAddr>()
+        .ok()
+        .or_else(|| {
+            peer.rpc_addr
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut it| it.next())
+        })
+        .ok_or(Error::InvalidArgument("invalid promote peer rpc_addr"))
 }
 
 pub struct HealerWorker {
@@ -963,11 +1367,7 @@ impl HealerWorker {
                     if !timeout.timed_out() {
                         continue;
                     }
-                    if cluster
-                        .coordinator
-                        .as_ref()
-                        .is_some_and(|coord| coord.is_stepped_down())
-                    {
+                    if cluster.require_active_primary().is_err() {
                         continue;
                     }
                     if let Err(err) = cluster.trigger_reconcile() {

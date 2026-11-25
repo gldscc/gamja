@@ -30,7 +30,7 @@ use model::{
 use std::{
     ops::Deref,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, OnceLock},
+    sync::{Arc, Condvar, Mutex, RwLock},
     time::Duration,
 };
 use tokio::sync::oneshot;
@@ -133,12 +133,25 @@ impl Deref for DrainedShared {
     }
 }
 
+/// Active Tier 1 replication mode attached to a [`Runtime`].
+#[derive(Clone, Default)]
+pub(super) enum QuorumMode {
+    /// Standalone single-node mode (zero replication overhead).
+    #[default]
+    Standalone,
+    /// Replicated Tier 1 Follower: rejects local client writes fail-closed (`Conflict`)
+    /// while permitting deterministic [`Runtime::apply_replicated_batch`] from the Primary.
+    Follower,
+    /// Active Tier 1 Primary routing write batches through the attached [`QuorumCoordinator`].
+    Primary(Arc<crate::replication::QuorumCoordinator>),
+}
+
 /// The server supplies its bounded mutation workers and checkpoint worker.
 pub struct Runtime {
     pub(crate) bound: SharedPool<Job, SLOTS>,
     checkpoint_signal: Mutex<bool>,
     checkpoint_wakeup: Condvar,
-    quorum: OnceLock<Arc<crate::replication::QuorumCoordinator>>,
+    quorum: RwLock<QuorumMode>,
 }
 
 impl Runtime {
@@ -160,10 +173,34 @@ impl Runtime {
             bound,
             checkpoint_signal: Mutex::new(has_recovered_pending),
             checkpoint_wakeup: Condvar::new(),
-            quorum: OnceLock::new(),
+            quorum: RwLock::new(QuorumMode::Standalone),
         });
         super::files::install_files_approval(&runtime)?;
         Ok(runtime)
+    }
+
+    pub(super) fn quorum_mode(&self) -> QuorumMode {
+        self.quorum
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Place this runtime in Tier 1 Follower mode so local client mutations fail closed
+    /// while `apply_replicated_batch` continues applying replicated batches from the Primary.
+    pub fn set_follower_mode(&self) {
+        let mut guard = self.quorum.write().unwrap_or_else(|e| e.into_inner());
+        *guard = QuorumMode::Follower;
+    }
+
+    /// Atomically demote an active Primary runtime to Follower mode, returning the detached
+    /// [`crate::replication::QuorumCoordinator`] if one was attached.
+    pub fn demote_to_follower(&self) -> Option<Arc<crate::replication::QuorumCoordinator>> {
+        let mut guard = self.quorum.write().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *guard, QuorumMode::Follower) {
+            QuorumMode::Primary(old) => Some(old),
+            QuorumMode::Standalone | QuorumMode::Follower => None,
+        }
     }
 
     /// Attach a Tier 1 Primary [`crate::replication::QuorumCoordinator`] to this live runtime.
@@ -171,9 +208,27 @@ impl Runtime {
         &self,
         coordinator: Arc<crate::replication::QuorumCoordinator>,
     ) -> Result<()> {
-        self.quorum
-            .set(coordinator)
-            .map_err(|_| Error::Conflict("Tier 1 quorum coordinator is already attached".into()))
+        let mut guard = self.quorum.write().unwrap_or_else(|e| e.into_inner());
+        if matches!(*guard, QuorumMode::Primary(_)) {
+            return Err(Error::Conflict(
+                "Tier 1 quorum coordinator is already attached".into(),
+            ));
+        }
+        *guard = QuorumMode::Primary(coordinator);
+        Ok(())
+    }
+
+    /// Atomically install or hot-swap the active Tier 1 Primary [`crate::replication::QuorumCoordinator`]
+    /// during live promotion/failover, returning any previously attached coordinator for cleanup.
+    pub fn replace_quorum(
+        &self,
+        coordinator: Arc<crate::replication::QuorumCoordinator>,
+    ) -> Option<Arc<crate::replication::QuorumCoordinator>> {
+        let mut guard = self.quorum.write().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *guard, QuorumMode::Primary(coordinator)) {
+            QuorumMode::Primary(old) => Some(old),
+            QuorumMode::Standalone | QuorumMode::Follower => None,
+        }
     }
 
     /// Builder-style variant of [`Self::attach_quorum`].
@@ -186,8 +241,31 @@ impl Runtime {
     }
 
     /// Return the attached Tier 1 Primary coordinator, or `None` in standalone / follower mode.
-    pub fn quorum(&self) -> Option<&Arc<crate::replication::QuorumCoordinator>> {
-        self.quorum.get()
+    pub fn quorum(&self) -> Option<Arc<crate::replication::QuorumCoordinator>> {
+        match self.quorum_mode() {
+            QuorumMode::Primary(coord) => Some(coord),
+            QuorumMode::Standalone | QuorumMode::Follower => None,
+        }
+    }
+
+    /// Whether this runtime is currently fenced as a Tier 1 Follower.
+    pub fn is_follower(&self) -> bool {
+        matches!(self.quorum_mode(), QuorumMode::Follower)
+    }
+
+    /// Verify this runtime is healthy and holds write authority (Standalone or active Primary).
+    pub fn require_writable(&self) -> Result<()> {
+        self.require_healthy()?;
+        match self.quorum_mode() {
+            QuorumMode::Standalone => Ok(()),
+            QuorumMode::Follower => Err(Error::Conflict(
+                "Tier 1 replica is a Follower; writes must route to the active Primary".into(),
+            )),
+            QuorumMode::Primary(coord) => {
+                let _ = coord.begin_batch()?;
+                Ok(())
+            }
+        }
     }
 
     pub fn last_order(&self) -> u64 {
@@ -211,7 +289,7 @@ impl Runtime {
     /// Confirm linearizable Primary authority with Tier 1 quorum at `order`.
     pub fn read_fence_at(&self, order: u64) -> Result<()> {
         self.require_healthy()?;
-        if let Some(coord) = self.quorum.get() {
+        if let QuorumMode::Primary(coord) = self.quorum_mode() {
             coord.read_fence(order)?;
         }
         Ok(())
@@ -253,9 +331,9 @@ impl Runtime {
         manifest: StripeManifest,
         expected_epoch: Option<u64>,
     ) -> Result<()> {
-        self.require_healthy()?;
+        self.require_writable()?;
         manifest.validate()?;
-        if self.quorum.get().is_none() {
+        if matches!(self.quorum_mode(), QuorumMode::Standalone) {
             return crate::replication::ReplState::new(self.bound.pool.store.clone())
                 .put_stripe_manifest_cas(&manifest, expected_epoch);
         }
@@ -302,9 +380,9 @@ impl Runtime {
         segment: SegmentId,
         expected_epoch: Option<u64>,
     ) -> Result<bool> {
-        self.require_healthy()?;
+        self.require_writable()?;
         segment.validate()?;
-        if self.quorum.get().is_none() {
+        if matches!(self.quorum_mode(), QuorumMode::Standalone) {
             return crate::replication::ReplState::new(self.bound.pool.store.clone())
                 .delete_stripe_manifest(segment, expected_epoch);
         }
@@ -503,7 +581,7 @@ impl Runtime {
     /// The server closes ingress and joins the worker set before calling drain.
     /// Keeps the drained `Pool` and journal segments open for offline maintenance.
     pub fn drain_into_maintenance(mut self, timeout: Duration) -> Result<DrainedShared> {
-        if let Some(coord) = self.quorum.get() {
+        if let Some(coord) = self.quorum() {
             coord.shutdown();
         }
         self.bound.shared.executor.require_healthy()?;

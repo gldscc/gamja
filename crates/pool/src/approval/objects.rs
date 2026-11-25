@@ -113,7 +113,7 @@ impl SharedObjects {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
-        self.runtime.require_healthy()?;
+        self.runtime.require_writable()?;
         validate_application_metadata(metadata)?;
         crate::objects::journal::validate_key(key)?;
         let current = match self.runtime.head_object(dataset, key) {
@@ -315,7 +315,7 @@ impl ObjectService for SharedObjects {
         key: &str,
         condition: ObjectCondition,
     ) -> Result<()> {
-        self.runtime.require_healthy()?;
+        self.runtime.require_writable()?;
         let footprint = self.runtime.object_footprint(dataset, key)?;
         let _barrier = self.runtime.enter_barrier(footprint)?;
         self.runtime.settle_pending(|| {
@@ -350,7 +350,7 @@ impl ObjectService for SharedObjects {
     }
 
     fn rename_object(&self, dataset: DatasetId, source: &str, target: &str) -> Result<()> {
-        self.runtime.require_healthy()?;
+        self.runtime.require_writable()?;
         let footprint = self
             .runtime
             .object_pair_footprint(dataset, source, target)?;

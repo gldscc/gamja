@@ -280,19 +280,25 @@ impl Catalog {
         uploads: Arc<dyn UploadActivity>,
     ) -> Result<Arc<Self>> {
         let records = pool.protocol_records("containers")?;
-        if records.load("control")?.is_none() {
-            records.apply(&[StateMutation {
-                key: "control".into(),
-                condition: StateCondition::Missing,
-                value: Some(encode(&ControlRecord {
-                    root_dataset: config.nfs_root.as_ref().map(|n| n.dataset),
-                    next: 1 << 63,
-                    slot: 1,
-                    epoch: 0,
-                })?),
-            }])?;
-        }
-        let mut control: ControlRecord = decode(&records.load("control")?.ok_or(Error::NotFound)?)?;
+        let is_follower = pool.runtime().is_follower();
+        let mut control: ControlRecord = if let Some(raw) = records.load("control")? {
+            decode(&raw)?
+        } else {
+            let initial = ControlRecord {
+                root_dataset: config.nfs_root.as_ref().map(|n| n.dataset),
+                next: 1 << 63,
+                slot: 1,
+                epoch: 0,
+            };
+            if !is_follower {
+                records.apply(&[StateMutation {
+                    key: "control".into(),
+                    condition: StateCondition::Missing,
+                    value: Some(encode(&initial)?),
+                }])?;
+            }
+            initial
+        };
         if let Some(nfs) = &config.nfs_root {
             if control.root_dataset.is_some_and(|id| id != nfs.dataset) {
                 return Err(Error::InvalidArgument(
@@ -301,7 +307,9 @@ impl Catalog {
             }
             if control.root_dataset.is_none() {
                 control.root_dataset = Some(nfs.dataset);
-                records.save("control", &encode(&control)?)?;
+                if !is_follower {
+                    records.save("control", &encode(&control)?)?;
+                }
             }
         }
         let objects =
@@ -390,6 +398,9 @@ impl Catalog {
                         .unwrap_or_else(|e| e.into_inner())
                         .validate_insert(&record.container)?;
                     if record.phase == "creating" {
+                        if is_follower {
+                            continue;
+                        }
                         if let Err(error) = this.initialize(&record) {
                             if capacity_error(&error) || matches!(error, Error::Conflict(_)) {
                                 eprintln!("gamja-agent: container creation awaiting capacity");
@@ -715,8 +726,15 @@ impl Directory for Catalog {
                 Err(e) => return Err(map_port(e)),
             }
         }
-        let mut control: ControlRecord =
-            decode(&self.records.load("control")?.ok_or(Error::NotFound)?)?;
+        let mut control: ControlRecord = match self.records.load("control")? {
+            Some(raw) => decode(&raw)?,
+            None => ControlRecord {
+                root_dataset: self.root_nfs_dataset,
+                next: 1 << 63,
+                slot: 1,
+                epoch: 0,
+            },
+        };
         let dataset = loop {
             let d = control.next;
             control.next = d
@@ -876,8 +894,15 @@ impl Directory for Catalog {
         let bytes = self.records.load(&k)?.ok_or(Error::NotFound)?;
         let mut r: ContainerRecord = decode(&bytes)?;
         r.phase = "deleted".into();
-        let mut control: ControlRecord =
-            decode(&self.records.load("control")?.ok_or(Error::NotFound)?)?;
+        let mut control: ControlRecord = match self.records.load("control")? {
+            Some(raw) => decode(&raw)?,
+            None => ControlRecord {
+                root_dataset: self.root_nfs_dataset,
+                next: 1 << 63,
+                slot: 1,
+                epoch: 0,
+            },
+        };
         control.epoch = control
             .epoch
             .checked_add(1)

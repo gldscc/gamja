@@ -9,7 +9,10 @@ use contracts::{
     },
     containers::{Container, Create, Directory, Kind as ContainerKind},
     controller::{AuditListReply, verify_audit_chain},
-    replication::{AuthorityTerm, ReconcileReport, ReplicaId, ReplicaRole, ReplicationStatus},
+    replication::{
+        AuthorityTerm, AutoSealStats, BrakeReason, OrphanShardGcStats, PeerStatus, ReconcileReport,
+        ReplicaGroupId, ReplicaId, ReplicaRole, ReplicationStatus,
+    },
     state::RecordVisit,
 };
 use gamja_console::{
@@ -740,6 +743,363 @@ async fn stateless_console_serves_cluster_ui_remote_storage_and_4layer_guarded_a
         .await
         .unwrap();
     assert_eq!(catalog_json["buckets"], serde_json::json!(["photos"]));
+
+    node.shutdown().await?;
+    rpc_server.shutdown()?;
+    Ok(())
+}
+
+struct MockPhase6Agent {
+    rpc_addr: String,
+    node_state: Mutex<NodeState>,
+    reconcile_calls: AtomicU64,
+    step_down_calls: AtomicU64,
+    promote_calls: AtomicU64,
+}
+
+impl MockPhase6Agent {
+    fn new(rpc_addr: String) -> Self {
+        Self {
+            rpc_addr,
+            node_state: Mutex::new(NodeState::Active),
+            reconcile_calls: AtomicU64::new(0),
+            step_down_calls: AtomicU64::new(0),
+            promote_calls: AtomicU64::new(0),
+        }
+    }
+}
+
+impl AgentAdmin for MockPhase6Agent {
+    fn status(&self) -> Result<AgentStatus> {
+        Ok(self.telemetry()?.status)
+    }
+
+    fn telemetry(&self) -> Result<AgentTelemetry> {
+        let state = *self.node_state.lock().unwrap();
+        let group = ReplicaGroupId([0x44; 16]);
+        let repl = ReplicationStatus {
+            group,
+            replica: ReplicaId([0x01; 16]),
+            role: ReplicaRole::Primary,
+            term: AuthorityTerm(4),
+            committed_order: 120,
+            applied_order: 118,
+            fenced: false,
+            peers: vec![
+                PeerStatus {
+                    replica: ReplicaId([0x02; 16]),
+                    node: "agent-phase6-2".into(),
+                    reachable: false,
+                    durable_order: 110,
+                },
+                PeerStatus {
+                    replica: ReplicaId([0x03; 16]),
+                    node: "agent-phase6-3".into(),
+                    reachable: false,
+                    durable_order: 115,
+                },
+            ],
+            local_shards: 6,
+            local_shard_bytes: 2 << 20,
+            stripe_manifests: 3,
+            last_reconcile: Some(ReconcileReport {
+                stripes_scanned: 3,
+                stripes_healthy: 2,
+                stripes_degraded: 1,
+                stripes_unrecoverable: 0,
+                stripes_repaired: 0,
+                brake_triggered: Some(BrakeReason::ClusterUnhealthyRatioExceeded {
+                    unhealthy_nodes: 2,
+                    total_nodes: 3,
+                    limit_bps: 3334,
+                }),
+                ..Default::default()
+            }),
+            auto_seal: AutoSealStats {
+                sealed_segments_total: 5,
+                sealed_bytes_total: 160 << 20,
+                skipped_insufficient_domains_total: 1,
+                errors_total: 0,
+                last_seal_unix_ms: 1_700_000_500_000,
+            },
+            orphan_gc: OrphanShardGcStats {
+                pending_deletes: 2,
+                deleted_remote_shards_total: 4,
+                deleted_local_orphans_total: 1,
+                reclaimed_shard_bytes_total: 8 << 20,
+                reverse_scrub_runs_total: 3,
+            },
+        };
+        Ok(AgentTelemetry {
+            status: AgentStatus {
+                replica_id: ReplicaId([0x01; 16]),
+                pool_id: "44".repeat(16),
+                node_id: "agent-phase6-1".into(),
+                rack: "rack-a".into(),
+                node_state: state,
+                role: ReplicaRole::Primary,
+                group_id: Some(group),
+                last_term: AuthorityTerm(4),
+                last_order: 120,
+                committed_order: 120,
+                applied_order: 118,
+                generation: 9,
+                uptime_secs: 300,
+                version: "0.1.0".into(),
+                disk: DiskGcStats {
+                    capacity_bytes: 100 << 20,
+                    committed_bytes: 88 << 20,
+                    reusable_bytes: 20 << 20,
+                    unallocated_bytes: 12 << 20,
+                    append_only: false,
+                    oldest_pinned_snapshot_age_secs: 2_000,
+                    pending_free_segments: 4,
+                    gc_runs_total: 7,
+                    gc_reclaimed_bytes_total: 32 << 20,
+                    gc_adaptive_threshold_percent: 85,
+                },
+                memory: ElasticMemoryStats::default(),
+                replication: Some(repl),
+                activity: StoreActivity::default(),
+                rpc_addr: self.rpc_addr.clone(),
+                metrics_addr: None,
+            },
+            io: IoTelemetryCounters::default(),
+            devices: Vec::new(),
+        })
+    }
+
+    fn replication_status(&self) -> Result<Option<ReplicationStatus>> {
+        Ok(self.telemetry()?.status.replication)
+    }
+
+    fn trigger_online_gc(&self, _: OnlineGcRequest) -> Result<OnlineGcReport> {
+        Ok(OnlineGcReport::default())
+    }
+
+    fn trigger_reconcile(&self) -> Result<ReconcileReport> {
+        self.reconcile_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(ReconcileReport {
+            stripes_scanned: 3,
+            stripes_healthy: 3,
+            ..Default::default()
+        })
+    }
+
+    fn set_node_state(&self, request: NodeStateRequest) -> Result<NodeState> {
+        request.validate()?;
+        *self.node_state.lock().unwrap() = request.state;
+        Ok(request.state)
+    }
+
+    fn planned_step_down(&self, request: StepDownRequest) -> Result<StepDownReply> {
+        self.step_down_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(StepDownReply {
+            fenced_term: request.expected_term,
+            final_order: 120,
+        })
+    }
+
+    fn promote_term(&self, request: PromoteTermRequest) -> Result<PromoteTermReply> {
+        self.promote_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(PromoteTermReply {
+            term: request.new_term,
+            leader: ReplicaId([0x01; 16]),
+            durable_order: request.min_required_order,
+        })
+    }
+
+    fn seal_segment(&self, _: SealSegmentRequest) -> Result<SealSegmentReport> {
+        Ok(SealSegmentReport::default())
+    }
+
+    fn analyze_capacity(&self) -> Result<CapacityAnalysisDto> {
+        Ok(CapacityAnalysisDto::default())
+    }
+
+    fn device_op(&self, _: DeviceOpRequest) -> Result<DeviceOpOutcome> {
+        Ok(DeviceOpOutcome {
+            detail: "ok".into(),
+            analysis: None,
+            submitted: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn stateless_console_exposes_phase6_gc_ec_quorum_telemetry_and_guarded_ops() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let agent = Arc::new(MockPhase6Agent::new("127.0.0.1:7000".into()));
+    let mut srv_cfg = ServerConfig::loopback(0, AGENT_TOKEN);
+    srv_cfg.allow_console_admin = true;
+    let services = MultiplexServices::default()
+        .with_objects(ObjectServices::scoped().with_scope("user", Arc::new(MemObjects::default())))
+        .with_state(
+            StateServices::new()
+                .with_namespace("identity", Arc::new(MemState::default()))
+                .with_namespace("web-multipart", Arc::new(MemState::default())),
+        )
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::default())))
+        .with_agent_admin(agent.clone());
+    let rpc_server = start_multiplex(srv_cfg, services)?;
+    let rpc_addr = rpc_server.address();
+
+    let reserve = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let bind = reserve.local_addr()?;
+    drop(reserve);
+    let origin = format!("http://{bind}");
+
+    let cfg = ConsoleConfig {
+        bind,
+        metrics_bind: None,
+        public_origin: origin.clone(),
+        allow_insecure_loopback: true,
+        upload_work_directory: dir.path().join("uploads"),
+        interval_seconds: 1,
+        allow_direct_admin: true,
+        auth: AuthSettings {
+            bootstrap_admin_password: Some("console-phase6-password-123".into()),
+            ..Default::default()
+        },
+        bootstrap: Some(BootstrapSettings {
+            controller_seeds: Vec::new(),
+            join_token: None,
+            pki_dir: None,
+            node_id: Some("console-phase6".into()),
+            agent_addr: Some(rpc_addr.to_string()),
+            tls_dir: None,
+            agent_token: Some(AGENT_TOKEN.into()),
+            agent_token_file: None,
+        }),
+        ..Default::default()
+    };
+    let node = ConsoleNode::start(cfg).await?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let login = client
+        .post(format!("{origin}/auth/local/login"))
+        .header("Origin", &origin)
+        .json(&serde_json::json!({
+            "username": "admin",
+            "password": "console-phase6-password-123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let session: serde_json::Value = login.json().await.unwrap();
+    let csrf = session["csrf_token"].as_str().unwrap().to_owned();
+
+    // Overview snapshot surfaces Snapshot Pin TTL exceeded alert notice.
+    let overview: serde_json::Value = client
+        .get(format!("{origin}/console/api/snapshot"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        overview["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["title"] == "Snapshot pin TTL exceeded"),
+        "missing Snapshot pin TTL exceeded notice: {:?}",
+        overview["notices"]
+    );
+
+    // Cluster snapshot surfaces Online GC, Tier 2 Auto-Seal/Orphan GC/Brakes, & Tier 1 Sub-Quorum!
+    let cluster: serde_json::Value = client
+        .get(format!("{origin}/console/api/cluster/snapshot"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let a = &cluster["agents"][0];
+    assert_eq!(a["disk"]["gc_adaptive_threshold_percent"], 85);
+    assert_eq!(a["disk"]["oldest_pinned_snapshot_age_secs"], 2000);
+    assert_eq!(a["disk"]["pending_free_segments"], 4);
+    assert_eq!(a["snapshot_pin_ttl_secs"], 1800);
+    assert_eq!(a["replication"]["auto_seal"]["sealed_segments_total"], 5);
+    assert_eq!(a["replication"]["orphan_gc"]["pending_deletes"], 2);
+    assert_eq!(
+        a["replication"]["last_reconcile"]["brake_triggered"]["reason"],
+        "cluster_unhealthy_ratio_exceeded"
+    );
+    assert_eq!(cluster["replica_groups"].as_array().unwrap().len(), 1);
+    assert_eq!(cluster["replica_groups"][0]["term"], 4);
+    assert_eq!(cluster["replica_groups"][0]["sub_quorum_fail_closed"], true);
+
+    // Execute 2-step guarded ops: repl_reconcile, node_cordon, node_uncordon, repl_step_down, repl_promote.
+    let group_hex = "44".repeat(16);
+    for op in [
+        serde_json::json!({ "action": "repl_reconcile", "target_node_id": "agent-phase6-1" }),
+        serde_json::json!({ "action": "node_cordon", "target_node_id": "agent-phase6-1", "reason": "maint" }),
+        serde_json::json!({ "action": "node_uncordon", "target_node_id": "agent-phase6-1", "reason": "done" }),
+        serde_json::json!({ "action": "repl_step_down", "target_node_id": "agent-phase6-1", "group": group_hex, "expected_term": 4 }),
+        serde_json::json!({ "action": "repl_promote", "target_node_id": "agent-phase6-1", "group": group_hex, "new_term": 5, "min_required_order": 120 }),
+    ] {
+        let preview: serde_json::Value = client
+            .post(format!("{origin}/console/api/admin/ops/preview"))
+            .header("Origin", &origin)
+            .header("Cookie", &cookie)
+            .header("X-CSRF-Token", &csrf)
+            .json(&serde_json::json!({ "op": op }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tok = preview["confirmation_token"].as_str().unwrap();
+        let target = preview["expected_confirmation"].as_str().unwrap();
+        let exec = client
+            .post(format!("{origin}/console/api/admin/ops"))
+            .header("Origin", &origin)
+            .header("Cookie", &cookie)
+            .header("X-CSRF-Token", &csrf)
+            .json(&serde_json::json!({
+                "op": op,
+                "confirmation_token": tok,
+                "confirm_target": target
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exec.status(), 200, "guarded op failed: {op}");
+    }
+    assert_eq!(agent.reconcile_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(agent.step_down_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(agent.promote_calls.load(Ordering::Relaxed), 1);
+
+    let audit: AuditListReply = client
+        .get(format!(
+            "{origin}/console/api/admin/audit?after_seq=0&limit=32"
+        ))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(audit.entries.len(), 5);
+    verify_audit_chain(&audit.entries, Some([0; 32]))?;
 
     node.shutdown().await?;
     rpc_server.shutdown()?;

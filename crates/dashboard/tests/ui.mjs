@@ -1082,3 +1082,263 @@ test('cluster view renders controller quorum, agent GC/S3-FIFO/EC metrics, audit
   assert(modal.includes('node_drain') && modal.includes('60s'));
   assert(!modal.includes('<agent-1>') && modal.includes('&lt;agent-1&gt;'));
 });
+
+test('cluster view renders Phase 6 Online GC, snapshot pin alerts, Tier 2 auto-seal/orphan GC/brakes, Tier 1 sub-quorum/failover, and 2-step guarded ops', async () => {
+  const { cluster, buildAdminOp } = await import('../ui/app/views/cluster.mjs');
+
+  const clusterSnapshot = {
+    mode: 'cluster',
+    cluster_id: 'prod-phase6',
+    revision: 12,
+    term: 4,
+    committed_order: 200,
+    applied_order: 200,
+    quorum_size: 2,
+    ca_sha256_pin: '0123456789abcdef0123456789abcdef',
+    active_join_tokens: 1,
+    issued_certs_count: 6,
+    controllers: [
+      {
+        node_id: 'ctrl-1',
+        addr: 'https://10.0.0.1:7443',
+        is_leader: true,
+        reachable: true,
+        durable_order: 200,
+      },
+    ],
+    join_tokens: [
+      {
+        token_id: 'aabbccdd11223344aabbccdd11223344',
+        role: 'agent',
+        node_hint: 'agent-4',
+        used_count: 0,
+        max_uses: 1,
+        revoked: false,
+      },
+    ],
+    replica_groups: [
+      {
+        group_id: '11111111111111111111111111111111',
+        leader_replica: '00000000000000000000000000000002',
+        leader_node_id: 'agent-2',
+        term: 5,
+        quorum_size: 2,
+        last_promotion_ms: 1700000500000,
+        sub_quorum_fail_closed: true,
+        members: [
+          {
+            replica_id: '00000000000000000000000000000002',
+            node_id: 'agent-2',
+            role: 'primary',
+            node_state: 'active',
+            reachable: true,
+            term: 5,
+            committed_order: 150,
+            applied_order: 150,
+            lag: 0,
+          },
+          {
+            replica_id: '00000000000000000000000000000003',
+            node_id: 'agent-3',
+            role: 'follower',
+            node_state: 'fenced',
+            reachable: false,
+            term: 4,
+            committed_order: 140,
+            applied_order: 138,
+            lag: 12,
+          },
+        ],
+      },
+    ],
+    agents: [
+      {
+        node_id: 'agent-2',
+        rack: 'rack-b',
+        rpc_addr: '10.0.0.12:7000',
+        node_state: 'active',
+        snapshot_pin_ttl_secs: 1800,
+        disk: {
+          capacity_bytes: 1000000000,
+          committed_bytes: 860000000,
+          reusable_bytes: 160000000,
+          oldest_pinned_snapshot_age_secs: 1850,
+          pending_free_segments: 7,
+          gc_runs_total: 11,
+          gc_reclaimed_bytes_total: 67108864,
+          gc_adaptive_threshold_percent: 85,
+        },
+        memory: {
+          used_bytes: 8388608,
+          budget_bytes: 67108864,
+          cache_bytes: 4194304,
+          s3_fifo_small_entries: 10,
+          s3_fifo_main_entries: 50,
+          s3_fifo_ghost_entries: 3,
+          s3_fifo_hits_total: 80,
+          s3_fifo_misses_total: 20,
+          s3_fifo_promotions_total: 6,
+          elastic_reclaims_total: 1,
+          elastic_reclaimed_bytes_total: 1048576,
+          memory_denials_total: 0,
+        },
+        replication: {
+          group: '11111111111111111111111111111111',
+          role: 'primary',
+          term: 5,
+          committed_order: 150,
+          applied_order: 148,
+          fenced: false,
+          local_shards: 9,
+          local_shard_bytes: 3145728,
+          stripe_manifests: 4,
+          last_reconcile: {
+            stripes_scanned: 4,
+            stripes_healthy: 3,
+            stripes_degraded: 1,
+            stripes_unrecoverable: 0,
+            stripes_repaired: 0,
+            brake_triggered: {
+              reason: 'cluster_unhealthy_ratio_exceeded',
+              unhealthy_nodes: 2,
+              total_nodes: 3,
+              limit_bps: 3334,
+            },
+          },
+          auto_seal: {
+            sealed_segments_total: 4,
+            sealed_bytes_total: 268435456,
+            skipped_insufficient_domains_total: 2,
+            errors_total: 0,
+            last_seal_unix_ms: 1700000400000,
+          },
+          orphan_gc: {
+            pending_deletes: 3,
+            deleted_remote_shards_total: 5,
+            deleted_local_orphans_total: 1,
+            reclaimed_shard_bytes_total: 16777216,
+            reverse_scrub_runs_total: 2,
+          },
+        },
+      },
+      {
+        node_id: 'agent-3',
+        rack: 'rack-c',
+        rpc_addr: '10.0.0.13:7000',
+        node_state: 'cordoned',
+        snapshot_pin_ttl_secs: 1800,
+        disk: {
+          capacity_bytes: 1000000000,
+          committed_bytes: 780000000,
+          reusable_bytes: 80000000,
+          oldest_pinned_snapshot_age_secs: 1250,
+          pending_free_segments: 2,
+          gc_runs_total: 5,
+          gc_reclaimed_bytes_total: 16777216,
+          gc_adaptive_threshold_percent: 70,
+        },
+        memory: {},
+        replication: {
+          group: '11111111111111111111111111111111',
+          role: 'follower',
+          term: 5,
+          committed_order: 150,
+          applied_order: 150,
+          fenced: false,
+          local_shards: 3,
+          local_shard_bytes: 1048576,
+          stripe_manifests: 4,
+          last_reconcile: null,
+          auto_seal: {
+            sealed_segments_total: 0,
+            sealed_bytes_total: 0,
+            skipped_insufficient_domains_total: 0,
+          },
+          orphan_gc: {
+            pending_deletes: 0,
+            deleted_remote_shards_total: 0,
+            deleted_local_orphans_total: 0,
+            reclaimed_shard_bytes_total: 0,
+          },
+        },
+      },
+    ],
+  };
+
+  const html = cluster(snapshot, { clusterSnapshot, auditLog: { head_seq: 0, entries: [] } });
+
+  // Online GC metrics + adaptive threshold tiers + snapshot pin TTL alerts
+  assert(html.includes('86.0%'), 'missing disk utilization %');
+  assert(html.includes('&lt;85% (high pressure &gt;=85% disk)'), 'missing <85% adaptive tier');
+  assert(html.includes('&lt;70% (elevated 75–85% disk)'), 'missing <70% adaptive tier');
+  assert(html.includes('Pin TTL exceeded'), 'missing exceeded snapshot pin TTL badge');
+  assert(html.includes('Pin TTL approaching'), 'missing approaching snapshot pin TTL badge');
+  assert(html.includes('7 segs'), 'missing pending_free_segments');
+
+  // Tier 2 Auto-Seal, Orphan Shard GC, and SelfHealer safety brakes
+  assert(html.includes('3 healthy · 1 degraded'), 'missing healthy/degraded stripes');
+  assert(html.includes('4 segs (256 MiB) · 2 skipped'), 'missing AutoSealStats');
+  assert(html.includes('3 pending · 5 remote / 1 local · 16.0 MiB'), 'missing OrphanShardGcStats');
+  assert(html.includes('Brake active') && html.includes('Down-node circuit breaker (2/3 &gt; 33.34%)'));
+  assert(html.includes('Brakes clear'));
+
+  // Tier 1 Quorum & Auto-Failover + sub_quorum_fail_closed alert badge
+  assert(html.includes('Sub-quorum fail-closed'), 'missing sub_quorum_fail_closed badge');
+  assert(html.includes('Auto-failover blocked: fewer than 2 of 2 replicas are reachable'));
+  assert(html.includes('2023-11-14T22:21:40.000Z'), 'missing last_promotion_ms ISO timestamp');
+  assert(html.includes('lag 2'), 'missing replication lag');
+
+  // Guarded admin op triggers (all 10 actions)
+  for (const opName of [
+    'join_token_issue',
+    'join_token_revoke',
+    'gc_trigger',
+    'node_cordon',
+    'node_uncordon',
+    'node_drain',
+    'node_maintenance',
+    'repl_reconcile',
+    'repl_step_down',
+    'repl_promote',
+  ]) {
+    assert(html.includes(`data-cluster-op="${opName}"`), `missing guarded op button ${opName}`);
+  }
+
+  assert.deepEqual(
+    buildAdminOp('repl_step_down', 'agent-2', {
+      group: '11111111111111111111111111111111',
+      expected_term: 5,
+    }),
+    {
+      action: 'repl_step_down',
+      target_node_id: 'agent-2',
+      group: '11111111111111111111111111111111',
+      expected_term: 5,
+      drain_timeout_ms: 10000,
+    },
+  );
+  assert.deepEqual(
+    buildAdminOp('repl_promote', 'agent-3', {
+      group: '11111111111111111111111111111111',
+      new_term: 6,
+      min_required_order: 150,
+    }),
+    {
+      action: 'repl_promote',
+      target_node_id: 'agent-3',
+      group: '11111111111111111111111111111111',
+      new_term: 6,
+      min_required_order: 150,
+      peers: [],
+    },
+  );
+  assert.deepEqual(
+    buildAdminOp('join_token_revoke', '', {
+      token_id: 'aabbccdd11223344aabbccdd11223344',
+    }),
+    {
+      action: 'join_token_revoke',
+      token_id: 'aabbccdd11223344aabbccdd11223344',
+    },
+  );
+});

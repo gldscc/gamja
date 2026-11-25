@@ -7,5 +7,7 @@ mod audit_chain;
 mod bootstrap;
 #[path = "integration/ca_enroll.rs"]
 mod ca_enroll;
+#[path = "integration/failover.rs"]
+mod failover;
 #[path = "integration/quorum_ha.rs"]
 mod quorum_ha;

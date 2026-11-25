@@ -9,6 +9,7 @@ pub mod audit;
 pub mod ca;
 pub mod config;
 pub mod consensus;
+pub mod failover;
 pub mod store;
 mod topology;
 
@@ -18,6 +19,7 @@ use contracts::{
     agent::NodeState,
     controller::{JoinTokenSpec, PeerRole},
 };
+use failover::FailoverReconciler;
 use model::{Error, Result};
 use serde::Deserialize;
 use std::{
@@ -51,6 +53,7 @@ pub struct ControllerNode {
     config: ControllerConfig,
     store: Arc<ControllerStore>,
     consensus: Arc<ConsensusEngine>,
+    failover: Option<FailoverReconciler>,
     server: Option<ServerHandle>,
     metrics: Option<MetricsServerHandle>,
 }
@@ -112,11 +115,13 @@ impl ControllerNode {
         };
 
         consensus.start_background()?;
+        let failover = Some(FailoverReconciler::start(consensus.clone())?);
 
         Ok(Self {
             config,
             store,
             consensus,
+            failover,
             server: Some(server),
             metrics,
         })
@@ -165,6 +170,9 @@ impl ControllerNode {
     }
 
     fn stop_inner(&mut self) -> Result<()> {
+        if let Some(failover) = self.failover.take() {
+            failover.shutdown();
+        }
         self.consensus.shutdown();
         if let Some(metrics) = self.metrics.take() {
             let _ = metrics.shutdown();
@@ -405,7 +413,8 @@ fn serve(path: &Path) -> Result<()> {
     serve_legacy(legacy)
 }
 
-fn serve_ha(config: ControllerConfig) -> Result<()> {
+fn serve_ha(mut config: ControllerConfig) -> Result<()> {
+    config.apply_env()?;
     let node = ControllerNode::start(config)?;
     eprintln!("gamja-controller listening on {}", node.address());
     let runtime = tokio::runtime::Builder::new_current_thread()
