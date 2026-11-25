@@ -240,7 +240,7 @@ def check_agent_pod_security(docs):
 def main():
     bin_dir_raw = os.environ.get("GAMJA_BIN_DIR")
     if not bin_dir_raw:
-        raise SystemExit("Set GAMJA_BIN_DIR or use `mise run check:helm`")
+        raise SystemExit("Set GAMJA_BIN_DIR or use `mise run check deploy helm`")
     bin_dir = Path(bin_dir_raw).resolve()
 
     run(["helm", "lint", "--strict", str(HELM_CHART)])

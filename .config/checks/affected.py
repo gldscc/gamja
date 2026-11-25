@@ -2,7 +2,7 @@
 """Component-based affected-crate runner using pure Python 3 stdlib + git + cargo metadata.
 
 Computes directly edited Rust workspace crates and (by default) their transitive
-reverse-dependents so local dev loops compile and test only affected components.
+reverse-dependents so local dev loops build, lint, and test only affected components.
 """
 from __future__ import annotations
 
@@ -23,11 +23,11 @@ WORKSPACE_TRIGGER_FILES = frozenset({
 MSA_BIN_PACKAGES = (
     "gamja-controller",
     "gamja-agent",
+    "gamja-console",
     "gamja-gw-s3",
     "gamja-gw-nfs",
     "gamja-gw-registry",
     "gamja-gw-webdav",
-    "gamja-console",
     "gamja-csi",
     "gamja",
 )
@@ -160,7 +160,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "mode",
-        choices=("list", "check", "clippy", "test"),
+        choices=("build", "test", "lint", "list"),
         help="Action to execute on affected workspace crates",
     )
     parser.add_argument(
@@ -178,7 +178,11 @@ def main() -> int:
         action="store_true",
         help="Output machine-readable JSON (list mode only)",
     )
-    args = parser.parse_args()
+    args, extra_args = parser.parse_known_args()
+    if extra_args and extra_args[0] == "--":
+        extra_args = extra_args[1:]
+    if args.mode == "list" and extra_args:
+        parser.error(f"unrecognized arguments for list mode: {' '.join(extra_args)}")
 
     base_ref = detect_base_ref(args.base)
     changed_files = collect_changed_files(base_ref)
@@ -218,12 +222,16 @@ def main() -> int:
         flag for pkg in affected for flag in ("-p", pkg)
     ]
 
-    if args.mode == "check":
-        return run_passthrough(["cargo", "check", "--locked", *pkg_flags, "--all-targets"])
+    if args.mode == "build":
+        return run_passthrough(["cargo", "build", "--locked", *pkg_flags, *extra_args])
 
-    if args.mode == "clippy":
+    if args.mode == "lint":
+        if "--" in extra_args:
+            return run_passthrough([
+                "cargo", "clippy", "--locked", *pkg_flags, "--all-targets", *extra_args, "-D", "warnings",
+            ])
         return run_passthrough([
-            "cargo", "clippy", "--locked", *pkg_flags, "--all-targets", "--", "-D", "warnings",
+            "cargo", "clippy", "--locked", *pkg_flags, "--all-targets", *extra_args, "--", "-D", "warnings",
         ])
 
     if args.mode == "test":
@@ -234,7 +242,7 @@ def main() -> int:
                 return rc
         env = dict(os.environ, GAMJA_TEST_FAST_SYNC="1")
         return run_passthrough(
-            ["cargo", "nextest", "run", "--locked", *pkg_flags, "--profile", "fast"],
+            ["cargo", "nextest", "run", "--locked", *pkg_flags, "--profile", "fast", *extra_args],
             env=env,
         )
 
