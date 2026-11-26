@@ -24,7 +24,7 @@
 
 ### F01. 정상 라우팅에서 활성 목록을 복제하고 순회한다 — 로컬 우선
 
-[Catalog Objects의 route](../../apps/gamja/src/daemon/native/catalog/objects.rs#L41)는 `containers(Share)`로 모든 share를 복제한 Vec를 만든 뒤 dataset을 찾는다. [containers/enter](../../apps/gamja/src/daemon/native/catalog/lifecycle/mod.rs)는 각각 목록 복제와 활성 dataset 순회를 한다. 동적 share이면 요청마다 새 FileObjects와 Arc도 만든다. 목록 상한이 있어 무한 증가하지 않지만, 정상 I/O에 필요한 작업은 아니다.
+[Catalog Objects의 route](../../apps/cli/src/daemon/native/catalog/objects.rs#L41)는 `containers(Share)`로 모든 share를 복제한 Vec를 만든 뒤 dataset을 찾는다. [containers/enter](../../apps/cli/src/daemon/native/catalog/lifecycle/mod.rs)는 각각 목록 복제와 활성 dataset 순회를 한다. 동적 share이면 요청마다 새 FileObjects와 Arc도 만든다. 목록 상한이 있어 무한 증가하지 않지만, 정상 I/O에 필요한 작업은 아니다.
 
 활성 개수를 A라 하면 현재 admission·route는 O(A) 순회와 O(A) 문자열/목록 복제를 포함한다. catalog 변경 시 dataset/slot/name의 관계를 유지하고, 요청은 dataset→route를 O(log A)로 조회하게 한다. 기존 dataset→Files 캐시를 통합해 활용할 수 있는지 먼저 확인하고, 두 번째 전체 Container 복사본을 만드는 방식은 피한다. 기존 RwLock·상한을 사용하고 RCU나 무제한 route cache를 먼저 도입하지 않는다.
 
@@ -42,7 +42,7 @@ route를 얻을 때 기존 admission lease와 revision을 함께 잡아야 한�
 
 ### F03. owner가 모든 기능의 검증 진입점은 아니다 — 원격화 선행
 
-[LocalObjects](../../crates/node/src/objects/mod.rs)는 Put/Delete/Rename/List를 Owner.execute에 보내지만 head/get_range와 clone/publication/frame capability는 기존 backend에 위임한다. 현재는 [Catalog guard](../../apps/gamja/src/daemon/native/catalog/objects.rs), [ScopedObjects](../../crates/pool/src/protocol/objects.rs)의 scope 검사와 capability 미노출 등으로 각 로컬 경로를 제한한다. 그러나 미래에 Owner.execute에만 principal·term·incarnation 검사를 넣으면 직접 위임 경로가 그 검사를 거치지 않게 된다.
+[LocalObjects](../../crates/node/src/objects/mod.rs)는 Put/Delete/Rename/List를 Owner.execute에 보내지만 head/get_range와 clone/publication/frame capability는 기존 backend에 위임한다. 현재는 [Catalog guard](../../apps/cli/src/daemon/native/catalog/objects.rs), [ScopedObjects](../../crates/pool/src/protocol/objects.rs)의 scope 검사와 capability 미노출 등으로 각 로컬 경로를 제한한다. 그러나 미래에 Owner.execute에만 principal·term·incarnation 검사를 넣으면 직접 위임 경로가 그 검사를 거치지 않게 된다.
 
 기능별 owner port가 동일한 검증 문맥을 사용하도록 한다. 요청마다 route·dataset·권한·admission을 한 번 해결하고, 그 문맥을 read session 또는 mutation 실행에 넘긴다. clone, put-once, outcome 조회, legacy immutable read도 대상이다. 읽기 frame마다 재인증하거나 Raft 확인을 반복하라는 뜻은 아니다. 읽기의 선택 버전과 pin 수명이 그 문맥을 이어야 한다.
 
@@ -100,7 +100,7 @@ PoolId/AuthorityId/NodeId와 map epoch/incarnation/term/version을 별도 의미
 
 ### F10. 앱이 조립 외에 catalog·lifecycle 업무를 소유한다 — role 분리 선행
 
-[native main](../../apps/gamja/src/daemon/native/mod.rs)은 조립뿐 아니라 protocol 종료 순서·관리 작업·handoff·maintenance 결정을 연결한다. [Catalog](../../apps/gamja/src/daemon/native/catalog/mod.rs)는 실제 생성/삭제/retire와 active routing을 소유한다. [Maintenance](../../apps/gamja/src/daemon/native/lifecycle/mod.rs)는 protocol cleanup·orphan 회수·reconcile을 실행한다. gateway/storage role을 나누려면 이 업무가 어느 owner에 남을지 먼저 정해야 한다.
+[native main](../../apps/cli/src/daemon/native/mod.rs)은 조립뿐 아니라 protocol 종료 순서·관리 작업·handoff·maintenance 결정을 연결한다. [Catalog](../../apps/cli/src/daemon/native/catalog/mod.rs)는 실제 생성/삭제/retire와 active routing을 소유한다. [Maintenance](../../apps/cli/src/daemon/native/lifecycle/mod.rs)는 protocol cleanup·orphan 회수·reconcile을 실행한다. gateway/storage role을 나누려면 이 업무가 어느 owner에 남을지 먼저 정해야 한다.
 
 catalog와 owner lifecycle의 use case는 node 쪽으로, 구체 Pool/Store 조작은 native adapter로 정리한다. node가 Pool 구현을 import하도록 바꾸기보다 필요한 driver를 조립 시 주입한다. 앱에는 CLI·환경변수·socket/role 조립을 남긴다. 기존 관리 journal과 NFS handoff는 typed phase로 정리할 수 있지만 영속 문자열·형식·복구 의미는 보존한다.
 

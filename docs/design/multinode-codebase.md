@@ -40,7 +40,7 @@ model ← contracts
 | `crates/registry/src/{upload,blob,manifest}` | owner/TTL/offset/SHA/quota·OCI 의미 | realm owner로 상태와 stored-source 검증/clone/cleanup 이동, gateway 임시 spool 이중복사 방지 |
 | `crates/nfs/src/server/{compound,replay,batch}`, state/backend | XDR·검증·batch 조건·state/replay/grace | wire와 authoritative state 실행 분리, 동일 authority compound/batch를 한 owner 요청으로 보냄 |
 | `crates/auth/src` | credential·policy·OIDC/STS·default deny | principal 전달과 peer identity 분리; authority-local policy apply와 revocation barrier |
-| `apps/gamja/src/daemon/native` | 설정·role 조립·control·health·drain | 역할별 조립을 나누고 node-ready/shard-ready·leader transfer를 구분 |
+| `apps/cli/src/daemon/native` | 설정·role 조립·control·health·drain | 역할별 조립을 나누고 node-ready/shard-ready·leader transfer를 구분 |
 | `deploy/{docker,helm}` | 이미지/템플릿·환경변수·Secret 참조 | 3-node fixtures, role/discovery, device claims, readiness/anti-affinity; 자동포맷·무조건rolling writer 금지 |
 
 현재 `ObjectService`를 그대로 proxy하면 S3 `head_with_meta→stream_object`와 `MetadataPort/BlobPort`가 여러 번 왕복한다. 새 fast path는 public API 하나의 의미를 owner 내부에서 수행한다. 기존 계약은 embedded/reference/fallback에서 유지하고 새 capability는 **출력 전** 선택한다. 원격 실패 뒤 늦게 legacy 경로로 갈아타 동일 mutation을 중복 실행하지 않는다.
@@ -82,7 +82,7 @@ crates/volume/src/
   journal/{record,segment,recovery}/
   delta/{lookup,run,merge}/
   checkpoint/          # base root + applied index + log cut
-apps/gamja/src/daemon/roles/
+apps/cli/src/daemon/roles/
   embedded.rs
   gateway.rs
   storage.rs

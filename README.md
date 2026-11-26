@@ -14,7 +14,7 @@ cargo run -p gamja -- native help
 cargo run -p gamja -- native create-image /tmp/gamja.img 536870912
 ```
 
-[네이티브 설정 예제](apps/gamja/src/daemon/native/examples/native.toml)를 복사하고 `devices`, 소켓, IdP, 포트와 bucket을 환경에 맞춘다. 상대 경로는 설정 파일 위치 기준이다. `serve`는 기존 Pool만 열며, 누락되거나 형식을 모르는 디바이스를 자동 포맷하지 않는다.
+[네이티브 설정 예제](apps/cli/src/daemon/native/examples/native.toml)를 복사하고 `devices`, 소켓, IdP, 포트와 bucket을 환경에 맞춘다. 상대 경로는 설정 파일 위치 기준이다. `serve`는 기존 Pool만 열며, 누락되거나 형식을 모르는 디바이스를 자동 포맷하지 않는다.
 
 ```sh
 cargo run -p gamja -- native serve /absolute/path/native.toml
@@ -56,7 +56,7 @@ S3·registry의 공통 [스트리밍 bridge](crates/streaming/README.md)는 기�
 
 Linux VM의 [S3/NFS 부하·최적화](dev/verification/2026-11-14-load.md), [동일 코퍼스 NFS 조회 비교](dev/verification/2026-11-14-point-lookup.md), [OCI 공식 suite·Docker·drain·메모리 검증](dev/verification/2026-11-14-registry.md)을 보존한다. 최종 S3/registry 프로필은64 MiB 동시2 업로드·전체 GET 검증·관리자 로그인 뒤 같은 PID의60초 idle RSS20.50 MB였다. 선택적 libc 설정을 사용한 결과이며 cgroup 전체 사용량은194.82 MB로 page cache와 구분한다. 수억 청크·실제 장치·장기 p99 상한을 뜻하지 않는다.
 
-이전 macOS arm64 측정에서 빈 512 MiB 이미지에 S3·NFS·auth와 admin 초기화를 켠 release 메인은 반복 측정에서 RSS 25.58–25.78 MiB, Darwin physical footprint 약 21.58 MiB였다. 다른 실행의 늦은 RSS 표본 6.8 MiB는 재현되지 않았다. 같은 기능의 debug 시작 표본은 34,352 KiB였다. **release의 이 빈 이미지 조건에서는 30 MB 아래지만 대용량·고부하의 상한을 증명하지는 않는다.** ps RSS와 physical footprint·peak·cgroup 전체 사용량은 구분한다. 수억 청크·실제 NVMe 혼합 부하의 p99 역시 아직 측정하지 않았다. [원시 측정값·재현 코드](apps/gamja/src/daemon/native/measurements/README.md)를 제공하며 reference benchmark 결과를 native 결과로 대체하지 않는다.
+이전 macOS arm64 측정에서 빈 512 MiB 이미지에 S3·NFS·auth와 admin 초기화를 켠 release 메인은 반복 측정에서 RSS 25.58–25.78 MiB, Darwin physical footprint 약 21.58 MiB였다. 다른 실행의 늦은 RSS 표본 6.8 MiB는 재현되지 않았다. 같은 기능의 debug 시작 표본은 34,352 KiB였다. **release의 이 빈 이미지 조건에서는 30 MB 아래지만 대용량·고부하의 상한을 증명하지는 않는다.** ps RSS와 physical footprint·peak·cgroup 전체 사용량은 구분한다. 수억 청크·실제 NVMe 혼합 부하의 p99 역시 아직 측정하지 않았다. [원시 측정값·재현 코드](apps/cli/src/daemon/native/measurements/README.md)를 제공하며 reference benchmark 결과를 native 결과로 대체하지 않는다.
 
 데이터 플레인과 제어면(`apps/block-csi`·`apps/control-plane`)은 모두 단일 native `volume::Store`로 통합되어 있으며, 별도의 파일/`redb` 의존성은 워크스페이스 전체에서 제거했다. CLI는 `gamja native ...` 경로를 사용하고, `gamja-bench`는 새 sparse 이미지에서 실제 `pool::Pool` 쓰기·읽기·재시작을 측정한다(`--native` 플래그는 호환성 no-op으로 허용). 실행 방법과 한도는 [bench 문서](apps/bench/README.md)를 따른다.
 
@@ -98,7 +98,7 @@ mise run check all
 - [코드베이스](docs/codebase.md): 폴더 책임과 의존 방향
 - [로드맵](docs/roadmap.md): 구현 상태와 남은 검증
 - [Chunk Index](docs/chunk-index.md), [메모리·디스크 연구](docs/research-memory-disk.md): 정보량 하한과 조회 비용
-- [검증 계획](docs/validation.md), [native 메인](apps/gamja/src/daemon/native/README.md)
+- [검증 계획](docs/validation.md), [native 메인](apps/cli/src/daemon/native/README.md)
 
 [1 MiB 쓰기 경로 재검증](dev/verification/2026-11-15-largewrite.md)에서는 BLAKE3 portable 강제와 불변 페이지의 반복 검증을 제거하고 Registry clone·저장 I/O를 줄였다. 같은 allocator 정책의 전후3회 p99 중앙값은 Registry317.60→190.30 ms, NFS470.12→290.18 ms였다. 새 Linux 이미지 기본 allocator 정책에서 부하 후 idle RSS23.06 MB를 확인했다. NFS 단일 반복과 쓰기 증폭의 회귀, 기존 allocator 결과도 함께 보존한다.
 

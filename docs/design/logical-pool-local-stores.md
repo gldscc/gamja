@@ -100,7 +100,7 @@ file과 journal sidecar에는 같은 장치 큐를 적용한다. 독립 SSD에�
   동일 export 안을 여러 Store로 분할하려면, 디렉터리·inode 사이의 rename과
   링크를 다루는 namespace 권위와 장애 복구를 먼저 구현한다. [NFS 핸들](
   ../../crates/nfs/src/server/operations/mod.rs) · [Files owner 전환](
-  ../../apps/gamja/src/daemon/native/nfs_exports/placement.rs)
+  ../../apps/cli/src/daemon/native/nfs_exports/placement.rs)
 - **Block**의 lane 순서, PVC ID, writer generation, stripe geometry는
   유지한다. Store당 Block owner 하나에서 시작하고 같은 owner에 여러 볼륨의
   lane을 둔다. 현재 Sector journal binding은 Store 제어 이미지와 한 shard를

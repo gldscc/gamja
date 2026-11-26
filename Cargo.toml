@@ -1,16 +1,16 @@
 [workspace]
 members = [
     "crates/node",
-    "apps/gamja",
-    "apps/gamja-controller",
-    "apps/gamja-agent",
-    "apps/gamja-gw-s3",
-    "apps/gamja-gw-table",
-    "apps/gamja-gw-nfs",
-    "apps/gamja-gw-registry",
-    "apps/gamja-gw-webdav",
-    "apps/gamja-console",
-    "apps/gamja-csi",
+    "apps/cli",
+    "apps/controller",
+    "apps/agent",
+    "apps/gw-s3",
+    "apps/gw-table",
+    "apps/gw-nfs",
+    "apps/gw-registry",
+    "apps/gw-webdav",
+    "apps/console",
+    "apps/csi",
     "apps/bench",
     "crates/model",
     "crates/contracts",
@@ -35,7 +35,7 @@ members = [
     "crates/vector",
     "crates/table",
 ]
-default-members = ["apps/gamja"]
+default-members = ["apps/cli"]
 resolver = "3"
 
 [profile.dev]

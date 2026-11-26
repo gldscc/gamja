@@ -16,7 +16,7 @@ cargo run -p gamja -- native create-image /tmp/gamja.img 536870912
 
 ## 2. 설정 복사 후 기동
 
-소스에 있는 `apps/gamja/src/daemon/native/examples/native.toml`을 원하는 위치로 복사합니다. `devices`를 `["/tmp/gamja.img"]`로 지정하고, 제어 소켓 경로와 사용할 프로토콜의 주소·권한을 환경에 맞춥니다. 콘솔과 인증을 활성화한다면 OIDC와 관리자 설정도 채웁니다. 상대 경로는 설정 파일 기준입니다.
+소스에 있는 `apps/cli/src/daemon/native/examples/native.toml`을 원하는 위치로 복사합니다. `devices`를 `["/tmp/gamja.img"]`로 지정하고, 제어 소켓 경로와 사용할 프로토콜의 주소·권한을 환경에 맞춥니다. 콘솔과 인증을 활성화한다면 OIDC와 관리자 설정도 채웁니다. 상대 경로는 설정 파일 기준입니다.
 
 ```sh
 cargo run -p gamja -- native serve /absolute/path/native.toml

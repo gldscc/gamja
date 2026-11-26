@@ -36,7 +36,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -321,6 +321,19 @@ async fn verify_hybrid_vector_recall_and_latency(
     }
 }
 
+/// Poll until `live_count` reaches `min_count` or fail after `timeout`.
+async fn wait_for_live_count(live_count: &AtomicUsize, min_count: usize, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while live_count.load(Ordering::Acquire) < min_count {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for live_count >= {min_count} (got {})",
+            live_count.load(Ordering::Acquire)
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
 async fn verify_online_split_under_live_traffic(
     http: &reqwest::Client,
     gw_addr: SocketAddr,
@@ -383,6 +396,8 @@ async fn verify_online_split_under_live_traffic(
 
     let stop_traffic = Arc::new(AtomicBool::new(false));
     let stop_ref = stop_traffic.clone();
+    let live_count = Arc::new(AtomicUsize::new(0));
+    let live_ref = live_count.clone();
     let http_bg = http.clone();
     let traffic_task = tokio::spawn(async move {
         let mut committed = Vec::new();
@@ -453,12 +468,13 @@ async fn verify_online_split_under_live_traffic(
                 "live GetItem k-000 failed during online split (last_status={last_get_status}, body={last_get_body})"
             );
             seq += 1;
+            live_ref.fetch_add(1, Ordering::Release);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         committed
     });
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_for_live_count(&live_count, 3, Duration::from_secs(5)).await;
     let ctrl_owned = ctrl_origin.to_owned();
     let pki_owned = admin_pki.to_path_buf();
     let split_out = tokio::task::spawn_blocking(move || {
@@ -492,7 +508,7 @@ async fn verify_online_split_under_live_traffic(
         2
     );
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_live_count(&live_count, 12, Duration::from_secs(5)).await;
     stop_traffic.store(true, Ordering::Release);
     let live_keys = traffic_task.await.unwrap();
     assert!(
