@@ -5,6 +5,7 @@ members = [
     "apps/gamja-controller",
     "apps/gamja-agent",
     "apps/gamja-gw-s3",
+    "apps/gamja-gw-table",
     "apps/gamja-gw-nfs",
     "apps/gamja-gw-registry",
     "apps/gamja-gw-webdav",

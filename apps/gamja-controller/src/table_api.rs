@@ -6,21 +6,23 @@ use crate::{
     audit::AuditInput,
     consensus::ConsensusEngine,
     store::ControllerCommand,
-    table_split::{allocate_replica_group, build_table_client, execute_split_partition},
+    table_split::{assign_initial_partition_group, build_table_client, execute_split_partition},
 };
 use contracts::{
     controller::{PeerRole, ReplicaGroupRecord},
+    replication::ReplicaId,
     table::{
         CompactVectorsReq, CompactVectorsResp, PartitionDirectorySnapshot, PartitionRange, TableId,
         TableSchema, VectorSearchPort,
     },
 };
 use model::{Error, Result};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 use transport::{
     ControllerHttpRequest, ControllerHttpResponse, CreateTableReply, CreateTableRequest,
     DeleteTableReply, DeleteTableRequest, DescribeTableReply, DescribeTableRequest,
     ListTablesReply, ListTablesRequest, SplitPartitionRequest, TableDirectoryRequest,
+    TableSplitPort,
     pki::{PeerPrincipal, unix_now_ms},
 };
 
@@ -44,8 +46,12 @@ const TABLE_MUTATE_ROLES: &[PeerRole] = &[
     PeerRole::GatewayS3,
 ];
 
-const TABLE_ADMIN_ROLES: &[PeerRole] =
-    &[PeerRole::Controller, PeerRole::Console, PeerRole::CliAdmin];
+const TABLE_ADMIN_ROLES: &[PeerRole] = &[
+    PeerRole::Controller,
+    PeerRole::Console,
+    PeerRole::CliAdmin,
+    PeerRole::GatewayS3,
+];
 
 pub(crate) async fn handle_request(
     consensus: &Arc<ConsensusEngine>,
@@ -180,7 +186,7 @@ fn handle_create_table(
     let mut replica_groups = Vec::with_capacity(bounds.len());
     for (idx, (start_key, end_key)) in bounds.into_iter().enumerate() {
         let pid = contracts::table::PartitionId(base_pid + idx as u64);
-        let group = match allocate_replica_group(store, now_ms, &[]) {
+        let (group, newly_created) = match assign_initial_partition_group(store, now_ms) {
             Ok(g) => g,
             Err(err) => return error_response(err),
         };
@@ -192,7 +198,9 @@ fn handle_create_table(
             group_id: group.group_id,
             epoch: 1,
         });
-        replica_groups.push(group);
+        if newly_created {
+            replica_groups.push(group);
+        }
     }
 
     let directory = PartitionDirectorySnapshot {
@@ -230,6 +238,10 @@ fn handle_create_table(
         Err(err) => return propose_error_response(err),
     };
     if let Err(err) = committed.into_result() {
+        return error_response(err);
+    }
+
+    if let Err(err) = sync_schema_to_partition_primaries(consensus, &directory, &schema) {
         return error_response(err);
     }
 
@@ -308,6 +320,10 @@ fn handle_delete_table(
         Ok(s) => s,
         Err(err) => return error_response(err),
     };
+    let directory = match consensus.store().get_partition_directory(schema.id) {
+        Ok(d) => d,
+        Err(err) => return error_response(err),
+    };
     let audit = AuditInput {
         timestamp_ms: unix_now_ms(),
         actor: peer.node_id,
@@ -327,6 +343,9 @@ fn handle_delete_table(
     };
     if let Err(err) = committed.into_result() {
         return error_response(err);
+    }
+    if let Some(dir) = directory {
+        drop_schema_on_partition_primaries(consensus, &dir, schema.id);
     }
     ok_json(&DeleteTableReply {
         deleted: true,
@@ -395,21 +414,7 @@ fn handle_compact_vectors(
     let mut total_vectors = 0u64;
     let mut total_bytes = 0u64;
     for part in targets {
-        let group: ReplicaGroupRecord = match store.find_replica_group(part.group_id) {
-            Ok(Some(g)) => g,
-            Ok(None) => return error_response(Error::NotFound),
-            Err(err) => return error_response(err),
-        };
-        let agent = match store.find_agent_by_replica_id(group.leader_replica) {
-            Ok(Some(a)) => a,
-            Ok(None) => return error_response(Error::NotFound),
-            Err(err) => return error_response(err),
-        };
-        let addr = match parse_agent_addr(&agent.rpc_addr) {
-            Ok(a) => a,
-            Err(err) => return error_response(err),
-        };
-        let client = match build_table_client(consensus, addr) {
+        let (_leader, client) = match resolve_group_primary_client(consensus, part.group_id) {
             Ok(c) => c,
             Err(err) => return error_response(err),
         };
@@ -431,6 +436,60 @@ fn handle_compact_vectors(
         compacted_vectors: total_vectors,
         segment_bytes: total_bytes,
     })
+}
+
+fn resolve_group_primary_client(
+    consensus: &ConsensusEngine,
+    group_id: contracts::replication::ReplicaGroupId,
+) -> Result<(ReplicaId, transport::TableClient)> {
+    let store = consensus.store();
+    let group: ReplicaGroupRecord = store.find_replica_group(group_id)?.ok_or(Error::NotFound)?;
+    let agent = store
+        .find_agent_by_replica_id(group.leader_replica)?
+        .ok_or(Error::NotFound)?;
+    let addr = parse_agent_addr(&agent.rpc_addr)?;
+    let client = build_table_client(consensus, addr)?;
+    Ok((group.leader_replica, client))
+}
+
+fn sync_schema_to_partition_primaries(
+    consensus: &ConsensusEngine,
+    directory: &PartitionDirectorySnapshot,
+    schema: &TableSchema,
+) -> Result<()> {
+    let store = consensus.store();
+    let mut seen_leaders = BTreeSet::new();
+    for part in &directory.partitions {
+        let group = store
+            .find_replica_group(part.group_id)?
+            .ok_or(Error::NotFound)?;
+        if !seen_leaders.insert(group.leader_replica) {
+            continue;
+        }
+        let (_leader, client) = resolve_group_primary_client(consensus, part.group_id)?;
+        client.sync_table_schema(schema)?;
+    }
+    Ok(())
+}
+
+fn drop_schema_on_partition_primaries(
+    consensus: &ConsensusEngine,
+    directory: &PartitionDirectorySnapshot,
+    table_id: TableId,
+) {
+    let store = consensus.store();
+    let mut seen_leaders = BTreeSet::new();
+    for part in &directory.partitions {
+        let Ok(Some(group)) = store.find_replica_group(part.group_id) else {
+            continue;
+        };
+        if !seen_leaders.insert(group.leader_replica) {
+            continue;
+        }
+        if let Ok((_leader, client)) = resolve_group_primary_client(consensus, part.group_id) {
+            let _ = client.drop_table_schema(table_id);
+        }
+    }
 }
 
 fn resolve_table_schema(

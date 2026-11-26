@@ -123,20 +123,23 @@ impl TableEngine {
         };
         let encoded_fence = new_fence.encode()?;
         let split_key = keys::meta_key(table_id, b"split_state")?;
-        self.store.transaction_wait(self.write_timeout, |tx| {
+        self.execute_write_tx(table_id, &ctx, |tx| {
             tx.put(&split_key, &encoded_fence)?;
             Ok(())
         })?;
 
         let total = parsed.rows.len();
         let max_batch_rows = (self.store.limits().write_limit().operations / 12).clamp(1, 64);
+        let max_ops = (self.store.limits().write_limit().operations / 2).max(16);
+        let max_bytes = (self.store.limits().max_transfer_bytes / 2).max(64 * 1024);
         let mut idx = 0usize;
         while idx < total {
-            let end = (idx + max_batch_rows).min(total);
-            self.store.transaction_wait(self.write_timeout, |tx| {
+            let next_idx = self.execute_write_tx(table_id, &ctx, |tx| {
                 let schema = load_schema_tx(tx, table_id)?;
                 let now_ms = (self.now_ms)();
-                for (key, item) in &parsed.rows[idx..end] {
+                let mut cur = idx;
+                while cur < total {
+                    let (key, item) = &parsed.rows[cur];
                     let existing = crate::engine::projection::load_row_tx(tx, table_id, key)?;
                     let (old_item, old_bytes) = match existing {
                         Some((doc, len)) => (Some(doc), len),
@@ -153,11 +156,18 @@ impl TableEngine {
                         now_ms,
                         false,
                     )?;
+                    cur += 1;
+                    if cur - idx >= max_batch_rows
+                        || tx.staged_len() >= max_ops
+                        || tx.estimated_tkv1_bytes() >= max_bytes
+                    {
+                        break;
+                    }
                 }
-                Ok(())
+                Ok(cur)
             })?;
             self.bridge.after_commit(&ctx, self.store.generation()?)?;
-            idx = end;
+            idx = next_idx;
         }
         Ok(total)
     }
@@ -182,7 +192,7 @@ impl TableEngine {
             kind: WriteOpKind::SplitSeal,
         };
         self.bridge.before_write(&ctx)?;
-        let new_epoch = self.store.transaction_wait(self.write_timeout, |tx| {
+        let new_epoch = self.execute_write_tx(table_id, &ctx, |tx| {
             let _schema = load_schema_tx(tx, table_id)?;
             let mut fence = load_split_state_tx(tx, table_id)?;
             fence.epoch = fence.epoch.saturating_add(1);

@@ -44,7 +44,6 @@ use volume::{
     journal::approval::{BarrierGuard, PendingStatus, ReplicatedRecord},
 };
 
-#[cfg(test)]
 use bytes::Bytes;
 #[cfg(test)]
 use contracts::block::{BlockAdmin, BlockOwner};
@@ -79,6 +78,7 @@ pub(super) enum Action {
     Put(Box<s3::Mutation>, EpochCheck),
     StripeManifest(Box<StripeManifest>, Option<u64>),
     DeleteStripeManifest(SegmentId, Option<u64>),
+    TableKvBatch(u64, Bytes),
 }
 
 pub(super) enum Control {
@@ -96,7 +96,7 @@ impl Action {
                 Class::Control
             }
             Self::Files(..) | Self::FileCommit(..) => Class::Nfs,
-            Self::Put(..) => Class::S3,
+            Self::Put(..) | Self::TableKvBatch(..) => Class::S3,
         }
     }
 }
@@ -342,6 +342,8 @@ impl Runtime {
                         shared.objects.project(payload, record, decision)
                     } else if crate::replication::matches_manifest_decision(&decision) {
                         shared.manifests.project(payload, record, decision)
+                    } else if super::table_kv::matches(&decision) {
+                        super::table_kv::project(&self.bound.pool.store, payload, record, decision)
                     } else {
                         Err(Error::Corruption(
                             "unknown replicated Pool approval decision".into(),
@@ -432,6 +434,33 @@ impl Runtime {
             Err(Error::NotFound) => Ok(false),
             Err(error) => Err(error),
         }
+    }
+
+    /// Atomically commit a `TKV1` raw-KV table/vector mutation batch (`\x82tbl/` namespace only).
+    ///
+    /// In `QuorumMode::Standalone`, applies directly inside `pool.store.transaction_wait`.
+    /// In `QuorumMode::Primary`, routes through Tier 1 `ApprovalJournal` (`GJA2`) + 3-copy quorum
+    /// replication before projecting onto `pool.store`.
+    pub fn commit_table_kv_batch(&self, table_id: u64, encoded_ops: Bytes) -> Result<()> {
+        self.require_writable()?;
+        let ops = super::table_kv::decode_tkv1(&self.bound.pool.store, &encoded_ops)?;
+        if ops.is_empty() {
+            return Ok(());
+        }
+        if matches!(self.quorum_mode()?, QuorumMode::Standalone) {
+            return super::table_kv::apply_ops_to_store(&self.bound.pool.store, &ops);
+        }
+        drop(ops);
+        let footprint = Footprint::Single([volume::journal::approval::Access {
+            resource: Resource::TableKv(table_id),
+            start: 0,
+            end: 1,
+            write: true,
+        }]);
+        let pending = self.admit(footprint, None, encoded_ops.len())?;
+        pending
+            .submit(Action::TableKvBatch(table_id, encoded_ops), 0)?
+            .blocking_wait()
     }
 
     pub(crate) fn notify_checkpoint_if_needed(&self) {

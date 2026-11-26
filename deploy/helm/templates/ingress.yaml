@@ -27,6 +27,9 @@ spec:
         {{- if and .Values.webdav.enabled .Values.ingress.webdavHost (ne .Values.ingress.webdavHost .Values.ingress.consoleHost) }}
         - {{ .Values.ingress.webdavHost | quote }}
         {{- end }}
+        {{- if and .Values.table.enabled .Values.ingress.tableHost (ne .Values.ingress.tableHost .Values.ingress.consoleHost) }}
+        - {{ .Values.ingress.tableHost | quote }}
+        {{- end }}
   rules:
     {{- if .Values.console.enabled }}
     - host: {{ .Values.ingress.consoleHost | quote }}
@@ -79,5 +82,16 @@ spec:
               service:
                 name: {{ $fullname }}-gw-webdav
                 port: {name: webdav}
+    {{- end }}
+    {{- if and .Values.table.enabled .Values.ingress.tableHost (ne .Values.ingress.tableHost .Values.ingress.consoleHost) }}
+    - host: {{ .Values.ingress.tableHost | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-gw-table
+                port: {name: table}
     {{- end }}
 {{- end }}

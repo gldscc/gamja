@@ -10,6 +10,8 @@ pub mod config;
 pub mod console;
 pub mod provider;
 pub mod registry_view;
+pub mod table_admin;
+pub mod table_view;
 pub mod uploads;
 pub mod user_storage;
 

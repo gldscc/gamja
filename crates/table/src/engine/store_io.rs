@@ -1,8 +1,11 @@
 //! Bounded `volume::Store` range-scan utilities and chunked `SegmentSource` adapters.
 
 use crate::{
-    engine::codec::{
-        SegmentKeyDir, VEC_KEYDIR_CHUNK_BYTES, VEC_SEG_CHUNK_BYTES, VecIndexManifest, corrupt,
+    engine::{
+        TableEngine, WriteContext,
+        codec::{
+            SegmentKeyDir, VEC_KEYDIR_CHUNK_BYTES, VEC_SEG_CHUNK_BYTES, VecIndexManifest, corrupt,
+        },
     },
     keys,
 };
@@ -240,9 +243,10 @@ pub fn load_segment_key_dir(
     SegmentKeyDir::decode(&raw)
 }
 
-/// Splits `bytes` into `chunk_size` slices and writes them via `tx.put` (for bounded batches).
+/// Splits `bytes` into `chunk_size` slices and writes them via `TableEngine::execute_write_tx`.
 pub fn write_chunked_keys<F>(
-    store: &volume::Store,
+    engine: &TableEngine,
+    ctx: &WriteContext,
     bytes: &[u8],
     chunk_size: usize,
     mut make_key: F,
@@ -253,8 +257,10 @@ where
     if bytes.is_empty() {
         return Ok(0);
     }
-    let max_ops = (store.limits().write_limit().operations / 2).max(16);
-    let max_bytes = (store.limits().write_limit().bytes / 2).max(chunk_size * 2);
+    let max_ops = (engine.store.limits().write_limit().operations / 2).max(16);
+    let max_bytes = (engine.store.limits().max_transfer_bytes / 2)
+        .min(engine.store.limits().write_limit().bytes / 2)
+        .max(chunk_size + 256);
     let chunks: Vec<&[u8]> = bytes.chunks(chunk_size).collect();
     let total_chunks = u32::try_from(chunks.len())
         .map_err(|_| Error::InvalidArgument("chunk count exceeds u32"))?;
@@ -270,7 +276,7 @@ where
             batch_bytes = next_bytes;
             idx += 1;
         }
-        store.transaction_wait(std::time::Duration::from_secs(10), |tx| {
+        engine.execute_write_tx(ctx.table_id, ctx, |tx| {
             for (offset, chunk) in chunks[batch_start..idx].iter().enumerate() {
                 let k = make_key((batch_start + offset) as u32)?;
                 tx.put(&k, chunk)?;
@@ -283,13 +289,14 @@ where
 
 /// Writes `GJVEC001` segment bytes into `vec_seg_chunk_key` entries in bounded transactions.
 pub fn write_segment_chunks(
-    store: &volume::Store,
+    engine: &TableEngine,
+    ctx: &WriteContext,
     table_id: TableId,
     vidx_id: u32,
     seg_id: u64,
     seg_bytes: &[u8],
 ) -> Result<()> {
-    write_chunked_keys(store, seg_bytes, VEC_SEG_CHUNK_BYTES, |chunk_idx| {
+    write_chunked_keys(engine, ctx, seg_bytes, VEC_SEG_CHUNK_BYTES, |chunk_idx| {
         keys::vec_seg_chunk_key(table_id, vidx_id, seg_id, chunk_idx)
     })?;
     Ok(())
@@ -297,13 +304,18 @@ pub fn write_segment_chunks(
 
 /// Writes `SegmentKeyDir` bytes into `vec_keydir` chunk entries in bounded transactions.
 pub fn write_keydir_chunks(
-    store: &volume::Store,
+    engine: &TableEngine,
+    ctx: &WriteContext,
     table_id: TableId,
     vidx_id: u32,
     seg_id: u64,
     keydir_bytes: &[u8],
 ) -> Result<u32> {
-    write_chunked_keys(store, keydir_bytes, VEC_KEYDIR_CHUNK_BYTES, |chunk_idx| {
-        VecIndexManifest::keydir_chunk_key(table_id, vidx_id, seg_id, chunk_idx)
-    })
+    write_chunked_keys(
+        engine,
+        ctx,
+        keydir_bytes,
+        VEC_KEYDIR_CHUNK_BYTES,
+        |chunk_idx| VecIndexManifest::keydir_chunk_key(table_id, vidx_id, seg_id, chunk_idx),
+    )
 }

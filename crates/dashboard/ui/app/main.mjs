@@ -50,11 +50,17 @@ const MASTER_SELECTORS = [
     detailAttr: 'data-detail-usage',
     stateKey: 'selectedUsage',
   },
+  {
+    listAttr: 'data-select-table',
+    detailAttr: 'data-detail-table',
+    stateKey: 'selectedTable',
+  },
 ];
 
 const SEARCH_FILTERS = {
   'device-search': { key: 'query', resetPage: 'devicePage', immediate: true },
   'node-search': { key: 'nodeQuery', resetPage: 'nodePage' },
+  'table-search': { key: 'tableQuery', resetPage: 'tablePage' },
   'audit-search': { key: 'auditQuery', resetPage: 'auditPage' },
   'scim-search': { key: 'scimQuery', resetPage: 'scimUserPage' },
   'operation-search': { key: 'operationQuery', resetPage: 'operationPage' },
@@ -64,6 +70,7 @@ const SEARCH_FILTERS = {
 
 const SELECT_FILTERS = {
   'node-state-filter': { key: 'nodeState', resetPage: 'nodePage' },
+  'table-feature-filter': { key: 'tableFilter', resetPage: 'tablePage' },
   'device-state-filter': { key: 'deviceFilter', resetPage: 'devicePage' },
   'audit-outcome-filter': { key: 'auditOutcome', resetPage: 'auditPage' },
   'scim-status-filter': { key: 'scimStatus', resetPage: 'scimUserPage' },
@@ -76,6 +83,7 @@ const PAGE_SCOPES = {
   OverviewDevices: 'overviewDevicePage',
   OverviewServices: 'overviewServicePage',
   Nodes: 'nodePage',
+  Tables: 'tablePage',
   NodeDisks: 'nodeDiskPage',
   Controllers: 'controllerPage',
   JoinTokens: 'joinTokenPage',
@@ -120,6 +128,10 @@ const state = {
   nodeQuery: '',
   nodeState: '',
   nodePage: 1,
+  tableQuery: '',
+  tableFilter: '',
+  tablePage: 1,
+  selectedTable: null,
   nodeDiskPage: 1,
   controllerPage: 1,
   joinTokenPage: 1,
@@ -1331,6 +1343,10 @@ $('view').addEventListener('click', (event) => {
         min_required_order: clusterOp.dataset.minOrder,
         token_id: clusterOp.dataset.tokenId,
         role: clusterOp.dataset.role,
+        table: clusterOp.dataset.table,
+        partition_id: clusterOp.dataset.partitionId,
+        index_name: clusterOp.dataset.indexName,
+        expected_epoch: clusterOp.dataset.expectedEpoch,
       },
       clusterOp,
     );

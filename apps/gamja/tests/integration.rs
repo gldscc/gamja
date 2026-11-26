@@ -2,6 +2,8 @@
 
 #[path = "integration/msa_e2e.rs"]
 mod msa_e2e;
+#[path = "integration/table_vector_e2e.rs"]
+mod table_vector_e2e;
 
 use std::process::Command;
 

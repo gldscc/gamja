@@ -5,8 +5,8 @@ use crate::{
         TableEngine, WriteContext, WriteOpKind,
         codec::decode_row_from_snapshot,
         projection::{
-            apply_item_transition, enforce_split_range_tx, load_row_tx, load_schema_tx,
-            validate_key_against_schema,
+            apply_item_transition, enforce_split_range_snapshot, enforce_split_range_tx,
+            load_row_tx, load_schema_tx, validate_key_against_schema,
         },
     },
     expr::{CompiledCondition, CompiledProjection, CompiledUpdate, compute_put_delete_return},
@@ -38,7 +38,7 @@ impl TableEngine {
         self.bridge.before_write(&ctx)?;
 
         let now_ms = (self.now_ms)();
-        let returned = self.store.transaction_wait(self.write_timeout, |tx| {
+        let returned = self.execute_write_tx(req.table_id, &ctx, |tx| {
             let schema = load_schema_tx(tx, req.table_id)?;
             enforce_split_range_tx(tx, req.table_id, &key.pk)?;
             let existing = load_row_tx(tx, req.table_id, &key)?;
@@ -86,6 +86,7 @@ impl TableEngine {
             .transpose()?;
 
         let snap = self.store.snapshot()?;
+        enforce_split_range_snapshot(&snap, req.table_id, &req.key.pk)?;
         let r_key = keys::row_key(req.table_id, &req.key)?;
         let item = match snap.get(&r_key)? {
             Some(raw) => {
@@ -119,7 +120,7 @@ impl TableEngine {
         self.bridge.before_write(&ctx)?;
 
         let now_ms = (self.now_ms)();
-        let returned = self.store.transaction_wait(self.write_timeout, |tx| {
+        let returned = self.execute_write_tx(req.table_id, &ctx, |tx| {
             let schema = load_schema_tx(tx, req.table_id)?;
             enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
             let existing = load_row_tx(tx, req.table_id, &req.key)?;
@@ -175,7 +176,7 @@ impl TableEngine {
         self.bridge.before_write(&ctx)?;
 
         let now_ms = (self.now_ms)();
-        let returned = self.store.transaction_wait(self.write_timeout, |tx| {
+        let returned = self.execute_write_tx(req.table_id, &ctx, |tx| {
             let schema = load_schema_tx(tx, req.table_id)?;
             enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
             let existing = load_row_tx(tx, req.table_id, &req.key)?;
@@ -229,6 +230,7 @@ impl TableEngine {
             let mut items = Vec::new();
             for key in &entry.keys {
                 validate_key_against_schema(key, &schema.key_schema)?;
+                enforce_split_range_snapshot(&snap, entry.table_id, &key.pk)?;
                 let r_key = keys::row_key(entry.table_id, key)?;
                 if let Some(raw) = snap.get(&r_key)? {
                     let doc = decode_row_from_snapshot(&snap, &raw)?;
@@ -260,7 +262,12 @@ impl TableEngine {
         }
 
         let now_ms = (self.now_ms)();
-        self.store.transaction_wait(self.write_timeout, |tx| {
+        let primary_tid = req.tables[0].table_id;
+        let primary_ctx = WriteContext {
+            table_id: primary_tid,
+            kind: WriteOpKind::BatchWrite,
+        };
+        self.execute_write_tx(primary_tid, &primary_ctx, |tx| {
             let mut seen_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
             for table_ops in &req.tables {
                 let schema = load_schema_tx(tx, table_ops.table_id)?;

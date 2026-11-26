@@ -8,6 +8,7 @@ use crate::{
             apply_item_transition, enforce_split_range_tx, load_row_tx, load_schema_tx,
             validate_key_against_schema,
         },
+        write_tx::TableWriteTx,
     },
     expr::{CompiledCondition, CompiledUpdate},
     keys,
@@ -19,7 +20,6 @@ use contracts::table::{
 };
 use model::{Error, Result};
 use std::collections::BTreeSet;
-use volume::Transaction;
 
 impl TableEngine {
     pub(crate) fn transact_write_impl(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
@@ -39,8 +39,13 @@ impl TableEngine {
             .map(tx_token_key)
             .transpose()?;
         let now_ms = (self.now_ms)();
+        let primary_tid = action_table_id(&req.items[0]);
+        let primary_ctx = WriteContext {
+            table_id: primary_tid,
+            kind: WriteOpKind::TransactWrite,
+        };
 
-        let committed_at_ms = self.store.transaction_wait(self.write_timeout, |tx| {
+        let committed_at_ms = self.execute_write_tx(primary_tid, &primary_ctx, |tx| {
             if let Some(tk) = &token_key
                 && let Some(raw) = tx.get(tk)?
             {
@@ -109,7 +114,7 @@ impl TableEngine {
         let rec_key = PreparedTxRecord::global_record_key(req.tx_id, req.partition_id)?;
         let done_key = tx_done_key(req.tx_id, req.partition_id)?;
 
-        self.store.transaction_wait(self.write_timeout, |tx| {
+        self.execute_write_tx(table_id, &ctx, |tx| {
             if let Some(done) = tx.get(&done_key)? {
                 return match done.as_slice() {
                     [1] => Ok(PrepareTransactResp { prepared: true }),
@@ -179,12 +184,13 @@ impl TableEngine {
         let pre_rec = PreparedTxRecord::decode(&pre_rec_raw)?;
         drop(snap);
 
-        self.bridge.before_write(&WriteContext {
+        let write_ctx = WriteContext {
             table_id: pre_rec.table_id,
             kind: WriteOpKind::CommitTransact,
-        })?;
+        };
+        self.bridge.before_write(&write_ctx)?;
 
-        let committed_table = self.store.transaction_wait(self.write_timeout, |tx| {
+        let committed_table = self.execute_write_tx(pre_rec.table_id, &write_ctx, |tx| {
             if let Some(done) = tx.get(&done_key)? {
                 return match done.as_slice() {
                     [1] => Ok(None),
@@ -231,10 +237,24 @@ impl TableEngine {
         let rec_key = PreparedTxRecord::global_record_key(req.tx_id, req.partition_id)?;
         let done_key = tx_done_key(req.tx_id, req.partition_id)?;
 
-        self.store.transaction_wait(self.write_timeout, |tx| {
+        let snap = self.store.snapshot()?;
+        let table_id = if let Some(raw) = snap.get(&rec_key)? {
+            PreparedTxRecord::decode(&raw)?.table_id
+        } else {
+            TableId(1)
+        };
+        drop(snap);
+
+        let ctx = WriteContext {
+            table_id,
+            kind: WriteOpKind::AbortTransact,
+        };
+        self.bridge.before_write(&ctx)?;
+
+        let aborted = self.execute_write_tx(table_id, &ctx, |tx| {
             if let Some(done) = tx.get(&done_key)? {
                 return match done.as_slice() {
-                    [0] => Ok(()),
+                    [0] => Ok(false),
                     [1] => Err(Error::Conflict("transaction already committed".into())),
                     _ => Err(corrupt("invalid 2pc_done marker")),
                 };
@@ -247,8 +267,11 @@ impl TableEngine {
                 tx.delete(&rec_key)?;
             }
             tx.put(&done_key, &[0])?;
-            Ok(())
+            Ok(true)
         })?;
+        if aborted {
+            self.bridge.after_commit(&ctx, self.store.generation()?)?;
+        }
         Ok(())
     }
 }
@@ -339,7 +362,7 @@ fn validate_action_preconditions(
 }
 
 fn apply_transact_action_tx(
-    tx: &mut Transaction<'_>,
+    tx: &mut TableWriteTx,
     schema: &TableSchema,
     partition_id: PartitionId,
     action: &TransactWriteAction,

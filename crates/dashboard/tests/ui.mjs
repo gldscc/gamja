@@ -2083,3 +2083,205 @@ test('user space views render per-storage logical usage strips, inspector cards,
   assert(unmeasuredBuckets.includes('Unmeasured'));
   assert(unmeasuredBuckets.includes('>—<'));
 });
+
+test('tables and vector engine panel renders schemas, partitions, vector stats, TTL/GSI lag, EN/KO i18n, XSS escaping, and guarded ops', async () => {
+  const { cluster, buildAdminOp } = await import('../ui/app/views/cluster.mjs');
+  const { tablesPanel } = await import('../ui/app/views/tables.mjs');
+  const { setLocale } = await import('../ui/app/i18n.mjs');
+
+  const clusterSnapshot = {
+    mode: 'cluster',
+    cluster_id: 'prod-table',
+    revision: 5,
+    term: 2,
+    committed_order: 20,
+    applied_order: 20,
+    quorum_size: 1,
+    ca_sha256_pin: '0123456789abcdef',
+    active_join_tokens: 0,
+    issued_certs_count: 1,
+    controllers: [],
+    agents: [],
+    table_telemetry: {
+      read_ops_total: 120,
+      write_ops_total: 45,
+      read_errors_total: 0,
+      write_errors_total: 1,
+      vector_query_errors_total: 2,
+      items_total: 500,
+      total_bytes: 1048576,
+      cdc_events_pending: 7,
+      partition_splits_total: 3,
+      vector_queries_total: 88,
+      vector_recall_ratio: 0.962,
+      vector_oversample: 4,
+      vector_nprobe: 8,
+      vector_segments: 5,
+      vector_segment_bytes: 262144,
+      vector_compacted_delta_total: 420,
+    },
+    tables: [
+      {
+        table_id: 1,
+        name: 'embeddings-<script>x</script>',
+        partition_key: { name: 'pk', kind: 'String' },
+        sort_key: { name: 'sk', kind: 'Number' },
+        lsi_count: 1,
+        gsi_count: 1,
+        secondary_indexes: [
+          {
+            name: 'lsi_time',
+            kind: 'LSI',
+            partition_key: null,
+            sort_key: { name: 'ts', kind: 'Number' },
+            projection: 'ALL',
+          },
+          {
+            name: 'gsi_tag',
+            kind: 'GSI',
+            partition_key: { name: 'tag', kind: 'String' },
+            sort_key: { name: 'sk', kind: 'Number' },
+            projection: 'KEYS_ONLY',
+          },
+        ],
+        vector_indexes: [
+          {
+            name: 'vec_emb',
+            vector_attr: 'emb_<img>',
+            dimension: 384,
+            metric: 'Cosine',
+            quantization: 'Int8Scalar',
+            nlist: 16,
+          },
+        ],
+        ttl_attr: 'expires_at',
+        ttl_enabled: true,
+        read_capacity_units: 100,
+        write_capacity_units: 50,
+        directory_epoch: 2,
+        partition_count: 2,
+        partitions: [
+          {
+            partition_id: 11,
+            group_id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            epoch: 2,
+            start_key_hex: '',
+            end_key_hex: '10706b2d353000',
+          },
+          {
+            partition_id: 12,
+            group_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+            epoch: 2,
+            start_key_hex: '10706b2d353000',
+            end_key_hex: null,
+          },
+        ],
+        metrics: {
+          item_count: 500,
+          total_bytes: 1048576,
+          read_ops_total: 120,
+          write_ops_total: 45,
+          vector_queries_total: 88,
+          cdc_events_pending: 7,
+          captured_at_ms: 1700000000000,
+        },
+        created_at_ms: 1700000000000,
+      },
+      {
+        table_id: 2,
+        name: 'plain-kv',
+        partition_key: { name: 'id', kind: 'String' },
+        sort_key: null,
+        lsi_count: 0,
+        gsi_count: 0,
+        secondary_indexes: [],
+        vector_indexes: [],
+        ttl_attr: null,
+        ttl_enabled: false,
+        read_capacity_units: 0,
+        write_capacity_units: 0,
+        directory_epoch: 1,
+        partition_count: 1,
+        partitions: [
+          {
+            partition_id: 21,
+            group_id: 'cccccccccccccccccccccccccccccccc',
+            epoch: 1,
+            start_key_hex: '',
+            end_key_hex: null,
+          },
+        ],
+        metrics: {
+          item_count: null,
+          total_bytes: null,
+          read_ops_total: null,
+          write_ops_total: null,
+          vector_queries_total: null,
+          cdc_events_pending: null,
+          captured_at_ms: null,
+        },
+        created_at_ms: 0,
+      },
+    ],
+  };
+
+  const html = cluster(snapshot, { clusterSnapshot, auditLog: { head_seq: 0, entries: [] } });
+  assert(html.includes('id="tables-vector-panel"'));
+  assert(html.includes('embeddings-&lt;script&gt;x&lt;/script&gt;'));
+  assert(!html.includes('<script>x</script>'));
+  assert(html.includes('emb_&lt;img&gt;') && !html.includes('emb_<img>'));
+  assert(html.includes('96.2%'));
+  assert(html.includes('256 KiB'));
+  assert(html.includes('420'));
+  assert(html.includes('384') && html.includes('Int8Scalar'));
+  assert(html.includes('expires_at (Enabled)'));
+  assert(html.includes('[-∞, 10706b2d353000)'));
+  assert(html.includes('[10706b2d353000, +∞)'));
+  assert(html.includes('data-cluster-op="table_split_partition"'));
+  assert(html.includes('data-cluster-op="table_compact_vectors"'));
+  assert(html.includes('data-pagination="Tables"'));
+
+  const filteredHtml = tablesPanel(clusterSnapshot, { tableFilter: 'ttl' });
+  assert(filteredHtml.includes('data-select-table="embeddings-&lt;script&gt;x&lt;/script&gt;"'));
+  assert(!filteredHtml.includes('data-select-table="plain-kv"'));
+
+  const plainHtml = tablesPanel(clusterSnapshot, { tableQuery: 'plain-kv' });
+  assert(plainHtml.includes('On-demand'));
+  assert(plainHtml.includes('>—<'));
+
+  assert.deepEqual(
+    buildAdminOp('table_split_partition', '', {
+      table: 'embeddings',
+      partition_id: 11,
+      expected_epoch: 2,
+    }),
+    {
+      action: 'table_split_partition',
+      table: 'embeddings',
+      partition_id: 11,
+      expected_epoch: 2,
+    },
+  );
+  assert.deepEqual(
+    buildAdminOp('table_compact_vectors', '', {
+      table: 'embeddings',
+      index_name: 'vec_emb',
+    }),
+    {
+      action: 'table_compact_vectors',
+      table: 'embeddings',
+      index_name: 'vec_emb',
+    },
+  );
+
+  setLocale('ko');
+  try {
+    const koHtml = tablesPanel(clusterSnapshot);
+    assert(koHtml.includes('테이블 및 벡터 엔진'));
+    assert(koHtml.includes('파티션 분할'));
+    assert(koHtml.includes('벡터 컴팩션'));
+    assert(koHtml.includes('TTL 및 GSI 지연'));
+  } finally {
+    setLocale('en');
+  }
+});

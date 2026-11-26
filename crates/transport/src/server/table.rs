@@ -5,13 +5,14 @@ use super::{ResponseBody, ServerState, work};
 use crate::{pki::PeerRole, wire::table as table_wire};
 use contracts::table::{
     MAX_WIRE_FRAME_BYTES, PartitionDirectoryPort, StreamConsumerPort, TableId, TablePort,
-    TableRpcRequest, TableRpcResponse, VectorSearchPort, decode_rpc_request, encode_rpc_response,
+    TableRpcRequest, TableRpcResponse, TableSchema, VectorSearchPort, decode_rpc_request,
+    encode_rpc_response,
 };
 use hyper::{Request, Response, body::Incoming};
 use model::{Error, Result, io::Class};
 use std::{sync::Arc, time::Instant};
 
-/// Partition-split maintenance callback port served under `/v1/table/split`.
+/// Partition-split and schema-sync maintenance callback port served under `/v1/table/split`.
 pub trait TableSplitPort: Send + Sync {
     fn find_median_split_key(
         &self,
@@ -35,6 +36,10 @@ pub trait TableSplitPort: Send + Sync {
         start_pk: &[u8],
         end_pk: Option<&[u8]>,
     ) -> Result<u64>;
+
+    fn sync_table_schema(&self, schema: &TableSchema) -> Result<()>;
+
+    fn drop_table_schema(&self, table_id: TableId) -> Result<()>;
 }
 
 /// Table, hybrid vector search, CDC stream, directory, and partition-split services
@@ -453,6 +458,16 @@ fn dispatch_split(
             split
                 .seal_split_range(table_id, &start_pk, end_pk.as_deref())
                 .map(table_wire::TableSplitResponse::SealedEpoch),
+        ),
+        table_wire::TableSplitRequest::SyncTableSchema { schema } => (
+            false,
+            model::io::with_class(Class::Control, || split.sync_table_schema(&schema))
+                .map(|()| table_wire::TableSplitResponse::Ack),
+        ),
+        table_wire::TableSplitRequest::DropTableSchema { table_id } => (
+            false,
+            model::io::with_class(Class::Control, || split.drop_table_schema(table_id))
+                .map(|()| table_wire::TableSplitResponse::Ack),
         ),
     };
     let elapsed_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;

@@ -18,6 +18,7 @@
         "gwNfs": { "$ref": "#/definitions/image" },
         "gwRegistry": { "$ref": "#/definitions/image" },
         "gwWebdav": { "$ref": "#/definitions/image" },
+        "gwTable": { "$ref": "#/definitions/image" },
         "cli": { "$ref": "#/definitions/image" }
       }
     },
@@ -65,7 +66,8 @@
             "gwS3": { "type": "string" },
             "gwNfs": { "type": "string" },
             "gwRegistry": { "type": "string" },
-            "gwWebdav": { "type": "string" }
+            "gwWebdav": { "type": "string" },
+            "gwTable": { "type": "string" }
           }
         },
         "directTlsSecret": { "type": "string" }
@@ -350,6 +352,27 @@
         "resources": { "type": "object" }
       }
     },
+    "table": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicaCount": { "type": "integer", "minimum": 1, "maximum": 32 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "metricsPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "region": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "maxConnections": { "type": "integer", "minimum": 1, "maximum": 512 },
+        "maxActiveRequests": { "type": "integer", "minimum": 1, "maximum": 256 },
+        "maxBlockingWorkers": { "type": "integer", "minimum": 1, "maximum": 128 },
+        "maxBodyBytes": { "type": "integer", "minimum": 4096, "maximum": 67108864 },
+        "requestTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 598 },
+        "drainTimeoutSeconds": { "type": "integer", "minimum": 5, "maximum": 600 },
+        "defaultRcu": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "defaultWcu": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "spoolSizeLimit": { "type": "string", "minLength": 1 },
+        "resources": { "type": "object" }
+      }
+    },
     "secrets": {
       "type": "object",
       "additionalProperties": false,
@@ -402,6 +425,7 @@
         "s3Host": { "type": "string" },
         "registryHost": { "type": "string" },
         "webdavHost": { "type": "string" },
+        "tableHost": { "type": "string" },
         "tlsSecretName": { "type": "string" }
       }
     },

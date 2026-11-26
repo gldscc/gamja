@@ -1,6 +1,6 @@
 //! Compact deterministic binary encodings for table rows, indexes, manifests, CDC, and 2PC.
 
-use crate::keys;
+use crate::{engine::write_tx::TableWriteTx, keys};
 use contracts::table::{
     AttributeValue, CdcEventKind, DistanceMetric, Item, KeyScalar, PartitionId, QuantizationKind,
     TableId, TableKey, TableStreamRecord, TransactId, TransactWriteAction, decode_attribute_value,
@@ -8,10 +8,13 @@ use contracts::table::{
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use volume::{Address, Snapshot, Transaction};
+use volume::{Address, Snapshot};
 
-/// Inline B+Tree payload ceiling before spilling large items (up to 400 KiB) via `append_bytes`.
+/// Inline B+Tree payload ceiling before spilling large items (up to 400 KiB) via chunked KV blobs.
 pub const INLINE_ROW_LIMIT: usize = 60 * 1024;
+
+/// Chunk size (48 KiB) for storing overflow rows and CDC records as `\x82tbl/<tid>/blob/` KV entries.
+const BLOB_CHUNK_BYTES: usize = 48 * 1024;
 
 /// Chunk size (32 KiB, 8x 4 KiB pages) for storing `GJVEC001` segments inside `volume::Store`.
 pub const VEC_SEG_CHUNK_BYTES: usize = 32 * 1024;
@@ -21,6 +24,7 @@ pub const VEC_KEYDIR_CHUNK_BYTES: usize = 48 * 1024;
 
 const ROW_TAG_INLINE: u8 = 0x00;
 const ROW_TAG_OVERFLOW: u8 = 0x01;
+const ROW_TAG_CHUNKED: u8 = 0x02;
 const LSI_TAG_INLINE: u8 = 0x00;
 const LSI_TAG_BASE_PTR: u8 = 0x02;
 const VEC_DELTA_TOMBSTONE: u8 = 0x00;
@@ -48,23 +52,105 @@ pub fn decode_item_bytes(bytes: &[u8]) -> Result<Item> {
     }
 }
 
-/// Serializes an `Item` for B+Tree storage, spilling payloads `> 60 KiB` to volume payload storage.
-pub fn encode_row_for_tx(tx: &mut Transaction<'_>, item: &Item) -> Result<Vec<u8>> {
-    let encoded = encode_item_bytes(item)?;
+fn blob_chunk_key(table_id: TableId, key_hash: &[u8; 32], chunk_idx: u32) -> Result<Vec<u8>> {
+    let mut out = keys::table_prefix(table_id)?;
+    out.extend_from_slice(b"/blob/");
+    out.extend_from_slice(key_hash);
+    out.push(b'/');
+    out.extend_from_slice(&chunk_idx.to_be_bytes());
+    Ok(out)
+}
+
+fn parse_chunked_ptr(rest: &[u8]) -> Result<(TableId, usize, u32, [u8; 32])> {
+    if rest.len() != 8 + 4 + 4 + 32 {
+        return Err(corrupt("invalid chunked blob pointer length"));
+    }
+    let table_id = TableId(u64::from_be_bytes(rest[0..8].try_into().unwrap()));
+    table_id.validate()?;
+    let total_len = u32::from_be_bytes(rest[8..12].try_into().unwrap()) as usize;
+    let chunk_count = u32::from_be_bytes(rest[12..16].try_into().unwrap());
+    let key_hash: [u8; 32] = rest[16..48].try_into().unwrap();
+    Ok((table_id, total_len, chunk_count, key_hash))
+}
+
+/// Removes excess chunked blob entries if `old_raw` was a `ROW_TAG_CHUNKED` pointer.
+pub fn cleanup_chunked_blob_tx(
+    tx: &mut TableWriteTx,
+    old_raw: Option<&[u8]>,
+    keep_chunks: u32,
+) -> Result<()> {
+    let Some(raw) = old_raw else {
+        return Ok(());
+    };
+    if raw.first().copied() != Some(ROW_TAG_CHUNKED) {
+        return Ok(());
+    }
+    let (table_id, _total_len, old_chunks, key_hash) = parse_chunked_ptr(&raw[1..])?;
+    for idx in keep_chunks..old_chunks {
+        tx.delete(&blob_chunk_key(table_id, &key_hash, idx)?)?;
+    }
+    Ok(())
+}
+
+fn encode_payload_for_write_tx(
+    tx: &mut TableWriteTx,
+    table_id: TableId,
+    parent_key: &[u8],
+    encoded: &[u8],
+    old_raw: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     if encoded.len() <= INLINE_ROW_LIMIT {
+        cleanup_chunked_blob_tx(tx, old_raw, 0)?;
         let mut out = Vec::with_capacity(1 + encoded.len());
         out.push(ROW_TAG_INLINE);
-        out.extend_from_slice(&encoded);
+        out.extend_from_slice(encoded);
         return Ok(out);
     }
-    let addr = tx.append_bytes(&encoded)?;
-    let len = u32::try_from(encoded.len())
-        .map_err(|_| Error::InvalidArgument("encoded item exceeds u32 length"))?;
-    let mut out = Vec::with_capacity(1 + Address::ENCODED_BYTES + 4);
-    out.push(ROW_TAG_OVERFLOW);
-    out.extend_from_slice(&addr.encode());
-    out.extend_from_slice(&len.to_be_bytes());
+    let total_len = u32::try_from(encoded.len())
+        .map_err(|_| Error::InvalidArgument("encoded payload exceeds u32 length"))?;
+    let chunk_count = u32::try_from(encoded.chunks(BLOB_CHUNK_BYTES).len())
+        .map_err(|_| Error::InvalidArgument("encoded payload chunk count exceeds u32"))?;
+    let key_hash = *blake3::hash(parent_key).as_bytes();
+    cleanup_chunked_blob_tx(tx, old_raw, chunk_count)?;
+    for (idx, chunk) in encoded.chunks(BLOB_CHUNK_BYTES).enumerate() {
+        tx.put(&blob_chunk_key(table_id, &key_hash, idx as u32)?, chunk)?;
+    }
+    let mut out = Vec::with_capacity(1 + 48);
+    out.push(ROW_TAG_CHUNKED);
+    out.extend_from_slice(&table_id.get().to_be_bytes());
+    out.extend_from_slice(&total_len.to_be_bytes());
+    out.extend_from_slice(&chunk_count.to_be_bytes());
+    out.extend_from_slice(&key_hash);
     Ok(out)
+}
+
+fn decode_chunked_payload(
+    rest: &[u8],
+    mut read_key: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
+) -> Result<Vec<u8>> {
+    let (table_id, total_len, chunk_count, key_hash) = parse_chunked_ptr(rest)?;
+    let mut buf = Vec::with_capacity(total_len);
+    for idx in 0..chunk_count {
+        let key = blob_chunk_key(table_id, &key_hash, idx)?;
+        let chunk = read_key(&key)?.ok_or_else(|| corrupt("missing table blob chunk"))?;
+        buf.extend_from_slice(&chunk);
+    }
+    if buf.len() != total_len {
+        return Err(corrupt("table chunked blob length mismatch"));
+    }
+    Ok(buf)
+}
+
+/// Serializes an `Item` for B+Tree storage, spilling payloads `> 60 KiB` to KV blob chunks.
+pub fn encode_row_for_write_tx(
+    tx: &mut TableWriteTx,
+    table_id: TableId,
+    parent_key: &[u8],
+    item: &Item,
+    old_raw: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let encoded = encode_item_bytes(item)?;
+    encode_payload_for_write_tx(tx, table_id, parent_key, &encoded, old_raw)
 }
 
 /// Reads and decodes a stored row value from a read-only `volume::Snapshot`.
@@ -80,12 +166,16 @@ pub fn decode_row_from_snapshot(snap: &Snapshot, raw: &[u8]) -> Result<Item> {
             snap.read_bytes(addr, &mut buf)?;
             decode_item_bytes(&buf)
         }
+        ROW_TAG_CHUNKED => {
+            let buf = decode_chunked_payload(rest, |k| Ok(snap.get(k)?.map(|v| v.to_vec())))?;
+            decode_item_bytes(&buf)
+        }
         _ => Err(corrupt("unknown stored row tag")),
     }
 }
 
-/// Reads and decodes a stored row value from an active `volume::Transaction`.
-pub fn decode_row_from_tx(tx: &mut Transaction<'_>, raw: &[u8]) -> Result<Item> {
+/// Reads and decodes a stored row value from an active `TableWriteTx`.
+pub fn decode_row_from_write_tx(tx: &TableWriteTx, raw: &[u8]) -> Result<Item> {
     let (&tag, rest) = raw
         .split_first()
         .ok_or_else(|| corrupt("empty stored row value"))?;
@@ -95,6 +185,10 @@ pub fn decode_row_from_tx(tx: &mut Transaction<'_>, raw: &[u8]) -> Result<Item> 
             let (addr, len) = parse_overflow_ptr(rest)?;
             let mut buf = vec![0u8; len];
             tx.read_bytes(addr, &mut buf)?;
+            decode_item_bytes(&buf)
+        }
+        ROW_TAG_CHUNKED => {
+            let buf = decode_chunked_payload(rest, |k| tx.get(k))?;
             decode_item_bytes(&buf)
         }
         _ => Err(corrupt("unknown stored row tag")),
@@ -110,6 +204,10 @@ pub fn stored_row_logical_bytes(raw: &[u8]) -> Result<usize> {
         ROW_TAG_INLINE => Ok(rest.len()),
         ROW_TAG_OVERFLOW => {
             let (_, len) = parse_overflow_ptr(rest)?;
+            Ok(len)
+        }
+        ROW_TAG_CHUNKED => {
+            let (_, len, _, _) = parse_chunked_ptr(rest)?;
             Ok(len)
         }
         _ => Err(corrupt("unknown stored row tag")),
@@ -563,22 +661,14 @@ impl PreparedTxRecord {
 }
 
 /// Serializes a `TableStreamRecord` for `/cdc/<seq>` B+Tree storage, spilling payloads `> 60 KiB`.
-pub fn encode_cdc_for_tx(tx: &mut Transaction<'_>, rec: &TableStreamRecord) -> Result<Vec<u8>> {
+pub fn encode_cdc_for_write_tx(
+    tx: &mut TableWriteTx,
+    table_id: TableId,
+    cdc_key: &[u8],
+    rec: &TableStreamRecord,
+) -> Result<Vec<u8>> {
     let encoded = encode_cdc_record(rec)?;
-    if encoded.len() <= INLINE_ROW_LIMIT {
-        let mut out = Vec::with_capacity(1 + encoded.len());
-        out.push(ROW_TAG_INLINE);
-        out.extend_from_slice(&encoded);
-        return Ok(out);
-    }
-    let addr = tx.append_bytes(&encoded)?;
-    let len = u32::try_from(encoded.len())
-        .map_err(|_| Error::InvalidArgument("encoded CDC record exceeds u32 length"))?;
-    let mut out = Vec::with_capacity(1 + Address::ENCODED_BYTES + 4);
-    out.push(ROW_TAG_OVERFLOW);
-    out.extend_from_slice(&addr.encode());
-    out.extend_from_slice(&len.to_be_bytes());
-    Ok(out)
+    encode_payload_for_write_tx(tx, table_id, cdc_key, &encoded, None)
 }
 
 /// Reads and decodes a stored `/cdc/<seq>` record from a `volume::Snapshot`.
@@ -592,6 +682,10 @@ pub fn decode_cdc_from_snapshot(snap: &Snapshot, raw: &[u8]) -> Result<TableStre
             let (addr, len) = parse_overflow_ptr(rest)?;
             let mut buf = vec![0u8; len];
             snap.read_bytes(addr, &mut buf)?;
+            decode_cdc_record(&buf)
+        }
+        ROW_TAG_CHUNKED => {
+            let buf = decode_chunked_payload(rest, |k| Ok(snap.get(k)?.map(|v| v.to_vec())))?;
             decode_cdc_record(&buf)
         }
         _ => Err(corrupt("unknown stored CDC tag")),

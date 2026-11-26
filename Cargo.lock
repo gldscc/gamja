@@ -1055,6 +1055,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "gamja-gw-table"
+version = "0.1.0"
+dependencies = [
+ "auth",
+ "base64 0.22.1",
+ "bytes",
+ "constant_time_eq",
+ "contracts",
+ "hex",
+ "hmac 0.12.1",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "model",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml",
+ "transport",
+ "zeroize",
+]
+
+[[package]]
 name = "gamja-gw-webdav"
 version = "0.1.0"
 dependencies = [

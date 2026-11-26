@@ -1,10 +1,14 @@
 //! Atomic single-item transition projection across Primary Row, LSIs, TTL, `vec_delta`, and CDC.
 
 use crate::{
-    engine::codec::{
-        SplitFenceState, TableCounters, VecIndexManifest, corrupt, decode_lsi_value,
-        decode_row_from_tx, encode_cdc_for_tx, encode_lsi_value, encode_row_for_tx,
-        encode_vec_delta_live, encode_vec_delta_tombstone, stored_row_logical_bytes,
+    engine::{
+        codec::{
+            SplitFenceState, TableCounters, VecIndexManifest, cleanup_chunked_blob_tx, corrupt,
+            decode_lsi_value, decode_row_from_write_tx, encode_cdc_for_write_tx, encode_lsi_value,
+            encode_row_for_write_tx, encode_vec_delta_live, encode_vec_delta_tombstone,
+            stored_row_logical_bytes,
+        },
+        write_tx::TableWriteTx,
     },
     keys,
 };
@@ -14,17 +18,16 @@ use contracts::table::{
 };
 use model::{Error, Result};
 use std::collections::BTreeSet;
-use volume::Transaction;
 
-/// Reads a `TableSchema` from an active `volume::Transaction`.
-pub fn load_schema_tx(tx: &mut Transaction<'_>, table_id: TableId) -> Result<TableSchema> {
+/// Reads a `TableSchema` from an active `TableWriteTx`.
+pub fn load_schema_tx(tx: &TableWriteTx, table_id: TableId) -> Result<TableSchema> {
     let key = keys::meta_key(table_id, b"schema")?;
     let val = tx.get(&key)?.ok_or(Error::NotFound)?;
     contracts::table::decode_table_schema(&val)
 }
 
 /// Loads `SplitFenceState` from `tx`, defaulting to unbounded epoch 1 if unset.
-pub fn load_split_state_tx(tx: &mut Transaction<'_>, table_id: TableId) -> Result<SplitFenceState> {
+pub fn load_split_state_tx(tx: &TableWriteTx, table_id: TableId) -> Result<SplitFenceState> {
     let key = keys::meta_key(table_id, b"split_state")?;
     match tx.get(&key)? {
         Some(val) => SplitFenceState::decode(&val),
@@ -32,13 +35,7 @@ pub fn load_split_state_tx(tx: &mut Transaction<'_>, table_id: TableId) -> Resul
     }
 }
 
-/// Verifies that `pk` is within the active non-sealed split range for `table_id`.
-pub fn enforce_split_range_tx(
-    tx: &mut Transaction<'_>,
-    table_id: TableId,
-    pk: &KeyScalar,
-) -> Result<()> {
-    let fence = load_split_state_tx(tx, table_id)?;
+fn check_split_range(fence: &SplitFenceState, table_id: TableId, pk: &KeyScalar) -> Result<()> {
     let pk_ord = pk.encode_order_key()?;
     if fence.sealed || !fence.contains(&pk_ord) {
         return Err(Error::Conflict(format!(
@@ -49,9 +46,29 @@ pub fn enforce_split_range_tx(
     Ok(())
 }
 
+/// Verifies that `pk` is within the active non-sealed split range for `table_id`.
+pub fn enforce_split_range_tx(tx: &TableWriteTx, table_id: TableId, pk: &KeyScalar) -> Result<()> {
+    let fence = load_split_state_tx(tx, table_id)?;
+    check_split_range(&fence, table_id, pk)
+}
+
+/// Verifies against a `volume::Snapshot` that `pk` is within the active non-sealed split range.
+pub fn enforce_split_range_snapshot(
+    snap: &volume::Snapshot,
+    table_id: TableId,
+    pk: &KeyScalar,
+) -> Result<()> {
+    let key = keys::meta_key(table_id, b"split_state")?;
+    let fence = match snap.get(&key)? {
+        Some(val) => SplitFenceState::decode(&val)?,
+        None => SplitFenceState::default(),
+    };
+    check_split_range(&fence, table_id, pk)
+}
+
 /// Reads an existing `Item` at `(table_id, key)` inside `tx`, returning `(old_item, logical_bytes)`.
 pub fn load_row_tx(
-    tx: &mut Transaction<'_>,
+    tx: &TableWriteTx,
     table_id: TableId,
     key: &TableKey,
 ) -> Result<Option<(Item, usize)>> {
@@ -60,7 +77,7 @@ pub fn load_row_tx(
         return Ok(None);
     };
     let bytes = stored_row_logical_bytes(&raw)?;
-    let item = decode_row_from_tx(tx, &raw)?;
+    let item = decode_row_from_write_tx(tx, &raw)?;
     Ok(Some((item, bytes)))
 }
 
@@ -68,7 +85,7 @@ pub fn load_row_tx(
 /// `vec_delta`, table counters, and ordered `/cdc/` outbox inside `tx`.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_item_transition(
-    tx: &mut Transaction<'_>,
+    tx: &mut TableWriteTx,
     schema: &TableSchema,
     partition_id: PartitionId,
     key: &TableKey,
@@ -80,6 +97,11 @@ pub fn apply_item_transition(
 ) -> Result<()> {
     let table_id = schema.id;
     let r_key = keys::row_key(table_id, key)?;
+    let old_raw = if old_item.is_some() {
+        tx.get(&r_key)?
+    } else {
+        None
+    };
     let new_logical_bytes = if let Some(item) = new_item {
         let extracted = TableKey::from_item(item, &schema.key_schema)?;
         if &extracted != key {
@@ -87,12 +109,13 @@ pub fn apply_item_transition(
                 "item primary key attributes do not match target key",
             ));
         }
-        let encoded = encode_row_for_tx(tx, item)?;
+        let encoded = encode_row_for_write_tx(tx, table_id, &r_key, item, old_raw.as_deref())?;
         let logical = stored_row_logical_bytes(&encoded)?;
         tx.put(&r_key, &encoded)?;
         logical
     } else {
         if old_item.is_some() {
+            cleanup_chunked_blob_tx(tx, old_raw.as_deref(), 0)?;
             tx.delete(&r_key)?;
         }
         0
@@ -120,7 +143,7 @@ pub fn apply_item_transition(
     if emit_cdc {
         let seq_key = keys::meta_key(table_id, b"cdc_seq")?;
         let cur_seq = match tx.get(&seq_key)? {
-            Some(b) if b.len() == 8 => u64::from_be_bytes(b.as_ref().try_into().unwrap()),
+            Some(b) if b.len() == 8 => u64::from_be_bytes(b.as_slice().try_into().unwrap()),
             Some(_) => return Err(corrupt("invalid cdc_seq metadata length")),
             None => 0,
         };
@@ -143,8 +166,9 @@ pub fn apply_item_transition(
             old_image: old_item.cloned(),
             new_image: new_item.cloned(),
         };
-        let cdc_val = encode_cdc_for_tx(tx, &rec)?;
-        tx.put(&keys::cdc_key(table_id, next_seq)?, &cdc_val)?;
+        let c_key = keys::cdc_key(table_id, next_seq)?;
+        let cdc_val = encode_cdc_for_write_tx(tx, table_id, &c_key, &rec)?;
+        tx.put(&c_key, &cdc_val)?;
         tx.put(&seq_key, &next_seq.to_be_bytes())?;
         counters.cdc_events_pending = counters.cdc_events_pending.saturating_add(1);
     }
@@ -154,7 +178,7 @@ pub fn apply_item_transition(
 }
 
 fn project_lsis(
-    tx: &mut Transaction<'_>,
+    tx: &mut TableWriteTx,
     schema: &TableSchema,
     key: &TableKey,
     old_item: Option<&Item>,
@@ -238,7 +262,7 @@ fn copy_attrs(item: &Item, names: BTreeSet<&str>) -> Item {
 }
 
 fn project_ttl(
-    tx: &mut Transaction<'_>,
+    tx: &mut TableWriteTx,
     schema: &TableSchema,
     key: &TableKey,
     old_item: Option<&Item>,
@@ -296,7 +320,7 @@ pub fn parse_ttl_secs(item: &Item, attr_name: &str) -> Result<Option<u64>> {
 }
 
 fn project_vec_deltas(
-    tx: &mut Transaction<'_>,
+    tx: &mut TableWriteTx,
     schema: &TableSchema,
     key: &TableKey,
     old_item: Option<&Item>,
@@ -339,7 +363,7 @@ fn project_vec_deltas(
     Ok(())
 }
 
-pub fn load_counters_tx(tx: &mut Transaction<'_>, table_id: TableId) -> Result<TableCounters> {
+pub fn load_counters_tx(tx: &TableWriteTx, table_id: TableId) -> Result<TableCounters> {
     let key = keys::meta_key(table_id, b"counters")?;
     match tx.get(&key)? {
         Some(raw) => TableCounters::decode(&raw),
@@ -348,7 +372,7 @@ pub fn load_counters_tx(tx: &mut Transaction<'_>, table_id: TableId) -> Result<T
 }
 
 pub fn save_counters_tx(
-    tx: &mut Transaction<'_>,
+    tx: &mut TableWriteTx,
     table_id: TableId,
     counters: &TableCounters,
 ) -> Result<()> {

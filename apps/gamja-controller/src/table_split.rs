@@ -18,7 +18,7 @@ use crate::{
 use contracts::{
     agent::NodeState,
     controller::{AgentRecord, ReplicaGroupRecord},
-    replication::{AuthorityTerm, MAX_REPLICAS_PER_GROUP, ReplicaId},
+    replication::{AuthorityTerm, MAX_REPLICAS_PER_GROUP, ReplicaId, ReplicaRole},
     table::{PartitionDirectorySnapshot, PartitionRange},
 };
 use model::{Error, Result};
@@ -31,13 +31,39 @@ use transport::{
 
 const SPLIT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Assign an initial replica group for a new table partition:
+/// reuse an active non-erasure Tier 1 quorum group when one exists so initial schema sync
+/// always targets the live Primary and failover promotes within that group cleanly;
+/// otherwise allocate a new placement group via [`allocate_replica_group`].
+pub(crate) fn assign_initial_partition_group(
+    store: &ControllerStore,
+    now_ms: u64,
+) -> Result<(ReplicaGroupRecord, bool)> {
+    for group in store.list_replica_groups()? {
+        if group.erasure.is_some() || group.members.len() < 2 || group.sub_quorum_fail_closed {
+            continue;
+        }
+        if let Some(leader) = store.find_agent_by_replica_id(group.leader_replica)?
+            && leader.node_state == NodeState::Active
+            && leader.role == ReplicaRole::Primary
+        {
+            return Ok((group, false));
+        }
+    }
+    Ok((allocate_replica_group(store, now_ms, &[])?, true))
+}
+
 /// Allocate a deterministic Tier 1 quorum `ReplicaGroupRecord` using `crates/placement`.
 pub(crate) fn allocate_replica_group(
     store: &ControllerStore,
     now_ms: u64,
     prefer_exclude: &[ReplicaId],
 ) -> Result<ReplicaGroupRecord> {
-    let agents = store.list_agents()?;
+    let agents: Vec<AgentRecord> = store
+        .list_agents()?
+        .into_iter()
+        .filter(|a| a.role != ReplicaRole::Follower)
+        .collect();
     let all_targets = build_replica_targets(&agents);
     let healthy_nodes: BTreeSet<&str> = all_targets
         .iter()
@@ -62,15 +88,30 @@ pub(crate) fn allocate_replica_group(
         .map(|t| t.node.as_str())
         .collect();
 
+    let targets_are_standalone = |targets: &[ReplicaTarget]| -> bool {
+        let mut saw_healthy = false;
+        for t in targets.iter().filter(|t| !t.draining && !t.unhealthy) {
+            saw_healthy = true;
+            if agents
+                .iter()
+                .find(|a| a.replica_id == t.replica)
+                .is_some_and(|a| a.role != ReplicaRole::Standalone)
+            {
+                return false;
+            }
+        }
+        saw_healthy
+    };
+
     let (chosen_targets, replica_count) = if !non_excluded_nodes.is_empty() {
-        let count = if non_excluded_nodes.len() >= 3 {
+        let count = if !targets_are_standalone(&non_excluded) && non_excluded_nodes.len() >= 3 {
             3.min(MAX_REPLICAS_PER_GROUP)
         } else {
             1
         };
         (non_excluded.as_slice(), count)
     } else {
-        let count = if healthy_nodes.len() >= 3 {
+        let count = if !targets_are_standalone(&all_targets) && healthy_nodes.len() >= 3 {
             3.min(MAX_REPLICAS_PER_GROUP)
         } else {
             1
@@ -104,7 +145,7 @@ pub(crate) fn execute_split_partition(
     let _ = consensus.require_leader()?;
     let store = consensus.store();
 
-    let _schema = store
+    let schema = store
         .get_table_by_id(req.table_id)?
         .ok_or(Error::NotFound)?;
     let current_dir = store
@@ -155,13 +196,14 @@ pub(crate) fn execute_split_partition(
     let target_clients =
         resolve_group_clients(consensus, store, &target_group, source_group.leader_replica)?;
 
-    // 1. Export initial upper-half snapshot [split_key, end_key) and install on target replicas.
+    // 1. Sync schema and export initial upper-half snapshot [split_key, end_key) onto target replicas.
     let initial_snapshot = source_client.export_range_snapshot(
         req.table_id,
         &split_key,
         source_range.end_key.as_deref(),
     )?;
     for client in &target_clients {
+        client.sync_table_schema(&schema)?;
         client.import_range_snapshot(&initial_snapshot)?;
     }
 

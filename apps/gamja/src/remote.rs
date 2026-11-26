@@ -192,11 +192,12 @@ pub fn run(command: &str, args: &[OsString]) -> Result<()> {
         "repl" => cmd_repl(&conn, &rest),
         "gc" => cmd_gc(&conn, &rest),
         "topology" => cmd_topology(&rest),
+        "table" => crate::table_cmd::run(&conn, &rest),
         _ => Err(Error::InvalidArgument("unknown remote command")),
     }
 }
 
-fn print_json<T: Serialize>(value: &T) -> Result<()> {
+pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(value).map_err(|e| Error::Backend(Box::new(e)))?

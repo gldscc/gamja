@@ -4,6 +4,7 @@
 use crate::{
     encode_hex,
     registry_view::RemoteRegistryView,
+    table_view::{TableClusterTelemetry, TableOverviewView, collect_table_observability},
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
 };
 use contracts::{
@@ -197,6 +198,10 @@ pub struct ClusterView {
     pub replica_groups: Vec<ReplicaGroupView>,
     pub join_tokens: Vec<JoinTokenSummary>,
     pub agents: Vec<AgentCardView>,
+    #[serde(default)]
+    pub tables: Vec<TableOverviewView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_telemetry: Option<TableClusterTelemetry>,
 }
 
 /// Per-agent observability card combining Disk/GC, S3-FIFO/Elastic memory, and Replication/EC metrics.
@@ -445,6 +450,25 @@ impl ClusterProvider {
                 });
             }
 
+            let metrics_addrs: Vec<String> = agents
+                .iter()
+                .filter_map(|a| a.metrics_addr.clone())
+                .collect();
+            let group_leaders: BTreeMap<String, String> = replica_groups
+                .iter()
+                .filter_map(|g| {
+                    g.leader_node_id
+                        .as_ref()
+                        .map(|n| (g.group_id.clone(), n.clone()))
+                })
+                .collect();
+            let (tables, table_telemetry) = collect_table_observability(
+                &self.pool,
+                Some(controller),
+                &metrics_addrs,
+                &group_leaders,
+            );
+
             return Ok(ClusterView {
                 mode: "cluster".to_owned(),
                 cluster_id: snap.cluster_id,
@@ -464,6 +488,8 @@ impl ClusterProvider {
                 replica_groups,
                 join_tokens,
                 agents,
+                tables,
+                table_telemetry,
             });
         }
 
@@ -517,6 +543,9 @@ impl ClusterProvider {
                 }]
             })
             .unwrap_or_default();
+        let direct_metrics: Vec<String> = s.metrics_addr.clone().into_iter().collect();
+        let (tables, table_telemetry) =
+            collect_table_observability(&self.pool, None, &direct_metrics, &BTreeMap::new());
         Ok(ClusterView {
             mode: "direct".to_owned(),
             cluster_id: "direct-agent".to_owned(),
@@ -555,6 +584,8 @@ impl ClusterProvider {
                 replication: s.replication,
                 devices: map_devices(telemetry.devices),
             }],
+            tables,
+            table_telemetry,
         })
     }
 

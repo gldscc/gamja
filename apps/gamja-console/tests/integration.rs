@@ -14,6 +14,17 @@ use contracts::{
         ReplicaGroupId, ReplicaId, ReplicaRole, ReplicationStatus,
     },
     state::RecordVisit,
+    table::{
+        AbortTransactReq, AckCdcReq, AttributeType, BatchGetReq, BatchGetResp, BatchWriteReq,
+        BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
+        DeleteItemResp, DistanceMetric, GetItemReq, GetItemResp, KeyAttribute, KeySchema,
+        PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId, PartitionRange,
+        PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp, ProvisionedThroughput,
+        PutItemReq, PutItemResp, QuantizationKind, QueryReq, QueryResp, ScanReq, ScanResp,
+        StreamConsumerPort, TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema,
+        TransactWriteReq, TransactWriteResp, TtlSpec, UpdateItemReq, UpdateItemResp,
+        VectorIndexSpec, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+    },
 };
 use gamja_console::{
     ConsoleConfig, ConsoleNode,
@@ -31,7 +42,8 @@ use std::{
     time::Duration,
 };
 use transport::{
-    CatalogServices, MultiplexServices, ObjectServices, ServerConfig, StateServices,
+    CatalogServices, MetricsSnapshot, MetricsSource, MultiplexServices, ObjectServices,
+    ServerConfig, StateServices, TableServices, TableTelemetryMetrics, start_metrics_server,
     start_multiplex,
 };
 
@@ -1103,5 +1115,436 @@ async fn stateless_console_exposes_phase6_gc_ec_quorum_telemetry_and_guarded_ops
 
     node.shutdown().await?;
     rpc_server.shutdown()?;
+    Ok(())
+}
+
+struct MockTableService {
+    schema: TableSchema,
+    directory: PartitionDirectorySnapshot,
+    compactions: Mutex<Vec<CompactVectorsReq>>,
+}
+
+impl MockTableService {
+    fn new() -> Arc<Self> {
+        let tid = TableId(7);
+        let schema = TableSchema {
+            id: tid,
+            name: "docs-vec".into(),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "pk".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: Some(KeyAttribute {
+                    name: "sk".into(),
+                    kind: AttributeType::Number,
+                }),
+            },
+            lsis: Vec::new(),
+            gsis: Vec::new(),
+            vector_indexes: vec![VectorIndexSpec {
+                name: "emb_idx".into(),
+                vector_attr: "emb".into(),
+                dimension: 128,
+                metric: DistanceMetric::Cosine,
+                quantization: QuantizationKind::Int8Scalar,
+                nlist: 8,
+            }],
+            ttl: Some(TtlSpec {
+                attr_name: "ttl".into(),
+                enabled: true,
+            }),
+            throughput: ProvisionedThroughput::default(),
+            created_at_ms: 1_700_000_000_000,
+        };
+        let directory = PartitionDirectorySnapshot {
+            table_id: tid,
+            epoch: 1,
+            partitions: vec![PartitionRange {
+                id: PartitionId(101),
+                table_id: tid,
+                start_key: Vec::new(),
+                end_key: None,
+                group_id: ReplicaGroupId([0x44; 16]),
+                epoch: 1,
+            }],
+        };
+        Arc::new(Self {
+            schema,
+            directory,
+            compactions: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl TablePort for MockTableService {
+    fn put_item(&self, _: &PutItemReq) -> Result<PutItemResp> {
+        Ok(PutItemResp { attributes: None })
+    }
+    fn get_item(&self, _: &GetItemReq) -> Result<GetItemResp> {
+        Ok(GetItemResp { item: None })
+    }
+    fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
+        Ok(UpdateItemResp { attributes: None })
+    }
+    fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
+        Ok(DeleteItemResp { attributes: None })
+    }
+    fn query(&self, _: &QueryReq) -> Result<QueryResp> {
+        Ok(QueryResp {
+            items: Vec::new(),
+            last_evaluated_key: None,
+            scanned_count: 0,
+        })
+    }
+    fn scan(&self, _: &ScanReq) -> Result<ScanResp> {
+        Ok(ScanResp {
+            items: Vec::new(),
+            last_evaluated_key: None,
+            scanned_count: 0,
+        })
+    }
+    fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
+        Ok(BatchGetResp { tables: Vec::new() })
+    }
+    fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
+        Ok(BatchWriteResp {
+            unprocessed: Vec::new(),
+        })
+    }
+    fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
+        Ok(TransactWriteResp { committed_at_ms: 1 })
+    }
+    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+        Ok(PrepareTransactResp { prepared: true })
+    }
+    fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
+        Ok(())
+    }
+    fn abort_transact(&self, _: &AbortTransactReq) -> Result<()> {
+        Ok(())
+    }
+    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+        if table_id != self.schema.id {
+            return Err(Error::NotFound);
+        }
+        Ok(TableMetricsSnapshot {
+            table_id,
+            item_count: 250,
+            total_bytes: 65_536,
+            read_ops_total: 40,
+            write_ops_total: 12,
+            vector_queries_total: 18,
+            cdc_events_pending: 3,
+            captured_at_ms: 1_700_000_123_000,
+        })
+    }
+}
+
+impl VectorSearchPort for MockTableService {
+    fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {
+        Ok(VectorQueryResp {
+            hits: Vec::new(),
+            probed_lists: 0,
+        })
+    }
+    fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
+        self.compactions.lock().unwrap().push(req.clone());
+        Ok(CompactVectorsResp {
+            compacted_vectors: 42,
+            segment_bytes: 8192,
+        })
+    }
+}
+
+impl PartitionDirectoryPort for MockTableService {
+    fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
+        if table_id == self.schema.id {
+            Ok(self.schema.clone())
+        } else {
+            Err(Error::NotFound)
+        }
+    }
+    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        if name.as_str() == self.schema.name {
+            Ok(self.schema.clone())
+        } else {
+            Err(Error::NotFound)
+        }
+    }
+    fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
+        if table_id == self.schema.id {
+            Ok(self.directory.clone())
+        } else {
+            Err(Error::NotFound)
+        }
+    }
+    fn route_key(&self, table_id: TableId, _pk_bytes: &[u8]) -> Result<PartitionRange> {
+        if table_id == self.schema.id {
+            Ok(self.directory.partitions[0].clone())
+        } else {
+            Err(Error::NotFound)
+        }
+    }
+}
+
+impl StreamConsumerPort for MockTableService {
+    fn poll_cdc(&self, _: &PollCdcReq) -> Result<PollCdcResp> {
+        Ok(PollCdcResp {
+            records: Vec::new(),
+            high_watermark: 0,
+        })
+    }
+    fn ack_cdc(&self, _: &AckCdcReq) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct MockTableMetricsSource {
+    metrics: TableTelemetryMetrics,
+}
+
+impl MetricsSource for MockTableMetricsSource {
+    fn snapshot(&self) -> MetricsSnapshot {
+        MetricsSnapshot {
+            ready: true,
+            fenced: false,
+            node_state: NodeState::Active,
+            telemetry: None,
+            rpc: None,
+            table: Some(self.metrics.clone()),
+        }
+    }
+}
+
+struct MockTableAgent {
+    inner: Arc<MockPhase6Agent>,
+    metrics_addr: String,
+}
+
+impl AgentAdmin for MockTableAgent {
+    fn status(&self) -> Result<AgentStatus> {
+        let mut st = self.inner.status()?;
+        st.metrics_addr = Some(self.metrics_addr.clone());
+        Ok(st)
+    }
+    fn telemetry(&self) -> Result<AgentTelemetry> {
+        let mut tel = self.inner.telemetry()?;
+        tel.status.metrics_addr = Some(self.metrics_addr.clone());
+        Ok(tel)
+    }
+    fn replication_status(&self) -> Result<Option<ReplicationStatus>> {
+        self.inner.replication_status()
+    }
+    fn trigger_online_gc(&self, req: OnlineGcRequest) -> Result<OnlineGcReport> {
+        self.inner.trigger_online_gc(req)
+    }
+    fn trigger_reconcile(&self) -> Result<ReconcileReport> {
+        self.inner.trigger_reconcile()
+    }
+    fn set_node_state(&self, req: NodeStateRequest) -> Result<NodeState> {
+        self.inner.set_node_state(req)
+    }
+    fn planned_step_down(&self, req: StepDownRequest) -> Result<StepDownReply> {
+        self.inner.planned_step_down(req)
+    }
+    fn promote_term(&self, req: PromoteTermRequest) -> Result<PromoteTermReply> {
+        self.inner.promote_term(req)
+    }
+    fn seal_segment(&self, req: SealSegmentRequest) -> Result<SealSegmentReport> {
+        self.inner.seal_segment(req)
+    }
+    fn analyze_capacity(&self) -> Result<CapacityAnalysisDto> {
+        self.inner.analyze_capacity()
+    }
+    fn device_op(&self, req: DeviceOpRequest) -> Result<DeviceOpOutcome> {
+        self.inner.device_op(req)
+    }
+}
+
+#[tokio::test]
+async fn console_exposes_table_vector_observability_and_guarded_compaction() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let table_metrics = TableTelemetryMetrics {
+        items_total: 250,
+        total_bytes: 65_536,
+        cdc_events_pending: 3,
+        vector_queries_total: 18,
+        vector_recall_ratio: 0.96,
+        vector_nprobe: 8,
+        vector_oversample: 4,
+        vector_segments: 2,
+        vector_segment_bytes: 16_384,
+        vector_compacted_delta_total: 90,
+        tables: vec![TableMetricsSnapshot {
+            table_id: TableId(7),
+            item_count: 250,
+            total_bytes: 65_536,
+            read_ops_total: 40,
+            write_ops_total: 12,
+            vector_queries_total: 18,
+            cdc_events_pending: 3,
+            captured_at_ms: 1_700_000_123_000,
+        }],
+        ..Default::default()
+    };
+    let metrics_srv = start_metrics_server(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        Arc::new(MockTableMetricsSource {
+            metrics: table_metrics,
+        }),
+    )?;
+    let metrics_addr = metrics_srv.address().to_string();
+
+    let base_agent = Arc::new(MockPhase6Agent::new("127.0.0.1:7000".into()));
+    let agent = Arc::new(MockTableAgent {
+        inner: base_agent,
+        metrics_addr,
+    });
+    let table_svc = MockTableService::new();
+
+    let mut srv_cfg = ServerConfig::loopback(0, AGENT_TOKEN);
+    srv_cfg.allow_console_admin = true;
+    let services = MultiplexServices::default()
+        .with_objects(ObjectServices::scoped().with_scope("user", Arc::new(MemObjects::default())))
+        .with_state(
+            StateServices::new()
+                .with_namespace("identity", Arc::new(MemState::default()))
+                .with_namespace("web-multipart", Arc::new(MemState::default())),
+        )
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::default())))
+        .with_agent_admin(agent)
+        .with_table(
+            TableServices::new(table_svc.clone())
+                .with_vector(table_svc.clone())
+                .with_directory(table_svc.clone())
+                .with_stream(table_svc.clone()),
+        );
+    let rpc_server = start_multiplex(srv_cfg, services)?;
+    let rpc_addr = rpc_server.address();
+
+    let reserve = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let bind = reserve.local_addr()?;
+    drop(reserve);
+    let origin = format!("http://{bind}");
+
+    let cfg = ConsoleConfig {
+        bind,
+        metrics_bind: None,
+        public_origin: origin.clone(),
+        allow_insecure_loopback: true,
+        upload_work_directory: dir.path().join("uploads"),
+        interval_seconds: 1,
+        allow_direct_admin: true,
+        auth: AuthSettings {
+            bootstrap_admin_password: Some("console-table-password-123".into()),
+            ..Default::default()
+        },
+        bootstrap: Some(BootstrapSettings {
+            controller_seeds: Vec::new(),
+            join_token: None,
+            pki_dir: None,
+            node_id: Some("console-table".into()),
+            agent_addr: Some(rpc_addr.to_string()),
+            tls_dir: None,
+            agent_token: Some(AGENT_TOKEN.into()),
+            agent_token_file: None,
+        }),
+        ..Default::default()
+    };
+    let node = ConsoleNode::start(cfg).await?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let login = client
+        .post(format!("{origin}/auth/local/login"))
+        .header("Origin", &origin)
+        .json(&serde_json::json!({
+            "username": "admin",
+            "password": "console-table-password-123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let session: serde_json::Value = login.json().await.unwrap();
+    let csrf = session["csrf_token"].as_str().unwrap().to_owned();
+
+    let cluster: serde_json::Value = client
+        .get(format!("{origin}/console/api/cluster/snapshot"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cluster["tables"].as_array().unwrap().len(), 1);
+    assert_eq!(cluster["tables"][0]["name"], "docs-vec");
+    assert_eq!(cluster["tables"][0]["metrics"]["item_count"], 250);
+    assert_eq!(cluster["tables"][0]["metrics"]["cdc_events_pending"], 3);
+    assert_eq!(cluster["table_telemetry"]["vector_segments"], 2);
+    assert_eq!(cluster["table_telemetry"]["vector_segment_bytes"], 16_384);
+    assert_eq!(
+        cluster["table_telemetry"]["vector_compacted_delta_total"],
+        90
+    );
+    assert!(
+        (cluster["table_telemetry"]["vector_recall_ratio"]
+            .as_f64()
+            .unwrap()
+            - 0.96)
+            .abs()
+            < 1e-6
+    );
+
+    let op = serde_json::json!({
+        "action": "table_compact_vectors",
+        "table": "docs-vec",
+        "index_name": "emb_idx"
+    });
+    let preview: serde_json::Value = client
+        .post(format!("{origin}/console/api/admin/ops/preview"))
+        .header("Origin", &origin)
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .json(&serde_json::json!({ "op": op }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preview["expected_confirmation"], "docs-vec:emb_idx");
+    let exec = client
+        .post(format!("{origin}/console/api/admin/ops"))
+        .header("Origin", &origin)
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .json(&serde_json::json!({
+            "op": op,
+            "confirmation_token": preview["confirmation_token"],
+            "confirm_target": "docs-vec:emb_idx"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exec.status(), 200);
+    let exec_json: serde_json::Value = exec.json().await.unwrap();
+    assert_eq!(exec_json["ok"], true);
+    assert_eq!(table_svc.compactions.lock().unwrap().len(), 1);
+
+    node.shutdown().await?;
+    rpc_server.shutdown()?;
+    metrics_srv.shutdown()?;
     Ok(())
 }

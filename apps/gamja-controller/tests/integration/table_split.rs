@@ -38,6 +38,8 @@ type SealedRange = (TableId, Vec<u8>, Option<Vec<u8>>);
 
 struct MockTableAgent {
     pks: Mutex<Vec<Vec<u8>>>,
+    synced_schemas: Mutex<Vec<TableSchema>>,
+    dropped_tables: Mutex<Vec<TableId>>,
     imported_snapshots: Mutex<Vec<Vec<u8>>>,
     sealed_ranges: Mutex<Vec<SealedRange>>,
     compactions: Mutex<Vec<CompactVectorsReq>>,
@@ -49,6 +51,8 @@ impl MockTableAgent {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             pks: Mutex::new(Vec::new()),
+            synced_schemas: Mutex::new(Vec::new()),
+            dropped_tables: Mutex::new(Vec::new()),
             imported_snapshots: Mutex::new(Vec::new()),
             sealed_ranges: Mutex::new(Vec::new()),
             compactions: Mutex::new(Vec::new()),
@@ -59,6 +63,19 @@ impl MockTableAgent {
 
     fn set_keys(&self, keys: &[&[u8]]) {
         *self.pks.lock().unwrap() = keys.iter().map(|k| k.to_vec()).collect();
+    }
+
+    fn synced_schema_ids(&self) -> Vec<TableId> {
+        self.synced_schemas
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.id)
+            .collect()
+    }
+
+    fn dropped_tables(&self) -> Vec<TableId> {
+        self.dropped_tables.lock().unwrap().clone()
     }
 
     fn imported_count(&self) -> usize {
@@ -207,6 +224,16 @@ impl TableSplitPort for MockTableAgent {
         ));
         Ok(self.epoch.fetch_add(1, Ordering::SeqCst) + 1)
     }
+
+    fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
+        self.synced_schemas.lock().unwrap().push(schema.clone());
+        Ok(())
+    }
+
+    fn drop_table_schema(&self, table_id: TableId) -> Result<()> {
+        self.dropped_tables.lock().unwrap().push(table_id);
+        Ok(())
+    }
 }
 
 fn sample_schema(id: u64, name: &str) -> TableSchema {
@@ -323,10 +350,12 @@ fn three_node_quorum_table_crud_directory_and_leader_failover() -> Result<()> {
         init.admin_key_pem.as_bytes(),
     )?;
 
-    // Register 2 healthy agents so crates/placement can build initial replica groups.
+    // Register 2 healthy agents with live mTLS :7000 mock servers for schema propagation.
+    let mut agent_srvs = Vec::new();
+    let mut agent_mocks = Vec::new();
     for (idx, name) in [(1u8, "agent-tbl-1"), (2u8, "agent-tbl-2")] {
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 17100 + u16::from(idx)));
-        enroll_and_register_agent(
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
+        let (ca, cert, key) = enroll_and_register_agent(
             &admin,
             &follower_first,
             name,
@@ -334,6 +363,10 @@ fn three_node_quorum_table_crud_directory_and_leader_failover() -> Result<()> {
             addr,
             ReplicaRole::Standalone,
         )?;
+        let mock = MockTableAgent::new();
+        let srv = start_mock_agent_server(addr, &ca, &cert, &key, mock.clone())?;
+        agent_srvs.push(srv);
+        agent_mocks.push(mock);
     }
 
     // Create two tables through follower redirect.
@@ -415,6 +448,20 @@ fn three_node_quorum_table_crud_directory_and_leader_failover() -> Result<()> {
         .expect_err("deleted table must return NotFound");
     assert!(matches!(not_found, Error::NotFound), "got {not_found:?}");
 
+    assert!(
+        agent_mocks
+            .iter()
+            .any(|m| m.synced_schema_ids().contains(&TableId(1)))
+    );
+    assert!(
+        agent_mocks
+            .iter()
+            .any(|m| m.dropped_tables().contains(&TableId(1)))
+    );
+
+    for srv in agent_srvs {
+        let _ = srv.shutdown();
+    }
     for node in nodes.into_iter().flatten() {
         node.shutdown()?;
     }

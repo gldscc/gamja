@@ -424,4 +424,12 @@ impl TableSplitPort for PooledTableClient {
             c.seal_split_range(table_id, start_pk, end_pk)
         })
     }
+
+    fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
+        self.primary_client()?.sync_table_schema(schema)
+    }
+
+    fn drop_table_schema(&self, table_id: TableId) -> Result<()> {
+        self.primary_client()?.drop_table_schema(table_id)
+    }
 }

@@ -4,7 +4,9 @@ use crate::{
     engine::{
         TableEngine,
         codec::{decode_row_from_snapshot, parse_pk_ord_from_row_key},
-        projection::{resolve_lsi_item_from_snap, validate_key_against_schema},
+        projection::{
+            enforce_split_range_snapshot, resolve_lsi_item_from_snap, validate_key_against_schema,
+        },
         store_io::scan_snapshot_range,
     },
     expr::{CompiledFilter, CompiledKeyCondition, CompiledProjection, SortKeyCondition},
@@ -62,6 +64,7 @@ impl TableEngine {
             .transpose()?;
 
         let snap = self.store.snapshot()?;
+        enforce_split_range_snapshot(&snap, req.table_id, &parsed.pk)?;
         let resp = match lsi_spec {
             None => execute_primary_query(
                 &snap,

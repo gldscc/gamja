@@ -139,6 +139,14 @@ impl TableRuntime {
         res
     }
 
+    pub fn delete_table(&self, table_id: TableId) -> Result<()> {
+        let res = self.timed_write(|| self.engine.delete_table(table_id));
+        if res.is_ok() {
+            self.metrics.refresh_inventory(&self.engine);
+        }
+        res
+    }
+
     pub fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
         self.engine.get_table_schema(table_id).map(|s| (*s).clone())
     }
@@ -357,6 +365,39 @@ impl TableSplitPort for TableRuntime {
             self.metrics.record_split();
         }
         res
+    }
+
+    fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
+        schema.validate()?;
+        self.runtime.require_healthy()?;
+        match self.engine.get_table_schema(schema.id) {
+            Ok(existing) => {
+                if *existing == *schema {
+                    return Ok(());
+                }
+                return Err(Error::Conflict(
+                    "table id already exists with a different schema".into(),
+                ));
+            }
+            Err(Error::NotFound) => {}
+            Err(err) => return Err(err),
+        }
+        match self.create_table(schema) {
+            Ok(()) => Ok(()),
+            Err(Error::Conflict(msg)) => match self.engine.get_table_schema(schema.id) {
+                Ok(existing) if *existing == *schema => Ok(()),
+                _ => Err(Error::Conflict(msg)),
+            },
+            Err(err) => Err(err),
+        }
+    }
+
+    fn drop_table_schema(&self, table_id: TableId) -> Result<()> {
+        table_id.validate()?;
+        match self.delete_table(table_id) {
+            Ok(()) | Err(Error::NotFound) => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 }
 

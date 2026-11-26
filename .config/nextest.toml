@@ -2,7 +2,7 @@
 # Profiles:
 #   - default:    general local runs with full-core parallelism
 #   - fast:       all standard non-ignored tests (paired with GAMJA_TEST_FAST_SYNC=1 via `mise run test:fast` or `mise run test`)
-#   - e2e:        real multi-process 9-binary MSA E2E tests (`mise run test:e2e`)
+#   - e2e:        real multi-process 10-binary MSA E2E tests (`mise run test:e2e`)
 #   - durability: crash, SIGKILL, flush-barrier, commit-metrics, and recovery suites (paired with GAMJA_TEST_FAST_SYNC=0 via `mise run test:durability`)
 #   - heavy:      multi-second soak/throughput stress tests marked #[ignore = "heavy: ..."] (paired with `--run-ignored only` via `mise run test:heavy`)
 
@@ -23,7 +23,7 @@ slow-timeout = { period = "5s", terminate-after = 20 }
 
 [profile.e2e]
 slow-timeout = { period = "15s", terminate-after = 12 }
-default-filter = "package(gamja) & binary(integration) & test(/^msa_e2e::/)"
+default-filter = "package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/))"
 
 [profile.durability]
 slow-timeout = { period = "15s", terminate-after = 12 }
@@ -93,7 +93,7 @@ default-filter = """
   | test(/^shared_approval::/)
   | test(=online_gc_rpc_prometheus_metrics_and_env_overrides)
 ))
-| (package(gamja) & binary(integration) & test(/^msa_e2e::/))
+| (package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/)))
 """
 
 [profile.heavy]

@@ -569,7 +569,6 @@ fn tier1_durability_bridge_enforces_read_fence_and_follower_fencing() -> Result<
         rt_f1.clone(),
         TableRuntimeConfig::default(),
     )?;
-    tbl_f1.create_table(&schema)?;
     rt_f1.set_follower_mode();
     rt_f2.set_follower_mode();
 
@@ -638,6 +637,17 @@ fn tier1_durability_bridge_enforces_read_fence_and_follower_fencing() -> Result<
         AuthorityTerm::ZERO,
     )?;
     rt_p.attach_quorum(coord.clone())?;
+    let rt_worker = rt_p.clone();
+    let dispatch_worker = thread::spawn(move || -> Result<()> {
+        while !rt_worker.is_closed_and_idle()? {
+            match rt_worker.dispatch_batch(Duration::from_millis(10)) {
+                Ok(_) => {}
+                Err(Error::OutcomeUnknown(_)) => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    });
 
     tbl_p.create_table(&schema)?;
     tbl_p.put_item(&PutItemReq {
@@ -664,7 +674,7 @@ fn tier1_durability_bridge_enforces_read_fence_and_follower_fencing() -> Result<
     assert_eq!(tbl_p.bridge().read_fences_total(), 1);
 
     // Follower runtime rejects both writes and ConsistentRead: true fail-closed,
-    // while non-consistent local reads remain allowed.
+    // while non-consistent local reads observe TKV1-replicated schema & item!
     assert!(matches!(
         tbl_f1.put_item(&PutItemReq {
             table_id: tid,
@@ -687,20 +697,22 @@ fn tier1_durability_bridge_enforces_read_fence_and_follower_fencing() -> Result<
         }),
         Err(Error::Conflict(_))
     ));
-    assert!(
-        tbl_f1
-            .get_item(&GetItemReq {
-                table_id: tid,
-                key: TableKey {
-                    pk: KeyScalar::String("pk1".into()),
-                    sk: Some(KeyScalar::Number("1".into())),
-                },
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: false,
-            })?
-            .item
-            .is_none()
+    let replicated_on_f1 = tbl_f1
+        .get_item(&GetItemReq {
+            table_id: tid,
+            key: TableKey {
+                pk: KeyScalar::String("pk1".into()),
+                sk: Some(KeyScalar::Number("1".into())),
+            },
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: false,
+        })?
+        .item
+        .expect("TKV1 must replicate item to Follower");
+    assert_eq!(
+        replicated_on_f1.get("tag"),
+        Some(&AttributeValue::S("ok".into()))
     );
 
     // Depose Primary at term 3 across follower quorum -> ConsistentRead ReadFence fails with Conflict!
@@ -740,6 +752,7 @@ fn tier1_durability_bridge_enforces_read_fence_and_follower_fencing() -> Result<
     srv_f1.shutdown()?;
     srv_f2.shutdown()?;
     rt_p.close_admission()?;
+    dispatch_worker.join().expect("dispatch worker panicked")?;
     rt_f1.close_admission()?;
     rt_f2.close_admission()?;
     Arc::try_unwrap(rt_p)
@@ -879,5 +892,300 @@ fn partition_split_range_transfer_and_epoch_fencing_over_rpc() -> Result<()> {
 
     src_node.shutdown()?;
     dst_node.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn tier1_tkv1_replicates_schema_overflow_vectors_and_survives_crash_replay_and_failover()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let group = gid(88);
+    let img_p = dir.path().join("p.img");
+    let img_f1 = dir.path().join("f1.img");
+    let img_f2 = dir.path().join("f2.img");
+    for p in [&img_p, &img_f1, &img_f2] {
+        drop(pool::Pool::create_image(p, 64 << 20, Limits::default())?);
+    }
+
+    let rt_p = Runtime::open(std::slice::from_ref(&img_p), Limits::default())?;
+    let rt_f1 = Runtime::open(std::slice::from_ref(&img_f1), Limits::default())?;
+    let rt_f2 = Runtime::open(std::slice::from_ref(&img_f2), Limits::default())?;
+    rt_f1.set_follower_mode();
+    rt_f2.set_follower_mode();
+
+    let app_f1 = Arc::new(ReplicaApplier::new(
+        group,
+        rid(2),
+        rt_f1.clone(),
+        Arc::new(ReplState::new(rt_f1.pool().raw_store())),
+        Arc::new(CatchupLog::open(
+            dir.path().join("cl-f1"),
+            rt_f1.pool().raw_store(),
+            4 << 20,
+        )?),
+    )?);
+    let app_f2 = Arc::new(ReplicaApplier::new(
+        group,
+        rid(3),
+        rt_f2.clone(),
+        Arc::new(ReplState::new(rt_f2.pool().raw_store())),
+        Arc::new(CatchupLog::open(
+            dir.path().join("cl-f2"),
+            rt_f2.pool().raw_store(),
+            4 << 20,
+        )?),
+    )?);
+    let srv_f1 = start_replication(
+        ServerConfig::loopback(0, AGENT_TOKEN),
+        Some(app_f1.clone()),
+        None,
+    )?;
+    let srv_f2 = start_replication(
+        ServerConfig::loopback(0, AGENT_TOKEN),
+        Some(app_f2.clone()),
+        None,
+    )?;
+    let cli_f1 = Arc::new(ReplicationClient::with_config(
+        rid(2),
+        ClientConfig::new(srv_f1.address(), AGENT_TOKEN),
+    )?);
+    let cli_f2 = Arc::new(ReplicationClient::with_config(
+        rid(3),
+        ClientConfig::new(srv_f2.address(), AGENT_TOKEN),
+    )?);
+
+    let coord = QuorumCoordinator::new(
+        QuorumConfig::new(group, rid(1), AuthorityTerm(1)),
+        vec![
+            QuorumPeer {
+                replica: rid(2),
+                node: "f1".into(),
+                client: cli_f1,
+            },
+            QuorumPeer {
+                replica: rid(3),
+                node: "f2".into(),
+                client: cli_f2.clone(),
+            },
+        ],
+        Arc::new(ReplState::new(rt_p.pool().raw_store())),
+        Arc::new(CatchupLog::open(
+            dir.path().join("cl-p"),
+            rt_p.pool().raw_store(),
+            4 << 20,
+        )?),
+        0,
+        AuthorityTerm::ZERO,
+    )?;
+    rt_p.attach_quorum(coord.clone())?;
+
+    let rt_p_worker = rt_p.clone();
+    let p_worker = thread::spawn(move || -> Result<()> {
+        while !rt_p_worker.is_closed_and_idle()? {
+            match rt_p_worker.dispatch_batch(Duration::from_millis(10)) {
+                Ok(_) => {}
+                Err(Error::OutcomeUnknown(_)) => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    });
+
+    let tbl_p = TableRuntime::open(
+        rt_p.pool().raw_store(),
+        rt_p.clone(),
+        TableRuntimeConfig::default(),
+    )?;
+    let tbl_f1 = TableRuntime::open(
+        rt_f1.pool().raw_store(),
+        rt_f1.clone(),
+        TableRuntimeConfig::default(),
+    )?;
+    let tbl_f2 = TableRuntime::open(
+        rt_f2.pool().raw_store(),
+        rt_f2.clone(),
+        TableRuntimeConfig::default(),
+    )?;
+
+    let tid = TableId(990);
+    let schema = test_schema(tid, "tkv1-e2e", false);
+    tbl_p.create_table(&schema)?;
+
+    let mut big_item = make_item("alpha", 1, 10, "big", [1.0, 0.0, 0.0, 0.0], None);
+    big_item.insert("blob".into(), AttributeValue::B(vec![0x5Au8; 72 * 1024]));
+    tbl_p.put_item(&PutItemReq {
+        table_id: tid,
+        item: big_item.clone(),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    tbl_p.put_item(&PutItemReq {
+        table_id: tid,
+        item: make_item("alpha", 2, 20, "small", [0.8, 0.2, 0.0, 0.0], None),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    let compacted = tbl_p.compact_vectors(&CompactVectorsReq {
+        table_id: tid,
+        index_name: "vec_idx".into(),
+        partition_id: None,
+    })?;
+    assert_eq!(compacted.compacted_vectors, 2);
+
+    // Follower f1 & f2 both observe replicated schema, 72 KiB overflow row, and compacted vector segment!
+    for (label, tbl) in [("f1", &tbl_f1), ("f2", &tbl_f2)] {
+        let got = tbl
+            .get_item(&GetItemReq {
+                table_id: tid,
+                key: TableKey {
+                    pk: KeyScalar::String("alpha".into()),
+                    sk: Some(KeyScalar::Number("1".into())),
+                },
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                consistent_read: false,
+            })?
+            .item
+            .unwrap_or_else(|| panic!("{label} missing overflow item"));
+        assert_eq!(
+            got.get("blob"),
+            Some(&AttributeValue::B(vec![0x5Au8; 72 * 1024]))
+        );
+        let hits = tbl.vector_query(&VectorQueryReq {
+            table_id: tid,
+            index_name: "vec_idx".into(),
+            partition_key: Some(AttributeValue::S("alpha".into())),
+            vector: vec![1.0, 0.0, 0.0, 0.0],
+            top_k: 2,
+            nprobe: None,
+            oversample: None,
+            filter: None,
+            consistent_read: false,
+            include_vector: false,
+        })?;
+        assert_eq!(hits.hits.len(), 2, "{label} missing vector hits");
+    }
+
+    // Simulate Primary crash & uncheckpointed Follower f1 restart (crash replay).
+    drop(tbl_p);
+    coord.shutdown();
+    rt_p.close_admission()?;
+    p_worker.join().expect("p dispatch worker panicked")?;
+
+    drop(tbl_f1);
+    srv_f1.shutdown()?;
+    drop(app_f1);
+    drop(rt_f1);
+
+    let rt_f1_reopened = Runtime::open(std::slice::from_ref(&img_f1), Limits::default())?;
+    let st_f1_reopened = Arc::new(ReplState::new(rt_f1_reopened.pool().raw_store()));
+    let cl_f1_reopened = Arc::new(CatchupLog::open(
+        dir.path().join("cl-f1"),
+        rt_f1_reopened.pool().raw_store(),
+        4 << 20,
+    )?);
+    let app_f1_reopened = Arc::new(ReplicaApplier::new(
+        group,
+        rid(2),
+        rt_f1_reopened.clone(),
+        st_f1_reopened.clone(),
+        cl_f1_reopened.clone(),
+    )?);
+    let durable_order = app_f1_reopened.applied_order();
+    app_f1_reopened.promote_to_term(AuthorityTerm(2), durable_order)?;
+
+    let coord_f1 = QuorumCoordinator::new(
+        QuorumConfig::new(group, rid(2), AuthorityTerm(2)),
+        vec![QuorumPeer {
+            replica: rid(3),
+            node: "f2".into(),
+            client: cli_f2,
+        }],
+        st_f1_reopened,
+        cl_f1_reopened,
+        durable_order,
+        AuthorityTerm(1),
+    )?;
+    rt_f1_reopened.attach_quorum(coord_f1.clone())?;
+    let rt_f1_worker = rt_f1_reopened.clone();
+    let f1_worker = thread::spawn(move || -> Result<()> {
+        while !rt_f1_worker.is_closed_and_idle()? {
+            match rt_f1_worker.dispatch_batch(Duration::from_millis(10)) {
+                Ok(_) => {}
+                Err(Error::OutcomeUnknown(_)) => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    });
+
+    let tbl_f1_promoted = TableRuntime::open(
+        rt_f1_reopened.pool().raw_store(),
+        rt_f1_reopened.clone(),
+        TableRuntimeConfig::default(),
+    )?;
+    // Promoted Primary serves ConsistentRead on pre-crash 72 KiB item (RPO=0) & replicates new writes!
+    let rpo0 = tbl_f1_promoted.get_item(&GetItemReq {
+        table_id: tid,
+        key: TableKey {
+            pk: KeyScalar::String("alpha".into()),
+            sk: Some(KeyScalar::Number("1".into())),
+        },
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+        consistent_read: true,
+    })?;
+    assert_eq!(
+        rpo0.item.as_ref().and_then(|it| it.get("blob")),
+        Some(&AttributeValue::B(vec![0x5Au8; 72 * 1024]))
+    );
+    tbl_f1_promoted.put_item(&PutItemReq {
+        table_id: tid,
+        item: make_item("beta", 3, 30, "post-failover", [0.0, 0.0, 1.0, 0.0], None),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    assert!(
+        tbl_f2
+            .get_item(&GetItemReq {
+                table_id: tid,
+                key: TableKey {
+                    pk: KeyScalar::String("beta".into()),
+                    sk: Some(KeyScalar::Number("3".into())),
+                },
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                consistent_read: false,
+            })?
+            .item
+            .is_some()
+    );
+
+    tbl_f1_promoted.engine().delete_table(tid)?;
+    assert!(matches!(tbl_f2.get_table_schema(tid), Err(Error::NotFound)));
+
+    drop(tbl_f1_promoted);
+    drop(tbl_f2);
+    drop(coord);
+    coord_f1.shutdown();
+    drop(coord_f1);
+    srv_f2.shutdown()?;
+    drop(app_f1_reopened);
+    drop(app_f2);
+    rt_f1_reopened.close_admission()?;
+    f1_worker.join().expect("f1 dispatch worker panicked")?;
+    rt_f2.close_admission()?;
+    Arc::try_unwrap(rt_p)
+        .ok()
+        .unwrap()
+        .drain(Duration::from_secs(5))?;
+    Arc::try_unwrap(rt_f1_reopened)
+        .ok()
+        .unwrap()
+        .drain(Duration::from_secs(5))?;
+    Arc::try_unwrap(rt_f2)
+        .ok()
+        .unwrap()
+        .drain(Duration::from_secs(5))?;
     Ok(())
 }

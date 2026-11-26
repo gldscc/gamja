@@ -5,7 +5,7 @@
 //! - Layer 4: Immutable BLAKE3 hash-chained audit log via `gamja-controller:7443/v1/ctrl/admin/execute`
 //!   (or explicit `allow_direct_admin` direct-agent execution with local hash-chained audit ring).
 
-use crate::{decode_hex, encode_hex};
+use crate::{decode_hex, encode_hex, table_admin};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::{
     agent::{
@@ -118,6 +118,20 @@ pub enum ConsoleAdminOp {
         target_node_id: String,
         request: DeviceOpRequest,
     },
+    TableSplitPartition {
+        table: String,
+        partition_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        split_key_hex: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_epoch: Option<u64>,
+    },
+    TableCompactVectors {
+        table: String,
+        index_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partition_id: Option<u64>,
+    },
 }
 
 impl ConsoleAdminOp {
@@ -135,6 +149,8 @@ impl ConsoleAdminOp {
             Self::GcTrigger { .. } => "gc_trigger",
             Self::SealSegment { .. } => "seal_segment",
             Self::DeviceOp { .. } => "device_op",
+            Self::TableSplitPartition { .. } => "table_split_partition",
+            Self::TableCompactVectors { .. } => "table_compact_vectors",
         }
     }
 
@@ -146,6 +162,19 @@ impl ConsoleAdminOp {
                 .clone()
                 .unwrap_or_else(|| format!("role:{}", role.as_str())),
             Self::JoinTokenRevoke { token_id } => token_id.clone(),
+            Self::TableSplitPartition {
+                table,
+                partition_id,
+                ..
+            } => format!("{table}:p{partition_id}"),
+            Self::TableCompactVectors {
+                table,
+                index_name,
+                partition_id,
+            } => partition_id.map_or_else(
+                || format!("{table}:{index_name}"),
+                |pid| format!("{table}:{index_name}:p{pid}"),
+            ),
             Self::NodeCordon { target_node_id, .. }
             | Self::NodeUncordon { target_node_id, .. }
             | Self::NodeDrain { target_node_id, .. }
@@ -221,6 +250,50 @@ impl ConsoleAdminOp {
             ),
             Self::DeviceOp { target_node_id, .. } => {
                 format!("Execute device lifecycle operation on agent {target_node_id}.")
+            }
+            Self::TableSplitPartition {
+                table,
+                partition_id,
+                ..
+            } => format!(
+                "Online-split partition {partition_id} of table {table} and rebalance upper range."
+            ),
+            Self::TableCompactVectors {
+                table,
+                index_name,
+                partition_id,
+            } => match partition_id {
+                Some(pid) => format!(
+                    "Compact hot vec_delta embeddings into sealed IVF segments for {table}.{index_name} (partition {pid})."
+                ),
+                None => format!(
+                    "Compact hot vec_delta embeddings into sealed IVF segments across all partitions of {table}.{index_name}."
+                ),
+            },
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::TableSplitPartition {
+                table,
+                partition_id,
+                split_key_hex,
+                expected_epoch,
+            } => table_admin::validate_split_args(
+                table,
+                *partition_id,
+                split_key_hex.as_deref(),
+                *expected_epoch,
+            ),
+            Self::TableCompactVectors {
+                table,
+                index_name,
+                partition_id,
+            } => table_admin::validate_compact_args(table, index_name, *partition_id),
+            _ => {
+                let _ = self.to_controller_op()?;
+                Ok(())
             }
         }
     }
@@ -357,6 +430,11 @@ impl ConsoleAdminOp {
                 target_node_id: target_node_id.clone(),
                 request: request.clone(),
             },
+            Self::TableSplitPartition { .. } | Self::TableCompactVectors { .. } => {
+                return Err(Error::InvalidArgument(
+                    "table operations dispatch directly via controller table API",
+                ));
+            }
         };
         op.validate()?;
         Ok(op)
@@ -491,7 +569,7 @@ impl AdminGuard {
         session_id: &str,
         req: AdminOpPreviewRequest,
     ) -> Result<AdminOpPreviewReply> {
-        let _ = req.op.to_controller_op()?;
+        req.op.validate()?;
         let now = unix_now_secs();
         let expires_at = now.saturating_add(CONFIRMATION_TTL_SECS);
         let cmd_hash = req.op.canonical_sha256_hex()?;
@@ -517,7 +595,7 @@ impl AdminGuard {
         session_id: &str,
         req: AdminOpExecuteRequest,
     ) -> Result<AdminOpReply> {
-        let controller_op = req.op.to_controller_op()?;
+        req.op.validate()?;
         let expected_target = req.op.target_label();
         if req.confirm_target != expected_target {
             return Err(Error::InvalidArgument(
@@ -527,6 +605,69 @@ impl AdminGuard {
         let cmd_hash = req.op.canonical_sha256_hex()?;
         self.verify_confirmation(session_id, actor, &cmd_hash, &req.confirmation_token)?;
 
+        match &req.op {
+            ConsoleAdminOp::TableSplitPartition {
+                table,
+                partition_id,
+                split_key_hex,
+                expected_epoch,
+            } => {
+                if self.controller.is_none() && !self.allow_direct_admin {
+                    return Err(Error::Unauthorized);
+                }
+                return table_admin::execute_split(
+                    self.controller.as_ref(),
+                    table,
+                    *partition_id,
+                    split_key_hex.as_deref(),
+                    *expected_epoch,
+                );
+            }
+            ConsoleAdminOp::TableCompactVectors {
+                table,
+                index_name,
+                partition_id,
+            } => {
+                let res = table_admin::execute_compact(
+                    self.controller.as_ref(),
+                    &self.pool,
+                    self.allow_direct_admin,
+                    table,
+                    index_name,
+                    *partition_id,
+                )?;
+                let (audit_seq, audit_hash) = if let Some(head) = res.controller_audit_head {
+                    head
+                } else {
+                    let entry = self
+                        .direct_audit
+                        .lock()
+                        .map_err(|_| {
+                            Error::ResourceExhausted("direct audit log unavailable".into())
+                        })?
+                        .append(
+                            actor.to_owned(),
+                            req.op.action_name().to_owned(),
+                            expected_target,
+                            cmd_hash,
+                            res.outcome.clone(),
+                            res.detail.clone(),
+                        );
+                    (entry.seq, entry.entry_hash)
+                };
+                return Ok(AdminOpReply {
+                    ok: res.ok,
+                    audit_seq,
+                    audit_hash,
+                    outcome: res.outcome,
+                    detail: res.detail,
+                    payload_json: res.payload_json,
+                });
+            }
+            _ => {}
+        }
+
+        let controller_op = req.op.to_controller_op()?;
         if let Some(controller) = &self.controller {
             return controller.admin_execute(&AdminOpRequest {
                 actor: actor.to_owned(),

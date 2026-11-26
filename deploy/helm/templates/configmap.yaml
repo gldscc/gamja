@@ -264,4 +264,32 @@ data:
 
     {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-webdav" $fullname)) | nindent 4 }}
   {{- end }}
+
+  {{- if and .Values.daemon.enabled .Values.table.enabled }}
+  gw-table.toml: |
+    bind = {{ printf "0.0.0.0:%d" (int .Values.table.port) | quote }}
+    metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.table.metricsPort) | quote }}
+    work_directory = "/var/spool/gamja/table"
+    region = {{ .Values.table.region | quote }}
+    use_identity_authority = true
+    max_connections = {{ int .Values.table.maxConnections }}
+    max_active_requests = {{ int .Values.table.maxActiveRequests }}
+    max_blocking_workers = {{ int .Values.table.maxBlockingWorkers }}
+    max_body_bytes = {{ int .Values.table.maxBodyBytes }}
+    request_timeout_seconds = {{ int64 .Values.table.requestTimeoutSeconds }}
+    drain_timeout_seconds = {{ int64 .Values.table.drainTimeoutSeconds }}
+    default_rcu = {{ int64 .Values.table.defaultRcu }}
+    default_wcu = {{ int64 .Values.table.defaultWcu }}
+
+    [auth]
+    public_origin = {{ .Values.auth.publicOrigin | quote }}
+    allow_insecure_loopback = {{ .Values.console.loopbackOnly }}
+    trusted_proxy_ips = {{ .Values.auth.trustedProxyIPs | toJson }}
+    trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
+    {{- if .Values.auth.mappingFiles }}
+    mapping_files = [{{ range $i, $f := .Values.auth.mappingFiles }}{{ if $i }}, {{ end }}{{ printf "/etc/gamja/mappings/%s" $f | quote }}{{ end }}]
+    {{- end }}
+
+    {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-table" $fullname)) | nindent 4 }}
+  {{- end }}
 {{- end }}

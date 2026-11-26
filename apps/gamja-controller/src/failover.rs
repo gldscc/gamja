@@ -120,6 +120,9 @@ fn reconcile_group(
     now_ms: u64,
     grace_ms: u64,
 ) -> Result<()> {
+    if group.members.len() <= 1 {
+        return Ok(());
+    }
     let quorum = quorum_size(group.members.len());
     let leader_agent = agents.get(&group.leader_replica);
     let leader_unhealthy = match leader_agent {
@@ -147,6 +150,12 @@ fn reconcile_group(
 
     // Live-probe every group member over mTLS :7000 to verify real reachability & (term, order).
     let (probed, unreachable_or_fenced) = probe_group_members(consensus, group, agents);
+    if probed
+        .iter()
+        .any(|p| p.status.role == ReplicaRole::Standalone)
+    {
+        return Ok(());
+    }
 
     // STRICT SUB-QUORUM SAFETY: NEVER auto-promote when reachable < quorum!
     if probed.len() < quorum {

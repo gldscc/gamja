@@ -8,6 +8,7 @@ pub mod split;
 pub mod store_io;
 pub mod tx_2pc;
 pub mod vector_search;
+pub mod write_tx;
 
 use crate::{
     engine::codec::TableCounters,
@@ -90,6 +91,14 @@ pub trait DurabilityBridge: Send + Sync {
         Ok(())
     }
 
+    /// Commits a `TKV1` raw-KV batch through Tier 1 quorum replication.
+    ///
+    /// Returns `Ok(true)` when the bridge replicated and projected the batch onto `store`,
+    /// or `Ok(false)` to fall back to local `store.transaction_wait`.
+    fn commit_kv_ops(&self, _table_id: TableId, _encoded_ops: &[u8]) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Invoked after a `volume::Store` transaction commits at `generation`.
     fn after_commit(&self, ctx: &WriteContext, generation: u64) -> Result<()> {
         let _ = (ctx, generation);
@@ -118,6 +127,7 @@ pub struct TableEngine {
     pub(crate) default_partition_id: PartitionId,
     pub(crate) write_timeout: Duration,
     pub(crate) now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+    pub(crate) write_lock: Arc<parking_lot::Mutex<()>>,
     schemas: Arc<RwLock<BTreeMap<TableId, Arc<TableSchema>>>>,
     names: Arc<RwLock<BTreeMap<String, TableId>>>,
     ops: Arc<RwLock<BTreeMap<TableId, Arc<AtomicTableOps>>>>,
@@ -137,6 +147,7 @@ impl TableEngine {
             default_partition_id: PartitionId(1),
             write_timeout: Duration::from_secs(10),
             now_ms: Arc::new(system_now_ms),
+            write_lock: Arc::new(parking_lot::Mutex::new(())),
             schemas: Arc::new(RwLock::new(BTreeMap::new())),
             names: Arc::new(RwLock::new(BTreeMap::new())),
             ops: Arc::new(RwLock::new(BTreeMap::new())),
@@ -188,7 +199,7 @@ impl TableEngine {
         let counters_bytes = TableCounters::default().encode();
         let split_bytes = codec::SplitFenceState::default().encode()?;
 
-        self.store.transaction_wait(self.write_timeout, |tx| {
+        self.execute_write_tx(schema.id, &ctx, |tx| {
             if tx.get(&global_id_key)?.is_some() || tx.get(&global_name_key)?.is_some() {
                 return Err(Error::Conflict("table id or name already exists".into()));
             }
@@ -209,16 +220,86 @@ impl TableEngine {
         Ok(())
     }
 
-    /// Looks up a table schema by `TableId` (cached in memory, loaded from `volume::Snapshot` on miss).
+    /// Deletes a logical table, its global directory pointers, and all persisted `\x82tbl/<id>/` keys.
+    pub fn delete_table(&self, table_id: TableId) -> Result<()> {
+        table_id.validate()?;
+        let ctx = WriteContext {
+            table_id,
+            kind: WriteOpKind::DeleteTable,
+        };
+        self.bridge.before_write(&ctx)?;
+
+        let schema_name = {
+            let _guard = self.write_lock.lock();
+            let snap = self.store.snapshot()?;
+            let local_schema_key = keys::meta_key(table_id, b"schema")?;
+            let raw_schema = snap.get(&local_schema_key)?.ok_or(Error::NotFound)?;
+            let schema = decode_table_schema(&raw_schema)?;
+
+            let global_id_key = global_table_id_key(table_id)?;
+            let global_name_key = global_table_name_key(&schema.name)?;
+            let prefix = keys::table_prefix(table_id)?;
+            let mut data_keys = Vec::new();
+            store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |k, _v| {
+                if k != local_schema_key.as_slice() {
+                    data_keys.push(k.to_vec());
+                }
+                Ok(true)
+            })?;
+            drop(snap);
+
+            let max_ops = (self.store.limits().write_limit().operations / 2).max(16);
+            let max_bytes = (self.store.limits().max_transfer_bytes / 2).max(64 * 1024);
+            let mut pos = 0usize;
+            loop {
+                let snap = self.store.snapshot()?;
+                let mut wtx = write_tx::TableWriteTx::new(snap);
+                while pos < data_keys.len() {
+                    let k = &data_keys[pos];
+                    if wtx.staged_len() >= max_ops.saturating_sub(3)
+                        || (wtx.staged_len() > 0
+                            && wtx.estimated_tkv1_bytes() + k.len() + 8 >= max_bytes)
+                    {
+                        break;
+                    }
+                    wtx.delete(k)?;
+                    pos += 1;
+                }
+                if pos == data_keys.len() {
+                    wtx.delete(&local_schema_key)?;
+                    wtx.delete(&global_id_key)?;
+                    wtx.delete(&global_name_key)?;
+                }
+                self.commit_write_tx_locked(table_id, &ctx, wtx)?;
+                if pos == data_keys.len() {
+                    break;
+                }
+            }
+            schema.name
+        };
+
+        self.bridge.after_commit(&ctx, self.store.generation()?)?;
+        self.schemas.write().remove(&table_id);
+        self.names.write().remove(&schema_name);
+        self.ops.write().remove(&table_id);
+        Ok(())
+    }
+
+    /// Looks up a table schema by `TableId` (cached in memory, verified against `volume::Snapshot`).
     pub fn get_table_schema(&self, table_id: TableId) -> Result<Arc<TableSchema>> {
         table_id.validate()?;
-        if let Some(cached) = self.schemas.read().get(&table_id) {
-            return Ok(cached.clone());
-        }
         let snap = self.store.snapshot()?;
-        let raw = snap
-            .get(&keys::meta_key(table_id, b"schema")?)?
-            .ok_or(Error::NotFound)?;
+        let schema_key = keys::meta_key(table_id, b"schema")?;
+        let cached = self.schemas.read().get(&table_id).cloned();
+        if let Some(cached) = cached {
+            if snap.get(&schema_key)?.is_some() {
+                return Ok(cached);
+            }
+            self.schemas.write().remove(&table_id);
+            self.names.write().remove(&cached.name);
+            return Err(Error::NotFound);
+        }
+        let raw = snap.get(&schema_key)?.ok_or(Error::NotFound)?;
         let schema = Arc::new(decode_table_schema(&raw)?);
         self.schemas.write().insert(table_id, schema.clone());
         self.names.write().insert(schema.name.clone(), table_id);
@@ -227,8 +308,15 @@ impl TableEngine {
 
     /// Looks up a table schema by validated `TableName`.
     pub fn get_table_schema_by_name(&self, name: &TableName) -> Result<Arc<TableSchema>> {
-        if let Some(&id) = self.names.read().get(name.as_str()) {
-            return self.get_table_schema(id);
+        let cached_id = self.names.read().get(name.as_str()).copied();
+        if let Some(id) = cached_id {
+            match self.get_table_schema(id) {
+                Ok(schema) if schema.name == name.as_str() => return Ok(schema),
+                Ok(_) | Err(Error::NotFound) => {
+                    self.names.write().remove(name.as_str());
+                }
+                Err(err) => return Err(err),
+            }
         }
         let snap = self.store.snapshot()?;
         let raw_id = snap

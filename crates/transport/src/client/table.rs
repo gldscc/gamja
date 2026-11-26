@@ -295,4 +295,20 @@ impl TableSplitPort for TableClient {
             _ => Err(unexpected_resp()),
         }
     }
+
+    fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
+        match self.call_split(&table_wire::TableSplitRequest::SyncTableSchema {
+            schema: Box::new(schema.clone()),
+        })? {
+            table_wire::TableSplitResponse::Ack => Ok(()),
+            _ => Err(unexpected_resp()),
+        }
+    }
+
+    fn drop_table_schema(&self, table_id: TableId) -> Result<()> {
+        match self.call_split(&table_wire::TableSplitRequest::DropTableSchema { table_id })? {
+            table_wire::TableSplitResponse::Ack => Ok(()),
+            _ => Err(unexpected_resp()),
+        }
+    }
 }

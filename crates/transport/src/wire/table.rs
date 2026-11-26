@@ -1,7 +1,10 @@
 //! Binary wire framing (`GJTBS1`) for `:7000` Table partition-split maintenance RPCs
 //! and helper constants for `/v1/table/*` routes.
 
-use contracts::table::{MAX_PARTITION_BOUNDARY_BYTES, TableId};
+use contracts::table::{
+    MAX_PARTITION_BOUNDARY_BYTES, MAX_WIRE_FRAME_BYTES, TableId, TableSchema, decode_table_schema,
+    encode_table_schema,
+};
 use model::{Error, Result};
 
 pub(crate) const PATH_OP: &str = "/v1/table/op";
@@ -19,8 +22,11 @@ const CMD_FIND_MEDIAN: u8 = 1;
 const CMD_EXPORT_SNAPSHOT: u8 = 2;
 const CMD_IMPORT_SNAPSHOT: u8 = 3;
 const CMD_SEAL_RANGE: u8 = 4;
+const CMD_SYNC_SCHEMA: u8 = 5;
+const CMD_DROP_SCHEMA: u8 = 6;
+const CMD_ACK: u8 = 5;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TableSplitRequest {
     FindMedianSplitKey {
         table_id: TableId,
@@ -40,6 +46,12 @@ pub(crate) enum TableSplitRequest {
         start_pk: Vec<u8>,
         end_pk: Option<Vec<u8>>,
     },
+    SyncTableSchema {
+        schema: Box<TableSchema>,
+    },
+    DropTableSchema {
+        table_id: TableId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +60,7 @@ pub(crate) enum TableSplitResponse {
     RangeSnapshot(Vec<u8>),
     ImportedRows(u64),
     SealedEpoch(u64),
+    Ack,
 }
 
 /// Returns `true` when `error` indicates a split/moved/stale-epoch partition rejection
@@ -102,6 +115,16 @@ pub(crate) fn encode_split_request(req: &TableSplitRequest) -> Result<Vec<u8>> {
             out.push(CMD_SEAL_RANGE);
             write_range(&mut out, *table_id, start_pk, end_pk.as_deref())?;
         }
+        TableSplitRequest::SyncTableSchema { schema } => {
+            let encoded = encode_table_schema(schema)?;
+            out.push(CMD_SYNC_SCHEMA);
+            write_bytes_u32(&mut out, &encoded)?;
+        }
+        TableSplitRequest::DropTableSchema { table_id } => {
+            table_id.validate()?;
+            out.push(CMD_DROP_SCHEMA);
+            out.extend_from_slice(&table_id.get().to_be_bytes());
+        }
     }
     Ok(out)
 }
@@ -140,6 +163,18 @@ pub(crate) fn decode_split_request(bytes: &[u8]) -> Result<TableSplitRequest> {
                 start_pk,
                 end_pk,
             }
+        }
+        CMD_SYNC_SCHEMA => {
+            let encoded = read_bytes_u32(&mut cur, MAX_WIRE_FRAME_BYTES)?;
+            let schema = decode_table_schema(&encoded)?;
+            TableSplitRequest::SyncTableSchema {
+                schema: Box::new(schema),
+            }
+        }
+        CMD_DROP_SCHEMA => {
+            let table_id = TableId(take_u64(&mut cur)?);
+            table_id.validate()?;
+            TableSplitRequest::DropTableSchema { table_id }
         }
         _ => return Err(Error::Corruption("unknown table split RPC command".into())),
     };
@@ -184,6 +219,9 @@ pub(crate) fn encode_split_response(resp: &TableSplitResponse) -> Result<Vec<u8>
             out.push(CMD_SEAL_RANGE);
             out.extend_from_slice(&epoch.to_be_bytes());
         }
+        TableSplitResponse::Ack => {
+            out.push(CMD_ACK);
+        }
     }
     Ok(out)
 }
@@ -210,6 +248,7 @@ pub(crate) fn decode_split_response(bytes: &[u8]) -> Result<TableSplitResponse> 
         }
         CMD_IMPORT_SNAPSHOT => TableSplitResponse::ImportedRows(take_u64(&mut cur)?),
         CMD_SEAL_RANGE => TableSplitResponse::SealedEpoch(take_u64(&mut cur)?),
+        CMD_ACK => TableSplitResponse::Ack,
         _ => return Err(Error::Corruption("unknown table split RPC response".into())),
     };
     if !cur.is_empty() {

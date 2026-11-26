@@ -72,20 +72,19 @@ impl<'a> TtlReaper<'a> {
         self.engine.bridge.before_write(&ctx)?;
 
         let max_per_tx = (self.engine.store.limits().write_limit().operations / 12).clamp(1, 64);
+        let max_bytes = (self.engine.store.limits().max_transfer_bytes / 2).max(64 * 1024);
         let mut reaped = 0usize;
         let now_ms = (self.engine.now_ms)();
 
-        for chunk in expired.chunks(max_per_tx) {
-            let count = self
-                .engine
-                .store
-                .transaction_wait(self.engine.write_timeout, |tx| {
-                    let schema = load_schema_tx(tx, table_id)?;
-                    let mut chunk_reaped = 0usize;
-                    for (ttl_k, key) in chunk {
-                        if tx.get(ttl_k)?.is_none() {
-                            continue;
-                        }
+        let mut pos = 0usize;
+        while pos < expired.len() {
+            let (next_pos, count) = self.engine.execute_write_tx(table_id, &ctx, |tx| {
+                let schema = load_schema_tx(tx, table_id)?;
+                let mut chunk_reaped = 0usize;
+                let mut cur = pos;
+                while cur < expired.len() && (cur - pos) < max_per_tx {
+                    let (ttl_k, key) = &expired[cur];
+                    if tx.get(ttl_k)?.is_some() {
                         if let Some((old_item, old_bytes)) = load_row_tx(tx, table_id, key)? {
                             apply_item_transition(
                                 tx,
@@ -103,12 +102,18 @@ impl<'a> TtlReaper<'a> {
                             tx.delete(ttl_k)?;
                         }
                     }
-                    Ok(chunk_reaped)
-                })?;
+                    cur += 1;
+                    if tx.estimated_tkv1_bytes() >= max_bytes {
+                        break;
+                    }
+                }
+                Ok((cur, chunk_reaped))
+            })?;
             reaped += count;
             self.engine
                 .bridge
                 .after_commit(&ctx, self.engine.store.generation()?)?;
+            pos = next_pos;
         }
         Ok(reaped)
     }
@@ -240,15 +245,10 @@ impl<'a> VectorCompactor<'a> {
             let keydir = build_segment_key_dir(&seg_bytes, &keys_vec)?;
             let keydir_bytes = keydir.encode()?;
 
-            write_segment_chunks(
-                &self.engine.store,
-                table_id,
-                vidx_id,
-                new_seg_id,
-                &seg_bytes,
-            )?;
+            write_segment_chunks(self.engine, &ctx, table_id, vidx_id, new_seg_id, &seg_bytes)?;
             let key_dir_chunks = write_keydir_chunks(
-                &self.engine.store,
+                self.engine,
+                &ctx,
                 table_id,
                 vidx_id,
                 new_seg_id,
@@ -273,34 +273,31 @@ impl<'a> VectorCompactor<'a> {
         let max_ops = (self.engine.store.limits().write_limit().operations / 2).max(16);
         let first_batch = delta_keys_to_clear.len().min(max_ops.saturating_sub(2));
 
-        self.engine
-            .store
-            .transaction_wait(self.engine.write_timeout, |tx| {
-                tx.put(&manifest_key, &encoded_manifest)?;
-                for (dk, expected_val) in &delta_keys_to_clear[..first_batch] {
+        self.engine.execute_write_tx(table_id, &ctx, |tx| {
+            tx.put(&manifest_key, &encoded_manifest)?;
+            for (dk, expected_val) in &delta_keys_to_clear[..first_batch] {
+                if tx.get(dk)?.as_deref() == Some(expected_val.as_slice()) {
+                    tx.delete(dk)?;
+                }
+            }
+            Ok(())
+        })?;
+
+        for rest_chunk in delta_keys_to_clear[first_batch..].chunks(max_ops) {
+            self.engine.execute_write_tx(table_id, &ctx, |tx| {
+                for (dk, expected_val) in rest_chunk {
                     if tx.get(dk)?.as_deref() == Some(expected_val.as_slice()) {
                         tx.delete(dk)?;
                     }
                 }
                 Ok(())
             })?;
-
-        for rest_chunk in delta_keys_to_clear[first_batch..].chunks(max_ops) {
-            self.engine
-                .store
-                .transaction_wait(self.engine.write_timeout, |tx| {
-                    for (dk, expected_val) in rest_chunk {
-                        if tx.get(dk)?.as_deref() == Some(expected_val.as_slice()) {
-                            tx.delete(dk)?;
-                        }
-                    }
-                    Ok(())
-                })?;
         }
 
         if let Some(old_seg_id) = old_manifest.active_seg_id {
             delete_old_segment_chunks(
                 self.engine,
+                &ctx,
                 table_id,
                 vidx_id,
                 old_seg_id,
@@ -430,8 +427,10 @@ fn build_segment_key_dir(seg_bytes: &[u8], keys_vec: &[TableKey]) -> Result<Segm
     Ok(SegmentKeyDir { entries })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn delete_old_segment_chunks(
     engine: &TableEngine,
+    ctx: &WriteContext,
     table_id: TableId,
     vidx_id: u32,
     seg_id: u64,
@@ -453,7 +452,7 @@ fn delete_old_segment_chunks(
     }
     let max_ops = (engine.store.limits().write_limit().operations / 2).max(16);
     for chunk in to_delete.chunks(max_ops) {
-        engine.store.transaction_wait(engine.write_timeout, |tx| {
+        engine.execute_write_tx(table_id, ctx, |tx| {
             for k in chunk {
                 tx.delete(k)?;
             }
@@ -528,39 +527,40 @@ impl<'a> GsiApplier<'a> {
 
         let max_ops = (self.engine.store.limits().write_limit().operations / 2).max(16);
         let deleted_total = del_keys.len() as u64;
-        self.engine
-            .store
-            .transaction_wait(self.engine.write_timeout, |tx| {
-                let latest_ack = match tx.get(&ack_key)? {
-                    Some(b) if b.len() == 8 => u64::from_be_bytes(b.as_ref().try_into().unwrap()),
-                    Some(_) => return Err(corrupt("invalid cdc_ack metadata")),
-                    None => 0,
-                };
-                if req.up_to_sequence <= latest_ack {
-                    return Ok(());
+        self.engine.execute_write_tx(req.table_id, &ctx, |tx| {
+            let latest_ack = match tx.get(&ack_key)? {
+                Some(b) if b.len() == 8 => u64::from_be_bytes(b.as_slice().try_into().unwrap()),
+                Some(_) => return Err(corrupt("invalid cdc_ack metadata")),
+                None => 0,
+            };
+            if req.up_to_sequence <= latest_ack {
+                return Ok(());
+            }
+            tx.put(&ack_key, &req.up_to_sequence.to_be_bytes())?;
+            let first = del_keys.len().min(max_ops.saturating_sub(2));
+            for dk in &del_keys[..first] {
+                if let Some(raw) = tx.get(dk)? {
+                    crate::engine::codec::cleanup_chunked_blob_tx(tx, Some(&raw), 0)?;
                 }
-                tx.put(&ack_key, &req.up_to_sequence.to_be_bytes())?;
-                let first = del_keys.len().min(max_ops.saturating_sub(2));
-                for dk in &del_keys[..first] {
-                    tx.delete(dk)?;
-                }
-                let mut counters = load_counters_tx(tx, req.table_id)?;
-                counters.cdc_events_pending =
-                    counters.cdc_events_pending.saturating_sub(deleted_total);
-                save_counters_tx(tx, req.table_id, &counters)?;
-                Ok(())
-            })?;
+                tx.delete(dk)?;
+            }
+            let mut counters = load_counters_tx(tx, req.table_id)?;
+            counters.cdc_events_pending = counters.cdc_events_pending.saturating_sub(deleted_total);
+            save_counters_tx(tx, req.table_id, &counters)?;
+            Ok(())
+        })?;
 
         let first = del_keys.len().min(max_ops.saturating_sub(2));
         for chunk in del_keys[first..].chunks(max_ops) {
-            self.engine
-                .store
-                .transaction_wait(self.engine.write_timeout, |tx| {
-                    for dk in chunk {
-                        tx.delete(dk)?;
+            self.engine.execute_write_tx(req.table_id, &ctx, |tx| {
+                for dk in chunk {
+                    if let Some(raw) = tx.get(dk)? {
+                        crate::engine::codec::cleanup_chunked_blob_tx(tx, Some(&raw), 0)?;
                     }
-                    Ok(())
-                })?;
+                    tx.delete(dk)?;
+                }
+                Ok(())
+            })?;
         }
         self.engine
             .bridge

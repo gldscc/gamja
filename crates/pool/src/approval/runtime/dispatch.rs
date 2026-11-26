@@ -20,6 +20,7 @@ enum PreparedStage {
     Files(Box<files::PreparedStage>),
     Put(Box<s3::PreparedStage>),
     Manifest(Box<crate::replication::ManifestPreparedStage>),
+    TableKv(Box<crate::approval::table_kv::TableKvPreparedStage>),
 }
 
 enum PreparedContext {
@@ -30,6 +31,7 @@ enum PreparedContext {
     Files(files::PreparedContext),
     Put(s3::PreparedContext),
     Manifest(crate::replication::ManifestPreparedContext),
+    TableKv(crate::approval::table_kv::TableKvPreparedContext),
 }
 
 impl Runtime {
@@ -216,6 +218,19 @@ impl Runtime {
                                                 PreparedContext::Manifest(ctx),
                                             )
                                         }),
+                                    Action::TableKvBatch(table_id, encoded_ops) => {
+                                        crate::approval::table_kv::prepare_batch(
+                                            &pool.store,
+                                            table_id,
+                                            encoded_ops,
+                                        )
+                                        .map(|(stage, ctx)| {
+                                            (
+                                                PreparedStage::TableKv(Box::new(stage)),
+                                                PreparedContext::TableKv(ctx),
+                                            )
+                                        })
+                                    }
                                     _ => Err(Error::Corruption(
                                         "approval command and reservation differ".into(),
                                     )),
@@ -311,6 +326,17 @@ impl Runtime {
                                             frames,
                                         });
                                     }
+                                    PreparedStage::TableKv(stage) => {
+                                        let (epoch, encoded, payload) = stage.batch_parts();
+                                        frame_buf[0] = payload;
+                                        records.push(BatchRecord {
+                                            batch_index,
+                                            epoch,
+                                            encoded,
+                                            descriptor: &[],
+                                            frames: &frame_buf[..1],
+                                        });
+                                    }
                                 }
                             }
                             let commit_result = io::with_class(batch_class, || {
@@ -330,6 +356,9 @@ impl Runtime {
                                             }
                                             PreparedContext::Manifest(ctx) => {
                                                 ctx.project(&shared.manifests, payload, record)
+                                            }
+                                            PreparedContext::TableKv(ctx) => {
+                                                ctx.project(&pool.store, payload, record)
                                             }
                                         }
                                     };
@@ -407,7 +436,8 @@ impl Runtime {
                                                 Ok(Outcome::Complete)
                                             }
                                             PreparedContext::Files(_)
-                                            | PreparedContext::Manifest(_) => Ok(Outcome::Complete),
+                                            | PreparedContext::Manifest(_)
+                                            | PreparedContext::TableKv(_) => Ok(Outcome::Complete),
                                             PreparedContext::Put(mut ctx) => ctx
                                                 .take_object()
                                                 .map(|object| Outcome::Object(Box::new(object))),

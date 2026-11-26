@@ -449,6 +449,18 @@ impl TableSplitPort for MockTableBackend {
         self.split_calls.fetch_add(1, Ordering::Relaxed);
         Ok(2)
     }
+
+    fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
+        assert_eq!(schema.id, self.schema.id);
+        self.split_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn drop_table_schema(&self, table_id: TableId) -> Result<()> {
+        assert_eq!(table_id, self.schema.id);
+        self.split_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 fn http_get(addr: SocketAddr, path: &str) -> Result<(u16, String)> {
@@ -706,7 +718,19 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics_roundtrip() -> Result<()> {
         Err(Error::Unauthorized)
     ));
     assert!(matches!(
+        gw.sync_table_schema(&sample_schema(TableId(1), "orders")),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        gw.drop_table_schema(TableId(1)),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
         console.seal_split_range(TableId(1), &[], None),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        console.sync_table_schema(&sample_schema(TableId(1), "orders")),
         Err(Error::Unauthorized)
     ));
     assert!(matches!(
@@ -729,12 +753,14 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics_roundtrip() -> Result<()> {
     assert_eq!(compacted.compacted_vectors, 42);
     assert_eq!(compacted.segment_bytes, 8192);
 
+    ctrl.sync_table_schema(&sample_schema(TableId(1), "orders"))?;
     let med = ctrl
         .find_median_split_key(TableId(1), &[], None)?
         .expect("median key");
     let snap = ctrl.export_range_snapshot(TableId(1), &med, None)?;
     assert_eq!(ctrl.import_range_snapshot(&snap)?, 7);
     assert_eq!(ctrl.seal_split_range(TableId(1), &[], Some(&med))?, 2);
+    ctrl.drop_table_schema(TableId(1))?;
 
     // MemoryReserve denial blocks handler execution
     assert!(reserve_hits.load(Ordering::Relaxed) > 0);

@@ -7,7 +7,7 @@ use crate::{
             SegmentKeyDir, VecIndexManifest, corrupt, decode_row_from_snapshot, decode_vec_delta,
             to_vector_metric,
         },
-        projection::key_matches_partition,
+        projection::{enforce_split_range_snapshot, key_matches_partition},
         store_io::{StoreSegmentSource, load_segment_key_dir, scan_snapshot_prefix},
     },
     expr::CompiledFilter,
@@ -63,6 +63,9 @@ impl TableEngine {
             .map(CompiledFilter::compile)
             .transpose()?;
         let snap = self.store.snapshot()?;
+        if let Some(pk) = target_pk.as_ref() {
+            enforce_split_range_snapshot(&snap, req.table_id, pk)?;
+        }
         let vidx_id = keys::deterministic_index_id(&vidx.name);
         let metric = to_vector_metric(vidx.metric);
 

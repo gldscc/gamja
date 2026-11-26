@@ -13,6 +13,7 @@
 pub mod probe;
 pub mod remote;
 pub mod storage;
+pub mod table_cmd;
 
 use model::{Error, Result};
 use std::{env, ffi::OsString, process::ExitCode, str::FromStr};
@@ -33,6 +34,10 @@ const USAGE: &str = "Usage:
   gamja repl reconcile <node-id>
   gamja gc <node-id> [--dry-run] [--timeout-ms <ms>]
   gamja topology <plan|plan-quorum|plan-stripe> <inventory.json>
+  gamja table list [--limit <n>] [--start-after <table-name>]
+  gamja table describe <table>
+  gamja table split-partition <table> <partition-id> [--split-key <value> | --split-key-hex <hex>] [--expected-epoch <n>]
+  gamja table compact-vectors <table> <index> [--partition-id <id>]
   gamja probe <http://127.0.0.1:9090/readyz|livez>
   gamja storage <subcommand> [args...]
 
@@ -118,6 +123,7 @@ pub fn run_args(args: &[OsString]) -> Result<()> {
                         | "repl"
                         | "gc"
                         | "topology"
+                        | "table"
                 )
             ) =>
         {

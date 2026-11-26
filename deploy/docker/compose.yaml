@@ -239,7 +239,7 @@ services:
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
-  # Optional Protocol Gateways (`--profile nfs|registry|webdav`)
+  # Optional Protocol Gateways (`--profile nfs|registry|webdav|table`)
   # ---------------------------------------------------------------------------
   gamja-gw-nfs:
     <<: *security
@@ -357,6 +357,46 @@ services:
     stop_grace_period: 45s
     restart: unless-stopped
 
+  gamja-gw-table:
+    <<: *security
+    image: ${GAMJA_GW_TABLE_IMAGE:-gamja-gw-table:local}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/gw-table/Dockerfile
+    profiles: [table]
+    mem_limit: ${GAMJA_GATEWAY_MEMORY:-128m}
+    environment:
+      GAMJA_NODE_ID: ${GAMJA_GW_TABLE_NODE_ID:-gamja-gw-table-1}
+      GAMJA_TABLE_BIND: 0.0.0.0:8000
+      GAMJA_METRICS_BIND: 0.0.0.0:9090
+      GAMJA_TABLE_WORK_DIR: /var/spool/gamja/table
+      GAMJA_TABLE_REGION: ${GAMJA_TABLE_REGION:-us-east-1}
+      GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
+      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_PROXY_IP:-172.30.94.2}
+      GAMJA_TABLE_MAX_CONNECTIONS: ${GAMJA_TABLE_MAX_CONNECTIONS:-64}
+      GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
+      GAMJA_JOIN_TOKEN: ${GAMJA_GW_TABLE_JOIN_TOKEN:-}
+      GAMJA_PKI_DIR: /run/gamja/pki
+      GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
+    volumes:
+      - table-spool:/var/spool/gamja/table
+      - gw-table-pki:/run/gamja/pki
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    networks:
+      gamja-public:
+        ipv4_address: ${GAMJA_GW_TABLE_PUBLIC_IP:-172.30.94.15}
+      gamja-internal:
+        ipv4_address: ${GAMJA_GW_TABLE_INTERNAL_IP:-172.30.95.45}
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-gw-table, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+    stop_grace_period: 45s
+    restart: unless-stopped
+
 networks:
   gamja-public:
     driver: bridge
@@ -384,6 +424,8 @@ volumes:
   registry-spool:
   gw-registry-pki:
   gw-webdav-pki:
+  table-spool:
+  gw-table-pki:
   caddy-data:
 
 secrets:

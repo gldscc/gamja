@@ -31,13 +31,13 @@ use onc_xdr::{Pack, Unpack};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
-    io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -56,7 +56,7 @@ const DIRECT_AGENT_TOKEN: &str = "gamja-msa-direct-agent-bearer-token-32b";
 // Sibling Binary Locator, ProcessGuard, Port & HTTP Helpers
 // ---------------------------------------------------------------------------
 
-fn sibling_bin(name: &str) -> PathBuf {
+pub(crate) fn sibling_bin(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
     let debug_dir = exe
         .parent()
@@ -71,14 +71,14 @@ fn sibling_bin(name: &str) -> PathBuf {
     candidate
 }
 
-struct ProcessGuard {
+pub(crate) struct ProcessGuard {
     name: String,
     child: Child,
     stderr_path: PathBuf,
 }
 
 impl ProcessGuard {
-    fn spawn(name: &str, mut cmd: Command, log_dir: &Path) -> Self {
+    pub(crate) fn spawn(name: &str, mut cmd: Command, log_dir: &Path) -> Self {
         let stderr_path = log_dir.join(format!(
             "{}-{}.stderr.log",
             name,
@@ -112,7 +112,7 @@ impl ProcessGuard {
         fs::read_to_string(&self.stderr_path).unwrap_or_default()
     }
 
-    fn kill_and_wait(&mut self) {
+    pub(crate) fn kill_and_wait(&mut self) {
         let _ = self.child.kill();
         let status = self.child.wait().expect("wait after SIGKILL");
         assert!(
@@ -167,17 +167,82 @@ impl Drop for ProcessGuard {
     }
 }
 
-fn reserve_loopback_addrs(count: usize) -> Vec<SocketAddr> {
-    let listeners: Vec<TcpListener> = (0..count)
-        .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind loopback port"))
-        .collect();
-    listeners
-        .iter()
-        .map(|l| l.local_addr().expect("local_addr"))
-        .collect()
+const PORT_POOL_START: u16 = 20_000;
+const PORT_POOL_END: u16 = 31_999;
+const PORT_POOL_SPAN: u16 = PORT_POOL_END - PORT_POOL_START + 1;
+static PORT_ALLOC_MUTEX: Mutex<()> = Mutex::new(());
+
+pub(crate) fn reserve_loopback_addrs(count: usize) -> Vec<SocketAddr> {
+    assert!(
+        count <= PORT_POOL_SPAN as usize,
+        "requested {count} ports exceeding pool span {PORT_POOL_SPAN}"
+    );
+    let _in_proc_guard = PORT_ALLOC_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let lock_dir = if Path::new("/tmp").is_dir() {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let lock_path = lock_dir.join("gamja-e2e-port-pool.lock");
+    let mut lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap_or_else(|e| panic!("open port allocator lock {}: {e}", lock_path.display()));
+    lock_file
+        .lock()
+        .unwrap_or_else(|e| panic!("flock port allocator {}: {e}", lock_path.display()));
+
+    let mut raw_cursor = String::new();
+    let _ = lock_file.seek(SeekFrom::Start(0));
+    let _ = lock_file.read_to_string(&mut raw_cursor);
+    let mut cursor = raw_cursor
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| (PORT_POOL_START..=PORT_POOL_END).contains(&p))
+        .unwrap_or(PORT_POOL_START);
+
+    let mut held_listeners = Vec::with_capacity(count);
+    let mut reserved = Vec::with_capacity(count);
+    for _ in 0..PORT_POOL_SPAN {
+        if reserved.len() == count {
+            break;
+        }
+        let port = cursor;
+        cursor = if cursor >= PORT_POOL_END {
+            PORT_POOL_START
+        } else {
+            cursor + 1
+        };
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        if let Ok(listener) = TcpListener::bind(addr) {
+            held_listeners.push(listener);
+            reserved.push(addr);
+        }
+    }
+    assert_eq!(
+        reserved.len(),
+        count,
+        "exhausted loopback port pool {PORT_POOL_START}..={PORT_POOL_END} (reserved {}/{count})",
+        reserved.len()
+    );
+
+    lock_file
+        .seek(SeekFrom::Start(0))
+        .expect("seek port cursor");
+    lock_file.set_len(0).expect("truncate port cursor");
+    writeln!(lock_file, "{cursor}").expect("write port cursor");
+    lock_file.flush().expect("flush port cursor");
+    drop(held_listeners);
+    reserved
 }
 
-fn run_bin_ok(bin: &str, args: &[&str], envs: &[(&str, &str)]) -> Output {
+pub(crate) fn run_bin_ok(bin: &str, args: &[&str], envs: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(sibling_bin(bin));
     cmd.args(args);
     for &(k, v) in envs {
@@ -221,7 +286,7 @@ fn http_get_raw(addr: SocketAddr, path: &str) -> std::result::Result<(u16, Strin
     Ok((status, body))
 }
 
-fn wait_readyz(proc: &mut ProcessGuard, metrics_addr: SocketAddr, timeout: Duration) {
+pub(crate) fn wait_readyz(proc: &mut ProcessGuard, metrics_addr: SocketAddr, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = proc.child.try_wait().unwrap() {
@@ -250,13 +315,13 @@ fn wait_readyz(proc: &mut ProcessGuard, metrics_addr: SocketAddr, timeout: Durat
 // Real AWS SigV4 S3 Client Helper
 // ---------------------------------------------------------------------------
 
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
+pub(crate) fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
     mac.update(msg);
     mac.finalize().into_bytes().to_vec()
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -319,7 +384,7 @@ async fn s3_request(
     (status, bytes)
 }
 
-fn unix_to_utc(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+pub(crate) fn unix_to_utc(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     let sec = (secs % 60) as u32;
     let rem = secs / 60;
     let min = (rem % 60) as u32;
@@ -703,13 +768,13 @@ async fn login_local_admin(client: &reqwest::Client, origin: &str) -> (String, S
     (cookie, csrf)
 }
 
-fn id_replica(n: u8) -> ReplicaId {
+pub(crate) fn id_replica(n: u8) -> ReplicaId {
     let mut b = [0u8; 16];
     b[15] = n;
     ReplicaId(b)
 }
 
-fn id_group(n: u8) -> ReplicaGroupId {
+pub(crate) fn id_group(n: u8) -> ReplicaGroupId {
     let mut b = [0u8; 16];
     b[15] = n;
     ReplicaGroupId(b)
@@ -1929,12 +1994,12 @@ fn msa_controller_3node_quorum_leader_kill_and_control_outage() {
 // Tier 1 Replicated 3-Node Agent Helper (Scenarios 5 & 6)
 // ---------------------------------------------------------------------------
 
-struct ReplicatedClusterConfig {
-    agent_cfgs: [PathBuf; 3],
-    agent_pkis: [PathBuf; 3],
+pub(crate) struct ReplicatedClusterConfig {
+    pub(crate) agent_cfgs: [PathBuf; 3],
+    pub(crate) agent_pkis: [PathBuf; 3],
 }
 
-fn write_replicated_agent_cluster_configs(
+pub(crate) fn write_replicated_agent_cluster_configs(
     dir: &Path,
     group_id: ReplicaGroupId,
     replica_ids: [ReplicaId; 3],
@@ -2029,7 +2094,7 @@ rpc_timeout_ms = 1500
     }
 }
 
-fn read_pki_bundle(pki_dir: &Path) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+pub(crate) fn read_pki_bundle(pki_dir: &Path) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (
         fs::read(pki_dir.join("ca.crt")).expect("read ca.crt"),
         fs::read(pki_dir.join("tls.crt")).expect("read tls.crt"),
@@ -2037,7 +2102,7 @@ fn read_pki_bundle(pki_dir: &Path) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     )
 }
 
-fn spawn_replicated_agent(
+pub(crate) fn spawn_replicated_agent(
     idx: usize,
     cfg: &ReplicatedClusterConfig,
     ctrl_origin: &str,

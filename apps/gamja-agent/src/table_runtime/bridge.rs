@@ -2,7 +2,7 @@
 
 use contracts::table::TableId;
 use model::{Error, Result};
-use pool::approval::Runtime;
+use pool::approval::{Bytes, Runtime};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -68,6 +68,12 @@ impl DurabilityBridge for PoolDurabilityBridge {
         self.runtime.require_writable()?;
         self.writes_admitted_total.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    fn commit_kv_ops(&self, table_id: TableId, encoded_ops: &[u8]) -> Result<bool> {
+        self.runtime
+            .commit_table_kv_batch(table_id.0, Bytes::copy_from_slice(encoded_ops))?;
+        Ok(true)
     }
 
     fn after_commit(&self, _ctx: &WriteContext, generation: u64) -> Result<()> {
