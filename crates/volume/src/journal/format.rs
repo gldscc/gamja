@@ -1,5 +1,6 @@
 //! Explicit shard header, publication page, and checkpoint cursor encodings.
 use crate::{Error, PAGE_BYTES, Result, Transaction};
+use std::borrow::Cow;
 
 pub(super) type Page = [u8; PAGE_BYTES];
 const PROOF: usize = PAGE_BYTES - 32;
@@ -30,16 +31,18 @@ impl Cursor {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct Record {
+pub struct RecordData<'a> {
     pub(super) incarnation: [u8; 16],
     pub(super) offset: u64,
     pub(super) bytes: u64,
     pub(super) payload_hash: [u8; 32],
-    pub(super) mutation: Vec<u8>,
+    pub(super) mutation: Cow<'a, [u8]>,
     pub(super) batch_start: u64,
     pub(super) batch_len: u16,
     pub(super) cut: Cursor,
 }
+
+pub type Record = RecordData<'static>;
 
 /// Stable payload reference for materialized COW metadata and read snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +97,7 @@ impl Extent {
     }
 }
 
-impl Record {
+impl<'a> RecordData<'a> {
     pub fn sequence(&self) -> u64 {
         self.cut.sequence
     }
@@ -121,6 +124,19 @@ impl Record {
             offset: self.offset,
             bytes: self.bytes,
             hash: self.payload_hash,
+        }
+    }
+
+    pub(super) fn into_owned(self) -> Record {
+        RecordData {
+            incarnation: self.incarnation,
+            offset: self.offset,
+            bytes: self.bytes,
+            payload_hash: self.payload_hash,
+            mutation: Cow::Owned(self.mutation.into_owned()),
+            batch_start: self.batch_start,
+            batch_len: self.batch_len,
+            cut: self.cut,
         }
     }
 }
@@ -218,7 +234,7 @@ impl Identity {
     }
 }
 
-impl Record {
+impl<'a> RecordData<'a> {
     pub(super) fn encode(&self) -> Page {
         let mut page = [0; PAGE_BYTES];
         page[..8].copy_from_slice(RECORD_MAGIC);
@@ -234,7 +250,9 @@ impl Record {
         page[MUTATION..MUTATION + self.mutation.len()].copy_from_slice(&self.mutation);
         seal(page)
     }
+}
 
+impl Record {
     pub(super) fn decode(p: &Page, identity: Identity) -> Result<Option<Self>> {
         if !valid(p, RECORD_MAGIC) {
             return Ok(None);
@@ -256,7 +274,7 @@ impl Record {
             offset: number(p, 32),
             bytes: number(p, 40),
             payload_hash: p[48..80].try_into().unwrap(),
-            mutation: p[MUTATION..MUTATION + size].to_vec(),
+            mutation: Cow::Owned(p[MUTATION..MUTATION + size].to_vec()),
             batch_start,
             batch_len,
             cut: Cursor {

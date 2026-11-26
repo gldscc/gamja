@@ -28,26 +28,29 @@ impl Tree {
         let mut right = prefix_row(&mut new, after, prefix)?;
         while left.is_some() || right.is_some() {
             let ordering = match (&left, &right) {
-                (Some((a, _)), Some((b, _))) => a.cmp(b),
+                (Some((a, _)), Some((b, _))) => match (a, b) {
+                    (Key::Inline(la), Key::Inline(rb)) => la.as_slice().cmp(rb.as_slice()),
+                    _ => a.read(before)?.cmp(&b.read(after)?),
+                },
                 (Some(_), None) => Ordering::Less,
                 _ => Ordering::Greater,
             };
             match ordering {
                 Ordering::Less => {
                     let (key, _) = left.take().expect("old row precedes new row");
-                    visit(&key, None)?;
+                    visit_key(before, &key, None, &mut visit)?;
                     left = prefix_row(&mut old, before, prefix)?;
                 }
                 Ordering::Greater => {
                     let (key, value) = right.take().expect("new row precedes old row");
-                    visit(&key, Some(&value.read(after)?))?;
+                    visit_key_value(after, &key, &value, &mut visit)?;
                     right = prefix_row(&mut new, after, prefix)?;
                 }
                 Ordering::Equal => {
                     let (_, old_value) = left.take().expect("matching old row");
                     let (key, value) = right.take().expect("matching new row");
                     if old_value != value {
-                        visit(&key, Some(&value.read(after)?))?;
+                        visit_key_value(after, &key, &value, &mut visit)?;
                     }
                     old.skip_shared(before, &mut new, after)?;
                     left = prefix_row(&mut old, before, prefix)?;
@@ -59,19 +62,43 @@ impl Tree {
     }
 }
 
+fn visit_key<R: PageRead + ?Sized>(
+    reader: &R,
+    key: &Key,
+    value: Option<&[u8]>,
+    visit: &mut impl FnMut(&[u8], Option<&[u8]>) -> Result<()>,
+) -> Result<()> {
+    match key {
+        Key::Inline(bytes) => visit(bytes.as_slice(), value),
+        external => visit(&external.read(reader)?, value),
+    }
+}
+
+fn visit_key_value<R: PageRead + ?Sized>(
+    reader: &R,
+    key: &Key,
+    value: &Value,
+    visit: &mut impl FnMut(&[u8], Option<&[u8]>) -> Result<()>,
+) -> Result<()> {
+    match value {
+        Value::Inline(bytes) => visit_key(reader, key, Some(bytes.as_slice()), visit),
+        external => visit_key(reader, key, Some(&external.read(reader)?), visit),
+    }
+}
+
 fn prefix_row<R: PageRead + ?Sized>(
     cursor: &mut Cursor,
     reader: &R,
     prefix: &[u8],
-) -> Result<Option<(Vec<u8>, Value)>> {
+) -> Result<Option<(Key, Value)>> {
     let Some(Entry { key, value }) = cursor.next_entry(reader)? else {
         return Ok(None);
     };
-    let key = match key {
-        Key::Inline(bytes) => bytes,
-        external => external.read(reader)?,
+    let matches = match &key {
+        Key::Inline(bytes) => bytes.as_slice().starts_with(prefix),
+        external => external.read(reader)?.starts_with(prefix),
     };
-    Ok(key.starts_with(prefix).then_some((key, value)))
+    Ok(matches.then_some((key, value)))
 }
 
 #[cfg(test)]

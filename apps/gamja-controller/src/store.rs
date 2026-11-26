@@ -21,7 +21,7 @@ use kv::{Database, Table, TableDefinition};
 use model::{ChunkId, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -188,10 +188,12 @@ impl ApplyOutcome {
     }
 }
 
-/// Bounded 4 MiB durable local log storing `ReplicatedBatch`es for peer catch-up and restart recovery.
+/// Bounded 4 MiB durable local log storing `ReplicatedBatch`es and their pre-encoded frames
+/// for peer catch-up and restart recovery.
 struct CatchupLog {
     path: PathBuf,
-    batches: BTreeMap<u64, ReplicatedBatch>,
+    append_file: Option<File>,
+    batches: BTreeMap<u64, (ReplicatedBatch, Bytes)>,
     approx_bytes: usize,
 }
 
@@ -200,6 +202,22 @@ fn batch_entry_term(batch: &ReplicatedBatch) -> AuthorityTerm {
         .entries
         .last()
         .map_or(batch.term, |e| AuthorityTerm(e.epoch))
+}
+
+fn encode_frame(batch: &ReplicatedBatch) -> Result<Bytes> {
+    let payload = serde_json::to_vec(batch).map_err(backend)?;
+    let frame_len = 36usize.saturating_add(payload.len());
+    if frame_len > MAX_CATCHUP_LOG_BYTES {
+        return Err(Error::ResourceExhausted(
+            "single replicated batch exceeds 4 MiB catch-up log bound".into(),
+        ));
+    }
+    let checksum = blake3::hash(&payload);
+    let mut frame = Vec::with_capacity(frame_len);
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(checksum.as_bytes());
+    frame.extend_from_slice(&payload);
+    Ok(Bytes::from(frame))
 }
 
 impl CatchupLog {
@@ -217,6 +235,7 @@ impl CatchupLog {
                     // Truncated tail frame after crash -> truncate cleanly.
                     break;
                 }
+                let frame_start = pos;
                 let len = u32::from_be_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
                 let checksum: [u8; 32] = raw[pos + 4..pos + 36].try_into().unwrap();
                 pos += 36;
@@ -239,9 +258,11 @@ impl CatchupLog {
                 })?;
                 batch.validate()?;
                 let order = batch.last_order();
-                batches.insert(order, batch);
-                approx_bytes += 36 + len;
-                pos += len;
+                let frame_end = pos + len;
+                let frame = Bytes::copy_from_slice(&raw[frame_start..frame_end]);
+                batches.insert(order, (batch, frame));
+                approx_bytes += frame_end - frame_start;
+                pos = frame_end;
                 valid_end = pos;
             }
             if valid_end < raw.len() {
@@ -252,13 +273,26 @@ impl CatchupLog {
         }
         Ok(Self {
             path,
+            append_file: None,
             batches,
             approx_bytes,
         })
     }
 
+    fn ensure_append_file(&mut self) -> io::Result<&mut File> {
+        if self.append_file.is_none() {
+            self.append_file = Some(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?,
+            );
+        }
+        Ok(self.append_file.as_mut().expect("append_file initialized"))
+    }
+
     fn last_cursor(&self, fallback_order: u64, fallback_term: u64) -> (u64, AuthorityTerm) {
-        if let Some((&order, batch)) = self.batches.last_key_value() {
+        if let Some((&order, (batch, _))) = self.batches.last_key_value() {
             (order, batch_entry_term(batch))
         } else {
             (fallback_order, AuthorityTerm(fallback_term))
@@ -268,14 +302,14 @@ impl CatchupLog {
     fn earliest_order(&self) -> u64 {
         self.batches
             .first_key_value()
-            .map_or(0, |(_, b)| b.first_order())
+            .map_or(0, |(_, (b, _))| b.first_order())
     }
 
     fn term_at(&self, order: u64, applied_order: u64, applied_term: u64) -> Option<AuthorityTerm> {
         if order == 0 {
             return Some(AuthorityTerm::ZERO);
         }
-        if let Some(batch) = self.batches.get(&order) {
+        if let Some((batch, _)) = self.batches.get(&order) {
             return Some(batch_entry_term(batch));
         }
         if order == applied_order {
@@ -285,29 +319,23 @@ impl CatchupLog {
     }
 
     fn get(&self, order: u64) -> Option<&ReplicatedBatch> {
-        self.batches.get(&order)
+        self.batches.get(&order).map(|(batch, _)| batch)
     }
 
     fn append(&mut self, batch: ReplicatedBatch, committed_order: u64) -> Result<()> {
-        let encoded = serde_json::to_vec(&batch).map_err(backend)?;
-        let frame_len = 36 + encoded.len();
-        if frame_len > MAX_CATCHUP_LOG_BYTES {
-            return Err(Error::ResourceExhausted(
-                "single replicated batch exceeds 4 MiB catch-up log bound".into(),
-            ));
-        }
+        let frame = encode_frame(&batch)?;
+        let frame_len = frame.len();
         let order = batch.last_order();
-        self.batches.insert(order, batch);
+        if let Some((_, prev)) = self.batches.insert(order, (batch, frame.clone())) {
+            self.approx_bytes = self.approx_bytes.saturating_sub(prev.len());
+        }
         self.approx_bytes = self.approx_bytes.saturating_add(frame_len);
 
         if self.approx_bytes > MAX_CATCHUP_LOG_BYTES {
             self.compact_and_rewrite(committed_order)?;
         } else {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
-            write_frame(&mut file, &encoded)?;
+            let file = self.ensure_append_file()?;
+            file.write_all(&frame)?;
             file.sync_all()?;
         }
         Ok(())
@@ -339,9 +367,8 @@ impl CatchupLog {
             let Some(ord) = oldest_committed else {
                 break;
             };
-            if let Some(removed) = self.batches.remove(&ord) {
-                let sz = serde_json::to_vec(&removed).map_or(0, |v| 36 + v.len());
-                self.approx_bytes = self.approx_bytes.saturating_sub(sz);
+            if let Some((_, frame)) = self.batches.remove(&ord) {
+                self.approx_bytes = self.approx_bytes.saturating_sub(frame.len());
             }
         }
         self.rewrite_file()
@@ -355,13 +382,14 @@ impl CatchupLog {
             .truncate(true)
             .open(&tmp)?;
         let mut total = 0usize;
-        for batch in self.batches.values() {
-            let encoded = serde_json::to_vec(batch).map_err(backend)?;
-            write_frame(&mut file, &encoded)?;
-            total += 36 + encoded.len();
+        for (_, frame) in self.batches.values() {
+            file.write_all(frame)?;
+            total += frame.len();
         }
         file.sync_all()?;
         drop(file);
+        // Drop the persistent append handle before rename so subsequent appends open the new inode.
+        self.append_file = None;
         fs::rename(&tmp, &self.path)?;
         if let Some(parent) = self.path.parent()
             && let Ok(dir) = File::open(parent)
@@ -371,14 +399,6 @@ impl CatchupLog {
         self.approx_bytes = total;
         Ok(())
     }
-}
-
-fn write_frame(file: &mut File, payload: &[u8]) -> io::Result<()> {
-    let checksum = blake3::hash(payload);
-    file.write_all(&(payload.len() as u32).to_be_bytes())?;
-    file.write_all(checksum.as_bytes())?;
-    file.write_all(payload)?;
-    Ok(())
 }
 
 /// Durable controller storage engine (KV database + bounded 4 MiB catch-up log).
@@ -543,7 +563,7 @@ impl ControllerStore {
         let mut out = Vec::new();
         let mut total_bytes = 0usize;
         let mut has_more = false;
-        for (&order, batch) in guard.log.batches.range((after_order.saturating_add(1))..) {
+        for (&order, (batch, _)) in guard.log.batches.range((after_order.saturating_add(1))..) {
             let _ = order;
             let sz = batch.total_payload_bytes() + 256;
             if !out.is_empty()
@@ -692,7 +712,7 @@ impl ControllerStore {
         let mut batches = Vec::new();
         let mut total_bytes = 0usize;
         let mut has_more = false;
-        for (_, batch) in guard
+        for (_, (batch, _)) in guard
             .log
             .batches
             .range((req.after_order.saturating_add(1))..)
@@ -961,15 +981,16 @@ fn apply_command_in_tx(
         }
         ControllerCommand::RevokeJoinToken { token_id, audit } => {
             let mut tbl = tx.open_table(JOIN_TOKENS)?;
-            let existing = tbl.get(token_id.as_slice())?.map(|g| g.value().to_vec());
-            let Some(raw) = existing else {
+            let Some(mut rec) = decode_guard::<JoinTokenRecord>(
+                tbl.get(token_id.as_slice())?,
+                "corrupt join_tokens record",
+            )?
+            else {
                 return Ok(ApplyOutcome::Rejected {
                     kind: RejectedKind::NotFound,
                     message: "join token not found".into(),
                 });
             };
-            let mut rec: JoinTokenRecord = serde_json::from_slice(&raw)
-                .map_err(|_| Error::Corruption("corrupt join_tokens record".into()))?;
             rec.revoked = true;
             let bytes = encode(&rec)?;
             tbl.insert(token_id.as_slice(), bytes.as_slice())?;
@@ -994,17 +1015,16 @@ fn apply_command_in_tx(
             audit,
         } => {
             let mut tok_tbl = tx.open_table(JOIN_TOKENS)?;
-            let raw_tok = tok_tbl
-                .get(token_id.as_slice())?
-                .map(|g| g.value().to_vec());
-            let Some(raw_tok) = raw_tok else {
+            let Some(mut tok) = decode_guard::<JoinTokenRecord>(
+                tok_tbl.get(token_id.as_slice())?,
+                "corrupt join_tokens record",
+            )?
+            else {
                 return Ok(ApplyOutcome::Rejected {
                     kind: RejectedKind::Unauthorized,
                     message: "join token not found".into(),
                 });
             };
-            let mut tok: JoinTokenRecord = serde_json::from_slice(&raw_tok)
-                .map_err(|_| Error::Corruption("corrupt join_tokens record".into()))?;
             if tok.revoked || now_ms >= tok.expires_at_ms {
                 return Ok(ApplyOutcome::Rejected {
                     kind: RejectedKind::Unauthorized,
@@ -1024,12 +1044,11 @@ fn apply_command_in_tx(
 
             // Advance CA next_serial atomically.
             let mut ca_tbl = tx.open_table(CA_STATE)?;
-            let raw_ca = ca_tbl
-                .get(CA_ROOT_KEY)?
-                .map(|g| g.value().to_vec())
-                .ok_or_else(|| Error::Corruption("ca_state root missing during enroll".into()))?;
-            let mut ca: CaRootRecord = serde_json::from_slice(&raw_ca)
-                .map_err(|_| Error::Corruption("corrupt ca_state root".into()))?;
+            let mut ca =
+                decode_guard::<CaRootRecord>(ca_tbl.get(CA_ROOT_KEY)?, "corrupt ca_state root")?
+                    .ok_or_else(|| {
+                        Error::Corruption("ca_state root missing during enroll".into())
+                    })?;
             if cert_record.serial >= ca.next_serial {
                 ca.next_serial = cert_record.serial.saturating_add(1);
                 let ca_bytes = encode(&ca)?;
@@ -1060,12 +1079,11 @@ fn apply_command_in_tx(
         }
         ControllerCommand::RenewCert { cert_record, audit } => {
             let mut ca_tbl = tx.open_table(CA_STATE)?;
-            let raw_ca = ca_tbl
-                .get(CA_ROOT_KEY)?
-                .map(|g| g.value().to_vec())
-                .ok_or_else(|| Error::Corruption("ca_state root missing during renew".into()))?;
-            let mut ca: CaRootRecord = serde_json::from_slice(&raw_ca)
-                .map_err(|_| Error::Corruption("corrupt ca_state root".into()))?;
+            let mut ca =
+                decode_guard::<CaRootRecord>(ca_tbl.get(CA_ROOT_KEY)?, "corrupt ca_state root")?
+                    .ok_or_else(|| {
+                        Error::Corruption("ca_state root missing during renew".into())
+                    })?;
             if cert_record.serial >= ca.next_serial {
                 ca.next_serial = cert_record.serial.saturating_add(1);
                 let ca_bytes = encode(&ca)?;
@@ -1184,14 +1202,17 @@ fn apply_command_in_tx(
                         // Gather any Followers for this group that already sent heartbeats
                         // before the Primary finished booting.
                         let mut members = vec![record.replica_id];
+                        let mut seen = HashSet::from([record.replica_id]);
                         let agents_tbl = tx.open_table(AGENTS)?;
                         for row in agents_tbl.iter()? {
+                            if members.len() >= MAX_REPLICAS_PER_GROUP {
+                                break;
+                            }
                             let (_, val) = row?;
                             if let Ok(existing) = serde_json::from_slice::<AgentRecord>(val.value())
                                 && existing.last_status.as_ref().and_then(|s| s.group_id)
                                     == Some(gid)
-                                && !members.contains(&existing.replica_id)
-                                && members.len() < MAX_REPLICAS_PER_GROUP
+                                && seen.insert(existing.replica_id)
                             {
                                 members.push(existing.replica_id);
                             }
@@ -1318,12 +1339,10 @@ fn apply_command_in_tx(
         } => {
             if let Some((replica_id, new_state)) = agent_state_update {
                 let mut tbl = tx.open_table(AGENTS)?;
-                if let Some(raw) = tbl
-                    .get(replica_id.as_bytes().as_slice())?
-                    .map(|g| g.value().to_vec())
-                {
-                    let mut rec: AgentRecord = serde_json::from_slice(&raw)
-                        .map_err(|_| Error::Corruption("corrupt agents record".into()))?;
+                if let Some(mut rec) = decode_guard::<AgentRecord>(
+                    tbl.get(replica_id.as_bytes().as_slice())?,
+                    "corrupt agents record",
+                )? {
                     rec.node_state = new_state;
                     if let Some(st) = rec.last_status.as_mut() {
                         st.node_state = new_state;
@@ -1363,12 +1382,10 @@ fn apply_command_in_tx(
             if !agent_updates.is_empty() {
                 let mut tbl = tx.open_table(AGENTS)?;
                 for upd in agent_updates {
-                    if let Some(raw) = tbl
-                        .get(upd.replica_id.as_bytes().as_slice())?
-                        .map(|g| g.value().to_vec())
-                    {
-                        let mut rec: AgentRecord = serde_json::from_slice(&raw)
-                            .map_err(|_| Error::Corruption("corrupt agents record".into()))?;
+                    if let Some(mut rec) = decode_guard::<AgentRecord>(
+                        tbl.get(upd.replica_id.as_bytes().as_slice())?,
+                        "corrupt agents record",
+                    )? {
                         rec.role = upd.role;
                         if let Some(state) = upd.node_state {
                             rec.node_state = state;
@@ -1523,10 +1540,236 @@ fn placement_key(placement: &Placement) -> [u8; 28] {
     key
 }
 
+fn decode_guard<T: serde::de::DeserializeOwned>(
+    guard: Option<kv::AccessGuard<&[u8]>>,
+    err_msg: &'static str,
+) -> Result<Option<T>> {
+    guard
+        .map(|g| serde_json::from_slice(g.value()).map_err(|_| Error::Corruption(err_msg.into())))
+        .transpose()
+}
+
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     serde_json::to_vec(value).map_err(backend)
 }
 
 fn backend(error: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::Backend(Box::new(error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::{
+        agent::{AgentStatus, DiskGcStats, ElasticMemoryStats, StoreActivity},
+        controller::PeerRole,
+    };
+    use tempfile::tempdir;
+
+    fn sample_batch(order: u64, term: u64, payload_len: usize) -> ReplicatedBatch {
+        let payload = Bytes::from(vec![b'x'; payload_len]);
+        let payload_hash = ChunkId::from_bytes(&payload);
+        let prev_order = order.saturating_sub(1);
+        let prev_term = if prev_order == 0 {
+            AuthorityTerm::ZERO
+        } else {
+            AuthorityTerm(term)
+        };
+        let batch = ReplicatedBatch {
+            group: ReplicaGroupId([7; 16]),
+            term: AuthorityTerm(term),
+            leader: ReplicaId([1; 16]),
+            prev_order,
+            prev_term,
+            leader_commit: prev_order,
+            entries: vec![ReplicatedEntry {
+                order,
+                epoch: term,
+                origin_incarnation: [1; 16],
+                origin_sequence: order,
+                mutation: COMMAND_MUTATION_TAG.to_vec(),
+                payload,
+                payload_hash,
+            }],
+        };
+        batch.validate().expect("valid sample batch");
+        batch
+    }
+
+    #[test]
+    fn catchup_log_persists_appends_truncates_compacts_and_reopens() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("catchup.log");
+        let mut log = CatchupLog::open(path.clone()).expect("open");
+
+        // Append multiple batches via persistent handle, then truncate and append again
+        // to verify handle invalidation across rewrite_file rename.
+        log.append(sample_batch(1, 1, 64), 1).expect("append 1");
+        assert!(log.append_file.is_some());
+        log.append(sample_batch(2, 1, 64), 1).expect("append 2");
+        log.append(sample_batch(3, 1, 64), 1).expect("append 3");
+        log.truncate_from(2, 1).expect("truncate uncommitted");
+        assert!(log.append_file.is_none());
+        log.append(sample_batch(2, 2, 64), 1)
+            .expect("append 2 term 2");
+        assert!(log.append_file.is_some());
+
+        let reopened = CatchupLog::open(path.clone()).expect("reopen after truncate");
+        assert_eq!(reopened.batches.len(), 2);
+        assert_eq!(reopened.get(2).expect("batch 2").term, AuthorityTerm(2));
+        assert_eq!(
+            reopened.approx_bytes,
+            fs::metadata(&path).unwrap().len() as usize
+        );
+
+        // Trigger compaction past MAX_CATCHUP_LOG_BYTES and verify pre-encoded eviction + append.
+        let mut log = reopened;
+        for ord in 3..=9 {
+            log.append(sample_batch(ord, 2, 700 * 1024), ord - 1)
+                .expect("append large batch");
+        }
+        assert!(log.approx_bytes <= MAX_CATCHUP_LOG_BYTES);
+        log.append(sample_batch(10, 2, 128), 9)
+            .expect("append after compaction");
+
+        let reopened2 = CatchupLog::open(path.clone()).expect("reopen after compact");
+        assert!(reopened2.get(1).is_none());
+        assert!(reopened2.get(10).is_some());
+        assert_eq!(
+            reopened2.approx_bytes,
+            fs::metadata(&path).unwrap().len() as usize
+        );
+    }
+
+    #[test]
+    fn store_dedups_follower_before_primary_and_decodes_borrowed_kv() {
+        let dir = tempdir().expect("tempdir");
+        let gid = ReplicaGroupId([9; 16]);
+        let group_id = ReplicaGroupId([10; 16]);
+        let primary_id = ReplicaId([1; 16]);
+        let store = ControllerStore::open(dir.path(), gid, primary_id).expect("open store");
+
+        let mk_agent = |id: u8, role: ReplicaRole| AgentRecord {
+            replica_id: ReplicaId([id; 16]),
+            pool_id: "pool-a".into(),
+            node_id: format!("node-{id}"),
+            rack: "rack-1".into(),
+            rpc_addr: format!("127.0.0.1:700{id}"),
+            metrics_addr: None,
+            role,
+            node_state: NodeState::Active,
+            last_heartbeat_ms: 100,
+            last_status: Some(AgentStatus {
+                replica_id: ReplicaId([id; 16]),
+                pool_id: "pool-a".into(),
+                node_id: format!("node-{id}"),
+                rack: "rack-1".into(),
+                node_state: NodeState::Active,
+                role,
+                group_id: Some(group_id),
+                last_term: AuthorityTerm(1),
+                last_order: 1,
+                committed_order: 1,
+                applied_order: 1,
+                generation: 1,
+                uptime_secs: 1,
+                version: "0.1.0".into(),
+                disk: DiskGcStats::default(),
+                memory: ElasticMemoryStats::default(),
+                replication: None,
+                activity: StoreActivity::default(),
+                rpc_addr: format!("127.0.0.1:700{id}"),
+                metrics_addr: None,
+            }),
+        };
+
+        for id in [2u8, 3u8, 1u8] {
+            let role = if id == 1 {
+                ReplicaRole::Primary
+            } else {
+                ReplicaRole::Follower
+            };
+            let batch = store
+                .stage_leader_batch(
+                    AuthorityTerm(1),
+                    &ControllerCommand::UpsertAgent {
+                        record: Box::new(mk_agent(id, role)),
+                    },
+                )
+                .expect("stage upsert");
+            store
+                .apply_committed_up_to(batch.last_order())
+                .expect("apply upsert");
+        }
+
+        let grp = store
+            .find_replica_group(group_id)
+            .expect("find group")
+            .expect("group exists");
+        assert_eq!(grp.members.len(), 3);
+        assert_eq!(grp.leader_replica, primary_id);
+
+        let token_id = [4u8; 16];
+        let issue = store
+            .stage_leader_batch(
+                AuthorityTerm(1),
+                &ControllerCommand::IssueJoinToken {
+                    record: JoinTokenRecord {
+                        token_id,
+                        secret_hash: [5u8; 32],
+                        role: PeerRole::Agent,
+                        node_hint: None,
+                        created_by: "test".into(),
+                        created_at_ms: 1,
+                        expires_at_ms: 10_000,
+                        max_uses: 1,
+                        used_count: 0,
+                        revoked: false,
+                    },
+                    audit: AuditInput {
+                        timestamp_ms: 1,
+                        actor: "test".into(),
+                        actor_role: PeerRole::CliAdmin,
+                        action: "issue_join_token".into(),
+                        target: "t".into(),
+                        confirmation_digest: None,
+                        outcome: "ok".into(),
+                        detail: "issued".into(),
+                    },
+                },
+            )
+            .expect("stage issue");
+        store
+            .apply_committed_up_to(issue.last_order())
+            .expect("apply issue");
+
+        let revoke = store
+            .stage_leader_batch(
+                AuthorityTerm(1),
+                &ControllerCommand::RevokeJoinToken {
+                    token_id,
+                    audit: AuditInput {
+                        timestamp_ms: 2,
+                        actor: "test".into(),
+                        actor_role: PeerRole::CliAdmin,
+                        action: "revoke_join_token".into(),
+                        target: "t".into(),
+                        confirmation_digest: None,
+                        outcome: "ok".into(),
+                        detail: "revoked".into(),
+                    },
+                },
+            )
+            .expect("stage revoke");
+        store
+            .apply_committed_up_to(revoke.last_order())
+            .expect("apply revoke");
+        assert!(
+            store
+                .get_join_token(&token_id)
+                .expect("get token")
+                .expect("token exists")
+                .revoked
+        );
+    }
 }

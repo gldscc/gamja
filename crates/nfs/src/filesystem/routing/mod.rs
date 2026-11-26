@@ -145,8 +145,8 @@ impl<R: MountRouter> RoutedFileSystem<R> {
     }
 }
 
-struct RoutedPrepared<R: MountRouter> {
-    prepared: Box<dyn PreparedWriteBatch>,
+struct RoutedPrepared<'a, R: MountRouter> {
+    prepared: Box<dyn PreparedWriteBatch + 'a>,
     router: Arc<R>,
     address: InodeAddress,
     lease: R::Lease,
@@ -170,7 +170,7 @@ impl<L: Send> ReadBody for RoutedRead<L> {
     }
 }
 
-impl<R: MountRouter> PreparedWriteBatch for RoutedPrepared<R> {
+impl<R: MountRouter> PreparedWriteBatch for RoutedPrepared<'_, R> {
     fn publish(self: Box<Self>, check: &dyn Fn(&Attributes) -> Result<()>) -> Result<Vec<usize>> {
         let Self {
             prepared,
@@ -397,11 +397,11 @@ impl<R: MountRouter> FileSystem for RoutedFileSystem<R> {
         self.optional(inode, |owner, local| owner.write_batch(local, writes))
     }
 
-    fn prepare_write_batch(
+    fn prepare_write_batch<'a>(
         &self,
         inode: u64,
-        writes: &[(u64, &[u8])],
-    ) -> Option<Result<Box<dyn PreparedWriteBatch>>> {
+        writes: &[(u64, &'a [u8])],
+    ) -> Option<Result<Box<dyn PreparedWriteBatch + 'a>>> {
         (|| {
             let address = InodeAddress::decode(inode)?;
             self.router
@@ -418,7 +418,8 @@ impl<R: MountRouter> FileSystem for RoutedFileSystem<R> {
                         address,
                         lease,
                         multiple: false,
-                    }) as Box<dyn PreparedWriteBatch>))
+                    })
+                        as Box<dyn PreparedWriteBatch + 'a>))
                 })
         })()
         .transpose()
@@ -429,10 +430,10 @@ impl<R: MountRouter> FileSystem for RoutedFileSystem<R> {
             (Ok(a), Ok(b)) if a.shard == b.shard)
     }
 
-    fn prepare_write_group(
+    fn prepare_write_group<'a>(
         &self,
-        writes: &[(u64, u64, &[u8])],
-    ) -> Option<Result<Box<dyn PreparedWriteBatch>>> {
+        writes: &[(u64, u64, &'a [u8])],
+    ) -> Option<Result<Box<dyn PreparedWriteBatch + 'a>>> {
         (|| {
             let mut entries = [(0, 0, &[][..]); 4];
             let Some(entries) = entries.get_mut(..writes.len()) else {
@@ -453,7 +454,7 @@ impl<R: MountRouter> FileSystem for RoutedFileSystem<R> {
                                 address,
                                 lease,
                                 multiple: true,
-                            }) as Box<dyn PreparedWriteBatch>
+                            }) as Box<dyn PreparedWriteBatch + 'a>
                         }))
                 })
         })()

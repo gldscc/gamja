@@ -1,7 +1,7 @@
 //! Unified 4 KiB dual-copy proof ring with contiguous batch publication and one durable barrier.
 use super::{
-    Identity, IoFile, JournalPhase, PAGE_BYTES, Page, Record, Result, SLOTS, corrupt, frames,
-    offsets, proof_slot,
+    Identity, IoFile, JournalPhase, PAGE_BYTES, Page, Record, RecordData, Result, SLOTS, corrupt,
+    frames, offsets, proof_slot,
 };
 use crate::device::{AlignedBuf, AlignedPair, DirectOp, IoOp, direct_io};
 use std::io;
@@ -9,7 +9,7 @@ use std::io;
 static ZERO_SLOT: AlignedPair = AlignedPair::zeroed();
 
 /// Encode 1..=SLOTS records into contiguous 8 KiB dual-copy slots inside `out`.
-pub(super) fn encode_batch_into(records: &[Record], out: &mut [u8]) {
+pub(super) fn encode_batch_into(records: &[RecordData<'_>], out: &mut [u8]) {
     debug_assert_eq!(out.len(), records.len() * 2 * PAGE_BYTES);
     for (idx, record) in records.iter().enumerate() {
         let encoded = record.encode();
@@ -21,7 +21,7 @@ pub(super) fn encode_batch_into(records: &[Record], out: &mut [u8]) {
 
 /// Persist 1..=SLOTS contiguous proof records (two 4 KiB copies each) with exactly one
 /// durability barrier for the entire batch, handling ring wrap cleanly via `direct_io::submit_batch`.
-pub(super) fn publish_batch(file: &IoFile, records: &[Record]) -> io::Result<()> {
+pub(super) fn publish_batch(file: &IoFile, records: &[RecordData<'_>]) -> io::Result<()> {
     debug_assert!(!records.is_empty() && records.len() <= SLOTS as usize);
     let total_bytes = records.len() * 2 * PAGE_BYTES;
     let mut buf =

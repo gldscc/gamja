@@ -9,7 +9,7 @@ mod segments;
 
 use crate::device::frame_io as frames;
 use format::{Cursor, HEADER, Identity, Page, corrupt};
-pub use format::{Extent, MAX_MUTATION_BYTES, Record};
+pub use format::{Extent, MAX_MUTATION_BYTES, Record, RecordData};
 use fs_ops::{
     create_directory, lock, next_owner, offsets, open_file, page_at, prepare_instance_path,
     proof_slot, sync_created_parent, sync_parent,

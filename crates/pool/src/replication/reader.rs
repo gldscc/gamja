@@ -15,11 +15,93 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use volume::{Store, budget::MemoryLease};
 
 const MAX_IN_MEMORY_SHARD_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Default)]
+struct ReaderScratch {
+    shard_bufs: Vec<Vec<u8>>,
+    chunk_buf: Vec<u8>,
+}
+
+impl ReaderScratch {
+    fn ensure_shard_bufs(&mut self, count: usize) -> &mut [Vec<u8>] {
+        while self.shard_bufs.len() < count {
+            self.shard_bufs.push(Vec::with_capacity(STRIPE_CHUNK_BYTES));
+        }
+        for buf in &mut self.shard_bufs[..count] {
+            if buf.capacity() < STRIPE_CHUNK_BYTES {
+                buf.reserve(STRIPE_CHUNK_BYTES - buf.capacity());
+            }
+        }
+        &mut self.shard_bufs[..count]
+    }
+
+    fn ensure_chunk_buf(&mut self) -> &mut [u8] {
+        if self.chunk_buf.len() < STRIPE_CHUNK_BYTES {
+            self.chunk_buf.resize(STRIPE_CHUNK_BYTES, 0);
+        }
+        &mut self.chunk_buf[..STRIPE_CHUNK_BYTES]
+    }
+
+    fn split_for_repair(&mut self, shard_count: usize) -> (&mut [Vec<u8>], &mut [u8]) {
+        self.ensure_shard_bufs(shard_count);
+        self.ensure_chunk_buf();
+        (
+            &mut self.shard_bufs[..shard_count],
+            &mut self.chunk_buf[..STRIPE_CHUNK_BYTES],
+        )
+    }
+}
+
+struct ScratchGuard<'a> {
+    slot: &'a Mutex<ReaderScratch>,
+    scratch: Option<ReaderScratch>,
+}
+
+impl<'a> ScratchGuard<'a> {
+    fn acquire(slot: &'a Mutex<ReaderScratch>) -> Self {
+        let scratch = slot
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+        Self {
+            slot,
+            scratch: Some(scratch),
+        }
+    }
+
+    fn get_mut(&mut self) -> &mut ReaderScratch {
+        self.scratch.as_mut().expect("scratch guard active")
+    }
+}
+
+impl Drop for ScratchGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(scratch) = self.scratch.take()
+            && let Ok(mut guard) = self.slot.lock()
+        {
+            *guard = scratch;
+        }
+    }
+}
+
+enum StoreMap<'a> {
+    Borrowed(&'a BTreeMap<ReplicaId, Arc<dyn ShardStore>>),
+    Owned(BTreeMap<ReplicaId, Arc<dyn ShardStore>>),
+}
+
+impl StoreMap<'_> {
+    fn as_map(&self) -> &BTreeMap<ReplicaId, Arc<dyn ShardStore>> {
+        match self {
+            Self::Borrowed(map) => map,
+            Self::Owned(map) => map,
+        }
+    }
+}
 
 /// Operational summary of one Tier 2 read or single-shard repair.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -37,14 +119,33 @@ pub struct ReadReport {
 }
 
 /// Fail-closed Tier 2 erasure reader backed by content-verified [`ShardStore`] endpoints.
-pub struct ErasureReader {
+pub struct ErasureReader<'a> {
     store: Arc<Store>,
-    stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>>,
+    stores: StoreMap<'a>,
+    scratch: Mutex<ReaderScratch>,
 }
 
-impl ErasureReader {
+impl ErasureReader<'static> {
     pub fn new(store: Arc<Store>, stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>>) -> Self {
-        Self { store, stores }
+        Self {
+            store,
+            stores: StoreMap::Owned(stores),
+            scratch: Mutex::new(ReaderScratch::default()),
+        }
+    }
+}
+
+impl<'a> ErasureReader<'a> {
+    /// Construct a reader borrowing an existing [`ShardStore`] map without cloning it.
+    pub fn borrowed(
+        store: Arc<Store>,
+        stores: &'a BTreeMap<ReplicaId, Arc<dyn ShardStore>>,
+    ) -> Self {
+        Self {
+            store,
+            stores: StoreMap::Borrowed(stores),
+            scratch: Mutex::new(ReaderScratch::default()),
+        }
     }
 
     /// Read and verify the complete immutable segment described by `manifest` into `output`.
@@ -104,6 +205,8 @@ impl ErasureReader {
         let last_shard = ((end - 1) / shard_bytes) as usize;
 
         let mut tracker = ReportTracker::new(manifest.scheme.total_shards());
+        let mut scratch_guard = ScratchGuard::acquire(&self.scratch);
+        let scratch = scratch_guard.get_mut();
 
         for shard_idx in first_shard..=last_shard {
             let shard_start = (shard_idx as u64) * shard_bytes;
@@ -114,19 +217,27 @@ impl ErasureReader {
             match self.fetch_verified_shard(manifest, shard_idx as u8) {
                 Ok(mut buf) => {
                     tracker.shards_read.insert(shard_idx as u8);
-                    buf.copy_range(local_start, local_len, output, &self.store)?;
+                    buf.copy_range(local_start, local_len, output, &self.store, scratch)?;
                 }
                 Err(ShardFetchFailure::Corrupt) => {
                     tracker.mark_corrupt(shard_idx as u8);
-                    let mut repaired =
-                        self.reconstruct_one_shard(manifest, shard_idx as u8, &mut tracker)?;
-                    repaired.copy_range(local_start, local_len, output, &self.store)?;
+                    let mut repaired = self.reconstruct_one_shard(
+                        manifest,
+                        shard_idx as u8,
+                        &mut tracker,
+                        scratch,
+                    )?;
+                    repaired.copy_range(local_start, local_len, output, &self.store, scratch)?;
                 }
                 Err(ShardFetchFailure::Missing) => {
                     tracker.mark_missing(shard_idx as u8);
-                    let mut repaired =
-                        self.reconstruct_one_shard(manifest, shard_idx as u8, &mut tracker)?;
-                    repaired.copy_range(local_start, local_len, output, &self.store)?;
+                    let mut repaired = self.reconstruct_one_shard(
+                        manifest,
+                        shard_idx as u8,
+                        &mut tracker,
+                        scratch,
+                    )?;
+                    repaired.copy_range(local_start, local_len, output, &self.store, scratch)?;
                 }
                 Err(ShardFetchFailure::Fatal(error)) => return Err(error),
             }
@@ -170,8 +281,11 @@ impl ErasureReader {
                 tracker.known_bad[usize::from(idx)] = true;
             }
         }
-        let mut repaired = self.reconstruct_one_shard(manifest, shard_index, &mut tracker)?;
-        repaired.copy_range(0, manifest.shard_bytes, output, &self.store)?;
+        let mut scratch_guard = ScratchGuard::acquire(&self.scratch);
+        let scratch = scratch_guard.get_mut();
+        let mut repaired =
+            self.reconstruct_one_shard(manifest, shard_index, &mut tracker, scratch)?;
+        repaired.copy_range(0, manifest.shard_bytes, output, &self.store, scratch)?;
         Ok(tracker.finish())
     }
 
@@ -181,7 +295,7 @@ impl ErasureReader {
         shard_index: u8,
     ) -> std::result::Result<VerifiedShardBuffer, ShardFetchFailure> {
         let placement = &manifest.shards[usize::from(shard_index)];
-        let Some(client) = self.stores.get(&placement.replica) else {
+        let Some(client) = self.stores.as_map().get(&placement.replica) else {
             return Err(ShardFetchFailure::Missing);
         };
         let key = ShardKey {
@@ -215,10 +329,12 @@ impl ErasureReader {
         manifest: &StripeManifest,
         target_shard: u8,
         tracker: &mut ReportTracker,
+        scratch: &mut ReaderScratch,
     ) -> Result<VerifiedShardBuffer> {
         tracker.degraded = true;
         let target_idx = usize::from(target_shard);
         tracker.known_bad[target_idx] = true;
+        let stores = self.stores.as_map();
 
         // Fast degraded path: LRC local-group pure-XOR repair reading ONLY `k / l` local peers!
         if let ErasureScheme::Lrc {
@@ -235,9 +351,11 @@ impl ErasureReader {
             if lrc.local_group(target_idx).is_some() {
                 let peers = lrc.local_repair_inputs(target_idx)?;
                 if peers.iter().all(|&p| {
-                    !tracker.known_bad[p] && self.stores.contains_key(&manifest.shards[p].replica)
+                    !tracker.known_bad[p] && stores.contains_key(&manifest.shards[p].replica)
                 }) {
-                    match self.try_lrc_local_repair(&lrc, manifest, target_idx, &peers, tracker)? {
+                    match self.try_lrc_local_repair(
+                        &lrc, manifest, target_idx, &peers, tracker, scratch,
+                    )? {
                         Some(buf) => {
                             tracker.record_local_repair();
                             for p in peers {
@@ -256,7 +374,7 @@ impl ErasureReader {
         // Global fallback: RS or multi-shard LRC with auto-demotion of corrupt shards.
         tracker.record_global_repair();
         let codec = Codec::from_scheme(manifest.scheme)?;
-        self.global_reconstruct_one(&codec, manifest, target_idx, tracker)
+        self.global_reconstruct_one(&codec, manifest, target_idx, tracker, scratch)
     }
 
     fn try_lrc_local_repair(
@@ -266,15 +384,14 @@ impl ErasureReader {
         target_idx: usize,
         peers: &[usize],
         tracker: &mut ReportTracker,
+        scratch: &mut ReaderScratch,
     ) -> Result<Option<VerifiedShardBuffer>> {
         let shard_bytes = manifest.shard_bytes;
         let _mem = self
             .store
             .reserve_memory((peers.len() + 1) * STRIPE_CHUNK_BYTES)?;
-        let mut peer_bufs: Vec<Vec<u8>> = (0..peers.len())
-            .map(|_| Vec::with_capacity(STRIPE_CHUNK_BYTES))
-            .collect();
-        let mut dst_chunk = vec![0u8; STRIPE_CHUNK_BYTES];
+        let stores = self.stores.as_map();
+        let (peer_bufs, dst_chunk) = scratch.split_for_repair(peers.len());
         let mut peer_hashers: Vec<blake3::Hasher> =
             (0..peers.len()).map(|_| blake3::Hasher::new()).collect();
         let mut target_hasher = blake3::Hasher::new();
@@ -285,7 +402,7 @@ impl ErasureReader {
             let chunk_len = (shard_bytes - offset).min(STRIPE_CHUNK_BYTES as u64) as usize;
             for (slot, &peer_idx) in peers.iter().enumerate() {
                 let placement = &manifest.shards[peer_idx];
-                let Some(client) = self.stores.get(&placement.replica) else {
+                let Some(client) = stores.get(&placement.replica) else {
                     tracker.mark_missing(peer_idx as u8);
                     return Ok(None);
                 };
@@ -313,8 +430,7 @@ impl ErasureReader {
                 }
             }
 
-            let peer_slices: Vec<&[u8]> = peer_bufs.iter().map(|b| &b[..chunk_len]).collect();
-            lrc.reconstruct_local(target_idx, &peer_slices, &mut dst_chunk[..chunk_len])?;
+            lrc.reconstruct_local(target_idx, peer_bufs, &mut dst_chunk[..chunk_len])?;
             target_hasher.update(&dst_chunk[..chunk_len]);
             sink.write_all(&dst_chunk[..chunk_len])?;
             offset += chunk_len as u64;
@@ -346,6 +462,7 @@ impl ErasureReader {
         manifest: &StripeManifest,
         target_idx: usize,
         tracker: &mut ReportTracker,
+        scratch: &mut ReaderScratch,
     ) -> Result<VerifiedShardBuffer> {
         let total = manifest.scheme.total_shards();
         let expected_hashes: Vec<ChunkId> = manifest
@@ -353,12 +470,13 @@ impl ErasureReader {
             .iter()
             .map(|p| p.digest.as_chunk_id())
             .collect();
+        let stores = self.stores.as_map();
 
         let mut present: Vec<bool> = (0..total)
             .map(|i| {
                 i != target_idx
                     && !tracker.known_bad[i]
-                    && self.stores.contains_key(&manifest.shards[i].replica)
+                    && stores.contains_key(&manifest.shards[i].replica)
             })
             .collect();
 
@@ -374,6 +492,7 @@ impl ErasureReader {
                         &expected_hashes,
                         &mut present,
                         tracker,
+                        scratch,
                         |bufs| rs.reconstruct_with_plan(&plan, bufs),
                     )? {
                         Some(buf) => {
@@ -395,6 +514,7 @@ impl ErasureReader {
                         &expected_hashes,
                         &mut present,
                         tracker,
+                        scratch,
                         |bufs| lrc.reconstruct_with_plan(&plan, bufs),
                     )? {
                         Some(buf) => {
@@ -424,14 +544,14 @@ impl ErasureReader {
         expected_hashes: &[ChunkId],
         present: &mut [bool],
         tracker: &mut ReportTracker,
-        reconstruct_chunk: impl Fn(&mut [&mut [u8]]) -> Result<()>,
+        scratch: &mut ReaderScratch,
+        reconstruct_chunk: impl Fn(&mut [Vec<u8>]) -> Result<()>,
     ) -> Result<Option<VerifiedShardBuffer>> {
         let total = manifest.scheme.total_shards();
         let shard_bytes = manifest.shard_bytes;
         let _mem = self.store.reserve_memory(total * STRIPE_CHUNK_BYTES)?;
-        let mut shard_bufs: Vec<Vec<u8>> =
-            (0..total).map(|_| vec![0u8; STRIPE_CHUNK_BYTES]).collect();
-        let mut scratch = Vec::with_capacity(STRIPE_CHUNK_BYTES);
+        let stores = self.stores.as_map();
+        let shard_bufs = scratch.ensure_shard_bufs(total);
         let mut hasher = ShardHasher::new(total)?;
         let mut read_bitmap = vec![false; total];
         for &idx in read_indices {
@@ -444,24 +564,23 @@ impl ErasureReader {
             let chunk_len = (shard_bytes - offset).min(STRIPE_CHUNK_BYTES as u64) as usize;
             for &idx in read_indices {
                 let placement = &manifest.shards[idx];
-                let Some(client) = self.stores.get(&placement.replica) else {
+                let Some(client) = stores.get(&placement.replica) else {
                     present[idx] = false;
                     tracker.mark_missing(idx as u8);
                     return Ok(None);
                 };
-                scratch.clear();
+                shard_bufs[idx].clear();
                 let key = ShardKey {
                     segment: manifest.segment,
                     shard_index: idx as u8,
                 };
-                match client.get_shard_range(key, offset, chunk_len as u64, &mut scratch) {
+                match client.get_shard_range(key, offset, chunk_len as u64, &mut shard_bufs[idx]) {
                     Ok(meta)
                         if meta.len == shard_bytes
                             && meta.digest == placement.digest
-                            && scratch.len() == chunk_len =>
+                            && shard_bufs[idx].len() == chunk_len =>
                     {
-                        shard_bufs[idx][..chunk_len].copy_from_slice(&scratch);
-                        hasher.update_shard(idx, &shard_bufs[idx][..chunk_len])?;
+                        hasher.update_shard(idx, &shard_bufs[idx])?;
                     }
                     Ok(_) | Err(Error::Corruption(_)) => {
                         present[idx] = false;
@@ -476,13 +595,14 @@ impl ErasureReader {
                 }
             }
 
-            {
-                let mut slices: Vec<&mut [u8]> =
-                    shard_bufs.iter_mut().map(|b| &mut b[..chunk_len]).collect();
-                reconstruct_chunk(&mut slices)?;
+            for (idx, buf) in shard_bufs.iter_mut().enumerate() {
+                if !read_bitmap[idx] {
+                    buf.resize(chunk_len, 0);
+                }
             }
-            hasher.update_shard(target_idx, &shard_bufs[target_idx][..chunk_len])?;
-            sink.write_all(&shard_bufs[target_idx][..chunk_len])?;
+            reconstruct_chunk(shard_bufs)?;
+            hasher.update_shard(target_idx, &shard_bufs[target_idx])?;
+            sink.write_all(&shard_bufs[target_idx])?;
             offset += chunk_len as u64;
         }
 
@@ -640,6 +760,7 @@ impl VerifiedShardBuffer {
         length: u64,
         output: &mut dyn Write,
         store: &Store,
+        scratch: &mut ReaderScratch,
     ) -> Result<()> {
         if length == 0 {
             return Ok(());
@@ -653,7 +774,7 @@ impl VerifiedShardBuffer {
             }
             Self::TempFile { file, .. } => {
                 let _mem = store.reserve_memory(STRIPE_CHUNK_BYTES)?;
-                let mut buf = vec![0u8; STRIPE_CHUNK_BYTES];
+                let buf = scratch.ensure_chunk_buf();
                 file.seek(SeekFrom::Start(offset))?;
                 let mut remaining = length;
                 while remaining > 0 {
@@ -696,5 +817,141 @@ impl Drop for VerifiedShardBuffer {
         if let Self::TempFile { path, .. } = self {
             let _ = fs::remove_file(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Pool;
+    use crate::replication::{LocalShardStore, ReplState, SealRequest, SegmentSealer};
+    use contracts::replication::ReplicaGroupId;
+    use placement::replication::ReplicaTarget;
+    use volume::Limits;
+
+    fn rep(n: u8) -> ReplicaId {
+        let mut b = [0u8; 16];
+        b[15] = n;
+        ReplicaId(b)
+    }
+
+    fn grp(n: u8) -> ReplicaGroupId {
+        let mut b = [0u8; 16];
+        b[15] = n;
+        ReplicaGroupId(b)
+    }
+
+    fn seg(n: u8) -> contracts::replication::SegmentId {
+        let mut b = [0u8; 16];
+        b[15] = n;
+        contracts::replication::SegmentId(b)
+    }
+
+    #[test]
+    fn borrowed_erasure_reader_reuses_scratch_buffers_across_stripes_and_shards() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("reader.img");
+        drop(Pool::create_image(&img, 64 << 20, Limits::default())?);
+        let pool = Pool::open(&[img], Limits::default())?;
+        let repl_state = ReplState::new(pool.raw_store());
+
+        let mut targets = Vec::new();
+        let mut stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
+        for idx in 1..=3u8 {
+            let id = rep(idx);
+            targets.push(ReplicaTarget {
+                replica: id,
+                pool: format!("{idx:032x}"),
+                node: format!("node-{idx}"),
+                rack: None,
+                backing_devices: vec![format!("nvme-{idx:02}")],
+                capacity_bytes: 100 << 30,
+                unavailable_bytes: 0,
+                weight: 1,
+                unhealthy: false,
+                draining: false,
+            });
+            stores.insert(
+                id,
+                Arc::new(LocalShardStore::open(
+                    id,
+                    dir.path().join(format!("shards-{idx}")),
+                    pool.raw_store(),
+                )?),
+            );
+        }
+
+        let sealer = SegmentSealer::new(pool.raw_store(), dir.path().join("seal-tmp"))?;
+        let payload_a: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+        let payload_b: Vec<u8> = (0..(150 * 1024)).map(|i| ((i * 3) % 251) as u8).collect();
+        let manifest_a = sealer.seal_bytes(
+            &payload_a,
+            SealRequest {
+                group: grp(1),
+                segment: seg(1),
+                scheme: ErasureScheme::RS_2_1,
+                targets: &targets,
+                exclude_replicas: &BTreeSet::new(),
+                stores: &stores,
+                manifests: &repl_state,
+            },
+        )?;
+        let manifest_b = sealer.seal_bytes(
+            &payload_b,
+            SealRequest {
+                group: grp(1),
+                segment: seg(2),
+                scheme: ErasureScheme::RS_2_1,
+                targets: &targets,
+                exclude_replicas: &BTreeSet::new(),
+                stores: &stores,
+                manifests: &repl_state,
+            },
+        )?;
+
+        // Drop shard 0 from both stripes to force degraded global reconstruction on a borrowed reader.
+        let reader = ErasureReader::borrowed(pool.raw_store(), &stores);
+        stores[&manifest_a.shards[0].replica].delete_shard(ShardKey {
+            segment: manifest_a.segment,
+            shard_index: 0,
+        })?;
+        stores[&manifest_b.shards[0].replica].delete_shard(ShardKey {
+            segment: manifest_b.segment,
+            shard_index: 0,
+        })?;
+
+        let mut out_a = Vec::new();
+        let rep_a = reader.read_segment(&manifest_a, &mut out_a)?;
+        assert!(rep_a.degraded);
+        assert_eq!(out_a, payload_a);
+
+        // Capture allocated buffer pointers and capacities after first stripe repair.
+        let first_ptrs: Vec<(usize, usize)> = {
+            let guard = reader.scratch.lock().unwrap();
+            assert_eq!(guard.shard_bufs.len(), 3);
+            guard
+                .shard_bufs
+                .iter()
+                .map(|b| (b.as_ptr() as usize, b.capacity()))
+                .collect()
+        };
+        assert!(first_ptrs.iter().all(|&(_, cap)| cap >= STRIPE_CHUNK_BYTES));
+
+        let mut out_b = Vec::new();
+        let rep_b = reader.read_segment(&manifest_b, &mut out_b)?;
+        assert!(rep_b.degraded);
+        assert_eq!(out_b, payload_b);
+
+        // Second stripe repair must reuse the exact same shard scratch allocations.
+        let second_ptrs: Vec<(usize, usize)> = {
+            let guard = reader.scratch.lock().unwrap();
+            guard
+                .shard_bufs
+                .iter()
+                .map(|b| (b.as_ptr() as usize, b.capacity()))
+                .collect()
+        };
+        assert_eq!(second_ptrs, first_ptrs);
+        Ok(())
     }
 }

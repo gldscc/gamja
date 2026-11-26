@@ -10,7 +10,7 @@ use contracts::{
         DirEntry, DirPage, EntryCondition, FileAttributes, FileKind, FileProperty,
         FileSetAttributes, FileTime, FilesError, FilesExportInfo, FilesPort, FilesResult,
         MAX_DIR_PAGE_LIMIT, MAX_PROPERTY_CHANGES, MAX_WRITE_GROUP_OPS, PropertyChange,
-        TreeEditKind, TreeEditRequest, WriteGroupError, WriteOp,
+        TreeEditKind, TreeEditRequest, WriteGroupError, WriteOp, WriteSlice,
     },
 };
 use std::{
@@ -320,13 +320,42 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesPort for Fi
                 error: FilesError::invalid("write group exceeds MAX_WRITE_GROUP_OPS"),
             });
         }
+        let mut slices = [WriteSlice {
+            inode: 0,
+            offset: 0,
+            data: &[],
+            precondition: None,
+        }; MAX_WRITE_GROUP_OPS];
+        for (dst, op) in slices.iter_mut().zip(ops) {
+            *dst = WriteSlice {
+                inode: op.inode,
+                offset: op.offset,
+                data: &op.data,
+                precondition: op.precondition.as_ref(),
+            };
+        }
+        self.write_group_slices(&slices[..ops.len()])
+    }
+
+    fn write_group_slices(
+        &self,
+        ops: &[WriteSlice<'_>],
+    ) -> std::result::Result<Vec<usize>, WriteGroupError> {
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        if ops.len() > MAX_WRITE_GROUP_OPS {
+            return Err(WriteGroupError::Failed {
+                error: FilesError::invalid("write group exceeds MAX_WRITE_GROUP_OPS"),
+            });
+        }
 
         // Fast atomic FILE_SYNC4 path for aligned multi-block groups when supported.
-        let entries: Vec<(u64, u64, &[u8])> = ops
-            .iter()
-            .map(|op| (op.inode, op.offset, op.data.as_slice()))
-            .collect();
-        match self.prepare_write_group(&entries) {
+        let mut entries = [(0u64, 0u64, &[][..]); MAX_WRITE_GROUP_OPS];
+        for (dst, op) in entries.iter_mut().zip(ops) {
+            *dst = (op.inode, op.offset, op.data);
+        }
+        match self.prepare_write_group(&entries[..ops.len()]) {
             Ok(Some(prepared)) => {
                 let mut denied: Option<FilesError> = None;
                 return self
@@ -334,7 +363,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesPort for Fi
                         let file_attrs = map_attributes(attrs.clone());
                         for op in ops {
                             if op.inode == inode
-                                && let Some(pre) = &op.precondition
+                                && let Some(pre) = op.precondition
                                 && let Err(err) = pre.check(&file_attrs)
                             {
                                 denied = Some(err);
@@ -366,7 +395,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesPort for Fi
                             error: map_error(e),
                         }
                     })?;
-                    if let Some(pre) = &op.precondition {
+                    if let Some(pre) = op.precondition {
                         pre.check(&attrs).map_err(|e| WriteGroupError::Rejected {
                             inode: op.inode,
                             error: e,
@@ -388,7 +417,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesPort for Fi
                     error: map_error(e),
                 }
             })?;
-            if let Some(pre) = &op.precondition {
+            if let Some(pre) = op.precondition {
                 pre.check(&attrs).map_err(|e| WriteGroupError::Rejected {
                     inode: op.inode,
                     error: e,
@@ -398,12 +427,11 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesPort for Fi
 
         let mut written = Vec::with_capacity(ops.len());
         for op in ops {
-            let res = if let Some(generation) =
-                op.precondition.as_ref().and_then(|p| p.expected_generation)
+            let res = if let Some(generation) = op.precondition.and_then(|p| p.expected_generation)
             {
-                self.write_checked(op.inode, generation, op.offset, &op.data)
+                self.write_checked(op.inode, generation, op.offset, op.data)
             } else {
-                self.write(op.inode, op.offset, &op.data)
+                self.write(op.inode, op.offset, op.data)
             };
             let count = res.map_err(|e| WriteGroupError::Failed {
                 error: map_error(e),

@@ -171,11 +171,11 @@ pub trait FileSystem: Send + Sync + 'static {
     fn write_batch(&self, _inode: u64, _writes: &[(u64, &[u8])]) -> Option<Result<Vec<usize>>> {
         None
     }
-    fn prepare_write_batch(
+    fn prepare_write_batch<'a>(
         &self,
         _inode: u64,
-        _writes: &[(u64, &[u8])],
-    ) -> Option<Result<Box<dyn PreparedWriteBatch>>> {
+        _writes: &[(u64, &'a [u8])],
+    ) -> Option<Result<Box<dyn PreparedWriteBatch + 'a>>> {
         None
     }
     /// Pure owner check before consuming a peeked record, charged to the first owner's budget.
@@ -184,10 +184,10 @@ pub trait FileSystem: Send + Sync + 'static {
     }
     /// Memory-only preparation. A refusal or error may be re-dispatched independently.
     /// No data or metadata may be published before `publish_group`.
-    fn prepare_write_group(
+    fn prepare_write_group<'a>(
         &self,
-        _writes: &[(u64, u64, &[u8])],
-    ) -> Option<Result<Box<dyn PreparedWriteBatch>>> {
+        _writes: &[(u64, u64, &'a [u8])],
+    ) -> Option<Result<Box<dyn PreparedWriteBatch + 'a>>> {
         None
     }
 

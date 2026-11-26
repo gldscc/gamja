@@ -30,7 +30,7 @@ impl Tree {
         if let Some(entry) = entries.get(index)
             && entry.key.compare(writer, key)? == Ordering::Equal
         {
-            if entry.value.read(writer)? == value {
+            if entry.value.equals(writer, value)? {
                 return Ok(*self);
             }
             entries[index].value = Value::create(writer, value)?;

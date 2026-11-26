@@ -1,7 +1,7 @@
 //! Single-record append staging and fused/unfused group-commit batch publication for journal shards.
 
 use super::{
-    Append, BUFFER_CHARGE, BatchPayload, MAX_MUTATION_BYTES, PublishedRecord, Record, SLOTS,
+    Append, BUFFER_CHARGE, BatchPayload, MAX_MUTATION_BYTES, PublishedRecord, RecordData, SLOTS,
     Segments, Shard, ZERO_PAGE, approval,
     format::{Cursor, HEADER, Identity, corrupt},
     fs_ops::{offsets, proof_slot},
@@ -9,10 +9,11 @@ use super::{
 };
 use crate::{
     Error, PAGE_BYTES, Result,
+    budget::MemoryLease,
     device::{DirectOp, IoOp, JournalPhase, direct_io, frame_io as frames},
     transaction::Kind,
 };
-use std::sync::atomic::Ordering;
+use std::{borrow::Cow, sync::atomic::Ordering};
 
 struct BatchPlan {
     cursor: Cursor,
@@ -266,13 +267,19 @@ impl Shard {
         };
 
         let mut stamp = Some(stamp);
-        let (records, running_cut) = if single_segment
+        let (published, running_cut) = if single_segment
             && !fail_injected
-            && let Some(fused) = self.try_publish_fused(items, &plan, &mut stamp)?
+            && let Some(fused) =
+                self.try_publish_fused(items, &plan, &mut stamp, &mut reply_memories)?
         {
             fused
         } else {
-            self.publish_unfused(items, &plan, stamp.take().expect("stamp invoked once"))?
+            self.publish_unfused(
+                items,
+                &plan,
+                stamp.take().expect("stamp invoked once"),
+                reply_memories,
+            )?
         };
 
         let mut state = self.state().map_err(|error| {
@@ -283,14 +290,7 @@ impl Shard {
         self.segments.publish(state.committed.tail);
         drop(state);
 
-        Ok(records
-            .into_iter()
-            .zip(reply_memories)
-            .map(|(record, memory)| PublishedRecord {
-                record,
-                _memory: memory,
-            })
-            .collect())
+        Ok(published)
     }
 
     /// Fused single-syscall linked batch hot path:
@@ -300,7 +300,8 @@ impl Shard {
         items: &mut [BatchPayload<'_>],
         plan: &BatchPlan,
         stamp: &mut Option<impl FnOnce(&mut [BatchPayload<'_>]) -> Result<()>>,
-    ) -> Result<Option<(Vec<Record>, Cursor)>> {
+        reply_memories: &mut Vec<MemoryLease>,
+    ) -> Result<Option<(Vec<PublishedRecord>, Cursor)>> {
         let count = items.len();
         let first_idx = plan.non_empty[0];
         let first_offset = plan.planned[first_idx].0;
@@ -478,7 +479,15 @@ impl Shard {
         }
         self.payload_barriers.fetch_add(1, Ordering::Relaxed);
         self.proof_barriers.fetch_add(1, Ordering::Relaxed);
-        Ok(Some((records, running_cut)))
+        let published = records
+            .into_iter()
+            .zip(reply_memories.drain(..))
+            .map(|(record, memory)| PublishedRecord {
+                record: record.into_owned(),
+                _memory: memory,
+            })
+            .collect();
+        Ok(Some((published, running_cut)))
     }
 
     fn publish_unfused(
@@ -486,7 +495,8 @@ impl Shard {
         items: &mut [BatchPayload<'_>],
         plan: &BatchPlan,
         stamp: impl FnOnce(&mut [BatchPayload<'_>]) -> Result<()>,
-    ) -> Result<(Vec<Record>, Cursor)> {
+        reply_memories: Vec<MemoryLease>,
+    ) -> Result<(Vec<PublishedRecord>, Cursor)> {
         let mut pos = 0usize;
         while pos < plan.non_empty_len {
             let first_idx = plan.non_empty[pos];
@@ -544,26 +554,34 @@ impl Shard {
                 "shard publication may have reached storage: {e}"
             )));
         }
-        Ok((records, running_cut))
+        let published = records
+            .into_iter()
+            .zip(reply_memories)
+            .map(|(record, memory)| PublishedRecord {
+                record: record.into_owned(),
+                _memory: memory,
+            })
+            .collect();
+        Ok((published, running_cut))
     }
 
-    fn build_batch_records(
+    fn build_batch_records<'a>(
         &self,
-        items: &[BatchPayload<'_>],
+        items: &'a [BatchPayload<'_>],
         plan: &BatchPlan,
-    ) -> Result<(Vec<Record>, Cursor)> {
+    ) -> Result<(Vec<RecordData<'a>>, Cursor)> {
         let count = items.len();
         let batch_start = plan.cursor.sequence + 1;
         let batch_len = count as u16;
         let mut records = Vec::with_capacity(count);
         let mut running_cut = plan.cursor;
         for (idx, item) in items.iter().enumerate() {
-            let mut record = Record {
+            let mut record = RecordData {
                 incarnation: self.identity.incarnation,
                 offset: plan.planned[idx].0,
                 bytes: plan.sizes[idx],
                 payload_hash: plan.hashes[idx],
-                mutation: item.encoded.to_vec(),
+                mutation: Cow::Borrowed(item.encoded),
                 batch_start,
                 batch_len,
                 cut: Cursor::EMPTY,
@@ -575,7 +593,7 @@ impl Shard {
         Ok((records, running_cut))
     }
 
-    fn write_approval_batch(&self, records: &[Record]) -> std::io::Result<()> {
+    fn write_approval_batch(&self, records: &[RecordData<'_>]) -> std::io::Result<()> {
         #[cfg(test)]
         if self.fail_proof_write.swap(false, Ordering::AcqRel) {
             return Err(std::io::Error::other("injected proof write failure"));
@@ -613,12 +631,12 @@ impl Append<'_> {
         }
         self.shard.healthy()?;
         let sequence = self.cursor.sequence + 1;
-        let mut record = Record {
+        let mut record = RecordData {
             incarnation: self.shard.identity.incarnation,
             offset: self.offset,
             bytes: self.bytes,
             payload_hash: self.hash,
-            mutation: mutation.to_vec(),
+            mutation: Cow::Borrowed(mutation),
             batch_start: sequence,
             batch_len: 1,
             cut: Cursor::EMPTY,
@@ -641,7 +659,7 @@ impl Append<'_> {
         self.shard.segments.publish(state.committed.tail);
         drop(state);
         Ok(PublishedRecord {
-            record,
+            record: record.into_owned(),
             _memory: self.reply_memory,
         })
     }

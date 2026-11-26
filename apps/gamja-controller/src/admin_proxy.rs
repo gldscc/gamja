@@ -18,6 +18,7 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::{
+    collections::HashMap,
     net::{SocketAddr, ToSocketAddrs},
     time::Duration,
 };
@@ -259,16 +260,22 @@ pub fn execute_admin_op(
         } => {
             let (target_replica, rpc_addr) = resolve_agent(consensus, &target_node_id)?;
             let existing_group = consensus.store().find_replica_group(request.group)?;
-            let all_agents = consensus.store().list_agents()?;
             if !request.force_subquorum
                 && request.peers.is_empty()
                 && let Some(ref grp) = existing_group
             {
+                let agents_by_id: HashMap<ReplicaId, contracts::controller::AgentRecord> =
+                    consensus
+                        .store()
+                        .list_agents()?
+                        .into_iter()
+                        .map(|a| (a.replica_id, a))
+                        .collect();
                 for &member_id in &grp.members {
                     if member_id == target_replica {
                         continue;
                     }
-                    if let Some(rec) = all_agents.iter().find(|a| a.replica_id == member_id) {
+                    if let Some(rec) = agents_by_id.get(&member_id) {
                         request.peers.push(PromotePeer {
                             replica: member_id,
                             node: rec.node_id.clone(),

@@ -11,7 +11,7 @@ use crate::{
 };
 use contracts::state::MAX_STATE_BYTES;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -60,7 +60,7 @@ impl State {
         replays: &ReplayLog,
         config: &Config,
     ) -> Result<HandoffToken> {
-        if self.io_clients.iter().any(|client| *client != 0) {
+        if !self.io_clients.is_empty() {
             return Err(NfsError(DELAY));
         }
         self.next_expiry = None;
@@ -744,7 +744,7 @@ fn decode(
         confirmed,
         grace_until,
         next_expiry: None,
-        io_clients: [0; super::WRITE_PIN_SLOTS],
+        io_clients: HashMap::new(),
         #[cfg(test)]
         expiry_scans: 0,
         next_client,

@@ -1,4 +1,4 @@
-use super::INLINE;
+use super::{INLINE, InlineBytes};
 use crate::{
     Address, PAGE_BYTES, Result,
     page::{PageRead, PageWrite},
@@ -15,12 +15,13 @@ pub(crate) enum ValueData<T> {
     External { length: usize, first: Address },
     Packed { page: Address, digest: [u8; 32] },
 }
-pub(crate) type Value = ValueData<Vec<u8>>;
+pub(crate) type Value = ValueData<InlineBytes<54>>;
 pub(crate) type ValueRef<'a> = ValueData<&'a [u8]>;
+const _: () = assert!(std::mem::size_of::<Value>() <= 64);
 impl Value {
     pub fn create<W: PageWrite + ?Sized>(writer: &mut W, bytes: &[u8]) -> Result<Self> {
         if bytes.len() <= INLINE {
-            Ok(Self::Inline(bytes.to_vec()))
+            Ok(Self::Inline(InlineBytes::from_slice(bytes)))
         } else if bytes.len() == PAGE_BYTES {
             Ok(Self::Packed {
                 page: writer.append_page(bytes.try_into().unwrap())?,
@@ -34,11 +35,13 @@ impl Value {
         }
     }
     pub fn decode(d: &mut Decoder<'_>) -> Result<Self> {
-        Ok(match ValueRef::decode(d)? {
-            ValueRef::Inline(bytes) => Self::Inline(bytes.to_vec()),
-            ValueRef::External { length, first } => Self::External { length, first },
-            ValueRef::Packed { page, digest } => Self::Packed { page, digest },
-        })
+        Ok(ValueRef::decode(d)?.owned())
+    }
+    pub fn into_vec<R: PageRead + ?Sized>(self, reader: &R) -> Result<Vec<u8>> {
+        match self {
+            Self::Inline(bytes) => Ok(bytes.into_vec()),
+            external => external.read(reader),
+        }
     }
     pub fn copy_overflow<R: PageRead + ?Sized, W: PageWrite + ?Sized>(
         self,
@@ -77,6 +80,13 @@ impl<'a> ValueRef<'a> {
                 digest: d.take(32)?.try_into().unwrap(),
             }),
             _ => Err(corrupt("invalid value storage tag or length")),
+        }
+    }
+    pub fn owned(self) -> Value {
+        match self {
+            Self::Inline(bytes) => Value::Inline(InlineBytes::from_slice(bytes)),
+            Self::External { length, first } => Value::External { length, first },
+            Self::Packed { page, digest } => Value::Packed { page, digest },
         }
     }
 }
