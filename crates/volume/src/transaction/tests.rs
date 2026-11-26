@@ -304,3 +304,81 @@ fn store_lock_poison_fences_fail_closed() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn snapshot_read_bytes_batch_handles_aligned_unaligned_multichunk_and_bounds() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::new(
+        Group::create_image(dir.path().join("batch.img"), 32 << 20)?,
+        Limits::default(),
+    )?;
+
+    // Append > 64 (135) payloads spanning unaligned sub-page, page-aligned, and cross-page ranges.
+    let mut records = Vec::new();
+    store.transaction(|tx| {
+        for i in 0..135usize {
+            let len = if i % 7 == 0 {
+                crate::PAGE_BYTES
+            } else if i % 5 == 0 {
+                crate::PAGE_BYTES + 333
+            } else {
+                37 + (i % 191)
+            };
+            let data: Vec<u8> = (0..len).map(|j| ((i * 31 + j) % 251) as u8).collect();
+            let addr = tx.append_bytes(&data)?;
+            records.push((addr, data));
+        }
+        Ok(())
+    })?;
+
+    let snap = store.snapshot()?;
+    let mut buffers: Vec<Vec<u8>> = records
+        .iter()
+        .map(|(_, data)| vec![0u8; data.len()])
+        .collect();
+    {
+        let mut reqs: Vec<(Address, &mut [u8])> = records
+            .iter()
+            .zip(buffers.iter_mut())
+            .map(|((addr, _), buf)| (*addr, buf.as_mut_slice()))
+            .collect();
+        snap.read_bytes_batch(&mut reqs)?;
+    }
+    for (idx, ((_, expected), actual)) in records.iter().zip(buffers.iter()).enumerate() {
+        assert_eq!(actual, expected, "mismatch at batch index {idx}");
+    }
+
+    // Empty batch and empty slice output succeed cleanly.
+    snap.read_bytes_batch(&mut [])?;
+    let mut empty_out = [];
+    snap.read_bytes_batch(&mut [(records[0].0, &mut empty_out[..])])?;
+
+    // Out-of-bounds length inside segment fails closed.
+    let mut small = [0u8; 16];
+    let bad_addr = Address {
+        offset: (crate::SEGMENT_BYTES as u32) - 8,
+        ..records[0].0
+    };
+    assert!(matches!(
+        snap.read_bytes_batch(&mut [(bad_addr, &mut small[..])]),
+        Err(Error::Corruption(_))
+    ));
+
+    // Newer generation than snapshot fails closed.
+    let future_addr = Address {
+        generation: snap.generation() + 1,
+        ..records[0].0
+    };
+    assert!(matches!(
+        snap.read_bytes_batch(&mut [(future_addr, &mut small[..])]),
+        Err(Error::Corruption(_))
+    ));
+
+    // Oversized transfer exceeding max_transfer_bytes fails with InvalidArgument.
+    let mut oversized = vec![0u8; store.limits().max_transfer_bytes + 1];
+    assert!(matches!(
+        snap.read_bytes_batch(&mut [(records[0].0, oversized.as_mut_slice())]),
+        Err(Error::InvalidArgument(_))
+    ));
+    Ok(())
+}

@@ -33,6 +33,43 @@ pub(super) fn roots(
         }
     }
     drop(locators);
+    let ext_prefix = volume::extent::EXTENT_REF_PREFIX;
+    let mut extents = source.try_clone()?.export(Some(ext_prefix))?;
+    while let Some(row) = extents.next_row()? {
+        if !row.key().starts_with(ext_prefix) {
+            break;
+        }
+        let ext = volume::extent::ExtentRef::decode(row.value())?;
+        let total_key = mark::segment_total(ext.address);
+        let total = if volume::journal::is_segment_address(ext.address) {
+            if let Some(total) = marks.get(&total_key)? {
+                total
+            } else {
+                let size = source.journal_segment_bytes(ext.address)?;
+                marks.add(group, &total_key, size)?
+            }
+        } else {
+            marks.add(group, &total_key, u64::from(ext.byte_len))?
+        };
+        if total > SEGMENT_BYTES - PAGE_BYTES as u64 {
+            return Err(corrupt("extent payload bytes exceed segment capacity"));
+        }
+        let live_key = mark::segment(ext.address);
+        let live = if volume::journal::is_segment_address(ext.address) {
+            if let Some(live) = marks.get(&live_key)? {
+                live
+            } else {
+                let size = source.journal_segment_bytes(ext.address)?;
+                marks.add(group, &live_key, size)?
+            }
+        } else {
+            marks.add(group, &live_key, u64::from(ext.byte_len))?
+        };
+        if live > SEGMENT_BYTES - PAGE_BYTES as u64 {
+            return Err(corrupt("live extent bytes exceed segment capacity"));
+        }
+    }
+    drop(extents);
     crate::roots::visit_live_receipts(source, &mut |root| {
         operation(source, marks, group, root, stats)
     })?;

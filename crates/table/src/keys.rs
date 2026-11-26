@@ -12,12 +12,15 @@ use model::{Error, Result};
 
 /// Reserved `volume::Store` keyspace prefix for all table engine records.
 pub const TABLE_KEY_PREFIX: &[u8] = b"\x82tbl/";
+/// Reserved `volume::Store` 1-hop physical extent prefix (`b"\x82ext/"`).
+pub const EXTENT_REF_PREFIX: &[u8] = volume::extent::EXTENT_REF_PREFIX;
 
 const META_TAG: &[u8] = b"/meta/";
 const ROW_TAG: &[u8] = b"/row/";
 const LSI_TAG: &[u8] = b"/lsi/";
 const VEC_DELTA_TAG: &[u8] = b"/vec_delta/";
-const VEC_SEG_TAG: &[u8] = b"/vec_seg/";
+const EXTENT_VEC_TAG: &[u8] = b"vec/";
+const EXTENT_VRAW_TAG: &[u8] = b"vraw/";
 const TTL_TAG: &[u8] = b"/ttl/";
 const CDC_TAG: &[u8] = b"/cdc/";
 
@@ -186,38 +189,111 @@ pub fn vec_delta_key(table_id: TableId, vidx_id: u32, key: &TableKey) -> Result<
     check_key_len(out)
 }
 
-/// Returns `\x82tbl/<table_id_be>/vec_seg/<vidx_id_be>/`.
-pub fn vec_seg_index_prefix(table_id: TableId, vidx_id: u32) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(TABLE_KEY_PREFIX.len() + 8 + VEC_SEG_TAG.len() + 5);
-    append_table_header(&mut out, table_id, VEC_SEG_TAG)?;
+fn append_extent_table_header(buf: &mut Vec<u8>, tag: &[u8], table_id: TableId) -> Result<()> {
+    table_id.validate()?;
+    buf.extend_from_slice(EXTENT_REF_PREFIX);
+    buf.extend_from_slice(tag);
+    buf.extend_from_slice(&table_id.get().to_be_bytes());
+    buf.push(b'/');
+    Ok(())
+}
+
+/// Returns `\x82ext/vec/<table_id_be>/`.
+pub fn vec_list_extent_table_prefix(table_id: TableId) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(EXTENT_REF_PREFIX.len() + EXTENT_VEC_TAG.len() + 9);
+    append_extent_table_header(&mut out, EXTENT_VEC_TAG, table_id)?;
+    Ok(out)
+}
+
+/// Returns `\x82ext/vec/<table_id_be>/<vidx_id_be>/`.
+pub fn vec_list_extent_index_prefix(table_id: TableId, vidx_id: u32) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(EXTENT_REF_PREFIX.len() + EXTENT_VEC_TAG.len() + 14);
+    append_extent_table_header(&mut out, EXTENT_VEC_TAG, table_id)?;
     out.extend_from_slice(&vidx_id.to_be_bytes());
     out.push(b'/');
     Ok(out)
 }
 
-/// Returns `\x82tbl/<table_id_be>/vec_seg/<vidx_id_be>/<seg_id_be>`.
-pub fn vec_seg_key(table_id: TableId, vidx_id: u32, seg_id: u64) -> Result<Vec<u8>> {
-    let mut out = vec_seg_index_prefix(table_id, vidx_id)?;
-    out.extend_from_slice(&seg_id.to_be_bytes());
+/// Returns `\x82ext/vec/<table_id_be>/<vidx_id_be>/<list_id_be>`.
+pub fn vec_list_extent_key(table_id: TableId, vidx_id: u32, list_id: u32) -> Result<Vec<u8>> {
+    let mut out = vec_list_extent_index_prefix(table_id, vidx_id)?;
+    out.extend_from_slice(&list_id.to_be_bytes());
+    check_key_len(out)
+}
+
+/// Returns `\x82ext/vraw/<table_id_be>/`.
+pub fn vec_raw_extent_table_prefix(table_id: TableId) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(EXTENT_REF_PREFIX.len() + EXTENT_VRAW_TAG.len() + 9);
+    append_extent_table_header(&mut out, EXTENT_VRAW_TAG, table_id)?;
     Ok(out)
 }
 
-/// Returns `\x82tbl/<table_id_be>/vec_seg/<vidx_id_be>/<seg_id_be>/`.
-pub fn vec_seg_chunk_prefix(table_id: TableId, vidx_id: u32, seg_id: u64) -> Result<Vec<u8>> {
-    let mut out = vec_seg_key(table_id, vidx_id, seg_id)?;
+/// Returns `\x82ext/vraw/<table_id_be>/<vidx_id_be>/`.
+pub fn vec_raw_extent_index_prefix(table_id: TableId, vidx_id: u32) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(EXTENT_REF_PREFIX.len() + EXTENT_VRAW_TAG.len() + 14);
+    append_extent_table_header(&mut out, EXTENT_VRAW_TAG, table_id)?;
+    out.extend_from_slice(&vidx_id.to_be_bytes());
     out.push(b'/');
     Ok(out)
 }
 
-/// Returns `\x82tbl/<table_id_be>/vec_seg/<vidx_id_be>/<seg_id_be>/<chunk_idx_be>`.
-pub fn vec_seg_chunk_key(
-    table_id: TableId,
-    vidx_id: u32,
-    seg_id: u64,
-    chunk_idx: u32,
-) -> Result<Vec<u8>> {
-    let mut out = vec_seg_chunk_prefix(table_id, vidx_id, seg_id)?;
-    out.extend_from_slice(&chunk_idx.to_be_bytes());
+/// Returns `\x82ext/vraw/<table_id_be>/<vidx_id_be>/<list_id_be>`.
+pub fn vec_raw_extent_key(table_id: TableId, vidx_id: u32, list_id: u32) -> Result<Vec<u8>> {
+    let mut out = vec_raw_extent_index_prefix(table_id, vidx_id)?;
+    out.extend_from_slice(&list_id.to_be_bytes());
+    check_key_len(out)
+}
+
+/// Returns `\x82tbl/<table_id_be>/meta/spfresh_cold/<vidx_id_hex>`.
+pub fn spfresh_cold_meta_key(table_id: TableId, vidx_id: u32) -> Result<Vec<u8>> {
+    meta_key(table_id, format!("spfresh_cold/{vidx_id:08x}").as_bytes())
+}
+
+/// Returns `\x82tbl/<table_id_be>/meta/spfresh_dir/<vidx_id_be>`.
+pub fn spfresh_dir_key(table_id: TableId, vidx_id: u32) -> Result<Vec<u8>> {
+    let mut suffix = Vec::with_capacity(12 + 4);
+    suffix.extend_from_slice(b"spfresh_dir/");
+    suffix.extend_from_slice(&vidx_id.to_be_bytes());
+    meta_key(table_id, &suffix)
+}
+
+/// Returns `\x82tbl/<table_id_be>/meta/spfresh_map/<vidx_id_be>/`.
+pub fn spfresh_map_prefix(table_id: TableId, vidx_id: u32) -> Result<Vec<u8>> {
+    let mut suffix = Vec::with_capacity(12 + 5);
+    suffix.extend_from_slice(b"spfresh_map/");
+    suffix.extend_from_slice(&vidx_id.to_be_bytes());
+    suffix.push(b'/');
+    meta_key(table_id, &suffix)
+}
+
+/// Returns `\x82tbl/<table_id_be>/meta/spfresh_map/<vidx_id_be>/<pk_ord>`.
+pub fn spfresh_map_pk_prefix(table_id: TableId, vidx_id: u32, pk: &KeyScalar) -> Result<Vec<u8>> {
+    let pk_ord = pk.encode_order_key()?;
+    let mut out = spfresh_map_prefix(table_id, vidx_id)?;
+    out.extend_from_slice(&pk_ord);
+    check_key_len(out)
+}
+
+/// Returns `\x82tbl/<table_id_be>/meta/spfresh_map/<vidx_id_be>/<comp_key>`.
+pub fn spfresh_map_key(table_id: TableId, vidx_id: u32, comp_key: &[u8]) -> Result<Vec<u8>> {
+    let mut out = spfresh_map_prefix(table_id, vidx_id)?;
+    out.extend_from_slice(comp_key);
+    check_key_len(out)
+}
+
+/// Returns `\x82tbl/<table_id_be>/meta/spfresh_id/<vidx_id_be>/`.
+pub fn spfresh_id_prefix(table_id: TableId, vidx_id: u32) -> Result<Vec<u8>> {
+    let mut suffix = Vec::with_capacity(11 + 5);
+    suffix.extend_from_slice(b"spfresh_id/");
+    suffix.extend_from_slice(&vidx_id.to_be_bytes());
+    suffix.push(b'/');
+    meta_key(table_id, &suffix)
+}
+
+/// Returns `\x82tbl/<table_id_be>/meta/spfresh_id/<vidx_id_be>/<id_be>`.
+pub fn spfresh_id_key(table_id: TableId, vidx_id: u32, id: u64) -> Result<Vec<u8>> {
+    let mut out = spfresh_id_prefix(table_id, vidx_id)?;
+    out.extend_from_slice(&id.to_be_bytes());
     Ok(out)
 }
 
@@ -351,6 +427,34 @@ pub fn decode_vec_delta_key(table_id: TableId, vidx_id: u32, raw: &[u8]) -> Resu
         .strip_prefix(prefix.as_slice())
         .ok_or_else(|| Error::Corruption("vec_delta key prefix mismatch".into()))?;
     decode_pk_slash_sk(rest)
+}
+
+/// Decodes a prefix-free composite `TableKey` (`pk_ord || [sk_ord]`).
+pub fn decode_composite_table_key(rest: &[u8]) -> Result<TableKey> {
+    let (pk, rem) = decode_order_key(rest)?;
+    let sk = if rem.is_empty() {
+        None
+    } else {
+        let (sk_val, tail) = decode_order_key(rem)?;
+        if !tail.is_empty() {
+            return Err(Error::Corruption(
+                "trailing bytes after sort key in composite table key".into(),
+            ));
+        }
+        Some(sk_val)
+    };
+    let key = TableKey { pk, sk };
+    key.validate()?;
+    Ok(key)
+}
+
+/// Decodes `\x82tbl/<table_id_be>/meta/spfresh_map/<vidx_id_be>/<comp_key>` into `TableKey`.
+pub fn decode_spfresh_map_key(table_id: TableId, vidx_id: u32, raw: &[u8]) -> Result<TableKey> {
+    let prefix = spfresh_map_prefix(table_id, vidx_id)?;
+    let rest = raw
+        .strip_prefix(prefix.as_slice())
+        .ok_or_else(|| Error::Corruption("spfresh_map key prefix mismatch".into()))?;
+    decode_composite_table_key(rest)
 }
 
 /// Decodes `\x82tbl/<table_id_be>/ttl/<expire_ts_be>/<pk_ord>/<sk_ord>`.

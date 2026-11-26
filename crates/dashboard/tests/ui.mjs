@@ -2119,6 +2119,14 @@ test('tables and vector engine panel renders schemas, partitions, vector stats, 
       vector_segments: 5,
       vector_segment_bytes: 262144,
       vector_compacted_delta_total: 420,
+      vector_hot_extent_bytes: 98304,
+      vector_cold_lrc_range_bytes_total: 8192,
+      vector_cold_lrc_segment_bytes: 131072,
+      vector_cold_cache_hits_total: 17,
+      vector_cold_cache_misses_total: 4,
+      vector_spfresh_splits_total: 9,
+      vector_spfresh_merges_total: 2,
+      vector_rabitq4_fastscan_queries_total: 64,
     },
     tables: [
       {
@@ -2233,6 +2241,11 @@ test('tables and vector engine panel renders schemas, partitions, vector stats, 
   assert(html.includes('96.2%'));
   assert(html.includes('256 KiB'));
   assert(html.includes('420'));
+  assert(html.includes('SPFresh splits / merges') && html.includes('9 / 2'));
+  assert(html.includes('Hot extent bytes') && html.includes('96.0 KiB'));
+  assert(html.includes('Cold LRC segment / range reads') && html.includes('128 KiB / 8.0 KiB'));
+  assert(html.includes('Cold cache hit / miss') && html.includes('17 / 4'));
+  assert(html.includes('RaBitQ4 FastScan queries') && html.includes('64'));
   assert(html.includes('384') && html.includes('Int8Scalar'));
   assert(html.includes('expires_at (Enabled)'));
   assert(html.includes('[-∞, 10706b2d353000)'));
@@ -2281,6 +2294,11 @@ test('tables and vector engine panel renders schemas, partitions, vector stats, 
     assert(koHtml.includes('파티션 분할'));
     assert(koHtml.includes('벡터 컴팩션'));
     assert(koHtml.includes('TTL 및 GSI 지연'));
+    assert(koHtml.includes('SPFresh 분할 / 병합'));
+    assert(koHtml.includes('핫 익스텐트 크기'));
+    assert(koHtml.includes('콜드 LRC 세그먼트 / 범위 읽기'));
+    assert(koHtml.includes('콜드 캐시 적중 / 미스'));
+    assert(koHtml.includes('RaBitQ4 FastScan 질의'));
   } finally {
     setLocale('en');
   }

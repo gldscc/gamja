@@ -1,4 +1,4 @@
-//! Supervised background table workers (`TtlReaper`, `VectorCompactor`, `GsiApplier`).
+//! Supervised background table workers (`TtlReaper`, `SpfreshMaintainer`, `GsiApplier`).
 
 use super::TableRuntime;
 use contracts::table::{TableSchema, TableStreamRecord};
@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use table::workers::{GsiApplier, TtlReaper, VectorCompactor};
+use table::workers::{GsiApplier, SpfreshMaintainer, TtlReaper};
 use transport::{ShutdownSignal, SupervisedWorker, TaskSupervisor};
 
 const TABLE_WORKER_STATE_BYTES: usize = 4096;
@@ -28,7 +28,7 @@ impl GsiRecordSink for NoopGsiRecordSink {
 }
 
 impl TableRuntime {
-    /// Spawns `TtlReaper`, `VectorCompactor`, and `GsiApplier` onto `supervisor` for
+    /// Spawns `TtlReaper`, `SpfreshMaintainer`, and `GsiApplier` onto `supervisor` for
     /// deterministic cooperative wakeup and reverse-registration (LIFO) shutdown.
     pub fn spawn_workers(self: &Arc<Self>, supervisor: &TaskSupervisor) -> Result<()> {
         let ttl_interval = self.config.ttl_reap_interval;
@@ -102,18 +102,18 @@ impl TableRuntime {
         Ok(total)
     }
 
-    /// Executes one bounded `VectorCompactor` pass across all tables with vector indexes.
+    /// Executes one bounded `SpfreshMaintainer` pass across all tables with vector indexes.
     pub fn vector_compact_step(&self) -> Result<u64> {
         if self.can_mutate().is_err() {
             return Ok(0);
         }
         let tables = self.engine.list_tables()?;
-        let compactor = VectorCompactor::new(&self.engine);
+        let maintainer = SpfreshMaintainer::new(&self.engine);
         let mut compacted_total = 0u64;
         for schema in tables {
             for vidx in &schema.vector_indexes {
                 let started = Instant::now();
-                match compactor.compact_once(schema.id, &vidx.name) {
+                match maintainer.maintain_once(schema.id, &vidx.name) {
                     Ok(resp) => {
                         if resp.segment_bytes > 0 {
                             compacted_total =

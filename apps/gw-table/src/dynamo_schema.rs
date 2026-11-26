@@ -328,7 +328,7 @@ fn decode_vector_index(val: &Value) -> Result<VectorIndexSpec, DynamoError> {
         "FLOAT32" | "F32" => QuantizationKind::Float32,
         "FLOAT16" | "F16" => QuantizationKind::Float16,
         "INT8" | "INT8SCALAR" | "INT8_SCALAR" => QuantizationKind::Int8Scalar,
-        "BINARY_RABITQ" | "BINARYRABITQ" | "RABITQ" => QuantizationKind::BinaryRaBitQ,
+        "RABITQ4" | "RABITQ" => QuantizationKind::RaBitQ4,
         other => {
             return Err(DynamoError::validation(format!(
                 "unsupported Quantization '{other}'"

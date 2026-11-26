@@ -43,6 +43,14 @@ pub struct TableClusterTelemetry {
     pub vector_segments: Option<u64>,
     pub vector_segment_bytes: Option<u64>,
     pub vector_compacted_delta_total: Option<u64>,
+    pub vector_hot_extent_bytes: Option<u64>,
+    pub vector_cold_lrc_range_bytes_total: Option<u64>,
+    pub vector_cold_lrc_segment_bytes: Option<u64>,
+    pub vector_cold_cache_hits_total: Option<u64>,
+    pub vector_cold_cache_misses_total: Option<u64>,
+    pub vector_spfresh_splits_total: Option<u64>,
+    pub vector_spfresh_merges_total: Option<u64>,
+    pub vector_rabitq4_fastscan_queries_total: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,7 +387,7 @@ fn format_quantization(q: QuantizationKind) -> &'static str {
         QuantizationKind::Float32 => "Float32",
         QuantizationKind::Float16 => "Float16",
         QuantizationKind::Int8Scalar => "Int8Scalar",
-        QuantizationKind::BinaryRaBitQ => "BinaryRaBitQ",
+        QuantizationKind::RaBitQ4 => "RaBitQ4",
     }
 }
 
@@ -436,6 +444,38 @@ fn scrape_agent_table_metrics(addrs: &[String]) -> ScrapedMetrics {
             sum_opt(
                 &mut agg.vector_compacted_delta_total,
                 parsed.vector_compacted_delta_total,
+            );
+            sum_opt(
+                &mut agg.vector_hot_extent_bytes,
+                parsed.vector_hot_extent_bytes,
+            );
+            sum_opt(
+                &mut agg.vector_cold_lrc_range_bytes_total,
+                parsed.vector_cold_lrc_range_bytes_total,
+            );
+            sum_opt(
+                &mut agg.vector_cold_lrc_segment_bytes,
+                parsed.vector_cold_lrc_segment_bytes,
+            );
+            sum_opt(
+                &mut agg.vector_cold_cache_hits_total,
+                parsed.vector_cold_cache_hits_total,
+            );
+            sum_opt(
+                &mut agg.vector_cold_cache_misses_total,
+                parsed.vector_cold_cache_misses_total,
+            );
+            sum_opt(
+                &mut agg.vector_spfresh_splits_total,
+                parsed.vector_spfresh_splits_total,
+            );
+            sum_opt(
+                &mut agg.vector_spfresh_merges_total,
+                parsed.vector_spfresh_merges_total,
+            );
+            sum_opt(
+                &mut agg.vector_rabitq4_fastscan_queries_total,
+                parsed.vector_rabitq4_fastscan_queries_total,
             );
             max_opt(&mut agg.vector_oversample, parsed.vector_oversample);
             max_opt(&mut agg.vector_nprobe, parsed.vector_nprobe);
@@ -574,6 +614,38 @@ pub(crate) fn parse_prometheus_table_metrics(
                     saw_any = true;
                     out.vector_compacted_delta_total = Some(u);
                 }
+                "gamja_vector_hot_extent_bytes" => {
+                    saw_any = true;
+                    out.vector_hot_extent_bytes = Some(u);
+                }
+                "gamja_vector_cold_lrc_range_bytes_total" => {
+                    saw_any = true;
+                    out.vector_cold_lrc_range_bytes_total = Some(u);
+                }
+                "gamja_vector_cold_lrc_segment_bytes" => {
+                    saw_any = true;
+                    out.vector_cold_lrc_segment_bytes = Some(u);
+                }
+                "gamja_vector_cold_cache_hits_total" => {
+                    saw_any = true;
+                    out.vector_cold_cache_hits_total = Some(u);
+                }
+                "gamja_vector_cold_cache_misses_total" => {
+                    saw_any = true;
+                    out.vector_cold_cache_misses_total = Some(u);
+                }
+                "gamja_vector_spfresh_splits_total" => {
+                    saw_any = true;
+                    out.vector_spfresh_splits_total = Some(u);
+                }
+                "gamja_vector_spfresh_merges_total" => {
+                    saw_any = true;
+                    out.vector_spfresh_merges_total = Some(u);
+                }
+                "gamja_vector_rabitq4_fastscan_queries_total" => {
+                    saw_any = true;
+                    out.vector_rabitq4_fastscan_queries_total = Some(u);
+                }
                 _ => {}
             }
         } else if metric_and_labels == "gamja_vector_recall_ratio"
@@ -692,6 +764,14 @@ gamja_vector_nprobe 8
 gamja_vector_segments 2
 gamja_vector_segment_bytes 16384
 gamja_vector_compacted_delta_vectors_total 100
+gamja_vector_hot_extent_bytes 12288
+gamja_vector_cold_lrc_range_bytes_total 2048
+gamja_vector_cold_lrc_segment_bytes 65536
+gamja_vector_cold_cache_hits_total 9
+gamja_vector_cold_cache_misses_total 2
+gamja_vector_spfresh_splits_total 4
+gamja_vector_spfresh_merges_total 1
+gamja_vector_rabitq4_fastscan_queries_total 13
 ";
         let mut ids = BTreeSet::new();
         let parsed = parse_prometheus_table_metrics(prom, &mut ids).unwrap();
@@ -702,8 +782,25 @@ gamja_vector_compacted_delta_vectors_total 100
         assert_eq!(parsed.vector_segments, Some(2));
         assert_eq!(parsed.vector_segment_bytes, Some(16384));
         assert_eq!(parsed.vector_compacted_delta_total, Some(100));
+        assert_eq!(parsed.vector_hot_extent_bytes, Some(12288));
+        assert_eq!(parsed.vector_cold_lrc_range_bytes_total, Some(2048));
+        assert_eq!(parsed.vector_cold_lrc_segment_bytes, Some(65536));
+        assert_eq!(parsed.vector_cold_cache_hits_total, Some(9));
+        assert_eq!(parsed.vector_cold_cache_misses_total, Some(2));
+        assert_eq!(parsed.vector_spfresh_splits_total, Some(4));
+        assert_eq!(parsed.vector_spfresh_merges_total, Some(1));
+        assert_eq!(parsed.vector_rabitq4_fastscan_queries_total, Some(13));
         assert_eq!(parsed.vector_nprobe, Some(8));
         assert_eq!(parsed.vector_oversample, Some(4));
         assert!((parsed.vector_recall_ratio.unwrap() - 0.945).abs() < 1e-6);
+
+        let partial =
+            parse_prometheus_table_metrics("gamja_vector_queries_total 1\n", &mut BTreeSet::new())
+                .unwrap();
+        assert_eq!(partial.vector_queries_total, Some(1));
+        assert_eq!(partial.vector_hot_extent_bytes, None);
+        assert_eq!(partial.vector_cold_lrc_range_bytes_total, None);
+        assert_eq!(partial.vector_spfresh_splits_total, None);
+        assert_eq!(partial.vector_rabitq4_fastscan_queries_total, None);
     }
 }

@@ -8,21 +8,57 @@ use contracts::table::TableId;
 use model::{Error, Result};
 use std::{collections::BTreeMap, time::Duration};
 use volume::{
-    Address, Snapshot, Store,
+    Address, PAGE_BYTES, SEGMENT_BYTES, Snapshot, Store,
+    extent::{EXTENT_REF_ENCODED_BYTES, EXTENT_REF_PREFIX, ExtentRef},
     tree::{MAX_KEY_BYTES, MAX_VALUE_BYTES},
 };
 
 const TKV1_MAGIC: &[u8; 4] = b"TKV1";
 const TKV1_OP_PUT: u8 = 1;
 const TKV1_OP_DELETE: u8 = 2;
+const TKV1_OP_EXTENT_PUT: u8 = 3;
+
+#[derive(Clone, Debug)]
+enum StagedValue {
+    Put(Vec<u8>),
+    ExtentPut { payload: Vec<u8>, flags: u32 },
+    Delete,
+}
+
+impl StagedValue {
+    fn as_slice(&self) -> Option<&[u8]> {
+        match self {
+            Self::Put(v) => Some(v.as_slice()),
+            Self::ExtentPut { payload, .. } => Some(payload.as_slice()),
+            Self::Delete => None,
+        }
+    }
+
+    fn tx_ops(&self) -> usize {
+        match self {
+            Self::Put(_) | Self::Delete => 1,
+            Self::ExtentPut { .. } => 2,
+        }
+    }
+}
+
+/// Loads and verifies a 1-hop `ExtentRef` from `snap` at `key`, returning `(ExtentRef, payload)`.
+pub fn load_extent_snap(snap: &Snapshot, key: &[u8]) -> Result<(ExtentRef, Vec<u8>)> {
+    let raw = snap.get(key)?.ok_or(Error::NotFound)?;
+    let ext = ExtentRef::decode(&raw)?;
+    let mut buf = vec![0u8; ext.byte_len as usize];
+    snap.read_bytes(ext.address, &mut buf)?;
+    Ok((ext, buf))
+}
 
 /// In-transaction KV overlay reading from an immutable `volume::Snapshot` and staging
-/// `\x82tbl/` puts and deletes for atomic commit via `DurabilityBridge::commit_kv_ops` or
-/// `Store::transaction_wait`.
+/// `\x82tbl/` puts, `\x82ext/` 1-hop extent puts, and deletes for atomic commit via
+/// `DurabilityBridge::commit_kv_ops` or `Store::transaction_wait`.
 pub struct TableWriteTx {
     snapshot: Option<Snapshot>,
-    staged: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    staged: BTreeMap<Vec<u8>, StagedValue>,
     estimated_bytes: usize,
+    tx_ops: usize,
 }
 
 impl TableWriteTx {
@@ -31,18 +67,49 @@ impl TableWriteTx {
             snapshot: Some(snapshot),
             staged: BTreeMap::new(),
             estimated_bytes: 8,
+            tx_ops: 0,
         }
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         if let Some(entry) = self.staged.get(key) {
-            return Ok(entry.clone());
+            return Ok(entry.as_slice().map(<[u8]>::to_vec));
         }
         let snap = self
             .snapshot
             .as_ref()
             .ok_or_else(|| Error::Conflict("write overlay snapshot already released".into()))?;
-        Ok(snap.get(key)?.map(|v| v.to_vec()))
+        let Some(raw) = snap.get(key)? else {
+            return Ok(None);
+        };
+        if key.starts_with(EXTENT_REF_PREFIX) {
+            let ext = ExtentRef::decode(&raw)?;
+            let mut buf = vec![0u8; ext.byte_len as usize];
+            snap.read_bytes(ext.address, &mut buf)?;
+            return Ok(Some(buf));
+        }
+        Ok(Some(raw.to_vec()))
+    }
+
+    /// Returns the logical payload byte length of an existing `\x82ext/` key without reading
+    /// the physical extent payload from disk.
+    pub fn extent_byte_len(&self, key: &[u8]) -> Result<Option<u64>> {
+        if let Some(entry) = self.staged.get(key) {
+            return Ok(match entry {
+                StagedValue::Put(v) => Some(v.len() as u64),
+                StagedValue::ExtentPut { payload, .. } => Some(payload.len() as u64),
+                StagedValue::Delete => None,
+            });
+        }
+        let snap = self
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| Error::Conflict("write overlay snapshot already released".into()))?;
+        let Some(raw) = snap.get(key)? else {
+            return Ok(None);
+        };
+        let ext = ExtentRef::decode(&raw)?;
+        Ok(Some(u64::from(ext.byte_len)))
     }
 
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
@@ -52,26 +119,56 @@ impl TableWriteTx {
                 "table value exceeds volume max value bytes",
             ));
         }
-        let prev_cost = self
-            .staged
-            .get(key)
-            .map_or(0, |old| entry_wire_len(key, old.as_deref()));
-        let next_cost = entry_wire_len(key, Some(value));
-        self.staged.insert(key.to_vec(), Some(value.to_vec()));
-        self.estimated_bytes = self.estimated_bytes - prev_cost + next_cost;
+        self.stage_entry(key, StagedValue::Put(value.to_vec()));
+        Ok(())
+    }
+
+    pub fn put_extent(&mut self, key: &[u8], payload: &[u8], flags: u32) -> Result<()> {
+        validate_extent_key(key)?;
+        if payload.is_empty() {
+            return Err(Error::InvalidArgument(
+                "table extent payload must be non-empty",
+            ));
+        }
+        if (payload.len() as u64) > SEGMENT_BYTES - PAGE_BYTES as u64
+            || u32::try_from(payload.len()).is_err()
+        {
+            return Err(Error::InvalidArgument(
+                "table extent payload exceeds segment capacity",
+            ));
+        }
+        self.stage_entry(
+            key,
+            StagedValue::ExtentPut {
+                payload: payload.to_vec(),
+                flags,
+            },
+        );
         Ok(())
     }
 
     pub fn delete(&mut self, key: &[u8]) -> Result<()> {
-        validate_table_key(key)?;
-        let prev_cost = self
+        validate_table_or_extent_key(key)?;
+        self.stage_entry(key, StagedValue::Delete);
+        Ok(())
+    }
+
+    pub fn delete_extent(&mut self, key: &[u8]) -> Result<()> {
+        validate_extent_key(key)?;
+        self.stage_entry(key, StagedValue::Delete);
+        Ok(())
+    }
+
+    fn stage_entry(&mut self, key: &[u8], next: StagedValue) {
+        let next_cost = entry_wire_len(key, &next);
+        let next_ops = next.tx_ops();
+        let (prev_cost, prev_ops) = self
             .staged
             .get(key)
-            .map_or(0, |old| entry_wire_len(key, old.as_deref()));
-        let next_cost = entry_wire_len(key, None);
-        self.staged.insert(key.to_vec(), None);
+            .map_or((0, 0), |old| (entry_wire_len(key, old), old.tx_ops()));
+        self.staged.insert(key.to_vec(), next);
         self.estimated_bytes = self.estimated_bytes - prev_cost + next_cost;
-        Ok(())
+        self.tx_ops = self.tx_ops - prev_ops + next_ops;
     }
 
     pub fn read_bytes(&self, address: Address, output: &mut [u8]) -> Result<()> {
@@ -90,6 +187,10 @@ impl TableWriteTx {
         self.staged.len()
     }
 
+    pub fn staged_tx_ops(&self) -> usize {
+        self.tx_ops
+    }
+
     pub fn estimated_tkv1_bytes(&self) -> usize {
         self.estimated_bytes
     }
@@ -103,7 +204,7 @@ impl TableWriteTx {
             .iter()
             .map(|(key, val)| StagedMutation {
                 key: key.as_slice(),
-                value: val.as_deref(),
+                value: val.as_slice(),
             })
             .collect()
     }
@@ -114,20 +215,30 @@ impl TableWriteTx {
         let mut out = Vec::with_capacity(self.estimated_bytes);
         out.extend_from_slice(TKV1_MAGIC);
         out.extend_from_slice(&count.to_be_bytes());
-        for (key, val_opt) in &self.staged {
+        for (key, val) in &self.staged {
             let klen = u32::try_from(key.len())
                 .map_err(|_| Error::InvalidArgument("TKV1 key length exceeds u32"))?;
-            match val_opt {
-                Some(val) => {
+            match val {
+                StagedValue::Put(bytes) => {
                     out.push(TKV1_OP_PUT);
                     out.extend_from_slice(&klen.to_be_bytes());
                     out.extend_from_slice(key);
-                    let vlen = u32::try_from(val.len())
+                    let vlen = u32::try_from(bytes.len())
                         .map_err(|_| Error::InvalidArgument("TKV1 value length exceeds u32"))?;
                     out.extend_from_slice(&vlen.to_be_bytes());
-                    out.extend_from_slice(val);
+                    out.extend_from_slice(bytes);
                 }
-                None => {
+                StagedValue::ExtentPut { payload, flags } => {
+                    out.push(TKV1_OP_EXTENT_PUT);
+                    out.extend_from_slice(&klen.to_be_bytes());
+                    out.extend_from_slice(key);
+                    let plen = u32::try_from(payload.len())
+                        .map_err(|_| Error::InvalidArgument("TKV1 extent length exceeds u32"))?;
+                    out.extend_from_slice(&flags.to_be_bytes());
+                    out.extend_from_slice(&plen.to_be_bytes());
+                    out.extend_from_slice(payload);
+                }
+                StagedValue::Delete => {
                     out.push(TKV1_OP_DELETE);
                     out.extend_from_slice(&klen.to_be_bytes());
                     out.extend_from_slice(key);
@@ -142,10 +253,19 @@ impl TableWriteTx {
             return Ok(());
         }
         store.transaction_wait(timeout, |tx| {
-            for (key, val_opt) in &self.staged {
-                match val_opt {
-                    Some(val) => tx.put(key, val)?,
-                    None => tx.delete(key)?,
+            for (key, val) in &self.staged {
+                match val {
+                    StagedValue::Put(bytes) => tx.put(key, bytes)?,
+                    StagedValue::ExtentPut { payload, flags } => {
+                        let addr = tx.append_bytes(payload)?;
+                        let ext = ExtentRef {
+                            address: addr,
+                            byte_len: payload.len() as u32,
+                            flags: *flags,
+                        };
+                        tx.put(key, &ext.encode())?;
+                    }
+                    StagedValue::Delete => tx.delete(key)?,
                 }
             }
             Ok(())
@@ -167,10 +287,41 @@ fn validate_table_key(key: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn entry_wire_len(key: &[u8], value: Option<&[u8]>) -> usize {
+fn validate_extent_key(key: &[u8]) -> Result<()> {
+    if !key.starts_with(EXTENT_REF_PREFIX) {
+        return Err(Error::InvalidArgument(
+            "table extent key must start with \\x82ext/ prefix",
+        ));
+    }
+    if key.len() > MAX_KEY_BYTES {
+        return Err(Error::InvalidArgument(
+            "table extent key exceeds volume max key bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_table_or_extent_key(key: &[u8]) -> Result<()> {
+    if !key.starts_with(keys::TABLE_KEY_PREFIX) && !key.starts_with(EXTENT_REF_PREFIX) {
+        return Err(Error::InvalidArgument(
+            "table delete key must start with \\x82tbl/ or \\x82ext/ prefix",
+        ));
+    }
+    if key.len() > MAX_KEY_BYTES {
+        return Err(Error::InvalidArgument(
+            "table write key exceeds volume max key bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn entry_wire_len(key: &[u8], value: &StagedValue) -> usize {
     match value {
-        Some(v) => 1 + 4 + key.len() + 4 + v.len(),
-        None => 1 + 4 + key.len(),
+        StagedValue::Put(v) => 1 + 4 + key.len() + 4 + v.len(),
+        StagedValue::ExtentPut { payload, .. } => {
+            1 + 4 + key.len() + 4 + 4 + payload.len() + EXTENT_REF_ENCODED_BYTES
+        }
+        StagedValue::Delete => 1 + 4 + key.len(),
     }
 }
 
@@ -234,7 +385,12 @@ mod tests {
             assert_eq!(&encoded_ops[..4], b"TKV1");
             let count = u32::from_be_bytes(encoded_ops[4..8].try_into().unwrap()) as usize;
             let mut pos = 8usize;
-            let mut pairs = Vec::with_capacity(count);
+            enum TestOp {
+                Put(Vec<u8>, Vec<u8>),
+                ExtentPut(Vec<u8>, u32, Vec<u8>),
+                Delete(Vec<u8>),
+            }
+            let mut ops = Vec::with_capacity(count);
             for _ in 0..count {
                 let tag = encoded_ops[pos];
                 pos += 1;
@@ -243,26 +399,53 @@ mod tests {
                 pos += 4;
                 let key = encoded_ops[pos..pos + klen].to_vec();
                 pos += klen;
-                assert!(key.starts_with(keys::TABLE_KEY_PREFIX));
-                let val = if tag == 1 {
-                    let vlen =
-                        u32::from_be_bytes(encoded_ops[pos..pos + 4].try_into().unwrap()) as usize;
-                    pos += 4;
-                    let v = encoded_ops[pos..pos + vlen].to_vec();
-                    pos += vlen;
-                    Some(v)
-                } else {
-                    assert_eq!(tag, 2);
-                    None
-                };
-                pairs.push((key, val));
+                match tag {
+                    1 => {
+                        assert!(key.starts_with(keys::TABLE_KEY_PREFIX));
+                        let vlen = u32::from_be_bytes(encoded_ops[pos..pos + 4].try_into().unwrap())
+                            as usize;
+                        pos += 4;
+                        let v = encoded_ops[pos..pos + vlen].to_vec();
+                        pos += vlen;
+                        ops.push(TestOp::Put(key, v));
+                    }
+                    2 => {
+                        assert!(
+                            key.starts_with(keys::TABLE_KEY_PREFIX)
+                                || key.starts_with(EXTENT_REF_PREFIX)
+                        );
+                        ops.push(TestOp::Delete(key));
+                    }
+                    3 => {
+                        assert!(key.starts_with(EXTENT_REF_PREFIX));
+                        let flags =
+                            u32::from_be_bytes(encoded_ops[pos..pos + 4].try_into().unwrap());
+                        let plen =
+                            u32::from_be_bytes(encoded_ops[pos + 4..pos + 8].try_into().unwrap())
+                                as usize;
+                        pos += 8;
+                        let payload = encoded_ops[pos..pos + plen].to_vec();
+                        pos += plen;
+                        ops.push(TestOp::ExtentPut(key, flags, payload));
+                    }
+                    other => panic!("unexpected TKV1 op tag {other}"),
+                }
             }
             assert_eq!(pos, encoded_ops.len());
             self.store.transaction_wait(Duration::from_secs(5), |tx| {
-                for (k, v) in &pairs {
-                    match v {
-                        Some(bytes) => tx.put(k, bytes)?,
-                        None => tx.delete(k)?,
+                for op in &ops {
+                    match op {
+                        TestOp::Put(k, bytes) => tx.put(k, bytes)?,
+                        TestOp::ExtentPut(k, flags, payload) => {
+                            let addr = tx.append_bytes(payload)?;
+                            let ext = ExtentRef {
+                                address: addr,
+                                byte_len: payload.len() as u32,
+                                flags: *flags,
+                            };
+                            tx.put(k, &ext.encode())?;
+                        }
+                        TestOp::Delete(k) => tx.delete(k)?,
                     }
                 }
                 Ok(())

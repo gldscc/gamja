@@ -462,7 +462,7 @@ impl AgentNode {
             Ok(())
         })?;
 
-        // Supervised table background workers (`TtlReaper`, `VectorCompactor`, `GsiApplier`).
+        // Supervised table background workers (`TtlReaper`, `SpfreshMaintainer`, `GsiApplier`).
         table_runtime.spawn_workers(&workers)?;
 
         // Background 5s heartbeat thread when enrolled with gamja-controller.

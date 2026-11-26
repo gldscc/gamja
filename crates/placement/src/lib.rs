@@ -1,9 +1,14 @@
 //! Shared Pool capacity and placement. Callers publish only after the shard has moved.
+#![forbid(unsafe_code)]
+pub mod hierarchy;
+pub mod policy;
 mod publication;
 mod rank;
 pub mod replication;
 mod scope;
+pub use hierarchy::{ClusterMap, HierarchicalTree, MAX_TREE_RETRIES};
 use model::{ChunkId, Error, Result};
+pub use policy::{MediaClass, PlacementPolicy, TierRole, default_primary_affinity};
 pub use publication::{PublishedOwner, publish_owner, read_publication};
 pub use rank::{MAX_WEIGHT, block_key, score};
 use serde::{Deserialize, Serialize};

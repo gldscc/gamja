@@ -9,12 +9,19 @@ pub mod split;
 pub mod store_io;
 pub mod tx_2pc;
 pub mod vector_search;
+pub mod vector_tiering;
 pub mod write_tx;
 
 use crate::{
-    engine::codec::TableCounters,
+    engine::{
+        codec::TableCounters,
+        vector_tiering::{
+            AtomicVectorPerfMetrics, ColdPostingCache, ColdVectorTierPort,
+            DEFAULT_COLD_CACHE_BYTES, VectorPerfMetricsSnapshot,
+        },
+    },
     keys,
-    workers::{GsiApplier, VectorCompactor},
+    workers::{GsiApplier, SpfreshMaintainer},
 };
 use contracts::table::{
     AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
@@ -120,10 +127,10 @@ pub(crate) struct AtomicTableOps {
     pub vector_queries: AtomicU64,
 }
 
-pub(crate) type VectorSegmentCache =
-    Arc<RwLock<BTreeMap<(TableId, u32), Arc<vector_search::CachedVectorSegment>>>>;
+pub(crate) type SpfreshIndexCache =
+    Arc<RwLock<BTreeMap<(TableId, u32), Arc<vector_search::CachedSpfreshIndex>>>>;
 
-/// Embedded DynamoDB-compatible ordered NoSQL + IVF-quantized vector engine backed by `volume::Store`.
+/// Embedded DynamoDB-compatible ordered NoSQL + SPFresh vector engine backed by `volume::Store`.
 #[derive(Clone)]
 pub struct TableEngine {
     pub(crate) store: Arc<Store>,
@@ -132,10 +139,14 @@ pub struct TableEngine {
     pub(crate) write_timeout: Duration,
     pub(crate) now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) write_lock: Arc<parking_lot::Mutex<()>>,
+    pub(crate) vector_maint_lock: Arc<parking_lot::Mutex<()>>,
     schemas: Arc<RwLock<BTreeMap<TableId, Arc<TableSchema>>>>,
     names: Arc<RwLock<BTreeMap<String, TableId>>>,
     ops: Arc<RwLock<BTreeMap<TableId, Arc<AtomicTableOps>>>>,
-    pub(crate) vector_segments: VectorSegmentCache,
+    pub(crate) spfresh_indexes: SpfreshIndexCache,
+    pub(crate) cold_tier: Option<Arc<dyn ColdVectorTierPort>>,
+    pub(crate) cold_cache: Arc<ColdPostingCache>,
+    pub(crate) vector_perf: Arc<AtomicVectorPerfMetrics>,
 }
 
 impl TableEngine {
@@ -153,11 +164,42 @@ impl TableEngine {
             write_timeout: Duration::from_secs(10),
             now_ms: Arc::new(system_now_ms),
             write_lock: Arc::new(parking_lot::Mutex::new(())),
+            vector_maint_lock: Arc::new(parking_lot::Mutex::new(())),
             schemas: Arc::new(RwLock::new(BTreeMap::new())),
             names: Arc::new(RwLock::new(BTreeMap::new())),
             ops: Arc::new(RwLock::new(BTreeMap::new())),
-            vector_segments: Arc::new(RwLock::new(BTreeMap::new())),
+            spfresh_indexes: Arc::new(RwLock::new(BTreeMap::new())),
+            cold_tier: None,
+            cold_cache: Arc::new(ColdPostingCache::new(DEFAULT_COLD_CACHE_BYTES)),
+            vector_perf: Arc::new(AtomicVectorPerfMetrics::default()),
         }
+    }
+
+    /// Attaches a Cold Tier 2 `LRC(12,2,2)` range-read port for seamless Tier 2 vector queries.
+    pub fn with_cold_tier(mut self, tier: Arc<dyn ColdVectorTierPort>) -> Self {
+        self.cold_tier = Some(tier);
+        self
+    }
+
+    /// Configures the byte budget for the bounded S3-FIFO Cold Tier 2 posting cache.
+    pub fn with_cold_cache_bytes(mut self, max_bytes: usize) -> Self {
+        self.cold_cache = Arc::new(ColdPostingCache::new(max_bytes));
+        self
+    }
+
+    /// Returns the attached Cold Tier 2 vector port, if any.
+    pub fn cold_tier(&self) -> Option<&Arc<dyn ColdVectorTierPort>> {
+        self.cold_tier.as_ref()
+    }
+
+    /// Returns lock-free atomic vector performance counters for this engine.
+    pub fn atomic_vector_perf_metrics(&self) -> &Arc<AtomicVectorPerfMetrics> {
+        &self.vector_perf
+    }
+
+    /// Captures a point-in-time snapshot of all vector performance counters.
+    pub fn vector_perf_metrics(&self) -> VectorPerfMetricsSnapshot {
+        self.vector_perf.snapshot()
     }
 
     /// Overrides the logical `PartitionId` stamped into emitted CDC events.
@@ -245,13 +287,26 @@ impl TableEngine {
             let global_id_key = global_table_id_key(table_id)?;
             let global_name_key = global_table_name_key(&schema.name)?;
             let prefix = keys::table_prefix(table_id)?;
+            let vec_ext_prefix = keys::vec_list_extent_table_prefix(table_id)?;
+            let raw_ext_prefix = keys::vec_raw_extent_table_prefix(table_id)?;
             let mut data_keys = Vec::new();
+            let mut deleted_extent_bytes = 0u64;
             store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |k, _v| {
                 if k != local_schema_key.as_slice() {
                     data_keys.push(k.to_vec());
                 }
                 Ok(true)
             })?;
+            for ext_pfx in [&vec_ext_prefix, &raw_ext_prefix] {
+                store_io::scan_snapshot_prefix(&snap, ext_pfx, None, true, |k, v| {
+                    if let Ok(ext) = volume::extent::ExtentRef::decode(v) {
+                        deleted_extent_bytes =
+                            deleted_extent_bytes.saturating_add(u64::from(ext.byte_len));
+                    }
+                    data_keys.push(k.to_vec());
+                    Ok(true)
+                })?;
+            }
             drop(snap);
 
             let max_ops = (self.store.limits().write_limit().operations / 2).max(16);
@@ -281,6 +336,8 @@ impl TableEngine {
                     break;
                 }
             }
+            self.vector_perf
+                .adjust_hot_extent_bytes(0, deleted_extent_bytes);
             schema.name
         };
 
@@ -288,9 +345,10 @@ impl TableEngine {
         self.schemas.write().remove(&table_id);
         self.names.write().remove(&schema_name);
         self.ops.write().remove(&table_id);
-        self.vector_segments
+        self.spfresh_indexes
             .write()
             .retain(|&(tid, _), _| tid != table_id);
+        self.cold_cache.invalidate_table(table_id);
         Ok(())
     }
 
@@ -378,8 +436,9 @@ impl TableEngine {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn invalidate_vector_segment(&self, table_id: TableId, vidx_id: u32) {
-        self.vector_segments.write().remove(&(table_id, vidx_id));
+    pub(crate) fn invalidate_spfresh_index(&self, table_id: TableId, vidx_id: u32) {
+        self.spfresh_indexes.write().remove(&(table_id, vidx_id));
+        self.cold_cache.invalidate_index(table_id, vidx_id);
     }
 }
 
@@ -460,7 +519,7 @@ impl VectorSearchPort for TableEngine {
 
     fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
         req.validate()?;
-        VectorCompactor::new(self).compact_once(req.table_id, &req.index_name)
+        SpfreshMaintainer::new(self).maintain_once(req.table_id, &req.index_name)
     }
 }
 

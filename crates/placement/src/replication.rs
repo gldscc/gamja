@@ -1,9 +1,11 @@
 //! Failure-domain-aware Tier 1 Quorum and Tier 2 Erasure stripe placement planning.
 //!
 //! Guarantees strict host (`node`), `replica`, and physical `backing_devices` disjointness
-//! across all selected members, with soft rack spreading and deterministic weighted rendezvous
-//! ranking (`rank::score`) independent of input ordering.
+//! across all selected members, with `O(log N)` hierarchical AnchorHash/CRUSH-tree selection
+//! independent of input ordering.
 
+use crate::hierarchy::ClusterMap;
+pub use crate::policy::{MediaClass, PlacementPolicy, TierRole, default_primary_affinity};
 use crate::{pool_id, rank, valid_id};
 use contracts::replication::{
     ErasureScheme, MAX_REPLICAS_PER_GROUP, MAX_SEGMENT_BYTES, ReplicaGroupId, ReplicaId, SegmentId,
@@ -19,7 +21,7 @@ use std::{
 };
 
 /// Upper bound on candidate storage targets accepted by one replication placement call.
-pub const MAX_REPLICATION_TARGETS: usize = 512;
+pub const MAX_REPLICATION_TARGETS: usize = 65_536;
 
 /// Maximum JSON inventory size accepted by CLI replication planners (2 MiB).
 pub const MAX_REPLICATION_INPUT_BYTES: usize = 2 * 1024 * 1024;
@@ -39,6 +41,9 @@ pub struct ReplicaTarget {
     pub pool: String,
     /// Host/node failure-domain identifier (strictly disjoint across members).
     pub node: String,
+    /// Optional availability-zone failure domain (defaults to `"default"` in the hierarchy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
     /// Optional rack/availability-zone failure domain (soft spread -> strict when enough racks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rack: Option<String>,
@@ -50,6 +55,14 @@ pub struct ReplicaTarget {
     pub unavailable_bytes: u64,
     #[serde(default = "default_weight")]
     pub weight: u8,
+    #[serde(default)]
+    pub media_class: MediaClass,
+    #[serde(default)]
+    pub tier_role: TierRole,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default = "default_primary_affinity")]
+    pub primary_affinity: u8,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub draining: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -65,11 +78,17 @@ impl ReplicaTarget {
         self.replica.validate()?;
         pool_id(&self.pool)?;
         if !valid_id(&self.node)
+            || self.zone.as_deref().is_some_and(|zone| !valid_id(zone))
             || self.rack.as_deref().is_some_and(|rack| !valid_id(rack))
             || self.backing_devices.len() > MAX_BACKING_DEVICES_PER_TARGET
             || self.backing_devices.iter().enumerate().any(|(idx, dev)| {
                 !valid_id(dev) || self.backing_devices[..idx].iter().any(|prev| prev == dev)
             })
+            || self
+                .labels
+                .iter()
+                .any(|(key, value)| !valid_id(key) || !valid_id(value))
+            || self.primary_affinity > 100
             || self.capacity_bytes == 0
             || self.unavailable_bytes > self.capacity_bytes
             || !(1..=rank::MAX_WEIGHT).contains(&self.weight)
@@ -118,6 +137,8 @@ pub struct QuorumPlanRequest {
     pub replica_count: usize,
     pub required_bytes: u64,
     pub targets: Vec<ReplicaTarget>,
+    #[serde(default)]
+    pub policy: PlacementPolicy,
 }
 
 /// JSON request payload for `plan_stripe_bytes` / `control-plane plan-stripe`.
@@ -130,50 +151,182 @@ pub struct StripePlanRequest {
     pub targets: Vec<ReplicaTarget>,
     #[serde(default)]
     pub exclude_replicas: BTreeSet<ReplicaId>,
+    #[serde(default)]
+    pub policy: PlacementPolicy,
 }
 
-/// Deterministically plan a Tier 1 Quorum group (`r >= 1`, `q = r / 2 + 1`).
-///
-/// Every selected member is strictly disjoint by `replica`, `node`, and `backing_devices`,
-/// and prefers spreading across distinct racks when declared.
+impl ClusterMap {
+    /// Plan a Tier 1 Quorum group (`r >= 1`, `q = r / 2 + 1`) against this cached [`ClusterMap`].
+    pub fn plan_quorum(
+        &self,
+        group: ReplicaGroupId,
+        replica_count: usize,
+        required_bytes: u64,
+        policy: &PlacementPolicy,
+    ) -> Result<QuorumPlan> {
+        group.validate()?;
+        policy.validate()?;
+        if replica_count == 0 || replica_count > MAX_REPLICAS_PER_GROUP || required_bytes == 0 {
+            return Err(Error::InvalidArgument(
+                "invalid Tier 1 quorum replica count or capacity requirement",
+            ));
+        }
+
+        let indices =
+            match self.resolve_override_indices(group, replica_count, required_bytes, policy)? {
+                Some(override_indices) => override_indices,
+                None => self.select_target_indices(
+                    quorum_key(group),
+                    replica_count,
+                    required_bytes,
+                    policy,
+                    &BTreeSet::new(),
+                )?,
+            };
+
+        let targets = self.targets();
+        let members: Vec<ReplicaTarget> = indices
+            .into_iter()
+            .map(|idx| targets[idx].clone())
+            .collect();
+        let primary = select_primary(&members, policy);
+        Ok(QuorumPlan {
+            group,
+            primary,
+            quorum_size: quorum_size(replica_count),
+            members,
+        })
+    }
+
+    /// Plan a Tier 2 erasure stripe (`RS(k, m)` or `LRC(k, l, r)`) against this cached [`ClusterMap`].
+    pub fn plan_stripe(
+        &self,
+        segment: SegmentId,
+        scheme: ErasureScheme,
+        shard_bytes: u64,
+        policy: &PlacementPolicy,
+        exclude_replicas: &BTreeSet<ReplicaId>,
+    ) -> Result<StripePlan> {
+        segment.validate()?;
+        scheme.validate()?;
+        policy.validate()?;
+        if shard_bytes == 0 || shard_bytes > MAX_SEGMENT_BYTES {
+            return Err(Error::InvalidArgument(
+                "erasure stripe shard_bytes must be within 1..=MAX_SEGMENT_BYTES",
+            ));
+        }
+
+        let indices = self.select_target_indices(
+            stripe_key(segment),
+            scheme.total_shards(),
+            shard_bytes,
+            policy,
+            exclude_replicas,
+        )?;
+
+        let targets = self.targets();
+        let placements = indices
+            .into_iter()
+            .enumerate()
+            .map(|(idx, target_idx)| PlannedShard {
+                shard_index: idx as u8,
+                target: targets[target_idx].clone(),
+            })
+            .collect();
+        Ok(StripePlan {
+            segment,
+            scheme,
+            shard_bytes,
+            placements,
+        })
+    }
+
+    /// Select replacement targets for `missing_indices` in an existing [`StripeManifest`].
+    pub fn plan_replacement(
+        &self,
+        manifest: &StripeManifest,
+        missing_indices: &[u8],
+        policy: &PlacementPolicy,
+        exclude_replicas: &BTreeSet<ReplicaId>,
+    ) -> Result<Vec<PlannedShard>> {
+        manifest.validate()?;
+        policy.validate()?;
+        if missing_indices.is_empty() {
+            return Err(Error::InvalidArgument(
+                "shard replacement requires at least one missing shard index",
+            ));
+        }
+        let total = manifest.scheme.total_shards();
+        let mut missing = BTreeSet::new();
+        for &idx in missing_indices {
+            if usize::from(idx) >= total || !missing.insert(idx) {
+                return Err(Error::InvalidArgument(
+                    "invalid or duplicate missing shard index for replacement",
+                ));
+            }
+        }
+
+        let mut surviving_nodes = Vec::with_capacity(manifest.shards.len());
+        let mut surviving_replicas = Vec::with_capacity(manifest.shards.len());
+        for placement in &manifest.shards {
+            if missing.contains(&placement.shard_index) {
+                continue;
+            }
+            surviving_replicas.push(placement.replica);
+            surviving_nodes.push(placement.node.as_str());
+        }
+
+        let indices = self.select_replacement_indices(
+            replacement_key(manifest.segment, manifest.manifest_epoch),
+            missing.len(),
+            manifest.shard_bytes,
+            policy,
+            exclude_replicas,
+            &surviving_nodes,
+            &surviving_replicas,
+        )?;
+
+        let targets = self.targets();
+        Ok(missing
+            .into_iter()
+            .zip(indices)
+            .map(|(shard_index, target_idx)| PlannedShard {
+                shard_index,
+                target: targets[target_idx].clone(),
+            })
+            .collect())
+    }
+}
+
+/// Deterministically plan a Tier 1 Quorum group (`r >= 1`, `q = r / 2 + 1`) using default policy.
 pub fn plan_quorum_group(
     group: ReplicaGroupId,
     replica_count: usize,
     required_bytes: u64,
     targets: &[ReplicaTarget],
 ) -> Result<QuorumPlan> {
-    group.validate()?;
-    if replica_count == 0 || replica_count > MAX_REPLICAS_PER_GROUP || required_bytes == 0 {
-        return Err(Error::InvalidArgument(
-            "invalid Tier 1 quorum replica count or capacity requirement",
-        ));
-    }
-    validate_targets(targets)?;
-
-    let key = quorum_key(group);
-    let members = select_disjoint(
-        key,
+    plan_quorum_group_with_policy(
+        group,
         replica_count,
         required_bytes,
         targets,
-        &BTreeSet::new(),
-        &mut BTreeSet::new(),
-        &mut BTreeSet::new(),
-        &mut BTreeMap::new(),
-    )?;
-    let primary = members[0].replica;
-    Ok(QuorumPlan {
-        group,
-        primary,
-        quorum_size: quorum_size(replica_count),
-        members,
-    })
+        &PlacementPolicy::default(),
+    )
 }
 
-/// Deterministically plan a Tier 2 erasure stripe (`RS(k, m)` or `LRC(k, l, r)`).
-///
-/// Every selected shard is strictly disjoint by `replica`, `node`, and `backing_devices`,
-/// and prefers spreading across distinct racks when declared.
+/// Deterministically plan a Tier 1 Quorum group under an explicit [`PlacementPolicy`].
+pub fn plan_quorum_group_with_policy(
+    group: ReplicaGroupId,
+    replica_count: usize,
+    required_bytes: u64,
+    targets: &[ReplicaTarget],
+    policy: &PlacementPolicy,
+) -> Result<QuorumPlan> {
+    let cluster = ClusterMap::build(1, targets.to_vec(), BTreeMap::new())?;
+    cluster.plan_quorum(group, replica_count, required_bytes, policy)
+}
+
+/// Deterministically plan a Tier 2 erasure stripe (`RS(k, m)` or `LRC(k, l, r)`) using default policy.
 pub fn plan_erasure_stripe(
     segment: SegmentId,
     scheme: ErasureScheme,
@@ -181,112 +334,55 @@ pub fn plan_erasure_stripe(
     targets: &[ReplicaTarget],
     exclude_replicas: &BTreeSet<ReplicaId>,
 ) -> Result<StripePlan> {
-    segment.validate()?;
-    scheme.validate()?;
-    if shard_bytes == 0 || shard_bytes > MAX_SEGMENT_BYTES {
-        return Err(Error::InvalidArgument(
-            "erasure stripe shard_bytes must be within 1..=MAX_SEGMENT_BYTES",
-        ));
-    }
-    validate_targets(targets)?;
-
-    let key = stripe_key(segment);
-    let chosen = select_disjoint(
-        key,
-        scheme.total_shards(),
-        shard_bytes,
-        targets,
-        exclude_replicas,
-        &mut BTreeSet::new(),
-        &mut BTreeSet::new(),
-        &mut BTreeMap::new(),
-    )?;
-    let placements = chosen
-        .into_iter()
-        .enumerate()
-        .map(|(idx, target)| PlannedShard {
-            shard_index: idx as u8,
-            target,
-        })
-        .collect();
-    Ok(StripePlan {
+    plan_stripe_with_policy(
         segment,
         scheme,
         shard_bytes,
-        placements,
-    })
+        targets,
+        exclude_replicas,
+        &PlacementPolicy::default(),
+    )
 }
 
-/// Deterministically select replacement targets for `missing_indices` in an existing
-/// [`StripeManifest`], preserving strict `replica`, `node`, and `backing_devices`
-/// disjointness with all surviving shards in the stripe.
+/// Deterministically plan a Tier 2 erasure stripe under an explicit [`PlacementPolicy`].
+pub fn plan_stripe_with_policy(
+    segment: SegmentId,
+    scheme: ErasureScheme,
+    shard_bytes: u64,
+    targets: &[ReplicaTarget],
+    exclude_replicas: &BTreeSet<ReplicaId>,
+    policy: &PlacementPolicy,
+) -> Result<StripePlan> {
+    let cluster = ClusterMap::build(1, targets.to_vec(), BTreeMap::new())?;
+    cluster.plan_stripe(segment, scheme, shard_bytes, policy, exclude_replicas)
+}
+
+/// Deterministically select replacement targets for `missing_indices` in an existing [`StripeManifest`].
 pub fn plan_shard_replacement(
     manifest: &StripeManifest,
     missing_indices: &[u8],
     targets: &[ReplicaTarget],
     exclude_replicas: &BTreeSet<ReplicaId>,
 ) -> Result<Vec<PlannedShard>> {
-    manifest.validate()?;
-    validate_targets(targets)?;
-    if missing_indices.is_empty() {
-        return Err(Error::InvalidArgument(
-            "shard replacement requires at least one missing shard index",
-        ));
-    }
-    let total = manifest.scheme.total_shards();
-    let mut missing = BTreeSet::new();
-    for &idx in missing_indices {
-        if usize::from(idx) >= total || !missing.insert(idx) {
-            return Err(Error::InvalidArgument(
-                "invalid or duplicate missing shard index for replacement",
-            ));
-        }
-    }
-
-    let target_by_replica: BTreeMap<ReplicaId, &ReplicaTarget> =
-        targets.iter().map(|t| (t.replica, t)).collect();
-
-    let mut excluded = exclude_replicas.clone();
-    let mut used_nodes = BTreeSet::<String>::new();
-    let mut used_devices = BTreeSet::<String>::new();
-    let mut used_racks = BTreeMap::<String, usize>::new();
-
-    for placement in &manifest.shards {
-        if missing.contains(&placement.shard_index) {
-            continue;
-        }
-        excluded.insert(placement.replica);
-        used_nodes.insert(placement.node.clone());
-        if let Some(target) = target_by_replica.get(&placement.replica) {
-            for dev in &target.backing_devices {
-                used_devices.insert(dev.clone());
-            }
-            if let Some(rack) = &target.rack {
-                *used_racks.entry(rack.clone()).or_default() += 1;
-            }
-        }
-    }
-
-    let key = replacement_key(manifest.segment, manifest.manifest_epoch);
-    let chosen = select_disjoint(
-        key,
-        missing.len(),
-        manifest.shard_bytes,
+    plan_shard_replacement_with_policy(
+        manifest,
+        missing_indices,
         targets,
-        &excluded,
-        &mut used_nodes,
-        &mut used_devices,
-        &mut used_racks,
-    )?;
+        exclude_replicas,
+        &PlacementPolicy::default(),
+    )
+}
 
-    Ok(missing
-        .into_iter()
-        .zip(chosen)
-        .map(|(shard_index, target)| PlannedShard {
-            shard_index,
-            target,
-        })
-        .collect())
+/// Deterministically select replacement targets under an explicit [`PlacementPolicy`].
+pub fn plan_shard_replacement_with_policy(
+    manifest: &StripeManifest,
+    missing_indices: &[u8],
+    targets: &[ReplicaTarget],
+    exclude_replicas: &BTreeSet<ReplicaId>,
+    policy: &PlacementPolicy,
+) -> Result<Vec<PlannedShard>> {
+    let cluster = ClusterMap::build(1, targets.to_vec(), BTreeMap::new())?;
+    cluster.plan_replacement(manifest, missing_indices, policy, exclude_replicas)
 }
 
 pub fn plan_quorum_bytes(bytes: &[u8]) -> Result<QuorumPlan> {
@@ -297,11 +393,12 @@ pub fn plan_quorum_bytes(bytes: &[u8]) -> Result<QuorumPlan> {
     }
     let request: QuorumPlanRequest = serde_json::from_slice(bytes)
         .map_err(|_| Error::InvalidArgument("invalid quorum placement inventory JSON"))?;
-    plan_quorum_group(
+    plan_quorum_group_with_policy(
         request.group,
         request.replica_count,
         request.required_bytes,
         &request.targets,
+        &request.policy,
     )
 }
 
@@ -323,12 +420,13 @@ pub fn plan_stripe_bytes(bytes: &[u8]) -> Result<StripePlan> {
     let request: StripePlanRequest = serde_json::from_slice(bytes)
         .map_err(|_| Error::InvalidArgument("invalid stripe placement inventory JSON"))?;
     let shard_bytes = request.scheme.shard_bytes_for(request.segment_bytes)?;
-    plan_erasure_stripe(
+    plan_stripe_with_policy(
         request.segment,
         request.scheme,
         shard_bytes,
         &request.targets,
         &request.exclude_replicas,
+        &request.policy,
     )
 }
 
@@ -359,7 +457,7 @@ fn read_bounded_file(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn validate_targets(targets: &[ReplicaTarget]) -> Result<()> {
+pub(crate) fn validate_targets(targets: &[ReplicaTarget]) -> Result<()> {
     if targets.is_empty() || targets.len() > MAX_REPLICATION_TARGETS {
         return Err(Error::InvalidArgument(
             "invalid replication target inventory bounds",
@@ -378,90 +476,23 @@ fn validate_targets(targets: &[ReplicaTarget]) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn select_disjoint(
-    placement_key: ChunkId,
-    count: usize,
-    required_bytes: u64,
-    targets: &[ReplicaTarget],
-    exclude_replicas: &BTreeSet<ReplicaId>,
-    used_nodes: &mut BTreeSet<String>,
-    used_devices: &mut BTreeSet<String>,
-    used_racks: &mut BTreeMap<String, usize>,
-) -> Result<Vec<ReplicaTarget>> {
-    // Score and sort all individually eligible candidates in a strict total order
-    // independent of input order: highest weighted rendezvous score, tie-broken by ReplicaId.
-    let mut ranked: Vec<(u64, &ReplicaTarget)> = targets
+fn select_primary(members: &[ReplicaTarget], policy: &PlacementPolicy) -> ReplicaId {
+    members
         .iter()
-        .filter(|t| {
-            !t.draining
-                && !t.unhealthy
-                && !exclude_replicas.contains(&t.replica)
-                && t.free_bytes() >= required_bytes
+        .enumerate()
+        .max_by_key(|(idx, member)| {
+            (
+                member.primary_affinity > 0,
+                member.primary_affinity >= policy.primary_affinity_min,
+                member.primary_affinity,
+                std::cmp::Reverse(*idx),
+            )
         })
-        .map(|t| (rank::score(placement_key, t.replica.0, t.weight), t))
-        .collect();
-
-    ranked.sort_unstable_by(|(sa, a), (sb, b)| sb.cmp(sa).then_with(|| b.replica.cmp(&a.replica)));
-
-    let mut chosen = Vec::with_capacity(count);
-    let mut chosen_replicas = BTreeSet::new();
-
-    for _ in 0..count {
-        // Hard invariant: strictly disjoint replica, node, and backing_devices.
-        // Soft preference: pick the least-populated rack, breaking ties by rendezvous rank.
-        let mut best_pos: Option<(usize, usize)> = None; // (rack_load, ranked_index)
-        for (idx, (_, candidate)) in ranked.iter().enumerate() {
-            if chosen_replicas.contains(&candidate.replica)
-                || used_nodes.contains(candidate.node.as_str())
-                || candidate
-                    .backing_devices
-                    .iter()
-                    .any(|dev| used_devices.contains(dev.as_str()))
-            {
-                continue;
-            }
-            let rack_load = candidate
-                .rack
-                .as_deref()
-                .map_or(0, |rack| used_racks.get(rack).copied().unwrap_or(0));
-            let better = match best_pos {
-                None => true,
-                Some((best_load, _)) => rack_load < best_load,
-            };
-            if better {
-                best_pos = Some((rack_load, idx));
-                if rack_load == 0 {
-                    // `ranked` is already sorted descending by (score, replica); first load-0
-                    // feasible candidate is optimal.
-                    break;
-                }
-            }
-        }
-
-        let Some((_, idx)) = best_pos else {
-            return Err(Error::ResourceExhausted(format!(
-                "insufficient disjoint failure domains to place {count} replication members (placed {})",
-                chosen.len()
-            )));
-        };
-
-        let (_, selected) = ranked[idx];
-        chosen_replicas.insert(selected.replica);
-        used_nodes.insert(selected.node.clone());
-        for dev in &selected.backing_devices {
-            used_devices.insert(dev.clone());
-        }
-        if let Some(rack) = &selected.rack {
-            *used_racks.entry(rack.clone()).or_default() += 1;
-        }
-        chosen.push(selected.clone());
-    }
-
-    Ok(chosen)
+        .map(|(_, member)| member.replica)
+        .expect("quorum group must contain at least one member")
 }
 
-fn quorum_key(group: ReplicaGroupId) -> ChunkId {
+pub(crate) fn quorum_key(group: ReplicaGroupId) -> ChunkId {
     let mut input = [0u8; 35];
     input[..19].copy_from_slice(b"gamja/repl/tier1/v1");
     input[19..].copy_from_slice(&group.0);
@@ -511,11 +542,16 @@ mod tests {
             replica: replica(id),
             pool: format!("{id:032x}"),
             node: node.to_owned(),
+            zone: None,
             rack: rack.map(str::to_owned),
             backing_devices: devices.iter().map(|s| (*s).to_owned()).collect(),
             capacity_bytes: 100 << 30,
             unavailable_bytes: 0,
             weight: 1,
+            media_class: MediaClass::default(),
+            tier_role: TierRole::default(),
+            labels: BTreeMap::new(),
+            primary_affinity: default_primary_affinity(),
             draining: false,
             unhealthy: false,
         }
@@ -663,7 +699,7 @@ mod tests {
             Err(Error::ResourceExhausted(_))
         ));
 
-        // JSON entrypoints roundtrip quorum and stripe plans cleanly.
+        // JSON entrypoints roundtrip quorum and stripe plans cleanly (including legacy JSON without new fields).
         let json_targets = vec![
             target(1, "node-a", Some("rack-1"), &["d1"]),
             target(2, "node-b", Some("rack-2"), &["d2"]),
@@ -675,6 +711,7 @@ mod tests {
                 replica_count: 3,
                 required_bytes: 1024,
                 targets: json_targets.clone(),
+                policy: PlacementPolicy::default(),
             })
             .unwrap(),
         )?;
@@ -686,6 +723,7 @@ mod tests {
                 segment_bytes: 64 << 20,
                 targets: json_targets,
                 exclude_replicas: BTreeSet::new(),
+                policy: PlacementPolicy::default(),
             })
             .unwrap(),
         )?;
@@ -693,6 +731,20 @@ mod tests {
             (stripe_plan.placements.len(), stripe_plan.shard_bytes),
             (3, 32 << 20)
         );
+
+        // Legacy JSON missing new optional fields deserializes with defaults cleanly.
+        let legacy_target: ReplicaTarget = serde_json::from_value(serde_json::json!({
+            "replica": replica(1),
+            "pool": format!("{:032x}", 1),
+            "node": "node-legacy",
+            "capacity_bytes": 1024
+        }))
+        .map_err(|_| Error::InvalidArgument("legacy target parse"))?;
+        assert_eq!(legacy_target.media_class, MediaClass::Ssd);
+        assert_eq!(legacy_target.tier_role, TierRole::Hybrid);
+        assert_eq!(legacy_target.primary_affinity, 100);
+        assert!(legacy_target.zone.is_none());
+        assert!(legacy_target.labels.is_empty());
         Ok(())
     }
 }

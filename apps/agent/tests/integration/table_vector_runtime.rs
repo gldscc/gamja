@@ -1,14 +1,17 @@
 //! Integration tests for `gamja-agent` Table & Vector runtime:
 //! - Durable `:7000` `TableClient` CRUD, queries, scans, 2PC, hybrid vector ANN + compaction,
 //!   CDC polling/ack, `:9090` `gamja_table_*` / `gamja_vector_*` metrics, and restart durability.
-//! - Phase 7C `TaskSupervisor` background workers (`TtlReaper`, `VectorCompactor`, `GsiApplier`)
+//! - Phase 7C `TaskSupervisor` background workers (`TtlReaper`, `SpfreshMaintainer`, `GsiApplier`)
 //!   with clean cooperative LIFO shutdown.
 //! - Tier 1 `pool::approval::Runtime` durability bridge (`ConsistentRead` `ReadFence`, stale-term
 //!   step-down, and follower write/consistent-read fencing).
 //! - `:7000` `TableSplitPort` online partition split range transfer & out-of-range write fencing.
 
 use contracts::{
-    replication::{AuthorityTerm, QuorumReplica, ReadFenceRequest, ReplicaGroupId, ReplicaId},
+    replication::{
+        AuthorityTerm, ErasureScheme, QuorumReplica, ReadFenceRequest, ReplicaGroupId, ReplicaId,
+        ShardKey, ShardMeta, ShardStore,
+    },
     table::{
         AckCdcReq, AttributeType, AttributeValue, BatchGetReq, BatchGetTableKeys, BatchWriteOp,
         BatchWriteReq, BatchWriteTableOps, CompactVectorsReq, ConditionExpr, DistanceMetric,
@@ -22,27 +25,42 @@ use contracts::{
 use gamja_agent::{
     AgentConfig, AgentNode,
     config::{EcSettings, GcSettings, MemoryLimits, StorageSettings},
-    table_runtime::{GsiRecordSink, TableRuntime, TableRuntimeConfig},
+    table_runtime::{
+        GsiRecordSink, PoolColdVectorTier, TableRuntime, TableRuntimeConfig, TableRuntimeMetrics,
+    },
 };
 use model::{Error, Result};
+use placement::replication::{MediaClass, ReplicaTarget, TierRole};
 use pool::{
     approval::{Owner, Runtime},
     replication::{
-        CatchupLog, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState, ReplicaApplier,
+        CatchupLog, LocalShardStore, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState,
+        ReplicaApplier,
     },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{Read, Write},
+    fs::OpenOptions,
+    io::{Read, Seek, SeekFrom, Write},
     net::{Ipv4Addr, SocketAddr},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
+use table::{
+    engine::{
+        TableEngine,
+        vector_tiering::{ColdVectorManifest, ColdVectorTierPort},
+    },
+    workers::SpfreshMaintainer,
+};
 use transport::{
-    ClientConfig, ReplicationClient, ServerConfig, TableClient, TableSplitPort, TaskSupervisor,
-    start_replication,
+    ClientConfig, ReplicationClient, ServerConfig, TableClient, TableSplitPort,
+    TableTelemetryMetrics, TaskSupervisor, start_replication,
 };
 use volume::Limits;
 
@@ -488,7 +506,7 @@ fn task_supervisor_runs_table_workers_and_tears_down_lifo() -> Result<()> {
         return_values: ReturnValues::None,
     })?;
 
-    // Spawn TtlReaper, VectorCompactor, and GsiApplier onto TaskSupervisor.
+    // Spawn TtlReaper, SpfreshMaintainer, and GsiApplier onto TaskSupervisor.
     let supervisor = TaskSupervisor::new();
     let teardown_order = Arc::new(Mutex::new(Vec::new()));
     let sentinel_order = teardown_order.clone();
@@ -1191,5 +1209,367 @@ fn tier1_tkv1_replicates_schema_overflow_vectors_and_survives_crash_replay_and_f
         .ok()
         .unwrap()
         .drain(Duration::from_secs(5))?;
+    Ok(())
+}
+
+struct CountingShardStore {
+    inner: Arc<LocalShardStore>,
+    get_shard_calls: AtomicUsize,
+    get_shard_range_calls: AtomicUsize,
+}
+
+impl CountingShardStore {
+    fn new(inner: Arc<LocalShardStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            get_shard_calls: AtomicUsize::new(0),
+            get_shard_range_calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn reset(&self) {
+        self.get_shard_calls.store(0, Ordering::Relaxed);
+        self.get_shard_range_calls.store(0, Ordering::Relaxed);
+    }
+
+    fn total_read_calls(&self) -> usize {
+        self.get_shard_calls.load(Ordering::Relaxed)
+            + self.get_shard_range_calls.load(Ordering::Relaxed)
+    }
+}
+
+impl ShardStore for CountingShardStore {
+    fn replica_id(&self) -> ReplicaId {
+        self.inner.replica_id()
+    }
+
+    fn put_shard(&self, meta: ShardMeta, input: &mut dyn Read) -> Result<()> {
+        self.inner.put_shard(meta, input)
+    }
+
+    fn get_shard(&self, key: ShardKey, output: &mut dyn Write) -> Result<ShardMeta> {
+        self.get_shard_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.get_shard(key, output)
+    }
+
+    fn get_shard_range(
+        &self,
+        key: ShardKey,
+        offset: u64,
+        length: u64,
+        output: &mut dyn Write,
+    ) -> Result<ShardMeta> {
+        self.get_shard_range_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.get_shard_range(key, offset, length, output)
+    }
+
+    fn head_shard(&self, key: ShardKey, verify_checksum: bool) -> Result<ShardMeta> {
+        self.inner.head_shard(key, verify_checksum)
+    }
+
+    fn delete_shard(&self, key: ShardKey) -> Result<()> {
+        self.inner.delete_shard(key)
+    }
+}
+
+fn deterministic_vec(seed: u64, dim: usize) -> Vec<f32> {
+    let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
+    let mut out = Vec::with_capacity(dim);
+    for _ in 0..dim {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let bits = ((x >> 40) as f32) / ((1u32 << 24) as f32);
+        out.push(bits * 2.0 - 1.0);
+    }
+    let norm = out.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-8);
+    for v in &mut out {
+        *v /= norm;
+    }
+    out
+}
+
+#[test]
+fn pool_cold_vector_tier_lrc_12_2_2_range_reads_and_local_xor_recovery() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("cold-tier.img");
+    let pool = pool::Pool::create_image(&img, 64 << 20, Limits::default())?;
+    let store = pool.raw_store();
+
+    let mut targets = Vec::with_capacity(16);
+    let mut local_stores = Vec::with_capacity(16);
+    let mut counting_stores = Vec::with_capacity(16);
+    let mut shard_stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
+    for idx in 1..=16u8 {
+        let rep = rid(idx);
+        let local = Arc::new(LocalShardStore::open(
+            rep,
+            dir.path().join(format!("shards-{idx:02}")),
+            store.clone(),
+        )?);
+        let counting = CountingShardStore::new(local.clone());
+        targets.push(ReplicaTarget {
+            replica: rep,
+            pool: format!("{idx:032x}"),
+            node: format!("node-{idx:02}"),
+            zone: None,
+            rack: Some(format!("rack-{}", (idx - 1) % 4)),
+            backing_devices: vec![format!("nvme-{idx:02}")],
+            capacity_bytes: 64 << 30,
+            unavailable_bytes: 0,
+            weight: 1,
+            media_class: MediaClass::default(),
+            tier_role: TierRole::default(),
+            labels: BTreeMap::new(),
+            primary_affinity: 100,
+            draining: false,
+            unhealthy: false,
+        });
+        local_stores.push(local);
+        counting_stores.push(counting.clone());
+        shard_stores.insert(rep, counting);
+    }
+
+    let cold_tier = Arc::new(PoolColdVectorTier::new(
+        store.clone(),
+        dir.path().join("sealer-scratch"),
+        gid(66),
+        None, // auto-selects ErasureScheme::LRC_12_2_2 with 16 failure-domain targets
+        targets,
+        shard_stores,
+        None,
+    )?);
+    assert_eq!(cold_tier.scheme(), ErasureScheme::LRC_12_2_2);
+
+    let engine = TableEngine::new(store.clone()).with_cold_tier(cold_tier.clone());
+    let tid = TableId(950);
+    let dim = 64usize;
+    let schema = TableSchema {
+        id: tid,
+        name: "cold-lrc-runtime".into(),
+        key_schema: KeySchema {
+            partition_key: KeyAttribute {
+                name: "pk".into(),
+                kind: AttributeType::String,
+            },
+            sort_key: Some(KeyAttribute {
+                name: "sk".into(),
+                kind: AttributeType::Number,
+            }),
+        },
+        lsis: Vec::new(),
+        gsis: Vec::new(),
+        vector_indexes: vec![VectorIndexSpec {
+            name: "vec_idx".into(),
+            vector_attr: "emb".into(),
+            dimension: dim as u16,
+            metric: DistanceMetric::Cosine,
+            quantization: QuantizationKind::RaBitQ4,
+            nlist: 4,
+        }],
+        ttl: None,
+        throughput: ProvisionedThroughput::default(),
+        created_at_ms: 1_700_000_000_000,
+    };
+    engine.create_table(&schema)?;
+
+    let mut dataset = Vec::with_capacity(260);
+    for i in 0..260usize {
+        let center = deterministic_vec((i % 6) as u64 + 10, dim);
+        let noise = deterministic_vec(i as u64 + 10_000, dim);
+        let mut mixed: Vec<f32> = center
+            .iter()
+            .zip(&noise)
+            .map(|(&c, &n)| c * 0.84 + n * 0.16)
+            .collect();
+        let norm = mixed.iter().map(|v| v * v).sum::<f32>().sqrt();
+        for v in &mut mixed {
+            *v /= norm;
+        }
+        let mut item = BTreeMap::new();
+        item.insert("pk".into(), AttributeValue::S("p0".into()));
+        item.insert("sk".into(), AttributeValue::N(i.to_string()));
+        item.insert("emb".into(), AttributeValue::V(mixed.clone()));
+        engine.put_item(&PutItemReq {
+            table_id: tid,
+            item,
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+        dataset.push(mixed);
+    }
+
+    SpfreshMaintainer::new(&engine).maintain_once(tid, "vec_idx")?;
+    let pre_seal = engine.vector_perf_metrics();
+    assert!(pre_seal.hot_extent_bytes > 0);
+    assert!(pre_seal.spfresh_splits_total >= 1);
+
+    let seal_report = engine.seal_cold_vector_lists(tid, "vec_idx", None, cold_tier.as_ref())?;
+    assert!(seal_report.sealed_lists >= 4);
+    assert!(seal_report.segment_bytes > 0);
+    assert_eq!(engine.vector_perf_metrics().hot_extent_bytes, 0);
+    assert_eq!(
+        engine.vector_perf_metrics().cold_lrc_segment_bytes,
+        seal_report.segment_bytes
+    );
+
+    // Query cold LRC(12,2,2) index with nprobe=1 -> sub-range bytes read << full segment bytes.
+    let q_res = engine.vector_query(&VectorQueryReq {
+        table_id: tid,
+        index_name: "vec_idx".into(),
+        partition_key: None,
+        vector: dataset[0].clone(),
+        top_k: 10,
+        nprobe: Some(1),
+        oversample: Some(4),
+        filter: None,
+        consistent_read: false,
+        include_vector: false,
+        include_item: false,
+    })?;
+    assert_eq!(q_res.hits.len(), 10);
+
+    let after_first_query = engine.vector_perf_metrics();
+    assert!(after_first_query.cold_cache_misses_total >= 1);
+    assert!(after_first_query.cold_lrc_range_bytes_total > 0);
+    assert!(
+        after_first_query.cold_lrc_range_bytes_total < after_first_query.cold_lrc_segment_bytes / 2,
+        "expected range_bytes ({}) << segment_bytes ({})",
+        after_first_query.cold_lrc_range_bytes_total,
+        after_first_query.cold_lrc_segment_bytes
+    );
+    assert_eq!(after_first_query.rabitq4_fastscan_queries_total, 1);
+
+    // Repeat query hits ColdPostingCache.
+    let _repeat = engine.vector_query(&VectorQueryReq {
+        table_id: tid,
+        index_name: "vec_idx".into(),
+        partition_key: None,
+        vector: dataset[0].clone(),
+        top_k: 10,
+        nprobe: Some(1),
+        oversample: Some(4),
+        filter: None,
+        consistent_read: false,
+        include_vector: false,
+        include_item: false,
+    })?;
+    assert!(
+        engine.vector_perf_metrics().cold_cache_hits_total
+            > after_first_query.cold_cache_hits_total
+    );
+
+    // Verify TableRuntimeMetrics::build_telemetry & snapshot propagate all 8 new metrics.
+    let rt_metrics = TableRuntimeMetrics::default();
+    let telemetry = rt_metrics.build_telemetry(&engine, TableTelemetryMetrics::default());
+    let snap = rt_metrics.snapshot();
+    assert_eq!(
+        telemetry.vector_cold_lrc_segment_bytes,
+        seal_report.segment_bytes
+    );
+    assert_eq!(
+        snap.vector_cold_lrc_segment_bytes,
+        seal_report.segment_bytes
+    );
+    assert_eq!(
+        telemetry.vector_cold_lrc_range_bytes_total,
+        snap.vector_cold_lrc_range_bytes_total
+    );
+    assert_eq!(telemetry.vector_rabitq4_fastscan_queries_total, 2);
+    assert_eq!(snap.vector_rabitq4_fastscan_queries_total, 2);
+
+    // Inject on-disk payload bit-rot in data shard 0 -> verify transparent LRC(12,2,2)
+    // local-XOR recovery reading ONLY 6 local peers ([1,2,3,4,5,12]) and uncached query success!
+    let vidx_id = table::keys::deterministic_index_id("vec_idx");
+    let db_snap = store.snapshot()?;
+    let meta_key = ColdVectorManifest::meta_key(tid, vidx_id)?;
+    let raw_manifest = db_snap.get(&meta_key)?.expect("cold manifest key");
+    let cold_manifest = ColdVectorManifest::decode(&raw_manifest)?;
+    drop(db_snap);
+    assert_eq!(
+        cold_manifest.stripe_manifest.scheme,
+        ErasureScheme::LRC_12_2_2
+    );
+
+    let shard0_replica = cold_manifest.stripe_manifest.shards[0].replica;
+    let shard0_idx = (shard0_replica.0[15] - 1) as usize;
+    let shard0_path = local_stores[shard0_idx].shard_path(ShardKey {
+        segment: cold_manifest.segment_id,
+        shard_index: 0,
+    });
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&shard0_path)?;
+    f.seek(SeekFrom::Start(4096))?;
+    let mut b = [0u8; 1];
+    f.read_exact(&mut b)?;
+    b[0] ^= 0xFF;
+    f.seek(SeekFrom::Start(4096))?;
+    f.write_all(&b)?;
+    f.sync_all()?;
+    drop(f);
+
+    let first_list = cold_manifest
+        .lists
+        .values()
+        .next()
+        .expect("at least 1 cold list");
+    for c in &counting_stores {
+        c.reset();
+    }
+    let mut recovered = Vec::new();
+    let repair_report = cold_tier.reader().read_range_direct(
+        &cold_manifest.stripe_manifest,
+        first_list.offset,
+        u64::from(first_list.byte_len),
+        Some(first_list.digest),
+        &mut recovered,
+    )?;
+    assert_eq!(*blake3::hash(&recovered).as_bytes(), first_list.digest);
+    assert!(repair_report.degraded);
+    assert!(repair_report.local_lrc_repair);
+    assert_eq!(repair_report.corrupted_shards, vec![0]);
+    assert_eq!(repair_report.shards_read, vec![1, 2, 3, 4, 5, 12]);
+    // LRC(12,2,2) local XOR repair for shard 0 reads ONLY local group 0 peers {1,2,3,4,5,12}.
+    for s_idx in [1usize, 2, 3, 4, 5, 12] {
+        let r_idx = (cold_manifest.stripe_manifest.shards[s_idx].replica.0[15] - 1) as usize;
+        assert!(
+            counting_stores[r_idx].total_read_calls() >= 1,
+            "expected local group-0 peer shard {s_idx} to be read"
+        );
+    }
+    for untouched in [6usize, 7, 8, 9, 10, 11, 13, 14, 15] {
+        let r_idx = (cold_manifest.stripe_manifest.shards[untouched].replica.0[15] - 1) as usize;
+        assert_eq!(
+            counting_stores[r_idx].total_read_calls(),
+            0,
+            "non-local shard {untouched} must NOT be read during LRC local XOR repair"
+        );
+    }
+
+    // Fresh TableEngine (empty S3-FIFO cold cache) transparently queries all lists despite corrupt shard 0!
+    let fresh_engine = TableEngine::new(store).with_cold_tier(cold_tier);
+    let repaired_q = fresh_engine.vector_query(&VectorQueryReq {
+        table_id: tid,
+        index_name: "vec_idx".into(),
+        partition_key: None,
+        vector: dataset[0].clone(),
+        top_k: 10,
+        nprobe: Some(4),
+        oversample: Some(4),
+        filter: None,
+        consistent_read: false,
+        include_vector: false,
+        include_item: false,
+    })?;
+    assert_eq!(repaired_q.hits.len(), 10);
+    assert_eq!(
+        fresh_engine
+            .vector_perf_metrics()
+            .rabitq4_fastscan_queries_total,
+        1
+    );
+
     Ok(())
 }

@@ -260,7 +260,7 @@ pub enum QuantizationKind {
     Float32,
     Float16,
     Int8Scalar,
-    BinaryRaBitQ,
+    RaBitQ4,
 }
 
 /// Specification of a native IVF-quantized vector index bound to a table attribute.

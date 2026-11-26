@@ -7,7 +7,7 @@ pub use super::codec_tx_cdc::{
 };
 use crate::{engine::write_tx::TableWriteTx, keys};
 use contracts::table::{
-    AttributeValue, Item, TableId, TableKey, decode_attribute_value, encode_item_into,
+    AttributeValue, Item, KeyScalar, TableId, TableKey, decode_attribute_value, encode_item_into,
 };
 use model::{Error, Result};
 use volume::{Address, Snapshot};
@@ -18,12 +18,6 @@ pub const INLINE_ROW_LIMIT: usize = 60 * 1024;
 /// Chunk size (48 KiB) for storing overflow rows and CDC records as `\x82tbl/<tid>/blob/` KV entries.
 const BLOB_CHUNK_BYTES: usize = 48 * 1024;
 
-/// Chunk size (32 KiB, 8x 4 KiB pages) for storing `GJVEC001` segments inside `volume::Store`.
-pub const VEC_SEG_CHUNK_BYTES: usize = 32 * 1024;
-
-/// Chunk size (48 KiB) for storing `SegmentKeyDir` metadata inside `volume::Store`.
-pub const VEC_KEYDIR_CHUNK_BYTES: usize = 48 * 1024;
-
 pub(super) const ROW_TAG_INLINE: u8 = 0x00;
 pub(super) const ROW_TAG_OVERFLOW: u8 = 0x01;
 pub(super) const ROW_TAG_CHUNKED: u8 = 0x02;
@@ -33,7 +27,6 @@ const VEC_DELTA_TOMBSTONE: u8 = 0x00;
 const VEC_DELTA_LIVE: u8 = 0x01;
 
 const MANIFEST_MAGIC: &[u8; 6] = b"GJVM01";
-const KEYDIR_MAGIC: &[u8; 6] = b"GJVK01";
 const SPLIT_MAGIC: &[u8; 6] = b"GJSP01";
 const COUNTERS_MAGIC: &[u8; 6] = b"GJCT01";
 
@@ -324,26 +317,51 @@ pub fn decode_vec_delta(raw: &[u8], expected_dim: usize) -> Result<Option<Vec<f3
     }
 }
 
-/// Persisted active sealed segment manifest for one vector index.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Stores raw SPFresh bytes (`GJSPFR01` / `GJSPCD01`) directly when `<= MAX_VALUE_BYTES`,
+/// spilling via chunked `/blob/` pointer only when a payload exceeds `volume::tree::MAX_VALUE_BYTES`.
+pub(crate) fn encode_raw_or_chunked_tx(
+    tx: &mut TableWriteTx,
+    table_id: TableId,
+    parent_key: &[u8],
+    bytes: &[u8],
+    old_raw: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    if bytes.len() <= volume::tree::MAX_VALUE_BYTES
+        && bytes.first().copied() != Some(ROW_TAG_CHUNKED)
+    {
+        cleanup_chunked_blob_tx(tx, old_raw, 0)?;
+        return Ok(bytes.to_vec());
+    }
+    spill_chunked_payload_tx(tx, table_id, parent_key, bytes, old_raw)
+}
+
+/// Decodes raw SPFresh bytes stored via [`encode_raw_or_chunked_tx`] from a `volume::Snapshot`.
+pub(crate) fn decode_raw_or_chunked_snap(snap: &Snapshot, raw: &[u8]) -> Result<Vec<u8>> {
+    if raw.first().copied() == Some(ROW_TAG_CHUNKED) {
+        decode_chunked_payload(&raw[1..], |k| Ok(snap.get(k)?.map(|v| v.to_vec())))
+    } else {
+        Ok(raw.to_vec())
+    }
+}
+
+/// Persisted SPFresh index manifest for one vector index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VecIndexManifest {
-    pub active_seg_id: Option<u64>,
-    pub next_seg_id: u64,
     pub vector_count: u64,
+    pub list_count: u32,
     pub total_bytes: u64,
-    pub chunk_size: u32,
-    pub key_dir_chunks: u32,
+    pub next_record_id: u64,
+    pub next_record_version: u64,
 }
 
 impl Default for VecIndexManifest {
     fn default() -> Self {
         Self {
-            active_seg_id: None,
-            next_seg_id: 1,
             vector_count: 0,
+            list_count: 0,
             total_bytes: 0,
-            chunk_size: VEC_SEG_CHUNK_BYTES as u32,
-            key_dir_chunks: 0,
+            next_record_id: 1,
+            next_record_version: 1,
         }
     }
 }
@@ -353,171 +371,88 @@ impl VecIndexManifest {
         keys::meta_key(table_id, format!("vec_manifest/{vidx_id:08x}").as_bytes())
     }
 
-    pub fn keydir_chunk_key(
-        table_id: TableId,
-        vidx_id: u32,
-        seg_id: u64,
-        chunk_idx: u32,
-    ) -> Result<Vec<u8>> {
-        keys::meta_key(
-            table_id,
-            format!("vec_keydir/{vidx_id:08x}/{seg_id:016x}/{chunk_idx:08x}").as_bytes(),
-        )
-    }
-
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(6 + 1 + 8 + 8 + 8 + 8 + 4 + 4);
+        let mut out = Vec::with_capacity(6 + 8 + 4 + 8 + 8 + 8);
         out.extend_from_slice(MANIFEST_MAGIC);
-        match self.active_seg_id {
-            None => out.push(0),
-            Some(id) => {
-                out.push(1);
-                out.extend_from_slice(&id.to_be_bytes());
-            }
-        }
-        out.extend_from_slice(&self.next_seg_id.to_be_bytes());
         out.extend_from_slice(&self.vector_count.to_be_bytes());
+        out.extend_from_slice(&self.list_count.to_be_bytes());
         out.extend_from_slice(&self.total_bytes.to_be_bytes());
-        out.extend_from_slice(&self.chunk_size.to_be_bytes());
-        out.extend_from_slice(&self.key_dir_chunks.to_be_bytes());
+        out.extend_from_slice(&self.next_record_id.to_be_bytes());
+        out.extend_from_slice(&self.next_record_version.to_be_bytes());
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 7 || &bytes[..6] != MANIFEST_MAGIC {
-            return Err(corrupt("invalid vec_manifest header"));
+        const PAYLOAD_LEN: usize = 6 + 8 + 4 + 8 + 8 + 8;
+        if bytes.len() != PAYLOAD_LEN || &bytes[..6] != MANIFEST_MAGIC {
+            return Err(corrupt("invalid vec_manifest header or payload length"));
         }
-        let mut pos = 6usize;
-        let has_seg = bytes[pos];
-        pos += 1;
-        let active_seg_id = match has_seg {
-            0 => None,
-            1 => {
-                if bytes.len() < pos + 8 {
-                    return Err(corrupt("truncated vec_manifest seg_id"));
-                }
-                let id = u64::from_be_bytes(bytes[pos..pos + 8].try_into().unwrap());
-                pos += 8;
-                Some(id)
-            }
-            _ => return Err(corrupt("invalid vec_manifest active flag")),
-        };
-        if bytes.len() != pos + 32 {
-            return Err(corrupt("invalid vec_manifest payload length"));
-        }
-        let next_seg_id = u64::from_be_bytes(bytes[pos..pos + 8].try_into().unwrap());
-        let vector_count = u64::from_be_bytes(bytes[pos + 8..pos + 16].try_into().unwrap());
-        let total_bytes = u64::from_be_bytes(bytes[pos + 16..pos + 24].try_into().unwrap());
-        let chunk_size = u32::from_be_bytes(bytes[pos + 24..pos + 28].try_into().unwrap());
-        let key_dir_chunks = u32::from_be_bytes(bytes[pos + 28..pos + 32].try_into().unwrap());
+        let vector_count = u64::from_be_bytes(bytes[6..14].try_into().unwrap());
+        let list_count = u32::from_be_bytes(bytes[14..18].try_into().unwrap());
+        let total_bytes = u64::from_be_bytes(bytes[18..26].try_into().unwrap());
+        let next_record_id = u64::from_be_bytes(bytes[26..34].try_into().unwrap());
+        let next_record_version = u64::from_be_bytes(bytes[34..42].try_into().unwrap());
         Ok(Self {
-            active_seg_id,
-            next_seg_id,
             vector_count,
+            list_count,
             total_bytes,
-            chunk_size,
-            key_dir_chunks,
+            next_record_id,
+            next_record_version,
         })
     }
 }
 
-/// Entry mapping a dense `GJVEC001` vector ID (`0..N`) to its `TableKey` and posting list index.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SegmentKeyDirEntry {
-    pub key: TableKey,
-    pub list_idx: u32,
+/// Fixed-width mapping entry stored at `spfresh_map/<vidx_id>/<comp_key>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpfreshMapEntry {
+    pub record_id: u64,
+    pub list_id: u32,
+    pub version: u64,
+    pub pk_hash: u64,
 }
 
-/// Directory mapping dense `GJVEC001` vector IDs back to `TableKey` + posting list index.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SegmentKeyDir {
-    pub entries: Vec<SegmentKeyDirEntry>,
-}
+impl SpfreshMapEntry {
+    pub const ENCODED_LEN: usize = 8 + 4 + 8 + 8;
 
-impl SegmentKeyDir {
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(10 + self.entries.len() * 32);
-        out.extend_from_slice(KEYDIR_MAGIC);
-        let count = u32::try_from(self.entries.len())
-            .map_err(|_| Error::InvalidArgument("segment key directory exceeds u32"))?;
-        out.extend_from_slice(&count.to_be_bytes());
-        for entry in &self.entries {
-            let pk_bytes = entry.key.pk.encode_order_key()?;
-            let pk_len = u16::try_from(pk_bytes.len())
-                .map_err(|_| Error::InvalidArgument("encoded pk exceeds u16"))?;
-            out.extend_from_slice(&entry.list_idx.to_be_bytes());
-            out.extend_from_slice(&pk_len.to_be_bytes());
-            out.extend_from_slice(&pk_bytes);
-            match &entry.key.sk {
-                None => out.push(0),
-                Some(sk) => {
-                    out.push(1);
-                    let sk_bytes = sk.encode_order_key()?;
-                    let sk_len = u16::try_from(sk_bytes.len())
-                        .map_err(|_| Error::InvalidArgument("encoded sk exceeds u16"))?;
-                    out.extend_from_slice(&sk_len.to_be_bytes());
-                    out.extend_from_slice(&sk_bytes);
-                }
-            }
-        }
-        Ok(out)
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0..8].copy_from_slice(&self.record_id.to_be_bytes());
+        out[8..12].copy_from_slice(&self.list_id.to_be_bytes());
+        out[12..20].copy_from_slice(&self.version.to_be_bytes());
+        out[20..28].copy_from_slice(&self.pk_hash.to_be_bytes());
+        out
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 10 || &bytes[..6] != KEYDIR_MAGIC {
-            return Err(corrupt("invalid SegmentKeyDir magic"));
+        if bytes.len() != Self::ENCODED_LEN {
+            return Err(corrupt("invalid SpfreshMapEntry length"));
         }
-        let count = u32::from_be_bytes(bytes[6..10].try_into().unwrap()) as usize;
-        let mut pos = 10usize;
-        let mut entries = Vec::with_capacity(count.min(4096));
-        for _ in 0..count {
-            if pos + 6 > bytes.len() {
-                return Err(corrupt("truncated SegmentKeyDir entry header"));
-            }
-            let list_idx = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap());
-            let pk_len = u16::from_be_bytes(bytes[pos + 4..pos + 6].try_into().unwrap()) as usize;
-            pos += 6;
-            if pos + pk_len + 1 > bytes.len() {
-                return Err(corrupt("truncated SegmentKeyDir pk"));
-            }
-            let (pk, rem) = keys::decode_order_key(&bytes[pos..pos + pk_len])?;
-            if !rem.is_empty() {
-                return Err(corrupt("trailing bytes in SegmentKeyDir pk"));
-            }
-            pos += pk_len;
-            let has_sk = bytes[pos];
-            pos += 1;
-            let sk = match has_sk {
-                0 => None,
-                1 => {
-                    if pos + 2 > bytes.len() {
-                        return Err(corrupt("truncated SegmentKeyDir sk length"));
-                    }
-                    let sk_len =
-                        u16::from_be_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
-                    pos += 2;
-                    if pos + sk_len > bytes.len() {
-                        return Err(corrupt("truncated SegmentKeyDir sk"));
-                    }
-                    let (sk_val, rem) = keys::decode_order_key(&bytes[pos..pos + sk_len])?;
-                    if !rem.is_empty() {
-                        return Err(corrupt("trailing bytes in SegmentKeyDir sk"));
-                    }
-                    pos += sk_len;
-                    Some(sk_val)
-                }
-                _ => return Err(corrupt("invalid SegmentKeyDir sk flag")),
-            };
-            entries.push(SegmentKeyDirEntry {
-                key: TableKey { pk, sk },
-                list_idx,
-            });
-        }
-        if pos != bytes.len() {
-            return Err(corrupt("trailing bytes in SegmentKeyDir"));
-        }
-        Ok(Self { entries })
+        Ok(Self {
+            record_id: u64::from_be_bytes(bytes[0..8].try_into().unwrap()),
+            list_id: u32::from_be_bytes(bytes[8..12].try_into().unwrap()),
+            version: u64::from_be_bytes(bytes[12..20].try_into().unwrap()),
+            pk_hash: u64::from_be_bytes(bytes[20..28].try_into().unwrap()),
+        })
     }
+}
+
+/// Computes a deterministic 64-bit partition-key hash for `PostingList` metadata pruning.
+pub fn pk_hash_u64(pk: &KeyScalar) -> Result<u64> {
+    let pk_ord = pk.encode_order_key()?;
+    let digest = blake3::hash(&pk_ord);
+    Ok(u64::from_le_bytes(
+        digest.as_bytes()[..8].try_into().unwrap(),
+    ))
+}
+
+/// Encodes a `TableKey` for `spfresh_id/<vidx_id>/<id_be>`.
+pub fn encode_spfresh_table_key(key: &TableKey) -> Result<Vec<u8>> {
+    key.encode_composite_key()
+}
+
+/// Decodes a `TableKey` from `spfresh_id/<vidx_id>/<id_be>`.
+pub fn decode_spfresh_table_key(bytes: &[u8]) -> Result<TableKey> {
+    keys::decode_composite_table_key(bytes)
 }
 
 /// Partition split epoch & active key-range fence persisted per table.

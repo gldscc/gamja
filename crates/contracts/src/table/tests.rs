@@ -44,7 +44,7 @@ fn sample_schema() -> TableSchema {
             vector_attr: "embedding".to_owned(),
             dimension: 4,
             metric: DistanceMetric::Cosine,
-            quantization: QuantizationKind::BinaryRaBitQ,
+            quantization: QuantizationKind::RaBitQ4,
             nlist: 64,
         }],
         ttl: Some(TtlSpec {

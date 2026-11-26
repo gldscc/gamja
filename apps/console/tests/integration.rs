@@ -1376,6 +1376,14 @@ async fn console_exposes_table_vector_observability_and_guarded_compaction() -> 
         vector_segments: 2,
         vector_segment_bytes: 16_384,
         vector_compacted_delta_total: 90,
+        vector_hot_extent_bytes: 24_576,
+        vector_cold_lrc_range_bytes_total: 4_096,
+        vector_cold_lrc_segment_bytes: 131_072,
+        vector_cold_cache_hits_total: 14,
+        vector_cold_cache_misses_total: 3,
+        vector_spfresh_splits_total: 6,
+        vector_spfresh_merges_total: 2,
+        vector_rabitq4_fastscan_queries_total: 15,
         tables: vec![TableMetricsSnapshot {
             table_id: TableId(7),
             item_count: 250,
@@ -1497,6 +1505,32 @@ async fn console_exposes_table_vector_observability_and_guarded_compaction() -> 
     assert_eq!(
         cluster["table_telemetry"]["vector_compacted_delta_total"],
         90
+    );
+    assert_eq!(
+        cluster["table_telemetry"]["vector_hot_extent_bytes"],
+        24_576
+    );
+    assert_eq!(
+        cluster["table_telemetry"]["vector_cold_lrc_range_bytes_total"],
+        4_096
+    );
+    assert_eq!(
+        cluster["table_telemetry"]["vector_cold_lrc_segment_bytes"],
+        131_072
+    );
+    assert_eq!(
+        cluster["table_telemetry"]["vector_cold_cache_hits_total"],
+        14
+    );
+    assert_eq!(
+        cluster["table_telemetry"]["vector_cold_cache_misses_total"],
+        3
+    );
+    assert_eq!(cluster["table_telemetry"]["vector_spfresh_splits_total"], 6);
+    assert_eq!(cluster["table_telemetry"]["vector_spfresh_merges_total"], 2);
+    assert_eq!(
+        cluster["table_telemetry"]["vector_rabitq4_fastscan_queries_total"],
+        15
     );
     assert!(
         (cluster["table_telemetry"]["vector_recall_ratio"]

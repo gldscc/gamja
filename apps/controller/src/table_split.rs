@@ -22,8 +22,15 @@ use contracts::{
     table::{PartitionDirectorySnapshot, PartitionRange},
 };
 use model::{Error, Result};
-use placement::replication::{ReplicaTarget, plan_quorum_group};
-use std::{collections::BTreeSet, net::SocketAddr, time::Duration};
+use placement::{
+    MediaClass, TierRole, default_primary_affinity,
+    replication::{ReplicaTarget, plan_quorum_group},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    time::Duration,
+};
 use transport::{
     ClientConfig, SplitPartitionReply, SplitPartitionRequest, TableClient, TableSplitPort,
     pki::{PeerPrincipal, unix_now_ms},
@@ -420,11 +427,16 @@ fn build_replica_targets(agents: &[AgentRecord]) -> Vec<ReplicaTarget> {
             replica: agent.replica_id,
             pool: candidate_pool,
             node: agent.node_id.clone(),
+            zone: None,
             rack: (!agent.rack.is_empty()).then(|| agent.rack.clone()),
             backing_devices: Vec::new(),
             capacity_bytes,
             unavailable_bytes,
             weight: 1,
+            media_class: MediaClass::default(),
+            tier_role: TierRole::default(),
+            labels: BTreeMap::new(),
+            primary_affinity: default_primary_affinity(),
             draining: matches!(agent.node_state, NodeState::Draining | NodeState::Cordoned),
             unhealthy: matches!(agent.node_state, NodeState::Fenced | NodeState::Maintenance),
         });

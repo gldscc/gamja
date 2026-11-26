@@ -8,7 +8,7 @@ use contracts::{
     },
 };
 use model::{Error, Result};
-use placement::replication::ReplicaTarget;
+use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
 use pool::replication::{AutoSealReport, ClusterSnapshot, RetireStripeReport};
 use std::{collections::BTreeMap, sync::Arc, thread};
 
@@ -240,11 +240,16 @@ impl ReplicationCluster {
             replica: self.config.replica_id,
             pool: self.pool_id_hex.clone(),
             node: self.node_id.clone(),
+            zone: None,
             rack: self.rack.clone(),
             backing_devices: self.config.backing_devices.clone(),
             capacity_bytes: local_capacity,
             unavailable_bytes: local_unavailable,
             weight: 1,
+            media_class: MediaClass::default(),
+            tier_role: TierRole::default(),
+            labels: BTreeMap::new(),
+            primary_affinity: default_primary_affinity(),
             draining: false,
             unhealthy: false,
         });
@@ -255,11 +260,16 @@ impl ReplicationCluster {
                 replica: peer.config.replica_id,
                 pool: peer.config.pool_id_hex(),
                 node: peer.config.node.clone(),
+                zone: None,
                 rack: peer.config.rack.clone(),
                 backing_devices: peer.config.backing_devices.clone(),
                 capacity_bytes: peer.config.capacity_bytes,
                 unavailable_bytes: peer.config.unavailable_bytes,
                 weight: peer.config.weight,
+                media_class: MediaClass::default(),
+                tier_role: TierRole::default(),
+                labels: BTreeMap::new(),
+                primary_affinity: default_primary_affinity(),
                 draining: peer.config.draining,
                 unhealthy: peer.config.unhealthy || !reachable,
             });

@@ -3,8 +3,8 @@
 use crate::{
     engine::{
         codec::{
-            SplitFenceState, TableCounters, VecIndexManifest, cleanup_chunked_blob_tx, corrupt,
-            decode_lsi_value, decode_row_from_write_tx, encode_cdc_for_write_tx, encode_lsi_value,
+            SplitFenceState, TableCounters, cleanup_chunked_blob_tx, corrupt, decode_lsi_value,
+            decode_row_from_write_tx, encode_cdc_for_write_tx, encode_lsi_value,
             encode_row_for_write_tx, encode_vec_delta_live, encode_vec_delta_tombstone,
             stored_row_logical_bytes,
         },
@@ -123,7 +123,7 @@ pub fn apply_item_transition(
 
     project_lsis(tx, schema, key, old_item, new_item)?;
     project_ttl(tx, schema, key, old_item, new_item)?;
-    project_vec_deltas(tx, schema, key, old_item, new_item)?;
+    project_vec_deltas(tx, schema, key, new_item)?;
 
     if old_item.is_none() && new_item.is_none() {
         return Ok(());
@@ -323,7 +323,6 @@ fn project_vec_deltas(
     tx: &mut TableWriteTx,
     schema: &TableSchema,
     key: &TableKey,
-    old_item: Option<&Item>,
     new_item: Option<&Item>,
 ) -> Result<()> {
     for vidx in &schema.vector_indexes {
@@ -348,14 +347,13 @@ fn project_vec_deltas(
         if let Some(vec) = new_vec {
             tx.put(&vd_key, &encode_vec_delta_live(vec)?)?;
         } else {
-            let had_old_vec = old_item.is_some_and(|o| o.contains_key(&vidx.vector_attr));
-            let has_sealed = tx
-                .get(&VecIndexManifest::meta_key(schema.id, vidx_id)?)?
-                .and_then(|raw| VecIndexManifest::decode(&raw).ok())
-                .is_some_and(|m| m.active_seg_id.is_some());
-            if has_sealed && had_old_vec {
+            let comp_key = key.encode_composite_key()?;
+            let in_spfresh = tx
+                .get(&keys::spfresh_map_key(schema.id, vidx_id, &comp_key)?)?
+                .is_some();
+            if in_spfresh {
                 tx.put(&vd_key, &encode_vec_delta_tombstone())?;
-            } else if had_old_vec || tx.get(&vd_key)?.is_some() {
+            } else if tx.get(&vd_key)?.is_some() {
                 tx.delete(&vd_key)?;
             }
         }

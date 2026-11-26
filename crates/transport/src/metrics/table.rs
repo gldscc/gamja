@@ -23,6 +23,14 @@ pub struct TableTelemetryMetrics {
     pub vector_segments: u64,
     pub vector_segment_bytes: u64,
     pub vector_compacted_delta_total: u64,
+    pub vector_hot_extent_bytes: u64,
+    pub vector_cold_lrc_range_bytes_total: u64,
+    pub vector_cold_lrc_segment_bytes: u64,
+    pub vector_cold_cache_hits_total: u64,
+    pub vector_cold_cache_misses_total: u64,
+    pub vector_spfresh_splits_total: u64,
+    pub vector_spfresh_merges_total: u64,
+    pub vector_rabitq4_fastscan_queries_total: u64,
     pub tables: Vec<TableMetricsSnapshot>,
 }
 
@@ -46,6 +54,14 @@ impl Default for TableTelemetryMetrics {
             vector_segments: 0,
             vector_segment_bytes: 0,
             vector_compacted_delta_total: 0,
+            vector_hot_extent_bytes: 0,
+            vector_cold_lrc_range_bytes_total: 0,
+            vector_cold_lrc_segment_bytes: 0,
+            vector_cold_cache_hits_total: 0,
+            vector_cold_cache_misses_total: 0,
+            vector_spfresh_splits_total: 0,
+            vector_spfresh_merges_total: 0,
+            vector_rabitq4_fastscan_queries_total: 0,
             tables: Vec::new(),
         }
     }
@@ -182,6 +198,14 @@ impl TableRpcMetrics {
             vector_segments: 0,
             vector_segment_bytes: self.vector_segment_bytes_last.load(Ordering::Relaxed),
             vector_compacted_delta_total: self.vector_compacted_delta_total.load(Ordering::Relaxed),
+            vector_hot_extent_bytes: 0,
+            vector_cold_lrc_range_bytes_total: 0,
+            vector_cold_lrc_segment_bytes: 0,
+            vector_cold_cache_hits_total: 0,
+            vector_cold_cache_misses_total: 0,
+            vector_spfresh_splits_total: 0,
+            vector_spfresh_merges_total: 0,
+            vector_rabitq4_fastscan_queries_total: 0,
             tables: Vec::new(),
         }
     }

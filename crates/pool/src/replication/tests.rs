@@ -18,7 +18,7 @@ use filesystem::{
     model::{Kind, SetAttributes},
 };
 use model::{DatasetId, Error, ObjectCondition, ObjectReference, Result};
-use placement::replication::ReplicaTarget;
+use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
@@ -344,11 +344,16 @@ fn make_target(idx: u8, rack: &str) -> ReplicaTarget {
         replica: id_replica(idx),
         pool: format!("{idx:032x}"),
         node: format!("node-{idx:02}"),
+        zone: None,
         rack: Some(rack.to_owned()),
         backing_devices: vec![format!("nvme-{idx:02}")],
         capacity_bytes: 100 << 30,
         unavailable_bytes: 0,
         weight: 1,
+        media_class: MediaClass::default(),
+        tier_role: TierRole::default(),
+        labels: BTreeMap::new(),
+        primary_affinity: default_primary_affinity(),
         draining: false,
         unhealthy: false,
     }

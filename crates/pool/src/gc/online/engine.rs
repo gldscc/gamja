@@ -245,6 +245,7 @@ impl OnlineGcEngine {
             .and_then(|c| c.checked_add(survey.stages))
             .and_then(|c| c.checked_add(survey.shared_manifests))
             .and_then(|c| c.checked_add(survey.block_references))
+            .and_then(|c| c.checked_add(survey.extent_refs.saturating_mul(2)))
             .and_then(|c| c.checked_add(128))
             .ok_or(Error::InvalidArgument("online GC mark bound overflow"))?;
         let pages = mark::Marks::pages_for(maximum)?;
@@ -401,7 +402,7 @@ impl OnlineGcEngine {
                 }
                 Ok(())
             })?;
-            crate::blob::references::visit_checked(
+            crate::gc::visit_group_payloads_checked(
                 &snap_verify,
                 snap_verify.root(),
                 &check,

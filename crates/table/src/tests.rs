@@ -3,7 +3,7 @@
 use crate::{
     engine::{DurabilityBridge, TableEngine, WriteContext},
     keys,
-    workers::{GsiApplier, TtlReaper, VectorCompactor},
+    workers::{GsiApplier, SpfreshMaintainer, TtlReaper},
 };
 use contracts::table::{
     AbortTransactReq, AttributeType, AttributeValue, BatchGetReq, BatchGetTableKeys, BatchWriteOp,
@@ -291,7 +291,7 @@ fn atomic_primary_lsi_ttl_vector_crash_reopen_durability() -> Result<()> {
 }
 
 #[test]
-fn recall_at_10_across_float32_int8_and_binary_rabitq() -> Result<()> {
+fn recall_at_10_across_float32_int8_and_rabitq4() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let dim = 64usize;
     let total_vecs = 240usize;
@@ -350,7 +350,7 @@ fn recall_at_10_across_float32_int8_and_binary_rabitq() -> Result<()> {
     for (idx, (quant, min_recall)) in [
         (QuantizationKind::Float32, 0.90),
         (QuantizationKind::Int8Scalar, 0.90),
-        (QuantizationKind::BinaryRaBitQ, 0.85),
+        (QuantizationKind::RaBitQ4, 0.90),
     ]
     .into_iter()
     .enumerate()
@@ -370,7 +370,7 @@ fn recall_at_10_across_float32_int8_and_binary_rabitq() -> Result<()> {
                 return_values: ReturnValues::None,
             })?;
         }
-        let compact = VectorCompactor::new(&engine).compact_once(tid, "vec-idx")?;
+        let compact = SpfreshMaintainer::new(&engine).maintain_once(tid, "vec-idx")?;
         assert_eq!(compact.compacted_vectors, total_vecs as u64);
         assert!(compact.segment_bytes >= 4096);
 
@@ -433,7 +433,7 @@ fn hybrid_pk_pruned_filtered_vector_search_across_delta_and_sealed() -> Result<(
             return_values: ReturnValues::None,
         })?;
     }
-    VectorCompactor::new(&engine).compact_once(tid, "vec-idx")?;
+    SpfreshMaintainer::new(&engine).maintain_once(tid, "vec-idx")?;
 
     // Hot delta updates: delete (tenant-a, 1), update (tenant-a, 3) to best match, add hot (tenant-a, 4)
     engine.delete_item(&DeleteItemReq {
@@ -526,8 +526,8 @@ fn hybrid_pk_pruned_filtered_vector_search_across_delta_and_sealed() -> Result<(
     assert_eq!(sks, vec![3, 4, 5]);
     assert!(res.hits[0].item.as_ref().unwrap().contains_key("emb"));
 
-    // Verify vec_delta was cleared on second compaction and old segment chunks removed
-    let c2 = VectorCompactor::new(&engine).compact_once(tid, "vec-idx")?;
+    // Verify vec_delta was cleared on second maintenance pass
+    let c2 = SpfreshMaintainer::new(&engine).maintain_once(tid, "vec-idx")?;
     assert_eq!(c2.compacted_vectors, 6);
     let snap = store.snapshot()?;
     let delta_pfx = keys::vec_delta_index_prefix(tid, keys::deterministic_index_id("vec-idx"))?;
@@ -1082,7 +1082,7 @@ fn query_parallel_scan_batch_cdc_applier_and_durability_bridge() -> Result<()> {
 }
 
 #[test]
-fn pk_pruned_binary_rabitq_recall_matches_unfiltered_and_caches_segments() -> Result<()> {
+fn pk_pruned_rabitq4_recall_matches_unfiltered_and_caches_segments() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = Arc::new(open_test_store(&dir.path().join("pk-rabitq.img")));
     let engine = TableEngine::new(store);
@@ -1098,7 +1098,7 @@ fn pk_pruned_binary_rabitq_recall_matches_unfiltered_and_caches_segments() -> Re
         let mut schema = make_schema(
             tid,
             &format!("pk-rabitq-{t_idx}"),
-            QuantizationKind::BinaryRaBitQ,
+            QuantizationKind::RaBitQ4,
             dim as u16,
             8,
         );
@@ -1142,9 +1142,9 @@ fn pk_pruned_binary_rabitq_recall_matches_unfiltered_and_caches_segments() -> Re
             })?;
         }
 
-        VectorCompactor::new(&engine).compact_once(tid, "vec-idx")?;
+        SpfreshMaintainer::new(&engine).maintain_once(tid, "vec-idx")?;
         let vidx_id = keys::deterministic_index_id("vec-idx");
-        assert!(engine.vector_segments.read().is_empty());
+        assert!(engine.spfresh_indexes.read().is_empty());
 
         let vec_metric = crate::engine::codec::to_vector_metric(metric);
         let mut total_hits = 0usize;
@@ -1192,12 +1192,12 @@ fn pk_pruned_binary_rabitq_recall_matches_unfiltered_and_caches_segments() -> Re
         }
         let recall = total_hits as f64 / (n_queries * 10) as f64;
         assert!(
-            recall >= 0.85,
-            "PK-pruned BinaryRaBitQ {metric:?} recall={recall:.3} expected >= 0.85"
+            recall >= 0.90,
+            "PK-pruned RaBitQ4 {metric:?} recall={recall:.3} expected >= 0.90"
         );
-        assert!(engine.vector_segments.read().contains_key(&(tid, vidx_id)));
+        assert!(engine.spfresh_indexes.read().contains_key(&(tid, vidx_id)));
 
-        // Compaction invalidates cached segment and advances seg_id cleanly
+        // Compaction invalidates cached index and advances global_version cleanly
         engine.put_item(&PutItemReq {
             table_id: tid,
             item: make_item(
@@ -1212,8 +1212,8 @@ fn pk_pruned_binary_rabitq_recall_matches_unfiltered_and_caches_segments() -> Re
             condition: None,
             return_values: ReturnValues::None,
         })?;
-        VectorCompactor::new(&engine).compact_once(tid, "vec-idx")?;
-        assert!(!engine.vector_segments.read().contains_key(&(tid, vidx_id)));
+        SpfreshMaintainer::new(&engine).maintain_once(tid, "vec-idx")?;
+        assert!(!engine.spfresh_indexes.read().contains_key(&(tid, vidx_id)));
     }
     Ok(())
 }
@@ -1239,7 +1239,7 @@ fn vector_query_respects_include_item_false_and_2pc_binary_codec() -> Result<()>
             return_values: ReturnValues::None,
         })?;
     }
-    VectorCompactor::new(&engine).compact_once(tid, "vec-idx")?;
+    SpfreshMaintainer::new(&engine).maintain_once(tid, "vec-idx")?;
 
     // include_item: false without filter skips row decode and returns item: None
     let no_item = engine.vector_query(&VectorQueryReq {
@@ -1320,54 +1320,684 @@ fn vector_query_respects_include_item_false_and_2pc_binary_codec() -> Result<()>
 }
 
 #[test]
-fn store_segment_source_chunk_cache_and_lru_eviction() -> Result<()> {
-    use vector::SegmentSource;
-
+fn spfresh_lire_split_merge_lazy_load_and_ttl_propagation() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let store = Arc::new(open_test_store(&dir.path().join("chunk-cache.img")));
+    let store = Arc::new(open_test_store(&dir.path().join("spfresh-lire.img")));
     let engine = TableEngine::new(store.clone());
     let tid = TableId(811);
-    let schema = make_schema(tid, "chunk-cache", QuantizationKind::Float32, 4, 1);
+    let dim = 16usize;
+    let schema = make_schema(
+        tid,
+        "spfresh-lire",
+        QuantizationKind::RaBitQ4,
+        dim as u16,
+        4,
+    );
     engine.create_table(&schema)?;
+    let vidx_id = keys::deterministic_index_id("vec-idx");
+    let maintainer = SpfreshMaintainer::new(&engine);
 
-    // Write 6 small 64-byte chunks under seg_id=1, vidx_id=7
-    let chunk_size = 64u32;
-    let total_chunks = 6u32;
-    let total_bytes = (chunk_size * total_chunks) as u64;
+    // 1. Seed 180 vectors in two distinct spatial clusters so LIRE splits (> max_list_size=128)
+    let mut ops = Vec::with_capacity(180);
+    for i in 0..180i64 {
+        let mut v = unit_vec(i as u64 + 1, dim);
+        if i < 165 {
+            // Cluster A around +e0
+            v[0] = v[0].abs() + 4.0;
+            let expires_at = if i >= 140 { Some(100) } else { Some(999_999) };
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= norm;
+            }
+            ops.push(BatchWriteOp::Put(make_item(
+                "pk-a",
+                i,
+                i,
+                "cluster-a",
+                "title",
+                expires_at,
+                Some(v),
+            )));
+        } else {
+            // Cluster B around -e0 (15 items, < min_list_size=16 after split or small cluster)
+            v[0] = -(v[0].abs() + 4.0);
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= norm;
+            }
+            ops.push(BatchWriteOp::Put(make_item(
+                "pk-b",
+                i,
+                i,
+                "cluster-b",
+                "title",
+                Some(999_999),
+                Some(v),
+            )));
+        }
+    }
+    for chunk in ops.chunks(25) {
+        engine.batch_write(&BatchWriteReq {
+            tables: vec![BatchWriteTableOps {
+                table_id: tid,
+                ops: chunk.to_vec(),
+            }],
+        })?;
+    }
+
+    let c1 = maintainer.maintain_once(tid, "vec-idx")?;
+    assert_eq!(c1.compacted_vectors, 180);
+    assert!(c1.segment_bytes > 0);
+
+    let snap = store.snapshot()?;
+    let manifest_key = crate::engine::codec::VecIndexManifest::meta_key(tid, vidx_id)?;
+    let m1 = crate::engine::codec::VecIndexManifest::decode(
+        &snap.get(&manifest_key)?.expect("manifest"),
+    )?;
+    assert_eq!(m1.vector_count, 180);
+    assert!(m1.list_count >= 2, "expected LIRE split into >= 2 lists");
+
+    // Incremental append of 2 vectors into one cluster without full rebuild.
+    let dir_before = crate::engine::store_io::load_centroid_directory(&snap, tid, vidx_id)?
+        .expect("spfresh_dir");
+    drop(snap);
+    for extra_sk in 1000..1002i64 {
+        let mut v = vec![0.0; dim];
+        v[0] = 1.0;
+        engine.put_item(&PutItemReq {
+            table_id: tid,
+            item: make_item(
+                "pk-a",
+                extra_sk,
+                extra_sk,
+                "cluster-a",
+                "inc",
+                Some(999_999),
+                Some(v),
+            ),
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+    }
+    let c_inc = maintainer.maintain_once(tid, "vec-idx")?;
+    assert_eq!(c_inc.compacted_vectors, 182);
+    let snap = store.snapshot()?;
+    let m1 = crate::engine::codec::VecIndexManifest::decode(
+        &snap.get(&manifest_key)?.expect("manifest"),
+    )?;
+    assert_eq!(m1.vector_count, 182);
+    let dir_after_inc = crate::engine::store_io::load_centroid_directory(&snap, tid, vidx_id)?
+        .expect("spfresh_dir");
+    let unchanged_lists = dir_before
+        .entries
+        .iter()
+        .filter(|old_e| {
+            dir_after_inc
+                .entries
+                .iter()
+                .any(|new_e| new_e.list_id == old_e.list_id && new_e.version == old_e.version)
+        })
+        .count();
+    assert!(
+        unchanged_lists >= 1,
+        "expected untouched lists to keep exact version on incremental append"
+    );
+
+    // Verify zero duplicate live VectorRecordIds across all persisted posting lists.
+    let dir1 = crate::engine::store_io::load_centroid_directory(&snap, tid, vidx_id)?
+        .expect("spfresh_dir");
+    let mut live_ids = BTreeSet::new();
+    for entry in &dir1.entries {
+        assert!(entry.count as usize <= dir1.config.max_list_size);
+        let list = crate::engine::store_io::load_posting_list(&snap, tid, vidx_id, entry.list_id)?;
+        for &id in &list.record_ids {
+            assert!(live_ids.insert(id), "duplicate live VectorRecordId {id}");
+        }
+    }
+    assert_eq!(live_ids.len(), 182);
+    drop(snap);
+
+    // 2. Lazy posting list loading: nprobe=1 only loads 1 posting list, never untouched lists.
+    let q_res = engine.vector_query(&VectorQueryReq {
+        table_id: tid,
+        index_name: "vec-idx".into(),
+        partition_key: None,
+        vector: {
+            let mut q = vec![0.0; dim];
+            q[0] = 1.0;
+            q
+        },
+        top_k: 5,
+        nprobe: Some(1),
+        oversample: Some(2),
+        filter: None,
+        consistent_read: false,
+        include_vector: false,
+        include_item: true,
+    })?;
+    assert_eq!(q_res.hits.len(), 5);
+    assert_eq!(q_res.probed_lists, 1);
+    {
+        let cache = engine.spfresh_indexes.read();
+        let cached = cache.get(&(tid, vidx_id)).expect("cached spfresh index");
+        assert_eq!(cached.cached_list_count(), 1);
+    }
+
+    // 3. TTL reaping writes vec_delta tombstones; SpfreshMaintainer removes them & triggers LIRE merge.
+    let reaped = TtlReaper::new(&engine).reap_expired_once(tid, 500, 64)?;
+    assert_eq!(reaped, 25);
+
+    // Delete enough items from pk-b and pk-a so a list drops below min_list_size (16) and merges.
+    for i in 0..135i64 {
+        engine.delete_item(&DeleteItemReq {
+            table_id: tid,
+            key: TableKey {
+                pk: KeyScalar::String("pk-a".into()),
+                sk: Some(KeyScalar::Number(i.to_string())),
+            },
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+    }
+    let c2 = maintainer.maintain_once(tid, "vec-idx")?;
+    assert_eq!(c2.compacted_vectors, 22);
+
+    let snap2 = store.snapshot()?;
+    let m2 = crate::engine::codec::VecIndexManifest::decode(
+        &snap2.get(&manifest_key)?.expect("manifest"),
+    )?;
+    assert_eq!(m2.vector_count, 22);
+    assert!(
+        m2.list_count < m1.list_count || m2.list_count == 1,
+        "expected LIRE merge to reduce list_count from {} (got {})",
+        m1.list_count,
+        m2.list_count
+    );
+
+    let dir2 = crate::engine::store_io::load_centroid_directory(&snap2, tid, vidx_id)?
+        .expect("spfresh_dir");
+    assert!(dir2.global_version > dir1.global_version);
+    let mut live_ids_after = BTreeSet::new();
+    for entry in &dir2.entries {
+        let list = crate::engine::store_io::load_posting_list(&snap2, tid, vidx_id, entry.list_id)?;
+        for &id in &list.record_ids {
+            assert!(
+                live_ids_after.insert(id),
+                "duplicate live VectorRecordId {id} after merge"
+            );
+        }
+    }
+    assert_eq!(live_ids_after.len(), 22);
+
+    // Query after TTL reap + delete + merge returns only surviving live items (sk in 135..140, 165..180, or 1000..1002).
+    let after_q = engine.vector_query(&VectorQueryReq {
+        table_id: tid,
+        index_name: "vec-idx".into(),
+        partition_key: None,
+        vector: {
+            let mut q = vec![0.0; dim];
+            q[0] = 1.0;
+            q
+        },
+        top_k: 22,
+        nprobe: Some(4),
+        oversample: Some(2),
+        filter: None,
+        consistent_read: false,
+        include_vector: false,
+        include_item: false,
+    })?;
+    assert_eq!(after_q.hits.len(), 22);
+    for hit in &after_q.hits {
+        let sk: i64 = match &hit.key.sk {
+            Some(KeyScalar::Number(s)) => s.parse::<f64>().unwrap().round() as i64,
+            _ => panic!("expected numeric sk"),
+        };
+        assert!(
+            (135..140).contains(&sk) || (165..180).contains(&sk) || (1000..1002).contains(&sk),
+            "unexpected deleted/reaped sk {sk} in query hits"
+        );
+    }
+
+    // 4. Oversized (> 64 KiB) PostingList chunked spill & delete cleanup in store_io.
+    let big_dim = 1024usize;
+    let big_cfg = vector::spfresh::SpfreshConfig::new(
+        big_dim,
+        vector::DistanceMetric::Cosine,
+        vector::QuantizerKind::Float32,
+    );
+    let mut big_list = vector::spfresh::PostingList::new(&big_cfg, 77, 1, vec![0.0; big_dim]);
+    for r in 0..24u64 {
+        big_list.append_vector(r + 1, 1, r, &unit_vec(r + 500, big_dim))?;
+    }
+    assert!(big_list.encode()?.len() > volume::tree::MAX_VALUE_BYTES);
     let ctx = WriteContext {
         table_id: tid,
         kind: crate::engine::WriteOpKind::VectorCompact,
     };
     engine.execute_write_tx(tid, &ctx, |tx| {
-        for c in 0..total_chunks {
-            let k = keys::vec_seg_chunk_key(tid, 7, 1, c)?;
-            let val = vec![c as u8; chunk_size as usize];
-            tx.put(&k, &val)?;
-        }
+        crate::engine::store_io::write_posting_list(tx, tid, 99, &big_list)?;
         Ok(())
     })?;
+    let snap3 = store.snapshot()?;
+    let reloaded = crate::engine::store_io::load_posting_list(&snap3, tid, 99, 77)?;
+    assert_eq!(reloaded.len(), 24);
+    drop(snap3);
+    engine.execute_write_tx(tid, &ctx, |tx| {
+        let removed_bytes = crate::engine::store_io::delete_posting_list(tx, tid, 99, 77)?;
+        assert!(removed_bytes > volume::tree::MAX_VALUE_BYTES as u64);
+        Ok(())
+    })?;
+    let snap4 = store.snapshot()?;
+    assert!(matches!(
+        crate::engine::store_io::load_posting_list(&snap4, tid, 99, 77),
+        Err(Error::NotFound)
+    ));
+    Ok(())
+}
 
-    let src = crate::engine::store_io::StoreSegmentSource::from_store(
-        store,
-        tid,
-        7,
-        1,
-        total_bytes,
-        chunk_size,
-    )?;
+type MockColdShardMap = std::collections::HashMap<
+    contracts::replication::SegmentId,
+    (contracts::replication::StripeManifest, Vec<Vec<u8>>),
+>;
 
-    // Read adjacent offsets inside chunk 0 (hit on second read) and across all 6 chunks (LRU eviction)
-    let mut buf = [0u8; 16];
-    src.read_at(0, &mut buf)?;
-    assert_eq!(buf, [0u8; 16]);
-    src.read_at(32, &mut buf)?;
-    assert_eq!(buf, [0u8; 16]);
-    for c in 1..total_chunks {
-        src.read_at((c * chunk_size) as u64, &mut buf)?;
-        assert_eq!(buf, [c as u8; 16]);
+struct MockLrcColdTier {
+    scheme: contracts::replication::ErasureScheme,
+    shards: parking_lot::Mutex<MockColdShardMap>,
+}
+
+impl MockLrcColdTier {
+    fn new() -> Self {
+        Self {
+            scheme: contracts::replication::ErasureScheme::LRC_12_2_2,
+            shards: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        }
     }
-    // Re-read chunk 0 after eviction
-    src.read_at(16, &mut buf)?;
-    assert_eq!(buf, [0u8; 16]);
+}
+
+impl crate::engine::vector_tiering::ColdVectorTierPort for MockLrcColdTier {
+    fn scheme(&self) -> contracts::replication::ErasureScheme {
+        self.scheme
+    }
+
+    fn seal_segment(
+        &self,
+        segment_id: contracts::replication::SegmentId,
+        bytes: &[u8],
+    ) -> Result<contracts::replication::StripeManifest> {
+        use contracts::replication::{
+            ReplicaGroupId, ReplicaId, ShardDigest, ShardPlacement, StripeManifest, StripeState,
+        };
+        let shard_bytes = self.scheme.shard_bytes_for(bytes.len() as u64)?;
+        let k = self.scheme.data_shards();
+        let total = self.scheme.total_shards();
+        let mut all_shards = vec![vec![0u8; shard_bytes as usize]; total];
+        for (idx, shard) in all_shards.iter_mut().take(k).enumerate() {
+            let start = idx * shard_bytes as usize;
+            if start < bytes.len() {
+                let end = (start + shard_bytes as usize).min(bytes.len());
+                shard[..end - start].copy_from_slice(&bytes[start..end]);
+            }
+        }
+        // Compute local XOR parities for the two 6-shard LRC groups.
+        let group_size = k / 2;
+        for (g, parity_idx) in [k, k + 1].into_iter().enumerate() {
+            let mut acc = vec![0u8; shard_bytes as usize];
+            for src in &all_shards[g * group_size..(g + 1) * group_size] {
+                for (a, &b) in acc.iter_mut().zip(src) {
+                    *a ^= b;
+                }
+            }
+            all_shards[parity_idx] = acc;
+        }
+        // Compute simple deterministic parity bytes for global parity slots.
+        for (p_off, parity_idx) in [k + 2, k + 3].into_iter().enumerate() {
+            let mut acc = vec![0u8; shard_bytes as usize];
+            for (d_idx, src) in all_shards[..k].iter().enumerate() {
+                let factor = (d_idx as u8).wrapping_add((p_off as u8) + 1);
+                for (a, &b) in acc.iter_mut().zip(src) {
+                    *a ^= b.wrapping_mul(factor);
+                }
+            }
+            all_shards[parity_idx] = acc;
+        }
+
+        let placements: Vec<ShardPlacement> = all_shards
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ShardPlacement {
+                shard_index: i as u8,
+                replica: ReplicaId([(i + 1) as u8; 16]),
+                node: format!("node-{i:02}"),
+                digest: ShardDigest::from_bytes(s),
+            })
+            .collect();
+        let manifest = StripeManifest {
+            version: StripeManifest::VERSION,
+            segment: segment_id,
+            group: ReplicaGroupId([9u8; 16]),
+            manifest_epoch: 1,
+            scheme: self.scheme,
+            segment_bytes: bytes.len() as u64,
+            shard_bytes,
+            segment_digest: ShardDigest::from_bytes(bytes),
+            shards: placements,
+            state: StripeState::Sealed,
+            hot_local_released: true,
+        };
+        manifest.validate()?;
+        self.shards
+            .lock()
+            .insert(segment_id, (manifest.clone(), all_shards));
+        Ok(manifest)
+    }
+
+    fn read_range_direct(
+        &self,
+        manifest: &contracts::replication::StripeManifest,
+        offset: u64,
+        length: u64,
+        expected_digest: Option<[u8; 32]>,
+        output: &mut dyn std::io::Write,
+    ) -> Result<u64> {
+        let guard = self.shards.lock();
+        let (_, shards) = guard.get(&manifest.segment).ok_or(Error::NotFound)?;
+        let end = offset
+            .checked_add(length)
+            .filter(|&e| e <= manifest.segment_bytes)
+            .ok_or(Error::InvalidArgument("range exceeds segment_bytes"))?;
+        if length == 0 {
+            return Ok(0);
+        }
+        let shard_bytes = manifest.shard_bytes;
+        let first_shard = (offset / shard_bytes) as usize;
+        let last_shard = ((end - 1) / shard_bytes) as usize;
+        let mut buf = Vec::with_capacity(length as usize);
+        for (s_idx, shard) in shards
+            .iter()
+            .enumerate()
+            .take(last_shard + 1)
+            .skip(first_shard)
+        {
+            let shard_start = (s_idx as u64) * shard_bytes;
+            let local_start = offset.saturating_sub(shard_start) as usize;
+            let local_end = (end - shard_start).min(shard_bytes) as usize;
+            buf.extend_from_slice(&shard[local_start..local_end]);
+        }
+        if let Some(expected) = expected_digest
+            && *blake3::hash(&buf).as_bytes() != expected
+        {
+            return Err(Error::Corruption(
+                "MockLrcColdTier BLAKE3 verification failed".into(),
+            ));
+        }
+        output.write_all(&buf)?;
+        Ok(length)
+    }
+}
+
+#[test]
+fn one_hop_extent_rerank_zero_vec_list_keys_and_cold_lrc_range_tiering() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(open_test_store(&dir.path().join("cold-lrc.img")));
+    let cold_tier = Arc::new(MockLrcColdTier::new());
+    // Tight 20 KiB S3-FIFO cold cache budget to exercise hits, misses, and eviction.
+    let engine = TableEngine::new(store.clone())
+        .with_cold_tier(cold_tier.clone())
+        .with_cold_cache_bytes(20 * 1024);
+
+    let tid = TableId(901);
+    let dim = 64usize;
+    let total_vecs = 260usize;
+    let schema = make_schema(
+        tid,
+        "cold-lrc-idx",
+        QuantizationKind::RaBitQ4,
+        dim as u16,
+        4,
+    );
+    engine.create_table(&schema)?;
+
+    let mut dataset = Vec::with_capacity(total_vecs);
+    for i in 0..total_vecs {
+        let center = unit_vec((i % 6) as u64 + 10, dim);
+        let noise = unit_vec(i as u64 + 20_000, dim);
+        let mut mixed: Vec<f32> = center
+            .iter()
+            .zip(&noise)
+            .map(|(&c, &n)| c * 0.82 + n * 0.18)
+            .collect();
+        let norm = mixed.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for x in &mut mixed {
+            *x /= norm;
+        }
+        dataset.push(mixed.clone());
+        engine.put_item(&PutItemReq {
+            table_id: tid,
+            item: make_item("pk-0", i as i64, i as i64, "t", "v", None, Some(mixed)),
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+    }
+
+    SpfreshMaintainer::new(&engine).maintain_once(tid, "vec-idx")?;
+    let vidx_id = keys::deterministic_index_id("vec-idx");
+    let perf_after_hot = engine.vector_perf_metrics();
+    assert!(perf_after_hot.hot_extent_bytes > 0);
+    assert!(perf_after_hot.spfresh_splits_total >= 1);
+
+    // 1. Assert ZERO `\x82tbl/.../vec_list/` keys exist and `\x82ext/vec/` + `\x82ext/vraw/` exist.
+    let snap = store.snapshot()?;
+    let mut vec_ext_count = 0usize;
+    let mut raw_ext_count = 0usize;
+    crate::engine::store_io::scan_snapshot_prefix(
+        &snap,
+        &keys::table_prefix(tid)?,
+        None,
+        true,
+        |k, _v| {
+            assert!(
+                !k.windows(b"/vec_list/".len()).any(|w| w == b"/vec_list/"),
+                "legacy vec_list B+Tree key must not exist"
+            );
+            Ok(true)
+        },
+    )?;
+    crate::engine::store_io::scan_snapshot_prefix(
+        &snap,
+        &keys::vec_list_extent_index_prefix(tid, vidx_id)?,
+        None,
+        true,
+        |_k, v| {
+            volume::extent::ExtentRef::decode(v)?;
+            vec_ext_count += 1;
+            Ok(true)
+        },
+    )?;
+    crate::engine::store_io::scan_snapshot_prefix(
+        &snap,
+        &keys::vec_raw_extent_index_prefix(tid, vidx_id)?,
+        None,
+        true,
+        |_k, v| {
+            volume::extent::ExtentRef::decode(v)?;
+            raw_ext_count += 1;
+            Ok(true)
+        },
+    )?;
+    let dir_hot = crate::engine::store_io::load_centroid_directory(&snap, tid, vidx_id)?
+        .expect("spfresh_dir");
+    assert_eq!(vec_ext_count, dir_hot.entries.len());
+    assert_eq!(raw_ext_count, dir_hot.entries.len());
+    drop(snap);
+
+    // 2. Hot query uses batched read_bytes_batch rerank and strips raw_vecs from CachedSpfreshIndex.
+    let q_hot = engine.vector_query(&VectorQueryReq {
+        table_id: tid,
+        index_name: "vec-idx".into(),
+        partition_key: None,
+        vector: dataset[0].clone(),
+        top_k: 10,
+        nprobe: Some(2),
+        oversample: Some(4),
+        filter: None,
+        consistent_read: false,
+        include_vector: false,
+        include_item: false,
+    })?;
+    assert_eq!(q_hot.hits.len(), 10);
+    assert_eq!(
+        engine.vector_perf_metrics().rabitq4_fastscan_queries_total,
+        1
+    );
+    {
+        let cache = engine.spfresh_indexes.read();
+        let cached = cache.get(&(tid, vidx_id)).expect("cached spfresh index");
+        assert_eq!(cached.cached_raw_vecs_bytes(), 0);
+    }
+
+    // 3. Seal all lists to Cold Tier 2 LRC(12,2,2) and verify hot `\x82ext/` keys are deleted.
+    let seal_report = engine.seal_cold_vector_lists(tid, "vec-idx", None, cold_tier.as_ref())?;
+    assert_eq!(seal_report.sealed_lists, dir_hot.entries.len());
+    assert!(seal_report.segment_bytes > 0);
+    assert!(seal_report.deleted_hot_bytes > 0);
+    assert_eq!(engine.vector_perf_metrics().hot_extent_bytes, 0);
+    assert_eq!(
+        engine.vector_perf_metrics().cold_lrc_segment_bytes,
+        seal_report.segment_bytes
+    );
+
+    let snap_after_seal = store.snapshot()?;
+    let mut remaining_hot = 0usize;
+    crate::engine::store_io::scan_snapshot_prefix(
+        &snap_after_seal,
+        &keys::vec_list_extent_index_prefix(tid, vidx_id)?,
+        None,
+        true,
+        |_, _| {
+            remaining_hot += 1;
+            Ok(true)
+        },
+    )?;
+    crate::engine::store_io::scan_snapshot_prefix(
+        &snap_after_seal,
+        &keys::vec_raw_extent_index_prefix(tid, vidx_id)?,
+        None,
+        true,
+        |_, _| {
+            remaining_hot += 1;
+            Ok(true)
+        },
+    )?;
+    assert_eq!(remaining_hot, 0);
+    assert!(
+        crate::engine::vector_tiering::load_cold_manifest_snap(&snap_after_seal, tid, vidx_id)?
+            .is_some()
+    );
+    drop(snap_after_seal);
+
+    // 4. Cold Tier 2 query fetches only touched lists + candidate raw vectors (<< full segment) and
+    //    achieves >= 0.90 Recall@10, with cache hits on repeat query.
+    let mut total_hits = 0usize;
+    let n_queries = 6usize;
+    for q_idx in 0..n_queries {
+        let mut query = dataset[q_idx * 19].clone();
+        let noise = unit_vec(q_idx as u64 + 77_000, dim);
+        for (x, n) in query.iter_mut().zip(&noise) {
+            *x += *n * 0.05;
+        }
+        let norm = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for x in &mut query {
+            *x /= norm;
+        }
+        let mut dists: Vec<(f32, String)> = dataset
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                (
+                    vector::DistanceMetric::Cosine.distance(&query, v),
+                    format!("{i}"),
+                )
+            })
+            .collect();
+        dists.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let truth: BTreeSet<String> = dists.into_iter().take(10).map(|(_, s)| s).collect();
+
+        let res = engine.vector_query(&VectorQueryReq {
+            table_id: tid,
+            index_name: "vec-idx".into(),
+            partition_key: None,
+            vector: query,
+            top_k: 10,
+            nprobe: Some(2),
+            oversample: Some(6),
+            filter: None,
+            consistent_read: false,
+            include_vector: false,
+            include_item: false,
+        })?;
+        assert_eq!(res.hits.len(), 10);
+        for hit in &res.hits {
+            if let Some(KeyScalar::Number(sk)) = &hit.key.sk
+                && truth.contains(sk)
+            {
+                total_hits += 1;
+            }
+        }
+    }
+    let cold_recall = total_hits as f64 / (n_queries * 10) as f64;
+    assert!(
+        cold_recall >= 0.90,
+        "Cold Tier 2 Recall@10 was {cold_recall:.3}, expected >= 0.90"
+    );
+
+    let before_repeat = engine.vector_perf_metrics();
+    assert!(before_repeat.cold_cache_misses_total >= 1);
+    assert!(before_repeat.cold_lrc_range_bytes_total > 0);
+    assert!(
+        before_repeat.cold_lrc_range_bytes_total < before_repeat.cold_lrc_segment_bytes * 2,
+        "expected range bytes ({}) to remain far below reading full segment per query",
+        before_repeat.cold_lrc_range_bytes_total
+    );
+
+    // Immediate repeat of query 0 exercises ColdPostingCache hits (not re-reading list bytes).
+    let _repeat = engine.vector_query(&VectorQueryReq {
+        table_id: tid,
+        index_name: "vec-idx".into(),
+        partition_key: None,
+        vector: dataset[0].clone(),
+        top_k: 10,
+        nprobe: Some(1),
+        oversample: Some(2),
+        filter: None,
+        consistent_read: false,
+        include_vector: false,
+        include_item: false,
+    })?;
+    let after_repeat = engine.vector_perf_metrics();
+    assert!(after_repeat.cold_cache_hits_total > before_repeat.cold_cache_hits_total);
+
+    // 5. Incremental upsert touching a Cold list migrates that list cleanly back to hot extents,
+    //    and delete_table removes all remaining hot `\x82ext/` keys.
+    engine.put_item(&PutItemReq {
+        table_id: tid,
+        item: make_item(
+            "pk-0",
+            9999,
+            9999,
+            "t",
+            "warmed",
+            None,
+            Some(dataset[0].clone()),
+        ),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    let c_reheat = SpfreshMaintainer::new(&engine).maintain_once(tid, "vec-idx")?;
+    assert_eq!(c_reheat.compacted_vectors, (total_vecs + 1) as u64);
+    assert!(engine.vector_perf_metrics().hot_extent_bytes > 0);
+
+    engine.delete_table(tid)?;
+    assert_eq!(engine.vector_perf_metrics().hot_extent_bytes, 0);
     Ok(())
 }

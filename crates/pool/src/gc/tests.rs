@@ -708,3 +708,99 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
     assert_eq!(data, b"new");
     Ok(())
 }
+
+#[test]
+fn offline_and_online_gc_protect_live_extent_refs_and_reclaim_once_deleted() -> Result<()> {
+    use contracts::agent::OnlineGcRequest;
+    use volume::extent::{EXTENT_REF_PREFIX, ExtentRef};
+
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("extent-gc.img");
+    let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default())?;
+
+    let mut ext_key = EXTENT_REF_PREFIX.to_vec();
+    ext_key.extend_from_slice(b"vec/1/0");
+
+    let payload_a = input(256 * 1024, 777);
+    let addr_a = pool.raw_store().transaction(|tx| {
+        let addr = tx.append_bytes(&payload_a)?;
+        let ext = ExtentRef {
+            address: addr,
+            byte_len: payload_a.len() as u32,
+            flags: 1,
+        };
+        tx.put(&ext_key, &ext.encode())?;
+        Ok(addr)
+    })?;
+    // Close the active data segment so offline/online GC see it as a closed physical segment.
+    pool.raw_store().seal_active_data_segments()?;
+
+    // 1. Offline GC (`collect`) protects the live `\x82ext/` extent.
+    pool.drain(Duration::from_secs(2))?;
+    let offline_live = collect(&pool, Options::default())?;
+    assert!(offline_live.physical.retained_segments >= 1);
+    drop(pool);
+
+    // Reopen and verify extent payload is intact via batched direct I/O.
+    let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default())?;
+    let snap = pool.raw_store().snapshot()?;
+    let mut got_a = vec![0u8; payload_a.len()];
+    snap.read_bytes_batch(&mut [(addr_a, got_a.as_mut_slice())])?;
+    assert_eq!(got_a, payload_a);
+    drop(snap);
+
+    // 2. Online Epoch GC (`OnlineGcEngine`) protects live `\x82ext/` closed segments.
+    let engine = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?;
+    let online_live = engine.run_once(OnlineGcRequest::default())?;
+    assert!(online_live.ran);
+    assert_eq!(online_live.reclaimed_bytes, 0);
+
+    // Verify payload is still readable after OnlineGcEngine run.
+    let snap = pool.raw_store().snapshot()?;
+    let mut verify_a = vec![0u8; payload_a.len()];
+    snap.read_bytes_batch(&mut [(addr_a, verify_a.as_mut_slice())])?;
+    assert_eq!(verify_a, payload_a);
+
+    // 3. Delete `\x82ext/` record while `snap` is still pinned: Online GC defers reclamation!
+    pool.raw_store().transaction(|tx| tx.delete(&ext_key))?;
+    let online_pinned = engine.run_once(OnlineGcRequest::default())?;
+    assert!(online_pinned.ran);
+    assert_eq!(online_pinned.reclaimed_bytes, 0);
+    assert!(pool.raw_store().queued_pending_free_segments() >= 1);
+
+    // Old pinned snapshot still reads `addr_a` safely while pinned!
+    let mut pinned_a = vec![0u8; payload_a.len()];
+    snap.read_bytes_batch(&mut [(addr_a, pinned_a.as_mut_slice())])?;
+    assert_eq!(pinned_a, payload_a);
+    drop(snap);
+
+    // 4. Once older snapshot drops, Online Epoch GC automatically reclaims the segment!
+    let online_reclaimed = engine.run_once(OnlineGcRequest::default())?;
+    assert!(online_reclaimed.ran);
+    assert!(
+        online_reclaimed.reclaimed_bytes >= volume::SEGMENT_BYTES,
+        "expected OnlineGcEngine to reclaim deleted extent segment, got {online_reclaimed:?}"
+    );
+    assert_eq!(pool.raw_store().queued_pending_free_segments(), 0);
+
+    // 5. Also verify offline GC (`collect`) reclaims deleted `\x82ext/` segments cleanly.
+    let payload_b = input(128 * 1024, 888);
+    pool.raw_store().transaction(|tx| {
+        let addr = tx.append_bytes(&payload_b)?;
+        let ext = ExtentRef {
+            address: addr,
+            byte_len: payload_b.len() as u32,
+            flags: 2,
+        };
+        tx.put(&ext_key, &ext.encode())
+    })?;
+    pool.raw_store().seal_active_data_segments()?;
+    pool.raw_store().transaction(|tx| tx.delete(&ext_key))?;
+    pool.drain(Duration::from_secs(2))?;
+    let offline_reclaimed = collect(&pool, Options::default())?;
+    assert!(
+        offline_reclaimed.physical.free_segments >= 1,
+        "expected offline GC to free deleted extent segment, got {offline_reclaimed:?}"
+    );
+    Ok(())
+}

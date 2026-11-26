@@ -18,6 +18,7 @@ pub(super) struct OnlineSurvey {
     pub(super) shared_manifests: u64,
     pub(super) locators: u64,
     pub(super) block_references: u64,
+    pub(super) extent_refs: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +54,9 @@ pub(super) fn survey_online(
         seen += 1;
         if crate::block::approval::checkpointed_reference(row.key(), row.value())?.is_some() {
             add(&mut survey.block_references, 1)?;
+        }
+        if row.key().starts_with(volume::extent::EXTENT_REF_PREFIX) {
+            add(&mut survey.extent_refs, 1)?;
         }
         if let Some(kind) = row
             .key()
@@ -154,6 +158,44 @@ pub(super) fn mark_roots_online(
             }
         }
     }
+
+    // 5. Trace live 1-hop `\x82ext/` physical extent references so Online Epoch GC protects
+    //    referenced closed segments and reclaims them once deleted and all readers drop.
+    let ext_prefix = volume::extent::EXTENT_REF_PREFIX;
+    let mut extents = source.try_clone()?.export(Some(ext_prefix))?;
+    let mut ext_seen = 0u64;
+    while let Some(row) = extents.next_row()? {
+        if ext_seen.is_multiple_of(256) {
+            check()?;
+        }
+        ext_seen += 1;
+        if !row.key().starts_with(ext_prefix) {
+            break;
+        }
+        let ext = volume::extent::ExtentRef::decode(row.value())?;
+        let total_key = mark::segment_total(ext.address);
+        let live_key = mark::segment(ext.address);
+        if volume::journal::is_segment_address(ext.address) {
+            if marks.get(&total_key)?.is_none() {
+                let size = source.journal_segment_bytes(ext.address)?;
+                marks.add(&total_key, size)?;
+            }
+            if marks.get(&live_key)?.is_none() {
+                let size = source.journal_segment_bytes(ext.address)?;
+                marks.add(&live_key, size)?;
+            }
+        } else {
+            let total = marks.add(&total_key, u64::from(ext.byte_len))?;
+            if total > SEGMENT_BYTES - PAGE_BYTES as u64 {
+                return Err(corrupt("extent payload bytes exceed segment capacity"));
+            }
+            let live = marks.add(&live_key, u64::from(ext.byte_len))?;
+            if live > SEGMENT_BYTES - PAGE_BYTES as u64 {
+                return Err(corrupt("live extent bytes exceed segment capacity"));
+            }
+        }
+    }
+    drop(extents);
     Ok(())
 }
 

@@ -4,7 +4,7 @@
 //! and slim `gamja` CLI) and proves:
 //! 1. DynamoDB JSON 1.0 SigV4 CRUD, Query (`PK+SK` & `LSI`), `ConditionExpression`,
 //!    `TransactWriteItems` (commit + conditional abort), and background `TTL` expiration.
-//! 2. Hybrid Filtered Vector Search (`PK` pruning + `Int8Scalar` & `BinaryRaBitQ` ANN + exact SIMD
+//! 2. Hybrid Filtered Vector Search (`PK` pruning + `Int8Scalar` & `RaBitQ4` ANN + exact SIMD
 //!    rerank) achieving `Recall@10 >= 0.90` with measured p50/p99 latency.
 //! 3. Online `SplitPartition` under live write/read traffic with zero lost writes and automatic
 //!    gateway `PartitionMoved` rerouting.
@@ -32,7 +32,8 @@ use std::{
     cmp::Ordering as CmpOrdering,
     collections::BTreeSet,
     fs,
-    net::SocketAddr,
+    io::{Read, Write},
+    net::{SocketAddr, TcpStream},
     path::Path,
     sync::{
         Arc,
@@ -122,6 +123,37 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
         verify_dynamo_crud_lsi_tx_and_ttl(&http, gw_addr, &ctrl_origin, &admin_pki).await;
         verify_hybrid_vector_recall_and_latency(&http, gw_addr, &ctrl_origin, &admin_pki).await;
 
+        let prom_bodies: Vec<String> = agent_metrics[..2]
+            .iter()
+            .map(|&addr| scrape_prometheus_metrics(addr))
+            .collect();
+        for body in &prom_bodies {
+            assert!(!body.contains("GJVEC001"), "legacy GJVEC001 found in :9090 metrics");
+            assert!(!body.contains("BinaryRaBitQ"), "legacy BinaryRaBitQ found in :9090 metrics");
+            assert!(!body.contains("IVF"), "legacy IVF found in :9090 metrics");
+        }
+        let sum_metric = |name: &str| -> u64 {
+            prom_bodies
+                .iter()
+                .filter_map(|b| parse_prom_metric_u64(b, name))
+                .sum()
+        };
+        let total_vec_queries = sum_metric("gamja_vector_queries_total");
+        let total_fastscan = sum_metric("gamja_vector_rabitq4_fastscan_queries_total");
+        let total_hot_bytes = sum_metric("gamja_vector_hot_extent_bytes");
+        let total_segments = sum_metric("gamja_vector_segments");
+        let total_compacted = sum_metric("gamja_vector_compacted_delta_vectors_total");
+        let total_splits = sum_metric("gamja_vector_spfresh_splits_total");
+        let total_merges = sum_metric("gamja_vector_spfresh_merges_total");
+        eprintln!(
+            "E2E Prometheus :9090 Scraped [standalone cluster]: vector_queries_total={total_vec_queries}, rabitq4_fastscan_queries_total={total_fastscan}, vector_segments={total_segments}, hot_extent_bytes={total_hot_bytes}, compacted_delta_vectors_total={total_compacted}, spfresh_splits_total={total_splits}, spfresh_merges_total={total_merges}"
+        );
+        assert!(total_vec_queries >= 40, "expected >=40 vector queries, got {total_vec_queries}");
+        assert!(total_fastscan >= 20, "expected >=20 RaBitQ4 FastScan queries, got {total_fastscan}");
+        assert!(total_segments >= 2, "expected >=2 SPFresh vector segments, got {total_segments}");
+        assert!(total_hot_bytes > 0, "expected hot_extent_bytes > 0");
+        assert!(total_compacted >= 152, "expected >=152 compacted vectors, got {total_compacted}");
+
         let _agent3 = spawn_standalone_agent(
             dir.path(),
             "agent-3",
@@ -138,6 +170,40 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
     });
 }
 
+fn scrape_prometheus_metrics(addr: SocketAddr) -> String {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .unwrap_or_else(|e| panic!("connect {addr} /metrics: {e}"));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    write!(
+        stream,
+        "GET /metrics HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    raw.split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_owned())
+        .unwrap_or(raw)
+}
+
+fn parse_prom_metric_u64(body: &str, name: &str) -> Option<u64> {
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((metric, val)) = line.rsplit_once(' ')
+            && metric == name
+            && let Ok(parsed) = val.parse::<u64>()
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
 async fn verify_hybrid_vector_recall_and_latency(
     http: &reqwest::Client,
     gw_addr: SocketAddr,
@@ -150,10 +216,7 @@ async fn verify_hybrid_vector_recall_and_latency(
     let (vectors_a, queries) = build_clustered_vectors(0x5150_9D01, DIM, 4, PER_PK, QUERIES);
     let (vectors_b, _) = build_clustered_vectors(0x9999_1234, DIM, 4, PER_PK, 1);
 
-    for (table_name, quant) in [
-        ("vec_int8_tbl", "INT8"),
-        ("vec_rabitq_tbl", "BINARY_RABITQ"),
-    ] {
+    for (table_name, quant) in [("vec_int8_tbl", "INT8"), ("vec_rabitq_tbl", "RABITQ4")] {
         let (s, created) = dynamo_op(
             http,
             gw_addr,
@@ -663,9 +726,9 @@ fn table_vector_e2e_tier1_primary_failover_rpo0() {
                 "VectorIndexes": [{
                     "IndexName": "emb_idx",
                     "VectorAttribute": "emb",
-                    "Dimension": 4,
+                    "Dimension": 16,
                     "DistanceMetric": "COSINE",
-                    "Quantization": "FLOAT32",
+                    "Quantization": "RABITQ4",
                     "Nlist": 2
                 }]
             }),
@@ -673,9 +736,8 @@ fn table_vector_e2e_tier1_primary_failover_rpo0() {
         .await;
         assert_eq!(s, 200, "CreateTable failover_tbl failed: {created}");
 
-        for i in 0..10 {
-            let angle = (i as f32) * 0.1;
-            let vec = vec![angle.cos(), angle.sin(), 0.0, 0.0];
+        let (vecs, _) = build_clustered_vectors(0xFA11_0001, 16, 2, 20, 1);
+        for (i, vec) in vecs.iter().enumerate() {
             let (s, body) = dynamo_op(
                 &http,
                 gw_addr,
@@ -694,21 +756,42 @@ fn table_vector_e2e_tier1_primary_failover_rpo0() {
             assert_eq!(s, 200, "pre-failover PutItem row-{i:02} failed: {body}");
         }
 
+        // Compact vectors on Primary via SPFresh maintainer so TKV1 OP_EXTENT_PUT replicates
+        // 1-hop `b"\x82ext/vec/"` extents onto followers before Primary SIGKILL!
+        let compact_out = run_bin_ok(
+            "gamja",
+            &[
+                "table",
+                "compact-vectors",
+                "failover_tbl",
+                "emb_idx",
+                "--controller",
+                &ctrl_origin,
+                "--pki-dir",
+                admin_pki.to_str().unwrap(),
+            ],
+            &[],
+        );
+        let compact_json: Value = serde_json::from_slice(&compact_out.stdout).unwrap();
+        assert_eq!(compact_json["compacted_vectors"].as_u64(), Some(20));
+
         let (ctrl_ca, ctrl_cert, ctrl_key) = read_pki_bundle(&admin_pki);
         let agent_cli = |addr: SocketAddr| {
             AgentClient::with_tls(ClientConfig::mtls(addr), &ctrl_ca, &ctrl_cert, &ctrl_key)
                 .unwrap()
         };
+        let target_order = agent_cli(agent_addrs[0]).status().unwrap().committed_order;
+        assert!(target_order >= 22);
         let repl_deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let f2 = agent_cli(agent_addrs[1]).status().unwrap();
             let f3 = agent_cli(agent_addrs[2]).status().unwrap();
-            if f2.applied_order >= 11 && f3.applied_order >= 11 {
+            if f2.applied_order >= target_order && f3.applied_order >= target_order {
                 break;
             }
             assert!(
                 Instant::now() < repl_deadline,
-                "followers did not apply table+vector quorum commits: f2={f2:?} f3={f3:?}"
+                "followers did not apply table+vector quorum commits ({target_order}): f2={f2:?} f3={f3:?}"
             );
             thread::sleep(Duration::from_millis(50));
         }
@@ -764,7 +847,7 @@ fn table_vector_e2e_tier1_primary_failover_rpo0() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
-        for i in 0..10 {
+        for i in 0..20 {
             let (s, got) = dynamo_op(
                 &http,
                 gw_addr,
@@ -787,14 +870,32 @@ fn table_vector_e2e_tier1_primary_failover_rpo0() {
             &json!({
                 "TableName": "failover_tbl",
                 "IndexName": "emb_idx",
-                "Vector": [1.0, 0.0, 0.0, 0.0],
+                "Vector": vecs[0],
                 "TopK": 3,
+                "Nprobe": 2,
+                "Oversample": 4,
                 "ConsistentRead": true
             }),
         )
         .await;
         assert_eq!(s, 200, "post-failover QueryVectors failed: {vresp}");
         assert_eq!(vresp["Hits"][0]["Key"]["pk"]["S"], "row-00");
+
+        let prom = scrape_prometheus_metrics(agent_metrics[promoted_idx]);
+        assert!(!prom.contains("GJVEC001"), "legacy GJVEC001 found after failover");
+        assert!(!prom.contains("BinaryRaBitQ"), "legacy BinaryRaBitQ found after failover");
+        assert!(!prom.contains("IVF"), "legacy IVF found after failover");
+        let q_cnt = parse_prom_metric_u64(&prom, "gamja_vector_queries_total").unwrap_or(0);
+        let fastscan_cnt =
+            parse_prom_metric_u64(&prom, "gamja_vector_rabitq4_fastscan_queries_total").unwrap_or(0);
+        let seg_cnt = parse_prom_metric_u64(&prom, "gamja_vector_segments").unwrap_or(0);
+        let seg_bytes = parse_prom_metric_u64(&prom, "gamja_vector_segment_bytes").unwrap_or(0);
+        eprintln!(
+            "E2E Prometheus :9090 Scraped [post-failover promoted node]: vector_queries_total={q_cnt}, rabitq4_fastscan_queries_total={fastscan_cnt}, vector_segments={seg_cnt}, vector_segment_bytes={seg_bytes}"
+        );
+        assert!(q_cnt >= 1, "expected >=1 vector query on promoted primary, got {q_cnt}");
+        assert!(fastscan_cnt >= 1, "expected >=1 RaBitQ4 FastScan query on promoted primary, got {fastscan_cnt}");
+        assert!(seg_cnt >= 1, "expected >=1 SPFresh vector segment on promoted primary, got {seg_cnt}");
 
         let (s, post_put) = dynamo_op(
             &http,
@@ -806,7 +907,7 @@ fn table_vector_e2e_tier1_primary_failover_rpo0() {
                     "pk": {"S": "row-post"},
                     "sk": {"N": "100"},
                     "payload": {"S": "post-failover-committed"},
-                    "emb": {"V": [0.0, 0.0, 1.0, 0.0]}
+                    "emb": {"V": vecs[1]}
                 }
             }),
         )

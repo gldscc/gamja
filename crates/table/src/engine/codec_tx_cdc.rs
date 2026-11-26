@@ -353,7 +353,7 @@ pub const fn to_vector_quantizer(q: QuantizationKind) -> vector::QuantizerKind {
         QuantizationKind::Float32 => vector::QuantizerKind::Float32,
         QuantizationKind::Float16 => vector::QuantizerKind::Float16,
         QuantizationKind::Int8Scalar => vector::QuantizerKind::Int8Scalar,
-        QuantizationKind::BinaryRaBitQ => vector::QuantizerKind::BinaryRaBitQ,
+        QuantizationKind::RaBitQ4 => vector::QuantizerKind::RaBitQ4,
     }
 }
 

@@ -1,43 +1,35 @@
-//! Disk-native SIMD-accelerated IVF-quantized vector engine.
+//! Disk-native SIMD-accelerated SPFresh LIRE quantized vector engine.
 //!
 //! `unsafe` code is strictly isolated inside [`simd`]; all quantization,
-//! K-means training, `GJVEC001` segment serialization/verification, and bounded
+//! K-means training, SPFresh LIRE posting-list/directory codecs, and bounded
 //! Top-K search modules forbid `unsafe`.
 
 #![deny(unsafe_code)]
 
 pub mod f16;
+pub mod fastscan;
+pub mod fwht;
 pub mod kmeans;
 pub mod quantizer;
-pub mod search;
-pub mod segment;
+pub mod rabitq4;
 pub mod simd;
+pub mod spfresh;
 
 #[cfg(test)]
 mod tests;
 
+pub use fastscan::{FastScanBlock32, QueryLut4};
+pub use fwht::FwhtRotator;
 pub use kmeans::{KmeansConfig, KmeansModel, train_kmeans};
 pub use model::{Error, Result};
 pub use quantizer::{
-    BinaryQuantizer, Float16Quantizer, Float32Quantizer, Int8ScalarQuantizer, PreparedQuery,
-    Quantizer, make_quantizer,
+    Float16Quantizer, Float32Quantizer, Int8ScalarQuantizer, PreparedQuery, Quantizer,
+    make_quantizer,
 };
-pub use search::{SearchHit, SearchParams, SearchScratch};
-pub use segment::{
-    BytesSegmentSource, FileSegmentSource, PostingEntry, SectionDesc, Segment, SegmentBuildConfig,
-    SegmentBuilder, SegmentHeader, SegmentSource,
-};
+pub use rabitq4::RaBitQ4Quantizer;
+pub use spfresh::search::{SearchHit, SearchParams, SearchScratch};
 
-/// 4 KiB page alignment boundary for all `GJVEC001` segment sections.
-pub const PAGE_SIZE: usize = 4096;
-
-/// Magic bytes identifying an immutable disk-native vector segment.
-pub const SEGMENT_MAGIC: [u8; 8] = *b"GJVEC001";
-
-/// Current on-disk format version for `GJVEC001` segments.
-pub const SEGMENT_VERSION: u32 = 1;
-
-/// Distance metric used by a vector segment and search query.
+/// Distance metric used by a vector index and search query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum DistanceMetric {
@@ -72,14 +64,14 @@ impl DistanceMetric {
     }
 }
 
-/// Quantization scheme applied to posting codes in a vector segment.
+/// Quantization scheme applied to posting codes in a vector index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum QuantizerKind {
     Float32 = 0,
     Float16 = 1,
     Int8Scalar = 2,
-    BinaryRaBitQ = 3,
+    RaBitQ4 = 3,
 }
 
 impl QuantizerKind {
@@ -89,7 +81,7 @@ impl QuantizerKind {
             0 => Ok(Self::Float32),
             1 => Ok(Self::Float16),
             2 => Ok(Self::Int8Scalar),
-            3 => Ok(Self::BinaryRaBitQ),
+            3 => Ok(Self::RaBitQ4),
             _ => Err(Error::Corruption(format!(
                 "unknown quantizer kind tag {tag}"
             ))),
