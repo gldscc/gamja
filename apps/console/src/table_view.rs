@@ -379,7 +379,7 @@ fn format_quantization(q: QuantizationKind) -> &'static str {
         QuantizationKind::Float32 => "Float32",
         QuantizationKind::Float16 => "Float16",
         QuantizationKind::Int8Scalar => "Int8Scalar",
-        QuantizationKind::BinaryRaBitQ => "BinaryRaBitQ",
+        QuantizationKind::RaBitQ4 => "RaBitQ4",
     }
 }
 

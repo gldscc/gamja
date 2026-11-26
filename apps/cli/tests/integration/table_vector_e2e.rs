@@ -4,7 +4,7 @@
 //! and slim `gamja` CLI) and proves:
 //! 1. DynamoDB JSON 1.0 SigV4 CRUD, Query (`PK+SK` & `LSI`), `ConditionExpression`,
 //!    `TransactWriteItems` (commit + conditional abort), and background `TTL` expiration.
-//! 2. Hybrid Filtered Vector Search (`PK` pruning + `Int8Scalar` & `BinaryRaBitQ` ANN + exact SIMD
+//! 2. Hybrid Filtered Vector Search (`PK` pruning + `Int8Scalar` & `RaBitQ4` ANN + exact SIMD
 //!    rerank) achieving `Recall@10 >= 0.90` with measured p50/p99 latency.
 //! 3. Online `SplitPartition` under live write/read traffic with zero lost writes and automatic
 //!    gateway `PartitionMoved` rerouting.
@@ -150,10 +150,7 @@ async fn verify_hybrid_vector_recall_and_latency(
     let (vectors_a, queries) = build_clustered_vectors(0x5150_9D01, DIM, 4, PER_PK, QUERIES);
     let (vectors_b, _) = build_clustered_vectors(0x9999_1234, DIM, 4, PER_PK, 1);
 
-    for (table_name, quant) in [
-        ("vec_int8_tbl", "INT8"),
-        ("vec_rabitq_tbl", "BINARY_RABITQ"),
-    ] {
+    for (table_name, quant) in [("vec_int8_tbl", "INT8"), ("vec_rabitq_tbl", "RABITQ4")] {
         let (s, created) = dynamo_op(
             http,
             gw_addr,

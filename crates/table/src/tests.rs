@@ -291,7 +291,7 @@ fn atomic_primary_lsi_ttl_vector_crash_reopen_durability() -> Result<()> {
 }
 
 #[test]
-fn recall_at_10_across_float32_int8_and_binary_rabitq() -> Result<()> {
+fn recall_at_10_across_float32_int8_and_rabitq4() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let dim = 64usize;
     let total_vecs = 240usize;
@@ -350,7 +350,7 @@ fn recall_at_10_across_float32_int8_and_binary_rabitq() -> Result<()> {
     for (idx, (quant, min_recall)) in [
         (QuantizationKind::Float32, 0.90),
         (QuantizationKind::Int8Scalar, 0.90),
-        (QuantizationKind::BinaryRaBitQ, 0.85),
+        (QuantizationKind::RaBitQ4, 0.90),
     ]
     .into_iter()
     .enumerate()
@@ -1082,7 +1082,7 @@ fn query_parallel_scan_batch_cdc_applier_and_durability_bridge() -> Result<()> {
 }
 
 #[test]
-fn pk_pruned_binary_rabitq_recall_matches_unfiltered_and_caches_segments() -> Result<()> {
+fn pk_pruned_rabitq4_recall_matches_unfiltered_and_caches_segments() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = Arc::new(open_test_store(&dir.path().join("pk-rabitq.img")));
     let engine = TableEngine::new(store);
@@ -1098,7 +1098,7 @@ fn pk_pruned_binary_rabitq_recall_matches_unfiltered_and_caches_segments() -> Re
         let mut schema = make_schema(
             tid,
             &format!("pk-rabitq-{t_idx}"),
-            QuantizationKind::BinaryRaBitQ,
+            QuantizationKind::RaBitQ4,
             dim as u16,
             8,
         );
@@ -1192,8 +1192,8 @@ fn pk_pruned_binary_rabitq_recall_matches_unfiltered_and_caches_segments() -> Re
         }
         let recall = total_hits as f64 / (n_queries * 10) as f64;
         assert!(
-            recall >= 0.85,
-            "PK-pruned BinaryRaBitQ {metric:?} recall={recall:.3} expected >= 0.85"
+            recall >= 0.90,
+            "PK-pruned RaBitQ4 {metric:?} recall={recall:.3} expected >= 0.90"
         );
         assert!(engine.vector_segments.read().contains_key(&(tid, vidx_id)));
 

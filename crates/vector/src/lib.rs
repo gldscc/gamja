@@ -7,8 +7,11 @@
 #![deny(unsafe_code)]
 
 pub mod f16;
+pub mod fastscan;
+pub mod fwht;
 pub mod kmeans;
 pub mod quantizer;
+pub mod rabitq4;
 pub mod search;
 pub mod segment;
 pub mod simd;
@@ -16,12 +19,15 @@ pub mod simd;
 #[cfg(test)]
 mod tests;
 
+pub use fastscan::{FastScanBlock32, QueryLut4};
+pub use fwht::FwhtRotator;
 pub use kmeans::{KmeansConfig, KmeansModel, train_kmeans};
 pub use model::{Error, Result};
 pub use quantizer::{
-    BinaryQuantizer, Float16Quantizer, Float32Quantizer, Int8ScalarQuantizer, PreparedQuery,
-    Quantizer, make_quantizer,
+    Float16Quantizer, Float32Quantizer, Int8ScalarQuantizer, PreparedQuery, Quantizer,
+    make_quantizer,
 };
+pub use rabitq4::RaBitQ4Quantizer;
 pub use search::{SearchHit, SearchParams, SearchScratch};
 pub use segment::{
     BytesSegmentSource, FileSegmentSource, PostingEntry, SectionDesc, Segment, SegmentBuildConfig,
@@ -79,7 +85,7 @@ pub enum QuantizerKind {
     Float32 = 0,
     Float16 = 1,
     Int8Scalar = 2,
-    BinaryRaBitQ = 3,
+    RaBitQ4 = 3,
 }
 
 impl QuantizerKind {
@@ -89,7 +95,7 @@ impl QuantizerKind {
             0 => Ok(Self::Float32),
             1 => Ok(Self::Float16),
             2 => Ok(Self::Int8Scalar),
-            3 => Ok(Self::BinaryRaBitQ),
+            3 => Ok(Self::RaBitQ4),
             _ => Err(Error::Corruption(format!(
                 "unknown quantizer kind tag {tag}"
             ))),

@@ -170,7 +170,7 @@ impl Writer<'_> {
                 QuantizationKind::Float32 => 0,
                 QuantizationKind::Float16 => 1,
                 QuantizationKind::Int8Scalar => 2,
-                QuantizationKind::BinaryRaBitQ => 3,
+                QuantizationKind::RaBitQ4 => 3,
             });
             w.u16(vi.nlist);
             Ok(())
@@ -344,7 +344,7 @@ impl<'a> Reader<'a> {
                     0 => QuantizationKind::Float32,
                     1 => QuantizationKind::Float16,
                     2 => QuantizationKind::Int8Scalar,
-                    3 => QuantizationKind::BinaryRaBitQ,
+                    3 => QuantizationKind::RaBitQ4,
                     _ => return Err(corrupt("unknown quantization tag")),
                 };
                 Ok(VectorIndexSpec {

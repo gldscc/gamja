@@ -3,11 +3,12 @@
 use std::{collections::HashSet, sync::Arc};
 
 use crate::{
-    BinaryQuantizer, BytesSegmentSource, DistanceMetric, Error, FileSegmentSource,
+    BytesSegmentSource, DistanceMetric, Error, FastScanBlock32, FileSegmentSource,
     Float16Quantizer, Float32Quantizer, Int8ScalarQuantizer, KmeansConfig, PAGE_SIZE, Quantizer,
-    QuantizerKind, RawEncoding, SEGMENT_MAGIC, SearchParams, SearchScratch, Segment,
-    SegmentBuildConfig, SegmentBuilder,
+    QuantizerKind, QueryLut4, RaBitQ4Quantizer, RawEncoding, SEGMENT_MAGIC, SearchParams,
+    SearchScratch, Segment, SegmentBuildConfig, SegmentBuilder,
     f16::{f16_to_f32, f32_to_f16},
+    fwht::FwhtRotator,
     kmeans::train_kmeans,
     simd,
 };
@@ -192,18 +193,44 @@ fn quantizer_roundtrip_and_rabitq_accuracy() {
         "int8 l2 approx={approx_l2_i8} exact={exact_l2}"
     );
 
-    // BinaryRaBitQ 32x compression & asymmetric estimation accuracy
-    let qb = BinaryQuantizer::new(dim);
-    assert_eq!(qb.code_bytes(), dim / 8);
-    let mut code_b = vec![0u8; qb.code_bytes()];
-    let mut meta_b = vec![0u8; qb.meta_bytes()];
-    qb.encode(&vec_a, &mut code_b, &mut meta_b).unwrap();
-    let prep_b = qb.prepare_query(&vec_b).unwrap();
-    let approx_l2_b =
-        qb.score_prepared(&prep_b, DistanceMetric::L2, &code_b, &meta_b, &mut scratch);
+    // RaBitQ4 4-bit FWHT rotation compression, decode roundtrip, & asymmetric estimation accuracy
+    let q4 = RaBitQ4Quantizer::new(dim);
+    assert_eq!(q4.code_bytes(), q4.padded_dim() / 2);
+    assert_eq!(q4.meta_bytes(), 16);
+    let mut code_4 = vec![0u8; q4.code_bytes()];
+    let mut meta_4 = vec![0u8; q4.meta_bytes()];
+    q4.encode(&vec_a, &mut code_4, &mut meta_4).unwrap();
+    q4.decode(&code_4, &meta_4, &mut decoded).unwrap();
+    let decode_cos = simd::cosine_distance_f32(&vec_a, &decoded);
     assert!(
-        (approx_l2_b - exact_l2).abs() / exact_l2.max(1.0) < 0.25,
-        "rabitq l2 approx={approx_l2_b} exact={exact_l2}"
+        decode_cos < 0.02,
+        "rabitq4 decoded cosine distance too high: {decode_cos}"
+    );
+    let prep_4 = q4.prepare_query(&vec_b).unwrap();
+    let approx_l2_4 =
+        q4.score_prepared(&prep_4, DistanceMetric::L2, &code_4, &meta_4, &mut scratch);
+    assert!(
+        (approx_l2_4 - exact_l2).abs() / exact_l2.max(1.0) < 0.05,
+        "rabitq4 l2 approx={approx_l2_4} exact={exact_l2}"
+    );
+    let exact_cos = simd::cosine_distance_f32(&vec_a, &vec_b);
+    let approx_cos_4 = q4.score_prepared(
+        &prep_4,
+        DistanceMetric::Cosine,
+        &code_4,
+        &meta_4,
+        &mut scratch,
+    );
+    assert!(
+        (approx_cos_4 - exact_cos).abs() < 0.05,
+        "rabitq4 cosine approx={approx_cos_4} exact={exact_cos}"
+    );
+    let exact_dot = -simd::dot_f32(&vec_a, &vec_b);
+    let approx_dot_4 =
+        q4.score_prepared(&prep_4, DistanceMetric::Dot, &code_4, &meta_4, &mut scratch);
+    assert!(
+        (approx_dot_4 - exact_dot).abs() / exact_dot.abs().max(1.0) < 0.05,
+        "rabitq4 dot approx={approx_dot_4} exact={exact_dot}"
     );
 }
 
@@ -451,13 +478,7 @@ fn bounded_topk_recall_at_10_across_all_quantizers() {
         (QuantizerKind::Float32, RawEncoding::Float32, 4, 4, 0.98),
         (QuantizerKind::Float16, RawEncoding::Float16, 4, 4, 0.98),
         (QuantizerKind::Int8Scalar, RawEncoding::Float16, 4, 6, 0.90),
-        (
-            QuantizerKind::BinaryRaBitQ,
-            RawEncoding::Float16,
-            4,
-            10,
-            0.90,
-        ),
+        (QuantizerKind::RaBitQ4, RawEncoding::Float16, 4, 2, 0.96),
     ];
 
     for (kind, raw_enc, nprobe, oversample, min_recall) in cases {
@@ -530,7 +551,7 @@ fn cosine_and_dot_metrics_search_accuracy_for_quantizers() {
             truth.push(dists.into_iter().take(k).map(|(_, id)| id).collect());
         }
 
-        for kind in [QuantizerKind::Int8Scalar, QuantizerKind::BinaryRaBitQ] {
+        for kind in [QuantizerKind::Int8Scalar, QuantizerKind::RaBitQ4] {
             let cfg = SegmentBuildConfig {
                 metric,
                 quantizer_kind: kind,
@@ -549,7 +570,7 @@ fn cosine_and_dot_metrics_search_accuracy_for_quantizers() {
                         SearchParams {
                             k,
                             nprobe: 8,
-                            oversample: 10,
+                            oversample: 2,
                         },
                     )
                     .unwrap();
@@ -558,15 +579,15 @@ fn cosine_and_dot_metrics_search_accuracy_for_quantizers() {
             }
             let recall = (total_hits as f64) / ((num_queries * k) as f64);
             assert!(
-                recall >= 0.90,
-                "metric={metric:?} kind={kind:?} recall={recall:.4} expected >= 0.90"
+                recall >= 0.95,
+                "metric={metric:?} kind={kind:?} recall={recall:.4} expected >= 0.95"
             );
         }
     }
 }
 
 #[test]
-fn filtered_binary_rabitq_matches_unfiltered_residual_recall() {
+fn filtered_rabitq4_matches_unfiltered_residual_recall() {
     let dim = 128;
     let total = 480;
     let num_queries = 20;
@@ -583,7 +604,7 @@ fn filtered_binary_rabitq_matches_unfiltered_residual_recall() {
     ] {
         let cfg = SegmentBuildConfig {
             metric,
-            quantizer_kind: QuantizerKind::BinaryRaBitQ,
+            quantizer_kind: QuantizerKind::RaBitQ4,
             raw_encoding: RawEncoding::Float32,
             nlist: 8,
             kmeans_iters: 15,
@@ -615,7 +636,7 @@ fn filtered_binary_rabitq_matches_unfiltered_residual_recall() {
                     SearchParams {
                         k,
                         nprobe: 8,
-                        oversample: 10,
+                        oversample: 2,
                     },
                     Some(&all_lists),
                     |id| allowed_ids.contains(&id),
@@ -629,8 +650,178 @@ fn filtered_binary_rabitq_matches_unfiltered_residual_recall() {
         }
         let recall = (filtered_hits as f64) / ((num_queries * k) as f64);
         assert!(
-            recall >= 0.90,
-            "filtered BinaryRaBitQ metric={metric:?} recall={recall:.4} expected >= 0.90"
+            recall >= 0.95,
+            "filtered RaBitQ4 metric={metric:?} recall={recall:.4} expected >= 0.95"
+        );
+    }
+}
+
+#[test]
+fn fastscan32_simd_vs_scalar_parity() {
+    let dims = [32usize, 64, 128, 384, 768, 1536];
+    let mut rng = TestRng::new(0x4653_3332_cafe_0001);
+
+    for &dim in &dims {
+        let rotator = FwhtRotator::new(dim, FwhtRotator::default_seed());
+        for padded_dim in [dim, rotator.padded_dim()] {
+            let mut block = FastScanBlock32::new(padded_dim).unwrap();
+            let code_bytes = padded_dim / 2;
+            let mut per_vec = vec![0u8; code_bytes];
+            for lane in 0..32 {
+                for b in &mut per_vec {
+                    *b = (rng.next_u64() & 0xFF) as u8;
+                }
+                block.pack_vector(lane, &per_vec).unwrap();
+            }
+
+            let rotated_query: Vec<f32> =
+                (0..padded_dim).map(|_| rng.next_normal() * 2.0).collect();
+            let qlut = QueryLut4::from_rotated_query(&rotated_query).unwrap();
+
+            let mut out_simd = [0xFFFF_FFFFu32; 32];
+            let mut out_scalar = [0xEEEE_EEEEu32; 32];
+            simd::fastscan32_accumulate(block.as_bytes(), qlut.luts(), &mut out_simd);
+            simd::fastscan32_lut_scalar(block.as_bytes(), qlut.luts(), &mut out_scalar);
+            assert_eq!(
+                out_simd, out_scalar,
+                "FastScan32 SIMD vs scalar mismatch at dim={dim} padded_dim={padded_dim}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rabitq4_fastscan32_recall_at_10_128d_and_384d() {
+    for &dim in &[128usize, 384] {
+        let num_clusters = 16;
+        let per_cluster = 120;
+        let total = num_clusters * per_cluster;
+        let num_queries = 40;
+        let k = 10;
+
+        let mut rng = TestRng::new(0x5242_5134 ^ (dim as u64));
+        let mut centers = Vec::with_capacity(num_clusters * dim);
+        for _ in 0..num_clusters * dim {
+            centers.push(rng.next_normal() * 1.5);
+        }
+
+        let ids: Vec<u64> = (0..total as u64).collect();
+        let mut vectors = Vec::with_capacity(total * dim);
+        for c in 0..num_clusters {
+            let center = &centers[c * dim..(c + 1) * dim];
+            for _ in 0..per_cluster {
+                for &val in center {
+                    vectors.push(val + rng.next_normal() * 0.25);
+                }
+            }
+        }
+
+        let mut queries = Vec::with_capacity(num_queries * dim);
+        for q in 0..num_queries {
+            let center = &centers[(q % num_clusters) * dim..((q % num_clusters) + 1) * dim];
+            for &val in center {
+                queries.push(val + rng.next_normal() * 0.25);
+            }
+        }
+
+        let mut truth: Vec<HashSet<u64>> = Vec::with_capacity(num_queries);
+        for q in 0..num_queries {
+            let query = &queries[q * dim..(q + 1) * dim];
+            let mut dists: Vec<(f32, u64)> = (0..total)
+                .map(|i| {
+                    (
+                        simd::l2_squared_f32(query, &vectors[i * dim..(i + 1) * dim]),
+                        ids[i],
+                    )
+                })
+                .collect();
+            dists.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            truth.push(dists.into_iter().take(k).map(|(_, id)| id).collect());
+        }
+
+        let cfg = SegmentBuildConfig {
+            metric: DistanceMetric::L2,
+            quantizer_kind: QuantizerKind::RaBitQ4,
+            raw_encoding: RawEncoding::Float16,
+            nlist: num_clusters,
+            kmeans_iters: 20,
+            seed: 0x10A2,
+        };
+        let bytes = SegmentBuilder::build_bytes(&ids, &vectors, dim, cfg).unwrap();
+        let seg = Segment::open(Arc::new(BytesSegmentSource::from_vec(bytes))).unwrap();
+        let mut scratch = SearchScratch::new();
+
+        for oversample in [1usize, 2] {
+            let mut total_hits = 0usize;
+            for (q, truth_set) in truth.iter().enumerate() {
+                let hits = seg
+                    .search_with_scratch(
+                        &queries[q * dim..(q + 1) * dim],
+                        SearchParams {
+                            k,
+                            nprobe: 4,
+                            oversample,
+                        },
+                        &mut scratch,
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                assert_eq!(hits.len(), k);
+                total_hits += hits.iter().filter(|h| truth_set.contains(&h.id)).count();
+            }
+            let recall = (total_hits as f64) / ((num_queries * k) as f64);
+            println!("RaBitQ4+FastScan32 dim={dim} oversample={oversample} Recall@10={recall:.4}");
+            let min_recall = if oversample == 1 { 0.90 } else { 0.96 };
+            assert!(
+                recall >= min_recall,
+                "RaBitQ4 dim={dim} oversample={oversample} Recall@10={recall:.4} < {min_recall:.2}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fastscan32_microbenchmark_simd_vs_scalar() {
+    let mut rng = TestRng::new(0xBEEF_3232);
+    for &dim in &[128usize, 384] {
+        let padded_dim = FwhtRotator::new(dim, FwhtRotator::default_seed()).padded_dim();
+        let mut block = FastScanBlock32::new(padded_dim).unwrap();
+        let mut per_vec = vec![0u8; padded_dim / 2];
+        for lane in 0..32 {
+            for b in &mut per_vec {
+                *b = (rng.next_u64() & 0xFF) as u8;
+            }
+            block.pack_vector(lane, &per_vec).unwrap();
+        }
+        let rotated_query: Vec<f32> = (0..padded_dim).map(|_| rng.next_normal()).collect();
+        let qlut = QueryLut4::from_rotated_query(&rotated_query).unwrap();
+
+        let iters = 2_000usize;
+        let mut out_simd = [0u32; 32];
+        let mut out_scalar = [0u32; 32];
+
+        let t_simd = std::time::Instant::now();
+        let mut sum_simd = 0u64;
+        for _ in 0..iters {
+            simd::fastscan32_accumulate(block.as_bytes(), qlut.luts(), &mut out_simd);
+            sum_simd = sum_simd.wrapping_add(out_simd[0] as u64);
+        }
+        let elapsed_simd = t_simd.elapsed();
+
+        let t_scalar = std::time::Instant::now();
+        let mut sum_scalar = 0u64;
+        for _ in 0..iters {
+            simd::fastscan32_lut_scalar(block.as_bytes(), qlut.luts(), &mut out_scalar);
+            sum_scalar = sum_scalar.wrapping_add(out_scalar[0] as u64);
+        }
+        let elapsed_scalar = t_scalar.elapsed();
+
+        assert_eq!(sum_simd, sum_scalar);
+        let simd_ns = elapsed_simd.as_secs_f64() * 1e9 / (iters as f64);
+        let scalar_ns = elapsed_scalar.as_secs_f64() * 1e9 / (iters as f64);
+        let speedup = scalar_ns / simd_ns.max(1e-9);
+        println!(
+            "FastScan32 dim={dim} (padded={padded_dim}): simd={simd_ns:.1} ns/block scalar={scalar_ns:.1} ns/block speedup={speedup:.2}x"
         );
     }
 }

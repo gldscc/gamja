@@ -7,9 +7,10 @@ use std::{fs::File, io::Write, sync::Arc};
 use bytes::Bytes;
 
 use crate::{
-    DistanceMetric, Error, PAGE_SIZE, Quantizer, QuantizerKind, RawEncoding, Result, SEGMENT_MAGIC,
-    SEGMENT_VERSION,
+    DistanceMetric, Error, PAGE_SIZE, Quantizer, QuantizerKind, RaBitQ4Quantizer, RawEncoding,
+    Result, SEGMENT_MAGIC, SEGMENT_VERSION,
     f16::encode_f16_le,
+    fastscan::{FASTSCAN_BLOCK_LANES, pack_vector_into_block},
     kmeans::{KmeansConfig, KmeansModel, train_kmeans},
     quantizer::make_quantizer,
     simd,
@@ -385,29 +386,59 @@ impl SegmentBuilder {
         let mut raw_sec = vec![0u8; vector_count * raw_bytes];
         let mut posting_dir_sec = vec![0u8; effective_nlist * POSTING_ENTRY_BYTES];
         let mut residual = vec![0.0f32; dim];
+        let rabitq4 =
+            (config.quantizer_kind == QuantizerKind::RaBitQ4).then(|| RaBitQ4Quantizer::new(dim));
+        let mut rotated_scratch = Vec::new();
+        let mut vec_code_scratch = vec![0u8; code_bytes];
         let mut ordinal = 0usize;
 
         for (list_idx, bucket) in buckets.iter().enumerate() {
             let start_ordinal = ordinal;
             let centroid = model.centroid(list_idx);
-            for &vec_idx in bucket {
+            let full_block_vecs = (bucket.len() / FASTSCAN_BLOCK_LANES) * FASTSCAN_BLOCK_LANES;
+
+            for (pos_in_list, &vec_idx) in bucket.iter().enumerate() {
                 let src = &vectors[vec_idx * dim..(vec_idx + 1) * dim];
-                let c_dst = &mut codes_sec[ordinal * code_bytes..(ordinal + 1) * code_bytes];
                 let m_dst = &mut meta_sec[ordinal * meta_stride..(ordinal + 1) * meta_stride];
                 m_dst[0..8].copy_from_slice(&ids[vec_idx].to_le_bytes());
 
-                if config.quantizer_kind == QuantizerKind::BinaryRaBitQ {
+                if let Some(rq4) = &rabitq4 {
                     for ((r, &x), &c) in residual.iter_mut().zip(src.iter()).zip(centroid.iter()) {
                         *r = x - c;
                     }
                     let vec_norm_sq = simd::dot_f32(src, src);
-                    quantizer.encode_with_vec_norm(
-                        &residual,
-                        vec_norm_sq,
-                        c_dst,
-                        &mut m_dst[8..],
-                    )?;
+                    if pos_in_list < full_block_vecs {
+                        rq4.encode_with_scratch(
+                            &residual,
+                            vec_norm_sq,
+                            &mut vec_code_scratch,
+                            &mut m_dst[8..],
+                            &mut rotated_scratch,
+                        )?;
+                        let block_idx = pos_in_list / FASTSCAN_BLOCK_LANES;
+                        let lane = pos_in_list % FASTSCAN_BLOCK_LANES;
+                        let block_start_ord = start_ordinal + block_idx * FASTSCAN_BLOCK_LANES;
+                        let block_dst = &mut codes_sec[block_start_ord * code_bytes
+                            ..(block_start_ord + FASTSCAN_BLOCK_LANES) * code_bytes];
+                        pack_vector_into_block(
+                            block_dst,
+                            rq4.padded_dim(),
+                            lane,
+                            &vec_code_scratch,
+                        )?;
+                    } else {
+                        let c_dst =
+                            &mut codes_sec[ordinal * code_bytes..(ordinal + 1) * code_bytes];
+                        rq4.encode_with_scratch(
+                            &residual,
+                            vec_norm_sq,
+                            c_dst,
+                            &mut m_dst[8..],
+                            &mut rotated_scratch,
+                        )?;
+                    }
                 } else {
+                    let c_dst = &mut codes_sec[ordinal * code_bytes..(ordinal + 1) * code_bytes];
                     quantizer.encode(src, c_dst, &mut m_dst[8..])?;
                 }
 
