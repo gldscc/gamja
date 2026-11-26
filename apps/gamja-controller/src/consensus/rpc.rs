@@ -1,0 +1,171 @@
+use super::{
+    ConsensusEngine,
+    types::{ConsensusRole, random_election_timeout},
+};
+use contracts::{
+    controller::{ConsensusHeartbeat, ConsensusHeartbeatReply, VoteReply, VoteRequest},
+    replication::{
+        AuthorityTerm, FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply,
+        ReadFenceRequest, ReplicaId, ReplicateReply, ReplicatedBatch,
+    },
+};
+use model::{Error, Result};
+use std::time::Instant;
+
+impl ConsensusEngine {
+    // -----------------------------------------------------------------------
+    // Consensus RPC Handlers (invoked by `/v1/ctrl/consensus/{vote,heartbeat}`)
+    // -----------------------------------------------------------------------
+
+    pub fn handle_vote(&self, req: VoteRequest) -> Result<VoteReply> {
+        req.validate()?;
+        if req.group != self.config.group_id {
+            return Err(Error::InvalidArgument("vote request group mismatch"));
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut meta = self.store.raft_meta();
+
+        if req.term.0 < meta.current_term {
+            return Ok(VoteReply {
+                term: AuthorityTerm(meta.current_term),
+                granted: false,
+            });
+        }
+        if req.term.0 > meta.current_term {
+            meta = self.store.persist_term_and_vote(req.term.0, None)?;
+            st.current_term = meta.current_term;
+            st.role = ConsensusRole::Follower;
+            st.leader_id = None;
+            st.leader_addr = None;
+        }
+
+        let (my_last_order, my_last_term) = self.store.last_log_cursor();
+        let log_up_to_date = (req.last_term, req.last_order) >= (my_last_term, my_last_order);
+        let can_vote = meta.voted_for.is_none() || meta.voted_for == Some(req.candidate);
+
+        if can_vote && log_up_to_date {
+            meta = self
+                .store
+                .persist_term_and_vote(meta.current_term, Some(req.candidate))?;
+            st.current_term = meta.current_term;
+            st.election_deadline = Instant::now() + random_election_timeout(&self.config);
+            return Ok(VoteReply {
+                term: AuthorityTerm(meta.current_term),
+                granted: true,
+            });
+        }
+
+        Ok(VoteReply {
+            term: AuthorityTerm(meta.current_term),
+            granted: false,
+        })
+    }
+
+    pub fn handle_heartbeat(&self, req: ConsensusHeartbeat) -> Result<ConsensusHeartbeatReply> {
+        req.validate()?;
+        if req.group != self.config.group_id {
+            return Err(Error::InvalidArgument("heartbeat group mismatch"));
+        }
+
+        let current_term = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut meta = self.store.raft_meta();
+            if req.term.0 < meta.current_term {
+                let (durable_order, _) = self.store.last_log_cursor();
+                return Ok(ConsensusHeartbeatReply {
+                    term: AuthorityTerm(meta.current_term),
+                    durable_order,
+                });
+            }
+            if req.term.0 > meta.current_term {
+                meta = self.store.persist_term_and_vote(req.term.0, None)?;
+            }
+            st.current_term = meta.current_term;
+            st.role = ConsensusRole::Follower;
+            st.leader_id = Some(req.leader);
+            st.leader_addr = Some(req.leader_addr);
+            let now = Instant::now();
+            st.last_leader_contact = now;
+            st.election_deadline = now + random_election_timeout(&self.config);
+            meta.current_term
+        };
+
+        let (durable_order, _) = self.store.last_log_cursor();
+        let target_commit = req.leader_commit.min(durable_order);
+        if target_commit > self.store.raft_meta().applied_order {
+            let _ = self.store.apply_committed_up_to(target_commit)?;
+            let meta = self.store.raft_meta();
+            let _ = self.revision_tx.send(meta.revision);
+            if self.store.get_ca_root()?.is_some() {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .ca_initialized = true;
+            }
+        }
+
+        Ok(ConsensusHeartbeatReply {
+            term: AuthorityTerm(current_term),
+            durable_order,
+        })
+    }
+}
+
+/// Mount `ConsensusEngine` directly onto `:7443`'s `/v1/repl/quorum/*` routes (`PeerRole::Controller` only).
+impl QuorumReplica for ConsensusEngine {
+    fn replica_id(&self) -> ReplicaId {
+        self.config.replica_id
+    }
+
+    fn replicate_batch(&self, batch: &ReplicatedBatch) -> Result<ReplicateReply> {
+        let reply = self.store.handle_replicate_batch(batch)?;
+        if let ReplicateReply::Accepted { term, .. } = reply {
+            let now = Instant::now();
+            let leader_addr = self
+                .config
+                .peers
+                .iter()
+                .find(|p| p.replica_id == batch.leader)
+                .map(|p| p.addr.clone());
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if term.0 >= st.current_term {
+                st.current_term = term.0;
+                st.role = ConsensusRole::Follower;
+                st.leader_id = Some(batch.leader);
+                if leader_addr.is_some() {
+                    st.leader_addr = leader_addr;
+                }
+                st.last_leader_contact = now;
+                st.election_deadline = now + random_election_timeout(&self.config);
+            }
+            let meta = self.store.raft_meta();
+            let _ = self.revision_tx.send(meta.revision);
+            if self.store.get_ca_root()?.is_some() {
+                st.ca_initialized = true;
+            }
+        }
+        Ok(reply)
+    }
+
+    fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
+        request.validate()?;
+        if request.group != self.config.group_id {
+            return Err(Error::InvalidArgument("ReadFence group mismatch"));
+        }
+        let meta = self.store.raft_meta();
+        if request.term.0 < meta.current_term {
+            return Ok(ReadFenceReply::StaleTerm {
+                current_term: AuthorityTerm(meta.current_term),
+            });
+        }
+        let (durable_order, _) = self.store.last_log_cursor();
+        Ok(ReadFenceReply::Confirmed {
+            term: AuthorityTerm(meta.current_term),
+            durable_order,
+        })
+    }
+
+    fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {
+        self.store.handle_fetch_log(request)
+    }
+}

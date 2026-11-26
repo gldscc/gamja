@@ -22,14 +22,11 @@ use contracts::{
     replication::{AuthorityTerm, ReplicaId, ReplicaRole, quorum_size},
 };
 use model::{ChunkId, Error, Result};
-use std::{
-    cmp::Reverse,
-    collections::BTreeMap,
-    sync::{Arc, Condvar, Mutex},
-    thread::{self, JoinHandle},
-    time::Duration,
+use std::{cmp::Reverse, collections::BTreeMap, sync::Arc, thread, time::Duration};
+use transport::{
+    SupervisedWorker,
+    pki::{PeerPrincipal, unix_now_ms},
 };
-use transport::pki::{PeerPrincipal, unix_now_ms};
 
 const LIVE_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const PROMOTE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -42,65 +39,35 @@ struct ProbedMember {
 
 /// Background Tier 1 auto-failover reconciler hosted by [`crate::ControllerNode`].
 pub struct FailoverReconciler {
-    stop: Arc<(Mutex<bool>, Condvar)>,
-    handle: Mutex<Option<JoinHandle<()>>>,
+    worker: Option<SupervisedWorker>,
 }
 
 impl FailoverReconciler {
     /// Start the leader-gated background Tier 1 failover reconciler thread.
     /// When `failover_grace_ms == 0`, automatic failover is disabled (manual ops still work).
     pub fn start(consensus: Arc<ConsensusEngine>) -> Result<Self> {
-        let stop = Arc::new((Mutex::new(false), Condvar::new()));
         if consensus.config().failover_grace_ms == 0 {
-            return Ok(Self {
-                stop,
-                handle: Mutex::new(None),
-            });
+            return Ok(Self { worker: None });
         }
         let interval = Duration::from_millis(consensus.config().failover_check_interval_ms);
-        let worker_stop = stop.clone();
         let node_id = consensus.config().node_id.clone();
-        let handle = thread::Builder::new()
-            .name(format!("gamja-ctrl-failover-{node_id}"))
-            .spawn(move || {
-                let (lock, cvar) = &*worker_stop;
-                loop {
-                    let guard = match lock.lock() {
-                        Ok(g) => g,
-                        Err(_) => break,
-                    };
-                    if *guard {
-                        break;
-                    }
-                    let (guard, wait_res) = match cvar.wait_timeout(guard, interval) {
-                        Ok(r) => r,
-                        Err(_) => break,
-                    };
-                    if *guard {
-                        break;
-                    }
-                    drop(guard);
-                    if !wait_res.timed_out() {
-                        continue;
-                    }
+        let worker =
+            SupervisedWorker::spawn(format!("gamja-ctrl-failover-{node_id}"), move |signal| {
+                while signal.wait_interval(interval) {
                     if let Err(err) = reconcile_once(&consensus) {
                         eprintln!("gamja-controller: Tier 1 failover check skipped: {err}");
                     }
                 }
+                Ok(())
             })?;
         Ok(Self {
-            stop,
-            handle: Mutex::new(Some(handle)),
+            worker: Some(worker),
         })
     }
 
     pub fn shutdown(&self) {
-        if let Ok(mut stopped) = self.stop.0.lock() {
-            *stopped = true;
-            self.stop.1.notify_all();
-        }
-        if let Some(handle) = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = handle.join();
+        if let Some(worker) = &self.worker {
+            let _ = worker.shutdown();
         }
     }
 }

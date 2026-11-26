@@ -1,0 +1,359 @@
+use super::{
+    JoinTokenSpec, MAX_AUDIT_DETAIL_BYTES, MAX_AUDIT_FIELD_BYTES, MAX_AUDIT_PAGE_LIMIT, PeerRole,
+    ReplicaGroupRecord, hex16_serde, hex32_serde, validate_node_id,
+};
+use crate::{
+    agent::{
+        DeviceOpRequest, NodeStateRequest, OnlineGcRequest, PromoteTermRequest, SealSegmentRequest,
+        StepDownRequest,
+    },
+    replication::{ReplicaGroupId, ReplicaId, encode_hex},
+};
+use model::{ChunkId, Error, Result};
+use serde::{Deserialize, Serialize};
+
+/// One tamper-evident BLAKE3 hash-chained immutable audit log entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditEntry {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub actor: String,
+    pub actor_role: PeerRole,
+    pub action: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_digest: Option<String>,
+    pub outcome: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(with = "hex32_serde")]
+    pub prev_hash: [u8; 32],
+    #[serde(with = "hex32_serde")]
+    pub entry_hash: [u8; 32],
+}
+
+impl AuditEntry {
+    /// Compute the deterministic BLAKE3 chain hash for this entry.
+    pub fn compute_hash(&self) -> [u8; 32] {
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(b"gamja-audit-v1");
+        buf.extend_from_slice(&self.seq.to_be_bytes());
+        buf.extend_from_slice(&self.timestamp_ms.to_be_bytes());
+        push_str(&mut buf, &self.actor);
+        push_str(&mut buf, self.actor_role.as_str());
+        push_str(&mut buf, &self.action);
+        push_str(&mut buf, &self.target);
+        match &self.confirmation_digest {
+            Some(digest) => {
+                buf.push(1);
+                push_str(&mut buf, digest);
+            }
+            None => buf.push(0),
+        }
+        push_str(&mut buf, &self.outcome);
+        push_str(&mut buf, &self.detail);
+        buf.extend_from_slice(&self.prev_hash);
+        ChunkId::from_bytes(&buf).0
+    }
+
+    pub fn verify_self(&self) -> Result<()> {
+        if self.seq == 0 {
+            return Err(Error::Corruption(
+                "audit entry sequence must be >= 1".into(),
+            ));
+        }
+        if self.compute_hash() != self.entry_hash {
+            return Err(Error::Corruption(format!(
+                "audit entry {} failed BLAKE3 hash integrity check",
+                self.seq
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Verify continuity and BLAKE3 integrity across a contiguous slice of audit entries.
+pub fn verify_audit_chain(
+    entries: &[AuditEntry],
+    expected_prev_hash: Option<[u8; 32]>,
+) -> Result<()> {
+    let mut prev_seq: Option<u64> = None;
+    let mut prev_hash = expected_prev_hash;
+    for entry in entries {
+        entry.verify_self()?;
+        if let Some(expected_seq) = prev_seq.and_then(|s| s.checked_add(1))
+            && entry.seq != expected_seq
+        {
+            return Err(Error::Corruption(format!(
+                "audit log sequence gap: expected {expected_seq}, got {}",
+                entry.seq
+            )));
+        }
+        if let Some(expected) = prev_hash
+            && entry.prev_hash != expected
+        {
+            return Err(Error::Corruption(format!(
+                "audit log hash-chain broken at seq {}",
+                entry.seq
+            )));
+        }
+        prev_seq = Some(entry.seq);
+        prev_hash = Some(entry.entry_hash);
+    }
+    Ok(())
+}
+
+/// Request for paginated read-only audit log inspection (`POST /v1/ctrl/audit`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditListRequest {
+    #[serde(default)]
+    pub after_seq: u64,
+    #[serde(default = "default_audit_limit")]
+    pub limit: usize,
+}
+
+const fn default_audit_limit() -> usize {
+    64
+}
+
+impl Default for AuditListRequest {
+    fn default() -> Self {
+        Self {
+            after_seq: 0,
+            limit: default_audit_limit(),
+        }
+    }
+}
+
+impl AuditListRequest {
+    pub fn validate(&self) -> Result<()> {
+        if self.limit == 0 || self.limit > MAX_AUDIT_PAGE_LIMIT {
+            return Err(Error::InvalidArgument(
+                "audit list limit outside 1..=256 bound",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Paginated audit log response.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditListReply {
+    pub entries: Vec<AuditEntry>,
+    pub head_seq: u64,
+    #[serde(with = "hex32_serde")]
+    pub head_hash: [u8; 32],
+    pub has_more: bool,
+}
+
+/// Guarded operator administrative command executed and audited by `gamja-controller`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AdminOpKind {
+    IssueJoinToken(JoinTokenSpec),
+    RevokeJoinToken {
+        #[serde(with = "hex16_serde")]
+        token_id: [u8; 16],
+    },
+    SetNodeState {
+        target_node_id: String,
+        request: NodeStateRequest,
+    },
+    TriggerOnlineGc {
+        target_node_id: String,
+        request: OnlineGcRequest,
+    },
+    TriggerReconcile {
+        target_node_id: String,
+    },
+    PlannedStepDown {
+        target_node_id: String,
+        request: StepDownRequest,
+    },
+    PromoteTerm {
+        target_node_id: String,
+        request: PromoteTermRequest,
+    },
+    SealSegment {
+        target_node_id: String,
+        request: SealSegmentRequest,
+    },
+    DeviceOp {
+        target_node_id: String,
+        request: DeviceOpRequest,
+    },
+}
+
+impl AdminOpKind {
+    pub fn action_name(&self) -> &'static str {
+        match self {
+            Self::IssueJoinToken(_) => "join_token_issue",
+            Self::RevokeJoinToken { .. } => "join_token_revoke",
+            Self::SetNodeState { .. } => "node_state_set",
+            Self::TriggerOnlineGc { .. } => "gc_trigger",
+            Self::TriggerReconcile { .. } => "repl_reconcile",
+            Self::PlannedStepDown { .. } => "repl_step_down",
+            Self::PromoteTerm { .. } => "repl_promote",
+            Self::SealSegment { .. } => "segment_seal",
+            Self::DeviceOp { .. } => "device_op",
+        }
+    }
+
+    pub fn target_label(&self) -> String {
+        match self {
+            Self::IssueJoinToken(spec) => spec
+                .node_hint
+                .clone()
+                .unwrap_or_else(|| format!("role:{}", spec.role.as_str())),
+            Self::RevokeJoinToken { token_id } => encode_hex(token_id),
+            Self::SetNodeState { target_node_id, .. }
+            | Self::TriggerOnlineGc { target_node_id, .. }
+            | Self::TriggerReconcile { target_node_id }
+            | Self::PlannedStepDown { target_node_id, .. }
+            | Self::PromoteTerm { target_node_id, .. }
+            | Self::SealSegment { target_node_id, .. }
+            | Self::DeviceOp { target_node_id, .. } => target_node_id.clone(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::IssueJoinToken(spec) => spec.validate(),
+            Self::RevokeJoinToken { token_id } => {
+                if *token_id == [0; 16] {
+                    return Err(Error::InvalidArgument("join token ID must be nonzero"));
+                }
+                Ok(())
+            }
+            Self::SetNodeState {
+                target_node_id,
+                request,
+            } => {
+                validate_node_id(target_node_id)?;
+                request.validate()
+            }
+            Self::TriggerOnlineGc {
+                target_node_id,
+                request,
+            } => {
+                validate_node_id(target_node_id)?;
+                request.validate()
+            }
+            Self::TriggerReconcile { target_node_id } => validate_node_id(target_node_id),
+            Self::PlannedStepDown {
+                target_node_id,
+                request,
+            } => {
+                validate_node_id(target_node_id)?;
+                request.validate()
+            }
+            Self::PromoteTerm {
+                target_node_id,
+                request,
+            } => {
+                validate_node_id(target_node_id)?;
+                request.validate()
+            }
+            Self::SealSegment {
+                target_node_id,
+                request,
+            } => {
+                validate_node_id(target_node_id)?;
+                request.validate()
+            }
+            Self::DeviceOp { target_node_id, .. } => validate_node_id(target_node_id),
+        }
+    }
+}
+
+/// Audited administrative execution envelope (`POST /v1/ctrl/admin/execute`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminOpRequest {
+    pub actor: String,
+    pub confirmation_digest: String,
+    pub op: AdminOpKind,
+}
+
+impl AdminOpRequest {
+    pub fn validate(&self) -> Result<()> {
+        if self.actor.is_empty() || self.actor.len() > MAX_AUDIT_FIELD_BYTES {
+            return Err(Error::InvalidArgument("invalid admin op actor"));
+        }
+        if self.confirmation_digest.is_empty()
+            || self.confirmation_digest.len() > MAX_AUDIT_FIELD_BYTES
+        {
+            return Err(Error::InvalidArgument(
+                "admin op requires a non-empty confirmation_digest",
+            ));
+        }
+        self.op.validate()
+    }
+}
+
+/// Outcome of an audited administrative operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminOpReply {
+    pub ok: bool,
+    pub audit_seq: u64,
+    #[serde(with = "hex32_serde")]
+    pub audit_hash: [u8; 32],
+    pub outcome: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_json: Option<String>,
+}
+
+/// Emergency break-glass sub-quorum manual recovery request (`POST /v1/ctrl/admin/force-recover`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForceRecoverRequest {
+    pub group_id: ReplicaGroupId,
+    pub target_replica: ReplicaId,
+    pub confirm_subquorum_recovery: bool,
+    #[serde(default)]
+    pub actor: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+impl ForceRecoverRequest {
+    pub fn validate(&self) -> Result<()> {
+        self.group_id.validate()?;
+        self.target_replica.validate()?;
+        if !self.confirm_subquorum_recovery {
+            return Err(Error::InvalidArgument(
+                "force-recover requires confirm_subquorum_recovery = true",
+            ));
+        }
+        if self.actor.len() > MAX_AUDIT_FIELD_BYTES || self.reason.len() > MAX_AUDIT_DETAIL_BYTES {
+            return Err(Error::InvalidArgument(
+                "force-recover actor or reason exceeds allowed length",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Outcome of an audited emergency break-glass sub-quorum recovery (`POST /v1/ctrl/admin/force-recover`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForceRecoverReply {
+    pub ok: bool,
+    pub group: ReplicaGroupRecord,
+    pub durable_order: u64,
+    pub audit_seq: u64,
+    #[serde(with = "hex32_serde")]
+    pub audit_hash: [u8; 32],
+    #[serde(default)]
+    pub detail: String,
+}

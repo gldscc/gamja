@@ -16,6 +16,20 @@ pub mod user_storage;
 pub use config::ConsoleConfig;
 pub use console::ConsoleNode;
 
+impl transport::GatewayConfig for ConsoleConfig {
+    fn read(path: &std::path::Path) -> model::Result<Self> {
+        Self::read(path)
+    }
+
+    fn from_env() -> model::Result<Self> {
+        Self::from_env()
+    }
+
+    fn validate(&self) -> model::Result<()> {
+        self.validate()
+    }
+}
+
 pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {

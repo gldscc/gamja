@@ -1,8 +1,8 @@
 //! Live stateless `gamja-gw-webdav` runtime: `:8081` WebDAV HTTP + `:9090` probes.
 
 use crate::{config::WebdavGatewayConfig, storage::RemoteFilesStorage};
-use contracts::{agent::NodeState, files::FilesPort};
-use model::{DatasetId, Error, Result};
+use contracts::files::FilesPort;
+use model::{DatasetId, Result};
 use std::{
     net::SocketAddr,
     sync::{
@@ -12,8 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 use transport::{
-    ActiveBootstrapMode, BootstrapHandle, MetricsServerHandle, MetricsSnapshot, bootstrap,
-    start_metrics_server,
+    BootstrapHandle, MetricsServerHandle, bootstrap_gateway_async, capture_error, remaining_drain,
+    shutdown_bootstrap_and_metrics_async, start_gateway_metrics,
 };
 
 /// Running stateless `gamja-gw-webdav` server handle.
@@ -36,15 +36,7 @@ impl WebdavGatewayNode {
         config.validate()?;
         let boot_cfg = config.build_bootstrap_config()?;
         let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
-        let bootstrap_handle = tokio::task::spawn_blocking(move || {
-            let handle = bootstrap(boot_cfg, None)?;
-            if handle.mode() == ActiveBootstrapMode::Cluster {
-                handle.agent_pool().wait_ready(wait_timeout)?;
-            }
-            Ok::<_, Error>(handle)
-        })
-        .await
-        .map_err(|_| Error::ResourceExhausted("bootstrap worker failed".into()))??;
+        let bootstrap_handle = bootstrap_gateway_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
         let catalog = Arc::new(pool.pooled_catalog());
@@ -85,31 +77,8 @@ impl WebdavGatewayNode {
         let webdav_addr = server.local_addr();
 
         let ready = Arc::new(AtomicBool::new(true));
-        let metrics = if let Some(metrics_bind) = config.metrics_bind {
-            let ready_flag = ready.clone();
-            let pool_ref = pool.clone();
-            Some(start_metrics_server(
-                metrics_bind,
-                Arc::new(move || {
-                    let is_ready =
-                        ready_flag.load(Ordering::Acquire) && !pool_ref.endpoints().is_empty();
-                    MetricsSnapshot {
-                        ready: is_ready,
-                        fenced: false,
-                        node_state: if ready_flag.load(Ordering::Acquire) {
-                            NodeState::Active
-                        } else {
-                            NodeState::Draining
-                        },
-                        telemetry: None,
-                        rpc: None,
-                    }
-                }),
-            )?)
-        } else {
-            None
-        };
-        let metrics_addr = metrics.as_ref().map(MetricsServerHandle::address);
+        let (metrics, metrics_addr) =
+            start_gateway_metrics(config.metrics_bind, ready.clone(), pool)?;
 
         Ok(Self {
             webdav_addr,
@@ -141,33 +110,18 @@ impl WebdavGatewayNode {
             metrics.set_ready(false);
         }
         if let Some(server) = self.server.take() {
-            capture(&mut failure, server.shutdown().await);
+            capture_error(&mut failure, server.shutdown().await);
         }
         if let Some(auth) = self.authority.take() {
-            let remaining = deadline
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(100));
-            capture(&mut failure, auth.quiesce(remaining).await);
+            capture_error(&mut failure, auth.quiesce(remaining_drain(deadline)).await);
             drop(auth);
         }
-        if let Some(boot) = self.bootstrap.take() {
-            let _ = tokio::task::spawn_blocking(move || boot.shutdown()).await;
-        }
-        if let Some(metrics) = self.metrics.take() {
-            let res = tokio::task::spawn_blocking(move || metrics.shutdown())
-                .await
-                .map_err(|_| Error::ResourceExhausted("metrics shutdown worker failed".into()))
-                .and_then(|r| r);
-            capture(&mut failure, res);
-        }
+        shutdown_bootstrap_and_metrics_async(
+            self.bootstrap.take(),
+            self.metrics.take(),
+            &mut failure,
+        )
+        .await;
         failure.map_or(Ok(()), Err)
-    }
-}
-
-fn capture(failure: &mut Option<Error>, result: Result<()>) {
-    if let Err(err) = result
-        && failure.is_none()
-    {
-        *failure = Some(err);
     }
 }

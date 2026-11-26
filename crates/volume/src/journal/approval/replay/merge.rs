@@ -1,0 +1,173 @@
+//! Dual-lane order-preserving merge stream, checkpoint cursor coding, and `GJA2` header helpers.
+
+use super::{Decision, Payload, REPLICATED_HEADER, REPLICATED_MAGIC};
+use crate::journal::{Record, Shard, format::Cursor};
+use crate::{Error, Result};
+
+pub(super) struct Replay<'a> {
+    shard: &'a Shard,
+    checkpoint: u64,
+    pub(super) cursor: Cursor,
+    end: u64,
+}
+
+impl<'a> Replay<'a> {
+    pub(super) fn new(shard: &'a Shard, end: u64) -> Result<Self> {
+        let state = shard.state()?;
+        if !(state.checkpointed.sequence..=state.committed.sequence).contains(&end) {
+            return Err(Error::Corruption(
+                "approval cut outside durable prefix".into(),
+            ));
+        }
+        Ok(Self {
+            shard,
+            checkpoint: state.checkpointed.sequence,
+            cursor: state.checkpointed,
+            end,
+        })
+    }
+
+    fn read(&mut self) -> Result<Option<Record>> {
+        if self.cursor.sequence == self.end {
+            return Ok(None);
+        }
+        let mut record = self
+            .shard
+            .record(self.cursor.sequence + 1, self.checkpoint)?
+            .ok_or_else(|| {
+                Error::Corruption("Store approval proof missing from recovered lane".into())
+            })?;
+        self.cursor = self.shard.advance(self.cursor, record.extent())?;
+        record.cut = self.cursor;
+        Ok(Some(record))
+    }
+}
+
+pub(super) fn merge(
+    streams: &mut [Replay<'_>; 2],
+    maximum: usize,
+    mut apply: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<bool>,
+) -> Result<(usize, u64, u64, [Cursor; 2])> {
+    let mut ends = streams.each_ref().map(|stream| stream.cursor);
+    let mut heads = [streams[0].read()?, streams[1].read()?];
+    let mut count = 0;
+    let mut last_order = 0;
+    let mut last_term = 0;
+    while count < maximum {
+        let Some(lane) = next_lane(&heads)? else {
+            break;
+        };
+        let record = heads[lane].take().expect("selected approval record");
+        let decision = Decision::decode(&record)?;
+        if decision.order <= last_order {
+            return Err(Error::Corruption(
+                "Store approval order repeated or reversed".into(),
+            ));
+        }
+        if decision.term < last_term {
+            return Err(Error::Corruption("Store approval term reversed".into()));
+        }
+        let order = decision.order;
+        let term = decision.term;
+        let payload = Payload {
+            lane,
+            shard: streams[lane].shard,
+            extent: record.extent(),
+            sequence: record.sequence(),
+        };
+        if !apply(payload, &record, decision)? {
+            break;
+        }
+        last_order = order;
+        last_term = term;
+        ends[lane] = record.cut;
+        drop(record);
+        count += 1;
+        if count < maximum {
+            heads[lane] = streams[lane].read()?;
+        }
+    }
+    Ok((count, last_order, last_term, ends))
+}
+
+pub(super) fn stamp_gja2(
+    dst: &mut [u8],
+    order: u64,
+    epoch: u64,
+    term: u64,
+    origin_incarnation: [u8; 16],
+    origin_sequence: u64,
+) {
+    dst[..4].copy_from_slice(REPLICATED_MAGIC);
+    dst[4..12].copy_from_slice(&order.to_be_bytes());
+    dst[12..20].copy_from_slice(&epoch.to_be_bytes());
+    dst[20..28].copy_from_slice(&term.to_be_bytes());
+    dst[28..44].copy_from_slice(&origin_incarnation);
+    dst[44..REPLICATED_HEADER].copy_from_slice(&origin_sequence.to_be_bytes());
+}
+
+pub(super) fn derive_operation_id(incarnation: [u8; 16], sequence: u64, part: u8) -> u128 {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"gamja/journal/operation/v1");
+    hash.update(&incarnation);
+    hash.update(&sequence.to_be_bytes());
+    if part != 0 {
+        hash.update(&[part]);
+    }
+    u128::from_be_bytes(hash.finalize().as_bytes()[..16].try_into().unwrap()) >> 1
+}
+
+pub(super) fn checkpoint_key(lanes: &[Shard; 2]) -> [u8; 32] {
+    let mut key = *b"\x80volume/approval-checkpoint/\x00\x00\x00\x00";
+    let mut ids = lanes.each_ref().map(|lane| lane.identity.shard);
+    ids.sort_unstable();
+    key[28..30].copy_from_slice(&ids[0].to_be_bytes());
+    key[30..].copy_from_slice(&ids[1].to_be_bytes());
+    key
+}
+
+pub(super) fn decode_checkpoint_cursor(value: Option<&[u8]>) -> Result<(u64, u64)> {
+    let Some(value) = value else {
+        return Ok((0, 0));
+    };
+    match value.len() {
+        8 => {
+            let order = u64::from_be_bytes(value.try_into().unwrap());
+            if order == 0 {
+                return Err(Error::Corruption(
+                    "invalid approval checkpoint order".into(),
+                ));
+            }
+            Ok((order, 0))
+        }
+        16 => {
+            let order = u64::from_be_bytes(value[..8].try_into().unwrap());
+            let term = u64::from_be_bytes(value[8..].try_into().unwrap());
+            if order == 0 || term == 0 {
+                return Err(Error::Corruption(
+                    "invalid replicated approval checkpoint cursor".into(),
+                ));
+            }
+            Ok((order, term))
+        }
+        _ => Err(Error::Corruption(
+            "invalid approval checkpoint order".into(),
+        )),
+    }
+}
+
+fn next_lane(heads: &[Option<Record>; 2]) -> Result<Option<usize>> {
+    match heads {
+        [Some(left), Some(right)] => {
+            let left = Decision::decode(left)?.order;
+            let right = Decision::decode(right)?.order;
+            if left == right {
+                return Err(Error::Corruption("Store approval order repeated".into()));
+            }
+            Ok(Some(usize::from(left > right)))
+        }
+        [Some(_), None] => Ok(Some(0)),
+        [None, Some(_)] => Ok(Some(1)),
+        [None, None] => Ok(None),
+    }
+}

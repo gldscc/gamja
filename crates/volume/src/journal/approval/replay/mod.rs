@@ -1,0 +1,234 @@
+//! One durable decision order across the Store's independent physical append lanes.
+
+mod journal;
+mod lane;
+mod merge;
+
+use crate::journal::format::Identity;
+use crate::journal::{Extent, Record, Shard};
+use crate::{Error, Result};
+use merge::derive_operation_id;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU8, AtomicU64, Ordering},
+};
+
+pub(super) const HEADER: usize = 20;
+pub(super) const REPLICATED_HEADER: usize = 52;
+pub(super) const MAGIC: &[u8; 4] = b"GJA1";
+pub(super) const REPLICATED_MAGIC: &[u8; 4] = b"GJA2";
+
+/// One pre-ordered replicated entry for deterministic follower application onto lane 0.
+pub struct ReplicatedRecord<'a> {
+    pub order: u64,
+    pub epoch: u64,
+    pub term: u64,
+    pub origin_incarnation: [u8; 16],
+    pub origin_sequence: u64,
+    pub mutation: &'a [u8],
+    pub payload: &'a [u8],
+}
+
+/// One validated survivor entry ready for batched group commit on a claimed lane.
+pub struct BatchRecord<'a> {
+    /// Index in the dispatched `Work::Mutations` batch (0..batch.len()).
+    pub batch_index: usize,
+    /// Validated protocol epoch stamped into the durable decision header.
+    pub epoch: u64,
+    /// Caller-owned scratch buffer: `[0..Decision::HEADER_BYTES]` is stamped by the
+    /// journal; `[Decision::HEADER_BYTES..]` carries the logical mutation descriptor.
+    pub encoded: &'a mut [u8],
+    /// Optional prefix frame written contiguously before `frames` (empty if unused).
+    pub descriptor: &'a [u8],
+    /// Borrowed payload frame slices written contiguously after `descriptor`.
+    pub frames: &'a [&'a [u8]],
+}
+
+/// Reuses the Store's two existing append slots. Lane numbers here describe
+/// local proof streams and have no relationship to the distributed owner map.
+pub struct ApprovalJournal {
+    pub(in crate::journal::approval) lanes: [Shard; 2],
+    active: AtomicU8,
+    order: AtomicU64,
+    term: AtomicU64,
+    visible: [AtomicU64; 2],
+    checkpoint: Mutex<()>,
+    replication_gate: Mutex<()>,
+}
+
+pub(in crate::journal::approval) struct Lane<'a> {
+    journal: &'a ApprovalJournal,
+    index: usize,
+}
+
+impl Drop for Lane<'_> {
+    fn drop(&mut self) {
+        self.journal
+            .active
+            .fetch_and(!(1 << self.index), Ordering::Release);
+    }
+}
+
+/// A read of the payload named by this exact decision, on its originating lane.
+pub struct Payload<'a> {
+    lane: usize,
+    shard: &'a Shard,
+    extent: Extent,
+    sequence: u64,
+}
+
+impl Payload<'_> {
+    pub fn lane(&self) -> usize {
+        self.lane
+    }
+
+    pub fn incarnation(&self) -> [u8; 16] {
+        self.shard.identity.incarnation
+    }
+
+    pub fn belongs_to(&self, store: &crate::Store) -> bool {
+        std::ptr::eq(&*self.shard.store, store)
+    }
+
+    pub fn checkpoint_reader(&self) -> LaneCheckpoint {
+        LaneCheckpoint(self.shard.identity)
+    }
+
+    pub fn operation_id(&self, part: u8) -> u128 {
+        self.shard.operation_id(self.sequence, part)
+    }
+
+    /// Derive the logical `OperationId` using the decision's primary origin identity
+    /// when present (`GJA2`), or the local shard identity for single-node (`GJA1`) records.
+    pub fn operation_id_for(&self, decision: &Decision<'_>, part: u8) -> u128 {
+        match decision.origin {
+            Some((incarnation, sequence)) => derive_operation_id(incarnation, sequence, part),
+            None => self.operation_id(part),
+        }
+    }
+
+    pub fn read(&self, output: &mut [u8]) -> Result<()> {
+        self.shard.read_payload(self.extent, output)
+    }
+
+    /// The caller verifies the frame digest for a partial read.
+    pub fn read_part(&self, offset: u64, output: &mut [u8]) -> Result<()> {
+        self.shard.read_part(self.extent, offset, output)
+    }
+
+    /// Resolve an immutable reference without copying the payload into the COW tree.
+    pub fn segment_address(&self, offset: u64, bytes: usize) -> Result<crate::Address> {
+        self.shard.segment_address(self.extent, offset, bytes)
+    }
+}
+
+/// Resolves a lane's cut from the reader's exact immutable COW snapshot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LaneCheckpoint(Identity);
+
+impl LaneCheckpoint {
+    pub fn sequence(self, store: &crate::Store, snapshot: &crate::Snapshot) -> Result<u64> {
+        if self.0.pool != store.id() || !snapshot.belongs_to(store) {
+            return Err(Error::InvalidArgument(
+                "approval checkpoint belongs to another Store",
+            ));
+        }
+        let key = self.0.checkpoint_key();
+        Ok(self.0.read_cursor(snapshot.get(&key)?.as_deref())?.sequence)
+    }
+}
+
+/// Uncheckpointed approval occupancy across the Store's two physical lanes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PendingStatus {
+    /// Number of uncheckpointed durable records currently queued in each lane.
+    pub lanes: [usize; 2],
+    /// Total uncheckpointed durable records across both lanes.
+    pub total: usize,
+    /// Maximum uncheckpointed records per lane before checkpointing is required.
+    pub max_lane: usize,
+}
+
+impl PendingStatus {
+    pub fn is_empty(self) -> bool {
+        self.total == 0
+    }
+
+    pub fn max_occupied(self) -> usize {
+        self.lanes[0].max(self.lanes[1])
+    }
+}
+
+/// The durable prefixes included in one successful checkpoint transaction.
+pub struct Checkpoint {
+    store: [u8; 16],
+    lanes: [([u8; 16], u64); 2],
+    count: usize,
+}
+
+impl Checkpoint {
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    pub fn belongs_to(&self, store: &crate::Store) -> bool {
+        self.store == store.id()
+    }
+
+    pub fn includes(&self, lane: usize, incarnation: [u8; 16], sequence: u64) -> bool {
+        self.lanes
+            .get(lane)
+            .is_some_and(|&(saved, through)| incarnation == saved && sequence <= through)
+    }
+}
+
+pub struct Decision<'a> {
+    pub order: u64,
+    pub epoch: u64,
+    pub term: u64,
+    pub origin: Option<([u8; 16], u64)>,
+    pub mutation: &'a [u8],
+}
+
+impl<'a> Decision<'a> {
+    pub const HEADER_BYTES: usize = HEADER;
+    pub const REPLICATED_HEADER_BYTES: usize = REPLICATED_HEADER;
+
+    pub fn decode(record: &'a Record) -> Result<Self> {
+        let bytes = record.mutation();
+        if bytes.len() > HEADER && &bytes[..4] == MAGIC {
+            let order = u64::from_be_bytes(bytes[4..12].try_into().unwrap());
+            let epoch = u64::from_be_bytes(bytes[12..20].try_into().unwrap());
+            if order == 0 {
+                return Err(Error::Corruption("invalid Store approval order".into()));
+            }
+            return Ok(Self {
+                order,
+                epoch,
+                term: 0,
+                origin: None,
+                mutation: &bytes[HEADER..],
+            });
+        }
+        if bytes.len() > REPLICATED_HEADER && &bytes[..4] == REPLICATED_MAGIC {
+            let order = u64::from_be_bytes(bytes[4..12].try_into().unwrap());
+            let epoch = u64::from_be_bytes(bytes[12..20].try_into().unwrap());
+            let term = u64::from_be_bytes(bytes[20..28].try_into().unwrap());
+            let origin_incarnation: [u8; 16] = bytes[28..44].try_into().unwrap();
+            let origin_sequence = u64::from_be_bytes(bytes[44..52].try_into().unwrap());
+            if order == 0 || term == 0 || origin_incarnation == [0; 16] || origin_sequence == 0 {
+                return Err(Error::Corruption(
+                    "invalid replicated Store approval header".into(),
+                ));
+            }
+            return Ok(Self {
+                order,
+                epoch,
+                term,
+                origin: Some((origin_incarnation, origin_sequence)),
+                mutation: &bytes[REPLICATED_HEADER..],
+            });
+        }
+        Err(Error::Corruption("invalid Store approval decision".into()))
+    }
+}
