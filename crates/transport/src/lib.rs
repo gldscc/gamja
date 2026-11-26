@@ -4,6 +4,7 @@
 pub mod bootstrap;
 pub mod client;
 pub mod control;
+mod control_tables;
 pub mod gateway;
 pub mod metrics;
 pub mod pki;
@@ -20,11 +21,15 @@ pub use bootstrap::{
 };
 pub use client::{
     AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, BlobClient, BlockAdminClient,
-    BlockClient, CatalogClient, ClientConfig, CloneCapabilities, FilesClient, MetadataClient,
-    ObjectClient, PooledAgentClient, PooledCatalogClient, PooledFilesClient, PooledObjectClient,
-    PooledStateClient, StateClient,
+    BlockClient, CatalogClient, ClientConfig, CloneCapabilities, DirectoryFetcher, FilesClient,
+    MetadataClient, ObjectClient, PooledAgentClient, PooledCatalogClient, PooledFilesClient,
+    PooledObjectClient, PooledStateClient, PooledTableClient, StateClient, TableClient,
 };
-pub use control::ControllerClient;
+pub use control::{
+    ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply, DeleteTableRequest,
+    DescribeTableReply, DescribeTableRequest, ListTablesReply, ListTablesRequest,
+    SplitPartitionReply, SplitPartitionRequest, TableDirectoryRequest,
+};
 pub use gateway::{
     GatewayCliSpec, GatewayConfig, GatewayRuntime, bootstrap_gateway_async, bootstrap_gateway_sync,
     capture_error, remaining_drain, run_async_gateway, run_async_gateway_with_exit,
@@ -33,8 +38,8 @@ pub use gateway::{
 };
 pub use metrics::{
     MAX_METRICS_REPLY_BYTES, MetricsServerHandle, MetricsSnapshot, MetricsSource,
-    PROMETHEUS_CONTENT_TYPE, RpcMetrics, RpcMetricsSnapshot, RpcRouteSnapshot, probe_loopback,
-    render_prometheus, start_metrics_server,
+    PROMETHEUS_CONTENT_TYPE, RpcMetrics, RpcMetricsSnapshot, RpcRouteSnapshot, TableRpcMetrics,
+    TableTelemetryMetrics, probe_loopback, render_prometheus, start_metrics_server,
 };
 pub use pki::{
     CaAuthority, CaRootMaterial, DEFAULT_RENEW_BEFORE_SECS, GeneratedKeypair, JOIN_TOKEN_PREFIX,
@@ -49,14 +54,15 @@ pub use server::{
     AuthMode, BlockAdminPeer, BlockServices, CatalogServices, ControllerHandler,
     ControllerHttpRequest, ControllerHttpResponse, FilesAdmissionHook, FilesDatasetResolver,
     FilesServices, MemoryReserve, MultiplexServices, ObjectScopeResolver, ObjectServices,
-    ServerConfig, ServerHandle, StateNamespaceResolver, StateServices, start_blob, start_block,
-    start_block_tls, start_controller_tls, start_metadata, start_multiplex, start_multiplex_tls,
-    start_objects, start_objects_tls,
+    ServerConfig, ServerHandle, StateNamespaceResolver, StateServices, TableServices,
+    TableSplitPort, start_blob, start_block, start_block_tls, start_controller_tls, start_metadata,
+    start_multiplex, start_multiplex_tls, start_objects, start_objects_tls,
 };
 pub use supervisor::{
     BackgroundWorker, ShutdownSignal, SupervisedWorker, TaskSupervisor, WaitOutcome,
 };
 pub use tls::peer_writer_identity;
+pub use wire::table::is_partition_moved_error;
 
 #[cfg(test)]
 mod tests;

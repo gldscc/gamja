@@ -29,6 +29,12 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub use crate::control_tables::{
+    CreateTableReply, CreateTableRequest, DeleteTableReply, DeleteTableRequest, DescribeTableReply,
+    DescribeTableRequest, ListTablesReply, ListTablesRequest, SplitPartitionReply,
+    SplitPartitionRequest, TableDirectoryRequest,
+};
+
 pub(crate) const PATH: &str = "/v1/control";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -543,7 +549,7 @@ impl ControllerClient {
         )
     }
 
-    fn post_json<Req: Serialize, Resp: DeserializeOwned>(
+    pub(crate) fn post_json<Req: Serialize, Resp: DeserializeOwned>(
         &self,
         path: &str,
         req: &Req,

@@ -253,8 +253,12 @@ pub fn bootstrap(
                 &initial_reply.replica_groups,
             );
             let agent_pool = AgentPool::new(initial_endpoints.clone(), pool_cfg)?;
-            if initial_reply.revision > 0 {
-                let _ = agent_pool.replace_endpoints(initial_reply.revision, initial_endpoints);
+            if initial_reply.revision > 0 || !initial_reply.replica_groups.is_empty() {
+                let _ = agent_pool.replace_topology(
+                    initial_reply.revision,
+                    initial_endpoints,
+                    &initial_reply.replica_groups,
+                );
             }
 
             let pki_slot = Arc::new(RwLock::new(pki_material));
@@ -285,7 +289,11 @@ pub fn bootstrap(
                                                 &reply.agents,
                                                 &reply.replica_groups,
                                             );
-                                            let _ = pool.replace_endpoints(rev, eps);
+                                            let _ = pool.replace_topology(
+                                                rev,
+                                                eps,
+                                                &reply.replica_groups,
+                                            );
                                         }
                                     }
                                     Err(_) => {

@@ -1,6 +1,7 @@
 import { badge, byteText, escapeHtml as e, number, percent } from '../format.mjs';
 import { pageWindow, pagination } from '../controls/pagination.mjs';
 import { t } from '../i18n.mjs';
+import { tablesPanel } from './tables.mjs';
 import {
   actionPicker,
   detailPaneItem,
@@ -62,6 +63,21 @@ export function buildAdminOp(action, targetNodeId = '', extra = {}) {
         min_required_order: Number(extra.min_required_order) || 0,
         peers: Array.isArray(extra.peers) ? extra.peers : [],
       };
+    case 'table_split_partition':
+      return {
+        action,
+        table: extra.table || targetNodeId || '',
+        partition_id: Number(extra.partition_id) || 1,
+        ...(extra.split_key_hex ? { split_key_hex: extra.split_key_hex } : {}),
+        ...(extra.expected_epoch ? { expected_epoch: Number(extra.expected_epoch) } : {}),
+      };
+    case 'table_compact_vectors':
+      return {
+        action,
+        table: extra.table || targetNodeId || '',
+        index_name: extra.index_name || '',
+        ...(extra.partition_id ? { partition_id: Number(extra.partition_id) } : {}),
+      };
     default:
       return { action, target_node_id: targetNodeId };
   }
@@ -78,6 +94,8 @@ const ACTION_TIP_KEYS = {
   repl_reconcile: 'cluster.reconcile.tip',
   repl_step_down: 'cluster.step_down.tip',
   repl_promote: 'cluster.promote.tip',
+  table_split_partition: 'cluster.table_split.tip',
+  table_compact_vectors: 'cluster.table_compact.tip',
 };
 
 function actionDescription(action) {
@@ -635,6 +653,7 @@ export function cluster(_snapshot, state = {}) {
       <div class="section-toolbar"><div><h2>${e(t('cluster.agents'))} (${filtered.length})</h2></div></div>
       ${masterDetail({ toolbarHtml, rowsHtml: listHtml, detailHtml, footerHtml: pagination('Nodes', nodeP) })}
     </section>
+    ${tablesPanel(c, state)}
     ${replicaGroupsPanel(c)}
     ${quorumPanel(c, state)}
     ${auditPanel(audit, state)}

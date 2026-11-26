@@ -4,3 +4,5 @@ mod block_import;
 mod multiplex_agent;
 #[path = "integration/owner_paths.rs"]
 mod owner_paths;
+#[path = "integration/table_rpc.rs"]
+mod table_rpc;

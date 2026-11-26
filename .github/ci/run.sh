@@ -138,11 +138,11 @@ docker run \
       step "1/6 check:fmt — Format check (cargo fmt --all --check)"
       cargo fmt --all --check
 
-      step "2/6 check:lint — 9-binary MSA Cargo DAG isolation (dag.sh) + workspace clippy (-D warnings)"
+      step "2/6 check:lint — 10-binary MSA Cargo DAG isolation (dag.sh) + workspace clippy (-D warnings)"
       bash .config/checks/dag.sh
       cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      step "3/6 build + test:fast — 9 MSA binaries + full workspace & MSA E2E tests (GAMJA_TEST_FAST_SYNC=1, ext4 /tmp)"
+      step "3/6 build + test:fast — 10 MSA binaries + full workspace & MSA E2E tests (GAMJA_TEST_FAST_SYNC=1, ext4 /tmp)"
       bash .config/checks/run.sh build bins
       rm -rf /tmp/gamja-fast && mkdir -p /tmp/gamja-fast
       GAMJA_TEST_FAST_SYNC=1 TMPDIR=/tmp/gamja-fast cargo nextest run --locked --workspace --profile fast

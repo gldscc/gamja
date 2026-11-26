@@ -6,12 +6,12 @@
 
 | 경로 | 책임 |
 | --- | --- |
-| `apps/gamja/src/command/native/` | native CLI 분기·관리·오프라인 객체 명령 |
-| `apps/gamja/src/daemon/native/config/` | 설정·경로·한도 검증 |
-| `apps/gamja/src/daemon/native/backend/` | 객체/파일 dataset 라우팅, 인증 provider 연결 |
-| `apps/gamja/src/daemon/native/control/` | 로컬 Unix 관리 소켓 |
-| `apps/gamja/src/daemon/native/lifecycle/` | maintenance의 시작·종료 |
-| `apps/gamja/src/backend/nfs/` | 공통 FileSystem → NFS backend 변환 |
+| `apps/cli/src/command/native/` | native CLI 분기·관리·오프라인 객체 명령 |
+| `apps/cli/src/daemon/native/config/` | 설정·경로·한도 검증 |
+| `apps/cli/src/daemon/native/backend/` | 객체/파일 dataset 라우팅, 인증 provider 연결 |
+| `apps/cli/src/daemon/native/control/` | 로컬 Unix 관리 소켓 |
+| `apps/cli/src/daemon/native/lifecycle/` | maintenance의 시작·종료 |
+| `apps/cli/src/backend/nfs/` | 공통 FileSystem → NFS backend 변환 |
 | `apps/block-csi/` | Block CSI Controller·Node(`block.gamja.io`), Redfish 전원 장애 복구, 온라인 lane 이전, 커널 맵 발행 및 장치 수명 관리 |
 | `apps/control-plane/` | 독립 배치·토폴로지 제어면 바이너리(데이터 I/O 경로에서 조회하지 않음) |
 | `apps/bench/` | 재현 가능한 native storage API benchmark와 결과 파일 |

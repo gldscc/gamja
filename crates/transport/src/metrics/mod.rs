@@ -5,10 +5,13 @@
 
 mod prometheus;
 mod prometheus_repl;
+mod prometheus_table;
 mod server;
+mod table;
 
 pub use prometheus::render_prometheus;
 pub use server::{MetricsServerHandle, probe_loopback, start_metrics_server};
+pub use table::{TableRpcMetrics, TableTelemetryMetrics};
 
 use contracts::agent::{AgentTelemetry, NodeState};
 use std::sync::{
@@ -21,7 +24,7 @@ pub const MAX_METRICS_REPLY_BYTES: usize = 256 * 1024;
 /// Standard Prometheus 0.0.4 exposition content type.
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
-const ROUTE_COUNT: usize = 11;
+const ROUTE_COUNT: usize = 13;
 
 /// Multiplexed `:7000` route groups tracked in `gamja_rpc_*` counters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +40,9 @@ pub(crate) enum RpcRoute {
     Catalog = 7,
     AgentRead = 8,
     AgentAdmin = 9,
-    Other = 10,
+    Table = 10,
+    TableAdmin = 11,
+    Other = 12,
 }
 
 impl RpcRoute {
@@ -52,6 +57,8 @@ impl RpcRoute {
         Self::Catalog,
         Self::AgentRead,
         Self::AgentAdmin,
+        Self::Table,
+        Self::TableAdmin,
         Self::Other,
     ];
 
@@ -67,6 +74,8 @@ impl RpcRoute {
             Self::Catalog => "catalog",
             Self::AgentRead => "agent_read",
             Self::AgentAdmin => "agent_admin",
+            Self::Table => "table",
+            Self::TableAdmin => "table_admin",
             Self::Other => "other",
         }
     }
@@ -87,6 +96,8 @@ impl RpcRoute {
             "/v1/catalog" => Self::Catalog,
             "/v1/agent/status" | "/v1/agent/telemetry" => Self::AgentRead,
             "/v1/agent/admin" => Self::AgentAdmin,
+            "/v1/table/op" => Self::Table,
+            "/v1/table/admin" | "/v1/table/split" => Self::TableAdmin,
             _ => Self::Other,
         }
     }
@@ -104,6 +115,7 @@ struct RouteSlot {
 #[derive(Default)]
 pub struct RpcMetrics {
     routes: [RouteSlot; ROUTE_COUNT],
+    table: TableRpcMetrics,
 }
 
 /// Snapshot of one RPC route's request and in-flight counts.
@@ -152,6 +164,14 @@ impl RpcMetrics {
         }
         RpcMetricsSnapshot { routes }
     }
+
+    pub fn table(&self) -> &TableRpcMetrics {
+        &self.table
+    }
+
+    pub fn table_snapshot(&self) -> TableTelemetryMetrics {
+        self.table.snapshot()
+    }
 }
 
 pub(crate) struct RpcRequestGuard {
@@ -185,25 +205,14 @@ impl Drop for RpcRequestGuard {
 }
 
 /// Point-in-time probe and telemetry state rendered on `:9090`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct MetricsSnapshot {
     pub ready: bool,
     pub fenced: bool,
     pub node_state: NodeState,
     pub telemetry: Option<AgentTelemetry>,
     pub rpc: Option<RpcMetricsSnapshot>,
-}
-
-impl Default for MetricsSnapshot {
-    fn default() -> Self {
-        Self {
-            ready: false,
-            fenced: false,
-            node_state: NodeState::Active,
-            telemetry: None,
-            rpc: None,
-        }
-    }
+    pub table: Option<TableTelemetryMetrics>,
 }
 
 impl MetricsSnapshot {

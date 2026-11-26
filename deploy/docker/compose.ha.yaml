@@ -272,6 +272,9 @@ services:
   gamja-gw-webdav:
     environment:
       <<: *ha-seeds
+  gamja-gw-table:
+    environment:
+      <<: *ha-seeds
 
 volumes:
   controller-state-1:

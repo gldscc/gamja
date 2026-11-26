@@ -74,6 +74,7 @@ def validate_all_msa_configs(bin_dir: Path, docs):
         "gw-nfs.toml": "gamja-gw-nfs",
         "gw-registry.toml": "gamja-gw-registry",
         "gw-webdav.toml": "gamja-gw-webdav",
+        "gw-table.toml": "gamja-gw-table",
     }
     env = clean_gamja_env()
     with tempfile.TemporaryDirectory(prefix="gamja-msa-cfg-") as directory:
@@ -337,12 +338,14 @@ def main():
             }],
         },
         "webdav": {"enabled": True},
+        "table": {"enabled": True},
         "ingress": {
             "enabled": True,
             "className": "nginx",
             "consoleHost": "gamja.example.com",
             "s3Host": "s3.gamja.example.com",
             "registryHost": "registry.example.com",
+            "tableHost": "table.gamja.example.com",
             "tlsSecretName": "gamja-tls",
         },
         "networkPolicy": {
@@ -355,9 +358,9 @@ def main():
     })
     check_agent_pod_security(production)
     assert set(config_map(production)) == {
-        "agent.toml", "console.toml", "gw-s3.toml", "gw-nfs.toml", "gw-registry.toml", "gw-webdav.toml",
+        "agent.toml", "console.toml", "gw-s3.toml", "gw-nfs.toml", "gw-registry.toml", "gw-webdav.toml", "gw-table.toml",
     }
-    for comp in ("console", "gw-s3", "gw-nfs", "gw-registry", "gw-webdav"):
+    for comp in ("console", "gw-s3", "gw-nfs", "gw-registry", "gw-webdav", "gw-table"):
         one(production, "Deployment", suffix=f"-{comp}")
         one(production, "Service", suffix=f"-{comp}")
     # Verify Ingress exposes ONLY HTTP gateways/console — NEVER agent:7000, controller:7443, or nfs:2049
@@ -368,7 +371,7 @@ def main():
         for path in rule["http"]["paths"]
     }
     assert backend_services == {
-        "test-gamja-console", "test-gamja-gw-s3", "test-gamja-gw-registry", "test-gamja-gw-webdav",
+        "test-gamja-console", "test-gamja-gw-s3", "test-gamja-gw-registry", "test-gamja-gw-webdav", "test-gamja-gw-table",
     }
     # Verify 2-Zone NetworkPolicy: agent-internal NEVER allows ingress-system!
     agent_np = one(production, "NetworkPolicy", suffix="-agent-internal")["spec"]
@@ -378,7 +381,7 @@ def main():
     ), "Zone 2 agent NetworkPolicy must NEVER allow external HTTP ingress"
     assert agent_np["ingress"][0]["ports"] == [{"port": 7000, "protocol": "TCP"}]
     public_np = one(production, "NetworkPolicy", suffix="-public-http")["spec"]
-    assert {p["port"] for p in public_np["ingress"][0]["ports"]} == {8080, 9000, 5000, 8081}
+    assert {p["port"] for p in public_np["ingress"][0]["ports"]} == {8080, 9000, 5000, 8081, 8000}
     nfs_np = one(production, "NetworkPolicy", suffix="-gw-nfs")["spec"]
     assert nfs_np["ingress"][0]["ports"] == [{"port": 2049, "protocol": "TCP"}]
     validate_all_msa_configs(bin_dir, production)

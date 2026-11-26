@@ -1,0 +1,811 @@
+use super::{
+    AgentRoleUpdate, COMMAND_MUTATION_TAG, ControllerCommand, ControllerStore,
+    MAX_CATCHUP_LOG_BYTES, catchup::CatchupLog, snapshot::build_snapshot_from_db,
+};
+use crate::{
+    audit::AuditInput,
+    ca::{CaRootRecord, IssuedCertRecord, JoinTokenRecord},
+};
+use bytes::Bytes;
+use contracts::{
+    agent::{AgentStatus, DiskGcStats, ElasticMemoryStats, NodeState, StoreActivity},
+    controller::{AgentRecord, PeerRole, ReplicaGroupRecord},
+    replication::{
+        AuthorityTerm, FetchLogRequest, ReplicaGroupId, ReplicaId, ReplicaRole, ReplicatedBatch,
+        ReplicatedEntry,
+    },
+};
+use model::{ChunkId, Error};
+use std::{
+    fs,
+    sync::{Arc, mpsc},
+    thread,
+    time::Duration,
+};
+use tempfile::tempdir;
+use transport::control::{Owner, Placement};
+
+fn sample_batch(order: u64, term: u64, payload_len: usize) -> ReplicatedBatch {
+    let payload = Bytes::from(vec![b'x'; payload_len]);
+    let payload_hash = ChunkId::from_bytes(&payload);
+    let prev_order = order.saturating_sub(1);
+    let prev_term = if prev_order == 0 {
+        AuthorityTerm::ZERO
+    } else {
+        AuthorityTerm(term)
+    };
+    let batch = ReplicatedBatch {
+        group: ReplicaGroupId([7; 16]),
+        term: AuthorityTerm(term),
+        leader: ReplicaId([1; 16]),
+        prev_order,
+        prev_term,
+        leader_commit: prev_order,
+        entries: vec![ReplicatedEntry {
+            order,
+            epoch: term,
+            origin_incarnation: [1; 16],
+            origin_sequence: order,
+            mutation: COMMAND_MUTATION_TAG.to_vec(),
+            payload,
+            payload_hash,
+        }],
+    };
+    batch.validate().expect("valid sample batch");
+    batch
+}
+
+fn sample_agent(id: u8, role: ReplicaRole, group_id: Option<ReplicaGroupId>) -> AgentRecord {
+    AgentRecord {
+        replica_id: ReplicaId([id; 16]),
+        pool_id: "pool-a".into(),
+        node_id: format!("node-{id}"),
+        rack: "rack-1".into(),
+        rpc_addr: format!("127.0.0.1:700{id}"),
+        metrics_addr: None,
+        role,
+        node_state: NodeState::Active,
+        last_heartbeat_ms: 100,
+        last_status: Some(AgentStatus {
+            replica_id: ReplicaId([id; 16]),
+            pool_id: "pool-a".into(),
+            node_id: format!("node-{id}"),
+            rack: "rack-1".into(),
+            node_state: NodeState::Active,
+            role,
+            group_id,
+            last_term: AuthorityTerm(1),
+            last_order: 1,
+            committed_order: 1,
+            applied_order: 1,
+            generation: 1,
+            uptime_secs: 1,
+            version: "0.1.0".into(),
+            disk: DiskGcStats::default(),
+            memory: ElasticMemoryStats::default(),
+            replication: None,
+            activity: StoreActivity::default(),
+            rpc_addr: format!("127.0.0.1:700{id}"),
+            metrics_addr: None,
+        }),
+    }
+}
+
+fn sample_audit(ts: u64, action: &str) -> AuditInput {
+    AuditInput {
+        timestamp_ms: ts,
+        actor: "test".into(),
+        actor_role: PeerRole::CliAdmin,
+        action: action.into(),
+        target: "target".into(),
+        confirmation_digest: None,
+        outcome: "ok".into(),
+        detail: "detail".into(),
+    }
+}
+
+fn sample_owner() -> Owner {
+    Owner {
+        pool: [0x11; 16],
+        address: "127.0.0.1:7100".parse().expect("socket addr"),
+        epoch: 1,
+        dataset: 42,
+        start: "a".into(),
+        end: Some("z".into()),
+    }
+}
+
+fn sample_placement() -> Placement {
+    Placement {
+        gateway_pool: [0x33; 16],
+        shard: 7,
+        owner: sample_owner(),
+    }
+}
+
+fn apply_cmd(store: &ControllerStore, cmd: ControllerCommand) {
+    let batch = store
+        .stage_leader_batch(AuthorityTerm(1), &cmd)
+        .expect("stage");
+    store
+        .apply_committed_up_to(batch.last_order())
+        .expect("apply");
+}
+
+#[test]
+fn catchup_log_persists_appends_truncates_compacts_and_reopens() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("catchup.log");
+    let mut log = CatchupLog::open(path.clone()).expect("open");
+
+    // Append multiple batches via persistent handle, then truncate and append again
+    // to verify handle invalidation across rewrite_file rename.
+    log.append(sample_batch(1, 1, 64), 1).expect("append 1");
+    assert!(log.append_file.is_some());
+    log.append(sample_batch(2, 1, 64), 1).expect("append 2");
+    log.append(sample_batch(3, 1, 64), 1).expect("append 3");
+    log.truncate_from(2, 1).expect("truncate uncommitted");
+    assert!(log.append_file.is_none());
+    log.append(sample_batch(2, 2, 64), 1)
+        .expect("append 2 term 2");
+    assert!(log.append_file.is_some());
+
+    let reopened = CatchupLog::open(path.clone()).expect("reopen after truncate");
+    assert_eq!(reopened.batches.len(), 2);
+    assert_eq!(reopened.get(2).expect("batch 2").term, AuthorityTerm(2));
+    assert_eq!(
+        reopened.approx_bytes,
+        fs::metadata(&path).unwrap().len() as usize
+    );
+
+    // Trigger compaction past MAX_CATCHUP_LOG_BYTES and verify pre-encoded eviction + append.
+    let mut log = reopened;
+    for ord in 3..=9 {
+        log.append(sample_batch(ord, 2, 700 * 1024), ord - 1)
+            .expect("append large batch");
+    }
+    assert!(log.approx_bytes <= MAX_CATCHUP_LOG_BYTES);
+    log.append(sample_batch(10, 2, 128), 9)
+        .expect("append after compaction");
+
+    let reopened2 = CatchupLog::open(path.clone()).expect("reopen after compact");
+    assert!(reopened2.get(1).is_none());
+    assert!(reopened2.get(10).is_some());
+    assert_eq!(
+        reopened2.approx_bytes,
+        fs::metadata(&path).unwrap().len() as usize
+    );
+}
+
+#[test]
+fn store_dedups_follower_before_primary_and_decodes_borrowed_kv() {
+    let dir = tempdir().expect("tempdir");
+    let gid = ReplicaGroupId([9; 16]);
+    let group_id = ReplicaGroupId([10; 16]);
+    let primary_id = ReplicaId([1; 16]);
+    let store = ControllerStore::open(dir.path(), gid, primary_id).expect("open store");
+
+    for id in [2u8, 3u8, 1u8] {
+        let role = if id == 1 {
+            ReplicaRole::Primary
+        } else {
+            ReplicaRole::Follower
+        };
+        apply_cmd(
+            &store,
+            ControllerCommand::UpsertAgent {
+                record: Box::new(sample_agent(id, role, Some(group_id))),
+            },
+        );
+    }
+
+    let grp = store
+        .find_replica_group(group_id)
+        .expect("find group")
+        .expect("group exists");
+    assert_eq!(grp.members.len(), 3);
+    assert_eq!(grp.leader_replica, primary_id);
+
+    let token_id = [4u8; 16];
+    apply_cmd(
+        &store,
+        ControllerCommand::IssueJoinToken {
+            record: JoinTokenRecord {
+                token_id,
+                secret_hash: [5u8; 32],
+                role: PeerRole::Agent,
+                node_hint: None,
+                created_by: "test".into(),
+                created_at_ms: 1,
+                expires_at_ms: 10_000,
+                max_uses: 1,
+                used_count: 0,
+                revoked: false,
+            },
+            audit: sample_audit(1, "issue_join_token"),
+        },
+    );
+
+    apply_cmd(
+        &store,
+        ControllerCommand::RevokeJoinToken {
+            token_id,
+            audit: sample_audit(2, "revoke_join_token"),
+        },
+    );
+    assert!(
+        store
+            .get_join_token(&token_id)
+            .expect("get token")
+            .expect("token exists")
+            .revoked
+    );
+}
+
+#[test]
+fn read_queries_complete_wait_free_while_writer_holds_lock_across_slow_wal_sync() {
+    let dir = tempdir().expect("tempdir");
+    let gid = ReplicaGroupId([9; 16]);
+    let group_id = ReplicaGroupId([10; 16]);
+    let primary_id = ReplicaId([1; 16]);
+    let store = Arc::new(ControllerStore::open(dir.path(), gid, primary_id).expect("open store"));
+
+    apply_cmd(
+        &store,
+        ControllerCommand::UpsertAgent {
+            record: Box::new(sample_agent(1, ReplicaRole::Primary, Some(group_id))),
+        },
+    );
+    apply_cmd(
+        &store,
+        ControllerCommand::RegisterOwner {
+            owner: sample_owner(),
+            audit: sample_audit(1, "register_owner"),
+        },
+    );
+    let placement = sample_placement();
+    apply_cmd(
+        &store,
+        ControllerCommand::CreatePlacement {
+            placement: placement.clone(),
+            audit: sample_audit(2, "create_placement"),
+        },
+    );
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    {
+        let mut guard = store.lock_inner().expect("lock inner");
+        guard.log.sync_hook = Some(Arc::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx
+                .lock()
+                .expect("release rx lock")
+                .recv_timeout(Duration::from_secs(5));
+        }));
+    }
+
+    let writer_store = Arc::clone(&store);
+    let writer = thread::spawn(move || {
+        writer_store.stage_leader_batch(
+            AuthorityTerm(1),
+            &ControllerCommand::UpsertAgent {
+                record: Box::new(sample_agent(2, ReplicaRole::Follower, Some(group_id))),
+            },
+        )
+    });
+
+    // Deterministically wait until writer holds `self.inner` inside simulated slow WAL `sync_all()`.
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("writer entered simulated slow sync_all");
+    assert!(
+        store.inner.try_lock().is_err(),
+        "writer must hold inner mutex across slow WAL sync_all"
+    );
+
+    // Run all read queries on a helper thread with bounded timeout while writer is still stalled.
+    let reader_store = Arc::clone(&store);
+    let expected_placement = placement.clone();
+    let (read_tx, read_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let meta = reader_store.raft_meta();
+        let cursor = reader_store.last_log_cursor();
+        let agents = reader_store.list_agents().expect("list_agents");
+        let by_node = reader_store
+            .find_agent_by_node_id("node-1")
+            .expect("find_agent_by_node_id");
+        let by_rep = reader_store
+            .find_agent_by_replica_id(primary_id)
+            .expect("find_agent_by_replica_id");
+        let groups = reader_store
+            .list_replica_groups()
+            .expect("list_replica_groups");
+        let group = reader_store
+            .find_replica_group(group_id)
+            .expect("find_replica_group");
+        let got_placement = reader_store
+            .get_placement(
+                expected_placement.gateway_pool,
+                expected_placement.owner.dataset,
+                expected_placement.shard,
+            )
+            .expect("get_placement");
+        let placements = reader_store.list_placements().expect("list_placements");
+        reader_store
+            .authorize_placement(&expected_placement)
+            .expect("authorize_placement");
+        let _ = read_tx.send((
+            meta,
+            cursor,
+            agents,
+            by_node,
+            by_rep,
+            groups,
+            group,
+            got_placement,
+            placements,
+        ));
+    });
+
+    let (meta, cursor, agents, by_node, by_rep, groups, group, got_placement, placements) = read_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("wait-free reads must complete immediately without blocking on writer lock");
+
+    assert_eq!(meta.applied_order, 3);
+    assert_eq!(cursor, (3, AuthorityTerm(1)));
+    assert_eq!(agents.len(), 1);
+    assert_eq!(by_node.expect("node-1").replica_id, primary_id);
+    assert_eq!(by_rep.expect("rep-1").node_id, "node-1");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(group.expect("group").leader_replica, primary_id);
+    assert_eq!(got_placement, Some(placement));
+    assert_eq!(placements.len(), 1);
+
+    // Release simulated slow WAL sync_all and verify writer finishes and commits cleanly.
+    release_tx.send(()).expect("release slow sync");
+    let staged = writer.join().expect("writer join").expect("stage ok");
+    assert_eq!(staged.last_order(), 4);
+    assert_eq!(store.last_log_cursor(), (4, AuthorityTerm(1)));
+    store
+        .apply_committed_up_to(staged.last_order())
+        .expect("apply staged");
+    assert_eq!(store.list_agents().expect("list_agents").len(), 2);
+}
+
+#[test]
+fn poisoned_inner_mutex_fails_closed_while_snapshot_reads_remain_available() {
+    let dir = tempdir().expect("tempdir");
+    let gid = ReplicaGroupId([9; 16]);
+    let primary_id = ReplicaId([1; 16]);
+    let store = Arc::new(ControllerStore::open(dir.path(), gid, primary_id).expect("open store"));
+
+    apply_cmd(
+        &store,
+        ControllerCommand::UpsertAgent {
+            record: Box::new(sample_agent(1, ReplicaRole::Primary, None)),
+        },
+    );
+
+    let poison_target = Arc::clone(&store);
+    let _ = thread::spawn(move || {
+        let _guard = poison_target.inner.lock().expect("lock before panic");
+        panic!("intentional poison");
+    })
+    .join();
+
+    assert!(store.inner.is_poisoned());
+    assert!(matches!(
+        store.persist_term_and_vote(2, None),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        store.stage_leader_batch(AuthorityTerm(1), &ControllerCommand::Noop),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        store.rollback_uncommitted_from(2),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        store.apply_committed_up_to(2),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        store.handle_replicate_batch(&ReplicatedBatch {
+            group: gid,
+            term: AuthorityTerm(1),
+            leader: primary_id,
+            prev_order: 1,
+            prev_term: AuthorityTerm(1),
+            leader_commit: 1,
+            entries: vec![sample_batch(2, 1, 16).entries.into_iter().next().unwrap()],
+        }),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        store.handle_fetch_log(FetchLogRequest {
+            group: gid,
+            requester: ReplicaId([2; 16]),
+            min_term: AuthorityTerm(1),
+            after_order: 0,
+            max_entries: 8,
+            max_bytes: 1024,
+        }),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    let (earliest, batches, has_more) = store.fetch_batches_after(0, 8, 1024);
+    assert_eq!(earliest, 0);
+    assert!(batches.is_empty());
+    assert!(!has_more);
+
+    // Wait-free read snapshot stays readable despite poisoned writer mutex.
+    assert_eq!(store.list_agents().expect("list_agents").len(), 1);
+    assert_eq!(store.raft_meta().applied_order, 1);
+}
+
+#[test]
+fn snapshot_matches_rebuilt_db_state_across_all_mutations() {
+    let dir = tempdir().expect("tempdir");
+    let gid = ReplicaGroupId([9; 16]);
+    let group_id = ReplicaGroupId([10; 16]);
+    let primary_id = ReplicaId([1; 16]);
+    let store = ControllerStore::open(dir.path(), gid, primary_id).expect("open store");
+
+    store
+        .persist_term_and_vote(1, Some(primary_id))
+        .expect("term");
+    apply_cmd(
+        &store,
+        ControllerCommand::InitCa {
+            root: CaRootRecord {
+                cluster_id: "cluster-1".into(),
+                root_cert_pem: "pem".into(),
+                root_key_pkcs8_der: vec![1, 2, 3],
+                ski: [4; 20],
+                ca_sha256_pin: [5; 32],
+                next_serial: 10,
+            },
+        },
+    );
+    let token_id = [8u8; 16];
+    apply_cmd(
+        &store,
+        ControllerCommand::IssueJoinToken {
+            record: JoinTokenRecord {
+                token_id,
+                secret_hash: [9; 32],
+                role: PeerRole::Agent,
+                node_hint: Some("node-1".into()),
+                created_by: "admin".into(),
+                created_at_ms: 100,
+                expires_at_ms: 10_000,
+                max_uses: 2,
+                used_count: 0,
+                revoked: false,
+            },
+            audit: sample_audit(100, "issue"),
+        },
+    );
+    apply_cmd(
+        &store,
+        ControllerCommand::EnrollCert {
+            token_id,
+            now_ms: 200,
+            cert_record: IssuedCertRecord {
+                serial: 10,
+                fingerprint: [6; 16],
+                role: PeerRole::Agent,
+                node_id: "node-1".into(),
+                dns_names: vec![],
+                ip_addrs: vec![],
+                issued_at_ms: 200,
+                expires_at_ms: 20_000,
+                revoked: false,
+            },
+            audit: sample_audit(200, "enroll"),
+        },
+    );
+    apply_cmd(
+        &store,
+        ControllerCommand::RenewCert {
+            cert_record: IssuedCertRecord {
+                serial: 11,
+                fingerprint: [7; 16],
+                role: PeerRole::Agent,
+                node_id: "node-1".into(),
+                dns_names: vec![],
+                ip_addrs: vec![],
+                issued_at_ms: 300,
+                expires_at_ms: 30_000,
+                revoked: false,
+            },
+            audit: sample_audit(300, "renew"),
+        },
+    );
+    apply_cmd(
+        &store,
+        ControllerCommand::UpsertAgent {
+            record: Box::new(sample_agent(1, ReplicaRole::Primary, Some(group_id))),
+        },
+    );
+    apply_cmd(
+        &store,
+        ControllerCommand::AdminAuditAndState {
+            audit: sample_audit(400, "drain"),
+            agent_state_update: Some((primary_id, NodeState::Draining)),
+            group_update: Some(ReplicaGroupRecord {
+                group_id,
+                leader_replica: primary_id,
+                term: AuthorityTerm(2),
+                members: vec![primary_id],
+                erasure: None,
+                last_promotion_ms: 400,
+                sub_quorum_fail_closed: false,
+            }),
+        },
+    );
+    apply_cmd(
+        &store,
+        ControllerCommand::CommitFailoverUpdate {
+            group_update: None,
+            agent_updates: vec![AgentRoleUpdate {
+                replica_id: primary_id,
+                role: ReplicaRole::Primary,
+                node_state: Some(NodeState::Active),
+                term: Some(AuthorityTerm(2)),
+                durable_order: Some(7),
+                heartbeat_ms: Some(500),
+            }],
+            audit: Some(sample_audit(500, "failover")),
+        },
+    );
+    apply_cmd(
+        &store,
+        ControllerCommand::RegisterOwner {
+            owner: sample_owner(),
+            audit: sample_audit(600, "owner"),
+        },
+    );
+    apply_cmd(
+        &store,
+        ControllerCommand::CreatePlacement {
+            placement: sample_placement(),
+            audit: sample_audit(700, "place"),
+        },
+    );
+
+    // Verify staged-then-rolled-back uncommitted batch leaves cursor at committed state.
+    let staged = store
+        .stage_leader_batch(AuthorityTerm(1), &ControllerCommand::Noop)
+        .expect("stage noop");
+    assert_eq!(
+        store.last_log_cursor(),
+        (staged.last_order(), AuthorityTerm(1))
+    );
+    store
+        .rollback_uncommitted_from(staged.last_order())
+        .expect("rollback");
+
+    let live_snap = store.snapshot.load_full();
+    let rebuilt_snap = {
+        let guard = store.lock_inner().expect("lock");
+        build_snapshot_from_db(&store.db, &guard.meta, &guard.log).expect("rebuild")
+    };
+    assert_eq!(*live_snap, rebuilt_snap);
+    assert_eq!(store.token_and_cert_counts(250).expect("counts"), (1, 2));
+}
+
+#[test]
+fn store_table_catalog_and_partition_directory_parity_and_epoch_fencing() {
+    use contracts::table::{
+        AttributeType, KeyAttribute, KeySchema, PartitionDirectorySnapshot, PartitionId,
+        PartitionRange, ProvisionedThroughput, TableId, TableSchema,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let gid = ReplicaGroupId([9; 16]);
+    let primary_id = ReplicaId([1; 16]);
+    let store = ControllerStore::open(dir.path(), gid, primary_id).expect("open store");
+
+    let g1 = ReplicaGroupId([0x21; 16]);
+    let g2 = ReplicaGroupId([0x22; 16]);
+    let r2 = ReplicaId([2; 16]);
+    let group1 = ReplicaGroupRecord {
+        group_id: g1,
+        leader_replica: primary_id,
+        term: AuthorityTerm(1),
+        members: vec![primary_id],
+        erasure: None,
+        last_promotion_ms: 0,
+        sub_quorum_fail_closed: false,
+    };
+    let group2 = ReplicaGroupRecord {
+        group_id: g2,
+        leader_replica: r2,
+        term: AuthorityTerm(1),
+        members: vec![r2],
+        erasure: None,
+        last_promotion_ms: 0,
+        sub_quorum_fail_closed: false,
+    };
+
+    let tid = store.allocate_table_id();
+    let pid1 = store.allocate_partition_id();
+    assert_eq!(tid, TableId(1));
+    assert_eq!(pid1, PartitionId(1));
+
+    let schema = TableSchema {
+        id: tid,
+        name: "users".into(),
+        key_schema: KeySchema {
+            partition_key: KeyAttribute {
+                name: "pk".into(),
+                kind: AttributeType::String,
+            },
+            sort_key: None,
+        },
+        lsis: Vec::new(),
+        gsis: Vec::new(),
+        vector_indexes: Vec::new(),
+        ttl: None,
+        throughput: ProvisionedThroughput::default(),
+        created_at_ms: 1_000,
+    };
+    let dir1 = PartitionDirectorySnapshot {
+        table_id: tid,
+        epoch: 1,
+        partitions: vec![PartitionRange {
+            id: pid1,
+            table_id: tid,
+            start_key: Vec::new(),
+            end_key: None,
+            group_id: g1,
+            epoch: 1,
+        }],
+    };
+
+    apply_cmd(
+        &store,
+        ControllerCommand::CreateTable {
+            schema: Box::new(schema.clone()),
+            directory: dir1.clone(),
+            replica_groups: vec![group1],
+            audit: Some(sample_audit(100, "table_create")),
+        },
+    );
+
+    assert_eq!(
+        store.get_table_by_name("users").expect("get by name"),
+        Some(schema.clone())
+    );
+    assert_eq!(
+        store.get_table_by_id(tid).expect("get by id"),
+        Some(schema.clone())
+    );
+    assert_eq!(
+        store.get_partition_directory(tid).expect("get dir"),
+        Some(dir1.clone())
+    );
+    assert_eq!(store.table_catalog().tables.len(), 1);
+    assert_eq!(store.partition_directory().partitions.len(), 1);
+
+    // Duplicate table creation must be rejected cleanly with Conflict.
+    let dup_batch = store
+        .stage_leader_batch(
+            AuthorityTerm(1),
+            &ControllerCommand::CreateTable {
+                schema: Box::new(schema),
+                directory: dir1,
+                replica_groups: Vec::new(),
+                audit: None,
+            },
+        )
+        .expect("stage dup");
+    let dup_outcomes = store
+        .apply_committed_up_to(dup_batch.last_order())
+        .expect("apply dup");
+    assert!(matches!(
+        dup_outcomes.last().unwrap().1.clone().into_result(),
+        Err(Error::Conflict(_))
+    ));
+
+    // Flip partition directory from epoch 1 -> 2 (split at b"m").
+    let pid2 = store.allocate_partition_id();
+    assert_eq!(pid2, PartitionId(2));
+    let dir2 = PartitionDirectorySnapshot {
+        table_id: tid,
+        epoch: 2,
+        partitions: vec![
+            PartitionRange {
+                id: pid1,
+                table_id: tid,
+                start_key: Vec::new(),
+                end_key: Some(b"m".to_vec()),
+                group_id: g1,
+                epoch: 2,
+            },
+            PartitionRange {
+                id: pid2,
+                table_id: tid,
+                start_key: b"m".to_vec(),
+                end_key: None,
+                group_id: g2,
+                epoch: 2,
+            },
+        ],
+    };
+    apply_cmd(
+        &store,
+        ControllerCommand::FlipPartitionDirectory {
+            table_id: tid,
+            expected_epoch: 1,
+            directory: dir2.clone(),
+            replica_groups: vec![group2],
+            audit: Some(sample_audit(200, "partition_split")),
+        },
+    );
+    assert_eq!(
+        store.get_partition_directory(tid).expect("dir2"),
+        Some(dir2.clone())
+    );
+
+    // Stale expected_epoch=1 flip must fail with Conflict without mutating epoch 2.
+    let stale_batch = store
+        .stage_leader_batch(
+            AuthorityTerm(1),
+            &ControllerCommand::FlipPartitionDirectory {
+                table_id: tid,
+                expected_epoch: 1,
+                directory: dir2.clone(),
+                replica_groups: Vec::new(),
+                audit: None,
+            },
+        )
+        .expect("stage stale");
+    let stale_outcomes = store
+        .apply_committed_up_to(stale_batch.last_order())
+        .expect("apply stale");
+    assert!(matches!(
+        stale_outcomes.last().unwrap().1.clone().into_result(),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        store.get_partition_directory(tid).expect("dir2"),
+        Some(dir2)
+    );
+
+    // Verify snapshot parity vs DB rebuild before delete, then delete and verify again.
+    let live_snap = store.snapshot.load_full();
+    let rebuilt_snap = {
+        let guard = store.lock_inner().expect("lock");
+        build_snapshot_from_db(&store.db, &guard.meta, &guard.log).expect("rebuild")
+    };
+    assert_eq!(*live_snap, rebuilt_snap);
+
+    apply_cmd(
+        &store,
+        ControllerCommand::DeleteTable {
+            table_name: "users".into(),
+            audit: Some(sample_audit(300, "table_delete")),
+        },
+    );
+    assert!(store.get_table_by_name("users").expect("gone").is_none());
+    assert!(store.get_table_by_id(tid).expect("gone").is_none());
+    assert!(
+        store
+            .get_partition_directory(tid)
+            .expect("dir gone")
+            .is_none()
+    );
+    assert_eq!(store.allocate_table_id(), TableId(2));
+    assert_eq!(store.allocate_partition_id(), PartitionId(3));
+
+    let live_after = store.snapshot.load_full();
+    let rebuilt_after = {
+        let guard = store.lock_inner().expect("lock");
+        build_snapshot_from_db(&store.db, &guard.meta, &guard.log).expect("rebuild")
+    };
+    assert_eq!(*live_after, rebuilt_after);
+}

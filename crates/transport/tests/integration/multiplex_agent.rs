@@ -1590,6 +1590,7 @@ fn metrics_9090_exposes_openmetrics_series_and_probe_readiness() -> Result<()> {
                 node_state: telem.status.node_state,
                 telemetry: Some(telem),
                 rpc: Some(rpc_metrics.snapshot()),
+                table: None,
             }
         }),
     )?;

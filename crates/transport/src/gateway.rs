@@ -334,6 +334,7 @@ pub fn start_gateway_metrics(
                     },
                     telemetry: None,
                     rpc: None,
+                    table: None,
                 }
             }),
         )?)

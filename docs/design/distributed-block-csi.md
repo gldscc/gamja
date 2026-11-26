@@ -9,7 +9,7 @@
 ## 현재 구현
 
 - `VolumeLayout`과 `BlockFrontend`는 정렬된 요청을 스트라이프 경계에서 분할하고, 로컬 owner 맵에서 각 대상을 선택한다. 기본 동기 호출은 조각 순서대로 실행한다. 배치 스케줄러가 재사용할 수 있는 범위 분할과 FLUSH 대상 계약도 제공한다. [블록 계약](../../crates/contracts/src/block/mod.rs) · [프런트엔드](../../crates/node/src/block/mod.rs)
-- `NativeBlockShard`는 기존 Volume COW를 이용해 쓰기·폐기 및 writer 세대 변경을 영속화한다. `gamja native block`은 기존 Pool에서 샤드를 준비하고 연결·차단하거나 직접 RPC를 기동한다. [Volume owner](../../crates/pool/src/block/mod.rs) · [native 블록 명령](../../apps/gamja/src/command/native/block.rs)
+- `NativeBlockShard`는 기존 Volume COW를 이용해 쓰기·폐기 및 writer 세대 변경을 영속화한다. `gamja native block`은 기존 Pool에서 샤드를 준비하고 연결·차단하거나 직접 RPC를 기동한다. [Volume owner](../../crates/pool/src/block/mod.rs) · [native 블록 명령](../../apps/cli/src/command/native/block.rs)
 - 원격 블록 RPC는 인증된 owner와 직접 통신한다. 원격 모드는 mTLS의 클라이언트 인증서에서 writer identity를 확인하고, 전송 가능 크기를 시작 시 확인해 캐시한다. 두 실제 Pool에 걸쳐 한 볼륨을 읽고 쓰며 잘못된 writer 차단, FLUSH와 재오픈을 테스트한다. [블록 RPC](../../crates/transport/src/client/block.rs) · [두 owner 통합 테스트](../../crates/transport/tests/owner_paths.rs)
 
 - CSI Controller는 독립 COW owner 두 곳에 용량을 예약하고, writer 부여·회수와 삭제 의도를 별도 PVC의 ledger에 영속화한다. CSI Node는 Linux 커널 블록 드라이버(`drivers/block`, `/dev/gamja-block-control`·`/dev/gamja{minor}`) 장치를 연결하고 kubelet에 원시 블록 장치로 게시한다. [CSI 설치](../../deploy/helm/charts/block-csi/README.md)

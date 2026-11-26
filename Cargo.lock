@@ -891,6 +891,7 @@ dependencies = [
  "serde",
  "serde_json",
  "storage",
+ "table",
  "tempfile",
  "tokio",
  "toml",
@@ -1043,6 +1044,33 @@ dependencies = [
  "node",
  "reqwest",
  "s3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml",
+ "transport",
+ "zeroize",
+]
+
+[[package]]
+name = "gamja-gw-table"
+version = "0.1.0"
+dependencies = [
+ "auth",
+ "base64 0.22.1",
+ "bytes",
+ "constant_time_eq",
+ "contracts",
+ "hex",
+ "hmac 0.12.1",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "model",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3094,6 +3122,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "table"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "contracts",
+ "model",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "vector",
+ "volume",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3574,6 +3618,16 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "vector"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "model",
+ "tempfile",
 ]
 
 [[package]]

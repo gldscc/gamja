@@ -61,7 +61,7 @@ S3 GET, registry GET과 registry 업로드 조립·mount는 공통 `streaming` �
 
 응답 길이 `L`과 설정 `B` bytes, `C`개에 대해 `L > 0`이면 실제 버퍼 크기는 `b = min(L, B)`, 개수는 `n = min(C, ceil(L / b))`다. 4 KiB 응답은 4 KiB 버퍼 하나를 사용하며, 빈 응답은 payload 버퍼·payload 예약을 만들지 않는다. 길이가 큰 기본 bridge의 payload 용량은 128 KiB이고, 예약량은 `n × (b + 256) + 4096 = 135680` bytes다. 추가분은 보수적인 bookkeeping 여유이며 allocator의 정확한 사용량을 뜻하지 않는다.
 
-native S3와 registry는 할당 **전**에 같은 Store의 기본 32 MiB 요청 메모리 예산에서 이 용량을 예약한다. 버퍼를 protocol별 별도 예산으로 우회하지 않는다. Blob read/codec·트리·캐시의 기존 예약은 bridge 예약과 별도로 같은 Store 예산에 합산한다. 예약은 pool과 writer·receiver·마지막 frame clone/slice의 소유권이 모두 끝날 때 해제된다. 허용 범위는 4–256 KiB와 1–8개이며, `GAMJA_CONFIG__{S3,REGISTRY}__STREAM_BUFFER_{BYTES,COUNT}`로 조절한다. 이는 운영 정책으로 CDC·codec·페이지 형식을 바꾸지 않는다. [스트리밍 구현](../crates/streaming/README.md), [native 설정](../apps/gamja/src/daemon/native/config/README.md#streaming-payload-memory)을 따른다.
+native S3와 registry는 할당 **전**에 같은 Store의 기본 32 MiB 요청 메모리 예산에서 이 용량을 예약한다. 버퍼를 protocol별 별도 예산으로 우회하지 않는다. Blob read/codec·트리·캐시의 기존 예약은 bridge 예약과 별도로 같은 Store 예산에 합산한다. 예약은 pool과 writer·receiver·마지막 frame clone/slice의 소유권이 모두 끝날 때 해제된다. 허용 범위는 4–256 KiB와 1–8개이며, `GAMJA_CONFIG__{S3,REGISTRY}__STREAM_BUFFER_{BYTES,COUNT}`로 조절한다. 이는 운영 정책으로 CDC·codec·페이지 형식을 바꾸지 않는다. [스트리밍 구현](../crates/streaming/README.md), [native 설정](../apps/cli/src/daemon/native/config/README.md#streaming-payload-memory)을 따른다.
 
 native 범위 읽기는 청크마다 encoded Vec를 새로 만들지 않고 요청 안의 입력 버퍼를 재사용한다. RAW decoding은 기존 Vec를 넘기거나 입력 slice를 빌리며 decoded 사본을 만들지 않는다. Zstd 청크가 처음 나올 때만 context와 출력 버퍼를 만들고 같은 범위 요청에서 재사용한다. 입력·decoded payload 버퍼의 요청 capacity는 각각 기존 256 KiB 청크 상한 안에서 증가하며, RAW-only 범위에는 decoded 버퍼나 Zstd context를 만들지 않는다. 크기·decoded 길이·BLAKE3와 전체 읽기의 최종 해시 검사를 생략하지 않는다.
 

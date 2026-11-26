@@ -1,0 +1,299 @@
+import { badge, byteText, escapeHtml as e, number } from '../format.mjs';
+import { pageWindow, pagination } from '../controls/pagination.mjs';
+import { t } from '../i18n.mjs';
+import {
+  detailPaneItem,
+  keyValueList,
+  masterDetail,
+  masterRow,
+  masterToolbar,
+  summaryBar,
+} from './primitives.mjs';
+
+function formatOptNumber(val, digits = 0) {
+  return typeof val === 'number' && Number.isFinite(val) ? number(val, digits) : '—';
+}
+
+function formatOptBytes(val) {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? byteText(val) : '—';
+}
+
+function formatRecall(ratio) {
+  if (typeof ratio !== 'number' || !Number.isFinite(ratio)) return '—';
+  const clamped = Math.max(0, Math.min(1, ratio));
+  return `${number(clamped * 100, 1)}%`;
+}
+
+function formatTimestampUtc(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '—';
+  return `${new Date(ms).toISOString().replace('T', ' ').slice(0, 19)} UTC`;
+}
+
+function formatKeySchema(pk, sk) {
+  const pkText = pk ? `${pk.name} (${pk.kind})` : '—';
+  return sk ? `${pkText} · ${sk.name} (${sk.kind})` : pkText;
+}
+
+function formatBoundary(hex, isEnd = false) {
+  if (isEnd && (hex === null || hex === undefined)) return '+∞';
+  if (!hex) return isEnd ? '+∞' : '-∞';
+  return hex.length > 20 ? `${hex.slice(0, 20)}…` : hex;
+}
+
+function formatThroughput(rcu, wcu) {
+  if (!rcu && !wcu) return t('tables.on_demand');
+  return `${number(rcu)} RCU / ${number(wcu)} WCU`;
+}
+
+function tableSummaryStrip(tables, tm) {
+  const totalPartitions = tables.reduce((acc, tbl) => acc + (Number(tbl.partition_count) || 0), 0);
+  const ttlCount = tables.filter((tbl) => tbl.ttl_enabled).length;
+  const sumOrNull = (field) => {
+    const measured = tables
+      .map((tbl) => tbl.metrics?.[field])
+      .filter((v) => typeof v === 'number' && Number.isFinite(v));
+    if (!measured.length) return null;
+    return measured.reduce((a, b) => a + b, 0);
+  };
+
+  const itemsTotal = tm?.items_total ?? sumOrNull('item_count');
+  const bytesTotal = tm?.total_bytes ?? sumOrNull('total_bytes');
+  const cdcLag = tm?.cdc_events_pending ?? sumOrNull('cdc_events_pending');
+  const vectorSegs = tm?.vector_segments ?? null;
+  const vectorSegBytes = tm?.vector_segment_bytes ?? null;
+  const compacted = tm?.vector_compacted_delta_total ?? null;
+  const recall = formatRecall(tm?.vector_recall_ratio);
+  const nprobe = tm?.vector_nprobe;
+  const oversample = tm?.vector_oversample;
+
+  return summaryBar(
+    [
+      {
+        label: t('tables.summary.tables'),
+        valueHtml: `${e(number(tables.length))} <small class="muted">${e(t('tables.summary.tables_unit'))}</small>`,
+        subHtml: `${e(number(totalPartitions))} ${e(t('tables.summary.partitions'))} · ${e(number(tm?.partition_splits_total ?? null))} ${e(t('tables.summary.splits'))}`,
+      },
+      {
+        label: t('tables.summary.storage'),
+        valueHtml: e(formatOptBytes(bytesTotal)),
+        subHtml: `${e(formatOptNumber(itemsTotal))} ${e(t('tables.summary.items'))} · ${e(formatOptNumber(tm?.read_ops_total ?? sumOrNull('read_ops_total')))}R / ${e(formatOptNumber(tm?.write_ops_total ?? sumOrNull('write_ops_total')))}W`,
+      },
+      {
+        label: t('tables.summary.vectors'),
+        valueHtml: `${e(formatOptNumber(vectorSegs))} <small class="muted">${e(t('tables.summary.segments'))}</small>`,
+        subHtml: `${e(formatOptBytes(vectorSegBytes))} · ${e(t('tables.summary.recall'))} ${e(recall)} · ${e(formatOptNumber(compacted))} ${e(t('tables.summary.compacted'))}${typeof nprobe === 'number' ? ` · nprobe=${e(number(nprobe))}` : ''}${typeof oversample === 'number' ? `/${e(number(oversample))}x` : ''}`,
+      },
+      {
+        label: t('tables.summary.ttl_gsi'),
+        valueHtml: `${e(formatOptNumber(cdcLag))} <small class="muted">${e(t('tables.summary.cdc_lag'))}</small>`,
+        subHtml: `${e(number(ttlCount))} ${e(t('tables.summary.ttl_tables'))}`,
+      },
+    ],
+    'cluster-summary-bar',
+  );
+}
+
+function secondaryIndexesSection(tbl) {
+  const indexes = Array.isArray(tbl.secondary_indexes) ? tbl.secondary_indexes : [];
+  if (!indexes.length) return '';
+  const rows = indexes
+    .map((idx) => {
+      const schemaText = idx.partition_key
+        ? formatKeySchema(idx.partition_key, idx.sort_key)
+        : formatKeySchema(tbl.partition_key, idx.sort_key);
+      return `<tr>
+        <td><strong>${e(idx.name)}</strong></td>
+        <td>${badge(idx.kind)}</td>
+        <td class="mono">${e(schemaText)}</td>
+        <td class="mono">${e(idx.projection)}</td>
+        <td class="mono">${idx.kind === 'GSI' ? e(formatOptNumber(tbl.metrics?.cdc_events_pending)) : '0'}</td>
+      </tr>`;
+    })
+    .join('');
+  return `<div class="agent-metrics-block">
+    <h4>${e(t('tables.secondary_indexes'))} (${indexes.length})</h4>
+    <div class="table-wrap"><table><thead><tr><th>${e(t('tables.th.index'))}</th><th>${e(t('tables.th.kind'))}</th><th>${e(t('tables.th.keys'))}</th><th>${e(t('tables.th.projection'))}</th><th>${e(t('tables.th.lag'))}</th></tr></thead><tbody>${rows}</tbody></table></div>
+  </div>`;
+}
+
+function partitionsSection(tbl) {
+  const parts = Array.isArray(tbl.partitions) ? tbl.partitions : [];
+  const rows = parts
+    .map((p) => {
+      const rangeText = `[${formatBoundary(p.start_key_hex, false)}, ${formatBoundary(p.end_key_hex, true)})`;
+      return `<tr>
+        <td class="mono">#${e(number(p.partition_id))}</td>
+        <td class="mono">e${e(number(p.epoch))}</td>
+        <td class="mono">${e(String(p.group_id || '').slice(0, 12))}…</td>
+        <td class="mono">${e(rangeText)}</td>
+        <td><button class="button secondary" type="button" data-cluster-op="table_split_partition" data-table="${e(tbl.name)}" data-partition-id="${e(p.partition_id)}" data-expected-epoch="${e(tbl.directory_epoch)}" data-tooltip="${e(t('cluster.table_split.tip'))}">${e(t('tables.split'))}</button></td>
+      </tr>`;
+    })
+    .join('');
+  return `<div class="agent-metrics-block">
+    <h4>${e(t('tables.partitions'))} (${e(number(tbl.partition_count ?? parts.length))} · epoch ${e(number(tbl.directory_epoch))})</h4>
+    <div class="table-wrap"><table><thead><tr><th>${e(t('tables.th.partition'))}</th><th>${e(t('tables.th.epoch'))}</th><th>${e(t('tables.th.replica_group'))}</th><th>${e(t('tables.th.range'))}</th><th>${e(t('cluster.th.action'))}</th></tr></thead><tbody>${rows || `<tr><td colspan="5"><div class="empty-state">${e(t('tables.no_partitions'))}</div></td></tr>`}</tbody></table></div>
+  </div>`;
+}
+
+function vectorIndexesSection(tbl, tm) {
+  const vecs = Array.isArray(tbl.vector_indexes) ? tbl.vector_indexes : [];
+  if (!vecs.length) return '';
+  const rows = vecs
+    .map(
+      (v) => `<tr>
+        <td><strong>${e(v.name)}</strong></td>
+        <td class="mono">${e(v.vector_attr)}</td>
+        <td class="mono">${e(number(v.dimension))}</td>
+        <td>${badge(v.metric)}</td>
+        <td class="mono">${e(v.quantization)}</td>
+        <td class="mono">${e(number(v.nlist))}</td>
+        <td><button class="button secondary" type="button" data-cluster-op="table_compact_vectors" data-table="${e(tbl.name)}" data-index-name="${e(v.name)}" data-tooltip="${e(t('cluster.table_compact.tip'))}">${e(t('tables.compact'))}</button></td>
+      </tr>`,
+    )
+    .join('');
+  const vecStats = keyValueList([
+    [
+      t('tables.kv.vector_queries'),
+      `${e(formatOptNumber(tbl.metrics?.vector_queries_total ?? tm?.vector_queries_total))} (${e(formatOptNumber(tm?.vector_query_errors_total))} err)`,
+      { mono: true },
+    ],
+    [t('tables.kv.vector_recall'), e(formatRecall(tm?.vector_recall_ratio)), { mono: true }],
+    [
+      t('tables.kv.vector_segments'),
+      `${e(formatOptNumber(tm?.vector_segments))} (${e(formatOptBytes(tm?.vector_segment_bytes))})`,
+      { mono: true },
+    ],
+    [
+      t('tables.kv.vector_compacted'),
+      e(formatOptNumber(tm?.vector_compacted_delta_total)),
+      { mono: true },
+    ],
+    [
+      t('tables.kv.vector_probe'),
+      `${e(formatOptNumber(tm?.vector_nprobe))} / ${e(formatOptNumber(tm?.vector_oversample))}`,
+      { mono: true },
+    ],
+  ]);
+  return `<div class="agent-metrics-block">
+    <h4>${e(t('tables.vector_indexes'))} (${vecs.length})</h4>
+    ${vecStats}
+    <div class="table-wrap"><table><thead><tr><th>${e(t('tables.th.index'))}</th><th>${e(t('tables.th.attribute'))}</th><th>${e(t('tables.th.dim'))}</th><th>${e(t('tables.th.metric'))}</th><th>${e(t('tables.th.quantization'))}</th><th>${e(t('tables.th.nlist'))}</th><th>${e(t('cluster.th.action'))}</th></tr></thead><tbody>${rows}</tbody></table></div>
+  </div>`;
+}
+
+export function tableDetailCard(tbl, tm = null) {
+  const ttlText = tbl.ttl_attr
+    ? `${tbl.ttl_attr} (${tbl.ttl_enabled ? t('tables.ttl_on') : t('tables.ttl_off')})`
+    : t('tables.ttl_none');
+  const m = tbl.metrics || {};
+  const metaList = keyValueList([
+    [t('tables.kv.table_id'), `#${e(number(tbl.table_id))}`, { mono: true }],
+    [t('tables.kv.primary_key'), e(formatKeySchema(tbl.partition_key, tbl.sort_key)), { mono: true }],
+    [t('tables.kv.throughput'), e(formatThroughput(tbl.read_capacity_units, tbl.write_capacity_units)), { mono: true }],
+    [t('tables.kv.ttl'), e(ttlText), { mono: Boolean(tbl.ttl_attr) }],
+    [
+      t('tables.kv.items_bytes'),
+      `${e(formatOptNumber(m.item_count))} · ${e(formatOptBytes(m.total_bytes))}`,
+      { mono: true },
+    ],
+    [
+      t('tables.kv.rw_ops'),
+      `${e(formatOptNumber(m.read_ops_total))} / ${e(formatOptNumber(m.write_ops_total))}`,
+      { mono: true },
+    ],
+    [t('tables.kv.gsi_lag'), e(formatOptNumber(m.cdc_events_pending)), { mono: true }],
+    [t('tables.kv.created'), e(formatTimestampUtc(tbl.created_at_ms)), { mono: true }],
+  ]);
+
+  return `<article class="panel" data-table="${e(tbl.name)}">
+    <div class="panel-heading">
+      <div><h3>${e(tbl.name)}</h3><small class="mono">#${e(number(tbl.table_id))} · ${e(number(tbl.partition_count))} ${e(t('tables.summary.partitions'))} · epoch ${e(number(tbl.directory_epoch))}</small></div>
+      ${tbl.vector_indexes?.length ? badge('vector') : badge('table')}
+    </div>
+    <div class="panel-body">
+      ${metaList}
+      ${partitionsSection(tbl)}
+      ${secondaryIndexesSection(tbl)}
+      ${vectorIndexesSection(tbl, tm)}
+    </div>
+  </article>`;
+}
+
+export function tablesPanel(c, state = {}) {
+  const tables = Array.isArray(c?.tables) ? c.tables : [];
+  const tm = c?.table_telemetry || null;
+  const query = String(state.tableQuery || '')
+    .trim()
+    .toLowerCase();
+  const feature = String(state.tableFilter || '');
+  const filtered = tables.filter((tbl) => {
+    if (feature === 'vector' && !(tbl.vector_indexes?.length > 0)) return false;
+    if (feature === 'gsi' && !(tbl.gsi_count > 0)) return false;
+    if (feature === 'ttl' && !tbl.ttl_enabled) return false;
+    if (!query) return true;
+    const hay = `${tbl.name} ${tbl.table_id} ${tbl.partition_key?.name || ''} ${tbl.sort_key?.name || ''} ${(tbl.vector_indexes || []).map((v) => v.name).join(' ')}`.toLowerCase();
+    return hay.includes(query);
+  });
+
+  const p = pageWindow(filtered.length, state.tablePage || 1, 6);
+  const pagedTables = filtered.slice(p.start, p.end);
+  const selectedName = pagedTables.some((tbl) => tbl.name === state.selectedTable)
+    ? state.selectedTable
+    : pagedTables[0]?.name || '';
+
+  const rowsHtml = pagedTables.length
+    ? pagedTables
+        .map((tbl) =>
+          masterRow({
+            attr: 'data-select-table',
+            value: tbl.name,
+            title: tbl.name,
+            sub: `${formatKeySchema(tbl.partition_key, tbl.sort_key)} · ${number(tbl.partition_count)}p`,
+            metaHtml: `<span class="mono">${e(formatOptNumber(tbl.metrics?.item_count))}</span>${tbl.vector_indexes?.length ? ` ${badge('vec')}` : ''}`,
+            selected: tbl.name === selectedName,
+          }),
+        )
+        .join('')
+    : `<div class="empty-state">${e(tables.length ? t('tables.no_matching') : t('tables.none'))}</div>`;
+
+  const detailHtml =
+    pagedTables
+      .map((tbl) =>
+        detailPaneItem({
+          attr: 'data-detail-table',
+          value: tbl.name,
+          selected: tbl.name === selectedName,
+          bodyHtml: tableDetailCard(tbl, tm),
+        }),
+      )
+      .join('') ||
+    `<section class="panel"><div class="empty-state">${e(t('detail.select_item'))}</div></section>`;
+
+  const toolbarHtml = masterToolbar({
+    searchId: 'table-search',
+    searchValue: state.tableQuery || '',
+    searchPlaceholder: t('tables.search_placeholder'),
+    searchLabel: t('tables.search_label'),
+    filterId: 'table-feature-filter',
+    filterLabel: t('tables.filter_label'),
+    filterValue: feature,
+    filterOptions: [
+      ['', t('filter.all')],
+      ['vector', t('tables.filter.vector')],
+      ['gsi', t('tables.filter.gsi')],
+      ['ttl', t('tables.filter.ttl')],
+    ],
+  });
+
+  return `<section id="tables-vector-panel" class="cluster-agents">
+    <div class="section-toolbar"><div><h2>${e(t('tables.title'))} (${filtered.length})</h2></div></div>
+    ${tableSummaryStrip(tables, tm)}
+    ${masterDetail({
+      toolbarHtml,
+      rowsHtml,
+      detailHtml,
+      footerHtml: pagination('Tables', p),
+    })}
+  </section>`;
+}

@@ -14,7 +14,7 @@ For reinstallation, retain the Pool UUID as the top-level `expected_pool_id` (32
 
 `grow` adopts observed raw-device growth or explicitly expands an image. `join` adds a new member and publishes geometry and membership in the witnessed COW root. As foreground writes need new payload segments, allocation prefers the eligible member with the lowest initialized fraction of capacity. Existing payload and pinned read bounds stay in place. This policy applies within a single Pool. Keep approved candidate paths in configuration so restart can discover the authoritative member set.
 
-Adding a node does not change the placement of existing owners. Dedicated S3 ranges have a separate certified owner transfer workflow documented in the [native configuration guide](../../apps/gamja/src/daemon/native/config/README.md). Cross-Pool placement and moves require their own durable route publication and source fencing. The console device removal operates on members of the local Pool.
+Adding a node does not change the placement of existing owners. Dedicated S3 ranges have a separate certified owner transfer workflow documented in the [native configuration guide](../../apps/cli/src/daemon/native/config/README.md). Cross-Pool placement and moves require their own durable route publication and source fencing. The console device removal operates on members of the local Pool.
 
 ## Restart
 

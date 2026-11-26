@@ -25,6 +25,10 @@ images:
     repository: gamja-gw-webdav
     tag: local
     pullPolicy: IfNotPresent
+  gwTable:
+    repository: gamja-gw-table
+    tag: local
+    pullPolicy: IfNotPresent
   cli:
     repository: gamja-cli
     tag: local
@@ -56,6 +60,7 @@ connection:
     gwNfs: ""
     gwRegistry: ""
     gwWebdav: ""
+    gwTable: ""
   # Required in `mode: direct`: existing Secret holding static ca.crt, tls.crt, tls.key.
   directTlsSecret: ""
 
@@ -272,6 +277,32 @@ webdav:
       cpu: "1"
       memory: 128Mi
 
+# Opt-in DynamoDB-compatible Table & Vector Gateway (`gamja-gw-table`, :8000 HTTP + :9090 probes/metrics)
+table:
+  enabled: false
+  replicaCount: 1
+  port: 8000
+  metricsPort: 9090
+  region: us-east-1
+  maxConnections: 64
+  maxActiveRequests: 32
+  maxBlockingWorkers: 16
+  maxBodyBytes: 16777216
+  requestTimeoutSeconds: 30
+  drainTimeoutSeconds: 30
+  defaultRcu: 0
+  defaultWcu: 0
+  spoolSizeLimit: 1Gi
+  resources:
+    requests:
+      cpu: 50m
+      memory: 48Mi
+      ephemeral-storage: 256Mi
+    limits:
+      cpu: "2"
+      memory: 192Mi
+      ephemeral-storage: 2Gi
+
 # Existing Secret references only (never renders Secret manifests or plaintext values).
 secrets:
   environment: [] # [{name: GAMJA_OIDC_CLIENT_SECRET, secretName: gamja-oidc, key: client-secret}]
@@ -322,6 +353,7 @@ ingress:
   s3Host: s3.gamja.example.invalid
   registryHost: registry.example.invalid
   webdavHost: "" # Optional separate host for WebDAV; defaults to consoleHost `/dav` when empty.
+  tableHost: "" # Optional separate host for Table & Vector API.
   tlsSecretName: ""
 
 # One-off explicit storage initialization Job (keep enabled=false in normal releases; no Helm hooks).

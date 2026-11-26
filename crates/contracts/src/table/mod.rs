@@ -1,0 +1,61 @@
+//! Shared contracts for Gamja's DynamoDB-compatible distributed Table + Vector engine.
+//!
+//! Pure POD domain schemas, canonical key ordering, bounded expressions/DTOs, hexagonal
+//! ports, and compact `GJTB01` binary wire codecs. Zero `volume`, `pool`, or HTTP runtime
+//! dependencies cross this boundary.
+
+pub mod codec;
+mod codec_req_dec;
+mod codec_req_enc;
+mod codec_resp;
+mod codec_schema;
+mod dto;
+pub mod expr;
+pub mod item;
+mod number;
+mod partition;
+pub mod ports;
+pub mod schema;
+
+#[cfg(test)]
+mod tests;
+
+pub use codec::{
+    MAX_WIRE_FRAME_BYTES, TABLE_WIRE_MAGIC, TableRpcRequest, TableRpcResponse,
+    decode_attribute_value, decode_partition_directory, decode_partition_range, decode_rpc_request,
+    decode_rpc_response, decode_table_schema, decode_transact_action, encode_attribute_value,
+    encode_item_into, encode_partition_directory, encode_partition_range, encode_rpc_request,
+    encode_rpc_response, encode_table_schema, encode_transact_action_into,
+};
+pub use dto::{
+    AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchGetTableItems, BatchGetTableKeys,
+    BatchWriteOp, BatchWriteReq, BatchWriteResp, BatchWriteTableOps, CdcEvent, CdcEventKind,
+    CommitTransactReq, CompactVectorsReq, CompactVectorsResp, MAX_BATCH_GET_ITEMS,
+    MAX_BATCH_WRITE_ITEMS, MAX_CDC_POLL_LIMIT, MAX_CLIENT_REQUEST_TOKEN_BYTES,
+    MAX_TRANSACT_WRITE_ITEMS, MAX_VECTOR_NPROBE, MAX_VECTOR_OVERSAMPLE, MAX_VECTOR_TOP_K,
+    PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp, TableMetricsSnapshot,
+    TableStreamRecord, TransactId, TransactWriteAction, TransactWriteReq, TransactWriteResp,
+    VectorQueryReq, VectorQueryResp, VectorSearchHit,
+};
+pub use expr::{
+    ConditionExpr, DeleteItemReq, DeleteItemResp, FilterExpr, GetItemReq, GetItemResp,
+    KeyCondition, MAX_EXPR_ATTR_NAMES, MAX_EXPR_ATTR_VALUES, MAX_EXPR_BYTES, MAX_QUERY_LIMIT,
+    MAX_SCAN_SEGMENTS, PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, ScanReq,
+    ScanResp, UpdateExpr, UpdateItemReq, UpdateItemResp,
+};
+pub use item::{
+    AttributeValue, Item, KeyScalar, MAX_ATTRIBUTE_DEPTH, MAX_COLLECTION_LEN,
+    MAX_ITEM_ATTR_NAME_BYTES, MAX_ITEM_BYTES, MAX_NUMBER_EXPONENT, MAX_NUMBER_STR_BYTES,
+    MAX_PARTITION_KEY_BYTES, MAX_SORT_KEY_BYTES, TableKey, cmp_number_str, encode_canonical_number,
+    validate_item,
+};
+pub use partition::{PartitionDirectorySnapshot, PartitionId, PartitionRange};
+pub use ports::{PartitionDirectoryPort, StreamConsumerPort, TablePort, VectorSearchPort};
+pub use schema::{
+    AttributeType, DistanceMetric, GlobalSecondaryIndex, KeyAttribute, KeySchema,
+    LocalSecondaryIndex, MAX_GSIS_PER_TABLE, MAX_LSIS_PER_TABLE, MAX_PARTITION_BOUNDARY_BYTES,
+    MAX_PARTITIONS_PER_TABLE, MAX_PROJECTION_ATTRS, MAX_SCHEMA_ATTR_NAME_BYTES,
+    MAX_TABLE_NAME_BYTES, MAX_VECTOR_DIMENSION, MAX_VECTOR_INDEXES_PER_TABLE, MAX_VECTOR_NLIST,
+    MIN_TABLE_NAME_BYTES, Projection, ProvisionedThroughput, QuantizationKind, TableId, TableName,
+    TableSchema, TtlSpec, VectorIndexSpec,
+};

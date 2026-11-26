@@ -252,7 +252,7 @@ v3는 drain 후 별도 target에 bounded typed export·주소 remap·payload/has
 | exact delta 조회·scan | `crates/volume/src/delta/` |
 | bounded materialization | `crates/volume/src/checkpoint/` |
 | frame credit·owned verified bytes | `crates/streaming/src/{credit,frame}/` |
-| TLS listener/config·조립 | `apps/gamja/src/daemon/native/` |
+| TLS listener/config·조립 | `apps/cli/src/daemon/native/` |
 
 `volume`은 NFS stateid·HTTP auth·inode 의미를 모른다. protocol ticket의 순서는 gateway, 논리 조건은 filesystem/object/protocol participant, physical address·durability는 coordinator/volume이 맡는다. 같은 root의 atomicity는 local optional capability로 한정하고 public contracts는 bounded stream·operation identity·결과 불명확 상태를 유지한다.
 
@@ -2919,7 +2919,7 @@ Native 통합 시험은 빈 파일에 실제 `FILE_SYNC`로 쓰고, NFS GETATTR�
 각각 강제 종료했고, 재생을 시작하기 전에 물리 루트 세대로 두 시점을
 구분했다. 재개방과 같은 오프셋 재요청 뒤에도 파일 크기가 두 번
 늘어나지 않았다.
-[Native EOF 통합 검증](../../apps/gamja/tests/native/files_eof.rs)
+[Native EOF 통합 검증](../../apps/cli/tests/native/files_eof.rs)
 
 같은 Linux ext4와 Store 32 MiB, 노드 크레딧 4개, cgroup 256 MiB에서
 단건 NFS 쓰기는 같은 TCP 연결로 한 건씩 64 KiB `FILE_SYNC`를

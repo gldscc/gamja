@@ -13,12 +13,12 @@ Helm 검사에는 시스템 Ruby와 표준 YAML 라이브러리가 필요하다.
 
 | 명령 | 동작 |
 | --- | --- |
-| `mise run build` (기본: `bins`) | 9개 MSA 바이너리 전체 빌드 (`mise run build bins`와 동일) |
+| `mise run build` (기본: `bins`) | 10개 MSA 바이너리 전체 빌드 (`mise run build bins`와 동일) |
 | `mise run build affected` | 변경된 크레이트와 전이적 역의존 크레이트 빌드 |
 | `mise run build changed` | 직접 수정된 크레이트만 빌드 (`--changed-only`) |
 | `mise run build <component\|crate>` | 개별 MSA 별칭(예: `agent`, `gw-s3`) 또는 임의 워크스페이스 크레이트(예: `volume`, `pool`) 빌드 |
 | `mise run build all` | Rust 워크스페이스 전체 빌드 (`cargo build --locked --workspace`) |
-| `mise run build docker [component]` | 현재 Docker 데몬에 9개 컴포넌트별 MSA 이미지 빌드 (별칭 지정 시 1개만 빌드) |
+| `mise run build docker [component]` | 현재 Docker 데몬에 10개 컴포넌트별 MSA 이미지 빌드 (별칭 지정 시 1개만 빌드) |
 
 ### 테스트 (`test`)
 
@@ -26,8 +26,8 @@ Helm 검사에는 시스템 Ruby와 표준 YAML 라이브러리가 필요하다.
 | --- | --- |
 | `mise run test` (기본: `affected`) | **개발 내부 루프**: 변경된 크레이트와 전이적 역의존 크레이트만 `GAMJA_TEST_FAST_SYNC=1`으로 테스트 |
 | `mise run test changed` | **초고속 편집 루프**: 직접 수정된 크레이트만 `GAMJA_TEST_FAST_SYNC=1`으로 테스트 (`--changed-only`) |
-| `mise run test <component\|crate>` | MSA 별칭(예: `agent`, `gw-s3`, `cli`) 또는 임의 워크스페이스 크레이트(예: `volume`, `pool`, `s3`)를 `--profile fast`로 테스트 (`cli`/`gamja` 실행 시 9개 MSA 바이너리 자동 빌드) |
-| `mise run test:e2e` (`mise run test e2e`) | 9개 실 바이너리 멀티프로세스 MSA E2E 스위트 (`--profile e2e`, 바이너리 자동 빌드) |
+| `mise run test <component\|crate>` | MSA 별칭(예: `agent`, `gw-s3`, `cli`) 또는 임의 워크스페이스 크레이트(예: `volume`, `pool`, `s3`)를 `--profile fast`로 테스트 (`cli`/`gamja` 실행 시 10개 MSA 바이너리 자동 빌드) |
+| `mise run test:e2e` (`mise run test e2e`) | 10개 실 바이너리 멀티프로세스 MSA E2E 스위트 (`--profile e2e`, 바이너리 자동 빌드) |
 | `mise run test:fast` (`mise run test fast`) | **Gate 1 (Full Fast)**: 워크스페이스 일반 테스트 전체를 `GAMJA_TEST_FAST_SYNC=1` + `--profile fast`로 병렬 실행 |
 | `mise run test:durability` (`mise run test durability`) | **Gate 2 (Durability)**: 실제 OS sync(`GAMJA_TEST_FAST_SYNC=0`)로 크래시·`SIGKILL`·flush 경계·복구·MSA E2E 실행 |
 | `mise run test:heavy` (`mise run test heavy`) | **Gate 3 (Heavy Soak)**: 실제 OS sync(`GAMJA_TEST_FAST_SYNC=0`)로 `#[ignore = "heavy: ..."]` 장기·고부하 스트레스 실행 |
@@ -41,13 +41,13 @@ Helm 검사에는 시스템 Ruby와 표준 YAML 라이브러리가 필요하다.
 | `mise run check changed` | `cargo fmt --all --check` + 직접 수정된 크레이트만 `clippy -D warnings` |
 | `mise run check <component\|crate>` | 개별 MSA 별칭 또는 임의 워크스페이스 크레이트 `clippy --all-targets -- -D warnings` |
 | `mise run check:fmt` (`mise run check fmt`) | Rust 워크스페이스 포맷 검사 (`cargo fmt --all --check`) |
-| `mise run check:lint` (`mise run check lint`) | 9개 MSA 바이너리 Cargo DAG 격리 증명(`.config/checks/dag.sh`) + 워크스페이스 전체 `clippy --all-targets -- -D warnings` |
-| `mise run check:deploy` (`mise run check deploy [docker\|helm]`) | 9개 MSA 바이너리 빌드 후 Helm(`deploy/controller`, `deploy/helm`, `charts/csi`) + 2-Zone Docker Compose 렌더링 및 실 바이너리 `check-config` 검증 |
+| `mise run check:lint` (`mise run check lint`) | 10개 MSA 바이너리 Cargo DAG 격리 증명(`.config/checks/dag.sh`) + 워크스페이스 전체 `clippy --all-targets -- -D warnings` |
+| `mise run check:deploy` (`mise run check deploy [docker\|helm]`) | 10개 MSA 바이너리 빌드 후 Helm(`deploy/controller`, `deploy/helm`, `charts/csi`) + 2-Zone Docker Compose 렌더링 및 실 바이너리 `check-config` 검증 |
 | `mise run check:all` (`mise run check all`) | `check:fmt` → `check:lint` → `check:deploy` 순차 실행 |
 
 ### MSA 단축 별칭 (`<component>`)
 
-`build`, `test`, `check`의 `<component|crate>` 자리는 아래 9개 MSA 단축 별칭과 모든 워크스페이스 크레이트 이름(`volume`, `pool`, `s3`, `nfs`, `transport` 등)을 모두 허용한다.
+`build`, `test`, `check`의 `<component|crate>` 자리는 아래 10개 MSA 단축 별칭과 모든 워크스페이스 크레이트 이름(`volume`, `pool`, `s3`, `nfs`, `transport` 등)을 모두 허용한다.
 
 | 별칭 | Cargo 패키지 | 역할 |
 | --- | --- | --- |
@@ -58,6 +58,7 @@ Helm 검사에는 시스템 Ruby와 표준 YAML 라이브러리가 필요하다.
 | `gw-nfs` | `gamja-gw-nfs` | NFSv4 프로토콜 게이트웨이 |
 | `gw-registry` | `gamja-gw-registry` | OCI 레지스트리 게이트웨이 |
 | `gw-webdav` | `gamja-gw-webdav` | WebDAV 게이트웨이 |
+| `gw-table` | `gamja-gw-table` | DynamoDB 호환 Table & Vector 게이트웨이 |
 | `csi` | `gamja-csi` | Block CSI Controller · Node |
 | `cli` | `gamja` | 슬림 운영자 CLI · 멀티프로세스 MSA E2E |
 
@@ -88,7 +89,7 @@ nextest 프로파일(`e2e`, `fast`, `durability`, `heavy`)은 `mise run test:<ga
 
 | Gate | 명령 / 프로파일 | `GAMJA_TEST_FAST_SYNC` | 범위 및 실행 시점 |
 | --- | --- | --- | --- |
-| **MSA E2E** | `mise run test:e2e` (`--profile e2e`) | `1` (dev/test 전용) | 9개 실 바이너리 멀티프로세스 MSA E2E 스위트. **컴포넌트 간 통합 빠른 확인용.** |
+| **MSA E2E** | `mise run test:e2e` (`--profile e2e`) | `1` (dev/test 전용) | 10개 실 바이너리 멀티프로세스 MSA E2E 스위트. **컴포넌트 간 통합 빠른 확인용.** |
 | **Gate 1 — Full Fast** | `mise run test:fast` (`--profile fast`) | `1` (dev/test 전용) | 워크스페이스 일반 테스트 및 멀티프로세스 MSA E2E 전체. **커밋·PR 준비 전 전체 기능·보안·경계 회귀 확인용.** |
 | **Gate 2 — Durability** | `mise run test:durability` (`--profile durability`) | `0` (실제 OS sync) | 크래시·`SIGKILL`·flush 배리어·커밋 계측·교체·GC·장애 복구·MSA E2E 스위트. **쓰기 승인, `FLUSH`, writer 차단, 장애 복구 계약 변경 시 및 PR 통합 전 필수 검증.** |
 | **Gate 3 — Heavy Soak** | `mise run test:heavy` (`--profile heavy --run-ignored only`) | `0` (실제 OS sync) | `#[ignore = "heavy: ..."]`로 분리된 대용량 병렬 업로드·장기 랜덤 B+Tree 변형 등 고부하 스트레스 테스트. **야간 CI(`schedule`) 및 대규모 저장 엔진 변경 시 실행.** |
@@ -107,7 +108,7 @@ CI는 조직 셀프 호스트 러너 그룹 `m1pro-ci`(`[macOS, ARM64, m1pro]`)�
 1. **`ci`** (`push` `main` / 동일 저장소 `pull_request` / `workflow_dispatch`): 단일 Linux ARM64 컨테이너 안에서 중복 빌드 없이 순차 검증.
    - `1/6 check:fmt` — `cargo fmt --all --check`
    - `2/6 check:lint` — `bash .config/checks/dag.sh` + `cargo clippy --locked --workspace --all-targets -- -D warnings`
-   - `3/6 build + test:fast` — 9개 MSA 바이너리 빌드(`bash .config/checks/run.sh build bins`) + `GAMJA_TEST_FAST_SYNC=1` `cargo nextest run --locked --workspace --profile fast` (ext4 `/tmp`)
+   - `3/6 build + test:fast` — 10개 MSA 바이너리 빌드(`bash .config/checks/run.sh build bins`) + `GAMJA_TEST_FAST_SYNC=1` `cargo nextest run --locked --workspace --profile fast` (ext4 `/tmp`)
    - `4/6 ui.mjs` — `node --test crates/dashboard/tests/ui.mjs`
    - `5/6 test:durability` — `GAMJA_TEST_FAST_SYNC=0` `cargo nextest run --locked --workspace --profile durability` (ext4 `/tmp`, 실제 OS sync)
    - `6/6 check:deploy` — `run.sh --help` · `affected.py list --json` · `--profile e2e` 스모크 + `python3 .config/checks/deploy.py`로 2-Zone Compose 프로파일 및 `deploy/controller`·`deploy/helm`·`charts/csi` 렌더링과 실 바이너리 `check-config` 검증(클러스터 변경 없음)
@@ -115,9 +116,9 @@ CI는 조직 셀프 호스트 러너 그룹 `m1pro-ci`(`[macOS, ARM64, m1pro]`)�
 
 ## Docker 및 배포 설정 검사
 
-`mise run build docker`는 9개 컴포넌트별 이미지(`gamja-controller:local`, `gamja-agent:local`, `gamja-console:local`, `gamja-gw-s3:local`, `gamja-gw-nfs:local`, `gamja-gw-registry:local`, `gamja-gw-webdav:local`, `gamja-csi:local`, `gamja-cli:local`)를 빌드한다. 특정 컴포넌트 하나만 빌드하려면 `mise run build docker <component>`(예: `mise run build docker agent`)를 실행하며, 각 태그는 `GAMJA_*_IMAGE` 환경변수로 바꿀 수 있다.
+`mise run build docker`는 10개 컴포넌트별 이미지(`gamja-controller:local`, `gamja-agent:local`, `gamja-console:local`, `gamja-gw-s3:local`, `gamja-gw-nfs:local`, `gamja-gw-registry:local`, `gamja-gw-webdav:local`, `gamja-gw-table:local`, `gamja-csi:local`, `gamja-cli:local`)를 빌드한다. 특정 컴포넌트 하나만 빌드하려면 `mise run build docker <component>`(예: `mise run build docker agent`)를 실행하며, 각 태그는 `GAMJA_*_IMAGE` 환경변수로 바꿀 수 있다.
 
-배포 설정 검사(`mise run check deploy`, 또는 `mise run check deploy helm` / `mise run check deploy docker`)는 9개 MSA 바이너리를 빌드한 뒤 각 컴포넌트의 실제 `check-config` 명령으로 렌더링 결과를 검증한다. Compose 렌더링은 mise가 제공한 standalone CLI를 우선 사용하며 `GAMJA_COMPOSE_BIN`으로 다른 CLI를 지정할 수 있다. 바이너리 디렉터리를 직접 지정하려면 `GAMJA_BIN_DIR=/path/to/target/debug mise exec -- python3 .config/checks/deploy.py`를 실행한다.
+배포 설정 검사(`mise run check deploy`, 또는 `mise run check deploy helm` / `mise run check deploy docker`)는 10개 MSA 바이너리를 빌드한 뒤 각 컴포넌트의 실제 `check-config` 명령으로 렌더링 결과를 검증한다. Compose 렌더링은 mise가 제공한 standalone CLI를 우선 사용하며 `GAMJA_COMPOSE_BIN`으로 다른 CLI를 지정할 수 있다. 바이너리 디렉터리를 직접 지정하려면 `GAMJA_BIN_DIR=/path/to/target/debug mise exec -- python3 .config/checks/deploy.py`를 실행한다.
 
 설정 검사에서는 컨테이너를 실행하거나 클러스터에 리소스를 적용하지 않는다.
 실제 PVC 연결·장애 전환·Ingress 검증은 별도의 배포 환경에서 수행한다.

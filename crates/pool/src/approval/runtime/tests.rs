@@ -511,3 +511,189 @@ fn wait(mut completion: Completion) -> Result<Outcome> {
         }
     }
 }
+
+fn encode_tkv1_batch(ops: &[(u8, &[u8], &[u8])]) -> Bytes {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"TKV1");
+    out.extend_from_slice(&(ops.len() as u32).to_be_bytes());
+    for &(tag, key, val) in ops {
+        out.push(tag);
+        out.extend_from_slice(&(key.len() as u32).to_be_bytes());
+        out.extend_from_slice(key);
+        if tag == 1 {
+            out.extend_from_slice(&(val.len() as u32).to_be_bytes());
+            out.extend_from_slice(val);
+        }
+    }
+    Bytes::from(out)
+}
+
+#[test]
+fn tkv1_rejects_non_table_prefix_and_malformed_batches() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("tkv-validate.img")];
+    let limits = Limits::default();
+    drop(Pool::create_image(&paths[0], 64 << 20, limits.clone())?);
+    let runtime = Runtime::open(&paths, limits)?;
+
+    for bad_key in [
+        b"\x80pool/secret".as_slice(),
+        b"\x80repl/meta/v1".as_slice(),
+        b"\x82pool/block/v1/x".as_slice(),
+        b"KV01/other".as_slice(),
+        b"".as_slice(),
+    ] {
+        for tag in [1u8, 2u8] {
+            let batch = encode_tkv1_batch(&[(tag, bad_key, b"payload")]);
+            let err = runtime.commit_table_kv_batch(1, batch).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidArgument(_) | Error::Corruption(_)),
+                "expected InvalidArgument/Corruption for {bad_key:?}, got {err:?}"
+            );
+            assert!(runtime.pool().raw_store().get(bad_key)?.is_none());
+        }
+    }
+
+    for malformed in [
+        Bytes::from_static(b"TKV"),
+        Bytes::from_static(b"TKV2\x00\x00\x00\x00"),
+        Bytes::from_static(b"TKV1\x00\x00\x00\x01\x09"),
+        Bytes::from_static(b"TKV1\x00\x00\x00\x00extra"),
+    ] {
+        let err = runtime.commit_table_kv_batch(1, malformed).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::InvalidArgument(_) | Error::Corruption(_)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn tkv1_standalone_and_quorum_replication_with_crash_replay() -> Result<()> {
+    use crate::replication::{
+        CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator, QuorumPeer,
+        ReplState, ReplicaApplier,
+    };
+    use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
+
+    let dir = tempfile::tempdir()?;
+    let limits = Limits::default();
+    let img_standalone = dir.path().join("standalone.img");
+    let img_p = dir.path().join("primary.img");
+    let img_f = dir.path().join("follower.img");
+    for p in [&img_standalone, &img_p, &img_f] {
+        drop(Pool::create_image(p, 64 << 20, limits.clone())?);
+    }
+
+    // 1. Standalone mode applies TKV1 directly into pool.store.
+    let rt_sa = Runtime::open(std::slice::from_ref(&img_standalone), limits.clone())?;
+    let k1 = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/row/k1";
+    let k2 = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/row/k2";
+    rt_sa.commit_table_kv_batch(1, encode_tkv1_batch(&[(1, k1, b"v1"), (1, k2, b"v2")]))?;
+    assert_eq!(
+        rt_sa.pool().raw_store().get(k1)?.as_deref(),
+        Some(b"v1".as_slice())
+    );
+    assert_eq!(
+        rt_sa.pool().raw_store().get(k2)?.as_deref(),
+        Some(b"v2".as_slice())
+    );
+    rt_sa.commit_table_kv_batch(1, encode_tkv1_batch(&[(2, k1, b"")]))?;
+    assert!(rt_sa.pool().raw_store().get(k1)?.is_none());
+    drop(rt_sa);
+
+    // 2. Quorum Primary -> Follower replication via ApprovalJournal (GJA2) + apply_replicated_batch.
+    let rt_p = Runtime::open(std::slice::from_ref(&img_p), limits.clone())?;
+    let rt_f = Runtime::open(std::slice::from_ref(&img_f), limits.clone())?;
+    rt_f.set_follower_mode();
+
+    let group = ReplicaGroupId([11; 16]);
+    let rep_p = ReplicaId([1; 16]);
+    let rep_f = ReplicaId([2; 16]);
+    let applier_f = Arc::new(ReplicaApplier::new(
+        group,
+        rep_f,
+        rt_f.clone(),
+        Arc::new(ReplState::new(rt_f.pool().raw_store())),
+        Arc::new(CatchupLog::open(
+            dir.path().join("cl-f"),
+            rt_f.pool().raw_store(),
+            DEFAULT_MAX_CATCHUP_BYTES,
+        )?),
+    )?);
+    let coord = QuorumCoordinator::new(
+        QuorumConfig::new(group, rep_p, AuthorityTerm(1)),
+        vec![QuorumPeer {
+            replica: rep_f,
+            node: "follower".into(),
+            client: applier_f,
+        }],
+        Arc::new(ReplState::new(rt_p.pool().raw_store())),
+        Arc::new(CatchupLog::open(
+            dir.path().join("cl-p"),
+            rt_p.pool().raw_store(),
+            DEFAULT_MAX_CATCHUP_BYTES,
+        )?),
+        0,
+        AuthorityTerm::ZERO,
+    )?;
+    rt_p.attach_quorum(coord.clone())?;
+
+    let rt_worker = rt_p.clone();
+    let worker = thread::spawn(move || -> Result<()> {
+        while !rt_worker.is_closed_and_idle()? {
+            match rt_worker.dispatch_batch(Duration::from_millis(10)) {
+                Ok(_) => {}
+                Err(Error::OutcomeUnknown(_)) => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    });
+
+    rt_p.commit_table_kv_batch(
+        42,
+        encode_tkv1_batch(&[(1, k1, b"alpha"), (1, k2, b"beta")]),
+    )?;
+    rt_p.commit_table_kv_batch(42, encode_tkv1_batch(&[(1, k1, b"alpha-v2"), (2, k2, b"")]))?;
+
+    assert_eq!(
+        rt_p.pool().raw_store().get(k1)?.as_deref(),
+        Some(b"alpha-v2".as_slice())
+    );
+    assert!(rt_p.pool().raw_store().get(k2)?.is_none());
+    assert_eq!(
+        rt_f.pool().raw_store().get(k1)?.as_deref(),
+        Some(b"alpha-v2".as_slice())
+    );
+    assert!(rt_f.pool().raw_store().get(k2)?.is_none());
+    assert_eq!(rt_p.pending_status()?.total, 2);
+    assert_eq!(rt_f.pending_status()?.total, 2);
+
+    rt_p.close_admission()?;
+    worker.join().expect("dispatch worker panicked")?;
+    coord.shutdown();
+    drop((coord, rt_p, rt_f));
+
+    // 3. Crash replay (reopen WITHOUT checkpointing) on both Primary and Follower, then checkpoint.
+    for path in [&img_p, &img_f] {
+        let reopened = Runtime::open(std::slice::from_ref(path), limits.clone())?;
+        assert_eq!(
+            reopened.pool().raw_store().get(k1)?.as_deref(),
+            Some(b"alpha-v2".as_slice())
+        );
+        assert!(reopened.pool().raw_store().get(k2)?.is_none());
+        assert_eq!(reopened.checkpoint(16)?, 2);
+        assert!(reopened.pending_status()?.is_empty());
+        drop(reopened);
+
+        let settled = Runtime::open(std::slice::from_ref(path), limits.clone())?;
+        assert!(settled.pending_status()?.is_empty());
+        assert_eq!(
+            settled.pool().raw_store().get(k1)?.as_deref(),
+            Some(b"alpha-v2".as_slice())
+        );
+    }
+    Ok(())
+}

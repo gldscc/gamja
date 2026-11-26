@@ -3,6 +3,8 @@ mod files;
 mod objects;
 mod owner;
 mod runtime;
+mod table_kv;
+pub use bytes::Bytes;
 pub use owner::Owner;
 pub use runtime::{Block, BlockWrite, Completion, DrainedShared, FileWrite, Outcome, Put, Runtime};
 pub use volume::journal::approval::PendingStatus;
@@ -26,6 +28,7 @@ pub enum Resource {
     FilesData(u64, u64),
     Object(u64, ObjectKey),
     StripeManifest([u8; 16]),
+    TableKv(u64),
 }
 
 /// The ingress request and its footprint share one charged exact key.
@@ -132,6 +135,8 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                 objects.project(payload, record, decision)
             } else if crate::replication::matches_manifest_decision(&decision) {
                 manifests.project(payload, record, decision)
+            } else if table_kv::matches(&decision) {
+                table_kv::project(&pool.store, payload, record, decision)
             } else {
                 Err(unknown_decision())
             }
@@ -202,6 +207,8 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                         record,
                         decision,
                     )
+                } else if table_kv::matches(&decision) {
+                    table_kv::checkpoint(tx, &pool.store, payload, record, decision)
                 } else {
                     Err(unknown_decision())
                 }

@@ -1,0 +1,54 @@
+//! Hexagonal ports for table CRUD/transactions, vector search, partition routing, and CDC.
+
+use super::{
+    expr::{
+        AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
+        GetItemReq, GetItemResp, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp,
+        PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, TableMetricsSnapshot,
+        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
+        VectorQueryResp,
+    },
+    schema::{PartitionDirectorySnapshot, PartitionRange, TableId, TableName, TableSchema},
+};
+use model::Result;
+
+/// Synchronous local/RPC port for item CRUD, queries, scans, batches, and 2PC transactions.
+pub trait TablePort: Send + Sync {
+    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp>;
+    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp>;
+    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp>;
+    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp>;
+    fn query(&self, req: &QueryReq) -> Result<QueryResp>;
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp>;
+    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp>;
+    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp>;
+    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp>;
+
+    /// Two-phase commit prepare hook executed against a single owning partition.
+    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp>;
+    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()>;
+    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()>;
+
+    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot>;
+}
+
+/// Vector index search and segment compaction port.
+pub trait VectorSearchPort: Send + Sync {
+    fn vector_query(&self, req: &VectorQueryReq) -> Result<VectorQueryResp>;
+    fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp>;
+}
+
+/// Partition directory and table schema metadata lookup port.
+pub trait PartitionDirectoryPort: Send + Sync {
+    fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema>;
+    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema>;
+    fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot>;
+    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange>;
+}
+
+/// Change-data-capture stream polling and checkpoint acknowledgement port.
+pub trait StreamConsumerPort: Send + Sync {
+    fn poll_cdc(&self, req: &PollCdcReq) -> Result<PollCdcResp>;
+    fn ack_cdc(&self, req: &AckCdcReq) -> Result<()>;
+}

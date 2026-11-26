@@ -6,7 +6,10 @@ mod files;
 mod metadata;
 mod objects;
 mod pool;
+mod pool_wrappers;
 mod state;
+mod table;
+mod table_pooled;
 
 pub use agent::AgentClient;
 pub use blob::BlobClient;
@@ -20,6 +23,8 @@ pub use pool::{
     PooledFilesClient, PooledObjectClient, PooledStateClient,
 };
 pub use state::StateClient;
+pub use table::TableClient;
+pub use table_pooled::{DirectoryFetcher, PooledTableClient};
 
 use crate::{
     server::auth,
@@ -339,6 +344,27 @@ impl Connection {
         parse: impl FnOnce(&mut Decoder<'_>) -> Result<T>,
     ) -> Result<T> {
         self.decode_with_limit(response, wire::MAX_MESSAGE, parse)
+    }
+
+    pub(crate) fn raw_binary(&self, path: &str, body: Vec<u8>, limit: usize) -> Result<Vec<u8>> {
+        let len = body.len();
+        let response = self.post_body(path, body, Some(len))?;
+        let success_status = response.status().is_success();
+        let mut reader = response.into_body().into_reader().take((limit + 1) as u64);
+        let mut bytes = Vec::new();
+        reader
+            .read_to_end(&mut bytes)
+            .map_err(|_| Error::OutcomeUnknown("RPC reply was interrupted".into()))?;
+        if bytes.len() > limit {
+            return Err(Error::Corruption("RPC reply exceeds limit".into()));
+        }
+        if !success_status {
+            let _ = Decoder::response(&bytes)?;
+            return Err(Error::Corruption(
+                "non-success HTTP status carried a successful RPC result".into(),
+            ));
+        }
+        Ok(bytes)
     }
 
     fn decode_with_limit<T>(

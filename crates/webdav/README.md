@@ -124,7 +124,7 @@ conditions detect conflicting whole-file publications across those protocols.
 `auth::webdav` is the service/permission port; auth validates credentials and claims.
 `request/` owns HTTP/path/body admission and response lifetimes. `filesystem/` maps
 DAV operations to the shared file port. `locking/` owns its pool-backed records and
-actual-worker serialization. `apps/gamja` composes the same catalog/filesystem used
+actual-worker serialization. `apps/cli` composes the same catalog/filesystem used
 by NFS; storage dependencies do not enter this protocol crate.
 
 The protocol parser is pinned `dav-server0.12.0` (Apache-2.0), with host filesystem,

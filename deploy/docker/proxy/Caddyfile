@@ -48,6 +48,20 @@ https://{$GAMJA_PUBLIC_HOST:localhost}:8443 {
 				header_up X-Forwarded-Host {http.request.hostport}
 			}
 		}
+		@table_target header X-Amz-Target *
+		handle @table_target {
+			reverse_proxy gamja-gw-table:8000 {
+				header_up Host {http.request.hostport}
+				header_up X-Forwarded-Proto https
+			}
+		}
+		@table_vec path /v1/tables/*
+		handle @table_vec {
+			reverse_proxy gamja-gw-table:8000 {
+				header_up Host {http.request.hostport}
+				header_up X-Forwarded-Proto https
+			}
+		}
 		@console path /console /console/* /auth/* /sts
 		handle @console {
 			reverse_proxy gamja-console:8080 {

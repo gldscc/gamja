@@ -1,0 +1,438 @@
+//! Atomic single-item transition projection across Primary Row, LSIs, TTL, `vec_delta`, and CDC.
+
+use crate::{
+    engine::{
+        codec::{
+            SplitFenceState, TableCounters, VecIndexManifest, cleanup_chunked_blob_tx, corrupt,
+            decode_lsi_value, decode_row_from_write_tx, encode_cdc_for_write_tx, encode_lsi_value,
+            encode_row_for_write_tx, encode_vec_delta_live, encode_vec_delta_tombstone,
+            stored_row_logical_bytes,
+        },
+        write_tx::TableWriteTx,
+    },
+    keys,
+};
+use contracts::table::{
+    AttributeType, AttributeValue, CdcEventKind, Item, KeyScalar, LocalSecondaryIndex, PartitionId,
+    Projection, TableId, TableKey, TableSchema, TableStreamRecord,
+};
+use model::{Error, Result};
+use std::collections::BTreeSet;
+
+/// Reads a `TableSchema` from an active `TableWriteTx`.
+pub fn load_schema_tx(tx: &TableWriteTx, table_id: TableId) -> Result<TableSchema> {
+    let key = keys::meta_key(table_id, b"schema")?;
+    let val = tx.get(&key)?.ok_or(Error::NotFound)?;
+    contracts::table::decode_table_schema(&val)
+}
+
+/// Loads `SplitFenceState` from `tx`, defaulting to unbounded epoch 1 if unset.
+pub fn load_split_state_tx(tx: &TableWriteTx, table_id: TableId) -> Result<SplitFenceState> {
+    let key = keys::meta_key(table_id, b"split_state")?;
+    match tx.get(&key)? {
+        Some(val) => SplitFenceState::decode(&val),
+        None => Ok(SplitFenceState::default()),
+    }
+}
+
+fn check_split_range(fence: &SplitFenceState, table_id: TableId, pk: &KeyScalar) -> Result<()> {
+    let pk_ord = pk.encode_order_key()?;
+    if fence.sealed || !fence.contains(&pk_ord) {
+        return Err(Error::Conflict(format!(
+            "partition key out of active split range for table {} at epoch {}",
+            table_id, fence.epoch
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies that `pk` is within the active non-sealed split range for `table_id`.
+pub fn enforce_split_range_tx(tx: &TableWriteTx, table_id: TableId, pk: &KeyScalar) -> Result<()> {
+    let fence = load_split_state_tx(tx, table_id)?;
+    check_split_range(&fence, table_id, pk)
+}
+
+/// Verifies against a `volume::Snapshot` that `pk` is within the active non-sealed split range.
+pub fn enforce_split_range_snapshot(
+    snap: &volume::Snapshot,
+    table_id: TableId,
+    pk: &KeyScalar,
+) -> Result<()> {
+    let key = keys::meta_key(table_id, b"split_state")?;
+    let fence = match snap.get(&key)? {
+        Some(val) => SplitFenceState::decode(&val)?,
+        None => SplitFenceState::default(),
+    };
+    check_split_range(&fence, table_id, pk)
+}
+
+/// Reads an existing `Item` at `(table_id, key)` inside `tx`, returning `(old_item, logical_bytes)`.
+pub fn load_row_tx(
+    tx: &TableWriteTx,
+    table_id: TableId,
+    key: &TableKey,
+) -> Result<Option<(Item, usize)>> {
+    let r_key = keys::row_key(table_id, key)?;
+    let Some(raw) = tx.get(&r_key)? else {
+        return Ok(None);
+    };
+    let bytes = stored_row_logical_bytes(&raw)?;
+    let item = decode_row_from_write_tx(tx, &raw)?;
+    Ok(Some((item, bytes)))
+}
+
+/// Atomically applies an item transition (`old -> new`) across Primary row, LSIs, TTL,
+/// `vec_delta`, table counters, and ordered `/cdc/` outbox inside `tx`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_item_transition(
+    tx: &mut TableWriteTx,
+    schema: &TableSchema,
+    partition_id: PartitionId,
+    key: &TableKey,
+    old_item: Option<&Item>,
+    old_logical_bytes: usize,
+    new_item: Option<&Item>,
+    timestamp_ms: u64,
+    emit_cdc: bool,
+) -> Result<()> {
+    let table_id = schema.id;
+    let r_key = keys::row_key(table_id, key)?;
+    let old_raw = if old_item.is_some() {
+        tx.get(&r_key)?
+    } else {
+        None
+    };
+    let new_logical_bytes = if let Some(item) = new_item {
+        let extracted = TableKey::from_item(item, &schema.key_schema)?;
+        if &extracted != key {
+            return Err(Error::InvalidArgument(
+                "item primary key attributes do not match target key",
+            ));
+        }
+        let encoded = encode_row_for_write_tx(tx, table_id, &r_key, item, old_raw.as_deref())?;
+        let logical = stored_row_logical_bytes(&encoded)?;
+        tx.put(&r_key, &encoded)?;
+        logical
+    } else {
+        if old_item.is_some() {
+            cleanup_chunked_blob_tx(tx, old_raw.as_deref(), 0)?;
+            tx.delete(&r_key)?;
+        }
+        0
+    };
+
+    project_lsis(tx, schema, key, old_item, new_item)?;
+    project_ttl(tx, schema, key, old_item, new_item)?;
+    project_vec_deltas(tx, schema, key, old_item, new_item)?;
+
+    if old_item.is_none() && new_item.is_none() {
+        return Ok(());
+    }
+
+    let mut counters = load_counters_tx(tx, table_id)?;
+    match (old_item.is_some(), new_item.is_some()) {
+        (false, true) => counters.item_count = counters.item_count.saturating_add(1),
+        (true, false) => counters.item_count = counters.item_count.saturating_sub(1),
+        _ => {}
+    }
+    counters.total_bytes = counters
+        .total_bytes
+        .saturating_sub(old_logical_bytes as u64)
+        .saturating_add(new_logical_bytes as u64);
+
+    if emit_cdc {
+        let seq_key = keys::meta_key(table_id, b"cdc_seq")?;
+        let cur_seq = match tx.get(&seq_key)? {
+            Some(b) if b.len() == 8 => u64::from_be_bytes(b.as_slice().try_into().unwrap()),
+            Some(_) => return Err(corrupt("invalid cdc_seq metadata length")),
+            None => 0,
+        };
+        let next_seq = cur_seq
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceExhausted("CDC sequence overflow".into()))?;
+        let kind = match (old_item, new_item) {
+            (None, Some(_)) => CdcEventKind::Insert,
+            (Some(_), Some(_)) => CdcEventKind::Modify,
+            (Some(_), None) => CdcEventKind::Remove,
+            (None, None) => unreachable!(),
+        };
+        let rec = TableStreamRecord {
+            table_id,
+            partition_id,
+            sequence: next_seq,
+            timestamp_ms,
+            kind,
+            key: key.clone(),
+            old_image: old_item.cloned(),
+            new_image: new_item.cloned(),
+        };
+        let c_key = keys::cdc_key(table_id, next_seq)?;
+        let cdc_val = encode_cdc_for_write_tx(tx, table_id, &c_key, &rec)?;
+        tx.put(&c_key, &cdc_val)?;
+        tx.put(&seq_key, &next_seq.to_be_bytes())?;
+        counters.cdc_events_pending = counters.cdc_events_pending.saturating_add(1);
+    }
+
+    save_counters_tx(tx, table_id, &counters)?;
+    Ok(())
+}
+
+fn project_lsis(
+    tx: &mut TableWriteTx,
+    schema: &TableSchema,
+    key: &TableKey,
+    old_item: Option<&Item>,
+    new_item: Option<&Item>,
+) -> Result<()> {
+    if schema.lsis.is_empty() {
+        return Ok(());
+    }
+    let base_sk = key
+        .sk
+        .as_ref()
+        .ok_or_else(|| Error::InvalidArgument("table with LSIs requires a base sort key"))?;
+    for lsi in &schema.lsis {
+        let lsi_id = keys::deterministic_index_id(&lsi.name);
+        let old_sk = old_item.and_then(|item| extract_lsi_sk(item, lsi).ok().flatten());
+        let new_sk = match new_item {
+            Some(item) => extract_lsi_sk(item, lsi)?,
+            None => None,
+        };
+        let old_k = match &old_sk {
+            Some(sk) => Some(keys::lsi_key(schema.id, lsi_id, &key.pk, sk, base_sk)?),
+            None => None,
+        };
+        let new_k = match &new_sk {
+            Some(sk) => Some(keys::lsi_key(schema.id, lsi_id, &key.pk, sk, base_sk)?),
+            None => None,
+        };
+        if let Some(ok) = &old_k
+            && new_k.as_ref() != Some(ok)
+        {
+            tx.delete(ok)?;
+        }
+        if let (Some(nk), Some(item)) = (&new_k, new_item) {
+            let projected = project_lsi_item(item, schema, lsi);
+            tx.put(nk, &encode_lsi_value(&projected)?)?;
+        }
+    }
+    Ok(())
+}
+
+fn extract_lsi_sk(item: &Item, lsi: &LocalSecondaryIndex) -> Result<Option<KeyScalar>> {
+    match item.get(&lsi.sort_key.name) {
+        None => Ok(None),
+        Some(val) => Ok(Some(val.as_key_scalar(lsi.sort_key.kind)?)),
+    }
+}
+
+fn project_lsi_item(item: &Item, schema: &TableSchema, lsi: &LocalSecondaryIndex) -> Item {
+    match &lsi.projection {
+        Projection::All => item.clone(),
+        Projection::KeysOnly => copy_attrs(item, key_attr_names(schema, lsi, &[])),
+        Projection::Include(extra) => copy_attrs(item, key_attr_names(schema, lsi, extra)),
+    }
+}
+
+fn key_attr_names<'a>(
+    schema: &'a TableSchema,
+    lsi: &'a LocalSecondaryIndex,
+    extra: &'a [String],
+) -> BTreeSet<&'a str> {
+    let mut set = BTreeSet::new();
+    set.insert(schema.key_schema.partition_key.name.as_str());
+    if let Some(sk) = &schema.key_schema.sort_key {
+        set.insert(sk.name.as_str());
+    }
+    set.insert(lsi.sort_key.name.as_str());
+    for name in extra {
+        set.insert(name.as_str());
+    }
+    set
+}
+
+fn copy_attrs(item: &Item, names: BTreeSet<&str>) -> Item {
+    let mut out = Item::new();
+    for name in names {
+        if let Some(val) = item.get(name) {
+            out.insert(name.to_owned(), val.clone());
+        }
+    }
+    out
+}
+
+fn project_ttl(
+    tx: &mut TableWriteTx,
+    schema: &TableSchema,
+    key: &TableKey,
+    old_item: Option<&Item>,
+    new_item: Option<&Item>,
+) -> Result<()> {
+    let Some(ttl) = &schema.ttl else {
+        return Ok(());
+    };
+    if !ttl.enabled {
+        return Ok(());
+    }
+    let old_ts = old_item.and_then(|item| parse_ttl_secs(item, &ttl.attr_name).ok().flatten());
+    let new_ts = match new_item {
+        Some(item) => parse_ttl_secs(item, &ttl.attr_name)?,
+        None => None,
+    };
+    if old_ts != new_ts {
+        if let Some(ots) = old_ts {
+            tx.delete(&keys::ttl_key(schema.id, ots, key)?)?;
+        }
+        if let Some(nts) = new_ts {
+            tx.put(&keys::ttl_key(schema.id, nts, key)?, &[1])?;
+        }
+    }
+    Ok(())
+}
+
+/// Parses a numeric TTL epoch-seconds attribute from an item, ignoring non-numeric values on old items.
+pub fn parse_ttl_secs(item: &Item, attr_name: &str) -> Result<Option<u64>> {
+    let Some(val) = item.get(attr_name) else {
+        return Ok(None);
+    };
+    let AttributeValue::N(raw) = val else {
+        return Err(Error::InvalidArgument(
+            "TTL attribute must be a Number epoch timestamp in seconds",
+        ));
+    };
+    let trimmed = raw.trim();
+    if let Ok(int_val) = trimmed.parse::<i128>() {
+        return Ok(Some(int_val.max(0).min(u64::MAX as i128) as u64));
+    }
+    let f_val = trimmed
+        .parse::<f64>()
+        .map_err(|_| Error::InvalidArgument("invalid numeric TTL attribute"))?;
+    if !f_val.is_finite() {
+        return Err(Error::InvalidArgument("TTL timestamp must be finite"));
+    }
+    if f_val <= 0.0 {
+        Ok(Some(0))
+    } else if f_val >= u64::MAX as f64 {
+        Ok(Some(u64::MAX))
+    } else {
+        Ok(Some(f_val.floor() as u64))
+    }
+}
+
+fn project_vec_deltas(
+    tx: &mut TableWriteTx,
+    schema: &TableSchema,
+    key: &TableKey,
+    old_item: Option<&Item>,
+    new_item: Option<&Item>,
+) -> Result<()> {
+    for vidx in &schema.vector_indexes {
+        let vidx_id = keys::deterministic_index_id(&vidx.name);
+        let vd_key = keys::vec_delta_key(schema.id, vidx_id, key)?;
+        let new_vec = match new_item.and_then(|item| item.get(&vidx.vector_attr)) {
+            Some(AttributeValue::V(vec)) => {
+                if vec.len() != vidx.dimension as usize {
+                    return Err(Error::InvalidArgument(
+                        "vector attribute dimension does not match index spec",
+                    ));
+                }
+                Some(vec.as_slice())
+            }
+            Some(_) => {
+                return Err(Error::InvalidArgument(
+                    "vector attribute must have type AttributeValue::V",
+                ));
+            }
+            None => None,
+        };
+        if let Some(vec) = new_vec {
+            tx.put(&vd_key, &encode_vec_delta_live(vec)?)?;
+        } else {
+            let had_old_vec = old_item.is_some_and(|o| o.contains_key(&vidx.vector_attr));
+            let has_sealed = tx
+                .get(&VecIndexManifest::meta_key(schema.id, vidx_id)?)?
+                .and_then(|raw| VecIndexManifest::decode(&raw).ok())
+                .is_some_and(|m| m.active_seg_id.is_some());
+            if has_sealed && had_old_vec {
+                tx.put(&vd_key, &encode_vec_delta_tombstone())?;
+            } else if had_old_vec || tx.get(&vd_key)?.is_some() {
+                tx.delete(&vd_key)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn load_counters_tx(tx: &TableWriteTx, table_id: TableId) -> Result<TableCounters> {
+    let key = keys::meta_key(table_id, b"counters")?;
+    match tx.get(&key)? {
+        Some(raw) => TableCounters::decode(&raw),
+        None => Ok(TableCounters::default()),
+    }
+}
+
+pub fn save_counters_tx(
+    tx: &mut TableWriteTx,
+    table_id: TableId,
+    counters: &TableCounters,
+) -> Result<()> {
+    let key = keys::meta_key(table_id, b"counters")?;
+    tx.put(&key, &counters.encode())
+}
+
+/// Validates a `TableKey` against `KeySchema` attribute types and presence of sort key.
+pub fn validate_key_against_schema(
+    key: &TableKey,
+    schema: &contracts::table::KeySchema,
+) -> Result<()> {
+    key.validate()?;
+    if key.pk.kind() != schema.partition_key.kind {
+        return Err(Error::InvalidArgument(
+            "partition key scalar type does not match table schema",
+        ));
+    }
+    match (&key.sk, &schema.sort_key) {
+        (Some(sk), Some(expected)) if sk.kind() == expected.kind => Ok(()),
+        (None, None) => Ok(()),
+        (Some(_), None) => Err(Error::InvalidArgument(
+            "sort key provided for table without sort key",
+        )),
+        (None, Some(_)) => Err(Error::InvalidArgument(
+            "missing sort key for table with sort key schema",
+        )),
+        (Some(_), Some(_)) => Err(Error::InvalidArgument(
+            "sort key scalar type does not match table schema",
+        )),
+    }
+}
+
+/// Decodes an LSI entry, falling back to the primary row when the LSI entry is pointer-only.
+pub fn resolve_lsi_item_from_snap(
+    snap: &volume::Snapshot,
+    table_id: TableId,
+    key: &TableKey,
+    raw_lsi: &[u8],
+) -> Result<Option<Item>> {
+    match decode_lsi_value(raw_lsi)? {
+        Some(item) => Ok(Some(item)),
+        None => {
+            let r_key = keys::row_key(table_id, key)?;
+            match snap.get(&r_key)? {
+                Some(raw_row) => Ok(Some(crate::engine::codec::decode_row_from_snapshot(
+                    snap, &raw_row,
+                )?)),
+                None => Ok(None),
+            }
+        }
+    }
+}
+
+/// Checks if a `TableKey`'s PK matches an optional `AttributeValue` partition key filter.
+pub fn key_matches_partition(
+    pk: &KeyScalar,
+    filter_pk: &AttributeValue,
+    pk_type: AttributeType,
+) -> Result<bool> {
+    let expected = filter_pk.as_key_scalar(pk_type)?;
+    Ok(pk == &expected)
+}

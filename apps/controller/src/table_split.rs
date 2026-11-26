@@ -1,0 +1,441 @@
+//! Online Partition Split orchestration and placement allocation via `crates/placement`.
+//!
+//! Workflow:
+//! 1. Determine `split_key` (explicit or via source primary `find_median_split_key`).
+//! 2. Allocate a new `ReplicaGroupRecord` for `[split_key, end_key)` via `plan_quorum_group`.
+//! 3. Stream initial upper-half snapshot (`export_range_snapshot`) + install on target replicas.
+//! 4. Fence source primary to `[start_key, split_key)` (`seal_split_range`), catch up any delta
+//!    written before the fence, and seal target replicas (`seal_split_range`).
+//! 5. Commit atomic `ControllerCommand::FlipPartitionDirectory` incrementing epoch.
+//!    On any post-fence error, automatically roll back the source primary range fence.
+
+use crate::{
+    admin_proxy::parse_agent_addr,
+    audit::AuditInput,
+    consensus::{ConsensusEngine, ProposeError},
+    store::{ControllerCommand, ControllerStore},
+};
+use contracts::{
+    agent::NodeState,
+    controller::{AgentRecord, ReplicaGroupRecord},
+    replication::{AuthorityTerm, MAX_REPLICAS_PER_GROUP, ReplicaId, ReplicaRole},
+    table::{PartitionDirectorySnapshot, PartitionRange},
+};
+use model::{Error, Result};
+use placement::replication::{ReplicaTarget, plan_quorum_group};
+use std::{collections::BTreeSet, net::SocketAddr, time::Duration};
+use transport::{
+    ClientConfig, SplitPartitionReply, SplitPartitionRequest, TableClient, TableSplitPort,
+    pki::{PeerPrincipal, unix_now_ms},
+};
+
+const SPLIT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Assign an initial replica group for a new table partition:
+/// reuse an active non-erasure Tier 1 quorum group when one exists so initial schema sync
+/// always targets the live Primary and failover promotes within that group cleanly;
+/// otherwise allocate a new placement group via [`allocate_replica_group`].
+pub(crate) fn assign_initial_partition_group(
+    store: &ControllerStore,
+    now_ms: u64,
+) -> Result<(ReplicaGroupRecord, bool)> {
+    for group in store.list_replica_groups()? {
+        if group.erasure.is_some() || group.members.len() < 2 || group.sub_quorum_fail_closed {
+            continue;
+        }
+        if let Some(leader) = store.find_agent_by_replica_id(group.leader_replica)?
+            && leader.node_state == NodeState::Active
+            && leader.role == ReplicaRole::Primary
+        {
+            return Ok((group, false));
+        }
+    }
+    Ok((allocate_replica_group(store, now_ms, &[])?, true))
+}
+
+/// Allocate a deterministic Tier 1 quorum `ReplicaGroupRecord` using `crates/placement`.
+pub(crate) fn allocate_replica_group(
+    store: &ControllerStore,
+    now_ms: u64,
+    prefer_exclude: &[ReplicaId],
+) -> Result<ReplicaGroupRecord> {
+    let agents: Vec<AgentRecord> = store
+        .list_agents()?
+        .into_iter()
+        .filter(|a| a.role != ReplicaRole::Follower)
+        .collect();
+    let all_targets = build_replica_targets(&agents);
+    let healthy_nodes: BTreeSet<&str> = all_targets
+        .iter()
+        .filter(|t| !t.draining && !t.unhealthy)
+        .map(|t| t.node.as_str())
+        .collect();
+    if healthy_nodes.is_empty() {
+        return Err(Error::ResourceExhausted(
+            "no active healthy agents available for table partition placement".into(),
+        ));
+    }
+
+    let exclude_set: BTreeSet<ReplicaId> = prefer_exclude.iter().copied().collect();
+    let non_excluded: Vec<ReplicaTarget> = all_targets
+        .iter()
+        .filter(|t| !exclude_set.contains(&t.replica))
+        .cloned()
+        .collect();
+    let non_excluded_nodes: BTreeSet<&str> = non_excluded
+        .iter()
+        .filter(|t| !t.draining && !t.unhealthy)
+        .map(|t| t.node.as_str())
+        .collect();
+
+    let targets_are_standalone = |targets: &[ReplicaTarget]| -> bool {
+        let mut saw_healthy = false;
+        for t in targets.iter().filter(|t| !t.draining && !t.unhealthy) {
+            saw_healthy = true;
+            if agents
+                .iter()
+                .find(|a| a.replica_id == t.replica)
+                .is_some_and(|a| a.role != ReplicaRole::Standalone)
+            {
+                return false;
+            }
+        }
+        saw_healthy
+    };
+
+    let (chosen_targets, replica_count) = if !non_excluded_nodes.is_empty() {
+        let count = if !targets_are_standalone(&non_excluded) && non_excluded_nodes.len() >= 3 {
+            3.min(MAX_REPLICAS_PER_GROUP)
+        } else {
+            1
+        };
+        (non_excluded.as_slice(), count)
+    } else {
+        let count = if !targets_are_standalone(&all_targets) && healthy_nodes.len() >= 3 {
+            3.min(MAX_REPLICAS_PER_GROUP)
+        } else {
+            1
+        };
+        (all_targets.as_slice(), count)
+    };
+
+    let group_id = store.allocate_replica_group_id()?;
+    let plan = plan_quorum_group(group_id, replica_count, 1, chosen_targets)?;
+    let mut members: Vec<ReplicaId> = plan.members.iter().map(|m| m.replica).collect();
+    members.sort();
+
+    Ok(ReplicaGroupRecord {
+        group_id: plan.group,
+        leader_replica: plan.primary,
+        term: AuthorityTerm(1),
+        members,
+        erasure: None,
+        last_promotion_ms: now_ms,
+        sub_quorum_fail_closed: false,
+    })
+}
+
+/// Execute an online partition split against live source & target agents, with fence rollback.
+pub(crate) fn execute_split_partition(
+    consensus: &ConsensusEngine,
+    caller: &PeerPrincipal,
+    req: SplitPartitionRequest,
+) -> std::result::Result<SplitPartitionReply, ProposeError> {
+    req.validate()?;
+    let _ = consensus.require_leader()?;
+    let store = consensus.store();
+
+    let schema = store
+        .get_table_by_id(req.table_id)?
+        .ok_or(Error::NotFound)?;
+    let current_dir = store
+        .get_partition_directory(req.table_id)?
+        .ok_or(Error::NotFound)?;
+    if let Some(expected) = req.expected_epoch
+        && current_dir.epoch != expected
+    {
+        return Err(Error::Conflict(format!(
+            "partition directory epoch mismatch: expected {expected}, current {}",
+            current_dir.epoch
+        ))
+        .into());
+    }
+
+    let part_idx = current_dir
+        .partitions
+        .iter()
+        .position(|p| p.id == req.partition_id)
+        .ok_or(Error::NotFound)?;
+    let source_range = current_dir.partitions[part_idx].clone();
+
+    let source_group = store
+        .find_replica_group(source_range.group_id)?
+        .ok_or(Error::NotFound)?;
+    let source_agent = store
+        .find_agent_by_replica_id(source_group.leader_replica)?
+        .ok_or(Error::NotFound)?;
+    let source_addr = parse_agent_addr(&source_agent.rpc_addr)?;
+    let source_client = build_table_client(consensus, source_addr)?;
+
+    let split_key = match req.split_key {
+        Some(key) => key,
+        None => source_client
+            .find_median_split_key(
+                req.table_id,
+                &source_range.start_key,
+                source_range.end_key.as_deref(),
+            )?
+            .ok_or_else(|| {
+                Error::Conflict("partition contains fewer than 2 distinct keys to split".into())
+            })?,
+    };
+    validate_split_key(&source_range, &split_key)?;
+
+    let now_ms = unix_now_ms();
+    let target_group = allocate_replica_group(store, now_ms, &source_group.members)?;
+    let target_clients =
+        resolve_group_clients(consensus, store, &target_group, source_group.leader_replica)?;
+
+    // 1. Sync schema and export initial upper-half snapshot [split_key, end_key) onto target replicas.
+    let initial_snapshot = source_client.export_range_snapshot(
+        req.table_id,
+        &split_key,
+        source_range.end_key.as_deref(),
+    )?;
+    for client in &target_clients {
+        client.sync_table_schema(&schema)?;
+        client.import_range_snapshot(&initial_snapshot)?;
+    }
+
+    // 2. Fence source primary to lower half [start_key, split_key).
+    // From this point onward, any failure MUST roll back the source primary range fence!
+    source_client.seal_split_range(req.table_id, &source_range.start_key, Some(&split_key))?;
+
+    let commit_result = finish_fenced_split(
+        consensus,
+        caller,
+        now_ms,
+        &current_dir,
+        part_idx,
+        &source_range,
+        &split_key,
+        &source_client,
+        &target_clients,
+        target_group,
+    );
+
+    match commit_result {
+        Ok(reply) => Ok(reply),
+        Err(err) => {
+            // Rollback: restore source primary's original [start_key, end_key) range fence.
+            let _ = source_client.seal_split_range(
+                req.table_id,
+                &source_range.start_key,
+                source_range.end_key.as_deref(),
+            );
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_fenced_split(
+    consensus: &ConsensusEngine,
+    caller: &PeerPrincipal,
+    now_ms: u64,
+    current_dir: &PartitionDirectorySnapshot,
+    part_idx: usize,
+    source_range: &PartitionRange,
+    split_key: &[u8],
+    source_client: &TableClient,
+    target_clients: &[TableClient],
+    target_group: ReplicaGroupRecord,
+) -> std::result::Result<SplitPartitionReply, ProposeError> {
+    // 3. Catch up any upper-half delta written before source fence took effect, then seal targets.
+    let delta_snapshot = source_client.export_range_snapshot(
+        source_range.table_id,
+        split_key,
+        source_range.end_key.as_deref(),
+    )?;
+    for client in target_clients {
+        client.import_range_snapshot(&delta_snapshot)?;
+        client.seal_split_range(
+            source_range.table_id,
+            split_key,
+            source_range.end_key.as_deref(),
+        )?;
+    }
+
+    // 4. Construct new PartitionDirectorySnapshot at expected_epoch + 1.
+    let new_epoch = current_dir.epoch.saturating_add(1);
+    let new_partition_id = consensus.store().allocate_partition_id();
+
+    let lower_partition = PartitionRange {
+        id: source_range.id,
+        table_id: source_range.table_id,
+        start_key: source_range.start_key.clone(),
+        end_key: Some(split_key.to_vec()),
+        group_id: source_range.group_id,
+        epoch: new_epoch,
+    };
+    let upper_partition = PartitionRange {
+        id: new_partition_id,
+        table_id: source_range.table_id,
+        start_key: split_key.to_vec(),
+        end_key: source_range.end_key.clone(),
+        group_id: target_group.group_id,
+        epoch: new_epoch,
+    };
+
+    let mut next_partitions = Vec::with_capacity(current_dir.partitions.len() + 1);
+    for (idx, part) in current_dir.partitions.iter().enumerate() {
+        if idx == part_idx {
+            next_partitions.push(lower_partition.clone());
+            next_partitions.push(upper_partition.clone());
+        } else {
+            next_partitions.push(part.clone());
+        }
+    }
+
+    let new_directory = PartitionDirectorySnapshot {
+        table_id: source_range.table_id,
+        epoch: new_epoch,
+        partitions: next_partitions,
+    };
+    new_directory.validate()?;
+
+    let audit = AuditInput {
+        timestamp_ms: now_ms,
+        actor: caller.node_id.clone(),
+        actor_role: caller.role,
+        action: "partition_split".into(),
+        target: format!(
+            "table={}/partition={}",
+            source_range.table_id, source_range.id
+        ),
+        confirmation_digest: None,
+        outcome: "ok".into(),
+        detail: format!(
+            "epoch={}->{} upper_partition={} upper_group={}",
+            current_dir.epoch, new_epoch, upper_partition.id, target_group.group_id
+        ),
+    };
+
+    let outcome = consensus.propose(ControllerCommand::FlipPartitionDirectory {
+        table_id: source_range.table_id,
+        expected_epoch: current_dir.epoch,
+        directory: new_directory.clone(),
+        replica_groups: vec![target_group],
+        audit: Some(audit),
+    })?;
+    outcome.into_result()?;
+
+    Ok(SplitPartitionReply {
+        table_id: source_range.table_id,
+        epoch: new_epoch,
+        split_key: split_key.to_vec(),
+        lower_partition,
+        upper_partition,
+        directory: new_directory,
+    })
+}
+
+fn resolve_group_clients(
+    consensus: &ConsensusEngine,
+    store: &ControllerStore,
+    group: &ReplicaGroupRecord,
+    source_leader: ReplicaId,
+) -> Result<Vec<TableClient>> {
+    let mut clients = Vec::with_capacity(group.members.len());
+    for replica_id in &group.members {
+        if *replica_id == source_leader {
+            continue;
+        }
+        let agent = store
+            .find_agent_by_replica_id(*replica_id)?
+            .ok_or(Error::NotFound)?;
+        let addr = parse_agent_addr(&agent.rpc_addr)?;
+        clients.push(build_table_client(consensus, addr)?);
+    }
+    Ok(clients)
+}
+
+pub(crate) fn build_table_client(
+    consensus: &ConsensusEngine,
+    rpc_addr: SocketAddr,
+) -> Result<TableClient> {
+    let tls = consensus.tls();
+    let mut cfg = ClientConfig::mtls(rpc_addr);
+    cfg.timeout = SPLIT_RPC_TIMEOUT;
+    TableClient::with_tls(cfg, &tls.ca_pem, &tls.cert_pem, &tls.key_pem)
+}
+
+fn validate_split_key(range: &PartitionRange, split_key: &[u8]) -> Result<()> {
+    if split_key.is_empty() || split_key.len() > contracts::table::MAX_PARTITION_BOUNDARY_BYTES {
+        return Err(Error::InvalidArgument(
+            "split_key must be within 1..=2048 bytes",
+        ));
+    }
+    if split_key <= range.start_key.as_slice() {
+        return Err(Error::InvalidArgument(
+            "split_key must be strictly greater than partition start_key",
+        ));
+    }
+    if let Some(end) = &range.end_key
+        && split_key >= end.as_slice()
+    {
+        return Err(Error::InvalidArgument(
+            "split_key must be strictly less than partition end_key",
+        ));
+    }
+    Ok(())
+}
+
+fn build_replica_targets(agents: &[AgentRecord]) -> Vec<ReplicaTarget> {
+    let mut seen_pools = BTreeSet::new();
+    let mut out = Vec::with_capacity(agents.len());
+    for agent in agents {
+        let candidate_pool =
+            if is_valid_hex_pool_id(&agent.pool_id) && !seen_pools.contains(&agent.pool_id) {
+                agent.pool_id.clone()
+            } else {
+                agent.replica_id.to_hex()
+            };
+        if !seen_pools.insert(candidate_pool.clone()) {
+            continue;
+        }
+        let capacity_bytes = agent
+            .last_status
+            .as_ref()
+            .map(|s| s.disk.capacity_bytes)
+            .filter(|&c| c > 0)
+            .unwrap_or(100 << 30);
+        let unavailable_bytes = agent
+            .last_status
+            .as_ref()
+            .map(|s| s.disk.committed_bytes)
+            .unwrap_or(0)
+            .min(capacity_bytes);
+        out.push(ReplicaTarget {
+            replica: agent.replica_id,
+            pool: candidate_pool,
+            node: agent.node_id.clone(),
+            rack: (!agent.rack.is_empty()).then(|| agent.rack.clone()),
+            backing_devices: Vec::new(),
+            capacity_bytes,
+            unavailable_bytes,
+            weight: 1,
+            draining: matches!(agent.node_state, NodeState::Draining | NodeState::Cordoned),
+            unhealthy: matches!(agent.node_state, NodeState::Fenced | NodeState::Maintenance),
+        });
+    }
+    out
+}
+
+fn is_valid_hex_pool_id(pool: &str) -> bool {
+    pool.len() == 32
+        && pool
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && u128::from_str_radix(pool, 16).is_ok_and(|v| v != 0)
+}
