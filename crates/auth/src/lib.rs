@@ -7,6 +7,8 @@ pub mod oidc;
 pub mod policy;
 pub mod rbac;
 mod records;
+pub mod saml;
+pub mod scim;
 pub mod session;
 pub mod sts;
 pub mod user;
@@ -31,6 +33,8 @@ use zeroize::Zeroizing;
 
 pub use oidc::OidcConfig;
 pub use policy::Mapping;
+pub use saml::SamlConfig;
+pub use scim::ScimConfig;
 pub use session::{ConsoleSession, LoginStart};
 pub use sts::{SigningCredential, TemporaryCredentials};
 pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send>> + Send + Sync;
@@ -42,6 +46,7 @@ pub struct Config {
     pub user_objects: Option<Arc<dyn user::storage::Storage>>,
     pub user_files: Option<Arc<dyn user::storage::Storage>>,
     pub user_catalog: Option<Arc<dyn user::Catalog>>,
+    pub user_usage: Option<Arc<dyn contracts::usage::StorageUsageProvider>>,
     /// Optional static console and read-only telemetry, served by the same authenticated listener.
     pub console: Option<Arc<dyn http::console::ConsoleUi>>,
     pub public_origin: url::Url,
@@ -50,6 +55,8 @@ pub struct Config {
     pub webdav: Option<Arc<dyn webdav::Service>>,
     pub containers: Option<Arc<dyn contracts::containers::Directory>>,
     pub oidc: Option<OidcConfig>,
+    pub saml: Option<SamlConfig>,
+    pub scim: ScimConfig,
     pub bootstrap_admin_password: Option<Zeroizing<String>>,
     pub allow_insecure_loopback: bool,
     pub trusted_proxy_ips: Vec<IpAddr>,
@@ -75,12 +82,15 @@ impl Config {
             user_files: None,
             user_objects: None,
             user_registry: None,
+            user_usage: None,
             public_origin: origin,
             s3_endpoint: None,
             uploads: None,
             containers: None,
             webdav: None,
             oidc: None,
+            saml: None,
+            scim: ScimConfig::new(),
             bootstrap_admin_password: None,
             allow_insecure_loopback: false,
             trusted_proxy_ips: Vec::new(),
@@ -123,6 +133,10 @@ impl Config {
         if let Some(oidc) = &self.oidc {
             oidc.validate(self.allow_insecure_loopback)?;
         }
+        if let Some(saml) = &self.saml {
+            saml.validate(self.allow_insecure_loopback)?;
+        }
+        self.scim.validate()?;
         Ok(())
     }
     pub(crate) fn trusts_proxy(&self, peer: IpAddr) -> bool {
@@ -143,6 +157,7 @@ impl Config {
 pub struct Authority {
     pub(crate) records: Arc<dyn StateStore>,
     pub(crate) config: Config,
+    pub(crate) rbac_runtime: std::sync::RwLock<Option<Arc<rbac::Policy>>>,
     pub(crate) master: Zeroizing<[u8; 32]>,
     pub(crate) requests: Arc<Semaphore>,
     pub(crate) argon: Arc<Semaphore>,
@@ -163,9 +178,11 @@ impl Authority {
         let password = config.bootstrap_admin_password.take();
         let initial = std::mem::take(&mut config.initial_mappings);
         let oidc_client = oidc::Client::new()?;
+        let initial_rbac = config.rbac.clone();
         let this = Arc::new(Self {
             records,
             config,
+            rbac_runtime: std::sync::RwLock::new(initial_rbac),
             master: Zeroizing::new(master),
             requests: Arc::new(Semaphore::new(8)),
             argon: Arc::new(Semaphore::new(1)),
@@ -178,6 +195,13 @@ impl Authority {
             jwt_slots: Arc::new(Semaphore::new(8)),
             closing: AtomicBool::new(false),
         });
+        if let Some((settings, _)) = this
+            .json::<rbac::Settings>("auth/v1/rbac/policy".into())
+            .await?
+        {
+            let policy = Arc::new(rbac::Policy::new(settings)?);
+            *this.rbac_runtime.write().unwrap() = Some(policy);
+        }
         if let Some(password) = password {
             this.bootstrap_admin(password).await?;
         }
@@ -266,17 +290,23 @@ impl Authority {
         .await
         .map_err(|_| Error::ResourceExhausted("authority state worker failed".into()))?
     }
+    pub(crate) fn active_rbac(&self) -> Option<Arc<rbac::Policy>> {
+        self.rbac_runtime.read().unwrap().clone()
+    }
     pub async fn status(&self) -> Result<Status> {
         let _permit = self.enter()?;
         let admin = self.admin_record().await?;
+        let rbac = self.active_rbac();
         Ok(Status {
             oidc_configured: self.config.oidc.is_some(),
-            rbac_configured: self.config.rbac.is_some(),
-            rbac_scopes: self
-                .config
-                .rbac
-                .as_ref()
-                .map_or_else(Vec::new, |p| p.scopes().to_vec()),
+            oidc_issuer: self.config.oidc.as_ref().map(|o| o.issuer.clone()),
+            saml_configured: self.config.saml.is_some(),
+            saml_label: self.config.saml.as_ref().and_then(|s| s.label.clone()),
+            saml_entity_id: self.config.saml.as_ref().map(|s| s.entity_id.clone()),
+            scim_configured: self.config.scim.enabled,
+            rbac_configured: rbac.is_some(),
+            rbac_scopes: rbac.as_ref().map_or_else(Vec::new, |p| p.scopes().to_vec()),
+            rbac_revision: rbac.as_ref().map(|p| p.revision().to_owned()),
             local_admin_initialized: admin.is_some(),
             local_admin_disabled: admin.is_some_and(|a| a.disabled),
         })
@@ -286,7 +316,13 @@ impl Authority {
 pub struct Status {
     pub rbac_configured: bool,
     pub rbac_scopes: Vec<String>,
+    pub rbac_revision: Option<String>,
     pub oidc_configured: bool,
+    pub oidc_issuer: Option<String>,
+    pub saml_configured: bool,
+    pub saml_label: Option<String>,
+    pub saml_entity_id: Option<String>,
+    pub scim_configured: bool,
     pub local_admin_initialized: bool,
     pub local_admin_disabled: bool,
 }

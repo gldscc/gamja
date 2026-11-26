@@ -20,6 +20,7 @@ pub mod routing;
 pub mod shard;
 pub mod state;
 pub mod uploads;
+pub mod usage;
 pub use state::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
 
 use model::{

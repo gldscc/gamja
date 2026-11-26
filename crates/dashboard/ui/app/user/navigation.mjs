@@ -4,7 +4,7 @@ export function navigation(hash, canAdmin) {
   const admin =
     route === 'admin' ||
     route.startsWith('admin/') ||
-    ['overview', 'cluster', 'volumes', 'operations', 'activity', 'access'].includes(route);
+    ['overview', 'cluster', 'nodes', 'volumes', 'pool', 'operations', 'activity', 'access'].includes(route);
   if (admin)
     return {
       mode: canAdmin === true ? 'admin' : 'user',

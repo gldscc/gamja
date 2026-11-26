@@ -2,15 +2,20 @@ import { command as uploadCommand } from './uploads/api.mjs';
 import { pendingUploads } from './uploads/views.mjs';
 import { createContainers } from './containers/main.mjs';
 import { createRegistry } from './registry/main.mjs';
-import { shares, directory, fileBreadcrumbs, connection, davConnection } from './files/views.mjs';
+import { shares, directory, fileBreadcrumbs } from './files/views.mjs';
 import { createFileActions } from './files/actions.mjs';
 import { createGuide } from './guide.mjs';
 import { pageWindow, restorePageFocus } from '../controls/pagination.mjs';
+import { enhanceSelects } from '../controls/select.mjs';
 import * as api from '../api.mjs';
-import { buckets, objects, breadcrumbs, account, objectConnection } from './views.mjs';
+import { escapeHtml as e } from '../format.mjs';
+import { applyStaticI18n, t } from '../i18n.mjs';
+import { buckets, objects, breadcrumbs, account, syncProfileRail } from './views.mjs';
 import { bucketPath, filePath, catalogRoute } from './navigation.mjs';
 import { stateView } from '../views/states.mjs';
+
 const $ = (id) => document.getElementById(id);
+
 export function createPortal({ onSession, onExpired, onLogout }) {
   const guide = createGuide();
   const state = {
@@ -30,6 +35,9 @@ export function createPortal({ onSession, onExpired, onLogout }) {
     catalogLoaded: false,
     bucketPage: 1,
     objectPage: 1,
+    accountRulePage: 1,
+    accountUsagePage: 1,
+    usage: null,
     query: '',
     route: { kind: 'buckets' },
     after: null,
@@ -80,6 +88,89 @@ export function createPortal({ onSession, onExpired, onLogout }) {
       await refresh();
     },
   });
+
+  function closeUserMenu() {
+    document?.body?.classList?.remove('user-sidebar-open');
+    $('user-mobile-menu')?.setAttribute('aria-expanded', 'false');
+    if ($('user-sidebar-overlay')) $('user-sidebar-overlay').hidden = true;
+  }
+
+  function syncRail(session) {
+    syncProfileRail(session, { prefix: 'user', admin: false });
+    const vr = session?.viewer_range;
+    const bCount = vr ? vr.spaces?.buckets?.count : state.catalogLoaded ? state.buckets.length : null;
+    const fCount = vr ? vr.spaces?.files?.count : state.sharesLoaded ? state.shares.length : null;
+    if ($('user-buckets-badge'))
+      $('user-buckets-badge').textContent =
+        bCount === null || bCount === undefined ? '—' : String(bCount);
+    if ($('user-files-badge'))
+      $('user-files-badge').textContent =
+        fCount === null || fCount === undefined ? '—' : String(fCount);
+    if ($('user-registry-badge')) {
+      const reg = vr?.spaces?.registry;
+      $('user-registry-badge').textContent = !reg
+        ? '—'
+        : !reg.configured
+          ? 'Off'
+          : !reg.accessible
+            ? '0'
+            : reg.can_push
+              ? 'RW'
+              : 'RO';
+    }
+    if (vr) {
+      $('user-buckets-nav')?.setAttribute?.(
+        'data-tooltip',
+        vr.spaces?.buckets?.accessible
+          ? `${vr.spaces.buckets.count} permitted buckets (${vr.spaces.buckets.can_write ? 'read/write' : 'read-only'}).`
+          : 'No bucket access in your current viewer range.',
+      );
+      $('user-files-nav')?.setAttribute?.(
+        'data-tooltip',
+        vr.spaces?.files?.accessible
+          ? `${vr.spaces.files.count} permitted shares (${vr.spaces.files.can_write ? 'read/write' : 'read-only'}).`
+          : 'No file shares in your current viewer range.',
+      );
+      $('user-registry-nav')?.setAttribute?.(
+        'data-tooltip',
+        !vr.spaces?.registry?.configured
+          ? 'Registry not enabled on this deployment.'
+          : vr.spaces.registry.accessible
+            ? `Container registry access (${vr.spaces.registry.can_push ? 'pull & push' : 'pull only'}).`
+            : 'No registry permissions in your current viewer range.',
+      );
+    }
+    $('user-buckets-nav')?.classList?.toggle('is-restricted', !!vr && !vr.spaces?.buckets?.accessible);
+    $('user-files-nav')?.classList?.toggle('is-restricted', !!vr && !vr.spaces?.files?.accessible);
+    $('user-registry-nav')?.classList?.toggle(
+      'is-restricted',
+      !!vr && !vr.spaces?.registry?.accessible,
+    );
+    if ($('user-quick-tree') && $('user-quick-links')) {
+      const pinned = [
+        ...(vr?.spaces?.buckets?.targets || state.buckets.map((name) => ({ name })))
+          .slice(0, 3)
+          .map((item) => ({
+            label: item.name,
+            kind: 'S3',
+            href: bucketPath(item.name),
+          })),
+        ...(vr?.spaces?.files?.targets || state.shares).slice(0, 3).map((s) => ({
+          label: s.name || s.id,
+          kind: 'NFS',
+          href: filePath(s.id),
+        })),
+      ];
+      $('user-quick-tree').hidden = !pinned.length;
+      $('user-quick-links').innerHTML = pinned
+        .map(
+          (p) =>
+            `<a href="${e(p.href)}"><span>${e(p.label)}</span><span class="user-quick-kind">${e(p.kind)}</span></a>`,
+        )
+        .join('');
+    }
+  }
+
   function setSession(session) {
     if (
       state.session &&
@@ -91,6 +182,9 @@ export function createPortal({ onSession, onExpired, onLogout }) {
       guide.stop();
       state.after = null;
       state.objectPage = 1;
+      state.accountRulePage = 1;
+      state.accountUsagePage = 1;
+      state.usage = null;
       state.previous = [];
       state.page = null;
       state.buckets = [];
@@ -100,15 +194,19 @@ export function createPortal({ onSession, onExpired, onLogout }) {
       state.catalogLoaded = false;
     }
     state.session = session;
-    $('user-identity').textContent = session.principal || 'Account';
     $('user-admin').hidden = session.is_admin !== true;
+    const spaceSel = $('user-admin')?.querySelector?.('[data-space-select]');
+    if (spaceSel) spaceSel.value = 'user';
+    syncRail(session);
   }
+
   function stop(clear = false) {
     state.active = false;
     guide.stop();
     fileActions.stop(clear);
     containers.stop();
     registry.stop(clear);
+    closeUserMenu();
     invalidate();
     if (clear) {
       state.session = null;
@@ -122,6 +220,9 @@ export function createPortal({ onSession, onExpired, onLogout }) {
       state.sharePage = 1;
       state.after = null;
       state.objectPage = 1;
+      state.accountRulePage = 1;
+      state.accountUsagePage = 1;
+      state.usage = null;
       state.previous = [];
       state.page = null;
       state.denied = false;
@@ -130,18 +231,25 @@ export function createPortal({ onSession, onExpired, onLogout }) {
       $('user-breadcrumb').replaceChildren();
       $('user-updated').textContent = '';
       $('user-error').hidden = true;
-      $('user-identity').textContent = '';
+      syncProfileRail(null, { prefix: 'user', admin: false });
       $('user-admin').hidden = true;
+      if ($('user-quick-tree')) $('user-quick-tree').hidden = true;
     }
   }
+
   function render() {
+    applyStaticI18n();
     $('user-new-container').hidden =
       !['buckets', 'shares'].includes(state.route.kind) || !state.containers.can_create;
     $('user-new-container').textContent =
-      state.route.kind === 'shares' ? 'New share' : 'New bucket';
+      state.route.kind === 'shares' ? t('user.new_share') : t('user.new_bucket');
     $('user-new-repository').hidden = true;
     $('user-registry-nav').setAttribute('aria-current', 'false');
-    $('user-search-submit').textContent = state.route.kind === 'directory' ? 'Open path' : 'Search';
+    $('user-search-submit').textContent =
+      state.route.kind === 'directory' ? t('user.open_path') : t('user.search');
+    if ($('user-new-folder')) $('user-new-folder').textContent = t('user.new_folder');
+    if ($('user-upload')) $('user-upload').textContent = t('user.upload');
+    if ($('user-refresh')) $('user-refresh').textContent = t('nav.refresh');
     const focused = document.activeElement;
     const paging = focused?.closest?.('[data-page-scope]');
     const link = focused?.closest?.('.listing-link')?.getAttribute('href');
@@ -165,17 +273,22 @@ export function createPortal({ onSession, onExpired, onLogout }) {
     ).page;
     const title =
       kind === 'shares'
-        ? 'File shares'
+        ? t('user.shares')
         : files
           ? share.name
           : kind === 'account'
-            ? 'Account'
+            ? t('user.account')
             : kind === 'objects'
               ? bucket
               : kind === 'missing'
-                ? 'Page not found'
-                : 'Buckets';
+                ? t('nav.not_found', 'Page not found')
+                : t('user.buckets');
+    syncRail(state.session);
     $('user-title').textContent = title;
+    if ($('user-subtitle')) {
+      $('user-subtitle').textContent = '';
+      $('user-subtitle').hidden = true;
+    }
     document.title = `${title} · Gamja`;
     $('user-breadcrumb').hidden = kind !== 'objects' && !files;
     $('user-breadcrumb').innerHTML = files
@@ -188,27 +301,23 @@ export function createPortal({ onSession, onExpired, onLogout }) {
     $('user-tools').hidden = !['buckets', 'objects', 'shares', 'directory'].includes(kind);
     $('user-prefix').placeholder =
       kind === 'shares'
-        ? 'Find share by name'
+        ? t('user.find_share', 'Find share by name')
         : files
-          ? 'Directory path'
+          ? t('user.dir_path', 'Directory path')
           : kind === 'buckets'
-            ? 'Find bucket by name'
-            : 'Filter by key prefix';
+            ? t('user.find_bucket', 'Find bucket by name')
+            : t('user.key_prefix', 'Filter by key prefix');
     $('user-prefix').setAttribute(
       'aria-label',
       kind === 'shares'
-        ? 'Find share by name'
+        ? t('user.find_share', 'Find share by name')
         : files
-          ? 'Directory path'
+          ? t('user.dir_path', 'Directory path')
           : kind === 'buckets'
-            ? 'Find bucket by name'
-            : 'Key prefix',
+            ? t('user.find_bucket', 'Find bucket by name')
+            : t('user.key_prefix', 'Key prefix'),
     );
-    $('user-paging').hidden =
-      (!files && kind !== 'objects') ||
-      !state.page ||
-      state.denied ||
-      (!state.page.next_cursor && state.objectPage === 1);
+    $('user-paging').hidden = (!files && kind !== 'objects') || !state.page || state.denied;
     $('user-paging').setAttribute('aria-label', files ? 'Files pagination' : 'Objects pagination');
     $('user-files-nav').setAttribute(
       'aria-current',
@@ -221,43 +330,75 @@ export function createPortal({ onSession, onExpired, onLogout }) {
       ['buckets', 'objects'].includes(kind) ? 'page' : 'false',
     );
     $('user-identity').setAttribute('aria-current', kind === 'account' ? 'page' : 'false');
-    if (kind === 'account') $('user-content').innerHTML = account(state.session);
+
+    const uploadsHtml =
+      files || kind === 'objects'
+        ? pendingUploads(
+            state.uploads ? { ...state.uploads, has_previous: !!state.uploadAfter } : null,
+          )
+        : '';
+
+    if (kind === 'account')
+      $('user-content').innerHTML = account(state.session, {
+        rulePage: state.accountRulePage,
+        usage: state.usage,
+        usagePage: state.accountUsagePage,
+      });
     else if (kind === 'missing')
       $('user-content').innerHTML = stateView('not-found', { full: true })
         .replace('/console/#/overview', '#/buckets')
-        .replace('Back to overview', 'Back to buckets');
+        .replace(t('state.back_overview', 'Back to overview'), t('state.back_buckets', 'Back to buckets'));
     else if (state.denied) $('user-content').innerHTML = stateView('denied');
     else if (kind === 'shares')
       $('user-content').innerHTML = state.sharesLoaded
-        ? shares(state.shares, state.query, state.sharePage, state.containers.containers)
-        : stateView('connecting', { loadingText: 'Loading file shares.' });
+        ? shares(
+            state.shares,
+            state.query,
+            state.sharePage,
+            state.containers.containers,
+            state.session?.viewer_range,
+            state.usage,
+          )
+        : stateView('connecting', { loadingText: t('user.loading_shares', 'Loading file shares.') });
     else if (files && state.page)
-      $('user-content').innerHTML =
-        directory(state.page, share, state.route.path) +
-        connection(share) +
-        davConnection(share, state.davEndpoint, state.route.path);
+      $('user-content').innerHTML = directory(state.page, share, state.route.path, {
+        inspector: true,
+        davEndpoint: state.davEndpoint,
+        range: state.session?.viewer_range,
+        usage: state.usage,
+        uploadsHtml,
+      });
     else if (files)
-      $('user-content').innerHTML = stateView('connecting', { loadingText: 'Loading directory.' });
+      $('user-content').innerHTML = stateView('connecting', {
+        loadingText: t('user.loading_dir', 'Loading directory.'),
+      });
     else if (kind === 'buckets' && !state.catalogLoaded)
-      $('user-content').innerHTML = stateView('connecting', { loadingText: 'Loading buckets.' });
+      $('user-content').innerHTML = stateView('connecting', {
+        loadingText: t('user.loading_buckets', 'Loading buckets.'),
+      });
     else if (kind === 'buckets')
       $('user-content').innerHTML = buckets(
         state.buckets,
         state.query,
         state.bucketPage,
         state.containers.containers,
+        state.session?.viewer_range,
+        state.usage,
       );
-    else if (state.page) $('user-content').innerHTML = objects(state.page, prefix, bucket);
-    else $('user-content').innerHTML = stateView('connecting', { loadingText: 'Loading objects.' });
-    if (kind === 'objects' && state.page)
-      $('user-content').insertAdjacentHTML('beforeend', objectConnection(state.s3Endpoint, bucket));
-    if (files || kind === 'objects')
-      $('user-content').insertAdjacentHTML(
-        'beforeend',
-        pendingUploads(
-          state.uploads ? { ...state.uploads, has_previous: !!state.uploadAfter } : null,
-        ),
-      );
+    else if (state.page)
+      $('user-content').innerHTML = objects(state.page, prefix, bucket, {
+        inspector: true,
+        endpoint: state.s3Endpoint,
+        range: state.session?.viewer_range,
+        usage: state.usage,
+        uploadsHtml,
+      });
+    else
+      $('user-content').innerHTML = stateView('connecting', {
+        loadingText: t('user.loading_objects', 'Loading objects.'),
+      });
+
+    enhanceSelects($('user-content'));
     $('user-previous').disabled = !state.previous.length;
     $('user-next').disabled = !state.page?.next_cursor;
     if (paging)
@@ -267,6 +408,7 @@ export function createPortal({ onSession, onExpired, onLogout }) {
         .find((a) => a.getAttribute('href') === link)
         ?.focus({ preventScroll: true });
   }
+
   async function refresh() {
     if (state.active && state.route.kind === 'registry') return registry.refresh();
     if (!state.active || state.loading || document.hidden) return;
@@ -374,6 +516,17 @@ export function createPortal({ onSession, onExpired, onLogout }) {
         if (!state.active || epoch !== state.epoch) return;
         state.uploads = page;
       } else state.uploads = null;
+      if (['buckets', 'objects', 'shares', 'directory', 'account'].includes(state.route.kind)) {
+        try {
+          const usage = await api.getUserUsage({ signal: controller.signal });
+          if (!state.active || epoch !== state.epoch) return;
+          state.usage = usage;
+        } catch {
+          if (!state.active || epoch !== state.epoch) return;
+          state.usage = null;
+        }
+      }
+      syncRail(state.session);
       render();
       $('user-updated').textContent = `Updated at ${new Date().toISOString().slice(11, 19)} UTC`;
     } catch (error) {
@@ -419,6 +572,7 @@ export function createPortal({ onSession, onExpired, onLogout }) {
       }
     }
   }
+
   async function show(section, session) {
     stop();
     const route = catalogRoute(section);
@@ -452,6 +606,7 @@ export function createPortal({ onSession, onExpired, onLogout }) {
     render();
     await refresh();
   }
+
   function invalidate() {
     state.uploads = null;
     state.uploadAfter = null;
@@ -460,6 +615,13 @@ export function createPortal({ onSession, onExpired, onLogout }) {
     state.loading = false;
     clearTimeout(state.timer);
   }
+
+  $('user-mobile-menu')?.addEventListener('click', () => {
+    const open = document?.body?.classList?.toggle('user-sidebar-open');
+    $('user-mobile-menu')?.setAttribute('aria-expanded', String(!!open));
+    if ($('user-sidebar-overlay')) $('user-sidebar-overlay').hidden = !open;
+  });
+  $('user-sidebar-overlay')?.addEventListener('click', closeUserMenu);
   $('user-refresh').addEventListener('click', refresh);
   $('user-signout').addEventListener('click', onLogout);
   $('user-guide-open').addEventListener('click', () => {
@@ -507,6 +669,8 @@ export function createPortal({ onSession, onExpired, onLogout }) {
     if (Number.isSafeInteger(page) && page > 0) {
       if (paging.dataset.pageScope === 'File shares') state.sharePage = page;
       else if (paging.dataset.pageScope === 'Buckets') state.bucketPage = page;
+      else if (paging.dataset.pageScope === 'AccountRules') state.accountRulePage = page;
+      else if (paging.dataset.pageScope === 'AccountUsage') state.accountUsagePage = page;
       else return;
       render();
     }
@@ -552,7 +716,11 @@ export function createPortal({ onSession, onExpired, onLogout }) {
   function quickDestinations() {
     return [
       ...state.buckets.map((name) => ({ label: name, group: 'Bucket', href: bucketPath(name) })),
-      ...state.shares.map(({ name, id }) => ({ label: name, group: 'File share', href: filePath(id) })),
+      ...state.shares.map(({ name, id }) => ({
+        label: name,
+        group: 'File share',
+        href: filePath(id),
+      })),
     ];
   }
   function currentLink() {

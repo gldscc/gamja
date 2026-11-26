@@ -142,6 +142,10 @@ pub(crate) fn get(path: &str) -> Option<ConsoleAsset> {
             content_type: "text/javascript; charset=utf-8",
             bytes: include_bytes!("../../ui/app/format.mjs"),
         }),
+        "/console/assets/app/i18n.mjs" => Some(ConsoleAsset {
+            content_type: "text/javascript; charset=utf-8",
+            bytes: include_bytes!("../../ui/app/i18n.mjs"),
+        }),
         "/console/assets/app/main.mjs" => Some(ConsoleAsset {
             content_type: "text/javascript; charset=utf-8",
             bytes: include_bytes!("../../ui/app/main.mjs"),
@@ -161,6 +165,10 @@ pub(crate) fn get(path: &str) -> Option<ConsoleAsset> {
         "/console/assets/app/views/overview.mjs" => Some(ConsoleAsset {
             content_type: "text/javascript; charset=utf-8",
             bytes: include_bytes!("../../ui/app/views/overview.mjs"),
+        }),
+        "/console/assets/app/views/primitives.mjs" => Some(ConsoleAsset {
+            content_type: "text/javascript; charset=utf-8",
+            bytes: include_bytes!("../../ui/app/views/primitives.mjs"),
         }),
         "/console/assets/app/views/shared.mjs" => Some(ConsoleAsset {
             content_type: "text/javascript; charset=utf-8",

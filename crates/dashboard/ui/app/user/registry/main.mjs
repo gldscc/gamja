@@ -1,10 +1,13 @@
 import * as api from '../../api.mjs';
 import { escapeHtml as e } from '../../format.mjs';
+import { applyStaticI18n, t } from '../../i18n.mjs';
 import { stateView } from '../../views/states.mjs';
 import { registryPath } from '../navigation.mjs';
 import { repositories, images, detail, commands } from './views.mjs';
 import { restorePageFocus } from '../../controls/pagination.mjs';
+
 const $ = (id) => document.getElementById(id);
+
 export function createRegistry({ onSession, onExpired }) {
   const state = {
     active: false,
@@ -20,11 +23,13 @@ export function createRegistry({ onSession, onExpired }) {
     timer: null,
     layerPage: 1,
     platformPage: 1,
+    usage: null,
     denied: false,
     missing: false,
   };
   let command = null,
     operationController = null;
+
   function stop(clear = false) {
     state.active = false;
     state.epoch++;
@@ -37,6 +42,7 @@ export function createRegistry({ onSession, onExpired }) {
       state.after = null;
       state.previous = [];
       state.route = null;
+      state.usage = null;
       command = null;
       $('registry-dialog-description').textContent = '';
       $('registry-name').value = '';
@@ -45,6 +51,7 @@ export function createRegistry({ onSession, onExpired }) {
     clearTimeout(state.timer);
     if ($('registry-dialog').open) $('registry-dialog').close();
   }
+
   function reset() {
     state.after = null;
     state.previous = [];
@@ -53,11 +60,17 @@ export function createRegistry({ onSession, onExpired }) {
     state.denied = false;
     state.missing = false;
   }
+
   function render() {
+    applyStaticI18n();
     const r = state.route,
       p = state.page;
-    const title = r.repository || 'Registry';
+    const title = r.repository || t('user.registry');
     $('user-title').textContent = title;
+    if ($('user-subtitle')) {
+      $('user-subtitle').textContent = '';
+      $('user-subtitle').hidden = true;
+    }
     document.title = `${title} · Gamja`;
     $('user-buckets-nav').setAttribute('aria-current', 'false');
     $('user-files-nav').setAttribute('aria-current', 'false');
@@ -67,25 +80,24 @@ export function createRegistry({ onSession, onExpired }) {
     $('user-new-folder').hidden = true;
     $('user-upload').hidden = true;
     $('user-new-repository').hidden = !!r.repository || !p?.can_create;
+    $('user-new-repository').textContent = t('user.new_repo');
+    if ($('user-refresh')) $('user-refresh').textContent = t('nav.refresh');
     $('user-tools').hidden = false;
     $('user-prefix').placeholder = r.repository
-      ? 'Tag or digest'
+      ? t('registry.search_ref', 'Tag or digest')
       : p?.can_catalog === false
-        ? 'Repository name'
-        : 'Repository prefix';
+        ? t('registry.search_repo_name', 'Repository name')
+        : t('registry.search_repo_prefix', 'Repository prefix');
     $('user-prefix').setAttribute('aria-label', $('user-prefix').placeholder);
     $('user-search-submit').textContent =
-      r.repository || p?.can_catalog === false ? 'Open' : 'Search';
+      r.repository || p?.can_catalog === false
+        ? t('user.open', 'Open')
+        : t('user.search', 'Search');
     $('user-breadcrumb').hidden = !r.repository;
     $('user-breadcrumb').innerHTML = r.repository
-      ? `<a href="#/registry">Registry</a><span aria-hidden="true">/</span>${r.reference ? `<a href="${e(registryPath(r.repository))}">${e(r.repository)}</a><span aria-hidden="true">/</span><span aria-current="page">${e(r.reference)}</span>` : `<span aria-current="page">${e(r.repository)}</span>`}`
+      ? `<a href="#/registry">${e(t('user.registry'))}</a><span aria-hidden="true">/</span>${r.reference ? `<a href="${e(registryPath(r.repository))}">${e(r.repository)}</a><span aria-hidden="true">/</span><span aria-current="page">${e(r.reference)}</span>` : `<span aria-current="page">${e(r.repository)}</span>`}`
       : '';
-    $('user-paging').hidden =
-      !!r.reference ||
-      !p ||
-      state.denied ||
-      state.missing ||
-      (!p.next_cursor && state.number === 1);
+    $('user-paging').hidden = !!r.reference || !p || state.denied || state.missing;
     $('user-paging').setAttribute('aria-label', 'Registry pagination');
     $('user-first').disabled = state.number === 1;
     $('user-previous').disabled = !state.previous.length;
@@ -97,10 +109,13 @@ export function createRegistry({ onSession, onExpired }) {
     else if (state.missing)
       $('user-content').innerHTML = stateView('not-found')
         .replace('/console/#/overview', '#/registry')
-        .replace('Back to overview', 'Back to registry');
+        .replace(t('state.back_overview', 'Back to overview'), t('registry.back', 'Back to registry'));
     else if (!p)
-      $('user-content').innerHTML = stateView('connecting', { loadingText: 'Loading registry.' });
-    else if (!p.configured || !r.repository) $('user-content').innerHTML = repositories(p);
+      $('user-content').innerHTML = stateView('connecting', {
+        loadingText: t('registry.loading', 'Loading registry.'),
+      });
+    else if (!p.configured || !r.repository)
+      $('user-content').innerHTML = repositories(p, state.usage);
     else
       $('user-content').innerHTML =
         (r.reference ? detail(p, state) : images(p, r.repository, r.manifests)) +
@@ -108,6 +123,7 @@ export function createRegistry({ onSession, onExpired }) {
     if (paging)
       restorePageFocus($('user-content'), paging.dataset.pageScope, paging.dataset.pageAction);
   }
+
   async function refresh() {
     if (!state.active || state.loading || document.hidden) return;
     state.loading = true;
@@ -129,6 +145,7 @@ export function createRegistry({ onSession, onExpired }) {
           session.role !== state.session.role)
       ) {
         reset();
+        state.usage = null;
         render();
       }
       authenticated = true;
@@ -142,6 +159,14 @@ export function createRegistry({ onSession, onExpired }) {
       state.page = page;
       state.denied = false;
       state.missing = false;
+      try {
+        const usage = await api.getUserUsage({ signal: controller.signal });
+        if (!state.active || epoch !== state.epoch) return;
+        state.usage = usage;
+      } catch {
+        if (!state.active || epoch !== state.epoch) return;
+        state.usage = null;
+      }
       render();
       $('user-updated').textContent = `Updated at ${new Date().toISOString().slice(11, 19)} UTC`;
     } catch (error) {
@@ -178,6 +203,7 @@ export function createRegistry({ onSession, onExpired }) {
       }
     }
   }
+
   async function show(route, session) {
     stop();
     reset();
@@ -190,58 +216,62 @@ export function createRegistry({ onSession, onExpired }) {
     render();
     await refresh();
   }
-  function first() {
+
+  function stepPage(mutate) {
+    mutate();
     state.controller?.abort();
     state.epoch++;
     state.loading = false;
-    reset();
     render();
     refresh();
   }
+
+  function first() {
+    stepPage(reset);
+  }
+
   function next() {
     if (!state.page?.next_cursor) return;
-    state.previous.push(state.after);
-    if (state.previous.length > 32) state.previous.shift();
-    state.after = state.page.next_cursor;
-    state.number++;
-    state.page = null;
-    state.controller?.abort();
-    state.epoch++;
-    state.loading = false;
-    render();
-    refresh();
+    stepPage(() => {
+      state.previous.push(state.after);
+      if (state.previous.length > 32) state.previous.shift();
+      state.after = state.page.next_cursor;
+      state.number++;
+      state.page = null;
+    });
   }
+
   function previous() {
     if (!state.previous.length) return;
-    state.after = state.previous.pop();
-    state.number--;
-    state.page = null;
-    state.controller?.abort();
-    state.epoch++;
-    state.loading = false;
-    render();
-    refresh();
+    stepPage(() => {
+      state.after = state.previous.pop();
+      state.number--;
+      state.page = null;
+    });
   }
+
   function search(value) {
     const r = state.route;
     if (r.repository) location.hash = registryPath(r.repository, value);
     else if (state.page?.can_catalog === false) location.hash = registryPath(value);
     else location.hash = registryPath('', null, false, value);
   }
+
   $('user-new-repository').addEventListener('click', () => {
     if (!state.active || !state.page?.can_create) return;
     command = { operation: 'create' };
-    $('registry-dialog-title').textContent = 'New repository';
+    $('registry-dialog-title').textContent = t('user.new_repo', 'New repository');
     $('registry-name-row').hidden = false;
     $('registry-name').disabled = false;
     $('registry-name').value = '';
     $('registry-confirm-row').hidden = true;
     $('registry-error').hidden = true;
     $('registry-dialog-description').textContent = '';
-    $('registry-submit').textContent = 'Create';
+    $('registry-submit').textContent = t('user.create', 'Create');
     $('registry-dialog').showModal();
     $('registry-name').focus();
   });
+
   $('user-content').addEventListener('click', async (event) => {
     if (!state.active) return;
     const mode = event.target.closest('[data-registry-mode]');
@@ -267,9 +297,9 @@ export function createRegistry({ onSession, onExpired }) {
     if (copy) {
       try {
         await navigator.clipboard.writeText($(copy.dataset.registryCopy).textContent);
-        copy.textContent = 'Copied';
+        copy.textContent = t('user.copied', 'Copied');
       } catch {
-        copy.textContent = 'Select and copy';
+        copy.textContent = t('user.select_and_copy', 'Select and copy');
       }
       return;
     }
@@ -282,21 +312,23 @@ export function createRegistry({ onSession, onExpired }) {
         return;
       }
       command = { operation: 'delete', repository: state.route.repository, ...item };
-      $('registry-dialog-title').textContent = item.reference.startsWith('sha256:')
-        ? 'Delete manifest'
-        : 'Delete tag';
+      const isDigest = item.reference.startsWith('sha256:');
+      $('registry-dialog-title').textContent = isDigest
+        ? t('registry.delete_manifest', 'Delete manifest')
+        : t('registry.delete_tag', 'Delete tag');
       $('registry-name-row').hidden = true;
       $('registry-name').disabled = true;
       $('registry-confirm-row').hidden = false;
       $('registry-confirm').checked = false;
       $('registry-error').hidden = true;
-      $('registry-dialog-description').textContent = item.reference.startsWith('sha256:')
+      $('registry-dialog-description').textContent = isDigest
         ? `${command.repository}@${item.reference} · Removes the manifest; tags pointing to it will stop resolving.`
         : `${command.repository}:${item.reference} · Removes this tag only.`;
-      $('registry-submit').textContent = 'Delete';
+      $('registry-submit').textContent = t('user.delete', 'Delete');
       $('registry-dialog').showModal();
     }
   });
+
   $('registry-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     if (!state.active || !command) return;
@@ -335,14 +367,17 @@ export function createRegistry({ onSession, onExpired }) {
       $('registry-submit').disabled = false;
     }
   });
+
   $('registry-close').addEventListener('click', () => {
     operationController?.abort();
     $('registry-dialog').close();
     if (state.active) refresh();
   });
+
   $('registry-dialog').addEventListener('cancel', () => {
     operationController?.abort();
     if (state.active) refresh();
   });
+
   return { show, stop, refresh, first, next, previous, search };
 }

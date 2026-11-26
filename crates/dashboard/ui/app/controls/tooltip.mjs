@@ -1,4 +1,29 @@
+import { getLocale, t } from '../i18n.mjs';
 // One delegated tooltip handles controls added by later page renders.
+const LABEL_KEYS = {
+  Refresh: 'nav.refresh',
+  'Analyze capacity': 'op.analyze.tip',
+  'Add device': 'op.join.tip',
+  'Expand device': 'op.grow.tip',
+  'Replace device': 'op.replace.tip',
+  'Remove device': 'op.remove.tip',
+  'Restart owner': 'op.restart.tip',
+  'Drain owner': 'op.drain.tip',
+  'Prepare handoff': 'op.handoff.tip',
+  'Trigger GC': 'cluster.gc.tip',
+  'Reconcile EC': 'cluster.reconcile.tip',
+  Cordon: 'cluster.cordon.tip',
+  Uncordon: 'cluster.uncordon.tip',
+  Drain: 'cluster.drain.tip',
+  Maintenance: 'cluster.maintenance.tip',
+  'Step down': 'cluster.step_down.tip',
+  Promote: 'cluster.promote.tip',
+  'Sign out': 'nav.sign_out',
+  Upload: 'user.upload',
+  'New folder': 'user.new_folder',
+  'New bucket': 'user.new_bucket',
+  'New share': 'user.new_share',
+};
 export const descriptions = {
   Upload: 'Upload a file to this location.',
   Replace: 'Replace this version after selecting a file.',
@@ -23,6 +48,16 @@ export const descriptions = {
   'New bucket': 'Create a bucket without changing server configuration.',
   'New share': 'Create an independent NFS filesystem.',
   'Sign out': 'End this browser session.',
+  'Trigger GC': 'Reclaim deleted disk segments in the background without pausing I/O.',
+  'Reconcile EC': 'Verify erasure-coded shards and repair any degraded stripes.',
+  Cordon: 'Stop placing new data on this node while keeping reads online.',
+  Uncordon: 'Allow new placements on this node again.',
+  Drain: 'Move active workloads off this node before maintenance.',
+  Maintenance: 'Pause serving on this node for maintenance.',
+  'Step down': 'Safely transfer Tier 1 Primary leadership to a healthy follower.',
+  Promote: 'Promote this follower to Tier 1 Primary after quorum verification.',
+  'Issue join token': 'Generate a one-time enrollment token for adding a new node.',
+  Revoke: 'Invalidate this unused join token.',
 };
 export function description(control) {
   if (control.matches('[data-copy-dav]')) return 'Copy this WebDAV URL to the clipboard.';
@@ -39,6 +74,8 @@ export function description(control) {
       control.getAttribute('data-disabled-reason') ||
       `${label || 'Action'} is currently unavailable.`
     );
+  const key = LABEL_KEYS[label];
+  if (getLocale() === 'ko' && key) return t(key);
   return descriptions[label] || title || label;
 }
 export function installTooltips(doc = document) {

@@ -226,7 +226,7 @@ impl Authority {
             },
             issued,
             policy,
-            rbac: self.config.rbac.clone(),
+            rbac: self.active_rbac(),
         }))
     }
 

@@ -1,8 +1,9 @@
 //! Durable, signed console sessions and browser-bound one-use OIDC flows.
 use crate::{
     Authority,
-    identity::Identity,
+    identity::{Identity, IdentityProvider},
     policy::Mapping,
+    rbac::range::ViewerRange,
     records::{self, Kind},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -30,7 +31,9 @@ pub struct ConsoleSession {
     pub is_admin: bool,
     pub permissions_revision: Option<String>,
     pub principal: String,
+    pub provider: String,
     pub role: Option<String>,
+    pub viewer_range: Option<ViewerRange>,
     pub cookie: String,
     pub csrf_token: String,
     pub expires_at: u64,
@@ -41,14 +44,14 @@ pub struct LoginStart {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Flow {
-    nonce: String,
-    verifier: String,
-    binding: String,
-    expires: u64,
+pub(crate) struct Flow {
+    pub nonce: String,
+    pub verifier: String,
+    pub binding: String,
+    pub expires: u64,
 }
 const SESSIONS: &str = "auth/v1/session/";
-const FLOWS: &str = "auth/v1/flow/";
+pub(crate) const FLOWS: &str = "auth/v1/flow/";
 pub(crate) fn mapping_key(role: &str) -> String {
     format!(
         "auth/v1/mapping/{}",
@@ -109,8 +112,36 @@ impl Authority {
             .await?;
         self.save_mapping_inner(mapping, false).await
     }
+    pub async fn update_rbac(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        settings: crate::rbac::Settings,
+    ) -> Result<String> {
+        let _permit = self.enter()?;
+        self.require_resource(cookie, Some(csrf), "rbac", "update", "policy")
+            .await?;
+        let policy = std::sync::Arc::new(crate::rbac::Policy::new(settings.clone())?);
+        let revision = policy.revision().to_owned();
+        let key = "auth/v1/rbac/policy".to_owned();
+        let encoded = records::encode(&settings)?;
+        let condition =
+            if let Some((_, raw)) = self.json::<crate::rbac::Settings>(key.clone()).await? {
+                contracts::StateCondition::Revision(model::ChunkId::from_bytes(&raw))
+            } else {
+                contracts::StateCondition::Missing
+            };
+        self.apply(vec![contracts::StateMutation {
+            key,
+            condition,
+            value: Some(encoded),
+        }])
+        .await?;
+        *self.rbac_runtime.write().unwrap() = Some(policy);
+        Ok(revision)
+    }
     pub(crate) async fn create_session(&self, principal: Principal) -> Result<ConsoleSession> {
-        let access = self.principal_access(&principal).await?;
+        let (access, range) = self.principal_access_with_range(&principal).await?;
         let id = crate::random(32)?;
         let expires = crate::now()?
             .checked_add(self.config.session_ttl.as_secs())
@@ -134,7 +165,9 @@ impl Authority {
             is_admin: access.is_admin,
             permissions_revision: access.revision.clone(),
             principal: access.principal,
+            provider: range.provider.clone(),
             role: access.role,
+            viewer_range: Some(range),
             cookie: format!("{payload}.{signature}"),
             csrf_token: csrf,
             expires_at: expires,
@@ -169,7 +202,7 @@ impl Authority {
         Ok((key, session, raw))
     }
     pub(crate) async fn require_admin(&self, cookie: &str, csrf: Option<&str>) -> Result<()> {
-        if self.config.rbac.is_some() {
+        if self.active_rbac().is_some() {
             if !self.session_access(cookie, csrf).await?.is_admin {
                 return Err(Error::Unauthorized);
             }
@@ -208,43 +241,99 @@ impl Authority {
         &self,
         principal: &Principal,
     ) -> Result<crate::user::Access> {
+        self.principal_access_with_range(principal)
+            .await
+            .map(|(access, _)| access)
+    }
+    pub(crate) async fn principal_access_with_range(
+        &self,
+        principal: &Principal,
+    ) -> Result<(crate::user::Access, ViewerRange)> {
+        let (access, _, range) = self.principal_access_context(principal).await?;
+        Ok((access, range))
+    }
+    pub(crate) async fn principal_access_context(
+        &self,
+        principal: &Principal,
+    ) -> Result<(crate::user::Access, Option<Identity>, ViewerRange)> {
+        let active_rbac = self.active_rbac();
         match principal {
             Principal::LocalAdmin => {
                 if self.admin_record().await?.is_none_or(|a| a.disabled) {
                     return Err(Error::Unauthorized);
                 }
-                Ok(crate::user::Access {
+                let access = crate::user::Access {
                     is_admin: true,
                     principal: "admin".into(),
                     upload_owner: "local:admin".into(),
                     role: None,
                     policy: None,
                     rbac: None,
-                    revision: self.config.rbac.as_ref().map(|p| p.revision().to_owned()),
-                })
+                    revision: active_rbac.as_ref().map(|p| p.revision().to_owned()),
+                };
+                let range = self.compute_viewer_range(&access, None, None);
+                Ok((access, None, range))
             }
             Principal::External { identity, role_arn } => {
                 identity.validate()?;
-                if self
-                    .config
-                    .oidc
-                    .as_ref()
-                    .is_none_or(|o| o.issuer != identity.issuer)
-                {
+                let issuer_ok = match identity.provider {
+                    IdentityProvider::Oidc => self
+                        .config
+                        .oidc
+                        .as_ref()
+                        .is_some_and(|o| o.issuer == identity.issuer),
+                    IdentityProvider::Saml => self
+                        .config
+                        .saml
+                        .as_ref()
+                        .is_some_and(|s| s.entity_id == identity.issuer),
+                    IdentityProvider::Scim | IdentityProvider::Local => false,
+                };
+                if !issuer_ok {
                     return Err(Error::Unauthorized);
                 }
-                if let Some(policy) = &self.config.rbac {
-                    let access = policy.bind(identity);
-                    let roles = access.roles().collect::<Vec<_>>().join(", ");
-                    return Ok(crate::user::Access {
-                        is_admin: access.allows("admin", "access", "*"),
-                        principal: identity.subject.clone(),
-                        upload_owner: identity.principal("web-upload"),
+                let scim = self.scim_enrichment(identity).await?;
+                if scim.as_ref().is_some_and(|s| !s.active) {
+                    return Err(Error::Unauthorized);
+                }
+                let mut effective = identity.clone();
+                if let Some(s) = &scim {
+                    for g in &s.groups {
+                        if !effective.groups.contains(g) && effective.groups.len() < 64 {
+                            effective.groups.push(g.clone());
+                        }
+                    }
+                    for r in &s.roles {
+                        if !effective.roles.contains(r) && effective.roles.len() < 64 {
+                            effective.roles.push(r.clone());
+                        }
+                    }
+                    if effective.display_name.is_none() {
+                        effective.display_name = s.display_name.clone();
+                    }
+                    if effective.email.is_none() {
+                        effective.email = s.email.clone();
+                    }
+                    if !effective.groups.is_empty() {
+                        effective
+                            .claims
+                            .insert("scim_groups".into(), effective.groups.clone());
+                    }
+                }
+                if let Some(policy) = &active_rbac {
+                    let bound = policy.bind(&effective);
+                    let roles = bound.roles().collect::<Vec<_>>().join(", ");
+                    let access = crate::user::Access {
+                        is_admin: bound.allows("admin", "access", "*"),
+                        principal: effective.subject.clone(),
+                        upload_owner: effective.principal("web-upload"),
                         role: Some(roles),
                         policy: None,
                         revision: Some(policy.revision().to_owned()),
-                        rbac: Some(access),
-                    });
+                        rbac: Some(bound),
+                    };
+                    let range = self.compute_viewer_range(&access, Some(&effective), scim.as_ref());
+                    return Ok((access, Some(effective), range));
                 }
                 if role_arn == "oidc:registry" {
                     let port = self
@@ -252,38 +341,59 @@ impl Authority {
                         .user_registry
                         .as_ref()
                         .ok_or(Error::Unauthorized)?;
-                    let grants = port.grants(identity, None);
+                    let grants = port.grants(&effective, None);
                     if !grants.any_access {
                         return Err(Error::Unauthorized);
                     }
-                    return Ok(crate::user::Access {
+                    let access = crate::user::Access {
                         is_admin: false,
-                        principal: identity.subject.clone(),
-                        upload_owner: identity.principal("web-upload"),
+                        principal: effective.subject.clone(),
+                        upload_owner: effective.principal("web-upload"),
                         role: Some("Registry".into()),
                         policy: Some(crate::policy::Policy::parse(
                             r#"{"Statement":[{"Effect":"Deny","Action":"s3:*","Resource":"*"}]}"#,
                         )?),
                         rbac: None,
                         revision: Some(port.policy_revision().into()),
-                    });
+                    };
+                    let range = self.compute_viewer_range(&access, Some(&effective), scim.as_ref());
+                    return Ok((access, Some(effective), range));
                 }
                 let mapping = self
                     .mapping(role_arn)
                     .await?
-                    .filter(|m| m.matches(identity))
+                    .filter(|m| m.matches(&effective))
                     .ok_or(Error::Unauthorized)?;
-                Ok(crate::user::Access {
+                let access = crate::user::Access {
                     is_admin: mapping.console_admin,
-                    principal: identity.subject.clone(),
-                    upload_owner: identity.principal("web-upload"),
+                    principal: effective.subject.clone(),
+                    upload_owner: effective.principal("web-upload"),
                     role: Some(role_arn.clone()),
                     policy: Some(crate::policy::Policy::parse(&mapping.policy_json)?),
                     rbac: None,
                     revision: None,
-                })
+                };
+                let range = self.compute_viewer_range(&access, Some(&effective), scim.as_ref());
+                Ok((access, Some(effective), range))
             }
         }
+    }
+    pub(crate) async fn session_access_with_context(
+        &self,
+        cookie: &str,
+        csrf: Option<&str>,
+    ) -> Result<(crate::user::Access, Option<Identity>, ViewerRange)> {
+        let (_, session, _) = self.session(cookie).await?;
+        if let Some(csrf) = csrf
+            && !self.verify_signature(
+                "csrf",
+                session.csrf.as_bytes(),
+                &self.signature("csrf", csrf.as_bytes()),
+            )
+        {
+            return Err(Error::Unauthorized);
+        }
+        self.principal_access_context(&session.principal).await
     }
     pub(crate) async fn session_identity(&self, cookie: &str) -> Result<Option<Identity>> {
         let (_, session, _) = self.session(cookie).await?;
@@ -320,7 +430,7 @@ impl Authority {
     }
     async fn describe_session(&self, cookie: &str) -> Result<ConsoleSession> {
         let (_, session, _) = self.session(cookie).await?;
-        let access = self.principal_access(&session.principal).await?;
+        let (access, range) = self.principal_access_with_range(&session.principal).await?;
         Ok(ConsoleSession {
             permissions_revision: access.revision.clone(),
             cookie: String::new(),
@@ -328,8 +438,16 @@ impl Authority {
             expires_at: session.expires,
             is_admin: access.is_admin,
             principal: access.principal,
+            provider: range.provider.clone(),
             role: access.role,
+            viewer_range: Some(range),
         })
+    }
+    pub async fn viewer_range(&self, cookie: &str) -> Result<ViewerRange> {
+        let _permit = self.enter()?;
+        let (_, session, _) = self.session(cookie).await?;
+        let (_, range) = self.principal_access_with_range(&session.principal).await?;
+        Ok(range)
     }
     pub async fn user_session(&self, cookie: &str) -> Result<ConsoleSession> {
         let _permit = self.enter()?;
@@ -386,8 +504,7 @@ impl Authority {
         action: &str,
         object: &str,
     ) -> bool {
-        self.config
-            .rbac
+        self.active_rbac()
             .as_ref()
             .is_none_or(|p| p.bind(identity).allows(resource, action, object))
     }
@@ -488,7 +605,7 @@ impl Authority {
             )
             .await?;
         let (identity, _) = self.verify_external(&token, Some(&flow.nonce)).await?;
-        if self.config.rbac.is_some() {
+        if self.active_rbac().is_some() {
             return self
                 .create_session(Principal::External {
                     identity,

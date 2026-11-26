@@ -1,13 +1,22 @@
 //! Stateless `ClusterProvider` implementing `dashboard::provider::Provider` over
 //! `ControllerClient::cluster_snapshot()` + `AgentClient::telemetry()` (zero local storage state).
 
-use crate::encode_hex;
+use crate::{
+    encode_hex,
+    registry_view::RemoteRegistryView,
+    user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
+};
 use contracts::{
     agent::{
-        AgentAdmin, AgentTelemetry, DeviceOpRequest, DiskGcStats, ElasticMemoryStats, NodeState,
+        AgentAdmin, AgentTelemetry, DeviceOpRequest, DeviceTelemetry, DiskGcStats,
+        ElasticMemoryStats, NodeState,
     },
     controller::{ControllerPeerStatus, JoinTokenSummary},
     replication::{ReplicaId, ReplicationStatus, quorum_size},
+    usage::{
+        MAX_USAGE_SPACES, StorageUsageProvider, StorageUsageReport, StorageUsageSummary,
+        UsageScope, sort_spaces,
+    },
 };
 use dashboard::{
     management::{Command, Outcome},
@@ -18,12 +27,126 @@ use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, atomic::AtomicBool},
-    time::Instant,
+    sync::{Arc, Mutex, atomic::AtomicBool},
+    time::{Duration, Instant},
 };
 use transport::{AgentPool, ControllerClient};
 
 const DEFAULT_SNAPSHOT_PIN_TTL_SECS: u64 = 1_800;
+const USAGE_CACHE_TTL: Duration = Duration::from_secs(15);
+const DEFAULT_MAX_BUCKET_SCAN_ITEMS: usize = 2048;
+const DEFAULT_MAX_SHARE_SCAN_ITEMS: usize = 2048;
+const DEFAULT_MAX_SHARE_SCAN_DIRS: usize = 256;
+const DEFAULT_MAX_REGISTRY_IMAGES_PER_REPO: usize = 64;
+const MAX_SNAPSHOT_USAGE_BYTES: usize = 18 * 1024;
+
+/// Bounded per-storage logical usage aggregator across buckets, file shares, and OCI registry.
+/// Carries no identity claims and makes no authorization decisions.
+pub struct ConsoleUsageProvider {
+    buckets: Arc<RemoteBucketStorage>,
+    shares: Arc<RemoteFileShareStorage>,
+    registry: Option<Arc<RemoteRegistryView>>,
+    max_bucket_items: usize,
+    max_share_items: usize,
+    max_share_dirs: usize,
+    max_registry_images: usize,
+}
+
+impl ConsoleUsageProvider {
+    pub fn new(
+        buckets: Arc<RemoteBucketStorage>,
+        shares: Arc<RemoteFileShareStorage>,
+        registry: Option<Arc<RemoteRegistryView>>,
+    ) -> Self {
+        Self {
+            buckets,
+            shares,
+            registry,
+            max_bucket_items: DEFAULT_MAX_BUCKET_SCAN_ITEMS,
+            max_share_items: DEFAULT_MAX_SHARE_SCAN_ITEMS,
+            max_share_dirs: DEFAULT_MAX_SHARE_SCAN_DIRS,
+            max_registry_images: DEFAULT_MAX_REGISTRY_IMAGES_PER_REPO,
+        }
+    }
+
+    pub fn with_bounds(
+        mut self,
+        max_bucket_items: usize,
+        max_share_items: usize,
+        max_share_dirs: usize,
+        max_registry_images: usize,
+    ) -> Self {
+        self.max_bucket_items = max_bucket_items.max(1);
+        self.max_share_items = max_share_items.max(1);
+        self.max_share_dirs = max_share_dirs.max(1);
+        self.max_registry_images = max_registry_images.max(1);
+        self
+    }
+}
+
+impl StorageUsageProvider for ConsoleUsageProvider {
+    fn collect_usage(&self, scope: &UsageScope) -> Result<StorageUsageReport> {
+        let mut spaces = Vec::new();
+        let mut list_truncated = false;
+
+        if scope.buckets.as_deref() != Some(&[]) {
+            match self
+                .buckets
+                .collect_usage(scope.buckets.as_deref(), self.max_bucket_items)
+            {
+                Ok((items, trunc)) => {
+                    spaces.extend(items);
+                    list_truncated |= trunc;
+                }
+                Err(_) => {
+                    list_truncated = true;
+                }
+            }
+        }
+
+        if scope.shares.as_deref() != Some(&[]) {
+            match self.shares.collect_usage(
+                scope.shares.as_deref(),
+                self.max_share_items,
+                self.max_share_dirs,
+            ) {
+                Ok((items, trunc)) => {
+                    spaces.extend(items);
+                    list_truncated |= trunc;
+                }
+                Err(_) => {
+                    list_truncated = true;
+                }
+            }
+        }
+
+        if let Some(reg) = &self.registry
+            && scope.registries.as_deref() != Some(&[])
+        {
+            match reg.collect_usage(
+                scope.registries.as_deref(),
+                MAX_USAGE_SPACES,
+                self.max_registry_images,
+            ) {
+                Ok((items, trunc)) => {
+                    spaces.extend(items);
+                    list_truncated |= trunc;
+                }
+                Err(_) => {
+                    list_truncated = true;
+                }
+            }
+        }
+
+        sort_spaces(&mut spaces);
+        if spaces.len() > MAX_USAGE_SPACES {
+            spaces.truncate(MAX_USAGE_SPACES);
+            list_truncated = true;
+        }
+        let summary = StorageUsageSummary::from_spaces(&spaces, list_truncated, now_ms());
+        Ok(StorageUsageReport { summary, spaces })
+    }
+}
 
 /// Per-member Tier 1 replication health and lag view inside [`ReplicaGroupView`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -96,6 +219,28 @@ pub struct AgentCardView {
     pub disk: DiskGcStats,
     pub memory: ElasticMemoryStats,
     pub replication: Option<ReplicationStatus>,
+    #[serde(default)]
+    pub devices: Vec<Device>,
+}
+
+fn map_devices(raw: Vec<DeviceTelemetry>) -> Vec<Device> {
+    raw.into_iter()
+        .take(32)
+        .map(|d| Device {
+            path: d.path,
+            error: d.error,
+            id: d.id,
+            uuid: d.uuid,
+            kind: d.kind,
+            state: d.state,
+            capacity_bytes: d.capacity_bytes,
+            observed_capacity_bytes: d.observed_capacity_bytes,
+            committed_bytes: d.committed_bytes,
+            pending_bytes: d.pending_bytes,
+            logical_sector_bytes: d.logical_sector_bytes,
+            physical_sector_bytes: d.physical_sector_bytes,
+        })
+        .collect()
 }
 
 pub struct ClusterProvider {
@@ -103,6 +248,8 @@ pub struct ClusterProvider {
     controller: Option<ControllerClient>,
     performance: Mutex<Option<PerformanceWindow>>,
     analysis: Mutex<Option<CapacityAnalysis>>,
+    usage: Option<Arc<dyn StorageUsageProvider>>,
+    usage_cache: Mutex<Option<(Instant, StorageUsageReport)>>,
     started: Instant,
     started_at_ms: u64,
     allow_direct_admin: bool,
@@ -119,10 +266,33 @@ impl ClusterProvider {
             controller,
             performance: Mutex::new(None),
             analysis: Mutex::new(None),
+            usage: None,
+            usage_cache: Mutex::new(None),
             started: Instant::now(),
             started_at_ms: now_ms(),
             allow_direct_admin,
         }
+    }
+
+    pub fn with_usage(mut self, usage: Arc<dyn StorageUsageProvider>) -> Self {
+        self.usage = Some(usage);
+        self
+    }
+
+    fn cached_usage(&self) -> Option<StorageUsageReport> {
+        let provider = self.usage.as_ref()?;
+        {
+            let guard = self.usage_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, report)) = guard.as_ref()
+                && at.elapsed() < USAGE_CACHE_TTL
+            {
+                return Some(report.clone());
+            }
+        }
+        let report = provider.collect_usage(&UsageScope::all()).ok()?;
+        *self.usage_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), report.clone()));
+        Some(report)
     }
 
     pub fn cluster_view(&self) -> Result<ClusterView> {
@@ -159,6 +329,7 @@ impl ClusterProvider {
                         disk: s.disk,
                         memory: s.memory,
                         replication: s.replication,
+                        devices: map_devices(telemetry.devices),
                     }
                 } else if let Some(s) = rec.last_status {
                     AgentCardView {
@@ -179,6 +350,7 @@ impl ClusterProvider {
                         disk: s.disk,
                         memory: s.memory,
                         replication: s.replication,
+                        devices: Vec::new(),
                     }
                 } else {
                     AgentCardView {
@@ -199,6 +371,7 @@ impl ClusterProvider {
                         disk: DiskGcStats::default(),
                         memory: ElasticMemoryStats::default(),
                         replication: None,
+                        devices: Vec::new(),
                     }
                 };
                 by_replica.insert(rec.replica_id, (card.clone(), reachable));
@@ -380,6 +553,7 @@ impl ClusterProvider {
                 disk: s.disk,
                 memory: s.memory,
                 replication: s.replication,
+                devices: map_devices(telemetry.devices),
             }],
         })
     }
@@ -393,23 +567,7 @@ impl ClusterProvider {
             NodeState::Cordoned => "cordoned",
             NodeState::Active => "ready",
         };
-        let mut devices = Vec::with_capacity(telemetry.devices.len().min(32));
-        for d in telemetry.devices.into_iter().take(32) {
-            devices.push(Device {
-                path: d.path,
-                error: d.error,
-                id: d.id,
-                uuid: d.uuid,
-                kind: d.kind,
-                state: d.state,
-                capacity_bytes: d.capacity_bytes,
-                observed_capacity_bytes: d.observed_capacity_bytes,
-                committed_bytes: d.committed_bytes,
-                pending_bytes: d.pending_bytes,
-                logical_sector_bytes: d.logical_sector_bytes,
-                physical_sector_bytes: d.physical_sector_bytes,
-            });
-        }
+        let devices = map_devices(telemetry.devices);
 
         let mut services = Vec::new();
         services.push(Service {
@@ -542,6 +700,26 @@ impl ClusterProvider {
         }
         management.truncate(8);
 
+        let (storage_usage, storage_usage_summary) = match self.cached_usage() {
+            Some(mut report) => {
+                if report.spaces.len() > MAX_USAGE_SPACES {
+                    report.spaces.truncate(MAX_USAGE_SPACES);
+                    report.summary.truncated = true;
+                }
+                while !report.spaces.is_empty()
+                    && serde_json::to_vec(&report.spaces)
+                        .map(|b| b.len())
+                        .unwrap_or(usize::MAX)
+                        > MAX_SNAPSHOT_USAGE_BYTES
+                {
+                    report.spaces.pop();
+                    report.summary.truncated = true;
+                }
+                (report.spaces, Some(report.summary))
+            }
+            None => (Vec::new(), None),
+        };
+
         let snapshot = Snapshot {
             source: if self.controller.is_some() {
                 "cluster".to_owned()
@@ -591,6 +769,8 @@ impl ClusterProvider {
             candidates: Vec::new(),
             candidate_states: Vec::new(),
             unapproved_devices: Vec::new(),
+            storage_usage,
+            storage_usage_summary,
         };
         snapshot.validate()?;
         Ok(snapshot)

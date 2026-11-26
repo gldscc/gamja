@@ -90,8 +90,40 @@ export const getCatalog = (
   });
 };
 export const getRbac = () => request('/auth/rbac');
+export const saveRbac = (settings, csrf) =>
+  request('/auth/rbac', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify(settings),
+  });
+export const simulateRbac = (payload, csrf) =>
+  request('/auth/rbac/simulate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify(payload),
+  });
+export const getDirectory = (options) => request('/auth/directory', options);
+export const createScimToken = (name, csrf) =>
+  request('/auth/scim/tokens', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify({ name }),
+  });
+export const revokeScimToken = (id, csrf) =>
+  request('/auth/scim/tokens/revoke', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify({ id }),
+  });
+export const setScimUserActive = (id, active, csrf) =>
+  request('/auth/scim/users/status', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify({ id, active }),
+  });
 
 export const getShares = (options) => request('/console/api/user/files/shares', options);
+export const getUserUsage = (options = {}) => request('/console/api/user/usage', options);
 export const listFiles = (query, options = {}) => {
   const { csrf, ...rest } = options;
   return request('/console/api/user/files/list', {

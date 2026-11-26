@@ -3,7 +3,7 @@
 use crate::{
     admin::{AdminGuard, AdminOpExecuteRequest, AdminOpPreviewRequest},
     config::ConsoleConfig,
-    provider::ClusterProvider,
+    provider::{ClusterProvider, ConsoleUsageProvider},
     registry_view::RemoteRegistryView,
     uploads::RemoteUploads,
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
@@ -170,11 +170,46 @@ impl ConsoleNode {
             Arc::new(pool.pooled_objects(None, Some("tenant:web-multipart-parts"))?);
         let web_state = Arc::new(pool.pooled_state("web-multipart")?);
 
-        let provider = Arc::new(ClusterProvider::new(
-            pool.clone(),
-            controller.clone(),
-            config.allow_direct_admin,
+        let bucket_storage = Arc::new(RemoteBucketStorage::new(
+            catalog.clone(),
+            user_objects.clone(),
         ));
+        let pool_for_files = pool.clone();
+        let files_factory = Arc::new(move |dataset: DatasetId| -> Arc<dyn FilesPort> {
+            Arc::new(pool_for_files.pooled_files(Some(dataset)))
+        });
+        let file_share_storage = Arc::new(RemoteFileShareStorage::new(
+            catalog.clone(),
+            files_factory,
+            config.nfs_public_host.clone(),
+            config.nfs_public_port,
+        ));
+        let registry_view = if let Some(reg_endpoint) = &config.registry_endpoint {
+            let reg_objects: Arc<dyn ObjectService> =
+                Arc::new(pool.pooled_objects(None, Some("protocol:registry"))?);
+            let reg_records = Arc::new(pool.pooled_state("registry")?);
+            let reg_work = config.upload_work_directory.join("registry-view");
+            std::fs::create_dir_all(&reg_work)?;
+            Some(RemoteRegistryView::new(
+                reg_objects,
+                reg_records,
+                reg_work,
+                reg_endpoint.clone(),
+                config.registry_roles.clone(),
+            )?)
+        } else {
+            None
+        };
+        let usage_provider = Arc::new(ConsoleUsageProvider::new(
+            bucket_storage.clone(),
+            file_share_storage.clone(),
+            registry_view.clone(),
+        ));
+
+        let provider = Arc::new(
+            ClusterProvider::new(pool.clone(), controller.clone(), config.allow_direct_admin)
+                .with_usage(usage_provider.clone()),
+        );
         let dashboard = Dashboard::new(
             provider.clone(),
             DashboardSettings {
@@ -193,21 +228,6 @@ impl ConsoleNode {
             provider,
             admin,
         });
-
-        let bucket_storage = Arc::new(RemoteBucketStorage::new(
-            catalog.clone(),
-            user_objects.clone(),
-        ));
-        let pool_for_files = pool.clone();
-        let files_factory = Arc::new(move |dataset: DatasetId| -> Arc<dyn FilesPort> {
-            Arc::new(pool_for_files.pooled_files(Some(dataset)))
-        });
-        let file_share_storage = Arc::new(RemoteFileShareStorage::new(
-            catalog.clone(),
-            files_factory,
-            config.nfs_public_host.clone(),
-            config.nfs_public_port,
-        ));
 
         let mut upload_cfg = s3::Config::new(config.upload_work_directory.clone());
         upload_cfg.persistent_state = Some(s3::PersistentState {
@@ -232,21 +252,9 @@ impl ConsoleNode {
         auth_cfg.user_catalog = Some(bucket_storage.clone());
         auth_cfg.user_objects = Some(bucket_storage);
         auth_cfg.user_files = Some(file_share_storage);
+        auth_cfg.user_usage = Some(usage_provider);
         auth_cfg.uploads = Some(remote_uploads);
-
-        if let Some(reg_endpoint) = &config.registry_endpoint {
-            let reg_objects: Arc<dyn ObjectService> =
-                Arc::new(pool.pooled_objects(None, Some("protocol:registry"))?);
-            let reg_records = Arc::new(pool.pooled_state("registry")?);
-            let reg_work = config.upload_work_directory.join("registry-view");
-            std::fs::create_dir_all(&reg_work)?;
-            let view = RemoteRegistryView::new(
-                reg_objects,
-                reg_records,
-                reg_work,
-                reg_endpoint.clone(),
-                config.registry_roles.clone(),
-            )?;
+        if let Some(view) = registry_view {
             auth_cfg.user_registry = Some(view);
         }
 

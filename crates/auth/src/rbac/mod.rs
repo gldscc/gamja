@@ -1,6 +1,7 @@
 //! Bounded Argo-style p/g rules. Claims never become roles without an explicit grant.
 mod claims;
 mod parse;
+pub mod range;
 #[cfg(test)]
 mod tests;
 use crate::identity::Identity;
@@ -140,6 +141,37 @@ impl Access {
     }
     pub fn revision(&self) -> &str {
         self.policy.revision()
+    }
+    pub fn effective_rules(&self) -> Vec<range::EffectiveRule> {
+        self.policy
+            .rules
+            .iter()
+            .filter(|rule| self.subject(&rule.subject))
+            .map(|rule| range::EffectiveRule {
+                resource: rule.resource.clone(),
+                action: rule.action.clone(),
+                object: rule.object.clone(),
+                effect: if rule.deny { "deny" } else { "allow" }.into(),
+                source: rule.subject.clone(),
+            })
+            .collect()
+    }
+    pub(crate) fn rules_matching_subject(
+        &self,
+        resource: &str,
+    ) -> impl Iterator<Item = (&str, &str, bool, &str)> {
+        self.policy.rules.iter().filter_map(move |rule| {
+            if self.subject(&rule.subject) && glob(&rule.resource, resource) {
+                Some((
+                    rule.action.as_str(),
+                    rule.object.as_str(),
+                    rule.deny,
+                    rule.subject.as_str(),
+                ))
+            } else {
+                None
+            }
+        })
     }
     pub fn allows(&self, resource: &str, action: &str, object: &str) -> bool {
         if resource.len() > 128 || action.len() > 128 || object.len() > 8192 {

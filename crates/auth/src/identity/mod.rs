@@ -3,11 +3,38 @@ use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityProvider {
+    #[default]
+    Oidc,
+    Saml,
+    Scim,
+    Local,
+}
+
+impl IdentityProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Oidc => "oidc",
+            Self::Saml => "saml",
+            Self::Scim => "scim",
+            Self::Local => "local",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
+    #[serde(default)]
+    pub provider: IdentityProvider,
     pub issuer: String,
     pub subject: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
     #[serde(default)]
     pub groups: Vec<String>,
     #[serde(default)]
@@ -21,6 +48,14 @@ impl Identity {
             || self.issuer.len() > 2048
             || self.subject.is_empty()
             || self.subject.len() > 256
+            || self
+                .email
+                .as_ref()
+                .is_some_and(|v| v.is_empty() || v.len() > 256 || v.chars().any(char::is_control))
+            || self
+                .display_name
+                .as_ref()
+                .is_some_and(|v| v.is_empty() || v.len() > 256 || v.chars().any(char::is_control))
             || !valid_claims(&self.groups)
             || !valid_claims(&self.roles)
             || self.claims.len() > 8

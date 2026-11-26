@@ -1,4 +1,7 @@
 //! Bounded read-only telemetry. Missing measurements remain null rather than fabricated zeros.
+pub use contracts::usage::{
+    MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage, StorageUsageSummary,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +32,10 @@ pub struct Snapshot {
     pub candidate_states: Vec<CandidateState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unapproved_devices: Vec<String>,
+    #[serde(default)]
+    pub storage_usage: Vec<StorageSpaceUsage>,
+    #[serde(default)]
+    pub storage_usage_summary: Option<StorageUsageSummary>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -171,6 +178,7 @@ impl Snapshot {
             || self.candidates.iter().any(|s| s.len() > 2048)
             || self.unapproved_devices.len() > 32
             || self.unapproved_devices.iter().any(|s| s.len() > 255)
+            || self.storage_usage.len() > MAX_USAGE_SPACES
         {
             return Err(Error::ResourceExhausted(
                 "dashboard telemetry count bound exceeded".into(),
@@ -202,6 +210,11 @@ impl Snapshot {
                 .notices
                 .iter()
                 .any(|n| n.level.len() > 32 || n.title.len() > 256 || n.detail.len() > 2048)
+            || self.storage_usage.iter().any(|u| {
+                u.id.len() > 256
+                    || u.name.len() > 256
+                    || u.owner.as_ref().is_some_and(|o| o.len() > 256)
+            })
         {
             return Err(Error::InvalidArgument(
                 "dashboard text exceeds field bounds",
@@ -249,5 +262,117 @@ impl Snapshot {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_snapshot() -> Snapshot {
+        serde_json::from_str(include_str!("../../examples/fixtures/overview.json")).unwrap()
+    }
+
+    #[test]
+    fn legacy_snapshot_fixture_deserializes_with_default_storage_usage() {
+        let snap = fixture_snapshot();
+        assert!(snap.storage_usage.is_empty());
+        assert!(snap.storage_usage_summary.is_none());
+        snap.validate().unwrap();
+    }
+
+    #[test]
+    fn snapshot_storage_usage_round_trips_and_enforces_bounds() {
+        let mut snap = fixture_snapshot();
+        let spaces = vec![
+            StorageSpaceUsage {
+                kind: StorageSpaceKind::Bucket,
+                id: "analytics".into(),
+                name: "analytics".into(),
+                dataset: Some(10),
+                logical_bytes: Some(8192),
+                stored_bytes: None,
+                item_count: Some(12),
+                truncated: false,
+                read_only: false,
+                owner: None,
+                updated_at_ms: Some(1_794_582_000_000),
+            },
+            StorageSpaceUsage {
+                kind: StorageSpaceKind::Share,
+                id: "share-media".into(),
+                name: "media".into(),
+                dataset: Some(20),
+                logical_bytes: None,
+                stored_bytes: None,
+                item_count: None,
+                truncated: true,
+                read_only: true,
+                owner: Some("ops".into()),
+                updated_at_ms: None,
+            },
+        ];
+        let summary = StorageUsageSummary::from_spaces(&spaces, false, 1_794_582_000_000);
+        snap.storage_usage = spaces;
+        snap.storage_usage_summary = Some(summary);
+        snap.validate().unwrap();
+
+        let encoded = serde_json::to_value(&snap).unwrap();
+        assert_eq!(encoded["storage_usage"][0]["kind"], "bucket");
+        assert!(encoded["storage_usage"][0]["stored_bytes"].is_null());
+        assert!(encoded["storage_usage"][1]["logical_bytes"].is_null());
+        assert_eq!(
+            encoded["storage_usage_summary"]["total_logical_bytes"],
+            8192
+        );
+        assert!(encoded["storage_usage_summary"]["total_stored_bytes"].is_null());
+        assert_eq!(encoded["storage_usage_summary"]["truncated"], true);
+
+        let decoded: Snapshot = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.storage_usage.len(), 2);
+        assert_eq!(decoded.storage_usage_summary, snap.storage_usage_summary);
+
+        // Exceeding 128 storage usage items must fail validation.
+        let mut too_many = fixture_snapshot();
+        too_many.history.clear();
+        too_many.storage_usage = (0..=MAX_USAGE_SPACES)
+            .map(|i| StorageSpaceUsage {
+                kind: StorageSpaceKind::Bucket,
+                id: format!("b{i}"),
+                name: format!("b{i}"),
+                dataset: Some(i as u64),
+                logical_bytes: Some(0),
+                stored_bytes: None,
+                item_count: Some(0),
+                truncated: false,
+                read_only: false,
+                owner: None,
+                updated_at_ms: None,
+            })
+            .collect();
+        assert!(matches!(
+            too_many.validate(),
+            Err(::model::Error::ResourceExhausted(_))
+        ));
+
+        // Oversized text field must fail validation.
+        let mut bad_text = fixture_snapshot();
+        bad_text.storage_usage = vec![StorageSpaceUsage {
+            kind: StorageSpaceKind::Bucket,
+            id: "x".repeat(257),
+            name: "ok".into(),
+            dataset: None,
+            logical_bytes: Some(0),
+            stored_bytes: None,
+            item_count: Some(0),
+            truncated: false,
+            read_only: false,
+            owner: None,
+            updated_at_ms: None,
+        }];
+        assert!(matches!(
+            bad_text.validate(),
+            Err(::model::Error::InvalidArgument(_))
+        ));
     }
 }
