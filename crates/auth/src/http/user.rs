@@ -94,7 +94,7 @@ impl Authority {
             Some(token) if token.starts_with("c1.") => {
                 Some(self.open_cursor(cookie, &bucket, &q.prefix, &revision, &token)?)
             }
-            Some(raw) if self.config.rbac.is_none() && raw.len() <= 4096 => Some(raw),
+            Some(raw) if self.active_rbac().is_none() && raw.len() <= 4096 => Some(raw),
             Some(_) => return Err(Error::InvalidArgument("opaque catalog cursor required")),
             None => None,
         };

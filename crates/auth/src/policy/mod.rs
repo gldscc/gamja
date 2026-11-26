@@ -151,6 +151,36 @@ impl Policy {
         }
         allow
     }
+    pub(crate) fn has_deny(&self) -> bool {
+        self.statements.iter().any(|s| s.effect == Effect::Deny)
+    }
+    /// True only when the policy has no Deny statements and explicitly allows `s3:GetObject`
+    /// across every object in `bucket` (never treating `?` wildcards as whole-bucket coverage).
+    pub(crate) fn covers_bucket_objects(&self, bucket: &str) -> bool {
+        if self.has_deny() {
+            return false;
+        }
+        let bucket_prefix = format!("{bucket}/");
+        self.statements.iter().any(|s| {
+            s.effect == Effect::Allow
+                && s.action
+                    .slice()
+                    .iter()
+                    .any(|a| glob(&a.to_ascii_lowercase(), "s3:getobject"))
+                && s.resource.slice().iter().any(|r| {
+                    if !r.is_empty() && r.bytes().all(|b| b == b'*') {
+                        return true;
+                    }
+                    let Some(tail) = r.strip_prefix("arn:aws:s3:::") else {
+                        return false;
+                    };
+                    (!tail.is_empty() && tail.bytes().all(|b| b == b'*'))
+                        || tail
+                            .strip_prefix(&bucket_prefix)
+                            .is_some_and(|rem| !rem.is_empty() && rem.bytes().all(|b| b == b'*'))
+                })
+        })
+    }
 }
 fn glob(pattern: &str, text: &str) -> bool {
     let (mut p, mut t, mut star, mut checkpoint) = (0, 0, None, 0);
@@ -179,4 +209,47 @@ fn glob(pattern: &str, text: &str) -> bool {
         p += 1;
     }
     p == pattern.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn covers_bucket_objects_rejects_question_mark_and_deny() {
+        let one_char = Policy::parse(
+            r#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::shared"},
+                {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/?"}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(!one_char.covers_bucket_objects("shared"));
+
+        let whole = Policy::parse(
+            r#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/*"}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(whole.covers_bucket_objects("shared"));
+        assert!(!whole.covers_bucket_objects("other"));
+
+        let star = Policy::parse(
+            r#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::*"}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(star.covers_bucket_objects("shared"));
+
+        let with_deny = Policy::parse(
+            r#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/*"},
+                {"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/secret/*"}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(!with_deny.covers_bucket_objects("shared"));
+    }
 }

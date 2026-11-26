@@ -8,6 +8,7 @@ fn identity() -> Identity {
         groups: vec!["developers".into(), "role:root".into()],
         roles: vec![],
         claims: BTreeMap::from([("realm_access.roles".into(), vec!["storage-readers".into()])]),
+        ..Default::default()
     }
 }
 fn policy(csv: &str) -> Arc<Policy> {

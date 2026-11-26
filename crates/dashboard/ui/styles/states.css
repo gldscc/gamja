@@ -59,7 +59,7 @@
   position: absolute;
   width: 9px;
   height: 9px;
-  color: #bbb;
+  color: var(--border-control);
 }
 .state-cross::before,
 .state-cross::after {
@@ -120,13 +120,13 @@
 .orbit-track {
   position: absolute;
   inset: 0;
-  border: 1px solid #d5d5d5;
+  border: 1px solid #cfcfcf;
   border-radius: 50%;
 }
 .orbit-track.inner {
   inset: 16px;
   border-style: dashed;
-  border-color: #e1e1e1;
+  border-color: #dcdcdc;
 }
 .is-connecting .orbit-track::after {
   content: '';
@@ -155,7 +155,7 @@
   width: 25px;
   height: 25px;
   background: var(--ink);
-  color: white;
+  color: var(--surface);
   border: 4px solid var(--canvas);
   border-radius: 50%;
   font-family: var(--mono);
@@ -167,9 +167,10 @@
   line-height: 1.3;
   font-weight: 550;
   letter-spacing: -1px;
+  color: var(--ink);
 }
 .state-copy p {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--muted);
   margin-top: 10px;
 }
@@ -180,14 +181,14 @@
   min-height: 40px;
   padding: 9px 18px;
   gap: 20px;
-  font-size: 11px;
+  font-size: 12px;
 }
 .state-progress {
   width: 96px;
   height: 2px;
   overflow: hidden;
   margin-top: 32px;
-  background: #e6e6e6;
+  background: var(--line);
 }
 .state-progress span {
   display: block;
@@ -205,7 +206,7 @@
   border-left: 3px solid var(--ink);
 }
 .connection-error strong {
-  font-weight: 550;
+  font-weight: 600;
 }
 .connection-error .text-button {
   text-decoration: underline;
@@ -213,7 +214,7 @@
 }
 .node-status.is-offline .status-dot {
   background: transparent;
-  border: 1px solid #aaa;
+  border: 1px solid var(--rail-muted);
   box-shadow: none;
 }
 @keyframes state-orbit {
@@ -227,7 +228,6 @@
   }
 }
 @media (max-width: 600px) {
-  .state-header,
   .state-header {
     min-height: 80px;
   }

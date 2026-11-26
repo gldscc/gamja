@@ -18,6 +18,12 @@ struct Counters {
     dav_credentials: u64,
     flows: u64,
     mappings: u64,
+    #[serde(default)]
+    scim_users: u64,
+    #[serde(default)]
+    scim_groups: u64,
+    #[serde(default)]
+    scim_tokens: u64,
 }
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
@@ -26,6 +32,9 @@ pub(crate) enum Kind {
     DavCredential,
     Flow,
     Mapping,
+    ScimUser,
+    ScimGroup,
+    ScimToken,
 }
 impl Counters {
     fn value(&mut self, kind: Kind) -> &mut u64 {
@@ -35,6 +44,9 @@ impl Counters {
             Kind::DavCredential => &mut self.dav_credentials,
             Kind::Flow => &mut self.flows,
             Kind::Mapping => &mut self.mappings,
+            Kind::ScimUser => &mut self.scim_users,
+            Kind::ScimGroup => &mut self.scim_groups,
+            Kind::ScimToken => &mut self.scim_tokens,
         }
     }
 }

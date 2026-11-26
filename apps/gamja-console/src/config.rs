@@ -138,11 +138,49 @@ pub struct RegistryRole {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct SamlSettings {
+    pub entity_id: String,
+    pub sso_url: String,
+    #[serde(default)]
+    pub sp_entity_id: Option<String>,
+    #[serde(default)]
+    pub idp_certificate_pem: Option<String>,
+    #[serde(default)]
+    pub idp_certificate_file: Option<PathBuf>,
+    #[serde(default)]
+    pub groups_attribute: Option<String>,
+    #[serde(default)]
+    pub roles_attribute: Option<String>,
+    #[serde(default)]
+    pub email_attribute: Option<String>,
+    #[serde(default)]
+    pub name_attribute: Option<String>,
+    #[serde(default)]
+    pub clock_skew_seconds: Option<u64>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScimSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub bearer_token_env: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthSettings {
     #[serde(default)]
     pub rbac: Option<auth::rbac::Settings>,
     #[serde(default)]
     pub oidc: Option<OidcSettings>,
+    #[serde(default)]
+    pub saml: Option<SamlSettings>,
+    #[serde(default)]
+    pub scim: Option<ScimSettings>,
     #[serde(default)]
     pub bootstrap_admin_password_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,6 +200,8 @@ impl Default for AuthSettings {
         Self {
             rbac: None,
             oidc: None,
+            saml: None,
+            scim: None,
             bootstrap_admin_password_env: None,
             bootstrap_admin_password_file: None,
             bootstrap_admin_password: None,
@@ -401,6 +441,33 @@ impl ConsoleConfig {
                 policy_csv: v,
             });
         }
+        if let Some(entity_id) = non_empty(&get, "GAMJA_SAML_ENTITY_ID")
+            && let Some(sso_url) = non_empty(&get, "GAMJA_SAML_SSO_URL")
+        {
+            let cert_file = non_empty(&get, "GAMJA_SAML_IDP_CERT_FILE").map(PathBuf::from);
+            let cert_pem = non_empty(&get, "GAMJA_SAML_IDP_CERT_PEM");
+            self.auth.saml = Some(SamlSettings {
+                entity_id,
+                sso_url,
+                sp_entity_id: non_empty(&get, "GAMJA_SAML_SP_ENTITY_ID"),
+                idp_certificate_pem: cert_pem,
+                idp_certificate_file: cert_file,
+                groups_attribute: non_empty(&get, "GAMJA_SAML_GROUPS_ATTR"),
+                roles_attribute: non_empty(&get, "GAMJA_SAML_ROLES_ATTR"),
+                email_attribute: non_empty(&get, "GAMJA_SAML_EMAIL_ATTR"),
+                name_attribute: non_empty(&get, "GAMJA_SAML_NAME_ATTR"),
+                clock_skew_seconds: None,
+                label: non_empty(&get, "GAMJA_SAML_LABEL"),
+            });
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_SCIM_ENABLED") {
+            let enabled = parse_bool(&v)?;
+            let env_name = non_empty(&get, "GAMJA_SCIM_BEARER_TOKEN_ENV");
+            self.auth.scim = Some(ScimSettings {
+                enabled,
+                bearer_token_env: env_name,
+            });
+        }
         if let Some(v) = non_empty(&get, "GAMJA_DRAIN_TIMEOUT_SECS") {
             self.drain_timeout_seconds = v
                 .parse()
@@ -467,6 +534,58 @@ impl ConsoleConfig {
                 o.client_secret = Some(Zeroizing::new(secret));
             }
             cfg.oidc = Some(o);
+        }
+        if let Some(saml) = &self.auth.saml {
+            let pem = if let Some(inline) = &saml.idp_certificate_pem {
+                inline.clone()
+            } else if let Some(path) = &saml.idp_certificate_file {
+                let mut raw = Vec::new();
+                File::open(path)?
+                    .take(32 * 1024 + 1)
+                    .read_to_end(&mut raw)?;
+                if raw.len() > 32 * 1024 {
+                    return Err(Error::InvalidArgument("SAML certificate exceeds 32 KiB"));
+                }
+                String::from_utf8(raw)
+                    .map_err(|_| Error::InvalidArgument("SAML certificate must be UTF-8"))?
+            } else {
+                return Err(Error::InvalidArgument(
+                    "SAML requires idp_certificate_pem or idp_certificate_file",
+                ));
+            };
+            cfg.saml = Some(auth::SamlConfig {
+                entity_id: saml.entity_id.clone(),
+                sso_url: saml.sso_url.clone(),
+                sp_entity_id: saml.sp_entity_id.clone(),
+                idp_certificate_pem: pem,
+                groups_attribute: saml
+                    .groups_attribute
+                    .clone()
+                    .unwrap_or_else(|| "groups".into()),
+                roles_attribute: saml
+                    .roles_attribute
+                    .clone()
+                    .unwrap_or_else(|| "roles".into()),
+                email_attribute: saml
+                    .email_attribute
+                    .clone()
+                    .unwrap_or_else(|| "email".into()),
+                name_attribute: saml
+                    .name_attribute
+                    .clone()
+                    .unwrap_or_else(|| "displayName".into()),
+                clock_skew_secs: saml.clock_skew_seconds.unwrap_or(60),
+                label: saml.label.clone(),
+            });
+        }
+        if let Some(scim) = &self.auth.scim {
+            cfg.scim.enabled = scim.enabled;
+            if let Some(env_name) = &scim.bearer_token_env
+                && let Ok(secret) = std::env::var(env_name)
+                && !secret.is_empty()
+            {
+                cfg.scim.static_bearer_token = Some(Zeroizing::new(secret));
+            }
         }
         if let Some(pw) = &self.auth.bootstrap_admin_password
             && !pw.is_empty()
@@ -651,5 +770,36 @@ fn parse_bool(raw: &str) -> Result<bool> {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
         _ => Err(Error::InvalidArgument("invalid boolean env value")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_saml_and_scim_settings_from_toml() {
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvQ==\n-----END CERTIFICATE-----";
+        let toml_cfg = format!(
+            r#"
+allow_insecure_loopback = true
+public_origin = "http://localhost:8080/"
+
+[auth.saml]
+entity_id = "https://idp.example.com/saml"
+sso_url = "https://idp.example.com/sso"
+idp_certificate_pem = """{pem}"""
+label = "Corp SAML"
+
+[auth.scim]
+enabled = true
+"#
+        );
+        let cfg: ConsoleConfig = toml::from_str(&toml_cfg).unwrap();
+        assert_eq!(
+            cfg.auth.saml.as_ref().unwrap().label.as_deref(),
+            Some("Corp SAML")
+        );
+        assert!(cfg.auth.scim.as_ref().unwrap().enabled);
     }
 }

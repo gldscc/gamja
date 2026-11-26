@@ -479,16 +479,32 @@ impl Authority {
             return Err(Error::Unauthorized);
         }
         let captured = self
-            .config
-            .rbac
+            .active_rbac()
             .as_ref()
             .map(|p| p.capture(&claims.extra))
             .transpose()?
             .unwrap_or_default();
+        let email = (claims.extra.get("email_verified") == Some(&serde_json::Value::Bool(true)))
+            .then(|| {
+                claims
+                    .extra
+                    .get("email")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            })
+            .flatten();
+        let display_name = claims
+            .extra
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
         let identity = Identity {
+            provider: crate::identity::IdentityProvider::Oidc,
             claims: captured,
             issuer: claims.iss,
             subject: claims.sub,
+            email,
+            display_name,
             groups: claims.groups,
             roles: claims.roles,
         };

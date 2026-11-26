@@ -111,6 +111,10 @@
       </div>
       <div class="login-content">
         <div class="login-card">
+          <div class="login-card-top">
+            <h2 data-i18n="login.title">Sign in</h2>
+            <select class="lang-select" data-lang-select aria-label="Language"><option value="en">English</option><option value="ko">Korean</option></select>
+          </div>
           <img
             class="mobile-login-logo"
             src="/console/assets/brand/logo.svg"
@@ -118,23 +122,25 @@
             height="37"
             alt="Gamja"
           />
-          <h2>Sign in</h2>
 
           <a id="oidc-login" class="button primary wide" href="/auth/oidc/start" hidden
-            >Sign in with SSO<svg class="icon"><use href="#i-external" /></svg
+            ><span data-i18n="login.oidc">Sign in with OIDC SSO</span><svg class="icon"><use href="#i-external" /></svg
+          ></a>
+          <a id="saml-login" class="button secondary wide login-sso-btn" href="/auth/saml/start" hidden
+            ><span data-i18n="login.saml">Sign in with SAML 2.0</span><svg class="icon"><use href="#i-external" /></svg
           ></a>
           <div id="login-divider" class="login-divider" hidden>
-            <span>Local admin</span>
+            <span data-i18n="login.local">Local admin</span>
           </div>
           <form id="login-form" hidden>
-            <label for="login-username">Account</label
+            <label for="login-username" data-i18n="login.account">Account</label
             ><input
               id="login-username"
               name="username"
               value="admin"
               readonly
               autocomplete="username"
-            /><label for="login-password">Password</label
+            /><label for="login-password" data-i18n="login.password">Password</label
             ><input
               id="login-password"
               name="password"
@@ -143,11 +149,11 @@
               autocomplete="current-password"
               placeholder="Password"
             /><button id="login-submit" class="button primary wide" type="submit">
-              Sign in<svg class="icon"><use href="#i-chevron" /></svg>
+              <span data-i18n="login.submit">Sign in</span><svg class="icon"><use href="#i-chevron" /></svg>
             </button>
           </form>
           <p id="login-error" class="form-error" role="alert" hidden></p>
-          <p id="login-unavailable" class="login-note" hidden>
+          <p id="login-unavailable" class="login-note" data-i18n="login.unavailable" hidden>
             No authentication method configured.
           </p>
         </div>
@@ -155,81 +161,139 @@
     </section>
 
     <section id="user-shell" class="user-shell" hidden>
-      <header class="user-header">
-        <nav class="user-navigation">
-          <a href="#/buckets" aria-label="Gamja"
-            ><img src="/console/assets/brand/logo.svg" alt="Gamja" /></a
-          ><a id="user-buckets-nav" href="#/buckets">Buckets</a
-          ><a id="user-files-nav" href="#/files">File shares</a
-          ><a id="user-registry-nav" href="#/registry">Registry</a>
+      <button id="user-sidebar-overlay" class="sidebar-overlay user-sidebar-overlay" aria-label="Close navigation menu" hidden></button>
+      <aside class="user-sidebar" aria-label="Workspace navigation">
+        <a class="wordmark" href="#/buckets" aria-label="Gamja">
+          <img class="brand-lockup" src="/console/assets/brand/logo-inverse.svg" alt="Gamja" />
+        </a>
+        <nav class="user-navigation" aria-label="Storage spaces">
+          <div class="nav-group">
+            <span class="nav-group-label" data-i18n="nav.spaces">Storage spaces</span>
+            <a id="user-buckets-nav" href="#/buckets">
+              <svg class="icon"><use href="#i-bucket" /></svg>
+              <span data-i18n="nav.buckets">Buckets</span>
+              <span id="user-buckets-badge" class="user-nav-meta">—</span>
+            </a>
+            <a id="user-files-nav" href="#/files">
+              <svg class="icon"><use href="#i-folder" /></svg>
+              <span data-i18n="nav.files">File shares</span>
+              <span id="user-files-badge" class="user-nav-meta">—</span>
+            </a>
+            <a id="user-registry-nav" href="#/registry">
+              <svg class="icon"><use href="#i-package" /></svg>
+              <span data-i18n="nav.registry">Registry</span>
+              <span id="user-registry-badge" class="user-nav-meta">—</span>
+            </a>
+          </div>
+          <div id="user-quick-tree" class="nav-group user-quick-tree" hidden>
+            <span class="nav-group-label" data-i18n="nav.quick_open">Quick access</span>
+            <div id="user-quick-links" class="user-quick-links"></div>
+          </div>
         </nav>
-        <div class="user-header-actions">
-          <button type="button" class="icon-button quick-trigger" data-open-quick aria-label="Quick open" title="Quick open (Ctrl or Command + K)">
-            <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
-          </button>
-          <button id="user-guide-open" type="button" class="button secondary user-guide-button" aria-label="User guide" aria-haspopup="dialog" aria-controls="user-guide" title="User guide">
-            <svg class="icon" aria-hidden="true"><use href="#i-info" /></svg>
-            <span class="user-guide-label">User guide</span>
-          </button>
-          <a
-            id="user-identity"
-            class="account-link"
-            href="#/account"
-            title="Account"
-            aria-label="Account"
-          ></a
-          ><a
-            id="user-admin"
-            class="icon-button mode-switch"
-            href="#/admin/overview"
-            title="Admin console"
-            aria-label="Admin console"
-            hidden
-            ><svg class="icon" aria-hidden="true"><use href="#i-shield" /></svg></a
-          ><button id="user-signout" class="icon-button" aria-label="Sign out">
-            <svg class="icon"><use href="#i-log-out" /></svg>
-          </button>
-        </div>
-      </header>
-      <main class="user-main">
-        <nav id="user-breadcrumb" class="user-breadcrumb" aria-label="Breadcrumb" hidden></nav>
-        <div class="user-heading">
-          <h1 id="user-title">Buckets</h1>
-          <div class="file-toolbar">
-            <button id="user-new-container" class="button primary" hidden>New bucket</button>
-            <button id="user-new-repository" class="button primary" hidden>New repository</button>
-            <button id="user-new-folder" class="button secondary" hidden>New folder</button
-            ><button id="user-upload" class="button primary" hidden>Upload</button
-            ><input id="file-input" type="file" hidden /><button
-              id="user-refresh"
-              class="button secondary"
-            >
-              Refresh
+        <div class="user-sidebar-footer">
+          <div class="rail-dock">
+            <div id="user-admin" class="rail-dock-item" hidden>
+              <select class="rail-select" data-space-select aria-label="Workspace">
+                <option value="user" selected>User space</option>
+                <option value="admin">Admin console</option>
+              </select>
+            </div>
+            <div class="rail-dock-item">
+              <select class="rail-select lang-select" data-lang-select aria-label="Language">
+                <option value="en">English</option>
+                <option value="ko">Korean</option>
+              </select>
+            </div>
+          </div>
+          <div class="user-profile-row">
+            <div class="user-profile-wrap">
+              <a
+                id="user-identity"
+                class="user-profile-link"
+                href="#/account"
+                title="Account and permission range"
+                aria-label="Account"
+              >
+                <span id="user-avatar" class="user-avatar" aria-hidden="true">A</span>
+                <span class="user-profile-text">
+                  <strong id="user-rail-principal">Account</strong>
+                  <small id="user-rail-tier">User</small>
+                </span>
+              </a>
+              <div id="user-profile-popover" class="user-profile-popover" role="tooltip" hidden></div>
+            </div>
+            <button id="user-signout" class="icon-button user-rail-signout" aria-label="Sign out" title="Sign out">
+              <svg class="icon"><use href="#i-log-out" /></svg>
             </button>
           </div>
         </div>
-        <div id="user-tools" class="user-tools">
-          <form id="user-search">
-            <input
-              id="user-prefix"
-              aria-label="Key prefix"
-              placeholder="Filter by key prefix"
-              maxlength="4096"
-            /><button id="user-search-submit" class="button secondary" type="submit">Search</button>
-          </form>
-        </div>
-        <div id="user-error" class="connection-error" role="alert" hidden></div>
-        <div id="user-content"></div>
-        <footer class="user-footer">
-          <span id="user-updated"></span>
-          <nav id="user-paging" aria-label="Objects pagination" hidden>
-            <button id="user-first" class="button secondary">First</button
-            ><button id="user-previous" class="button secondary">Previous</button
-            ><span id="user-page-number" class="pagination-position" aria-live="polite">Page 1</span
-            ><button id="user-next" class="button secondary">Next</button>
-          </nav>
-        </footer>
-      </main>
+      </aside>
+      <div class="user-workspace">
+        <header class="user-header">
+          <div class="user-header-left">
+            <button
+              id="user-mobile-menu"
+              type="button"
+              class="icon-button user-mobile-menu"
+              aria-label="Open workspace menu"
+              aria-expanded="false"
+            >
+              <svg class="icon" aria-hidden="true"><use href="#i-menu" /></svg>
+            </button>
+            <nav id="user-breadcrumb" class="user-breadcrumb" aria-label="Breadcrumb" hidden></nav>
+          </div>
+          <div class="user-header-actions">
+            <button type="button" class="icon-button quick-trigger" data-open-quick aria-label="Quick open" title="Quick open (Ctrl or Command + K)">
+              <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
+            </button>
+            <button id="user-guide-open" type="button" class="button secondary user-guide-button" aria-label="User guide" aria-haspopup="dialog" aria-controls="user-guide" title="User guide">
+              <svg class="icon" aria-hidden="true"><use href="#i-info" /></svg>
+              <span class="user-guide-label" data-i18n="nav.user_guide">User guide</span>
+            </button>
+          </div>
+        </header>
+        <main class="user-main">
+          <div class="user-heading">
+            <div>
+              <h1 id="user-title">Buckets</h1>
+              <p id="user-subtitle" class="user-subtitle" hidden></p>
+            </div>
+            <div class="file-toolbar">
+              <button id="user-new-container" class="button primary" hidden>New bucket</button>
+              <button id="user-new-repository" class="button primary" hidden>New repository</button>
+              <button id="user-new-folder" class="button secondary" hidden>New folder</button
+              ><button id="user-upload" class="button primary" hidden>Upload</button
+              ><input id="file-input" type="file" hidden /><button
+                id="user-refresh"
+                class="button secondary"
+              >
+                Refresh
+              </button>
+            </div>
+          </div>
+          <div id="user-tools" class="user-tools">
+            <form id="user-search">
+              <input
+                id="user-prefix"
+                aria-label="Key prefix"
+                placeholder="Filter by key prefix"
+                maxlength="4096"
+              /><button id="user-search-submit" class="button secondary" type="submit">Search</button>
+            </form>
+          </div>
+          <div id="user-error" class="connection-error" role="alert" hidden></div>
+          <div id="user-content"></div>
+          <footer class="user-footer">
+            <span id="user-updated"></span>
+            <nav id="user-paging" aria-label="Objects pagination" hidden>
+              <button id="user-first" class="button secondary">First</button
+              ><button id="user-previous" class="button secondary">Previous</button
+              ><span id="user-page-number" class="pagination-position" aria-live="polite">Page 1</span
+              ><button id="user-next" class="button secondary">Next</button>
+            </nav>
+          </footer>
+        </main>
+      </div>
     </section>
 
     <div id="app-shell" class="app-shell" hidden>
@@ -240,27 +304,62 @@
           ><img class="brand-lockup" src="/console/assets/brand/logo-inverse.svg" alt="Gamja"
         /></a>
         <nav>
-          <a data-nav="overview" href="#/admin/overview"
-            ><svg class="icon"><use href="#i-grid" /></svg><span>Overview</span></a
-          ><a data-nav="cluster" href="#/admin/cluster"
-            ><svg class="icon"><use href="#i-package" /></svg><span>Cluster</span></a
-          ><a data-nav="volumes" href="#/admin/volumes"
-            ><svg class="icon"><use href="#i-disk" /></svg><span>Volumes</span
-            ><span id="nav-device-count" class="nav-count">—</span></a
-          ><a data-nav="operations" href="#/admin/operations"
-            ><svg class="icon"><use href="#i-move" /></svg><span>Operations</span></a
-          ><a data-nav="activity" href="#/admin/activity"
-            ><svg class="icon"><use href="#i-activity" /></svg><span>Activity</span></a
-          ><a data-nav="access" href="#/admin/access"
-            ><svg class="icon"><use href="#i-shield" /></svg><span>Access</span></a
-          >
+          <div class="nav-group">
+            <span class="nav-group-label" data-i18n="nav.monitor">Monitor</span>
+            <a data-nav="overview" href="#/admin/overview"
+              ><svg class="icon"><use href="#i-grid" /></svg><span data-i18n="nav.overview">Overview</span></a
+            ><a data-nav="cluster" href="#/admin/cluster"
+              ><svg class="icon"><use href="#i-package" /></svg><span data-i18n="nav.cluster">Nodes</span></a
+            ><a data-nav="activity" href="#/admin/activity"
+              ><svg class="icon"><use href="#i-activity" /></svg><span data-i18n="nav.activity">Activity</span></a
+            >
+          </div>
+          <div class="nav-group">
+            <span class="nav-group-label" data-i18n="nav.manage">Manage</span>
+            <a data-nav="volumes" href="#/admin/volumes"
+              ><svg class="icon"><use href="#i-disk" /></svg><span data-i18n="nav.volumes">Pool</span
+              ><span id="nav-device-count" class="nav-count">—</span></a
+            ><a data-nav="access" href="#/admin/access"
+              ><svg class="icon"><use href="#i-shield" /></svg><span data-i18n="nav.access">Access</span></a
+            >
+          </div>
         </nav>
         <div class="sidebar-bottom">
-          <div class="node-status">
-            <span class="status-dot"></span>
-            <div>
-              <strong id="sidebar-health">Connecting</strong><span id="sidebar-version">Gamja</span>
+          <div class="rail-dock">
+            <div class="rail-dock-item">
+              <select class="rail-select" data-space-select aria-label="Workspace">
+                <option value="user">User space</option>
+                <option value="admin" selected>Admin console</option>
+              </select>
             </div>
+            <div class="rail-dock-item">
+              <select class="rail-select lang-select" data-lang-select aria-label="Language">
+                <option value="en">English</option>
+                <option value="ko">Korean</option>
+              </select>
+            </div>
+          </div>
+          <div class="user-profile-row">
+            <div class="user-profile-wrap">
+              <a
+                id="admin-identity"
+                class="user-profile-link"
+                href="#/account"
+                title="Account and permission range"
+                aria-label="Account"
+              >
+                <span id="admin-avatar" class="user-avatar" aria-hidden="true">A</span>
+                <span class="user-profile-text">
+                  <strong id="admin-rail-principal">Account</strong>
+                  <small class="node-status"><span class="status-dot"></span><span id="sidebar-health">Connecting</span></small>
+                </span>
+              </a>
+              <span id="sidebar-version" hidden>Gamja</span>
+              <div id="admin-profile-popover" class="user-profile-popover" role="tooltip" hidden></div>
+            </div>
+            <button id="logout" class="icon-button user-rail-signout" aria-label="Sign out" title="Sign out">
+              <svg class="icon"><use href="#i-log-out" /></svg>
+            </button>
           </div>
         </div>
       </aside>
@@ -279,23 +378,7 @@
           </div>
           <div class="topbar-actions">
             <button type="button" class="icon-button quick-trigger" data-open-quick aria-label="Quick open" title="Quick open (Ctrl or Command + K)">
-            <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
-          </button>
-            <a
-              class="icon-button mode-switch"
-              href="#/buckets"
-              title="User dashboard"
-              aria-label="User dashboard"
-              ><svg class="icon" aria-hidden="true"><use href="#i-bucket" /></svg></a
-            ><a
-              id="admin-identity"
-              class="account-link"
-              href="#/account"
-              title="Account"
-              aria-label="Account"
-            ></a
-            ><button id="logout" class="icon-button" aria-label="Sign out" title="Sign out">
-              <svg class="icon"><use href="#i-log-out" /></svg>
+              <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
             </button>
           </div>
         </header>
@@ -311,9 +394,9 @@
             <div class="page-actions">
               <button id="export" class="button secondary" aria-label="Export snapshot">
                 <svg class="icon"><use href="#i-download" /></svg
-                ><span>Export snapshot</span></button
+                ><span data-i18n="nav.export">Export snapshot</span></button
               ><button id="refresh" class="button primary" aria-label="Refresh">
-                <svg class="icon"><use href="#i-refresh" /></svg><span>Refresh</span>
+                <svg class="icon"><use href="#i-refresh" /></svg><span data-i18n="nav.refresh">Refresh</span>
               </button>
             </div>
           </div>
@@ -454,26 +537,26 @@
       <form id="operation-form">
         <div id="operation-fields"></div>
         <label id="operation-confirm-label" for="operation-confirmation"
-          >Type the volume ID to confirm.<span id="operation-volume" class="mono"></span
+          ><span data-i18n="op.select_volume">Select the volume ID to confirm</span> <span id="operation-volume" class="mono"></span
         ></label>
-        <input id="operation-confirmation" name="confirmation" autocomplete="off" required />
+        <select id="operation-confirmation" name="confirmation" required></select>
         <p id="operation-error" class="form-error" role="alert" hidden></p>
-        <button id="operation-submit" class="button primary" type="submit">Confirm</button>
+        <button id="operation-submit" class="button primary" type="submit" data-i18n="op.confirm">Confirm</button>
       </form>
     </dialog>
     <dialog id="admin-op-dialog" class="device-dialog" aria-labelledby="admin-op-title">
       <div class="dialog-heading">
-        <h2 id="admin-op-title">Confirm administrative action</h2>
+        <h2 id="admin-op-title" data-i18n="op.title.confirm_action">Confirm administrative action</h2>
         <button id="admin-op-close" class="icon-button" aria-label="Close confirmation">×</button>
       </div>
       <form id="admin-op-form">
         <div id="admin-op-preview"></div>
         <label id="admin-op-confirm-label" for="admin-op-confirmation"
-          >Type the target to confirm:<span id="admin-op-expected" class="mono"></span
+          ><span data-i18n="op.select_target">Select the target to confirm</span> <span id="admin-op-expected" class="mono"></span
         ></label>
-        <input id="admin-op-confirmation" name="confirm_target" autocomplete="off" required />
+        <select id="admin-op-confirmation" name="confirm_target" required></select>
         <p id="admin-op-error" class="form-error" role="alert" hidden></p>
-        <button id="admin-op-submit" class="button primary" type="submit">Execute</button>
+        <button id="admin-op-submit" class="button primary" type="submit" data-i18n="op.execute">Execute</button>
       </form>
     </dialog>
     <dialog id="quick-open" class="device-dialog quick-dialog" aria-labelledby="quick-title">

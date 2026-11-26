@@ -1,7 +1,8 @@
 import { installTooltips } from './controls/tooltip.mjs';
 import { restorePageFocus } from './controls/pagination.mjs';
 import * as api from './api.mjs';
-import { age } from './format.mjs';
+import { age, escapeHtml as e } from './format.mjs';
+import { setLocale, applyStaticI18n, t } from './i18n.mjs';
 import { overview } from './views/overview.mjs';
 import { buildAdminOp, cluster, previewSummary } from './views/cluster.mjs';
 import { volumes, deviceDetails } from './views/volumes.mjs';
@@ -9,51 +10,92 @@ import { activity } from './views/activity.mjs';
 import { access } from './views/access.mjs';
 import { stateView } from './views/states.mjs';
 import { notices } from './views/shared.mjs';
-import { operationFields, operations } from './views/management.mjs';
+import { operationFields } from './views/management.mjs';
 import { createPortal } from './user/main.mjs';
+import { syncProfileRail } from './user/views.mjs';
 import { navigation } from './user/navigation.mjs';
-import { enhanceSelects } from './controls/select.mjs';
+import { enhanceSelects, syncSelect } from './controls/select.mjs';
 import { installQuickOpen } from './controls/quick-open.mjs';
 
 const $ = (id) => document.getElementById(id);
+
 const pages = {
-  overview: {
-    label: 'Overview',
-    title: 'Overview',
-    subtitle: '',
-    render: overview,
-  },
-  cluster: {
-    label: 'Cluster',
-    title: 'Cluster',
-    subtitle: '',
-    render: cluster,
-  },
-  volumes: {
-    label: 'Volumes',
-    title: 'Volumes',
-    subtitle: '',
-    render: volumes,
-  },
-  operations: {
-    label: 'Operations',
-    title: 'Operations',
-    subtitle: '',
-    render: operations,
-  },
-  activity: {
-    label: 'Activity',
-    title: 'Activity',
-    subtitle: '',
-    render: activity,
-  },
-  access: {
-    label: 'Access',
-    title: 'Access',
-    subtitle: '',
-    render: access,
-  },
+  overview: { label: 'Overview', title: 'Overview', subtitle: '', render: overview },
+  cluster: { label: 'Nodes', title: 'Nodes', subtitle: '', render: cluster },
+  nodes: { label: 'Nodes', title: 'Nodes', subtitle: '', render: cluster },
+  volumes: { label: 'Pool', title: 'Pool', subtitle: '', render: volumes },
+  pool: { label: 'Pool', title: 'Pool', subtitle: '', render: volumes },
+  operations: { label: 'Pool', title: 'Pool', subtitle: '', render: volumes },
+  activity: { label: 'Activity', title: 'Activity', subtitle: '', render: activity },
+  access: { label: 'Access', title: 'Access', subtitle: '', render: access },
 };
+
+const MASTER_SELECTORS = [
+  { listAttr: 'data-select-node', detailAttr: 'data-detail-node', stateKey: 'selectedNode' },
+  {
+    listAttr: 'data-select-device',
+    detailAttr: 'data-detail-device',
+    stateKey: 'selectedDevice',
+    cast: Number,
+  },
+  { listAttr: 'data-select-job', detailAttr: 'data-detail-job', stateKey: 'selectedJob' },
+  { listAttr: 'data-select-audit', detailAttr: 'data-detail-audit', stateKey: 'selectedAudit' },
+  {
+    listAttr: 'data-select-scim-user',
+    detailAttr: 'data-detail-scim-user',
+    stateKey: 'selectedScimUser',
+  },
+  {
+    listAttr: 'data-select-usage',
+    detailAttr: 'data-detail-usage',
+    stateKey: 'selectedUsage',
+  },
+];
+
+const SEARCH_FILTERS = {
+  'device-search': { key: 'query', resetPage: 'devicePage', immediate: true },
+  'node-search': { key: 'nodeQuery', resetPage: 'nodePage' },
+  'audit-search': { key: 'auditQuery', resetPage: 'auditPage' },
+  'scim-search': { key: 'scimQuery', resetPage: 'scimUserPage' },
+  'operation-search': { key: 'operationQuery', resetPage: 'operationPage' },
+  'rbac-search': { key: 'rbacQuery', resetPage: 'rbacRulePage' },
+  'usage-search': { key: 'usageQuery', resetPage: 'usagePage' },
+};
+
+const SELECT_FILTERS = {
+  'node-state-filter': { key: 'nodeState', resetPage: 'nodePage' },
+  'device-state-filter': { key: 'deviceFilter', resetPage: 'devicePage' },
+  'audit-outcome-filter': { key: 'auditOutcome', resetPage: 'auditPage' },
+  'scim-status-filter': { key: 'scimStatus', resetPage: 'scimUserPage' },
+  'operation-state': { key: 'operationState', resetPage: 'operationPage' },
+  'rbac-effect-filter': { key: 'rbacEffect', resetPage: 'rbacRulePage' },
+  'usage-kind-filter': { key: 'usageKind', resetPage: 'usagePage' },
+};
+
+const PAGE_SCOPES = {
+  OverviewDevices: 'overviewDevicePage',
+  OverviewServices: 'overviewServicePage',
+  Nodes: 'nodePage',
+  NodeDisks: 'nodeDiskPage',
+  Controllers: 'controllerPage',
+  JoinTokens: 'joinTokenPage',
+  ClusterAudit: 'clusterAuditPage',
+  Devices: 'devicePage',
+  StorageUsage: 'usagePage',
+  Operations: 'operationPage',
+  Audit: 'auditPage',
+  ScimUsers: 'scimUserPage',
+  ScimGroups: 'scimGroupPage',
+  ScimTokens: 'scimTokenPage',
+  RbacRules: 'rbacRulePage',
+};
+
+function canonicalPage(name) {
+  if (name === 'nodes') return 'cluster';
+  if (name === 'pool' || name === 'operations') return 'volumes';
+  return name;
+}
+
 const state = {
   session: null,
   authEpoch: 0,
@@ -62,10 +104,45 @@ const state = {
   snapshot: null,
   clusterSnapshot: null,
   auditLog: null,
+  rbacPolicy: null,
+  rbacDraft: null,
+  rbacFeedback: '',
+  rbacQuery: '',
+  rbacEffect: '',
+  rbacRulePage: 1,
+  directory: null,
+  issuedScimToken: null,
   pendingAdminOp: null,
   minutes: 15,
   query: '',
+  deviceFilter: '',
+  selectedDevice: null,
+  nodeQuery: '',
+  nodeState: '',
+  nodePage: 1,
+  nodeDiskPage: 1,
+  controllerPage: 1,
+  joinTokenPage: 1,
+  clusterAuditPage: 1,
+  selectedNode: null,
+  selectedJob: null,
+  auditQuery: '',
+  auditOutcome: '',
+  auditPage: 1,
+  selectedAudit: null,
+  scimQuery: '',
+  scimStatus: '',
+  scimUserPage: 1,
+  scimGroupPage: 1,
+  scimTokenPage: 1,
+  selectedScimUser: null,
+  overviewDevicePage: 1,
+  overviewServicePage: 1,
   devicePage: 1,
+  usagePage: 1,
+  usageQuery: '',
+  usageKind: '',
+  selectedUsage: null,
   operationPage: 1,
   operationQuery: '',
   operationState: '',
@@ -76,6 +153,7 @@ const state = {
   booting: false,
   operation: null,
   placement: null,
+  placementPreset: 'current',
   placementJSON: '',
   placementBusy: false,
   placementError: '',
@@ -84,11 +162,13 @@ const state = {
   lastMarkup: '',
   timer: null,
 };
+
 const portal = createPortal({
   onSession: updateSession,
   onExpired: () => showLogin('Session expired or access denied.'),
   onLogout: () => logout(),
 });
+
 const closeQuickOpen = installQuickOpen({
   available: () => !!state.session && (!$('app-shell').hidden || !$('user-shell').hidden),
   toast,
@@ -96,26 +176,39 @@ const closeQuickOpen = installQuickOpen({
     const admin = adminRoute();
     const adminPages = state.session?.is_admin
       ? Object.entries(pages).map(([key, { label }]) => ({
-          label, group: 'Administrator', href: `#/admin/${key}`,
+          label,
+          group: 'Administrator',
+          href: `#/admin/${key}`,
         }))
       : [];
     const userPages = [
-      ['buckets', 'Buckets'], ['files', 'File shares'], ['registry', 'Registry'], ['account', 'Account'],
+      ['buckets', 'Buckets'],
+      ['files', 'File shares'],
+      ['registry', 'Registry'],
+      ['account', 'Account'],
     ].map(([key, label]) => ({ label, group: 'User', href: `#/${key}` }));
-    const current = admin && Object.hasOwn(pages, page()) ? `#/admin/${page()}` : portal.currentLink();
+    const current =
+      admin && Object.hasOwn(pages, page()) ? `#/admin/${page()}` : portal.currentLink();
     const actions = [{ label: 'Refresh current page', group: 'Action', run: refresh }];
-    if (current) actions.push({
-      label: 'Copy page link', group: 'Action', run: async () => {
-        const url = new URL('/console/', location.origin);
-        url.hash = current;
-        await navigator.clipboard.writeText(url.href);
-        toast('Page link copied.');
-      },
-    });
-    return [...(admin ? [...adminPages, ...userPages] : [...userPages, ...adminPages]),
-      ...actions, ...portal.quickDestinations()];
+    if (current)
+      actions.push({
+        label: 'Copy page link',
+        group: 'Action',
+        run: async () => {
+          const url = new URL('/console/', location.origin);
+          url.hash = current;
+          await navigator.clipboard.writeText(url.href);
+          toast('Page link copied.');
+        },
+      });
+    return [
+      ...(admin ? [...adminPages, ...userPages] : [...userPages, ...adminPages]),
+      ...actions,
+      ...portal.quickDestinations(),
+    ];
   },
 });
+
 function updateSession(session) {
   if (
     !state.session ||
@@ -132,10 +225,19 @@ function updateSession(session) {
     state.snapshot = null;
     state.clusterSnapshot = null;
     state.auditLog = null;
+    state.rbacPolicy = null;
+    state.rbacDraft = null;
+    state.rbacFeedback = '';
+    state.rbacQuery = '';
+    state.rbacEffect = '';
+    state.directory = null;
+    state.issuedScimToken = null;
     state.pendingAdminOp = null;
     state.denied = false;
-    state.devicePage = 1;
-    state.operationPage = 1;
+    for (const key of Object.values(PAGE_SCOPES)) state[key] = 1;
+    state.usageQuery = '';
+    state.usageKind = '';
+    state.selectedUsage = null;
     state.operationQuery = '';
     state.operationState = '';
     closeQuickOpen();
@@ -147,21 +249,26 @@ function updateSession(session) {
     expires_at: session.expires_at,
     is_admin: session.is_admin === true,
     principal: session.principal,
+    provider: session.provider || null,
     role: session.role,
     permissions_revision: session.permissions_revision,
+    viewer_range: session.viewer_range || null,
   };
-  $('admin-identity').textContent = session.principal || 'Account';
+  syncProfileRail(state.session, { prefix: 'admin', admin: true });
   portal.setSession(state.session);
 }
+
 function resetPlacement() {
   state.placement = null;
   state.placementJSON = '';
   state.placementBusy = false;
   state.placementError = '';
 }
+
 function adminRoute() {
   return navigation(location.hash, state.session?.is_admin).mode === 'admin';
 }
+
 async function activateRoute() {
   closeQuickOpen();
   if (!state.session) return;
@@ -173,6 +280,10 @@ async function activateRoute() {
   const admin = route.mode === 'admin';
   $('app-shell').hidden = !admin;
   $('user-shell').hidden = admin;
+  document.querySelectorAll('[data-space-select]').forEach((sel) => {
+    sel.value = admin ? 'admin' : 'user';
+    syncSelect(sel);
+  });
   if (admin) {
     portal.stop();
     render();
@@ -185,6 +296,7 @@ async function activateRoute() {
     await portal.show(route.page, state.session);
   }
 }
+
 let toastTimer;
 const mobileLayout = window.matchMedia('(max-width:800px)');
 function syncSidebar() {
@@ -196,39 +308,49 @@ function syncSidebar() {
 }
 mobileLayout.addEventListener('change', () => closeMenu());
 syncSidebar();
+
 function toast(message) {
   $('toast').textContent = message;
   $('toast').hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => ($('toast').hidden = true), 3500);
 }
+
 function closeMenu() {
   document.body.classList.remove('sidebar-open');
   $('mobile-menu').setAttribute('aria-expanded', 'false');
   $('sidebar-overlay').hidden = true;
   syncSidebar();
 }
+
 function page() {
   return navigation(location.hash, state.session?.is_admin).page;
 }
+
 function render() {
   if (!adminRoute()) return;
   const name = page(),
     definition = Object.hasOwn(pages, name) ? pages[name] : null,
     s = state.snapshot;
-  const focused = document.activeElement?.id;
+  const focused = document.activeElement?.id || '';
   let selection;
-  if (['device-search', 'operation-search'].includes(focused))
+  if (Object.hasOwn(SEARCH_FILTERS, focused) && $(focused)) {
     selection = [$(focused).selectionStart, $(focused).selectionEnd];
-  $('page-title').textContent = definition?.title || 'Page not found';
+  }
+  const activeNav = canonicalPage(name);
+  const pageLabel = definition
+    ? t(`nav.${name}`, definition.title)
+    : t('nav.not_found', 'Page not found');
+  $('page-title').textContent = pageLabel;
   document.querySelector('.page-heading').hidden = !definition;
-  document.title = `${definition?.title || 'Page not found'} · Gamja`;
+  document.title = `${pageLabel} · Gamja`;
   $('page-subtitle').textContent = definition?.subtitle || '';
   $('page-subtitle').hidden = !definition?.subtitle;
-  $('breadcrumb-page').textContent = definition?.label || '404';
+  $('breadcrumb-page').textContent = definition ? t(`nav.${name}`, definition.label) : '404';
+  applyStaticI18n();
   $('export').disabled = !s || !definition;
   document.querySelectorAll('[data-nav]').forEach((a) => {
-    const selected = a.dataset.nav === name;
+    const selected = a.dataset.nav === activeNav;
     a.classList.toggle('active', selected);
     if (selected) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
@@ -246,6 +368,7 @@ function render() {
     const restore = active?.closest('#view button')?.outerHTML;
     $('view').innerHTML = markup;
     state.lastMarkup = markup;
+    enhanceSelects($('view'));
     if (paging) restorePageFocus($('view'), paging.dataset.pageScope, paging.dataset.pageAction);
     else if (restore)
       [...$('view').querySelectorAll('button')]
@@ -274,16 +397,22 @@ function render() {
   $('last-updated').textContent =
     `${state.offline ? 'Last sample · ' : ''}${age(s.captured_at_ms)}`;
   $('preview-banner').hidden = s.source !== 'preview';
-  if (['device-search', 'operation-search', 'operation-state'].includes(focused) && $(focused)) {
+  if (
+    (Object.hasOwn(SEARCH_FILTERS, focused) || Object.hasOwn(SELECT_FILTERS, focused)) &&
+    $(focused)
+  ) {
     $(focused).focus({ preventScroll: true });
-    if (selection) $(focused).setSelectionRange(...selection);
+    if (selection && typeof $(focused).setSelectionRange === 'function')
+      $(focused).setSelectionRange(...selection);
   }
 }
+
 function schedule() {
   clearTimeout(state.timer);
   if (state.auto && !document.hidden && state.session && adminRoute())
     state.timer = setTimeout(refresh, 5000);
 }
+
 async function showLogin(message = '') {
   closeQuickOpen();
   state.authEpoch++;
@@ -291,7 +420,7 @@ async function showLogin(message = '') {
   state.refreshController?.abort();
   state.loading = false;
   state.session = null;
-  $('admin-identity').textContent = '';
+  syncProfileRail(null, { prefix: 'admin', admin: true });
   state.reconnecting = false;
   clearTimeout(state.reconnectTimer);
   document.title = 'Sign in · Gamja';
@@ -304,6 +433,7 @@ async function showLogin(message = '') {
   state.lastMarkup = '';
   $('boot-screen').hidden = true;
   $('login-screen').hidden = false;
+  applyStaticI18n();
   if ($('device-dialog').open) $('device-dialog').close();
   if ($('operation-dialog').open) $('operation-dialog').close();
   closeMenu();
@@ -312,15 +442,21 @@ async function showLogin(message = '') {
   try {
     state.authStatus = await api.getAuthStatus();
     const a = state.authStatus,
-      local = a.local_admin_initialized && !a.local_admin_disabled;
+      local = a.local_admin_initialized && !a.local_admin_disabled,
+      sso = !!(a.oidc_configured || a.saml_configured);
     $('oidc-login').hidden = !a.oidc_configured;
+    if ($('saml-login')) {
+      $('saml-login').hidden = !a.saml_configured;
+      if (a.saml_label) $('saml-login').textContent = `Sign in with ${a.saml_label}`;
+    }
     $('login-form').hidden = !local;
-    $('login-divider').hidden = !(local && a.oidc_configured);
-    $('login-unavailable').hidden = local || a.oidc_configured;
+    $('login-divider').hidden = !(local && sso);
+    $('login-unavailable').hidden = local || sso;
   } catch {
     showConnectionFailure();
   }
 }
+
 function showConnectionFailure() {
   document.title = 'Connection unavailable · Gamja';
   $('login-screen').hidden = true;
@@ -328,6 +464,7 @@ function showConnectionFailure() {
   $('boot-screen').hidden = false;
   $('boot-content').innerHTML = stateView('offline', { session: true, full: true });
 }
+
 async function connect() {
   if (state.booting) return;
   state.booting = true;
@@ -343,6 +480,7 @@ async function connect() {
     state.booting = false;
   }
 }
+
 async function refresh() {
   if (!adminRoute()) return portal.refresh();
   if (state.loading || !state.session) return;
@@ -366,7 +504,8 @@ async function refresh() {
     } catch {
       state.authStatus = null;
     }
-    if (page() === 'cluster') {
+    const curPage = canonicalPage(page());
+    if (curPage === 'cluster') {
       try {
         state.clusterSnapshot = await api.getClusterSnapshot({ signal: controller.signal });
       } catch {
@@ -376,6 +515,25 @@ async function refresh() {
         state.auditLog = await api.getAuditLog({}, { signal: controller.signal });
       } catch {
         state.auditLog = null;
+      }
+    }
+    if (curPage === 'activity') {
+      try {
+        state.auditLog = await api.getAuditLog({}, { signal: controller.signal });
+      } catch {
+        state.auditLog = null;
+      }
+    }
+    if (curPage === 'access') {
+      try {
+        state.rbacPolicy = await api.getRbac();
+      } catch {
+        state.rbacPolicy = null;
+      }
+      try {
+        state.directory = await api.getDirectory({ signal: controller.signal });
+      } catch {
+        state.directory = null;
       }
     }
     if (epoch !== state.authEpoch || !adminRoute()) return;
@@ -416,6 +574,7 @@ async function refresh() {
     }
   }
 }
+
 async function enter(session) {
   updateSession(session);
   $('login-password').value = '';
@@ -456,12 +615,38 @@ $('login-form').addEventListener('submit', async (event) => {
     $('login-submit').disabled = false;
   }
 });
+
 $('refresh').addEventListener('click', refresh);
+
+document.addEventListener('change', (event) => {
+  if (event.target.matches('[data-space-select]')) {
+    const next = event.target.value;
+    document.querySelectorAll('[data-space-select]').forEach((sel) => {
+      sel.value = next;
+      syncSelect(sel);
+    });
+    location.hash = next === 'admin' ? '#/admin/overview' : '#/buckets';
+    return;
+  }
+  if (event.target.matches('[data-lang-select]')) {
+    setLocale(event.target.value);
+    document.querySelectorAll('[data-lang-select]').forEach((sel) => syncSelect(sel));
+    syncProfileRail(state.session, { prefix: 'admin', admin: true });
+    if (adminRoute()) {
+      state.lastMarkup = '';
+      render();
+    } else {
+      portal.refresh();
+    }
+  }
+});
+
 document.addEventListener('click', (event) => {
   const retry = event.target.closest('[data-retry]');
   if (retry?.dataset.retry === 'session') connect();
   if (retry?.dataset.retry === 'telemetry') refresh();
 });
+
 $('auto-refresh').addEventListener('click', () => {
   state.auto = !state.auto;
   $('auto-refresh').textContent = `Auto-refresh ${state.auto ? 'on' : 'off'}`;
@@ -469,6 +654,7 @@ $('auto-refresh').addEventListener('click', () => {
   if (state.auto) refresh();
   else clearTimeout(state.timer);
 });
+
 async function logout() {
   if (!state.session) return;
   $('logout').disabled = true;
@@ -482,6 +668,7 @@ async function logout() {
   }
 }
 $('logout').addEventListener('click', logout);
+
 function downloadJSON(json, filename) {
   const blob = new Blob([json], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -491,6 +678,7 @@ function downloadJSON(json, filename) {
   anchor.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
 $('export').addEventListener('click', () => {
   if (!state.snapshot) return;
   downloadJSON(
@@ -499,34 +687,141 @@ $('export').addEventListener('click', () => {
   );
   toast('Snapshot exported.');
 });
+
 $('view').addEventListener('submit', async (event) => {
+  if (event.target.id === 'scim-token-form') {
+    event.preventDefault();
+    if (!state.session) return;
+    const name = $('scim-token-name')?.value?.trim();
+    if (!name) return;
+    try {
+      state.issuedScimToken = await api.createScimToken(name, state.session.csrf_token);
+      state.directory = await api.getDirectory();
+      render();
+      toast('SCIM token created.');
+    } catch {
+      toast('Could not create SCIM token.');
+    }
+    return;
+  }
+  if (event.target.id === 'rbac-editor-form') {
+    event.preventDefault();
+    if (!state.session) return;
+    const scopes = ($('rbac-scopes')?.value || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const defaultRole = $('rbac-default-role')?.value?.trim() || null;
+    const policyCsv = $('rbac-csv')?.value || '';
+    const settings = { scopes, default_role: defaultRole, policy_csv: policyCsv };
+    state.rbacDraft = settings;
+    try {
+      await api.saveRbac(settings, state.session.csrf_token);
+      state.rbacPolicy = await api.getRbac();
+      state.rbacDraft = null;
+      state.rbacFeedback = 'Policy saved and applied to all active sessions.';
+      render();
+      toast('RBAC policy saved.');
+    } catch {
+      state.rbacFeedback = 'Policy rejected. Check rule syntax, scopes, and role names.';
+      render();
+    }
+    return;
+  }
   if (event.target.id !== 'placement-form') return;
   event.preventDefault();
-  if (!state.session || state.placementBusy || !state.snapshot?.management?.includes('plan_placement')) return;
-  const file = $('placement-file').files[0];
-  resetPlacement();
-  if (!file || !file.size || file.size > 64 * 1024) {
-    state.placementError = 'Choose an inventory JSON file no larger than 64 KiB.';
-    render();
+  if (!state.session || state.placementBusy || !state.snapshot?.management?.includes('plan_placement'))
     return;
+  const preset = $('placement-preset')?.value || state.placementPreset || 'current';
+  resetPlacement();
+  let payload;
+  if (preset === 'file') {
+    const file = $('placement-file')?.files?.[0];
+    if (!file || !file.size || file.size > 64 * 1024) {
+      state.placementError = 'Choose an inventory JSON file no larger than 64 KiB.';
+      render();
+      return;
+    }
+    payload = file;
+  } else {
+    const snap = state.snapshot;
+    const totalCap =
+      (snap.devices || []).reduce((sum, d) => sum + (Number(d.capacity_bytes) || 0), 0) ||
+      107374182400;
+    const inventoryDoc =
+      preset === 'current'
+        ? {
+            revision: 1,
+            pools: [
+              {
+                pool: snap.volume?.id || '01000000000000000000000000000000',
+                node: snap.runtime?.name || 'pool-node',
+                capacity_bytes: totalCap,
+                unavailable_bytes: Math.min(totalCap, Math.floor(totalCap * 0.1)),
+                protocols: ['s3'],
+              },
+            ],
+            units: [
+              {
+                id: { protocol: 's3', resource: 'sample-bucket', shard: 0 },
+                bytes: 1073741824,
+              },
+            ],
+            drain_nodes: [],
+          }
+        : {
+            revision: 1,
+            pools: [
+              {
+                pool: '01000000000000000000000000000000',
+                node: 'node-a',
+                capacity_bytes: 107374182400,
+                unavailable_bytes: 10737418240,
+                protocols: ['s3'],
+              },
+              {
+                pool: '02000000000000000000000000000000',
+                node: 'node-b',
+                capacity_bytes: 107374182400,
+                unavailable_bytes: 10737418240,
+                protocols: ['s3'],
+              },
+              {
+                pool: '03000000000000000000000000000000',
+                node: 'node-c',
+                capacity_bytes: 107374182400,
+                unavailable_bytes: 10737418240,
+                protocols: ['s3'],
+              },
+            ],
+            units: [
+              {
+                id: { protocol: 's3', resource: 'example-bucket', shard: 0 },
+                bytes: 1073741824,
+              },
+            ],
+            drain_nodes: [],
+          };
+    payload = new Blob([JSON.stringify(inventoryDoc)], { type: 'application/json' });
   }
   const auth = state.authEpoch;
   state.placementBusy = true;
   render();
   try {
-    const json = await api.previewPlacement(file, state.session.csrf_token);
+    const json = await api.previewPlacement(payload, state.session.csrf_token);
     if (auth !== state.authEpoch) return;
     state.placement = JSON.parse(json);
     state.placementJSON = json;
   } catch (error) {
     if (auth !== state.authEpoch) return;
-    state.placementError = ({
-      400: 'Check the inventory JSON, Pool IDs and revision.',
-      401: 'Sign in again to preview placement.',
-      403: 'This session does not have permission to preview placement.',
-      409: 'A management operation is active. Wait for it to finish, then try again.',
-      429: 'No placement fits the capacity in this inventory.',
-    })[error.status] || 'Placement preview could not be completed.';
+    state.placementError =
+      {
+        400: 'Check the inventory JSON, Pool IDs and revision.',
+        401: 'Sign in again to preview placement.',
+        403: 'This session does not have permission to preview placement.',
+        409: 'A management operation is active. Wait for it to finish, then try again.',
+        429: 'No placement fits the capacity in this inventory.',
+      }[error.status] || 'Placement preview could not be completed.';
   } finally {
     if (auth === state.authEpoch) {
       state.placementBusy = false;
@@ -534,6 +829,7 @@ $('view').addEventListener('submit', async (event) => {
     }
   }
 });
+
 $('mobile-menu').addEventListener('click', () => {
   const open = document.body.classList.toggle('sidebar-open');
   $('mobile-menu').setAttribute('aria-expanded', String(open));
@@ -547,6 +843,7 @@ $('admin-op-close')?.addEventListener('click', () => {
   state.pendingAdminOp = null;
   $('admin-op-dialog').close();
 });
+
 $('admin-op-form')?.addEventListener('submit', async (event) => {
   event.preventDefault();
   if (!state.session || !state.pendingAdminOp) return;
@@ -578,6 +875,13 @@ $('admin-op-form')?.addEventListener('submit', async (event) => {
     $('admin-op-submit').disabled = false;
   }
 });
+
+function formatCapacityLabel(mib) {
+  if (mib >= 1024 && mib % 1024 === 0) return `${mib / 1024} GiB`;
+  if (mib >= 1024) return `${(mib / 1024).toFixed(1)} GiB`;
+  return `${mib} MiB`;
+}
+
 function imageCapacity() {
   const field = $('operation-capacity');
   if (!field) return;
@@ -587,21 +891,40 @@ function imageCapacity() {
     field.required = ['new_image_path', 'unverified_image'].includes(status);
     field.disabled = status === 'unverified_device';
     if (field.disabled) field.value = '';
+    syncSelect(field);
     return;
   }
   if (state.operation !== 'grow') return;
   const device = state.snapshot.devices.find((d) => String(d.id) === $('operation-device').value);
   const image = device?.kind === 'image';
-  $('operation-capacity').disabled = !image;
-  $('operation-capacity').required = image;
+  field.disabled = !image;
+  field.required = image;
   if (image) {
     const current = Math.ceil(
       Math.max(device.capacity_bytes, device.observed_capacity_bytes) / 1048576,
     );
-    $('operation-capacity').min = current;
-    $('operation-capacity').value = current;
-  } else $('operation-capacity').value = '';
+    const choices = [
+      ...new Set([
+        current,
+        current + 128,
+        current + 512,
+        current + 1024,
+        current + 4096,
+        current + 16384,
+        current + 65536,
+      ]),
+    ];
+    field.innerHTML = choices
+      .map((mib) => `<option value="${mib}">${e(formatCapacityLabel(mib))}</option>`)
+      .join('');
+    field.value = String(choices[1] ?? current);
+  } else {
+    field.innerHTML = `<option value="">${e(t('op.size.auto'))}</option>`;
+    field.value = '';
+  }
+  syncSelect(field);
 }
+
 async function reconnect(previous) {
   if (!state.reconnecting) return;
   try {
@@ -630,9 +953,11 @@ async function reconnect(previous) {
   }
   state.reconnectTimer = setTimeout(() => reconnect(previous), 2000);
 }
+
 $('operation-fields').addEventListener('change', (event) => {
   if (['operation-device', 'operation-candidate'].includes(event.target.id)) imageCapacity();
 });
+
 $('operation-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   if (!state.session || !state.snapshot) return;
@@ -673,7 +998,10 @@ $('operation-form').addEventListener('submit', async (event) => {
       return;
     }
     $('operation-dialog').close();
-    state.snapshot.jobs = [job, ...state.snapshot.jobs.filter((j) => j.id !== job.id)].slice(0, 16);
+    state.snapshot.jobs = [job, ...state.snapshot.jobs.filter((j) => j.id !== job.id)].slice(
+      0,
+      16,
+    );
     location.hash = '#/admin/activity';
     render();
     toast('Operation started.');
@@ -689,128 +1017,121 @@ $('operation-form').addEventListener('submit', async (event) => {
     $('operation-submit').disabled = false;
   }
 });
+
 $('view').addEventListener('input', (event) => {
-  if (event.target.id === 'device-search') {
-    state.query = event.target.value;
-    state.devicePage = 1;
-    render();
-  }
-  if (event.target.id === 'operation-search' && !event.isComposing) {
-    state.operationQuery = event.target.value;
-    state.operationPage = 1;
-    render();
-  }
-});
-$('view').addEventListener('change', (event) => {
-  if (event.target.id !== 'operation-state') return;
-  state.operationState = event.target.value;
-  state.operationPage = 1;
+  const cfg = SEARCH_FILTERS[event.target.id];
+  if (!cfg || (!cfg.immediate && event.isComposing)) return;
+  state[cfg.key] = event.target.value;
+  if (cfg.resetPage) state[cfg.resetPage] = 1;
   render();
 });
-$('view').addEventListener('click', (event) => {
-  if (event.target.closest('[data-download-placement]')) {
-    if (state.placementJSON && state.snapshot?.management?.includes('plan_placement'))
-      downloadJSON(state.placementJSON, 'gamja-placement-plan.json');
+
+$('view').addEventListener('change', (event) => {
+  const filterCfg = SELECT_FILTERS[event.target.id];
+  if (filterCfg) {
+    state[filterCfg.key] = event.target.value;
+    if (filterCfg.resetPage) state[filterCfg.resetPage] = 1;
+    render();
     return;
   }
-  if (event.target.closest('[data-placement-example]')) {
-    if (state.snapshot?.management?.includes('plan_placement')) {
-      downloadJSON(JSON.stringify({
-        revision: 1,
-        pools: [{
-          pool: '01000000000000000000000000000000',
-          node: 'example-node',
-          capacity_bytes: 107374182400,
-          unavailable_bytes: 10737418240,
-          protocols: ['s3'],
-        }],
-        units: [{ id: { protocol: 's3', resource: 'example-bucket', shard: 0 }, bytes: 1073741824 }],
-        drain_nodes: [],
-      }, null, 2), 'gamja-inventory-example.json');
+  if (event.target.id === 'placement-preset') {
+    state.placementPreset = event.target.value;
+    if ($('placement-file-row')) $('placement-file-row').hidden = event.target.value !== 'file';
+    return;
+  }
+  if (event.target.matches('[data-agent-action]')) {
+    const opt = event.target.selectedOptions?.[0];
+    const card = event.target.closest('.agent-card') || event.target.closest('.action-picker-wrap');
+    const runBtn = card?.querySelector('[data-agent-run]');
+    const hint = card?.querySelector('[data-agent-hint]');
+    if (runBtn) runBtn.dataset.tooltip = opt?.dataset?.tooltip || '';
+    if (hint) hint.textContent = opt?.dataset?.tooltip || '';
+    return;
+  }
+  if (event.target.id === 'management-action-select') {
+    const opt = event.target.selectedOptions?.[0];
+    const runBtn = $('view').querySelector('[data-manage-run]');
+    const hint = $('management-action-hint');
+    if (runBtn) {
+      runBtn.dataset.tooltip = opt?.dataset?.tooltip || '';
+      runBtn.disabled = !opt || opt.disabled;
     }
+    if (hint) hint.textContent = opt?.dataset?.tooltip || '';
     return;
   }
-  const copyPool = event.target.closest('[data-copy-pool]');
-  if (copyPool) {
-    const id = state.snapshot?.volume.id;
-    if (/^[0-9a-f]{32}$/i.test(id || '') && navigator.clipboard) {
-      const value = copyPool.dataset.copyPool === 'helm'
-        ? `storage:\n  expectedPoolId: "${id}"`
-        : `expected_pool_id = "${id}"`;
-      navigator.clipboard.writeText(value).then(
-        () => toast('Reconnect setting copied.'),
-        () => toast('Could not copy the reconnect setting.'),
-      );
-    } else toast('Could not copy the reconnect setting.');
-    return;
+  if (event.target.id === 'reconnect-format') {
+    const opt = event.target.selectedOptions?.[0];
+    const runBtn = $('view').querySelector('[data-copy-pool-run]');
+    if (runBtn) runBtn.dataset.tooltip = opt?.dataset?.tooltip || '';
   }
-  const paging = event.target.closest('[data-page-scope]');
-  if (paging && !paging.disabled) {
-    const key = { Devices: 'devicePage', Operations: 'operationPage' }[paging.dataset.pageScope];
-    const page = Number(paging.dataset.page);
-    if (key && Number.isSafeInteger(page) && page > 0) {
-      state[key] = page;
-      render();
-    }
-    return;
-  }
-  const clusterOp = event.target.closest('[data-cluster-op]');
-  if (clusterOp && state.session) {
-    const action = clusterOp.dataset.clusterOp;
-    const target = clusterOp.dataset.target || '';
-    const op = buildAdminOp(action, target, {
-      group: clusterOp.dataset.group,
-      expected_term: clusterOp.dataset.expectedTerm,
-      new_term: clusterOp.dataset.newTerm,
-      min_required_order: clusterOp.dataset.minOrder,
-      token_id: clusterOp.dataset.tokenId,
-      role: clusterOp.dataset.role,
+});
+
+function copyPoolReconnect(format) {
+  const id = state.snapshot?.volume.id;
+  if (/^[0-9a-f]{32}$/i.test(id || '') && navigator.clipboard) {
+    const value =
+      format === 'helm' ? `storage:\n  expectedPoolId: "${id}"` : `expected_pool_id = "${id}"`;
+    navigator.clipboard.writeText(value).then(
+      () => toast('Reconnect setting copied.'),
+      () => toast('Could not copy the reconnect setting.'),
+    );
+  } else toast('Could not copy the reconnect setting.');
+}
+
+function triggerClusterOp(action, target, extra, triggerEl) {
+  if (!state.session || !action) return;
+  const op = buildAdminOp(action, target, extra);
+  if (triggerEl) triggerEl.disabled = true;
+  api
+    .previewAdminOp(op, state.session.csrf_token)
+    .then((preview) => {
+      state.pendingAdminOp = { op, preview };
+      const expected = preview.expected_confirmation || '';
+      $('admin-op-title').textContent = `${t('op.confirm')}: ${preview.action}`;
+      $('admin-op-preview').innerHTML = previewSummary(preview);
+      $('admin-op-expected').textContent = expected;
+      $('admin-op-confirmation').innerHTML =
+        `<option value="">${e(t('op.select_placeholder'))}</option>${expected ? `<option value="${e(expected)}">${e(expected)}</option>` : ''}`;
+      $('admin-op-confirmation').value = '';
+      $('admin-op-error').hidden = true;
+      enhanceSelects($('admin-op-dialog'));
+      syncSelect($('admin-op-confirmation'));
+      $('admin-op-dialog').showModal();
+    })
+    .catch(() => {
+      toast('Could not prepare operation preview.');
+    })
+    .finally(() => {
+      if (triggerEl) triggerEl.disabled = false;
     });
-    clusterOp.disabled = true;
+}
+
+function triggerManageOp(name, triggerEl) {
+  if (!state.snapshot || !state.session || !name) return;
+  if (!(state.snapshot.management || []).includes(name)) return;
+  if (name === 'analyze') {
+    if (triggerEl) triggerEl.disabled = true;
     api
-      .previewAdminOp(op, state.session.csrf_token)
-      .then((preview) => {
-        state.pendingAdminOp = { op, preview };
-        $('admin-op-title').textContent = `Confirm ${preview.action}`;
-        $('admin-op-preview').innerHTML = previewSummary(preview);
-        $('admin-op-expected').textContent = preview.expected_confirmation;
-        $('admin-op-confirmation').value = '';
-        $('admin-op-error').hidden = true;
-        $('admin-op-dialog').showModal();
+      .operate({ operation: name }, '', state.session.csrf_token)
+      .then((job) => {
+        state.snapshot.jobs = [job, ...state.snapshot.jobs.filter((j) => j.id !== job.id)].slice(
+          0,
+          16,
+        );
+        location.hash = '#/admin/activity';
+        render();
+        toast('Analysis started.');
       })
       .catch(() => {
-        toast('Could not prepare operation preview.');
-      })
-      .finally(() => {
-        clusterOp.disabled = false;
+        toast('Analysis could not start.');
+        if (triggerEl) triggerEl.disabled = false;
       });
     return;
   }
-  const manage = event.target.closest('[data-manage]');
-  if (manage && state.snapshot && state.session) {
-    const name = manage.dataset.manage;
-    if (!(state.snapshot.management || []).includes(name)) return;
-    if (name === 'analyze') {
-      manage.disabled = true;
-      api
-        .operate({ operation: name }, '', state.session.csrf_token)
-        .then((job) => {
-          state.snapshot.jobs = [job, ...state.snapshot.jobs.filter((j) => j.id !== job.id)].slice(
-            0,
-            16,
-          );
-          location.hash = '#/admin/activity';
-          render();
-          toast('Analysis started.');
-        })
-        .catch(() => {
-          toast('Analysis could not start.');
-          manage.disabled = false;
-        });
-      return;
-    }
-    state.operation = name;
-    $('operation-title').textContent = {
+  state.operation = name;
+  $('operation-title').textContent = t(
+    `op.${name}`,
+    {
       grow: 'Expand device',
       join: 'Add device',
       drain: 'Drain owner',
@@ -818,17 +1139,212 @@ $('view').addEventListener('click', (event) => {
       restart: 'Restart owner',
       replace: 'Replace device',
       remove: 'Remove device',
-    }[name];
-    $('operation-fields').innerHTML = operationFields(state.snapshot, name);
-    $('operation-volume').textContent = state.snapshot.volume.id;
-    $('operation-confirmation').value = '';
-    $('operation-confirmation').hidden = false;
-    $('operation-confirm-label').hidden = false;
-    $('operation-submit').hidden = false;
-    $('operation-error').hidden = true;
-    imageCapacity();
-    enhanceSelects($('operation-fields'));
-    $('operation-dialog').showModal();
+    }[name],
+  );
+  $('operation-fields').innerHTML = operationFields(state.snapshot, name);
+  const volId = state.snapshot.volume.id;
+  $('operation-volume').textContent = volId;
+  $('operation-confirmation').innerHTML =
+    `<option value="">${e(t('op.select_placeholder'))}</option><option value="${e(volId)}">${e(volId)}</option>`;
+  $('operation-confirmation').value = '';
+  $('operation-confirmation').hidden = false;
+  $('operation-confirm-label').hidden = false;
+  $('operation-submit').hidden = false;
+  $('operation-error').hidden = true;
+  imageCapacity();
+  enhanceSelects($('operation-dialog'));
+  syncSelect($('operation-confirmation'));
+  syncSelect($('operation-capacity'));
+  $('operation-dialog').showModal();
+}
+
+function selectMasterRow(listAttr, detailAttr, stateKey, value, cast = (v) => v) {
+  state[stateKey] = cast(value);
+  const str = String(value);
+  $('view')
+    .querySelectorAll(`[${listAttr}]`)
+    .forEach((row) => {
+      const active = row.getAttribute(listAttr) === str;
+      row.classList.toggle('is-selected', active);
+      row.setAttribute('aria-pressed', String(active));
+    });
+  $('view')
+    .querySelectorAll(`[${detailAttr}]`)
+    .forEach((pane) => {
+      pane.hidden = pane.getAttribute(detailAttr) !== str;
+    });
+}
+
+$('view').addEventListener('click', (event) => {
+  for (const { listAttr, detailAttr, stateKey, cast } of MASTER_SELECTORS) {
+    const row = event.target.closest(`[${listAttr}]`);
+    if (row) {
+      if (stateKey === 'selectedNode') state.nodeDiskPage = 1;
+      selectMasterRow(listAttr, detailAttr, stateKey, row.getAttribute(listAttr), cast);
+      return;
+    }
+  }
+  const copyTextBtn = event.target.closest('[data-copy-text]');
+  if (copyTextBtn) {
+    const val = copyTextBtn.dataset.copyText || '';
+    navigator.clipboard?.writeText(location.origin + val).then(
+      () => toast('Endpoint URL copied.'),
+      () => toast('Could not copy URL.'),
+    );
+    return;
+  }
+  const scimRevoke = event.target.closest('[data-scim-token-revoke]');
+  if (scimRevoke && state.session) {
+    api
+      .revokeScimToken(scimRevoke.dataset.scimTokenRevoke, state.session.csrf_token)
+      .then(() => api.getDirectory())
+      .then((dir) => {
+        state.directory = dir;
+        render();
+        toast('SCIM token revoked.');
+      })
+      .catch(() => toast('Could not revoke token.'));
+    return;
+  }
+  const scimToggle = event.target.closest('[data-scim-user-toggle]');
+  if (scimToggle && state.session) {
+    const active = scimToggle.dataset.scimNext === 'true';
+    api
+      .setScimUserActive(scimToggle.dataset.scimUserToggle, active, state.session.csrf_token)
+      .then(() => api.getDirectory())
+      .then((dir) => {
+        state.directory = dir;
+        render();
+        toast(active ? 'User activated.' : 'User suspended.');
+      })
+      .catch(() => toast('Could not update user status.'));
+    return;
+  }
+  const rbacPreset = event.target.closest('[data-rbac-preset]');
+  if (rbacPreset) {
+    const snippets = {
+      'bucket-viewer':
+        'g, groups:storage-readers, role:viewer\np, role:viewer, buckets, get, documents, allow\np, role:viewer, objects, get, documents/team-a/*, allow\np, role:viewer, objects, get, documents/team-a/private/*, deny',
+      'share-editor':
+        'g, groups:share-editors, role:editor\np, role:editor, shares, get, dataset-*, allow\np, role:editor, files, *, dataset-*/*, allow',
+      'readonly-admin':
+        'g, groups:auditors, role:auditor\np, role:auditor, admin, access, *, allow\np, role:auditor, system, get, status, allow\np, role:auditor, devices, get, *, allow',
+    };
+    const add = snippets[rbacPreset.dataset.rbacPreset];
+    if (add && $('rbac-csv')) {
+      const current = $('rbac-csv').value.trim();
+      const nextCsv = current ? `${current}\n${add}` : add;
+      $('rbac-csv').value = nextCsv;
+      state.rbacDraft = {
+        scopes: ($('rbac-scopes')?.value || 'groups')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        default_role: $('rbac-default-role')?.value?.trim() || null,
+        policy_csv: nextCsv,
+      };
+    }
+    return;
+  }
+  if (event.target.closest('[data-download-placement]')) {
+    if (state.placementJSON && state.snapshot?.management?.includes('plan_placement'))
+      downloadJSON(state.placementJSON, 'gamja-placement-plan.json');
+    return;
+  }
+  if (event.target.closest('[data-placement-example]')) {
+    if (state.snapshot?.management?.includes('plan_placement')) {
+      downloadJSON(
+        JSON.stringify(
+          {
+            revision: 1,
+            pools: [
+              {
+                pool: '01000000000000000000000000000000',
+                node: 'example-node',
+                capacity_bytes: 107374182400,
+                unavailable_bytes: 10737418240,
+                protocols: ['s3'],
+              },
+            ],
+            units: [
+              { id: { protocol: 's3', resource: 'example-bucket', shard: 0 }, bytes: 1073741824 },
+            ],
+            drain_nodes: [],
+          },
+          null,
+          2,
+        ),
+        'gamja-inventory-example.json',
+      );
+    }
+    return;
+  }
+  const copyPoolRun = event.target.closest('button[data-copy-pool-run]');
+  if (copyPoolRun) {
+    copyPoolReconnect($('reconnect-format')?.value || 'helm');
+    return;
+  }
+  const copyPool = event.target.closest('button[data-copy-pool]');
+  if (copyPool) {
+    copyPoolReconnect(copyPool.dataset.copyPool);
+    return;
+  }
+  const paging = event.target.closest('[data-page-scope]');
+  if (paging && !paging.disabled) {
+    const key = PAGE_SCOPES[paging.dataset.pageScope];
+    const pageNum = Number(paging.dataset.page);
+    if (key && Number.isSafeInteger(pageNum) && pageNum > 0) {
+      state[key] = pageNum;
+      render();
+    }
+    return;
+  }
+  const agentRun = event.target.closest('button[data-agent-run]');
+  if (agentRun && state.session) {
+    const card = agentRun.closest('.agent-card') || agentRun.closest('.action-picker-wrap');
+    const select = card?.querySelector('[data-agent-action]');
+    const opt = select?.selectedOptions?.[0];
+    if (opt?.value) {
+      triggerClusterOp(
+        opt.value,
+        select.dataset.target || agentRun.dataset.target || '',
+        {
+          group: opt.dataset.group,
+          expected_term: opt.dataset.expectedTerm,
+          new_term: opt.dataset.newTerm,
+          min_required_order: opt.dataset.minOrder,
+        },
+        agentRun,
+      );
+    }
+    return;
+  }
+  const clusterOp = event.target.closest('button[data-cluster-op]');
+  if (clusterOp && state.session) {
+    triggerClusterOp(
+      clusterOp.dataset.clusterOp,
+      clusterOp.dataset.target || '',
+      {
+        group: clusterOp.dataset.group,
+        expected_term: clusterOp.dataset.expectedTerm,
+        new_term: clusterOp.dataset.newTerm,
+        min_required_order: clusterOp.dataset.minOrder,
+        token_id: clusterOp.dataset.tokenId,
+        role: clusterOp.dataset.role,
+      },
+      clusterOp,
+    );
+    return;
+  }
+  const manageRun = event.target.closest('button[data-manage-run]');
+  if (manageRun && state.snapshot && state.session) {
+    const opt = $('management-action-select')?.selectedOptions?.[0];
+    if (opt && !opt.disabled) triggerManageOp(opt.value, manageRun);
+    return;
+  }
+  const manage = event.target.closest('button[data-manage]');
+  if (manage && state.snapshot && state.session) {
+    triggerManageOp(manage.dataset.manage, manage);
     return;
   }
   const range = event.target.closest('[data-range]');
@@ -847,6 +1363,7 @@ $('view').addEventListener('click', (event) => {
     }
   }
 });
+
 window.addEventListener('hashchange', () => {
   closeMenu();
   activateRoute();
@@ -858,6 +1375,10 @@ document.addEventListener('visibilitychange', () => {
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') closeMenu();
 });
+
+applyStaticI18n();
+enhanceSelects(document);
+document.querySelectorAll('[data-lang-select]').forEach((sel) => syncSelect(sel));
 await connect();
 setInterval(() => {
   if (!document.hidden && state.snapshot)

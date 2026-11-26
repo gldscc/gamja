@@ -116,10 +116,7 @@ fn prefix_upper_bound(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        collections::BTreeMap,
-        sync::{Arc, Mutex},
-    };
+    use std::sync::{Arc, Mutex};
     struct Rows {
         rows: Vec<String>,
         calls: Mutex<Vec<Option<String>>>,
@@ -163,9 +160,7 @@ mod tests {
         let rbac = policy.bind(&crate::identity::Identity {
             issuer: "https://idp".into(),
             subject: "reader".into(),
-            groups: vec![],
-            roles: vec![],
-            claims: BTreeMap::new(),
+            ..Default::default()
         });
         Access {
             is_admin: false,

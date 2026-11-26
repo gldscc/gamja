@@ -110,7 +110,7 @@ impl Authority {
                 {
                     return Err(Error::Unauthorized);
                 }
-                let policy = self.config.rbac.as_ref().ok_or(Error::Unauthorized)?;
+                let policy = self.active_rbac().ok_or(Error::Unauthorized)?;
                 let bound = policy.bind(&identity);
                 crate::user::Access {
                     is_admin: false,
@@ -172,7 +172,7 @@ impl Authority {
             }
             let header = header.to_str().map_err(|_| Error::Unauthorized)?;
             let (scheme, token) = header.split_once(' ').ok_or(Error::Unauthorized)?;
-            if !scheme.eq_ignore_ascii_case("bearer") || self.config.rbac.is_none() {
+            if !scheme.eq_ignore_ascii_case("bearer") || self.active_rbac().is_none() {
                 return Err(Error::Unauthorized);
             }
             let (identity, expires) = self.verify_external(token, None).await?;

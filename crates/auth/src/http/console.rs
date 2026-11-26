@@ -84,7 +84,7 @@ impl Authority {
         }
         if method == Method::GET && path == "/console/api/cluster/snapshot" {
             self.console_session(cookie).await?;
-            if self.config.rbac.is_some() {
+            if self.active_rbac().is_some() {
                 let access = self.session_access(cookie, None).await?;
                 if !access.resource("system", "get", "status") {
                     return Err(Error::Unauthorized);
@@ -109,7 +109,7 @@ impl Authority {
         }
         if method == Method::GET && path == "/console/api/admin/audit" {
             self.console_session(cookie).await?;
-            if self.config.rbac.is_some() {
+            if self.active_rbac().is_some() {
                 let access = self.session_access(cookie, None).await?;
                 let (resource, action, object) =
                     crate::rbac::operation("audit_list", "*", None).ok_or(Error::Unauthorized)?;
@@ -153,7 +153,7 @@ impl Authority {
         if method == Method::GET && path == "/console/api/snapshot" {
             self.console_session(cookie).await?;
             let mut bytes = console.snapshot().await?;
-            if self.config.rbac.is_some() {
+            if self.active_rbac().is_some() {
                 let access = self.session_access(cookie, None).await?;
                 if !access.resource("system", "get", "status") {
                     return Err(Error::Unauthorized);

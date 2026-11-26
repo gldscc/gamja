@@ -6,6 +6,7 @@
   cursor: pointer;
   font-size: 12px;
   font-weight: 500;
+  color: var(--ink);
 }
 .registry-list {
   max-height: 65vh;
@@ -32,14 +33,14 @@
   display: block;
   color: var(--muted);
   margin-top: 4px;
-  font-size: 9px;
+  font-size: 10px;
   font-weight: 400;
 }
 .registry-image-row .registry-media {
   flex: 0 1 220px;
   margin-left: auto;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 400;
   overflow-wrap: anywhere;
 }
@@ -51,7 +52,7 @@
 }
 .registry-size small {
   display: block;
-  font-size: 9px;
+  font-size: 10px;
   color: var(--muted);
 }
 .registry-facts strong,
@@ -70,7 +71,8 @@
   font-family: var(--mono);
   font-size: 11px;
   line-height: 1.6;
-  background: #fcfcfc;
+  background: var(--canvas);
+  color: var(--ink);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -79,6 +81,7 @@
   border: 1px solid var(--line);
   border-radius: 7px;
   background: var(--soft);
+  color: var(--ink);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-family: var(--mono);
@@ -87,6 +90,7 @@
 .registry-commands p,
 .registry-note {
   font-size: 11px;
+  color: var(--muted);
 }
 .registry-note {
   padding: 12px 22px;
@@ -105,11 +109,7 @@
   height: 16px;
   padding: 0;
   margin: 0;
-  accent-color: #161616;
-}
-#file-delete-confirm {
-  min-height: 16px;
-  padding: 0;
+  accent-color: var(--ink);
 }
 @media (max-width: 800px) {
   .registry-image-row .registry-media {
@@ -117,13 +117,6 @@
   }
   .registry-image-row .registry-size {
     flex-basis: 70px;
-    font-size: 10px;
-  }
-  .user-navigation {
-    flex-wrap: wrap;
-    gap: 16px;
-  }
-  .user-navigation > a:first-child {
-    flex: 0 0 100%;
+    font-size: 11px;
   }
 }

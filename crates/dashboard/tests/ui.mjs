@@ -123,7 +123,9 @@ test('product UI is English-only and has no marketing taglines', async () => {
       if (entry.isDirectory()) await inspect(path);
       else {
         const source = await readFile(path, 'utf8');
-        assert(!/[\uac00-\ud7af]/.test(source), `${path.pathname}: unexpected Korean UI text`);
+        if (entry.name !== 'i18n.mjs') {
+          assert(!/[\uac00-\ud7af]/.test(source), `${path.pathname}: unexpected Korean UI text`);
+        }
         assert(
           !/BUILT FOR WHAT MATTERS|EMBEDDED BY DESIGN|YOUR STORAGE, AT A GLANCE|STORAGE, WITH CLARITY/i.test(
             source,
@@ -175,7 +177,8 @@ test('management reflects capabilities and never injects configured paths', () =
   assert(operationFields(s, 'join').includes('&lt;script&gt;'));
   s.devices[0].path = s.candidates[0];
   assert.match(management(s), /data-manage="join" disabled/);
-  assert(!operationFields(s, 'join').includes('<option'));
+  const candidateSelect = operationFields(s, 'join').match(/<select id="operation-candidate"[\s\S]*?<\/select>/)?.[0] || '';
+  assert(!candidateSelect.includes('<option'));
   assert.equal(analysis(s), '');
   s.management.push('analyze');
   assert(analysis(s).includes('Run Analyze capacity'));
@@ -389,12 +392,18 @@ test('bucket landing never loads objects until a bucket is selected and denied l
 });
 
 test('list pages are bounded, clamp after filtering and preserve every row exactly once', async () => {
-  const { pageWindow, pagination } = await import('../ui/app/controls/pagination.mjs');
+  const { pageWindow, pageTokens, pagination } = await import('../ui/app/controls/pagination.mjs');
   assert.deepEqual(pageWindow(41, 3), { page: 3, pages: 3, start: 40, end: 41, total: 41 });
   assert.equal(pageWindow(2, 99).page, 1);
   assert.equal(pageWindow(100, -1).page, 1);
   assert.equal(pageWindow(100, NaN).page, 1);
-  assert.equal(pagination('Buckets', pageWindow(20, 1)), '');
+  assert.deepEqual(pageTokens(1, 1), [1]);
+  assert.deepEqual(pageTokens(1, 6), [1, 2, '…', 5, 6]);
+  assert.deepEqual(pageTokens(5, 10), [1, '…', 4, 5, 6, '…', 10]);
+  const singlePager = pagination('Buckets', pageWindow(20, 1));
+  assert(singlePager.includes('data-pagination="Buckets"'));
+  assert(singlePager.includes('1–20 / 20'));
+  assert(singlePager.includes('Page 1 of 1'));
   const { buckets, objects } = await import('../ui/app/user/views.mjs');
   const names = Array.from({ length: 41 }, (_, i) => `bucket-${String(i).padStart(2, '0')}`);
   const seen = [];
@@ -405,7 +414,12 @@ test('list pages are bounded, clamp after filtering and preserve every row exact
     assert(html.includes('class="navigation-cell"><a class="listing-link"'));
   }
   assert.deepEqual(seen, names);
-  assert(!buckets(names, 'bucket-40', 99).includes('pagination-position'));
+  const filteredSingle = buckets(names, 'bucket-40', 99);
+  assert(filteredSingle.includes('paged-surface'));
+  assert(filteredSingle.includes('Page 1 of 1'));
+  const emptyBuckets = buckets([], '', 1);
+  assert(emptyBuckets.includes('paged-surface'));
+  assert(emptyBuckets.includes('data-pagination="Buckets"'));
   const folders = objects(
     { objects: [], prefixes: ['docs/team/'], next_cursor: null },
     'docs/',
@@ -1341,4 +1355,731 @@ test('cluster view renders Phase 6 Online GC, snapshot pin alerts, Tier 2 auto-s
       token_id: 'aabbccdd11223344aabbccdd11223344',
     },
   );
+});
+
+test('non-expert UX enhancements render health verdicts, progressive disclosure, caution separation, and cluster tooltips', async () => {
+  const { cluster } = await import('../ui/app/views/cluster.mjs');
+  const { descriptions } = await import('../ui/app/controls/tooltip.mjs');
+
+  const healthyOverview = overview(snapshot);
+  assert(healthyOverview.includes('class="health-verdict '));
+  assert(healthyOverview.includes('All systems healthy'));
+
+  const fencedSnapshot = structuredClone(snapshot);
+  fencedSnapshot.runtime.state = 'fenced';
+  const fencedOverview = overview(fencedSnapshot);
+  assert(fencedOverview.includes('is-attention'));
+  assert(fencedOverview.includes('Writes fenced'));
+
+  const clusterHtml = cluster(snapshot, {
+    clusterSnapshot: {
+      mode: 'cluster',
+      cluster_id: 'ux-demo',
+      revision: 3,
+      term: 2,
+      committed_order: 10,
+      applied_order: 10,
+      quorum_size: 2,
+      ca_sha256_pin: '0123456789abcdef',
+      active_join_tokens: 0,
+      issued_certs_count: 2,
+      controllers: [],
+      agents: [
+        {
+          node_id: 'agent-ux',
+          rpc_addr: '127.0.0.1:7000',
+          node_state: 'active',
+          disk: { capacity_bytes: 1000, committed_bytes: 250, reusable_bytes: 50, gc_runs_total: 1 },
+          memory: { used_bytes: 100, budget_bytes: 400, s3_fifo_hits_total: 9, s3_fifo_misses_total: 1 },
+        },
+      ],
+    },
+    auditLog: { head_seq: 1, entries: [] },
+  });
+  assert(clusterHtml.includes('class="cluster-summary-bar"'));
+  assert(clusterHtml.includes('<details class="tech-details">'));
+  assert(clusterHtml.includes('Technical diagnostics'));
+  assert(clusterHtml.includes('action-group-caution'));
+  assert(clusterHtml.includes('Routine maintenance'));
+  assert(descriptions['Trigger GC']);
+  assert(descriptions['Drain']);
+});
+
+test('redesigned user workspace shell, account range matrix, and admin OIDC/SAML/SCIM access view render safely without I/O', async () => {
+  const html = await readFile(new URL('../ui/index.html', import.meta.url), 'utf8');
+  assert(html.includes('class="user-sidebar"'));
+  assert(html.includes('id="user-profile-popover"'));
+  assert(!html.includes('class="user-rail-status"'));
+  assert(!html.includes('id="user-scope-pill"'));
+  assert(!html.includes('id="user-range-strip"'));
+  assert(html.includes('id="saml-login"'));
+
+  const { account, buckets } = await import('../ui/app/user/views.mjs');
+  const session = {
+    principal: 'alice',
+    provider: 'saml',
+    is_admin: false,
+    role: 'role:viewer',
+    expires_at: 2000000000,
+    viewer_range: {
+      access_level: 'scoped_editor',
+      provider: 'saml',
+      display_name: '<Alice>',
+      email: 'alice@example.com',
+      scim_managed: true,
+      scim_active: true,
+      groups: ['finance-team'],
+      permissions_revision: 'rev123',
+      spaces: {
+        buckets: {
+          accessible: true,
+          can_create: false,
+          can_write: true,
+          can_delete: false,
+          count: 1,
+          targets: [
+            {
+              id: 'documents',
+              name: 'documents',
+              access: 'read_write',
+              read_only: false,
+              allow_patterns: ['objects:*:documents/team-a/*'],
+              deny_patterns: ['objects:*:documents/team-a/private/*'],
+            },
+          ],
+        },
+        files: { accessible: false, can_create: false, can_write: false, can_delete: false, webdav: false, count: 0, targets: [] },
+        registry: { configured: true, accessible: true, can_catalog: true, can_pull: true, can_push: false, can_delete: false, patterns: ['team-a/*'] },
+      },
+      effective_rules: [
+        { resource: 'objects', action: '*', object: 'documents/team-a/*', effect: 'allow', source: 'role:viewer' },
+      ],
+    },
+  };
+
+  const bktHtml = buckets(['documents'], '', 1, [], session.viewer_range);
+  assert(bktHtml.includes('data-tooltip="'));
+  assert(bktHtml.includes('Read &amp; write'));
+
+  const accHtml = account(session);
+  assert(!accHtml.includes('<Alice>'));
+  assert(accHtml.includes('&lt;Alice&gt;'));
+  assert(accHtml.includes('documents/team-a/*'));
+  assert(accHtml.includes('Policy rules (1)'));
+
+  const { access } = await import('../ui/app/views/access.mjs');
+  const accessHtml = access(snapshot, {
+    authStatus: {
+      oidc_configured: true,
+      oidc_issuer: 'https://oidc.example.com',
+      saml_configured: true,
+      saml_entity_id: 'https://saml.example.com/idp',
+      scim_configured: true,
+      rbac_configured: true,
+      rbac_scopes: ['groups', 'scim_groups'],
+      rbac_revision: 'rev123',
+      local_admin_initialized: true,
+      local_admin_disabled: false,
+    },
+    session,
+    directory: {
+      scim_enabled: true,
+      users: [{ id: 'u1', user_name: '<img>', display_name: '<img>', email: 'u@x', active: true, groups: ['g1'], roles: [] }],
+      groups: [{ id: 'g1', display_name: 'team-a', members: [{ value: 'u1' }] }],
+      tokens: [{ id: 't1', name: 'okta', prefix: 'scim_abcd', revoked: false }],
+    },
+  });
+  assert(!accessHtml.includes('<img>'));
+  assert(accessHtml.includes('SAML 2.0'));
+  assert(accessHtml.includes('SCIM 2.0'));
+  assert(!accessHtml.includes('Preview viewer range'));
+});
+
+test('selection-based operations, hover tooltips, and EN/KO multi-language support work cleanly', async () => {
+  const html = await readFile(new URL('../ui/index.html', import.meta.url), 'utf8');
+  assert(html.includes('<select id="operation-confirmation"'));
+  assert(html.includes('<select id="admin-op-confirmation"'));
+  assert(html.includes('data-lang-select'));
+  assert(html.includes('/console/assets/brand/logo-inverse.svg'));
+
+  const { getLocale, setLocale, t } = await import('../ui/app/i18n.mjs');
+  const { management, operationFields, operations } = await import(
+    '../ui/app/views/management.mjs'
+  );
+  const opsSnap = structuredClone(snapshot);
+  opsSnap.management = ['analyze', 'join', 'grow', 'drain', 'plan_placement'];
+  opsSnap.jobs = [];
+  assert.equal(getLocale(), 'en');
+  const enOps = operations(opsSnap, { placementPreset: 'current' });
+  assert(enOps.includes('<select id="placement-preset">'));
+  assert(enOps.includes('data-tooltip="'));
+  assert(enOps.includes('<select id="management-action-select"'));
+  assert(enOps.includes('data-manage-run'));
+  assert(enOps.includes('id="management-action-hint"'));
+  const growFields = operationFields(opsSnap, 'grow');
+  assert(growFields.includes('<select id="operation-capacity"'));
+  assert(!growFields.includes('type="number"'));
+  assert(management(opsSnap).includes('Expand device'));
+  assert(overview(opsSnap).includes('All systems healthy'));
+  assert(volumes(opsSnap).includes('Registered capacity'));
+  assert(activity(opsSnap).includes('All statuses'));
+
+  setLocale('ko');
+  try {
+    assert.equal(getLocale(), 'ko');
+    assert.equal(t('nav.operations'), '풀 관리');
+    const koOps = operations(opsSnap, { placementPreset: 'sample' });
+    assert(koOps.includes('디바이스 확장'));
+    assert(koOps.includes('샘플 3노드 클러스터'));
+    assert(koOps.includes('data-tooltip="'));
+    assert(overview(opsSnap).includes('모든 시스템 정상'));
+    assert(volumes(opsSnap).includes('등록된 용량'));
+    assert(activity(opsSnap).includes('전체 상태'));
+  } finally {
+    setLocale('en');
+  }
+});
+
+test('cluster agent cards embed disk inventory and compact list-select actions', async () => {
+  const { cluster } = await import('../ui/app/views/cluster.mjs');
+  const html = cluster(snapshot, {
+    clusterSnapshot: {
+      mode: 'direct',
+      cluster_id: 'disk-demo',
+      controllers: [],
+      agents: [
+        {
+          node_id: 'agent-disk-1',
+          rpc_addr: '127.0.0.1:7000',
+          pool_id: 'pool-a',
+          node_state: 'active',
+          disk: { capacity_bytes: 2048, committed_bytes: 1024, reusable_bytes: 128, gc_runs_total: 2 },
+          memory: {},
+          devices: [
+            {
+              id: 0,
+              uuid: 'u0',
+              kind: 'image',
+              path: '/var/lib/<gamja>/disk0.img',
+              state: 'ready',
+              capacity_bytes: 2048,
+              committed_bytes: 1024,
+            },
+          ],
+        },
+        {
+          node_id: 'agent-disk-fallback',
+          rpc_addr: '127.0.0.1:7001',
+          pool_id: snapshot.volume.id,
+          node_state: 'cordoned',
+          disk: { capacity_bytes: 4096, committed_bytes: 512, reusable_bytes: 0, gc_runs_total: 0 },
+          memory: {},
+        },
+      ],
+    },
+    auditLog: { head_seq: 0, entries: [] },
+  });
+  assert(html.includes('<details class="tech-details agent-disks-details">'));
+  assert(html.includes('Disks (1)'));
+  assert(html.includes('/var/lib/&lt;gamja&gt;/disk0.img'));
+  assert(!html.includes('/var/lib/<gamja>/disk0.img'));
+  assert(html.includes(snapshot.devices[0].uuid));
+  assert(html.includes('<select class="action-select" data-agent-action'));
+  assert(html.includes('data-agent-run'));
+});
+
+test('custom dropdown and monochrome list styles cover all selects cleanly', async () => {
+  const css = await readFile(new URL('../ui/styles/select.css', import.meta.url), 'utf8');
+  assert(css.includes('.choice-native'));
+  assert(css.includes('.choice.is-compact'));
+  assert(css.includes('.choice.is-rail'));
+  assert(css.includes('.choice-group-label'));
+  assert(css.includes('.choice-option-desc'));
+  assert(css.includes('position: fixed'));
+  const selectMod = await import('../ui/app/controls/select.mjs');
+  assert.equal(typeof selectMod.enhanceSelects, 'function');
+  assert.equal(typeof selectMod.syncSelect, 'function');
+});
+
+test('unified bottom-left rail dock, 5-menu Admin IA, and master-detail views work consistently', async () => {
+  const html = await readFile(new URL('../ui/index.html', import.meta.url), 'utf8');
+  const userFooter = html.match(/<div class="user-sidebar-footer">[\s\S]*?<\/aside>/)?.[0] || '';
+  const userHeader = html.match(/<header class="user-header">[\s\S]*?<\/header>/)?.[0] || '';
+  const adminFooter = html.match(/<div class="sidebar-bottom">[\s\S]*?<\/aside>/)?.[0] || '';
+  const adminHeader = html.match(/<header class="topbar">[\s\S]*?<\/header>/)?.[0] || '';
+  assert(userFooter.includes('data-space-select') && userFooter.includes('data-lang-select'));
+  assert(adminFooter.includes('data-space-select') && adminFooter.includes('data-lang-select'));
+  assert(!userHeader.includes('data-lang-select') && !userHeader.includes('data-space-select'));
+  assert(!adminHeader.includes('data-lang-select') && !adminHeader.includes('data-space-select'));
+
+  const navMatches = [...html.matchAll(/data-nav="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(navMatches, ['overview', 'cluster', 'activity', 'volumes', 'access']);
+
+  const { navigation } = await import('../ui/app/user/navigation.mjs');
+  assert.equal(navigation('#/admin/nodes', true).page, 'nodes');
+  assert.equal(navigation('#/admin/pool', true).page, 'pool');
+
+  const { cluster } = await import('../ui/app/views/cluster.mjs');
+  const clHtml = cluster(snapshot, {
+    clusterSnapshot: {
+      mode: 'direct',
+      agents: [{ node_id: 'node-a', rpc_addr: '127.0.0.1:7000', disk: {}, memory: {} }],
+    },
+    auditLog: { head_seq: 0, entries: [] },
+  });
+  assert(clHtml.includes('class="master-detail"'));
+  assert(clHtml.includes('data-select-node="node-a"'));
+  assert(clHtml.includes('id="node-search"') && clHtml.includes('id="node-state-filter"'));
+
+  const volHtml = volumes(snapshot);
+  assert(volHtml.includes('class="master-detail"'));
+  assert(volHtml.includes('data-select-device="0"'));
+  assert(volHtml.includes('id="device-search"') && volHtml.includes('id="device-state-filter"'));
+
+  const actHtml = activity(snapshot, {
+    auditLog: {
+      head_seq: 1,
+      entries: [{ seq: 1, timestamp_ms: 1700000000000, actor: 'admin', actor_role: 'admin', action: 'gc_trigger', target: 'node-a', outcome: 'ok', detail: 'done', entry_hash: 'abcd' }],
+    },
+  });
+  assert(actHtml.includes('data-select-audit="1"'));
+  assert(actHtml.includes('id="audit-search"') && actHtml.includes('id="audit-outcome-filter"'));
+  assert(clHtml.includes('data-pagination="Nodes"'));
+  assert(volHtml.includes('data-pagination="Devices"'));
+  assert(actHtml.includes('data-pagination="Operations"') && actHtml.includes('data-pagination="Audit"'));
+
+  const multiAudit = Array.from({ length: 36 }, (_, i) => ({
+    seq: i + 1,
+    timestamp_ms: 1700000000000 + i * 1000,
+    actor: 'admin',
+    actor_role: 'admin',
+    action: 'gc_trigger',
+    target: 'node-a',
+    outcome: 'ok',
+    detail: `entry ${i + 1}`,
+    entry_hash: 'abcd',
+  }));
+  const pagedAuditHtml = activity(snapshot, { auditLog: { head_seq: 36, entries: multiAudit }, auditPage: 1 });
+  assert(pagedAuditHtml.includes('data-page-action="page-2"'));
+  assert(pagedAuditHtml.includes('class="page-ellipsis"'));
+  assert(pagedAuditHtml.includes('data-page-action="page-5"'));
+  assert(pagedAuditHtml.includes('data-page-action="page-6"'));
+});
+
+test('UI primitives, asset manifest, strict CSP, i18n parity, RBAC filters, and WCAG AA tokens hold', async () => {
+  const primitives = await import('../ui/app/views/primitives.mjs');
+  const rowHtml = primitives.masterRow({
+    attr: 'data-select-test',
+    value: '<xss>',
+    title: '<script>x</script>',
+    sub: '"sub"',
+    selected: true,
+  });
+  assert(rowHtml.includes('data-select-test="&lt;xss&gt;"'));
+  assert(rowHtml.includes('&lt;script&gt;x&lt;/script&gt;'));
+  assert(!rowHtml.includes('<script>'));
+
+  const kvHtml = primitives.keyValueList([['<b>Key</b>', 'val', { mono: true, title: '"tip"' }]]);
+  assert(kvHtml.includes('&lt;b&gt;Key&lt;/b&gt;'));
+  assert(kvHtml.includes('class="mono"'));
+
+  const { renderProfilePopover } = await import('../ui/app/user/views.mjs');
+  const popHtml = renderProfilePopover(
+    { principal: 'bob', provider: 'oidc', is_admin: true, role: '<bob>', viewer_range: { groups: ['<grp>'] } },
+    { admin: true },
+  );
+  assert(popHtml.includes('&lt;bob&gt;') && !popHtml.includes('<bob>'));
+  assert(popHtml.includes('&lt;grp&gt;') && !popHtml.includes('<grp>'));
+
+  const rbacHtml = access(snapshot, {
+    authStatus: { rbac_configured: true, rbac_scopes: ['groups'], local_admin_initialized: true },
+    rbacPolicy: {
+      policy_csv: 'p, role:reader, objects, read, docs/*, allow\np, role:reader, objects, delete, docs/*, deny',
+      revision: 'r1',
+    },
+    rbacQuery: 'delete',
+    rbacEffect: 'deny',
+  });
+  assert(rbacHtml.includes('id="rbac-search"') && rbacHtml.includes('id="rbac-effect-filter"'));
+  assert(rbacHtml.includes('delete') && !rbacHtml.includes('>read<'));
+
+  // Walk crates/dashboard/ui to verify asset registration, strict CSP, and complete i18n key parity
+  const uiRoot = new URL('../ui/', import.meta.url);
+  const walk = async (dirUrl, rel = '') => {
+    const out = [];
+    for (const entry of await readdir(dirUrl, { withFileTypes: true })) {
+      const nextRel = rel ? `${rel}/${entry.name}` : entry.name;
+      const nextUrl = new URL(`${entry.name}${entry.isDirectory() ? '/' : ''}`, dirUrl);
+      if (entry.isDirectory()) out.push(...(await walk(nextUrl, nextRel)));
+      else out.push({ rel: nextRel, url: nextUrl });
+    }
+    return out;
+  };
+  const uiFiles = await walk(uiRoot);
+  const assetsRs = await readFile(new URL('../src/assets/mod.rs', import.meta.url), 'utf8');
+  for (const { rel } of uiFiles) {
+    if (rel.endsWith('.mjs') || rel.endsWith('.css')) {
+      assert(assetsRs.includes(rel), `unregistered UI asset in assets/mod.rs: ${rel}`);
+    }
+  }
+
+  const i18nSource = await readFile(new URL('../ui/app/i18n.mjs', import.meta.url), 'utf8');
+  const dictMatch = i18nSource.match(/en:\s*\{([\s\S]*?)\n  \},\s*\n\s*ko:\s*\{([\s\S]*?)\n  \}/);
+  assert(dictMatch, 'i18n.mjs must define en and ko dictionaries');
+  const enKeys = new Set([...dictMatch[1].matchAll(/['"]([^'"]+)['"]\s*:/g)].map((m) => m[1]));
+  const koKeys = new Set([...dictMatch[2].matchAll(/['"]([^'"]+)['"]\s*:/g)].map((m) => m[1]));
+  assert.deepEqual([...enKeys].filter((k) => !koKeys.has(k)), [], 'EN keys missing in KO');
+  assert.deepEqual([...koKeys].filter((k) => !enKeys.has(k)), [], 'KO keys missing in EN');
+
+  for (const { rel, url } of uiFiles) {
+    if (!rel.endsWith('.html') && !rel.endsWith('.mjs')) continue;
+    const text = await readFile(url, 'utf8');
+    assert(!/\bstyle\s*=\s*["'`]/i.test(text), `inline style attribute forbidden by CSP in ${rel}`);
+    assert(!/\bon[a-z]+\s*=\s*["']/i.test(text), `inline event handler forbidden by CSP in ${rel}`);
+    if (rel.endsWith('.mjs') && rel !== 'app/i18n.mjs') {
+      for (const m of text.matchAll(/\bt\(\s*['"]([a-z0-9._-]+)['"]/g)) {
+        assert(enKeys.has(m[1]) && koKeys.has(m[1]), `missing i18n key ${m[1]} used in ${rel}`);
+      }
+    }
+    if (rel.endsWith('.html')) {
+      for (const m of text.matchAll(/data-i18n(?:-(?:placeholder|tooltip))?="([^"]+)"/g)) {
+        assert(enKeys.has(m[1]) && koKeys.has(m[1]), `missing i18n key ${m[1]} used in ${rel}`);
+      }
+    }
+  }
+
+  // Verify WCAG 2.1 AA (>= 4.5:1) contrast for light-surface and dark-surface text tokens
+  const tokensCss = await readFile(new URL('../ui/styles/tokens.css', import.meta.url), 'utf8');
+  const tokens = Object.fromEntries(
+    [...tokensCss.matchAll(/(--[a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{6})/g)].map((m) => [m[1], m[2]]),
+  );
+  const lum = (hex) => {
+    const rgb = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
+    const [r, g, b] = rgb.map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const ratio = (a, b) => {
+    const [l1, l2] = [lum(a), lum(b)].sort((x, y) => y - x);
+    return (l1 + 0.05) / (l2 + 0.05);
+  };
+  for (const fg of ['--ink', '--ink-2', '--muted', '--subtle']) {
+    for (const bg of ['--surface', '--canvas', '--soft']) {
+      const r = ratio(tokens[fg], tokens[bg]);
+      assert(r >= 4.5, `${fg} on ${bg} contrast ${r.toFixed(2)}:1 < 4.5:1`);
+    }
+  }
+  for (const fg of ['--rail-ink', '--rail-secondary', '--rail-muted', '--surface']) {
+    for (const bg of ['--sidebar', '--ink', '--rail-surface', '--rail-hover']) {
+      const r = ratio(tokens[fg], tokens[bg]);
+      assert(r >= 4.5, `${fg} on ${bg} contrast ${r.toFixed(2)}:1 < 4.5:1`);
+    }
+  }
+});
+
+test('admin overview and pool render logical storage usage with null-vs-zero semantics, truncation, filtering, pagination, and XSS escaping', async () => {
+  const { setLocale } = await import('../ui/app/i18n.mjs');
+  const s = structuredClone(snapshot);
+  s.storage_usage_summary = {
+    total_logical_bytes: 1572864,
+    total_stored_bytes: null,
+    total_items: 35,
+    bucket_logical_bytes: 1048576,
+    share_logical_bytes: 524288,
+    registry_logical_bytes: 0,
+    bucket_count: 2,
+    share_count: 1,
+    registry_count: 1,
+    truncated: true,
+    captured_at_ms: 1794582000000,
+  };
+  s.storage_usage = [
+    {
+      kind: 'bucket',
+      id: 'bkt-1',
+      name: 'prod-<script>alert(1)</script>',
+      dataset: 101,
+      logical_bytes: 1048576,
+      stored_bytes: null,
+      item_count: 20,
+      truncated: true,
+      read_only: false,
+      owner: 'owner-<img>',
+      updated_at_ms: 1794581990000,
+    },
+    {
+      kind: 'share',
+      id: 'shr-1',
+      name: 'team-docs',
+      dataset: 202,
+      logical_bytes: 524288,
+      stored_bytes: 262144,
+      item_count: 15,
+      truncated: false,
+      read_only: true,
+      owner: 'alice',
+      updated_at_ms: null,
+    },
+    {
+      kind: 'registry',
+      id: 'reg-1',
+      name: 'empty-repo',
+      dataset: null,
+      logical_bytes: 0,
+      stored_bytes: 0,
+      item_count: 0,
+      truncated: false,
+      read_only: false,
+      owner: null,
+      updated_at_ms: null,
+    },
+    {
+      kind: 'bucket',
+      id: 'bkt-null',
+      name: 'unmeasured-bucket',
+      dataset: 103,
+      logical_bytes: null,
+      stored_bytes: null,
+      item_count: null,
+      truncated: false,
+      read_only: false,
+      owner: null,
+      updated_at_ms: null,
+    },
+  ];
+
+  const ovHtml = overview(s);
+  assert(ovHtml.includes('Logical storage usage'));
+  assert(ovHtml.includes('≥ 1.50 MiB'));
+  assert(ovHtml.includes('≥ 1.0 MiB'));
+  assert(ovHtml.includes('512 KiB'));
+  assert(ovHtml.includes('0 B'));
+  assert(ovHtml.includes('Bounded scan'));
+  assert(ovHtml.includes('href="#/admin/volumes"'));
+
+  const nullOverview = overview(snapshot);
+  assert(nullOverview.includes('Logical storage usage'));
+  assert(nullOverview.includes('Unmeasured'));
+
+  const volHtml = volumes(s);
+  assert(volHtml.includes('id="storage-usage-panel"'));
+  assert(volHtml.includes('id="usage-search"'));
+  assert(volHtml.includes('id="usage-kind-filter"'));
+  assert(volHtml.includes('data-pagination="StorageUsage"'));
+  assert(volHtml.includes('data-select-usage="bucket:bkt-1"'));
+  assert(volHtml.includes('data-detail-usage="bucket:bkt-1"'));
+  assert(!volHtml.includes('<script>alert(1)</script>'));
+  assert(!volHtml.includes('owner-<img>'));
+  assert(volHtml.includes('prod-&lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert(volHtml.includes('owner-&lt;img&gt;'));
+  assert(volHtml.includes('≥ 1.0 MiB'));
+  assert(volHtml.includes('Bounded scan cap reached'));
+  assert(volHtml.includes('Read &amp; write'));
+  assert(volHtml.includes('Read-only'));
+  assert(volHtml.includes('101'));
+
+  // Null-vs-zero semantics: unmeasured bucket shows '—' (not '0 B'), while empty registry shows '0 B'
+  const unmeasuredRow = volumes(s, { usageQuery: 'unmeasured-bucket' });
+  assert(unmeasuredRow.includes('data-select-usage="bucket:bkt-null"'));
+  assert(!unmeasuredRow.includes('data-select-usage="registry:reg-1"'));
+  assert(unmeasuredRow.includes('>—<'));
+
+  const emptyRepoRow = volumes(s, { usageKind: 'registry' });
+  assert(emptyRepoRow.includes('data-select-usage="registry:reg-1"'));
+  assert(!emptyRepoRow.includes('data-select-usage="share:shr-1"'));
+  assert(emptyRepoRow.includes('0 B'));
+  assert(emptyRepoRow.includes('0 items'));
+
+  // Search by owner works and no-match shows empty state
+  const byOwner = volumes(s, { usageQuery: 'ALICE' });
+  assert(byOwner.includes('data-select-usage="share:shr-1"'));
+  assert(!byOwner.includes('data-select-usage="bucket:bkt-1"'));
+  assert(volumes(s, { usageQuery: 'no-such-space' }).includes('No matching storage spaces'));
+
+  // StorageUsage pagination (page size 6)
+  const many = structuredClone(s);
+  many.storage_usage = Array.from({ length: 13 }, (_, i) => ({
+    kind: 'bucket',
+    id: `b-${i}`,
+    name: `bucket-${String(i).padStart(2, '0')}`,
+    dataset: i,
+    logical_bytes: (i + 1) * 1024,
+    stored_bytes: null,
+    item_count: i + 1,
+    truncated: false,
+    read_only: false,
+    owner: null,
+    updated_at_ms: null,
+  }));
+  const page1 = volumes(many, { usagePage: 1 });
+  assert(page1.includes('data-select-usage="bucket:b-0"'));
+  assert(page1.includes('data-select-usage="bucket:b-5"'));
+  assert(!page1.includes('data-select-usage="bucket:b-6"'));
+  assert(page1.includes('Page 1 of 3'));
+  const page2 = volumes(many, { usagePage: 2 });
+  assert(page2.includes('data-select-usage="bucket:b-6"'));
+  assert(!page2.includes('data-select-usage="bucket:b-0"'));
+  assert(page2.includes('Page 2 of 3'));
+
+  // Korean locale renders translated labels
+  setLocale('ko');
+  try {
+    assert(overview(s).includes('논리 스토리지 사용량'));
+    assert(volumes(s).includes('스토리지 공간별 사용량'));
+  } finally {
+    setLocale('en');
+  }
+});
+
+test('user space views render per-storage logical usage strips, inspector cards, account breakdown pagination, and XSS escaping', async () => {
+  const { buckets, objects, account } = await import('../ui/app/user/views.mjs');
+  const { shares, directory } = await import('../ui/app/user/files/views.mjs');
+  const { repositories } = await import('../ui/app/user/registry/views.mjs');
+
+  const usage = {
+    summary: {
+      total_logical_bytes: 1572864,
+      total_stored_bytes: null,
+      total_items: 25,
+      bucket_logical_bytes: 1048576,
+      share_logical_bytes: 524288,
+      registry_logical_bytes: 0,
+      bucket_count: 1,
+      share_count: 1,
+      registry_count: 1,
+      truncated: true,
+      captured_at_ms: 1794582000000,
+    },
+    spaces: [
+      {
+        kind: 'bucket',
+        id: 'documents',
+        name: 'documents',
+        dataset: 101,
+        logical_bytes: 1048576,
+        stored_bytes: 524288,
+        item_count: 20,
+        truncated: true,
+        read_only: false,
+        owner: null,
+        updated_at_ms: 1794581990000,
+      },
+      {
+        kind: 'share',
+        id: 'dataset-7',
+        name: 'Team <script>files</script>',
+        dataset: 202,
+        logical_bytes: 524288,
+        stored_bytes: null,
+        item_count: 5,
+        truncated: false,
+        read_only: true,
+        owner: null,
+        updated_at_ms: null,
+      },
+      {
+        kind: 'registry',
+        id: 'team/app',
+        name: 'team/app',
+        dataset: null,
+        logical_bytes: 0,
+        stored_bytes: 0,
+        item_count: 0,
+        truncated: false,
+        read_only: false,
+        owner: null,
+        updated_at_ms: null,
+      },
+    ],
+  };
+
+  // Buckets list usage strip & per-bucket row bar
+  const bktHtml = buckets(['documents'], '', 1, [], null, usage);
+  assert(bktHtml.includes('user-usage-strip'));
+  assert(bktHtml.includes('≥ 1.0 MiB'));
+  assert(bktHtml.includes('≥ 20 objects'));
+  assert(bktHtml.includes('class="progress listing-usage-bar"'));
+  assert(bktHtml.includes('Bounded scan'));
+
+  // Objects inspector rail Bucket logical usage card
+  const objHtml = objects(
+    { objects: [], prefixes: [], can_upload: true },
+    '',
+    'documents',
+    { inspector: true, endpoint: 'https://s3.example.com', usage },
+  );
+  assert(objHtml.includes('Bucket logical usage'));
+  assert(objHtml.includes('≥ 1.0 MiB'));
+  assert(objHtml.includes('≥ 512 KiB'));
+  assert(objHtml.includes('Connect via S3'));
+
+  // File shares list + directory inspector rail
+  const shrList = shares(
+    [{ id: 'dataset-7', name: 'Team <script>files</script>', host: 'nfs.example', port: 2049, read_only: true }],
+    '',
+    1,
+    [],
+    null,
+    usage,
+  );
+  assert(shrList.includes('user-usage-strip'));
+  assert(shrList.includes('512 KiB'));
+  assert(shrList.includes('5 files'));
+  assert(!shrList.includes('<script>files</script>'));
+  const dirHtml = directory(
+    { entries: [], read_only: true },
+    { id: 'dataset-7', name: 'Team files', host: 'nfs.example', port: 2049, read_only: true },
+    '',
+    { inspector: true, usage },
+  );
+  assert(dirHtml.includes('Share logical usage'));
+  assert(dirHtml.includes('512 KiB'));
+
+  // Registry repositories usage strip + zero-bytes row
+  const regHtml = repositories({ configured: true, can_catalog: true, items: ['team/app'] }, usage);
+  assert(regHtml.includes('user-usage-strip'));
+  assert(regHtml.includes('0 B'));
+  assert(regHtml.includes('0 images'));
+
+  // Account usage breakdown, XSS escaping, and AccountUsage pagination
+  const manyUsage = {
+    summary: usage.summary,
+    spaces: [
+      ...usage.spaces,
+      ...Array.from({ length: 6 }, (_, i) => ({
+        kind: 'bucket',
+        id: `extra-${i}`,
+        name: `extra-${i}`,
+        dataset: 300 + i,
+        logical_bytes: 1024 * (i + 1),
+        stored_bytes: null,
+        item_count: i + 1,
+        truncated: false,
+        read_only: false,
+        owner: null,
+        updated_at_ms: null,
+      })),
+    ],
+  };
+  const session = {
+    principal: 'alice',
+    provider: 'oidc',
+    is_admin: false,
+    role: 'role:viewer',
+    expires_at: 2000000000,
+  };
+  const acc1 = account(session, { usage: manyUsage, usagePage: 1 });
+  assert(acc1.includes('Storage usage breakdown'));
+  assert(acc1.includes('data-pagination="AccountUsage"'));
+  assert(acc1.includes('Page 1 of 2'));
+  assert(!acc1.includes('<script>files</script>'));
+  assert(acc1.includes('Team &lt;script&gt;files&lt;/script&gt;'));
+  const acc2 = account(session, { usage: manyUsage, usagePage: 2 });
+  assert(acc2.includes('Page 2 of 2'));
+  assert(acc2.includes('extra-5'));
+  assert(!acc2.includes('documents'));
+
+  // Unmeasured usage (null) renders '—' rather than fabricated zero
+  const unmeasuredBuckets = buckets(['documents'], '', 1, [], null, null);
+  assert(unmeasuredBuckets.includes('Unmeasured'));
+  assert(unmeasuredBuckets.includes('>—<'));
 });

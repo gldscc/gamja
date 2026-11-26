@@ -17,9 +17,11 @@ use contracts::{
         EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError, FilesPort,
         PropertyChange, TreeEditKind, TreeEditRequest, TreeEntrySpec,
     },
+    usage::{MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage},
 };
 use model::{DatasetId, Error, ObjectCondition, ObjectInfo, Result};
 use std::{
+    collections::{BTreeSet, VecDeque},
     io::{Read, Write},
     sync::{
         Arc,
@@ -66,6 +68,115 @@ impl RemoteBucketStorage {
             return Err(Error::Conflict("object changed".into()));
         }
         Ok(info)
+    }
+
+    /// Collect bounded logical usage telemetry across S3 buckets.
+    /// Never fabricates zeros when a bucket cannot be scanned (`logical_bytes: None`).
+    pub fn collect_usage(
+        &self,
+        filter: Option<&[String]>,
+        max_items_per_bucket: usize,
+    ) -> Result<(Vec<StorageSpaceUsage>, bool)> {
+        let mut containers = self.catalog.containers(ContainerKind::Bucket)?;
+        if let Some(allowed) = filter {
+            containers.retain(|c| allowed.iter().any(|a| a == &c.name || a == &c.id));
+        }
+        let mut list_truncated = false;
+        if containers.len() > MAX_USAGE_SPACES {
+            containers.truncate(MAX_USAGE_SPACES);
+            list_truncated = true;
+        }
+        let mut spaces = Vec::with_capacity(containers.len());
+        for c in containers {
+            spaces.push(self.measure_bucket(&c, max_items_per_bucket));
+        }
+        Ok((spaces, list_truncated))
+    }
+
+    fn measure_bucket(&self, container: &Container, max_items: usize) -> StorageSpaceUsage {
+        let dataset = DatasetId(container.dataset);
+        let Ok(_lease) = self.catalog.enter(dataset) else {
+            return unmeasured_space(StorageSpaceKind::Bucket, container);
+        };
+        let mut after: Option<String> = None;
+        let mut scanned = 0usize;
+        let mut logical_bytes = 0u64;
+        let mut item_count = 0u64;
+        let mut latest_ms: Option<u64> = None;
+        let mut truncated = false;
+
+        loop {
+            let Ok(page) = self.objects.list_objects(dataset, "", after.as_deref(), 64) else {
+                if scanned == 0 {
+                    return unmeasured_space(StorageSpaceKind::Bucket, container);
+                }
+                truncated = true;
+                break;
+            };
+            for (idx, obj) in page.objects.iter().enumerate() {
+                scanned += 1;
+                logical_bytes = logical_bytes.saturating_add(obj.size);
+                item_count = item_count.saturating_add(1);
+                if let Some(secs) = obj.modified_unix_seconds {
+                    let ms = secs.saturating_mul(1000);
+                    latest_ms = Some(latest_ms.map_or(ms, |cur| cur.max(ms)));
+                }
+                if scanned >= max_items {
+                    truncated = idx + 1 < page.objects.len() || page.next_cursor.is_some();
+                    return StorageSpaceUsage {
+                        kind: StorageSpaceKind::Bucket,
+                        id: container.name.clone(),
+                        name: container.name.clone(),
+                        dataset: Some(container.dataset),
+                        logical_bytes: Some(logical_bytes),
+                        stored_bytes: None,
+                        item_count: Some(item_count),
+                        truncated,
+                        read_only: container.read_only,
+                        owner: None,
+                        updated_at_ms: latest_ms,
+                    };
+                }
+            }
+            match page.next_cursor {
+                Some(cursor) if !page.objects.is_empty() => after = Some(cursor),
+                _ => break,
+            }
+        }
+
+        StorageSpaceUsage {
+            kind: StorageSpaceKind::Bucket,
+            id: container.name.clone(),
+            name: container.name.clone(),
+            dataset: Some(container.dataset),
+            logical_bytes: Some(logical_bytes),
+            stored_bytes: None,
+            item_count: Some(item_count),
+            truncated,
+            read_only: container.read_only,
+            owner: None,
+            updated_at_ms: latest_ms,
+        }
+    }
+}
+
+fn unmeasured_space(kind: StorageSpaceKind, container: &Container) -> StorageSpaceUsage {
+    let id = match kind {
+        StorageSpaceKind::Bucket => container.name.clone(),
+        StorageSpaceKind::Share | StorageSpaceKind::Registry => container.id.clone(),
+    };
+    StorageSpaceUsage {
+        kind,
+        id,
+        name: container.name.clone(),
+        dataset: Some(container.dataset),
+        logical_bytes: None,
+        stored_bytes: None,
+        item_count: None,
+        truncated: true,
+        read_only: container.read_only,
+        owner: None,
+        updated_at_ms: None,
     }
 }
 
@@ -400,6 +511,142 @@ impl RemoteFileShareStorage {
             }
         }
         Ok(())
+    }
+
+    /// Collect bounded logical usage telemetry across POSIX/NFS/WebDAV file shares.
+    /// Hardlinked inodes within the same share are deduplicated; unmeasurable shares remain `None`.
+    pub fn collect_usage(
+        &self,
+        filter: Option<&[String]>,
+        max_items_per_share: usize,
+        max_dirs_per_share: usize,
+    ) -> Result<(Vec<StorageSpaceUsage>, bool)> {
+        let mut containers = self.catalog.containers(ContainerKind::Share)?;
+        if let Some(allowed) = filter {
+            containers.retain(|c| allowed.iter().any(|a| a == &c.id || a == &c.name));
+        }
+        let mut list_truncated = false;
+        if containers.len() > MAX_USAGE_SPACES {
+            containers.truncate(MAX_USAGE_SPACES);
+            list_truncated = true;
+        }
+        let mut spaces = Vec::with_capacity(containers.len());
+        for c in containers {
+            spaces.push(self.measure_share(&c, max_items_per_share, max_dirs_per_share));
+        }
+        Ok((spaces, list_truncated))
+    }
+
+    fn measure_share(
+        &self,
+        container: &Container,
+        max_items: usize,
+        max_dirs: usize,
+    ) -> StorageSpaceUsage {
+        let dataset = DatasetId(container.dataset);
+        let Ok(_lease) = self.catalog.enter(dataset) else {
+            return unmeasured_space(StorageSpaceKind::Share, container);
+        };
+        let files = (self.open_files)(dataset);
+        let Ok(info) = files.export_info() else {
+            return unmeasured_space(StorageSpaceKind::Share, container);
+        };
+
+        let mut queue = VecDeque::new();
+        queue.push_back(info.root);
+        let mut visited_dirs = BTreeSet::new();
+        visited_dirs.insert(info.root);
+        let mut seen_inodes = BTreeSet::new();
+        let mut dirs_scanned = 0usize;
+        let mut items_scanned = 0usize;
+        let mut logical_bytes = 0u64;
+        let mut item_count = 0u64;
+        let mut latest_ms: Option<u64> = None;
+        let mut truncated = false;
+
+        while let Some(dir_inode) = queue.pop_front() {
+            if dirs_scanned >= max_dirs {
+                truncated = true;
+                break;
+            }
+            dirs_scanned += 1;
+            let mut cookie = 0u64;
+            loop {
+                let Ok(page) = files.readdir(dir_inode, cookie, 64) else {
+                    if dirs_scanned == 1 && items_scanned == 0 {
+                        return unmeasured_space(StorageSpaceKind::Share, container);
+                    }
+                    truncated = true;
+                    break;
+                };
+                for (idx, entry) in page.entries.iter().enumerate() {
+                    cookie = entry.cookie;
+                    if entry.name == "." || entry.name == ".." {
+                        continue;
+                    }
+                    items_scanned += 1;
+                    match files.getattr(entry.inode) {
+                        Ok(attrs) => match attrs.kind {
+                            FileKind::Directory => {
+                                if visited_dirs.insert(attrs.inode) {
+                                    if dirs_scanned + queue.len() < max_dirs {
+                                        queue.push_back(attrs.inode);
+                                    } else {
+                                        truncated = true;
+                                    }
+                                }
+                            }
+                            FileKind::File | FileKind::Symlink => {
+                                if seen_inodes.insert(attrs.inode) {
+                                    logical_bytes = logical_bytes.saturating_add(attrs.size);
+                                    item_count = item_count.saturating_add(1);
+                                    if attrs.mtime.seconds > 0 {
+                                        let ms = (attrs.mtime.seconds as u64).saturating_mul(1000);
+                                        latest_ms = Some(latest_ms.map_or(ms, |cur| cur.max(ms)));
+                                    }
+                                }
+                            }
+                        },
+                        Err(_) => {
+                            truncated = true;
+                        }
+                    }
+                    if items_scanned >= max_items {
+                        truncated |= idx + 1 < page.entries.len() || !page.eof || !queue.is_empty();
+                        return StorageSpaceUsage {
+                            kind: StorageSpaceKind::Share,
+                            id: container.id.clone(),
+                            name: container.name.clone(),
+                            dataset: Some(container.dataset),
+                            logical_bytes: Some(logical_bytes),
+                            stored_bytes: None,
+                            item_count: Some(item_count),
+                            truncated,
+                            read_only: container.read_only,
+                            owner: None,
+                            updated_at_ms: latest_ms,
+                        };
+                    }
+                }
+                if page.eof || page.entries.is_empty() {
+                    break;
+                }
+            }
+        }
+
+        StorageSpaceUsage {
+            kind: StorageSpaceKind::Share,
+            id: container.id.clone(),
+            name: container.name.clone(),
+            dataset: Some(container.dataset),
+            logical_bytes: Some(logical_bytes),
+            stored_bytes: None,
+            item_count: Some(item_count),
+            truncated,
+            read_only: container.read_only,
+            owner: None,
+            updated_at_ms: latest_ms,
+        }
     }
 }
 
@@ -1043,5 +1290,462 @@ fn map_files_error(error: FilesError) -> Error {
             Error::ResourceExhausted(error.to_string())
         }
         FilesError::Io { message } => Error::Io(std::io::Error::other(message)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::{
+        containers::{Container, Create, Directory as ContainerDirectory, Kind as ContainerKind},
+        files::{
+            DirEntry, DirPage, FileAttributes, FileKind, FileSetAttributes, FileTime, FilesError,
+            FilesExportInfo, FilesPort, FilesResult, PropertyChange, TreeEditRequest,
+            WriteGroupError, WriteOp,
+        },
+    };
+    use model::{ChunkId, DatasetId, FileReference, ObjectCondition, ObjectInfo, ObjectPage};
+    use std::collections::BTreeMap;
+
+    struct StubCatalog {
+        buckets: Vec<Container>,
+        shares: Vec<Container>,
+        fail_enter: BTreeSet<u64>,
+    }
+
+    impl ContainerDirectory for StubCatalog {
+        fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
+            Ok(match kind {
+                ContainerKind::Bucket => self.buckets.clone(),
+                ContainerKind::Share => self.shares.clone(),
+            })
+        }
+        fn create(&self, _: Create) -> Result<Container> {
+            Err(Error::Unauthorized)
+        }
+        fn delete(&self, _: ContainerKind, _: &str, _: u64) -> Result<()> {
+            Err(Error::Unauthorized)
+        }
+        fn enter(&self, dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
+            if self.fail_enter.contains(&dataset.0) {
+                return Err(Error::ResourceExhausted("dataset busy".into()));
+            }
+            Ok(Box::new(()))
+        }
+    }
+
+    struct StubObjects {
+        rows: BTreeMap<u64, Vec<(String, u64, u64)>>,
+    }
+
+    impl ObjectService for StubObjects {
+        fn head_object(&self, _: DatasetId, _: &str) -> Result<ObjectInfo> {
+            Err(Error::NotFound)
+        }
+        fn put_object(
+            &self,
+            _: DatasetId,
+            _: &str,
+            _: &mut dyn Read,
+            _: ObjectCondition,
+            _: &[u8],
+        ) -> Result<ObjectInfo> {
+            Err(Error::Unauthorized)
+        }
+        fn get_range(&self, _: &ObjectInfo, _: u64, _: u64, _: &mut dyn Write) -> Result<()> {
+            Err(Error::NotFound)
+        }
+        fn delete_object(&self, _: DatasetId, _: &str, _: ObjectCondition) -> Result<()> {
+            Err(Error::Unauthorized)
+        }
+        fn list_objects(
+            &self,
+            dataset: DatasetId,
+            prefix: &str,
+            after: Option<&str>,
+            limit: usize,
+        ) -> Result<ObjectPage> {
+            let entries = self.rows.get(&dataset.0).cloned().unwrap_or_default();
+            let mut objects: Vec<ObjectInfo> = entries
+                .into_iter()
+                .filter(|(k, _, _)| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
+                .take(limit + 1)
+                .map(|(k, size, mtime)| {
+                    ObjectInfo::from_file(
+                        dataset,
+                        k,
+                        FileReference {
+                            export_id: [1; 16],
+                            inode: 1,
+                            generation: 1,
+                            change: 1,
+                        },
+                        size,
+                        Some(ChunkId::from_bytes(b"x")),
+                        Vec::new(),
+                        Some(mtime),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let next_cursor = if objects.len() > limit {
+                objects.pop();
+                objects.last().map(|o| o.key.clone())
+            } else {
+                None
+            };
+            Ok(ObjectPage {
+                objects,
+                next_cursor,
+            })
+        }
+        fn rename_object(&self, _: DatasetId, _: &str, _: &str) -> Result<()> {
+            Err(Error::Unauthorized)
+        }
+    }
+
+    struct StubFiles {
+        dataset: u64,
+        fail_export: bool,
+        attrs: BTreeMap<u64, FileAttributes>,
+        dirs: BTreeMap<u64, Vec<DirEntry>>,
+    }
+
+    fn make_attrs(inode: u64, kind: FileKind, size: u64, mtime_s: i64) -> FileAttributes {
+        FileAttributes {
+            inode,
+            generation: 1,
+            kind,
+            size,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            change: 1,
+            atime: FileTime::default(),
+            mtime: FileTime {
+                seconds: mtime_s,
+                nanos: 0,
+            },
+            ctime: FileTime::default(),
+            exclusive_verifier: None,
+        }
+    }
+
+    impl FilesPort for StubFiles {
+        fn export_info(&self) -> FilesResult<FilesExportInfo> {
+            if self.fail_export {
+                return Err(FilesError::io("offline"));
+            }
+            Ok(FilesExportInfo {
+                export_id: [2; 16],
+                root: 1,
+                dataset: self.dataset,
+                write_batch_limit: None,
+            })
+        }
+        fn getattr(&self, inode: u64) -> FilesResult<FileAttributes> {
+            self.attrs.get(&inode).cloned().ok_or(FilesError::NotFound)
+        }
+        fn lookup(&self, _: u64, _: &str) -> FilesResult<u64> {
+            Err(FilesError::NotFound)
+        }
+        fn parent(&self, _: u64) -> FilesResult<u64> {
+            Err(FilesError::NotFound)
+        }
+        fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage> {
+            let list = self.dirs.get(&directory).cloned().unwrap_or_default();
+            let mut entries: Vec<_> = list
+                .into_iter()
+                .filter(|e| e.cookie > after_cookie)
+                .take(limit + 1)
+                .collect();
+            let eof = entries.len() <= limit;
+            if !eof {
+                entries.pop();
+            }
+            Ok(DirPage { entries, eof })
+        }
+        fn readdir_names(&self, _: u64, _: Option<&str>, _: usize) -> FilesResult<DirPage> {
+            Err(FilesError::NotFound)
+        }
+        fn create(
+            &self,
+            _: u64,
+            _: &str,
+            _: FileKind,
+            _: &FileSetAttributes,
+            _: Option<[u8; 8]>,
+        ) -> FilesResult<u64> {
+            Err(FilesError::ReadOnly)
+        }
+        fn remove(&self, _: u64, _: &str) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+        fn remove_checked(&self, _: u64, _: &str, _: EntryCondition) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+        fn rename(&self, _: u64, _: &str, _: u64, _: &str) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+        fn rename_checked(
+            &self,
+            _: u64,
+            _: &str,
+            _: u64,
+            _: &str,
+            _: EntryCondition,
+            _: EntryCondition,
+        ) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+        fn setattr(&self, _: u64, _: &FileSetAttributes) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+        fn commit(&self, _: u64, _: u64, _: u32) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+        fn readlink(&self, _: u64) -> FilesResult<String> {
+            Err(FilesError::NotFound)
+        }
+        fn link(&self, _: u64, _: u64, _: &str) -> FilesResult<()> {
+            Err(FilesError::ReadOnly)
+        }
+        fn open(&self, _: u64) -> FilesResult<()> {
+            Ok(())
+        }
+        fn close(&self, _: u64) -> FilesResult<()> {
+            Ok(())
+        }
+        fn read(&self, _: u64, _: u64, _: &mut [u8]) -> FilesResult<usize> {
+            Err(FilesError::NotFound)
+        }
+        fn read_version(&self, _: u64, _: u64, _: u64, _: u64, _: &mut [u8]) -> FilesResult<usize> {
+            Err(FilesError::NotFound)
+        }
+        fn write(&self, _: u64, _: u64, _: &[u8]) -> FilesResult<usize> {
+            Err(FilesError::ReadOnly)
+        }
+        fn write_checked(&self, _: u64, _: u64, _: u64, _: u64, _: &[u8]) -> FilesResult<usize> {
+            Err(FilesError::ReadOnly)
+        }
+        fn replace_file(
+            &self,
+            _: u64,
+            _: &str,
+            _: EntryCondition,
+            _: &[u8],
+            _: Option<&[FileProperty]>,
+            _: &mut dyn Read,
+        ) -> FilesResult<FileAttributes> {
+            Err(FilesError::ReadOnly)
+        }
+        fn write_group(&self, _: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
+            Err(WriteGroupError::Failed {
+                error: FilesError::ReadOnly,
+            })
+        }
+        fn properties_get(&self, _: u64) -> FilesResult<Vec<FileProperty>> {
+            Ok(Vec::new())
+        }
+        fn properties_patch(
+            &self,
+            _: u64,
+            _: &str,
+            _: EntryCondition,
+            _: &[PropertyChange],
+        ) -> FilesResult<FileAttributes> {
+            Err(FilesError::ReadOnly)
+        }
+        fn tree_epoch(&self) -> FilesResult<u64> {
+            Ok(1)
+        }
+        fn tree_edit(&self, _: &TreeEditRequest, _: &AtomicBool) -> FilesResult<FileAttributes> {
+            Err(FilesError::ReadOnly)
+        }
+        fn metadata_for_version(
+            &self,
+            _: u64,
+            _: u64,
+            _: u64,
+        ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
+            Err(FilesError::NotFound)
+        }
+    }
+
+    #[test]
+    fn bucket_usage_enforces_scan_cap_and_null_vs_zero() {
+        let mut fail_enter = BTreeSet::new();
+        fail_enter.insert(3);
+        let catalog = Arc::new(StubCatalog {
+            buckets: vec![
+                Container {
+                    kind: ContainerKind::Bucket,
+                    name: "empty".into(),
+                    id: "empty".into(),
+                    dataset: 1,
+                    revision: 1,
+                    slot: 0,
+                    read_only: false,
+                },
+                Container {
+                    kind: ContainerKind::Bucket,
+                    name: "large".into(),
+                    id: "large".into(),
+                    dataset: 2,
+                    revision: 1,
+                    slot: 1,
+                    read_only: false,
+                },
+                Container {
+                    kind: ContainerKind::Bucket,
+                    name: "offline".into(),
+                    id: "offline".into(),
+                    dataset: 3,
+                    revision: 1,
+                    slot: 2,
+                    read_only: true,
+                },
+            ],
+            shares: Vec::new(),
+            fail_enter,
+        });
+        let mut rows = BTreeMap::new();
+        rows.insert(1, Vec::new());
+        rows.insert(
+            2,
+            vec![
+                ("k1".into(), 100, 10),
+                ("k2".into(), 200, 20),
+                ("k3".into(), 300, 30),
+            ],
+        );
+        let storage = RemoteBucketStorage::new(catalog, Arc::new(StubObjects { rows }));
+        let (spaces, list_truncated) = storage.collect_usage(None, 2).unwrap();
+        assert!(!list_truncated);
+        assert_eq!(spaces.len(), 3);
+
+        let empty = spaces.iter().find(|s| s.name == "empty").unwrap();
+        assert_eq!(empty.logical_bytes, Some(0));
+        assert_eq!(empty.item_count, Some(0));
+        assert_eq!(empty.stored_bytes, None);
+        assert!(!empty.truncated);
+
+        let large = spaces.iter().find(|s| s.name == "large").unwrap();
+        assert_eq!(large.logical_bytes, Some(300));
+        assert_eq!(large.item_count, Some(2));
+        assert_eq!(large.updated_at_ms, Some(20_000));
+        assert!(large.truncated);
+
+        let offline = spaces.iter().find(|s| s.name == "offline").unwrap();
+        assert_eq!(offline.logical_bytes, None);
+        assert_eq!(offline.item_count, None);
+        assert!(offline.truncated);
+    }
+
+    #[test]
+    fn share_usage_deduplicates_hardlinks_and_caps_traversal() {
+        let catalog = Arc::new(StubCatalog {
+            buckets: Vec::new(),
+            shares: vec![
+                Container {
+                    kind: ContainerKind::Share,
+                    name: "docs".into(),
+                    id: "share-docs".into(),
+                    dataset: 10,
+                    revision: 1,
+                    slot: 0,
+                    read_only: false,
+                },
+                Container {
+                    kind: ContainerKind::Share,
+                    name: "down".into(),
+                    id: "share-down".into(),
+                    dataset: 11,
+                    revision: 1,
+                    slot: 1,
+                    read_only: true,
+                },
+            ],
+            fail_enter: BTreeSet::new(),
+        });
+
+        let mut attrs = BTreeMap::new();
+        attrs.insert(1, make_attrs(1, FileKind::Directory, 0, 10));
+        attrs.insert(2, make_attrs(2, FileKind::Directory, 0, 10));
+        attrs.insert(3, make_attrs(3, FileKind::File, 512, 100));
+        attrs.insert(4, make_attrs(4, FileKind::File, 256, 200));
+
+        let mut dirs = BTreeMap::new();
+        dirs.insert(
+            1,
+            vec![
+                DirEntry {
+                    cookie: 1,
+                    name: "sub".into(),
+                    inode: 2,
+                },
+                DirEntry {
+                    cookie: 2,
+                    name: "a.txt".into(),
+                    inode: 3,
+                },
+                // Hardlink to inode 3 must NOT be double-counted.
+                DirEntry {
+                    cookie: 3,
+                    name: "a-link.txt".into(),
+                    inode: 3,
+                },
+            ],
+        );
+        dirs.insert(
+            2,
+            vec![DirEntry {
+                cookie: 1,
+                name: "b.txt".into(),
+                inode: 4,
+            }],
+        );
+
+        let files_ok = Arc::new(StubFiles {
+            dataset: 10,
+            fail_export: false,
+            attrs,
+            dirs,
+        });
+        let files_down = Arc::new(StubFiles {
+            dataset: 11,
+            fail_export: true,
+            attrs: BTreeMap::new(),
+            dirs: BTreeMap::new(),
+        });
+
+        let factory: Arc<FilesPortFactory> = Arc::new(move |ds: DatasetId| -> Arc<dyn FilesPort> {
+            if ds.0 == 10 {
+                files_ok.clone()
+            } else {
+                files_down.clone()
+            }
+        });
+
+        let shares = RemoteFileShareStorage::new(catalog, factory, "127.0.0.1".into(), 2049);
+        let (full, _) = shares.collect_usage(None, 64, 16).unwrap();
+        let docs = full.iter().find(|s| s.id == "share-docs").unwrap();
+        assert_eq!(docs.logical_bytes, Some(768));
+        assert_eq!(docs.item_count, Some(2));
+        assert_eq!(docs.updated_at_ms, Some(200_000));
+        assert!(!docs.truncated);
+
+        let down = full.iter().find(|s| s.id == "share-down").unwrap();
+        assert_eq!(down.logical_bytes, None);
+        assert_eq!(down.item_count, None);
+        assert!(down.truncated);
+
+        // Tight item cap marks truncated=true.
+        let (capped, _) = shares
+            .collect_usage(Some(&["share-docs".into()]), 2, 16)
+            .unwrap();
+        assert_eq!(capped.len(), 1);
+        assert!(capped[0].truncated);
     }
 }
