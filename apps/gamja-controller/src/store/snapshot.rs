@@ -1,16 +1,30 @@
 use super::{
-    AGENTS, CA_ROOT_KEY, CA_STATE, ISSUED_CERTS, JOIN_TOKENS, PLACEMENTS, REPLICA_GROUPS,
-    catchup::CatchupLog, commands::RaftMeta,
+    AGENTS, CA_ROOT_KEY, CA_STATE, ISSUED_CERTS, JOIN_TOKENS, PARTITION_DIRECTORIES, PLACEMENTS,
+    REPLICA_GROUPS, TABLE_CATALOG, catchup::CatchupLog, commands::RaftMeta,
 };
 use crate::ca::{CaRootRecord, JoinTokenRecord};
 use contracts::{
     controller::{AgentRecord, JoinTokenSummary, ReplicaGroupRecord},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
+    table::{PartitionDirectorySnapshot, TableId, TableSchema},
 };
 use kv::Database;
 use model::{Error, Result};
 use std::collections::BTreeMap;
 use transport::control::Placement;
+
+/// Wait-free read projection of all quorum-committed table schemas.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableCatalog {
+    pub tables: BTreeMap<String, TableSchema>,
+    pub table_ids: BTreeMap<TableId, String>,
+}
+
+/// Wait-free read projection of all quorum-committed table partition directories.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartitionDirectory {
+    pub partitions: BTreeMap<TableId, PartitionDirectorySnapshot>,
+}
 
 /// Immutable wait-free read projection published atomically via `ArcSwap` after committed mutations.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -27,6 +41,8 @@ pub(in crate::store) struct ControllerReadSnapshot {
     pub(in crate::store) replica_groups: BTreeMap<ReplicaGroupId, ReplicaGroupRecord>,
     pub(in crate::store) placements: BTreeMap<[u8; 28], Placement>,
     pub(in crate::store) issued_certs_count: usize,
+    pub(in crate::store) table_catalog: TableCatalog,
+    pub(in crate::store) partition_directory: PartitionDirectory,
 }
 
 /// Incremental state changes produced by a single committed `WriteTransaction`.
@@ -38,6 +54,10 @@ pub(in crate::store) struct SnapshotDelta {
     pub(in crate::store) replica_groups: Vec<ReplicaGroupRecord>,
     pub(in crate::store) placement: Option<([u8; 28], Placement)>,
     pub(in crate::store) issued_certs_count: Option<usize>,
+    pub(in crate::store) upsert_tables: Vec<TableSchema>,
+    pub(in crate::store) delete_tables: Vec<(TableId, String)>,
+    pub(in crate::store) upsert_directories: Vec<PartitionDirectorySnapshot>,
+    pub(in crate::store) delete_directories: Vec<TableId>,
 }
 
 impl ControllerReadSnapshot {
@@ -77,6 +97,26 @@ impl ControllerReadSnapshot {
         }
         if let Some(count) = delta.issued_certs_count {
             next.issued_certs_count = count;
+        }
+        for (table_id, name) in delta.delete_tables {
+            next.table_catalog.tables.remove(&name);
+            next.table_catalog.table_ids.remove(&table_id);
+        }
+        for schema in delta.upsert_tables {
+            next.table_catalog
+                .table_ids
+                .insert(schema.id, schema.name.clone());
+            next.table_catalog
+                .tables
+                .insert(schema.name.clone(), schema);
+        }
+        for table_id in delta.delete_directories {
+            next.partition_directory.partitions.remove(&table_id);
+        }
+        for dir in delta.upsert_directories {
+            next.partition_directory
+                .partitions
+                .insert(dir.table_id, dir);
         }
         next
     }
@@ -164,6 +204,27 @@ pub(in crate::store) fn build_snapshot_from_db(
     let certs_tbl = tx.open_table(ISSUED_CERTS)?;
     let issued_certs_count = certs_tbl.len()? as usize;
 
+    let tables_tbl = tx.open_table(TABLE_CATALOG)?;
+    let mut table_catalog = TableCatalog::default();
+    for row in tables_tbl.iter()? {
+        let (_, val) = row?;
+        let schema: TableSchema = serde_json::from_slice(val.value())
+            .map_err(|_| Error::Corruption("corrupt table_catalog record".into()))?;
+        table_catalog
+            .table_ids
+            .insert(schema.id, schema.name.clone());
+        table_catalog.tables.insert(schema.name.clone(), schema);
+    }
+
+    let dirs_tbl = tx.open_table(PARTITION_DIRECTORIES)?;
+    let mut partition_directory = PartitionDirectory::default();
+    for row in dirs_tbl.iter()? {
+        let (_, val) = row?;
+        let dir: PartitionDirectorySnapshot = serde_json::from_slice(val.value())
+            .map_err(|_| Error::Corruption("corrupt partition_directories record".into()))?;
+        partition_directory.partitions.insert(dir.table_id, dir);
+    }
+
     let mut snapshot = ControllerReadSnapshot {
         meta: meta.clone(),
         last_cursor: log.last_cursor(meta.applied_order, meta.applied_term),
@@ -177,6 +238,8 @@ pub(in crate::store) fn build_snapshot_from_db(
         replica_groups,
         placements,
         issued_certs_count,
+        table_catalog,
+        partition_directory,
     };
     snapshot.rebuild_join_token_summaries();
     snapshot.rebuild_agent_projections();

@@ -1,5 +1,6 @@
 use super::{
-    AUDIT_LOG, ControllerStore, placement_key, placement_key_parts, read_raft_meta_in_read,
+    AUDIT_LOG, ControllerStore, PartitionDirectory, TableCatalog, placement_key,
+    placement_key_parts, read_raft_meta_in_read,
 };
 use crate::{
     audit::{list_audit_entries, verify_stored_audit_chain},
@@ -8,6 +9,7 @@ use crate::{
 use contracts::{
     controller::{AgentRecord, AuditEntry, JoinTokenSummary, ReplicaGroupRecord},
     replication::{ReplicaGroupId, ReplicaId},
+    table::{PartitionDirectorySnapshot, PartitionId, TableId, TableSchema},
 };
 use model::{Error, Result};
 use transport::control::Placement;
@@ -112,5 +114,114 @@ impl ControllerStore {
             .filter(|rec| rec.is_active(now_ms))
             .count();
         Ok((active_tokens, snap.issued_certs_count))
+    }
+
+    /// Wait-free snapshot clone of the full `TableCatalog`.
+    pub fn table_catalog(&self) -> TableCatalog {
+        self.snapshot.load().table_catalog.clone()
+    }
+
+    /// Wait-free snapshot clone of the full `PartitionDirectory`.
+    pub fn partition_directory(&self) -> PartitionDirectory {
+        self.snapshot.load().partition_directory.clone()
+    }
+
+    pub fn get_table_by_name(&self, name: &str) -> Result<Option<TableSchema>> {
+        Ok(self.snapshot.load().table_catalog.tables.get(name).cloned())
+    }
+
+    pub fn get_table_by_id(&self, table_id: TableId) -> Result<Option<TableSchema>> {
+        let snap = self.snapshot.load();
+        Ok(snap
+            .table_catalog
+            .table_ids
+            .get(&table_id)
+            .and_then(|name| snap.table_catalog.tables.get(name))
+            .cloned())
+    }
+
+    pub fn list_tables(&self) -> Result<Vec<TableSchema>> {
+        Ok(self
+            .snapshot
+            .load()
+            .table_catalog
+            .tables
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    pub fn get_partition_directory(
+        &self,
+        table_id: TableId,
+    ) -> Result<Option<PartitionDirectorySnapshot>> {
+        Ok(self
+            .snapshot
+            .load()
+            .partition_directory
+            .partitions
+            .get(&table_id)
+            .cloned())
+    }
+
+    pub fn list_partition_directories(&self) -> Result<Vec<PartitionDirectorySnapshot>> {
+        Ok(self
+            .snapshot
+            .load()
+            .partition_directory
+            .partitions
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    pub fn allocate_table_id(&self) -> TableId {
+        let snap = self.snapshot.load();
+        let max_existing = snap
+            .table_catalog
+            .table_ids
+            .keys()
+            .next_back()
+            .map_or(0, |id| id.get());
+        TableId(
+            snap.meta
+                .next_table_id
+                .max(max_existing.saturating_add(1))
+                .max(1),
+        )
+    }
+
+    pub fn allocate_partition_id(&self) -> PartitionId {
+        let snap = self.snapshot.load();
+        let max_existing = snap
+            .partition_directory
+            .partitions
+            .values()
+            .flat_map(|d| d.partitions.iter().map(|p| p.id.get()))
+            .max()
+            .unwrap_or(0);
+        PartitionId(
+            snap.meta
+                .next_partition_id
+                .max(max_existing.saturating_add(1))
+                .max(1),
+        )
+    }
+
+    pub fn allocate_replica_group_id(&self) -> Result<ReplicaGroupId> {
+        let snap = self.snapshot.load();
+        for _ in 0..16 {
+            let mut bytes = [0u8; 16];
+            getrandom::fill(&mut bytes).map_err(|_| {
+                Error::OutcomeUnknown("failed to generate random replica group ID".into())
+            })?;
+            let id = ReplicaGroupId(bytes);
+            if bytes != [0u8; 16] && !snap.replica_groups.contains_key(&id) {
+                return Ok(id);
+            }
+        }
+        Err(Error::OutcomeUnknown(
+            "failed to allocate unique replica group ID".into(),
+        ))
     }
 }

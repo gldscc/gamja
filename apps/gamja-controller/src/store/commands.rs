@@ -6,6 +6,7 @@ use contracts::{
     agent::NodeState,
     controller::{AgentRecord, AuditEntry, ReplicaGroupRecord},
     replication::{AuthorityTerm, ReplicaId, ReplicaRole},
+    table::{PartitionDirectorySnapshot, TableId, TableSchema},
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,10 @@ pub struct RaftMeta {
     pub revision: u64,
     pub audit_head_seq: u64,
     pub audit_head_hash: [u8; 32],
+    #[serde(default)]
+    pub next_table_id: u64,
+    #[serde(default)]
+    pub next_partition_id: u64,
 }
 
 /// Atomic per-agent role/state update applied alongside a Tier 1 failover or recovery commit.
@@ -99,6 +104,31 @@ pub enum ControllerCommand {
         group_update: Option<ReplicaGroupRecord>,
         #[serde(default)]
         agent_updates: Vec<AgentRoleUpdate>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit: Option<AuditInput>,
+    },
+    /// Atomically create a table schema and its initial single-partition directory snapshot.
+    CreateTable {
+        schema: Box<TableSchema>,
+        directory: PartitionDirectorySnapshot,
+        #[serde(default)]
+        replica_groups: Vec<ReplicaGroupRecord>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit: Option<AuditInput>,
+    },
+    /// Atomically delete a table schema and its partition directory snapshot.
+    DeleteTable {
+        table_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit: Option<AuditInput>,
+    },
+    /// Atomically flip a table's partition directory epoch (e.g., after online partition split).
+    FlipPartitionDirectory {
+        table_id: TableId,
+        expected_epoch: u64,
+        directory: PartitionDirectorySnapshot,
+        #[serde(default)]
+        replica_groups: Vec<ReplicaGroupRecord>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<AuditInput>,
     },

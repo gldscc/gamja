@@ -1,0 +1,293 @@
+//! Table & Partition JSON-over-mTLS client methods and DTOs for `gamja-controller:7443`.
+
+use crate::control::ControllerClient;
+use contracts::table::{
+    CompactVectorsReq, CompactVectorsResp, MAX_PARTITIONS_PER_TABLE, PartitionDirectorySnapshot,
+    PartitionId, PartitionRange, TableId, TableName, TableSchema,
+};
+use model::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+const MAX_LIST_TABLES_LIMIT: usize = 256;
+
+const fn default_initial_partitions() -> usize {
+    1
+}
+
+const fn default_list_tables_limit() -> usize {
+    100
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateTableRequest {
+    pub schema: TableSchema,
+    #[serde(default = "default_initial_partitions")]
+    pub initial_partitions: usize,
+}
+
+impl CreateTableRequest {
+    pub fn validate(&self) -> Result<()> {
+        self.schema.validate()?;
+        if self.initial_partitions == 0 || self.initial_partitions > MAX_PARTITIONS_PER_TABLE {
+            return Err(Error::InvalidArgument(
+                "initial_partitions must be within 1..=4096",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateTableReply {
+    pub schema: TableSchema,
+    pub directory: PartitionDirectorySnapshot,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DescribeTableRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_id: Option<TableId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_name: Option<String>,
+}
+
+impl DescribeTableRequest {
+    pub fn by_id(table_id: TableId) -> Self {
+        Self {
+            table_id: Some(table_id),
+            table_name: None,
+        }
+    }
+
+    pub fn by_name(table_name: impl Into<String>) -> Self {
+        Self {
+            table_id: None,
+            table_name: Some(table_name.into()),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_table_selector(self.table_id, self.table_name.as_deref())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DescribeTableReply {
+    pub schema: TableSchema,
+    pub directory: PartitionDirectorySnapshot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTablesRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive_start_table_name: Option<String>,
+    #[serde(default = "default_list_tables_limit")]
+    pub limit: usize,
+}
+
+impl Default for ListTablesRequest {
+    fn default() -> Self {
+        Self {
+            exclusive_start_table_name: None,
+            limit: default_list_tables_limit(),
+        }
+    }
+}
+
+impl ListTablesRequest {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(name) = &self.exclusive_start_table_name {
+            TableName::validate_str(name)?;
+        }
+        if self.limit == 0 || self.limit > MAX_LIST_TABLES_LIMIT {
+            return Err(Error::InvalidArgument(
+                "list_tables limit must be within 1..=256",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTablesReply {
+    #[serde(default)]
+    pub tables: Vec<TableSchema>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_evaluated_table_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteTableRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_id: Option<TableId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_name: Option<String>,
+}
+
+impl DeleteTableRequest {
+    pub fn by_id(table_id: TableId) -> Self {
+        Self {
+            table_id: Some(table_id),
+            table_name: None,
+        }
+    }
+
+    pub fn by_name(table_name: impl Into<String>) -> Self {
+        Self {
+            table_id: None,
+            table_name: Some(table_name.into()),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_table_selector(self.table_id, self.table_name.as_deref())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteTableReply {
+    pub deleted: bool,
+    pub table_id: TableId,
+    pub table_name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableDirectoryRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_id: Option<TableId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_name: Option<String>,
+}
+
+impl TableDirectoryRequest {
+    pub fn by_id(table_id: TableId) -> Self {
+        Self {
+            table_id: Some(table_id),
+            table_name: None,
+        }
+    }
+
+    pub fn by_name(table_name: impl Into<String>) -> Self {
+        Self {
+            table_id: None,
+            table_name: Some(table_name.into()),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_table_selector(self.table_id, self.table_name.as_deref())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitPartitionRequest {
+    pub table_id: TableId,
+    pub partition_id: PartitionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_key: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_epoch: Option<u64>,
+}
+
+impl SplitPartitionRequest {
+    pub fn validate(&self) -> Result<()> {
+        self.table_id.validate()?;
+        self.partition_id.validate()?;
+        if let Some(key) = &self.split_key
+            && (key.is_empty() || key.len() > contracts::table::MAX_PARTITION_BOUNDARY_BYTES)
+        {
+            return Err(Error::InvalidArgument(
+                "split_key must be within 1..=2048 bytes",
+            ));
+        }
+        if matches!(self.expected_epoch, Some(0)) {
+            return Err(Error::InvalidArgument("expected_epoch must be nonzero"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitPartitionReply {
+    pub table_id: TableId,
+    pub epoch: u64,
+    pub split_key: Vec<u8>,
+    pub lower_partition: PartitionRange,
+    pub upper_partition: PartitionRange,
+    pub directory: PartitionDirectorySnapshot,
+}
+
+fn validate_table_selector(table_id: Option<TableId>, table_name: Option<&str>) -> Result<()> {
+    if table_id.is_none() && table_name.is_none() {
+        return Err(Error::InvalidArgument(
+            "table request requires table_id or table_name",
+        ));
+    }
+    if let Some(id) = table_id {
+        id.validate()?;
+    }
+    if let Some(name) = table_name {
+        TableName::validate_str(name)?;
+    }
+    Ok(())
+}
+
+impl ControllerClient {
+    pub fn create_table(&self, request: &CreateTableRequest) -> Result<CreateTableReply> {
+        request.validate()?;
+        self.post_json("/v1/ctrl/tables/create", request, None)
+    }
+
+    pub fn describe_table(&self, request: &DescribeTableRequest) -> Result<DescribeTableReply> {
+        request.validate()?;
+        self.post_json("/v1/ctrl/tables/describe", request, None)
+    }
+
+    pub fn list_tables(&self, request: &ListTablesRequest) -> Result<ListTablesReply> {
+        request.validate()?;
+        self.post_json("/v1/ctrl/tables/list", request, None)
+    }
+
+    pub fn delete_table(&self, request: &DeleteTableRequest) -> Result<DeleteTableReply> {
+        request.validate()?;
+        self.post_json("/v1/ctrl/tables/delete", request, None)
+    }
+
+    pub fn table_directory(
+        &self,
+        request: &TableDirectoryRequest,
+    ) -> Result<PartitionDirectorySnapshot> {
+        request.validate()?;
+        self.post_json("/v1/ctrl/tables/directory", request, None)
+    }
+
+    pub fn split_partition(&self, request: &SplitPartitionRequest) -> Result<SplitPartitionReply> {
+        request.validate()?;
+        self.post_json(
+            "/v1/ctrl/tables/split",
+            request,
+            Some(Duration::from_secs(30)),
+        )
+    }
+
+    pub fn compact_table_vectors(&self, request: &CompactVectorsReq) -> Result<CompactVectorsResp> {
+        request.validate()?;
+        self.post_json(
+            "/v1/ctrl/tables/compact",
+            request,
+            Some(Duration::from_secs(30)),
+        )
+    }
+}

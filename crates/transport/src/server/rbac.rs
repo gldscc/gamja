@@ -44,6 +44,7 @@ pub(crate) enum AuthorizedScope {
     Files { dataset: Option<DatasetId> },
     Catalog { role: Option<PeerRole> },
     BlockAdmin { role: Option<PeerRole> },
+    Table { role: Option<PeerRole> },
 }
 
 /// Enforce the Slice 5A path + `PeerRole` + scope matrix BEFORE reading any request body.
@@ -167,6 +168,42 @@ pub(crate) fn authorize_route(
         }
         "/v1/control" | "/v1/metadata" | "/v1/blob/prepare" | "/v1/blob/read"
         | "/v1/blob/apply" => {
+            if let Some(role) = role
+                && !matches!(role, PeerRole::Controller | PeerRole::Agent)
+            {
+                return Err(Error::Unauthorized);
+            }
+            Ok(AuthorizedScope::None)
+        }
+        "/v1/table/op" => {
+            if let Some(role) = role
+                && !matches!(
+                    role,
+                    PeerRole::GatewayS3
+                        | PeerRole::GatewayNfs
+                        | PeerRole::GatewayRegistry
+                        | PeerRole::GatewayWebdav
+                        | PeerRole::Console
+                        | PeerRole::Agent
+                        | PeerRole::Controller
+                )
+            {
+                return Err(Error::Unauthorized);
+            }
+            Ok(AuthorizedScope::Table { role })
+        }
+        "/v1/table/admin" => {
+            if let Some(role) = role
+                && !matches!(
+                    role,
+                    PeerRole::Controller | PeerRole::Agent | PeerRole::Console | PeerRole::CliAdmin
+                )
+            {
+                return Err(Error::Unauthorized);
+            }
+            Ok(AuthorizedScope::None)
+        }
+        "/v1/table/split" => {
             if let Some(role) = role
                 && !matches!(role, PeerRole::Controller | PeerRole::Agent)
             {

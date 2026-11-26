@@ -4,6 +4,7 @@ use crate::{
     catalog::Catalog,
     config::encode_hex,
     lifecycle::{ApprovalWorkers, OrphanGcTickReport, ReplicationCluster},
+    table_runtime::TableRuntime,
 };
 use contracts::{
     agent::NodeState,
@@ -29,6 +30,7 @@ pub struct AgentNode {
     pub(super) catalog: Option<Arc<Catalog>>,
     pub(super) root_files: Option<Arc<pool::Files>>,
     pub(super) block_handle: Option<BlockHandle>,
+    pub(super) table_runtime: Option<Arc<TableRuntime>>,
     pub(super) admin: Arc<AgentAdminService>,
     pub(super) replication: Option<Arc<ReplicationCluster>>,
     pub(super) approval_workers: Option<ApprovalWorkers>,
@@ -135,6 +137,10 @@ impl AgentNode {
         self.pool.as_ref().map(|owner| owner.runtime().clone())
     }
 
+    pub fn table_runtime(&self) -> Option<Arc<TableRuntime>> {
+        self.table_runtime.clone()
+    }
+
     pub fn fatal_error(&self) -> Option<Error> {
         if self
             .approval_workers
@@ -205,6 +211,7 @@ impl AgentNode {
             capture(&mut failure, metrics.shutdown());
         }
 
+        drop(self.table_runtime.take());
         drop(self.block_handle.take());
         drop(self.root_files.take());
         drop(self.catalog.take());

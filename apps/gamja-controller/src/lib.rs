@@ -11,6 +11,8 @@ pub mod config;
 pub mod consensus;
 pub mod failover;
 pub mod store;
+pub mod table_api;
+pub mod table_split;
 
 use config::{ControllerConfig, ensure_single_node_pki, init_cluster};
 use consensus::{ConsensusEngine, ConsensusRole};
@@ -86,6 +88,7 @@ impl ControllerNode {
                         node_state: NodeState::Active,
                         telemetry: None,
                         rpc: Some(rpc_metrics.snapshot()),
+                        table: None,
                     }
                 }),
             )?;

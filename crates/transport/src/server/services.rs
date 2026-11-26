@@ -1,4 +1,4 @@
-use super::{BlockAdminPeer, ControllerHandler};
+use super::{BlockAdminPeer, ControllerHandler, TableServices};
 use contracts::{
     BlobPort, NamespacePort, ObjectService, StateStore,
     agent::AgentAdmin,
@@ -209,6 +209,7 @@ pub struct MultiplexServices {
     pub agent_admin: Option<Arc<dyn AgentAdmin>>,
     pub metadata: Option<Arc<dyn NamespacePort + Send + Sync>>,
     pub blob: Option<Arc<dyn BlobPort + Send + Sync>>,
+    pub table: Option<TableServices>,
     pub control: Option<Arc<crate::control::Handler>>,
     pub controller_api: Option<Arc<ControllerHandler>>,
 }
@@ -226,6 +227,7 @@ impl MultiplexServices {
             && self.agent_admin.is_none()
             && self.metadata.is_none()
             && self.blob.is_none()
+            && self.table.is_none()
             && self.control.is_none()
             && self.controller_api.is_none()
     }
@@ -285,6 +287,11 @@ impl MultiplexServices {
         self
     }
 
+    pub fn with_table(mut self, table: TableServices) -> Self {
+        self.table = Some(table);
+        self
+    }
+
     pub fn with_control(mut self, control: Arc<crate::control::Handler>) -> Self {
         self.control = Some(control);
         self
@@ -305,6 +312,7 @@ impl MultiplexServices {
             || self.quorum.is_some()
             || self.shards.is_some()
             || self.agent_admin.is_some()
+            || self.table.is_some()
             || self.controller_api.is_some()
     }
 }

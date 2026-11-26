@@ -1,6 +1,7 @@
 use super::{
     ControllerHandler, ControllerHttpRequest, PeerConnection, ResponseBody, ServerState, agent,
-    blob, block, catalog, files, limits, metadata, objects, rbac, state as state_handler, work,
+    blob, block, catalog, files, limits, metadata, objects, rbac, state as state_handler, table,
+    work,
 };
 use crate::{metrics::RpcRoute, wire};
 use bytes::Bytes;
@@ -301,6 +302,27 @@ async fn dispatch_request(
                 return reply_error(Error::InvalidArgument("unknown RPC service path"));
             };
             agent::admin(request, agent, state.clone()).await
+        }
+        wire::table::PATH_OP => {
+            let Some(services) = state.services.table.clone() else {
+                return reply_error(Error::InvalidArgument("unknown RPC service path"));
+            };
+            let rbac::AuthorizedScope::Table { role } = authorized else {
+                return reply_error(Error::Unauthorized);
+            };
+            table::op(request, services, role, state.clone()).await
+        }
+        wire::table::PATH_ADMIN => {
+            let Some(services) = state.services.table.clone() else {
+                return reply_error(Error::InvalidArgument("unknown RPC service path"));
+            };
+            table::admin(request, services, state.clone()).await
+        }
+        wire::table::PATH_SPLIT => {
+            let Some(services) = state.services.table.clone() else {
+                return reply_error(Error::InvalidArgument("unknown RPC service path"));
+            };
+            table::split(request, services, state.clone()).await
         }
         _ => reply_error(Error::InvalidArgument("unknown RPC service path")),
     }

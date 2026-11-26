@@ -596,3 +596,216 @@ fn snapshot_matches_rebuilt_db_state_across_all_mutations() {
     assert_eq!(*live_snap, rebuilt_snap);
     assert_eq!(store.token_and_cert_counts(250).expect("counts"), (1, 2));
 }
+
+#[test]
+fn store_table_catalog_and_partition_directory_parity_and_epoch_fencing() {
+    use contracts::table::{
+        AttributeType, KeyAttribute, KeySchema, PartitionDirectorySnapshot, PartitionId,
+        PartitionRange, ProvisionedThroughput, TableId, TableSchema,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let gid = ReplicaGroupId([9; 16]);
+    let primary_id = ReplicaId([1; 16]);
+    let store = ControllerStore::open(dir.path(), gid, primary_id).expect("open store");
+
+    let g1 = ReplicaGroupId([0x21; 16]);
+    let g2 = ReplicaGroupId([0x22; 16]);
+    let r2 = ReplicaId([2; 16]);
+    let group1 = ReplicaGroupRecord {
+        group_id: g1,
+        leader_replica: primary_id,
+        term: AuthorityTerm(1),
+        members: vec![primary_id],
+        erasure: None,
+        last_promotion_ms: 0,
+        sub_quorum_fail_closed: false,
+    };
+    let group2 = ReplicaGroupRecord {
+        group_id: g2,
+        leader_replica: r2,
+        term: AuthorityTerm(1),
+        members: vec![r2],
+        erasure: None,
+        last_promotion_ms: 0,
+        sub_quorum_fail_closed: false,
+    };
+
+    let tid = store.allocate_table_id();
+    let pid1 = store.allocate_partition_id();
+    assert_eq!(tid, TableId(1));
+    assert_eq!(pid1, PartitionId(1));
+
+    let schema = TableSchema {
+        id: tid,
+        name: "users".into(),
+        key_schema: KeySchema {
+            partition_key: KeyAttribute {
+                name: "pk".into(),
+                kind: AttributeType::String,
+            },
+            sort_key: None,
+        },
+        lsis: Vec::new(),
+        gsis: Vec::new(),
+        vector_indexes: Vec::new(),
+        ttl: None,
+        throughput: ProvisionedThroughput::default(),
+        created_at_ms: 1_000,
+    };
+    let dir1 = PartitionDirectorySnapshot {
+        table_id: tid,
+        epoch: 1,
+        partitions: vec![PartitionRange {
+            id: pid1,
+            table_id: tid,
+            start_key: Vec::new(),
+            end_key: None,
+            group_id: g1,
+            epoch: 1,
+        }],
+    };
+
+    apply_cmd(
+        &store,
+        ControllerCommand::CreateTable {
+            schema: Box::new(schema.clone()),
+            directory: dir1.clone(),
+            replica_groups: vec![group1],
+            audit: Some(sample_audit(100, "table_create")),
+        },
+    );
+
+    assert_eq!(
+        store.get_table_by_name("users").expect("get by name"),
+        Some(schema.clone())
+    );
+    assert_eq!(
+        store.get_table_by_id(tid).expect("get by id"),
+        Some(schema.clone())
+    );
+    assert_eq!(
+        store.get_partition_directory(tid).expect("get dir"),
+        Some(dir1.clone())
+    );
+    assert_eq!(store.table_catalog().tables.len(), 1);
+    assert_eq!(store.partition_directory().partitions.len(), 1);
+
+    // Duplicate table creation must be rejected cleanly with Conflict.
+    let dup_batch = store
+        .stage_leader_batch(
+            AuthorityTerm(1),
+            &ControllerCommand::CreateTable {
+                schema: Box::new(schema),
+                directory: dir1,
+                replica_groups: Vec::new(),
+                audit: None,
+            },
+        )
+        .expect("stage dup");
+    let dup_outcomes = store
+        .apply_committed_up_to(dup_batch.last_order())
+        .expect("apply dup");
+    assert!(matches!(
+        dup_outcomes.last().unwrap().1.clone().into_result(),
+        Err(Error::Conflict(_))
+    ));
+
+    // Flip partition directory from epoch 1 -> 2 (split at b"m").
+    let pid2 = store.allocate_partition_id();
+    assert_eq!(pid2, PartitionId(2));
+    let dir2 = PartitionDirectorySnapshot {
+        table_id: tid,
+        epoch: 2,
+        partitions: vec![
+            PartitionRange {
+                id: pid1,
+                table_id: tid,
+                start_key: Vec::new(),
+                end_key: Some(b"m".to_vec()),
+                group_id: g1,
+                epoch: 2,
+            },
+            PartitionRange {
+                id: pid2,
+                table_id: tid,
+                start_key: b"m".to_vec(),
+                end_key: None,
+                group_id: g2,
+                epoch: 2,
+            },
+        ],
+    };
+    apply_cmd(
+        &store,
+        ControllerCommand::FlipPartitionDirectory {
+            table_id: tid,
+            expected_epoch: 1,
+            directory: dir2.clone(),
+            replica_groups: vec![group2],
+            audit: Some(sample_audit(200, "partition_split")),
+        },
+    );
+    assert_eq!(
+        store.get_partition_directory(tid).expect("dir2"),
+        Some(dir2.clone())
+    );
+
+    // Stale expected_epoch=1 flip must fail with Conflict without mutating epoch 2.
+    let stale_batch = store
+        .stage_leader_batch(
+            AuthorityTerm(1),
+            &ControllerCommand::FlipPartitionDirectory {
+                table_id: tid,
+                expected_epoch: 1,
+                directory: dir2.clone(),
+                replica_groups: Vec::new(),
+                audit: None,
+            },
+        )
+        .expect("stage stale");
+    let stale_outcomes = store
+        .apply_committed_up_to(stale_batch.last_order())
+        .expect("apply stale");
+    assert!(matches!(
+        stale_outcomes.last().unwrap().1.clone().into_result(),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        store.get_partition_directory(tid).expect("dir2"),
+        Some(dir2)
+    );
+
+    // Verify snapshot parity vs DB rebuild before delete, then delete and verify again.
+    let live_snap = store.snapshot.load_full();
+    let rebuilt_snap = {
+        let guard = store.lock_inner().expect("lock");
+        build_snapshot_from_db(&store.db, &guard.meta, &guard.log).expect("rebuild")
+    };
+    assert_eq!(*live_snap, rebuilt_snap);
+
+    apply_cmd(
+        &store,
+        ControllerCommand::DeleteTable {
+            table_name: "users".into(),
+            audit: Some(sample_audit(300, "table_delete")),
+        },
+    );
+    assert!(store.get_table_by_name("users").expect("gone").is_none());
+    assert!(store.get_table_by_id(tid).expect("gone").is_none());
+    assert!(
+        store
+            .get_partition_directory(tid)
+            .expect("dir gone")
+            .is_none()
+    );
+    assert_eq!(store.allocate_table_id(), TableId(2));
+    assert_eq!(store.allocate_partition_id(), PartitionId(3));
+
+    let live_after = store.snapshot.load_full();
+    let rebuilt_after = {
+        let guard = store.lock_inner().expect("lock");
+        build_snapshot_from_db(&store.db, &guard.meta, &guard.log).expect("rebuild")
+    };
+    assert_eq!(*live_after, rebuilt_after);
+}

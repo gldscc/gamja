@@ -11,3 +11,5 @@ mod ca_enroll;
 mod failover;
 #[path = "integration/quorum_ha.rs"]
 mod quorum_ha;
+#[path = "integration/table_split.rs"]
+mod table_split;

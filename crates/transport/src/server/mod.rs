@@ -13,6 +13,7 @@ mod objects;
 pub(crate) mod rbac;
 mod services;
 mod state;
+mod table;
 pub(crate) mod work;
 
 pub use config::{
@@ -32,3 +33,4 @@ pub use services::{
     BlockServices, CatalogServices, FilesAdmissionHook, FilesDatasetResolver, FilesServices,
     MultiplexServices, ObjectScopeResolver, ObjectServices, StateNamespaceResolver, StateServices,
 };
+pub use table::{TableServices, TableSplitPort};

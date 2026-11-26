@@ -7,6 +7,7 @@ pub(crate) mod files;
 pub(crate) mod input;
 pub(crate) mod state;
 pub(crate) mod stream;
+pub(crate) mod table;
 
 pub(crate) use codec::{Decoder, Encoder};
 pub(crate) use error::response as error_response;

@@ -2,6 +2,7 @@ use super::{
     AGENTS, AUDIT_LOG, CA_ROOT_KEY, CA_STATE, CLAIMS, COMMAND_MUTATION_TAG, ISSUED_CERTS,
     JOIN_TOKENS, MAX_RECORDS, OWNERS, PLACEMENTS, REPLICA_GROUPS, StoreInner,
     apply_agents::{apply_commit_failover_update, apply_upsert_agent},
+    apply_tables::{apply_create_table, apply_delete_table, apply_flip_partition_directory},
     catchup::batch_entry_term,
     commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind},
     decode_guard, encode, insert_bounded, placement_key, save_raft_meta,
@@ -441,6 +442,30 @@ fn apply_command_in_tx(
             agent_updates,
             audit,
         } => apply_commit_failover_update(tx, meta, group_update, agent_updates, audit),
+        ControllerCommand::CreateTable {
+            schema,
+            directory,
+            replica_groups,
+            audit,
+        } => apply_create_table(tx, meta, *schema, directory, replica_groups, audit),
+        ControllerCommand::DeleteTable { table_name, audit } => {
+            apply_delete_table(tx, meta, table_name, audit)
+        }
+        ControllerCommand::FlipPartitionDirectory {
+            table_id,
+            expected_epoch,
+            directory,
+            replica_groups,
+            audit,
+        } => apply_flip_partition_directory(
+            tx,
+            meta,
+            table_id,
+            expected_epoch,
+            directory,
+            replica_groups,
+            audit,
+        ),
     }
 }
 

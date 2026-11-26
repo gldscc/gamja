@@ -10,12 +10,14 @@ use crate::{
     lifecycle::{
         ApprovalWorkers, AutoSealWorker, HealerWorker, OrphanGcWorker, ReplicationCluster,
     },
+    table_runtime::{TableRuntime, TableRuntimeConfig},
 };
 use contracts::{
     ObjectService, StateStore,
     agent::{AgentAdmin, NodeState},
     containers::Directory,
     controller::HeartbeatRequest,
+    replication::ReplicaGroupId,
     routing::ShardId,
 };
 use model::{DatasetId, Error, Result};
@@ -27,8 +29,8 @@ use std::{
 use transport::{
     AuthMode, BlockAdminPeer, BlockServices, CatalogServices, FilesServices, MetricsServerHandle,
     MetricsSnapshot, MultiplexServices, ObjectServices, RpcMetrics, ServerConfig, ServerHandle,
-    ShutdownSignal, StateServices, SupervisedWorker, TaskSupervisor, TlsReloadCallback, bootstrap,
-    start_metrics_server, start_multiplex, start_multiplex_tls,
+    ShutdownSignal, StateServices, SupervisedWorker, TableServices, TaskSupervisor,
+    TlsReloadCallback, bootstrap, start_metrics_server, start_multiplex, start_multiplex_tls,
 };
 
 const MAX_CACHED_STATE_NAMESPACES: usize = 256;
@@ -261,11 +263,29 @@ impl AgentNode {
             heartbeat_wake: heartbeat_wake.clone(),
         });
 
+        let table_cfg = TableRuntimeConfig {
+            group_id: config
+                .replication
+                .as_ref()
+                .map_or(ReplicaGroupId([1; 16]), |r| r.group_id),
+            ..TableRuntimeConfig::default()
+        };
+        let table_runtime =
+            TableRuntime::open(owner.raw_store(), owner.runtime().clone(), table_cfg)?;
+        let table_services = TableServices::from_ports(
+            table_runtime.clone(),
+            table_runtime.clone(),
+            table_runtime.clone(),
+        )
+        .with_directory(table_runtime.clone())
+        .with_split(table_runtime.clone());
+
         let mut services = MultiplexServices::default()
             .with_objects(object_services)
             .with_state(state_services)
             .with_files(files_services)
             .with_catalog(catalog_services)
+            .with_table(table_services)
             .with_agent_admin(admin.clone());
 
         // Block owner + BlockAdmin.
@@ -383,6 +403,7 @@ impl AgentNode {
             let admin_for_metrics = admin.clone();
             let store_for_metrics = owner.raw_store();
             let rpc_for_metrics = rpc_metrics.clone();
+            let table_for_metrics = table_runtime.clone();
             let handle = start_metrics_server(
                 metrics_bind,
                 Arc::new(move || {
@@ -396,12 +417,16 @@ impl AgentNode {
                         || admin_for_metrics.current_node_state(),
                         |t| t.status.node_state,
                     );
+                    let table = Some(
+                        table_for_metrics.telemetry_snapshot(rpc_for_metrics.table_snapshot()),
+                    );
                     MetricsSnapshot {
                         ready: !fenced && node_state != NodeState::Maintenance,
                         fenced,
                         node_state,
                         telemetry,
                         rpc: Some(rpc_for_metrics.snapshot()),
+                        table,
                     }
                 }),
             )?;
@@ -437,6 +462,9 @@ impl AgentNode {
             Ok(())
         })?;
 
+        // Supervised table background workers (`TtlReaper`, `VectorCompactor`, `GsiApplier`).
+        table_runtime.spawn_workers(&workers)?;
+
         // Background 5s heartbeat thread when enrolled with gamja-controller.
         if let Some(ctrl) = bootstrap_handle
             .as_ref()
@@ -465,6 +493,7 @@ impl AgentNode {
             catalog: Some(catalog),
             root_files,
             block_handle: block_handle_slot,
+            table_runtime: Some(table_runtime),
             admin,
             replication,
             approval_workers: Some(approval_workers),

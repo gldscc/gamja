@@ -9,6 +9,7 @@ pub mod block;
 pub mod catalog;
 pub mod config;
 pub mod lifecycle;
+pub mod table_runtime;
 
 pub use agent::AgentNode;
 pub use config::AgentConfig;

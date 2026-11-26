@@ -317,6 +317,9 @@ async fn handle_request(
                 .await
                 .unwrap_or_else(|_| error_json(500, "authorize placement worker failed"))
         }
+        path if path.starts_with("/v1/ctrl/tables/") => {
+            crate::table_api::handle_request(&state.consensus, req).await
+        }
         _ => error_json(404, "unknown controller API path"),
     }
 }
@@ -856,7 +859,7 @@ fn handle_authorize_placement(state: &ApiState, placement: Placement) -> Control
     }
 }
 
-fn require_roles<'a>(
+pub(crate) fn require_roles<'a>(
     peer: Option<&'a PeerPrincipal>,
     allowed: &[PeerRole],
 ) -> std::result::Result<&'a PeerPrincipal, ControllerHttpResponse> {
@@ -869,23 +872,25 @@ fn require_roles<'a>(
     Ok(principal)
 }
 
-fn parse_json<T: DeserializeOwned>(body: &[u8]) -> std::result::Result<T, ControllerHttpResponse> {
+pub(crate) fn parse_json<T: DeserializeOwned>(
+    body: &[u8],
+) -> std::result::Result<T, ControllerHttpResponse> {
     serde_json::from_slice(body).map_err(|_| error_json(400, "invalid controller request JSON"))
 }
 
-fn ok_json<T: Serialize>(value: &T) -> ControllerHttpResponse {
+pub(crate) fn ok_json<T: Serialize>(value: &T) -> ControllerHttpResponse {
     match serde_json::to_vec(value) {
         Ok(bytes) => ControllerHttpResponse::json(200, bytes),
         Err(err) => error_json(500, &format!("failed to serialize reply: {err}")),
     }
 }
 
-fn error_json(status: u16, msg: &str) -> ControllerHttpResponse {
+pub(crate) fn error_json(status: u16, msg: &str) -> ControllerHttpResponse {
     let bytes = serde_json::to_vec(&serde_json::json!({ "error": msg })).unwrap_or_default();
     ControllerHttpResponse::json(status, bytes)
 }
 
-fn error_response(error: Error) -> ControllerHttpResponse {
+pub(crate) fn error_response(error: Error) -> ControllerHttpResponse {
     let status = match &error {
         Error::Unauthorized => 401,
         Error::InvalidArgument(_) => 400,
@@ -897,7 +902,7 @@ fn error_response(error: Error) -> ControllerHttpResponse {
     error_json(status, &error.to_string())
 }
 
-fn propose_error_response(err: ProposeError) -> ControllerHttpResponse {
+pub(crate) fn propose_error_response(err: ProposeError) -> ControllerHttpResponse {
     match err {
         ProposeError::NotLeader(redirect) => {
             let status = if redirect.leader_addr.is_some() {

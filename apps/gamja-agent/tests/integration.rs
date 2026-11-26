@@ -2,6 +2,8 @@
 mod asymmetric_replication;
 #[path = "integration/shared_approval.rs"]
 mod shared_approval;
+#[path = "integration/table_vector_runtime.rs"]
+mod table_vector_runtime;
 
 use contracts::{
     ObjectService, StateStore,

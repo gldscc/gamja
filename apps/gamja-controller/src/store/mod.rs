@@ -6,6 +6,7 @@
 
 mod apply;
 mod apply_agents;
+mod apply_tables;
 mod catchup;
 mod commands;
 mod queries;
@@ -16,6 +17,7 @@ mod snapshot;
 mod tests;
 
 pub use commands::{AgentRoleUpdate, ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind};
+pub use snapshot::{PartitionDirectory, TableCatalog};
 
 use arc_swap::ArcSwap;
 use catchup::CatchupLog;
@@ -55,6 +57,10 @@ pub(super) const CA_STATE: TableDefinition<&[u8], &[u8]> = TableDefinition::new(
 pub(super) const ISSUED_CERTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("issued_certs");
 pub(super) const JOIN_TOKENS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("join_tokens");
 pub(super) const AUDIT_LOG: TableDefinition<&[u8], &[u8]> = TableDefinition::new("audit_log");
+pub(super) const TABLE_CATALOG: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("table_catalog");
+pub(super) const PARTITION_DIRECTORIES: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("partition_directories");
 
 pub(super) const META_KEY: &[u8] = b"meta";
 pub(super) const CA_ROOT_KEY: &[u8] = b"root";
@@ -97,6 +103,8 @@ impl ControllerStore {
         tx.open_table(ISSUED_CERTS)?;
         tx.open_table(JOIN_TOKENS)?;
         tx.open_table(AUDIT_LOG)?;
+        tx.open_table(TABLE_CATALOG)?;
+        tx.open_table(PARTITION_DIRECTORIES)?;
         tx.commit()?;
 
         let meta = read_raft_meta(&db)?;

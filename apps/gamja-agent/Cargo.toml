@@ -16,6 +16,7 @@ objects = { path = "../../crates/objects" }
 placement = { path = "../../crates/placement" }
 pool = { path = "../../crates/pool" }
 storage = { path = "../../crates/storage" }
+table = { path = "../../crates/table" }
 transport = { path = "../../crates/transport" }
 volume = { path = "../../crates/volume" }
 blake3 = "1.8.7"

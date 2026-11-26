@@ -1,4 +1,7 @@
-use super::{MetricsSnapshot, RpcMetricsSnapshot, prometheus_repl::render_replication_metrics};
+use super::{
+    MetricsSnapshot, RpcMetricsSnapshot, prometheus_repl::render_replication_metrics,
+    prometheus_table::render_table_metrics,
+};
 use contracts::{agent::AgentTelemetry, replication::ReplicaRole};
 use std::fmt::Write as _;
 
@@ -55,6 +58,10 @@ pub fn render_prometheus(snapshot: &MetricsSnapshot) -> String {
 
     if let Some(rpc) = &snapshot.rpc {
         render_rpc_metrics(&mut out, rpc);
+    }
+
+    if let Some(table) = &snapshot.table {
+        render_table_metrics(&mut out, table);
     }
 
     out

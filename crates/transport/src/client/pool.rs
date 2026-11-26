@@ -6,42 +6,31 @@
 //!   and background certificate renewal loop without restarting gateways or `gamja-console`.
 //!
 //! Also provides [`PooledObjectClient`], [`PooledStateClient`], [`PooledFilesClient`],
-//! [`PooledCatalogClient`], and [`PooledAgentClient`] wrappers that cache active HTTP/1.1
-//! keep-alive clients per pool generation and transparently rebuild on endpoint failover or
-//! live mTLS certificate renewal.
+//! [`PooledCatalogClient`], [`PooledAgentClient`], and [`PooledTableClient`] wrappers that
+//! cache active HTTP/1.1 keep-alive clients per pool generation and transparently rebuild on
+//! endpoint failover, partition split, or live mTLS certificate renewal.
 
 use super::{
-    AgentClient, CatalogClient, ClientConfig, FilesClient, ObjectClient, StateClient,
-    catalog::RemoteCatalogLease,
+    AgentClient, CatalogClient, ClientConfig, FilesClient, ObjectClient, PooledTableClient,
+    StateClient, TableClient,
 };
-use crate::server::rbac;
+use crate::{control::ControllerClient, server::rbac};
 use contracts::{
-    ObjectCloning, ObjectPublication, ObjectService, StateMutation, StatePage, StateStore,
-    StateValue,
-    agent::{
-        AgentAdmin, AgentStatus, AgentTelemetry, CapacityAnalysisDto, DeviceOpOutcome,
-        DeviceOpRequest, NodeState, NodeStateRequest, OnlineGcReport, OnlineGcRequest,
-        PromoteTermReply, PromoteTermRequest, SealSegmentReport, SealSegmentRequest, StepDownReply,
-        StepDownRequest,
-    },
-    containers::{Container, Create, Directory, Kind as ContainerKind, UploadActivity},
-    files::{
-        DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
-        FilesError, FilesExportInfo, FilesPort, FilesResult, PropertyChange, TreeEditRequest,
-        WriteGroupError, WriteOp,
-    },
-    replication::{ReconcileReport, ReplicaId, ReplicationStatus},
-    state::RecordVisit,
+    controller::ReplicaGroupRecord,
+    replication::{ReplicaGroupId, ReplicaId},
 };
-use model::{
-    DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result,
-};
+use model::{DatasetId, Error, Result};
 use std::{
-    io::{Read, Write},
+    collections::BTreeMap,
     net::SocketAddr,
     num::NonZeroU64,
-    sync::{Arc, Condvar, Mutex, RwLock, atomic::AtomicBool},
+    sync::{Arc, Condvar, Mutex, RwLock},
     time::{Duration, Instant},
+};
+
+pub use super::pool_wrappers::{
+    PooledAgentClient, PooledCatalogClient, PooledFilesClient, PooledObjectClient,
+    PooledStateClient,
 };
 
 /// Discovered or statically pinned `gamja-agent:7000` endpoint descriptor.
@@ -118,6 +107,7 @@ struct PoolState {
     revision: u64,
     generation: u64,
     endpoints: Vec<AgentEndpoint>,
+    group_leaders: BTreeMap<ReplicaGroupId, ReplicaId>,
     config: AgentPoolConfig,
 }
 
@@ -148,6 +138,7 @@ impl AgentPool {
                     revision: 0,
                     generation: 1,
                     endpoints,
+                    group_leaders: BTreeMap::new(),
                     config,
                 }),
                 changed_lock: Mutex::new(1),
@@ -165,19 +156,65 @@ impl AgentPool {
 
     /// Atomically replace the discovered agent set when `revision` advances.
     pub fn replace_endpoints(&self, revision: u64, endpoints: Vec<AgentEndpoint>) -> Result<()> {
+        self.replace_topology_inner(revision, Some(endpoints), None)
+    }
+
+    /// Atomically replace group leader mappings from discovered `ReplicaGroupRecord`s.
+    pub fn replace_group_leaders(
+        &self,
+        revision: u64,
+        replica_groups: &[ReplicaGroupRecord],
+    ) -> Result<()> {
+        self.replace_topology_inner(revision, None, Some(replica_groups))
+    }
+
+    /// Atomically replace both discovered endpoints and group leader mappings when `revision` advances.
+    pub fn replace_topology(
+        &self,
+        revision: u64,
+        endpoints: Vec<AgentEndpoint>,
+        replica_groups: &[ReplicaGroupRecord],
+    ) -> Result<()> {
+        self.replace_topology_inner(revision, Some(endpoints), Some(replica_groups))
+    }
+
+    fn replace_topology_inner(
+        &self,
+        revision: u64,
+        endpoints: Option<Vec<AgentEndpoint>>,
+        replica_groups: Option<&[ReplicaGroupRecord]>,
+    ) -> Result<()> {
         let next_gen = {
             let mut guard = self
                 .inner
                 .state
                 .write()
                 .map_err(|_| Error::ResourceExhausted("agent pool lock poisoned".into()))?;
-            validate_endpoints(&endpoints, guard.config.tls.is_some())?;
+            if let Some(ref eps) = endpoints {
+                validate_endpoints(eps, guard.config.tls.is_some())?;
+            }
             if revision < guard.revision {
                 return Ok(());
             }
-            let changed = guard.endpoints != endpoints;
+            let mut changed = false;
             guard.revision = revision;
-            guard.endpoints = endpoints;
+            if let Some(eps) = endpoints
+                && guard.endpoints != eps
+            {
+                guard.endpoints = eps;
+                changed = true;
+            }
+            if let Some(groups) = replica_groups {
+                let next_leaders: BTreeMap<ReplicaGroupId, ReplicaId> = groups
+                    .iter()
+                    .filter(|g| !g.sub_quorum_fail_closed)
+                    .map(|g| (g.group_id, g.leader_replica))
+                    .collect();
+                if guard.group_leaders != next_leaders {
+                    guard.group_leaders = next_leaders;
+                    changed = true;
+                }
+            }
             if changed {
                 guard.generation = guard.generation.saturating_add(1);
                 Some(guard.generation)
@@ -279,6 +316,24 @@ impl AgentPool {
         select_primary(&guard.endpoints).cloned()
     }
 
+    /// Resolve the leader endpoint for `group_id` (falling back to primary endpoint if unmapped).
+    pub fn group_endpoint(&self, group_id: ReplicaGroupId) -> Result<AgentEndpoint> {
+        let guard = self
+            .inner
+            .state
+            .read()
+            .map_err(|_| Error::ResourceExhausted("agent pool lock poisoned".into()))?;
+        if let Some(&leader) = guard.group_leaders.get(&group_id)
+            && let Some(ep) = guard
+                .endpoints
+                .iter()
+                .find(|ep| ep.replica_id == Some(leader) && ep.ready)
+        {
+            return Ok(ep.clone());
+        }
+        select_primary(&guard.endpoints).cloned()
+    }
+
     pub fn object_client(
         &self,
         epoch: Option<NonZeroU64>,
@@ -309,18 +364,39 @@ impl AgentPool {
     }
 
     pub fn agent_client_for(&self, node_id: &str) -> Result<AgentClient> {
-        let guard = self
+        let (addr, cfg) = self.node_target(node_id)?;
+        AgentClient::with_tls_config(cfg.client_config(addr), cfg.tls)
+    }
+
+    pub fn table_client(&self) -> Result<TableClient> {
+        let (addr, cfg) = self.primary_target()?;
+        TableClient::with_tls_config(cfg.client_config(addr), cfg.tls)
+    }
+
+    pub fn table_client_for(&self, node_id: &str) -> Result<TableClient> {
+        let (addr, cfg) = self.node_target(node_id)?;
+        TableClient::with_tls_config(cfg.client_config(addr), cfg.tls)
+    }
+
+    pub fn table_client_for_group(&self, group_id: ReplicaGroupId) -> Result<TableClient> {
+        let ep = self.group_endpoint(group_id)?;
+        self.table_client_at(ep.address)
+    }
+
+    pub fn table_client_at(&self, address: SocketAddr) -> Result<TableClient> {
+        let cfg = self
             .inner
             .state
             .read()
-            .map_err(|_| Error::ResourceExhausted("agent pool lock poisoned".into()))?;
-        let ep = guard
-            .endpoints
-            .iter()
-            .find(|ep| ep.node_id == node_id)
-            .ok_or(Error::NotFound)?;
-        let cfg = guard.config.clone();
-        AgentClient::with_tls_config(cfg.client_config(ep.address), cfg.tls)
+            .map_err(|_| Error::ResourceExhausted("agent pool lock poisoned".into()))?
+            .config
+            .clone();
+        if cfg.tls.is_none() && !address.ip().is_loopback() {
+            return Err(Error::InvalidArgument(
+                "non-loopback table client endpoint requires mTLS",
+            ));
+        }
+        TableClient::with_tls_config(cfg.client_config(address), cfg.tls)
     }
 
     /// Build a live hot-swapping [`PooledObjectClient`] bound to this pool.
@@ -375,6 +451,16 @@ impl AgentPool {
         }
     }
 
+    /// Build a partition-routed, directory-caching [`PooledTableClient`] bound to this pool.
+    pub fn pooled_table(&self) -> PooledTableClient {
+        PooledTableClient::new(self.clone(), None)
+    }
+
+    /// Build a partition-routed [`PooledTableClient`] backed by [`ControllerClient`] directory refreshes.
+    pub fn pooled_table_with_controller(&self, controller: ControllerClient) -> PooledTableClient {
+        PooledTableClient::new(self.clone(), Some(controller))
+    }
+
     fn primary_target(&self) -> Result<(SocketAddr, AgentPoolConfig)> {
         let guard = self
             .inner
@@ -382,6 +468,20 @@ impl AgentPool {
             .read()
             .map_err(|_| Error::ResourceExhausted("agent pool lock poisoned".into()))?;
         let ep = select_primary(&guard.endpoints)?;
+        Ok((ep.address, guard.config.clone()))
+    }
+
+    fn node_target(&self, node_id: &str) -> Result<(SocketAddr, AgentPoolConfig)> {
+        let guard = self
+            .inner
+            .state
+            .read()
+            .map_err(|_| Error::ResourceExhausted("agent pool lock poisoned".into()))?;
+        let ep = guard
+            .endpoints
+            .iter()
+            .find(|ep| ep.node_id == node_id)
+            .ok_or(Error::NotFound)?;
         Ok((ep.address, guard.config.clone()))
     }
 }
@@ -409,9 +509,9 @@ fn validate_endpoints(endpoints: &[AgentEndpoint], has_tls: bool) -> Result<()> 
     Ok(())
 }
 
-type CachedClient<C> = Arc<RwLock<Option<(u64, Arc<C>)>>>;
+pub(super) type CachedClient<C> = Arc<RwLock<Option<(u64, Arc<C>)>>>;
 
-fn resolve_cached<C>(
+pub(super) fn resolve_cached<C>(
     pool: &AgentPool,
     cache: &CachedClient<C>,
     build: impl FnOnce() -> Result<C>,
@@ -428,527 +528,4 @@ fn resolve_cached<C>(
         *guard = Some((generation, client.clone()));
     }
     Ok(client)
-}
-
-// ---------------------------------------------------------------------------
-// Hot-Swapping Pooled Client Wrappers
-// ---------------------------------------------------------------------------
-
-/// Live hot-swapping [`ObjectService`] + [`ObjectPublication`] + [`ObjectCloning`] backed by [`AgentPool`].
-#[derive(Clone)]
-pub struct PooledObjectClient {
-    pool: AgentPool,
-    epoch: Option<NonZeroU64>,
-    scope: Option<String>,
-    cached: CachedClient<ObjectClient>,
-}
-
-impl PooledObjectClient {
-    fn current(&self) -> Result<Arc<ObjectClient>> {
-        resolve_cached(&self.pool, &self.cached, || {
-            self.pool.object_client(self.epoch, self.scope.as_deref())
-        })
-    }
-}
-
-impl ObjectService for PooledObjectClient {
-    fn cloning(&self) -> Option<&dyn ObjectCloning> {
-        let client = self.current().ok()?;
-        client.cloning().map(|_| self as &dyn ObjectCloning)
-    }
-
-    fn publication(&self) -> Option<&dyn ObjectPublication> {
-        Some(self)
-    }
-
-    fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
-        self.current()?.head_object(dataset, key)
-    }
-
-    fn put_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: &mut dyn Read,
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        self.current()?
-            .put_object(dataset, key, input, condition, metadata)
-    }
-
-    fn put_object_bytes(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: &[u8],
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        self.current()?
-            .put_object_bytes(dataset, key, input, condition, metadata)
-    }
-
-    fn get_range(
-        &self,
-        object: &ObjectInfo,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> Result<()> {
-        self.current()?.get_range(object, offset, length, output)
-    }
-
-    fn delete_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        condition: ObjectCondition,
-    ) -> Result<()> {
-        self.current()?.delete_object(dataset, key, condition)
-    }
-
-    fn list_objects(
-        &self,
-        dataset: DatasetId,
-        prefix: &str,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<ObjectPage> {
-        self.current()?.list_objects(dataset, prefix, after, limit)
-    }
-
-    fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
-        self.current()?.rename_object(dataset, source, destination)
-    }
-}
-
-impl ObjectCloning for PooledObjectClient {
-    fn domain_id(&self) -> [u8; 16] {
-        self.current()
-            .ok()
-            .map_or([0; 16], |client| client.domain_id())
-    }
-
-    fn max_bytes(&self) -> u64 {
-        self.current().ok().map_or(0, |client| client.max_bytes())
-    }
-
-    fn clone_object(
-        &self,
-        domain: [u8; 16],
-        source: &ObjectInfo,
-        target: &str,
-        condition: ObjectCondition,
-        application_metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        self.current()?
-            .clone_object(domain, source, target, condition, application_metadata)
-    }
-}
-
-impl ObjectPublication for PooledObjectClient {
-    fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
-        self.current()?.lookup_publication(request)
-    }
-
-    fn put_object_once(
-        &self,
-        request: &PublicationRequest,
-        input: &mut dyn Read,
-    ) -> Result<ObjectInfo> {
-        self.current()?.put_object_once(request, input)
-    }
-}
-
-/// Live hot-swapping [`StateStore`] backed by [`AgentPool`].
-#[derive(Clone)]
-pub struct PooledStateClient {
-    pool: AgentPool,
-    namespace: String,
-    cached: CachedClient<StateClient>,
-}
-
-impl PooledStateClient {
-    fn current(&self) -> Result<Arc<StateClient>> {
-        resolve_cached(&self.pool, &self.cached, || {
-            self.pool.state_client(&self.namespace)
-        })
-    }
-
-    pub fn read_inline_batch(&self, keys: &[&str]) -> Result<Vec<Option<StateValue>>> {
-        self.current()?.read_inline_batch(keys)
-    }
-}
-
-impl StateStore for PooledStateClient {
-    fn load(&self, key: &str) -> Result<Option<StateValue>> {
-        self.current()?.load(key)
-    }
-
-    fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()> {
-        self.current()?.read_inline(visit)
-    }
-
-    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        self.current()?.save(key, bytes)
-    }
-
-    fn remove(&self, key: &str) -> Result<()> {
-        self.current()?.remove(key)
-    }
-
-    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-        self.current()?.list(prefix, after, limit)
-    }
-
-    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        self.current()?.apply(changes)
-    }
-}
-
-/// Live hot-swapping [`FilesPort`] backed by [`AgentPool`].
-#[derive(Clone)]
-pub struct PooledFilesClient {
-    pool: AgentPool,
-    dataset: Option<DatasetId>,
-    cached: CachedClient<FilesClient>,
-}
-
-impl PooledFilesClient {
-    pub fn for_dataset(&self, dataset: DatasetId) -> Self {
-        self.pool.pooled_files(Some(dataset))
-    }
-
-    fn current(&self) -> FilesResult<Arc<FilesClient>> {
-        resolve_cached(&self.pool, &self.cached, || {
-            self.pool.files_client(self.dataset)
-        })
-        .map_err(FilesError::from)
-    }
-}
-
-impl FilesPort for PooledFilesClient {
-    fn export_info(&self) -> FilesResult<FilesExportInfo> {
-        self.current()?.export_info()
-    }
-
-    fn getattr(&self, inode: u64) -> FilesResult<FileAttributes> {
-        self.current()?.getattr(inode)
-    }
-
-    fn lookup(&self, directory: u64, name: &str) -> FilesResult<u64> {
-        self.current()?.lookup(directory, name)
-    }
-
-    fn parent(&self, inode: u64) -> FilesResult<u64> {
-        self.current()?.parent(inode)
-    }
-
-    fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage> {
-        self.current()?.readdir(directory, after_cookie, limit)
-    }
-
-    fn readdir_names(
-        &self,
-        directory: u64,
-        after_name: Option<&str>,
-        limit: usize,
-    ) -> FilesResult<DirPage> {
-        self.current()?.readdir_names(directory, after_name, limit)
-    }
-
-    fn create(
-        &self,
-        directory: u64,
-        name: &str,
-        kind: FileKind,
-        attributes: &FileSetAttributes,
-        exclusive_verifier: Option<[u8; 8]>,
-    ) -> FilesResult<u64> {
-        self.current()?
-            .create(directory, name, kind, attributes, exclusive_verifier)
-    }
-
-    fn remove(&self, directory: u64, name: &str) -> FilesResult<()> {
-        self.current()?.remove(directory, name)
-    }
-
-    fn remove_checked(
-        &self,
-        directory: u64,
-        name: &str,
-        condition: EntryCondition,
-    ) -> FilesResult<()> {
-        self.current()?.remove_checked(directory, name, condition)
-    }
-
-    fn rename(
-        &self,
-        source_directory: u64,
-        source: &str,
-        target_directory: u64,
-        target: &str,
-    ) -> FilesResult<()> {
-        self.current()?
-            .rename(source_directory, source, target_directory, target)
-    }
-
-    fn rename_checked(
-        &self,
-        source_directory: u64,
-        source: &str,
-        target_directory: u64,
-        target: &str,
-        source_condition: EntryCondition,
-        target_condition: EntryCondition,
-    ) -> FilesResult<()> {
-        self.current()?.rename_checked(
-            source_directory,
-            source,
-            target_directory,
-            target,
-            source_condition,
-            target_condition,
-        )
-    }
-
-    fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> FilesResult<()> {
-        self.current()?.setattr(inode, attributes)
-    }
-
-    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
-        self.current()?.commit(inode, offset, count)
-    }
-
-    fn readlink(&self, inode: u64) -> FilesResult<String> {
-        self.current()?.readlink(inode)
-    }
-
-    fn link(&self, inode: u64, directory: u64, name: &str) -> FilesResult<()> {
-        self.current()?.link(inode, directory, name)
-    }
-
-    fn open(&self, inode: u64) -> FilesResult<()> {
-        self.current()?.open(inode)
-    }
-
-    fn close(&self, inode: u64) -> FilesResult<()> {
-        self.current()?.close(inode)
-    }
-
-    fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize> {
-        self.current()?.read(inode, offset, output)
-    }
-
-    fn read_version(
-        &self,
-        inode: u64,
-        generation: u64,
-        change: u64,
-        offset: u64,
-        output: &mut [u8],
-    ) -> FilesResult<usize> {
-        self.current()?
-            .read_version(inode, generation, change, offset, output)
-    }
-
-    fn read_stream(
-        &self,
-        inode: u64,
-        version: Option<(u64, u64)>,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> FilesResult<u64> {
-        self.current()?
-            .read_stream(inode, version, offset, length, output)
-    }
-
-    fn write(&self, inode: u64, offset: u64, input: &[u8]) -> FilesResult<usize> {
-        self.current()?.write(inode, offset, input)
-    }
-
-    fn write_checked(
-        &self,
-        inode: u64,
-        generation: u64,
-        change: u64,
-        offset: u64,
-        input: &[u8],
-    ) -> FilesResult<usize> {
-        self.current()?
-            .write_checked(inode, generation, change, offset, input)
-    }
-
-    fn replace_file(
-        &self,
-        parent: u64,
-        name: &str,
-        condition: EntryCondition,
-        application_metadata: &[u8],
-        properties: Option<&[FileProperty]>,
-        input: &mut dyn Read,
-    ) -> FilesResult<FileAttributes> {
-        self.current()?.replace_file(
-            parent,
-            name,
-            condition,
-            application_metadata,
-            properties,
-            input,
-        )
-    }
-
-    fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        let client = self
-            .current()
-            .map_err(|error| WriteGroupError::Failed { error })?;
-        client.write_group(ops)
-    }
-
-    fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>> {
-        self.current()?.properties_get(inode)
-    }
-
-    fn properties_patch(
-        &self,
-        parent: u64,
-        name: &str,
-        condition: EntryCondition,
-        changes: &[PropertyChange],
-    ) -> FilesResult<FileAttributes> {
-        self.current()?
-            .properties_patch(parent, name, condition, changes)
-    }
-
-    fn tree_epoch(&self) -> FilesResult<u64> {
-        self.current()?.tree_epoch()
-    }
-
-    fn tree_edit(
-        &self,
-        request: &TreeEditRequest,
-        cancel: &AtomicBool,
-    ) -> FilesResult<FileAttributes> {
-        self.current()?.tree_edit(request, cancel)
-    }
-
-    fn metadata_for_version(
-        &self,
-        inode: u64,
-        generation: u64,
-        change: u64,
-    ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
-        self.current()?
-            .metadata_for_version(inode, generation, change)
-    }
-}
-
-/// Live hot-swapping [`Directory`] + [`UploadActivity`] backed by [`AgentPool`].
-#[derive(Clone)]
-pub struct PooledCatalogClient {
-    pool: AgentPool,
-    cached: CachedClient<CatalogClient>,
-}
-
-impl PooledCatalogClient {
-    fn current(&self) -> Result<Arc<CatalogClient>> {
-        resolve_cached(&self.pool, &self.cached, || self.pool.catalog_client())
-    }
-
-    pub fn resolve(&self, kind: ContainerKind, name: &str) -> Result<DatasetId> {
-        self.current()?.resolve(kind, name)
-    }
-
-    pub fn enter_with_ttl(&self, dataset: DatasetId, ttl_ms: u32) -> Result<RemoteCatalogLease> {
-        self.current()?.enter_with_ttl(dataset, ttl_ms)
-    }
-}
-
-impl Directory for PooledCatalogClient {
-    fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
-        self.current()?.containers(kind)
-    }
-
-    fn create(&self, request: Create) -> Result<Container> {
-        self.current()?.create(request)
-    }
-
-    fn delete(&self, kind: ContainerKind, name: &str, revision: u64) -> Result<()> {
-        self.current()?.delete(kind, name, revision)
-    }
-
-    fn enter(&self, dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
-        self.current()?.enter(dataset)
-    }
-
-    fn bucket(&self, name: &str) -> Result<DatasetId> {
-        self.current()?.bucket(name)
-    }
-}
-
-impl UploadActivity for PooledCatalogClient {
-    fn has_pending(&self, dataset: DatasetId) -> Result<bool> {
-        self.current()?.has_pending(dataset)
-    }
-}
-
-/// Live hot-swapping [`AgentAdmin`] backed by [`AgentPool`].
-#[derive(Clone)]
-pub struct PooledAgentClient {
-    pool: AgentPool,
-    cached: CachedClient<AgentClient>,
-}
-
-impl PooledAgentClient {
-    fn current(&self) -> Result<Arc<AgentClient>> {
-        resolve_cached(&self.pool, &self.cached, || self.pool.agent_client())
-    }
-}
-
-impl AgentAdmin for PooledAgentClient {
-    fn status(&self) -> Result<AgentStatus> {
-        self.current()?.status()
-    }
-
-    fn telemetry(&self) -> Result<AgentTelemetry> {
-        self.current()?.telemetry()
-    }
-
-    fn replication_status(&self) -> Result<Option<ReplicationStatus>> {
-        self.current()?.replication_status()
-    }
-
-    fn trigger_online_gc(&self, request: OnlineGcRequest) -> Result<OnlineGcReport> {
-        self.current()?.trigger_online_gc(request)
-    }
-
-    fn trigger_reconcile(&self) -> Result<ReconcileReport> {
-        self.current()?.trigger_reconcile()
-    }
-
-    fn set_node_state(&self, request: NodeStateRequest) -> Result<NodeState> {
-        self.current()?.set_node_state(request)
-    }
-
-    fn planned_step_down(&self, request: StepDownRequest) -> Result<StepDownReply> {
-        self.current()?.planned_step_down(request)
-    }
-
-    fn promote_term(&self, request: PromoteTermRequest) -> Result<PromoteTermReply> {
-        self.current()?.promote_term(request)
-    }
-
-    fn seal_segment(&self, request: SealSegmentRequest) -> Result<SealSegmentReport> {
-        self.current()?.seal_segment(request)
-    }
-
-    fn analyze_capacity(&self) -> Result<CapacityAnalysisDto> {
-        self.current()?.analyze_capacity()
-    }
-
-    fn device_op(&self, request: DeviceOpRequest) -> Result<DeviceOpOutcome> {
-        self.current()?.device_op(request)
-    }
 }
