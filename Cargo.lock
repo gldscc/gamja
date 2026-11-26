@@ -932,6 +932,7 @@ dependencies = [
 name = "gamja-controller"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "blake3",
  "bytes",
  "constant_time_eq",
@@ -3585,11 +3586,13 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "volume"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "blake3",
  "getrandom 0.4.3",
  "io-uring",
  "libc",
  "model",
+ "parking_lot",
  "rustix",
  "tempfile",
  "volume",

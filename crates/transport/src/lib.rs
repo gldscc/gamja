@@ -4,10 +4,12 @@
 pub mod bootstrap;
 pub mod client;
 pub mod control;
+pub mod gateway;
 pub mod metrics;
 pub mod pki;
 pub mod replication;
 pub mod server;
+pub mod supervisor;
 mod tls;
 mod wire;
 
@@ -23,6 +25,12 @@ pub use client::{
     PooledStateClient, StateClient,
 };
 pub use control::ControllerClient;
+pub use gateway::{
+    GatewayCliSpec, GatewayConfig, GatewayRuntime, bootstrap_gateway_async, bootstrap_gateway_sync,
+    capture_error, remaining_drain, run_async_gateway, run_async_gateway_with_exit,
+    run_gateway_cli, run_sync_gateway, shutdown_bootstrap_and_metrics,
+    shutdown_bootstrap_and_metrics_async, start_gateway_metrics, wait_shutdown_signal,
+};
 pub use metrics::{
     MAX_METRICS_REPLY_BYTES, MetricsServerHandle, MetricsSnapshot, MetricsSource,
     PROMETHEUS_CONTENT_TYPE, RpcMetrics, RpcMetricsSnapshot, RpcRouteSnapshot, probe_loopback,
@@ -44,6 +52,9 @@ pub use server::{
     ServerConfig, ServerHandle, StateNamespaceResolver, StateServices, start_blob, start_block,
     start_block_tls, start_controller_tls, start_metadata, start_multiplex, start_multiplex_tls,
     start_objects, start_objects_tls,
+};
+pub use supervisor::{
+    BackgroundWorker, ShutdownSignal, SupervisedWorker, TaskSupervisor, WaitOutcome,
 };
 pub use tls::peer_writer_identity;
 

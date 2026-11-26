@@ -1,7 +1,12 @@
 //! Transport-independent identifiers, operation decisions, and errors.
 pub mod io;
+pub mod lock_order;
 mod object;
 mod publication;
+pub use lock_order::{
+    LockDomain, OrderedMutex, OrderedMutexGuard, OrderedRwLock, OrderedRwLockReadGuard,
+    OrderedRwLockWriteGuard,
+};
 pub use object::*;
 pub use publication::*;
 

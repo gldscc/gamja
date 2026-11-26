@@ -134,7 +134,7 @@ impl Runtime {
         output: &mut [u8],
         check: impl FnOnce(&Attributes) -> filesystem::model::Result<()>,
     ) -> Result<usize> {
-        self.bound.shared.executor.require_healthy()?;
+        self.require_healthy()?;
         let files = self.bound.pool.filesystem(dataset, false)?;
         self.bound
             .shared
@@ -143,7 +143,7 @@ impl Runtime {
     }
 
     pub fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
-        self.bound.shared.executor.require_healthy()?;
+        self.require_healthy()?;
         self.bound
             .shared
             .objects
@@ -156,7 +156,7 @@ impl Runtime {
         key: &str,
         output: &mut dyn std::io::Write,
     ) -> Result<ObjectInfo> {
-        self.bound.shared.executor.require_healthy()?;
+        self.require_healthy()?;
         self.bound
             .shared
             .objects
@@ -169,6 +169,7 @@ impl Runtime {
         credit: Option<Credit>,
         copied_bytes: usize,
     ) -> Result<Pending<'_>> {
+        self.require_healthy()?;
         let memory = self.bound.pool.store.reserve_memory(256 + copied_bytes)?;
         let receipt = self.bound.shared.executor.register(footprint)?;
         Ok(Pending {

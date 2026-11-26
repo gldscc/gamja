@@ -1,6 +1,6 @@
 use std::{fmt, mem::size_of, ops::Deref, sync::Arc, time::Instant};
 
-use super::{Inner, Permit, SnapshotPin, Store, fenced, lock_error};
+use super::{Inner, Permit, SnapshotPin, Store, fenced};
 use crate::{
     Address, Error, PAGE_BYTES, Result,
     budget::{Class, Lease, VIEW_BYTES},
@@ -63,23 +63,22 @@ impl Store {
         Ok(Some((view.generation(), view.get(key)?)))
     }
 
-    /// Atomically clone the published `SnapshotReader` and record its pinned generation in
-    /// `admission.active_views` while holding `published` (lock order: `published` -> `admission`).
-    /// This eliminates any TOCTOU window where an in-flight reader holds a pre-commit generation
-    /// that is not yet visible to `min_active_reader_gen()`.
+    /// Atomically load the published `SnapshotReader` from `ArcSwapOption` and record its pinned
+    /// generation in `admission.active_views`. Because publishers execute `published.store(new)`
+    /// strictly BEFORE `min_active_reader_gen()` acquires `admission`, any reader that observes a
+    /// pre-commit `published` generation inside `admission` is guaranteed to be visible to
+    /// `min_active_reader_gen()` before segments can be reclaimed.
     fn admit_published_view(
         &self,
         skip_if_generation: Option<u64>,
     ) -> Result<Option<(SnapshotReader, Permit, Arc<SnapshotPin>)>> {
-        let published = self.inner.published.lock().map_err(|_| lock_error())?;
         if self.is_fenced() {
             return Err(fenced());
         }
-        let mut admission = self
-            .inner
-            .admission
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut admission = self.inner.lock_admission()?;
+        if self.is_fenced() {
+            return Err(fenced());
+        }
         if admission.is_closed() {
             return Err(Error::ResourceExhausted("raw store is draining".to_owned()));
         }
@@ -88,16 +87,16 @@ impl Store {
                 "raw read-view limit reached".to_owned(),
             ));
         }
+        let published = self.inner.published.load();
         let reader = published
             .as_ref()
             .ok_or_else(|| Error::ResourceExhausted("raw store is draining".into()))?;
         if skip_if_generation == Some(reader.generation()) {
             return Ok(None);
         }
-        let reader = reader.clone();
+        let reader = (**reader).clone();
         let (view_id, pin) = admission.admit_view(reader.generation(), Instant::now());
         drop(admission);
-        drop(published);
         Ok(Some((
             reader,
             Permit::new_view(self.inner.clone(), view_id),
@@ -126,26 +125,22 @@ impl Store {
 
 impl Inner {
     pub(super) fn published_reader(&self) -> Result<SnapshotReader> {
-        self.with_published_reader(SnapshotReader::clone)
-    }
-
-    fn with_published_reader<T>(&self, read: impl FnOnce(&SnapshotReader) -> T) -> Result<T> {
-        let view = self.published.lock().map_err(|_| lock_error())?;
         if self.fenced.load(std::sync::atomic::Ordering::Acquire) {
             return Err(fenced());
         }
+        let view = self.published.load();
         let reader = view
             .as_ref()
             .ok_or_else(|| Error::ResourceExhausted("raw store is draining".into()))?;
-        Ok(read(reader))
+        Ok((**reader).clone())
     }
 
-    // The caller holds the writer mutex. Construct the reader before taking the publication lock.
+    // The caller holds the writer mutex. Construct the reader before publishing wait-free via RCU.
     pub(super) fn finish_online_commit<T>(&self, group: &Group, commit: Result<T>) -> Result<T> {
         let result = commit.and_then(|value| {
             let publish = || {
                 let view = group.snapshot_reader()?;
-                *self.published.lock().map_err(|_| lock_error())? = Some(view);
+                self.published.store(Some(Arc::new(view)));
                 Ok::<_, Error>(value)
             };
             publish().map_err(|error| {
@@ -162,9 +157,8 @@ impl Inner {
     }
 
     // Only after admission has closed and all online users have left.
-    pub(super) fn retire_published_reader(&self) -> Result<()> {
-        self.published.lock().map_err(|_| lock_error())?.take();
-        Ok(())
+    pub(super) fn retire_published_reader(&self) {
+        self.published.store(None);
     }
 }
 
@@ -186,12 +180,8 @@ impl Snapshot {
         Ok(())
     }
 
-    pub(super) fn enter_read_epoch(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>> {
-        let guard = self
-            .inner
-            .read_epoch
-            .read()
-            .unwrap_or_else(|error| error.into_inner());
+    pub(super) fn enter_read_epoch(&self) -> Result<parking_lot::RwLockReadGuard<'_, ()>> {
+        let guard = self.inner.read_epoch[super::current_epoch_shard()].0.read();
         if self.pin.is_revoked() {
             return Err(pin_expired());
         }
@@ -223,7 +213,7 @@ impl Snapshot {
 
     pub(super) fn from_reader(inner: Arc<Inner>, reader: SnapshotReader) -> Result<Self> {
         let memory = inner.reserve(VIEW_BYTES, Class::General)?;
-        let mut admission = inner.admission.lock().map_err(|_| lock_error())?;
+        let mut admission = inner.lock_admission()?;
         if admission.views >= inner.budget.limits().max_read_views {
             return Err(Error::ResourceExhausted(
                 "raw read-view limit reached".into(),
@@ -245,11 +235,7 @@ impl Snapshot {
         self.check_pin()?;
         let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
         let _epoch = self.enter_read_epoch()?;
-        let mut admission = self
-            .inner
-            .admission
-            .lock()
-            .map_err(|_| super::lock_error())?;
+        let mut admission = self.inner.lock_admission()?;
         // Re-check under admission lock so a concurrent revocation cannot be bypassed by cloning.
         self.check_pin()?;
         if admission.views >= self.inner.budget.limits().max_read_views {

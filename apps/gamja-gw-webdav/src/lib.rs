@@ -13,75 +13,52 @@ pub use config::WebdavGatewayConfig;
 pub use gateway::WebdavGatewayNode;
 pub use storage::RemoteFilesStorage;
 
-use model::{Error, Result};
-use std::{ffi::OsString, path::Path, time::Duration};
+use model::Result;
+use std::{ffi::OsString, path::Path};
+use transport::{GatewayCliSpec, GatewayConfig, GatewayRuntime};
 
-/// Execute the `gamja-gw-webdav` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
-pub fn run(args: &[OsString]) -> Result<()> {
-    match args.first().and_then(|arg| arg.to_str()) {
-        Some("serve") => {
-            let config = match args.get(1) {
-                Some(path) if args.len() == 2 => WebdavGatewayConfig::read(Path::new(path))?,
-                None => WebdavGatewayConfig::from_env()?,
-                _ => {
-                    return Err(Error::InvalidArgument(
-                        "usage: gamja-gw-webdav serve [config.toml]",
-                    ));
-                }
-            };
-            serve_blocking(config)
-        }
-        Some("check-config") => {
-            let config = match args.get(1) {
-                Some(path) if args.len() == 2 => WebdavGatewayConfig::read(Path::new(path))?,
-                None => WebdavGatewayConfig::from_env()?,
-                _ => {
-                    return Err(Error::InvalidArgument(
-                        "usage: gamja-gw-webdav check-config [config.toml]",
-                    ));
-                }
-            };
-            config.validate()?;
-            println!("gamja-gw-webdav configuration is valid.");
-            Ok(())
-        }
-        Some("probe") => {
-            let [_, url] = args else {
-                return Err(Error::InvalidArgument(
-                    "usage: gamja-gw-webdav probe <http://127.0.0.1:9090/readyz|livez>",
-                ));
-            };
-            let url = url
-                .to_str()
-                .ok_or(Error::InvalidArgument("probe URL must be UTF-8"))?;
-            transport::probe_loopback(url)
-        }
-        _ => Err(Error::InvalidArgument(
-            "usage: gamja-gw-webdav <serve [config.toml] | check-config [config.toml] | probe <url>>",
-        )),
+impl GatewayConfig for WebdavGatewayConfig {
+    fn read(path: &Path) -> Result<Self> {
+        Self::read(path)
+    }
+
+    fn from_env() -> Result<Self> {
+        Self::from_env()
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.validate()
     }
 }
 
+const CLI_SPEC: GatewayCliSpec = GatewayCliSpec::new(
+    "gamja-gw-webdav",
+    "usage: gamja-gw-webdav <serve [config.toml] | check-config [config.toml] | probe <url>>",
+)
+.with_subcommand_usages(
+    "usage: gamja-gw-webdav serve [config.toml]",
+    "usage: gamja-gw-webdav check-config [config.toml]",
+    "usage: gamja-gw-webdav probe <http://127.0.0.1:9090/readyz|livez>",
+);
+
+/// Execute the `gamja-gw-webdav` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
+pub fn run(args: &[OsString]) -> Result<()> {
+    transport::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
+}
+
 fn serve_blocking(config: WebdavGatewayConfig) -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(config.max_blocking_workers)
-        .build()?;
-    let result = runtime.block_on(async move {
-        let node = WebdavGatewayNode::start(config).await?;
-        eprintln!(
-            "gamja-gw-webdav ready: webdav={} metrics={:?}",
-            node.webdav_addr(),
-            node.metrics_addr()
-        );
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {},
-            _ = terminate.recv() => {},
-        }
-        node.shutdown().await
-    });
-    runtime.shutdown_timeout(Duration::from_secs(10));
-    result
+    let runtime = GatewayRuntime::current_thread(Some(config.max_blocking_workers));
+    transport::run_async_gateway(
+        runtime,
+        || async move {
+            let node = WebdavGatewayNode::start(config).await?;
+            eprintln!(
+                "gamja-gw-webdav ready: webdav={} metrics={:?}",
+                node.webdav_addr(),
+                node.metrics_addr()
+            );
+            Ok(node)
+        },
+        WebdavGatewayNode::shutdown,
+    )
 }

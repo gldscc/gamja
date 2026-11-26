@@ -111,26 +111,12 @@ fn cache_geometry_bounds_generation_aba_ghost_ring_and_branch_priority() {
         let published = cache
             .read_with(&fresh_reader, &budget, fresh, |_| {
                 assert_eq!(cache.read(&fresh_reader, &budget, fresh)?, [7; PAGE_BYTES]);
-                Ok(cache.shards[fshard]
-                    .lock()
-                    .unwrap()
-                    .get(fresh, fhash)
-                    .unwrap())
+                Ok(cache.shards[fshard].read().get(fresh, fhash).unwrap())
             })
             .unwrap();
-        let stored = cache.shards[fshard]
-            .lock()
-            .unwrap()
-            .get(fresh, fhash)
-            .unwrap();
+        let stored = cache.shards[fshard].read().get(fresh, fhash).unwrap();
         assert!(Arc::ptr_eq(&stored, &published));
-        assert!(
-            cache.shards[shard_idx]
-                .lock()
-                .unwrap()
-                .get(old, hash)
-                .is_some()
-        );
+        assert!(cache.shards[shard_idx].read().get(old, hash).is_some());
 
         drop((before_append, current, fresh_reader, published, stored));
         assert!(group.collect_segments(|_, _| Ok(())).unwrap().free_segments > 0);
@@ -172,8 +158,7 @@ fn cache_geometry_bounds_generation_aba_ghost_ring_and_branch_priority() {
         let charged = budget.stats().cache_bytes;
         cache.read(&reader, &budget, addrs[1]).unwrap();
         let pinned = cache.shards[0]
-            .lock()
-            .unwrap()
+            .read()
             .get(addrs[1], address_hash(addrs[1]))
             .unwrap();
         assert_eq!(
@@ -405,11 +390,7 @@ fn pinned_pages_are_never_evicted_during_reclaim_and_leases_stay_exact() {
     }
     assert_eq!(budget.stats().cache_bytes, meta_bytes + 3 * ENTRY_BYTES);
 
-    let pinned_p3 = cache.shards[0]
-        .lock()
-        .unwrap()
-        .get(p3, address_hash(p3))
-        .unwrap();
+    let pinned_p3 = cache.shards[0].read().get(p3, address_hash(p3)).unwrap();
     let filler = limits.memory_bytes - budget.stats().used_bytes;
     let _fill = budget.reserve(filler, Class::General).unwrap();
 

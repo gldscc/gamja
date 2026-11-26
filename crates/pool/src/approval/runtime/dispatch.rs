@@ -109,7 +109,7 @@ impl Runtime {
 
                         // Pre-write Tier 1 authority check BEFORE assigning lane sequences or disk I/O.
                         let active_quorum = match self.quorum_mode() {
-                            QuorumMode::Primary(coord) => match coord.begin_batch_guard() {
+                            Ok(QuorumMode::Primary(coord)) => match coord.begin_batch_guard() {
                                 Ok((term, guard)) => Some((coord, term, guard)),
                                 Err(error) => {
                                     let mut batch_outcomes = BatchOutcomes::new();
@@ -122,7 +122,7 @@ impl Runtime {
                                     return batch_outcomes;
                                 }
                             },
-                            QuorumMode::Follower => {
+                            Ok(QuorumMode::Follower) => {
                                 let error = Error::Conflict(
                                     "Tier 1 replica is a Follower; writes must route to the active Primary"
                                         .into(),
@@ -136,7 +136,18 @@ impl Runtime {
                                 }
                                 return batch_outcomes;
                             }
-                            QuorumMode::Standalone => None,
+                            Ok(QuorumMode::Standalone) => None,
+                            Err(error) => {
+                                publication.fence();
+                                let mut batch_outcomes = BatchOutcomes::new();
+                                for (idx, (receipt, job)) in items.into_iter().enumerate() {
+                                    replies[idx] = Some(job.reply);
+                                    drop(job.queued);
+                                    batch_outcomes
+                                        .push((receipt, Err(replicate_batch_error(&error))));
+                                }
+                                return batch_outcomes;
+                            }
                         };
 
                         // Phase 1: per-item protocol pre-checks & validate_epoch BEFORE

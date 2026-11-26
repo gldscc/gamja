@@ -1,7 +1,7 @@
 //! Commit admission without changing the Store's single durable writer.
 pub(super) mod probe;
 
-use super::{Store, fenced, lock_error};
+use super::{Store, fenced};
 use crate::{Error, Result, budget};
 use model::io::Class;
 use std::{collections::LinkedList, mem::size_of, time::Duration};
@@ -168,7 +168,7 @@ impl Store {
     /// Enable fair writer admission before accepting traffic. The queue uses the Store's
     /// existing waiter count, descriptor allowance and single durable writer.
     pub fn enable_commit_queue(&self) -> Result<()> {
-        let mut admission = self.inner.admission.lock().map_err(|_| lock_error())?;
+        let mut admission = self.inner.lock_admission()?;
         if self.is_fenced() {
             return Err(fenced());
         }
@@ -190,11 +190,9 @@ impl Store {
     }
 
     pub fn commit_queue_stats(&self) -> CommitQueueStats {
-        let admission = self
-            .inner
-            .admission
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let Ok(admission) = self.inner.lock_admission() else {
+            return CommitQueueStats::default();
+        };
         match &admission.queue {
             Some(queue) => queue.snapshot(admission.waiters),
             None => CommitQueueStats {

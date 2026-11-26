@@ -37,7 +37,7 @@ impl Offer<'_> {
             return None;
         }
         self.active = false;
-        self.lane.lock().take().and_then(|slot| slot.follower)
+        self.lane.lock().ok()?.take().and_then(|slot| slot.follower)
     }
 }
 
@@ -55,8 +55,10 @@ impl Lane {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Option<Slot>> {
-        self.slot.lock().unwrap_or_else(|err| err.into_inner())
+    fn lock(&self) -> Result<MutexGuard<'_, Option<Slot>>> {
+        self.slot
+            .lock()
+            .map_err(|_| Error::OutcomeUnknown("block pair lane lock poisoned".into()))
     }
 
     pub(super) fn same_volume_only(&self) -> bool {
@@ -72,7 +74,7 @@ impl Lane {
     ) -> Result<()> {
         let scope = owner.access_scope(access)?;
         checked_end(u64::MAX, offset, SECTOR_BYTES)?;
-        let mut slot = self.lock();
+        let mut slot = self.lock()?;
         if let Some(first) = slot.as_mut() {
             let separate_sectors = first.access == access && first.offset != offset;
             let separate_volumes = self.cross_volume && first.access.volume != access.volume;
@@ -126,7 +128,7 @@ impl Lane {
 
     #[cfg(test)]
     pub(super) fn waiting(&self) -> (bool, bool) {
-        let slot = self.lock();
+        let slot = self.lock().expect("block pair lane lock");
         (
             slot.is_some(),
             slot.as_ref().is_some_and(|slot| slot.follower.is_some()),

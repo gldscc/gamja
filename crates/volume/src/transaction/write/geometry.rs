@@ -8,14 +8,7 @@ impl Store {
             .geometry(|group| group.join_image(path, capacity))
     }
     pub fn join_online_blank_device(&self, path: impl AsRef<Path>) -> Result<u32> {
-        if self
-            .inner
-            .group
-            .lock()
-            .map_err(|_| Error::Corruption("device group lock poisoned".into()))?
-            .member_at(path.as_ref())?
-            .is_some()
-        {
+        if self.inner.lock_group()?.member_at(path.as_ref())?.is_some() {
             return self
                 .begin_write_wait(Duration::from_secs(2))?
                 .geometry(|group| group.join_blank_device(path));

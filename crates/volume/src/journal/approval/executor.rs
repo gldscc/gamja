@@ -135,12 +135,10 @@ impl<F, D, const SLOTS: usize> BarrierGuard<'_, F, D, SLOTS> {
 
 impl<F, D, const SLOTS: usize> Drop for BarrierGuard<'_, F, D, SLOTS> {
     fn drop(&mut self) {
-        let mut schedule = match self.executor.schedule.lock() {
-            Ok(schedule) => schedule,
-            Err(poisoned) => {
-                self.executor.journal.fence();
-                poisoned.into_inner()
-            }
+        let Ok(mut schedule) = self.executor.schedule.lock() else {
+            self.executor.journal.fence();
+            self.executor.notify_all();
+            return;
         };
         let footprint = schedule.finish(self.receipt);
         self.executor.notify_all();
@@ -312,10 +310,11 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
     pub fn reject_undispatched(&self, mut reject: impl FnMut(D)) {
         let mut pending: [Option<(F, Option<D>)>; SLOTS] = std::array::from_fn(|_| None);
         {
-            let mut schedule = self
-                .schedule
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let Ok(mut schedule) = self.schedule.lock() else {
+                self.journal.fence();
+                self.notify_all();
+                return;
+            };
             if self.journal.healthy().is_ok() {
                 return;
             }
@@ -604,12 +603,11 @@ impl<F, D, const SLOTS: usize> Drop for UnsettledBatch<'_, F, D, SLOTS> {
     fn drop(&mut self) {
         if self.armed {
             let mut footprints: [Option<Result<F>>; MAX_BATCH] = std::array::from_fn(|_| None);
-            let mut schedule = self
-                .executor
-                .schedule
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
             self.executor.journal.fence();
+            let Ok(mut schedule) = self.executor.schedule.lock() else {
+                self.executor.notify_all();
+                return;
+            };
             schedule.closed = true;
             for (idx, receipt) in self.receipts[..self.len].iter().enumerate() {
                 if let Some(receipt) = receipt {

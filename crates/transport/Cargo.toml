@@ -18,7 +18,7 @@ hyper-util = { version = "0.1.21", features = ["tokio"] }
 pem-rfc7468 = { version = "1.0.0", default-features = false, features = ["alloc"] }
 ring = "0.17"
 rustls-webpki = { version = "0.103.16", default-features = false, features = ["std", "ring"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "signal"] }
 tokio-stream = "0.1.18"
 ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "ring"] }

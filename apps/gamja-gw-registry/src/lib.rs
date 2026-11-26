@@ -12,77 +12,53 @@ pub mod identity;
 pub use config::{RegistryGatewayConfig, RegistryRole, RepositoryGrant};
 pub use gateway::RegistryGatewayNode;
 
-use model::{Error, Result};
-use std::{ffi::OsString, path::Path, time::Duration};
+use model::Result;
+use std::{ffi::OsString, path::Path};
+use transport::{GatewayCliSpec, GatewayConfig, GatewayRuntime};
 
-/// Execute the `gamja-gw-registry` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
-pub fn run(args: &[OsString]) -> Result<()> {
-    match args.first().and_then(|arg| arg.to_str()) {
-        Some("serve") => {
-            let config = match args.get(1) {
-                Some(path) if args.len() == 2 => RegistryGatewayConfig::read(Path::new(path))?,
-                None => RegistryGatewayConfig::from_env()?,
-                _ => {
-                    return Err(Error::InvalidArgument(
-                        "usage: gamja-gw-registry serve [config.toml]",
-                    ));
-                }
-            };
-            serve_blocking(config)
-        }
-        Some("check-config") => {
-            let config = match args.get(1) {
-                Some(path) if args.len() == 2 => RegistryGatewayConfig::read(Path::new(path))?,
-                None => RegistryGatewayConfig::from_env()?,
-                _ => {
-                    return Err(Error::InvalidArgument(
-                        "usage: gamja-gw-registry check-config [config.toml]",
-                    ));
-                }
-            };
-            config.validate()?;
-            println!("gamja-gw-registry configuration is valid.");
-            Ok(())
-        }
-        Some("probe") => {
-            let [_, url] = args else {
-                return Err(Error::InvalidArgument(
-                    "usage: gamja-gw-registry probe <http://127.0.0.1:9090/readyz|livez>",
-                ));
-            };
-            let url = url
-                .to_str()
-                .ok_or(Error::InvalidArgument("probe URL must be UTF-8"))?;
-            transport::probe_loopback(url)
-        }
-        _ => Err(Error::InvalidArgument(
-            "usage: gamja-gw-registry <serve [config.toml] | check-config [config.toml] | probe <url>>",
-        )),
+impl GatewayConfig for RegistryGatewayConfig {
+    fn read(path: &Path) -> Result<Self> {
+        Self::read(path)
+    }
+
+    fn from_env() -> Result<Self> {
+        Self::from_env()
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.validate()
     }
 }
 
+const CLI_SPEC: GatewayCliSpec = GatewayCliSpec::new(
+    "gamja-gw-registry",
+    "usage: gamja-gw-registry <serve [config.toml] | check-config [config.toml] | probe <url>>",
+)
+.with_subcommand_usages(
+    "usage: gamja-gw-registry serve [config.toml]",
+    "usage: gamja-gw-registry check-config [config.toml]",
+    "usage: gamja-gw-registry probe <http://127.0.0.1:9090/readyz|livez>",
+);
+
+/// Execute the `gamja-gw-registry` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
+pub fn run(args: &[OsString]) -> Result<()> {
+    transport::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
+}
+
 fn serve_blocking(config: RegistryGatewayConfig) -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(config.max_blocking_workers)
-        .build()?;
-    let result = runtime.block_on(async move {
-        let mut node = RegistryGatewayNode::start(config).await?;
-        eprintln!(
-            "gamja-gw-registry ready: registry={} metrics={:?}",
-            node.registry_addr(),
-            node.metrics_addr()
-        );
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let signal_result = tokio::select! {
-            _ = tokio::signal::ctrl_c() => Ok(()),
-            _ = terminate.recv() => Ok(()),
-            res = node.wait_exit() => res,
-        };
-        let drain_result = node.shutdown().await;
-        signal_result.and(drain_result)
-    });
-    runtime.shutdown_timeout(Duration::from_secs(10));
-    result
+    let runtime = GatewayRuntime::current_thread(Some(config.max_blocking_workers));
+    transport::run_async_gateway_with_exit(
+        runtime,
+        || async move {
+            let node = RegistryGatewayNode::start(config).await?;
+            eprintln!(
+                "gamja-gw-registry ready: registry={} metrics={:?}",
+                node.registry_addr(),
+                node.metrics_addr()
+            );
+            Ok(node)
+        },
+        RegistryGatewayNode::exit_future,
+        RegistryGatewayNode::shutdown,
+    )
 }

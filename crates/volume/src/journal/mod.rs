@@ -25,6 +25,7 @@ use crate::{
     device::{AlignedPool, IoFile, JournalPhase, direct_io},
     transaction::Permit,
 };
+use model::lock_order::{OrderedMutex, OrderedMutexGuard};
 use std::{
     fs::{self, File},
     ops::Deref,
@@ -40,6 +41,7 @@ const LOG_MAGIC: &[u8; 8] = b"GJPACK03";
 pub const SLOTS: u64 = 64;
 const LOG_LENGTH: u64 = PAGE_BYTES as u64 * (1 + 2 * SLOTS);
 const BUFFER_CHARGE: usize = PAGE_BYTES * 6;
+const SHARD_STATE_LOCK_LEVEL: u8 = 50;
 static ZERO_PAGE: [u8; PAGE_BYTES] = [0; PAGE_BYTES];
 
 struct State {
@@ -60,7 +62,7 @@ pub struct Shard {
     log: IoFile,
     // One append or group-commit batch owns the unpublished tail while checkpoints advance their cut.
     writer: Mutex<()>,
-    state: Mutex<State>,
+    state: OrderedMutex<SHARD_STATE_LOCK_LEVEL, State>,
     fenced: AtomicBool,
     payload_barriers: AtomicU64,
     proof_barriers: AtomicU64,
@@ -244,7 +246,7 @@ impl Shard {
             log,
             segments,
             writer: Mutex::new(()),
-            state: Mutex::new(State {
+            state: OrderedMutex::new(State {
                 committed: zero,
                 checkpointed: zero,
             }),
@@ -295,7 +297,7 @@ impl Shard {
             log,
             segments,
             writer: Mutex::new(()),
-            state: Mutex::new(State {
+            state: OrderedMutex::new(State {
                 committed: checkpointed,
                 checkpointed,
             }),
@@ -318,11 +320,12 @@ impl Shard {
         Ok(this)
     }
 
-    fn state(&self) -> Result<MutexGuard<'_, State>> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| corrupt("shard state lock poisoned"))?;
+    fn state(&self) -> Result<OrderedMutexGuard<'_, SHARD_STATE_LOCK_LEVEL, State>> {
+        self.healthy()?;
+        let state = self.state.lock().map_err(|_| {
+            self.fence();
+            Error::OutcomeUnknown("shard state lock poisoned; journal fenced".into())
+        })?;
         self.healthy()?;
         Ok(state)
     }
@@ -478,9 +481,11 @@ impl Shard {
         let _waiting = trace
             .as_ref()
             .map(|trace| trace.span(Stage::ShardWriterWait));
-        self.writer
-            .lock()
-            .map_err(|_| corrupt("shard writer lock poisoned"))
+        self.healthy()?;
+        self.writer.lock().map_err(|_| {
+            self.fence();
+            Error::OutcomeUnknown("shard writer lock poisoned; journal fenced".into())
+        })
     }
 
     pub fn has_pending(&self) -> Result<bool> {

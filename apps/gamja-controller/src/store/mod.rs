@@ -1,0 +1,275 @@
+//! Durable `gamja-controller` state store:
+//! - 64 MiB sparse `volume::Store` + `kv::Database` (`NAMESPACE = b"gamja-controller/v2"`)
+//! - Bounded 4 MiB local `CatchupLog` file (`catchup.log`) for Raft-lite quorum replication
+//! - Wait-free `ArcSwap<ControllerReadSnapshot>` read projections separated from writer/WAL I/O
+//! - Zero `pool` dependency, zero external database.
+
+mod apply;
+mod apply_agents;
+mod catchup;
+mod commands;
+mod queries;
+mod replication;
+mod snapshot;
+
+#[cfg(test)]
+mod tests;
+
+pub use commands::{AgentRoleUpdate, ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind};
+
+use arc_swap::ArcSwap;
+use catchup::CatchupLog;
+use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
+use kv::{Database, Table, TableDefinition};
+use model::{Error, Result};
+use serde::Serialize;
+use snapshot::{ControllerReadSnapshot, build_snapshot_from_db};
+use std::{
+    fs, io,
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard},
+};
+use transport::control::Placement;
+use volume::{Limits, Store, device::Group};
+
+/// KV database namespace for `gamja-controller` v2 state.
+pub const NAMESPACE: &[u8] = b"gamja-controller/v2";
+
+/// Sparse `volume::Store` backing capacity (64 MiB).
+pub const STATE_CAPACITY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Bounded local catch-up log ceiling (4 MiB).
+pub const MAX_CATCHUP_LOG_BYTES: usize = 4 * 1024 * 1024;
+
+pub(super) const MAX_RECORDS: u64 = 65_536;
+pub(super) const COMMAND_MUTATION_TAG: &[u8] = b"CTL1";
+
+pub(super) const RAFT_META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("raft_meta");
+pub(super) const OWNERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("owners");
+pub(super) const PLACEMENTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("placements");
+pub(super) const CLAIMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("claims");
+pub(super) const AGENTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("agents");
+pub(super) const REPLICA_GROUPS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("replica_groups");
+pub(super) const CA_STATE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("ca_state");
+pub(super) const ISSUED_CERTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("issued_certs");
+pub(super) const JOIN_TOKENS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("join_tokens");
+pub(super) const AUDIT_LOG: TableDefinition<&[u8], &[u8]> = TableDefinition::new("audit_log");
+
+pub(super) const META_KEY: &[u8] = b"meta";
+pub(super) const CA_ROOT_KEY: &[u8] = b"root";
+
+/// Durable controller storage engine (KV database + bounded 4 MiB catch-up log).
+pub struct ControllerStore {
+    pub(in crate::store) group_id: ReplicaGroupId,
+    pub(in crate::store) replica_id: ReplicaId,
+    pub(in crate::store) db: Database,
+    pub(in crate::store) inner: Mutex<StoreInner>,
+    pub(in crate::store) snapshot: ArcSwap<ControllerReadSnapshot>,
+}
+
+pub(in crate::store) struct StoreInner {
+    pub(in crate::store) meta: RaftMeta,
+    pub(in crate::store) log: CatchupLog,
+}
+
+impl ControllerStore {
+    /// Open or initialize the controller's 64 MiB sparse `volume::Store` + KV tables + catch-up log.
+    pub fn open(state_dir: &Path, group_id: ReplicaGroupId, replica_id: ReplicaId) -> Result<Self> {
+        if !state_dir.is_absolute() {
+            return Err(Error::InvalidArgument(
+                "controller state_dir must be absolute",
+            ));
+        }
+        fs::create_dir_all(state_dir)?;
+        let store_path = state_dir.join("controller.img");
+        let log_path = state_dir.join("catchup.log");
+
+        let db = Database::raw(open_or_create_store(&store_path)?, NAMESPACE)?;
+        let tx = db.begin_write()?;
+        tx.open_table(RAFT_META)?;
+        tx.open_table(OWNERS)?;
+        tx.open_table(PLACEMENTS)?;
+        tx.open_table(CLAIMS)?;
+        tx.open_table(AGENTS)?;
+        tx.open_table(REPLICA_GROUPS)?;
+        tx.open_table(CA_STATE)?;
+        tx.open_table(ISSUED_CERTS)?;
+        tx.open_table(JOIN_TOKENS)?;
+        tx.open_table(AUDIT_LOG)?;
+        tx.commit()?;
+
+        let meta = read_raft_meta(&db)?;
+        let log = CatchupLog::open(log_path)?;
+        let initial_snapshot = build_snapshot_from_db(&db, &meta, &log)?;
+
+        let store = Self {
+            group_id,
+            replica_id,
+            db,
+            inner: Mutex::new(StoreInner { meta, log }),
+            snapshot: ArcSwap::from_pointee(initial_snapshot),
+        };
+
+        // Replay any already-committed entries from catchup.log that had not yet applied to KV.
+        let committed = store.raft_meta().committed_order;
+        if committed > store.raft_meta().applied_order {
+            let _ = store.apply_committed_up_to(committed)?;
+        }
+        Ok(store)
+    }
+
+    pub fn group_id(&self) -> ReplicaGroupId {
+        self.group_id
+    }
+
+    pub fn replica_id(&self) -> ReplicaId {
+        self.replica_id
+    }
+
+    pub fn raft_meta(&self) -> RaftMeta {
+        self.snapshot.load().meta.clone()
+    }
+
+    pub fn last_log_cursor(&self) -> (u64, AuthorityTerm) {
+        self.snapshot.load().last_cursor
+    }
+
+    pub(in crate::store) fn lock_inner(&self) -> Result<MutexGuard<'_, StoreInner>> {
+        self.inner
+            .lock()
+            .map_err(|_| Error::OutcomeUnknown("controller store mutex poisoned".into()))
+    }
+
+    pub(in crate::store) fn publish_cursor_snapshot(&self, guard: &StoreInner) {
+        let next = self
+            .snapshot
+            .load()
+            .with_cursor_and_meta(&guard.meta, &guard.log);
+        self.snapshot.store(Arc::new(next));
+    }
+
+    pub fn persist_term_and_vote(
+        &self,
+        new_term: u64,
+        voted_for: Option<ReplicaId>,
+    ) -> Result<RaftMeta> {
+        let mut guard = self.lock_inner()?;
+        if new_term < guard.meta.current_term {
+            return Err(Error::Conflict("cannot regress persisted Raft term".into()));
+        }
+        let mut next = guard.meta.clone();
+        next.current_term = new_term;
+        next.voted_for = voted_for;
+        let tx = self.db.begin_write()?;
+        save_raft_meta(&tx, &next)?;
+        tx.commit()?;
+        guard.meta = next.clone();
+        self.publish_cursor_snapshot(&guard);
+        Ok(next)
+    }
+}
+
+fn open_or_create_store(path: &Path) -> Result<Arc<Store>> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        && !parent.is_dir()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let group = match Group::open(&[path.to_path_buf()]) {
+        Ok(group) => group,
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            match Group::create_image(path, STATE_CAPACITY_BYTES) {
+                Ok(group) => group,
+                Err(Error::Io(create_error))
+                    if create_error.kind() == io::ErrorKind::AlreadyExists =>
+                {
+                    Group::open(&[path.to_path_buf()])?
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(Arc::new(Store::new(group, Limits::default())?))
+}
+
+fn read_raft_meta(db: &Database) -> Result<RaftMeta> {
+    let tx = db.begin_read()?;
+    read_raft_meta_in_read(&tx)
+}
+
+pub(super) fn read_raft_meta_in_read(tx: &kv::ReadTransaction) -> Result<RaftMeta> {
+    let table = tx.open_table(RAFT_META)?;
+    let Some(val) = table.get(META_KEY)? else {
+        return Ok(RaftMeta::default());
+    };
+    serde_json::from_slice(val.value())
+        .map_err(|_| Error::Corruption("corrupt raft_meta record".into()))
+}
+
+pub(super) fn save_raft_meta(tx: &kv::WriteTransaction<'_>, meta: &RaftMeta) -> Result<()> {
+    let mut table = tx.open_table(RAFT_META)?;
+    let bytes = encode(meta)?;
+    table.insert(META_KEY, bytes.as_slice())?;
+    Ok(())
+}
+
+pub(super) fn insert_bounded(
+    table: &mut Table<'_, '_, &[u8], &[u8]>,
+    key: &[u8],
+    value: &[u8],
+    max_records: u64,
+) -> Result<()> {
+    if let Some(saved) = table.get(key)? {
+        return if saved.value() == value {
+            Ok(())
+        } else {
+            Err(Error::Conflict(
+                "control topology binding already exists".into(),
+            ))
+        };
+    }
+    if table.len()? >= max_records {
+        return Err(Error::ResourceExhausted(
+            "control topology record limit reached".into(),
+        ));
+    }
+    table.insert(key, value)?;
+    Ok(())
+}
+
+pub(super) fn placement_key(placement: &Placement) -> [u8; 28] {
+    placement_key_parts(
+        placement.gateway_pool,
+        placement.owner.dataset,
+        placement.shard,
+    )
+}
+
+pub(super) fn placement_key_parts(gateway_pool: [u8; 16], dataset: u64, shard: u32) -> [u8; 28] {
+    let mut key = [0; 28];
+    key[..16].copy_from_slice(&gateway_pool);
+    key[16..24].copy_from_slice(&dataset.to_be_bytes());
+    key[24..].copy_from_slice(&shard.to_be_bytes());
+    key
+}
+
+pub(super) fn decode_guard<T: serde::de::DeserializeOwned>(
+    guard: Option<kv::AccessGuard<&[u8]>>,
+    err_msg: &'static str,
+) -> Result<Option<T>> {
+    guard
+        .map(|g| serde_json::from_slice(g.value()).map_err(|_| Error::Corruption(err_msg.into())))
+        .transpose()
+}
+
+pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    serde_json::to_vec(value).map_err(backend)
+}
+
+pub(super) fn backend(error: impl std::error::Error + Send + Sync + 'static) -> Error {
+    Error::Backend(Box::new(error))
+}

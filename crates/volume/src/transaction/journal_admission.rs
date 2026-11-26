@@ -1,16 +1,17 @@
 //! Node-wide journal slots independent of any Store's write and recovery state.
 mod trace;
 use super::{
-    Admission, Kind, Permit, Store, fenced, lock_error,
+    Admission, Kind, LOCK_LEVEL_ADMISSION, Permit, Store, fenced, lock_error,
     queue::{CommitQueue, CommitQueueStats},
 };
 use crate::{
     Error, Result,
     budget::{Class as BudgetClass, MemoryLease},
 };
+use model::OrderedMutexGuard;
 use std::{
     mem::size_of,
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -180,12 +181,10 @@ struct LocalWaiter<'a> {
 
 impl Drop for LocalWaiter<'_> {
     fn drop(&mut self) {
-        let mut admission = self
-            .store
-            .inner
-            .admission
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let Ok(mut admission) = self.store.inner.lock_admission() else {
+            self.store.inner.changed.notify_all();
+            return;
+        };
         admission.journal_waiters -= 1;
         if admission.is_closed() {
             self.store.inner.changed.notify_all();
@@ -311,11 +310,12 @@ impl Store {
                 if remaining.is_zero() {
                     return Ok(Some(false));
                 }
-                state = self
-                    .inner
-                    .changed
-                    .wait_timeout(state, remaining)
-                    .map_err(|_| lock_error())?
+                state = state
+                    .wait_timeout(&self.inner.changed, remaining)
+                    .map_err(|_| {
+                        self.inner.fenced.store(true, Ordering::Release);
+                        lock_error()
+                    })?
                     .0;
             }
         })();
@@ -336,8 +336,8 @@ impl Store {
         Ok(())
     }
 
-    fn journal_state(&self) -> Result<MutexGuard<'_, Admission>> {
-        let state = self.inner.admission.lock().map_err(|_| lock_error())?;
+    fn journal_state(&self) -> Result<OrderedMutexGuard<'_, LOCK_LEVEL_ADMISSION, Admission>> {
+        let state = self.inner.lock_admission()?;
         self.check_journal_state(&state)?;
         Ok(state)
     }

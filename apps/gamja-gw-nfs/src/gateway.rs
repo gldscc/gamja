@@ -2,7 +2,7 @@
 //! `CatalogClient`, `StateClient(nfs-<dataset>)`) and `nfs::remote::RemoteExports`.
 
 use crate::config::NfsGatewayConfig;
-use contracts::{agent::NodeState, files::FilesPort};
+use contracts::files::FilesPort;
 use model::{DatasetId, Error, Result};
 use nfs::remote::RemoteMountRouter;
 use std::{
@@ -14,8 +14,8 @@ use std::{
     time::Duration,
 };
 use transport::{
-    ActiveBootstrapMode, BootstrapHandle, MetricsServerHandle, MetricsSnapshot, bootstrap,
-    start_metrics_server,
+    BootstrapHandle, MetricsServerHandle, bootstrap_gateway_sync, capture_error,
+    shutdown_bootstrap_and_metrics, start_gateway_metrics,
 };
 
 /// Running `gamja-gw-nfs` server preserving NFSv4 client/lease state locally with remote persistence.
@@ -36,12 +36,8 @@ impl NfsGatewayNode {
         config.validate()?;
         let (exact_peers, peer_cidrs) = config.parse_allowed_peers()?;
         let boot_cfg = config.build_bootstrap_config()?;
-        let bootstrap_handle = bootstrap(boot_cfg, None)?;
-        if bootstrap_handle.mode() == ActiveBootstrapMode::Cluster {
-            bootstrap_handle
-                .agent_pool()
-                .wait_ready(Duration::from_secs(config.agent_wait_seconds))?;
-        }
+        let bootstrap_handle =
+            bootstrap_gateway_sync(boot_cfg, Duration::from_secs(config.agent_wait_seconds))?;
 
         let pool = bootstrap_handle.agent_pool().clone();
         let catalog = Arc::new(pool.pooled_catalog());
@@ -91,31 +87,8 @@ impl NfsGatewayNode {
         let nfs_addr = server.local_addr();
 
         let ready = Arc::new(AtomicBool::new(true));
-        let metrics = if let Some(metrics_bind) = config.metrics_bind {
-            let ready_flag = ready.clone();
-            let pool_ref = pool.clone();
-            Some(start_metrics_server(
-                metrics_bind,
-                Arc::new(move || {
-                    let is_ready =
-                        ready_flag.load(Ordering::Acquire) && !pool_ref.endpoints().is_empty();
-                    MetricsSnapshot {
-                        ready: is_ready,
-                        fenced: false,
-                        node_state: if ready_flag.load(Ordering::Acquire) {
-                            NodeState::Active
-                        } else {
-                            NodeState::Draining
-                        },
-                        telemetry: None,
-                        rpc: None,
-                    }
-                }),
-            )?)
-        } else {
-            None
-        };
-        let metrics_addr = metrics.as_ref().map(MetricsServerHandle::address);
+        let (metrics, metrics_addr) =
+            start_gateway_metrics(config.metrics_bind, ready.clone(), pool)?;
 
         Ok(Self {
             nfs_addr,
@@ -158,17 +131,12 @@ impl NfsGatewayNode {
             if freeze {
                 match server.freeze(self.drain_timeout) {
                     Ok(tok) => token = Some(tok),
-                    Err(err) => capture(&mut failure, Err(Error::Io(err))),
+                    Err(err) => capture_error(&mut failure, Err(Error::Io(err))),
                 }
             }
-            capture(&mut failure, server.shutdown().map_err(Error::Io));
+            capture_error(&mut failure, server.shutdown().map_err(Error::Io));
         }
-        if let Some(boot) = self.bootstrap.take() {
-            boot.shutdown();
-        }
-        if let Some(metrics) = self.metrics.take() {
-            capture(&mut failure, metrics.shutdown());
-        }
+        shutdown_bootstrap_and_metrics(self.bootstrap.take(), self.metrics.take(), &mut failure);
         match failure {
             Some(err) => Err(err),
             None => Ok(token),
@@ -194,12 +162,4 @@ fn derive_export_id(dataset: u64) -> [u8; 16] {
         out[15] = 1;
     }
     out
-}
-
-fn capture(failure: &mut Option<Error>, result: Result<()>) {
-    if let Err(err) = result
-        && failure.is_none()
-    {
-        *failure = Some(err);
-    }
 }

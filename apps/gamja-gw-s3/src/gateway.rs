@@ -1,7 +1,7 @@
 //! Live stateless `gamja-gw-s3` runtime: remote `AgentPool` wiring, `:9000` S3 HTTP, `:9090` probes.
 
 use crate::config::S3GatewayConfig;
-use contracts::{ObjectService, agent::NodeState};
+use contracts::ObjectService;
 use model::{DatasetId, Error, Result};
 use std::{
     net::SocketAddr,
@@ -17,8 +17,8 @@ use tokio::{
     task::JoinHandle,
 };
 use transport::{
-    ActiveBootstrapMode, BootstrapHandle, MetricsServerHandle, MetricsSnapshot, bootstrap,
-    start_metrics_server,
+    BootstrapHandle, MetricsServerHandle, bootstrap_gateway_async, capture_error, remaining_drain,
+    shutdown_bootstrap_and_metrics_async, start_gateway_metrics,
 };
 
 struct AuthorityCredentials(Arc<auth::Authority>);
@@ -74,7 +74,7 @@ pub struct S3GatewayNode {
     drain_timeout: Duration,
     ready: Arc<AtomicBool>,
     stop: watch::Sender<bool>,
-    exited: oneshot::Receiver<()>,
+    exited: Option<oneshot::Receiver<()>>,
     task: Option<JoinHandle<Result<()>>>,
     gateway: Option<s3::Gateway>,
     authority: Option<Arc<auth::Authority>>,
@@ -91,15 +91,7 @@ impl S3GatewayNode {
 
         let boot_cfg = config.build_bootstrap_config()?;
         let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
-        let bootstrap_handle = tokio::task::spawn_blocking(move || {
-            let handle = bootstrap(boot_cfg, None)?;
-            if handle.mode() == ActiveBootstrapMode::Cluster {
-                handle.agent_pool().wait_ready(wait_timeout)?;
-            }
-            Ok::<_, Error>(handle)
-        })
-        .await
-        .map_err(|_| Error::ResourceExhausted("bootstrap worker failed".into()))??;
+        let bootstrap_handle = bootstrap_gateway_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
         let raw_objects: Arc<dyn ObjectService> =
@@ -194,31 +186,8 @@ impl S3GatewayNode {
         });
 
         let ready = Arc::new(AtomicBool::new(true));
-        let metrics = if let Some(metrics_bind) = config.metrics_bind {
-            let ready_flag = ready.clone();
-            let pool_ref = pool.clone();
-            Some(start_metrics_server(
-                metrics_bind,
-                Arc::new(move || {
-                    let is_ready =
-                        ready_flag.load(Ordering::Acquire) && !pool_ref.endpoints().is_empty();
-                    MetricsSnapshot {
-                        ready: is_ready,
-                        fenced: false,
-                        node_state: if ready_flag.load(Ordering::Acquire) {
-                            NodeState::Active
-                        } else {
-                            NodeState::Draining
-                        },
-                        telemetry: None,
-                        rpc: None,
-                    }
-                }),
-            )?)
-        } else {
-            None
-        };
-        let metrics_addr = metrics.as_ref().map(MetricsServerHandle::address);
+        let (metrics, metrics_addr) =
+            start_gateway_metrics(config.metrics_bind, ready.clone(), pool)?;
 
         Ok(Self {
             s3_addr,
@@ -226,7 +195,7 @@ impl S3GatewayNode {
             drain_timeout: Duration::from_secs(config.drain_timeout_seconds),
             ready,
             stop,
-            exited,
+            exited: Some(exited),
             task: Some(task),
             gateway: Some(gateway),
             authority,
@@ -243,11 +212,25 @@ impl S3GatewayNode {
         self.metrics_addr
     }
 
+    pub(crate) fn exit_future(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+        let rx = self.exited.take();
+        Box::pin(async move {
+            match rx {
+                Some(rx) => {
+                    let _ = rx.await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+            Err(Error::ResourceExhausted(
+                "S3 listener stopped unexpectedly".into(),
+            ))
+        })
+    }
+
     pub async fn wait_exit(&mut self) -> Result<()> {
-        let _ = (&mut self.exited).await;
-        Err(Error::ResourceExhausted(
-            "S3 listener stopped unexpectedly".into(),
-        ))
+        self.exit_future().await
     }
 
     /// Graceful SIGTERM shutdown: fail `/readyz`, stop listener, quiesce S3 & Authority, stop probes.
@@ -262,16 +245,16 @@ impl S3GatewayNode {
         let _ = self.stop.send(true);
 
         if let Some(mut task) = self.task.take() {
-            match tokio::time::timeout(remaining(deadline), &mut task).await {
-                Ok(Ok(res)) => capture(&mut failure, res),
-                Ok(Err(_)) => capture(
+            match tokio::time::timeout(remaining_drain(deadline), &mut task).await {
+                Ok(Ok(res)) => capture_error(&mut failure, res),
+                Ok(Err(_)) => capture_error(
                     &mut failure,
                     Err(Error::ResourceExhausted("S3 listener task panicked".into())),
                 ),
                 Err(_) => {
                     task.abort();
                     let _ = task.await;
-                    capture(
+                    capture_error(
                         &mut failure,
                         Err(Error::ResourceExhausted(
                             "S3 listener exceeded drain deadline".into(),
@@ -281,37 +264,19 @@ impl S3GatewayNode {
             }
         }
         if let Some(gw) = self.gateway.take() {
-            capture(&mut failure, gw.quiesce(remaining(deadline)).await);
+            capture_error(&mut failure, gw.quiesce(remaining_drain(deadline)).await);
             drop(gw);
         }
         if let Some(auth) = self.authority.take() {
-            capture(&mut failure, auth.quiesce(remaining(deadline)).await);
+            capture_error(&mut failure, auth.quiesce(remaining_drain(deadline)).await);
             drop(auth);
         }
-        if let Some(boot) = self.bootstrap.take() {
-            let _ = tokio::task::spawn_blocking(move || boot.shutdown()).await;
-        }
-        if let Some(metrics) = self.metrics.take() {
-            let res = tokio::task::spawn_blocking(move || metrics.shutdown())
-                .await
-                .map_err(|_| Error::ResourceExhausted("metrics shutdown worker failed".into()))
-                .and_then(|r| r);
-            capture(&mut failure, res);
-        }
+        shutdown_bootstrap_and_metrics_async(
+            self.bootstrap.take(),
+            self.metrics.take(),
+            &mut failure,
+        )
+        .await;
         failure.map_or(Ok(()), Err)
-    }
-}
-
-fn remaining(deadline: Instant) -> Duration {
-    deadline
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(100))
-}
-
-fn capture(failure: &mut Option<Error>, result: Result<()>) {
-    if let Err(err) = result
-        && failure.is_none()
-    {
-        *failure = Some(err);
     }
 }

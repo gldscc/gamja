@@ -1,11 +1,11 @@
-use super::{Inner, Permit, Value};
+use super::{Inner, LOCK_LEVEL_GROUP, Permit, Value};
 use crate::{
     Address, Error, Result,
     budget::{Lease, WriteCost},
     device::{FaultInjection, Group},
     tree::Tree,
 };
-use std::sync::MutexGuard;
+use model::OrderedMutexGuard;
 mod admission;
 mod commit;
 mod geometry;
@@ -17,7 +17,7 @@ mod writer;
 
 /// Trusted bounded metadata operations. Never wait for client input while holding this writer.
 pub struct Transaction<'a> {
-    group: MutexGuard<'a, Group>,
+    group: OrderedMutexGuard<'a, LOCK_LEVEL_GROUP, Group>,
     inner: &'a Inner,
     tree: Tree,
     overlay: overlay::Overlay,

@@ -1,0 +1,262 @@
+//! Per-peer persistent sender loop, `LogGap` backfill, and read-fence RPC execution.
+
+use super::{
+    MAX_LOG_GAP_BACKFILL_ROUNDS,
+    state::{PeerCommand, PeerTrack, SharedState, VoteState},
+};
+use contracts::replication::{
+    AuthorityTerm, MAX_FETCH_LOG_BYTES, MAX_FETCH_LOG_ENTRIES, QuorumReplica, ReadFenceReply,
+    ReadFenceRequest, ReplicateReply, ReplicatedBatch,
+};
+use std::sync::{Arc, atomic::Ordering};
+
+pub(super) fn peer_worker_loop(
+    shared: Arc<SharedState>,
+    track: Arc<PeerTrack>,
+    client: Arc<dyn QuorumReplica>,
+) {
+    loop {
+        match track.queue.pop_blocking() {
+            PeerCommand::Shutdown => break,
+            PeerCommand::Replicate { batch, votes } => {
+                handle_peer_replicate(&shared, &track, client.as_ref(), &batch, &votes);
+            }
+            PeerCommand::ReadFence { request, votes } => {
+                handle_peer_read_fence(&shared, &track, client.as_ref(), request, &votes);
+            }
+            PeerCommand::Barrier(barrier) => {
+                barrier.arrive();
+            }
+        }
+    }
+}
+
+fn handle_peer_replicate(
+    shared: &SharedState,
+    track: &PeerTrack,
+    client: &dyn QuorumReplica,
+    batch: &ReplicatedBatch,
+    votes: &VoteState,
+) {
+    if shared.is_deposed() {
+        votes.record_failure();
+        return;
+    }
+    match client.replicate_batch(batch) {
+        Ok(ReplicateReply::Accepted { durable_order, .. }) => {
+            track.reachable.store(true, Ordering::Release);
+            track
+                .durable_order
+                .fetch_max(durable_order, Ordering::AcqRel);
+            votes.record_success();
+        }
+        Ok(ReplicateReply::StaleTerm { current_term }) => {
+            track.reachable.store(true, Ordering::Release);
+            shared.handle_stale_term(current_term);
+            votes.record_stale_term(current_term);
+        }
+        Ok(ReplicateReply::LogGap {
+            term,
+            last_durable_order,
+            ..
+        }) => {
+            track.reachable.store(true, Ordering::Release);
+            if term > batch.term {
+                shared.handle_stale_term(term);
+                votes.record_stale_term(term);
+                return;
+            }
+            track
+                .durable_order
+                .fetch_max(last_durable_order, Ordering::AcqRel);
+            match backfill_peer(shared, track, client, last_durable_order, batch.prev_order) {
+                BackfillResult::CaughtUp { restamped_term } => {
+                    let retry_owned;
+                    let retry_batch = match restamped_term {
+                        Some(term) if batch.prev_term < term => {
+                            let mut cloned = batch.clone();
+                            cloned.prev_term = term;
+                            retry_owned = cloned;
+                            &retry_owned
+                        }
+                        _ => batch,
+                    };
+                    match client.replicate_batch(retry_batch) {
+                        Ok(ReplicateReply::Accepted { durable_order, .. }) => {
+                            track.reachable.store(true, Ordering::Release);
+                            track
+                                .durable_order
+                                .fetch_max(durable_order, Ordering::AcqRel);
+                            votes.record_success();
+                        }
+                        Ok(ReplicateReply::StaleTerm { current_term })
+                            if current_term > shared.term =>
+                        {
+                            shared.handle_stale_term(current_term);
+                            votes.record_stale_term(current_term);
+                        }
+                        _ => {
+                            votes.record_failure();
+                        }
+                    }
+                }
+                BackfillResult::StaleTerm(higher) => {
+                    if higher > shared.term {
+                        shared.handle_stale_term(higher);
+                        votes.record_stale_term(higher);
+                    } else {
+                        votes.record_failure();
+                    }
+                }
+                BackfillResult::Failed => {
+                    votes.record_failure();
+                }
+            }
+        }
+        Err(_) => {
+            track.reachable.store(false, Ordering::Release);
+            votes.record_failure();
+        }
+    }
+}
+
+enum BackfillResult {
+    CaughtUp {
+        restamped_term: Option<AuthorityTerm>,
+    },
+    StaleTerm(AuthorityTerm),
+    Failed,
+}
+
+fn backfill_peer(
+    shared: &SharedState,
+    track: &PeerTrack,
+    client: &dyn QuorumReplica,
+    mut cursor: u64,
+    target_prev_order: u64,
+) -> BackfillResult {
+    if cursor >= target_prev_order {
+        return BackfillResult::CaughtUp {
+            restamped_term: None,
+        };
+    }
+    let mut restamped_term: Option<AuthorityTerm> = None;
+    for _ in 0..MAX_LOG_GAP_BACKFILL_ROUNDS {
+        if cursor >= target_prev_order {
+            return BackfillResult::CaughtUp { restamped_term };
+        }
+        let Ok(slice) = shared
+            .catchup
+            .fetch(cursor, MAX_FETCH_LOG_ENTRIES, MAX_FETCH_LOG_BYTES)
+        else {
+            return BackfillResult::Failed;
+        };
+        if slice.batches.is_empty() {
+            return BackfillResult::Failed;
+        }
+        let mut progressed = false;
+        for mut missing in slice.batches {
+            if missing.first_order() > target_prev_order {
+                return BackfillResult::CaughtUp { restamped_term };
+            }
+            if missing.last_order() > target_prev_order {
+                missing.entries.retain(|e| e.order <= target_prev_order);
+                if missing.entries.is_empty() {
+                    return BackfillResult::CaughtUp { restamped_term };
+                }
+            }
+            // If this committed historical batch originated in an earlier term, re-wrap it
+            // under this leader's active authority term so a follower already at `shared.term`
+            // accepts the backfill while still checking the authentic predecessor term on the
+            // first backfilled batch.
+            if let Some(prev) = restamped_term
+                && missing.prev_order > 0
+                && missing.prev_term < prev
+            {
+                missing.prev_term = prev;
+            }
+            if missing.term < shared.term {
+                missing.term = shared.term;
+                missing.leader = shared.replica;
+                restamped_term = Some(shared.term);
+            }
+            missing.leader_commit = shared.committed_order.load(Ordering::Acquire);
+            match client.replicate_batch(&missing) {
+                Ok(ReplicateReply::Accepted { durable_order, .. }) => {
+                    track.reachable.store(true, Ordering::Release);
+                    track
+                        .durable_order
+                        .fetch_max(durable_order, Ordering::AcqRel);
+                    if durable_order > cursor {
+                        cursor = durable_order;
+                        progressed = true;
+                    }
+                }
+                Ok(ReplicateReply::StaleTerm { current_term }) => {
+                    if current_term > shared.term {
+                        return BackfillResult::StaleTerm(current_term);
+                    }
+                    return BackfillResult::Failed;
+                }
+                Ok(ReplicateReply::LogGap {
+                    term,
+                    last_durable_order,
+                    ..
+                }) => {
+                    if term > shared.term {
+                        return BackfillResult::StaleTerm(term);
+                    }
+                    if last_durable_order < cursor {
+                        cursor = last_durable_order;
+                        restamped_term = None;
+                        progressed = true;
+                    }
+                    break;
+                }
+                Err(_) => {
+                    track.reachable.store(false, Ordering::Release);
+                    return BackfillResult::Failed;
+                }
+            }
+        }
+        if !progressed {
+            return BackfillResult::Failed;
+        }
+    }
+    if cursor >= target_prev_order {
+        BackfillResult::CaughtUp { restamped_term }
+    } else {
+        BackfillResult::Failed
+    }
+}
+
+fn handle_peer_read_fence(
+    shared: &SharedState,
+    track: &PeerTrack,
+    client: &dyn QuorumReplica,
+    request: ReadFenceRequest,
+    votes: &VoteState,
+) {
+    if shared.is_deposed() {
+        votes.record_failure();
+        return;
+    }
+    match client.read_fence(request) {
+        Ok(ReadFenceReply::Confirmed { durable_order, .. }) => {
+            track.reachable.store(true, Ordering::Release);
+            track
+                .durable_order
+                .fetch_max(durable_order, Ordering::AcqRel);
+            votes.record_success();
+        }
+        Ok(ReadFenceReply::StaleTerm { current_term }) => {
+            track.reachable.store(true, Ordering::Release);
+            shared.handle_stale_term(current_term);
+            votes.record_stale_term(current_term);
+        }
+        Err(_) => {
+            track.reachable.store(false, Ordering::Release);
+            votes.record_failure();
+        }
+    }
+}

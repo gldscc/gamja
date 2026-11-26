@@ -21,16 +21,20 @@ use contracts::{
 };
 use filesystem::model::Attributes;
 use model::{
-    DatasetId, Error, ObjectInfo, Result,
+    DatasetId, Error, ObjectInfo, OrderedMutex, OrderedRwLock, Result,
     io::{
         self, Class,
         trace::{Span, Trace},
     },
+    lock_order,
 };
 use std::{
     ops::Deref,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, RwLock},
+    sync::{
+        Arc, Condvar,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::oneshot;
@@ -48,6 +52,8 @@ use contracts::block::{BlockAdmin, BlockOwner};
 use model::ObjectCondition;
 
 const SLOTS: usize = 64;
+const QUORUM_LOCK_LEVEL: u8 = 5;
+const CHECKPOINT_SIGNAL_LOCK_LEVEL: u8 = 6;
 type FileCheck = Box<dyn Fn(&Attributes) -> filesystem::model::Result<()> + Send>;
 type EpochCheck = Box<dyn FnOnce() -> Result<u64> + Send>;
 
@@ -149,9 +155,10 @@ pub(super) enum QuorumMode {
 /// The server supplies its bounded mutation workers and checkpoint worker.
 pub struct Runtime {
     pub(crate) bound: SharedPool<Job, SLOTS>,
-    checkpoint_signal: Mutex<bool>,
+    checkpoint_signal: OrderedMutex<CHECKPOINT_SIGNAL_LOCK_LEVEL, bool>,
     checkpoint_wakeup: Condvar,
-    quorum: RwLock<QuorumMode>,
+    quorum: OrderedRwLock<QUORUM_LOCK_LEVEL, QuorumMode>,
+    fenced: AtomicBool,
 }
 
 impl Runtime {
@@ -171,32 +178,49 @@ impl Runtime {
         let has_recovered_pending = !bound.shared.executor.pending_status()?.is_empty();
         let runtime = Arc::new(Self {
             bound,
-            checkpoint_signal: Mutex::new(has_recovered_pending),
+            checkpoint_signal: OrderedMutex::new(has_recovered_pending),
             checkpoint_wakeup: Condvar::new(),
-            quorum: RwLock::new(QuorumMode::Standalone),
+            quorum: OrderedRwLock::new(QuorumMode::Standalone),
+            fenced: AtomicBool::new(false),
         });
         super::files::install_files_approval(&runtime)?;
         Ok(runtime)
     }
 
-    pub(super) fn quorum_mode(&self) -> QuorumMode {
+    fn fence_poisoned(&self, message: &'static str) -> Error {
+        self.fenced.store(true, Ordering::Release);
+        Error::OutcomeUnknown(message.into())
+    }
+
+    pub(super) fn quorum_mode(&self) -> Result<QuorumMode> {
+        if self.fenced.load(Ordering::Acquire) {
+            return Err(Error::OutcomeUnknown(
+                "approval runtime is fenced; reopen".into(),
+            ));
+        }
         self.quorum
             .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .map(|guard| guard.clone())
+            .map_err(|_| self.fence_poisoned("approval runtime quorum lock poisoned"))
     }
 
     /// Place this runtime in Tier 1 Follower mode so local client mutations fail closed
     /// while `apply_replicated_batch` continues applying replicated batches from the Primary.
     pub fn set_follower_mode(&self) {
-        let mut guard = self.quorum.write().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut guard) = self.quorum.write() else {
+            self.fenced.store(true, Ordering::Release);
+            return;
+        };
         *guard = QuorumMode::Follower;
     }
 
     /// Atomically demote an active Primary runtime to Follower mode, returning the detached
     /// [`crate::replication::QuorumCoordinator`] if one was attached.
     pub fn demote_to_follower(&self) -> Option<Arc<crate::replication::QuorumCoordinator>> {
-        let mut guard = self.quorum.write().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut guard) = self.quorum.write() else {
+            self.fenced.store(true, Ordering::Release);
+            return None;
+        };
         match std::mem::replace(&mut *guard, QuorumMode::Follower) {
             QuorumMode::Primary(old) => Some(old),
             QuorumMode::Standalone | QuorumMode::Follower => None,
@@ -208,7 +232,11 @@ impl Runtime {
         &self,
         coordinator: Arc<crate::replication::QuorumCoordinator>,
     ) -> Result<()> {
-        let mut guard = self.quorum.write().unwrap_or_else(|e| e.into_inner());
+        self.require_healthy()?;
+        let mut guard = self
+            .quorum
+            .write()
+            .map_err(|_| self.fence_poisoned("approval runtime quorum lock poisoned"))?;
         if matches!(*guard, QuorumMode::Primary(_)) {
             return Err(Error::Conflict(
                 "Tier 1 quorum coordinator is already attached".into(),
@@ -224,7 +252,10 @@ impl Runtime {
         &self,
         coordinator: Arc<crate::replication::QuorumCoordinator>,
     ) -> Option<Arc<crate::replication::QuorumCoordinator>> {
-        let mut guard = self.quorum.write().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut guard) = self.quorum.write() else {
+            self.fenced.store(true, Ordering::Release);
+            return None;
+        };
         match std::mem::replace(&mut *guard, QuorumMode::Primary(coordinator)) {
             QuorumMode::Primary(old) => Some(old),
             QuorumMode::Standalone | QuorumMode::Follower => None,
@@ -243,20 +274,20 @@ impl Runtime {
     /// Return the attached Tier 1 Primary coordinator, or `None` in standalone / follower mode.
     pub fn quorum(&self) -> Option<Arc<crate::replication::QuorumCoordinator>> {
         match self.quorum_mode() {
-            QuorumMode::Primary(coord) => Some(coord),
-            QuorumMode::Standalone | QuorumMode::Follower => None,
+            Ok(QuorumMode::Primary(coord)) => Some(coord),
+            Ok(QuorumMode::Standalone | QuorumMode::Follower) | Err(_) => None,
         }
     }
 
     /// Whether this runtime is currently fenced as a Tier 1 Follower.
     pub fn is_follower(&self) -> bool {
-        matches!(self.quorum_mode(), QuorumMode::Follower)
+        matches!(self.quorum_mode(), Ok(QuorumMode::Follower))
     }
 
     /// Verify this runtime is healthy and holds write authority (Standalone or active Primary).
     pub fn require_writable(&self) -> Result<()> {
         self.require_healthy()?;
-        match self.quorum_mode() {
+        match self.quorum_mode()? {
             QuorumMode::Standalone => Ok(()),
             QuorumMode::Follower => Err(Error::Conflict(
                 "Tier 1 replica is a Follower; writes must route to the active Primary".into(),
@@ -289,7 +320,7 @@ impl Runtime {
     /// Confirm linearizable Primary authority with Tier 1 quorum at `order`.
     pub fn read_fence_at(&self, order: u64) -> Result<()> {
         self.require_healthy()?;
-        if let QuorumMode::Primary(coord) = self.quorum_mode() {
+        if let QuorumMode::Primary(coord) = self.quorum_mode()? {
             coord.read_fence(order)?;
         }
         Ok(())
@@ -333,7 +364,7 @@ impl Runtime {
     ) -> Result<()> {
         self.require_writable()?;
         manifest.validate()?;
-        if matches!(self.quorum_mode(), QuorumMode::Standalone) {
+        if matches!(self.quorum_mode()?, QuorumMode::Standalone) {
             return crate::replication::ReplState::new(self.bound.pool.store.clone())
                 .put_stripe_manifest_cas(&manifest, expected_epoch);
         }
@@ -382,7 +413,7 @@ impl Runtime {
     ) -> Result<bool> {
         self.require_writable()?;
         segment.validate()?;
-        if matches!(self.quorum_mode(), QuorumMode::Standalone) {
+        if matches!(self.quorum_mode()?, QuorumMode::Standalone) {
             return crate::replication::ReplState::new(self.bound.pool.store.clone())
                 .delete_stripe_manifest(segment, expected_epoch);
         }
@@ -412,6 +443,11 @@ impl Runtime {
     }
 
     pub fn require_healthy(&self) -> Result<()> {
+        if self.fenced.load(Ordering::Acquire) {
+            return Err(Error::OutcomeUnknown(
+                "approval runtime is fenced; reopen".into(),
+            ));
+        }
         self.bound.shared.executor.require_healthy()
     }
 
@@ -428,19 +464,20 @@ impl Runtime {
     }
 
     pub fn notify_checkpoint(&self) {
-        let mut wake = self
-            .checkpoint_signal
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let Ok(mut wake) = self.checkpoint_signal.lock() else {
+            self.fenced.store(true, Ordering::Release);
+            self.checkpoint_wakeup.notify_all();
+            return;
+        };
         *wake = true;
         self.checkpoint_wakeup.notify_all();
     }
 
     pub fn wait_checkpoint(&self, timeout: Duration) -> bool {
-        let mut wake = self
-            .checkpoint_signal
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let Ok(mut wake) = self.checkpoint_signal.lock() else {
+            self.fenced.store(true, Ordering::Release);
+            return false;
+        };
         if std::mem::take(&mut *wake) {
             return true;
         }
@@ -459,10 +496,11 @@ impl Runtime {
         {
             return true;
         }
-        let (mut wake, _) = self
-            .checkpoint_wakeup
-            .wait_timeout(wake, timeout)
-            .unwrap_or_else(|error| error.into_inner());
+        let Ok((mut wake, _)) = lock_order::wait_timeout(&self.checkpoint_wakeup, wake, timeout)
+        else {
+            self.fenced.store(true, Ordering::Release);
+            return false;
+        };
         std::mem::take(&mut *wake)
     }
 
