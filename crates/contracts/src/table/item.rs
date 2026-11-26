@@ -79,15 +79,7 @@ impl AttributeValue {
                     elem.validate_inner(depth + 1, total_bytes)?;
                 }
             }
-            Self::M(map) => {
-                check_collection_len(map.len())?;
-                add_bytes(total_bytes, 4)?;
-                for (k, v) in map {
-                    validate_item_attr_name(k)?;
-                    add_bytes(total_bytes, k.len())?;
-                    v.validate_inner(depth + 1, total_bytes)?;
-                }
-            }
+            Self::M(map) => Self::validate_map_inner(map, depth, total_bytes)?,
             Self::Ss(set) => validate_unique_set(set, |s| add_bytes(total_bytes, s.len()))?,
             Self::Ns(set) => {
                 if set.is_empty() || set.len() > MAX_COLLECTION_LEN {
@@ -118,6 +110,26 @@ impl AttributeValue {
                 }
                 add_bytes(total_bytes, vec.len().saturating_mul(4))?;
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_map_inner(
+        map: &BTreeMap<String, AttributeValue>,
+        depth: usize,
+        total_bytes: &mut usize,
+    ) -> Result<()> {
+        if depth >= MAX_ATTRIBUTE_DEPTH {
+            return Err(Error::InvalidArgument(
+                "attribute value exceeds max nesting depth of 32",
+            ));
+        }
+        check_collection_len(map.len())?;
+        add_bytes(total_bytes, 4)?;
+        for (k, v) in map {
+            validate_item_attr_name(k)?;
+            add_bytes(total_bytes, k.len())?;
+            v.validate_inner(depth + 1, total_bytes)?;
         }
         Ok(())
     }

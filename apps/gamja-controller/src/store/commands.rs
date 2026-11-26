@@ -82,9 +82,9 @@ pub enum ControllerCommand {
     UpsertAgent { record: Box<AgentRecord> },
     /// Upsert a Tier 1 replica group record and bump discovery revision.
     UpsertReplicaGroup { record: ReplicaGroupRecord },
-    /// Legacy/v2 owner registration with immutable audit entry.
+    /// Owner registration with immutable audit entry.
     RegisterOwner { owner: Owner, audit: AuditInput },
-    /// Legacy/v2 placement binding with immutable audit entry.
+    /// Placement binding with immutable audit entry.
     CreatePlacement {
         placement: Placement,
         audit: AuditInput,

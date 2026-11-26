@@ -526,26 +526,26 @@ mod tests {
     }
 
     #[test]
-    fn serve_and_check_config_reject_legacy_settings_and_accept_controller_config() -> Result<()> {
-        let legacy_json = serde_json::json!({
+    fn serve_and_check_config_reject_invalid_settings_and_accept_controller_config() -> Result<()> {
+        let invalid_json = serde_json::json!({
             "bind": "127.0.0.1:7443",
-            "state": "/tmp/legacy.img",
+            "state": "/tmp/invalid-state.img",
             "token_file": "/tmp/token",
             "admin_token_file": "/tmp/admin-token",
         })
         .to_string();
-        let legacy_file = TempFile::new("legacy-ctrl.json", &legacy_json);
+        let invalid_file = TempFile::new("invalid-ctrl.json", &invalid_json);
         assert!(matches!(
             run(&[
                 OsString::from("serve"),
-                legacy_file.0.as_os_str().to_owned(),
+                invalid_file.0.as_os_str().to_owned(),
             ]),
             Err(Error::InvalidArgument(_))
         ));
         assert!(matches!(
             run(&[
                 OsString::from("check-config"),
-                legacy_file.0.as_os_str().to_owned(),
+                invalid_file.0.as_os_str().to_owned(),
             ]),
             Err(Error::InvalidArgument(_))
         ));

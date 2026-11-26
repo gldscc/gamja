@@ -10,6 +10,7 @@ mod records;
 pub mod saml;
 pub mod scim;
 pub mod session;
+pub mod sigv4;
 pub mod sts;
 pub mod user;
 pub mod webdav;
@@ -36,6 +37,7 @@ pub use policy::Mapping;
 pub use saml::SamlConfig;
 pub use scim::ScimConfig;
 pub use session::{ConsoleSession, LoginStart};
+pub use sigv4::{SigV4Error, SigV4Verifier};
 pub use sts::{SigningCredential, TemporaryCredentials};
 pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send>> + Send + Sync;
 

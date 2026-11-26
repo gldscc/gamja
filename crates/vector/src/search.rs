@@ -132,10 +132,29 @@ impl Segment {
         query: &[f32],
         params: SearchParams,
         scratch: &mut SearchScratch,
+        reserve: F,
+    ) -> Result<Vec<SearchHit>>
+    where
+        F: FnMut(usize) -> Result<()>,
+    {
+        self.search_filtered_with_scratch(query, params, None, |_| true, scratch, reserve)
+    }
+
+    /// Executes bounded Top-K IVF search restricted to optional `allowed_lists` and `allow_id`
+    /// predicate while sharing the exact quantized scan, `BinaryRaBitQ` residual scoring, and
+    /// coalesced exact rerank pipeline.
+    pub fn search_filtered_with_scratch<F, P>(
+        &self,
+        query: &[f32],
+        params: SearchParams,
+        allowed_lists: Option<&[u32]>,
+        mut allow_id: P,
+        scratch: &mut SearchScratch,
         mut reserve: F,
     ) -> Result<Vec<SearchHit>>
     where
         F: FnMut(usize) -> Result<()>,
+        P: FnMut(u64) -> bool,
     {
         let dim = self.header.dim as usize;
         if query.len() != dim {
@@ -147,17 +166,38 @@ impl Segment {
         if params.nprobe == 0 || params.oversample == 0 {
             return Err(Error::InvalidArgument("nprobe and oversample must be >= 1"));
         }
+        let probe_count = match allowed_lists {
+            Some(lists) => {
+                if lists.is_empty() {
+                    return Ok(Vec::new());
+                }
+                for &list_idx in lists {
+                    if list_idx >= self.header.nlist {
+                        return Err(Error::InvalidArgument(
+                            "allowed posting index out of bounds",
+                        ));
+                    }
+                }
+                params.nprobe.min(lists.len())
+            }
+            None => params.nprobe.min(self.header.nlist as usize),
+        };
 
         let candidate_cap = params.k.saturating_mul(params.oversample).max(params.k);
-        let probe_count = params.nprobe.min(self.header.nlist as usize);
 
         precharge_scratch(self, dim, candidate_cap, scratch, &mut reserve)?;
 
-        select_top_centroids(self, query, probe_count, &mut scratch.centroid_dists);
+        select_top_centroids(
+            self,
+            query,
+            probe_count,
+            allowed_lists,
+            &mut scratch.centroid_dists,
+        );
 
         scratch.heap.clear();
         let is_binary_residual = self.header.quantizer_kind == QuantizerKind::BinaryRaBitQ;
-        if !is_binary_residual {
+        if !is_binary_residual || self.header.metric != DistanceMetric::L2 {
             self.quantizer
                 .prepare_query_into(query, &mut scratch.prepared)?;
             scratch.charge_growth(&mut reserve)?;
@@ -187,19 +227,16 @@ impl Segment {
                 &mut scratch.posting_meta[..meta_len],
             )?;
 
-            let centroid = self.centroid(list_idx);
             let centroid_dot_q = if is_binary_residual {
-                let q_target: &[f32] = if self.header.metric == DistanceMetric::L2 {
+                let centroid = self.centroid(list_idx);
+                if self.header.metric == DistanceMetric::L2 {
                     scratch.query_residual.clear();
                     for (&q, &c) in query.iter().zip(centroid.iter()) {
                         scratch.query_residual.push(q - c);
                     }
-                    &scratch.query_residual
-                } else {
-                    query
-                };
-                self.quantizer
-                    .prepare_query_into(q_target, &mut scratch.prepared)?;
+                    self.quantizer
+                        .prepare_query_into(&scratch.query_residual, &mut scratch.prepared)?;
+                }
                 simd::dot_f32(query, centroid)
             } else {
                 0.0
@@ -207,9 +244,12 @@ impl Segment {
             scratch.charge_growth(&mut reserve)?;
 
             for i in 0..count {
-                let c_slice = &scratch.posting_codes[i * code_stride..(i + 1) * code_stride];
                 let m_slice = &scratch.posting_meta[i * meta_stride..(i + 1) * meta_stride];
                 let id = u64::from_le_bytes(m_slice[0..8].try_into().unwrap());
+                if !allow_id(id) {
+                    continue;
+                }
+                let c_slice = &scratch.posting_codes[i * code_stride..(i + 1) * code_stride];
                 let approx_dist = if let Some(bq) = binary_q {
                     score_binary_residual(
                         bq,
@@ -305,13 +345,25 @@ fn select_top_centroids(
     seg: &Segment,
     query: &[f32],
     probe_count: usize,
+    allowed_lists: Option<&[u32]>,
     out: &mut Vec<(f32, usize)>,
 ) {
     out.clear();
-    let nlist = seg.header.nlist as usize;
-    for list_idx in 0..nlist {
-        let d = seg.header.metric.distance(query, seg.centroid(list_idx));
-        out.push((d, list_idx));
+    match allowed_lists {
+        None => {
+            let nlist = seg.header.nlist as usize;
+            for list_idx in 0..nlist {
+                let d = seg.header.metric.distance(query, seg.centroid(list_idx));
+                out.push((d, list_idx));
+            }
+        }
+        Some(lists) => {
+            for &list_idx in lists {
+                let idx = list_idx as usize;
+                let d = seg.header.metric.distance(query, seg.centroid(idx));
+                out.push((d, idx));
+            }
+        }
     }
     if probe_count < out.len() {
         out.select_nth_unstable_by(probe_count - 1, |a, b| {

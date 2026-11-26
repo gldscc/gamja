@@ -1,6 +1,7 @@
 //! Embedded `volume::Store` table + hybrid vector storage engine.
 
 pub mod codec;
+pub mod codec_tx_cdc;
 pub mod pipeline;
 pub mod projection;
 pub mod scanner;
@@ -119,6 +120,9 @@ pub(crate) struct AtomicTableOps {
     pub vector_queries: AtomicU64,
 }
 
+pub(crate) type VectorSegmentCache =
+    Arc<RwLock<BTreeMap<(TableId, u32), Arc<vector_search::CachedVectorSegment>>>>;
+
 /// Embedded DynamoDB-compatible ordered NoSQL + IVF-quantized vector engine backed by `volume::Store`.
 #[derive(Clone)]
 pub struct TableEngine {
@@ -131,6 +135,7 @@ pub struct TableEngine {
     schemas: Arc<RwLock<BTreeMap<TableId, Arc<TableSchema>>>>,
     names: Arc<RwLock<BTreeMap<String, TableId>>>,
     ops: Arc<RwLock<BTreeMap<TableId, Arc<AtomicTableOps>>>>,
+    pub(crate) vector_segments: VectorSegmentCache,
 }
 
 impl TableEngine {
@@ -151,6 +156,7 @@ impl TableEngine {
             schemas: Arc::new(RwLock::new(BTreeMap::new())),
             names: Arc::new(RwLock::new(BTreeMap::new())),
             ops: Arc::new(RwLock::new(BTreeMap::new())),
+            vector_segments: Arc::new(RwLock::new(BTreeMap::new())),
         }
     }
 
@@ -282,6 +288,9 @@ impl TableEngine {
         self.schemas.write().remove(&table_id);
         self.names.write().remove(&schema_name);
         self.ops.write().remove(&table_id);
+        self.vector_segments
+            .write()
+            .retain(|&(tid, _), _| tid != table_id);
         Ok(())
     }
 
@@ -367,6 +376,10 @@ impl TableEngine {
         self.ops_counter(table_id)
             .vector_queries
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn invalidate_vector_segment(&self, table_id: TableId, vidx_id: u32) {
+        self.vector_segments.write().remove(&(table_id, vidx_id));
     }
 }
 

@@ -304,6 +304,12 @@ pub struct VectorQueryReq {
     pub filter: Option<FilterExpr>,
     pub consistent_read: bool,
     pub include_vector: bool,
+    #[serde(default = "default_true")]
+    pub include_item: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl VectorQueryReq {

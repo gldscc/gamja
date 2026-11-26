@@ -9,10 +9,13 @@ use crate::{
     },
     keys,
 };
+use bytes::Bytes;
 use contracts::table::TableId;
 use model::{Error, Result};
+use parking_lot::Mutex;
+use std::{cell::RefCell, sync::Arc};
 use vector::SegmentSource;
-use volume::{Snapshot, Transaction, tree::MAX_SCAN};
+use volume::{Snapshot, Store, Transaction, tree::MAX_SCAN};
 
 /// Scans keys in `[start_inclusive, end_exclusive)` (forward or reverse) across `volume::Snapshot`
 /// pages bounded by `volume::tree::MAX_SCAN` (`128`), invoking `visit(key, value) -> Ok(true_to_continue)`.
@@ -24,30 +27,36 @@ pub fn scan_snapshot_range(
     forward: bool,
     mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
 ) -> Result<()> {
-    let mut cursor: Option<Vec<u8>> = if forward {
+    let mut cursor_buf = Vec::new();
+    let mut has_cursor = true;
+    if forward {
         match after_exclusive {
-            Some(a) if a >= start_inclusive => Some(a.to_vec()),
+            Some(a) if a >= start_inclusive => cursor_buf.extend_from_slice(a),
             _ => {
                 if let Some(val) = snap.get(start_inclusive)?
                     && !visit(start_inclusive, &val)?
                 {
                     return Ok(());
                 }
-                Some(start_inclusive.to_vec())
+                cursor_buf.extend_from_slice(start_inclusive);
             }
         }
     } else {
         match after_exclusive {
-            Some(b) => Some(b.to_vec()),
-            None => end_exclusive.map(<[u8]>::to_vec),
+            Some(b) => cursor_buf.extend_from_slice(b),
+            None => match end_exclusive {
+                Some(end) => cursor_buf.extend_from_slice(end),
+                None => has_cursor = false,
+            },
         }
-    };
+    }
 
     loop {
+        let cursor = has_cursor.then_some(cursor_buf.as_slice());
         let page = if forward {
-            snap.scan(cursor.as_deref(), MAX_SCAN)?
+            snap.scan(cursor, MAX_SCAN)?
         } else {
-            snap.scan_reverse(cursor.as_deref(), MAX_SCAN)?
+            snap.scan_reverse(cursor, MAX_SCAN)?
         };
         if page.entries.is_empty() {
             break;
@@ -80,8 +89,12 @@ pub fn scan_snapshot_range(
         if stop {
             break;
         }
-        match &page.next_cursor {
-            Some(next) => cursor = Some(next.clone()),
+        match page.next_cursor.as_deref() {
+            Some(next) => {
+                cursor_buf.clear();
+                cursor_buf.extend_from_slice(next);
+                has_cursor = true;
+            }
             None => break,
         }
     }
@@ -119,9 +132,9 @@ pub fn scan_tx_prefix(
     {
         return Ok(());
     }
-    let mut cursor = Some(prefix.to_vec());
+    let mut cursor_buf = prefix.to_vec();
     loop {
-        let page = tx.scan(cursor.as_deref(), MAX_SCAN)?;
+        let page = tx.scan(Some(cursor_buf.as_slice()), MAX_SCAN)?;
         if page.entries.is_empty() {
             break;
         }
@@ -141,22 +154,125 @@ pub fn scan_tx_prefix(
         if stop {
             break;
         }
-        match &page.next_cursor {
-            Some(next) => cursor = Some(next.clone()),
+        match page.next_cursor.as_deref() {
+            Some(next) => {
+                cursor_buf.clear();
+                cursor_buf.extend_from_slice(next);
+            }
             None => break,
         }
     }
     Ok(())
 }
 
-/// Streaming `SegmentSource` reading 32 KiB chunks lazily from an immutable `volume::Snapshot`.
+const CHUNK_CACHE_SLOTS: usize = 4;
+
+thread_local! {
+    static ACTIVE_SNAPSHOT: RefCell<Option<(usize, Snapshot)>> = const { RefCell::new(None) };
+}
+
+/// Temporarily binds `snap` for [`StoreSegmentSource`] chunk misses on the current thread without
+/// pinning a second `volume::Snapshot` or consuming an extra `max_read_views` slot.
+pub(crate) fn with_active_snapshot<R>(
+    store: &Arc<Store>,
+    snap: &mut Option<Snapshot>,
+    f: impl FnOnce() -> Result<R>,
+) -> Result<R> {
+    struct Guard<'a> {
+        target: &'a mut Option<Snapshot>,
+        prev: Option<(usize, Snapshot)>,
+    }
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            let taken = ACTIVE_SNAPSHOT
+                .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), self.prev.take()));
+            if let Some((_, s)) = taken {
+                *self.target = Some(s);
+            }
+        }
+    }
+
+    let store_id = Arc::as_ptr(store) as usize;
+    let s = snap
+        .take()
+        .ok_or_else(|| Error::InvalidArgument("missing active snapshot"))?;
+    let prev = ACTIVE_SNAPSHOT.with(|cell| cell.borrow_mut().replace((store_id, s)));
+    let _guard = Guard { target: snap, prev };
+    f()
+}
+
+enum ChunkBackend {
+    Snapshot(Snapshot),
+    Store(Arc<Store>),
+}
+
+struct ChunkSlot {
+    chunk_idx: u32,
+    data: Bytes,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct RecentChunkCache {
+    clock: u64,
+    slots: [Option<ChunkSlot>; CHUNK_CACHE_SLOTS],
+}
+
+impl RecentChunkCache {
+    fn get(&mut self, chunk_idx: u32) -> Option<Bytes> {
+        for slot in &mut self.slots {
+            if let Some(entry) = slot
+                && entry.chunk_idx == chunk_idx
+            {
+                self.clock = self.clock.wrapping_add(1);
+                entry.last_used = self.clock;
+                return Some(entry.data.clone());
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, chunk_idx: u32, data: Bytes) {
+        for slot in &mut self.slots {
+            if let Some(entry) = slot
+                && entry.chunk_idx == chunk_idx
+            {
+                self.clock = self.clock.wrapping_add(1);
+                entry.last_used = self.clock;
+                entry.data = data;
+                return;
+            }
+        }
+        let target_idx = self
+            .slots
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or_else(|| {
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| s.as_ref().map_or(0, |c| c.last_used))
+                    .map_or(0, |(i, _)| i)
+            });
+        self.clock = self.clock.wrapping_add(1);
+        self.slots[target_idx] = Some(ChunkSlot {
+            chunk_idx,
+            data,
+            last_used: self.clock,
+        });
+    }
+}
+
+/// Streaming `SegmentSource` reading 32 KiB chunks lazily from `volume::Store` with a 4-slot
+/// recent-chunk cache so adjacent rerank fetches never re-read the same B+Tree chunk.
 pub struct StoreSegmentSource {
-    snap: Snapshot,
+    backend: ChunkBackend,
     table_id: TableId,
     vidx_id: u32,
     seg_id: u64,
     total_bytes: u64,
     chunk_size: u64,
+    chunk_cache: Mutex<RecentChunkCache>,
 }
 
 impl StoreSegmentSource {
@@ -168,17 +284,96 @@ impl StoreSegmentSource {
         total_bytes: u64,
         chunk_size: u32,
     ) -> Result<Self> {
+        Self::with_backend(
+            ChunkBackend::Snapshot(snap),
+            table_id,
+            vidx_id,
+            seg_id,
+            total_bytes,
+            chunk_size,
+        )
+    }
+
+    pub fn from_store(
+        store: Arc<Store>,
+        table_id: TableId,
+        vidx_id: u32,
+        seg_id: u64,
+        total_bytes: u64,
+        chunk_size: u32,
+    ) -> Result<Self> {
+        Self::with_backend(
+            ChunkBackend::Store(store),
+            table_id,
+            vidx_id,
+            seg_id,
+            total_bytes,
+            chunk_size,
+        )
+    }
+
+    fn with_backend(
+        backend: ChunkBackend,
+        table_id: TableId,
+        vidx_id: u32,
+        seg_id: u64,
+        total_bytes: u64,
+        chunk_size: u32,
+    ) -> Result<Self> {
         if chunk_size == 0 {
             return Err(corrupt("segment chunk_size cannot be zero"));
         }
         Ok(Self {
-            snap,
+            backend,
             table_id,
             vidx_id,
             seg_id,
             total_bytes,
             chunk_size: chunk_size as u64,
+            chunk_cache: Mutex::new(RecentChunkCache::default()),
         })
+    }
+
+    fn fetch_chunk(&self, chunk_idx: u32, fallback_snap: &mut Option<Snapshot>) -> Result<Bytes> {
+        if let Some(hit) = self.chunk_cache.lock().get(chunk_idx) {
+            return Ok(hit);
+        }
+        let key = keys::vec_seg_chunk_key(self.table_id, self.vidx_id, self.seg_id, chunk_idx)?;
+        let data = match &self.backend {
+            ChunkBackend::Snapshot(snap) => {
+                let val = snap
+                    .get(&key)?
+                    .ok_or_else(|| corrupt("missing vector segment chunk in volume store"))?;
+                Bytes::copy_from_slice(&val)
+            }
+            ChunkBackend::Store(store) => {
+                let store_id = Arc::as_ptr(store) as usize;
+                let from_active = ACTIVE_SNAPSHOT.with(|cell| {
+                    let guard = cell.borrow();
+                    if let Some((active_id, active_snap)) = guard.as_ref()
+                        && *active_id == store_id
+                    {
+                        Some(active_snap.get(&key))
+                    } else {
+                        None
+                    }
+                });
+                let val = match from_active {
+                    Some(res) => res?,
+                    None => {
+                        let snap = match fallback_snap {
+                            Some(s) => s,
+                            None => fallback_snap.insert(store.snapshot()?),
+                        };
+                        snap.get(&key)?
+                    }
+                }
+                .ok_or_else(|| corrupt("missing vector segment chunk in volume store"))?;
+                Bytes::copy_from_slice(&val)
+            }
+        };
+        self.chunk_cache.lock().insert(chunk_idx, data.clone());
+        Ok(data)
     }
 }
 
@@ -199,21 +394,18 @@ impl SegmentSource for StoreSegmentSource {
         }
         let mut written = 0usize;
         let mut cur_off = offset;
+        let mut fallback_snap = None;
         while written < buf.len() {
             let chunk_idx = u32::try_from(cur_off / self.chunk_size)
                 .map_err(|_| corrupt("segment chunk index exceeds u32"))?;
             let in_chunk = (cur_off % self.chunk_size) as usize;
-            let key = keys::vec_seg_chunk_key(self.table_id, self.vidx_id, self.seg_id, chunk_idx)?;
-            let val = self
-                .snap
-                .get(&key)?
-                .ok_or_else(|| corrupt("missing vector segment chunk in volume store"))?;
-            let avail = val.len().saturating_sub(in_chunk);
+            let chunk = self.fetch_chunk(chunk_idx, &mut fallback_snap)?;
+            let avail = chunk.len().saturating_sub(in_chunk);
             if avail == 0 {
                 return Err(corrupt("truncated vector segment chunk in volume store"));
             }
             let take = avail.min(buf.len() - written);
-            buf[written..written + take].copy_from_slice(&val[in_chunk..in_chunk + take]);
+            buf[written..written + take].copy_from_slice(&chunk[in_chunk..in_chunk + take]);
             written += take;
             cur_off += take as u64;
         }

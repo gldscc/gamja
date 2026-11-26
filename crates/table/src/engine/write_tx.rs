@@ -449,6 +449,7 @@ mod tests {
                 filter: None,
                 consistent_read: false,
                 include_vector: false,
+                include_item: true,
             }),
             Err(Error::Conflict(_))
         ));

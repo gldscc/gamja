@@ -272,6 +272,7 @@ fn atomic_primary_lsi_ttl_vector_crash_reopen_durability() -> Result<()> {
         filter: None,
         consistent_read: false,
         include_vector: false,
+        include_item: true,
     })?;
     assert_eq!(vec_res.hits.len(), 2);
     assert_eq!(vec_res.hits[0].key.sk, Some(KeyScalar::Number("1".into())));
@@ -386,6 +387,7 @@ fn recall_at_10_across_float32_int8_and_binary_rabitq() -> Result<()> {
                 filter: None,
                 consistent_read: false,
                 include_vector: false,
+                include_item: true,
             })?;
             assert_eq!(res.hits.len(), 10);
             for hit in &res.hits {
@@ -503,6 +505,7 @@ fn hybrid_pk_pruned_filtered_vector_search_across_delta_and_sealed() -> Result<(
         }),
         consistent_read: false,
         include_vector: true,
+        include_item: true,
     })?;
 
     assert_eq!(res.hits.len(), 3);
@@ -628,6 +631,7 @@ fn ttl_reaper_micro_batch_expiration_deletes_all_projections() -> Result<()> {
         filter: None,
         consistent_read: false,
         include_vector: false,
+        include_item: true,
     })?;
     assert_eq!(vec_hits.hits.len(), 3);
     Ok(())
@@ -1074,5 +1078,296 @@ fn query_parallel_scan_batch_cdc_applier_and_durability_bridge() -> Result<()> {
     assert!(bridge.read_fences.load(Ordering::Relaxed) >= 2);
     assert!(bridge.before_writes.load(Ordering::Relaxed) >= 3);
     assert!(bridge.after_commits.load(Ordering::Relaxed) >= 3);
+    Ok(())
+}
+
+#[test]
+fn pk_pruned_binary_rabitq_recall_matches_unfiltered_and_caches_segments() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(open_test_store(&dir.path().join("pk-rabitq.img")));
+    let engine = TableEngine::new(store);
+    let dim = 64usize;
+    let total_per_pk = 160usize;
+    let n_queries = 10usize;
+
+    for (t_idx, metric) in [DistanceMetric::Cosine, DistanceMetric::L2]
+        .into_iter()
+        .enumerate()
+    {
+        let tid = TableId(800 + t_idx as u64);
+        let mut schema = make_schema(
+            tid,
+            &format!("pk-rabitq-{t_idx}"),
+            QuantizationKind::BinaryRaBitQ,
+            dim as u16,
+            8,
+        );
+        schema.vector_indexes[0].metric = metric;
+        engine.create_table(&schema)?;
+
+        let mut target_vecs = Vec::with_capacity(total_per_pk);
+        for i in 0..total_per_pk {
+            let center = unit_vec((i % 8) as u64 + 100, dim);
+            let noise = unit_vec(i as u64 + 10_000, dim);
+            let mut v: Vec<f32> = center
+                .iter()
+                .zip(&noise)
+                .map(|(&c, &n)| c * 0.8 + n * 0.2)
+                .collect();
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= norm;
+            }
+            target_vecs.push(v.clone());
+            engine.put_item(&PutItemReq {
+                table_id: tid,
+                item: make_item("pk-target", i as i64, i as i64, "t", "v", None, Some(v)),
+                condition: None,
+                return_values: ReturnValues::None,
+            })?;
+            // Interleaved distractor partition sharing the same IVF centroids
+            let mut other = unit_vec((i % 8) as u64 + 100, dim);
+            for (x, n) in other.iter_mut().zip(&unit_vec(i as u64 + 90_000, dim)) {
+                *x = *x * 0.8 + *n * 0.2;
+            }
+            let onorm = other.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut other {
+                *x /= onorm;
+            }
+            engine.put_item(&PutItemReq {
+                table_id: tid,
+                item: make_item("pk-other", i as i64, i as i64, "t", "v", None, Some(other)),
+                condition: None,
+                return_values: ReturnValues::None,
+            })?;
+        }
+
+        VectorCompactor::new(&engine).compact_once(tid, "vec-idx")?;
+        let vidx_id = keys::deterministic_index_id("vec-idx");
+        assert!(engine.vector_segments.read().is_empty());
+
+        let vec_metric = crate::engine::codec::to_vector_metric(metric);
+        let mut total_hits = 0usize;
+        for q in 0..n_queries {
+            let mut query = target_vecs[q * 13].clone();
+            let noise = unit_vec(q as u64 + 70_000, dim);
+            for (x, n) in query.iter_mut().zip(&noise) {
+                *x += *n * 0.08;
+            }
+            let norm = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut query {
+                *x /= norm;
+            }
+
+            let mut dists: Vec<(f32, String)> = target_vecs
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (vec_metric.distance(&query, v), format!("{i}")))
+                .collect();
+            dists.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let truth: BTreeSet<String> = dists.into_iter().take(10).map(|(_, s)| s).collect();
+
+            let res = engine.vector_query(&VectorQueryReq {
+                table_id: tid,
+                index_name: "vec-idx".into(),
+                partition_key: Some(AttributeValue::S("pk-target".into())),
+                vector: query,
+                top_k: 10,
+                nprobe: Some(4),
+                oversample: Some(8),
+                filter: None,
+                consistent_read: false,
+                include_vector: false,
+                include_item: true,
+            })?;
+            assert_eq!(res.hits.len(), 10);
+            for hit in &res.hits {
+                assert_eq!(hit.key.pk, KeyScalar::String("pk-target".into()));
+                if let Some(KeyScalar::Number(sk)) = &hit.key.sk
+                    && truth.contains(sk)
+                {
+                    total_hits += 1;
+                }
+            }
+        }
+        let recall = total_hits as f64 / (n_queries * 10) as f64;
+        assert!(
+            recall >= 0.85,
+            "PK-pruned BinaryRaBitQ {metric:?} recall={recall:.3} expected >= 0.85"
+        );
+        assert!(engine.vector_segments.read().contains_key(&(tid, vidx_id)));
+
+        // Compaction invalidates cached segment and advances seg_id cleanly
+        engine.put_item(&PutItemReq {
+            table_id: tid,
+            item: make_item(
+                "pk-target",
+                9999,
+                9999,
+                "hot",
+                "new",
+                None,
+                Some(target_vecs[0].clone()),
+            ),
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+        VectorCompactor::new(&engine).compact_once(tid, "vec-idx")?;
+        assert!(!engine.vector_segments.read().contains_key(&(tid, vidx_id)));
+    }
+    Ok(())
+}
+
+#[test]
+fn vector_query_respects_include_item_false_and_2pc_binary_codec() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(open_test_store(&dir.path().join("include-item.img")));
+    let engine = TableEngine::new(store);
+    let tid = TableId(810);
+    let schema = make_schema(tid, "include-item", QuantizationKind::Float32, 4, 2);
+    engine.create_table(&schema)?;
+
+    for (sk, tag, vec) in [
+        (1, "keep", vec![1.0, 0.0, 0.0, 0.0]),
+        (2, "drop", vec![0.99, 0.05, 0.0, 0.0]),
+        (3, "keep", vec![0.8, 0.6, 0.0, 0.0]),
+    ] {
+        engine.put_item(&PutItemReq {
+            table_id: tid,
+            item: make_item("p1", sk, sk, tag, "title", None, Some(vec)),
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+    }
+    VectorCompactor::new(&engine).compact_once(tid, "vec-idx")?;
+
+    // include_item: false without filter skips row decode and returns item: None
+    let no_item = engine.vector_query(&VectorQueryReq {
+        table_id: tid,
+        index_name: "vec-idx".into(),
+        partition_key: Some(AttributeValue::S("p1".into())),
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+        top_k: 2,
+        nprobe: None,
+        oversample: None,
+        filter: None,
+        consistent_read: false,
+        include_vector: false,
+        include_item: false,
+    })?;
+    assert_eq!(no_item.hits.len(), 2);
+    assert!(no_item.hits.iter().all(|h| h.item.is_none()));
+    assert_eq!(no_item.hits[0].key.sk, Some(KeyScalar::Number("1".into())));
+
+    // include_item: false WITH filter evaluates filter then drops item: None
+    let filtered_no_item = engine.vector_query(&VectorQueryReq {
+        table_id: tid,
+        index_name: "vec-idx".into(),
+        partition_key: Some(AttributeValue::S("p1".into())),
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+        top_k: 2,
+        nprobe: None,
+        oversample: None,
+        filter: Some(FilterExpr {
+            expression: "tag = :t".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(":t".into(), AttributeValue::S("keep".into()))]),
+        }),
+        consistent_read: false,
+        include_vector: false,
+        include_item: false,
+    })?;
+    assert_eq!(filtered_no_item.hits.len(), 2);
+    assert!(filtered_no_item.hits.iter().all(|h| h.item.is_none()));
+    assert_eq!(
+        filtered_no_item.hits[1].key.sk,
+        Some(KeyScalar::Number("3".into()))
+    );
+
+    // 2PC binary lock codec GJTL01 roundtrip and corruption checks
+    let rec = crate::engine::codec::PreparedTxRecord {
+        tx_id: TransactId([7u8; 16]),
+        partition_id: PartitionId(3),
+        table_id: tid,
+        row_key: b"\x82tbl/row".to_vec(),
+        lock_key: b"\x82tbl/lock".to_vec(),
+        action: TransactWriteAction::Delete {
+            table_id: tid,
+            key: TableKey {
+                pk: KeyScalar::String("p1".into()),
+                sk: Some(KeyScalar::Number("1".into())),
+            },
+            condition: None,
+        },
+        expected_old_hash: Some([0xAB; 32]),
+    };
+    let enc = rec.encode()?;
+    assert_eq!(&enc[..6], b"GJTL01");
+    assert_eq!(crate::engine::codec::PreparedTxRecord::decode(&enc)?, rec);
+    let mut bad = enc.clone();
+    bad[0] = b'X';
+    assert!(matches!(
+        crate::engine::codec::PreparedTxRecord::decode(&bad),
+        Err(Error::Corruption(_))
+    ));
+    let mut trailing = enc;
+    trailing.push(0);
+    assert!(matches!(
+        crate::engine::codec::PreparedTxRecord::decode(&trailing),
+        Err(Error::Corruption(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn store_segment_source_chunk_cache_and_lru_eviction() -> Result<()> {
+    use vector::SegmentSource;
+
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(open_test_store(&dir.path().join("chunk-cache.img")));
+    let engine = TableEngine::new(store.clone());
+    let tid = TableId(811);
+    let schema = make_schema(tid, "chunk-cache", QuantizationKind::Float32, 4, 1);
+    engine.create_table(&schema)?;
+
+    // Write 6 small 64-byte chunks under seg_id=1, vidx_id=7
+    let chunk_size = 64u32;
+    let total_chunks = 6u32;
+    let total_bytes = (chunk_size * total_chunks) as u64;
+    let ctx = WriteContext {
+        table_id: tid,
+        kind: crate::engine::WriteOpKind::VectorCompact,
+    };
+    engine.execute_write_tx(tid, &ctx, |tx| {
+        for c in 0..total_chunks {
+            let k = keys::vec_seg_chunk_key(tid, 7, 1, c)?;
+            let val = vec![c as u8; chunk_size as usize];
+            tx.put(&k, &val)?;
+        }
+        Ok(())
+    })?;
+
+    let src = crate::engine::store_io::StoreSegmentSource::from_store(
+        store,
+        tid,
+        7,
+        1,
+        total_bytes,
+        chunk_size,
+    )?;
+
+    // Read adjacent offsets inside chunk 0 (hit on second read) and across all 6 chunks (LRU eviction)
+    let mut buf = [0u8; 16];
+    src.read_at(0, &mut buf)?;
+    assert_eq!(buf, [0u8; 16]);
+    src.read_at(32, &mut buf)?;
+    assert_eq!(buf, [0u8; 16]);
+    for c in 1..total_chunks {
+        src.read_at((c * chunk_size) as u64, &mut buf)?;
+        assert_eq!(buf, [c as u8; 16]);
+    }
+    // Re-read chunk 0 after eviction
+    src.read_at(16, &mut buf)?;
+    assert_eq!(buf, [0u8; 16]);
     Ok(())
 }

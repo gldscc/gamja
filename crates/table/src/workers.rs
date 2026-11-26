@@ -282,6 +282,7 @@ impl<'a> VectorCompactor<'a> {
             }
             Ok(())
         })?;
+        self.engine.invalidate_vector_segment(table_id, vidx_id);
 
         for rest_chunk in delta_keys_to_clear[first_batch..].chunks(max_ops) {
             self.engine.execute_write_tx(table_id, &ctx, |tx| {

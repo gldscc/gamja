@@ -108,7 +108,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn read_tx_action(&mut self) -> Result<TransactWriteAction> {
+    pub(crate) fn read_tx_action(&mut self) -> Result<TransactWriteAction> {
         let act = match self.u8()? {
             0 => TransactWriteAction::ConditionCheck {
                 table_id: TableId(self.u64()?),
@@ -300,6 +300,7 @@ impl<'a> Reader<'a> {
                     filter: self.opt(Self::read_filter)?,
                     consistent_read: self.bool()?,
                     include_vector: self.bool()?,
+                    include_item: self.bool()?,
                 };
                 r.validate()?;
                 TableRpcRequest::VectorQuery(r)

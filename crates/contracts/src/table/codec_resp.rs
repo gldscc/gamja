@@ -17,7 +17,7 @@ use super::{
 };
 use model::Result;
 
-impl Writer {
+impl Writer<'_> {
     pub(crate) fn write_rpc_resp(&mut self, resp: &TableRpcResponse) -> Result<()> {
         match resp {
             TableRpcResponse::PutItem(r) => {

@@ -3,23 +3,21 @@
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
-        codec::{
-            SplitFenceState, corrupt, decode_item_bytes, decode_row_from_snapshot,
-            encode_item_bytes,
-        },
+        codec::{SplitFenceState, corrupt, decode_item_bytes, decode_row_from_snapshot},
         projection::{apply_item_transition, load_schema_tx, load_split_state_tx},
         store_io::scan_snapshot_range,
     },
     keys,
 };
 use contracts::table::{
-    Item, TableId, TableKey, TableSchema, decode_table_schema, encode_table_schema,
+    Item, MAX_WIRE_FRAME_BYTES, TableId, TableKey, TableSchema, decode_table_schema,
+    encode_item_into, encode_table_schema,
 };
 use model::{Error, Result};
-use std::collections::BTreeSet;
 
 const SPLIT_SNAP_MAGIC: &[u8; 6] = b"GJSPL1";
 const MAX_MEDIAN_SAMPLE_KEYS: usize = 16_384;
+const MAX_SPLIT_SNAPSHOT_BYTES: usize = MAX_WIRE_FRAME_BYTES;
 
 impl TableEngine {
     /// Samples distinct encoded partition keys in `[start_pk, end_pk)` and returns the median
@@ -34,7 +32,7 @@ impl TableEngine {
         let snap = self.store.snapshot()?;
         let (range_start, range_end) = row_pk_bounds(table_id, start_pk, end_pk)?;
 
-        let mut distinct_pks: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut distinct_pks: Vec<Vec<u8>> = Vec::new();
         scan_snapshot_range(
             &snap,
             &range_start,
@@ -43,8 +41,8 @@ impl TableEngine {
             true,
             |k, _v| {
                 let pk_ord = crate::engine::codec::parse_pk_ord_from_row_key(table_id, k)?;
-                if !distinct_pks.contains(pk_ord) {
-                    distinct_pks.insert(pk_ord.to_vec());
+                if distinct_pks.last().map(Vec::as_slice) != Some(pk_ord) {
+                    distinct_pks.push(pk_ord.to_vec());
                     if distinct_pks.len() >= MAX_MEDIAN_SAMPLE_KEYS {
                         return Ok(false);
                     }
@@ -56,12 +54,12 @@ impl TableEngine {
         if distinct_pks.len() < 2 {
             return Ok(None);
         }
-        let sorted: Vec<Vec<u8>> = distinct_pks.into_iter().collect();
-        Ok(Some(sorted[sorted.len() / 2].clone()))
+        let mid = distinct_pks.len() / 2;
+        Ok(Some(distinct_pks.swap_remove(mid)))
     }
 
     /// Exports a self-contained binary snapshot (`GJSPL1`) of `TableSchema` and all rows in
-    /// `[start_pk, end_pk)` at an immutable `volume::Snapshot`.
+    /// `[start_pk, end_pk)` at an immutable `volume::Snapshot`, bounded to 8 MiB.
     pub fn export_range_snapshot(
         &self,
         table_id: TableId,
@@ -76,7 +74,9 @@ impl TableEngine {
             None => SplitFenceState::default(),
         };
         let (range_start, range_end) = row_pk_bounds(table_id, start_pk, end_pk)?;
-        let mut rows: Vec<(TableKey, Item)> = Vec::new();
+        let (mut out, row_count_pos) =
+            begin_split_snapshot(&schema, fence.epoch, start_pk, end_pk)?;
+        let mut row_count = 0u32;
         scan_snapshot_range(
             &snap,
             &range_start,
@@ -86,12 +86,20 @@ impl TableEngine {
             |k, v| {
                 let key = keys::decode_row_key(table_id, k)?;
                 let item = decode_row_from_snapshot(&snap, v)?;
-                rows.push((key, item));
+                append_split_snapshot_row(&mut out, &key, &item)?;
+                row_count = row_count.checked_add(1).ok_or_else(|| {
+                    Error::InvalidArgument("split snapshot row count exceeds u32")
+                })?;
+                if out.len() > MAX_SPLIT_SNAPSHOT_BYTES {
+                    return Err(Error::ResourceExhausted(
+                        "split range snapshot exceeds 8 MiB bound".into(),
+                    ));
+                }
                 Ok(true)
             },
         )?;
-
-        encode_split_snapshot(&schema, fence.epoch, start_pk, end_pk, &rows)
+        out[row_count_pos..row_count_pos + 4].copy_from_slice(&row_count.to_be_bytes());
+        Ok(out)
     }
 
     /// Imports a `GJSPL1` range snapshot into this `TableEngine`, registering the schema if needed
@@ -246,22 +254,19 @@ struct DecodedSplitSnapshot {
     rows: Vec<(TableKey, Item)>,
 }
 
-fn encode_split_snapshot(
+fn begin_split_snapshot(
     schema: &TableSchema,
     epoch: u64,
     start_pk: &[u8],
     end_pk: Option<&[u8]>,
-    rows: &[(TableKey, Item)],
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, usize)> {
     let schema_bytes = encode_table_schema(schema)?;
     let schema_len = u32::try_from(schema_bytes.len())
         .map_err(|_| Error::InvalidArgument("schema exceeds u32"))?;
     let start_len = u16::try_from(start_pk.len())
         .map_err(|_| Error::InvalidArgument("start_pk exceeds u16"))?;
-    let row_count =
-        u32::try_from(rows.len()).map_err(|_| Error::InvalidArgument("row count exceeds u32"))?;
 
-    let mut out = Vec::with_capacity(64 + schema_bytes.len() + rows.len() * 64);
+    let mut out = Vec::with_capacity(64 + schema_bytes.len());
     out.extend_from_slice(SPLIT_SNAP_MAGIC);
     out.extend_from_slice(&epoch.to_be_bytes());
     out.extend_from_slice(&schema_len.to_be_bytes());
@@ -278,34 +283,47 @@ fn encode_split_snapshot(
             out.extend_from_slice(end);
         }
     }
-    out.extend_from_slice(&row_count.to_be_bytes());
-    for (key, item) in rows {
-        let pk_ord = key.pk.encode_order_key()?;
-        let pk_len =
-            u16::try_from(pk_ord.len()).map_err(|_| Error::InvalidArgument("pk exceeds u16"))?;
-        out.extend_from_slice(&pk_len.to_be_bytes());
-        out.extend_from_slice(&pk_ord);
-        match &key.sk {
-            None => out.push(0),
-            Some(sk) => {
-                out.push(1);
-                let sk_ord = sk.encode_order_key()?;
-                let sk_len = u16::try_from(sk_ord.len())
-                    .map_err(|_| Error::InvalidArgument("sk exceeds u16"))?;
-                out.extend_from_slice(&sk_len.to_be_bytes());
-                out.extend_from_slice(&sk_ord);
-            }
-        }
-        let item_bytes = encode_item_bytes(item)?;
-        let item_len = u32::try_from(item_bytes.len())
-            .map_err(|_| Error::InvalidArgument("item exceeds u32"))?;
-        out.extend_from_slice(&item_len.to_be_bytes());
-        out.extend_from_slice(&item_bytes);
+    let row_count_pos = out.len();
+    out.extend_from_slice(&0u32.to_be_bytes());
+    if out.len() > MAX_SPLIT_SNAPSHOT_BYTES {
+        return Err(Error::ResourceExhausted(
+            "split range snapshot header exceeds 8 MiB bound".into(),
+        ));
     }
-    Ok(out)
+    Ok((out, row_count_pos))
+}
+
+fn append_split_snapshot_row(out: &mut Vec<u8>, key: &TableKey, item: &Item) -> Result<()> {
+    let pk_ord = key.pk.encode_order_key()?;
+    let pk_len =
+        u16::try_from(pk_ord.len()).map_err(|_| Error::InvalidArgument("pk exceeds u16"))?;
+    out.extend_from_slice(&pk_len.to_be_bytes());
+    out.extend_from_slice(&pk_ord);
+    match &key.sk {
+        None => out.push(0),
+        Some(sk) => {
+            out.push(1);
+            let sk_ord = sk.encode_order_key()?;
+            let sk_len = u16::try_from(sk_ord.len())
+                .map_err(|_| Error::InvalidArgument("sk exceeds u16"))?;
+            out.extend_from_slice(&sk_len.to_be_bytes());
+            out.extend_from_slice(&sk_ord);
+        }
+    }
+    let len_pos = out.len();
+    out.extend_from_slice(&[0u8; 4]);
+    let item_start = out.len();
+    encode_item_into(item, out)?;
+    let item_len = u32::try_from(out.len() - item_start)
+        .map_err(|_| Error::InvalidArgument("item exceeds u32"))?;
+    out[len_pos..len_pos + 4].copy_from_slice(&item_len.to_be_bytes());
+    Ok(())
 }
 
 fn decode_split_snapshot(bytes: &[u8]) -> Result<DecodedSplitSnapshot> {
+    if bytes.len() > MAX_SPLIT_SNAPSHOT_BYTES {
+        return Err(corrupt("split snapshot exceeds 8 MiB limit"));
+    }
     if bytes.len() < 18 || &bytes[..6] != SPLIT_SNAP_MAGIC {
         return Err(corrupt("invalid split snapshot magic"));
     }

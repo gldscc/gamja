@@ -19,7 +19,20 @@ use crate::replication::ReplicaGroupId;
 use model::{Error, Result};
 use std::collections::BTreeMap;
 
-impl Writer {
+impl Writer<'_> {
+    pub(crate) fn write_map_entries(
+        &mut self,
+        map: &BTreeMap<String, AttributeValue>,
+        depth: usize,
+    ) -> Result<()> {
+        self.u32(u32::try_from(map.len()).map_err(|_| Error::InvalidArgument("map len"))?);
+        for (k, v) in map {
+            self.str(k)?;
+            self.write_attr(v, depth + 1)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn write_attr(&mut self, val: &AttributeValue, depth: usize) -> Result<()> {
         if depth >= MAX_ATTRIBUTE_DEPTH {
             return Err(Error::InvalidArgument("attribute nesting exceeds 32"));
@@ -48,11 +61,7 @@ impl Writer {
             }
             AttributeValue::M(map) => {
                 self.u8(6);
-                self.u32(u32::try_from(map.len()).map_err(|_| Error::InvalidArgument("map len"))?);
-                for (k, v) in map {
-                    self.str(k)?;
-                    self.write_attr(v, depth + 1)?;
-                }
+                self.write_map_entries(map, depth)?;
             }
             AttributeValue::Ss(set) => {
                 self.u8(7);

@@ -4,14 +4,14 @@ use super::{
     dto::{
         AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
         CommitTransactReq, CompactVectorsReq, CompactVectorsResp, PollCdcReq, PollCdcResp,
-        PrepareTransactReq, PrepareTransactResp, TableMetricsSnapshot, TransactWriteReq,
-        TransactWriteResp, VectorQueryReq, VectorQueryResp,
+        PrepareTransactReq, PrepareTransactResp, TableMetricsSnapshot, TransactWriteAction,
+        TransactWriteReq, TransactWriteResp, VectorQueryReq, VectorQueryResp,
     },
     expr::{
         DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PutItemReq, PutItemResp, QueryReq,
         QueryResp, ScanReq, ScanResp, UpdateItemReq, UpdateItemResp,
     },
-    item::AttributeValue,
+    item::{AttributeValue, Item},
     partition::{PartitionDirectorySnapshot, PartitionRange},
     schema::{TableId, TableName, TableSchema},
 };
@@ -33,6 +33,7 @@ enum FrameKind {
     PartitionDirectory = 4,
     RpcRequest = 5,
     RpcResponse = 6,
+    TransactAction = 7,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -90,12 +91,35 @@ pub fn encode_attribute_value(val: &AttributeValue) -> Result<Vec<u8>> {
     encode_framed(FrameKind::AttributeValue, |w| w.write_attr(val, 0))
 }
 
+/// Encodes an `Item` directly into `out` in `GJTB01` `AttributeValue::M` format without cloning.
+pub fn encode_item_into(item: &Item, out: &mut Vec<u8>) -> Result<()> {
+    let mut total_bytes = 0usize;
+    AttributeValue::validate_map_inner(item, 0, &mut total_bytes)?;
+    encode_framed_into(FrameKind::AttributeValue, out, |w| {
+        w.u8(6);
+        w.write_map_entries(item, 0)
+    })
+}
+
 pub fn decode_attribute_value(bytes: &[u8]) -> Result<AttributeValue> {
     decode_framed(bytes, FrameKind::AttributeValue, |r| {
         let val = r.read_attr(0)?;
         val.validate()?;
         Ok(val)
     })
+}
+
+/// Encodes a `TransactWriteAction` directly into `out` in `GJTB01` format without `serde_json`.
+pub fn encode_transact_action_into(action: &TransactWriteAction, out: &mut Vec<u8>) -> Result<()> {
+    action.validate()?;
+    encode_framed_into(FrameKind::TransactAction, out, |w| {
+        w.write_tx_action(action)
+    })
+}
+
+/// Decodes a `GJTB01`-framed `TransactWriteAction`.
+pub fn decode_transact_action(bytes: &[u8]) -> Result<TransactWriteAction> {
+    decode_framed(bytes, FrameKind::TransactAction, |r| r.read_tx_action())
 }
 
 pub fn encode_table_schema(schema: &TableSchema) -> Result<Vec<u8>> {
@@ -157,13 +181,31 @@ pub(crate) fn corrupt(msg: &str) -> Error {
     Error::Corruption(msg.to_owned())
 }
 
-fn encode_framed(kind: FrameKind, f: impl FnOnce(&mut Writer) -> Result<()>) -> Result<Vec<u8>> {
-    let mut w = Writer::new(kind);
-    f(&mut w)?;
-    if w.buf.len() > MAX_WIRE_FRAME_BYTES {
+fn encode_framed(
+    kind: FrameKind,
+    f: impl FnOnce(&mut Writer<'_>) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(128);
+    encode_framed_into(kind, &mut buf, f)?;
+    Ok(buf)
+}
+
+fn encode_framed_into(
+    kind: FrameKind,
+    out: &mut Vec<u8>,
+    f: impl FnOnce(&mut Writer<'_>) -> Result<()>,
+) -> Result<()> {
+    let start = out.len();
+    let mut w = Writer::new_into(out, kind);
+    if let Err(err) = f(&mut w) {
+        out.truncate(start);
+        return Err(err);
+    }
+    if out.len() - start > MAX_WIRE_FRAME_BYTES {
+        out.truncate(start);
         return Err(Error::InvalidArgument("wire frame exceeds 8 MiB limit"));
     }
-    Ok(w.buf)
+    Ok(())
 }
 
 fn decode_framed<T>(
@@ -188,13 +230,13 @@ fn decode_framed<T>(
     Ok(val)
 }
 
-pub(crate) struct Writer {
-    pub(crate) buf: Vec<u8>,
+pub(crate) struct Writer<'a> {
+    pub(crate) buf: &'a mut Vec<u8>,
 }
 
-impl Writer {
-    fn new(kind: FrameKind) -> Self {
-        let mut buf = Vec::with_capacity(128);
+impl<'a> Writer<'a> {
+    fn new_into(buf: &'a mut Vec<u8>, kind: FrameKind) -> Self {
+        buf.reserve(8);
         buf.extend_from_slice(TABLE_WIRE_MAGIC);
         buf.push(kind as u8);
         Self { buf }

@@ -448,6 +448,7 @@ fn rpc_request_and_response_codecs_roundtrip_all_variants() {
             filter: Some(filter),
             consistent_read: true,
             include_vector: false,
+            include_item: true,
         }),
         TableRpcRequest::CompactVectors(CompactVectorsReq {
             table_id: TableId(42),
@@ -588,8 +589,23 @@ fn request_bounds_and_port_object_safety_hold() {
         filter: None,
         consistent_read: false,
         include_vector: false,
+        include_item: true,
     };
     assert!(bad_vec.validate().is_err());
+
+    let mut direct_item_buf = Vec::new();
+    super::encode_item_into(&sample_item(), &mut direct_item_buf).unwrap();
+    let wrapped_item_buf = encode_attribute_value(&AttributeValue::M(sample_item())).unwrap();
+    assert_eq!(direct_item_buf, wrapped_item_buf);
+
+    let act = TransactWriteAction::Put {
+        table_id: TableId(42),
+        item: sample_item(),
+        condition: None,
+    };
+    let mut act_buf = Vec::new();
+    super::encode_transact_action_into(&act, &mut act_buf).unwrap();
+    assert_eq!(super::decode_transact_action(&act_buf).unwrap(), act);
 
     fn _assert_object_safe(
         _: &dyn TablePort,

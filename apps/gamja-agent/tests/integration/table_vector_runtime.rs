@@ -319,6 +319,7 @@ fn durable_table_and_vector_rpcs_survive_restart_and_export_metrics() -> Result<
             filter: None,
             consistent_read: true,
             include_vector: false,
+            include_item: true,
         })?;
         assert_eq!(pre.hits.len(), 2);
         assert_eq!(pre.hits[0].key.pk, KeyScalar::String("u1".into()));
@@ -342,6 +343,7 @@ fn durable_table_and_vector_rpcs_survive_restart_and_export_metrics() -> Result<
             filter: None,
             consistent_read: true,
             include_vector: false,
+            include_item: true,
         })?;
         assert_eq!(post.hits.len(), 1);
         assert_eq!(post.hits[0].key.pk, KeyScalar::String("u2".into()));
@@ -402,6 +404,7 @@ fn durable_table_and_vector_rpcs_survive_restart_and_export_metrics() -> Result<
             filter: None,
             consistent_read: false,
             include_vector: false,
+            include_item: true,
         })?;
         assert_eq!(vq.hits[0].key.pk, KeyScalar::String("u3".into()));
 
@@ -1062,6 +1065,7 @@ fn tier1_tkv1_replicates_schema_overflow_vectors_and_survives_crash_replay_and_f
             filter: None,
             consistent_read: false,
             include_vector: false,
+            include_item: true,
         })?;
         assert_eq!(hits.hits.len(), 2, "{label} missing vector hits");
     }

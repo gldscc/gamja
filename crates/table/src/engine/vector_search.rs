@@ -4,31 +4,146 @@ use crate::{
     engine::{
         TableEngine,
         codec::{
-            SegmentKeyDir, VecIndexManifest, corrupt, decode_row_from_snapshot, decode_vec_delta,
-            to_vector_metric,
+            SegmentKeyDir, VecIndexManifest, corrupt, decode_row_from_snapshot,
+            decode_vec_delta_into, to_vector_metric,
         },
         projection::{enforce_split_range_snapshot, key_matches_partition},
-        store_io::{StoreSegmentSource, load_segment_key_dir, scan_snapshot_prefix},
+        store_io::{
+            StoreSegmentSource, load_segment_key_dir, scan_snapshot_prefix, with_active_snapshot,
+        },
     },
     expr::CompiledFilter,
     keys,
 };
 use contracts::table::{
-    KeyScalar, TableId, TableKey, TableSchema, VectorIndexSpec, VectorQueryReq, VectorQueryResp,
-    VectorSearchHit,
+    KeyScalar, TableId, TableKey, VectorQueryReq, VectorQueryResp, VectorSearchHit,
 };
-use model::{Error, Result};
+use model::Result;
 use std::{
-    collections::{BTreeMap, HashSet},
+    cell::RefCell,
+    cmp::Ordering,
+    collections::{BinaryHeap, HashMap, HashSet},
     sync::Arc,
 };
-use vector::{
-    DistanceMetric, PreparedQuery, QuantizerKind, RawEncoding, SearchParams, SearchScratch,
-    Segment, f16::decode_f16_le,
-};
+use vector::{DistanceMetric, SearchHit, SearchParams, SearchScratch, Segment};
 use volume::Snapshot;
 
-const COALESCE_MAX_GAP_BYTES: usize = 4096;
+thread_local! {
+    static SEARCH_SCRATCH: RefCell<SearchScratch> = RefCell::new(SearchScratch::new());
+}
+
+fn with_search_scratch<R>(f: impl FnOnce(&mut SearchScratch) -> Result<R>) -> Result<R> {
+    SEARCH_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => f(&mut scratch),
+        Err(_) => {
+            let mut fallback = SearchScratch::new();
+            f(&mut fallback)
+        }
+    })
+}
+
+pub(crate) struct PkPostingIndex {
+    lists: Vec<u32>,
+    vec_ids: Vec<u32>,
+}
+
+/// Cached immutable `GJVEC001` segment + decoded key directory + `pk_ord -> (lists, vec_ids)` index.
+pub(crate) struct CachedVectorSegment {
+    seg_id: u64,
+    segment: Segment,
+    keydir: SegmentKeyDir,
+    pk_index: HashMap<Vec<u8>, PkPostingIndex>,
+}
+
+impl CachedVectorSegment {
+    fn open(
+        engine: &TableEngine,
+        snap: &mut Option<Snapshot>,
+        table_id: TableId,
+        vidx_id: u32,
+        seg_id: u64,
+        manifest: &VecIndexManifest,
+    ) -> Result<Self> {
+        let source = StoreSegmentSource::from_store(
+            engine.store.clone(),
+            table_id,
+            vidx_id,
+            seg_id,
+            manifest.total_bytes,
+            manifest.chunk_size,
+        )?;
+        let segment =
+            with_active_snapshot(&engine.store, snap, || Segment::open(Arc::new(source)))?;
+        let keydir = load_segment_key_dir(
+            snap.as_ref().expect("active snapshot restored"),
+            table_id,
+            vidx_id,
+            seg_id,
+            manifest.key_dir_chunks,
+        )?;
+        let mut pk_index: HashMap<Vec<u8>, PkPostingIndex> = HashMap::new();
+        for (id, entry) in keydir.entries.iter().enumerate() {
+            let pk_ord = entry.key.pk.encode_order_key()?;
+            let slot = pk_index.entry(pk_ord).or_insert_with(|| PkPostingIndex {
+                lists: Vec::new(),
+                vec_ids: Vec::new(),
+            });
+            slot.vec_ids.push(id as u32);
+            slot.lists.push(entry.list_idx);
+        }
+        for slot in pk_index.values_mut() {
+            slot.lists.sort_unstable();
+            slot.lists.dedup();
+        }
+        Ok(Self {
+            seg_id,
+            segment,
+            keydir,
+            pk_index,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct DeltaCandidate {
+    score: f32,
+    key: TableKey,
+}
+
+impl PartialEq for DeltaCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for DeltaCandidate {}
+
+impl Ord for DeltaCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| cmp_table_key(&self.key, &other.key))
+    }
+}
+
+impl PartialOrd for DeltaCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn cmp_table_key(a: &TableKey, b: &TableKey) -> Ordering {
+    let pk_ord = a.pk.cmp_canonical(&b.pk).unwrap_or(Ordering::Equal);
+    if pk_ord != Ordering::Equal {
+        return pk_ord;
+    }
+    match (&a.sk, &b.sk) {
+        (Some(sa), Some(sb)) => sa.cmp_canonical(sb).unwrap_or(Ordering::Equal),
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+    }
+}
 
 impl TableEngine {
     pub(crate) fn vector_query_impl(&self, req: &VectorQueryReq) -> Result<VectorQueryResp> {
@@ -38,9 +153,11 @@ impl TableEngine {
             .vector_indexes
             .iter()
             .find(|v| v.name == req.index_name)
-            .ok_or(Error::InvalidArgument("vector index not found in table"))?;
+            .ok_or(model::Error::InvalidArgument(
+                "vector index not found in table",
+            ))?;
         if req.vector.len() != vidx.dimension as usize {
-            return Err(Error::InvalidArgument(
+            return Err(model::Error::InvalidArgument(
                 "query vector dimension mismatches vector index",
             ));
         }
@@ -62,9 +179,9 @@ impl TableEngine {
             .as_ref()
             .map(CompiledFilter::compile)
             .transpose()?;
-        let snap = self.store.snapshot()?;
+        let mut snap = Some(self.store.snapshot()?);
         if let Some(pk) = target_pk.as_ref() {
-            enforce_split_range_snapshot(&snap, req.table_id, pk)?;
+            enforce_split_range_snapshot(snap.as_ref().unwrap(), req.table_id, pk)?;
         }
         let vidx_id = keys::deterministic_index_id(&vidx.name);
         let metric = to_vector_metric(vidx.metric);
@@ -73,59 +190,68 @@ impl TableEngine {
         let mut candidates: Vec<(f32, TableKey)> = Vec::new();
 
         scan_hot_vec_delta(
-            &snap,
+            snap.as_ref().unwrap(),
             req.table_id,
             vidx_id,
             vidx.dimension as usize,
             metric,
-            &req.vector,
+            req,
             target_pk.as_ref(),
             &mut delta_shadowed,
             &mut candidates,
         )?;
 
-        let probed_lists = scan_sealed_segment(
-            &snap,
-            &schema,
-            vidx,
+        let probed_lists = self.scan_sealed_segment(
+            &mut snap,
             vidx_id,
             req,
             target_pk.as_ref(),
             &delta_shadowed,
             &mut candidates,
         )?;
+        let snap = snap.expect("active snapshot restored");
 
-        candidates.sort_by(|a, b| {
-            a.0.total_cmp(&b.0).then_with(|| {
-                a.1.pk
-                    .cmp_canonical(&b.1.pk)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-        });
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| cmp_table_key(&a.1, &b.1)));
 
         let mut hits = Vec::with_capacity(req.top_k);
         for (score, key) in candidates {
-            let r_key = keys::row_key(req.table_id, &key)?;
-            let Some(raw_row) = snap.get(&r_key)? else {
-                continue;
-            };
-            let mut item = decode_row_from_snapshot(&snap, &raw_row)?;
             if let Some(pk_filter) = &req.partition_key
                 && !key_matches_partition(&key.pk, pk_filter, schema.key_schema.partition_key.kind)?
             {
                 continue;
             }
+            if !req.include_item && filter.is_none() {
+                hits.push(VectorSearchHit {
+                    key,
+                    item: None,
+                    score,
+                });
+                if hits.len() >= req.top_k {
+                    break;
+                }
+                continue;
+            }
+            let r_key = keys::row_key(req.table_id, &key)?;
+            let Some(raw_row) = snap.get(&r_key)? else {
+                continue;
+            };
+            let mut item = decode_row_from_snapshot(&snap, &raw_row)?;
             if let Some(f) = &filter
                 && !f.eval(&item)?
             {
                 continue;
             }
-            if !req.include_vector {
-                item.remove(&vidx.vector_attr);
-            }
+            let out_item = if req.include_item {
+                if !req.include_vector {
+                    item.remove(&vidx.vector_attr);
+                }
+                Some(item)
+            } else {
+                None
+            };
             hits.push(VectorSearchHit {
                 key,
-                item: Some(item),
+                item: out_item,
                 score,
             });
             if hits.len() >= req.top_k {
@@ -136,6 +262,176 @@ impl TableEngine {
         self.record_vector_query(req.table_id);
         Ok(VectorQueryResp { hits, probed_lists })
     }
+
+    fn get_or_open_vector_segment(
+        &self,
+        snap: &mut Option<Snapshot>,
+        table_id: TableId,
+        vidx_id: u32,
+        seg_id: u64,
+        manifest: &VecIndexManifest,
+    ) -> Result<Arc<CachedVectorSegment>> {
+        if let Some(cached) = self.vector_segments.read().get(&(table_id, vidx_id))
+            && cached.seg_id == seg_id
+        {
+            return Ok(Arc::clone(cached));
+        }
+
+        let opened = Arc::new(CachedVectorSegment::open(
+            self, snap, table_id, vidx_id, seg_id, manifest,
+        )?);
+        let mut cache = self.vector_segments.write();
+        if let Some(existing) = cache.get(&(table_id, vidx_id))
+            && existing.seg_id == seg_id
+        {
+            return Ok(Arc::clone(existing));
+        }
+        cache.insert((table_id, vidx_id), Arc::clone(&opened));
+        Ok(opened)
+    }
+
+    fn scan_sealed_segment(
+        &self,
+        snap: &mut Option<Snapshot>,
+        vidx_id: u32,
+        req: &VectorQueryReq,
+        target_pk: Option<&KeyScalar>,
+        shadowed: &HashSet<TableKey>,
+        candidates: &mut Vec<(f32, TableKey)>,
+    ) -> Result<usize> {
+        let manifest_key = VecIndexManifest::meta_key(req.table_id, vidx_id)?;
+        let Some(raw_manifest) = snap.as_ref().unwrap().get(&manifest_key)? else {
+            return Ok(0);
+        };
+        let manifest = VecIndexManifest::decode(&raw_manifest)?;
+        let Some(seg_id) = manifest.active_seg_id else {
+            return Ok(0);
+        };
+        if manifest.vector_count == 0 {
+            return Ok(0);
+        }
+
+        let cached =
+            self.get_or_open_vector_segment(snap, req.table_id, vidx_id, seg_id, &manifest)?;
+        let total_vecs = cached.segment.header().vector_count as usize;
+        let nlist = cached.segment.header().nlist as usize;
+        let default_nprobe = nlist.clamp(1, 8);
+        let nprobe = req.nprobe.unwrap_or(default_nprobe).min(nlist).max(1);
+        let oversample = req.oversample.unwrap_or(4).max(1);
+        let filter_multiplier = if req.filter.is_some() { 16 } else { 1 };
+
+        if let Some(pk) = target_pk {
+            let pk_ord = pk.encode_order_key()?;
+            let Some(pk_entry) = cached.pk_index.get(&pk_ord) else {
+                return Ok(0);
+            };
+            if shadowed.is_empty() {
+                let search_k = req
+                    .top_k
+                    .saturating_mul(filter_multiplier)
+                    .min(pk_entry.vec_ids.len());
+                let hits = with_active_snapshot(&self.store, snap, || {
+                    with_search_scratch(|scratch| {
+                        cached.segment.search_filtered_with_scratch(
+                            &req.vector,
+                            SearchParams {
+                                k: search_k,
+                                nprobe,
+                                oversample,
+                            },
+                            Some(&pk_entry.lists),
+                            |id| {
+                                u32::try_from(id)
+                                    .is_ok_and(|u| pk_entry.vec_ids.binary_search(&u).is_ok())
+                            },
+                            scratch,
+                            |_| Ok(()),
+                        )
+                    })
+                })?;
+                collect_hits(&cached.keydir, &hits, shadowed, candidates)?;
+                return Ok(pk_entry.lists.len().min(nprobe));
+            }
+
+            let mut active_ids = Vec::with_capacity(pk_entry.vec_ids.len());
+            let mut active_lists = Vec::with_capacity(pk_entry.lists.len());
+            for &vid in &pk_entry.vec_ids {
+                let entry = &cached.keydir.entries[vid as usize];
+                if !shadowed.contains(&entry.key) {
+                    active_ids.push(vid);
+                    active_lists.push(entry.list_idx);
+                }
+            }
+            if active_ids.is_empty() {
+                return Ok(0);
+            }
+            active_lists.sort_unstable();
+            active_lists.dedup();
+            let search_k = req
+                .top_k
+                .saturating_mul(filter_multiplier)
+                .min(active_ids.len());
+            let hits = with_active_snapshot(&self.store, snap, || {
+                with_search_scratch(|scratch| {
+                    cached.segment.search_filtered_with_scratch(
+                        &req.vector,
+                        SearchParams {
+                            k: search_k,
+                            nprobe,
+                            oversample,
+                        },
+                        Some(&active_lists),
+                        |id| u32::try_from(id).is_ok_and(|u| active_ids.binary_search(&u).is_ok()),
+                        scratch,
+                        |_| Ok(()),
+                    )
+                })
+            })?;
+            collect_hits(&cached.keydir, &hits, shadowed, candidates)?;
+            return Ok(active_lists.len().min(nprobe));
+        }
+
+        let search_k = req
+            .top_k
+            .saturating_mul(filter_multiplier)
+            .saturating_add(shadowed.len())
+            .min(total_vecs)
+            .max(req.top_k.min(total_vecs));
+        let hits = with_active_snapshot(&self.store, snap, || {
+            with_search_scratch(|scratch| {
+                cached.segment.search_with_scratch(
+                    &req.vector,
+                    SearchParams {
+                        k: search_k,
+                        nprobe,
+                        oversample,
+                    },
+                    scratch,
+                    |_| Ok(()),
+                )
+            })
+        })?;
+        collect_hits(&cached.keydir, &hits, shadowed, candidates)?;
+        Ok(nprobe)
+    }
+}
+
+fn collect_hits(
+    keydir: &SegmentKeyDir,
+    hits: &[SearchHit],
+    shadowed: &HashSet<TableKey>,
+    out: &mut Vec<(f32, TableKey)>,
+) -> Result<()> {
+    for hit in hits {
+        let entry = keydir
+            .entries
+            .get(hit.id as usize)
+            .ok_or_else(|| corrupt("SegmentKeyDir missing vector id"))?;
+        if !shadowed.contains(&entry.key) {
+            out.push((hit.distance, entry.key.clone()));
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -145,7 +441,7 @@ fn scan_hot_vec_delta(
     vidx_id: u32,
     dim: usize,
     metric: DistanceMetric,
-    query: &[f32],
+    req: &VectorQueryReq,
     target_pk: Option<&KeyScalar>,
     shadowed: &mut HashSet<TableKey>,
     candidates: &mut Vec<(f32, TableKey)>,
@@ -154,248 +450,31 @@ fn scan_hot_vec_delta(
         Some(pk) => keys::vec_delta_pk_prefix(table_id, vidx_id, pk)?,
         None => keys::vec_delta_index_prefix(table_id, vidx_id)?,
     };
+    let cap = req
+        .top_k
+        .saturating_mul(if req.filter.is_some() { 16 } else { 1 })
+        .max(1);
+    let mut heap: BinaryHeap<DeltaCandidate> = BinaryHeap::with_capacity(cap.min(256));
+    let mut vec_buf = Vec::with_capacity(dim);
+
     scan_snapshot_prefix(snap, &prefix, None, true, |k, v| {
         let key = keys::decode_vec_delta_key(table_id, vidx_id, k)?;
         shadowed.insert(key.clone());
-        if let Some(vec) = decode_vec_delta(v, dim)? {
-            let dist = metric.distance(query, &vec);
-            candidates.push((dist, key));
+        if decode_vec_delta_into(v, dim, &mut vec_buf)? {
+            let score = metric.distance(&req.vector, &vec_buf);
+            let cand = DeltaCandidate { score, key };
+            if heap.len() < cap {
+                heap.push(cand);
+            } else if let Some(worst) = heap.peek()
+                && cand < *worst
+            {
+                heap.pop();
+                heap.push(cand);
+            }
         }
         Ok(true)
-    })
-}
+    })?;
 
-#[allow(clippy::too_many_arguments)]
-fn scan_sealed_segment(
-    snap: &Snapshot,
-    _schema: &TableSchema,
-    vidx: &VectorIndexSpec,
-    vidx_id: u32,
-    req: &VectorQueryReq,
-    target_pk: Option<&KeyScalar>,
-    shadowed: &HashSet<TableKey>,
-    candidates: &mut Vec<(f32, TableKey)>,
-) -> Result<usize> {
-    let manifest_key = VecIndexManifest::meta_key(req.table_id, vidx_id)?;
-    let Some(raw_manifest) = snap.get(&manifest_key)? else {
-        return Ok(0);
-    };
-    let manifest = VecIndexManifest::decode(&raw_manifest)?;
-    let Some(seg_id) = manifest.active_seg_id else {
-        return Ok(0);
-    };
-    if manifest.vector_count == 0 {
-        return Ok(0);
-    }
-
-    let source = StoreSegmentSource::new(
-        snap.try_clone()?,
-        req.table_id,
-        vidx_id,
-        seg_id,
-        manifest.total_bytes,
-        manifest.chunk_size,
-    )?;
-    let seg = Segment::open(Arc::new(source))?;
-    let keydir =
-        load_segment_key_dir(snap, req.table_id, vidx_id, seg_id, manifest.key_dir_chunks)?;
-
-    let total_vecs = seg.header().vector_count as usize;
-    let nlist = seg.header().nlist as usize;
-    let default_nprobe = nlist.clamp(1, 8);
-    let nprobe = req.nprobe.unwrap_or(default_nprobe).min(nlist).max(1);
-    let oversample = req.oversample.unwrap_or(4).max(1);
-
-    if let Some(pk) = target_pk {
-        return search_pk_pruned_segment(
-            &seg,
-            &keydir,
-            &req.vector,
-            pk,
-            req.top_k,
-            nprobe,
-            oversample,
-            shadowed,
-            candidates,
-        );
-    }
-
-    let filter_multiplier = if req.filter.is_some() { 16 } else { 1 };
-    let search_k = req
-        .top_k
-        .saturating_mul(filter_multiplier)
-        .saturating_add(shadowed.len())
-        .min(total_vecs)
-        .max(req.top_k.min(total_vecs));
-
-    let mut scratch = SearchScratch::new();
-    let hits = seg.search_with_scratch(
-        &req.vector,
-        SearchParams {
-            k: search_k,
-            nprobe,
-            oversample,
-        },
-        &mut scratch,
-        |_| Ok(()),
-    )?;
-
-    for hit in hits {
-        let entry = keydir
-            .entries
-            .get(hit.id as usize)
-            .ok_or_else(|| corrupt("SegmentKeyDir missing vector id"))?;
-        if !shadowed.contains(&entry.key) {
-            candidates.push((hit.distance, entry.key.clone()));
-        }
-    }
-    let _ = vidx;
-    Ok(nprobe)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn search_pk_pruned_segment(
-    seg: &Segment,
-    keydir: &SegmentKeyDir,
-    query: &[f32],
-    target_pk: &KeyScalar,
-    top_k: usize,
-    nprobe: usize,
-    oversample: usize,
-    shadowed: &HashSet<TableKey>,
-    candidates: &mut Vec<(f32, TableKey)>,
-) -> Result<usize> {
-    let mut by_list: BTreeMap<usize, HashSet<u64>> = BTreeMap::new();
-    for (id, entry) in keydir.entries.iter().enumerate() {
-        if &entry.key.pk == target_pk && !shadowed.contains(&entry.key) {
-            by_list
-                .entry(entry.list_idx as usize)
-                .or_default()
-                .insert(id as u64);
-        }
-    }
-    if by_list.is_empty() {
-        return Ok(0);
-    }
-
-    let metric = seg.header().metric;
-    let mut lists: Vec<(f32, usize)> = by_list
-        .keys()
-        .map(|&list_idx| (metric.distance(query, seg.centroid(list_idx)), list_idx))
-        .collect();
-    lists.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    let probe_lists = lists.len().min(nprobe);
-
-    let code_stride = seg.header().code_bytes_per_vec as usize;
-    let meta_stride = 8 + seg.header().meta_bytes_per_vec as usize;
-    let mut posting_codes = Vec::new();
-    let mut posting_meta = Vec::new();
-    let mut decode_scratch = Vec::new();
-    let mut prepared = PreparedQuery::default();
-    let is_binary = seg.header().quantizer_kind == QuantizerKind::BinaryRaBitQ;
-    if !is_binary {
-        seg.quantizer().prepare_query_into(query, &mut prepared)?;
-    }
-
-    let mut approx: Vec<(f32, u64, u64)> = Vec::new();
-    for &(_, list_idx) in &lists[..probe_lists] {
-        let entry = seg.posting_dir()[list_idx];
-        if entry.count == 0 {
-            continue;
-        }
-        let count = entry.count as usize;
-        posting_codes.resize(count * code_stride, 0);
-        posting_meta.resize(count * meta_stride, 0);
-        seg.read_posting(list_idx, &mut posting_codes, &mut posting_meta)?;
-
-        let want_ids = &by_list[&list_idx];
-        if is_binary {
-            seg.quantizer().prepare_query_into(query, &mut prepared)?;
-        }
-        for i in 0..count {
-            let m_slice = &posting_meta[i * meta_stride..(i + 1) * meta_stride];
-            let id = u64::from_le_bytes(m_slice[0..8].try_into().unwrap());
-            if !want_ids.contains(&id) {
-                continue;
-            }
-            let c_slice = &posting_codes[i * code_stride..(i + 1) * code_stride];
-            let est = seg.quantizer().score_prepared(
-                &prepared,
-                metric,
-                c_slice,
-                &m_slice[8..],
-                &mut decode_scratch,
-            );
-            approx.push((est, entry.start_ordinal + i as u64, id));
-        }
-    }
-
-    let cap = top_k.saturating_mul(oversample).max(top_k);
-    if approx.len() > cap {
-        approx.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
-        approx.truncate(cap);
-    }
-    approx.sort_unstable_by_key(|c| c.1);
-
-    rerank_pk_candidates(seg, keydir, query, &approx, candidates)?;
-    Ok(probe_lists)
-}
-
-fn rerank_pk_candidates(
-    seg: &Segment,
-    keydir: &SegmentKeyDir,
-    query: &[f32],
-    ordered: &[(f32, u64, u64)],
-    out: &mut Vec<(f32, TableKey)>,
-) -> Result<()> {
-    let raw_stride = seg.header().raw_bytes_per_vec as usize;
-    let dim = seg.header().dim as usize;
-    let max_gap = (COALESCE_MAX_GAP_BYTES / raw_stride.max(1)) as u64;
-    let mut raw_buf = Vec::new();
-    let mut vec_buf = vec![0.0f32; dim];
-
-    let mut i = 0usize;
-    while i < ordered.len() {
-        let start_ord = ordered[i].1;
-        let mut end_idx = i + 1;
-        while end_idx < ordered.len() {
-            if ordered[end_idx].1 - ordered[end_idx - 1].1 <= max_gap + 1 {
-                end_idx += 1;
-            } else {
-                break;
-            }
-        }
-        let last_ord = ordered[end_idx - 1].1;
-        let fetch_count = (last_ord - start_ord + 1) as usize;
-        raw_buf.resize(fetch_count * raw_stride, 0);
-        seg.read_raw_range(start_ord, fetch_count, &mut raw_buf)?;
-
-        for &(_, ord, id) in &ordered[i..end_idx] {
-            let rel = (ord - start_ord) as usize;
-            let raw_slice = &raw_buf[rel * raw_stride..(rel + 1) * raw_stride];
-            decode_raw_vec(seg.header().raw_encoding, raw_slice, &mut vec_buf);
-            let exact_dist = seg.header().metric.distance(query, &vec_buf);
-            let key = keydir
-                .entries
-                .get(id as usize)
-                .ok_or_else(|| corrupt("SegmentKeyDir missing id during rerank"))?
-                .key
-                .clone();
-            out.push((exact_dist, key));
-        }
-        i = end_idx;
-    }
+    candidates.extend(heap.into_iter().map(|c| (c.score, c.key)));
     Ok(())
-}
-
-fn decode_raw_vec(encoding: RawEncoding, raw: &[u8], out: &mut [f32]) {
-    match encoding {
-        RawEncoding::Float32 => {
-            let (chunks, _) = raw.as_chunks::<4>();
-            for (src, dst) in chunks.iter().zip(out.iter_mut()) {
-                *dst = f32::from_le_bytes(*src);
-            }
-        }
-        RawEncoding::Float16 => decode_f16_le(raw, out),
-    }
 }

@@ -23,8 +23,9 @@ mod tests;
 pub use codec::{
     MAX_WIRE_FRAME_BYTES, TABLE_WIRE_MAGIC, TableRpcRequest, TableRpcResponse,
     decode_attribute_value, decode_partition_directory, decode_partition_range, decode_rpc_request,
-    decode_rpc_response, decode_table_schema, encode_attribute_value, encode_partition_directory,
-    encode_partition_range, encode_rpc_request, encode_rpc_response, encode_table_schema,
+    decode_rpc_response, decode_table_schema, decode_transact_action, encode_attribute_value,
+    encode_item_into, encode_partition_directory, encode_partition_range, encode_rpc_request,
+    encode_rpc_response, encode_table_schema, encode_transact_action_into,
 };
 pub use dto::{
     AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchGetTableItems, BatchGetTableKeys,

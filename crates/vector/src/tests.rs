@@ -564,3 +564,73 @@ fn cosine_and_dot_metrics_search_accuracy_for_quantizers() {
         }
     }
 }
+
+#[test]
+fn filtered_binary_rabitq_matches_unfiltered_residual_recall() {
+    let dim = 128;
+    let total = 480;
+    let num_queries = 20;
+    let k = 10;
+    let mut rng = TestRng::new(0x9e37_79b9);
+    let ids: Vec<u64> = (0..total as u64).collect();
+    let vectors: Vec<f32> = (0..total * dim).map(|_| rng.next_normal()).collect();
+    let queries: Vec<f32> = (0..num_queries * dim).map(|_| rng.next_normal()).collect();
+
+    for metric in [
+        DistanceMetric::L2,
+        DistanceMetric::Cosine,
+        DistanceMetric::Dot,
+    ] {
+        let cfg = SegmentBuildConfig {
+            metric,
+            quantizer_kind: QuantizerKind::BinaryRaBitQ,
+            raw_encoding: RawEncoding::Float32,
+            nlist: 8,
+            kmeans_iters: 15,
+            seed: 42,
+        };
+        let bytes = SegmentBuilder::build_bytes(&ids, &vectors, dim, cfg).unwrap();
+        let seg = Segment::open(Arc::new(BytesSegmentSource::from_vec(bytes))).unwrap();
+
+        let allowed_ids: HashSet<u64> = ids.iter().copied().filter(|id| id % 2 == 0).collect();
+        let all_lists: Vec<u32> = (0..seg.header().nlist).collect();
+        let mut scratch = SearchScratch::new();
+        let mut filtered_hits = 0usize;
+
+        for q in 0..num_queries {
+            let query = &queries[q * dim..(q + 1) * dim];
+            let mut dists: Vec<(f32, u64)> = allowed_ids
+                .iter()
+                .map(|&id| {
+                    let i = id as usize;
+                    (metric.distance(query, &vectors[i * dim..(i + 1) * dim]), id)
+                })
+                .collect();
+            dists.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let truth_set: HashSet<u64> = dists.into_iter().take(k).map(|(_, id)| id).collect();
+
+            let hits = seg
+                .search_filtered_with_scratch(
+                    query,
+                    SearchParams {
+                        k,
+                        nprobe: 8,
+                        oversample: 10,
+                    },
+                    Some(&all_lists),
+                    |id| allowed_ids.contains(&id),
+                    &mut scratch,
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(hits.len(), k);
+            assert!(hits.iter().all(|h| allowed_ids.contains(&h.id)));
+            filtered_hits += hits.iter().filter(|h| truth_set.contains(&h.id)).count();
+        }
+        let recall = (filtered_hits as f64) / ((num_queries * k) as f64);
+        assert!(
+            recall >= 0.90,
+            "filtered BinaryRaBitQ metric={metric:?} recall={recall:.4} expected >= 0.90"
+        );
+    }
+}

@@ -671,6 +671,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics_roundtrip() -> Result<()> {
         filter: None,
         consistent_read: false,
         include_vector: false,
+        include_item: true,
     })?;
     assert_eq!(vq.hits.len(), 1);
     assert_eq!(vq.probed_lists, 3);

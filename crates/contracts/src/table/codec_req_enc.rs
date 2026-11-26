@@ -10,7 +10,7 @@ use super::{
 use model::{Error, Result};
 use std::collections::BTreeMap;
 
-impl Writer {
+impl Writer<'_> {
     fn write_names_map(&mut self, map: &BTreeMap<String, String>) -> Result<()> {
         self.u32(map.len() as u32);
         for (k, v) in map {
@@ -46,7 +46,7 @@ impl Writer {
         });
     }
 
-    fn write_tx_action(&mut self, act: &TransactWriteAction) -> Result<()> {
+    pub(crate) fn write_tx_action(&mut self, act: &TransactWriteAction) -> Result<()> {
         match act {
             TransactWriteAction::ConditionCheck {
                 table_id,
@@ -268,6 +268,7 @@ impl Writer {
                 })?;
                 self.bool(r.consistent_read);
                 self.bool(r.include_vector);
+                self.bool(r.include_item);
             }
             TableRpcRequest::CompactVectors(r) => {
                 r.validate()?;

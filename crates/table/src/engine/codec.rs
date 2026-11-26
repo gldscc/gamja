@@ -1,13 +1,15 @@
 //! Compact deterministic binary encodings for table rows, indexes, manifests, CDC, and 2PC.
 
+pub use super::codec_tx_cdc::{
+    PreparedTxRecord, decode_cdc_from_snapshot, decode_cdc_record, encode_cdc_for_write_tx,
+    encode_cdc_record, hash_opt_item, key_scalar_from_attr, parse_pk_ord_from_row_key,
+    to_vector_metric, to_vector_quantizer,
+};
 use crate::{engine::write_tx::TableWriteTx, keys};
 use contracts::table::{
-    AttributeValue, CdcEventKind, DistanceMetric, Item, KeyScalar, PartitionId, QuantizationKind,
-    TableId, TableKey, TableStreamRecord, TransactId, TransactWriteAction, decode_attribute_value,
-    encode_attribute_value,
+    AttributeValue, Item, TableId, TableKey, decode_attribute_value, encode_item_into,
 };
 use model::{Error, Result};
-use serde::{Deserialize, Serialize};
 use volume::{Address, Snapshot};
 
 /// Inline B+Tree payload ceiling before spilling large items (up to 400 KiB) via chunked KV blobs.
@@ -22,9 +24,9 @@ pub const VEC_SEG_CHUNK_BYTES: usize = 32 * 1024;
 /// Chunk size (48 KiB) for storing `SegmentKeyDir` metadata inside `volume::Store`.
 pub const VEC_KEYDIR_CHUNK_BYTES: usize = 48 * 1024;
 
-const ROW_TAG_INLINE: u8 = 0x00;
-const ROW_TAG_OVERFLOW: u8 = 0x01;
-const ROW_TAG_CHUNKED: u8 = 0x02;
+pub(super) const ROW_TAG_INLINE: u8 = 0x00;
+pub(super) const ROW_TAG_OVERFLOW: u8 = 0x01;
+pub(super) const ROW_TAG_CHUNKED: u8 = 0x02;
 const LSI_TAG_INLINE: u8 = 0x00;
 const LSI_TAG_BASE_PTR: u8 = 0x02;
 const VEC_DELTA_TOMBSTONE: u8 = 0x00;
@@ -39,9 +41,11 @@ pub fn corrupt(msg: &str) -> Error {
     Error::Corruption(msg.to_owned())
 }
 
-/// Encodes an `Item` using `contracts::table` `GJTB01` binary codec.
+/// Encodes an `Item` using `contracts::table` `GJTB01` binary codec without cloning the map.
 pub fn encode_item_bytes(item: &Item) -> Result<Vec<u8>> {
-    encode_attribute_value(&AttributeValue::M(item.clone()))
+    let mut out = Vec::with_capacity(128);
+    encode_item_into(item, &mut out)?;
+    Ok(out)
 }
 
 /// Decodes a `GJTB01`-encoded `Item`.
@@ -92,20 +96,13 @@ pub fn cleanup_chunked_blob_tx(
     Ok(())
 }
 
-fn encode_payload_for_write_tx(
+fn spill_chunked_payload_tx(
     tx: &mut TableWriteTx,
     table_id: TableId,
     parent_key: &[u8],
     encoded: &[u8],
     old_raw: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    if encoded.len() <= INLINE_ROW_LIMIT {
-        cleanup_chunked_blob_tx(tx, old_raw, 0)?;
-        let mut out = Vec::with_capacity(1 + encoded.len());
-        out.push(ROW_TAG_INLINE);
-        out.extend_from_slice(encoded);
-        return Ok(out);
-    }
     let total_len = u32::try_from(encoded.len())
         .map_err(|_| Error::InvalidArgument("encoded payload exceeds u32 length"))?;
     let chunk_count = u32::try_from(encoded.chunks(BLOB_CHUNK_BYTES).len())
@@ -124,7 +121,24 @@ fn encode_payload_for_write_tx(
     Ok(out)
 }
 
-fn decode_chunked_payload(
+pub(super) fn encode_inline_or_chunked_tx(
+    tx: &mut TableWriteTx,
+    table_id: TableId,
+    parent_key: &[u8],
+    old_raw: Option<&[u8]>,
+    write_payload: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(256);
+    out.push(ROW_TAG_INLINE);
+    write_payload(&mut out)?;
+    if out.len() - 1 <= INLINE_ROW_LIMIT {
+        cleanup_chunked_blob_tx(tx, old_raw, 0)?;
+        return Ok(out);
+    }
+    spill_chunked_payload_tx(tx, table_id, parent_key, &out[1..], old_raw)
+}
+
+pub(super) fn decode_chunked_payload(
     rest: &[u8],
     mut read_key: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
 ) -> Result<Vec<u8>> {
@@ -141,7 +155,7 @@ fn decode_chunked_payload(
     Ok(buf)
 }
 
-/// Serializes an `Item` for B+Tree storage, spilling payloads `> 60 KiB` to KV blob chunks.
+/// Serializes an `Item` for B+Tree storage without double-copying, spilling payloads `> 60 KiB`.
 pub fn encode_row_for_write_tx(
     tx: &mut TableWriteTx,
     table_id: TableId,
@@ -149,8 +163,9 @@ pub fn encode_row_for_write_tx(
     item: &Item,
     old_raw: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    let encoded = encode_item_bytes(item)?;
-    encode_payload_for_write_tx(tx, table_id, parent_key, &encoded, old_raw)
+    encode_inline_or_chunked_tx(tx, table_id, parent_key, old_raw, |out| {
+        encode_item_into(item, out)
+    })
 }
 
 /// Reads and decodes a stored row value from a read-only `volume::Snapshot`.
@@ -214,7 +229,7 @@ pub fn stored_row_logical_bytes(raw: &[u8]) -> Result<usize> {
     }
 }
 
-fn parse_overflow_ptr(rest: &[u8]) -> Result<(Address, usize)> {
+pub(super) fn parse_overflow_ptr(rest: &[u8]) -> Result<(Address, usize)> {
     if rest.len() != Address::ENCODED_BYTES + 4 {
         return Err(corrupt("invalid overflow row pointer length"));
     }
@@ -225,11 +240,10 @@ fn parse_overflow_ptr(rest: &[u8]) -> Result<(Address, usize)> {
 
 /// Encodes a projected LSI entry (`0x00 || item` if <= 60 KiB, else `0x02` pointer marker).
 pub fn encode_lsi_value(projected: &Item) -> Result<Vec<u8>> {
-    let encoded = encode_item_bytes(projected)?;
-    if encoded.len() <= INLINE_ROW_LIMIT {
-        let mut out = Vec::with_capacity(1 + encoded.len());
-        out.push(LSI_TAG_INLINE);
-        out.extend_from_slice(&encoded);
+    let mut out = Vec::with_capacity(256);
+    out.push(LSI_TAG_INLINE);
+    encode_item_into(projected, &mut out)?;
+    if out.len() - 1 <= INLINE_ROW_LIMIT {
         Ok(out)
     } else {
         Ok(vec![LSI_TAG_BASE_PTR])
@@ -269,13 +283,13 @@ pub fn encode_vec_delta_tombstone() -> Vec<u8> {
     vec![VEC_DELTA_TOMBSTONE]
 }
 
-/// Decodes a `vec_delta` value into `None` (tombstone) or `Some(Vec<f32>)` (live vector).
-pub fn decode_vec_delta(raw: &[u8], expected_dim: usize) -> Result<Option<Vec<f32>>> {
+/// Decodes a `vec_delta` value into `out`, returning `Ok(false)` for tombstone or `Ok(true)` for live.
+pub fn decode_vec_delta_into(raw: &[u8], expected_dim: usize, out: &mut Vec<f32>) -> Result<bool> {
     let (&tag, rest) = raw
         .split_first()
         .ok_or_else(|| corrupt("empty vec_delta entry"))?;
     match tag {
-        VEC_DELTA_TOMBSTONE if rest.is_empty() => Ok(None),
+        VEC_DELTA_TOMBSTONE if rest.is_empty() => Ok(false),
         VEC_DELTA_LIVE => {
             if rest.len() < 4 {
                 return Err(corrupt("truncated vec_delta dimension"));
@@ -284,18 +298,29 @@ pub fn decode_vec_delta(raw: &[u8], expected_dim: usize) -> Result<Option<Vec<f3
             if dim != expected_dim || rest.len() != 4 + dim * 4 {
                 return Err(corrupt("vec_delta dimension or payload length mismatch"));
             }
-            let mut vec = Vec::with_capacity(dim);
+            out.clear();
+            out.reserve(dim.saturating_sub(out.capacity()));
             let (chunks, _) = rest[4..].as_chunks::<4>();
             for c in chunks {
                 let v = f32::from_le_bytes(*c);
                 if !v.is_finite() {
                     return Err(corrupt("non-finite f32 in vec_delta"));
                 }
-                vec.push(v);
+                out.push(v);
             }
-            Ok(Some(vec))
+            Ok(true)
         }
         _ => Err(corrupt("unknown vec_delta tag")),
+    }
+}
+
+/// Decodes a `vec_delta` value into `None` (tombstone) or `Some(Vec<f32>)` (live vector).
+pub fn decode_vec_delta(raw: &[u8], expected_dim: usize) -> Result<Option<Vec<f32>>> {
+    let mut vec = Vec::new();
+    if decode_vec_delta_into(raw, expected_dim, &mut vec)? {
+        Ok(Some(vec))
+    } else {
+        Ok(None)
     }
 }
 
@@ -622,258 +647,4 @@ impl TableCounters {
             cdc_events_pending: u64::from_be_bytes(bytes[22..30].try_into().unwrap()),
         })
     }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PreparedTxRecord {
-    pub tx_id: TransactId,
-    pub partition_id: PartitionId,
-    pub table_id: TableId,
-    pub row_key: Vec<u8>,
-    pub lock_key: Vec<u8>,
-    pub action: TransactWriteAction,
-    pub expected_old_hash: Option<[u8; 32]>,
-}
-
-impl PreparedTxRecord {
-    pub fn global_record_key(tx_id: TransactId, partition_id: PartitionId) -> Result<Vec<u8>> {
-        let mut suffix = Vec::with_capacity(4 + 16 + 8);
-        suffix.extend_from_slice(b"2pc/");
-        suffix.extend_from_slice(&tx_id.0);
-        suffix.extend_from_slice(&partition_id.get().to_be_bytes());
-        keys::global_meta_key(&suffix)
-    }
-
-    pub fn global_lock_key(row_key: &[u8]) -> Result<Vec<u8>> {
-        let mut suffix = Vec::with_capacity(9 + row_key.len());
-        suffix.extend_from_slice(b"2pc_lock/");
-        suffix.extend_from_slice(row_key);
-        keys::global_meta_key(&suffix)
-    }
-
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        serde_json::to_vec(self).map_err(|e| Error::Corruption(e.to_string()))
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        serde_json::from_slice(bytes).map_err(|e| Error::Corruption(e.to_string()))
-    }
-}
-
-/// Serializes a `TableStreamRecord` for `/cdc/<seq>` B+Tree storage, spilling payloads `> 60 KiB`.
-pub fn encode_cdc_for_write_tx(
-    tx: &mut TableWriteTx,
-    table_id: TableId,
-    cdc_key: &[u8],
-    rec: &TableStreamRecord,
-) -> Result<Vec<u8>> {
-    let encoded = encode_cdc_record(rec)?;
-    encode_payload_for_write_tx(tx, table_id, cdc_key, &encoded, None)
-}
-
-/// Reads and decodes a stored `/cdc/<seq>` record from a `volume::Snapshot`.
-pub fn decode_cdc_from_snapshot(snap: &Snapshot, raw: &[u8]) -> Result<TableStreamRecord> {
-    let (&tag, rest) = raw
-        .split_first()
-        .ok_or_else(|| corrupt("empty stored CDC record"))?;
-    match tag {
-        ROW_TAG_INLINE => decode_cdc_record(rest),
-        ROW_TAG_OVERFLOW => {
-            let (addr, len) = parse_overflow_ptr(rest)?;
-            let mut buf = vec![0u8; len];
-            snap.read_bytes(addr, &mut buf)?;
-            decode_cdc_record(&buf)
-        }
-        ROW_TAG_CHUNKED => {
-            let buf = decode_chunked_payload(rest, |k| Ok(snap.get(k)?.map(|v| v.to_vec())))?;
-            decode_cdc_record(&buf)
-        }
-        _ => Err(corrupt("unknown stored CDC tag")),
-    }
-}
-
-/// Binary-encodes a `TableStreamRecord` for `/cdc/<seq>` outbox storage (`GJCD01`).
-pub fn encode_cdc_record(rec: &TableStreamRecord) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(128);
-    out.extend_from_slice(b"GJCD01");
-    out.extend_from_slice(&rec.table_id.get().to_be_bytes());
-    out.extend_from_slice(&rec.partition_id.get().to_be_bytes());
-    out.extend_from_slice(&rec.sequence.to_be_bytes());
-    out.extend_from_slice(&rec.timestamp_ms.to_be_bytes());
-    out.push(match rec.kind {
-        CdcEventKind::Insert => 0,
-        CdcEventKind::Modify => 1,
-        CdcEventKind::Remove => 2,
-    });
-    let pk_ord = rec.key.pk.encode_order_key()?;
-    let pk_len = u16::try_from(pk_ord.len()).map_err(|_| Error::InvalidArgument("pk too long"))?;
-    out.extend_from_slice(&pk_len.to_be_bytes());
-    out.extend_from_slice(&pk_ord);
-    match &rec.key.sk {
-        None => out.push(0),
-        Some(sk) => {
-            out.push(1);
-            let sk_ord = sk.encode_order_key()?;
-            let sk_len =
-                u16::try_from(sk_ord.len()).map_err(|_| Error::InvalidArgument("sk too long"))?;
-            out.extend_from_slice(&sk_len.to_be_bytes());
-            out.extend_from_slice(&sk_ord);
-        }
-    }
-    write_opt_item(&mut out, rec.old_image.as_ref())?;
-    write_opt_item(&mut out, rec.new_image.as_ref())?;
-    Ok(out)
-}
-
-/// Decodes a binary `TableStreamRecord` from `/cdc/<seq>`.
-pub fn decode_cdc_record(bytes: &[u8]) -> Result<TableStreamRecord> {
-    if bytes.len() < 41 || &bytes[..6] != b"GJCD01" {
-        return Err(corrupt("invalid CDC record magic"));
-    }
-    let table_id = TableId(u64::from_be_bytes(bytes[6..14].try_into().unwrap()));
-    let partition_id = PartitionId(u64::from_be_bytes(bytes[14..22].try_into().unwrap()));
-    let sequence = u64::from_be_bytes(bytes[22..30].try_into().unwrap());
-    let timestamp_ms = u64::from_be_bytes(bytes[30..38].try_into().unwrap());
-    let kind = match bytes[38] {
-        0 => CdcEventKind::Insert,
-        1 => CdcEventKind::Modify,
-        2 => CdcEventKind::Remove,
-        _ => return Err(corrupt("invalid CDC event kind")),
-    };
-    let mut pos = 39usize;
-    let pk_len = u16::from_be_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
-    pos += 2;
-    if pos + pk_len + 1 > bytes.len() {
-        return Err(corrupt("truncated CDC pk"));
-    }
-    let (pk, rem) = keys::decode_order_key(&bytes[pos..pos + pk_len])?;
-    if !rem.is_empty() {
-        return Err(corrupt("trailing bytes in CDC pk"));
-    }
-    pos += pk_len;
-    let has_sk = bytes[pos];
-    pos += 1;
-    let sk = match has_sk {
-        0 => None,
-        1 => {
-            if pos + 2 > bytes.len() {
-                return Err(corrupt("truncated CDC sk len"));
-            }
-            let sk_len = u16::from_be_bytes(bytes[pos..pos + 2].try_into().unwrap()) as usize;
-            pos += 2;
-            if pos + sk_len > bytes.len() {
-                return Err(corrupt("truncated CDC sk"));
-            }
-            let (sk_val, rem) = keys::decode_order_key(&bytes[pos..pos + sk_len])?;
-            if !rem.is_empty() {
-                return Err(corrupt("trailing bytes in CDC sk"));
-            }
-            pos += sk_len;
-            Some(sk_val)
-        }
-        _ => return Err(corrupt("invalid CDC sk flag")),
-    };
-    let old_image = read_opt_item(bytes, &mut pos)?;
-    let new_image = read_opt_item(bytes, &mut pos)?;
-    if pos != bytes.len() {
-        return Err(corrupt("trailing bytes in CDC record"));
-    }
-    Ok(TableStreamRecord {
-        table_id,
-        partition_id,
-        sequence,
-        timestamp_ms,
-        kind,
-        key: TableKey { pk, sk },
-        old_image,
-        new_image,
-    })
-}
-
-fn write_opt_item(out: &mut Vec<u8>, item: Option<&Item>) -> Result<()> {
-    match item {
-        None => out.push(0),
-        Some(doc) => {
-            out.push(1);
-            let encoded = encode_item_bytes(doc)?;
-            let len = u32::try_from(encoded.len())
-                .map_err(|_| Error::InvalidArgument("CDC image exceeds u32"))?;
-            out.extend_from_slice(&len.to_be_bytes());
-            out.extend_from_slice(&encoded);
-        }
-    }
-    Ok(())
-}
-
-fn read_opt_item(bytes: &[u8], pos: &mut usize) -> Result<Option<Item>> {
-    let tag = *bytes
-        .get(*pos)
-        .ok_or_else(|| corrupt("truncated CDC opt"))?;
-    *pos += 1;
-    match tag {
-        0 => Ok(None),
-        1 => {
-            if *pos + 4 > bytes.len() {
-                return Err(corrupt("truncated CDC image length"));
-            }
-            let len = u32::from_be_bytes(bytes[*pos..*pos + 4].try_into().unwrap()) as usize;
-            *pos += 4;
-            if *pos + len > bytes.len() {
-                return Err(corrupt("truncated CDC image payload"));
-            }
-            let item = decode_item_bytes(&bytes[*pos..*pos + len])?;
-            *pos += len;
-            Ok(Some(item))
-        }
-        _ => Err(corrupt("invalid CDC opt tag")),
-    }
-}
-
-/// Converts contracts `DistanceMetric` into `vector::DistanceMetric`.
-pub const fn to_vector_metric(metric: DistanceMetric) -> vector::DistanceMetric {
-    match metric {
-        DistanceMetric::L2 => vector::DistanceMetric::L2,
-        DistanceMetric::Cosine => vector::DistanceMetric::Cosine,
-        DistanceMetric::Dot => vector::DistanceMetric::Dot,
-    }
-}
-
-/// Converts contracts `QuantizationKind` into `vector::QuantizerKind`.
-pub const fn to_vector_quantizer(q: QuantizationKind) -> vector::QuantizerKind {
-    match q {
-        QuantizationKind::Float32 => vector::QuantizerKind::Float32,
-        QuantizationKind::Float16 => vector::QuantizerKind::Float16,
-        QuantizationKind::Int8Scalar => vector::QuantizerKind::Int8Scalar,
-        QuantizationKind::BinaryRaBitQ => vector::QuantizerKind::BinaryRaBitQ,
-    }
-}
-
-/// Computes an item's BLAKE3 hash from its encoded representation (for 2PC optimistic checks).
-pub fn hash_opt_item(item: Option<&Item>) -> Result<Option<[u8; 32]>> {
-    match item {
-        None => Ok(None),
-        Some(doc) => {
-            let encoded = encode_item_bytes(doc)?;
-            Ok(Some(*blake3::hash(&encoded).as_bytes()))
-        }
-    }
-}
-
-/// Decodes a KeyScalar from a `row_key` or `vec_delta` key if needed.
-pub fn parse_pk_ord_from_row_key(table_id: TableId, raw: &[u8]) -> Result<&[u8]> {
-    let prefix = keys::row_prefix(table_id)?;
-    let rest = raw
-        .strip_prefix(prefix.as_slice())
-        .ok_or_else(|| corrupt("row key missing prefix"))?;
-    let (_, after_pk) = keys::decode_order_key(rest)?;
-    let pk_len = rest.len() - after_pk.len();
-    Ok(&rest[..pk_len])
-}
-
-/// Encodes `KeyScalar` directly from `AttributeValue` matching `AttributeType`.
-pub fn key_scalar_from_attr(
-    val: &AttributeValue,
-    expected: contracts::table::AttributeType,
-) -> Result<KeyScalar> {
-    val.as_key_scalar(expected)
 }

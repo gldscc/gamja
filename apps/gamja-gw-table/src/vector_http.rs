@@ -220,6 +220,11 @@ pub fn decode_vector_query_req(
         .or_else(|| obj.get("include_vector"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let include_item = obj
+        .get("IncludeItem")
+        .or_else(|| obj.get("include_item"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
 
     let partition_key = match obj.get("PartitionKey").or_else(|| obj.get("partition_key")) {
         Some(Value::Null) | None => None,
@@ -254,6 +259,7 @@ pub fn decode_vector_query_req(
         filter,
         consistent_read,
         include_vector,
+        include_item,
     };
     req.validate()
         .map_err(|e| DynamoError::validation(e.to_string()))?;
