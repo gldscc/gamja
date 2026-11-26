@@ -13,7 +13,7 @@ use contracts::replication::{
     AuthorityTerm, MAX_REPLICAS_PER_GROUP, PeerStatus, ReadFenceRequest, ReplicaGroupId, ReplicaId,
     ReplicatedBatch, ReplicatedEntry, quorum_size,
 };
-use model::{Error, Result};
+use model::{Error, OrderedMutex, Result};
 use std::{
     collections::BTreeSet,
     sync::{
@@ -103,12 +103,13 @@ impl QuorumCoordinator {
             current_term: AtomicU64::new(meta.current_term.get()),
             committed_order: AtomicU64::new(meta.committed_order.max(initial_order)),
             stepped_down: AtomicBool::new(false),
-            lifecycle: Mutex::new(LifecycleState {
+            fenced: AtomicBool::new(false),
+            lifecycle: OrderedMutex::new(LifecycleState {
                 draining: false,
                 in_flight: 0,
             }),
             lifecycle_changed: Condvar::new(),
-            last_cursor: Mutex::new((initial_order, initial_term)),
+            last_cursor: OrderedMutex::new((initial_order, initial_term)),
             peers: peer_tracks,
         });
 
@@ -132,6 +133,11 @@ impl QuorumCoordinator {
 
     pub fn group(&self) -> ReplicaGroupId {
         self.shared.group
+    }
+
+    #[cfg(test)]
+    pub(super) fn shared_for_test(&self) -> &Arc<SharedState> {
+        &self.shared
     }
 
     pub fn replica(&self) -> ReplicaId {
@@ -208,12 +214,11 @@ impl QuorumCoordinator {
 
         let deadline = Instant::now() + timeout;
         {
-            let mut lifecycle = self
-                .shared
-                .lifecycle
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if self.shared.stepped_down.load(Ordering::Acquire) && lifecycle.in_flight == 0 {
+            let mut lifecycle = self.shared.lifecycle.lock().map_err(|_| {
+                self.shared.fence_poisoned();
+                Error::OutcomeUnknown("quorum lifecycle lock poisoned".into())
+            })?;
+            if self.shared.is_deposed() && lifecycle.in_flight == 0 {
                 let current = self.current_term();
                 if current > self.shared.term {
                     return Err(Error::Conflict(format!(
@@ -233,9 +238,11 @@ impl QuorumCoordinator {
                 }
                 let (next, _) = self
                     .shared
-                    .lifecycle_changed
-                    .wait_timeout(lifecycle, deadline.saturating_duration_since(now))
-                    .unwrap_or_else(|e| e.into_inner());
+                    .wait_lifecycle_timeout(lifecycle, deadline.saturating_duration_since(now))
+                    .map_err(|_| {
+                        self.shared.fence_poisoned();
+                        Error::OutcomeUnknown("quorum lifecycle lock poisoned".into())
+                    })?;
                 lifecycle = next;
             }
         }
@@ -273,11 +280,10 @@ impl QuorumCoordinator {
         }
 
         let (last_order, last_term) = {
-            let guard = self
-                .shared
-                .last_cursor
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let guard = self.shared.last_cursor.lock().map_err(|_| {
+                self.shared.fence_poisoned();
+                Error::OutcomeUnknown("quorum cursor lock poisoned".into())
+            })?;
             *guard
         };
         let final_order = self.committed_order().max(last_order);
@@ -320,11 +326,10 @@ impl QuorumCoordinator {
     /// Pre-write authority check returning an RAII guard that keeps `planned_step_down`
     /// waiting until the admitted batch settles.
     pub(crate) fn begin_batch_guard(&self) -> Result<(AuthorityTerm, BatchGuard)> {
-        let mut lifecycle = self
-            .shared
-            .lifecycle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut lifecycle = self.shared.lifecycle.lock().map_err(|_| {
+            self.shared.fence_poisoned();
+            Error::OutcomeUnknown("quorum lifecycle lock poisoned".into())
+        })?;
         if self.shared.is_deposed() || lifecycle.draining {
             return Err(Error::Conflict(format!(
                 "Tier 1 primary (term {}) stepped down; current term is {}",
@@ -382,11 +387,10 @@ impl QuorumCoordinator {
             ));
         }
         let _in_flight = {
-            let mut lifecycle = self
-                .shared
-                .lifecycle
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut lifecycle = self.shared.lifecycle.lock().map_err(|_| {
+                self.shared.fence_poisoned();
+                Error::OutcomeUnknown("quorum lifecycle lock poisoned".into())
+            })?;
             if self.shared.is_deposed() {
                 return Err(Error::OutcomeUnknown(
                     "Tier 1 primary stepped down before quorum replication".into(),
@@ -442,6 +446,12 @@ impl QuorumCoordinator {
             VoteOutcome::TimedOut => Err(Error::OutcomeUnknown(
                 "Tier 1 quorum replication timed out".into(),
             )),
+            VoteOutcome::Poisoned => {
+                self.shared.fence_poisoned();
+                Err(Error::OutcomeUnknown(
+                    "Tier 1 quorum vote lock poisoned".into(),
+                ))
+            }
         }
     }
 
@@ -486,6 +496,12 @@ impl QuorumCoordinator {
                 1 + self.shared.peers.len()
             ))),
             VoteOutcome::TimedOut => Err(Error::Conflict("Tier 1 read fence timed out".into())),
+            VoteOutcome::Poisoned => {
+                self.shared.fence_poisoned();
+                Err(Error::OutcomeUnknown(
+                    "Tier 1 read fence vote lock poisoned".into(),
+                ))
+            }
         }
     }
 
@@ -499,9 +515,12 @@ impl QuorumCoordinator {
     /// Cleanly signal and join all `r - 1` persistent peer-sender threads (idempotent).
     pub fn shutdown(&self) {
         self.close_queues();
-        let handles = {
-            let mut guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *guard)
+        let handles = match self.workers.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(_) => {
+                self.shared.fence_poisoned();
+                return;
+            }
         };
         for handle in handles {
             let _ = handle.join();
@@ -509,10 +528,16 @@ impl QuorumCoordinator {
     }
 
     fn advance_committed(&self, last_order: u64, term: AuthorityTerm) {
-        if let Ok(mut cursor) = self.shared.last_cursor.lock()
-            && last_order > cursor.0
-        {
-            *cursor = (last_order, term);
+        match self.shared.last_cursor.lock() {
+            Ok(mut cursor) => {
+                if last_order > cursor.0 {
+                    *cursor = (last_order, term);
+                }
+            }
+            Err(_) => {
+                self.shared.fence_poisoned();
+                return;
+            }
         }
         self.shared
             .committed_order

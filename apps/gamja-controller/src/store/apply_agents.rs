@@ -2,6 +2,7 @@ use super::{
     AGENTS, AUDIT_LOG, MAX_RECORDS, REPLICA_GROUPS,
     commands::{AgentRoleUpdate, ApplyOutcome, RaftMeta, RejectedKind},
     decode_guard, encode,
+    snapshot::SnapshotDelta,
 };
 use crate::audit::{AuditInput, append_audit_entry};
 use contracts::{
@@ -16,7 +17,8 @@ pub(super) fn apply_upsert_agent(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     mut record: Box<AgentRecord>,
-) -> Result<ApplyOutcome> {
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    let mut delta = SnapshotDelta::default();
     // Reconcile Tier 1 replica group registration & prevent stale-term Primary hijack.
     let group_id = record
         .last_status
@@ -93,6 +95,7 @@ pub(super) fn apply_upsert_agent(
                     let mut grp_tbl = tx.open_table(REPLICA_GROUPS)?;
                     let grp_bytes = encode(&grp)?;
                     grp_tbl.insert(gid.as_bytes().as_slice(), grp_bytes.as_slice())?;
+                    delta.replica_groups.push(grp);
                 }
             }
             None if record.role == ReplicaRole::Primary => {
@@ -132,6 +135,7 @@ pub(super) fn apply_upsert_agent(
                 let mut grp_tbl = tx.open_table(REPLICA_GROUPS)?;
                 let grp_bytes = encode(&new_grp)?;
                 grp_tbl.insert(gid.as_bytes().as_slice(), grp_bytes.as_slice())?;
+                delta.replica_groups.push(new_grp);
             }
             None => {
                 // A Follower heartbeated before its Primary established the group:
@@ -143,18 +147,25 @@ pub(super) fn apply_upsert_agent(
 
     let mut tbl = tx.open_table(AGENTS)?;
     if tbl.get(record.replica_id.as_bytes().as_slice())?.is_none() && tbl.len()? >= MAX_RECORDS {
-        return Ok(ApplyOutcome::Rejected {
-            kind: RejectedKind::ResourceExhausted,
-            message: "agents table limit reached".into(),
-        });
+        return Ok((
+            ApplyOutcome::Rejected {
+                kind: RejectedKind::ResourceExhausted,
+                message: "agents table limit reached".into(),
+            },
+            delta,
+        ));
     }
     let bytes = encode(&record)?;
     tbl.insert(record.replica_id.as_bytes().as_slice(), bytes.as_slice())?;
+    delta.agents.push(*record);
     meta.revision = meta.revision.saturating_add(1);
-    Ok(ApplyOutcome::Ok {
-        revision: meta.revision,
-        audit: None,
-    })
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: None,
+        },
+        delta,
+    ))
 }
 
 pub(super) fn apply_commit_failover_update(
@@ -163,11 +174,13 @@ pub(super) fn apply_commit_failover_update(
     group_update: Option<ReplicaGroupRecord>,
     agent_updates: Vec<AgentRoleUpdate>,
     audit: Option<AuditInput>,
-) -> Result<ApplyOutcome> {
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    let mut delta = SnapshotDelta::default();
     if let Some(group) = group_update {
         let mut tbl = tx.open_table(REPLICA_GROUPS)?;
         let bytes = encode(&group)?;
         tbl.insert(group.group_id.as_bytes().as_slice(), bytes.as_slice())?;
+        delta.replica_groups.push(group);
     }
     if !agent_updates.is_empty() {
         let mut tbl = tx.open_table(AGENTS)?;
@@ -203,6 +216,7 @@ pub(super) fn apply_commit_failover_update(
                 }
                 let bytes = encode(&rec)?;
                 tbl.insert(upd.replica_id.as_bytes().as_slice(), bytes.as_slice())?;
+                delta.agents.push(rec);
             }
         }
     }
@@ -218,8 +232,11 @@ pub(super) fn apply_commit_failover_update(
         None
     };
     meta.revision = meta.revision.saturating_add(1);
-    Ok(ApplyOutcome::Ok {
-        revision: meta.revision,
-        audit: entry,
-    })
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: entry,
+        },
+        delta,
+    ))
 }

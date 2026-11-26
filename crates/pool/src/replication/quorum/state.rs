@@ -5,6 +5,7 @@ use crate::replication::{CatchupLog, ReplState};
 use contracts::replication::{
     AuthorityTerm, ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicatedBatch,
 };
+use model::{OrderedMutex, lock_order};
 use std::{
     collections::VecDeque,
     sync::{
@@ -14,9 +15,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) const LIFECYCLE_LOCK_LEVEL: u8 = 7;
+pub(super) const CURSOR_LOCK_LEVEL: u8 = 8;
+
 pub(super) struct VoteState {
     lock: Mutex<Votes>,
     changed: Condvar,
+    poisoned: AtomicBool,
 }
 
 struct Votes {
@@ -34,24 +39,37 @@ impl VoteState {
                 stale_term: None,
             }),
             changed: Condvar::new(),
+            poisoned: AtomicBool::new(false),
         })
     }
 
     pub(super) fn record_success(&self) {
-        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut guard) = self.lock.lock() else {
+            self.poisoned.store(true, Ordering::Release);
+            self.changed.notify_all();
+            return;
+        };
         guard.successes += 1;
         guard.in_flight = guard.in_flight.saturating_sub(1);
         self.changed.notify_all();
     }
 
     pub(super) fn record_failure(&self) {
-        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut guard) = self.lock.lock() else {
+            self.poisoned.store(true, Ordering::Release);
+            self.changed.notify_all();
+            return;
+        };
         guard.in_flight = guard.in_flight.saturating_sub(1);
         self.changed.notify_all();
     }
 
     pub(super) fn record_stale_term(&self, current_term: AuthorityTerm) {
-        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut guard) = self.lock.lock() else {
+            self.poisoned.store(true, Ordering::Release);
+            self.changed.notify_all();
+            return;
+        };
         guard.stale_term = Some(match guard.stale_term {
             Some(prev) => prev.max(current_term),
             None => current_term,
@@ -62,8 +80,14 @@ impl VoteState {
 
     pub(super) fn wait(&self, quorum: usize, timeout: Duration) -> VoteOutcome {
         let deadline = Instant::now() + timeout;
-        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut guard) = self.lock.lock() else {
+            self.poisoned.store(true, Ordering::Release);
+            return VoteOutcome::Poisoned;
+        };
         loop {
+            if self.poisoned.load(Ordering::Acquire) {
+                return VoteOutcome::Poisoned;
+            }
             if let Some(term) = guard.stale_term {
                 return VoteOutcome::StaleTerm(term);
             }
@@ -77,10 +101,13 @@ impl VoteState {
             if now >= deadline {
                 return VoteOutcome::TimedOut;
             }
-            let (next, _) = self
+            let Ok((next, _)) = self
                 .changed
                 .wait_timeout(guard, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|e| e.into_inner());
+            else {
+                self.poisoned.store(true, Ordering::Release);
+                return VoteOutcome::Poisoned;
+            };
             guard = next;
         }
     }
@@ -91,6 +118,7 @@ pub(super) enum VoteOutcome {
     StaleTerm(AuthorityTerm),
     QuorumLost,
     TimedOut,
+    Poisoned,
 }
 
 pub(super) enum PeerCommand {
@@ -120,7 +148,10 @@ impl BarrierState {
     }
 
     pub(super) fn arrive(&self) {
-        let mut guard = self.remaining.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut guard) = self.remaining.lock() else {
+            self.done.notify_all();
+            return;
+        };
         *guard = guard.saturating_sub(1);
         if *guard == 0 {
             self.done.notify_all();
@@ -128,16 +159,20 @@ impl BarrierState {
     }
 
     pub(super) fn wait_until(&self, deadline: Instant) {
-        let mut guard = self.remaining.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut guard) = self.remaining.lock() else {
+            return;
+        };
         while *guard > 0 {
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
-            let (next, _) = self
+            let Ok((next, _)) = self
                 .done
                 .wait_timeout(guard, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|e| e.into_inner());
+            else {
+                break;
+            };
             guard = next;
         }
     }
@@ -154,11 +189,11 @@ pub(crate) struct BatchGuard {
 
 impl Drop for BatchGuard {
     fn drop(&mut self) {
-        let mut guard = self
-            .shared
-            .lifecycle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let Ok(mut guard) = self.shared.lifecycle.lock() else {
+            self.shared.fence_poisoned();
+            self.shared.lifecycle_changed.notify_all();
+            return;
+        };
         guard.in_flight = guard.in_flight.saturating_sub(1);
         if guard.in_flight == 0 {
             self.shared.lifecycle_changed.notify_all();
@@ -185,7 +220,10 @@ impl PeerQueue {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
-        let mut queue = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut queue) = self.items.lock() else {
+            self.closed.store(true, Ordering::Release);
+            return false;
+        };
         if self.closed.load(Ordering::Acquire) || queue.len() >= MAX_PEER_QUEUE {
             return false;
         }
@@ -196,7 +234,10 @@ impl PeerQueue {
 
     pub(super) fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        let mut queue = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut queue) = self.items.lock() else {
+            self.ready.notify_all();
+            return;
+        };
         // Wake any still-queued callers immediately as failed before pushing Shutdown.
         while let Some(cmd) = queue.pop_front() {
             match cmd {
@@ -212,12 +253,19 @@ impl PeerQueue {
     }
 
     pub(super) fn pop_blocking(&self) -> PeerCommand {
-        let mut queue = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut queue) = self.items.lock() else {
+            self.closed.store(true, Ordering::Release);
+            return PeerCommand::Shutdown;
+        };
         loop {
             if let Some(cmd) = queue.pop_front() {
                 return cmd;
             }
-            queue = self.ready.wait(queue).unwrap_or_else(|e| e.into_inner());
+            let Ok(next) = self.ready.wait(queue) else {
+                self.closed.store(true, Ordering::Release);
+                return PeerCommand::Shutdown;
+            };
+            queue = next;
         }
     }
 }
@@ -241,13 +289,19 @@ pub(super) struct SharedState {
     pub(super) current_term: AtomicU64,
     pub(super) committed_order: AtomicU64,
     pub(super) stepped_down: AtomicBool,
-    pub(super) lifecycle: Mutex<LifecycleState>,
+    pub(super) fenced: AtomicBool,
+    pub(super) lifecycle: OrderedMutex<LIFECYCLE_LOCK_LEVEL, LifecycleState>,
     pub(super) lifecycle_changed: Condvar,
-    pub(super) last_cursor: Mutex<(u64, AuthorityTerm)>,
+    pub(super) last_cursor: OrderedMutex<CURSOR_LOCK_LEVEL, (u64, AuthorityTerm)>,
     pub(super) peers: Vec<Arc<PeerTrack>>,
 }
 
 impl SharedState {
+    pub(super) fn fence_poisoned(&self) {
+        self.fenced.store(true, Ordering::Release);
+        self.stepped_down.store(true, Ordering::Release);
+    }
+
     pub(super) fn handle_stale_term(&self, higher_term: AuthorityTerm) {
         if higher_term <= self.term {
             return;
@@ -259,14 +313,81 @@ impl SharedState {
     }
 
     pub(super) fn is_deposed(&self) -> bool {
-        self.stepped_down.load(Ordering::Acquire)
+        self.fenced.load(Ordering::Acquire)
+            || self.stepped_down.load(Ordering::Acquire)
             || self.current_term.load(Ordering::Acquire) > self.term.get()
     }
 
     pub(super) fn is_draining(&self) -> bool {
-        self.lifecycle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .draining
+        let Ok(guard) = self.lifecycle.lock() else {
+            self.fence_poisoned();
+            return true;
+        };
+        guard.draining
+    }
+
+    pub(super) fn wait_lifecycle_timeout<'a>(
+        &self,
+        guard: model::OrderedMutexGuard<'a, LIFECYCLE_LOCK_LEVEL, LifecycleState>,
+        timeout: Duration,
+    ) -> std::sync::LockResult<(
+        model::OrderedMutexGuard<'a, LIFECYCLE_LOCK_LEVEL, LifecycleState>,
+        std::sync::WaitTimeoutResult,
+    )> {
+        lock_order::wait_timeout(&self.lifecycle_changed, guard, timeout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::replication::{
+        CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator,
+    };
+    use model::Error;
+    use std::thread;
+    use volume::{Limits, Store, device::Group};
+
+    #[test]
+    fn quorum_lifecycle_lock_poison_fences_fail_closed() -> model::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(Store::new(
+            Group::create_image(dir.path().join("quorum-poison.img"), 64 << 20)?,
+            Limits::default(),
+        )?);
+        let state = Arc::new(ReplState::new(store.clone()));
+        let catchup = Arc::new(CatchupLog::open(
+            dir.path().join("catchup"),
+            store,
+            DEFAULT_MAX_CATCHUP_BYTES,
+        )?);
+        let coord = QuorumCoordinator::new(
+            QuorumConfig::new(
+                ReplicaGroupId([1; 16]),
+                ReplicaId([2; 16]),
+                AuthorityTerm(1),
+            ),
+            vec![],
+            state,
+            catchup,
+            0,
+            AuthorityTerm::ZERO,
+        )?;
+
+        let shared = coord.shared_for_test().clone();
+        let handle = thread::spawn(move || {
+            let _guard = shared.lifecycle.lock().unwrap();
+            panic!("simulated panic while holding quorum lifecycle lock");
+        });
+        assert!(handle.join().is_err());
+
+        assert!(matches!(
+            coord.begin_batch_guard(),
+            Err(Error::OutcomeUnknown(_))
+        ));
+        assert!(coord.is_stepped_down());
+        assert!(coord.shared_for_test().fenced.load(Ordering::Acquire));
+        assert!(matches!(coord.begin_batch(), Err(Error::Conflict(_))));
+        Ok(())
     }
 }

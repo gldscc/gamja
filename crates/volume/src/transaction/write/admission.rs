@@ -1,10 +1,15 @@
-use super::super::{Admission, Kind, Permit, Store, fenced, lock_error, reserve_working};
+use super::super::{
+    Admission, Kind, LOCK_LEVEL_ADMISSION, Permit, Store, fenced, lock_error, reserve_working,
+};
 use super::Transaction;
 use crate::{Error, Result, telemetry::Stage, tree::Tree};
-use model::io::trace::{self, Stage as RequestStage};
+use model::{
+    OrderedMutexGuard,
+    io::trace::{self, Stage as RequestStage},
+};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    sync::{MutexGuard, atomic::Ordering},
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
@@ -47,11 +52,7 @@ impl Store {
             .checked_add(timeout)
             .ok_or(Error::InvalidArgument("writer timeout overflow"))?;
         let waiting = self.inner.reserve(1024, crate::budget::Class::General)?;
-        let mut admission = self
-            .inner
-            .admission
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut admission = self.inner.lock_admission()?;
         if admission.queue.is_some() {
             return self.wait_queued_writer(admission, deadline);
         }
@@ -102,18 +103,19 @@ impl Store {
                     "raw writer wait timed out".to_owned(),
                 ));
             }
-            let waited = self
-                .inner
-                .changed
-                .wait_timeout(admission, remaining)
-                .unwrap_or_else(|error| error.into_inner());
+            let waited = admission
+                .wait_timeout(&self.inner.changed, remaining)
+                .map_err(|_| {
+                    self.inner.fenced.store(true, Ordering::Release);
+                    lock_error()
+                })?;
             admission = waited.0;
         }
     }
 
     fn wait_queued_writer(
         &self,
-        mut admission: MutexGuard<'_, Admission>,
+        mut admission: OrderedMutexGuard<'_, LOCK_LEVEL_ADMISSION, Admission>,
         deadline: Instant,
     ) -> Result<Permit> {
         let class = model::io::current();
@@ -161,11 +163,12 @@ impl Store {
                 {
                     break Ok(());
                 }
-                admission = self
-                    .inner
-                    .changed
-                    .wait_timeout(admission, remaining)
-                    .unwrap_or_else(|error| error.into_inner())
+                admission = admission
+                    .wait_timeout(&self.inner.changed, remaining)
+                    .map_err(|_| {
+                        self.inner.fenced.store(true, Ordering::Release);
+                        lock_error()
+                    })?
                     .0;
             };
             admission.waiters -= 1;
@@ -191,7 +194,7 @@ impl Store {
             .commit
             .measure(Stage::GroupMutexWait, || {
                 let _wait = trace_wait(RequestStage::GroupMutexWait);
-                self.inner.group.lock().map_err(|_| lock_error())
+                self.inner.lock_group()
             })?;
         if group.is_fenced() {
             self.inner.fenced.store(true, Ordering::Release);

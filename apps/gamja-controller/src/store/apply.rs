@@ -5,17 +5,21 @@ use super::{
     catchup::batch_entry_term,
     commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind},
     decode_guard, encode, insert_bounded, placement_key, save_raft_meta,
+    snapshot::{ControllerReadSnapshot, SnapshotDelta},
 };
 use crate::{
     audit::append_audit_entry,
     ca::{CaRootRecord, JoinTokenRecord},
 };
+use arc_swap::ArcSwap;
 use contracts::controller::AgentRecord;
 use kv::Database;
 use model::{Error, Result};
+use std::sync::Arc;
 
 pub(super) fn apply_locked(
     db: &Database,
+    snapshot: &ArcSwap<ControllerReadSnapshot>,
     guard: &mut StoreInner,
     target_commit: u64,
 ) -> Result<Vec<(u64, ApplyOutcome)>> {
@@ -47,10 +51,12 @@ pub(super) fn apply_locked(
         next_meta.applied_order = next_order;
         next_meta.applied_term = batch_entry_term(&batch).0;
 
-        let outcome = apply_command_in_tx(&tx, &mut next_meta, cmd)?;
+        let (outcome, delta) = apply_command_in_tx(&tx, &mut next_meta, cmd)?;
         save_raft_meta(&tx, &next_meta)?;
         tx.commit()?;
         guard.meta = next_meta;
+        let next_snap = snapshot.load().apply_delta(&guard.meta, &guard.log, delta);
+        snapshot.store(Arc::new(next_snap));
         results.push((next_order, outcome));
     }
     Ok(results)
@@ -60,31 +66,42 @@ fn apply_command_in_tx(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
-) -> Result<ApplyOutcome> {
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
     match cmd {
-        ControllerCommand::Noop => Ok(ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: None,
-        }),
+        ControllerCommand::Noop => Ok((
+            ApplyOutcome::Ok {
+                revision: meta.revision,
+                audit: None,
+            },
+            SnapshotDelta::default(),
+        )),
         ControllerCommand::InitCa { root } => {
+            let mut delta = SnapshotDelta::default();
             let mut ca_tbl = tx.open_table(CA_STATE)?;
             if ca_tbl.get(CA_ROOT_KEY)?.is_none() {
                 let bytes = encode(&root)?;
                 ca_tbl.insert(CA_ROOT_KEY, bytes.as_slice())?;
                 meta.revision = meta.revision.saturating_add(1);
+                delta.ca_root = Some(root);
             }
-            Ok(ApplyOutcome::Ok {
-                revision: meta.revision,
-                audit: None,
-            })
+            Ok((
+                ApplyOutcome::Ok {
+                    revision: meta.revision,
+                    audit: None,
+                },
+                delta,
+            ))
         }
         ControllerCommand::IssueJoinToken { record, audit } => {
             let mut tbl = tx.open_table(JOIN_TOKENS)?;
             if tbl.len()? >= MAX_RECORDS {
-                return Ok(ApplyOutcome::Rejected {
-                    kind: RejectedKind::ResourceExhausted,
-                    message: "join_tokens table limit reached".into(),
-                });
+                return Ok((
+                    ApplyOutcome::Rejected {
+                        kind: RejectedKind::ResourceExhausted,
+                        message: "join_tokens table limit reached".into(),
+                    },
+                    SnapshotDelta::default(),
+                ));
             }
             let bytes = encode(&record)?;
             tbl.insert(record.token_id.as_slice(), bytes.as_slice())?;
@@ -97,10 +114,17 @@ fn apply_command_in_tx(
                 audit,
             )?;
             meta.revision = meta.revision.saturating_add(1);
-            Ok(ApplyOutcome::Ok {
-                revision: meta.revision,
-                audit: Some(Box::new(entry)),
-            })
+            let delta = SnapshotDelta {
+                join_token: Some(record),
+                ..SnapshotDelta::default()
+            };
+            Ok((
+                ApplyOutcome::Ok {
+                    revision: meta.revision,
+                    audit: Some(Box::new(entry)),
+                },
+                delta,
+            ))
         }
         ControllerCommand::RevokeJoinToken { token_id, audit } => {
             let mut tbl = tx.open_table(JOIN_TOKENS)?;
@@ -109,10 +133,13 @@ fn apply_command_in_tx(
                 "corrupt join_tokens record",
             )?
             else {
-                return Ok(ApplyOutcome::Rejected {
-                    kind: RejectedKind::NotFound,
-                    message: "join token not found".into(),
-                });
+                return Ok((
+                    ApplyOutcome::Rejected {
+                        kind: RejectedKind::NotFound,
+                        message: "join token not found".into(),
+                    },
+                    SnapshotDelta::default(),
+                ));
             };
             rec.revoked = true;
             let bytes = encode(&rec)?;
@@ -126,10 +153,17 @@ fn apply_command_in_tx(
                 audit,
             )?;
             meta.revision = meta.revision.saturating_add(1);
-            Ok(ApplyOutcome::Ok {
-                revision: meta.revision,
-                audit: Some(Box::new(entry)),
-            })
+            let delta = SnapshotDelta {
+                join_token: Some(rec),
+                ..SnapshotDelta::default()
+            };
+            Ok((
+                ApplyOutcome::Ok {
+                    revision: meta.revision,
+                    audit: Some(Box::new(entry)),
+                },
+                delta,
+            ))
         }
         ControllerCommand::EnrollCert {
             token_id,
@@ -143,22 +177,31 @@ fn apply_command_in_tx(
                 "corrupt join_tokens record",
             )?
             else {
-                return Ok(ApplyOutcome::Rejected {
-                    kind: RejectedKind::Unauthorized,
-                    message: "join token not found".into(),
-                });
+                return Ok((
+                    ApplyOutcome::Rejected {
+                        kind: RejectedKind::Unauthorized,
+                        message: "join token not found".into(),
+                    },
+                    SnapshotDelta::default(),
+                ));
             };
             if tok.revoked || now_ms >= tok.expires_at_ms {
-                return Ok(ApplyOutcome::Rejected {
-                    kind: RejectedKind::Unauthorized,
-                    message: "join token revoked or expired".into(),
-                });
+                return Ok((
+                    ApplyOutcome::Rejected {
+                        kind: RejectedKind::Unauthorized,
+                        message: "join token revoked or expired".into(),
+                    },
+                    SnapshotDelta::default(),
+                ));
             }
             if tok.used_count >= tok.max_uses {
-                return Ok(ApplyOutcome::Rejected {
-                    kind: RejectedKind::Conflict,
-                    message: "join token already consumed".into(),
-                });
+                return Ok((
+                    ApplyOutcome::Rejected {
+                        kind: RejectedKind::Conflict,
+                        message: "join token already consumed".into(),
+                    },
+                    SnapshotDelta::default(),
+                ));
             }
             tok.used_count = tok.used_count.saturating_add(1);
             let tok_bytes = encode(&tok)?;
@@ -185,6 +228,7 @@ fn apply_command_in_tx(
                 cert_record.serial.to_be_bytes().as_slice(),
                 cert_bytes.as_slice(),
             )?;
+            let issued_certs_count = cert_tbl.len()? as usize;
             drop(cert_tbl);
 
             let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
@@ -195,10 +239,19 @@ fn apply_command_in_tx(
                 audit,
             )?;
             meta.revision = meta.revision.saturating_add(1);
-            Ok(ApplyOutcome::Ok {
-                revision: meta.revision,
-                audit: Some(Box::new(entry)),
-            })
+            let delta = SnapshotDelta {
+                ca_root: Some(ca),
+                join_token: Some(tok),
+                issued_certs_count: Some(issued_certs_count),
+                ..SnapshotDelta::default()
+            };
+            Ok((
+                ApplyOutcome::Ok {
+                    revision: meta.revision,
+                    audit: Some(Box::new(entry)),
+                },
+                delta,
+            ))
         }
         ControllerCommand::RenewCert { cert_record, audit } => {
             let mut ca_tbl = tx.open_table(CA_STATE)?;
@@ -220,6 +273,7 @@ fn apply_command_in_tx(
                 cert_record.serial.to_be_bytes().as_slice(),
                 cert_bytes.as_slice(),
             )?;
+            let issued_certs_count = cert_tbl.len()? as usize;
             drop(cert_tbl);
 
             let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
@@ -230,10 +284,18 @@ fn apply_command_in_tx(
                 audit,
             )?;
             meta.revision = meta.revision.saturating_add(1);
-            Ok(ApplyOutcome::Ok {
-                revision: meta.revision,
-                audit: Some(Box::new(entry)),
-            })
+            let delta = SnapshotDelta {
+                ca_root: Some(ca),
+                issued_certs_count: Some(issued_certs_count),
+                ..SnapshotDelta::default()
+            };
+            Ok((
+                ApplyOutcome::Ok {
+                    revision: meta.revision,
+                    audit: Some(Box::new(entry)),
+                },
+                delta,
+            ))
         }
         ControllerCommand::UpsertAgent { record } => apply_upsert_agent(tx, meta, record),
         ControllerCommand::UpsertReplicaGroup { record } => {
@@ -241,16 +303,23 @@ fn apply_command_in_tx(
             let bytes = encode(&record)?;
             tbl.insert(record.group_id.as_bytes().as_slice(), bytes.as_slice())?;
             meta.revision = meta.revision.saturating_add(1);
-            Ok(ApplyOutcome::Ok {
-                revision: meta.revision,
-                audit: None,
-            })
+            let delta = SnapshotDelta {
+                replica_groups: vec![record],
+                ..SnapshotDelta::default()
+            };
+            Ok((
+                ApplyOutcome::Ok {
+                    revision: meta.revision,
+                    audit: None,
+                },
+                delta,
+            ))
         }
         ControllerCommand::RegisterOwner { owner, audit } => {
             let mut tbl = tx.open_table(OWNERS)?;
             let bytes = encode(&owner)?;
             if let Err(err) = insert_bounded(&mut tbl, &owner.pool, &bytes, MAX_RECORDS) {
-                return Ok(error_to_rejected(err));
+                return Ok((error_to_rejected(err), SnapshotDelta::default()));
             }
             drop(tbl);
             let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
@@ -261,10 +330,13 @@ fn apply_command_in_tx(
                 audit,
             )?;
             meta.revision = meta.revision.saturating_add(1);
-            Ok(ApplyOutcome::Ok {
-                revision: meta.revision,
-                audit: Some(Box::new(entry)),
-            })
+            Ok((
+                ApplyOutcome::Ok {
+                    revision: meta.revision,
+                    audit: Some(Box::new(entry)),
+                },
+                SnapshotDelta::default(),
+            ))
         }
         ControllerCommand::CreatePlacement { placement, audit } => {
             {
@@ -276,10 +348,13 @@ fn apply_command_in_tx(
                     .map(|entry| entry.value())
                     != Some(expected.as_slice())
                 {
-                    return Ok(ApplyOutcome::Rejected {
-                        kind: RejectedKind::Conflict,
-                        message: "place a registered owner with its exact binding".into(),
-                    });
+                    return Ok((
+                        ApplyOutcome::Rejected {
+                            kind: RejectedKind::Conflict,
+                            message: "place a registered owner with its exact binding".into(),
+                        },
+                        SnapshotDelta::default(),
+                    ));
                 }
             }
             let key = placement_key(&placement);
@@ -288,14 +363,14 @@ fn apply_command_in_tx(
                 if let Err(err) =
                     insert_bounded(&mut claims, &placement.owner.pool, &key, MAX_RECORDS)
                 {
-                    return Ok(error_to_rejected(err));
+                    return Ok((error_to_rejected(err), SnapshotDelta::default()));
                 }
             }
             {
                 let mut placements = tx.open_table(PLACEMENTS)?;
                 let bytes = encode(&placement)?;
                 if let Err(err) = insert_bounded(&mut placements, &key, &bytes, MAX_RECORDS) {
-                    return Ok(error_to_rejected(err));
+                    return Ok((error_to_rejected(err), SnapshotDelta::default()));
                 }
             }
             let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
@@ -306,16 +381,24 @@ fn apply_command_in_tx(
                 audit,
             )?;
             meta.revision = meta.revision.saturating_add(1);
-            Ok(ApplyOutcome::Ok {
-                revision: meta.revision,
-                audit: Some(Box::new(entry)),
-            })
+            let delta = SnapshotDelta {
+                placement: Some((key, placement)),
+                ..SnapshotDelta::default()
+            };
+            Ok((
+                ApplyOutcome::Ok {
+                    revision: meta.revision,
+                    audit: Some(Box::new(entry)),
+                },
+                delta,
+            ))
         }
         ControllerCommand::AdminAuditAndState {
             audit,
             agent_state_update,
             group_update,
         } => {
+            let mut delta = SnapshotDelta::default();
             if let Some((replica_id, new_state)) = agent_state_update {
                 let mut tbl = tx.open_table(AGENTS)?;
                 if let Some(mut rec) = decode_guard::<AgentRecord>(
@@ -328,12 +411,14 @@ fn apply_command_in_tx(
                     }
                     let bytes = encode(&rec)?;
                     tbl.insert(replica_id.as_bytes().as_slice(), bytes.as_slice())?;
+                    delta.agents.push(rec);
                 }
             }
             if let Some(group) = group_update {
                 let mut tbl = tx.open_table(REPLICA_GROUPS)?;
                 let bytes = encode(&group)?;
                 tbl.insert(group.group_id.as_bytes().as_slice(), bytes.as_slice())?;
+                delta.replica_groups.push(group);
             }
             let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
             let entry = append_audit_entry(
@@ -343,10 +428,13 @@ fn apply_command_in_tx(
                 audit,
             )?;
             meta.revision = meta.revision.saturating_add(1);
-            Ok(ApplyOutcome::Ok {
-                revision: meta.revision,
-                audit: Some(Box::new(entry)),
-            })
+            Ok((
+                ApplyOutcome::Ok {
+                    revision: meta.revision,
+                    audit: Some(Box::new(entry)),
+                },
+                delta,
+            ))
         }
         ControllerCommand::CommitFailoverUpdate {
             group_update,

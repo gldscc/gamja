@@ -6,7 +6,7 @@ mod system;
 
 use std::sync::{
     Arc, Mutex, Weak,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use crate::{Error, PAGE_BYTES, Result};
@@ -213,11 +213,21 @@ pub(crate) struct Budget {
 
 struct State {
     limits: Limits,
-    usage: Mutex<Stats>,
+    used_bytes: AtomicUsize,
+    cache_bytes: AtomicUsize,
+    peak_bytes: AtomicUsize,
+    reclaim_lock: Mutex<()>,
     reclaimers: Mutex<Vec<Weak<dyn Reclaimer>>>,
     elastic_reclaims_total: AtomicU64,
     elastic_reclaimed_bytes_total: AtomicU64,
     memory_denials_total: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReserveReject {
+    Overflow,
+    CacheFull,
+    MemoryFull,
 }
 
 #[forbid(unsafe_code)]
@@ -231,7 +241,10 @@ impl Budget {
         Ok(Self {
             state: Arc::new(State {
                 limits,
-                usage: Mutex::new(Stats::default()),
+                used_bytes: AtomicUsize::new(0),
+                cache_bytes: AtomicUsize::new(0),
+                peak_bytes: AtomicUsize::new(0),
+                reclaim_lock: Mutex::new(()),
                 reclaimers: Mutex::new(Vec::new()),
                 elastic_reclaims_total: AtomicU64::new(0),
                 elastic_reclaimed_bytes_total: AtomicU64::new(0),
@@ -255,11 +268,22 @@ impl Budget {
     }
 
     pub fn stats(&self) -> Stats {
-        *self
+        let used_bytes = self.state.used_bytes.load(Ordering::Acquire);
+        let cache_bytes = self
             .state
-            .usage
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .cache_bytes
+            .load(Ordering::Acquire)
+            .min(used_bytes);
+        let peak_bytes = self
+            .state
+            .peak_bytes
+            .load(Ordering::Acquire)
+            .max(used_bytes);
+        Stats {
+            used_bytes,
+            peak_bytes,
+            cache_bytes,
+        }
     }
 
     pub fn telemetry(&self) -> BudgetTelemetry {
@@ -279,77 +303,153 @@ impl Budget {
     }
 
     pub fn reserve(&self, bytes: usize, class: Class) -> Result<Lease> {
-        let mut round = 0usize;
-        let mut reclaim_stalled = false;
-        loop {
-            let deficit = {
-                let mut usage = self
-                    .state
-                    .usage
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                let Some(total) = usage.used_bytes.checked_add(bytes) else {
-                    drop(usage);
-                    if class == Class::General {
-                        self.state
-                            .memory_denials_total
-                            .fetch_add(1, Ordering::Relaxed);
+        match self.try_reserve_fast(bytes, class) {
+            Ok(lease) => Ok(lease),
+            Err(reject) => match class {
+                Class::Cache => Err(exhausted()),
+                Class::General => match reject {
+                    ReserveReject::Overflow => {
+                        self.record_denial(bytes, 0);
+                        Err(exhausted())
                     }
-                    return Err(exhausted());
-                };
-                let cache = if class == Class::Cache {
-                    usage.cache_bytes.checked_add(bytes).ok_or_else(exhausted)?
-                } else {
-                    usage.cache_bytes
-                };
-                if total <= self.state.limits.memory_bytes && cache <= self.state.limits.cache_bytes
-                {
-                    usage.used_bytes = total;
-                    usage.cache_bytes = cache;
-                    usage.peak_bytes = usage.peak_bytes.max(total);
+                    ReserveReject::MemoryFull | ReserveReject::CacheFull => {
+                        self.reserve_slow_general(bytes)
+                    }
+                },
+            },
+        }
+    }
+
+    fn try_reserve_fast(
+        &self,
+        bytes: usize,
+        class: Class,
+    ) -> std::result::Result<Lease, ReserveReject> {
+        if bytes == 0 {
+            return Ok(Lease {
+                state: self.state.clone(),
+                bytes: 0,
+                class,
+            });
+        }
+        if class == Class::Cache && !self.try_reserve_cache_counter(bytes) {
+            return Err(ReserveReject::CacheFull);
+        }
+
+        let mut current_used = self.state.used_bytes.load(Ordering::Relaxed);
+        loop {
+            let Some(total) = current_used.checked_add(bytes) else {
+                if class == Class::Cache {
+                    let prev = self.state.cache_bytes.fetch_sub(bytes, Ordering::AcqRel);
+                    debug_assert!(prev >= bytes, "cache_bytes underflow on rollback");
+                }
+                return Err(ReserveReject::Overflow);
+            };
+            if total > self.state.limits.memory_bytes {
+                if class == Class::Cache {
+                    let prev = self.state.cache_bytes.fetch_sub(bytes, Ordering::AcqRel);
+                    debug_assert!(prev >= bytes, "cache_bytes underflow on rollback");
+                }
+                return Err(ReserveReject::MemoryFull);
+            }
+            match self.state.used_bytes.compare_exchange_weak(
+                current_used,
+                total,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.state.peak_bytes.fetch_max(total, Ordering::Relaxed);
                     return Ok(Lease {
                         state: self.state.clone(),
                         bytes,
                         class,
                     });
                 }
+                Err(observed) => current_used = observed,
+            }
+        }
+    }
 
-                let non_cache_used = usage.used_bytes.saturating_sub(usage.cache_bytes);
-                let can_reclaim = class == Class::General
-                    && !reclaim_stalled
-                    && round < MAX_RECLAIM_ROUNDS
-                    && usage.cache_bytes > 0
-                    && non_cache_used
-                        .checked_add(bytes)
-                        .is_some_and(|needed| needed <= self.state.limits.memory_bytes);
+    fn try_reserve_cache_counter(&self, bytes: usize) -> bool {
+        let mut current_cache = self.state.cache_bytes.load(Ordering::Relaxed);
+        loop {
+            let Some(next_cache) = current_cache.checked_add(bytes) else {
+                return false;
+            };
+            if next_cache > self.state.limits.cache_bytes {
+                return false;
+            }
+            match self.state.cache_bytes.compare_exchange_weak(
+                current_cache,
+                next_cache,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current_cache = observed,
+            }
+        }
+    }
 
-                if !can_reclaim {
-                    let available = self
-                        .state
-                        .limits
-                        .memory_bytes
-                        .saturating_sub(usage.used_bytes);
-                    drop(usage);
-                    if class == Class::General {
-                        self.state
-                            .memory_denials_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        if model::io::trace::enabled()
-                            && let Some(trace) = model::io::trace::current()
-                        {
-                            trace.record_memory_denial(bytes, available);
-                        }
-                    }
+    fn reserve_slow_general(&self, bytes: usize) -> Result<Lease> {
+        let _reclaim_guard = self
+            .state
+            .reclaim_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut round = 0usize;
+        let mut reclaim_stalled = false;
+        loop {
+            match self.try_reserve_fast(bytes, Class::General) {
+                Ok(lease) => return Ok(lease),
+                Err(ReserveReject::Overflow) => {
+                    self.record_denial(bytes, 0);
                     return Err(exhausted());
                 }
+                Err(ReserveReject::MemoryFull | ReserveReject::CacheFull) => {}
+            }
 
-                total.saturating_sub(self.state.limits.memory_bytes)
+            let used = self.state.used_bytes.load(Ordering::Acquire);
+            let cache = self.state.cache_bytes.load(Ordering::Acquire);
+            let Some(total) = used.checked_add(bytes) else {
+                self.record_denial(bytes, 0);
+                return Err(exhausted());
             };
-            // `usage` lock is dropped before acquiring `reclaimers` or invoking cache reclaim.
+            if total <= self.state.limits.memory_bytes {
+                continue;
+            }
+
+            let non_cache_used = used.saturating_sub(cache);
+            let can_reclaim = !reclaim_stalled
+                && round < MAX_RECLAIM_ROUNDS
+                && cache > 0
+                && non_cache_used
+                    .checked_add(bytes)
+                    .is_some_and(|needed| needed <= self.state.limits.memory_bytes);
+
+            if !can_reclaim {
+                let available = self.state.limits.memory_bytes.saturating_sub(used);
+                self.record_denial(bytes, available);
+                return Err(exhausted());
+            }
+
+            let deficit = total.saturating_sub(self.state.limits.memory_bytes);
             if self.reclaim_cache(deficit) == 0 {
                 reclaim_stalled = true;
             }
             round += 1;
+        }
+    }
+
+    fn record_denial(&self, bytes: usize, available: usize) {
+        self.state
+            .memory_denials_total
+            .fetch_add(1, Ordering::Relaxed);
+        if model::io::trace::enabled()
+            && let Some(trace) = model::io::trace::current()
+        {
+            trace.record_memory_denial(bytes, available);
         }
     }
 
@@ -412,15 +512,7 @@ impl MemoryLease {
             self.merge(extra);
         } else {
             let difference = self.bytes - new_bytes;
-            let mut usage = self
-                .state
-                .usage
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            usage.used_bytes -= difference;
-            if self.class == Class::Cache {
-                usage.cache_bytes -= difference;
-            }
+            self.release_bytes(difference);
             self.bytes = new_bytes;
         }
         Ok(())
@@ -434,20 +526,24 @@ impl MemoryLease {
         self.bytes += other.bytes;
         other.bytes = 0;
     }
+
+    fn release_bytes(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let prev_used = self.state.used_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        debug_assert!(prev_used >= bytes, "used_bytes underflow");
+        if self.class == Class::Cache {
+            let prev_cache = self.state.cache_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            debug_assert!(prev_cache >= bytes, "cache_bytes underflow");
+        }
+    }
 }
 
 #[forbid(unsafe_code)]
 impl Drop for MemoryLease {
     fn drop(&mut self) {
-        let mut usage = self
-            .state
-            .usage
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        usage.used_bytes -= self.bytes;
-        if self.class == Class::Cache {
-            usage.cache_bytes -= self.bytes;
-        }
+        self.release_bytes(self.bytes);
     }
 }
 
@@ -565,5 +661,192 @@ mod tests {
         });
         budget.register_reclaimer(Arc::downgrade(&dead) as Weak<dyn Reclaimer>);
         assert_eq!(budget.state.reclaimers.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn atomic_budget_high_concurrency_stress_and_reclaim_recovery() {
+        use std::sync::Barrier;
+
+        struct PoolReclaimer {
+            leases: Mutex<Vec<Lease>>,
+        }
+        impl Reclaimer for PoolReclaimer {
+            fn reclaim(&self, deficit_bytes: usize) -> usize {
+                let mut evicted = Vec::new();
+                let mut freed = 0usize;
+                {
+                    let mut guard = self.leases.lock().unwrap();
+                    while freed < deficit_bytes {
+                        let Some(lease) = guard.pop() else {
+                            break;
+                        };
+                        freed += lease.bytes();
+                        evicted.push(lease);
+                    }
+                }
+                drop(evicted);
+                freed
+            }
+        }
+
+        // 1. Exact concurrent peak_bytes at synchronized barrier across 16 threads.
+        let limits = Limits::for_memory_budget(8 * 1024 * 1024).unwrap();
+        let budget = Budget::new(limits.clone()).unwrap();
+        let threads = 16usize;
+        let per_thread = 128 * 1024usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for idx in 0..threads {
+            let budget = budget.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let class = if idx % 2 == 0 {
+                    Class::General
+                } else {
+                    Class::Cache
+                };
+                let lease = budget.reserve(per_thread, class).unwrap();
+                barrier.wait();
+                let stats = budget.stats();
+                assert!(stats.used_bytes <= limits.memory_bytes);
+                assert!(stats.cache_bytes <= limits.cache_bytes);
+                assert!(stats.peak_bytes >= stats.used_bytes);
+                assert!(stats.peak_bytes <= limits.memory_bytes);
+                barrier.wait();
+                drop(lease);
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let peak_stats = budget.stats();
+        assert_eq!(peak_stats.used_bytes, 0);
+        assert_eq!(peak_stats.cache_bytes, 0);
+        assert_eq!(peak_stats.peak_bytes, threads * per_thread);
+
+        // 2. High-contention reserve/resize/drop storm mixing General, Cache, and oversized rejections.
+        let storm_limits = Limits::for_memory_budget(8 * 1024 * 1024).unwrap();
+        let storm_budget = Budget::new(storm_limits.clone()).unwrap();
+        let storm_threads = 16usize;
+        let storm_barrier = Arc::new(Barrier::new(storm_threads));
+        let mut storm_handles = Vec::with_capacity(storm_threads);
+        for tid in 0..storm_threads {
+            let budget = storm_budget.clone();
+            let barrier = storm_barrier.clone();
+            let limits = storm_limits.clone();
+            storm_handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut held = Vec::new();
+                for iter in 0..400usize {
+                    let size = 4096 * (1 + ((tid + iter) % 16));
+                    let class = if (tid + iter) % 3 == 0 {
+                        Class::Cache
+                    } else {
+                        Class::General
+                    };
+                    if let Ok(mut lease) = budget.reserve(size, class) {
+                        if iter % 5 == 0 {
+                            let _ = lease.resize(size / 2);
+                        } else if iter % 7 == 0 {
+                            let _ = lease.resize(size + 4096);
+                        }
+                        held.push(lease);
+                        if held.len() > 8 {
+                            held.remove(0);
+                        }
+                    }
+                    if iter % 20 == 0 {
+                        // Oversized cache request must fail without inflating used_bytes/denials.
+                        assert!(
+                            budget
+                                .reserve(limits.cache_bytes + 1, Class::Cache)
+                                .is_err()
+                        );
+                        let s = budget.stats();
+                        assert!(s.used_bytes <= limits.memory_bytes);
+                        assert!(s.cache_bytes <= limits.cache_bytes);
+                        assert!(s.cache_bytes <= s.used_bytes);
+                        assert!(s.peak_bytes <= limits.memory_bytes);
+                    }
+                }
+                drop(held);
+            }));
+        }
+        for handle in storm_handles {
+            handle.join().unwrap();
+        }
+        let after_storm = storm_budget.stats();
+        assert_eq!(after_storm.used_bytes, 0);
+        assert_eq!(after_storm.cache_bytes, 0);
+        assert!(after_storm.peak_bytes > 0);
+        assert!(after_storm.peak_bytes <= storm_limits.memory_bytes);
+        let denials_before = storm_budget.telemetry().memory_denials_total;
+        assert!(
+            storm_budget
+                .reserve(storm_limits.cache_bytes + 1, Class::Cache)
+                .is_err()
+        );
+        assert_eq!(
+            storm_budget.telemetry().memory_denials_total,
+            denials_before
+        );
+        let full_check = storm_budget
+            .reserve(storm_limits.memory_bytes, Class::General)
+            .unwrap();
+        drop(full_check);
+        assert_eq!(storm_budget.stats().used_bytes, 0);
+
+        // 3. Concurrent Class::General overflow with elastic Reclaimer recovery under contention.
+        let reclaim_limits = Limits::for_memory_budget(8 * 1024 * 1024).unwrap();
+        let reclaim_budget = Budget::new(reclaim_limits.clone()).unwrap();
+        let reclaimer = Arc::new(PoolReclaimer {
+            leases: Mutex::new(Vec::new()),
+        });
+        reclaim_budget.register_reclaimer(Arc::downgrade(&reclaimer) as Weak<dyn Reclaimer>);
+        {
+            let mut guard = reclaimer.leases.lock().unwrap();
+            let mut remaining = reclaim_limits.cache_bytes;
+            while remaining > 0 {
+                let chunk = remaining.min(64 * 1024);
+                guard.push(reclaim_budget.reserve(chunk, Class::Cache).unwrap());
+                remaining -= chunk;
+            }
+        }
+        assert_eq!(
+            reclaim_budget.stats().cache_bytes,
+            reclaim_limits.cache_bytes
+        );
+        assert!(reclaim_budget.reserve(1, Class::Cache).is_err());
+
+        let general_threads = 8usize;
+        let general_chunk = 768 * 1024usize; // 8 * 768 KiB = 6 MiB > 4 MiB remaining free
+        let general_barrier = Arc::new(Barrier::new(general_threads));
+        let mut general_handles = Vec::with_capacity(general_threads);
+        for _ in 0..general_threads {
+            let budget = reclaim_budget.clone();
+            let barrier = general_barrier.clone();
+            let limits = reclaim_limits.clone();
+            general_handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let lease = budget.reserve(general_chunk, Class::General).unwrap();
+                let stats = budget.stats();
+                assert!(stats.used_bytes <= limits.memory_bytes);
+                assert!(stats.cache_bytes <= limits.cache_bytes);
+                lease
+            }));
+        }
+        let general_leases: Vec<Lease> = general_handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        let telem = reclaim_budget.telemetry();
+        assert!(telem.elastic_reclaims_total >= 1);
+        assert!(telem.elastic_reclaimed_bytes_total >= 2 * 1024 * 1024);
+        assert!(telem.used_bytes <= reclaim_limits.memory_bytes as u64);
+        assert!(telem.cache_bytes <= reclaim_limits.cache_bytes as u64);
+        drop(general_leases);
+        drop(reclaimer);
+        assert_eq!(reclaim_budget.stats().used_bytes, 0);
+        assert_eq!(reclaim_budget.stats().cache_bytes, 0);
     }
 }

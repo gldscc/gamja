@@ -7,10 +7,12 @@ mod tests;
 use std::{
     mem::size_of,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
+
+use parking_lot::RwLock;
 
 use shard::{CachedPage, ENTRY_BYTES, ReclaimTier, Shard, address_hash, is_branch_page};
 
@@ -61,7 +63,7 @@ fn plan_geometry(cache_bytes: usize) -> CacheGeometry {
         }
         let actual_slots = shards * slots_per_shard;
         let metadata_bytes =
-            shards * (size_of::<Mutex<Shard>>() + Shard::metadata_bytes(slots_per_shard));
+            shards * (size_of::<RwLock<Shard>>() + Shard::metadata_bytes(slots_per_shard));
         if metadata_bytes
             .checked_add(actual_slots.saturating_mul(ENTRY_BYTES))
             .is_some_and(|total| total <= cache_bytes)
@@ -99,7 +101,7 @@ pub struct CacheTelemetry {
 /// and `Cache` registers as an elastic `Reclaimer` to yield memory under `Class::General`
 /// pressure in strict ROI order: `Small` -> `Main` (cold/warm Regular) -> `Branch`.
 pub(crate) struct Cache {
-    shards: Box<[Mutex<Shard>]>,
+    shards: Box<[RwLock<Shard>]>,
     shard_mask: usize,
     reclaim_cursor: AtomicUsize,
     hits: AtomicU64,
@@ -117,7 +119,7 @@ impl Cache {
         let geometry = plan_geometry(budget.limits().cache_bytes);
         let metadata_lease = budget.reserve(geometry.metadata_bytes, Class::Cache)?;
         let shards = (0..geometry.shards)
-            .map(|_| Mutex::new(Shard::new(geometry.slots_per_shard)))
+            .map(|_| RwLock::new(Shard::new(geometry.slots_per_shard)))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let shard_mask = geometry.shards.saturating_sub(1);
@@ -145,7 +147,7 @@ impl Cache {
         let mut main = 0u64;
         let mut ghost = 0u64;
         for shard in &self.shards {
-            let guard = shard.lock().unwrap_or_else(|error| error.into_inner());
+            let guard = shard.read();
             let (s, m, g) = guard.queue_counts();
             small = small.saturating_add(s as u64);
             main = main.saturating_add(m as u64);
@@ -164,10 +166,10 @@ impl Cache {
     pub fn clear(&self) {
         for shard in &self.shards {
             let drained = {
-                let mut guard = shard.lock().unwrap_or_else(|error| error.into_inner());
+                let mut guard = shard.write();
                 guard.clear()
             };
-            // Always drop leases outside the shard mutex.
+            // Always drop leases outside the shard lock.
             drop(drained);
         }
     }
@@ -197,7 +199,7 @@ impl Cache {
         let hash = address_hash(address);
         let shard = &self.shards[(hash as usize) & self.shard_mask];
         let entry = {
-            let guard = shard.try_lock().ok()?;
+            let guard = shard.try_read()?;
             guard.get(address, hash)?
         };
         let verified = entry.page.verified().ok()?;
@@ -218,7 +220,7 @@ impl Cache {
             None
         } else {
             let shard = &self.shards[(hash as usize) & self.shard_mask];
-            let guard = shard.lock().map_err(|_| super::lock_error())?;
+            let guard = shard.read();
             guard.get(address, hash)
         };
         if let Some(entry) = cached {
@@ -227,7 +229,7 @@ impl Cache {
             if result.is_err() {
                 let removed = {
                     let shard = &self.shards[(hash as usize) & self.shard_mask];
-                    let mut guard = shard.lock().map_err(|_| super::lock_error())?;
+                    let mut guard = shard.write();
                     guard.remove_if_ptr_eq(address, hash, &entry)
                 };
                 drop(removed);
@@ -268,7 +270,7 @@ impl Cache {
                 // Global cache or total budget is full: evict one victim from this shard,
                 // drop its Arc outside the lock to free its MemoryLease, then retry once.
                 let evicted = {
-                    let mut guard = shard.lock().map_err(|_| super::lock_error())?;
+                    let mut guard = shard.write();
                     if guard.contains(address, hash) {
                         return Ok(());
                     }
@@ -284,7 +286,7 @@ impl Cache {
 
         let entry = Arc::new(CachedPage::new(address, hash, page, lease));
         let evicted = {
-            let mut guard = shard.lock().map_err(|_| super::lock_error())?;
+            let mut guard = shard.write();
             if guard.contains(address, hash) {
                 Some(entry)
             } else {
@@ -314,7 +316,7 @@ impl Cache {
     fn counts(&self) -> shard::ShardCounts {
         let mut total = shard::ShardCounts::default();
         for shard in &self.shards {
-            let c = shard.lock().unwrap().counts();
+            let c = shard.read().counts();
             total.total += c.total;
             total.small += c.small;
             total.main += c.main;
@@ -330,7 +332,7 @@ impl Cache {
         assert!(slots > 0);
         let shards = choose_shard_count(slots);
         let slots_per_shard = slots.div_ceil(shards);
-        let meta = shards * (size_of::<Mutex<Shard>>() + Shard::metadata_bytes(slots_per_shard));
+        let meta = shards * (size_of::<RwLock<Shard>>() + Shard::metadata_bytes(slots_per_shard));
         meta + shards * slots_per_shard * ENTRY_BYTES
     }
 }
@@ -371,9 +373,7 @@ impl Reclaimer for Cache {
                     let want = per_shard.min(still_needed);
                     let idx = (start + offset) & self.shard_mask;
                     {
-                        let mut guard = self.shards[idx]
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner());
+                        let mut guard = self.shards[idx].write();
                         guard.reclaim_tier(tier, want, &mut victims);
                     }
                     // Drop evicted leases strictly outside every shard lock.

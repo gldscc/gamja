@@ -1,5 +1,5 @@
 //! Trusted drain-only graph rewrites. Ordinary requests cannot obtain this capability.
-use super::{Inner, Kind, Permit, Store, fenced, lock_error, reserve_working};
+use super::{Inner, Kind, Permit, Store, fenced, reserve_working};
 use crate::{Error, Result, budget::Class, device::Group};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
@@ -31,7 +31,7 @@ impl Store {
         &self,
         operation: impl FnOnce(&mut Maintenance<'_>) -> Result<T>,
     ) -> Result<T> {
-        let mut admission = self.inner.admission.lock().map_err(|_| lock_error())?;
+        let mut admission = self.inner.lock_admission()?;
         if !admission.draining || !admission.is_idle() {
             return Err(Error::ResourceExhausted(
                 "maintenance requires fully drained Store".into(),
@@ -45,8 +45,8 @@ impl Store {
         let _permit = Permit::new(self.inner.clone(), Kind::Writer);
         let _working = reserve_working(&self.inner)?;
         self.inner.cache.clear();
-        let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
-        self.inner.retire_published_reader()?;
+        let mut group = self.inner.lock_group()?;
+        self.inner.retire_published_reader();
         let id = group.id();
         group.maintenance_mode(true);
         let result = catch_unwind(AssertUnwindSafe(|| {

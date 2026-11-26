@@ -17,7 +17,7 @@ impl Store {
             &mut dyn FnMut(crate::Address, usize) -> Result<()>,
         ) -> Result<()>,
     ) -> Result<crate::device::CollectionStats> {
-        let mut admission = self.inner.admission.lock().map_err(|_| lock_error())?;
+        let mut admission = self.inner.lock_admission()?;
         if !admission.draining || !admission.is_idle() {
             return Err(Error::ResourceExhausted(
                 "collection requires fully drained Store".into(),
@@ -31,8 +31,8 @@ impl Store {
         let _permit = Permit::new(self.inner.clone(), Kind::Writer);
         let _working = reserve_working(&self.inner)?;
         self.inner.cache.clear();
-        let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
-        self.inner.retire_published_reader()?;
+        let mut group = self.inner.lock_group()?;
+        self.inner.retire_published_reader();
         let result = catch_unwind(AssertUnwindSafe(|| {
             group.collect_segments(|reader, mark| {
                 let source = super::Snapshot::from_reader(self.inner.clone(), reader.clone())?;
@@ -46,11 +46,7 @@ impl Store {
         match result {
             Ok(result) => {
                 if let Ok(stats) = &result {
-                    self.inner
-                        .pending_free
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .clear();
+                    self.inner.lock_pending_free()?.clear();
                     self.inner.pending_free_count.store(0, Ordering::Release);
                     self.inner
                         .last_pending_free_segments
@@ -76,7 +72,7 @@ impl Store {
             &dyn Fn() -> Result<()>,
         ) -> Result<()>,
     ) -> Result<Option<crate::device::CollectionStats>> {
-        let mut admission = self.inner.admission.lock().map_err(|_| lock_error())?;
+        let mut admission = self.inner.lock_admission()?;
         if self.is_fenced() {
             return Err(fenced());
         }
@@ -90,7 +86,7 @@ impl Store {
 
         let _permit = Permit::new(self.inner.clone(), Kind::Collection);
         let _working = reserve_working(&self.inner)?;
-        let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
+        let mut group = self.inner.lock_group()?;
         let generation = group.generation();
         if last == Some(generation) {
             return Ok(None);
@@ -110,7 +106,7 @@ impl Store {
             }
         };
 
-        self.inner.retire_published_reader()?;
+        self.inner.retire_published_reader();
         self.inner.cache.clear();
         let attempt = catch_unwind(AssertUnwindSafe(|| {
             group.collect_segments_checked(
@@ -123,11 +119,7 @@ impl Store {
         }));
         let (result, remember) = match attempt {
             Ok(Ok(stats)) => {
-                self.inner
-                    .pending_free
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clear();
+                self.inner.lock_pending_free()?.clear();
                 self.inner.pending_free_count.store(0, Ordering::Release);
                 self.inner
                     .last_pending_free_segments
@@ -154,11 +146,7 @@ impl Store {
         };
         if let Some(generation) = remember {
             drop(group);
-            self.inner
-                .admission
-                .lock()
-                .map_err(|_| lock_error())?
-                .last_capacity_sweep = Some(generation);
+            self.inner.lock_admission()?.last_capacity_sweep = Some(generation);
         }
         result
     }
@@ -169,11 +157,7 @@ impl Store {
         &self,
         operation: impl FnOnce(&mut crate::device::Group) -> Result<T>,
     ) -> Result<T> {
-        let mut admission = self
-            .inner
-            .admission
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut admission = self.inner.lock_admission()?;
         if !admission.draining || !admission.is_idle() {
             return Err(Error::ResourceExhausted(
                 "device maintenance requires a fully drained Store".to_owned(),
@@ -186,8 +170,8 @@ impl Store {
         drop(admission);
         let _permit = Permit::new(self.inner.clone(), Kind::Writer);
         let _working = reserve_working(&self.inner)?;
-        let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
-        self.inner.retire_published_reader()?;
+        let mut group = self.inner.lock_group()?;
+        self.inner.retire_published_reader();
         let root = group.root();
         let id = group.id();
         let before = group.stats();
@@ -267,7 +251,7 @@ impl Store {
     /// Publish/flush the same root. This never reclaims pages or authorizes device changes.
     pub fn checkpoint(&self) -> Result<u64> {
         let _permit = self.admit(Kind::Writer)?;
-        let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
+        let mut group = self.inner.lock_group()?;
         let root = group.root();
         let result = group.commit(root);
         self.inner.finish_online_commit(&group, result)
@@ -278,22 +262,14 @@ impl Store {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or(Error::InvalidArgument("drain timeout overflow"))?;
-        let mut admission = self
-            .inner
-            .admission
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut admission = self.inner.lock_admission()?;
         admission.draining = true;
         self.inner.changed.notify_all();
         if let Some(node) = self.inner.node_journal_admission.get() {
             // Node waiters check their own owner's state while holding the node queue lock.
             drop(admission);
             node.notify_waiters();
-            admission = self
-                .inner
-                .admission
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            admission = self.inner.lock_admission()?;
         }
         while !admission.is_idle() {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -303,19 +279,20 @@ impl Store {
                         .to_owned(),
                 ));
             }
-            let waited = self
-                .inner
-                .changed
-                .wait_timeout(admission, remaining)
-                .map_err(|_| lock_error())?;
+            let waited = admission
+                .wait_timeout(&self.inner.changed, remaining)
+                .map_err(|_| {
+                    self.inner.fenced.store(true, Ordering::Release);
+                    lock_error()
+                })?;
             admission = waited.0;
         }
         drop(admission);
         if self.is_fenced() {
             return Err(fenced());
         }
-        let mut group = self.inner.group.lock().map_err(|_| lock_error())?;
-        self.inner.retire_published_reader()?;
+        let mut group = self.inner.lock_group()?;
+        self.inner.retire_published_reader();
         let root = group.root();
         match group.commit(root) {
             Ok(generation) => Ok(generation),

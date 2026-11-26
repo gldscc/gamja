@@ -449,6 +449,56 @@ fn group_commit_rejects_stale_item_and_orders_preparing_barriers_and_partial_fil
     Ok(())
 }
 
+#[test]
+fn quorum_lock_poison_fences_runtime_fail_closed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = [dir.path().join("pool")];
+    let limits = Limits::default();
+    drop(Pool::create_image(&paths[0], 128 << 20, limits.clone())?);
+    let runtime = Runtime::open(&paths, limits)?;
+
+    let rt = runtime.clone();
+    let handle = thread::spawn(move || {
+        let _guard = rt.quorum.write().unwrap();
+        panic!("simulated panic while holding Runtime::quorum");
+    });
+    assert!(handle.join().is_err());
+    assert!(runtime.quorum.is_poisoned());
+
+    assert!(matches!(
+        runtime.require_writable(),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(runtime.fenced.load(Ordering::Acquire));
+    assert!(matches!(
+        runtime.require_healthy(),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        runtime.read_fence(),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(runtime.quorum().is_none());
+    assert!(!runtime.is_follower());
+
+    let credits = Credits::new(2, 1024 * 1024, 32 * 1024, [false, true, false])?;
+    assert!(matches!(
+        runtime.admit_put(
+            DatasetId(6),
+            "poisoned-key".into(),
+            ObjectCondition::Missing,
+            vec![],
+            credits.acquire(Class::S3, 1, 1)?,
+        ),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(matches!(
+        runtime.head_object(DatasetId(6), "poisoned-key"),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    Ok(())
+}
+
 fn wait(mut completion: Completion) -> Result<Outcome> {
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {

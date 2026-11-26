@@ -68,10 +68,11 @@ impl Publications {
         if self.active.load(Ordering::Acquire) < 2 {
             return Publication::Single(encoded);
         }
-        let mut waiting = self
-            .waiting
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let Ok(mut waiting) = self.waiting.lock() else {
+            return Publication::Done(Err(Error::OutcomeUnknown(
+                "paired native object publication lock poisoned".into(),
+            )));
+        };
         if let Some(peer) = waiting.take() {
             drop(waiting);
             return service.publish_pair(peer, target, encoded);
@@ -104,10 +105,11 @@ impl Publications {
             Ok(result) => result,
             Err(RecvTimeoutError::Disconnected) => Publication::Done(Err(missing_reply())),
             Err(RecvTimeoutError::Timeout) => {
-                let mut waiting = self
-                    .waiting
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
+                let Ok(mut waiting) = self.waiting.lock() else {
+                    return Publication::Done(Err(Error::OutcomeUnknown(
+                        "paired native object publication lock poisoned".into(),
+                    )));
+                };
                 if waiting.as_ref().is_some_and(|peer| peer.ticket == ticket) {
                     return Publication::Single(waiting.take().unwrap().encoded);
                 }

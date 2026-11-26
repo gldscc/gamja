@@ -14,7 +14,7 @@ impl ControllerStore {
         term: AuthorityTerm,
         command: &ControllerCommand,
     ) -> Result<ReplicatedBatch> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_inner()?;
         if term.0 < guard.meta.current_term {
             return Err(Error::Conflict("stale leader term during staging".into()));
         }
@@ -46,15 +46,17 @@ impl ControllerStore {
         batch.validate()?;
         let committed = guard.meta.committed_order;
         guard.log.append(batch.clone(), committed)?;
+        self.publish_cursor_snapshot(&guard);
         Ok(batch)
     }
 
     /// Roll back an uncommitted staged entry when quorum replication fails.
     pub fn rollback_uncommitted_from(&self, from_order: u64) -> Result<()> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_inner()?;
         let committed = guard.meta.committed_order;
         if from_order > committed {
             guard.log.truncate_from(from_order, committed)?;
+            self.publish_cursor_snapshot(&guard);
         }
         Ok(())
     }
@@ -66,7 +68,9 @@ impl ControllerStore {
         max_entries: usize,
         max_bytes: usize,
     ) -> (u64, Vec<ReplicatedBatch>, bool) {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(guard) = self.lock_inner() else {
+            return (0, Vec::new(), false);
+        };
         let earliest = guard.log.earliest_order();
         let mut out = Vec::new();
         let mut total_bytes = 0usize;
@@ -96,7 +100,7 @@ impl ControllerStore {
             ));
         }
 
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_inner()?;
         if batch.term.0 < guard.meta.current_term {
             return Ok(ReplicateReply::StaleTerm {
                 current_term: AuthorityTerm(guard.meta.current_term),
@@ -110,6 +114,7 @@ impl ControllerStore {
             save_raft_meta(&tx, &next)?;
             tx.commit()?;
             guard.meta = next;
+            self.publish_cursor_snapshot(&guard);
         }
 
         let (last_order, last_term) = guard
@@ -152,6 +157,7 @@ impl ControllerStore {
             let committed = guard.meta.committed_order;
             let trunc_at = committed.saturating_add(1);
             guard.log.truncate_from(trunc_at, committed)?;
+            self.publish_cursor_snapshot(&guard);
             let (new_last, new_term) = guard
                 .log
                 .last_cursor(guard.meta.applied_order, guard.meta.applied_term);
@@ -163,6 +169,7 @@ impl ControllerStore {
         }
 
         // If an uncommitted entry already exists at `batch_order`, replace uncommitted suffix if needed.
+        let mut log_mutated = false;
         if last_order >= batch_order {
             let same = guard
                 .log
@@ -172,10 +179,12 @@ impl ControllerStore {
                 let committed = guard.meta.committed_order;
                 guard.log.truncate_from(batch_order, committed)?;
                 guard.log.append(batch.clone(), committed)?;
+                log_mutated = true;
             }
         } else {
             let committed = guard.meta.committed_order;
             guard.log.append(batch.clone(), committed)?;
+            log_mutated = true;
         }
 
         let (new_last_order, _) = guard
@@ -183,7 +192,9 @@ impl ControllerStore {
             .last_cursor(guard.meta.applied_order, guard.meta.applied_term);
         let target_commit = batch.leader_commit.min(new_last_order);
         if target_commit > guard.meta.applied_order {
-            apply_locked(&self.db, &mut guard, target_commit)?;
+            apply_locked(&self.db, &self.snapshot, &mut guard, target_commit)?;
+        } else if log_mutated {
+            self.publish_cursor_snapshot(&guard);
         }
 
         Ok(ReplicateReply::Accepted {
@@ -194,12 +205,12 @@ impl ControllerStore {
 
     /// Advance `committed_order` and deterministically apply all entries up to `target_commit`.
     pub fn apply_committed_up_to(&self, target_commit: u64) -> Result<Vec<(u64, ApplyOutcome)>> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_inner()?;
         let (last_order, _) = guard
             .log
             .last_cursor(guard.meta.applied_order, guard.meta.applied_term);
         let capped = target_commit.min(last_order);
-        apply_locked(&self.db, &mut guard, capped)
+        apply_locked(&self.db, &self.snapshot, &mut guard, capped)
     }
 
     /// Serve `QuorumReplica::fetch_log` from the bounded local 4 MiB catch-up log.
@@ -208,7 +219,7 @@ impl ControllerStore {
         if req.group != self.group_id {
             return Err(Error::InvalidArgument("FetchLog group mismatch"));
         }
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.lock_inner()?;
         if req.min_term.0 > guard.meta.current_term {
             return Err(Error::Conflict(
                 "controller replica has not observed requested min_term".into(),

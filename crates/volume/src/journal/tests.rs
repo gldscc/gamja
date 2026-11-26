@@ -979,3 +979,62 @@ fn zero_copy_batch_commit_borrowed_write_and_owned_replay() -> Result<()> {
     assert_eq!(&out_b, b"pay-beta");
     Ok(())
 }
+
+#[test]
+fn shard_state_and_writer_poison_fail_closed_with_fencing() -> Result<()> {
+    // 1. Poisoning Shard::state fences the shard and rejects all subsequent state/append calls.
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("poison-state");
+        let store = create_pool(dir.path());
+        let shard = Arc::new(Shard::create_segmented(&path, store, 0)?);
+
+        let shard_bg = Arc::clone(&shard);
+        let panicked = thread::spawn(move || {
+            let _guard = shard_bg.state.lock().unwrap();
+            panic!("simulated panic while holding shard state lock");
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert!(shard.state.is_poisoned());
+
+        assert!(matches!(shard.has_pending(), Err(Error::OutcomeUnknown(_))));
+        assert!(shard.fenced.load(Ordering::Acquire));
+        assert!(matches!(shard.healthy(), Err(Error::OutcomeUnknown(_))));
+        assert!(matches!(shard.free_slots(), Err(Error::OutcomeUnknown(_))));
+        assert!(matches!(
+            shard.operation_id_at(0, 0),
+            Err(Error::OutcomeUnknown(_))
+        ));
+        assert!(matches!(
+            shard.append(b"after-state-poison").map(|_| ()),
+            Err(Error::OutcomeUnknown(_))
+        ));
+    }
+
+    // 2. Poisoning Shard::writer fences the shard and rejects append/publish paths.
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("poison-writer");
+        let store = create_pool(dir.path());
+        let shard = Arc::new(Shard::create_segmented(&path, store, 0)?);
+
+        let shard_bg = Arc::clone(&shard);
+        let panicked = thread::spawn(move || {
+            let _guard = shard_bg.writer.lock().unwrap();
+            panic!("simulated panic while holding shard writer lock");
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert!(shard.writer.is_poisoned());
+
+        assert!(matches!(
+            shard.append(b"after-writer-poison").map(|_| ()),
+            Err(Error::OutcomeUnknown(_))
+        ));
+        assert!(shard.fenced.load(Ordering::Acquire));
+        assert!(matches!(shard.healthy(), Err(Error::OutcomeUnknown(_))));
+    }
+
+    Ok(())
+}

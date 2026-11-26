@@ -26,10 +26,9 @@ impl ApprovalJournal {
             ));
         }
         let snapshot = lanes[0].store.snapshot()?;
-        let visible = [
-            lanes[0].state()?.committed.sequence,
-            lanes[1].state()?.committed.sequence,
-        ];
+        let lane0_seq = lanes[0].state()?.committed.sequence;
+        let lane1_seq = lanes[1].state()?.committed.sequence;
+        let visible = [lane0_seq, lane1_seq];
         let mut streams = [
             Replay::new(&lanes[0], visible[0])?,
             Replay::new(&lanes[1], visible[1])?,

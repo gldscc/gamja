@@ -10,7 +10,9 @@ publish = false
 test-fast-sync = []
 
 [dependencies]
+arc-swap = "1.9.5"
 model = { path = "../model" }
+parking_lot = "0.12.5"
 blake3 = "1.8.7"
 getrandom = "0.4"
 rustix = { version="1", features=["fs", "thread", "time"] }

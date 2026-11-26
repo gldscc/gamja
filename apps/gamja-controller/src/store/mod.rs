@@ -1,6 +1,7 @@
 //! Durable `gamja-controller` state store:
 //! - 64 MiB sparse `volume::Store` + `kv::Database` (`NAMESPACE = b"gamja-controller/v2"`)
 //! - Bounded 4 MiB local `CatchupLog` file (`catchup.log`) for Raft-lite quorum replication
+//! - Wait-free `ArcSwap<ControllerReadSnapshot>` read projections separated from writer/WAL I/O
 //! - Zero `pool` dependency, zero external database.
 
 mod apply;
@@ -9,21 +10,24 @@ mod catchup;
 mod commands;
 mod queries;
 mod replication;
+mod snapshot;
 
 #[cfg(test)]
 mod tests;
 
 pub use commands::{AgentRoleUpdate, ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind};
 
+use arc_swap::ArcSwap;
 use catchup::CatchupLog;
 use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
 use kv::{Database, Table, TableDefinition};
 use model::{Error, Result};
 use serde::Serialize;
+use snapshot::{ControllerReadSnapshot, build_snapshot_from_db};
 use std::{
     fs, io,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 use transport::control::Placement;
 use volume::{Limits, Store, device::Group};
@@ -61,6 +65,7 @@ pub struct ControllerStore {
     pub(in crate::store) replica_id: ReplicaId,
     pub(in crate::store) db: Database,
     pub(in crate::store) inner: Mutex<StoreInner>,
+    pub(in crate::store) snapshot: ArcSwap<ControllerReadSnapshot>,
 }
 
 pub(in crate::store) struct StoreInner {
@@ -96,12 +101,14 @@ impl ControllerStore {
 
         let meta = read_raft_meta(&db)?;
         let log = CatchupLog::open(log_path)?;
+        let initial_snapshot = build_snapshot_from_db(&db, &meta, &log)?;
 
         let store = Self {
             group_id,
             replica_id,
             db,
             inner: Mutex::new(StoreInner { meta, log }),
+            snapshot: ArcSwap::from_pointee(initial_snapshot),
         };
 
         // Replay any already-committed entries from catchup.log that had not yet applied to KV.
@@ -121,18 +128,25 @@ impl ControllerStore {
     }
 
     pub fn raft_meta(&self) -> RaftMeta {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .meta
-            .clone()
+        self.snapshot.load().meta.clone()
     }
 
     pub fn last_log_cursor(&self) -> (u64, AuthorityTerm) {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .log
-            .last_cursor(guard.meta.applied_order, guard.meta.applied_term)
+        self.snapshot.load().last_cursor
+    }
+
+    pub(in crate::store) fn lock_inner(&self) -> Result<MutexGuard<'_, StoreInner>> {
+        self.inner
+            .lock()
+            .map_err(|_| Error::OutcomeUnknown("controller store mutex poisoned".into()))
+    }
+
+    pub(in crate::store) fn publish_cursor_snapshot(&self, guard: &StoreInner) {
+        let next = self
+            .snapshot
+            .load()
+            .with_cursor_and_meta(&guard.meta, &guard.log);
+        self.snapshot.store(Arc::new(next));
     }
 
     pub fn persist_term_and_vote(
@@ -140,7 +154,7 @@ impl ControllerStore {
         new_term: u64,
         voted_for: Option<ReplicaId>,
     ) -> Result<RaftMeta> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock_inner()?;
         if new_term < guard.meta.current_term {
             return Err(Error::Conflict("cannot regress persisted Raft term".into()));
         }
@@ -151,6 +165,7 @@ impl ControllerStore {
         save_raft_meta(&tx, &next)?;
         tx.commit()?;
         guard.meta = next.clone();
+        self.publish_cursor_snapshot(&guard);
         Ok(next)
     }
 }
@@ -227,10 +242,18 @@ pub(super) fn insert_bounded(
 }
 
 pub(super) fn placement_key(placement: &Placement) -> [u8; 28] {
+    placement_key_parts(
+        placement.gateway_pool,
+        placement.owner.dataset,
+        placement.shard,
+    )
+}
+
+pub(super) fn placement_key_parts(gateway_pool: [u8; 16], dataset: u64, shard: u32) -> [u8; 28] {
     let mut key = [0; 28];
-    key[..16].copy_from_slice(&placement.gateway_pool);
-    key[16..24].copy_from_slice(&placement.owner.dataset.to_be_bytes());
-    key[24..].copy_from_slice(&placement.shard.to_be_bytes());
+    key[..16].copy_from_slice(&gateway_pool);
+    key[16..24].copy_from_slice(&dataset.to_be_bytes());
+    key[24..].copy_from_slice(&shard.to_be_bytes());
     key
 }
 

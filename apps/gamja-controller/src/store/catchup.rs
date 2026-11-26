@@ -9,6 +9,12 @@ use std::{
     path::PathBuf,
 };
 
+#[cfg(test)]
+use std::sync::Arc;
+
+#[cfg(test)]
+pub(super) type SyncHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Bounded 4 MiB durable local log storing `ReplicatedBatch`es and their pre-encoded frames
 /// for peer catch-up and restart recovery.
 pub(super) struct CatchupLog {
@@ -16,6 +22,8 @@ pub(super) struct CatchupLog {
     pub(super) append_file: Option<File>,
     pub(super) batches: BTreeMap<u64, (ReplicatedBatch, Bytes)>,
     pub(super) approx_bytes: usize,
+    #[cfg(test)]
+    pub(super) sync_hook: Option<SyncHook>,
 }
 
 pub(super) fn batch_entry_term(batch: &ReplicatedBatch) -> AuthorityTerm {
@@ -97,6 +105,8 @@ impl CatchupLog {
             append_file: None,
             batches,
             approx_bytes,
+            #[cfg(test)]
+            sync_hook: None,
         })
     }
 
@@ -164,8 +174,14 @@ impl CatchupLog {
         if self.approx_bytes > MAX_CATCHUP_LOG_BYTES {
             self.compact_and_rewrite(committed_order)?;
         } else {
+            #[cfg(test)]
+            let sync_hook = self.sync_hook.clone();
             let file = self.ensure_append_file()?;
             file.write_all(&frame)?;
+            #[cfg(test)]
+            if let Some(hook) = sync_hook {
+                hook();
+            }
             file.sync_all()?;
         }
         Ok(())
@@ -215,6 +231,10 @@ impl CatchupLog {
         for (_, frame) in self.batches.values() {
             file.write_all(frame)?;
             total += frame.len();
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.sync_hook {
+            hook();
         }
         file.sync_all()?;
         drop(file);
