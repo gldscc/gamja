@@ -188,6 +188,15 @@ pub struct WriteOp {
     pub precondition: Option<WritePrecondition>,
 }
 
+/// Borrowed zero-copy write item for [`FilesPort::write_group_slices`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteSlice<'a> {
+    pub inode: u64,
+    pub offset: u64,
+    pub data: &'a [u8],
+    pub precondition: Option<&'a WritePrecondition>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PropertyChange {
@@ -489,6 +498,22 @@ pub trait FilesPort: Send + Sync {
     ) -> FilesResult<FileAttributes>;
     /// Atomic FILE_SYNC4 multi-write batch with per-inode precondition verification.
     fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError>;
+    /// Borrowed zero-copy variant of [`FilesPort::write_group`].
+    fn write_group_slices(
+        &self,
+        ops: &[WriteSlice<'_>],
+    ) -> std::result::Result<Vec<usize>, WriteGroupError> {
+        let owned: Vec<WriteOp> = ops
+            .iter()
+            .map(|op| WriteOp {
+                inode: op.inode,
+                offset: op.offset,
+                data: op.data.to_vec(),
+                precondition: op.precondition.cloned(),
+            })
+            .collect();
+        self.write_group(&owned)
+    }
     fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>>;
     fn properties_patch(
         &self,
@@ -657,6 +682,12 @@ impl<T: FilesPort + ?Sized> FilesPort for Arc<T> {
     }
     fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
         (**self).write_group(ops)
+    }
+    fn write_group_slices(
+        &self,
+        ops: &[WriteSlice<'_>],
+    ) -> std::result::Result<Vec<usize>, WriteGroupError> {
+        (**self).write_group_slices(ops)
     }
     fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>> {
         (**self).properties_get(inode)

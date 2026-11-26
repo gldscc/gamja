@@ -12,6 +12,99 @@ pub(super) use codec::{BRANCH_MAX_CHILDREN, LEAF_MAX_ENTRIES, leaf_encoded_bytes
 pub(super) use key::{Key, KeyData, KeyRef};
 pub(super) use value::{Value, ValueRef};
 pub(super) const INLINE: usize = 256;
+
+/// Compact inline byte storage that keeps small keys/values out of the heap allocator
+/// while preserving a `Vec<u8>` fallback up to `INLINE` bytes.
+#[derive(Clone, Debug)]
+pub(crate) enum InlineBytes<const N: usize> {
+    Inline { len: u8, bytes: [u8; N] },
+    Heap(Vec<u8>),
+}
+
+impl<const N: usize> InlineBytes<N> {
+    #[inline]
+    pub(crate) fn from_slice(src: &[u8]) -> Self {
+        if src.len() <= N {
+            let mut bytes = [0u8; N];
+            bytes[..src.len()].copy_from_slice(src);
+            Self::Inline {
+                len: src.len() as u8,
+                bytes,
+            }
+        } else {
+            Self::Heap(src.to_vec())
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_vec(v: Vec<u8>) -> Self {
+        if v.len() <= N {
+            Self::from_slice(&v)
+        } else {
+            Self::Heap(v)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            Self::Heap(bytes) => bytes.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Inline { len, bytes } => bytes[..usize::from(len)].to_vec(),
+            Self::Heap(bytes) => bytes,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Heap(bytes) => bytes.len(),
+        }
+    }
+}
+
+impl<const N: usize> PartialEq for InlineBytes<N> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<const N: usize> Eq for InlineBytes<N> {}
+
+impl<const N: usize> AsRef<[u8]> for InlineBytes<N> {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl<const N: usize> std::ops::Deref for InlineBytes<N> {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl<const N: usize> From<&[u8]> for InlineBytes<N> {
+    fn from(value: &[u8]) -> Self {
+        Self::from_slice(value)
+    }
+}
+
+impl<const N: usize> From<Vec<u8>> for InlineBytes<N> {
+    fn from(value: Vec<u8>) -> Self {
+        Self::from_vec(value)
+    }
+}
 pub(super) fn header(page: &crate::page::VerifiedPage) -> Result<Header> {
     let header = page.header();
     if header.level as usize >= MAX_DEPTH || header.count == 0 {
@@ -228,10 +321,11 @@ impl Node {
                     if d.position() != expected_offset {
                         return Err(corrupt("leaf offset directory mismatch"));
                     }
-                    let key = Key::decode(&mut d)?;
+                    let key = KeyRef::decode(&mut d)?;
                     if tags[index] != key.tag() {
                         return Err(corrupt("leaf key tag mismatch"));
                     }
+                    let key = key.owned();
                     let value = Value::decode(&mut d)?;
                     entries.push(Entry { key, value });
                 }
@@ -294,5 +388,130 @@ impl Node {
             }
         }
         Ok(low.saturating_sub(1))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::{
+        PAGE_BYTES,
+        device::Group,
+        tree::{Mutation, Tree},
+    };
+
+    #[test]
+    fn inline_key_value_borrowed_lookup_and_roundtrip() -> Result<()> {
+        assert!(std::mem::size_of::<Key>() <= 72);
+        assert!(std::mem::size_of::<Value>() <= 64);
+
+        // Verify compact InlineBytes storage vs Heap fallback boundaries for both Key(62) and Value(54).
+        let k_compact = KeyRef::Inline(&[b'k'; 62]).owned();
+        let k_heap = KeyRef::Inline(&[b'k'; 63]).owned();
+        assert!(matches!(k_compact, Key::Inline(InlineBytes::Inline { .. })));
+        assert!(matches!(k_heap, Key::Inline(InlineBytes::Heap(_))));
+        assert_ne!(k_compact, k_heap);
+        assert_eq!(
+            KeyRef::Inline(&[b'k'; 62]).owned(),
+            Key::Inline(InlineBytes::Heap(vec![b'k'; 62]))
+        );
+
+        let v_compact = ValueRef::Inline(&[b'v'; 54]).owned();
+        let v_heap = ValueRef::Inline(&[b'v'; 55]).owned();
+        assert!(matches!(
+            v_compact,
+            Value::Inline(InlineBytes::Inline { .. })
+        ));
+        assert!(matches!(v_heap, Value::Inline(InlineBytes::Heap(_))));
+        assert_eq!(
+            ValueRef::Inline(&[b'v'; 54]).owned(),
+            Value::Inline(InlineBytes::Heap(vec![b'v'; 54]))
+        );
+
+        // Full tree roundtrip across empty, compact inline, heap inline (up to 256), packed, and external.
+        let dir = tempfile::tempdir()?;
+        let mut group = Group::create_image(dir.path().join("tree-inline"), 32 << 20)?;
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = vec![
+            (b"p/00-empty".to_vec(), Vec::new()),
+            (b"p/01-v54".to_vec(), vec![1u8; 54]),
+            (b"p/02-v55".to_vec(), vec![2u8; 55]),
+            (vec![b'p'; 62], vec![3u8; 256]),
+            (vec![b'q'; 63], vec![4u8; PAGE_BYTES]),
+            (vec![b'r'; 256], vec![5u8; 6000]),
+            (vec![b's'; 4096], vec![6u8; 17]),
+        ];
+        let mut tree = Tree::empty();
+        for (k, v) in &rows {
+            tree = tree.insert(&mut group, k, v)?;
+        }
+
+        // Identical inline insert is a no-op without extra page writes or inline read copies.
+        let before_copies = Value::inline_read_copies();
+        let before_tail = group.stats().devices[0].append_tail;
+        let same = tree.insert(&mut group, b"p/01-v54", &[1u8; 54])?;
+        assert_eq!(same, tree);
+        assert_eq!(Value::inline_read_copies(), before_copies);
+        assert_eq!(group.stats().devices[0].append_tail, before_tail);
+
+        // Point lookup + visit_inline_sorted + Cursor::next_where + visit_prefix_changes.
+        for (k, v) in &rows {
+            assert_eq!(tree.get(&group, k)?.as_deref(), Some(v.as_slice()));
+        }
+        let sorted_keys: Vec<&[u8]> = vec![b"p/00-empty", b"p/01-v54", b"p/02-v55"];
+        let mut visited = Vec::new();
+        tree.visit_inline_sorted(&group, &sorted_keys, |idx, val| {
+            visited.push((idx, val.map(<[u8]>::to_vec)));
+            Ok(())
+        })?;
+        assert_eq!(
+            visited,
+            vec![
+                (0, Some(Vec::new())),
+                (1, Some(vec![1u8; 54])),
+                (2, Some(vec![2u8; 55])),
+            ]
+        );
+
+        let mut cursor = tree.cursor(None)?;
+        let mut filtered = Vec::new();
+        while let Some((k, v)) = cursor.next_where(&group, |k| k.starts_with(b"p/01"))? {
+            filtered.push((k, v));
+        }
+        assert_eq!(filtered, vec![(b"p/01-v54".to_vec(), vec![1u8; 54])]);
+
+        // Prefix delta with inline values avoids inline read copies and captures all changes.
+        let next = tree.apply_batch(
+            &mut group,
+            &[
+                Mutation {
+                    key: b"p/01-v54",
+                    value: Some(&[9u8; 40]),
+                },
+                Mutation {
+                    key: b"p/02-v55",
+                    value: None,
+                },
+                Mutation {
+                    key: b"p/03-new",
+                    value: Some(&[8u8; 200]),
+                },
+            ],
+        )?;
+        let mut delta = Vec::new();
+        let before_delta_copies = Value::inline_read_copies();
+        tree.visit_prefix_changes(&group, &next, &group, b"p/", |k, v| {
+            delta.push((k.to_vec(), v.map(<[u8]>::to_vec)));
+            Ok(())
+        })?;
+        assert_eq!(Value::inline_read_copies(), before_delta_copies);
+        assert_eq!(
+            delta,
+            vec![
+                (b"p/01-v54".to_vec(), Some(vec![9u8; 40])),
+                (b"p/02-v55".to_vec(), None),
+                (b"p/03-new".to_vec(), Some(vec![8u8; 200])),
+            ]
+        );
+        Ok(())
     }
 }

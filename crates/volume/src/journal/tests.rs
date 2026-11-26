@@ -507,7 +507,7 @@ fn independent_shards_payload_hashing_and_proof_coalescing_checks() -> Result<()
             .mutation(),
         b"second"
     );
-    different.mutation[0] ^= 1;
+    different.mutation.to_mut()[0] ^= 1;
     shard.log.write_all_at(&different.encode(), second)?;
     assert!(matches!(
         shard.record(sequence, prior.sequence()),
@@ -887,5 +887,95 @@ fn torn_tail_batch_truncates_cleanly_while_mid_gap_fails_closed() -> Result<()> 
         Shard::open(&path, reopen_pool(dir.path()), 0),
         Err(Error::Corruption(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn zero_copy_batch_commit_borrowed_write_and_owned_replay() -> Result<()> {
+    use std::borrow::Cow;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("zero-copy-batch");
+    let store = create_pool(dir.path());
+    let shard = Shard::create_segmented(&path, store.clone(), 0)?;
+
+    // 1. Verify RecordData borrows item.encoded without heap copy on write and decodes as Cow::Owned.
+    let mut m_a = *b"alpha-mutation-payload";
+    let mut m_b = *b"beta-mutation-payload";
+    let ptr_a = m_a.as_ptr();
+    let ptr_b = m_b.as_ptr();
+    let borrowed_a = RecordData {
+        incarnation: shard.identity.incarnation,
+        offset: HEADER,
+        bytes: 0,
+        payload_hash: *blake3::hash(b"").as_bytes(),
+        mutation: Cow::Borrowed(&m_a),
+        batch_start: 1,
+        batch_len: 2,
+        cut: format::Cursor {
+            sequence: 1,
+            tail: HEADER,
+        },
+    };
+    let borrowed_b = RecordData {
+        incarnation: shard.identity.incarnation,
+        offset: HEADER,
+        bytes: 0,
+        payload_hash: *blake3::hash(b"").as_bytes(),
+        mutation: Cow::Borrowed(&m_b),
+        batch_start: 1,
+        batch_len: 2,
+        cut: format::Cursor {
+            sequence: 2,
+            tail: HEADER,
+        },
+    };
+    assert!(matches!(borrowed_a.mutation, Cow::Borrowed(_)));
+    assert_eq!(borrowed_a.mutation().as_ptr(), ptr_a);
+    assert_eq!(borrowed_b.mutation().as_ptr(), ptr_b);
+
+    let encoded_a = borrowed_a.encode();
+    let decoded_a = Record::decode(&encoded_a, shard.identity)?.expect("valid record");
+    assert!(matches!(decoded_a.mutation, Cow::Owned(_)));
+    assert_eq!(decoded_a.mutation(), &m_a);
+    assert_eq!(decoded_a.sequence(), 1);
+    assert_eq!(decoded_a.batch_start(), 1);
+    assert_eq!(decoded_a.batch_len(), 2);
+
+    // 2. Roundtrip batch commit (fused path when supported, unfused fallback otherwise) + WAL replay.
+    let p_a = [b"pay-alpha".as_slice()];
+    let p_b = [b"pay-beta".as_slice()];
+    let mut items = [
+        BatchPayload {
+            encoded: &mut m_a,
+            descriptor: &[],
+            frames: &p_a,
+        },
+        BatchPayload {
+            encoded: &mut m_b,
+            descriptor: &[],
+            frames: &p_b,
+        },
+    ];
+    let published = shard.publish_batch(&mut items, |_| Ok(()))?;
+    assert_eq!(published.len(), 2);
+    assert_eq!(published[0].mutation(), b"alpha-mutation-payload");
+    assert_eq!(published[1].mutation(), b"beta-mutation-payload");
+    drop((published, shard, store));
+
+    let reopened = Shard::open(&path, reopen_pool(dir.path()), 0)?;
+    assert_eq!(reopened.state()?.committed.sequence, 2);
+    let r1 = reopened.record(1, 0)?.unwrap();
+    let r2 = reopened.record(2, 0)?.unwrap();
+    assert!(matches!(r1.mutation, Cow::Owned(_)));
+    assert!(matches!(r2.mutation, Cow::Owned(_)));
+    assert_eq!(r1.mutation(), b"alpha-mutation-payload");
+    assert_eq!(r2.mutation(), b"beta-mutation-payload");
+    let mut out_a = [0u8; 9];
+    let mut out_b = [0u8; 8];
+    reopened.read_payload(r1.extent(), &mut out_a)?;
+    reopened.read_payload(r2.extent(), &mut out_b)?;
+    assert_eq!(&out_a, b"pay-alpha");
+    assert_eq!(&out_b, b"pay-beta");
     Ok(())
 }

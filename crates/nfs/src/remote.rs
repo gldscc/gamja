@@ -21,7 +21,7 @@ use contracts::{
     files::{
         FileAttributes, FileKind, FileSetAttributes, FileTime, FilesError, FilesExportInfo,
         FilesPort, MAX_DIR_PAGE_LIMIT, MAX_WRITE_GROUP_OPS, WriteGroupError as PortWriteGroupError,
-        WriteOp, WritePrecondition,
+        WritePrecondition, WriteSlice,
     },
     routing::ShardId,
 };
@@ -149,12 +149,13 @@ impl RemoteExport {
     }
 }
 
-struct RemotePreparedWriteGroup {
+struct RemotePreparedWriteGroup<'a> {
     port: Arc<dyn FilesPort>,
-    ops: Vec<(u64, u64, Vec<u8>)>,
+    ops: [(u64, u64, &'a [u8]); MAX_WRITE_GROUP_OPS],
+    len: usize,
 }
 
-impl PreparedWriteBatch for RemotePreparedWriteGroup {
+impl PreparedWriteBatch for RemotePreparedWriteGroup<'_> {
     fn publish(self: Box<Self>, check: &dyn Fn(&Attributes) -> Result<()>) -> Result<Vec<usize>> {
         self.publish_group(check).map_err(|failure| match failure {
             WriteGroupError::Rejected { error, .. } | WriteGroupError::Failed(error) => error,
@@ -166,11 +167,12 @@ impl PreparedWriteBatch for RemotePreparedWriteGroup {
         check: &dyn Fn(&Attributes) -> Result<()>,
     ) -> WriteGroupResult {
         // Verify caller-supplied attribute checks per unique inode before dispatching the
-        // remote write_group, and bind each WriteOp's expected_generation so the owner
+        // remote write_group_slices, and bind each WriteSlice's expected_generation so the owner
         // re-checks freshness atomically under its publication guard.
-        let mut generations: BTreeMap<u64, u64> = BTreeMap::new();
-        for &(inode, _, _) in &self.ops {
-            if generations.contains_key(&inode) {
+        let ops = &self.ops[..self.len];
+        let mut preconditions: BTreeMap<u64, WritePrecondition> = BTreeMap::new();
+        for &(inode, _, _) in ops {
+            if preconditions.contains_key(&inode) {
                 continue;
             }
             let attrs =
@@ -182,25 +184,32 @@ impl PreparedWriteBatch for RemotePreparedWriteGroup {
                         error: map_files_error(e),
                     })?;
             check(&attrs).map_err(|error| WriteGroupError::Rejected { inode, error })?;
-            generations.insert(inode, attrs.generation);
-        }
-        let wire_ops: Vec<WriteOp> = self
-            .ops
-            .into_iter()
-            .map(|(inode, offset, data)| WriteOp {
+            preconditions.insert(
                 inode,
-                offset,
-                data,
-                precondition: Some(WritePrecondition {
-                    expected_generation: generations.get(&inode).copied(),
+                WritePrecondition {
+                    expected_generation: Some(attrs.generation),
                     require_regular_file: true,
                     caller_uid: None,
                     caller_gids: Vec::new(),
-                }),
-            })
-            .collect();
+                },
+            );
+        }
+        let mut wire_ops = [WriteSlice {
+            inode: 0,
+            offset: 0,
+            data: &[],
+            precondition: None,
+        }; MAX_WRITE_GROUP_OPS];
+        for (dst, &(inode, offset, data)) in wire_ops.iter_mut().zip(ops) {
+            *dst = WriteSlice {
+                inode,
+                offset,
+                data,
+                precondition: preconditions.get(&inode),
+            };
+        }
         self.port
-            .write_group(&wire_ops)
+            .write_group_slices(&wire_ops[..self.len])
             .map_err(|failure| match failure {
                 PortWriteGroupError::Rejected { inode, error } => WriteGroupError::Rejected {
                     inode,
@@ -324,22 +333,22 @@ impl FileSystem for RemoteExport {
         second: &[u8],
     ) -> Option<Result<[usize; 2]>> {
         let ops = [
-            WriteOp {
+            WriteSlice {
                 inode,
                 offset: first_offset,
-                data: first.to_vec(),
+                data: first,
                 precondition: None,
             },
-            WriteOp {
+            WriteSlice {
                 inode,
                 offset: second_offset,
-                data: second.to_vec(),
+                data: second,
                 precondition: None,
             },
         ];
         Some(
             self.port
-                .write_group(&ops)
+                .write_group_slices(&ops)
                 .map_err(|err| map_files_error(err.into_error()))
                 .and_then(|counts| {
                     counts
@@ -359,59 +368,64 @@ impl FileSystem for RemoteExport {
         if writes.is_empty() || writes.len() > MAX_WRITE_GROUP_OPS {
             return None;
         }
-        let ops: Vec<WriteOp> = writes
-            .iter()
-            .map(|&(offset, data)| WriteOp {
+        let mut ops = [WriteSlice {
+            inode: 0,
+            offset: 0,
+            data: &[],
+            precondition: None,
+        }; MAX_WRITE_GROUP_OPS];
+        for (dst, &(offset, data)) in ops.iter_mut().zip(writes) {
+            *dst = WriteSlice {
                 inode,
                 offset,
-                data: data.to_vec(),
+                data,
                 precondition: None,
-            })
-            .collect();
+            };
+        }
         Some(
             self.port
-                .write_group(&ops)
+                .write_group_slices(&ops[..writes.len()])
                 .map_err(|err| map_files_error(err.into_error())),
         )
     }
 
-    fn prepare_write_batch(
+    fn prepare_write_batch<'a>(
         &self,
         inode: u64,
-        writes: &[(u64, &[u8])],
-    ) -> Option<Result<Box<dyn PreparedWriteBatch>>> {
+        writes: &[(u64, &'a [u8])],
+    ) -> Option<Result<Box<dyn PreparedWriteBatch + 'a>>> {
         if writes.is_empty() || writes.len() > MAX_WRITE_GROUP_OPS {
             return None;
         }
-        let ops = writes
-            .iter()
-            .map(|&(offset, data)| (inode, offset, data.to_vec()))
-            .collect();
+        let mut ops = [(0, 0, &[][..]); MAX_WRITE_GROUP_OPS];
+        for (dst, &(offset, data)) in ops.iter_mut().zip(writes) {
+            *dst = (inode, offset, data);
+        }
         Some(Ok(Box::new(RemotePreparedWriteGroup {
             port: self.port.clone(),
             ops,
-        }) as Box<dyn PreparedWriteBatch>))
+            len: writes.len(),
+        }) as Box<dyn PreparedWriteBatch + 'a>))
     }
 
     fn can_group_writes(&self, _first: u64, _second: u64) -> bool {
         self.info.write_batch_limit.is_some()
     }
 
-    fn prepare_write_group(
+    fn prepare_write_group<'a>(
         &self,
-        writes: &[(u64, u64, &[u8])],
-    ) -> Option<Result<Box<dyn PreparedWriteBatch>>> {
+        writes: &[(u64, u64, &'a [u8])],
+    ) -> Option<Result<Box<dyn PreparedWriteBatch + 'a>>> {
         if writes.is_empty() || writes.len() > MAX_WRITE_GROUP_OPS {
             return None;
         }
-        let ops = writes
-            .iter()
-            .map(|&(inode, offset, data)| (inode, offset, data.to_vec()))
-            .collect();
+        let mut ops = [(0, 0, &[][..]); MAX_WRITE_GROUP_OPS];
+        ops[..writes.len()].copy_from_slice(writes);
         Some(Ok(Box::new(RemotePreparedWriteGroup {
             port: self.port.clone(),
             ops,
-        }) as Box<dyn PreparedWriteBatch>))
+            len: writes.len(),
+        }) as Box<dyn PreparedWriteBatch + 'a>))
     }
 
     fn setattr(&self, inode: u64, attributes: &SetAttributes) -> Result<()> {
@@ -672,7 +686,7 @@ mod tests {
     use super::*;
     use contracts::files::{
         DirEntry, DirPage, EntryCondition, FileProperty, FilesResult, PropertyChange,
-        TreeEditRequest,
+        TreeEditRequest, WriteOp,
     };
     use std::{
         io::Read,
@@ -1105,5 +1119,330 @@ mod tests {
         let mut buf = [0u8; 32];
         let n = routed.read(file, 0, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"hello remote!");
+    }
+
+    #[test]
+    fn remote_export_write_paths_stream_zero_copy_slices() {
+        #[derive(Default)]
+        struct RecordedSlice {
+            inode: u64,
+            offset: u64,
+            ptr: usize,
+            len: usize,
+            expected_generation: Option<u64>,
+        }
+
+        struct ZeroCopySpyPort {
+            inner: MemFilesPort,
+            slice_calls: Mutex<Vec<Vec<RecordedSlice>>>,
+            write_group_calls: AtomicU64,
+        }
+
+        impl ZeroCopySpyPort {
+            fn new() -> Self {
+                Self {
+                    inner: MemFilesPort::new(20, 0xcc),
+                    slice_calls: Mutex::new(Vec::new()),
+                    write_group_calls: AtomicU64::new(0),
+                }
+            }
+        }
+
+        impl FilesPort for ZeroCopySpyPort {
+            fn export_info(&self) -> FilesResult<FilesExportInfo> {
+                self.inner.export_info()
+            }
+            fn getattr(&self, inode: u64) -> FilesResult<FileAttributes> {
+                self.inner.getattr(inode)
+            }
+            fn lookup(&self, directory: u64, name: &str) -> FilesResult<u64> {
+                self.inner.lookup(directory, name)
+            }
+            fn parent(&self, inode: u64) -> FilesResult<u64> {
+                self.inner.parent(inode)
+            }
+            fn readdir(
+                &self,
+                directory: u64,
+                after_cookie: u64,
+                limit: usize,
+            ) -> FilesResult<DirPage> {
+                self.inner.readdir(directory, after_cookie, limit)
+            }
+            fn readdir_names(
+                &self,
+                directory: u64,
+                after_name: Option<&str>,
+                limit: usize,
+            ) -> FilesResult<DirPage> {
+                self.inner.readdir_names(directory, after_name, limit)
+            }
+            fn create(
+                &self,
+                directory: u64,
+                name: &str,
+                kind: FileKind,
+                attributes: &FileSetAttributes,
+                exclusive_verifier: Option<[u8; 8]>,
+            ) -> FilesResult<u64> {
+                self.inner
+                    .create(directory, name, kind, attributes, exclusive_verifier)
+            }
+            fn remove(&self, directory: u64, name: &str) -> FilesResult<()> {
+                self.inner.remove(directory, name)
+            }
+            fn remove_checked(&self, d: u64, n: &str, c: EntryCondition) -> FilesResult<()> {
+                self.inner.remove_checked(d, n, c)
+            }
+            fn rename(&self, sd: u64, s: &str, td: u64, t: &str) -> FilesResult<()> {
+                self.inner.rename(sd, s, td, t)
+            }
+            fn rename_checked(
+                &self,
+                sd: u64,
+                s: &str,
+                td: u64,
+                t: &str,
+                sc: EntryCondition,
+                tc: EntryCondition,
+            ) -> FilesResult<()> {
+                self.inner.rename_checked(sd, s, td, t, sc, tc)
+            }
+            fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> FilesResult<()> {
+                self.inner.setattr(inode, attributes)
+            }
+            fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
+                self.inner.commit(inode, offset, count)
+            }
+            fn readlink(&self, inode: u64) -> FilesResult<String> {
+                self.inner.readlink(inode)
+            }
+            fn link(&self, inode: u64, directory: u64, name: &str) -> FilesResult<()> {
+                self.inner.link(inode, directory, name)
+            }
+            fn open(&self, inode: u64) -> FilesResult<()> {
+                self.inner.open(inode)
+            }
+            fn close(&self, inode: u64) -> FilesResult<()> {
+                self.inner.close(inode)
+            }
+            fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize> {
+                self.inner.read(inode, offset, output)
+            }
+            fn read_version(
+                &self,
+                inode: u64,
+                generation: u64,
+                change: u64,
+                offset: u64,
+                output: &mut [u8],
+            ) -> FilesResult<usize> {
+                self.inner
+                    .read_version(inode, generation, change, offset, output)
+            }
+            fn write(&self, inode: u64, offset: u64, input: &[u8]) -> FilesResult<usize> {
+                self.inner.write(inode, offset, input)
+            }
+            fn write_checked(
+                &self,
+                inode: u64,
+                generation: u64,
+                change: u64,
+                offset: u64,
+                input: &[u8],
+            ) -> FilesResult<usize> {
+                self.inner
+                    .write_checked(inode, generation, change, offset, input)
+            }
+            fn replace_file(
+                &self,
+                p: u64,
+                n: &str,
+                c: EntryCondition,
+                m: &[u8],
+                props: Option<&[FileProperty]>,
+                input: &mut dyn Read,
+            ) -> FilesResult<FileAttributes> {
+                self.inner.replace_file(p, n, c, m, props, input)
+            }
+            fn write_group(
+                &self,
+                ops: &[WriteOp],
+            ) -> std::result::Result<Vec<usize>, PortWriteGroupError> {
+                self.write_group_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.write_group(ops)
+            }
+            fn write_group_slices(
+                &self,
+                ops: &[WriteSlice<'_>],
+            ) -> std::result::Result<Vec<usize>, PortWriteGroupError> {
+                self.slice_calls.lock().unwrap().push(
+                    ops.iter()
+                        .map(|op| RecordedSlice {
+                            inode: op.inode,
+                            offset: op.offset,
+                            ptr: op.data.as_ptr() as usize,
+                            len: op.data.len(),
+                            expected_generation: op
+                                .precondition
+                                .and_then(|pre| pre.expected_generation),
+                        })
+                        .collect(),
+                );
+                let owned: Vec<WriteOp> = ops
+                    .iter()
+                    .map(|op| WriteOp {
+                        inode: op.inode,
+                        offset: op.offset,
+                        data: op.data.to_vec(),
+                        precondition: op.precondition.cloned(),
+                    })
+                    .collect();
+                self.inner.write_group(&owned)
+            }
+            fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>> {
+                self.inner.properties_get(inode)
+            }
+            fn properties_patch(
+                &self,
+                p: u64,
+                n: &str,
+                c: EntryCondition,
+                ch: &[PropertyChange],
+            ) -> FilesResult<FileAttributes> {
+                self.inner.properties_patch(p, n, c, ch)
+            }
+            fn tree_epoch(&self) -> FilesResult<u64> {
+                self.inner.tree_epoch()
+            }
+            fn tree_edit(
+                &self,
+                r: &TreeEditRequest,
+                c: &AtomicBool,
+            ) -> FilesResult<FileAttributes> {
+                self.inner.tree_edit(r, c)
+            }
+            fn metadata_for_version(
+                &self,
+                i: u64,
+                g: u64,
+                c: u64,
+            ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
+                self.inner.metadata_for_version(i, g, c)
+            }
+        }
+
+        let spy = Arc::new(ZeroCopySpyPort::new());
+        let export = RemoteExport::new(spy.clone()).unwrap();
+        let file_a = export
+            .create(1, "a", Kind::File, &SetAttributes::default(), None)
+            .unwrap();
+        let file_b = export
+            .create(1, "b", Kind::File, &SetAttributes::default(), None)
+            .unwrap();
+
+        let p0 = b"pair-first";
+        let p1 = b"pair-second";
+        assert_eq!(
+            export.write_pair(file_a, 0, p0, 10, p1).unwrap().unwrap(),
+            [p0.len(), p1.len()]
+        );
+
+        let b0 = b"batch-0";
+        let b1 = b"batch-1";
+        let b2 = b"batch-2";
+        assert_eq!(
+            export
+                .write_batch(file_a, &[(21, b0), (28, b1), (35, b2)])
+                .unwrap()
+                .unwrap(),
+            vec![b0.len(), b1.len(), b2.len()]
+        );
+
+        let pb0 = b"prep-batch-0";
+        let pb1 = b"prep-batch-1";
+        let prepared_batch = export
+            .prepare_write_batch(file_a, &[(42, pb0), (54, pb1)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            prepared_batch.publish(&|_| Ok(())).unwrap(),
+            vec![pb0.len(), pb1.len()]
+        );
+
+        let pg0 = b"prep-group-a";
+        let pg1 = b"prep-group-b";
+        let prepared_group = export
+            .prepare_write_group(&[(file_a, 66, pg0), (file_b, 0, pg1)])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            prepared_group.publish_group(&|_| Ok(())).unwrap(),
+            vec![pg0.len(), pg1.len()]
+        );
+
+        assert_eq!(spy.write_group_calls.load(Ordering::Relaxed), 0);
+        let calls = spy.slice_calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+
+        // Every write path preserved the exact caller buffer address, offset, and length without copying.
+        assert_eq!(
+            (calls[0][0].offset, calls[0][0].ptr, calls[0][0].len),
+            (0, p0.as_ptr() as usize, p0.len())
+        );
+        assert_eq!(
+            (calls[0][1].offset, calls[0][1].ptr, calls[0][1].len),
+            (10, p1.as_ptr() as usize, p1.len())
+        );
+        assert_eq!(
+            (calls[1][0].offset, calls[1][0].ptr, calls[1][0].len),
+            (21, b0.as_ptr() as usize, b0.len())
+        );
+        assert_eq!(
+            (calls[1][1].offset, calls[1][1].ptr, calls[1][1].len),
+            (28, b1.as_ptr() as usize, b1.len())
+        );
+        assert_eq!(
+            (calls[1][2].offset, calls[1][2].ptr, calls[1][2].len),
+            (35, b2.as_ptr() as usize, b2.len())
+        );
+        assert_eq!(
+            (
+                calls[2][0].offset,
+                calls[2][0].ptr,
+                calls[2][0].len,
+                calls[2][0].expected_generation
+            ),
+            (42, pb0.as_ptr() as usize, pb0.len(), Some(1))
+        );
+        assert_eq!(
+            (
+                calls[2][1].offset,
+                calls[2][1].ptr,
+                calls[2][1].len,
+                calls[2][1].expected_generation
+            ),
+            (54, pb1.as_ptr() as usize, pb1.len(), Some(1))
+        );
+        assert_eq!(
+            (
+                calls[3][0].inode,
+                calls[3][0].offset,
+                calls[3][0].ptr,
+                calls[3][0].len,
+                calls[3][0].expected_generation
+            ),
+            (file_a, 66, pg0.as_ptr() as usize, pg0.len(), Some(1))
+        );
+        assert_eq!(
+            (
+                calls[3][1].inode,
+                calls[3][1].offset,
+                calls[3][1].ptr,
+                calls[3][1].len,
+                calls[3][1].expected_generation
+            ),
+            (file_b, 0, pg1.as_ptr() as usize, pg1.len(), Some(1))
+        );
     }
 }

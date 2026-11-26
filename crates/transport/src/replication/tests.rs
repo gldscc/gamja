@@ -615,6 +615,117 @@ fn server_enforces_memory_reserve_max_stream_bytes_and_non_loopback_tls() -> Res
     server.shutdown()
 }
 
+#[test]
+fn fetch_log_streaming_enforces_frame_and_wire_bounds() -> Result<()> {
+    use super::wire as repl_wire;
+    use crate::wire::{FRAME_BYTES, stream};
+
+    let mut encoded_reply = Vec::new();
+    let batch_a = make_batch(2, 0, 0, vec![make_entry(1, vec![0x11u8; 90 * 1024])]);
+    let batch_b = make_batch(2, 1, 2, vec![make_entry(2, vec![0x22u8; 70 * 1024])]);
+    let expected = FetchLogReply {
+        term: AuthorityTerm(2),
+        leader_commit: 2,
+        earliest_retained_order: 1,
+        batches: vec![batch_a, batch_b],
+        has_more: true,
+    };
+    repl_wire::write_fetch_log_reply(&expected, &mut encoded_reply)?;
+
+    let frame_stream = |payload: &[u8]| -> Vec<u8> {
+        let mut out = stream::prefix().to_vec();
+        for chunk in payload.chunks(FRAME_BYTES) {
+            out.extend_from_slice(&stream::data(chunk));
+        }
+        out.extend_from_slice(&stream::terminal(Ok(())));
+        out
+    };
+
+    // Multi-frame stream decodes directly in 1 pass and matches exact reply.
+    let valid_wire = frame_stream(&encoded_reply);
+    let decoded = repl_wire::read_fetch_log_reply_stream(
+        std::io::Cursor::new(&valid_wire),
+        repl_wire::MAX_FETCH_LOG_WIRE_BYTES,
+    )?;
+    assert_eq!(decoded, expected);
+
+    // Total wire byte bound exceeded is rejected fail-closed.
+    assert!(matches!(
+        repl_wire::read_fetch_log_reply_stream(
+            std::io::Cursor::new(&valid_wire),
+            (encoded_reply.len() - 1) as u64,
+        ),
+        Err(Error::Corruption(_))
+    ));
+
+    // Oversized data frame (> FRAME_BYTES) is rejected fail-closed.
+    let mut oversized_frame = stream::prefix().to_vec();
+    oversized_frame.push(1);
+    oversized_frame.extend_from_slice(&((FRAME_BYTES as u32) + 1).to_le_bytes());
+    assert!(matches!(
+        repl_wire::read_fetch_log_reply_stream(
+            std::io::Cursor::new(&oversized_frame),
+            repl_wire::MAX_FETCH_LOG_WIRE_BYTES,
+        ),
+        Err(Error::Corruption(_))
+    ));
+
+    // Zero-length data frame is rejected fail-closed.
+    let mut zero_data_frame = stream::prefix().to_vec();
+    zero_data_frame.extend_from_slice(&[1, 0, 0, 0, 0]);
+    assert!(matches!(
+        repl_wire::read_fetch_log_reply_stream(
+            std::io::Cursor::new(&zero_data_frame),
+            repl_wire::MAX_FETCH_LOG_WIRE_BYTES,
+        ),
+        Err(Error::Corruption(_))
+    ));
+
+    // Truncated stream mid-frame surfaces incomplete error, and premature terminal frame surfaces Corruption.
+    let truncated = &valid_wire[..valid_wire.len() / 2];
+    assert!(matches!(
+        repl_wire::read_fetch_log_reply_stream(
+            std::io::Cursor::new(truncated),
+            repl_wire::MAX_FETCH_LOG_WIRE_BYTES,
+        ),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    let mut premature_terminal = frame_stream(&encoded_reply[..encoded_reply.len() - 10]);
+    assert!(matches!(
+        repl_wire::read_fetch_log_reply_stream(
+            std::io::Cursor::new(&premature_terminal),
+            repl_wire::MAX_FETCH_LOG_WIRE_BYTES,
+        ),
+        Err(Error::Corruption(_))
+    ));
+
+    // Trailing raw bytes after terminal frame rejected, and terminal remote error propagated.
+    let mut trailing = valid_wire.clone();
+    trailing.push(0xaa);
+    assert!(matches!(
+        repl_wire::read_fetch_log_reply_stream(
+            std::io::Cursor::new(&trailing),
+            repl_wire::MAX_FETCH_LOG_WIRE_BYTES,
+        ),
+        Err(Error::Corruption(_))
+    ));
+
+    premature_terminal.clear();
+    premature_terminal.extend_from_slice(&stream::prefix());
+    premature_terminal.extend_from_slice(&stream::terminal(Err(Error::Conflict(
+        "remote fetch error".into(),
+    ))));
+    assert!(matches!(
+        repl_wire::read_fetch_log_reply_stream(
+            std::io::Cursor::new(&premature_terminal),
+            repl_wire::MAX_FETCH_LOG_WIRE_BYTES,
+        ),
+        Err(Error::Conflict(_))
+    ));
+
+    Ok(())
+}
+
 fn generate_mtls_certs(path: &Path) -> Result<()> {
     let openssl = |args: &[&str]| -> Result<()> {
         let output = Command::new("openssl")

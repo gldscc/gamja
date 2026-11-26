@@ -90,16 +90,10 @@ impl QuorumReplica for ReplicationClient {
                 ))
             });
         }
-        let mut raw = Vec::new();
-        wire::stream::decode_bounded(
-            &mut response.into_body().into_reader(),
+        repl_wire::read_fetch_log_reply_stream(
+            response.into_body().into_reader(),
             repl_wire::MAX_FETCH_LOG_WIRE_BYTES,
-            |chunk| {
-                raw.extend_from_slice(chunk);
-                Ok(())
-            },
-        )?;
-        repl_wire::read_fetch_log_reply(&raw)
+        )
     }
 }
 

@@ -59,16 +59,18 @@ impl Cursor {
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let result = (|| {
             while let Some(entry) = self.next_entry(reader)? {
-                let key = match entry.key {
-                    Key::Inline(bytes) => bytes,
-                    external => external.read(reader)?,
-                };
-                if include(&key) {
-                    let value = match entry.value {
-                        Value::Inline(bytes) => bytes,
-                        external => external.read(reader)?,
-                    };
-                    return Ok(Some((key, value)));
+                match entry.key {
+                    Key::Inline(bytes) => {
+                        if include(bytes.as_slice()) {
+                            return Ok(Some((bytes.into_vec(), entry.value.into_vec(reader)?)));
+                        }
+                    }
+                    external => {
+                        let key = external.read(reader)?;
+                        if include(&key) {
+                            return Ok(Some((key, entry.value.into_vec(reader)?)));
+                        }
+                    }
                 }
             }
             Ok(None)
@@ -89,17 +91,21 @@ impl Cursor {
             let Some(entry) = self.next_entry(reader)? else {
                 return Ok(true);
             };
-            let key = match entry.key {
-                Key::Inline(bytes) => bytes,
-                external => external.read(reader)?,
+            let owned_key;
+            let key = match &entry.key {
+                Key::Inline(bytes) => bytes.as_slice(),
+                external => {
+                    owned_key = external.read(reader)?;
+                    owned_key.as_slice()
+                }
             };
             if !key.starts_with(prefix) {
                 return Ok(true);
             }
-            let more = match entry.value {
-                Value::Inline(bytes) => visit(&key, bytes.len(), Some(&bytes))?,
-                Value::External { length, .. } => visit(&key, length, None)?,
-                Value::Packed { .. } => visit(&key, crate::PAGE_BYTES, None)?,
+            let more = match &entry.value {
+                Value::Inline(bytes) => visit(key, bytes.len(), Some(bytes.as_slice()))?,
+                Value::External { length, .. } => visit(key, *length, None)?,
+                Value::Packed { .. } => visit(key, crate::PAGE_BYTES, None)?,
             };
             if !more {
                 return Ok(false);

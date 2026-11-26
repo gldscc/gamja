@@ -434,3 +434,87 @@ fn write_pins_protect_active_clients_and_sequenced_close_keeps_replay() {
             .is_none()
     );
 }
+
+#[test]
+fn io_clients_refcounted_pins_scale_beyond_four_concurrent_clients_and_preserve_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = Backend::default();
+    let mut state = State::load(dir.path(), [7; 16], 16, 32, Duration::from_secs(60)).unwrap();
+
+    // Register 8 confirmed clients (more than old WRITE_PIN_SLOTS = 4) and open a handle for each.
+    let mut sids = Vec::new();
+    let mut client_ids = Vec::new();
+    for i in 0..8u8 {
+        let name = format!("writer-{i}");
+        let (cid, confirm) = state.set_client(name.as_bytes(), [i + 1; 8], 501).unwrap();
+        state.confirm(cid, confirm, 501, &fs).unwrap();
+        let token = state.token().unwrap();
+        fs.open(1).unwrap();
+        state.opens.insert(
+            token,
+            Open {
+                inode: 1,
+                generation: 1,
+                owner: key(cid, i),
+                access: 3,
+                deny: 0,
+                sequence: 0,
+                confirmed: true,
+            },
+        );
+        sids.push(state.stateid(token, 0));
+        client_ids.push(cid);
+    }
+
+    // Pin all 8 clients in separate operations + one combined multi-client batch (>4 unique).
+    let single_pins: Vec<_> = sids
+        .iter()
+        .map(|&sid| state.pin_write_clients(std::iter::once(sid)).unwrap())
+        .collect();
+    // Duplicate StateIds in one call only increment each unique client's refcount once.
+    let batch_pin = state
+        .pin_write_clients(sids.iter().chain(sids.iter()).copied())
+        .unwrap();
+    assert_eq!(state.io_pin_count(), 16);
+
+    // Failed pin midway (valid sid followed by anonymous sid) must leave refcounts unchanged.
+    assert!(
+        state
+            .pin_write_clients(
+                [
+                    sids[0],
+                    StateId {
+                        sequence: 0,
+                        other: [0; 12]
+                    }
+                ]
+                .into_iter()
+            )
+            .is_none()
+    );
+    assert_eq!(state.io_pin_count(), 16);
+
+    // Expire all clients' leases; none should be reaped while pinned.
+    let expired = Instant::now() - state.lease - Duration::from_secs(1);
+    for &cid in &client_ids {
+        state.clients.get_mut(&cid).unwrap().touched = expired;
+    }
+    state.expire(&fs).unwrap();
+    assert_eq!(state.clients.len(), 8);
+
+    // Unpin single_pins; batch_pin still keeps all 8 protected with refcount == 1 each.
+    for pin in single_pins {
+        state.unpin_write_clients(pin, false);
+    }
+    assert_eq!(state.io_pin_count(), 8);
+    state.expire(&fs).unwrap();
+    assert_eq!(state.clients.len(), 8);
+
+    // Unpinning the last reference restores next_expiry and lets expire_if_due reap all 8.
+    state.unpin_write_clients(batch_pin, false);
+    assert_eq!(state.io_pin_count(), 0);
+    assert!(state.expiry_due(Instant::now()));
+    state.expire_if_due(&fs).unwrap();
+    assert!(state.clients.is_empty());
+    assert_eq!(fs.close_attempts.load(Ordering::Relaxed), 8);
+}

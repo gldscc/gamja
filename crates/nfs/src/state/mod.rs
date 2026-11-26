@@ -6,7 +6,7 @@ use contracts::StateStore;
 pub use handoff::HandoffToken;
 use std::{cell::Cell, sync::Arc};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
     time::{Duration, Instant},
 };
@@ -81,13 +81,47 @@ pub struct Denied {
     pub owner: Vec<u8>,
 }
 
-const WRITE_PIN_SLOTS: usize = 4;
+const INLINE_PIN_CLIENTS: usize = 4;
 
-pub(crate) struct WritePins(u8);
+pub(crate) struct WritePins {
+    inline: [u64; INLINE_PIN_CLIENTS],
+    len: u8,
+    extra: Vec<u64>,
+}
 
 impl WritePins {
-    fn indices(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..WRITE_PIN_SLOTS).filter(|index| self.0 & (1 << index) != 0)
+    fn new() -> Self {
+        Self {
+            inline: [0; INLINE_PIN_CLIENTS],
+            len: 0,
+            extra: Vec::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push_unique(&mut self, client: u64) -> bool {
+        let inline_len = usize::from(self.len).min(INLINE_PIN_CLIENTS);
+        if self.inline[..inline_len].contains(&client) || self.extra.contains(&client) {
+            return false;
+        }
+        if (self.len as usize) < INLINE_PIN_CLIENTS {
+            self.inline[self.len as usize] = client;
+            self.len += 1;
+        } else {
+            self.extra.push(client);
+        }
+        true
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        let inline_len = usize::from(self.len).min(INLINE_PIN_CLIENTS);
+        self.inline[..inline_len]
+            .iter()
+            .copied()
+            .chain(self.extra.iter().copied())
     }
 }
 
@@ -107,8 +141,8 @@ pub struct State {
     grace_until: Instant,
     // Advisory only: timestamps remain authoritative and this hint is never persisted.
     next_expiry: Option<Instant>,
-    // At most four confirmed client pins across all WRITE operations in flight.
-    io_clients: [u64; WRITE_PIN_SLOTS],
+    // Refcounted confirmed client pins across all WRITE operations in flight.
+    io_clients: HashMap<u64, u32>,
     #[cfg(test)]
     expiry_scans: usize,
     next_client: u32,
@@ -199,7 +233,7 @@ impl State {
             confirmed: BTreeSet::new(),
             grace_until,
             next_expiry: None,
-            io_clients: [0; WRITE_PIN_SLOTS],
+            io_clients: HashMap::new(),
             #[cfg(test)]
             expiry_scans: 0,
             next_client: 1,
@@ -266,8 +300,7 @@ impl State {
             .clients
             .iter()
             .filter(|(id, c)| {
-                !self.io_clients.iter().any(|pin| *pin != 0 && pin == *id)
-                    && c.touched.elapsed() >= self.lease
+                !self.io_clients.contains_key(id) && c.touched.elapsed() >= self.lease
             })
             .map(|(id, _)| *id)
             .collect();
@@ -307,7 +340,7 @@ impl State {
         // started+lease. Renewals only make an existing hint early, never late.
         let mut next = started.checked_add(self.lease);
         for (id, client) in &self.clients {
-            if self.io_clients.iter().any(|pin| *pin != 0 && pin == id) {
+            if self.io_clients.contains_key(id) {
                 continue;
             }
             next = next
@@ -343,14 +376,13 @@ impl State {
 
     #[cfg(test)]
     pub(crate) fn io_pin_count(&self) -> usize {
-        self.io_clients.iter().filter(|&&id| id != 0).count()
+        self.io_clients.values().map(|&count| count as usize).sum()
     }
     pub(crate) fn pin_write_clients(
         &mut self,
         ids: impl Iterator<Item = StateId>,
     ) -> Option<WritePins> {
-        let mut clients = self.io_clients;
-        let mut pins = WritePins(0);
+        let mut pins = WritePins::new();
         for id in ids {
             if id.anonymous() {
                 return None;
@@ -365,27 +397,40 @@ impl State {
             {
                 return None;
             }
-            if pins.indices().any(|i| clients[i] == client) {
-                continue;
+            if pins.push_unique(client)
+                && self
+                    .io_clients
+                    .get(&client)
+                    .is_some_and(|&count| count == u32::MAX)
+            {
+                return None;
             }
-            let index = clients.iter().position(|id| *id == 0)?;
-            clients[index] = client;
-            pins.0 |= 1 << index;
         }
-        if pins.0 == 0 {
+        if pins.is_empty() {
             return None;
         }
-        self.io_clients = clients;
+        for client in pins.iter() {
+            *self.io_clients.entry(client).or_insert(0) += 1;
+        }
         Some(pins)
     }
     pub(crate) fn unpin_write_clients(&mut self, pins: WritePins, failed: bool) {
         // A scan during I/O ignored these clients. Restore the earliest current deadline, without
         // turning every normal batch into a full expiry scan or undoing a concurrent renewal.
-        for index in pins.indices() {
-            let id = std::mem::take(&mut self.io_clients[index]);
-            if !self.io_clients.contains(&id)
-                && let Some(client) = self.clients.get(&id)
-            {
+        for id in pins.iter() {
+            let removed = match self.io_clients.entry(id) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if *entry.get() <= 1 {
+                        entry.remove();
+                        true
+                    } else {
+                        *entry.get_mut() -= 1;
+                        false
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(_) => false,
+            };
+            if removed && let Some(client) = self.clients.get(&id) {
                 self.next_expiry = self
                     .next_expiry
                     .zip(client.touched.checked_add(self.lease))

@@ -227,7 +227,7 @@ impl SelfHealer {
 
         let target_by_replica: BTreeMap<ReplicaId, &ReplicaTarget> =
             cluster.targets.iter().map(|t| (t.replica, t)).collect();
-        let reader = ErasureReader::new(self.store.clone(), cluster.stores.clone());
+        let reader = ErasureReader::borrowed(self.store.clone(), &cluster.stores);
 
         for manifest in batch {
             if manifest.state == StripeState::Retired {

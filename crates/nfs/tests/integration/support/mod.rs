@@ -494,11 +494,11 @@ impl FileSystem for MemoryFs {
             bytes,
         })))
     }
-    fn prepare_write_batch(
+    fn prepare_write_batch<'a>(
         &self,
         inode: u64,
-        writes: &[(u64, &[u8])],
-    ) -> Option<Result<Box<dyn nfs::PreparedWriteBatch>>> {
+        writes: &[(u64, &'a [u8])],
+    ) -> Option<Result<Box<dyn nfs::PreparedWriteBatch + 'a>>> {
         if !self.prepare_enabled.load(Ordering::Relaxed) {
             return None;
         }
@@ -527,10 +527,10 @@ impl FileSystem for MemoryFs {
     fn can_group_writes(&self, _: u64, _: u64) -> bool {
         self.prepare_enabled.load(Ordering::Relaxed)
     }
-    fn prepare_write_group(
+    fn prepare_write_group<'a>(
         &self,
-        writes: &[(u64, u64, &[u8])],
-    ) -> Option<Result<Box<dyn nfs::PreparedWriteBatch>>> {
+        writes: &[(u64, u64, &'a [u8])],
+    ) -> Option<Result<Box<dyn nfs::PreparedWriteBatch + 'a>>> {
         let lease = self.reserve_write_buffer(
             writes.first()?.0,
             writes.iter().map(|(_, _, data)| data.len() + 1024).sum(),
@@ -546,7 +546,7 @@ impl FileSystem for MemoryFs {
                 lost: self.batch_lost_result.load(Ordering::Relaxed),
                 publications: self.prepared_publications.clone(),
                 _lease: lease,
-            }) as Box<dyn nfs::PreparedWriteBatch>
+            }) as Box<dyn nfs::PreparedWriteBatch + 'a>
         }))
     }
 

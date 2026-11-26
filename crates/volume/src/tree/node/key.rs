@@ -1,4 +1,4 @@
-use super::INLINE;
+use super::{INLINE, InlineBytes};
 use crate::{
     Address, Result,
     page::{PageRead, PageWrite},
@@ -19,13 +19,14 @@ pub(crate) enum KeyData<T> {
         first: Address,
     },
 }
-pub(crate) type Key = KeyData<Vec<u8>>;
+pub(crate) type Key = KeyData<InlineBytes<62>>;
 pub(crate) type KeyRef<'a> = KeyData<&'a [u8]>;
+const _: () = assert!(std::mem::size_of::<Key>() <= 72);
 
 impl Key {
     pub fn create<W: PageWrite + ?Sized>(writer: &mut W, bytes: &[u8]) -> Result<Self> {
         if bytes.len() <= INLINE {
-            Ok(Self::Inline(bytes.to_vec()))
+            Ok(Self::Inline(InlineBytes::from_slice(bytes)))
         } else {
             Ok(Self::External {
                 length: bytes.len(),
@@ -57,7 +58,7 @@ impl<'a> KeyRef<'a> {
     }
     pub fn owned(self) -> Key {
         match self {
-            Self::Inline(bytes) => Key::Inline(bytes.to_vec()),
+            Self::Inline(bytes) => Key::Inline(InlineBytes::from_slice(bytes)),
             Self::External {
                 length,
                 digest,

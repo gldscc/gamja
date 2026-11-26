@@ -5,7 +5,7 @@ use crate::wire::{self, Encoder, files as files_wire};
 use contracts::files::{
     DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes, FilesError,
     FilesExportInfo, FilesPort, FilesResult, MAX_DIR_PAGE_LIMIT, MAX_WRITE_GROUP_OPS,
-    PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
+    PropertyChange, TreeEditRequest, WriteGroupError, WriteOp, WriteSlice,
 };
 use model::{DatasetId, Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
@@ -489,6 +489,35 @@ impl FilesPort for FilesClient {
                 error: FilesError::invalid("write_group exceeds MAX_WRITE_GROUP_OPS"),
             });
         }
+        let mut slices = [WriteSlice {
+            inode: 0,
+            offset: 0,
+            data: &[],
+            precondition: None,
+        }; MAX_WRITE_GROUP_OPS];
+        for (dst, op) in slices.iter_mut().zip(ops) {
+            *dst = WriteSlice {
+                inode: op.inode,
+                offset: op.offset,
+                data: &op.data,
+                precondition: op.precondition.as_ref(),
+            };
+        }
+        self.write_group_slices(&slices[..ops.len()])
+    }
+
+    fn write_group_slices(
+        &self,
+        ops: &[WriteSlice<'_>],
+    ) -> std::result::Result<Vec<usize>, WriteGroupError> {
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        if ops.len() > MAX_WRITE_GROUP_OPS {
+            return Err(WriteGroupError::Failed {
+                error: FilesError::invalid("write_group exceeds MAX_WRITE_GROUP_OPS"),
+            });
+        }
         let mut headers = Vec::with_capacity(ops.len());
         let mut total_payload = 0usize;
         for op in ops {
@@ -501,7 +530,7 @@ impl FilesPort for FilesClient {
                 inode: op.inode,
                 offset: op.offset,
                 length: op.data.len(),
-                precondition: op.precondition.clone(),
+                precondition: op.precondition.cloned(),
             });
         }
         if total_payload > files_wire::MAX_WRITE_GROUP_BYTES
@@ -605,13 +634,13 @@ impl FilesPort for FilesClient {
     }
 }
 
-struct WriteGroupPayloadReader<'a> {
-    ops: &'a [WriteOp],
+struct WriteGroupPayloadReader<'a, 'b> {
+    ops: &'a [WriteSlice<'b>],
     index: usize,
     offset: usize,
 }
 
-impl Read for WriteGroupPayloadReader<'_> {
+impl Read for WriteGroupPayloadReader<'_, '_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -634,5 +663,61 @@ impl Read for WriteGroupPayloadReader<'_> {
             }
         }
         Ok(written)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_group_payload_reader_streams_borrowed_slices_across_chunk_boundaries() {
+        let first = b"hello ";
+        let empty = b"";
+        let second = b"zero-copy ";
+        let third = b"world!";
+        let ops = [
+            WriteSlice {
+                inode: 1,
+                offset: 0,
+                data: first,
+                precondition: None,
+            },
+            WriteSlice {
+                inode: 1,
+                offset: 6,
+                data: empty,
+                precondition: None,
+            },
+            WriteSlice {
+                inode: 2,
+                offset: 0,
+                data: second,
+                precondition: None,
+            },
+            WriteSlice {
+                inode: 3,
+                offset: 10,
+                data: third,
+                precondition: None,
+            },
+        ];
+
+        // Read in odd 5-byte chunks to span slice boundaries and empty entries.
+        let mut reader = WriteGroupPayloadReader {
+            ops: &ops,
+            index: 0,
+            offset: 0,
+        };
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 5];
+        loop {
+            let n = reader.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(out, b"hello zero-copy world!");
     }
 }

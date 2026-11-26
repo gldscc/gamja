@@ -111,7 +111,7 @@ mod tests {
                 std::hint::black_box(child.min.read(&group).unwrap());
             }
             assert_eq!(Key::inline_read_copies() - before, children.len() - 1);
-            let value = Value::Inline(vec![7; 8]);
+            let value = Value::Inline(vec![7; 8].into());
             let before = Value::inline_read_copies();
             std::hint::black_box(value.read(&group).unwrap());
             assert_eq!(Value::inline_read_copies() - before, 1);

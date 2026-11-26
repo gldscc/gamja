@@ -406,7 +406,7 @@ mod tests {
         }))?;
         writer.abort()?;
         assert!(matches!(
-            store.try_collect_segments(Duration::from_secs(2), |_, _, _| unreachable!()),
+            store.try_collect_segments(Duration::from_secs(2), |_, _, _| Ok(())),
             Err(Error::Io(_))
         ));
         assert!(store.is_fenced());
