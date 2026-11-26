@@ -411,8 +411,11 @@ fn mtls_roundtrips_all_eight_rpcs_and_rejects_unauthorized_peers() -> Result<()>
 
     let quorum = Arc::new(MockQuorum::new(replica(3), 1));
     let shards = Arc::new(MockShardStore::new(replica(3)));
+    let mut srv_cfg = ServerConfig::mtls(SocketAddr::from((IpAddr::V4(Ipv4Addr::LOCALHOST), 0)));
+    srv_cfg.auth_mode = crate::AuthMode::MtlsAndBearer;
+    srv_cfg.token = TOKEN.into();
     let server = start_replication_tls(
-        ServerConfig::loopback(0, TOKEN),
+        srv_cfg,
         Some(quorum.clone()),
         Some(shards.clone()),
         &server_crt,
@@ -646,9 +649,12 @@ fn generate_mtls_certs(path: &Path) -> Result<()> {
     for (name, ext) in [
         (
             "server",
-            "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n",
+            "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,URI:spiffe://gamja.local/role/agent/id/agent-srv\n",
         ),
-        ("client", "extendedKeyUsage=clientAuth\n"),
+        (
+            "client",
+            "extendedKeyUsage=clientAuth\nsubjectAltName=URI:spiffe://gamja.local/role/agent/id/agent-1\n",
+        ),
     ] {
         fs::write(path.join("ext.cnf"), ext)?;
         openssl(&[

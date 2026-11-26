@@ -9,14 +9,14 @@ use model::{Error, Result};
 use pool::{Pool, block::NativeBlockShard};
 use std::{
     fs,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     process::{Child, Command, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
 use transport::{
-    BlockAdminClient, BlockAdminPeer, BlockClient, ClientConfig, ServerConfig,
+    AuthMode, BlockAdminClient, BlockAdminPeer, BlockClient, ClientConfig, ServerConfig,
     peer_writer_identity, start_block_tls,
 };
 
@@ -232,7 +232,9 @@ fn block_import_target() -> Result<()> {
     let path = Path::new(&path);
     let pool = Pool::open(&[path.join("target")], volume::Limits::default())?;
     let owner = Arc::new(NativeBlockShard::new(pool.raw_store(), SHARD));
-    let mut settings = ServerConfig::loopback(0, TOKEN);
+    let mut settings = ServerConfig::mtls(SocketAddr::from((IpAddr::V4(Ipv4Addr::LOCALHOST), 0)));
+    settings.auth_mode = AuthMode::MtlsAndBearer;
+    settings.token = TOKEN.into();
     settings.block_admin = Some(BlockAdminPeer {
         input_reserved: false,
         identity: peer_writer_identity(&fs::read(path.join("admin.crt"))?)?,
@@ -285,10 +287,16 @@ fn certificates(path: &Path) -> Result<()> {
     for (name, extensions) in [
         (
             "server",
-            "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n",
+            "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,URI:spiffe://gamja.local/role/agent/id/agent-srv\n",
         ),
-        ("admin", "extendedKeyUsage=clientAuth\n"),
-        ("writer", "extendedKeyUsage=clientAuth\n"),
+        (
+            "admin",
+            "extendedKeyUsage=clientAuth\nsubjectAltName=URI:spiffe://gamja.local/role/csi-controller/id/csi-ctrl-1\n",
+        ),
+        (
+            "writer",
+            "extendedKeyUsage=clientAuth\nsubjectAltName=URI:spiffe://gamja.local/role/csi-node/id/csi-node-1\n",
+        ),
     ] {
         let key = format!("{name}.key");
         let request = format!("{name}.csr");

@@ -15,7 +15,7 @@ pub use rbac::AuthMode;
 
 use crate::{
     metrics::{RpcMetrics, RpcRoute},
-    pki::{PeerPrincipal, extract_optional_peer_principal},
+    pki::{PeerPrincipal, extract_peer_principal},
     wire,
 };
 use bytes::Bytes;
@@ -52,6 +52,7 @@ pub struct ServerConfig {
     pub bind: SocketAddr,
     pub token: String,
     pub auth_mode: AuthMode,
+    pub(crate) loopback_bearer: bool,
     /// Only honored in direct `GAMJA_AGENT` mode when `Console` is explicitly allowed admin ops.
     pub allow_console_admin: bool,
     pub max_connections: usize,
@@ -87,11 +88,13 @@ impl BlockAdminPeer {
 pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send + Sync>> + Send + Sync;
 
 impl ServerConfig {
+    /// Loopback-only plaintext bearer configuration for local dev/test listeners.
     pub fn loopback(port: u16, token: impl Into<String>) -> Self {
         Self {
             bind: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
             token: token.into(),
-            auth_mode: AuthMode::LoopbackBearer,
+            auth_mode: AuthMode::MtlsPrincipal,
+            loopback_bearer: true,
             allow_console_admin: false,
             max_connections: 16,
             max_workers: 4,
@@ -110,6 +113,7 @@ impl ServerConfig {
             bind,
             token: String::new(),
             auth_mode: AuthMode::MtlsPrincipal,
+            loopback_bearer: false,
             allow_console_admin: false,
             max_connections: 64,
             max_workers: 8,
@@ -122,14 +126,36 @@ impl ServerConfig {
         }
     }
 
+    pub(crate) fn requires_bearer(&self) -> bool {
+        self.loopback_bearer || self.auth_mode.requires_bearer()
+    }
+
+    pub(crate) fn enforces_role_rbac(&self) -> bool {
+        !self.loopback_bearer && self.auth_mode.enforces_role_rbac()
+    }
+
     fn validate(&self, services: &MultiplexServices, has_tls: bool) -> Result<()> {
-        if self.auth_mode.requires_bearer() {
+        if has_tls {
+            if self.loopback_bearer {
+                return Err(Error::InvalidArgument(
+                    "TLS listener requires ServerConfig::mtls (loopback bearer mode cannot be used with TLS)",
+                ));
+            }
+            if self.auth_mode.requires_bearer() {
+                auth::validate_token(&self.token)?;
+            }
+        } else {
+            if !self.loopback_bearer {
+                return Err(Error::InvalidArgument(
+                    "mTLS authentication mode requires TLS credentials",
+                ));
+            }
+            if !self.bind.ip().is_loopback() {
+                return Err(Error::InvalidArgument(
+                    "plaintext bearer listener requires a loopback bind address",
+                ));
+            }
             auth::validate_token(&self.token)?;
-        }
-        if self.auth_mode.requires_tls() && !has_tls {
-            return Err(Error::InvalidArgument(
-                "mTLS authentication mode requires TLS credentials",
-            ));
         }
         let block_admin = services.block_admin.as_ref().or(self.block_admin.as_ref());
         if let Some(admin) = block_admin {
@@ -143,7 +169,7 @@ impl ServerConfig {
                     "Block administration requires an explicitly authorized mTLS peer",
                 ));
             }
-            if admin.identity == [0; 16] && !self.auth_mode.enforces_role_rbac() {
+            if admin.identity == [0; 16] && !self.enforces_role_rbac() {
                 return Err(Error::InvalidArgument(
                     "Block administration requires an explicitly authorized mTLS peer",
                 ));
@@ -807,7 +833,7 @@ fn start_multiplex_internal_opts(
         .map_or(ReadySectorPairing::Disabled, |b| {
             b.owner.ready_sector_pairing()
         });
-    let authorization = if config.auth_mode.requires_bearer() {
+    let authorization = if config.requires_bearer() {
         Some(auth::Authorization::new(&config.token)?)
     } else {
         None
@@ -934,19 +960,17 @@ fn start_multiplex_internal_opts(
                                         .peer_certificates()
                                         .and_then(|chain| chain.first())
                                     {
-                                        Some(cert) => {
-                                            let fingerprint = crate::tls::writer_id(cert.as_ref());
-                                            let Ok(principal) =
-                                                extract_optional_peer_principal(cert.as_ref())
-                                            else {
-                                                // Malformed or ambiguous SPIFFE SAN -> drop fail closed.
-                                                return;
-                                            };
-                                            Some(PeerConnection {
-                                                fingerprint,
+                                        Some(cert) => match extract_peer_principal(cert.as_ref()) {
+                                            Ok(principal) => Some(PeerConnection {
+                                                fingerprint: principal.fingerprint,
                                                 principal,
-                                            })
-                                        }
+                                            }),
+                                            Err(_) if !allow_unauthenticated_client => None,
+                                            Err(_) => {
+                                                // Missing, malformed, or ambiguous SPIFFE SAN -> drop fail closed.
+                                                return;
+                                            }
+                                        },
                                         None => None,
                                     };
                                     serve_connection(stream, state, peer).await;
@@ -983,7 +1007,7 @@ fn start_multiplex_internal_opts(
 #[derive(Clone)]
 pub(crate) struct PeerConnection {
     pub(crate) fingerprint: [u8; 16],
-    pub(crate) principal: Option<PeerPrincipal>,
+    pub(crate) principal: PeerPrincipal,
 }
 
 async fn serve_connection(
@@ -1061,7 +1085,7 @@ async fn dispatch_request(
     }
 
     let peer_conn = request.extensions().get::<PeerConnection>().cloned();
-    let principal = peer_conn.as_ref().and_then(|p| p.principal.as_ref());
+    let principal = peer_conn.as_ref().map(|p| &p.principal);
 
     if let Some(controller_api) = state.services.controller_api.clone()
         && is_controller_json_path(request.uri().path())
@@ -1080,7 +1104,7 @@ async fn dispatch_request(
     let authorized = match rbac::authorize_route(
         request.uri().path(),
         request.headers(),
-        state.config.auth_mode,
+        state.config.enforces_role_rbac(),
         principal,
         state.config.allow_console_admin,
     ) {
@@ -1246,7 +1270,7 @@ async fn dispatch_request(
                 return reply_error(Error::InvalidArgument("unknown RPC service path"));
             }
             if state.services.controller_api.is_some()
-                && state.config.auth_mode.enforces_role_rbac()
+                && state.config.enforces_role_rbac()
                 && principal.is_none_or(|p| p.role != crate::pki::PeerRole::Controller)
             {
                 return reply_error(Error::Unauthorized);
@@ -1310,11 +1334,11 @@ async fn dispatch_controller_json(
         return json_error_response(400, "controller API requires application/json content type");
     }
 
-    let peer = peer_conn.as_ref().and_then(|p| p.principal.clone());
+    let peer = peer_conn.as_ref().map(|p| p.principal.clone());
     let fingerprint = peer_conn.as_ref().map(|p| p.fingerprint);
 
     // Enforce mTLS principal BEFORE reading any request body except first-boot `/v1/ctrl/enroll`.
-    if state.config.auth_mode.enforces_role_rbac() && path != "/v1/ctrl/enroll" {
+    if state.config.enforces_role_rbac() && path != "/v1/ctrl/enroll" {
         let Some(ref principal) = peer else {
             return json_error_response(401, "mTLS SPIFFE peer certificate required");
         };

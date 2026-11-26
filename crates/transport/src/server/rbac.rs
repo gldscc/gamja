@@ -7,32 +7,31 @@ use crate::{
 use hyper::HeaderMap;
 use model::{DatasetId, Error, Result};
 
-/// Authentication mode for a `:7000` transport server listener.
+/// Authentication mode for an mTLS transport server listener (`:7000` / `:7443`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AuthMode {
     /// Cluster default: require verified mTLS peer certificate carrying a valid SPIFFE
     /// `PeerPrincipal` and enforce the full path + role + scope RBAC matrix. No Bearer token required.
+    #[default]
     MtlsPrincipal,
     /// Defense-in-depth: require BOTH a valid `Authorization: Bearer` token AND a valid
     /// SPIFFE `PeerPrincipal` + full path/role/scope RBAC.
     MtlsAndBearer,
-    /// Loopback / legacy single-service mode: require a valid `Authorization: Bearer` token.
-    /// When TLS is active, the client certificate fingerprint is still extracted for Block writer fencing.
-    #[default]
-    LoopbackBearer,
 }
 
 impl AuthMode {
     pub const fn requires_tls(self) -> bool {
-        matches!(self, Self::MtlsPrincipal | Self::MtlsAndBearer)
+        let _ = self;
+        true
     }
 
     pub const fn requires_bearer(self) -> bool {
-        matches!(self, Self::MtlsAndBearer | Self::LoopbackBearer)
+        matches!(self, Self::MtlsAndBearer)
     }
 
     pub const fn enforces_role_rbac(self) -> bool {
-        matches!(self, Self::MtlsPrincipal | Self::MtlsAndBearer)
+        let _ = self;
+        true
     }
 }
 
@@ -51,11 +50,11 @@ pub(crate) enum AuthorizedScope {
 pub(crate) fn authorize_route(
     path: &str,
     headers: &HeaderMap,
-    auth_mode: AuthMode,
+    enforce_role_rbac: bool,
     principal: Option<&PeerPrincipal>,
     allow_console_admin: bool,
 ) -> Result<AuthorizedScope> {
-    let role = if auth_mode.enforces_role_rbac() {
+    let role = if enforce_role_rbac {
         let p = principal.ok_or(Error::Unauthorized)?;
         Some(p.role)
     } else {

@@ -10,7 +10,7 @@ use crate::{
     failover::Failover,
 };
 use contracts::routing::ShardId;
-use control::{Control, ControlPlaneProbe, DetachAuthority, Target};
+use control::{Control, DetachAuthority, Target};
 use ledger::Ledger;
 use model::Error;
 use std::{
@@ -125,19 +125,16 @@ impl Controller {
             );
         }
         let authority = failover.map(|policy| policy as Arc<dyn DetachAuthority>);
-        let control_plane = if let Some(path) = config.control_plane.as_deref() {
-            Some(ControlPlaneProbe::Legacy(Box::new(
-                transport::control::Client::load(path)?,
-            )))
+        let seeds = config.effective_controller_seeds();
+        let control_plane = if seeds.is_empty() {
+            None
         } else {
-            let seeds = config.effective_controller_seeds();
-            if seeds.is_empty() {
-                None
-            } else {
-                Some(ControlPlaneProbe::Controller(
-                    ControllerClient::connect_mtls(seeds, &tls.ca, &tls.certificate, &tls.key)?,
-                ))
-            }
+            Some(ControllerClient::connect_mtls(
+                seeds,
+                &tls.ca,
+                &tls.certificate,
+                &tls.key,
+            )?)
         };
         Control::new(
             ledger,

@@ -32,10 +32,9 @@ pub use pki::{
     CaAuthority, CaRootMaterial, DEFAULT_RENEW_BEFORE_SECS, GeneratedKeypair, JOIN_TOKEN_PREFIX,
     JoinToken, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerPrincipal, PeerRole, ROOT_CA_TTL_SECS,
     SignedLeafCert, cert_not_after_unix_secs, cert_pem_not_after_unix_secs, cert_pem_sha256_pin,
-    cert_sha256_pin, enroll_pop_message, extract_optional_peer_principal, extract_peer_principal,
-    extract_peer_principal_from_pem, generate_keypair_and_pop, generate_root_ca, hash_join_secret,
-    parse_spiffe_uri, renew_pop_message, unix_now_ms, unix_now_secs, verify_join_secret,
-    verify_pop,
+    cert_sha256_pin, enroll_pop_message, extract_peer_principal, extract_peer_principal_from_pem,
+    generate_keypair_and_pop, generate_root_ca, hash_join_secret, parse_spiffe_uri,
+    renew_pop_message, unix_now_ms, unix_now_secs, verify_join_secret, verify_pop,
 };
 pub use replication::{ReplicationClient, start_replication, start_replication_tls};
 pub use server::{

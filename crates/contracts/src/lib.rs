@@ -13,6 +13,7 @@ pub mod controller;
 pub mod files;
 pub mod frames;
 mod local;
+pub mod object_meta;
 pub mod puts;
 pub mod registry;
 pub mod replication;

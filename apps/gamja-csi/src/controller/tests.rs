@@ -134,26 +134,77 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
     let cluster = [4; 16];
     let state = dir.path().join("controller.img");
     let power_off = Arc::new(AtomicBool::new(false));
-    let token = "p".repeat(32);
-    let token_file = dir.path().join("control-token");
-    std::fs::write(&token_file, &token)?;
+    let now = transport::unix_now_secs();
+    let (_, ca) = transport::CaAuthority::generate("csi-test-cluster", now)?;
+    let ca_pin = ca.sha256_pin();
+    let server_keys = transport::generate_keypair_and_pop(|_| Vec::new())?;
+    let server_ip = [std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
+    let server_dns = ["localhost".to_owned()];
+    let server_cert = ca.sign_leaf(&transport::LeafCertSpec {
+        serial: 1,
+        role: contracts::controller::PeerRole::Controller,
+        node_id: "ctrl-test",
+        dns_names: &server_dns,
+        ip_addrs: &server_ip,
+        pubkey_sec1: &server_keys.pubkey_sec1,
+        ttl_secs: 3600,
+        now_unix_secs: now,
+    })?;
+    let client_keys = transport::generate_keypair_and_pop(|_| Vec::new())?;
+    let client_cert = ca.sign_leaf(&transport::LeafCertSpec {
+        serial: 2,
+        role: contracts::controller::PeerRole::CsiController,
+        node_id: "csi-test",
+        dns_names: &[],
+        ip_addrs: &[],
+        pubkey_sec1: &client_keys.pubkey_sec1,
+        ttl_secs: 3600,
+        now_unix_secs: now,
+    })?;
     let serve_control = |port| {
-        transport::control::start(
-            transport::ServerConfig::loopback(port, token.clone()),
-            None,
-            Arc::new(|request| match request {
-                transport::control::Request::Probe => Ok(()),
-                _ => Err(model::Error::Unauthorized),
-            }),
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let handler: Arc<transport::ControllerHandler> = Arc::new(move |req| {
+            Box::pin(async move {
+                if req.path == "/v1/ctrl/cluster/snapshot" {
+                    let snapshot = contracts::controller::ClusterSnapshot {
+                        cluster_id: "csi-test-cluster".into(),
+                        revision: 1,
+                        term: contracts::replication::AuthorityTerm(1),
+                        committed_order: 1,
+                        applied_order: 1,
+                        leader_id: contracts::replication::ReplicaId([1; 16]),
+                        leader_addr: format!("https://{addr}"),
+                        quorum_size: 1,
+                        controllers: Vec::new(),
+                        agents: Vec::new(),
+                        replica_groups: Vec::new(),
+                        ca_sha256_pin: ca_pin,
+                        active_join_tokens: 0,
+                        issued_certs_count: 2,
+                        audit_head_seq: 0,
+                        audit_head_hash: [0; 32],
+                        captured_at_ms: 0,
+                    };
+                    transport::ControllerHttpResponse::json(
+                        200,
+                        serde_json::to_vec(&snapshot).unwrap(),
+                    )
+                } else {
+                    transport::ControllerHttpResponse::json(404, b"{}".to_vec())
+                }
+            })
+        });
+        transport::start_controller_tls(
+            transport::ServerConfig::mtls(addr),
+            transport::MultiplexServices::default().with_controller_api(handler),
+            server_cert.cert_pem.as_bytes(),
+            server_keys.key_pem.as_bytes(),
+            ca.cert_pem().as_bytes(),
         )
     };
     let authority = serve_control(0)?;
     let authority_port = authority.address().port();
-    let settings = transport::control::ClientSettings {
-        address: authority.address().to_string(),
-        token_file,
-        tls: None,
-    };
+    let seeds = vec![format!("https://127.0.0.1:{authority_port}")];
     let open = || {
         Ok::<_, model::Error>(Controller {
             operations: Serial::new(Control::new(
@@ -161,9 +212,12 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
                 cluster,
                 targets(),
                 Some(power_off.clone()),
-                Some(super::control::ControlPlaneProbe::Legacy(Box::new(
-                    transport::control::Client::connect(&settings)?,
-                ))),
+                Some(transport::ControllerClient::connect_mtls(
+                    seeds.clone(),
+                    ca.cert_pem().as_bytes(),
+                    client_cert.cert_pem.as_bytes(),
+                    client_keys.key_pem.as_bytes(),
+                )?),
                 false,
             )?),
         })

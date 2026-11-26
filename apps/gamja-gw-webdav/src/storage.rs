@@ -12,19 +12,16 @@ use contracts::{
         EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError, FilesPort,
         PropertyChange, TreeEditKind, TreeEditRequest, TreeEntrySpec,
     },
+    object_meta::encode_upload_metadata,
 };
 use model::{DatasetId, Error, Result};
 use std::{
-    collections::BTreeMap,
     io::{Read, Write},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
-
-const S3_METADATA_MAGIC: &[u8] = b"GAMJA_S3_META_V2\0";
 
 /// Factory producing a [`FilesPort`] scoped to a share's [`DatasetId`].
 pub type FilesPortFactory = dyn Fn(DatasetId) -> Arc<dyn FilesPort> + Send + Sync;
@@ -796,48 +793,4 @@ fn map_files_error(error: FilesError) -> Error {
         }
         FilesError::Io { message } => Error::Io(std::io::Error::other(message)),
     }
-}
-
-/// Wire-compatible `GAMJA_S3_META_V2\0` upload metadata without depending on `crates/s3`.
-fn encode_upload_metadata(content_type: &str) -> Result<Vec<u8>> {
-    if content_type.is_empty()
-        || content_type.len() > 1024
-        || !content_type.is_ascii()
-        || !content_type.contains('/')
-        || content_type.chars().any(char::is_control)
-    {
-        return Err(Error::InvalidArgument("invalid content type"));
-    }
-    let mut tag = [0u8; 16];
-    getrandom::fill(&mut tag).map_err(|e| Error::Backend(Box::new(e)))?;
-    let mut hex = String::with_capacity(32);
-    for b in tag {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{b:02x}");
-    }
-    let modified = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    #[derive(serde::Serialize)]
-    struct Meta<'a> {
-        checksums: BTreeMap<String, String>,
-        content_type: &'a str,
-        etag: String,
-        metadata: BTreeMap<String, String>,
-        modified: u64,
-        version: u8,
-    }
-    let meta = Meta {
-        checksums: BTreeMap::new(),
-        content_type,
-        etag: format!("v1-web-{hex}"),
-        metadata: BTreeMap::new(),
-        modified,
-        version: 2,
-    };
-    let mut bytes = S3_METADATA_MAGIC.to_vec();
-    serde_json::to_writer(&mut bytes, &meta).map_err(|e| Error::Backend(Box::new(e)))?;
-    model::validate_application_metadata(&bytes)?;
-    Ok(bytes)
 }

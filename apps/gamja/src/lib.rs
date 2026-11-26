@@ -15,7 +15,7 @@ pub mod remote;
 pub mod storage;
 
 use model::{Error, Result};
-use std::{env, ffi::OsString, path::Path, process::ExitCode, str::FromStr};
+use std::{env, ffi::OsString, process::ExitCode, str::FromStr};
 
 pub const HARD_CUT_SERVE_ERROR: &str = "monolithic embedded server (`gamja native serve` / `gamja native check-config`) has been hard-cut removed in Gamja MSA; run standalone `gamja-controller`, `gamja-agent`, `gamja-gw-{s3,nfs,registry,webdav}`, `gamja-console`, and `gamja-csi` binaries instead";
 
@@ -105,7 +105,6 @@ pub fn run_args(args: &[OsString]) -> Result<()> {
             Ok(())
         }
         [cmd, rest @ ..] if cmd == "storage" => storage::run(rest),
-        [cmd, rest @ ..] if cmd == "native" => run_native_compat(rest),
         [cmd, url] if cmd == "probe" => probe::run(text(url)?),
         [cmd, rest @ ..]
             if matches!(
@@ -125,44 +124,5 @@ pub fn run_args(args: &[OsString]) -> Result<()> {
             remote::run(text(cmd)?, rest)
         }
         _ => Err(Error::InvalidArgument(USAGE)),
-    }
-}
-
-fn run_native_compat(args: &[OsString]) -> Result<()> {
-    match args {
-        [] => {
-            println!("{USAGE}");
-            Ok(())
-        }
-        [cmd] if cmd == "help" || cmd == "--help" || cmd == "-h" => {
-            println!("{USAGE}");
-            Ok(())
-        }
-        [cmd, ..] if cmd == "serve" || cmd == "check-config" => {
-            Err(Error::InvalidArgument(HARD_CUT_SERVE_ERROR))
-        }
-        [cmd, sub, ..] if cmd == "block" && sub == "serve" => {
-            Err(Error::InvalidArgument(HARD_CUT_SERVE_ERROR))
-        }
-        [cmd, url] if cmd == "probe" => probe::run(text(url)?),
-        [cmd, inventory] if cmd == "plan-placement" => {
-            println!("{}", placement::plan_json(Path::new(inventory))?);
-            Ok(())
-        }
-        [cmd, inventory] if cmd == "plan-quorum" => {
-            println!(
-                "{}",
-                placement::replication::plan_quorum_json(Path::new(inventory))?
-            );
-            Ok(())
-        }
-        [cmd, inventory] if cmd == "plan-stripe" => {
-            println!(
-                "{}",
-                placement::replication::plan_stripe_json(Path::new(inventory))?
-            );
-            Ok(())
-        }
-        _ => storage::run(args),
     }
 }

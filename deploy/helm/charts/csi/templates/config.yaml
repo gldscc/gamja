@@ -14,9 +14,6 @@ data:
     {{- if .Values.controller.metricsPort }}
     metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.controller.metricsPort) | quote }}
     {{- end }}
-    {{- if .Values.controller.controlPlaneSecret }}
-    control_plane = "/etc/gamja-control-client/client.json"
-    {{- end }}
     {{- if .Values.failover.enabled }}
     failover_config = "/etc/gamja-csi/failover.toml"
     {{- end }}
@@ -25,9 +22,6 @@ data:
     ca = "/credentials/ca.crt"
     certificate = "/credentials/tls.crt"
     key = "/credentials/tls.key"
-    {{- if .Values.controller.legacyToken }}
-    token = "/credentials/token"
-    {{- end }}
     {{- range .Values.controller.owners }}
     [[owners]]
     capacity_bytes = {{ .capacityBytes | int64 }}
@@ -72,6 +66,3 @@ data:
     ca = "/credentials/ca.crt"
     certificate = "/credentials/tls.crt"
     key = "/credentials/tls.key"
-    {{- if .Values.node.legacyToken }}
-    token = "/credentials/token"
-    {{- end }}

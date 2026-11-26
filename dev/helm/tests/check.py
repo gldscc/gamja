@@ -189,6 +189,8 @@ def check_csi_chart(bin_dir: Path) -> int:
     assert set(node_cfg) == {"socket", "state_directory", "kubelet_root", "credentials"}
     assert "token" not in node_cfg["credentials"]  # pure SPIFFE mTLS default!
     ctrl_cfg = tomllib.loads(cm["controller.toml"])
+    assert "token" not in ctrl_cfg["credentials"]
+    assert "control_plane" not in ctrl_cfg
     assert ctrl_cfg["state"] == "/state/controller.img"
     assert [owner["route"]["shard"] for owner in ctrl_cfg["owners"]] == [1, 2]
     assert [owner["route"]["address"] for owner in ctrl_cfg["owners"]] == ["192.0.2.11:7000", "192.0.2.12:7000"]

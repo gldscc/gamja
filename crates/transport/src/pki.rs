@@ -596,7 +596,13 @@ pub fn parse_spiffe_uri(uri: &str) -> Result<(PeerRole, String)> {
 /// Extract a required [`PeerPrincipal`] from a DER-encoded X.509v3 leaf certificate.
 /// Fails closed with `Error::Unauthorized` if no valid Gamja SPIFFE URI SAN is present.
 pub fn extract_peer_principal(cert_der: &[u8]) -> Result<PeerPrincipal> {
-    extract_optional_peer_principal(cert_der)?.ok_or(Error::Unauthorized)
+    let fingerprint = crate::tls::writer_id(cert_der);
+    let (role, node_id) = parse_cert_spiffe_san(cert_der)?.ok_or(Error::Unauthorized)?;
+    Ok(PeerPrincipal {
+        fingerprint,
+        role,
+        node_id,
+    })
 }
 
 /// Extract a required [`PeerPrincipal`] from a PEM-encoded X.509v3 leaf certificate.
@@ -604,22 +610,6 @@ pub fn extract_peer_principal_from_pem(cert_pem: &[u8]) -> Result<PeerPrincipal>
     let cert = CertificateDer::from_pem_slice(cert_pem)
         .map_err(|_| Error::InvalidArgument("invalid peer certificate PEM"))?;
     extract_peer_principal(cert.as_ref())
-}
-
-/// Extract an optional [`PeerPrincipal`] from a DER-encoded X.509v3 certificate.
-///
-/// - Returns `Ok(None)` if the certificate is valid DER and has NO `spiffe://` URI SAN
-///   (supporting legacy bearer-mode mTLS tests).
-/// - Returns `Err(Error::Unauthorized)` if the certificate DER is malformed, has an
-///   invalid/foreign `spiffe://` URI SAN, or carries duplicate SPIFFE URI SANs.
-pub fn extract_optional_peer_principal(cert_der: &[u8]) -> Result<Option<PeerPrincipal>> {
-    let fingerprint = crate::tls::writer_id(cert_der);
-    let spiffe = parse_cert_spiffe_san(cert_der)?;
-    Ok(spiffe.map(|(role, node_id)| PeerPrincipal {
-        fingerprint,
-        role,
-        node_id,
-    }))
 }
 
 /// Extract `notAfter` UNIX timestamp (in seconds) from a DER-encoded X.509 certificate.

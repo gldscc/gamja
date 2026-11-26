@@ -126,3 +126,39 @@ fn malformed_wire_versions_trailing_bytes_and_excess_headers_do_not_execute_muta
     server.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn mtls_is_default_auth_mode_and_plaintext_rejects_mtls_and_non_loopback() -> Result<()> {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    assert_eq!(crate::AuthMode::default(), crate::AuthMode::MtlsPrincipal);
+
+    let parent = tempfile::tempdir()?;
+    let pool = pool::Pool::create_image(
+        parent.path().join("pool.img"),
+        128 << 20,
+        volume::Limits::default(),
+    )?;
+    let backend = pool.metadata();
+
+    let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    assert!(matches!(
+        start_metadata(ServerConfig::mtls(loopback), backend.clone()),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    let mut non_loopback = ServerConfig::loopback(0, TOKEN);
+    non_loopback.bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 7000);
+    assert!(matches!(
+        start_metadata(non_loopback, backend),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        MetadataClient::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 7000),
+            TOKEN,
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+    Ok(())
+}
