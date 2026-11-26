@@ -21,7 +21,7 @@ use gamja_agent::{
     },
 };
 use model::{DatasetId, Error, ObjectCondition, Result};
-use placement::replication::ReplicaTarget;
+use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
 use pool::{
     Pool,
     approval::{Owner, Runtime},
@@ -775,11 +775,16 @@ fn three_node_daemon_tier1_quorum_sigkill_catchup_rs_bitrot_heal_and_cli() {
             replica: id_replica(i),
             pool: format!("{i:032x}"),
             node: format!("node-{i}"),
+            zone: None,
             rack: Some(format!("rack-{i}")),
             backing_devices: vec![format!("nvme-{i}")],
             capacity_bytes: 100 << 30,
             unavailable_bytes: 0,
             weight: 1,
+            media_class: MediaClass::default(),
+            tier_role: TierRole::default(),
+            labels: BTreeMap::new(),
+            primary_affinity: default_primary_affinity(),
             draining: false,
             unhealthy: false,
         })
@@ -1293,11 +1298,16 @@ fn tier2_lrc_12_2_2_seal_degraded_read_local_xor_repair_and_bitrot_heal_over_tcp
             replica: rep,
             pool: format!("{i:032x}"),
             node: format!("node-{i:02}"),
+            zone: None,
             rack: Some(format!("rack-{}", (i - 1) % 4)),
             backing_devices: vec![format!("nvme-{i:02}")],
             capacity_bytes: 100 << 30,
             unavailable_bytes: 0,
             weight: 1,
+            media_class: MediaClass::default(),
+            tier_role: TierRole::default(),
+            labels: BTreeMap::new(),
+            primary_affinity: default_primary_affinity(),
             draining: false,
             unhealthy: false,
         });
@@ -1464,11 +1474,16 @@ fn self_healer_all_three_safety_brakes_over_real_tcp() -> Result<()> {
             replica: rep,
             pool: format!("{i:032x}"),
             node: format!("node-{i}"),
+            zone: None,
             rack: Some(format!("rack-{i}")),
             backing_devices: vec![format!("nvme-{i}")],
             capacity_bytes: 100 << 30,
             unavailable_bytes: 0,
             weight: 1,
+            media_class: MediaClass::default(),
+            tier_role: TierRole::default(),
+            labels: BTreeMap::new(),
+            primary_affinity: default_primary_affinity(),
             draining: false,
             unhealthy: false,
         });

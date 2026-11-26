@@ -174,6 +174,31 @@ function vectorIndexesSection(tbl, tm) {
       `${e(formatOptNumber(tm?.vector_nprobe))} / ${e(formatOptNumber(tm?.vector_oversample))}`,
       { mono: true },
     ],
+    [
+      t('tables.kv.spfresh_splits_merges'),
+      `${e(formatOptNumber(tm?.vector_spfresh_splits_total))} / ${e(formatOptNumber(tm?.vector_spfresh_merges_total))}`,
+      { mono: true },
+    ],
+    [
+      t('tables.kv.hot_extent_bytes'),
+      e(formatOptBytes(tm?.vector_hot_extent_bytes)),
+      { mono: true },
+    ],
+    [
+      t('tables.kv.cold_lrc_bytes'),
+      `${e(formatOptBytes(tm?.vector_cold_lrc_segment_bytes))} / ${e(formatOptBytes(tm?.vector_cold_lrc_range_bytes_total))}`,
+      { mono: true },
+    ],
+    [
+      t('tables.kv.cold_cache'),
+      `${e(formatOptNumber(tm?.vector_cold_cache_hits_total))} / ${e(formatOptNumber(tm?.vector_cold_cache_misses_total))}`,
+      { mono: true },
+    ],
+    [
+      t('tables.kv.rabitq4_fastscan'),
+      e(formatOptNumber(tm?.vector_rabitq4_fastscan_queries_total)),
+      { mono: true },
+    ],
   ]);
   return `<div class="agent-metrics-block">
     <h4>${e(t('tables.vector_indexes'))} (${vecs.length})</h4>

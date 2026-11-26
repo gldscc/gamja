@@ -791,6 +791,14 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics_roundtrip() -> Result<()> {
             tbl.total_bytes = 2048;
             tbl.vector_recall_ratio = 0.95;
             tbl.vector_segments = 2;
+            tbl.vector_hot_extent_bytes = 12_288;
+            tbl.vector_cold_lrc_range_bytes_total = 4_096;
+            tbl.vector_cold_lrc_segment_bytes = 65_536;
+            tbl.vector_cold_cache_hits_total = 11;
+            tbl.vector_cold_cache_misses_total = 3;
+            tbl.vector_spfresh_splits_total = 5;
+            tbl.vector_spfresh_merges_total = 2;
+            tbl.vector_rabitq4_fastscan_queries_total = 9;
             MetricsSnapshot {
                 ready: true,
                 rpc: Some(rpc_metrics.snapshot()),
@@ -815,6 +823,17 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics_roundtrip() -> Result<()> {
     assert!(body.contains("gamja_vector_segments 2"));
     assert!(body.contains("gamja_vector_segment_bytes 8192"));
     assert!(body.contains("gamja_vector_compacted_delta_vectors_total 42"));
+    assert!(body.contains("gamja_vector_hot_extent_bytes 12288"));
+    assert!(body.contains("gamja_vector_cold_lrc_range_bytes_total 4096"));
+    assert!(body.contains("gamja_vector_cold_lrc_segment_bytes 65536"));
+    assert!(body.contains("gamja_vector_cold_cache_hits_total 11"));
+    assert!(body.contains("gamja_vector_cold_cache_misses_total 3"));
+    assert!(body.contains("gamja_vector_spfresh_splits_total 5"));
+    assert!(body.contains("gamja_vector_spfresh_merges_total 2"));
+    assert!(body.contains("gamja_vector_rabitq4_fastscan_queries_total 9"));
+    assert!(!body.contains("GJVEC001"));
+    assert!(!body.contains("BinaryRaBitQ"));
+    assert!(!body.contains("IVF"));
 
     drop(m_srv);
     server.shutdown()?;

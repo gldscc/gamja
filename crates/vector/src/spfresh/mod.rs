@@ -1,0 +1,184 @@
+//! SPFresh online LIRE (Lightweight Incremental RE-balancing) posting-list vector engine.
+//!
+//! `unsafe` is strictly forbidden in this module tree (`#![forbid(unsafe_code)]`);
+//! SIMD kernels are invoked via [`crate::simd`].
+
+#![forbid(unsafe_code)]
+
+pub mod codec;
+pub mod lire;
+pub mod list;
+pub mod search;
+
+pub use lire::{
+    InMemoryPostingStorage, LireOutcome, PostingStorage, VectorDelete, VectorUpsert,
+    apply_mutations,
+};
+pub use list::PostingList;
+pub use search::{
+    SearchHit, SearchParams, SearchScratch, search_spfresh, search_spfresh_with_rerank,
+};
+
+use crate::{DistanceMetric, Error, FwhtRotator, QuantizerKind, RawEncoding, Result};
+
+/// Magic bytes identifying an encoded SPFresh posting list (`GJSPFR01`).
+pub const POSTING_MAGIC: [u8; 8] = *b"GJSPFR01";
+
+/// Magic bytes identifying an encoded SPFresh centroid directory (`GJSPCD01`).
+pub const DIRECTORY_MAGIC: [u8; 8] = *b"GJSPCD01";
+
+/// Stable identifier of a posting list within an SPFresh index.
+pub type PostingListId = u32;
+
+/// Stable logical identifier of a vector record within an SPFresh index.
+pub type VectorRecordId = u64;
+
+/// Configuration for an SPFresh online LIRE vector index.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpfreshConfig {
+    pub max_list_size: usize,
+    pub min_list_size: usize,
+    pub k_neighbors: usize,
+    pub dim: usize,
+    pub metric: DistanceMetric,
+    pub quantizer_kind: QuantizerKind,
+    pub raw_encoding: RawEncoding,
+    pub rotation_seed: u64,
+}
+
+impl SpfreshConfig {
+    /// Creates an [`SpfreshConfig`] with SPFresh defaults (`max_list_size = 128`,
+    /// `min_list_size = 16`, `k_neighbors = 8`, `raw_encoding = RawEncoding::Float32`,
+    /// `rotation_seed = FwhtRotator::default_seed()`).
+    pub fn new(dim: usize, metric: DistanceMetric, quantizer_kind: QuantizerKind) -> Self {
+        Self {
+            max_list_size: 128,
+            min_list_size: 16,
+            k_neighbors: 8,
+            dim,
+            metric,
+            quantizer_kind,
+            raw_encoding: RawEncoding::Float32,
+            rotation_seed: FwhtRotator::default_seed(),
+        }
+    }
+
+    /// Validates SPFresh configuration invariants fail-closed.
+    pub fn validate(&self) -> Result<()> {
+        if self.dim == 0 || self.dim > u32::MAX as usize {
+            return Err(Error::InvalidArgument(
+                "vector dimension must be in 1..=u32::MAX",
+            ));
+        }
+        if self.max_list_size < 2 || self.max_list_size > u32::MAX as usize {
+            return Err(Error::InvalidArgument(
+                "max_list_size must be in 2..=u32::MAX",
+            ));
+        }
+        if self.min_list_size > self.max_list_size {
+            return Err(Error::InvalidArgument(
+                "min_list_size cannot exceed max_list_size",
+            ));
+        }
+        if self.k_neighbors > u32::MAX as usize {
+            return Err(Error::InvalidArgument("k_neighbors exceeds u32::MAX"));
+        }
+        Ok(())
+    }
+}
+
+/// Directory entry for a single SPFresh posting list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirEntry {
+    pub list_id: PostingListId,
+    pub version: u64,
+    pub count: u32,
+    pub centroid: Vec<f32>,
+}
+
+/// Coarse centroid directory mapping [`PostingListId`]s to centroids and versions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CentroidDirectory {
+    pub config: SpfreshConfig,
+    pub next_list_id: PostingListId,
+    pub global_version: u64,
+    pub entries: Vec<DirEntry>,
+}
+
+impl CentroidDirectory {
+    /// Creates an empty [`CentroidDirectory`] after validating `config`.
+    pub fn new(config: SpfreshConfig) -> Result<Self> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            next_list_id: 0,
+            global_version: 0,
+            entries: Vec::new(),
+        })
+    }
+
+    /// Looks up a directory entry by `list_id`.
+    pub fn entry(&self, list_id: PostingListId) -> Option<&DirEntry> {
+        self.entries.iter().find(|e| e.list_id == list_id)
+    }
+
+    /// Looks up a mutable directory entry by `list_id`.
+    pub(crate) fn entry_mut(&mut self, list_id: PostingListId) -> Option<&mut DirEntry> {
+        self.entries.iter_mut().find(|e| e.list_id == list_id)
+    }
+
+    /// Returns the nearest [`PostingListId`] for `vec`, or `None` if the directory is empty.
+    pub fn assign_nearest(&self, vec: &[f32]) -> Option<PostingListId> {
+        if self.entries.is_empty() || vec.len() != self.config.dim {
+            return None;
+        }
+        let mut best: Option<(f32, PostingListId)> = None;
+        for entry in &self.entries {
+            if entry.centroid.len() != self.config.dim {
+                continue;
+            }
+            let dist = self.config.metric.distance(vec, &entry.centroid);
+            let replace = match best {
+                None => true,
+                Some((best_dist, best_id)) => {
+                    matches!(
+                        dist.total_cmp(&best_dist),
+                        std::cmp::Ordering::Less
+                            | std::cmp::Ordering::Equal if entry.list_id < best_id
+                    )
+                }
+            };
+            if replace {
+                best = Some((dist, entry.list_id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// Populates `out` with up to `nprobe` nearest `(distance, list_id)` pairs sorted ascending.
+    pub fn top_nprobe(&self, query: &[f32], nprobe: usize, out: &mut Vec<(f32, PostingListId)>) {
+        out.clear();
+        let probe = nprobe.min(self.entries.len());
+        if probe == 0 || query.len() != self.config.dim {
+            return;
+        }
+        for entry in &self.entries {
+            if entry.centroid.len() != self.config.dim {
+                continue;
+            }
+            let dist = self.config.metric.distance(query, &entry.centroid);
+            out.push((dist, entry.list_id));
+        }
+        let actual_probe = probe.min(out.len());
+        if actual_probe == 0 {
+            return;
+        }
+        if actual_probe < out.len() {
+            out.select_nth_unstable_by(actual_probe - 1, |a, b| {
+                a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
+            });
+            out.truncate(actual_probe);
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    }
+}

@@ -155,21 +155,21 @@ pub(super) fn render_table_metrics(out: &mut String, tm: &TableTelemetryMetrics)
 
     let _ = writeln!(
         out,
-        "# HELP gamja_vector_nprobe Active vector IVF centroid probe count."
+        "# HELP gamja_vector_nprobe Active SPFresh centroid probe count."
     );
     let _ = writeln!(out, "# TYPE gamja_vector_nprobe gauge");
     let _ = writeln!(out, "gamja_vector_nprobe {}", tm.vector_nprobe);
 
     let _ = writeln!(
         out,
-        "# HELP gamja_vector_segments Sealed GJVEC001 vector segments present."
+        "# HELP gamja_vector_segments Active SPFresh vector indexes present."
     );
     let _ = writeln!(out, "# TYPE gamja_vector_segments gauge");
     let _ = writeln!(out, "gamja_vector_segments {}", tm.vector_segments);
 
     let _ = writeln!(
         out,
-        "# HELP gamja_vector_segment_bytes Total bytes occupied by sealed GJVEC001 vector segments."
+        "# HELP gamja_vector_segment_bytes Total bytes occupied by SPFresh vector segments."
     );
     let _ = writeln!(out, "# TYPE gamja_vector_segment_bytes gauge");
     let _ = writeln!(
@@ -180,7 +180,7 @@ pub(super) fn render_table_metrics(out: &mut String, tm: &TableTelemetryMetrics)
 
     let _ = writeln!(
         out,
-        "# HELP gamja_vector_compacted_delta_vectors_total Total hot vec_delta embeddings compacted into IVF segments."
+        "# HELP gamja_vector_compacted_delta_vectors_total Total hot vec_delta embeddings compacted into SPFresh posting lists."
     );
     let _ = writeln!(
         out,
@@ -190,5 +190,99 @@ pub(super) fn render_table_metrics(out: &mut String, tm: &TableTelemetryMetrics)
         out,
         "gamja_vector_compacted_delta_vectors_total {}",
         tm.vector_compacted_delta_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP gamja_vector_hot_extent_bytes Total bytes in hot 1-hop SPFresh posting list and raw vector extents."
+    );
+    let _ = writeln!(out, "# TYPE gamja_vector_hot_extent_bytes gauge");
+    let _ = writeln!(
+        out,
+        "gamja_vector_hot_extent_bytes {}",
+        tm.vector_hot_extent_bytes
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP gamja_vector_cold_lrc_range_bytes_total Total bytes fetched via Cold Tier 2 LRC sub-range reads."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE gamja_vector_cold_lrc_range_bytes_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "gamja_vector_cold_lrc_range_bytes_total {}",
+        tm.vector_cold_lrc_range_bytes_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP gamja_vector_cold_lrc_segment_bytes Total bytes sealed into Cold Tier 2 LRC vector segments."
+    );
+    let _ = writeln!(out, "# TYPE gamja_vector_cold_lrc_segment_bytes gauge");
+    let _ = writeln!(
+        out,
+        "gamja_vector_cold_lrc_segment_bytes {}",
+        tm.vector_cold_lrc_segment_bytes
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP gamja_vector_cold_cache_hits_total Total Cold Tier 2 S3-FIFO posting list cache hits."
+    );
+    let _ = writeln!(out, "# TYPE gamja_vector_cold_cache_hits_total counter");
+    let _ = writeln!(
+        out,
+        "gamja_vector_cold_cache_hits_total {}",
+        tm.vector_cold_cache_hits_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP gamja_vector_cold_cache_misses_total Total Cold Tier 2 S3-FIFO posting list cache misses."
+    );
+    let _ = writeln!(out, "# TYPE gamja_vector_cold_cache_misses_total counter");
+    let _ = writeln!(
+        out,
+        "gamja_vector_cold_cache_misses_total {}",
+        tm.vector_cold_cache_misses_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP gamja_vector_spfresh_splits_total Total SPFresh LIRE posting list split operations."
+    );
+    let _ = writeln!(out, "# TYPE gamja_vector_spfresh_splits_total counter");
+    let _ = writeln!(
+        out,
+        "gamja_vector_spfresh_splits_total {}",
+        tm.vector_spfresh_splits_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP gamja_vector_spfresh_merges_total Total SPFresh LIRE posting list merge operations."
+    );
+    let _ = writeln!(out, "# TYPE gamja_vector_spfresh_merges_total counter");
+    let _ = writeln!(
+        out,
+        "gamja_vector_spfresh_merges_total {}",
+        tm.vector_spfresh_merges_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP gamja_vector_rabitq4_fastscan_queries_total Total RaBitQ4 FastScanBlock32 ANN queries executed."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE gamja_vector_rabitq4_fastscan_queries_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "gamja_vector_rabitq4_fastscan_queries_total {}",
+        tm.vector_rabitq4_fastscan_queries_total
     );
 }

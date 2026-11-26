@@ -1,7 +1,7 @@
-//! Disk-native SIMD-accelerated IVF-quantized vector engine.
+//! Disk-native SIMD-accelerated SPFresh LIRE quantized vector engine.
 //!
 //! `unsafe` code is strictly isolated inside [`simd`]; all quantization,
-//! K-means training, `GJVEC001` segment serialization/verification, and bounded
+//! K-means training, SPFresh LIRE posting-list/directory codecs, and bounded
 //! Top-K search modules forbid `unsafe`.
 
 #![deny(unsafe_code)]
@@ -12,9 +12,8 @@ pub mod fwht;
 pub mod kmeans;
 pub mod quantizer;
 pub mod rabitq4;
-pub mod search;
-pub mod segment;
 pub mod simd;
+pub mod spfresh;
 
 #[cfg(test)]
 mod tests;
@@ -28,22 +27,9 @@ pub use quantizer::{
     make_quantizer,
 };
 pub use rabitq4::RaBitQ4Quantizer;
-pub use search::{SearchHit, SearchParams, SearchScratch};
-pub use segment::{
-    BytesSegmentSource, FileSegmentSource, PostingEntry, SectionDesc, Segment, SegmentBuildConfig,
-    SegmentBuilder, SegmentHeader, SegmentSource,
-};
+pub use spfresh::search::{SearchHit, SearchParams, SearchScratch};
 
-/// 4 KiB page alignment boundary for all `GJVEC001` segment sections.
-pub const PAGE_SIZE: usize = 4096;
-
-/// Magic bytes identifying an immutable disk-native vector segment.
-pub const SEGMENT_MAGIC: [u8; 8] = *b"GJVEC001";
-
-/// Current on-disk format version for `GJVEC001` segments.
-pub const SEGMENT_VERSION: u32 = 1;
-
-/// Distance metric used by a vector segment and search query.
+/// Distance metric used by a vector index and search query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum DistanceMetric {
@@ -78,7 +64,7 @@ impl DistanceMetric {
     }
 }
 
-/// Quantization scheme applied to posting codes in a vector segment.
+/// Quantization scheme applied to posting codes in a vector index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum QuantizerKind {

@@ -53,6 +53,7 @@ struct Survey {
     shared_manifests: u64,
     locators: u64,
     block_references: u64,
+    extent_refs: u64,
     estimate: BulkEstimate,
 }
 fn add(target: &mut u64, value: u64) -> Result<()> {
@@ -129,6 +130,7 @@ fn collect_marked(
             .and_then(|count| count.checked_add(survey.stages))
             .and_then(|count| count.checked_add(survey.shared_manifests))
             .and_then(|count| count.checked_add(survey.block_references))
+            .and_then(|count| count.checked_add(survey.extent_refs.saturating_mul(2)))
             .ok_or(Error::InvalidArgument("GC mark bound overflow"))?;
         let pages = mark::Marks::pages_for(maximum)?;
         if pages > options.max_mark_pages {
@@ -279,6 +281,9 @@ fn survey(source: &Snapshot) -> Result<Survey> {
                 }
                 _ => return Err(corrupt("unknown native Blob physical-reference record")),
             }
+        } else if row.key().starts_with(volume::extent::EXTENT_REF_PREFIX) {
+            volume::extent::ExtentRef::decode(row.value())?;
+            add(&mut survey.extent_refs, 1)?;
         } else if row.key().starts_with(native::RETIRED) {
             let (dataset, operation) = native::decode_retired_key(row.key())?;
             let receipt = native::decode_retired(dataset, operation, row.value())?;
@@ -327,7 +332,7 @@ fn visit_group_payloads(
     visit_group_payloads_checked(reader, root, &|| Ok(()), emit)
 }
 
-fn visit_group_payloads_checked(
+pub(super) fn visit_group_payloads_checked(
     reader: &impl volume::page::PageRead,
     root: Option<volume::Address>,
     check: &dyn Fn() -> Result<()>,
@@ -338,7 +343,8 @@ fn visit_group_payloads_checked(
             emit(address, bytes)?;
         }
         Ok(())
-    })
+    })?;
+    volume::extent::visit_extent_refs_checked(reader, root, check, emit)
 }
 
 #[cfg(test)]

@@ -360,6 +360,80 @@ impl Snapshot {
         let _epoch = self.enter_read_epoch()?;
         read_payload(&self.inner, &self.reader, address, output)
     }
+
+    pub fn read_bytes_batch(&self, requests: &mut [(Address, &mut [u8])]) -> Result<()> {
+        let started = std::time::Instant::now();
+        let mut total_bytes = 0u64;
+        let result = (|| {
+            let _epoch = self.enter_read_epoch()?;
+            if requests.is_empty() {
+                return Ok(());
+            }
+            let limits = self.inner.budget.limits();
+            let max_transfer = limits.max_transfer_bytes;
+            let max_chunk_bytes = (limits.memory_bytes / 4)
+                .max(max_transfer.saturating_add(PAGE_BYTES))
+                .max(PAGE_BYTES);
+            let mut batch: Vec<(Address, &mut [u8])> =
+                Vec::with_capacity(crate::device::direct_io::MAX_BATCH_OPS);
+            let mut batch_aligned_bytes = 0usize;
+
+            for (address, output) in requests.iter_mut() {
+                if output.len() > max_transfer {
+                    return Err(Error::InvalidArgument(
+                        "raw read transfer exceeds configured bound",
+                    ));
+                }
+                if crate::journal::is_segment_address(*address) {
+                    let _working = self
+                        .inner
+                        .reserve(PAGE_BYTES + ALLOCATION_OVERHEAD, Class::General)?;
+                    self.inner.read_journal_segment(*address, output)?;
+                    total_bytes = total_bytes.saturating_add(output.len() as u64);
+                    continue;
+                }
+                let aligned_len = if output.is_empty() {
+                    0
+                } else {
+                    let in_page_offset = (address.offset as usize) & (PAGE_BYTES - 1);
+                    in_page_offset
+                        .checked_add(output.len())
+                        .and_then(|n| n.checked_next_multiple_of(PAGE_BYTES))
+                        .ok_or(Error::InvalidArgument("batched read alignment overflow"))?
+                };
+                if !batch.is_empty()
+                    && (batch.len() >= crate::device::direct_io::MAX_BATCH_OPS
+                        || batch_aligned_bytes.saturating_add(aligned_len) > max_chunk_bytes)
+                {
+                    let _working = self.inner.reserve(
+                        batch_aligned_bytes + PAGE_BYTES + ALLOCATION_OVERHEAD,
+                        Class::General,
+                    )?;
+                    self.reader.read_batch(&mut batch)?;
+                    batch.clear();
+                    batch_aligned_bytes = 0;
+                }
+                total_bytes = total_bytes.saturating_add(output.len() as u64);
+                batch_aligned_bytes = batch_aligned_bytes.saturating_add(aligned_len);
+                batch.push((*address, &mut **output));
+            }
+            if !batch.is_empty() {
+                let _working = self.inner.reserve(
+                    batch_aligned_bytes + PAGE_BYTES + ALLOCATION_OVERHEAD,
+                    Class::General,
+                )?;
+                self.reader.read_batch(&mut batch)?;
+            }
+            Ok(())
+        })();
+        self.inner.metrics.observe(
+            false,
+            if result.is_ok() { total_bytes } else { 0 },
+            started.elapsed(),
+            result.is_err(),
+        );
+        result
+    }
 }
 
 pub(super) fn read_payload(

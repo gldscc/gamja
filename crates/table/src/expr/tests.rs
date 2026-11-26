@@ -151,7 +151,10 @@ fn lsi_vec_ttl_and_cdc_keys_roundtrip_and_order() {
     let ttl2 = keys::ttl_key(tid, 1001, &tk).unwrap();
     let upper = keys::ttl_upper_bound(tid, 1000).unwrap();
     assert!(ttl1 < upper && ttl2 >= upper);
-    assert_eq!(keys::decode_ttl_key(tid, &ttl1).unwrap(), (1000, tk));
+    assert_eq!(
+        keys::decode_ttl_key(tid, &ttl1).unwrap(),
+        (1000, tk.clone())
+    );
 
     let cdc1 = keys::cdc_key(tid, 9).unwrap();
     let cdc2 = keys::cdc_key(tid, 10).unwrap();
@@ -161,8 +164,15 @@ fn lsi_vec_ttl_and_cdc_keys_roundtrip_and_order() {
     // Table prefix boundaries do not overlap across table IDs or sections.
     assert!(keys::meta_prefix(TableId(1)).unwrap() != keys::meta_prefix(TableId(2)).unwrap());
     assert!(
-        keys::vec_seg_key(tid, 1, 99).unwrap() < keys::vec_seg_chunk_key(tid, 1, 99, 0).unwrap()
+        keys::vec_list_extent_key(tid, 1, 0).unwrap()
+            < keys::vec_list_extent_key(tid, 1, 99).unwrap()
     );
+    assert!(
+        keys::vec_raw_extent_key(tid, 1, 0).unwrap()
+            < keys::vec_raw_extent_key(tid, 1, 99).unwrap()
+    );
+    let map_k = keys::spfresh_map_key(tid, 1, &tk.encode_composite_key().unwrap()).unwrap();
+    assert_eq!(keys::decode_spfresh_map_key(tid, 1, &map_k).unwrap(), tk);
 
     // Scalar prefix for begins_with on String and Binary.
     let s_pfx = keys::encode_scalar_prefix(&KeyScalar::String("pre\0".to_owned())).unwrap();

@@ -2,10 +2,12 @@
 //! and Phase 7C `TaskSupervisor` background workers.
 
 mod bridge;
+mod cold_tier;
 mod metrics;
 mod workers;
 
 pub use bridge::PoolDurabilityBridge;
+pub use cold_tier::{InMemoryManifestStore, PoolColdVectorTier};
 pub use metrics::{TableRuntimeMetrics, TableRuntimeMetricsSnapshot};
 pub use workers::{GsiRecordSink, NoopGsiRecordSink};
 
@@ -119,6 +121,7 @@ impl TableRuntime {
     }
 
     pub fn metrics_snapshot(&self) -> TableRuntimeMetricsSnapshot {
+        self.metrics.sync_vector_perf(&self.engine);
         self.metrics.snapshot()
     }
 
@@ -246,6 +249,7 @@ impl VectorSearchPort for TableRuntime {
             req.nprobe,
             res.is_ok(),
         );
+        self.metrics.sync_vector_perf(&self.engine);
         res
     }
 

@@ -31,6 +31,14 @@ pub struct TableRuntimeMetricsSnapshot {
     pub vector_compactions_total: u64,
     pub vector_compacted_vectors_total: u64,
     pub bg_vector_compacted_total: u64,
+    pub vector_hot_extent_bytes: u64,
+    pub vector_cold_lrc_range_bytes_total: u64,
+    pub vector_cold_lrc_segment_bytes: u64,
+    pub vector_cold_cache_hits_total: u64,
+    pub vector_cold_cache_misses_total: u64,
+    pub vector_spfresh_splits_total: u64,
+    pub vector_spfresh_merges_total: u64,
+    pub vector_rabitq4_fastscan_queries_total: u64,
 }
 
 /// Lock-free counters updated on Table/Vector operations and background sweeps.
@@ -54,6 +62,14 @@ pub struct TableRuntimeMetrics {
     pub vector_compactions_total: AtomicU64,
     pub vector_compacted_vectors_total: AtomicU64,
     pub bg_vector_compacted_total: AtomicU64,
+    pub vector_hot_extent_bytes: AtomicU64,
+    pub vector_cold_lrc_range_bytes_total: AtomicU64,
+    pub vector_cold_lrc_segment_bytes: AtomicU64,
+    pub vector_cold_cache_hits_total: AtomicU64,
+    pub vector_cold_cache_misses_total: AtomicU64,
+    pub vector_spfresh_splits_total: AtomicU64,
+    pub vector_spfresh_merges_total: AtomicU64,
+    pub vector_rabitq4_fastscan_queries_total: AtomicU64,
 }
 
 impl TableRuntimeMetrics {
@@ -168,7 +184,7 @@ impl TableRuntimeMetrics {
                 if let Ok(key) = VecIndexManifest::meta_key(schema.id, vidx_id)
                     && let Ok(Some(raw)) = snap.get(&key)
                     && let Ok(manifest) = VecIndexManifest::decode(&raw)
-                    && manifest.active_seg_id.is_some()
+                    && manifest.list_count > 0
                 {
                     segments = segments.saturating_add(1);
                     segment_bytes = segment_bytes.saturating_add(manifest.total_bytes);
@@ -185,7 +201,28 @@ impl TableRuntimeMetrics {
             self.vector_segment_bytes
                 .store(segment_bytes, Ordering::Relaxed);
         }
+        self.sync_vector_perf(engine);
         per_table
+    }
+
+    pub fn sync_vector_perf(&self, engine: &TableEngine) {
+        let perf = engine.vector_perf_metrics();
+        self.vector_hot_extent_bytes
+            .store(perf.hot_extent_bytes, Ordering::Relaxed);
+        self.vector_cold_lrc_range_bytes_total
+            .store(perf.cold_lrc_range_bytes_total, Ordering::Relaxed);
+        self.vector_cold_lrc_segment_bytes
+            .store(perf.cold_lrc_segment_bytes, Ordering::Relaxed);
+        self.vector_cold_cache_hits_total
+            .store(perf.cold_cache_hits_total, Ordering::Relaxed);
+        self.vector_cold_cache_misses_total
+            .store(perf.cold_cache_misses_total, Ordering::Relaxed);
+        self.vector_spfresh_splits_total
+            .store(perf.spfresh_splits_total, Ordering::Relaxed);
+        self.vector_spfresh_merges_total
+            .store(perf.spfresh_merges_total, Ordering::Relaxed);
+        self.vector_rabitq4_fastscan_queries_total
+            .store(perf.rabitq4_fastscan_queries_total, Ordering::Relaxed);
     }
 
     pub fn refresh_inventory(&self, engine: &TableEngine) {
@@ -199,6 +236,7 @@ impl TableRuntimeMetrics {
         mut rpc_table: TableTelemetryMetrics,
     ) -> TableTelemetryMetrics {
         let tables = self.collect_inventory(engine);
+        let perf = engine.vector_perf_metrics();
         rpc_table.items_total = self.items_total.load(Ordering::Relaxed);
         rpc_table.total_bytes = self.total_bytes.load(Ordering::Relaxed);
         rpc_table.cdc_events_pending = self.cdc_events_pending.load(Ordering::Relaxed);
@@ -213,6 +251,14 @@ impl TableRuntimeMetrics {
         rpc_table.partition_splits_total = rpc_table
             .partition_splits_total
             .max(self.partition_splits_total.load(Ordering::Relaxed));
+        rpc_table.vector_hot_extent_bytes = perf.hot_extent_bytes;
+        rpc_table.vector_cold_lrc_range_bytes_total = perf.cold_lrc_range_bytes_total;
+        rpc_table.vector_cold_lrc_segment_bytes = perf.cold_lrc_segment_bytes;
+        rpc_table.vector_cold_cache_hits_total = perf.cold_cache_hits_total;
+        rpc_table.vector_cold_cache_misses_total = perf.cold_cache_misses_total;
+        rpc_table.vector_spfresh_splits_total = perf.spfresh_splits_total;
+        rpc_table.vector_spfresh_merges_total = perf.spfresh_merges_total;
+        rpc_table.vector_rabitq4_fastscan_queries_total = perf.rabitq4_fastscan_queries_total;
         rpc_table.tables = tables;
         rpc_table
     }
@@ -239,6 +285,22 @@ impl TableRuntimeMetrics {
                 .vector_compacted_vectors_total
                 .load(Ordering::Relaxed),
             bg_vector_compacted_total: self.bg_vector_compacted_total.load(Ordering::Relaxed),
+            vector_hot_extent_bytes: self.vector_hot_extent_bytes.load(Ordering::Relaxed),
+            vector_cold_lrc_range_bytes_total: self
+                .vector_cold_lrc_range_bytes_total
+                .load(Ordering::Relaxed),
+            vector_cold_lrc_segment_bytes: self
+                .vector_cold_lrc_segment_bytes
+                .load(Ordering::Relaxed),
+            vector_cold_cache_hits_total: self.vector_cold_cache_hits_total.load(Ordering::Relaxed),
+            vector_cold_cache_misses_total: self
+                .vector_cold_cache_misses_total
+                .load(Ordering::Relaxed),
+            vector_spfresh_splits_total: self.vector_spfresh_splits_total.load(Ordering::Relaxed),
+            vector_spfresh_merges_total: self.vector_spfresh_merges_total.load(Ordering::Relaxed),
+            vector_rabitq4_fastscan_queries_total: self
+                .vector_rabitq4_fastscan_queries_total
+                .load(Ordering::Relaxed),
         }
     }
 }

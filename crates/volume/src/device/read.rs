@@ -438,6 +438,106 @@ impl SnapshotReader {
         check_header(&access, address)?;
         io::read(access.file, format::physical(address)?, output)
     }
+
+    pub(crate) fn read_batch(&self, requests: &mut [(Address, &mut [u8])]) -> Result<()> {
+        if requests.is_empty() {
+            return Ok(());
+        }
+        struct PendingRead<'a> {
+            file: &'a IoFile,
+            page_offset: u64,
+            in_page_offset: usize,
+            aligned_len: usize,
+            buf: AlignedBuf,
+            out: &'a mut [u8],
+        }
+
+        fn submit_chunk(chunk: &mut Vec<PendingRead<'_>>) -> Result<()> {
+            let results = {
+                let mut ops = Vec::with_capacity(chunk.len());
+                for item in chunk.iter_mut() {
+                    ops.push(DirectOp::Read {
+                        file: item.file,
+                        offset: item.page_offset,
+                        buf: item.buf.as_mut_slice(),
+                        link: false,
+                    });
+                }
+                direct_io::submit_batch(&mut ops)?
+            };
+            for (idx, item) in chunk.drain(..).enumerate() {
+                results.check_exact(idx, item.aligned_len)?;
+                let end = item.in_page_offset + item.out.len();
+                item.out
+                    .copy_from_slice(&item.buf[item.in_page_offset..end]);
+            }
+            Ok(())
+        }
+
+        let mut chunk: Vec<PendingRead<'_>> = Vec::with_capacity(direct_io::MAX_BATCH_OPS);
+        for (address, output) in requests.iter_mut() {
+            if crate::journal::is_segment_address(*address) {
+                return Err(Error::InvalidArgument(
+                    "journal segment address is not valid for physical device batch read",
+                ));
+            }
+            let device = self
+                .inner
+                .devices
+                .iter()
+                .find(|d| d.header.id == address.device)
+                .ok_or_else(|| {
+                    Error::Corruption("snapshot address references missing device".into())
+                })?;
+            let access = Access {
+                file: &device.file,
+                header: &device.header,
+                capacity: device.capacity,
+                tail: device.tail,
+                cache: &device.cache,
+                bank: device.bank,
+                free_cursor: device.free_cursor,
+                data: device.data.as_ref(),
+                metadata: device.metadata.as_ref(),
+                epoch: self.inner.root.generation,
+                bank_digest: device.bank_digest,
+                inventory: &device.inventory,
+            };
+            validate_range(&access, *address, output.len())?;
+            check_header(&access, *address)?;
+            if output.is_empty() {
+                continue;
+            }
+            let phys = format::physical(*address)?;
+            let page_offset = phys & !(PAGE_BYTES as u64 - 1);
+            let in_page_offset = (phys - page_offset) as usize;
+            let aligned_len = in_page_offset
+                .checked_add(output.len())
+                .and_then(|n| n.checked_next_multiple_of(PAGE_BYTES))
+                .ok_or(Error::InvalidArgument("batched read alignment overflow"))?;
+            let max_file_transfer = (device.file.max_transfer() / PAGE_BYTES).max(1) * PAGE_BYTES;
+            if aligned_len > max_file_transfer {
+                io::read(access.file, phys, output)?;
+                continue;
+            }
+            let buf = AlignedBuf::new_zeroed(aligned_len, None)?;
+            chunk.push(PendingRead {
+                file: access.file,
+                page_offset,
+                in_page_offset,
+                aligned_len,
+                buf,
+                out: output,
+            });
+            if chunk.len() == direct_io::MAX_BATCH_OPS {
+                submit_chunk(&mut chunk)?;
+            }
+        }
+        if !chunk.is_empty() {
+            submit_chunk(&mut chunk)?;
+        }
+        Ok(())
+    }
 }
 impl PageRead for Group {
     fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {

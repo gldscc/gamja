@@ -25,9 +25,14 @@ pub struct RaBitQ4Quantizer {
 impl RaBitQ4Quantizer {
     /// Constructs an Extended 4-bit RaBitQ quantizer for vectors of dimension `dim`.
     pub fn new(dim: usize) -> Self {
+        Self::with_seed(dim, FwhtRotator::default_seed())
+    }
+
+    /// Constructs an Extended 4-bit RaBitQ quantizer with an explicit FWHT rotation seed.
+    pub fn with_seed(dim: usize, rotation_seed: u64) -> Self {
         Self {
             dim,
-            rotator: FwhtRotator::new(dim, FwhtRotator::default_seed()),
+            rotator: FwhtRotator::new(dim, rotation_seed),
         }
     }
 
