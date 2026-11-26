@@ -6,39 +6,28 @@ mod msa_e2e;
 use std::process::Command;
 
 #[test]
-fn native_serve_and_block_serve_are_hard_cut_removed() {
-    let out = Command::new(env!("CARGO_BIN_EXE_gamja"))
-        .args(["native", "serve"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("hard-cut removed") && stderr.contains("gamja-agent"),
-        "unexpected stderr: {stderr}"
-    );
-
-    let out_blk = Command::new(env!("CARGO_BIN_EXE_gamja"))
-        .args(["native", "block", "serve", "nonexistent.toml"])
-        .output()
-        .unwrap();
-    assert!(!out_blk.status.success());
-    let stderr_blk = String::from_utf8_lossy(&out_blk.stderr);
-    assert!(
-        stderr_blk.contains("hard-cut removed") && stderr_blk.contains("gamja-agent"),
-        "unexpected stderr: {stderr_blk}"
-    );
-
-    let out_chk = Command::new(env!("CARGO_BIN_EXE_gamja"))
-        .args(["native", "check-config"])
-        .output()
-        .unwrap();
-    assert!(!out_chk.status.success());
-    let stderr_chk = String::from_utf8_lossy(&out_chk.stderr);
-    assert!(
-        stderr_chk.contains("hard-cut removed") && stderr_chk.contains("gamja-agent"),
-        "unexpected stderr: {stderr_chk}"
-    );
+fn native_subcommand_returns_standard_usage_error() {
+    for args in [
+        &["native"][..],
+        &["native", "serve"][..],
+        &["native", "block", "serve", "nonexistent.toml"][..],
+        &["native", "check-config"][..],
+        &["native", "info"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_gamja"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "gamja {args:?} unexpectedly succeeded"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Usage:") && stderr.contains("gamja storage"),
+            "unexpected stderr for {args:?}: {stderr}"
+        );
+    }
 }
 
 #[test]

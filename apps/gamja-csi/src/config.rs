@@ -36,10 +36,6 @@ pub struct Credentials {
     pub ca: PathBuf,
     pub certificate: PathBuf,
     pub key: PathBuf,
-    /// Optional legacy bearer token file. Omit when connecting to `:7000` mTLS `gamja-agent`
-    /// authenticated purely by SPIFFE X.509 client identity.
-    #[serde(default)]
-    pub token: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -51,7 +47,6 @@ pub struct ControllerConfig {
     pub credentials: Credentials,
     pub owners: Vec<Target>,
     pub failover_config: Option<PathBuf>,
-    pub control_plane: Option<PathBuf>,
     /// Optional `gamja-controller:7443` mTLS seed endpoints (also read from `GAMJA_CONTROLLER`).
     #[serde(default)]
     pub controller_seeds: Vec<String>,

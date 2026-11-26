@@ -1,8 +1,9 @@
+use contracts::object_meta::{self, ObjectMetaV2, S3_METADATA_VERSION};
 use model::{DatasetId, ObjectCondition, ObjectInfo};
 use s3s::{S3Result, dto::Timestamp};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io::Read,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -19,6 +20,42 @@ pub(crate) struct ObjectMeta {
     pub checksums: HashMap<String, String>,
 }
 
+impl From<&ObjectMeta> for ObjectMetaV2 {
+    fn from(meta: &ObjectMeta) -> Self {
+        Self {
+            checksums: meta
+                .checksums
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<BTreeMap<_, _>>(),
+            content_encoding: meta.content_encoding.clone(),
+            content_type: meta.content_type.clone(),
+            etag: meta.etag.clone(),
+            metadata: meta
+                .metadata
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<BTreeMap<_, _>>(),
+            modified: meta.modified,
+            version: meta.version,
+        }
+    }
+}
+
+impl From<ObjectMetaV2> for ObjectMeta {
+    fn from(meta: ObjectMetaV2) -> Self {
+        Self {
+            version: meta.version,
+            etag: meta.etag,
+            content_type: meta.content_type,
+            content_encoding: meta.content_encoding,
+            metadata: meta.metadata.into_iter().collect(),
+            modified: meta.modified,
+            checksums: meta.checksums.into_iter().collect(),
+        }
+    }
+}
+
 pub(crate) fn storage_error(error: model::Error) -> s3s::S3Error {
     match error {
         model::Error::NotFound => s3s::s3_error!(NoSuchKey),
@@ -30,9 +67,10 @@ pub(crate) fn storage_error(error: model::Error) -> s3s::S3Error {
     }
 }
 
-const METADATA_MAGIC: &[u8] = b"GAMJA_S3_META_V2\0";
-
 pub(crate) fn encode_meta(metadata: &ObjectMeta) -> S3Result<Vec<u8>> {
+    if metadata.version != S3_METADATA_VERSION {
+        return Err(s3s::s3_error!(InternalError));
+    }
     if super::encoding::normalize(metadata.content_encoding.as_deref(), false)
         .ok()
         .as_ref()
@@ -43,12 +81,11 @@ pub(crate) fn encode_meta(metadata: &ObjectMeta) -> S3Result<Vec<u8>> {
             "Invalid persisted Content-Encoding"
         ));
     }
-    let mut bytes = METADATA_MAGIC.to_vec();
-    // Sorted JSON object keys keep the receiver fingerprint stable across process restarts.
-    let value = serde_json::to_value(metadata).map_err(|_| s3s::s3_error!(InternalError))?;
-    serde_json::to_writer(&mut bytes, &value).map_err(|_| s3s::s3_error!(InternalError))?;
-    model::validate_application_metadata(&bytes).map_err(|_| s3s::s3_error!(MetadataTooLarge))?;
-    Ok(bytes)
+    let wire = ObjectMetaV2::from(metadata);
+    object_meta::encode(&wire).map_err(|error| match error {
+        model::Error::InvalidArgument(_) => s3s::s3_error!(MetadataTooLarge),
+        _ => s3s::s3_error!(InternalError),
+    })
 }
 
 pub(crate) fn publish_object(
@@ -78,32 +115,13 @@ pub(crate) fn timestamp(seconds: u64) -> Timestamp {
 }
 
 pub(crate) fn read_meta(object: &ObjectInfo) -> S3Result<ObjectMeta> {
-    if object.application_metadata.len() > model::MAX_APPLICATION_METADATA_BYTES {
+    let meta = object_meta::decode_object(object).map_err(|_| s3s::s3_error!(InternalError))?;
+    if super::encoding::normalize(meta.content_encoding.as_deref(), false)
+        .ok()
+        .as_ref()
+        != Some(&meta.content_encoding)
+    {
         return Err(s3s::s3_error!(InternalError));
     }
-    if let Some(bytes) = object.application_metadata.strip_prefix(METADATA_MAGIC) {
-        let mut meta: ObjectMeta =
-            serde_json::from_slice(bytes).map_err(|_| s3s::s3_error!(InternalError))?;
-        if meta.version != 2
-            || super::encoding::normalize(meta.content_encoding.as_deref(), false)
-                .ok()
-                .as_ref()
-                != Some(&meta.content_encoding)
-        {
-            return Err(s3s::s3_error!(InternalError));
-        }
-        if let Some(modified) = object.modified_unix_seconds {
-            meta.modified = modified;
-        }
-        return Ok(meta);
-    }
-    Ok(ObjectMeta {
-        version: 2,
-        etag: format!("v1-{}", object.version),
-        content_type: "application/octet-stream".to_owned(),
-        content_encoding: None,
-        metadata: HashMap::new(),
-        modified: object.modified_unix_seconds.unwrap_or(0),
-        checksums: HashMap::new(),
-    })
+    Ok(ObjectMeta::from(meta))
 }

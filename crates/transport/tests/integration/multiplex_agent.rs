@@ -1336,6 +1336,30 @@ fn single_port_7000_mtls_multiplexes_all_owner_services_and_enforces_spiffe_rbac
     assert_eq!(with_bearer.status()?.node_id, "agent-1");
     both_srv.shutdown()?;
 
+    // 10. Verify ServerConfig::loopback cannot be used on TLS listeners, ServerConfig::mtls
+    // cannot be used on plaintext listeners, and extract_peer_principal rejects certs without SPIFFE SAN.
+    assert!(matches!(
+        start_multiplex_tls(
+            ServerConfig::loopback(0, BEARER),
+            MultiplexServices::default().with_agent_admin(admin.clone()),
+            &server_cert.cert_pem,
+            &server_cert.key_pem,
+            &server_cert.ca_pem,
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        start_multiplex(
+            ServerConfig::mtls(SocketAddr::from((IpAddr::V4(Ipv4Addr::LOCALHOST), 0))),
+            MultiplexServices::default().with_agent_admin(admin.clone()),
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        extract_peer_principal_from_pem(&no_spiffe.cert_pem),
+        Err(Error::Unauthorized)
+    ));
+
     server.shutdown()?;
     Ok(())
 }

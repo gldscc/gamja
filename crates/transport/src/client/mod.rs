@@ -91,6 +91,9 @@ pub(crate) struct Connection {
 
 impl Connection {
     fn new(config: ClientConfig) -> Result<Self> {
+        if !config.address.ip().is_loopback() {
+            return Err(Error::InvalidArgument("non-loopback RPC requires TLS"));
+        }
         Self::build(config, 0, None, None)
     }
 

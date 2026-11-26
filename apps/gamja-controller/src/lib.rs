@@ -11,7 +11,6 @@ pub mod config;
 pub mod consensus;
 pub mod failover;
 pub mod store;
-mod topology;
 
 use config::{ControllerConfig, ensure_single_node_pki, init_cluster};
 use consensus::{ConsensusEngine, ConsensusRole};
@@ -21,32 +20,14 @@ use contracts::{
 };
 use failover::FailoverReconciler;
 use model::{Error, Result};
-use serde::Deserialize;
-use std::{
-    ffi::OsString,
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{ffi::OsString, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use store::ControllerStore;
 use transport::{
     ControllerClient, MetricsServerHandle, MetricsSnapshot, MultiplexServices, ServerConfig,
     ServerHandle,
-    control::{self, Client, Request, TlsFiles},
+    control::{self, Client, Request},
     start_controller_tls, start_metrics_server,
 };
-
-/// Legacy single-node `control-plane` settings (preserved for `control_outage` and CLI compat).
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacySettings {
-    bind: SocketAddr,
-    state: PathBuf,
-    token_file: PathBuf,
-    admin_token_file: PathBuf,
-    tls: Option<TlsFiles>,
-}
 
 /// Running `gamja-controller` node handle (`:7443` mTLS + optional `:9090` probes/metrics + consensus).
 pub struct ControllerNode {
@@ -405,12 +386,9 @@ fn parse_hex16(hex: &str) -> Result<[u8; 16]> {
 
 fn serve(path: &Path) -> Result<()> {
     let raw = control::read_file(path, 64 * 1024)?;
-    if let Ok(ha_config) = serde_json::from_slice::<ControllerConfig>(&raw) {
-        return serve_ha(ha_config);
-    }
-    let legacy: LegacySettings = serde_json::from_slice(&raw)
-        .map_err(|_| Error::InvalidArgument("invalid control server configuration"))?;
-    serve_legacy(legacy)
+    let config: ControllerConfig = serde_json::from_slice(&raw)
+        .map_err(|_| Error::InvalidArgument("invalid controller JSON configuration"))?;
+    serve_ha(config)
 }
 
 fn serve_ha(mut config: ControllerConfig) -> Result<()> {
@@ -438,50 +416,13 @@ fn serve_ha(mut config: ControllerConfig) -> Result<()> {
     })
 }
 
-fn serve_legacy(config: LegacySettings) -> Result<()> {
-    let token = control::read_token(&config.token_file)?;
-    let admin = control::read_token(&config.admin_token_file)?;
-    if token == admin {
-        return Err(Error::InvalidArgument(
-            "control admin and peer tokens must differ",
-        ));
-    }
-    let topology = topology::Topology::open(&config.state, &admin)?;
-    let mut server_config = ServerConfig::loopback(config.bind.port(), token);
-    server_config.bind = config.bind;
-    server_config.max_workers = 2;
-    server_config.request_timeout = Duration::from_secs(3);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(async {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let server = control::start(
-            server_config,
-            config.tls.as_ref(),
-            Arc::new(move |request| topology.handle(request)),
-        )?;
-        eprintln!("storage control listening on {}", server.address());
-        loop {
-            tokio::select! {
-                result = tokio::signal::ctrl_c() => { result?; break; }
-                _ = terminate.recv() => break,
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                    if server.is_finished() {
-                        return server.shutdown().and(Err(Error::OutcomeUnknown("control listener stopped".into())));
-                    }
-                }
-            }
-        }
-        server.shutdown()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     struct TempFile(PathBuf);
 
@@ -578,6 +519,49 @@ mod tests {
             ]),
             Err(Error::InvalidArgument(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn serve_and_check_config_reject_legacy_settings_and_accept_controller_config() -> Result<()> {
+        let legacy_json = serde_json::json!({
+            "bind": "127.0.0.1:7443",
+            "state": "/tmp/legacy.img",
+            "token_file": "/tmp/token",
+            "admin_token_file": "/tmp/admin-token",
+        })
+        .to_string();
+        let legacy_file = TempFile::new("legacy-ctrl.json", &legacy_json);
+        assert!(matches!(
+            run(&[
+                OsString::from("serve"),
+                legacy_file.0.as_os_str().to_owned(),
+            ]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            run(&[
+                OsString::from("check-config"),
+                legacy_file.0.as_os_str().to_owned(),
+            ]),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let ha_json = serde_json::json!({
+            "cluster_id": "single-node-test",
+            "group_id": "00000000000000000000000000000001",
+            "replica_id": "00000000000000000000000000000001",
+            "node_id": "ctrl-1",
+            "bind": "127.0.0.1:7443",
+            "advertise_addr": "https://127.0.0.1:7443",
+            "state_dir": "/tmp/gamja-controller-test-state",
+        })
+        .to_string();
+        let ha_file = TempFile::new("ha-ctrl.json", &ha_json);
+        run(&[
+            OsString::from("check-config"),
+            ha_file.0.as_os_str().to_owned(),
+        ])?;
         Ok(())
     }
 }

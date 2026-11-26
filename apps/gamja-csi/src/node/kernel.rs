@@ -44,17 +44,10 @@ fn map_file(
     Ok(map)
 }
 
-fn token_file(
-    root: &Path,
-    credentials: &Credentials,
-) -> io::Result<(Option<tempfile::NamedTempFile>, PathBuf)> {
-    if let Some(path) = &credentials.token {
-        return Ok((None, path.clone()));
-    }
+fn token_file(root: &Path) -> io::Result<tempfile::NamedTempFile> {
     let mut file = tempfile::NamedTempFile::new_in(root)?;
     file.write_all(b"spiffe-mtls")?;
-    let path = file.path().to_path_buf();
-    Ok((Some(file), path))
+    Ok(file)
 }
 
 fn helper_error(operation: &str, output: &Output) -> io::Error {
@@ -87,12 +80,12 @@ impl Device {
         credentials: &Credentials,
     ) -> io::Result<Self> {
         let map = map_file(root, volume, grant, writer)?;
-        let (_token_guard, token_path) = token_file(root, credentials)?;
+        let token_guard = token_file(root)?;
         let output = Command::new(HELPER)
             .arg("open")
             .arg(map.path())
             .args([
-                &token_path,
+                token_guard.path(),
                 &credentials.ca,
                 &credentials.certificate,
                 &credentials.key,
@@ -196,7 +189,7 @@ pub(super) fn rebind(
 ) -> io::Result<()> {
     let previous = map_file(root, volume, previous, writer)?;
     let next = map_file(root, volume, next, writer)?;
-    let (_token_guard, token_path) = token_file(root, credentials)?;
+    let token_guard = token_file(root)?;
     let mut command = Command::new(HELPER);
     command
         .arg(if lane.is_some() {
@@ -207,7 +200,7 @@ pub(super) fn rebind(
         .arg(previous.path())
         .arg(next.path())
         .args([
-            &token_path,
+            token_guard.path(),
             &credentials.ca,
             &credentials.certificate,
             &credentials.key,
