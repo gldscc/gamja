@@ -1,0 +1,16 @@
+[package]
+name = "vector"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+blake3 = "1.8.7"
+bytes = "1.12.1"
+model = { path = "../model" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "deny"

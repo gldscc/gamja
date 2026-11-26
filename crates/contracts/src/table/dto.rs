@@ -1,0 +1,464 @@
+//! Batch, transaction, vector search, metrics, and CDC stream DTOs for Table RPCs.
+
+use super::{
+    expr::{
+        ConditionExpr, FilterExpr, UpdateExpr, validate_attr_names_map, validate_projection_opt,
+    },
+    item::{AttributeValue, Item, TableKey, validate_item},
+    schema::{MAX_VECTOR_DIMENSION, PartitionId, TableId, validate_dynamo_identifier},
+};
+use model::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Maximum keys requested in a single `BatchGetReq` across all tables.
+pub const MAX_BATCH_GET_ITEMS: usize = 100;
+
+/// Maximum write mutations in a single `BatchWriteReq` across all tables.
+pub const MAX_BATCH_WRITE_ITEMS: usize = 25;
+
+/// Maximum items in a single `TransactWriteReq`.
+pub const MAX_TRANSACT_WRITE_ITEMS: usize = 100;
+
+/// Maximum byte length of an idempotency `client_request_token`.
+pub const MAX_CLIENT_REQUEST_TOKEN_BYTES: usize = 64;
+
+/// Maximum `top_k` candidates returned by a vector search query.
+pub const MAX_VECTOR_TOP_K: usize = 1024;
+
+/// Maximum `nprobe` IVF lists scanned by a vector search query.
+pub const MAX_VECTOR_NPROBE: usize = 1024;
+
+/// Maximum candidate oversampling multiplier before exact reranking.
+pub const MAX_VECTOR_OVERSAMPLE: usize = 64;
+
+/// Maximum CDC events returned by a single `poll_cdc` page.
+pub const MAX_CDC_POLL_LIMIT: usize = 1024;
+
+/// Nonzero 16-byte distributed transaction identifier for 2PC table transactions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct TransactId(pub [u8; 16]);
+
+impl TransactId {
+    pub fn validate(self) -> Result<()> {
+        if self.0 == [0; 16] {
+            return Err(Error::InvalidArgument("transaction ID must be nonzero"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchGetTableKeys {
+    pub table_id: TableId,
+    pub keys: Vec<TableKey>,
+    pub consistent_read: bool,
+    pub projection_expr: Option<String>,
+    pub expr_attr_names: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchGetReq {
+    pub tables: Vec<BatchGetTableKeys>,
+}
+
+impl BatchGetReq {
+    pub fn validate(&self) -> Result<()> {
+        let mut total = 0usize;
+        for entry in &self.tables {
+            entry.table_id.validate()?;
+            validate_projection_opt(entry.projection_expr.as_deref())?;
+            validate_attr_names_map(&entry.expr_attr_names)?;
+            for key in &entry.keys {
+                key.validate()?;
+            }
+            total = total
+                .checked_add(entry.keys.len())
+                .filter(|&n| n <= MAX_BATCH_GET_ITEMS)
+                .ok_or(Error::InvalidArgument(
+                    "batch get exceeds 100 total requested keys",
+                ))?;
+        }
+        if total == 0 {
+            return Err(Error::InvalidArgument(
+                "batch get must request at least 1 key",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BatchGetTableItems {
+    pub table_id: TableId,
+    pub items: Vec<Item>,
+    pub unprocessed_keys: Vec<TableKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BatchGetResp {
+    pub tables: Vec<BatchGetTableItems>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum BatchWriteOp {
+    Put(Item),
+    Delete(TableKey),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BatchWriteTableOps {
+    pub table_id: TableId,
+    pub ops: Vec<BatchWriteOp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BatchWriteReq {
+    pub tables: Vec<BatchWriteTableOps>,
+}
+
+impl BatchWriteReq {
+    pub fn validate(&self) -> Result<()> {
+        let mut total = 0usize;
+        for entry in &self.tables {
+            entry.table_id.validate()?;
+            for op in &entry.ops {
+                match op {
+                    BatchWriteOp::Put(item) => validate_item(item)?,
+                    BatchWriteOp::Delete(key) => key.validate()?,
+                }
+            }
+            total = total
+                .checked_add(entry.ops.len())
+                .filter(|&n| n <= MAX_BATCH_WRITE_ITEMS)
+                .ok_or(Error::InvalidArgument(
+                    "batch write exceeds 25 total operations",
+                ))?;
+        }
+        if total == 0 {
+            return Err(Error::InvalidArgument(
+                "batch write must contain at least 1 operation",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BatchWriteResp {
+    pub unprocessed: Vec<BatchWriteTableOps>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum TransactWriteAction {
+    ConditionCheck {
+        table_id: TableId,
+        key: TableKey,
+        condition: ConditionExpr,
+    },
+    Put {
+        table_id: TableId,
+        item: Item,
+        condition: Option<ConditionExpr>,
+    },
+    Update {
+        table_id: TableId,
+        key: TableKey,
+        update: UpdateExpr,
+        condition: Option<ConditionExpr>,
+    },
+    Delete {
+        table_id: TableId,
+        key: TableKey,
+        condition: Option<ConditionExpr>,
+    },
+}
+
+impl TransactWriteAction {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::ConditionCheck {
+                table_id,
+                key,
+                condition,
+            } => {
+                table_id.validate()?;
+                key.validate()?;
+                condition.validate()
+            }
+            Self::Put {
+                table_id,
+                item,
+                condition,
+            } => {
+                table_id.validate()?;
+                validate_item(item)?;
+                if let Some(cond) = condition {
+                    cond.validate()?;
+                }
+                Ok(())
+            }
+            Self::Update {
+                table_id,
+                key,
+                update,
+                condition,
+            } => {
+                table_id.validate()?;
+                key.validate()?;
+                update.validate()?;
+                if let Some(cond) = condition {
+                    cond.validate()?;
+                }
+                Ok(())
+            }
+            Self::Delete {
+                table_id,
+                key,
+                condition,
+            } => {
+                table_id.validate()?;
+                key.validate()?;
+                if let Some(cond) = condition {
+                    cond.validate()?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TransactWriteReq {
+    pub client_request_token: Option<String>,
+    pub items: Vec<TransactWriteAction>,
+}
+
+impl TransactWriteReq {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(token) = &self.client_request_token
+            && (token.is_empty() || token.len() > MAX_CLIENT_REQUEST_TOKEN_BYTES)
+        {
+            return Err(Error::InvalidArgument(
+                "client request token must be 1..=64 bytes",
+            ));
+        }
+        if self.items.is_empty() || self.items.len() > MAX_TRANSACT_WRITE_ITEMS {
+            return Err(Error::InvalidArgument(
+                "transact write must contain 1..=100 items",
+            ));
+        }
+        for action in &self.items {
+            action.validate()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransactWriteResp {
+    pub committed_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PrepareTransactReq {
+    pub tx_id: TransactId,
+    pub partition_id: PartitionId,
+    pub action: TransactWriteAction,
+}
+
+impl PrepareTransactReq {
+    pub fn validate(&self) -> Result<()> {
+        self.tx_id.validate()?;
+        self.partition_id.validate()?;
+        self.action.validate()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrepareTransactResp {
+    pub prepared: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitTransactReq {
+    pub tx_id: TransactId,
+    pub partition_id: PartitionId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbortTransactReq {
+    pub tx_id: TransactId,
+    pub partition_id: PartitionId,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VectorQueryReq {
+    pub table_id: TableId,
+    pub index_name: String,
+    pub partition_key: Option<AttributeValue>,
+    pub vector: Vec<f32>,
+    pub top_k: usize,
+    pub nprobe: Option<usize>,
+    pub oversample: Option<usize>,
+    pub filter: Option<FilterExpr>,
+    pub consistent_read: bool,
+    pub include_vector: bool,
+}
+
+impl VectorQueryReq {
+    pub fn validate(&self) -> Result<()> {
+        self.table_id.validate()?;
+        validate_dynamo_identifier(
+            &self.index_name,
+            "vector index name must be 3..=255 ASCII [a-zA-Z0-9_.-]",
+        )?;
+        if let Some(pk) = &self.partition_key {
+            pk.validate()?;
+        }
+        if self.vector.is_empty() || self.vector.len() > MAX_VECTOR_DIMENSION as usize {
+            return Err(Error::InvalidArgument(
+                "query vector dimension must be within 1..=16384",
+            ));
+        }
+        if self.vector.iter().any(|x| !x.is_finite()) {
+            return Err(Error::InvalidArgument(
+                "query vector must contain only finite f32 values",
+            ));
+        }
+        if self.top_k == 0 || self.top_k > MAX_VECTOR_TOP_K {
+            return Err(Error::InvalidArgument("top_k must be within 1..=1024"));
+        }
+        if let Some(nprobe) = self.nprobe
+            && (nprobe == 0 || nprobe > MAX_VECTOR_NPROBE)
+        {
+            return Err(Error::InvalidArgument("nprobe must be within 1..=1024"));
+        }
+        if let Some(oversample) = self.oversample
+            && (oversample == 0 || oversample > MAX_VECTOR_OVERSAMPLE)
+        {
+            return Err(Error::InvalidArgument(
+                "oversample factor must be within 1..=64",
+            ));
+        }
+        if let Some(filter) = &self.filter {
+            filter.validate()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VectorSearchHit {
+    pub key: TableKey,
+    pub item: Option<Item>,
+    pub score: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VectorQueryResp {
+    pub hits: Vec<VectorSearchHit>,
+    pub probed_lists: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactVectorsReq {
+    pub table_id: TableId,
+    pub index_name: String,
+    pub partition_id: Option<PartitionId>,
+}
+
+impl CompactVectorsReq {
+    pub fn validate(&self) -> Result<()> {
+        self.table_id.validate()?;
+        validate_dynamo_identifier(
+            &self.index_name,
+            "vector index name must be 3..=255 ASCII [a-zA-Z0-9_.-]",
+        )?;
+        if let Some(pid) = self.partition_id {
+            pid.validate()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactVectorsResp {
+    pub compacted_vectors: u64,
+    pub segment_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableMetricsSnapshot {
+    pub table_id: TableId,
+    pub item_count: u64,
+    pub total_bytes: u64,
+    pub read_ops_total: u64,
+    pub write_ops_total: u64,
+    pub vector_queries_total: u64,
+    pub cdc_events_pending: u64,
+    pub captured_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CdcEventKind {
+    Insert,
+    Modify,
+    Remove,
+}
+
+/// Ordered change-data-capture stream event emitted on table item mutations.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TableStreamRecord {
+    pub table_id: TableId,
+    pub partition_id: PartitionId,
+    pub sequence: u64,
+    pub timestamp_ms: u64,
+    pub kind: CdcEventKind,
+    pub key: TableKey,
+    pub old_image: Option<Item>,
+    pub new_image: Option<Item>,
+}
+
+pub type CdcEvent = TableStreamRecord;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollCdcReq {
+    pub table_id: TableId,
+    pub partition_id: PartitionId,
+    pub after_sequence: u64,
+    pub limit: usize,
+}
+
+impl PollCdcReq {
+    pub fn validate(&self) -> Result<()> {
+        self.table_id.validate()?;
+        self.partition_id.validate()?;
+        if self.limit == 0 || self.limit > MAX_CDC_POLL_LIMIT {
+            return Err(Error::InvalidArgument(
+                "poll_cdc limit must be within 1..=1024",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PollCdcResp {
+    pub records: Vec<TableStreamRecord>,
+    pub high_watermark: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AckCdcReq {
+    pub table_id: TableId,
+    pub partition_id: PartitionId,
+    pub up_to_sequence: u64,
+}
+
+impl AckCdcReq {
+    pub fn validate(&self) -> Result<()> {
+        self.table_id.validate()?;
+        self.partition_id.validate()
+    }
+}

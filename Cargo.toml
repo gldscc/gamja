@@ -31,6 +31,7 @@ members = [
     "crates/dashboard",
     "crates/registry",
     "crates/streaming",
+    "crates/vector",
 ]
 default-members = ["apps/gamja"]
 resolver = "3"

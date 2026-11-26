@@ -1,0 +1,340 @@
+//! Attribute values, items, key scalars, and composite primary/sort key encoding.
+
+pub use super::number::{
+    MAX_NUMBER_EXPONENT, MAX_NUMBER_STR_BYTES, cmp_number_str, encode_canonical_number,
+};
+use super::{
+    number::{CanonicalNumber, encode_escaped_bytes},
+    schema::{AttributeType, KeySchema, MAX_VECTOR_DIMENSION},
+};
+use model::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, HashSet},
+};
+
+/// Maximum recursive nesting depth for `AttributeValue::L` and `AttributeValue::M`.
+pub const MAX_ATTRIBUTE_DEPTH: usize = 32;
+
+/// Maximum logical item size in bytes (matching DynamoDB 400 KiB limit).
+pub const MAX_ITEM_BYTES: usize = 400 * 1024;
+
+/// Maximum length in bytes of a single attribute name inside an `Item` or `M`.
+pub const MAX_ITEM_ATTR_NAME_BYTES: usize = 4096;
+
+/// Maximum number of elements in a list, map, set, or vector attribute.
+pub const MAX_COLLECTION_LEN: usize = 16_384;
+
+/// Maximum encoded partition key length in bytes.
+pub const MAX_PARTITION_KEY_BYTES: usize = 2048;
+
+/// Maximum encoded sort key length in bytes.
+pub const MAX_SORT_KEY_BYTES: usize = 1024;
+
+/// DynamoDB-compatible attribute value extended with native `f32` embedding vectors (`V`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AttributeValue {
+    S(String),
+    N(String),
+    B(Vec<u8>),
+    Bool(bool),
+    Null,
+    L(Vec<AttributeValue>),
+    M(BTreeMap<String, AttributeValue>),
+    Ss(Vec<String>),
+    Ns(Vec<String>),
+    Bs(Vec<Vec<u8>>),
+    V(Vec<f32>),
+}
+
+/// Top-level item document keyed by attribute name.
+pub type Item = BTreeMap<String, AttributeValue>;
+
+impl AttributeValue {
+    /// Validate recursion depth, number syntax, finite vector elements, and byte size bounds.
+    pub fn validate(&self) -> Result<()> {
+        let mut total_bytes = 0usize;
+        self.validate_inner(0, &mut total_bytes)
+    }
+
+    pub(crate) fn validate_inner(&self, depth: usize, total_bytes: &mut usize) -> Result<()> {
+        if depth >= MAX_ATTRIBUTE_DEPTH {
+            return Err(Error::InvalidArgument(
+                "attribute value exceeds max nesting depth of 32",
+            ));
+        }
+        match self {
+            Self::S(s) => add_bytes(total_bytes, s.len())?,
+            Self::N(n) => {
+                CanonicalNumber::parse(n)?;
+                add_bytes(total_bytes, n.len())?;
+            }
+            Self::B(b) => add_bytes(total_bytes, b.len())?,
+            Self::Bool(_) | Self::Null => add_bytes(total_bytes, 1)?,
+            Self::L(items) => {
+                check_collection_len(items.len())?;
+                add_bytes(total_bytes, 4)?;
+                for elem in items {
+                    elem.validate_inner(depth + 1, total_bytes)?;
+                }
+            }
+            Self::M(map) => {
+                check_collection_len(map.len())?;
+                add_bytes(total_bytes, 4)?;
+                for (k, v) in map {
+                    validate_item_attr_name(k)?;
+                    add_bytes(total_bytes, k.len())?;
+                    v.validate_inner(depth + 1, total_bytes)?;
+                }
+            }
+            Self::Ss(set) => validate_unique_set(set, |s| add_bytes(total_bytes, s.len()))?,
+            Self::Ns(set) => {
+                if set.is_empty() || set.len() > MAX_COLLECTION_LEN {
+                    return Err(Error::InvalidArgument(
+                        "number set must contain 1..=16384 elements",
+                    ));
+                }
+                let mut seen = HashSet::with_capacity(set.len());
+                for raw in set {
+                    let parsed = CanonicalNumber::parse(raw)?;
+                    add_bytes(total_bytes, raw.len())?;
+                    if !seen.insert(parsed.canonical_key()) {
+                        return Err(Error::InvalidArgument("duplicate value in number set"));
+                    }
+                }
+            }
+            Self::Bs(set) => validate_unique_set(set, |b| add_bytes(total_bytes, b.len()))?,
+            Self::V(vec) => {
+                if vec.is_empty() || vec.len() > MAX_VECTOR_DIMENSION as usize {
+                    return Err(Error::InvalidArgument(
+                        "vector attribute dimension must be within 1..=16384",
+                    ));
+                }
+                if vec.iter().any(|x| !x.is_finite()) {
+                    return Err(Error::InvalidArgument(
+                        "vector attribute must contain only finite f32 values",
+                    ));
+                }
+                add_bytes(total_bytes, vec.len().saturating_mul(4))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn as_key_scalar(&self, expected: AttributeType) -> Result<KeyScalar> {
+        match (self, expected) {
+            (Self::S(s), AttributeType::String) => {
+                let scalar = KeyScalar::String(s.clone());
+                scalar.validate()?;
+                Ok(scalar)
+            }
+            (Self::N(n), AttributeType::Number) => {
+                let scalar = KeyScalar::Number(n.clone());
+                scalar.validate()?;
+                Ok(scalar)
+            }
+            (Self::B(b), AttributeType::Binary) => {
+                let scalar = KeyScalar::Binary(b.clone());
+                scalar.validate()?;
+                Ok(scalar)
+            }
+            _ => Err(Error::InvalidArgument(
+                "attribute value does not match expected key attribute type",
+            )),
+        }
+    }
+}
+
+pub(crate) fn validate_item_attr_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > MAX_ITEM_ATTR_NAME_BYTES {
+        return Err(Error::InvalidArgument(
+            "item attribute name must be 1..=4096 UTF-8 bytes",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate all attribute names, nesting depths, values, and 400 KiB total item size.
+pub fn validate_item(item: &Item) -> Result<()> {
+    if item.len() > MAX_COLLECTION_LEN {
+        return Err(Error::InvalidArgument("item attribute count exceeds 16384"));
+    }
+    let mut total_bytes = 0usize;
+    for (name, val) in item {
+        validate_item_attr_name(name)?;
+        add_bytes(&mut total_bytes, name.len())?;
+        val.validate_inner(0, &mut total_bytes)?;
+    }
+    Ok(())
+}
+
+fn add_bytes(total: &mut usize, delta: usize) -> Result<()> {
+    *total = total
+        .checked_add(delta)
+        .filter(|&sum| sum <= MAX_ITEM_BYTES)
+        .ok_or(Error::InvalidArgument("item exceeds 400 KiB size bound"))?;
+    Ok(())
+}
+
+fn check_collection_len(len: usize) -> Result<()> {
+    if len > MAX_COLLECTION_LEN {
+        return Err(Error::InvalidArgument(
+            "attribute collection exceeds 16384 elements",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_unique_set<T: Eq + std::hash::Hash>(
+    set: &[T],
+    mut charge: impl FnMut(&T) -> Result<()>,
+) -> Result<()> {
+    if set.is_empty() || set.len() > MAX_COLLECTION_LEN {
+        return Err(Error::InvalidArgument(
+            "set attribute must contain 1..=16384 elements",
+        ));
+    }
+    let mut seen = HashSet::with_capacity(set.len());
+    for elem in set {
+        charge(elem)?;
+        if !seen.insert(elem) {
+            return Err(Error::InvalidArgument("duplicate element in set attribute"));
+        }
+    }
+    Ok(())
+}
+
+/// Scalar key component supporting string, canonical decimal number, and binary values.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum KeyScalar {
+    String(String),
+    Number(String),
+    Binary(Vec<u8>),
+}
+
+impl KeyScalar {
+    pub const fn kind(&self) -> AttributeType {
+        match self {
+            Self::String(_) => AttributeType::String,
+            Self::Number(_) => AttributeType::Number,
+            Self::Binary(_) => AttributeType::Binary,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::String(s) => {
+                if s.len() > MAX_PARTITION_KEY_BYTES {
+                    return Err(Error::InvalidArgument("string key exceeds 2048 bytes"));
+                }
+                Ok(())
+            }
+            Self::Number(n) => CanonicalNumber::parse(n).map(|_| ()),
+            Self::Binary(b) => {
+                if b.len() > MAX_PARTITION_KEY_BYTES {
+                    return Err(Error::InvalidArgument("binary key exceeds 2048 bytes"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn to_attribute_value(&self) -> AttributeValue {
+        match self {
+            Self::String(s) => AttributeValue::S(s.clone()),
+            Self::Number(n) => AttributeValue::N(n.clone()),
+            Self::Binary(b) => AttributeValue::B(b.clone()),
+        }
+    }
+
+    /// Encode into an order-preserving, prefix-free byte sequence.
+    pub fn encode_order_key(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let mut out = Vec::with_capacity(64);
+        match self {
+            Self::String(s) => {
+                out.push(0x10);
+                encode_escaped_bytes(s.as_bytes(), &mut out);
+            }
+            Self::Number(n) => {
+                out.push(0x20);
+                CanonicalNumber::parse(n)?.encode_order_bytes(&mut out);
+            }
+            Self::Binary(b) => {
+                out.push(0x30);
+                encode_escaped_bytes(b, &mut out);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Compare two `KeyScalar` values using canonical ordering (numeric order for `Number`).
+    pub fn cmp_canonical(&self, other: &Self) -> Result<Ordering> {
+        match (self, other) {
+            (Self::String(a), Self::String(b)) => Ok(a.cmp(b)),
+            (Self::Number(a), Self::Number(b)) => cmp_number_str(a, b),
+            (Self::Binary(a), Self::Binary(b)) => Ok(a.cmp(b)),
+            _ => Err(Error::InvalidArgument(
+                "cannot compare key scalars of different types",
+            )),
+        }
+    }
+}
+
+/// Primary or secondary key pair `(pk, optional sk)`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TableKey {
+    pub pk: KeyScalar,
+    pub sk: Option<KeyScalar>,
+}
+
+impl TableKey {
+    pub fn validate(&self) -> Result<()> {
+        self.pk.validate()?;
+        if let Some(sk) = &self.sk {
+            sk.validate()?;
+            let sk_len = match sk {
+                KeyScalar::String(s) => s.len(),
+                KeyScalar::Number(n) => n.len(),
+                KeyScalar::Binary(b) => b.len(),
+            };
+            if sk_len > MAX_SORT_KEY_BYTES {
+                return Err(Error::InvalidArgument("sort key exceeds 1024 bytes"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn from_item(item: &Item, schema: &KeySchema) -> Result<Self> {
+        let pk_val = item
+            .get(&schema.partition_key.name)
+            .ok_or(Error::InvalidArgument("item missing partition key"))?;
+        let pk = pk_val.as_key_scalar(schema.partition_key.kind)?;
+        let sk = match &schema.sort_key {
+            Some(sk_attr) => {
+                let sk_val = item
+                    .get(&sk_attr.name)
+                    .ok_or(Error::InvalidArgument("item missing sort key"))?;
+                Some(sk_val.as_key_scalar(sk_attr.kind)?)
+            }
+            None => None,
+        };
+        let key = Self { pk, sk };
+        key.validate()?;
+        Ok(key)
+    }
+
+    pub fn encode_partition_key(&self) -> Result<Vec<u8>> {
+        self.pk.encode_order_key()
+    }
+
+    pub fn encode_composite_key(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let mut out = self.pk.encode_order_key()?;
+        if let Some(sk) = &self.sk {
+            out.extend_from_slice(&sk.encode_order_key()?);
+        }
+        Ok(out)
+    }
+}

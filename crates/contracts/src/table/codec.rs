@@ -1,0 +1,359 @@
+//! Compact deterministic binary wire codecs (`GJTB01`) for internal `:7000` Table RPCs.
+
+use super::{
+    dto::{
+        AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        CommitTransactReq, CompactVectorsReq, CompactVectorsResp, PollCdcReq, PollCdcResp,
+        PrepareTransactReq, PrepareTransactResp, TableMetricsSnapshot, TransactWriteReq,
+        TransactWriteResp, VectorQueryReq, VectorQueryResp,
+    },
+    expr::{
+        DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PutItemReq, PutItemResp, QueryReq,
+        QueryResp, ScanReq, ScanResp, UpdateItemReq, UpdateItemResp,
+    },
+    item::AttributeValue,
+    partition::{PartitionDirectorySnapshot, PartitionRange},
+    schema::{TableId, TableName, TableSchema},
+};
+use model::{Error, Result};
+use serde::{Deserialize, Serialize};
+
+/// 6-byte magic header prefixing every internal Table binary wire frame.
+pub const TABLE_WIRE_MAGIC: &[u8; 6] = b"GJTB01";
+
+/// Maximum encoded wire frame size accepted on decode (8 MiB).
+pub const MAX_WIRE_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameKind {
+    AttributeValue = 1,
+    TableSchema = 2,
+    PartitionRange = 3,
+    PartitionDirectory = 4,
+    RpcRequest = 5,
+    RpcResponse = 6,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum TableRpcRequest {
+    PutItem(PutItemReq),
+    GetItem(GetItemReq),
+    UpdateItem(UpdateItemReq),
+    DeleteItem(DeleteItemReq),
+    Query(QueryReq),
+    Scan(ScanReq),
+    BatchGet(BatchGetReq),
+    BatchWrite(BatchWriteReq),
+    TransactWrite(TransactWriteReq),
+    PrepareTransact(PrepareTransactReq),
+    CommitTransact(CommitTransactReq),
+    AbortTransact(AbortTransactReq),
+    VectorQuery(VectorQueryReq),
+    CompactVectors(CompactVectorsReq),
+    GetTableSchema(TableId),
+    GetTableSchemaByName(TableName),
+    GetDirectory(TableId),
+    RouteKey {
+        table_id: TableId,
+        pk_bytes: Vec<u8>,
+    },
+    PollCdc(PollCdcReq),
+    AckCdc(AckCdcReq),
+    GetMetrics(TableId),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum TableRpcResponse {
+    PutItem(PutItemResp),
+    GetItem(GetItemResp),
+    UpdateItem(UpdateItemResp),
+    DeleteItem(DeleteItemResp),
+    Query(QueryResp),
+    Scan(ScanResp),
+    BatchGet(BatchGetResp),
+    BatchWrite(BatchWriteResp),
+    TransactWrite(TransactWriteResp),
+    PrepareTransact(PrepareTransactResp),
+    Ack,
+    VectorQuery(VectorQueryResp),
+    CompactVectors(CompactVectorsResp),
+    TableSchema(TableSchema),
+    DirectorySnapshot(PartitionDirectorySnapshot),
+    PartitionRange(PartitionRange),
+    PollCdc(PollCdcResp),
+    Metrics(TableMetricsSnapshot),
+}
+
+pub fn encode_attribute_value(val: &AttributeValue) -> Result<Vec<u8>> {
+    val.validate()?;
+    encode_framed(FrameKind::AttributeValue, |w| w.write_attr(val, 0))
+}
+
+pub fn decode_attribute_value(bytes: &[u8]) -> Result<AttributeValue> {
+    decode_framed(bytes, FrameKind::AttributeValue, |r| {
+        let val = r.read_attr(0)?;
+        val.validate()?;
+        Ok(val)
+    })
+}
+
+pub fn encode_table_schema(schema: &TableSchema) -> Result<Vec<u8>> {
+    schema.validate()?;
+    encode_framed(FrameKind::TableSchema, |w| w.write_schema(schema))
+}
+
+pub fn decode_table_schema(bytes: &[u8]) -> Result<TableSchema> {
+    decode_framed(bytes, FrameKind::TableSchema, |r| {
+        let schema = r.read_schema()?;
+        schema.validate()?;
+        Ok(schema)
+    })
+}
+
+pub fn encode_partition_range(range: &PartitionRange) -> Result<Vec<u8>> {
+    range.validate()?;
+    encode_framed(FrameKind::PartitionRange, |w| w.write_partition(range))
+}
+
+pub fn decode_partition_range(bytes: &[u8]) -> Result<PartitionRange> {
+    decode_framed(bytes, FrameKind::PartitionRange, |r| {
+        let range = r.read_partition()?;
+        range.validate()?;
+        Ok(range)
+    })
+}
+
+pub fn encode_partition_directory(dir: &PartitionDirectorySnapshot) -> Result<Vec<u8>> {
+    dir.validate()?;
+    encode_framed(FrameKind::PartitionDirectory, |w| w.write_directory(dir))
+}
+
+pub fn decode_partition_directory(bytes: &[u8]) -> Result<PartitionDirectorySnapshot> {
+    decode_framed(bytes, FrameKind::PartitionDirectory, |r| {
+        let dir = r.read_directory()?;
+        dir.validate()?;
+        Ok(dir)
+    })
+}
+
+pub fn encode_rpc_request(req: &TableRpcRequest) -> Result<Vec<u8>> {
+    encode_framed(FrameKind::RpcRequest, |w| w.write_rpc_req(req))
+}
+
+pub fn decode_rpc_request(bytes: &[u8]) -> Result<TableRpcRequest> {
+    decode_framed(bytes, FrameKind::RpcRequest, |r| r.read_rpc_req())
+}
+
+pub fn encode_rpc_response(resp: &TableRpcResponse) -> Result<Vec<u8>> {
+    encode_framed(FrameKind::RpcResponse, |w| w.write_rpc_resp(resp))
+}
+
+pub fn decode_rpc_response(bytes: &[u8]) -> Result<TableRpcResponse> {
+    decode_framed(bytes, FrameKind::RpcResponse, |r| r.read_rpc_resp())
+}
+
+pub(crate) fn corrupt(msg: &str) -> Error {
+    Error::Corruption(msg.to_owned())
+}
+
+fn encode_framed(kind: FrameKind, f: impl FnOnce(&mut Writer) -> Result<()>) -> Result<Vec<u8>> {
+    let mut w = Writer::new(kind);
+    f(&mut w)?;
+    if w.buf.len() > MAX_WIRE_FRAME_BYTES {
+        return Err(Error::InvalidArgument("wire frame exceeds 8 MiB limit"));
+    }
+    Ok(w.buf)
+}
+
+fn decode_framed<T>(
+    bytes: &[u8],
+    expected_kind: FrameKind,
+    f: impl FnOnce(&mut Reader<'_>) -> Result<T>,
+) -> Result<T> {
+    if bytes.len() > MAX_WIRE_FRAME_BYTES || bytes.len() < TABLE_WIRE_MAGIC.len() + 1 {
+        return Err(corrupt("invalid table wire frame size"));
+    }
+    if &bytes[..6] != TABLE_WIRE_MAGIC {
+        return Err(corrupt("invalid table wire magic"));
+    }
+    if bytes[6] != expected_kind as u8 {
+        return Err(corrupt("unexpected table wire frame kind"));
+    }
+    let mut r = Reader { buf: &bytes[7..] };
+    let val = f(&mut r)?;
+    if !r.buf.is_empty() {
+        return Err(corrupt("trailing bytes in table wire frame"));
+    }
+    Ok(val)
+}
+
+pub(crate) struct Writer {
+    pub(crate) buf: Vec<u8>,
+}
+
+impl Writer {
+    fn new(kind: FrameKind) -> Self {
+        let mut buf = Vec::with_capacity(128);
+        buf.extend_from_slice(TABLE_WIRE_MAGIC);
+        buf.push(kind as u8);
+        Self { buf }
+    }
+
+    pub(crate) fn u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    pub(crate) fn bool(&mut self, v: bool) {
+        self.buf.push(u8::from(v));
+    }
+
+    pub(crate) fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    pub(crate) fn u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    pub(crate) fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    pub(crate) fn f32(&mut self, v: f32) -> Result<()> {
+        if !v.is_finite() {
+            return Err(Error::InvalidArgument("non-finite f32 in wire frame"));
+        }
+        self.buf.extend_from_slice(&v.to_be_bytes());
+        Ok(())
+    }
+
+    pub(crate) fn bytes(&mut self, b: &[u8]) -> Result<()> {
+        let len =
+            u32::try_from(b.len()).map_err(|_| Error::InvalidArgument("slice exceeds u32"))?;
+        self.u32(len);
+        self.buf.extend_from_slice(b);
+        Ok(())
+    }
+
+    pub(crate) fn str(&mut self, s: &str) -> Result<()> {
+        self.bytes(s.as_bytes())
+    }
+
+    pub(crate) fn opt<T: ?Sized>(
+        &mut self,
+        val: Option<&T>,
+        f: impl FnOnce(&mut Self, &T) -> Result<()>,
+    ) -> Result<()> {
+        match val {
+            None => self.u8(0),
+            Some(v) => {
+                self.u8(1);
+                f(self, v)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn vec<T>(
+        &mut self,
+        slice: &[T],
+        mut f: impl FnMut(&mut Self, &T) -> Result<()>,
+    ) -> Result<()> {
+        let len =
+            u32::try_from(slice.len()).map_err(|_| Error::InvalidArgument("vec exceeds u32"))?;
+        self.u32(len);
+        for item in slice {
+            f(self, item)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Reader<'a> {
+    pub(crate) buf: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    pub(crate) fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
+        if self.buf.len() < N {
+            return Err(corrupt("truncated table wire frame"));
+        }
+        let (head, rest) = self.buf.split_at(N);
+        self.buf = rest;
+        Ok(head.try_into().unwrap())
+    }
+
+    pub(crate) fn u8(&mut self) -> Result<u8> {
+        Ok(self.take::<1>()?[0])
+    }
+
+    pub(crate) fn bool(&mut self) -> Result<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(corrupt("invalid bool byte in table wire frame")),
+        }
+    }
+
+    pub(crate) fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_be_bytes(self.take()?))
+    }
+
+    pub(crate) fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_be_bytes(self.take()?))
+    }
+
+    pub(crate) fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_be_bytes(self.take()?))
+    }
+
+    pub(crate) fn f32(&mut self) -> Result<f32> {
+        let val = f32::from_be_bytes(self.take()?);
+        if !val.is_finite() {
+            return Err(corrupt("non-finite f32 in table wire frame"));
+        }
+        Ok(val)
+    }
+
+    pub(crate) fn bytes(&mut self, max_len: usize) -> Result<Vec<u8>> {
+        let len = self.u32()? as usize;
+        if len > max_len || self.buf.len() < len {
+            return Err(corrupt("bounded byte slice exceeded or truncated"));
+        }
+        let (head, rest) = self.buf.split_at(len);
+        self.buf = rest;
+        Ok(head.to_vec())
+    }
+
+    pub(crate) fn str(&mut self, max_len: usize) -> Result<String> {
+        let raw = self.bytes(max_len)?;
+        String::from_utf8(raw).map_err(|_| corrupt("invalid UTF-8 in table wire frame"))
+    }
+
+    pub(crate) fn opt<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<Option<T>> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(f(self)?)),
+            _ => Err(corrupt("invalid option tag in table wire frame")),
+        }
+    }
+
+    pub(crate) fn vec<T>(
+        &mut self,
+        max_len: usize,
+        mut f: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let len = self.u32()? as usize;
+        if len > max_len || len > self.buf.len() {
+            return Err(corrupt(
+                "vector count exceeds bound or remaining frame bytes",
+            ));
+        }
+        let mut out = Vec::with_capacity(len.min(1024));
+        for _ in 0..len {
+            out.push(f(self)?);
+        }
+        Ok(out)
+    }
+}
