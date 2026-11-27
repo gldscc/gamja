@@ -11,9 +11,9 @@ usage() {
 Gamja Unified Dev/Test/Check Command Grammar (3 verbs: build | test | check)
 
 Usage:
-  mise run build [bins|affected|changed|<component|crate>|all|docker] [args...]
-  mise run test  [affected|changed|<component|crate>|e2e|fast|durability|heavy|all] [args...]
-  mise run check [affected|changed|fmt|lint|deploy [docker|helm]|<component|crate>|all] [args...]
+  mise run build [bins|affected|changed|web|<component|crate>|all|docker] [args...]
+  mise run test  [affected|changed|web|<component|crate>|e2e|fast|durability|heavy|all] [args...]
+  mise run check [affected|changed|fmt|lint|web|deploy [docker|helm]|<component|crate>|all] [args...]
 
 Defaults (bare verb):
   mise run build     -> bins     (all 11 MSA binaries)
@@ -27,6 +27,7 @@ Explicit Workspace Gates (colon tasks in .mise.toml):
   mise run test:heavy        Gate 3: nightly soak stress tests (--run-ignored only)
   mise run check:fmt         Rust formatting check (cargo fmt --all --check)
   mise run check:lint        11-binary Cargo DAG isolation + workspace clippy (-D warnings)
+  mise run check:web         Dashboard web typecheck + Vitest suite + Vite production build
   mise run check:deploy      MSA Helm & Compose render + real binary check-config
   mise run check:all         Sequential check:fmt -> check:lint -> check:deploy
 
@@ -174,6 +175,9 @@ dispatch_build() {
     changed)
       exec python3 .config/checks/affected.py build --changed-only ${1+"$@"}
       ;;
+    web)
+      exec npm --prefix crates/dashboard/web run build ${1+"$@"}
+      ;;
     all)
       exec cargo build --locked --workspace ${1+"$@"}
       ;;
@@ -212,6 +216,9 @@ dispatch_test() {
       ;;
     changed)
       exec python3 .config/checks/affected.py test --changed-only ${1+"$@"}
+      ;;
+    web)
+      exec npm --prefix crates/dashboard/web run test ${1+"$@"}
       ;;
     e2e)
       build_msa_bins
@@ -279,6 +286,11 @@ dispatch_check() {
     lint)
       bash .config/checks/dag.sh
       exec cargo clippy --locked --workspace --all-targets ${1+"$@"} -- -D warnings
+      ;;
+    web)
+      npm --prefix crates/dashboard/web run typecheck
+      npm --prefix crates/dashboard/web run test
+      exec npm --prefix crates/dashboard/web run build
       ;;
     deploy)
       build_msa_bins

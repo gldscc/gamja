@@ -9,10 +9,11 @@
 mod codec;
 mod events_hooks;
 mod ops_routes;
+pub mod user_routes;
 
 use crate::{
-    admin::authorize_admin_http, autopilot_proxy::AutopilotProxy, config::ConsoleConfig,
-    ops_proxy::OpsProxyService,
+    admin::authorize_admin_http, auth_ops::ConsoleAuthService, autopilot_proxy::AutopilotProxy,
+    config::ConsoleConfig, ops_proxy::OpsProxyService, user_ops::UserOpsService,
 };
 use auth::Authority;
 use bytes::Bytes;
@@ -84,12 +85,15 @@ impl ConsoleHttpServer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn start_router(
     bind: SocketAddr,
     authority_addr: SocketAddr,
     authority: Arc<Authority>,
+    auth_ops: Arc<ConsoleAuthService>,
     autopilot: Arc<AutopilotProxy>,
     ops: Arc<OpsProxyService>,
+    user_ops: Arc<UserOpsService>,
     cfg: RouterConfig,
     drain_timeout: Duration,
 ) -> Result<ConsoleHttpServer> {
@@ -104,8 +108,10 @@ pub async fn start_router(
     let ctx = Arc::new(RouterState {
         authority_addr,
         authority,
+        auth_ops,
         autopilot,
         ops,
+        user_ops,
         cfg,
     });
 
@@ -163,8 +169,10 @@ pub async fn start_router(
 pub(super) struct RouterState {
     pub(super) authority_addr: SocketAddr,
     pub(super) authority: Arc<Authority>,
+    pub(super) auth_ops: Arc<ConsoleAuthService>,
     pub(super) autopilot: Arc<AutopilotProxy>,
     pub(super) ops: Arc<OpsProxyService>,
+    pub(super) user_ops: Arc<UserOpsService>,
     pub(super) cfg: RouterConfig,
 }
 
@@ -182,6 +190,11 @@ impl RouterState {
                 Ok(resp) => resp,
                 Err(err) => map_error_response(&err),
             }
+        } else if user_routes::is_user_wave25_route(req.uri().path()) {
+            match self.handle_user_wave25(req).await {
+                Ok(resp) => resp,
+                Err(err) => user_routes::map_user_error_response(&err),
+            }
         } else {
             self.proxy_to_authority(req).await
         }
@@ -198,6 +211,7 @@ impl RouterState {
 
         let is_get = *req.method() == Method::GET;
         let is_post = *req.method() == Method::POST;
+        let is_put = *req.method() == Method::PUT;
         let path = req.uri().path().to_owned();
 
         if is_get && path == "/console/api/events/stream" {
@@ -212,19 +226,22 @@ impl RouterState {
         } else {
             None
         };
-        let body_bytes = if is_post {
+        let body_bytes = if is_post || is_put {
             read_json_body(req).await?
         } else {
             Bytes::new()
         };
 
-        if path.starts_with("/console/api/autopilot/") {
+        if path == "/console/api/autopilot" || path.starts_with("/console/api/autopilot/") {
             return self
                 .handle_autopilot(is_get, is_post, &path, body_bytes, &session.principal)
                 .await;
         }
 
-        let val = if path.starts_with("/console/api/events/")
+        let val = if path.starts_with("/console/api/admin/auth/") {
+            self.handle_admin_auth(is_get, is_post, is_put, &path, &body_bytes)
+                .await?
+        } else if path.starts_with("/console/api/events/")
             || path == "/console/api/hooks"
             || path.starts_with("/console/api/hooks/")
         {
@@ -275,7 +292,9 @@ impl RouterState {
 }
 
 fn is_wave2_route(path: &str) -> bool {
-    path.starts_with("/console/api/autopilot/")
+    path == "/console/api/autopilot"
+        || path.starts_with("/console/api/autopilot/")
+        || path.starts_with("/console/api/admin/auth/")
         || path == "/console/api/events/stream"
         || path == "/console/api/events/outbox"
         || path == "/console/api/hooks"

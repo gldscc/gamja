@@ -1,7 +1,10 @@
-use super::{ControllerStore, commands::StoredHookConfig};
+use super::{
+    ControllerStore,
+    commands::{StoredExternalAuthConfig, StoredHookConfig},
+};
 use contracts::{
     events::{HookConfig, HookDlqEntry, OutboxEventRecord},
-    ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
+    ops::{ClusterFeatureGate, ExternalAuthConfig, IlmPolicy, SnapshotSchedule, TenantQuota},
 };
 use model::Result;
 
@@ -121,5 +124,13 @@ impl ControllerStore {
 
     pub fn feature_gate(&self) -> ClusterFeatureGate {
         (*self.snapshot.load().feature_gate).clone()
+    }
+
+    pub fn external_auth_internal(&self) -> StoredExternalAuthConfig {
+        (*self.snapshot.load().external_auth).clone()
+    }
+
+    pub fn external_auth_config(&self) -> ExternalAuthConfig {
+        self.snapshot.load().external_auth.to_masked_config()
     }
 }

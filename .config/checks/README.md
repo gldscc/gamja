@@ -1,6 +1,6 @@
 # 개발과 검증
 
-루트의 `.mise.toml`이 도구 버전과 11개의 핵심 작업을 관리한다. 저장소 루트에서
+루트의 `.mise.toml`이 도구 버전과 12개의 핵심 작업을 관리한다. 저장소 루트에서
 `mise install`로 Rust, Python, Helm, Docker Compose, `cargo-nextest`를 준비한다.
 Helm 검사에는 시스템 Ruby와 표준 YAML 라이브러리가 필요하다. Docker 이미지
 빌드에는 Docker CLI와 실행 중인 데몬이 필요하다.
@@ -16,6 +16,7 @@ Helm 검사에는 시스템 Ruby와 표준 YAML 라이브러리가 필요하다.
 | `mise run build` (기본: `bins`) | 11개 MSA 바이너리(핵심 10개 + 선택 `gamja-autopilot`) 전체 빌드 (`mise run build bins`와 동일) |
 | `mise run build affected` | 변경된 크레이트와 전이적 역의존 크레이트 빌드 |
 | `mise run build changed` | 직접 수정된 크레이트만 빌드 (`--changed-only`) |
+| `mise run build web` | 대시보드 React/Vite 프론트엔드 번들(`crates/dashboard/ui/dist`) 빌드 |
 | `mise run build <component\|crate>` | 개별 MSA 별칭(예: `agent`, `autopilot`, `gw-s3`) 또는 임의 워크스페이스 크레이트(예: `volume`, `pool`) 빌드 |
 | `mise run build all` | Rust 워크스페이스 전체 빌드 (`cargo build --locked --workspace`) |
 | `mise run build docker [component]` | 현재 Docker 데몬에 11개 컴포넌트별 MSA 이미지 빌드 (별칭 지정 시 1개만 빌드) |
@@ -26,6 +27,7 @@ Helm 검사에는 시스템 Ruby와 표준 YAML 라이브러리가 필요하다.
 | --- | --- |
 | `mise run test` (기본: `affected`) | **개발 내부 루프**: 변경된 크레이트와 전이적 역의존 크레이트만 `GAMJA_TEST_FAST_SYNC=1`으로 테스트 |
 | `mise run test changed` | **초고속 편집 루프**: 직접 수정된 크레이트만 `GAMJA_TEST_FAST_SYNC=1`으로 테스트 (`--changed-only`) |
+| `mise run test web` | 대시보드 프론트엔드 Vitest 단위·컴포넌트 스위트 실행 |
 | `mise run test <component\|crate>` | MSA 별칭(예: `agent`, `autopilot`, `gw-s3`, `cli`) 또는 임의 워크스페이스 크레이트(예: `volume`, `pool`, `s3`)를 `--profile fast`로 테스트 (`cli`/`gamja` 실행 시 11개 MSA 바이너리 자동 빌드) |
 | `mise run test:e2e` (`mise run test e2e`) | 11개 MSA 바이너리 기반 멀티프로세스 MSA E2E 스위트 (`--profile e2e`, 바이너리 자동 빌드) |
 | `mise run test:fast` (`mise run test fast`) | **Gate 1 (Full Fast)**: 워크스페이스 일반 테스트 전체를 `GAMJA_TEST_FAST_SYNC=1` + `--profile fast`로 병렬 실행 |
@@ -42,6 +44,7 @@ Helm 검사에는 시스템 Ruby와 표준 YAML 라이브러리가 필요하다.
 | `mise run check <component\|crate>` | 개별 MSA 별칭 또는 임의 워크스페이스 크레이트 `clippy --all-targets -- -D warnings` |
 | `mise run check:fmt` (`mise run check fmt`) | Rust 워크스페이스 포맷 검사 (`cargo fmt --all --check`) |
 | `mise run check:lint` (`mise run check lint`) | 11개 MSA 바이너리 Cargo DAG 격리 증명(`.config/checks/dag.sh`) + 워크스페이스 전체 `clippy --all-targets -- -D warnings` |
+| `mise run check:web` (`mise run check web`) | 대시보드 프론트엔드 TypeScript(`tsc`) · Vitest 스위트 · Vite 프로덕션 빌드 검증 |
 | `mise run check:deploy` (`mise run check deploy [docker\|helm]`) | 11개 MSA 바이너리 빌드 후 Helm(`deploy/controller`, `deploy/helm`, `charts/csi`) + 2-Zone Docker Compose(`compose.autopilot.yaml` 포함) 렌더링 및 실 바이너리 `check-config` 검증 |
 | `mise run check:all` (`mise run check all`) | `check:fmt` → `check:lint` → `check:deploy` 순차 실행 |
 
@@ -110,7 +113,7 @@ CI는 조직 셀프 호스트 러너 그룹 `m1pro-ci`(`[macOS, ARM64, m1pro]`)�
    - `1/6 check:fmt` — `cargo fmt --all --check`
    - `2/6 check:lint` — `bash .config/checks/dag.sh` + `cargo clippy --locked --workspace --all-targets -- -D warnings`
    - `3/6 build + test:fast` — 11개 MSA 바이너리 빌드(`bash .config/checks/run.sh build bins`) + `GAMJA_TEST_FAST_SYNC=1` `cargo nextest run --locked --workspace --profile fast` (ext4 `/tmp`)
-   - `4/6 ui.mjs` — `node --test crates/dashboard/tests/ui.mjs`
+   - `4/6 console-web` — `crates/dashboard/web` `npm ci` + `typecheck` + `test` + `build` + `crates/dashboard/ui/dist` 결정적 정합성 검사
    - `5/6 test:durability` — `GAMJA_TEST_FAST_SYNC=0` `cargo nextest run --locked --workspace --profile durability` (ext4 `/tmp`, 실제 OS sync)
    - `6/6 check:deploy` — `run.sh --help` · `affected.py list --json` · `--profile e2e` 스모크 + `python3 .config/checks/deploy.py`로 2-Zone Compose 프로파일 및 `deploy/controller`·`deploy/helm`·`charts/csi` 렌더링과 실 바이너리 `check-config` 검증(클러스터 변경 없음)
 2. **`heavy-nightly`** (`schedule` / `workflow_dispatch`): 실제 ext4 디스크 + `GAMJA_TEST_FAST_SYNC=0`으로 `test:heavy`(`--run-ignored only`) 및 `test:durability` 소크 검증 실행.

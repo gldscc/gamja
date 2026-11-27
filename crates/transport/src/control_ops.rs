@@ -9,8 +9,9 @@ use contracts::{
         OutboxReplayRequest,
     },
     ops::{
-        ClusterTelemetrySummary, DoctorReport, IlmPolicy, PreflightReport, RollupWindow,
-        SnapshotSchedule, TenantQuota, TopologyPlanReport, UpgradePlanReport, UpgradeVerifyReport,
+        ClusterTelemetrySummary, DoctorReport, ExternalAuthConfig, ExternalAuthUpsertReq,
+        IlmPolicy, PreflightReport, RollupWindow, ScimRotateTokenResp, SnapshotSchedule,
+        TenantQuota, TopologyPlanReport, UpgradePlanReport, UpgradeVerifyReport,
     },
 };
 use model::{Error, Result};
@@ -219,6 +220,26 @@ impl ControllerClient {
 
     pub fn topology_plan(&self) -> Result<TopologyPlanReport> {
         self.post_json("/v1/ctrl/ops/topology/plan", &serde_json::json!({}), None)
+    }
+
+    pub fn get_external_auth(&self) -> Result<ExternalAuthConfig> {
+        self.post_json("/v1/ctrl/ops/auth/get", &serde_json::json!({}), None)
+    }
+
+    pub fn upsert_external_auth(
+        &self,
+        request: &ExternalAuthUpsertReq,
+    ) -> Result<ExternalAuthConfig> {
+        request.validate()?;
+        self.post_json("/v1/ctrl/ops/auth/upsert", request, None)
+    }
+
+    pub fn rotate_scim_token(&self) -> Result<ScimRotateTokenResp> {
+        self.post_json(
+            "/v1/ctrl/ops/auth/scim/rotate",
+            &serde_json::json!({}),
+            None,
+        )
     }
 }
 

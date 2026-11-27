@@ -2,6 +2,7 @@
 
 use crate::{
     admin::{AdminGuard, AdminOpExecuteRequest, AdminOpPreviewRequest},
+    auth_ops::ConsoleAuthService,
     autopilot_proxy::AutopilotProxy,
     config::ConsoleConfig,
     http_router::{ConsoleHttpServer, RouterConfig, start_router},
@@ -9,6 +10,7 @@ use crate::{
     provider::{ClusterProvider, ConsoleUsageProvider},
     registry_view::RemoteRegistryView,
     uploads::RemoteUploads,
+    user_ops::{UserEndpointsResponse, UserOpsService},
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
 };
 use auth::http::console::{ConsoleAsset, ConsoleUi};
@@ -157,6 +159,7 @@ impl ConsoleNode {
         let ConsoleConfig {
             bind,
             metrics_bind,
+            allow_insecure_loopback,
             agent_wait_seconds,
             interval_seconds,
             history_samples,
@@ -171,6 +174,9 @@ impl ConsoleNode {
             upload_ttl_seconds,
             nfs_public_host,
             nfs_public_port,
+            s3_endpoint,
+            table_endpoint,
+            webdav_endpoint,
             registry_endpoint,
             registry_roles,
             ..
@@ -201,10 +207,10 @@ impl ConsoleNode {
         let file_share_storage = Arc::new(RemoteFileShareStorage::new(
             Arc::clone(&catalog) as _,
             files_factory,
-            nfs_public_host,
+            nfs_public_host.clone(),
             nfs_public_port,
         ));
-        let registry_view = if let Some(reg_endpoint) = registry_endpoint {
+        let registry_view = if let Some(ref reg_endpoint) = registry_endpoint {
             let reg_objects: Arc<dyn ObjectService> =
                 Arc::new(pool.pooled_objects(None, Some("protocol:registry"))?);
             let reg_records = Arc::new(pool.pooled_state("registry")?);
@@ -214,7 +220,7 @@ impl ConsoleNode {
                 reg_objects,
                 reg_records,
                 reg_work,
-                reg_endpoint,
+                reg_endpoint.clone(),
                 registry_roles,
             )?)
         } else {
@@ -247,7 +253,10 @@ impl ConsoleNode {
             autopilot_url.as_deref(),
             autopilot_api_token.as_deref(),
         )?);
-        let ops_proxy = Arc::new(OpsProxyService::new(Arc::clone(&provider), controller)?);
+        let ops_proxy = Arc::new(OpsProxyService::new(
+            Arc::clone(&provider),
+            controller.clone(),
+        )?);
         let console_ui: Arc<dyn ConsoleUi> = Arc::new(ConsoleApp {
             dashboard,
             provider,
@@ -274,8 +283,8 @@ impl ConsoleNode {
         auth_cfg.console = Some(console_ui);
         auth_cfg.containers = Some(catalog);
         auth_cfg.user_catalog = Some(Arc::clone(&bucket_storage) as _);
-        auth_cfg.user_objects = Some(bucket_storage);
-        auth_cfg.user_files = Some(file_share_storage);
+        auth_cfg.user_objects = Some(Arc::clone(&bucket_storage) as _);
+        auth_cfg.user_files = Some(Arc::clone(&file_share_storage) as _);
         auth_cfg.user_usage = Some(usage_provider);
         auth_cfg.uploads = Some(remote_uploads);
         if let Some(view) = registry_view {
@@ -283,17 +292,42 @@ impl ConsoleNode {
         }
 
         let authority = auth::Authority::new(identity_state, auth_cfg).await?;
+        let auth_ops = Arc::new(ConsoleAuthService::new(
+            Arc::clone(&authority),
+            controller,
+            router_cfg.public_origin.clone(),
+            allow_insecure_loopback,
+        ));
         let drain_timeout = Duration::from_secs(drain_timeout_seconds);
         let internal_bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let server = Arc::clone(&authority)
             .serve_with_shutdown_timeout(internal_bind, drain_timeout)
             .await?;
+        let endpoints = UserEndpointsResponse {
+            s3: s3_endpoint,
+            table: table_endpoint.clone(),
+            dynamodb: table_endpoint,
+            registry: registry_endpoint,
+            webdav: webdav_endpoint,
+            nfs: Some(format!("{nfs_public_host}:{nfs_public_port}")),
+        };
+        let user_ops = Arc::new(UserOpsService::new(
+            Arc::clone(&authority),
+            server.local_addr(),
+            Arc::clone(&ops_proxy),
+            bucket_storage,
+            file_share_storage,
+            router_cfg.public_origin.clone(),
+            endpoints,
+        )?);
         let router = start_router(
             bind,
             server.local_addr(),
             Arc::clone(&authority),
+            auth_ops,
             autopilot,
             ops_proxy,
+            user_ops,
             router_cfg,
             drain_timeout,
         )

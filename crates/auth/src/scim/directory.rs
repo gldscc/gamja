@@ -32,7 +32,8 @@ fn collect_effective_groups(user: &ScimUserRecord, all_groups: &[ScimGroupRecord
 
 impl Authority {
     pub(crate) async fn verify_scim_bearer(&self, auth_header: Option<&str>) -> Result<()> {
-        if !self.config.scim.enabled {
+        let scim = self.active_external_auth().scim.clone();
+        if !scim.enabled {
             return Err(Error::NotFound);
         }
         let header = auth_header.ok_or(Error::Unauthorized)?;
@@ -40,7 +41,7 @@ impl Authority {
         if !scheme.eq_ignore_ascii_case("bearer") || token.len() < 16 || token.len() > 256 {
             return Err(Error::Unauthorized);
         }
-        if let Some(static_tok) = &self.config.scim.static_bearer_token {
+        if let Some(static_tok) = &scim.static_bearer_token {
             let a = self.signature("scim-static", token.as_bytes());
             let b = self.signature("scim-static", static_tok.as_bytes());
             if crate::saml::xml::constant_time_eq(&a, &b) {
@@ -182,7 +183,7 @@ impl Authority {
             }
         }
         Ok(DirectorySnapshot {
-            scim_enabled: self.config.scim.enabled,
+            scim_enabled: self.active_external_auth().scim.enabled,
             users,
             groups,
             tokens,
@@ -219,7 +220,7 @@ impl Authority {
             Kind::ScimToken,
             format!("{SCIM_TOKENS}{id}"),
             &record,
-            self.config.scim.max_tokens,
+            self.active_external_auth().scim.max_tokens,
         )
         .await?;
         Ok(ScimTokenIssued {

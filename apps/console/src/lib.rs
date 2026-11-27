@@ -6,6 +6,7 @@
 //! guarded administrative operations.
 
 pub mod admin;
+pub mod auth_ops;
 pub mod autopilot_proxy;
 pub mod config;
 pub mod console;
@@ -16,7 +17,12 @@ pub mod registry_view;
 pub mod table_admin;
 pub mod table_view;
 pub mod uploads;
+pub mod user_ops;
 pub mod user_storage;
+pub mod user_storage_ops;
+pub mod user_table_codec;
+pub mod user_tables_ops;
+pub mod user_volumes_hooks;
 
 pub use config::ConsoleConfig;
 pub use console::ConsoleNode;

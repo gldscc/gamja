@@ -16,6 +16,7 @@ pub mod hooks_ctrl;
 pub mod liveness;
 pub mod ops_api;
 pub mod ops_ctrl;
+pub mod ops_telemetry;
 pub mod store;
 pub mod table_api;
 pub mod table_split;

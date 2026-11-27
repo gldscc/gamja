@@ -125,7 +125,10 @@ async fn console_reuses_real_auth_and_serves_only_cached_bounded_snapshots() -> 
             .unwrap()
             .contains("script-src 'self'")
     );
-    assert!(shell.text().await.unwrap().contains("Sign in"));
+    let shell_body = shell.text().await.unwrap();
+    assert!(shell_body.contains("/console/assets/console.js"));
+    assert!(shell_body.contains("/console/assets/console.css"));
+    assert!(shell_body.contains("<div id=\"root\"></div>"));
     let unauth = client
         .get(format!("{origin}/console/api/snapshot"))
         .send()
@@ -191,7 +194,7 @@ async fn console_reuses_real_auth_and_serves_only_cached_bounded_snapshots() -> 
         "page reads must not rescan storage"
     );
     let missing = client
-        .get(format!("{origin}/console/assets/unknown.mjs"))
+        .get(format!("{origin}/console/assets/unknown.js"))
         .send()
         .await
         .unwrap();
@@ -236,7 +239,7 @@ async fn console_reuses_real_auth_and_serves_only_cached_bounded_snapshots() -> 
             .contains("<!doctype html>")
     );
     let script = client
-        .get(format!("{origin}/console/assets/app/main.mjs"))
+        .get(format!("{origin}/console/assets/console.js"))
         .send()
         .await
         .unwrap();
@@ -247,6 +250,38 @@ async fn console_reuses_real_auth_and_serves_only_cached_bounded_snapshots() -> 
             .unwrap()
             .starts_with("text/javascript")
     );
+    let styles = client
+        .get(format!("{origin}/console/assets/console.css"))
+        .send()
+        .await
+        .unwrap();
+    assert!(styles.status().is_success());
+    assert!(
+        styles.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/css")
+    );
+    for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
+        let not_found_asset = client
+            .request(method.clone(), format!("{origin}/console/404"))
+            .send()
+            .await
+            .unwrap();
+        assert!(not_found_asset.status().is_success() || not_found_asset.status() == 404);
+        assert!(
+            not_found_asset.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("text/html")
+        );
+        let body = not_found_asset.text().await.unwrap();
+        if method == reqwest::Method::GET {
+            assert!(body.contains("Page not found"));
+        } else {
+            assert!(body.is_empty());
+        }
+    }
     let no_csrf = client
         .post(format!("{origin}/auth/logout"))
         .header("Origin", &origin)

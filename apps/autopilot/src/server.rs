@@ -220,7 +220,7 @@ impl ApiState {
             }
             (false, true, "/v1/autopilot/ask") => {
                 let ask: AskRequest = parse_json(&body_bytes)?;
-                self.service.ask(ask).await
+                self.service.ask_with_actor(ask, actor_hdr.as_deref()).await
             }
             (true, false, "/v1/autopilot/status") => {
                 let st = self.service.status().await?;

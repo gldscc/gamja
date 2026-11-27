@@ -9,11 +9,11 @@ docker-compose = "2.40.3"
 # Scopes: affected, changed, <component|crate>, all (see `bash .config/checks/run.sh --help`)
 
 [tasks.build]
-description = "Build 11 MSA bins (default), affected, changed, <component|crate>, all, or docker"
+description = "Build 11 MSA bins (default), affected, changed, web, <component|crate>, all, or docker"
 run = "bash .config/checks/run.sh build"
 
 [tasks.test]
-description = "Test affected crates (default), changed, <component|crate>, e2e, fast, durability, heavy, or all"
+description = "Test affected crates (default), changed, web, <component|crate>, e2e, fast, durability, heavy, or all"
 run = "bash .config/checks/run.sh test"
 
 [tasks."test:e2e"]
@@ -36,8 +36,12 @@ description = "Workspace Gate 3: Run nightly soak & throughput stress tests with
 run = "GAMJA_TEST_FAST_SYNC=0 cargo nextest run --locked --workspace --profile heavy --run-ignored only"
 
 [tasks.check]
-description = "Check affected crates (default), changed, fmt, lint, deploy [docker|helm], <component|crate>, or all"
+description = "Check affected crates (default), changed, fmt, lint, web, deploy [docker|helm], <component|crate>, or all"
 run = "bash .config/checks/run.sh check"
+
+[tasks."check:web"]
+description = "Run dashboard web typecheck, Vitest suite, and Vite production build"
+run = "bash .config/checks/run.sh check web"
 
 [tasks."check:fmt"]
 description = "Check Rust workspace formatting"

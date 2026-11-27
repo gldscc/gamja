@@ -2,6 +2,7 @@
 //! `ControllerClient::cluster_snapshot()` + `AgentClient::telemetry()` (zero local storage state).
 
 pub mod snapshot;
+pub mod telemetry_bands;
 pub mod usage;
 pub mod views;
 

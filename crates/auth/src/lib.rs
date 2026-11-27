@@ -1,5 +1,6 @@
 //! External OIDC identities, explicit resource mappings and one recovery-only local admin.
 pub mod cache;
+pub mod external_auth;
 pub mod http;
 pub mod identity;
 pub mod local;
@@ -31,6 +32,7 @@ use std::{
 use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
+pub use external_auth::{ExternalAuthState, parse_saml_idp_metadata_xml};
 pub use oidc::OidcConfig;
 pub use policy::Mapping;
 pub use saml::SamlConfig;
@@ -159,6 +161,7 @@ pub struct Authority {
     pub(crate) records: Arc<dyn StateStore>,
     pub(crate) config: Config,
     pub(crate) rbac_runtime: std::sync::RwLock<Option<Arc<rbac::Policy>>>,
+    pub(crate) external_auth: std::sync::RwLock<Arc<ExternalAuthState>>,
     pub(crate) master: Zeroizing<[u8; 32]>,
     pub(crate) requests: Arc<Semaphore>,
     pub(crate) argon: Arc<Semaphore>,
@@ -180,10 +183,17 @@ impl Authority {
         let initial = std::mem::take(&mut config.initial_mappings);
         let oidc_client = oidc::Client::new()?;
         let initial_rbac = config.rbac.clone();
+        let initial_external_auth = Arc::new(ExternalAuthState {
+            oidc: config.oidc.clone(),
+            saml: config.saml.clone(),
+            scim: config.scim.clone(),
+            admin_claim: None,
+        });
         let this = Arc::new(Self {
             records,
             config,
             rbac_runtime: std::sync::RwLock::new(initial_rbac),
+            external_auth: std::sync::RwLock::new(initial_external_auth),
             master: Zeroizing::new(master),
             requests: Arc::new(Semaphore::new(8)),
             argon: Arc::new(Semaphore::new(1)),
@@ -292,13 +302,14 @@ impl Authority {
         let _permit = self.enter()?;
         let admin = self.admin_record().await?;
         let rbac = self.active_rbac();
+        let ext = self.active_external_auth();
         Ok(Status {
-            oidc_configured: self.config.oidc.is_some(),
-            oidc_issuer: self.config.oidc.as_ref().map(|o| o.issuer.clone()),
-            saml_configured: self.config.saml.is_some(),
-            saml_label: self.config.saml.as_ref().and_then(|s| s.label.clone()),
-            saml_entity_id: self.config.saml.as_ref().map(|s| s.entity_id.clone()),
-            scim_configured: self.config.scim.enabled,
+            oidc_configured: ext.oidc.is_some(),
+            oidc_issuer: ext.oidc.as_ref().map(|o| o.issuer.clone()),
+            saml_configured: ext.saml.is_some(),
+            saml_label: ext.saml.as_ref().and_then(|s| s.label.clone()),
+            saml_entity_id: ext.saml.as_ref().map(|s| s.entity_id.clone()),
+            scim_configured: ext.scim.enabled,
             rbac_configured: rbac.is_some(),
             rbac_scopes: rbac.as_ref().map_or_else(Vec::new, |p| p.scopes().to_vec()),
             rbac_revision: rbac.as_ref().map(|p| p.revision().to_owned()),

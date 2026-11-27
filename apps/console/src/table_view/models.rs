@@ -146,7 +146,7 @@ pub struct TableOverviewView {
     pub created_at_ms: u64,
 }
 
-pub(super) fn build_table_view(
+pub(crate) fn build_table_view(
     schema: TableSchema,
     dir: Option<&PartitionDirectorySnapshot>,
     metrics: Option<TableMetricsSnapshot>,

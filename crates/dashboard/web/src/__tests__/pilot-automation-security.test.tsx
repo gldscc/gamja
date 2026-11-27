@@ -1,0 +1,426 @@
+import * as React from 'react';
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { PilotWidget } from '@/components/pilot/PilotWidget';
+import { ToastProvider } from '@/components/shared/ToastProvider';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import * as api from '@/lib/api';
+import { AutomationView } from '@/views/admin/AutomationView';
+import { SecurityView } from '@/views/admin/SecurityView';
+import { CONFIGURED_AUTOPILOT_STATUS, FULL_CLUSTER_SNAPSHOT } from './fixtures';
+
+vi.mock('@/lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api')>();
+  return {
+    ...actual,
+    askAutopilot: vi.fn(),
+    getHooks: vi.fn(),
+    upsertHook: vi.fn(),
+    testHook: vi.fn(),
+    deleteHook: vi.fn(),
+    getHookDlq: vi.fn(),
+    replayHookDlq: vi.fn(),
+    getOutboxEvents: vi.fn(),
+    subscribeOutboxStream: vi.fn(() => null),
+    getAdminExternalAuth: vi.fn(),
+    saveAdminExternalAuth: vi.fn(),
+    testAdminOidcDiscovery: vi.fn(),
+    rotateAdminScimToken: vi.fn(),
+    getAuthStatus: vi.fn(),
+    getAuditLog: vi.fn(),
+  };
+});
+
+describe('Admin-only pure conversational PilotWidget', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('returns null (0 DOM nodes) in user space, non-admin, or disconnected states', () => {
+    const commonProps = {
+      activeViewLabel: 'Overview',
+      attachedTarget: null,
+      open: true,
+      onOpenChange: vi.fn(),
+      onClearAttachedTarget: vi.fn(),
+      onAfterAction: vi.fn(),
+      csrfToken: 'csrf',
+      locale: 'en' as const,
+    };
+
+    const r1 = render(
+      <PilotWidget
+        {...commonProps}
+        workspace="user"
+        isAdmin
+        autopilotStatus={CONFIGURED_AUTOPILOT_STATUS}
+      />,
+    );
+    expect(r1.container.childNodes.length).toBe(0);
+
+    const r2 = render(
+      <PilotWidget
+        {...commonProps}
+        workspace="admin"
+        isAdmin={false}
+        autopilotStatus={CONFIGURED_AUTOPILOT_STATUS}
+      />,
+    );
+    expect(r2.container.childNodes.length).toBe(0);
+
+    const r3 = render(
+      <PilotWidget
+        {...commonProps}
+        workspace="admin"
+        isAdmin
+        autopilotStatus={null}
+      />,
+    );
+    expect(r3.container.childNodes.length).toBe(0);
+
+    const r4 = render(
+      <PilotWidget
+        {...commonProps}
+        workspace="admin"
+        isAdmin
+        autopilotStatus={{ ...CONFIGURED_AUTOPILOT_STATUS, configured: false, enabled: false }}
+      />,
+    );
+    expect(r4.container.childNodes.length).toBe(0);
+  });
+
+  it('opens 392x560 panel, displays DetailSheet target badge, sends confirm/승인 with 0 buttons inside bubbles & shows BLAKE3 #seq', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.askAutopilot).mockResolvedValue({
+      configured: true,
+      mode: 'enabled',
+      answer: 'Approved and executed Tier 2 action decommission_node for card-001 (audit #42).',
+      model_used: 'gpt-4o-mini',
+      escalated_to_deep: false,
+      steps_taken: 1,
+      audit_seq: 42,
+      decision_status: 'approved',
+      suggested_prompts: ['Check cluster health and quorum status'],
+    });
+
+    function PilotHarness() {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <PilotWidget
+          workspace="admin"
+          isAdmin
+          autopilotStatus={CONFIGURED_AUTOPILOT_STATUS}
+          activeViewLabel="Overview"
+          attachedTarget={{ kind: 'micro_store', id: 'device-00', summary: 'Micro-Store device-00' }}
+          open={open}
+          onOpenChange={setOpen}
+          onClearAttachedTarget={vi.fn()}
+          onAfterAction={vi.fn()}
+          csrfToken="csrf-admin"
+          locale="ko"
+        />
+      );
+    }
+
+    render(<PilotHarness />);
+    await user.click(screen.getByRole('button', { name: 'Open Pilot' }));
+
+    const panel = await screen.findByRole('region', { name: 'AI Ops 파일럿' });
+    expect(panel.className).toContain('w-[min(392px,calc(100vw-1.5rem))]');
+    expect(panel.className).toContain('h-[min(560px,calc(100vh-1.5rem))]');
+    expect(within(panel).getByText('device-00')).toBeInTheDocument();
+
+    // Suggested prompt chip for KO pending card: "승인 card-001"
+    const koChip = within(panel).getByRole('button', { name: '승인 card-001' });
+    await user.click(koChip);
+
+    await waitFor(() =>
+      expect(api.askAutopilot).toHaveBeenCalledWith(
+        '승인 card-001',
+        'csrf-admin',
+        expect.objectContaining({ kind: 'micro_store', id: 'device-00' }),
+      ),
+    );
+
+    expect(await within(panel).findByText(/BLAKE3 #42/)).toBeInTheDocument();
+
+    // Zero <button> elements inside chat message bubbles
+    const msgBubble = within(panel).getByText(/Approved and executed Tier 2 action/);
+    expect(msgBubble.querySelectorAll('button')).toHaveLength(0);
+    const userBubble = within(panel).getByText('승인 card-001', { selector: 'div' });
+    expect(userBubble.querySelectorAll('button')).toHaveLength(0);
+
+    // Also verify English "confirm card-001" input
+    const input = within(panel).getByPlaceholderText(/클러스터 상태/);
+    await user.type(input, 'confirm card-001{enter}');
+    await waitFor(() => expect(api.askAutopilot).toHaveBeenCalledTimes(2));
+  });
+});
+
+describe('AutomationView (Hooks + DLQ, zero Autopilot UI)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.getHooks).mockResolvedValue({
+      hooks: [
+        {
+          id: 'hook-ops',
+          name: 'Ops Slack',
+          preset: 'slack',
+          url: 'https://hooks.example.com/1',
+          enabled: true,
+          dedup_window_secs: 60,
+          filter: { event_types: ['io.gamja.*'], min_severity: 'warning', subjects: [] },
+        },
+      ],
+    });
+    vi.mocked(api.getHookDlq).mockResolvedValue({
+      entries: [
+        {
+          entry_id: 'dlq-1',
+          hook_id: 'hook-ops',
+          attempts: 3,
+          last_error: '502 Bad Gateway',
+          event: { type: 'io.gamja.node.fenced' },
+        },
+      ],
+    });
+    vi.mocked(api.getOutboxEvents).mockResolvedValue({ events: [] });
+    vi.mocked(api.upsertHook).mockResolvedValue({
+      id: 'hook-new',
+      name: 'PagerDuty',
+      preset: 'pager_duty',
+      url: 'https://events.pagerduty.com/v2/enqueue',
+      enabled: true,
+      dedup_window_secs: 60,
+      filter: { event_types: [], min_severity: 'warning', subjects: [] },
+    });
+    vi.mocked(api.testHook).mockResolvedValue({ ok: true });
+    vi.mocked(api.deleteHook).mockResolvedValue({ deleted: true });
+    vi.mocked(api.replayHookDlq).mockResolvedValue({ ok: true });
+  });
+
+  it('supports Hook CRUD, switch toggle, test, delete, and DLQ replay with zero Autopilot UI', async () => {
+    const user = userEvent.setup();
+    render(
+      <TooltipProvider>
+        <ToastProvider>
+          <AutomationView
+            snapshot={FULL_CLUSTER_SNAPSHOT}
+            telemetry={null}
+            csrfToken="csrf-admin"
+            onOpenDetail={vi.fn()}
+            onTriggerAdminOp={vi.fn()}
+            onRefresh={vi.fn()}
+          />
+        </ToastProvider>
+      </TooltipProvider>,
+    );
+
+    expect(await screen.findByText('Ops Slack')).toBeInTheDocument();
+    expect(screen.queryByText(/Autopilot|Ask Pilot|Approval Card/i)).toBeNull();
+
+    // Add hook sheet
+    await user.click(screen.getByRole('button', { name: 'Add hook' }));
+    const sheet = await screen.findByRole('dialog');
+    await user.type(within(sheet).getByLabelText('Hook ID'), 'hook-new');
+    await user.type(within(sheet).getByLabelText('Display Name'), 'PagerDuty');
+    await user.type(within(sheet).getByLabelText('Destination URL'), 'https://events.pagerduty.com/v2/enqueue');
+    await user.click(within(sheet).getByRole('button', { name: 'Save Hook' }));
+
+    await waitFor(() =>
+      expect(api.upsertHook).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'hook-new', name: 'PagerDuty' }),
+        'csrf-admin',
+      ),
+    );
+
+    // Toggle switch, test, delete
+    await user.click(screen.getByRole('switch', { name: 'Toggle Ops Slack' }));
+    await waitFor(() =>
+      expect(api.upsertHook).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'hook-ops', enabled: false }),
+        'csrf-admin',
+      ),
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Test' }));
+    await waitFor(() => expect(api.testHook).toHaveBeenCalledWith({ hook_id: 'hook-ops' }, 'csrf-admin'));
+
+    await user.click(screen.getByRole('button', { name: 'Delete Ops Slack' }));
+    await waitFor(() => expect(api.deleteHook).toHaveBeenCalledWith('hook-ops', 'csrf-admin'));
+
+    // DLQ tab -> replay
+    await user.click(screen.getByRole('tab', { name: 'DLQ' }));
+    expect(await screen.findByText('dlq-1')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Replay' }));
+    await waitFor(() => expect(api.replayHookDlq).toHaveBeenCalledWith('dlq-1', 'csrf-admin'));
+  });
+});
+
+describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.getAdminExternalAuth).mockResolvedValue({
+      oidc: {
+        enabled: true,
+        preset: 'okta',
+        issuer_url: 'https://idp.example.com/oauth2/default',
+        client_id: 'gamja-console',
+        client_secret_masked: 'secr****1234',
+        admin_claim: 'groups',
+        admin_value: 'gamja-admins',
+      },
+      saml: {
+        enabled: false,
+        idp_metadata_url: null,
+        idp_metadata_xml: null,
+        sp_entity_id: null,
+        acs_url: 'https://console.example.com/auth/saml/acs',
+      },
+      scim: {
+        enabled: true,
+        token_masked: 'scim_****abcd',
+        scim_endpoint: 'https://console.example.com/scim/v2',
+      },
+      updated_at_ms: 1_700_000_000_000,
+    });
+    vi.mocked(api.getAuthStatus).mockResolvedValue({
+      rbac_configured: true,
+      rbac_scopes: ['admin'],
+      rbac_revision: 'r1',
+      oidc_configured: true,
+      oidc_issuer: 'https://idp.example.com/oauth2/default',
+      saml_configured: false,
+      saml_label: null,
+      saml_entity_id: null,
+      scim_configured: true,
+      local_admin_initialized: true,
+      local_admin_disabled: false,
+    });
+    vi.mocked(api.getAuditLog).mockResolvedValue({
+      head_seq: 42,
+      head_hash: 'deadbeef',
+      entries: [],
+    });
+    vi.mocked(api.saveAdminExternalAuth).mockImplementation(async (req) => ({
+      oidc: { ...req.oidc, client_secret_masked: 'secr****9999' },
+      saml: {
+        enabled: req.saml.enabled,
+        idp_metadata_url: req.saml.idp_metadata_url ?? null,
+        idp_metadata_xml: req.saml.idp_metadata_xml ?? null,
+        sp_entity_id: req.saml.sp_entity_id ?? null,
+        acs_url: 'https://console.example.com/auth/saml/acs',
+      },
+      scim: {
+        enabled: req.scim.enabled,
+        token_masked: 'scim_****abcd',
+        scim_endpoint: 'https://console.example.com/scim/v2',
+      },
+      updated_at_ms: 1_700_000_005_000,
+    }));
+    vi.mocked(api.testAdminOidcDiscovery).mockResolvedValue({
+      ok: true,
+      issuer: 'https://idp.example.com/oauth2/default',
+      jwks_uri: 'https://idp.example.com/oauth2/default/v1/keys',
+    });
+    vi.mocked(api.rotateAdminScimToken).mockResolvedValue({
+      token: 'scim_new_one_time_secret_token',
+      token_masked: 'scim_****oken',
+    });
+  });
+
+  it('saves PUT /console/api/admin/auth/config, tests OIDC discovery, and rotates SCIM token', async () => {
+    const user = userEvent.setup();
+    render(
+      <TooltipProvider>
+        <ToastProvider>
+          <SecurityView
+            snapshot={FULL_CLUSTER_SNAPSHOT}
+            telemetry={null}
+            csrfToken="csrf-admin"
+            onOpenDetail={vi.fn()}
+            onTriggerAdminOp={vi.fn()}
+            onRefresh={vi.fn()}
+          />
+        </ToastProvider>
+      </TooltipProvider>,
+    );
+
+    expect(await screen.findByDisplayValue('https://idp.example.com/oauth2/default')).toBeInTheDocument();
+
+    // Test OIDC discovery
+    await user.click(screen.getByRole('button', { name: 'Test Discovery' }));
+    await waitFor(() =>
+      expect(api.testAdminOidcDiscovery).toHaveBeenCalledWith(
+        'https://idp.example.com/oauth2/default',
+        'csrf-admin',
+      ),
+    );
+    expect(await screen.findByText(/JWKS: https:\/\/idp\.example\.com/)).toBeInTheDocument();
+
+    // Save OIDC config (PUT /console/api/admin/auth/config)
+    const saveButtons = screen.getAllByRole('button', { name: 'Save' });
+    await user.click(saveButtons[0]);
+    await waitFor(() =>
+      expect(api.saveAdminExternalAuth).toHaveBeenCalledWith(
+        expect.objectContaining({
+          oidc: expect.objectContaining({
+            enabled: true,
+            preset: 'okta',
+            issuer_url: 'https://idp.example.com/oauth2/default',
+          }),
+        }),
+        'csrf-admin',
+      ),
+    );
+
+    // Rotate SCIM token
+    await user.click(screen.getByRole('button', { name: 'Rotate Token' }));
+    await waitFor(() => expect(api.rotateAdminScimToken).toHaveBeenCalledWith('csrf-admin'));
+    expect(await screen.findByText('scim_new_one_time_secret_token')).toBeInTheDocument();
+  });
+
+  it('renders BLAKE3 Audit tab cleanly when audit entries omit outcome, detail, and entry_hash', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getAuditLog).mockResolvedValue({
+      head_seq: 7,
+      head_hash: '',
+      entries: [
+        {
+          seq: 7,
+          timestamp_ms: 1_700_000_000_000,
+          actor: 'admin',
+          actor_role: 'admin',
+          action: 'node_cordon',
+          target: 'node-1',
+        },
+      ],
+    });
+
+    render(
+      <TooltipProvider>
+        <ToastProvider>
+          <SecurityView
+            snapshot={FULL_CLUSTER_SNAPSHOT}
+            telemetry={null}
+            csrfToken="csrf-admin"
+            onOpenDetail={vi.fn()}
+            onTriggerAdminOp={vi.fn()}
+            onRefresh={vi.fn()}
+          />
+        </ToastProvider>
+      </TooltipProvider>,
+    );
+
+    await user.click(screen.getByRole('tab', { name: 'BLAKE3 Audit' }));
+    expect(await screen.findByText('#7')).toBeInTheDocument();
+    expect(screen.getByText('node_cordon')).toBeInTheDocument();
+    expect(screen.getByText('node-1')).toBeInTheDocument();
+    expect(screen.getByText('Unknown')).toBeInTheDocument();
+
+    const searchInput = screen.getByLabelText('Filter audit log');
+    await user.type(searchInput, 'node_cordon');
+    expect(screen.getByText('#7')).toBeInTheDocument();
+  });
+});

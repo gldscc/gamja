@@ -10,105 +10,14 @@ use contracts::{
     agent::NodeState,
     controller::{AgentRecord, PlacementPolicyRecord, ReplicaGroupRecord},
     ops::{
-        ClusterTelemetrySummary, DoctorCheckItem, DoctorCheckStatus, DoctorReport, MetricSample,
-        NodeTelemetrySnapshot, PlacementPolicySummary, PreflightReport, RollupWindow,
+        DoctorCheckItem, DoctorCheckStatus, DoctorReport, PlacementPolicySummary, PreflightReport,
         TopologyPlanReport, UpgradePlanReport, UpgradeVerifyReport, compute_zero_knob_limits,
     },
     replication::{ErasurePolicy, ReplicaRole, quorum_size, resolve_auto_erasure_scheme},
 };
 use model::Result;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use transport::pki::{PeerPrincipal, unix_now_ms};
-
-pub(crate) fn build_cluster_telemetry(
-    consensus: &ConsensusEngine,
-    window: RollupWindow,
-) -> Result<ClusterTelemetrySummary> {
-    let store = consensus.store();
-    let agents = consensus.liveness().merge_agents(store.list_agents()?);
-    let now_ms = unix_now_ms();
-
-    let mut healthy_nodes = 0usize;
-    let mut degraded_nodes = 0usize;
-    let mut total_capacity_bytes = 0u64;
-    let mut used_capacity_bytes = 0u64;
-    let mut nodes = Vec::with_capacity(agents.len());
-
-    for agent in &agents {
-        if matches!(agent.node_state, NodeState::Active | NodeState::Cordoned) {
-            healthy_nodes += 1;
-        } else {
-            degraded_nodes += 1;
-        }
-        let (mem_used, mem_total, disk_used, disk_total, tx_count, cache_hits) =
-            if let Some(st) = &agent.last_status {
-                (
-                    st.memory.used_bytes,
-                    st.memory.budget_bytes,
-                    st.disk.committed_bytes,
-                    st.disk.capacity_bytes,
-                    st.activity.transactions as u64,
-                    st.memory.s3_fifo_hits_total,
-                )
-            } else {
-                (0, 0, 0, 0, 0, 0)
-            };
-        total_capacity_bytes = total_capacity_bytes.saturating_add(disk_total);
-        used_capacity_bytes = used_capacity_bytes.saturating_add(disk_used);
-        nodes.push(NodeTelemetrySnapshot {
-            node_id: agent.node_id.clone(),
-            captured_at_ms: agent.last_heartbeat_ms.max(now_ms),
-            window,
-            cpu_usage_pct: 0.0,
-            memory_used_bytes: mem_used,
-            memory_total_bytes: mem_total,
-            disk_used_bytes: disk_used,
-            disk_total_bytes: disk_total,
-            iops_read: 0,
-            iops_write: tx_count,
-            throughput_read_bps: 0,
-            throughput_write_bps: 0,
-            p99_latency_us: 0,
-            samples: vec![
-                MetricSample {
-                    name: "agent.activity.transactions".into(),
-                    timestamp_ms: now_ms,
-                    value: tx_count as f64,
-                    p50: None,
-                    p95: None,
-                    p99: None,
-                    labels: BTreeMap::from([("window".into(), window.as_str().into())]),
-                },
-                MetricSample {
-                    name: "agent.cache.s3_fifo_hits_total".into(),
-                    timestamp_ms: now_ms,
-                    value: cache_hits as f64,
-                    p50: None,
-                    p95: None,
-                    p99: None,
-                    labels: BTreeMap::from([("window".into(), window.as_str().into())]),
-                },
-            ],
-        });
-    }
-
-    Ok(ClusterTelemetrySummary {
-        captured_at_ms: now_ms,
-        window,
-        total_nodes: agents.len(),
-        healthy_nodes,
-        degraded_nodes,
-        total_capacity_bytes,
-        used_capacity_bytes,
-        total_iops: nodes.iter().map(|n| n.iops_read + n.iops_write).sum(),
-        total_bandwidth_bps: nodes
-            .iter()
-            .map(|n| n.throughput_read_bps + n.throughput_write_bps)
-            .sum(),
-        p99_latency_us: nodes.iter().map(|n| n.p99_latency_us).max().unwrap_or(0),
-        nodes,
-    })
-}
 
 pub(crate) fn build_doctor_report(consensus: &ConsensusEngine) -> Result<DoctorReport> {
     let now_ms = unix_now_ms();

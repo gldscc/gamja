@@ -1,8 +1,8 @@
 use super::{
-    HOOK_CONFIGS, HOOK_DLQ, ILM_POLICIES, MAX_OUTBOX_EVENTS, OPS_FEATURE_GATE_KEY, OPS_STATE,
-    OUTBOX_EVENTS, SNAPSHOT_SCHEDULES, TENANT_QUOTAS,
-    commands::{ApplyOutcome, RaftMeta, RejectedKind, StoredHookConfig},
-    encode,
+    HOOK_CONFIGS, HOOK_DLQ, ILM_POLICIES, MAX_OUTBOX_EVENTS, OPS_EXTERNAL_AUTH_KEY,
+    OPS_FEATURE_GATE_KEY, OPS_STATE, OUTBOX_EVENTS, SNAPSHOT_SCHEDULES, TENANT_QUOTAS,
+    commands::{ApplyOutcome, RaftMeta, RejectedKind, StoredExternalAuthConfig, StoredHookConfig},
+    decode_guard, encode,
     snapshot::SnapshotDelta,
 };
 use crate::audit::{AuditInput, append_audit_entry};
@@ -392,6 +392,80 @@ pub(super) fn apply_update_feature_gate(
         audit,
     )?;
     meta.revision = meta.revision.saturating_add(1);
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: Some(Box::new(entry)),
+        },
+        delta,
+    ))
+}
+
+pub(super) fn apply_upsert_external_auth(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    config: StoredExternalAuthConfig,
+    audit: AuditInput,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    let mut tbl = tx.open_table(OPS_STATE)?;
+    let bytes = encode(&config)?;
+    tbl.insert(OPS_EXTERNAL_AUTH_KEY, bytes.as_slice())?;
+    drop(tbl);
+
+    let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
+    let entry = append_audit_entry(
+        &mut audit_tbl,
+        &mut meta.audit_head_seq,
+        &mut meta.audit_head_hash,
+        audit,
+    )?;
+    meta.revision = meta.revision.saturating_add(1);
+    let delta = SnapshotDelta {
+        external_auth: Some(config),
+        ..SnapshotDelta::default()
+    };
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: Some(Box::new(entry)),
+        },
+        delta,
+    ))
+}
+
+pub(super) fn apply_rotate_scim_token(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    token_hash: String,
+    token_masked: String,
+    updated_at_ms: u64,
+    audit: AuditInput,
+) -> Result<(ApplyOutcome, SnapshotDelta)> {
+    let mut tbl = tx.open_table(OPS_STATE)?;
+    let mut config = decode_guard::<StoredExternalAuthConfig>(
+        tbl.get(OPS_EXTERNAL_AUTH_KEY)?,
+        "corrupt ops_state external_auth record",
+    )?
+    .unwrap_or_default();
+    config.scim.token_hash = Some(token_hash);
+    config.scim.token_masked = Some(token_masked);
+    config.updated_at_ms = updated_at_ms;
+    let bytes = encode(&config)?;
+    tbl.insert(OPS_EXTERNAL_AUTH_KEY, bytes.as_slice())?;
+    drop(tbl);
+
+    let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
+    let entry = append_audit_entry(
+        &mut audit_tbl,
+        &mut meta.audit_head_seq,
+        &mut meta.audit_head_hash,
+        audit,
+    )?;
+    meta.revision = meta.revision.saturating_add(1);
+    let delta = SnapshotDelta {
+        external_auth: Some(config),
+        ..SnapshotDelta::default()
+    };
     Ok((
         ApplyOutcome::Ok {
             revision: meta.revision,

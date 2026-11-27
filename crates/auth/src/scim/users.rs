@@ -73,7 +73,7 @@ impl Authority {
             Kind::ScimUser,
             format!("{SCIM_USERS}{id}"),
             &record,
-            self.config.scim.max_users,
+            self.active_external_auth().scim.max_users,
         )
         .await?;
         let groups = self.load_all_scim_groups().await?;
