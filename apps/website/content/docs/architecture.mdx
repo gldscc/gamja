@@ -5,7 +5,7 @@ description: Control vs. data plane, GJRPC01 transport, per-disk Micro-Stores, O
 
 import { StorageScene } from "../../app/components/storage-scene";
 
-Gamja splits cluster coordination, protocol parsing, and physical disk ownership into 10 isolated Rust binaries across a strict 2-Zone network boundary.
+Gamja splits cluster coordination, protocol parsing, physical disk ownership, and AI Ops into 11 isolated Rust binaries (10 core binaries plus the optional `gamja-autopilot` daemon) across a strict 2-Zone network boundary.
 
 ```
 Zone 1 (gamja-public)                       Zone 2 (gamja-internal — no external ports)
@@ -17,9 +17,10 @@ HTTPS :443 ──▶ Caddy ──▶ gamja-gw-s3      :9000 ─┐
 TCP :2049  ──▶           gamja-gw-nfs      :2049 ─┤
 HTTP :8000 ──▶           gamja-gw-table    :8000 ─┤   mTLS (:7443)
 K8s Worker ──▶ blk-mq/kTLS ── gamja-csi          ─┴──▶ gamja-controller (Raft, k=32 tree, CA)
+                                                   └─▶ gamja-autopilot  (:8082, optional, sole LLM egress)
 ```
 
-## 10-Binary MSA and Cargo DAG Isolation
+## 11-Binary MSA and Cargo DAG Isolation
 
 Every binary has a single responsibility and strict compile-time dependency boundaries enforced by `.config/checks/dag.sh`:
 
@@ -32,11 +33,12 @@ Every binary has a single responsibility and strict compile-time dependency boun
 | `gamja-gw-registry` | `:5000` | Stateless OCI v1.1.1 gateway | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, other protocols |
 | `gamja-gw-webdav` | `:8081` | Stateless WebDAV gateway | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, other protocols |
 | `gamja-gw-table` | `:8000` | Stateless DynamoDB + Vector gateway | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, other protocols |
-| `gamja-console` | `:8080` | Stateless web UI, Guarded Admin Ops, 3-tier Policy Gate `autopilot` | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, `objects` |
+| `gamja-console` | `:8080` | Stateless internal web UI, Guarded Admin Ops, optional proxy via `GAMJA_AUTOPILOT_URL` (0 LLM keys/egress) | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, `objects`, `autopilot` |
+| `gamja-autopilot` | `:8082` | Optional headless AI Ops outbox subscriber + 3-tier Policy Gate (sole `GAMJA_AI_API_KEY` & LLM egress) | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, `s3`, `nfs`, `registry`, `webdav`, `auth`, `dashboard`, `hooks` |
 | `gamja-csi` | Unix sock | Kubernetes Raw Block CSI Controller & Node (`drivers/block` kTLS) | `pool`, `table`, `vector`, `s3`, `nfs`, `registry`, `webdav`, `autopilot` |
-| `gamja` | CLI | Operator admin, diagnostics, offline `storage` tools | `table`, `vector`, `s3`, `nfs`, `registry`, `webdav`, `autopilot` |
+| `gamja` | CLI | Operator admin, diagnostics, `ask`, offline `storage` tools | `table`, `vector`, `s3`, `nfs`, `registry`, `webdav`, `autopilot` |
 
-All 10 binaries also expose `:9090` inside `gamja-internal` for lock-free `/livez`, `/readyz`, and Prometheus `/metrics`.
+All 10 server, agent, gateway, CSI, and autopilot daemons also expose `:9090` inside `gamja-internal` for lock-free `/livez`, `/readyz`, and Prometheus `/metrics`.
 
 ## Control Plane (`:7443`) vs. Data Plane (`:7000`)
 

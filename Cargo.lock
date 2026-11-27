@@ -921,12 +921,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "gamja-autopilot"
+version = "0.1.0"
+dependencies = [
+ "autopilot",
+ "bytes",
+ "contracts",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "model",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "transport",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "gamja-console"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "auth",
- "autopilot",
  "base64 0.22.1",
  "bytes",
  "contracts",

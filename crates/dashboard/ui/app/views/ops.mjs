@@ -307,10 +307,20 @@ export function autopilotPanel(state = {}) {
   } = state;
 
   const configured = autopilotStatus?.configured === true;
+  const standaloneUnconfigured =
+    !autopilotStatus || (autopilotStatus.standalone === true && autopilotStatus.enabled === false);
   const modeBadge = configured ? badge('enabled') : badge('disabled');
-  const modelLine = autopilotStatus
-    ? `${autopilotStatus.fast_model || '—'} → ${autopilotStatus.deep_model || '—'}`
-    : t('autopilot.unconfigured_hint');
+  const modelLine = standaloneUnconfigured
+    ? t('autopilot.unconfigured_hint')
+    : `${autopilotStatus.fast_model || '—'} → ${autopilotStatus.deep_model || '—'}${configured ? '' : ` · ${t('autopilot.llm_unconfigured')}`}`;
+  const standaloneNoticeHtml = standaloneUnconfigured
+    ? `<aside id="autopilot-standalone-notice" class="notice">
+        ${icon('info')}
+        <div>
+          <p>${e(t('autopilot.standalone_disabled_notice'))}</p>
+        </div>
+      </aside>`
+    : '';
 
   const answerHtml = autopilotAnswer
     ? `<div id="autopilot-answer-box" class="autopilot-answer-box">
@@ -417,9 +427,10 @@ export function autopilotPanel(state = {}) {
       ${modeBadge}
     </div>
     <div class="panel-body ops-stack">
+      ${standaloneNoticeHtml}
       <form id="autopilot-ask-form" class="autopilot-ask-form">
         <input id="autopilot-question" name="question" required maxlength="8192" placeholder="${e(t('autopilot.ask_placeholder'))}" aria-label="${e(t('autopilot.ask_label'))}" autocomplete="off" />
-        <button id="autopilot-ask-submit" type="submit" class="button primary"${autopilotBusy ? ' disabled' : ''}>${e(t('autopilot.ask_submit'))}</button>
+        <button id="autopilot-ask-submit" type="submit" class="button primary"${autopilotBusy || standaloneUnconfigured ? ' disabled' : ''}>${e(t('autopilot.ask_submit'))}</button>
       </form>
       ${answerHtml}
 

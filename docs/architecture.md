@@ -2,9 +2,9 @@
 
 Gamja is a distributed multi-protocol storage engine written in Rust (`main` at `fbde16185`). It serves S3 object storage, DynamoDB-compatible tables with hybrid dense/sparse/multi-vector search, NFSv4.0, WebDAV, OCI Distribution v1.1.1 container registries, and Kubernetes Raw Block CSI volumes atop a single transactional copy-on-write (COW) storage format (`volume::Store`).
 
-The runtime is split into **10 independent MSA binaries** across two network zones, isolating control-plane consensus (`:7443`) from multiplexed binary data-plane I/O (`:7000`) and stateless protocol gateways.
+The runtime is split into **11 independent MSA binaries** (`10` core binaries plus the optional `gamja-autopilot` AI Ops daemon) across two network zones, isolating control-plane consensus (`:7443`) from multiplexed binary data-plane I/O (`:7000`), stateless protocol gateways, and outbound LLM egress.
 
-## 1. 10-Binary MSA Topology and Network Zones
+## 1. 11-Binary MSA Topology and Network Zones
 
 ```text
 Zone 1 (gamja-public)
@@ -12,13 +12,14 @@ Zone 1 (gamja-public)
                       ──► gamja-gw-table    (:8000)  DynamoDB JSON 1.0 + Vector / Hybrid RAG
                       ──► gamja-gw-registry (:5000)  OCI Distribution v1.1.1
                       ──► gamja-gw-webdav   (:8081)  WebDAV (/dav/SHARE/, shares NFS filesystems)
-                      ──► gamja-console     (:8080)  Stateless Admin/User UI + Autopilot
+                      ──► gamja-console     (:8080)  Stateless internal UI + optional proxy -> :8082
   :2049 TCP (CIDR)    ──► gamja-gw-nfs      (:2049)  Stateful-lease NFSv4.0
 
 Zone 2 (gamja-internal — never publicly exposed)
   :7443 HTTPS mTLS    ──► gamja-controller  Raft quorum HA, ECDSA P-256 CA, liveness, audit
   :7000 GJRPC01 mTLS  ──► gamja-agent       Storage owner, Micro-Stores, Tier 1/2 replication, GC
-  :9090 HTTP          ──► All binaries      /livez, /readyz, /metrics (Prometheus/OpenMetrics)
+  :8082 HTTP (opt-in) ──► gamja-autopilot   Headless outbox subscriber + 3-tier Policy Gate (sole LLM egress)
+  :9090 HTTP          ──► All 10 daemons    /livez, /readyz, /metrics (Prometheus/OpenMetrics)
 
 Host / Kubernetes Worker
   CSI + kTLS          ──► gamja-csi + drivers/block (Linux blk-mq + kTLS direct to :7000)
@@ -93,13 +94,16 @@ Stateless/lease-stateful protocol gateways translate external protocols into `:7
   - **Payload Pre/Post-Filter Optimizer**: Inverted `Keyword`, `Numeric`, `Bool`, and `TagSet` indexes (`payload/`) using `DocBitset` dense bitsets and selectivity-based cost optimization to switch dynamically between Pre-Filter and Post-Filter execution.
   - **Multi-Vector ColBERT (`MaxSim`) & Hybrid Fusion**: `ExactF32` and `RaBitQ4`-compressed token matrices (`multivec/`, `b"\x82ext/mv/"`) with late-interaction `MaxSim` scoring and `RRF` / weighted linear score fusion (`sparse/mod.rs`).
 
-## 7. Telemetry, Console, and Guarded Autopilot
+## 7. Telemetry, Console, and Isolated Autopilot (`gamja-autopilot`)
 
 - **`_gamja_ops` (`b"\x82ops/"`) & `32 MiB` `telemetry.ring`**: [`crates/pool/src/telemetry_rollup.rs`](../crates/pool/src/telemetry_rollup.rs) aggregates `P2` 60-second metric rollups (`1m` 24h, `5m` 7d, `1h` 30d TTLs) into the data `volume::Store` (never `controller.img`). When the Store writer is busy, [`crates/pool/src/telemetry_ring.rs`](../crates/pool/src/telemetry_ring.rs) spills non-blockingly to a fixed `<= 32 MiB` circular `telemetry.ring` (`GJTRING1`) and drains back on the next cycle.
-- **`gamja-console` (`:8080`) & `crates/autopilot`**: Stateless UI (`crates/dashboard` monochrome assets) enforcing 4-layer guarded administrative actions (`apps/console/src/admin/`, 60s HMAC-SHA256 confirmation tokens + controller BLAKE3 audit log). [`crates/autopilot`](../crates/autopilot/src/lib.rs) enforces a hard 3-tier Rust Policy Gate (`crates/autopilot/src/policy/mod.rs`):
-  - **Tier 0**: Read-only cluster/node/placement/scrub/log metadata (zero user data-body reads).
-  - **Tier 1**: Bounded autonomous actions (`AdjustScrubIops` `100..=50_000`, `SetRebalanceThrottle` `10..=1_000 MB/s`, standby promotion, resolved-alert ack).
-  - **Tier 2**: Mutating cluster operations gated behind human-signed approval cards, 60-second incident coalescing, maintenance conflict guards, and outbound secret/PII scrubbing (`scrubber.rs`).
+- **`gamja-console` (`:8080`, stateless internal UI + optional proxy)**: Serves monochrome assets (`crates/dashboard`) and enforces 4-layer guarded administrative actions (`apps/console/src/admin/`, 60s HMAC-SHA256 confirmation tokens + controller BLAKE3 audit log). `gamja-console` compiles without `crates/autopilot`, holds zero LLM API keys, and opens zero external LLM egress; when `GAMJA_AUTOPILOT_URL` is configured, it proxies `/console/api/autopilot/*` requests to `gamja-autopilot`, otherwise reporting Autopilot unconfigured.
+- **`gamja-autopilot` (`:8082` HTTP API + `:9090` probes/metrics, optional standalone daemon)**: [`apps/autopilot`](../apps/autopilot/src/lib.rs) hosts [`crates/autopilot`](../crates/autopilot/src/lib.rs) and is the sole component holding `GAMJA_AI_API_KEY` and outbound LLM network egress. It operates in two modes:
+  - **Headless Event Bus subscriber**: [`apps/autopilot/src/subscriber.rs`](../apps/autopilot/src/subscriber.rs) polls controller `/v1/ctrl/events/outbox` records over `:7443` mTLS and feeds `Warning`/`Critical` `CloudEvent` alerts into `AutopilotEngine` even when `gamja-console` is absent or not configured to proxy.
+  - **Interactive / Console-proxied (`:8082`)**: Accepts `/v1/autopilot/tickets`, `/v1/autopilot/ask` (used by `gamja ask --autopilot-url` or proxied from `gamja-console`), `/v1/autopilot/status`, and `/v1/autopilot/approvals/{id}/{approve,reject}` behind a hard 3-tier Rust Policy Gate (`crates/autopilot/src/policy/mod.rs`):
+    - **Tier 0**: Read-only cluster/node/placement/scrub/log metadata (zero user data-body reads).
+    - **Tier 1**: Bounded autonomous actions (`AdjustScrubIops` `100..=50_000`, `SetRebalanceThrottle` `10..=1_000 MB/s`, standby promotion, resolved-alert ack).
+    - **Tier 2**: Mutating cluster operations gated behind human-signed approval cards, 60-second incident coalescing, maintenance conflict guards, and outbound secret/PII scrubbing (`scrubber.rs`).
 
 ## Further Reading
 

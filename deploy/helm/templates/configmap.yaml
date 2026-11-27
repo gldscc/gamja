@@ -118,6 +118,31 @@ data:
     {{- include "gamja.bootstrapToml" (list . (printf "%s-console" $fullname)) | nindent 4 }}
   {{- end }}
 
+  {{- if and .Values.daemon.enabled .Values.autopilot.enabled }}
+  autopilot.toml: |
+    listen_addr = {{ printf "0.0.0.0:%d" (int .Values.autopilot.port) | quote }}
+    metrics_addr = {{ printf "0.0.0.0:%d" (int .Values.autopilot.metricsPort) | quote }}
+    node_id = {{ printf "%s-autopilot" $fullname | quote }}
+    event_poll_interval_ms = {{ int .Values.autopilot.eventPollIntervalMs }}
+    drain_timeout_seconds = {{ int64 .Values.autopilot.drainTimeoutSeconds }}
+    {{- if eq .Values.connection.mode "cluster" }}
+    controller_endpoints = {{ .Values.connection.controllerSeeds | toJson }}
+    tls_dir = "/run/gamja/pki"
+    {{- end }}
+
+    [ai]
+    provider = {{ (ternary "open_router" "open_ai_compat" (eq .Values.autopilot.provider "openrouter")) | quote }}
+    {{- if .Values.autopilot.baseUrl }}
+    base_url = {{ .Values.autopilot.baseUrl | quote }}
+    {{- end }}
+    fast_model = {{ .Values.autopilot.fastModel | quote }}
+    deep_model = {{ .Values.autopilot.deepModel | quote }}
+    max_steps = {{ int .Values.autopilot.maxSteps }}
+    coalesce_window_secs = {{ int64 .Values.autopilot.coalesceWindowSecs }}
+    request_timeout_secs = {{ int64 .Values.autopilot.requestTimeoutSecs }}
+    allow_keyless_local = {{ .Values.autopilot.allowKeylessLocal }}
+  {{- end }}
+
   {{- if and .Values.daemon.enabled .Values.s3.enabled }}
   gw-s3.toml: |
     bind = {{ printf "0.0.0.0:%d" (int .Values.s3.port) | quote }}

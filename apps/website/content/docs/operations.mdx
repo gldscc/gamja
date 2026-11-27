@@ -57,7 +57,7 @@ Built-in formatters cover raw signed webhooks (`HMAC-SHA256` in `X-Gamja-Signatu
 
 - **Non-blocking P2 rollups:** `gamja-agent` samples store, memory, and S3-FIFO cache metrics at `P2` priority and writes `1m`, `5m`, and `1h` rollups into the reserved `_gamja_ops` (`b"\x82ops/"`) keyspace.
 - **`32 MiB` `telemetry.ring` spill buffer:** If the store writer is busy serving `P0`/`P1` client I/O, `P2` telemetry spills into `<state_dir>/telemetry.ring` (capped at `32 MiB`) and drains on the next idle cycle without stalling writes.
-- **Prometheus & Grafana:** Every binary exposes `/livez`, `/readyz`, and `/metrics` on `:9090`. Pre-built dashboards and alert rules live in `deploy/observability/grafana-cluster-overview.json` and `deploy/observability/prometheus-alerts.yaml`.
+- **Prometheus & Grafana:** All 10 server, agent, gateway, CSI, and autopilot daemons expose `/livez`, `/readyz`, and `/metrics` on `:9090`. Pre-built dashboards and alert rules live in `deploy/observability/grafana-cluster-overview.json` and `deploy/observability/prometheus-alerts.yaml`.
 
 ## Backups, Quotas, and ILM
 
@@ -76,11 +76,11 @@ gamja upgrade verify --target-version <ver>
 
 Because gateways (`gw-*`) and `gamja-console` are stateless, you can drain (`GAMJA_DRAIN_TIMEOUT_SECS=30`) and recreate them without restarting `gamja-agent` or dropping NFS/CSI state.
 
-## `gamja-console` and 3-Tier Policy Gate Autopilot
+## `gamja-console`, Standalone `gamja-autopilot`, and 3-Tier Policy Gate
 
-`gamja-console` (`:8080`, served at `/console/`) enforces **4-Layer Guarded Admin Ops** (Admin RBAC, `Origin`/CSRF check, 60-second HMAC 2-step Preview/Confirm, and controller BLAKE3 audit logging).
+`gamja-console` (`:8080`, served at `/console/`) is a stateless internal web UI enforcing **4-Layer Guarded Admin Ops** (Admin RBAC, `Origin`/CSRF check, 60-second HMAC 2-step Preview/Confirm, and controller BLAKE3 audit logging). It compiles without `crates/autopilot`, holds zero LLM API keys, and opens zero external LLM egress; when `GAMJA_AUTOPILOT_URL` is configured, it proxies `/console/api/autopilot/*` requests to `gamja-autopilot`.
 
-The AI Ops harness (`crates/autopilot`) is isolated exclusively to `gamja-console` and `gamja ask "<question>"`:
+The AI Ops service (`gamja-autopilot` on `:8082` + `:9090`, hosting `crates/autopilot`) is the sole component holding `GAMJA_AI_API_KEY` and external LLM egress. It runs standalone (subscribing directly to controller `/v1/ctrl/events/outbox` events and serving `gamja ask --autopilot-url`) or behind `gamja-console`:
 
 1. **Outbound Scrubber & Coalescer:** Strips secrets and PII before any LLM call and coalesces duplicate alerts over a 60-second window.
 2. **Tier 0 (Read-Only):** Runs deterministic preflight evidence playbooks and reads cluster/telemetry status. **Data-body reads are forbidden at the Rust type/policy boundary.**

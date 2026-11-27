@@ -260,11 +260,18 @@ pub fn run_placement(
 }
 
 pub fn run_ask(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
+    let mut autopilot_url = conn.autopilot_url.clone();
     let mut console_url = conn.console_url.clone();
     let username = env::var("GAMJA_CONSOLE_USER").ok();
     let password = env::var("GAMJA_CONSOLE_PASSWORD").ok();
     let mut cookie = env::var("GAMJA_CONSOLE_COOKIE").ok();
     let mut csrf = env::var("GAMJA_CONSOLE_CSRF").ok();
+    let mut bearer_token = conn
+        .token
+        .clone()
+        .or_else(|| env::var("GAMJA_AUTOPILOT_API_TOKEN").ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     let mut user_arg = username;
     let mut pass_arg = password;
     let mut question_parts = Vec::new();
@@ -272,8 +279,14 @@ pub fn run_ask(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
     let mut cursor = ArgCursor::new(args);
     while let Some(arg) = cursor.next_flag()? {
         match arg {
-            "--console" => {
+            "--autopilot-url" => {
+                autopilot_url = Some(cursor.next_string("--autopilot-url requires an HTTP URL")?);
+            }
+            "--console" | "--console-url" => {
                 console_url = Some(cursor.next_string("--console requires an HTTP URL")?);
+            }
+            "--token" => {
+                bearer_token = Some(cursor.next_string("--token requires a bearer token")?);
             }
             "--username" => user_arg = Some(cursor.next_string("--username requires a user")?),
             "--password" => {
@@ -288,47 +301,55 @@ pub fn run_ask(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
     let question = question_parts.join(" ").trim().to_owned();
     if question.is_empty() {
         return Err(Error::InvalidArgument(
-            "usage: gamja ask \"<question>\" [--console <http://host:8080>] [--username <u> --password <p>]",
+            "usage: gamja ask \"<question>\" [--autopilot-url <http://host:8082> | --console <http://host:8080>] [--username <u> --password <p>]",
         ));
     }
-    let console = console_url.ok_or(Error::InvalidArgument(
-        "gamja ask requires --console <http://host:8080>, GAMJA_CONSOLE, or context console URL",
-    ))?;
-    let origin = origin_of(&console)?;
     let timeout = Duration::from_secs(30);
 
-    if cookie.is_none()
-        && let (Some(u), Some(p)) = (user_arg.as_deref(), pass_arg.as_deref())
-    {
-        let sess = console_login(&origin, u, p, timeout)?;
-        cookie = sess.cookie;
-        if csrf.is_none() {
-            csrf = sess.csrf_token;
+    let (ask_url, resp) = if let Some(autopilot) = autopilot_url {
+        let origin = origin_of(&autopilot)?;
+        let url = format!("{origin}/v1/autopilot/ask");
+        let auth_header = bearer_token.map(|tok| format!("Bearer {tok}"));
+        let mut headers: Vec<(&str, &str)> = Vec::new();
+        if let Some(auth) = auth_header.as_deref() {
+            headers.push(("Authorization", auth));
         }
-    }
+        let resp = http_post_json(&url, &headers, &json!({ "question": question }), timeout)?;
+        ("gamja-autopilot", resp)
+    } else if let Some(console) = console_url {
+        let origin = origin_of(&console)?;
+        if cookie.is_none()
+            && let (Some(u), Some(p)) = (user_arg.as_deref(), pass_arg.as_deref())
+        {
+            let sess = console_login(&origin, u, p, timeout)?;
+            cookie = sess.cookie;
+            if csrf.is_none() {
+                csrf = sess.csrf_token;
+            }
+        }
+        let mut headers: Vec<(&str, &str)> = vec![("Origin", &origin)];
+        if let Some(c) = cookie.as_deref() {
+            headers.push(("Cookie", c));
+        }
+        if let Some(t) = csrf.as_deref() {
+            headers.push(("X-CSRF-Token", t));
+        }
+        let url = format!("{origin}/console/api/autopilot/ask");
+        let resp = http_post_json(&url, &headers, &json!({ "question": question }), timeout)?;
+        ("console autopilot", resp)
+    } else {
+        return Err(Error::InvalidArgument(
+            "gamja ask requires --autopilot-url <http://host:8082>, GAMJA_AUTOPILOT_URL, --console <http://host:8080>, GAMJA_CONSOLE, or context autopilot_url/console",
+        ));
+    };
 
-    let mut headers: Vec<(&str, &str)> = vec![("Origin", &origin)];
-    if let Some(c) = cookie.as_deref() {
-        headers.push(("Cookie", c));
-    }
-    if let Some(t) = csrf.as_deref() {
-        headers.push(("X-CSRF-Token", t));
-    }
-
-    let ask_url = format!("{origin}/console/api/autopilot/ask");
-    let resp = http_post_json(
-        &ask_url,
-        &headers,
-        &json!({ "question": question }),
-        timeout,
-    )?;
     if resp.status == 401 || resp.status == 403 {
         return Err(Error::Unauthorized);
     }
     if resp.status >= 400 {
         let msg = String::from_utf8_lossy(&resp.body).into_owned();
         return Err(Error::Backend(Box::new(std::io::Error::other(format!(
-            "console autopilot returned HTTP {}: {}",
+            "{ask_url} returned HTTP {}: {}",
             resp.status, msg
         )))));
     }

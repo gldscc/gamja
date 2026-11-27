@@ -6,7 +6,7 @@ Every persistent record lives inside Gamja's own Copy-on-Write (COW) B+Tree page
 
 ## Architecture
 
-Gamja separates the cluster into a quorum Control Plane (`:7443`), a per-disk Data Plane (`:7000`), and stateless protocol gateways (`:443` via TLS edge proxy, `:2049` for NFSv4.0, `:8000` for Table/Vector, `:8080` for Console).
+Gamja separates the cluster into a quorum Control Plane (`:7443`), a per-disk Data Plane (`:7000`), stateless protocol gateways (`:443` via TLS edge proxy, `:2049` for NFSv4.0, `:8000` for Table/Vector, `:8080` for Console), and an optional isolated AI Ops service (`gamja-autopilot` on `:8082`).
 
 ```text
   External Clients (HTTPS / S3 / OCI / WebDAV / DynamoDB+Vector / NFSv4 / K8s Pods)
@@ -16,7 +16,7 @@ Gamja separates the cluster into a quorum Control Plane (`:7443`), a per-disk Da
          |       |- gamja-gw-registry :5000   (OCI Distribution v1.1.1)
          |       |- gamja-gw-webdav   :8081   (/dav/*, persistent locks)
          |       |- gamja-gw-table    :8000   (DynamoDB JSON + /v1/vector/{hybrid,multivec})
-         |       `- gamja-console     :8080   (Web UI, OIDC/STS, 3-tier AI Autopilot)
+         |       `- gamja-console     :8080   (Stateless Web UI, OIDC/STS, optional proxy -> :8082)
          |
          +--> [ gamja-gw-nfs :2049 ]          (NFSv4.0 TCP, peer-CIDR allowlisted)
          |
@@ -30,16 +30,19 @@ Gamja separates the cluster into a quorum Control Plane (`:7443`), a per-disk Da
          |         |- ClusterFeatureGate (staged rolling upgrades)
          |         `- Transactional Outbox (CloudEvents 1.0 + BLAKE3 audit hash chain)
          |
+         +--> Optional AI Ops Service (:8082 HTTP API, outbound LLM egress isolated here)
+         |       [ gamja-autopilot ]  (headless outbox subscriber + 3-tier Policy Gate, GAMJA_AI_API_KEY)
+         |
          +--> Data Plane (:7000 GJRPC01: QUIC TLS 1.3 + TCP mTLS fallback)
                  [ gamja-agent ] (per-disk Micro-Store owners, P0/P1/P2 QoS + CreditGate)
                  [ gamja-csi ]   (K8s CSI Controller + Node -> /dev/gamja-block-control kTLS)
                  [ gamja ]       (operator CLI: status, drain, gc, table vector, hook, ask)
-                 :9090           (internal lock-free /livez, /readyz, /metrics on all 9 daemons)
+                 :9090           (internal lock-free /livez, /readyz, /metrics on all 10 daemons)
 ```
 
 If all controllers become unreachable (`control_outage`), cluster topology changes and new join tokens fail closed with `503`, while active S3, NFS, Registry, WebDAV, Table, and Block I/O continue uninterrupted over `:7000` using cached epoch topology.
 
-## 10 Binaries
+## 11 Binaries (10 Core + Optional `gamja-autopilot`)
 
 | Binary | Role | Ports |
 | --- | --- | --- |
@@ -50,7 +53,8 @@ If all controllers become unreachable (`control_outage`), cluster topology chang
 | `gamja-gw-registry` | OCI Distribution v1.1.1 gateway (pull, push, mount, referrers) | `:5000` HTTP, `:9090` |
 | `gamja-gw-webdav` | WebDAV (`/dav/*`) gateway with persistent locks and OIDC/session auth | `:8081` HTTP, `:9090` |
 | `gamja-gw-table` | DynamoDB-compatible Table and Hybrid Vector/RAG HTTP gateway | `:8000` HTTP, `:9090` |
-| `gamja-console` | Web operations console, OIDC/STS broker, isolated AI Autopilot host | `:8080` HTTP, `:9090` |
+| `gamja-console` | Stateless internal web operations console, OIDC/STS broker, optional proxy (`GAMJA_AUTOPILOT_URL`) | `:8080` HTTP, `:9090` |
+| `gamja-autopilot` | Optional headless AI Ops service; sole component holding `GAMJA_AI_API_KEY` and external LLM egress | `:8082` HTTP, `:9090` |
 | `gamja-csi` | Kubernetes Block CSI Controller and Node (`drivers/block` kernel driver) | Unix socket, `:9090` |
 | `gamja` | Operator CLI (`status`, `node`, `table`, `hook`, `ask`, `storage`) | Client only |
 
@@ -62,7 +66,7 @@ If all controllers become unreachable (`control_outage`), cluster topology chang
 - **Hot quorum to cold `LRC(12,2,2)` auto erasure coding**: `ErasurePolicy::Auto` writes latency-sensitive active data to quorum replicas and seals cold 64 MiB segments into `LRC(12,2,2)` (or `RS` on smaller clusters) with `FastCDC` (`16/64/256 KiB`) chunking and Zstd compression (raw fallback on incompressible chunks).
 - **O(log N) hierarchical placement**: `crates/placement` compiles cluster topology into a `ClusterMap` / `HierarchicalTree` per epoch, routing shards across zones, racks, media classes, and nodes in `~95-142 ns` at `N = 10,000` nodes with zero hot-path heap allocations.
 - **Hybrid vector and table search in one atomic write**: `crates/table` and `crates/vector` index dense (`SPFresh` + `FWHT` + `RaBitQ4` `FastScan32`), sparse (`BM25` / `SPLADE` `Block-Max WAND`), ColBERT multi-vector (`MaxSim` ExactF32 / RaBitQ4), and payload bitmaps (`PayloadPreFilterExact` vs `PostFilterIvfBitmap`) under the same item commit. Trade-off: quantized ANN (`RaBitQ4`) trades a small recall margin on non-synthetic distributions for 4-bit memory compression and SIMD lookup tables, offset by oversampling and raw vector reranking.
-- **Built-in telemetry, hooks, and guarded AI Autopilot**: Agents sample metrics into a `32 MiB` bounded `telemetry.ring` and `_gamja_ops` (`b"\x82ops/"`) inside the data store. Controllers emit CloudEvents 1.0 via a Transactional Outbox to HMAC-SHA256 webhooks and native presets (Slack, Discord, Teams, PagerDuty, Opsgenie). `crates/autopilot` runs only inside `gamja-console` under a 3-tier Rust Policy Gate that forbids reading object/table payloads, scrubs secrets/PII before LLM calls, and requires human HMAC approval cards for Tier-2 mutations.
+- **Built-in telemetry, hooks, and isolated AI Autopilot**: Agents sample metrics into a `32 MiB` bounded `telemetry.ring` and `_gamja_ops` (`b"\x82ops/"`) inside the data store. Controllers emit CloudEvents 1.0 via a Transactional Outbox to HMAC-SHA256 webhooks and native presets (Slack, Discord, Teams, PagerDuty, Opsgenie). `crates/autopilot` runs inside the optional standalone `gamja-autopilot` daemon (`:8082`, headless outbox subscriber or proxied by `gamja-console` via `GAMJA_AUTOPILOT_URL`), which is the sole binary holding `GAMJA_AI_API_KEY` and external LLM egress; it enforces a 3-tier Rust Policy Gate that forbids reading object/table payloads, scrubs secrets/PII before LLM calls, and requires human HMAC approval cards for Tier-2 mutations.
 
 ## 5-Minute Quickstart
 
@@ -98,11 +102,11 @@ docker compose --env-file .env exec gamja-controller \
 docker compose --env-file .env up -d
 ```
 
-Export the local Caddy CA certificate and open the console or add `--profile table` / `--profile nfs` / `--profile registry` / `--profile webdav`. See [deploy/docker/README.md](deploy/docker/README.md) for the full operational walkthrough, single-node direct mode (`compose.direct.yaml`), and 3-node HA lab (`compose.ha.yaml`).
+Export the local Caddy CA certificate and open the console or add `--profile table` / `--profile nfs` / `--profile registry` / `--profile webdav`. To enable the optional AI Ops service, layer `deploy/docker/compose.autopilot.yaml` (`-f compose.yaml -f compose.autopilot.yaml`). See [deploy/docker/README.md](deploy/docker/README.md) for the full operational walkthrough, single-node direct mode (`compose.direct.yaml`), and 3-node HA lab (`compose.ha.yaml`).
 
 ### 2. Kubernetes Helm Charts
 
-Install the controller chart (`deploy/controller/`) and the data-plane MSA chart (`deploy/helm/`):
+Install the controller chart (`deploy/controller/`) and the data-plane MSA chart (`deploy/helm/`, where `autopilot.enabled` defaults to `false`):
 
 ```sh
 helm upgrade --install gamja-ctrl ./deploy/controller -n gamja-control --create-namespace --set replicas=3
@@ -125,8 +129,9 @@ gamja diag --out /tmp/gamja-diag.tar.zst
 gamja table vector create rag_docs --dense dense_idx:emb:128:cosine:rabitq4 --sparse bm25_idx:body:bm25
 gamja table vector hybrid rag_docs --dense-index dense_idx --dense-vector 0.9,0.1,... --sparse-index bm25_idx --text "Rust NVMe" --explain
 
-# Webhooks and Console AI Autopilot
+# Webhooks and standalone AI Autopilot (`--autopilot-url` or proxied via `--console`)
 gamja hook add --id ops-slack --name "Ops Slack" --preset slack --url https://hooks.slack.com/services/... --secret my-hmac-secret
+gamja ask "Why is node-2 reporting slow writes?" --autopilot-url http://127.0.0.1:8082
 gamja ask "Why is node-2 reporting slow writes?" --console https://localhost
 ```
 
@@ -137,7 +142,7 @@ For HTTP/JSON (`:8000`), Python (`LangChain` / `LlamaIndex`), and TypeScript RAG
 Measurements below were observed on `main` (`fbde16185`):
 
 - **CI (`CI (Linux ARM64 on m1pro-ci)`, Run `46020319865`, 4m 25s)**:
-  - `cargo fmt --all --check`, 10-binary Cargo DAG check (`.config/checks/dag.sh`), `cargo clippy --workspace --all-targets -- -D warnings`, and `deploy.py` manifest validation all passed.
+  - `cargo fmt --all --check`, 11-binary Cargo DAG check (`.config/checks/dag.sh`), `cargo clippy --workspace --all-targets -- -D warnings`, and `deploy.py` manifest validation all passed on `main` (`fbde16185`) prior to extracting `gamja-autopilot`.
   - `nextest --profile fast` (`GAMJA_TEST_FAST_SYNC=1`): **669 passed** (7 slow, 10 skipped).
   - `crates/dashboard/tests/ui.mjs`: **40 passed**, 0 failed.
   - `nextest --profile durability` (`GAMJA_TEST_FAST_SYNC=0`, real OS sync on ext4): **136 passed** (1 slow, 196 skipped).

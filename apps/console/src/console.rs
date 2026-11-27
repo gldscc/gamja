@@ -2,7 +2,7 @@
 
 use crate::{
     admin::{AdminGuard, AdminOpExecuteRequest, AdminOpPreviewRequest},
-    autopilot_service::{AutopilotService, autopilot_config_from_env},
+    autopilot_proxy::AutopilotProxy,
     config::ConsoleConfig,
     http_router::{ConsoleHttpServer, RouterConfig, start_router},
     ops_proxy::OpsProxyService,
@@ -12,7 +12,6 @@ use crate::{
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
 };
 use auth::http::console::{ConsoleAsset, ConsoleUi};
-use autopilot::AutopilotConfig;
 use contracts::{ObjectService, files::FilesPort};
 use dashboard::{Dashboard, Settings as DashboardSettings};
 use model::{DatasetId, Error, Result};
@@ -148,15 +147,6 @@ impl ConsoleNode {
     /// Bootstrap via `GAMJA_CONTROLLER` or `GAMJA_AGENT`, wire stateless remote console/storage
     /// providers + 4-layer guarded admin ops, and start `:8080` HTTP + optional `:9090` probes.
     pub async fn start(config: ConsoleConfig) -> Result<Self> {
-        let autopilot_cfg = autopilot_config_from_env()?;
-        Self::start_with_autopilot_config(config, autopilot_cfg).await
-    }
-
-    /// Start `ConsoleNode` with an explicit [`AutopilotConfig`] (e.g. for integration tests).
-    pub async fn start_with_autopilot_config(
-        config: ConsoleConfig,
-        autopilot_config: AutopilotConfig,
-    ) -> Result<Self> {
         config.validate()?;
         std::fs::create_dir_all(&config.upload_work_directory)?;
 
@@ -172,6 +162,8 @@ impl ConsoleNode {
             history_samples,
             allow_direct_admin,
             drain_timeout_seconds,
+            autopilot_url,
+            autopilot_api_token,
             upload_work_directory,
             max_upload_bytes,
             max_pending_upload_bytes,
@@ -251,12 +243,9 @@ impl ConsoleNode {
             controller.clone(),
             allow_direct_admin,
         )?);
-        let autopilot = Arc::new(AutopilotService::with_config(
-            autopilot_config,
-            Arc::clone(&provider),
-            controller.clone(),
-            pool.clone(),
-            allow_direct_admin,
+        let autopilot = Arc::new(AutopilotProxy::new(
+            autopilot_url.as_deref(),
+            autopilot_api_token.as_deref(),
         )?);
         let ops_proxy = Arc::new(OpsProxyService::new(Arc::clone(&provider), controller)?);
         let console_ui: Arc<dyn ConsoleUi> = Arc::new(ConsoleApp {

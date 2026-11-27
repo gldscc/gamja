@@ -22,7 +22,7 @@ const MAX_CONTEXTS_FILE_BYTES: usize = 256 * 1024;
 const CONTEXT_USAGE: &str = "Usage:
   gamja context list
   gamja context use <name>
-  gamja context set <name> [--controller <url,...>] [--pki-dir <dir>] [--agent <host:port>] [--tls-dir <dir>] [--token <tok>] [--console <url>] [--operator <profile>] [--output <table|json|yaml>] [--use]
+  gamja context set <name> [--controller <url,...>] [--pki-dir <dir>] [--agent <host:port>] [--tls-dir <dir>] [--token <tok>] [--console <url>] [--autopilot-url <url>] [--operator <profile>] [--output <table|json|yaml>] [--use]
   gamja context delete <name>";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +40,8 @@ pub struct ContextProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autopilot_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
@@ -54,6 +56,7 @@ impl ContextProfile {
             tls_dir: self.tls_dir.clone(),
             token_masked: self.token.as_deref().map(mask_secret),
             console: self.console.clone(),
+            autopilot_url: self.autopilot_url.clone(),
             operator: self.operator.clone(),
             output: self.output.clone(),
         }
@@ -73,6 +76,8 @@ pub struct ContextProfileView {
     pub token_masked: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub console: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub autopilot_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operator: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -219,6 +224,7 @@ pub fn run_at(args: &[OsString], format: OutputFormat, path: &Path) -> Result<()
                         "controller": prof.controller.join(","),
                         "agent": prof.agent,
                         "console": prof.console,
+                        "autopilot_url": prof.autopilot_url,
                         "operator": prof.operator,
                         "pki_dir": prof.pki_dir,
                         "token_masked": prof.token.as_deref().map(mask_secret),
@@ -304,6 +310,10 @@ pub fn run_at(args: &[OsString], format: OutputFormat, path: &Path) -> Result<()
                     "--console" => {
                         profile.console = Some(cursor.next_string("--console requires URL")?);
                     }
+                    "--autopilot-url" => {
+                        profile.autopilot_url =
+                            Some(cursor.next_string("--autopilot-url requires URL")?);
+                    }
                     "--operator" => {
                         profile.operator = Some(cursor.next_string("--operator requires name")?);
                     }
@@ -358,6 +368,8 @@ mod tests {
                 "sre-oncall".into(),
                 "--console".into(),
                 "http://127.0.0.1:8080".into(),
+                "--autopilot-url".into(),
+                "http://127.0.0.1:8082".into(),
             ],
             OutputFormat::Json,
             &path,
@@ -377,6 +389,10 @@ mod tests {
         let loaded = ContextsFile::load(&path)?;
         assert_eq!(loaded.current_context.as_deref(), Some("staging"));
         assert_eq!(loaded.contexts.len(), 2);
+        assert_eq!(
+            loaded.contexts["prod"].autopilot_url.as_deref(),
+            Some("http://127.0.0.1:8082")
+        );
         let redacted = loaded.to_redacted_toml()?;
         assert!(!redacted.contains("secret-bearer-token-9999"));
         assert!(redacted.contains("****9999"));

@@ -75,6 +75,12 @@ pub struct ConsoleConfig {
     pub drain_timeout_seconds: u64,
     #[serde(default = "default_agent_wait_secs")]
     pub agent_wait_seconds: u64,
+    /// Optional base URL of standalone `gamja-autopilot` (`http://127.0.0.1:8082`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autopilot_url: Option<String>,
+    /// Optional bearer token forwarded to standalone `gamja-autopilot`.
+    #[serde(default, skip_serializing)]
+    pub autopilot_api_token: Option<String>,
     #[serde(default)]
     pub auth: AuthSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,6 +111,8 @@ impl Default for ConsoleConfig {
             allow_direct_admin: false,
             drain_timeout_seconds: default_drain_secs(),
             agent_wait_seconds: default_agent_wait_secs(),
+            autopilot_url: None,
+            autopilot_api_token: None,
             auth: AuthSettings::default(),
             bootstrap: None,
         }
@@ -188,6 +196,16 @@ impl ConsoleConfig {
         }
         if self.bootstrap.is_some() {
             let _ = self.build_bootstrap_config()?;
+        }
+        if let Some(url) = &self.autopilot_url {
+            crate::autopilot_proxy::validate_autopilot_url(url)?;
+        }
+        if let Some(tok) = &self.autopilot_api_token
+            && tok.trim().is_empty()
+        {
+            return Err(Error::InvalidArgument(
+                "autopilot_api_token must not be empty when set",
+            ));
         }
         Ok(())
     }

@@ -224,16 +224,34 @@ fn cli_dx_context_output_completions_diag_backup_ask_and_sse() {
         b"chaos-backup-data"
     );
 
-    // 5. Mock HTTP Console `/console/api/autopilot/ask` + SSE `/v1/events/stream`.
+    // 5. Mock HTTP Console `/console/api/autopilot/ask`, direct `/v1/autopilot/ask`, & SSE `/v1/events/stream`.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
-        for _ in 0..2 {
+        for _ in 0..4 {
             let (mut stream, _) = listener.accept().unwrap();
             let mut req_buf = [0u8; 2048];
             let n = stream.read(&mut req_buf).unwrap();
             let req_text = String::from_utf8_lossy(&req_buf[..n]);
-            if req_text.contains("/console/api/autopilot/ask") {
+            if req_text.contains("POST /v1/autopilot/ask") {
+                assert!(req_text.contains("Authorization: Bearer ap-tok-1"));
+                let body = serde_json::json!({
+                    "configured": true,
+                    "mode": "enabled",
+                    "model_used": "google/gemini-2.5-flash",
+                    "escalated_to_deep": false,
+                    "steps_taken": 1,
+                    "answer": "Direct gamja-autopilot verified.",
+                    "blocked_cards": []
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            } else if req_text.contains("POST /console/api/autopilot/ask") {
                 let body = serde_json::json!({
                     "model_used": "gemini-2.5-flash",
                     "escalated_to_deep": false,
@@ -286,6 +304,37 @@ fn cli_dx_context_output_completions_diag_backup_ask_and_sse() {
     .unwrap();
     assert_eq!(ask_out["model_used"], "gemini-2.5-flash");
     assert_eq!(ask_out["blocked_cards"][0]["card_id"], "card-1");
+
+    let direct_ask_out: serde_json::Value = serde_json::from_str(&run_cli(&[
+        "--output",
+        "json",
+        "ask",
+        "check direct autopilot",
+        "--autopilot-url",
+        &format!("http://{addr}"),
+        "--token",
+        "ap-tok-1",
+    ]))
+    .unwrap();
+    assert_eq!(direct_ask_out["answer"], "Direct gamja-autopilot verified.");
+
+    run_cli(&[
+        "context",
+        "set",
+        "lab",
+        "--autopilot-url",
+        &format!("http://{addr}"),
+        "--token",
+        "ap-tok-1",
+    ]);
+    let ctx_ask_out: serde_json::Value = serde_json::from_str(&run_cli(&[
+        "--output",
+        "json",
+        "ask",
+        "check context autopilot_url",
+    ]))
+    .unwrap();
+    assert_eq!(ctx_ask_out["mode"], "enabled");
 
     let sse_out: serde_json::Value = serde_json::from_str(&run_cli(&[
         "--output",

@@ -2,8 +2,8 @@
 //!
 //! Monolithic all-in-one server mode (`gamja native serve` / `gamja native block serve` /
 //! `gamja native check-config`) has been hard-cut removed in Gamja MSA. Run standalone
-//! `gamja-controller`, `gamja-agent`, `gamja-gw-{s3,nfs,registry,webdav}`, `gamja-console`,
-//! and `gamja-csi` binaries instead.
+//! `gamja-controller`, `gamja-agent`, `gamja-gw-{s3,nfs,registry,webdav,table}`, `gamja-console`,
+//! `gamja-autopilot`, and `gamja-csi` binaries instead.
 //!
 //! This binary provides:
 //! - Remote cluster & agent administration (`status`, `nodes`, `join-token`, `audit`, `node`,
@@ -35,7 +35,7 @@ use std::{
     str::FromStr,
 };
 
-pub const HARD_CUT_SERVE_ERROR: &str = "monolithic embedded server (`gamja native serve` / `gamja native check-config`) has been hard-cut removed in Gamja MSA; run standalone `gamja-controller`, `gamja-agent`, `gamja-gw-{s3,nfs,registry,webdav}`, `gamja-console`, and `gamja-csi` binaries instead";
+pub const HARD_CUT_SERVE_ERROR: &str = "monolithic embedded server (`gamja native serve` / `gamja native check-config`) has been hard-cut removed in Gamja MSA; run standalone `gamja-controller`, `gamja-agent`, `gamja-gw-{s3,nfs,registry,webdav,table}`, `gamja-console`, `gamja-autopilot`, and `gamja-csi` binaries instead";
 
 const USAGE: &str = "Usage:
   gamja [--output table|json|yaml] [--context <name>] <command> [args...]
@@ -67,12 +67,12 @@ Operability, Observability & Lifecycle:
   gamja quota <list|set> ...
   gamja ilm <list|set> ...
   gamja upgrade <plan|verify> --target-version <ver>
-  gamja ask \"<question>\" [--console <http://host:8080>]
+  gamja ask \"<question>\" [--autopilot-url <http://host:8082> | --console <http://host:8080>]
   gamja storage <subcommand> [args...]
 
 Note: `gamja native serve` and `gamja native check-config` have been hard-cut removed;
 deploy standalone MSA binaries (`gamja-controller`, `gamja-agent`, `gamja-gw-*`,
-`gamja-console`, `gamja-csi`) and validate configs with each binary's `check-config`.";
+`gamja-console`, `gamja-autopilot`, `gamja-csi`) and validate configs with each binary's `check-config`.";
 
 pub fn cli_main() -> ExitCode {
     match run_args(&env::args_os().skip(1).collect::<Vec<_>>()) {

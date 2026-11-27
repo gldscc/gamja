@@ -1,6 +1,6 @@
 # Codebase and Module Boundaries
 
-The Cargo workspace in [`Cargo.toml`](../Cargo.toml) contains **36 Rust packages** (`11` binaries under `apps/` and `25` libraries under `crates/`), alongside the Next.js docs site (`apps/website`), the Linux kernel block driver (`drivers/block`), deployment manifests (`deploy/`), verification/chaos tooling (`dev/`), and RAG client SDKs (`examples/rag/`).
+The Cargo workspace in [`Cargo.toml`](../Cargo.toml) contains **37 Rust packages** (`12` under `apps/` — 11 MSA binaries plus `gamja-bench` — and `25` libraries under `crates/`), alongside the Next.js docs site (`apps/website`), the Linux kernel block driver (`drivers/block`), deployment manifests (`deploy/`), verification/chaos tooling (`dev/`), and RAG client SDKs (`examples/rag/`).
 
 ## 1. Workspace Inventory
 
@@ -15,7 +15,8 @@ The Cargo workspace in [`Cargo.toml`](../Cargo.toml) contains **36 Rust packages
 | [`apps/gw-nfs/`](../apps/gw-nfs/src/lib.rs) | `gamja-gw-nfs` | `:2049` Stateful-lease NFSv4.0 TCP gateway with explicit `allowed_peers` CIDR checks |
 | [`apps/gw-registry/`](../apps/gw-registry/src/lib.rs) | `gamja-gw-registry` | `:5000` Stateless OCI Distribution v1.1.1 HTTP gateway |
 | [`apps/gw-webdav/`](../apps/gw-webdav/src/lib.rs) | `gamja-gw-webdav` | `:8081` Stateless WebDAV (`/dav/SHARE/`) HTTP gateway sharing filesystems with NFS |
-| [`apps/console/`](../apps/console/src/lib.rs) | `gamja-console` | `:8080` Stateless operations & user UI, 4-layer guarded admin ops, `autopilot` AI Ops service |
+| [`apps/console/`](../apps/console/src/lib.rs) | `gamja-console` | `:8080` Stateless operations & user UI, 4-layer guarded admin ops, optional proxy to `gamja-autopilot` via `GAMJA_AUTOPILOT_URL` (zero LLM keys or egress) |
+| [`apps/autopilot/`](../apps/autopilot/src/lib.rs) | `gamja-autopilot` | `:8082` Optional standalone AI Ops service, headless controller outbox subscriber, 3-tier Policy Gate, sole component holding `GAMJA_AI_API_KEY` and external LLM egress |
 | [`apps/csi/`](../apps/csi/src/lib.rs) | `gamja-csi` | Kubernetes Raw Block CSI Controller & Node (`block.gamja.io`), Redfish fencing, online lane relocation, kernel map attachment |
 | [`apps/cli/`](../apps/cli/src/lib.rs) | `gamja` | Slim operator CLI (`status`, `nodes`, `join-token`, `audit`, `node`, `repl`, `gc`, `topology`, `placement`, `table`, `doctor`, `preflight`, `diag`, `top`, `events`, `hook`, `backup`, `quota`, `ilm`, `upgrade`, `ask`, offline `storage`) |
 | [`apps/bench/`](../apps/bench/README.md) | `gamja-bench` | Serial closed-loop `native-pool-image` storage benchmark + `--vector-bench` seeded ANN/Hybrid/MaxSim suite |
@@ -48,7 +49,7 @@ The Cargo workspace in [`Cargo.toml`](../Cargo.toml) contains **36 Rust packages
 | [`crates/vector/`](../crates/vector/src/lib.rs) | `SPFresh` LIRE, `FWHT`, `RaBitQ4`, `FastScanBlock32` (`unsafe` isolated to `simd/`), `Sparse` BM25/SPLADE `BlockMaxWandIndex`, `PayloadIndex` + optimizer, `MultiVectorIndex` `MaxSim` |
 | [`crates/table/`](../crates/table/src/lib.rs) | Sorted NoSQL engine over `b"\x82tbl/"` and 1-hop `b"\x82ext/"`, expression AST, 2PC, hybrid dense/sparse/payload/multivec execution, Cold Tier 2 `LRC(12,2,2)` vector/sparse tiering |
 | [`crates/hooks/`](../crates/hooks/src/lib.rs) | Webhook delivery, wildcard routing, Slack/Discord/PagerDuty/Opsgenie/Teams formatters, circuit breaker, DLQ, HMAC-SHA256 signing |
-| [`crates/autopilot/`](../crates/autopilot/src/lib.rs) | Console-only AI Ops harness: outbound PII/secret scrubbing, pre-flight playbooks, 60s coalescing, maintenance conflict guard, 3-tier Policy Gate, BLAKE3 audit chain |
+| [`crates/autopilot/`](../crates/autopilot/src/lib.rs) | Standalone AI Ops policy harness (`gamja-autopilot` only): outbound PII/secret scrubbing, pre-flight playbooks, 60s coalescing, maintenance conflict guard, 3-tier Policy Gate, BLAKE3 audit chain |
 | [`crates/dashboard/`](../crates/dashboard/src/lib.rs) | Monochrome browser console assets, bounded telemetry history, `ui.mjs` contract suite |
 | [`drivers/block/`](../drivers/block/README.md) | Linux kernel `blk-mq` + kTLS block driver (`map_slot.c` RCU maps, `tracefs` latency stats) |
 | [`deploy/`](../deploy/README.md) | Per-component Dockerfiles, 2-Zone Docker Compose (`compose*.yaml`), Helm charts (`controller`, `helm`, `charts/csi`), observability dashboards |
@@ -68,7 +69,8 @@ The Cargo workspace in [`Cargo.toml`](../Cargo.toml) contains **36 Rust packages
 | `gamja-gw-registry` | `all` | `pool`, `volume`, `kv`, `filesystem`, `erasure`, `table`, `vector`, `s3`, `nfs`, `webdav`, `dashboard`, `tonic`, `hooks`, `autopilot` |
 | `gamja-gw-webdav` | `all` | `pool`, `volume`, `kv`, `filesystem`, `erasure`, `table`, `vector`, `s3`, `nfs`, `registry`, `dashboard`, `tonic`, `hooks`, `autopilot` |
 | `gamja-gw-table` | `all` | `pool`, `volume`, `kv`, `filesystem`, `erasure`, `table`, `vector`, `s3`, `nfs`, `registry`, `webdav`, `dashboard`, `tonic`, `hooks`, `autopilot` |
-| `gamja-console` | `all` | `pool`, `volume`, `kv`, `filesystem`, `erasure`, `table`, `vector`, `nfs`, `webdav`, `objects`, `metadata`, `tonic` |
+| `gamja-console` | `all` | `pool`, `volume`, `kv`, `filesystem`, `erasure`, `table`, `vector`, `nfs`, `webdav`, `objects`, `metadata`, `tonic`, `autopilot` |
+| `gamja-autopilot` | `all` | `pool`, `volume`, `kv`, `filesystem`, `erasure`, `table`, `vector`, `s3`, `nfs`, `registry`, `webdav`, `auth`, `dashboard`, `tonic`, `hooks` |
 | `gamja-csi` | `normal` | `pool`, `table`, `vector`, `s3`, `nfs`, `registry`, `webdav`, `auth`, `dashboard`, `hooks`, `autopilot` |
 | `gamja` | `all` | `table`, `vector`, `s3`, `nfs`, `registry`, `webdav`, `auth`, `dashboard`, `tonic`, `gamja-controller`, `hooks`, `autopilot` |
 | `gamja` | `direct` | `table`, `vector`, `s3`, `nfs`, `registry`, `webdav`, `auth`, `dashboard`, `filesystem`, `objects`, `node`, `metadata`, `kv`, `erasure`, `storage`, `blob`, `hooks`, `autopilot` |

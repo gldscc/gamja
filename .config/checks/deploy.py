@@ -17,6 +17,7 @@ MSA_COMPONENTS = (
     "controller",
     "agent",
     "console",
+    "autopilot",
     "gw-s3",
     "gw-nfs",
     "gw-registry",
@@ -30,6 +31,7 @@ REQUIRED_BINARIES = (
     "gamja-controller",
     "gamja-agent",
     "gamja-console",
+    "gamja-autopilot",
     "gamja-gw-s3",
     "gamja-gw-nfs",
     "gamja-gw-registry",
@@ -74,7 +76,7 @@ def resolve_bin_dir() -> Path:
     ]
     if missing:
         raise SystemExit(
-            f"Build all 10 MSA binaries first (`mise run build`) or set GAMJA_BIN_DIR; "
+            f"Build all 11 MSA binaries first (`mise run build`) or set GAMJA_BIN_DIR; "
             f"missing in {bin_dir}: {', '.join(missing)}"
         )
     return bin_dir
@@ -119,6 +121,7 @@ def check_service_env_config(bin_dir: Path, service_name: str, service_def: dict
         "gamja-agent-2": "gamja-agent",
         "gamja-agent-3": "gamja-agent",
         "gamja-console": "gamja-console",
+        "gamja-autopilot": "gamja-autopilot",
         "gamja-gw-s3": "gamja-gw-s3",
         "gamja-gw-nfs": "gamja-gw-nfs",
         "gamja-gw-registry": "gamja-gw-registry",
@@ -147,6 +150,7 @@ def check_docker(bin_dir: Path):
     compose = compose_command()
     profiles = [
         ("default", ["-f", "compose.yaml"], set(), {"gamja-controller", "gamja-agent", "gamja-console", "gamja-gw-s3", "gamja-proxy"}),
+        ("autopilot", ["-f", "compose.yaml", "-f", "compose.autopilot.yaml"], set(), {"gamja-controller", "gamja-agent", "gamja-console", "gamja-autopilot", "gamja-gw-s3", "gamja-proxy"}),
         ("init", ["-f", "compose.yaml", "--profile", "init"], set(), {"init-storage", "init-controller"}),
         ("nfs", ["-f", "compose.yaml", "--profile", "nfs"], {"gamja-gw-nfs"}, {"gamja-gw-nfs"}),
         ("registry", ["-f", "compose.yaml", "--profile", "registry"], set(), {"gamja-gw-registry"}),
@@ -203,7 +207,92 @@ def check_docker(bin_dir: Path):
             # 3. Validate service config with the ACTUAL standalone MSA binary.
             check_service_env_config(bin_dir, svc_name, svc, label)
 
+        if label == "autopilot":
+            console_env = (services["gamja-console"].get("environment") or {})
+            if console_env.get("GAMJA_AUTOPILOT_URL") != "http://gamja-autopilot:8082":
+                raise SystemExit(f"Compose autopilot: gamja-console must proxy to http://gamja-autopilot:8082, got {console_env.get('GAMJA_AUTOPILOT_URL')}")
+
         print(f"Compose {label}: 2-Zone/4-Port topology & real MSA binary check-config verified ({len(services)} services)")
+
+
+def render_helm_docs(*extra_args: str) -> list[dict]:
+    import tempfile
+    ruby_yaml = 'require "yaml"; require "json"; puts JSON.generate(YAML.load_stream(STDIN.read).compact)'
+    rendered = run([
+        "helm", "template", "test", str(ROOT / "deploy" / "helm"),
+        "--namespace", "storage", "--kube-version", "1.29.0", *extra_args,
+    ])
+    return json.loads(subprocess.run(["ruby", "-e", ruby_yaml], input=rendered, text=True, capture_output=True, check=True).stdout)
+
+
+def check_helm_autopilot(bin_dir: Path):
+    import tempfile
+    # 1. Default opt-in check: autopilot.enabled=false (default) must NOT render autopilot resources.
+    default_docs = render_helm_docs("--set", "networkPolicy.enabled=true")
+    default_names = {(d["kind"], d["metadata"]["name"]) for d in default_docs}
+    if ("Deployment", "test-gamja-autopilot") in default_names or ("Service", "test-gamja-autopilot") in default_names:
+        raise SystemExit("Helm default render must keep autopilot.enabled=false")
+    default_cm = next(d["data"] for d in default_docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-config"))
+    if "autopilot.toml" in default_cm:
+        raise SystemExit("Helm default render must omit autopilot.toml when autopilot.enabled=false")
+
+    # 2. Enabled check: autopilot.enabled=true + NetworkPolicy LLM egress isolation.
+    enabled_docs = render_helm_docs(
+        "--set", "autopilot.enabled=true",
+        "--set", "networkPolicy.enabled=true",
+        "--set", "ingress.enabled=true",
+        "--set", "ingress.className=nginx",
+        "--set", "ingress.tlsSecretName=gamja-tls",
+        "--set", "auth.publicOrigin=https://gamja.example.invalid",
+        "--set", "auth.trustedProxyCIDRs[0]=10.240.10.0/24",
+    )
+    enabled_by_id = {(d["kind"], d["metadata"]["name"]): d for d in enabled_docs}
+    ap_dep = enabled_by_id.get(("Deployment", "test-gamja-autopilot"))
+    ap_svc = enabled_by_id.get(("Service", "test-gamja-autopilot"))
+    if not ap_dep or not ap_svc:
+        raise SystemExit("Helm --set autopilot.enabled=true must render Deployment & Service for gamja-autopilot")
+    ap_spec = ap_dep["spec"]["template"]["spec"]
+    if ap_spec["securityContext"]["runAsUser"] != 10001 or ap_spec["containers"][0]["command"] != ["/usr/local/bin/gamja-autopilot"]:
+        raise SystemExit("Helm autopilot Deployment must run non-root 10001 /usr/local/bin/gamja-autopilot")
+    console_env = {
+        e["name"]: e.get("value")
+        for e in enabled_by_id[("Deployment", "test-gamja-console")]["spec"]["template"]["spec"]["containers"][0]["env"]
+    }
+    if console_env.get("GAMJA_AUTOPILOT_URL") != "http://test-gamja-autopilot:8082":
+        raise SystemExit(f"Helm console Deployment missing GAMJA_AUTOPILOT_URL proxy target: {console_env}")
+    if "GAMJA_AI_API_KEY" in console_env:
+        raise SystemExit("Helm console Deployment must NEVER hold GAMJA_AI_API_KEY")
+
+    # Validate autopilot.toml with real `gamja-autopilot check-config`.
+    enabled_cm = next(d["data"] for d in enabled_docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-config"))
+    with tempfile.TemporaryDirectory(prefix="gamja-helm-ap-") as d:
+        cfg_path = Path(d) / "autopilot.toml"
+        cfg_path.write_text(enabled_cm["autopilot.toml"])
+        run([str(bin_dir / "gamja-autopilot"), "check-config", str(cfg_path)], environment=clean_gamja_env())
+
+    # Verify NetworkPolicy: ONLY gamja-autopilot gets 443/11434 LLM egress; gamja-console has 0 external egress.
+    console_np = enabled_by_id[("NetworkPolicy", "test-gamja-console-egress")]["spec"]
+    console_egress_json = json.dumps(console_np["egress"])
+    if "443" in console_egress_json or "11434" in console_egress_json or "ipBlock" in console_egress_json:
+        raise SystemExit(f"Helm console NetworkPolicy must stay strictly internal with 0 external egress: {console_egress_json}")
+    ap_np = enabled_by_id[("NetworkPolicy", "test-gamja-autopilot")]["spec"]
+    egress_ports = {p["port"] for rule in ap_np["egress"] for p in rule.get("ports", [])}
+    if not {443, 11434}.issubset(egress_ports):
+        raise SystemExit(f"Helm autopilot NetworkPolicy must allow 443/11434 LLM egress, got ports {egress_ports}")
+
+    # Verify Ingress never exposes autopilot.
+    ing = enabled_by_id[("Ingress", "test-gamja")]["spec"]
+    if "test-gamja-autopilot" in json.dumps(ing):
+        raise SystemExit("Helm Ingress must NEVER expose gamja-autopilot")
+
+    # Verify autopilot validation rejection case.
+    bad = subprocess.run(
+        ["helm", "template", "test", str(ROOT / "deploy" / "helm"), "--set", "autopilot.port=9090", "--set", "autopilot.metricsPort=9090"],
+        cwd=ROOT, text=True, capture_output=True,
+    )
+    if bad.returncode == 0:
+        raise SystemExit("Helm must reject autopilot.port == autopilot.metricsPort")
+    print("Helm autopilot opt-in (default=false, enabled=true, check-config, 443/11434 egress isolation) verified.")
 
 
 def check_helm(bin_dir: Path):
@@ -212,6 +301,7 @@ def check_helm(bin_dir: Path):
     environment = dict(os.environ, GAMJA_BIN_DIR=str(bin_dir))
     output = run([sys.executable, str(ROOT / "dev/helm/tests/check.py")], environment=environment)
     print(output.strip())
+    check_helm_autopilot(bin_dir)
 
 
 def main():

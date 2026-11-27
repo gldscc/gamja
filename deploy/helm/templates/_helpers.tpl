@@ -209,6 +209,9 @@ tls_dir = "/etc/gamja/tls"
     {{- if hasKey $.Values.ingress.annotations $annotation }}{{ fail "Ingress Host/path rewrite annotations break S3 SigV4 and are not supported" }}{{ end -}}
   {{- end -}}
 {{- end -}}
+{{- if eq (int .Values.autopilot.port) (int .Values.autopilot.metricsPort) }}{{ fail "autopilot.port and autopilot.metricsPort must differ" }}{{ end -}}
+{{- if ne (empty .Values.autopilot.aiApiKeySecret.name) (empty .Values.autopilot.aiApiKeySecret.key) }}{{ fail "autopilot.aiApiKeySecret requires both name and key when set" }}{{ end -}}
+{{- if ne (empty .Values.autopilot.apiTokenSecret.name) (empty .Values.autopilot.apiTokenSecret.key) }}{{ fail "autopilot.apiTokenSecret requires both name and key when set" }}{{ end -}}
 {{- $seen := dict -}}
 {{- range concat .Values.extraEnv .Values.agent.extraEnv -}}
   {{- $name := upper .name -}}

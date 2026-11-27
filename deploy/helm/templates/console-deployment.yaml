@@ -66,6 +66,17 @@ spec:
                   key: join-token
                   optional: true
             {{- end }}
+            {{- if .Values.autopilot.enabled }}
+            - name: GAMJA_AUTOPILOT_URL
+              value: {{ printf "http://%s-autopilot:%d" $fullname (int .Values.autopilot.port) | quote }}
+            {{- if and .Values.autopilot.apiTokenSecret.name .Values.autopilot.apiTokenSecret.key }}
+            - name: GAMJA_AUTOPILOT_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.autopilot.apiTokenSecret.name | quote }}
+                  key: {{ .Values.autopilot.apiTokenSecret.key | quote }}
+            {{- end }}
+            {{- end }}
             {{- range .Values.secrets.environment }}
             - name: {{ .name }}
               valueFrom:

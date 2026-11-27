@@ -9,6 +9,10 @@ images:
     repository: gamja-console
     tag: local
     pullPolicy: IfNotPresent
+  autopilot:
+    repository: gamja-autopilot
+    tag: local
+    pullPolicy: IfNotPresent
   gwS3:
     repository: gamja-gw-s3
     tag: local
@@ -56,6 +60,7 @@ connection:
   joinTokenSecrets:
     agent: ""
     console: ""
+    autopilot: ""
     gwS3: ""
     gwNfs: ""
     gwRegistry: ""
@@ -158,6 +163,38 @@ console:
       cpu: "1"
       memory: 128Mi
       ephemeral-storage: 5Gi
+
+# Opt-in Standalone AI Ops Autopilot (`gamja-autopilot`, :8082 HTTP + :9090 probes/metrics).
+# Sole component holding GAMJA_AI_API_KEY and external 443/11434 LLM egress when enabled.
+autopilot:
+  enabled: false
+  replicaCount: 1
+  port: 8082
+  metricsPort: 9090
+  eventPollIntervalMs: 2000
+  drainTimeoutSeconds: 30
+  provider: openrouter
+  baseUrl: ""
+  fastModel: google/gemini-2.5-flash
+  deepModel: anthropic/claude-sonnet-4
+  maxSteps: 8
+  coalesceWindowSecs: 60
+  requestTimeoutSecs: 30
+  allowKeylessLocal: false
+  llmEgressCIDRs: [] # Optional IP CIDRs for external LLM egress (443/11434) when networkPolicy.enabled=true.
+  aiApiKeySecret:
+    name: ""
+    key: ""
+  apiTokenSecret:
+    name: ""
+    key: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 48Mi
+    limits:
+      cpu: "1"
+      memory: 128Mi
 
 # Stateless S3 Gateway (`gamja-gw-s3`, :9000 HTTP + :9090 probes/metrics)
 s3:

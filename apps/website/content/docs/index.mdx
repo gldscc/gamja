@@ -1,6 +1,6 @@
 ---
 title: Gamja Storage
-description: A 6-in-1 distributed Rust storage system with zero external databases, 10-binary MSA isolation, and hybrid vector search.
+description: A 6-in-1 distributed Rust storage system with zero external databases, 11-binary MSA isolation, and hybrid vector search.
 ---
 
 Gamja is a distributed storage engine written in Rust. It serves six storage interfaces from one Micro-Store core without relying on external databases, metadata stores, or runtime agents.
@@ -17,7 +17,7 @@ Gamja is a distributed storage engine written in Rust. It serves six storage int
 ## Design Principles
 
 - **Zero external databases.** Metadata, chunk indexes, leases, locks, and vector indexes live in a single copy-on-write engine (`volume::Store` + `kv`). There is no external etcd, FoundationDB, SQLite, or key-value dependency.
-- **10-binary MSA isolation.** Control (`gamja-controller` on `:7443`) and data (`gamja-agent` on `:7000`) are separated from stateless protocol gateways (`gamja-gw-*`), `gamja-console` (`:8080`), `gamja-csi`, and the operator CLI (`gamja`). `.config/checks/dag.sh` verifies Cargo dependency boundaries across all 10 binaries on every build.
+- **11-binary MSA isolation.** Control (`gamja-controller` on `:7443`) and data (`gamja-agent` on `:7000`) are separated from stateless protocol gateways (`gamja-gw-*`), `gamja-console` (`:8080`, zero LLM keys/egress), the optional standalone AI Ops service `gamja-autopilot` (`:8082`), `gamja-csi`, and the operator CLI (`gamja`). `.config/checks/dag.sh` verifies Cargo dependency boundaries across all 11 binaries on every build.
 - **Safety without runtime surprises.** Every workspace crate outside audited arch-isolated SIMD and `io_uring` leaves compiles with `#![forbid(unsafe_code)]`. Non-test code across 935 Rust files contains `0` `.unwrap()` or `.expect()` calls.
 - **RPO=0 write approval.** Client writes flush payload bytes and an explicit approval proof in `OverlayWal` before returning `ACK`. Checkpointing merges deltas into the COW B+Tree asynchronously without blocking reads or stalling healthy disks.
 - **Zero-knob erasure tiering.** `ErasurePolicy::Auto` scales Tier 1 quorum (`1..=3` replicas) and Tier 2 cold erasure coding from `RS(2,1)` up to `LRC(12,2,2)` based on healthy cluster size, while blocking silent durability downgrades fail-closed.

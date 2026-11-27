@@ -1,13 +1,13 @@
 # Gamja Docker Compose MSA Runbook
 
-This directory provides Gamja's **2-Zone / 4-Port MSA network topology**, 10 minimal non-root (`10001:10001`) component Dockerfiles, a profile-based single-node stack (`compose.yaml`), a controller-free single-node direct bypass overlay (`compose.direct.yaml`), and a 3-node HA local lab (`compose.ha.yaml`). Run all Compose commands from `deploy/docker` using Docker Compose v2.
+This directory provides Gamja's **2-Zone / 4-Port MSA network topology**, 11 minimal non-root (`10001:10001`) component Dockerfiles, a profile-based single-node stack (`compose.yaml`), an optional AI Autopilot overlay (`compose.autopilot.yaml`), a controller-free single-node direct bypass overlay (`compose.direct.yaml`), and a 3-node HA local lab (`compose.ha.yaml`). Run all Compose commands from `deploy/docker` using Docker Compose v2.
 
 ## 1. 2-Zone / 4-Port Network Topology
 
 | Network Zone | Isolation | Published Host Ports | Internal Services & Ports |
 | --- | --- | --- | --- |
 | **Zone 1 (`gamja-public`)** | Edge-facing bridge | **`:443` (HTTPS)** -> `gamja-proxy` (Caddy)<br>**`:2049` (TCP, optional)** -> `gamja-gw-nfs` (`--profile nfs`) | `gamja-gw-s3:9000`, `gamja-console:8080`, `gamja-gw-registry:5000`, `gamja-gw-webdav:8081`, `gamja-gw-table:8000` (not published to host) |
-| **Zone 2 (`gamja-internal`)** | **`internal: true`** (no internet/host routing) | **None (never publish externally)** | **`:7000` (`GJRPC01` mTLS)** -> `gamja-agent`<br>**`:7443` (mTLS)** -> `gamja-controller`<br>`:9090` (internal `/livez`, `/readyz`, `/metrics`) |
+| **Zone 2 (`gamja-internal`)** | **`internal: true`** (no internet/host routing) | **None (never publish externally)** | **`:7000` (`GJRPC01` mTLS)** -> `gamja-agent`<br>**`:7443` (mTLS)** -> `gamja-controller`<br>**`:8082` (HTTP, optional)** -> `gamja-autopilot` (`compose.autopilot.yaml`)<br>`:9090` (internal `/livez`, `/readyz`, `/metrics`) |
 
 - `gamja-proxy` attaches only to `gamja-public` and has no network route to `gamja-agent:7000` or `gamja-controller:7443`.
 - `gamja-controller` and `gamja-agent` attach only to `gamja-internal` and publish zero host ports.
@@ -143,7 +143,7 @@ curl --cacert ./local-ca.crt https://localhost/console/
 
 ## 6. Stateless Gateway Rolling Restarts
 
-`gamja-gw-s3`, `gamja-gw-registry`, `gamja-gw-webdav`, `gamja-gw-table`, and `gamja-console` hold no durable state. Storage ownership stays isolated in `gamja-agent`.
+`gamja-gw-s3`, `gamja-gw-registry`, `gamja-gw-webdav`, `gamja-gw-table`, and `gamja-console` hold no durable state (`gamja-console` also holds zero LLM keys or external egress, optionally proxying `/console/api/autopilot/*` to `gamja-autopilot:8082` via `GAMJA_AUTOPILOT_URL`). Storage ownership stays isolated in `gamja-agent`.
 
 ```sh
 # Example: rebuild and restart only S3 gateway and Console without touching gamja-agent
@@ -155,7 +155,7 @@ On `SIGTERM`, gateways flip `/readyz` to `503` and drain in-flight requests for 
 
 ## 7. Health Probes and `:9090/metrics`
 
-All running MSA daemons expose lock-free `/livez`, `/readyz`, and Prometheus/OpenMetrics `/metrics` on `:9090` inside `gamja-internal`:
+All 10 running MSA daemons (`gamja-controller`, `gamja-agent`, `gamja-console`, `gamja-gw-{s3,nfs,registry,webdav,table}`, `gamja-csi`, and optional `gamja-autopilot`) expose lock-free `/livez`, `/readyz`, and Prometheus/OpenMetrics `/metrics` on `:9090` inside `gamja-internal`:
 
 ```sh
 docker compose --env-file .env exec gamja-agent /usr/local/bin/gamja-agent probe http://127.0.0.1:9090/readyz
@@ -240,3 +240,21 @@ compose_ha up -d
 
 - **1-of-3 controller loss**: `compose_ha kill gamja-controller-1` triggers a new Raft leader election in under 3 seconds with zero control-plane or data-plane interruption.
 - **2-of-3 controller loss (`control_outage`)**: `compose_ha kill gamja-controller-2` causes new enrollments, token operations, and topology mutations to fail closed (`503`), while existing S3, NFS, Registry, WebDAV, and Table traffic continues uninterrupted over `:7000` mTLS using cached topology.
+
+## 11. Optional Standalone AI Autopilot Overlay (`compose.autopilot.yaml`)
+
+`gamja-autopilot` runs as an optional 11th service via `compose.autopilot.yaml` (`:8082` HTTP API + `:9090` probes/metrics). It is the sole component holding `GAMJA_AI_API_KEY` and outbound LLM egress:
+
+```sh
+# 1) Issue a join token for autopilot (optional if using static mTLS files)
+docker compose --env-file .env exec gamja-controller \
+  /usr/local/bin/gamja-controller join-token issue https://gamja-controller:7443 /var/lib/gamja/controller/pki autopilot gamja-autopilot-1 900 1
+
+# 2) Start the stack with the Autopilot overlay
+docker compose --env-file .env -f compose.yaml -f compose.autopilot.yaml up -d
+docker compose --env-file .env -f compose.yaml -f compose.autopilot.yaml exec gamja-autopilot \
+  /usr/local/bin/gamja-autopilot probe http://127.0.0.1:9090/readyz
+```
+
+- **Headless mode**: `gamja-autopilot` polls controller outbox events (`/v1/ctrl/events/outbox`) and answers `gamja ask --autopilot-url http://127.0.0.1:8082 "<question>"` without requiring `gamja-console`.
+- **Console proxy mode**: Set `GAMJA_AUTOPILOT_URL=http://gamja-autopilot:8082` on `gamja-console` so `/console/api/autopilot/*` requests forward to `gamja-autopilot` while `gamja-console` keeps zero LLM keys and zero external egress.

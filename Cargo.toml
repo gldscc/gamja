@@ -10,6 +10,7 @@ members = [
     "apps/gw-registry",
     "apps/gw-webdav",
     "apps/console",
+    "apps/autopilot",
     "apps/csi",
     "apps/bench",
     "crates/model",

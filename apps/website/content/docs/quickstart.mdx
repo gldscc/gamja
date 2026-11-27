@@ -47,6 +47,7 @@ curl --cacert ./local-ca.crt https://localhost/console/
 
 Optional gateways run via Compose profiles (`--profile nfs`, `--profile registry`, `--profile webdav`, `--profile table`) after issuing tokens for `gateway-nfs`, `gateway-registry`, `gateway-webdav`, or `gateway-table`.
 
+- **Optional AI Autopilot overlay:** combine `-f compose.yaml -f compose.autopilot.yaml` to run `gamja-autopilot` (`:8082`, holding `GAMJA_AI_API_KEY` and external LLM egress); optionally set `GAMJA_AUTOPILOT_URL=http://gamja-autopilot:8082` on `gamja-console` to proxy UI requests.
 - **Controller-free single-node dev:** combine `-f compose.yaml -f compose.direct.yaml` to connect gateways directly to `gamja-agent:7000` using static mTLS certs in `./secrets/direct-tls`.
 - **3-node HA quorum lab:** combine `-f compose.yaml -f compose.ha.yaml` to test `r=3 / q=2` leader election (`< 3s` failover) and `control_outage` data-plane continuity.
 
@@ -73,7 +74,7 @@ helm upgrade gamja ./deploy/helm -n storage --reset-values \
   -f deploy/helm/profiles/filesystem.yaml -f site.yaml
 ```
 
-For Raw Block PVCs, install `deploy/helm/charts/csi` (or set `csi.enabled=true`). Each worker node must load the `drivers/block` kernel module with Linux kTLS enabled.
+For Raw Block PVCs, install `deploy/helm/charts/csi` (or set `csi.enabled=true`). Each worker node must load the `drivers/block` kernel module with Linux kTLS enabled. `autopilot.enabled` defaults to `false`; set `--set autopilot.enabled=true` to deploy `gamja-autopilot` (`:8082`) with outbound LLM egress restricted strictly to that pod.
 
 ## 3. Operator CLI (`gamja`)
 
@@ -88,10 +89,11 @@ gamja top --window 5m
 gamja diag --out /tmp/gamja-diag.tar.zst --state-dir /var/lib/gamja/agent
 ```
 
-Every binary also exposes lock-free HTTP health and OpenMetrics endpoints on internal `:9090`:
+Every server, agent, gateway, CSI, and autopilot daemon also exposes lock-free HTTP health and OpenMetrics endpoints on internal `:9090`:
 
 ```sh
 gamja probe http://127.0.0.1:9090/readyz
+gamja ask "Why is node-2 reporting slow writes?" --autopilot-url http://127.0.0.1:8082
 ```
 
 ## 4. Hybrid Vector RAG (`gamja-gw-table` on `:8000`)

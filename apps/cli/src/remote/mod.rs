@@ -39,6 +39,7 @@ pub struct ConnectionFlags {
     pub tls_dir: Option<PathBuf>,
     pub token: Option<String>,
     pub console_url: Option<String>,
+    pub autopilot_url: Option<String>,
     pub operator: Option<String>,
 }
 
@@ -85,8 +86,12 @@ impl ConnectionFlags {
                 "--token" => {
                     flags.token = Some(cursor.next_string("--token requires a bearer token")?);
                 }
-                "--console" => {
+                "--console" | "--console-url" => {
                     flags.console_url = Some(cursor.next_string("--console requires an HTTP URL")?);
+                }
+                "--autopilot-url" => {
+                    flags.autopilot_url =
+                        Some(cursor.next_string("--autopilot-url requires an HTTP URL")?);
                 }
                 _ => positional.push(OsString::from(arg)),
             }
@@ -121,6 +126,9 @@ impl ConnectionFlags {
         if flags.console_url.is_none() {
             flags.console_url = env_non_empty("GAMJA_CONSOLE");
         }
+        if flags.autopilot_url.is_none() {
+            flags.autopilot_url = env_non_empty("GAMJA_AUTOPILOT_URL");
+        }
 
         if let Some((_, prof)) = ContextsFile::load_default()?.resolve(context_name)? {
             if flags.controller_seeds.is_empty() && flags.agent_addr.is_none() {
@@ -147,6 +155,9 @@ impl ConnectionFlags {
             }
             if flags.console_url.is_none() {
                 flags.console_url = prof.console;
+            }
+            if flags.autopilot_url.is_none() {
+                flags.autopilot_url = prof.autopilot_url;
             }
             if flags.operator.is_none() {
                 flags.operator = prof.operator;

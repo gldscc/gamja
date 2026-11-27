@@ -9,7 +9,7 @@ docker-compose = "2.40.3"
 # Scopes: affected, changed, <component|crate>, all (see `bash .config/checks/run.sh --help`)
 
 [tasks.build]
-description = "Build 10 MSA bins (default), affected, changed, <component|crate>, all, or docker"
+description = "Build 11 MSA bins (default), affected, changed, <component|crate>, all, or docker"
 run = "bash .config/checks/run.sh build"
 
 [tasks.test]
@@ -17,7 +17,7 @@ description = "Test affected crates (default), changed, <component|crate>, e2e, 
 run = "bash .config/checks/run.sh test"
 
 [tasks."test:e2e"]
-description = "Run real multi-process 10-binary MSA E2E suite"
+description = "Run real multi-process 11-binary MSA E2E suite"
 depends = ["build"]
 run = "GAMJA_TEST_FAST_SYNC=1 cargo nextest run --locked -p gamja --profile e2e"
 
@@ -44,7 +44,7 @@ description = "Check Rust workspace formatting"
 run = "cargo fmt --all --check"
 
 [tasks."check:lint"]
-description = "Verify 10-binary MSA Cargo DAG isolation and workspace clippy (-D warnings)"
+description = "Verify 11-binary MSA Cargo DAG isolation and workspace clippy (-D warnings)"
 run = [
   "bash .config/checks/dag.sh",
   "cargo clippy --locked --workspace --all-targets -- -D warnings",

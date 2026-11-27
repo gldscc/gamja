@@ -116,7 +116,7 @@ export default function Home() {
               <dd>
                 <strong>0</strong> / 935 files
               </dd>
-              <span className="metric-note">10-binary Cargo DAG isolated</span>
+              <span className="metric-note">11-binary Cargo DAG isolated</span>
             </div>
           </dl>
         </section>
@@ -152,12 +152,13 @@ export default function Home() {
             <div>
               <dt>
                 <EngineArt concept="index" />
-                10-binary MSA + strict DAG boundaries
+                11-binary MSA + strict DAG boundaries
               </dt>
               <dd>
                 Control (<code>:7443</code> Raft, <code>k=32</code> tree, built-in CA) is isolated
                 from Data (<code>:7000</code> <code>GJRPC01</code> QUIC/TCP, <code>P0/P1/P2</code>{" "}
-                QoS). Gateways hold no disk state and restart without interrupting <code>gamja-agent</code>.
+                QoS). Gateways and <code>gamja-console</code> hold zero disk state or LLM keys and
+                restart without interrupting <code>gamja-agent</code>.
               </dd>
             </div>
             <div>
@@ -178,8 +179,8 @@ export default function Home() {
               </dt>
               <dd>
                 Writes flush body and approval proof before ACK, then checkpoint asynchronously.
-                Built-in <code>_gamja_ops</code>, CloudEvents webhooks, and <code>gamja-console</code>{" "}
-                Policy Gate autopilot ship in the workspace.
+                Built-in <code>_gamja_ops</code>, CloudEvents webhooks, and optional{" "}
+                <code>gamja-autopilot</code> (<code>:8082</code>) isolate AI Ops and LLM egress.
               </dd>
             </div>
           </dl>

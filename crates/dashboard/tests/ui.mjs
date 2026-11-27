@@ -2555,6 +2555,7 @@ test('ErasurePolicy::Auto banner, Observability & Hooks panel, and AI Ops Autopi
   assert(!actHtml.includes('<script>node-01</script>'));
 
   assert(actHtml.includes('id="autopilot-panel"'));
+  assert(!actHtml.includes('id="autopilot-standalone-notice"'));
   assert(actHtml.includes('id="autopilot-ask-form"'));
   assert(actHtml.includes('id="autopilot-answer-box"'));
   assert(actHtml.includes('inc-000001'));
@@ -2564,6 +2565,31 @@ test('ErasurePolicy::Auto banner, Observability & Hooks panel, and AI Ops Autopi
   assert(actHtml.includes('data-autopilot-reject="card-000001"'));
   assert(actHtml.includes('Re-join node-01 with fresh join token'));
   assert(actHtml.includes('Verified'));
+
+  const standaloneUnconfiguredAct = activity(snapshot, {
+    autopilotStatus: {
+      enabled: false,
+      configured: false,
+      standalone: true,
+      mode: 'disabled',
+      reason: 'Standalone gamja-autopilot service not configured (set GAMJA_AUTOPILOT_URL)',
+    },
+  });
+  assert(standaloneUnconfiguredAct.includes('id="autopilot-standalone-notice"'));
+  assert(standaloneUnconfiguredAct.includes('GAMJA_AUTOPILOT_URL'));
+  assert(standaloneUnconfiguredAct.includes('id="autopilot-ask-submit" type="submit" class="button primary" disabled'));
+
+  const connectedLlmOffAct = activity(snapshot, {
+    autopilotStatus: {
+      configured: false,
+      mode: 'disabled',
+      fast_model: 'qwen2.5-7b',
+      deep_model: 'qwen2.5-32b',
+    },
+  });
+  assert(!connectedLlmOffAct.includes('id="autopilot-standalone-notice"'));
+  assert(connectedLlmOffAct.includes('Connected to gamja-autopilot'));
+  assert(connectedLlmOffAct.includes('qwen2.5-7b → qwen2.5-32b'));
 
   setLocale('ko');
   try {
@@ -2579,6 +2605,20 @@ test('ErasurePolicy::Auto banner, Observability & Hooks panel, and AI Ops Autopi
     assert(koAct.includes('오토파일럿 BLAKE3 감사 추적'));
     assert(koAct.includes('테스트 전송'));
     assert(koAct.includes('재전송'));
+    const koUnconfigured = activity(snapshot, {
+      autopilotStatus: { enabled: false, configured: false, standalone: true, mode: 'disabled' },
+    });
+    assert(koUnconfigured.includes('독립 gamja-autopilot 미구성'));
+    assert(koUnconfigured.includes('GAMJA_AUTOPILOT_URL'));
+    const koConnectedOff = activity(snapshot, {
+      autopilotStatus: {
+        configured: false,
+        mode: 'disabled',
+        fast_model: 'qwen2.5-7b',
+        deep_model: 'qwen2.5-32b',
+      },
+    });
+    assert(koConnectedOff.includes('gamja-autopilot 연결됨'));
   } finally {
     setLocale('en');
   }

@@ -1,0 +1,22 @@
+{{- if and .Values.daemon.enabled .Values.autopilot.enabled }}
+{{- $fullname := include "gamja.fullname" . }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-autopilot
+  labels:
+    {{- include "gamja.componentLabels" (list . "autopilot") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "gamja.componentSelector" (list . "autopilot") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ int .Values.autopilot.port }}
+      targetPort: http
+      protocol: TCP
+    - name: metrics
+      port: {{ int .Values.autopilot.metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+{{- end }}

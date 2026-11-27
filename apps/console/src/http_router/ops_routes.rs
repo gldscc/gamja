@@ -1,15 +1,18 @@
 use super::{
     RouterState,
-    codec::{parse_json, parse_query, run_blocking, run_ops, to_val, validate_segment_id},
-};
-use crate::{
-    autopilot_service::{AskRequest, RejectRequest, TicketIngestPayload},
-    table_view::{
-        ConsoleHybridSearchRequest, ConsoleMultiVecSearchRequest, execute_hybrid_search,
-        execute_multivec_search,
+    codec::{
+        BoxBody, apply_security_headers, parse_json, parse_query, run_blocking, run_ops, to_val,
+        validate_segment_id,
     },
 };
+use crate::table_view::{
+    ConsoleHybridSearchRequest, ConsoleMultiVecSearchRequest, execute_hybrid_search,
+    execute_multivec_search,
+};
+use bytes::Bytes;
 use contracts::ops::{IlmPolicy, RollupWindow, SnapshotSchedule, TenantQuota};
+use http::{HeaderValue, Response};
+use http_body_util::Full;
 use model::{Error, Result};
 use std::sync::Arc;
 
@@ -19,46 +22,23 @@ impl RouterState {
         is_get: bool,
         is_post: bool,
         path: &str,
-        body_bytes: &[u8],
+        body_bytes: Bytes,
         principal: &str,
-    ) -> Result<serde_json::Value> {
-        match (is_get, is_post, path) {
-            (false, true, "/console/api/autopilot/tickets") => {
-                let payload: TicketIngestPayload = parse_json(body_bytes)?;
-                self.autopilot.ingest_ticket(payload).await
-            }
-            (false, true, "/console/api/autopilot/ask") => {
-                let ask: AskRequest = parse_json(body_bytes)?;
-                self.autopilot.ask(ask).await
-            }
-            (true, false, "/console/api/autopilot/status") => {
-                to_val(self.autopilot.status().await?)
-            }
-            (false, true, p) if p.starts_with("/console/api/autopilot/approvals/") => {
-                let rest = p
-                    .strip_prefix("/console/api/autopilot/approvals/")
-                    .unwrap_or("");
-                if let Some(id) = rest.strip_suffix("/approve") {
-                    validate_segment_id(id)?;
-                    self.autopilot.approve_card(id, principal).await
-                } else if let Some(id) = rest.strip_suffix("/reject") {
-                    validate_segment_id(id)?;
-                    let rej: RejectRequest = if body_bytes.is_empty() {
-                        RejectRequest::default()
-                    } else {
-                        parse_json(body_bytes)?
-                    };
-                    let reason = rej
-                        .reason
-                        .as_deref()
-                        .unwrap_or("rejected by console operator");
-                    self.autopilot.reject_card(id, principal, reason).await
-                } else {
-                    Err(Error::NotFound)
-                }
-            }
-            _ => Err(Error::NotFound),
-        }
+    ) -> Result<Response<BoxBody>> {
+        let reply = self
+            .autopilot
+            .forward_route(is_get, is_post, path, body_bytes, principal)
+            .await?;
+        let mut resp = Response::new(BoxBody::new(Full::new(reply.body)));
+        *resp.status_mut() = reply.status;
+        resp.headers_mut()
+            .insert(http::header::CONTENT_TYPE, reply.content_type);
+        resp.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        apply_security_headers(&mut resp);
+        Ok(resp)
     }
 
     pub(super) async fn handle_ops(

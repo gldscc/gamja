@@ -24,6 +24,7 @@ MSA_BIN_PACKAGES = (
     "gamja-controller",
     "gamja-agent",
     "gamja-console",
+    "gamja-autopilot",
     "gamja-gw-s3",
     "gamja-gw-nfs",
     "gamja-gw-registry",
