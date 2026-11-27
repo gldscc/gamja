@@ -6,27 +6,6 @@ use contracts::table::{
     VectorIndexSpec,
 };
 use model::{Error, Result};
-use std::ffi::OsString;
-
-pub(super) fn next_arg<'a>(args: &'a [OsString], idx: usize, flag: &str) -> Result<&'a OsString> {
-    args.get(idx + 1).ok_or(match flag {
-        "--table-id" => Error::InvalidArgument("--table-id requires a positive integer"),
-        "--pk" => Error::InvalidArgument("--pk requires <attr[:string|number|binary]>"),
-        "--sk" => Error::InvalidArgument("--sk requires <attr[:string|number|binary]>"),
-        "--partitions" => Error::InvalidArgument("--partitions requires a positive integer"),
-        "--dense" => {
-            Error::InvalidArgument("--dense requires <name:attr:dim[:metric][:quant][:nlist]>")
-        }
-        "--sparse" => Error::InvalidArgument("--sparse requires <name:attr[:metric][:tokenizer]>"),
-        "--payload" => {
-            Error::InvalidArgument("--payload requires <name:attr:keyword|numeric|bool|tagset>")
-        }
-        "--multivec" => {
-            Error::InvalidArgument("--multivec requires <name:attr:dim[:metric][:comp]>")
-        }
-        _ => Error::InvalidArgument("missing flag argument value"),
-    })
-}
 
 pub(super) fn parse_key_attr(raw: &str) -> Result<KeyAttribute> {
     let (name, kind_raw) = match raw.split_once(':') {

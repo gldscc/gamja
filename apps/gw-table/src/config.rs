@@ -1,5 +1,10 @@
 //! Configuration for stateless `gamja-gw-table` (TOML + environment overrides).
 
+#[path = "config_bootstrap.rs"]
+mod config_bootstrap;
+
+pub use config_bootstrap::BootstrapSettings;
+use config_bootstrap::{build_bootstrap_config, from_bootstrap_config};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -8,10 +13,9 @@ use std::{
     io::Read,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    time::Duration,
+    str::FromStr,
 };
-use transport::{BootstrapConfig, BootstrapMode, pki::DEFAULT_RENEW_BEFORE_SECS};
-use zeroize::Zeroizing;
+use transport::BootstrapConfig;
 
 const MAX_CONFIG_BYTES: usize = 128 * 1024;
 
@@ -78,28 +82,6 @@ pub struct StaticTableCredential {
     pub write: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_json: Option<String>,
-}
-
-/// Optional TOML bootstrap block (env `GAMJA_CONTROLLER` / `GAMJA_AGENT` takes precedence).
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct BootstrapSettings {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub controller_seeds: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub join_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pki_dir: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_addr: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tls_dir: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_token_file: Option<PathBuf>,
 }
 
 /// Minimal authority settings so `gamja-gw-table` can verify STS/OIDC/local-admin credentials.
@@ -285,19 +267,14 @@ impl TableGatewayConfig {
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         if let Some(v) = non_empty(&get, "GAMJA_TABLE_BIND") {
-            self.bind = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_TABLE_BIND"))?;
+            self.bind = parse_env(&v, "invalid GAMJA_TABLE_BIND")?;
         }
         if let Some(v) = non_empty(&get, "GAMJA_METRICS_BIND") {
-            if matches!(v.as_str(), "off" | "none" | "disabled") {
-                self.metrics_bind = None;
+            self.metrics_bind = if matches!(v.as_str(), "off" | "none" | "disabled") {
+                None
             } else {
-                self.metrics_bind = Some(
-                    v.parse()
-                        .map_err(|_| Error::InvalidArgument("invalid GAMJA_METRICS_BIND"))?,
-                );
-            }
+                Some(parse_env(&v, "invalid GAMJA_METRICS_BIND")?)
+            };
         }
         if let Some(v) = non_empty(&get, "GAMJA_TABLE_WORK_DIR") {
             self.work_directory = PathBuf::from(v);
@@ -316,10 +293,7 @@ impl TableGatewayConfig {
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| {
-                    s.parse()
-                        .map_err(|_| Error::InvalidArgument("invalid GAMJA_TRUSTED_PROXY_IPS"))
-                })
+                .map(|s| parse_env(s, "invalid GAMJA_TRUSTED_PROXY_IPS"))
                 .collect::<Result<_>>()?;
         }
         if let Some(v) = non_empty(&get, "GAMJA_TRUSTED_PROXY_CIDRS") {
@@ -330,24 +304,16 @@ impl TableGatewayConfig {
                 .collect();
         }
         if let Some(v) = non_empty(&get, "GAMJA_TABLE_MAX_CONNECTIONS") {
-            self.max_connections = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_TABLE_MAX_CONNECTIONS"))?;
+            self.max_connections = parse_env(&v, "invalid GAMJA_TABLE_MAX_CONNECTIONS")?;
         }
         if let Some(v) = non_empty(&get, "GAMJA_TABLE_MAX_BLOCKING_WORKERS") {
-            self.max_blocking_workers = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_TABLE_MAX_BLOCKING_WORKERS"))?;
+            self.max_blocking_workers = parse_env(&v, "invalid GAMJA_TABLE_MAX_BLOCKING_WORKERS")?;
         }
         if let Some(v) = non_empty(&get, "GAMJA_DRAIN_TIMEOUT_SECS") {
-            self.drain_timeout_seconds = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_DRAIN_TIMEOUT_SECS"))?;
+            self.drain_timeout_seconds = parse_env(&v, "invalid GAMJA_DRAIN_TIMEOUT_SECS")?;
         }
         if let Some(v) = non_empty(&get, "GAMJA_AGENT_WAIT_SECS") {
-            self.agent_wait_seconds = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_AGENT_WAIT_SECS"))?;
+            self.agent_wait_seconds = parse_env(&v, "invalid GAMJA_AGENT_WAIT_SECS")?;
         }
         if let Some(v) = non_empty(&get, "GAMJA_TABLE_USE_IDENTITY") {
             self.use_identity_authority = parse_bool(&v)?;
@@ -356,9 +322,7 @@ impl TableGatewayConfig {
             self.require_sigv4 = parse_bool(&v)?;
         }
         if let Some(v) = non_empty(&get, "GAMJA_TABLE_LRU_CAP") {
-            self.directory_cache_capacity = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_TABLE_LRU_CAP"))?;
+            self.directory_cache_capacity = parse_env(&v, "invalid GAMJA_TABLE_LRU_CAP")?;
         }
         if let (Some(ak), Some(sk)) = (
             non_empty(&get, "GAMJA_TABLE_ACCESS_KEY"),
@@ -390,53 +354,7 @@ impl TableGatewayConfig {
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        let Some(boot) = &self.bootstrap else {
-            return BootstrapConfig::from_env();
-        };
-        match (!boot.controller_seeds.is_empty(), boot.agent_addr.clone()) {
-            (true, Some(_)) => Err(Error::InvalidArgument(
-                "controller_seeds and agent_addr are mutually exclusive",
-            )),
-            (false, None) => Err(Error::InvalidArgument(
-                "must configure either GAMJA_CONTROLLER or GAMJA_AGENT",
-            )),
-            (true, None) => Ok(BootstrapConfig {
-                mode: BootstrapMode::Cluster {
-                    controller_seeds: boot.controller_seeds.clone(),
-                    join_token: boot.join_token.as_ref().map(|t| Zeroizing::new(t.clone())),
-                    pki_dir: boot
-                        .pki_dir
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(transport::DEFAULT_PKI_DIR)),
-                    node_id: boot
-                        .node_id
-                        .clone()
-                        .unwrap_or_else(|| "gamja-gw-table".to_owned()),
-                    dns_names: Vec::new(),
-                    ip_addrs: Vec::new(),
-                    renew_before_secs: DEFAULT_RENEW_BEFORE_SECS,
-                    discover_wait_ms: 10_000,
-                    background_poll_interval: Duration::from_secs(5),
-                },
-            }),
-            (false, Some(agent_addr)) => {
-                let _ = transport::bootstrap::parse_direct_agent_endpoint(&agent_addr)?;
-                let bearer_token = if let Some(tok) = &boot.agent_token {
-                    Some(Zeroizing::new(tok.clone()))
-                } else if let Some(file) = &boot.agent_token_file {
-                    Some(Zeroizing::new(transport::control::read_token(file)?))
-                } else {
-                    None
-                };
-                Ok(BootstrapConfig {
-                    mode: BootstrapMode::DirectAgent {
-                        agent_addr,
-                        tls_dir: boot.tls_dir.clone(),
-                        bearer_token,
-                    },
-                })
-            }
-        }
+        build_bootstrap_config(self.bootstrap.as_ref())
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -489,39 +407,8 @@ impl TableGatewayConfig {
     }
 }
 
-fn from_bootstrap_config(boot: BootstrapConfig) -> BootstrapSettings {
-    match boot.mode {
-        BootstrapMode::Cluster {
-            controller_seeds,
-            join_token,
-            pki_dir,
-            node_id,
-            ..
-        } => BootstrapSettings {
-            controller_seeds,
-            join_token: join_token.map(|t| t.to_string()),
-            pki_dir: Some(pki_dir),
-            node_id: Some(node_id),
-            agent_addr: None,
-            tls_dir: None,
-            agent_token: None,
-            agent_token_file: None,
-        },
-        BootstrapMode::DirectAgent {
-            agent_addr,
-            tls_dir,
-            bearer_token,
-        } => BootstrapSettings {
-            controller_seeds: Vec::new(),
-            join_token: None,
-            pki_dir: None,
-            node_id: None,
-            agent_addr: Some(agent_addr),
-            tls_dir,
-            agent_token: bearer_token.map(|t| t.to_string()),
-            agent_token_file: None,
-        },
-    }
+fn parse_env<T: FromStr>(raw: &str, msg: &'static str) -> Result<T> {
+    raw.parse().map_err(|_| Error::InvalidArgument(msg))
 }
 
 fn non_empty(get: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {

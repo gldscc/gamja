@@ -101,13 +101,12 @@ impl TableServices {
 
 pub(super) async fn op(
     request: RpcRequest,
-    services: TableServices,
     role: Option<PeerRole>,
-    state: Arc<ServerState>,
+    state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    let prepared = match work::prepare_message_bounded(
+    let (prepared, bytes) = match work::prepare_message_bounded(
         request.into_body(),
-        &state,
+        state,
         Class::S3,
         MAX_WIRE_FRAME_BYTES,
     )
@@ -116,22 +115,20 @@ pub(super) async fn op(
         Ok(prepared) => prepared,
         Err(error) => return super::reply_error(error),
     };
-    let (prepared, bytes) = prepared;
-    let metrics = state.rpc_metrics.clone();
+    let state_c = Arc::clone(state);
     work::run_message(prepared, move || {
-        dispatch_op(&services, role, &bytes, &metrics)
+        let Some(services) = &state_c.services.table else {
+            return Err(Error::InvalidArgument("unknown RPC service path"));
+        };
+        dispatch_op(services, role, &bytes, &state_c.rpc_metrics)
     })
     .await
 }
 
-pub(super) async fn admin(
-    request: RpcRequest,
-    services: TableServices,
-    state: Arc<ServerState>,
-) -> Response<ResponseBody> {
+pub(super) async fn admin(request: RpcRequest, state: &Arc<ServerState>) -> Response<ResponseBody> {
     let (prepared, bytes) = match work::prepare_message_bounded(
         request.into_body(),
-        &state,
+        state,
         Class::Background,
         MAX_WIRE_FRAME_BYTES,
     )
@@ -140,23 +137,22 @@ pub(super) async fn admin(
         Ok(prepared) => prepared,
         Err(error) => return super::reply_error(error),
     };
-    let metrics = state.rpc_metrics.clone();
+    let state_c = Arc::clone(state);
     work::run_message(prepared, move || {
-        dispatch_admin(&services, &bytes, &metrics)
+        let Some(services) = &state_c.services.table else {
+            return Err(Error::InvalidArgument("unknown RPC service path"));
+        };
+        dispatch_admin(services, &bytes, &state_c.rpc_metrics)
     })
     .await
 }
 
-pub(super) async fn split(
-    request: RpcRequest,
-    services: TableServices,
-    state: Arc<ServerState>,
-) -> Response<ResponseBody> {
+pub(super) async fn split(request: RpcRequest, state: &Arc<ServerState>) -> Response<ResponseBody> {
     let max_bytes =
         (state.config.max_stream_bytes).min(table_wire::MAX_SPLIT_FRAME_BYTES as u64) as usize;
     let (prepared, bytes) = match work::prepare_message_bounded(
         request.into_body(),
-        &state,
+        state,
         Class::Background,
         max_bytes,
     )
@@ -165,9 +161,12 @@ pub(super) async fn split(
         Ok(prepared) => prepared,
         Err(error) => return super::reply_error(error),
     };
-    let metrics = state.rpc_metrics.clone();
+    let state_c = Arc::clone(state);
     work::run_message(prepared, move || {
-        dispatch_split(&services, &bytes, &metrics)
+        let Some(services) = &state_c.services.table else {
+            return Err(Error::InvalidArgument("unknown RPC service path"));
+        };
+        dispatch_split(services, &bytes, &state_c.rpc_metrics)
     })
     .await
 }

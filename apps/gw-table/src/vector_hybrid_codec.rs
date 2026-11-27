@@ -409,55 +409,34 @@ pub(super) fn encode_hybrid_resp(
     schema: &TableSchema,
     pascal_case: bool,
 ) -> Value {
+    let (k_key, k_item, k_score, k_dr, k_sr) = if pascal_case {
+        ("Key", "Item", "Score", "DenseRank", "SparseRank")
+    } else {
+        ("key", "item", "score", "dense_rank", "sparse_rank")
+    };
     let items: Vec<Value> = resp
         .items
         .iter()
         .map(|h| {
-            let key_json = Value::Object(encode_key(&h.key, &schema.key_schema));
-            let item_json = h.item.as_ref().map(|it| Value::Object(encode_item(it)));
             let mut m = Map::new();
-            if pascal_case {
-                m.insert("Key".into(), key_json);
-                if let Some(item) = item_json {
-                    m.insert("Item".into(), item);
-                }
-                m.insert("Score".into(), serde_json::json!(h.score));
-                if let Some(dr) = h.dense_rank {
-                    m.insert("DenseRank".into(), serde_json::json!(dr));
-                }
-                if let Some(sr) = h.sparse_rank {
-                    m.insert("SparseRank".into(), serde_json::json!(sr));
-                }
-            } else {
-                m.insert("key".into(), key_json);
-                if let Some(item) = item_json {
-                    m.insert("item".into(), item);
-                }
-                m.insert("score".into(), serde_json::json!(h.score));
-                if let Some(dr) = h.dense_rank {
-                    m.insert("dense_rank".into(), serde_json::json!(dr));
-                }
-                if let Some(sr) = h.sparse_rank {
-                    m.insert("sparse_rank".into(), serde_json::json!(sr));
-                }
+            m.insert(
+                k_key.into(),
+                Value::Object(encode_key(&h.key, &schema.key_schema)),
+            );
+            if let Some(it) = &h.item {
+                m.insert(k_item.into(), Value::Object(encode_item(it)));
+            }
+            m.insert(k_score.into(), serde_json::json!(h.score));
+            if let Some(dr) = h.dense_rank {
+                m.insert(k_dr.into(), serde_json::json!(dr));
+            }
+            if let Some(sr) = h.sparse_rank {
+                m.insert(k_sr.into(), serde_json::json!(sr));
             }
             Value::Object(m)
         })
         .collect();
-
-    let mut out = Map::new();
-    if pascal_case {
-        out.insert("Items".into(), Value::Array(items));
-        if let Some(plan) = &resp.plan {
-            out.insert("Plan".into(), encode_query_plan(plan, true));
-        }
-    } else {
-        out.insert("items".into(), Value::Array(items));
-        if let Some(plan) = &resp.plan {
-            out.insert("plan".into(), encode_query_plan(plan, false));
-        }
-    }
-    Value::Object(out)
+    finish_search_resp(items, resp.plan.as_ref(), pascal_case)
 }
 
 pub(super) fn encode_multivec_resp(
@@ -470,17 +449,19 @@ pub(super) fn encode_multivec_resp(
         .iter()
         .map(|h| encode_vector_hit(h, schema, pascal_case))
         .collect();
-    let mut out = Map::new();
-    if pascal_case {
-        out.insert("Items".into(), Value::Array(items));
-        if let Some(plan) = &resp.plan {
-            out.insert("Plan".into(), encode_query_plan(plan, true));
-        }
+    finish_search_resp(items, resp.plan.as_ref(), pascal_case)
+}
+
+fn finish_search_resp(items: Vec<Value>, plan: Option<&QueryPlanInfo>, pascal_case: bool) -> Value {
+    let (k_items, k_plan) = if pascal_case {
+        ("Items", "Plan")
     } else {
-        out.insert("items".into(), Value::Array(items));
-        if let Some(plan) = &resp.plan {
-            out.insert("plan".into(), encode_query_plan(plan, false));
-        }
+        ("items", "plan")
+    };
+    let mut out = Map::new();
+    out.insert(k_items.into(), Value::Array(items));
+    if let Some(plan) = plan {
+        out.insert(k_plan.into(), encode_query_plan(plan, pascal_case));
     }
     Value::Object(out)
 }

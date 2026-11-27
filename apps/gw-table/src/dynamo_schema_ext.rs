@@ -3,10 +3,11 @@
 use super::{first_str, parse_distance_metric, parse_quantization};
 use crate::error::DynamoError;
 use contracts::table::{
-    MultiVectorIndexSpec, PayloadFieldType, PayloadIndexSpec, SparseIndexSpec, SparseMetric,
-    SparseTokenizerMode, TableSchema,
+    AttributeType, MultiVectorIndexSpec, PayloadFieldType, PayloadIndexSpec, Projection,
+    SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableSchema,
 };
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 pub(super) fn decode_sparse_index(val: &Value) -> Result<SparseIndexSpec, DynamoError> {
     let obj = val
@@ -235,5 +236,147 @@ pub(super) fn append_extended_indexes(desc: &mut Value, schema: &TableSchema) {
             })
             .collect();
         desc["MultiVectorIndexes"] = Value::Array(mv_json);
+    }
+}
+
+/// Encode a `TableSchema` as a DynamoDB JSON 1.0 `TableDescription` payload.
+pub fn encode_table_description(
+    schema: &TableSchema,
+    partition_count: usize,
+    status: &str,
+) -> Value {
+    let mut defs: BTreeMap<&str, &'static str> = BTreeMap::new();
+    defs.insert(
+        schema.key_schema.partition_key.name.as_str(),
+        attr_type_tag(schema.key_schema.partition_key.kind),
+    );
+    if let Some(sk) = &schema.key_schema.sort_key {
+        defs.insert(sk.name.as_str(), attr_type_tag(sk.kind));
+    }
+    for lsi in &schema.lsis {
+        defs.insert(lsi.sort_key.name.as_str(), attr_type_tag(lsi.sort_key.kind));
+    }
+    for gsi in &schema.gsis {
+        defs.insert(
+            gsi.key_schema.partition_key.name.as_str(),
+            attr_type_tag(gsi.key_schema.partition_key.kind),
+        );
+        if let Some(sk) = &gsi.key_schema.sort_key {
+            defs.insert(sk.name.as_str(), attr_type_tag(sk.kind));
+        }
+    }
+
+    let attr_defs_json: Vec<Value> = defs
+        .into_iter()
+        .map(|(name, kind)| serde_json::json!({ "AttributeName": name, "AttributeType": kind }))
+        .collect();
+
+    let mut desc = serde_json::json!({
+        "TableName": schema.name,
+        "TableId": schema.id.get(),
+        "TableStatus": status,
+        "KeySchema": encode_key_schema(
+            &schema.key_schema.partition_key.name,
+            schema.key_schema.sort_key.as_ref().map(|s| s.name.as_str()),
+        ),
+        "AttributeDefinitions": attr_defs_json,
+        "ProvisionedThroughput": {
+            "ReadCapacityUnits": schema.throughput.read_capacity_units,
+            "WriteCapacityUnits": schema.throughput.write_capacity_units,
+        },
+        "CreationDateTime": (schema.created_at_ms as f64) / 1000.0,
+        "PartitionCount": partition_count,
+    });
+    if !schema.lsis.is_empty() {
+        let lsi_json: Vec<Value> = schema
+            .lsis
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "IndexName": l.name,
+                    "KeySchema": encode_key_schema(
+                        &schema.key_schema.partition_key.name,
+                        Some(l.sort_key.name.as_str()),
+                    ),
+                    "Projection": encode_projection(&l.projection),
+                })
+            })
+            .collect();
+        desc["LocalSecondaryIndexes"] = Value::Array(lsi_json);
+    }
+    if !schema.gsis.is_empty() {
+        let gsi_json: Vec<Value> = schema
+            .gsis
+            .iter()
+            .map(|g| {
+                serde_json::json!({
+                    "IndexName": g.name,
+                    "KeySchema": encode_key_schema(
+                        &g.key_schema.partition_key.name,
+                        g.key_schema.sort_key.as_ref().map(|s| s.name.as_str()),
+                    ),
+                    "Projection": encode_projection(&g.projection),
+                })
+            })
+            .collect();
+        desc["GlobalSecondaryIndexes"] = Value::Array(gsi_json);
+    }
+    if !schema.vector_indexes.is_empty() {
+        let vec_json: Vec<Value> = schema
+            .vector_indexes
+            .iter()
+            .map(|v| {
+                serde_json::json!({
+                    "IndexName": v.name,
+                    "VectorAttribute": v.vector_attr,
+                    "Dimension": v.dimension,
+                    "DistanceMetric": format!("{:?}", v.metric).to_ascii_uppercase(),
+                    "Quantization": format!("{:?}", v.quantization),
+                    "Nlist": v.nlist,
+                })
+            })
+            .collect();
+        desc["VectorIndexes"] = Value::Array(vec_json);
+    }
+    append_extended_indexes(&mut desc, schema);
+    if let Some(ttl) = &schema.ttl {
+        desc["TimeToLiveDescription"] = serde_json::json!({
+            "AttributeName": ttl.attr_name,
+            "TimeToLiveStatus": if ttl.enabled { "ENABLED" } else { "DISABLED" },
+        });
+    }
+    desc
+}
+
+fn encode_key_schema(pk_name: &str, sk_name: Option<&str>) -> Vec<Value> {
+    let mut out = vec![serde_json::json!({
+        "AttributeName": pk_name,
+        "KeyType": "HASH",
+    })];
+    if let Some(sk) = sk_name {
+        out.push(serde_json::json!({
+            "AttributeName": sk,
+            "KeyType": "RANGE",
+        }));
+    }
+    out
+}
+
+fn encode_projection(proj: &Projection) -> Value {
+    match proj {
+        Projection::All => serde_json::json!({ "ProjectionType": "ALL" }),
+        Projection::KeysOnly => serde_json::json!({ "ProjectionType": "KEYS_ONLY" }),
+        Projection::Include(attrs) => serde_json::json!({
+            "ProjectionType": "INCLUDE",
+            "NonKeyAttributes": attrs,
+        }),
+    }
+}
+
+const fn attr_type_tag(kind: AttributeType) -> &'static str {
+    match kind {
+        AttributeType::String => "S",
+        AttributeType::Number => "N",
+        AttributeType::Binary => "B",
     }
 }

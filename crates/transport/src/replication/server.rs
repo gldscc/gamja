@@ -13,15 +13,10 @@ use std::{
     sync::Arc,
 };
 
-pub(crate) async fn handle(
-    request: RpcRequest,
-    quorum: Option<Arc<dyn QuorumReplica>>,
-    shards: Option<Arc<dyn ShardStore>>,
-    state: Arc<ServerState>,
-) -> Response<ResponseBody> {
+pub(crate) async fn handle(request: RpcRequest, state: &ServerState) -> Response<ResponseBody> {
     match request.path() {
         repl_wire::PATH_QUORUM_REPLICATE => {
-            let Some(quorum) = quorum else {
+            let Some(quorum) = state.services.quorum.clone() else {
                 return reply_error(Error::InvalidArgument(
                     "replication listener does not serve Tier 1 quorum",
                 ));
@@ -29,7 +24,7 @@ pub(crate) async fn handle(
             replicate_batch(request, quorum, state).await
         }
         repl_wire::PATH_QUORUM_FENCE => {
-            let Some(quorum) = quorum else {
+            let Some(quorum) = state.services.quorum.clone() else {
                 return reply_error(Error::InvalidArgument(
                     "replication listener does not serve Tier 1 quorum",
                 ));
@@ -37,7 +32,7 @@ pub(crate) async fn handle(
             read_fence(request, quorum, state).await
         }
         repl_wire::PATH_QUORUM_FETCH => {
-            let Some(quorum) = quorum else {
+            let Some(quorum) = state.services.quorum.clone() else {
                 return reply_error(Error::InvalidArgument(
                     "replication listener does not serve Tier 1 quorum",
                 ));
@@ -45,7 +40,7 @@ pub(crate) async fn handle(
             fetch_log(request, quorum, state).await
         }
         repl_wire::PATH_SHARD_PUT => {
-            let Some(shards) = shards else {
+            let Some(shards) = state.services.shards.clone() else {
                 return reply_error(Error::InvalidArgument(
                     "replication listener does not serve Tier 2 shards",
                 ));
@@ -53,7 +48,7 @@ pub(crate) async fn handle(
             put_shard(request, shards, state).await
         }
         repl_wire::PATH_SHARD_GET => {
-            let Some(shards) = shards else {
+            let Some(shards) = state.services.shards.clone() else {
                 return reply_error(Error::InvalidArgument(
                     "replication listener does not serve Tier 2 shards",
                 ));
@@ -61,7 +56,7 @@ pub(crate) async fn handle(
             get_shard(request, shards, state, false).await
         }
         repl_wire::PATH_SHARD_GET_RANGE => {
-            let Some(shards) = shards else {
+            let Some(shards) = state.services.shards.clone() else {
                 return reply_error(Error::InvalidArgument(
                     "replication listener does not serve Tier 2 shards",
                 ));
@@ -69,7 +64,7 @@ pub(crate) async fn handle(
             get_shard(request, shards, state, true).await
         }
         repl_wire::PATH_SHARD_HEAD => {
-            let Some(shards) = shards else {
+            let Some(shards) = state.services.shards.clone() else {
                 return reply_error(Error::InvalidArgument(
                     "replication listener does not serve Tier 2 shards",
                 ));
@@ -77,7 +72,7 @@ pub(crate) async fn handle(
             head_shard(request, shards, state).await
         }
         repl_wire::PATH_SHARD_DELETE => {
-            let Some(shards) = shards else {
+            let Some(shards) = state.services.shards.clone() else {
                 return reply_error(Error::InvalidArgument(
                     "replication listener does not serve Tier 2 shards",
                 ));
@@ -91,13 +86,13 @@ pub(crate) async fn handle(
 async fn replicate_batch(
     request: RpcRequest,
     quorum: Arc<dyn QuorumReplica>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
     let max_stream_bytes = state.config.max_stream_bytes;
     let memory_reserve = state.config.memory_reserve.clone();
     work::upload_class(
         request.into_body(),
-        &state,
+        state,
         Class::Control,
         repl_wire::REPLICATE_ENVELOPE_OVERHEAD,
         move |input| {
@@ -127,9 +122,9 @@ async fn replicate_batch(
 async fn read_fence(
     request: RpcRequest,
     quorum: Arc<dyn QuorumReplica>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
-    work::message_class(request.into_body(), &state, Class::Control, move |bytes| {
+    work::message_class(request.into_body(), state, Class::Control, move |bytes| {
         let (cmd, mut d) = Decoder::request(bytes)?;
         if cmd != repl_wire::CMD_READ_FENCE {
             return Err(Error::InvalidArgument("invalid ReadFence command"));
@@ -145,9 +140,9 @@ async fn read_fence(
 async fn fetch_log(
     request: RpcRequest,
     quorum: Arc<dyn QuorumReplica>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
-    let mut permit = match work::admit_class(&state, Class::Control, 4 * wire::FRAME_BYTES).await {
+    let mut permit = match work::admit_class(state, Class::Control, 4 * wire::FRAME_BYTES).await {
         Ok(permit) => permit,
         Err(error) => return reply_error(error),
     };
@@ -193,7 +188,7 @@ async fn fetch_log(
         ));
     }
     let charge = (wire_len as usize).min(repl_wire::MAX_FETCH_LOG_WIRE_BYTES as usize);
-    if let Err(error) = permit.extend(&state, charge) {
+    if let Err(error) = permit.extend(state, charge) {
         return reply_error(error);
     }
     work::stream(permit, wire_len, move |output| {
@@ -271,12 +266,12 @@ impl Read for VerifyingShardReader<'_> {
 async fn put_shard(
     request: RpcRequest,
     shards: Arc<dyn ShardStore>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
     let max_stream_bytes = state.config.max_stream_bytes;
     work::upload_class(
         request.into_body(),
-        &state,
+        state,
         Class::Background,
         repl_wire::PUT_SHARD_PREFIX_BYTES,
         move |input| {
@@ -300,10 +295,10 @@ async fn put_shard(
 async fn get_shard(
     request: RpcRequest,
     shards: Arc<dyn ShardStore>,
-    state: Arc<ServerState>,
+    state: &ServerState,
     is_range: bool,
 ) -> Response<ResponseBody> {
-    let permit = match work::admit_class(&state, Class::Background, 4 * wire::FRAME_BYTES).await {
+    let permit = match work::admit_class(state, Class::Background, 4 * wire::FRAME_BYTES).await {
         Ok(permit) => permit,
         Err(error) => return reply_error(error),
     };
@@ -395,11 +390,11 @@ async fn get_shard(
 async fn head_shard(
     request: RpcRequest,
     shards: Arc<dyn ShardStore>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
     work::message_class(
         request.into_body(),
-        &state,
+        state,
         Class::Background,
         move |bytes| {
             let (cmd, mut d) = Decoder::request(bytes)?;
@@ -425,11 +420,11 @@ async fn head_shard(
 async fn delete_shard(
     request: RpcRequest,
     shards: Arc<dyn ShardStore>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
     work::message_class(
         request.into_body(),
-        &state,
+        state,
         Class::Background,
         move |bytes| {
             let (cmd, mut d) = Decoder::request(bytes)?;

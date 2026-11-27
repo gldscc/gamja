@@ -366,8 +366,8 @@ mod tests {
 
         let root = tempfile::tempdir()?;
         let image = root.path().join("source.img");
-        let limits = Limits::default();
-        let source = Pool::create_image(&image, 16 << 20, limits.clone())?;
+        let limits = Limits::default;
+        let source = Pool::create_image(&image, 16 << 20, limits())?;
         let data = vec![7; 64 << 10];
         let object = source.user_objects().put_object_bytes(
             DATASET,
@@ -381,11 +381,8 @@ mod tests {
 
         // 1. Copy validates before publication, preserves existing dir on error, and reopens independently.
         let original = image_hash(&image)?;
-        let source = OfflinePool::open_for_object_owner_copy(
-            std::slice::from_ref(&image),
-            None,
-            limits.clone(),
-        )?;
+        let source =
+            OfflinePool::open_for_object_owner_copy(std::slice::from_ref(&image), None, limits())?;
         let verify = |copied: &Pool| {
             assert_eq!(copied.user_objects().head_object(DATASET, "mango")?, object);
             let mut readback = Vec::new();
@@ -440,19 +437,18 @@ mod tests {
         let moved_paths = std::slice::from_ref(&moved_img);
         let before_rebase = image_hash(&moved_img)?;
         assert!(matches!(
-            OfflinePool::rebase_object_owner_copy(moved_paths, None, limits.clone(), |pool| {
+            OfflinePool::rebase_object_owner_copy(moved_paths, None, limits(), |pool| {
                 verify(pool)?;
                 Err::<(), _>(Error::Conflict("test rejected owner validation".into()))
             }),
             Err(Error::Conflict(_))
         ));
         assert_eq!(image_hash(&moved_img)?, before_rebase);
-        let cut =
-            OfflinePool::rebase_object_owner_copy(moved_paths, None, limits.clone(), |pool| {
-                verify(pool)?;
-                pool.raw_store().generation()
-            })?;
-        let reopened = OfflinePool::open_for_object_owner_copy(moved_paths, None, limits.clone())?;
+        let cut = OfflinePool::rebase_object_owner_copy(moved_paths, None, limits(), |pool| {
+            verify(pool)?;
+            pool.raw_store().generation()
+        })?;
+        let reopened = OfflinePool::open_for_object_owner_copy(moved_paths, None, limits())?;
         assert_ne!(reopened.object_store_instance()?, source_instance);
         assert_eq!(reopened.raw_store().generation()?, cut);
         verify(&reopened)?;
@@ -463,7 +459,7 @@ mod tests {
             let role_img = root
                 .path()
                 .join(if files { "files.img" } else { "block.img" });
-            let source = Pool::create_image(&role_img, 16 << 20, limits.clone())?;
+            let source = Pool::create_image(&role_img, 16 << 20, limits())?;
             if files {
                 source.filesystem(DATASET, true)?;
             } else {
@@ -475,18 +471,18 @@ mod tests {
             }
             drop(source);
             assert!(matches!(
-                OfflinePool::open_for_object_owner_copy(&[role_img], None, limits.clone()),
+                OfflinePool::open_for_object_owner_copy(&[role_img], None, limits()),
                 Err(Error::InvalidArgument(_))
             ));
         }
 
         let shared = root.path().join("shared.img");
-        drop(Pool::create_image(&shared, 16 << 20, limits.clone())?);
-        let owner = Owner::open_for_serving(std::slice::from_ref(&shared), None, limits.clone())?;
-        let runtime = owner.runtime().clone();
+        drop(Pool::create_image(&shared, 16 << 20, limits())?);
+        let owner = Owner::open_for_serving(std::slice::from_ref(&shared), None, limits())?;
+        let runtime = owner.runtime();
         let stop = Arc::new(AtomicBool::new(false));
-        let worker_rt = runtime.clone();
-        let worker_stop = stop.clone();
+        let worker_rt = Arc::clone(runtime);
+        let worker_stop = Arc::clone(&stop);
         let dispatch = thread::spawn(move || {
             while !worker_stop.load(Ordering::Acquire) {
                 let _ = worker_rt.dispatch_batch(Duration::from_millis(5));
@@ -504,27 +500,20 @@ mod tests {
         stop.store(true, Ordering::Release);
         let _ = runtime.close_admission();
         dispatch.join().unwrap();
-        drop((runtime, owner));
+        drop(owner);
 
         let before = image_hash(&shared)?;
         assert!(matches!(
-            OfflinePool::open_for_object_owner_copy(
-                std::slice::from_ref(&shared),
-                None,
-                limits.clone(),
-            ),
+            OfflinePool::open_for_object_owner_copy(std::slice::from_ref(&shared), None, limits(),),
             Err(Error::Conflict(_))
         ));
         assert_eq!(image_hash(&shared)?, before);
 
-        let settled = OfflinePool::open(std::slice::from_ref(&shared), None, limits.clone())?;
+        let settled = OfflinePool::open(std::slice::from_ref(&shared), None, limits())?;
         let src_approval = settled.shared_anchor()?;
         drop(settled);
-        let source = OfflinePool::open_for_object_owner_copy(
-            std::slice::from_ref(&shared),
-            None,
-            limits.clone(),
-        )?;
+        let source =
+            OfflinePool::open_for_object_owner_copy(std::slice::from_ref(&shared), None, limits())?;
         let copied_dir = root.path().join("copied-bound-s3");
         let copied_img = source.prepare_object_owner_copy(&copied_dir, |pool| {
             let mut out = Vec::new();
@@ -537,7 +526,7 @@ mod tests {
 
         fs::remove_file(&shared)?;
         fs::remove_dir_all(&src_approval)?;
-        let reopened = OfflinePool::open_for_object_owner_copy(&[copied_img], None, limits)?;
+        let reopened = OfflinePool::open_for_object_owner_copy(&[copied_img], None, limits())?;
         let mut out = Vec::new();
         reopened
             .user_objects()

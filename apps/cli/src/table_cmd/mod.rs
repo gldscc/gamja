@@ -9,9 +9,10 @@ mod vector_specs;
 mod tests;
 
 use crate::{
-    decode_hex, number,
-    output::{OutputFormat, print_output},
-    remote::ConnectionFlags,
+    ArgCursor, decode_hex, number,
+    output::OutputFormat,
+    read_tls_dir,
+    remote::{ConnectionFlags, RemoteTarget},
     text,
 };
 use contracts::{
@@ -63,24 +64,14 @@ fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
     let ctrl = conn.connect_controller()?;
     let mut limit: usize = 100;
     let mut exclusive_start_table_name: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match text(&args[i])? {
-            "--limit" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--limit requires a count (1..=256)"))?;
-                limit = number(v)?;
-                i += 2;
-            }
+    let mut cursor = ArgCursor::new(args);
+    while let Some(flag) = cursor.next_flag()? {
+        match flag {
+            "--limit" => limit = cursor.next_num("--limit requires a count (1..=256)")?,
             "--start-after" => {
-                let v = args.get(i + 1).ok_or(Error::InvalidArgument(
-                    "--start-after requires a table name",
-                ))?;
-                let name = text(v)?.to_owned();
+                let name = cursor.next_string("--start-after requires a table name")?;
                 TableName::validate_str(&name)?;
                 exclusive_start_table_name = Some(name);
-                i += 2;
             }
             _ => {
                 return Err(Error::InvalidArgument(
@@ -93,42 +84,33 @@ fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
         exclusive_start_table_name,
         limit,
     };
-    let reply = ctrl.list_tables(&req)?;
-    print_output(format, &reply)
+    format.present(&ctrl.list_tables(&req)?)
 }
 
 fn cmd_describe(conn: &ConnectionFlags, table: &str, format: OutputFormat) -> Result<()> {
-    if conn.has_controller() {
-        let ctrl = conn.connect_controller()?;
-        let desc = resolve_controller_table(&ctrl, table)?;
-        let metrics = collect_controller_table_metrics(conn, &ctrl, &desc);
-        return print_output(
-            format,
-            &serde_json::json!({
+    match conn.connect_target()? {
+        RemoteTarget::Controller(ctrl) => {
+            let desc = resolve_controller_table(&ctrl, table)?;
+            let metrics = collect_controller_table_metrics(conn, &ctrl, &desc);
+            format.present(&serde_json::json!({
                 "schema": desc.schema,
                 "directory": desc.directory,
                 "metrics": metrics,
-            }),
-        );
-    }
-    if conn.has_agent() {
-        let pool = build_direct_pool(conn)?;
-        let client = pool.table_client()?;
-        let schema = resolve_agent_schema(&client, table)?;
-        let directory = client.get_directory(schema.id)?;
-        let metrics = client.table_metrics(schema.id).ok();
-        return print_output(
-            format,
-            &serde_json::json!({
+            }))
+        }
+        RemoteTarget::Agent(_) => {
+            let pool = build_direct_pool(conn)?;
+            let client = pool.table_client()?;
+            let schema = resolve_agent_schema(&client, table)?;
+            let directory = client.get_directory(schema.id)?;
+            let metrics = client.table_metrics(schema.id).ok();
+            format.present(&serde_json::json!({
                 "schema": schema,
                 "directory": directory,
                 "metrics": metrics,
-            }),
-        );
+            }))
+        }
     }
-    Err(Error::InvalidArgument(
-        "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent)",
-    ))
 }
 
 fn cmd_split_partition(
@@ -157,8 +139,7 @@ fn cmd_split_partition(
         split_key,
         expected_epoch,
     };
-    let reply = ctrl.split_partition(&req)?;
-    print_output(format, &reply)
+    format.present(&ctrl.split_partition(&req)?)
 }
 
 fn cmd_compact_vectors(
@@ -169,32 +150,28 @@ fn cmd_compact_vectors(
     format: OutputFormat,
 ) -> Result<()> {
     let partition_id = parse_compact_flags(args)?;
-    if conn.has_controller() {
-        let ctrl = conn.connect_controller()?;
-        let desc = resolve_controller_table(&ctrl, table)?;
-        let req = CompactVectorsReq {
-            table_id: desc.schema.id,
-            index_name: index_name.to_owned(),
-            partition_id,
-        };
-        let reply = ctrl.compact_table_vectors(&req)?;
-        return print_output(format, &reply);
+    match conn.connect_target()? {
+        RemoteTarget::Controller(ctrl) => {
+            let desc = resolve_controller_table(&ctrl, table)?;
+            let req = CompactVectorsReq {
+                table_id: desc.schema.id,
+                index_name: index_name.to_owned(),
+                partition_id,
+            };
+            format.present(&ctrl.compact_table_vectors(&req)?)
+        }
+        RemoteTarget::Agent(_) => {
+            let pool = build_direct_pool(conn)?;
+            let client = pool.table_client()?;
+            let schema = resolve_agent_schema(&client, table)?;
+            let req = CompactVectorsReq {
+                table_id: schema.id,
+                index_name: index_name.to_owned(),
+                partition_id,
+            };
+            format.present(&client.compact_vectors(&req)?)
+        }
     }
-    if conn.has_agent() {
-        let pool = build_direct_pool(conn)?;
-        let client = pool.table_client()?;
-        let schema = resolve_agent_schema(&client, table)?;
-        let req = CompactVectorsReq {
-            table_id: schema.id,
-            index_name: index_name.to_owned(),
-            partition_id,
-        };
-        let reply = client.compact_vectors(&req)?;
-        return print_output(format, &reply);
-    }
-    Err(Error::InvalidArgument(
-        "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent)",
-    ))
 }
 
 pub(super) fn parse_split_flags(
@@ -203,29 +180,15 @@ pub(super) fn parse_split_flags(
     let mut split_key: Option<String> = None;
     let mut split_key_hex: Option<String> = None;
     let mut expected_epoch: Option<u64> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match text(&args[i])? {
-            "--split-key" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--split-key requires a value"))?;
-                split_key = Some(text(v)?.to_owned());
-                i += 2;
-            }
+    let mut cursor = ArgCursor::new(args);
+    while let Some(flag) = cursor.next_flag()? {
+        match flag {
+            "--split-key" => split_key = Some(cursor.next_string("--split-key requires a value")?),
             "--split-key-hex" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--split-key-hex requires hex bytes"))?;
-                split_key_hex = Some(text(v)?.to_owned());
-                i += 2;
+                split_key_hex = Some(cursor.next_string("--split-key-hex requires hex bytes")?);
             }
             "--expected-epoch" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--expected-epoch requires a number"))?;
-                expected_epoch = Some(number(v)?);
-                i += 2;
+                expected_epoch = Some(cursor.next_num("--expected-epoch requires a number")?);
             }
             _ => {
                 return Err(Error::InvalidArgument(
@@ -251,13 +214,14 @@ pub(super) fn parse_compact_flags(args: &[OsString]) -> Result<Option<PartitionI
     }
 }
 
-pub(super) fn resolve_controller_table(
-    ctrl: &ControllerClient,
+fn resolve_by_name_or_id<T>(
     table: &str,
-) -> Result<DescribeTableReply> {
+    by_name: impl FnOnce(&str) -> Result<T>,
+    by_id: impl FnOnce(TableId) -> Result<T>,
+) -> Result<T> {
     if TableName::validate_str(table).is_ok() {
-        match ctrl.describe_table(&DescribeTableRequest::by_name(table)) {
-            Ok(reply) => return Ok(reply),
+        match by_name(table) {
+            Ok(val) => return Ok(val),
             Err(Error::NotFound) => {}
             Err(err) => return Err(err),
         }
@@ -265,30 +229,32 @@ pub(super) fn resolve_controller_table(
     if let Ok(raw_id) = table.trim().parse::<u64>()
         && raw_id > 0
     {
-        return ctrl.describe_table(&DescribeTableRequest::by_id(TableId(raw_id)));
+        return by_id(TableId(raw_id));
     }
     TableName::validate_str(table)?;
     Err(Error::NotFound)
+}
+
+pub(super) fn resolve_controller_table(
+    ctrl: &ControllerClient,
+    table: &str,
+) -> Result<DescribeTableReply> {
+    resolve_by_name_or_id(
+        table,
+        |name| ctrl.describe_table(&DescribeTableRequest::by_name(name)),
+        |id| ctrl.describe_table(&DescribeTableRequest::by_id(id)),
+    )
 }
 
 pub(super) fn resolve_agent_schema(
     client: &impl PartitionDirectoryPort,
     table: &str,
 ) -> Result<TableSchema> {
-    if let Ok(name) = TableName::parse(table) {
-        match client.get_table_schema_by_name(&name) {
-            Ok(schema) => return Ok(schema),
-            Err(Error::NotFound) => {}
-            Err(err) => return Err(err),
-        }
-    }
-    if let Ok(raw_id) = table.trim().parse::<u64>()
-        && raw_id > 0
-    {
-        return client.get_table_schema(TableId(raw_id));
-    }
-    TableName::validate_str(table)?;
-    Err(Error::NotFound)
+    resolve_by_name_or_id(
+        table,
+        |name| client.get_table_schema_by_name(&TableName::parse(name)?),
+        |id| client.get_table_schema(id),
+    )
 }
 
 pub(super) fn encode_split_key_for_schema(schema: &TableSchema, raw: &str) -> Result<Vec<u8>> {
@@ -329,9 +295,7 @@ pub(super) fn build_controller_agent_pool(
         .pki_dir
         .as_deref()
         .unwrap_or(Path::new(DEFAULT_PKI_DIR));
-    let ca = std::fs::read(pki_dir.join("ca.crt"))?;
-    let cert = std::fs::read(pki_dir.join("tls.crt"))?;
-    let key = std::fs::read(pki_dir.join("tls.key"))?;
+    let (ca, cert, key) = read_tls_dir(pki_dir)?;
     let cfg = AgentPoolConfig::mtls(&ca, &cert, &key)?;
     let endpoints = endpoints_from_records(&snap.agents);
     if endpoints.is_empty() {
@@ -364,9 +328,7 @@ pub(super) fn build_direct_pool(conn: &ConnectionFlags) -> Result<AgentPool> {
     ))?;
     let tls_dir = conn.tls_dir.as_deref().or(conn.pki_dir.as_deref());
     let cfg = if let Some(dir) = tls_dir {
-        let ca = std::fs::read(dir.join("ca.crt"))?;
-        let cert = std::fs::read(dir.join("tls.crt"))?;
-        let key = std::fs::read(dir.join("tls.key"))?;
+        let (ca, cert, key) = read_tls_dir(dir)?;
         let mut mtls = AgentPoolConfig::mtls(&ca, &cert, &key)?;
         if let Some(tok) = &conn.token {
             mtls = mtls.with_token(tok.clone());

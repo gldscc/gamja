@@ -1,10 +1,10 @@
 //! Operational DX commands: `top`, `events watch`, `hook`, `placement policy`, and `ask`.
 
 use crate::{
+    ArgCursor,
     http_client::{console_login, http_post_json, origin_of, stream_sse},
-    number,
-    output::{OutputFormat, print_output},
-    remote::ConnectionFlags,
+    output::{OutputFormat, print_json_bytes},
+    remote::{ConnectionFlags, RemoteTarget},
     text,
 };
 use contracts::{
@@ -32,34 +32,17 @@ pub fn run_top(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
     let mut interval_ms: u64 = 1000;
     let mut iterations: usize = 1;
     let mut has_iterations = false;
-    let mut i = 0;
-    while i < args.len() {
-        match text(&args[i])? {
+    let mut cursor = ArgCursor::new(args);
+    while let Some(flag) = cursor.next_flag()? {
+        match flag {
             "--window" | "-w" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--window requires 1m, 5m, or 1h"))?;
-                window = parse_window(text(v)?)?;
-                i += 2;
+                window = cursor.next_parsed("--window requires 1m, 5m, or 1h", parse_window)?;
             }
-            "--once" => {
-                once = true;
-                i += 1;
-            }
-            "--interval-ms" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--interval-ms requires ms"))?;
-                interval_ms = number(v)?;
-                i += 2;
-            }
+            "--once" => once = true,
+            "--interval-ms" => interval_ms = cursor.next_num("--interval-ms requires ms")?,
             "--iterations" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--iterations requires a count"))?;
-                iterations = number(v)?;
+                iterations = cursor.next_num("--iterations requires a count")?;
                 has_iterations = true;
-                i += 2;
             }
             _ => {
                 return Err(Error::InvalidArgument(
@@ -77,32 +60,15 @@ pub fn run_top(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
         10
     };
 
-    if conn.has_controller() {
-        let ctrl = conn.connect_controller()?;
-        for iter in 0..max_iters {
-            let summary = ctrl.cluster_telemetry(window)?;
-            print_output(format, &summary)?;
-            if iter + 1 < max_iters {
-                thread::sleep(Duration::from_millis(interval_ms.max(100)));
-            }
+    match conn.connect_target()? {
+        RemoteTarget::Controller(ctrl) => poll_repeat(max_iters, interval_ms, || {
+            format.present(&ctrl.cluster_telemetry(window)?)
+        }),
+        RemoteTarget::Agent(agent) => {
+            use contracts::agent::AgentAdmin;
+            poll_repeat(max_iters, interval_ms, || format.present(&agent.status()?))
         }
-        return Ok(());
     }
-    if conn.has_agent() {
-        let agent = conn.connect_agent()?;
-        use contracts::agent::AgentAdmin;
-        for iter in 0..max_iters {
-            let status = agent.status()?;
-            print_output(format, &status)?;
-            if iter + 1 < max_iters {
-                thread::sleep(Duration::from_millis(interval_ms.max(100)));
-            }
-        }
-        return Ok(());
-    }
-    Err(Error::InvalidArgument(
-        "gamja top requires GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent)",
-    ))
 }
 
 pub fn run_events(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
@@ -125,65 +91,25 @@ pub fn run_events(conn: &ConnectionFlags, args: &[OsString], format: OutputForma
     let mut sse_url: Option<String> = None;
     let mut interval_ms: u64 = 1000;
     let mut max_polls: usize = 1;
-    let mut i = 0;
-    while i < rest.len() {
-        match text(&rest[i])? {
-            "--since-seq" => {
-                let v = rest
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--since-seq requires a number"))?;
-                since_seq = number(v)?;
-                i += 2;
-            }
-            "--limit" => {
-                let v = rest
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--limit requires a number"))?;
-                limit = number(v)?;
-                i += 2;
-            }
+    let mut cursor = ArgCursor::new(rest);
+    while let Some(flag) = cursor.next_flag()? {
+        match flag {
+            "--since-seq" => since_seq = cursor.next_num("--since-seq requires a number")?,
+            "--limit" => limit = cursor.next_num("--limit requires a number")?,
             "--severity" => {
-                let v = rest.get(i + 1).ok_or(Error::InvalidArgument(
-                    "--severity requires info|warning|critical",
-                ))?;
-                min_severity = Some(parse_severity(text(v)?)?);
-                i += 2;
+                min_severity = Some(
+                    cursor
+                        .next_parsed("--severity requires info|warning|critical", parse_severity)?,
+                );
             }
             "--type" => {
-                let v = rest
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--type requires an event prefix"))?;
-                type_prefix = Some(text(v)?.to_owned());
-                i += 2;
+                type_prefix = Some(cursor.next_string("--type requires an event prefix")?);
             }
-            "--once" => {
-                once = true;
-                i += 1;
-            }
-            "--interval-ms" => {
-                let v = rest
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--interval-ms requires ms"))?;
-                interval_ms = number(v)?;
-                i += 2;
-            }
-            "--max-polls" => {
-                let v = rest
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--max-polls requires count"))?;
-                max_polls = number(v)?;
-                i += 2;
-            }
-            "--sse" => {
-                let v = rest
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--sse requires an http:// URL"))?;
-                sse_url = Some(text(v)?.to_owned());
-                i += 2;
-            }
-            _ => {
-                return Err(Error::InvalidArgument("unknown events watch flag"));
-            }
+            "--once" => once = true,
+            "--interval-ms" => interval_ms = cursor.next_num("--interval-ms requires ms")?,
+            "--max-polls" => max_polls = cursor.next_num("--max-polls requires count")?,
+            "--sse" => sse_url = Some(cursor.next_string("--sse requires an http:// URL")?),
+            _ => return Err(Error::InvalidArgument("unknown events watch flag")),
         }
     }
 
@@ -208,15 +134,15 @@ pub fn run_events(conn: &ConnectionFlags, args: &[OsString], format: OutputForma
             }
             Ok(true)
         })?;
-        return print_output(format, &collected);
+        return format.present(&collected);
     }
 
     let ctrl = conn.connect_controller()?;
     let polls = if once { 1 } else { max_polls.max(1) };
-    let mut cursor = since_seq;
+    let mut cursor_seq = since_seq;
     let mut emitted = Vec::new();
-    for poll in 0..polls {
-        let records = match ctrl.list_outbox_events(cursor, limit) {
+    poll_repeat(polls, interval_ms, || {
+        let records = match ctrl.list_outbox_events(cursor_seq, limit) {
             Ok(recs) => recs,
             Err(_) => {
                 // Fallback to ring list if outbox is not mounted on older peers.
@@ -232,40 +158,28 @@ pub fn run_events(conn: &ConnectionFlags, args: &[OsString], format: OutputForma
             }
         };
         for rec in records {
-            cursor = cursor.max(rec.seq);
+            cursor_seq = cursor_seq.max(rec.seq);
             if event_matches(&rec.event, min_severity, type_prefix.as_deref()) {
                 emitted.push(rec);
             }
         }
-        if poll + 1 < polls {
-            thread::sleep(Duration::from_millis(interval_ms.max(100)));
-        }
-    }
-    print_output(format, &emitted)
+        Ok(())
+    })?;
+    format.present(&emitted)
 }
 
 pub fn run_hook(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let ctrl = conn.connect_controller()?;
     match args {
-        [sub] if sub == "list" => {
-            let hooks = ctrl.list_hooks()?;
-            print_output(format, &hooks)
-        }
+        [sub] if sub == "list" => format.present(&ctrl.list_hooks()?),
         [sub, rest @ ..] if sub == "add" => {
             let req = parse_hook_add_flags(rest)?;
-            let saved = ctrl.upsert_hook(&req)?;
-            print_output(format, &saved)
+            format.present(&ctrl.upsert_hook(&req)?)
         }
         [sub, id_os] if sub == "delete" => {
             let hook_id = text(id_os)?;
             ctrl.delete_hook(hook_id)?;
-            print_output(
-                format,
-                &json!({
-                    "deleted": true,
-                    "hook_id": hook_id,
-                }),
-            )
+            format.present(&json!({ "deleted": true, "hook_id": hook_id }))
         }
         [sub, id_os, rest @ ..] if sub == "test" => {
             let hook_id = text(id_os)?;
@@ -276,8 +190,7 @@ pub fn run_hook(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat)
                 .find(|h| h.id == hook_id)
                 .ok_or(Error::NotFound)?;
             found.validate()?;
-            let console_url = console_override.or_else(|| conn.console_url.clone());
-            if let Some(base) = console_url {
+            if let Some(base) = console_override.or_else(|| conn.console_url.clone()) {
                 let origin = origin_of(&base)?;
                 let url = format!("{origin}/console/api/hooks/test");
                 let resp = http_post_json(
@@ -289,67 +202,36 @@ pub fn run_hook(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat)
                 if resp.status < 300 {
                     let parsed: Value = serde_json::from_slice(&resp.body)
                         .unwrap_or_else(|_| json!({ "status": resp.status }));
-                    return print_output(format, &parsed);
+                    return format.present(&parsed);
                 }
             }
-            print_output(
-                format,
-                &json!({
-                    "hook_id": found.id,
-                    "preset": found.preset,
-                    "url": found.url,
-                    "validated": true,
-                    "test_event_type": "io.gamja.hook.test",
-                }),
-            )
+            format.present(&json!({
+                "hook_id": found.id,
+                "preset": found.preset,
+                "url": found.url,
+                "validated": true,
+                "test_event_type": "io.gamja.hook.test",
+            }))
         }
-        [sub] if sub == "dlq" => {
-            let dlq = ctrl.list_hook_dlq()?;
-            print_output(format, &dlq)
-        }
+        [sub] if sub == "dlq" => format.present(&ctrl.list_hook_dlq()?),
         [sub, rest @ ..] if sub == "replay" => {
             if let [entry_os] = rest {
-                let entry_id = text(entry_os)?;
-                let rec = ctrl.replay_hook_dlq(entry_id)?;
-                return print_output(format, &rec);
+                return format.present(&ctrl.replay_hook_dlq(text(entry_os)?)?);
             }
             let mut req = OutboxReplayRequest::default();
-            let mut i = 0;
-            while i < rest.len() {
-                match text(&rest[i])? {
-                    "--from-seq" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--from-seq requires number"))?;
-                        req.from_seq = number(v)?;
-                        i += 2;
-                    }
-                    "--to-seq" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--to-seq requires number"))?;
-                        req.to_seq = Some(number(v)?);
-                        i += 2;
-                    }
+            let mut cursor = ArgCursor::new(rest);
+            while let Some(flag) = cursor.next_flag()? {
+                match flag {
+                    "--from-seq" => req.from_seq = cursor.next_num("--from-seq requires number")?,
+                    "--to-seq" => req.to_seq = Some(cursor.next_num("--to-seq requires number")?),
                     "--hook-id" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--hook-id requires id"))?;
-                        req.hook_id = Some(text(v)?.to_owned());
-                        i += 2;
+                        req.hook_id = Some(cursor.next_string("--hook-id requires id")?);
                     }
-                    "--limit" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--limit requires count"))?;
-                        req.limit = number(v)?;
-                        i += 2;
-                    }
+                    "--limit" => req.limit = cursor.next_num("--limit requires count")?,
                     _ => return Err(Error::InvalidArgument(HOOK_USAGE)),
                 }
             }
-            let replayed = ctrl.replay_outbox(&req)?;
-            print_output(format, &replayed)
+            format.present(&ctrl.replay_outbox(&req)?)
         }
         _ => Err(Error::InvalidArgument(HOOK_USAGE)),
     }
@@ -366,13 +248,10 @@ pub fn run_placement(
             let ctrl = conn.connect_controller()?;
             let policy = ctrl.get_placement_policy(policy_id)?;
             let erasure = ctrl.get_erasure_status().ok();
-            print_output(
-                format,
-                &json!({
-                    "policy": policy,
-                    "erasure_status": erasure,
-                }),
-            )
+            format.present(&json!({
+                "policy": policy,
+                "erasure_status": erasure,
+            }))
         }
         _ => Err(Error::InvalidArgument(
             "usage: gamja placement policy [policy-id]",
@@ -382,54 +261,27 @@ pub fn run_placement(
 
 pub fn run_ask(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let mut console_url = conn.console_url.clone();
-    let mut username = env::var("GAMJA_CONSOLE_USER").ok();
-    let mut password = env::var("GAMJA_CONSOLE_PASSWORD").ok();
+    let username = env::var("GAMJA_CONSOLE_USER").ok();
+    let password = env::var("GAMJA_CONSOLE_PASSWORD").ok();
     let mut cookie = env::var("GAMJA_CONSOLE_COOKIE").ok();
     let mut csrf = env::var("GAMJA_CONSOLE_CSRF").ok();
+    let mut user_arg = username;
+    let mut pass_arg = password;
     let mut question_parts = Vec::new();
 
-    let mut i = 0;
-    while i < args.len() {
-        match text(&args[i])? {
+    let mut cursor = ArgCursor::new(args);
+    while let Some(arg) = cursor.next_flag()? {
+        match arg {
             "--console" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--console requires an HTTP URL"))?;
-                console_url = Some(text(v)?.to_owned());
-                i += 2;
+                console_url = Some(cursor.next_string("--console requires an HTTP URL")?);
             }
-            "--username" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--username requires a user"))?;
-                username = Some(text(v)?.to_owned());
-                i += 2;
-            }
+            "--username" => user_arg = Some(cursor.next_string("--username requires a user")?),
             "--password" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--password requires a password"))?;
-                password = Some(text(v)?.to_owned());
-                i += 2;
+                pass_arg = Some(cursor.next_string("--password requires a password")?);
             }
-            "--cookie" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--cookie requires a header value"))?;
-                cookie = Some(text(v)?.to_owned());
-                i += 2;
-            }
-            "--csrf" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--csrf requires a token"))?;
-                csrf = Some(text(v)?.to_owned());
-                i += 2;
-            }
-            other => {
-                question_parts.push(other.to_owned());
-                i += 1;
-            }
+            "--cookie" => cookie = Some(cursor.next_string("--cookie requires a header value")?),
+            "--csrf" => csrf = Some(cursor.next_string("--csrf requires a token")?),
+            other => question_parts.push(other.to_owned()),
         }
     }
 
@@ -446,7 +298,7 @@ pub fn run_ask(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
     let timeout = Duration::from_secs(30);
 
     if cookie.is_none()
-        && let (Some(u), Some(p)) = (username.as_deref(), password.as_deref())
+        && let (Some(u), Some(p)) = (user_arg.as_deref(), pass_arg.as_deref())
     {
         let sess = console_login(&origin, u, p, timeout)?;
         cookie = sess.cookie;
@@ -481,9 +333,22 @@ pub fn run_ask(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
         )))));
     }
 
-    let parsed: Value = serde_json::from_slice(&resp.body)
-        .map_err(|_| Error::Corruption("invalid autopilot JSON response".into()))?;
-    print_output(format, &parsed)
+    print_json_bytes(format, &resp.body, "invalid autopilot JSON response")
+}
+
+fn poll_repeat(
+    max_iters: usize,
+    interval_ms: u64,
+    mut step: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let delay = Duration::from_millis(interval_ms.max(100));
+    for iter in 0..max_iters {
+        step()?;
+        if iter + 1 < max_iters {
+            thread::sleep(delay);
+        }
+    }
+    Ok(())
 }
 
 fn parse_window(raw: &str) -> Result<RollupWindow> {
@@ -558,76 +423,32 @@ fn parse_hook_add_flags(args: &[OsString]) -> Result<HookUpsertRequest> {
     let mut dedup_window_secs: u64 = 0;
     let mut filter = HookEventFilter::default();
 
-    let mut i = 0;
-    while i < args.len() {
-        match text(&args[i])? {
-            "--id" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--id requires value"))?;
-                id = Some(text(v)?.to_owned());
-                i += 2;
-            }
-            "--name" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--name requires value"))?;
-                name = Some(text(v)?.to_owned());
-                i += 2;
-            }
-            "--url" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--url requires value"))?;
-                url = Some(text(v)?.to_owned());
-                i += 2;
-            }
-            "--preset" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--preset requires value"))?;
-                preset = parse_preset(text(v)?)?;
-                i += 2;
-            }
-            "--secret" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--secret requires value"))?;
-                secret = Some(text(v)?.to_owned());
-                i += 2;
-            }
+    let mut cursor = ArgCursor::new(args);
+    while let Some(flag) = cursor.next_flag()? {
+        match flag {
+            "--id" => id = Some(cursor.next_string("--id requires value")?),
+            "--name" => name = Some(cursor.next_string("--name requires value")?),
+            "--url" => url = Some(cursor.next_string("--url requires value")?),
+            "--preset" => preset = cursor.next_parsed("--preset requires value", parse_preset)?,
+            "--secret" => secret = Some(cursor.next_string("--secret requires value")?),
             "--dedup-secs" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--dedup-secs requires seconds"))?;
-                dedup_window_secs = number(v)?;
-                i += 2;
+                dedup_window_secs = cursor.next_num("--dedup-secs requires seconds")?;
             }
             "--min-severity" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--min-severity requires severity"))?;
-                filter.min_severity = parse_severity(text(v)?)?;
-                i += 2;
+                filter.min_severity =
+                    cursor.next_parsed("--min-severity requires severity", parse_severity)?;
             }
             "--event-type" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--event-type requires pattern"))?;
-                filter.event_types.push(text(v)?.to_owned());
-                i += 2;
+                filter
+                    .event_types
+                    .push(cursor.next_string("--event-type requires pattern")?);
             }
             "--subject" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--subject requires pattern"))?;
-                filter.subjects.push(text(v)?.to_owned());
-                i += 2;
+                filter
+                    .subjects
+                    .push(cursor.next_string("--subject requires pattern")?);
             }
-            "--disabled" => {
-                enabled = false;
-                i += 1;
-            }
+            "--disabled" => enabled = false,
             _ => return Err(Error::InvalidArgument(HOOK_USAGE)),
         }
     }

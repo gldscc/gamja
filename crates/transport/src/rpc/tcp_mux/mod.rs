@@ -177,6 +177,7 @@ async fn serve_connection_inner<R: AsyncRead + Unpin>(
     peer: Option<PeerConnection>,
     timeout: Duration,
 ) {
+    let peer = peer.map(Arc::new);
     #[derive(Clone)]
     enum StreamSink {
         Open(mpsc::Sender<Result<Bytes>>),

@@ -35,9 +35,12 @@ pub(crate) fn checkpoint_batch_limit(store: &Store) -> usize {
 pub struct Pool {
     pub(crate) store: Arc<Store>,
     pub(crate) metadata: Arc<MetadataStore>,
-    pub(crate) system_metadata: Arc<MetadataStore>,
     pub(crate) blob: Arc<NativeBlob>,
     pub(crate) objects: Arc<Objects>,
+    system_objects: Arc<Objects>,
+    default_user_objects: Arc<dyn contracts::ObjectService>,
+    zero_threshold_user_objects: Arc<dyn contracts::ObjectService>,
+    protocol_service: Arc<dyn contracts::ObjectService>,
     files: Mutex<BTreeMap<DatasetId, Weak<Files>>>,
     files_approval: Mutex<Option<FilesApprovalFactory>>,
     records: Mutex<BTreeMap<String, Weak<crate::protocol::Records>>>,
@@ -116,28 +119,24 @@ impl Pool {
             ));
         }
         let store = Arc::new(Store::new(group, limits)?);
-        let blob = Arc::new(NativeBlob::initialize(store.clone())?);
+        let blob = Arc::new(NativeBlob::initialize(Arc::clone(&store))?);
+        let allocator = Arc::clone(&blob) as Arc<dyn contracts::OperationAllocator>;
         let metadata = Arc::new(
-            MetadataStore::initialize(kv::Database::raw(store.clone(), b"metadata")?)?
-                .with_operation_allocator(blob.clone()),
+            MetadataStore::initialize(kv::Database::raw(Arc::clone(&store), b"metadata")?)?
+                .with_operation_allocator(Arc::clone(&allocator)),
         );
         let system_metadata = Arc::new(
-            MetadataStore::initialize(kv::Database::raw(store.clone(), b"system_metadata")?)?
-                .with_operation_allocator(blob.clone()),
+            MetadataStore::initialize(kv::Database::raw(Arc::clone(&store), b"system_metadata")?)?
+                .with_operation_allocator(allocator),
         );
         store.transaction(|tx| tx.put(FORMAT_KEY, FORMAT))?;
-        let objects = Arc::new(storage::Storage::new(metadata.clone(), blob.clone()));
-        Ok(Self {
+        Ok(Self::from_components(
             store,
+            blob,
             metadata,
             system_metadata,
-            blob,
-            objects,
-            files: Mutex::new(BTreeMap::new()),
-            files_approval: Mutex::new(None),
-            records: Mutex::new(BTreeMap::new()),
             explicit_approval_dir,
-        })
+        ))
     }
 
     /// Open a settled regular-image Pool for direct COW tests and benchmarks.
@@ -177,32 +176,76 @@ impl Pool {
         let explicit_approval_dir = approval_dir
             .map(|dir| shared_approval::validate_explicit_approval_dir(dir, true))
             .transpose()?;
-        let blob = Arc::new(NativeBlob::open(store.clone())?);
+        let blob = Arc::new(NativeBlob::open(Arc::clone(&store))?);
+        let allocator = Arc::clone(&blob) as Arc<dyn contracts::OperationAllocator>;
         let metadata = Arc::new(
-            MetadataStore::open_database(kv::Database::raw(store.clone(), b"metadata")?)?
-                .with_operation_allocator(blob.clone()),
+            MetadataStore::open_database(kv::Database::raw(Arc::clone(&store), b"metadata")?)?
+                .with_operation_allocator(Arc::clone(&allocator)),
         );
         let system_metadata = Arc::new(
-            MetadataStore::open_database(kv::Database::raw(store.clone(), b"system_metadata")?)?
-                .with_operation_allocator(blob.clone()),
+            MetadataStore::open_database(kv::Database::raw(
+                Arc::clone(&store),
+                b"system_metadata",
+            )?)?
+            .with_operation_allocator(allocator),
         );
-        let objects = Arc::new(storage::Storage::new(metadata.clone(), blob.clone()));
-        Ok(Self {
+        Ok(Self::from_components(
             store,
+            blob,
             metadata,
             system_metadata,
+            explicit_approval_dir,
+        ))
+    }
+
+    fn from_components(
+        store: Arc<Store>,
+        blob: Arc<NativeBlob>,
+        metadata: Arc<MetadataStore>,
+        system_metadata: Arc<MetadataStore>,
+        explicit_approval_dir: Option<PathBuf>,
+    ) -> Self {
+        let objects = Arc::new(storage::Storage::new(
+            Arc::clone(&metadata),
+            Arc::clone(&blob),
+        ));
+        let system_objects = Arc::new(storage::Storage::new(
+            Arc::clone(&system_metadata),
+            Arc::clone(&blob),
+        ));
+        let default_user_objects = Self::build_user_service(
+            &objects,
+            &metadata,
+            &blob,
+            crate::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES,
+        );
+        let zero_threshold_user_objects = Self::build_user_service(&objects, &metadata, &blob, 0);
+        let protocol_service: Arc<dyn contracts::ObjectService> =
+            Arc::new(crate::objects::SmallObjects::new(
+                Arc::clone(&system_objects),
+                system_metadata,
+                Arc::clone(&blob),
+                64 * 1024,
+                false,
+            ));
+        Self {
+            store,
+            metadata,
             blob,
             objects,
+            system_objects,
+            default_user_objects,
+            zero_threshold_user_objects,
+            protocol_service,
             files: Mutex::new(BTreeMap::new()),
             files_approval: Mutex::new(None),
             records: Mutex::new(BTreeMap::new()),
             explicit_approval_dir,
-        })
+        }
     }
 
     pub(crate) fn reconcile_publication_outbox(&self) -> Result<()> {
-        let system = storage::Storage::new(self.system_metadata.clone(), self.blob.clone());
-        for role in [self.objects.as_ref(), &system] {
+        for role in [self.objects.as_ref(), self.system_objects.as_ref()] {
             let mut recovered = 0usize;
             loop {
                 let batch = role.reconcile_outbox(contracts::MAX_DECISION_BATCH)?;
@@ -246,11 +289,11 @@ impl Pool {
     }
 
     pub fn raw_store(&self) -> Arc<Store> {
-        self.store.clone()
+        Arc::clone(&self.store)
     }
 
     pub fn objects(&self) -> Arc<Objects> {
-        self.objects.clone()
+        Arc::clone(&self.objects)
     }
 
     /// Open the block view on the same storage engine used by Objects and Files.
@@ -258,12 +301,12 @@ impl Pool {
         &self,
         shard: contracts::routing::ShardId,
     ) -> crate::block::NativeBlockShard {
-        crate::block::NativeBlockShard::new(self.store.clone(), shard)
+        crate::block::NativeBlockShard::new(Arc::clone(&self.store), shard)
     }
 
     /// Ordinary user PUTs up to 1 MiB are eligible for atomic publication by default.
     pub fn user_objects(&self) -> Arc<dyn contracts::ObjectService> {
-        self.user_service(crate::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES)
+        Arc::clone(&self.default_user_objects)
     }
 
     /// Embedded-only threshold: 0 keeps the generic durable streaming path; at most 1 MiB.
@@ -271,22 +314,36 @@ impl Pool {
         &self,
         threshold: usize,
     ) -> Result<Arc<dyn contracts::ObjectService>> {
-        if threshold > crate::blob::MAX_SMALL_BYTES {
-            return Err(Error::InvalidArgument(
+        match threshold {
+            0 => Ok(Arc::clone(&self.zero_threshold_user_objects)),
+            crate::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES => {
+                Ok(Arc::clone(&self.default_user_objects))
+            }
+            _ if threshold > crate::blob::MAX_SMALL_BYTES => Err(Error::InvalidArgument(
                 "small-object threshold exceeds native 1 MiB encoding bound",
-            ));
+            )),
+            _ => Ok(Self::build_user_service(
+                &self.objects,
+                &self.metadata,
+                &self.blob,
+                threshold,
+            )),
         }
-        Ok(self.user_service(threshold))
     }
 
-    fn user_service(&self, threshold: usize) -> Arc<dyn contracts::ObjectService> {
+    fn build_user_service(
+        objects: &Arc<Objects>,
+        metadata: &Arc<MetadataStore>,
+        blob: &Arc<NativeBlob>,
+        threshold: usize,
+    ) -> Arc<dyn contracts::ObjectService> {
         let service: Arc<dyn contracts::ObjectService> = if threshold == 0 {
-            self.objects.clone()
+            Arc::clone(objects) as Arc<dyn contracts::ObjectService>
         } else {
             Arc::new(crate::objects::SmallObjects::new(
-                self.objects.clone(),
-                self.metadata.clone(),
-                self.blob.clone(),
+                Arc::clone(objects),
+                Arc::clone(metadata),
+                Arc::clone(blob),
                 threshold,
                 true,
             ))
@@ -296,7 +353,7 @@ impl Pool {
 
     pub fn protocol_objects(&self, scope: &str) -> Result<Arc<dyn contracts::ObjectService>> {
         Ok(Arc::new(crate::protocol::ScopedObjects::new(
-            self.protocol_service(),
+            Arc::clone(&self.protocol_service),
             scope,
         )?))
     }
@@ -306,23 +363,9 @@ impl Pool {
         scope: &str,
     ) -> Result<Arc<dyn contracts::ObjectService>> {
         Ok(Arc::new(crate::protocol::ScopedObjects::tenant(
-            self.protocol_service(),
+            Arc::clone(&self.protocol_service),
             scope,
         )?))
-    }
-
-    fn protocol_service(&self) -> Arc<dyn contracts::ObjectService> {
-        let inner = Arc::new(storage::Storage::new(
-            self.system_metadata.clone(),
-            self.blob.clone(),
-        ));
-        Arc::new(crate::objects::SmallObjects::new(
-            inner,
-            self.system_metadata.clone(),
-            self.blob.clone(),
-            64 * 1024,
-            false,
-        ))
     }
 
     pub fn protocol_records(&self, scope: &str) -> Result<Arc<dyn contracts::StateStore>> {
@@ -340,7 +383,7 @@ impl Pool {
             ));
         }
         let records = Arc::new(crate::protocol::Records::new(
-            self.store.clone(),
+            Arc::clone(&self.store),
             self.protocol_objects(&format!("records-{scope}"))?,
             scope,
         )?);
@@ -349,11 +392,11 @@ impl Pool {
     }
 
     pub fn metadata(&self) -> Arc<MetadataStore> {
-        self.metadata.clone()
+        Arc::clone(&self.metadata)
     }
 
     pub fn blob(&self) -> Arc<NativeBlob> {
-        self.blob.clone()
+        Arc::clone(&self.blob)
     }
 
     pub fn checkpoint(&self) -> Result<u64> {
@@ -451,7 +494,8 @@ impl Pool {
             .map_err(|_| {
                 Error::ResourceExhausted("filesystem approval registry is poisoned".into())
             })?
-            .clone();
+            .as_ref()
+            .map(Arc::clone);
         let mut files = self
             .files
             .lock()
@@ -471,15 +515,20 @@ impl Pool {
         if !exists && !create {
             return Err(Error::NotFound);
         }
-        let database = kv::Database::raw(self.store.clone(), &namespace)?;
+        let database = kv::Database::raw(Arc::clone(&self.store), &namespace)?;
         let filesystem = if exists {
-            Files::open_database(database, dataset, self.metadata.clone(), self.blob.clone())
+            Files::open_database(
+                database,
+                dataset,
+                Arc::clone(&self.metadata),
+                Arc::clone(&self.blob),
+            )
         } else {
             Files::initialize_with_commit(
                 database,
                 dataset,
-                self.metadata.clone(),
-                self.blob.clone(),
+                Arc::clone(&self.metadata),
+                Arc::clone(&self.blob),
                 |tx| {
                     tx.with_native(|raw| raw.put(&key, crate::filesystem::REGISTRATION))
                         .map_err(filesystem::model::Error::from)
@@ -488,7 +537,7 @@ impl Pool {
         }
         .map_err(|e| Error::Backend(Box::new(e)))?;
         let filesystem = filesystem
-            .with_atomic_writer(Arc::new(crate::filesystem::Blocks(self.blob.clone())))
+            .with_atomic_writer(Arc::new(crate::filesystem::Blocks(Arc::clone(&self.blob))))
             .map_err(|e| Error::Backend(Box::new(e)))?
             .with_native_reads(
                 NativeBlob::read_range_at,

@@ -27,7 +27,13 @@ pub mod table_cmd;
 
 use model::{Error, Result};
 use output::{OutputFormat, extract_global_flags};
-use std::{env, ffi::OsString, process::ExitCode, str::FromStr};
+use std::{
+    env,
+    ffi::OsString,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    str::FromStr,
+};
 
 pub const HARD_CUT_SERVE_ERROR: &str = "monolithic embedded server (`gamja native serve` / `gamja native check-config`) has been hard-cut removed in Gamja MSA; run standalone `gamja-controller`, `gamja-agent`, `gamja-gw-{s3,nfs,registry,webdav}`, `gamja-console`, and `gamja-csi` binaries instead";
 
@@ -88,6 +94,64 @@ pub(crate) fn number<T: FromStr>(value: &OsString) -> Result<T> {
     text(value)?
         .parse()
         .map_err(|_| Error::InvalidArgument("invalid numeric argument"))
+}
+
+/// Sequential CLI flag and option-value reader.
+pub(crate) struct ArgCursor<'a> {
+    args: &'a [OsString],
+    pos: usize,
+}
+
+impl<'a> ArgCursor<'a> {
+    pub(crate) fn new(args: &'a [OsString]) -> Self {
+        Self { args, pos: 0 }
+    }
+
+    pub(crate) fn next_flag(&mut self) -> Result<Option<&'a str>> {
+        let Some(raw) = self.args.get(self.pos) else {
+            return Ok(None);
+        };
+        self.pos += 1;
+        Ok(Some(text(raw)?))
+    }
+
+    pub(crate) fn next_os(&mut self, err: &'static str) -> Result<&'a OsString> {
+        let val = self.args.get(self.pos).ok_or(Error::InvalidArgument(err))?;
+        self.pos += 1;
+        Ok(val)
+    }
+
+    pub(crate) fn next_str(&mut self, err: &'static str) -> Result<&'a str> {
+        text(self.next_os(err)?)
+    }
+
+    pub(crate) fn next_string(&mut self, err: &'static str) -> Result<String> {
+        Ok(self.next_str(err)?.to_owned())
+    }
+
+    pub(crate) fn next_path(&mut self, err: &'static str) -> Result<PathBuf> {
+        Ok(PathBuf::from(self.next_os(err)?))
+    }
+
+    pub(crate) fn next_num<T: FromStr>(&mut self, err: &'static str) -> Result<T> {
+        number(self.next_os(err)?)
+    }
+
+    pub(crate) fn next_parsed<T>(
+        &mut self,
+        err: &'static str,
+        parse: impl FnOnce(&str) -> Result<T>,
+    ) -> Result<T> {
+        parse(self.next_str(err)?)
+    }
+}
+
+pub(crate) fn read_tls_dir(dir: &Path) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    Ok((
+        std::fs::read(dir.join("ca.crt"))?,
+        std::fs::read(dir.join("tls.crt"))?,
+        std::fs::read(dir.join("tls.key"))?,
+    ))
 }
 
 pub(crate) fn decode_hex<const N: usize>(input: &str, err: &'static str) -> Result<[u8; N]> {

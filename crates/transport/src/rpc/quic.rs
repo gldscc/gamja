@@ -157,6 +157,7 @@ pub(crate) async fn accept_connection(
         conn.close(1u32.into(), b"invalid-spiffe");
         return;
     };
+    let peer = peer.map(Arc::new);
     let credit_gate = Arc::new(CreditGate::new(
         DEFAULT_WINDOW_BYTES,
         state.config.memory_reserve.clone(),
@@ -270,7 +271,7 @@ async fn serve_quic_stream(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     state: Arc<ServerState>,
-    peer: Option<PeerConnection>,
+    peer: Option<Arc<PeerConnection>>,
     credit_gate: Arc<CreditGate>,
 ) {
     let timeout = state.config.request_timeout;

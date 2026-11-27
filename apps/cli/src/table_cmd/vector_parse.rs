@@ -1,10 +1,9 @@
 //! Argument parsers for `gamja table vector {create,hybrid,multivec}`.
 
 use super::vector_specs::{
-    next_arg, parse_dense_spec, parse_key_attr, parse_multivec_spec, parse_payload_spec,
-    parse_sparse_spec,
+    parse_dense_spec, parse_key_attr, parse_multivec_spec, parse_payload_spec, parse_sparse_spec,
 };
-use crate::{number, text};
+use crate::ArgCursor;
 use contracts::table::{
     AttributeType, FusionStrategy, HybridQueryReq, KeyAttribute, KeySchema, MultiVectorQueryReq,
     PayloadPredicate, ProvisionedThroughput, TableId, TableName, TableSchema,
@@ -34,49 +33,44 @@ pub(super) fn build_create_table_request(
     let mut multi_vector_indexes = Vec::new();
     let mut dry_run = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        match text(&args[i])? {
+    let mut cursor = ArgCursor::new(args);
+    while let Some(flag) = cursor.next_flag()? {
+        match flag {
             "--table-id" => {
-                table_id = TableId(number(next_arg(args, i, "--table-id")?)?);
-                i += 2;
+                table_id = TableId(cursor.next_num("--table-id requires a positive integer")?);
             }
             "--pk" => {
-                pk = parse_key_attr(text(next_arg(args, i, "--pk")?)?)?;
-                i += 2;
+                pk = cursor.next_parsed(
+                    "--pk requires <attr[:string|number|binary]>",
+                    parse_key_attr,
+                )?;
             }
             "--sk" => {
-                sk = Some(parse_key_attr(text(next_arg(args, i, "--sk")?)?)?);
-                i += 2;
+                sk = Some(cursor.next_parsed(
+                    "--sk requires <attr[:string|number|binary]>",
+                    parse_key_attr,
+                )?);
             }
             "--partitions" => {
-                initial_partitions = number(next_arg(args, i, "--partitions")?)?;
-                i += 2;
+                initial_partitions = cursor.next_num("--partitions requires a positive integer")?;
             }
-            "--dense" => {
-                vector_indexes.push(parse_dense_spec(text(next_arg(args, i, "--dense")?)?)?);
-                i += 2;
-            }
-            "--sparse" => {
-                sparse_indexes.push(parse_sparse_spec(text(next_arg(args, i, "--sparse")?)?)?);
-                i += 2;
-            }
-            "--payload" => {
-                payload_indexes.push(parse_payload_spec(text(next_arg(args, i, "--payload")?)?)?);
-                i += 2;
-            }
-            "--multivec" => {
-                multi_vector_indexes.push(parse_multivec_spec(text(next_arg(
-                    args,
-                    i,
-                    "--multivec",
-                )?)?)?);
-                i += 2;
-            }
-            "--dry-run" => {
-                dry_run = true;
-                i += 1;
-            }
+            "--dense" => vector_indexes.push(cursor.next_parsed(
+                "--dense requires <name:attr:dim[:metric][:quant][:nlist]>",
+                parse_dense_spec,
+            )?),
+            "--sparse" => sparse_indexes.push(cursor.next_parsed(
+                "--sparse requires <name:attr[:metric][:tokenizer]>",
+                parse_sparse_spec,
+            )?),
+            "--payload" => payload_indexes.push(cursor.next_parsed(
+                "--payload requires <name:attr:keyword|numeric|bool|tagset>",
+                parse_payload_spec,
+            )?),
+            "--multivec" => multi_vector_indexes.push(cursor.next_parsed(
+                "--multivec requires <name:attr:dim[:metric][:comp]>",
+                parse_multivec_spec,
+            )?),
+            "--dry-run" => dry_run = true,
             _ => {
                 return Err(Error::InvalidArgument(
                     "unknown vector create flag (see `gamja table vector --help`)",
@@ -134,77 +128,44 @@ pub(super) fn build_hybrid_query_req(
     let mut include_item = true;
     let mut explain = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        match text(&args[i])? {
+    let mut cursor = ArgCursor::new(args);
+    while let Some(flag) = cursor.next_flag()? {
+        match flag {
             "--dense-index" => {
-                dense_index = Some(text(next_arg(args, i, "--dense-index")?)?.to_owned());
-                i += 2;
+                dense_index = Some(cursor.next_string("missing flag argument value")?);
             }
             "--dense-vector" => {
-                dense_vector = Some(parse_f32_vec(text(next_arg(args, i, "--dense-vector")?)?)?);
-                i += 2;
+                dense_vector =
+                    Some(cursor.next_parsed("missing flag argument value", parse_f32_vec)?);
             }
             "--sparse-index" => {
-                sparse_index = Some(text(next_arg(args, i, "--sparse-index")?)?.to_owned());
-                i += 2;
+                sparse_index = Some(cursor.next_string("missing flag argument value")?);
             }
             "--sparse-vector" => {
-                sparse_vector = Some(parse_sparse_vec(text(next_arg(
-                    args,
-                    i,
-                    "--sparse-vector",
-                )?)?)?);
-                i += 2;
+                sparse_vector =
+                    Some(cursor.next_parsed("missing flag argument value", parse_sparse_vec)?);
             }
             "--text" | "--text-query" => {
-                text_query = Some(text(next_arg(args, i, "--text")?)?.to_owned());
-                i += 2;
+                text_query = Some(cursor.next_string("missing flag argument value")?);
             }
             "--fusion" => {
-                fusion_kind = text(next_arg(args, i, "--fusion")?)?.to_ascii_lowercase();
-                i += 2;
+                fusion_kind = cursor
+                    .next_str("missing flag argument value")?
+                    .to_ascii_lowercase();
             }
-            "--rrf-k" => {
-                rrf_k = number(next_arg(args, i, "--rrf-k")?)?;
-                i += 2;
-            }
-            "--dense-weight" => {
-                dense_weight = number(next_arg(args, i, "--dense-weight")?)?;
-                i += 2;
-            }
-            "--sparse-weight" => {
-                sparse_weight = number(next_arg(args, i, "--sparse-weight")?)?;
-                i += 2;
-            }
+            "--rrf-k" => rrf_k = cursor.next_num("missing flag argument value")?,
+            "--dense-weight" => dense_weight = cursor.next_num("missing flag argument value")?,
+            "--sparse-weight" => sparse_weight = cursor.next_num("missing flag argument value")?,
             "--filter" => {
-                payload_filter = Some(parse_filter_json(text(next_arg(args, i, "--filter")?)?)?);
-                i += 2;
+                payload_filter =
+                    Some(cursor.next_parsed("missing flag argument value", parse_filter_json)?);
             }
-            "--top-k" => {
-                top_k = number(next_arg(args, i, "--top-k")?)?;
-                i += 2;
-            }
-            "--nprobe" => {
-                nprobe = Some(number(next_arg(args, i, "--nprobe")?)?);
-                i += 2;
-            }
-            "--ef-search" => {
-                ef_search = Some(number(next_arg(args, i, "--ef-search")?)?);
-                i += 2;
-            }
-            "--consistent-read" => {
-                consistent_read = true;
-                i += 1;
-            }
-            "--no-item" => {
-                include_item = false;
-                i += 1;
-            }
-            "--explain" => {
-                explain = true;
-                i += 1;
-            }
+            "--top-k" => top_k = cursor.next_num("missing flag argument value")?,
+            "--nprobe" => nprobe = Some(cursor.next_num("missing flag argument value")?),
+            "--ef-search" => ef_search = Some(cursor.next_num("missing flag argument value")?),
+            "--consistent-read" => consistent_read = true,
+            "--no-item" => include_item = false,
+            "--explain" => explain = true,
             _ => {
                 return Err(Error::InvalidArgument(
                     "unknown hybrid query flag (expected --dense-index, --sparse-index, --text, --filter, --top-k, --explain)",
@@ -258,41 +219,22 @@ pub(super) fn build_multivec_query_req(
     let mut include_item = true;
     let mut explain = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        match text(&args[i])? {
-            "--index" => {
-                index_name = Some(text(next_arg(args, i, "--index")?)?.to_owned());
-                i += 2;
-            }
+    let mut cursor = ArgCursor::new(args);
+    while let Some(flag) = cursor.next_flag()? {
+        match flag {
+            "--index" => index_name = Some(cursor.next_string("missing flag argument value")?),
             "--vectors" => {
-                query_vectors = Some(parse_multivec_matrix(text(next_arg(
-                    args,
-                    i,
-                    "--vectors",
-                )?)?)?);
-                i += 2;
+                query_vectors =
+                    Some(cursor.next_parsed("missing flag argument value", parse_multivec_matrix)?);
             }
             "--filter" => {
-                payload_filter = Some(parse_filter_json(text(next_arg(args, i, "--filter")?)?)?);
-                i += 2;
+                payload_filter =
+                    Some(cursor.next_parsed("missing flag argument value", parse_filter_json)?);
             }
-            "--top-k" => {
-                top_k = number(next_arg(args, i, "--top-k")?)?;
-                i += 2;
-            }
-            "--consistent-read" => {
-                consistent_read = true;
-                i += 1;
-            }
-            "--no-item" => {
-                include_item = false;
-                i += 1;
-            }
-            "--explain" => {
-                explain = true;
-                i += 1;
-            }
+            "--top-k" => top_k = cursor.next_num("missing flag argument value")?,
+            "--consistent-read" => consistent_read = true,
+            "--no-item" => include_item = false,
+            "--explain" => explain = true,
             _ => {
                 return Err(Error::InvalidArgument(
                     "unknown multivec query flag (expected --index, --vectors, --filter, --top-k, --explain)",

@@ -2,7 +2,10 @@
 
 use crate::{
     admin_proxy::parse_agent_addr,
-    api::{error_json, error_response, ok_json, parse_json, propose_error_response, require_roles},
+    api::{
+        error_json, error_response, ok_json, parse_json, parse_optional_json,
+        propose_error_response, require_roles, run_blocking,
+    },
     audit::AuditInput,
     consensus::ConsensusEngine,
     store::ControllerCommand,
@@ -17,12 +20,12 @@ use contracts::{
     },
 };
 use model::{Error, Result};
+use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::BTreeSet, sync::Arc};
 use transport::{
-    ControllerHttpRequest, ControllerHttpResponse, CreateTableReply, CreateTableRequest,
-    DeleteTableReply, DeleteTableRequest, DescribeTableReply, DescribeTableRequest,
-    ListTablesReply, ListTablesRequest, SplitPartitionRequest, TableDirectoryRequest,
-    TableSplitPort,
+    ControllerHttpRequest, ControllerHttpResponse, CreateTableReply, DeleteTableReply,
+    DescribeTableReply, DescribeTableRequest, ListTablesRequest, SplitPartitionRequest,
+    TableDirectoryRequest, TableSplitPort,
     pki::{PeerPrincipal, unix_now_ms},
 };
 
@@ -53,122 +56,151 @@ const TABLE_ADMIN_ROLES: &[PeerRole] = &[
     PeerRole::GatewayS3,
 ];
 
+#[derive(Serialize)]
+struct ListTablesReplyRef<'a> {
+    tables: &'a [TableSchema],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_evaluated_table_name: Option<&'a str>,
+}
+
 pub(crate) async fn handle_request(
     consensus: &Arc<ConsensusEngine>,
     req: ControllerHttpRequest,
 ) -> ControllerHttpResponse {
     match req.path.as_str() {
         "/v1/ctrl/tables/create" => {
-            let peer = match require_roles(req.peer.as_ref(), TABLE_MUTATE_ROLES) {
-                Ok(p) => p.clone(),
-                Err(resp) => return resp,
-            };
-            let body: CreateTableRequest = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let consensus = consensus.clone();
-            tokio::task::spawn_blocking(move || handle_create_table(&consensus, peer, body))
-                .await
-                .unwrap_or_else(|_| error_json(500, "table create worker failed"))
+            dispatch_write(
+                consensus,
+                req,
+                TABLE_MUTATE_ROLES,
+                "table create worker failed",
+                handle_create_table,
+            )
+            .await
         }
         "/v1/ctrl/tables/describe" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), TABLE_READ_ROLES) {
-                return resp;
-            }
-            let body: DescribeTableRequest = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let consensus = consensus.clone();
-            tokio::task::spawn_blocking(move || handle_describe_table(&consensus, body))
-                .await
-                .unwrap_or_else(|_| error_json(500, "table describe worker failed"))
+            dispatch_read(
+                consensus,
+                req,
+                TABLE_READ_ROLES,
+                "table describe worker failed",
+                handle_describe_table,
+            )
+            .await
         }
         "/v1/ctrl/tables/list" => {
             if let Err(resp) = require_roles(req.peer.as_ref(), TABLE_READ_ROLES) {
                 return resp;
             }
-            let body: ListTablesRequest = if req.body.is_empty() {
-                ListTablesRequest::default()
-            } else {
-                match parse_json(&req.body) {
-                    Ok(v) => v,
-                    Err(resp) => return resp,
-                }
-            };
-            let consensus = consensus.clone();
-            tokio::task::spawn_blocking(move || handle_list_tables(&consensus, body))
-                .await
-                .unwrap_or_else(|_| error_json(500, "table list worker failed"))
-        }
-        "/v1/ctrl/tables/delete" => {
-            let peer = match require_roles(req.peer.as_ref(), TABLE_MUTATE_ROLES) {
-                Ok(p) => p.clone(),
-                Err(resp) => return resp,
-            };
-            let body: DeleteTableRequest = match parse_json(&req.body) {
+            let body: ListTablesRequest = match parse_optional_json(&req.body) {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-            let consensus = consensus.clone();
-            tokio::task::spawn_blocking(move || handle_delete_table(&consensus, peer, body))
-                .await
-                .unwrap_or_else(|_| error_json(500, "table delete worker failed"))
-        }
-        "/v1/ctrl/tables/directory" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), TABLE_READ_ROLES) {
-                return resp;
-            }
-            let body: TableDirectoryRequest = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let consensus = consensus.clone();
-            tokio::task::spawn_blocking(move || handle_table_directory(&consensus, body))
-                .await
-                .unwrap_or_else(|_| error_json(500, "table directory worker failed"))
-        }
-        "/v1/ctrl/tables/split" => {
-            let peer = match require_roles(req.peer.as_ref(), TABLE_ADMIN_ROLES) {
-                Ok(p) => p.clone(),
-                Err(resp) => return resp,
-            };
-            let body: SplitPartitionRequest = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let consensus = consensus.clone();
-            tokio::task::spawn_blocking(move || {
-                match execute_split_partition(&consensus, &peer, body) {
-                    Ok(reply) => ok_json(&reply),
-                    Err(err) => propose_error_response(err),
-                }
+            let consensus = Arc::clone(consensus);
+            run_blocking("table list worker failed", move || {
+                handle_list_tables(&consensus, body)
             })
             .await
-            .unwrap_or_else(|_| error_json(500, "table split worker failed"))
+        }
+        "/v1/ctrl/tables/delete" => {
+            dispatch_write(
+                consensus,
+                req,
+                TABLE_MUTATE_ROLES,
+                "table delete worker failed",
+                handle_delete_table,
+            )
+            .await
+        }
+        "/v1/ctrl/tables/directory" => {
+            dispatch_read(
+                consensus,
+                req,
+                TABLE_READ_ROLES,
+                "table directory worker failed",
+                handle_table_directory,
+            )
+            .await
+        }
+        "/v1/ctrl/tables/split" => {
+            dispatch_write(
+                consensus,
+                req,
+                TABLE_ADMIN_ROLES,
+                "table split worker failed",
+                |c, peer, body: SplitPartitionRequest| match execute_split_partition(c, &peer, body)
+                {
+                    Ok(reply) => ok_json(&reply),
+                    Err(err) => propose_error_response(err),
+                },
+            )
+            .await
         }
         "/v1/ctrl/tables/compact" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), TABLE_ADMIN_ROLES) {
-                return resp;
-            }
-            let body: CompactVectorsReq = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            let consensus = consensus.clone();
-            tokio::task::spawn_blocking(move || handle_compact_vectors(&consensus, body))
-                .await
-                .unwrap_or_else(|_| error_json(500, "table compact worker failed"))
+            dispatch_read(
+                consensus,
+                req,
+                TABLE_ADMIN_ROLES,
+                "table compact worker failed",
+                handle_compact_vectors,
+            )
+            .await
         }
         _ => error_json(404, "unknown controller table API path"),
     }
 }
 
+async fn dispatch_read<Req, F>(
+    consensus: &Arc<ConsensusEngine>,
+    req: ControllerHttpRequest,
+    roles: &[PeerRole],
+    worker_label: &'static str,
+    handler: F,
+) -> ControllerHttpResponse
+where
+    Req: DeserializeOwned + Send + 'static,
+    F: FnOnce(&ConsensusEngine, Req) -> ControllerHttpResponse + Send + 'static,
+{
+    if let Err(resp) = require_roles(req.peer.as_ref(), roles) {
+        return resp;
+    }
+    let body: Req = match parse_json(&req.body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let consensus = Arc::clone(consensus);
+    run_blocking(worker_label, move || handler(&consensus, body)).await
+}
+
+async fn dispatch_write<Req, F>(
+    consensus: &Arc<ConsensusEngine>,
+    mut req: ControllerHttpRequest,
+    roles: &[PeerRole],
+    worker_label: &'static str,
+    handler: F,
+) -> ControllerHttpResponse
+where
+    Req: DeserializeOwned + Send + 'static,
+    F: FnOnce(&ConsensusEngine, PeerPrincipal, Req) -> ControllerHttpResponse + Send + 'static,
+{
+    if let Err(resp) = require_roles(req.peer.as_ref(), roles) {
+        return resp;
+    }
+    let Some(peer) = req.peer.take() else {
+        return error_json(401, "mTLS SPIFFE peer certificate required");
+    };
+    let body: Req = match parse_json(&req.body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let consensus = Arc::clone(consensus);
+    run_blocking(worker_label, move || handler(&consensus, peer, body)).await
+}
+
 fn handle_create_table(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
-    req: CreateTableRequest,
+    req: transport::CreateTableRequest,
 ) -> ControllerHttpResponse {
     if let Err(err) = consensus.require_leader() {
         return propose_error_response(err);
@@ -280,27 +312,20 @@ fn handle_list_tables(
     if let Err(err) = req.validate() {
         return error_response(err);
     }
-    let all_tables = match consensus.store().list_tables() {
-        Ok(t) => t,
+    let (page, has_more) = match consensus
+        .store()
+        .list_tables_page(req.exclusive_start_table_name.as_deref(), req.limit)
+    {
+        Ok(p) => p,
         Err(err) => return error_response(err),
     };
-    let filtered: Vec<TableSchema> = all_tables
-        .into_iter()
-        .filter(|t| {
-            req.exclusive_start_table_name
-                .as_ref()
-                .is_none_or(|start| t.name.as_str() > start.as_str())
-        })
-        .collect();
-    let has_more = filtered.len() > req.limit;
-    let page: Vec<TableSchema> = filtered.into_iter().take(req.limit).collect();
     let last_evaluated_table_name = if has_more {
-        page.last().map(|t| t.name.clone())
+        page.last().map(|t| t.name.as_str())
     } else {
         None
     };
-    ok_json(&ListTablesReply {
-        tables: page,
+    ok_json(&ListTablesReplyRef {
+        tables: &page,
         last_evaluated_table_name,
     })
 }
@@ -308,7 +333,7 @@ fn handle_list_tables(
 fn handle_delete_table(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
-    req: DeleteTableRequest,
+    req: transport::DeleteTableRequest,
 ) -> ControllerHttpResponse {
     if let Err(err) = consensus.require_leader() {
         return propose_error_response(err);
@@ -411,6 +436,11 @@ fn handle_compact_vectors(
         None => dir.partitions,
     };
 
+    let mut part_req = CompactVectorsReq {
+        table_id: req.table_id,
+        index_name: req.index_name,
+        partition_id: None,
+    };
     let mut total_vectors = 0u64;
     let mut total_bytes = 0u64;
     for part in targets {
@@ -418,11 +448,7 @@ fn handle_compact_vectors(
             Ok(c) => c,
             Err(err) => return error_response(err),
         };
-        let part_req = CompactVectorsReq {
-            table_id: req.table_id,
-            index_name: req.index_name.clone(),
-            partition_id: Some(part.id),
-        };
+        part_req.partition_id = Some(part.id);
         match client.compact_vectors(&part_req) {
             Ok(resp) => {
                 total_vectors = total_vectors.saturating_add(resp.compacted_vectors);
@@ -438,17 +464,27 @@ fn handle_compact_vectors(
     })
 }
 
+fn resolve_primary_client_for_leader(
+    consensus: &ConsensusEngine,
+    leader_replica: ReplicaId,
+) -> Result<transport::TableClient> {
+    let agent = consensus
+        .store()
+        .find_agent_by_replica_id(leader_replica)?
+        .ok_or(Error::NotFound)?;
+    let addr = parse_agent_addr(&agent.rpc_addr)?;
+    build_table_client(consensus, addr)
+}
+
 fn resolve_group_primary_client(
     consensus: &ConsensusEngine,
     group_id: contracts::replication::ReplicaGroupId,
 ) -> Result<(ReplicaId, transport::TableClient)> {
-    let store = consensus.store();
-    let group: ReplicaGroupRecord = store.find_replica_group(group_id)?.ok_or(Error::NotFound)?;
-    let agent = store
-        .find_agent_by_replica_id(group.leader_replica)?
+    let group: ReplicaGroupRecord = consensus
+        .store()
+        .find_replica_group(group_id)?
         .ok_or(Error::NotFound)?;
-    let addr = parse_agent_addr(&agent.rpc_addr)?;
-    let client = build_table_client(consensus, addr)?;
+    let client = resolve_primary_client_for_leader(consensus, group.leader_replica)?;
     Ok((group.leader_replica, client))
 }
 
@@ -466,7 +502,7 @@ fn sync_schema_to_partition_primaries(
         if !seen_leaders.insert(group.leader_replica) {
             continue;
         }
-        let (_leader, client) = resolve_group_primary_client(consensus, part.group_id)?;
+        let client = resolve_primary_client_for_leader(consensus, group.leader_replica)?;
         client.sync_table_schema(schema)?;
     }
     Ok(())
@@ -486,7 +522,7 @@ fn drop_schema_on_partition_primaries(
         if !seen_leaders.insert(group.leader_replica) {
             continue;
         }
-        if let Ok((_leader, client)) = resolve_group_primary_client(consensus, part.group_id) {
+        if let Ok(client) = resolve_primary_client_for_leader(consensus, group.leader_replica) {
             let _ = client.drop_table_schema(table_id);
         }
     }

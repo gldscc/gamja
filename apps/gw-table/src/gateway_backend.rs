@@ -13,6 +13,7 @@ use contracts::table::{
 };
 use model::Error;
 use std::{
+    borrow::Borrow,
     collections::HashMap,
     hash::Hash,
     sync::{Arc, Mutex},
@@ -59,7 +60,11 @@ impl<K: Eq + Hash + Clone, V> BoundedLru<K, V> {
         self.index.len()
     }
 
-    fn get(&mut self, key: &K) -> Option<&V> {
+    fn get<Q>(&mut self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
         let idx = *self.index.get(key)?;
         self.move_to_front(idx);
         self.nodes[idx].as_ref().map(|n| &n.value)
@@ -99,7 +104,11 @@ impl<K: Eq + Hash + Clone, V> BoundedLru<K, V> {
         self.index.insert(key, idx);
     }
 
-    fn remove(&mut self, key: &K) -> Option<V> {
+    fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
         let idx = self.index.remove(key)?;
         self.unlink(idx);
         let node = self.nodes[idx].take();
@@ -186,7 +195,7 @@ pub struct LiveTableBackend {
     pool: AgentPool,
     controller: Option<ControllerClient>,
     pooled: PooledTableClient,
-    schemas_by_name: Mutex<BoundedLru<String, Arc<TableSchema>>>,
+    schemas_by_name: Mutex<BoundedLru<Arc<str>, Arc<TableSchema>>>,
     schemas_by_id: Mutex<BoundedLru<TableId, Arc<TableSchema>>>,
 }
 
@@ -247,10 +256,10 @@ impl LiveTableBackend {
     fn cache_schema(&self, schema: TableSchema) -> Arc<TableSchema> {
         let arc = Arc::new(schema);
         if let Ok(mut g) = self.schemas_by_name.lock() {
-            g.insert(arc.name.clone(), arc.clone());
+            g.insert(Arc::from(arc.name.as_str()), Arc::clone(&arc));
         }
         if let Ok(mut g) = self.schemas_by_id.lock() {
-            g.insert(arc.id, arc.clone());
+            g.insert(arc.id, Arc::clone(&arc));
         }
         let _ = self.pooled.put_cached_schema((*arc).clone());
         arc
@@ -259,7 +268,7 @@ impl LiveTableBackend {
     fn invalidate_schema_name(&self, name: &str) {
         let mut removed_id = None;
         if let Ok(mut g) = self.schemas_by_name.lock()
-            && let Some(s) = g.remove(&name.to_owned())
+            && let Some(s) = g.remove(name)
         {
             removed_id = Some(s.id);
         }
@@ -354,9 +363,9 @@ impl PartitionExecutor for LiveTableBackend {
     ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
         TableName::validate_str(table_name).map_err(|e| DynamoError::validation(e.to_string()))?;
         if let Ok(mut g) = self.schemas_by_name.lock()
-            && let Some(cached) = g.get(&table_name.to_owned())
+            && let Some(cached) = g.get(table_name)
         {
-            return Ok(cached.clone());
+            return Ok(Arc::clone(cached));
         }
         if let Some(ctrl) = &self.controller {
             let desc = ctrl
@@ -381,7 +390,7 @@ impl PartitionExecutor for LiveTableBackend {
         if let Ok(mut g) = self.schemas_by_id.lock()
             && let Some(cached) = g.get(&table_id)
         {
-            return Ok(cached.clone());
+            return Ok(Arc::clone(cached));
         }
         if let Some(ctrl) = &self.controller {
             let desc = ctrl

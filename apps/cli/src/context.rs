@@ -1,6 +1,7 @@
 //! Multi-context CLI profile management (`~/.config/gamja/contexts.toml`).
 
 use crate::{
+    ArgCursor,
     output::{OutputFormat, print_output},
     text,
 };
@@ -276,75 +277,44 @@ pub fn run_at(args: &[OsString], format: OutputFormat, path: &Path) -> Result<()
             let mut file = ContextsFile::load(path)?;
             let mut profile = file.contexts.get(name).cloned().unwrap_or_default();
             let mut set_current = file.current_context.is_none();
-            let mut i = 0;
-            while i < rest.len() {
-                match text(&rest[i])? {
+            let mut cursor = ArgCursor::new(rest);
+            while let Some(flag) = cursor.next_flag()? {
+                match flag {
                     "--controller" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--controller requires URL list"))?;
-                        profile.controller = text(v)?
+                        let raw = cursor.next_str("--controller requires URL list")?;
+                        profile.controller = raw
                             .split(',')
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned)
                             .collect();
-                        i += 2;
                     }
                     "--pki-dir" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--pki-dir requires path"))?;
-                        profile.pki_dir = Some(PathBuf::from(v));
-                        i += 2;
+                        profile.pki_dir = Some(cursor.next_path("--pki-dir requires path")?);
                     }
                     "--agent" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--agent requires host:port"))?;
-                        profile.agent = Some(text(v)?.to_owned());
-                        i += 2;
+                        profile.agent = Some(cursor.next_string("--agent requires host:port")?);
                     }
                     "--tls-dir" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--tls-dir requires path"))?;
-                        profile.tls_dir = Some(PathBuf::from(v));
-                        i += 2;
+                        profile.tls_dir = Some(cursor.next_path("--tls-dir requires path")?);
                     }
                     "--token" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--token requires value"))?;
-                        profile.token = Some(text(v)?.to_owned());
-                        i += 2;
+                        profile.token = Some(cursor.next_string("--token requires value")?);
                     }
                     "--console" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--console requires URL"))?;
-                        profile.console = Some(text(v)?.to_owned());
-                        i += 2;
+                        profile.console = Some(cursor.next_string("--console requires URL")?);
                     }
                     "--operator" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--operator requires name"))?;
-                        profile.operator = Some(text(v)?.to_owned());
-                        i += 2;
+                        profile.operator = Some(cursor.next_string("--operator requires name")?);
                     }
                     "--default-output" => {
-                        let v = rest.get(i + 1).ok_or(Error::InvalidArgument(
+                        let parsed = cursor.next_parsed(
                             "--default-output requires table, json, or yaml",
-                        ))?;
-                        let parsed = OutputFormat::parse(text(v)?)?;
+                            OutputFormat::parse,
+                        )?;
                         profile.output = Some(parsed.as_str().to_owned());
-                        i += 2;
                     }
-                    "--use" => {
-                        set_current = true;
-                        i += 1;
-                    }
+                    "--use" => set_current = true,
                     _ => return Err(Error::InvalidArgument(CONTEXT_USAGE)),
                 }
             }

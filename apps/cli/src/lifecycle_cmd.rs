@@ -1,11 +1,6 @@
 //! Lifecycle & governance CLI commands: `backup`, `quota`, `ilm`, and `upgrade`.
 
-use crate::{
-    number,
-    output::{OutputFormat, print_output},
-    remote::ConnectionFlags,
-    text,
-};
+use crate::{ArgCursor, output::OutputFormat, remote::ConnectionFlags, text};
 use contracts::ops::{IlmAction, IlmPolicy, IlmRule, SnapshotSchedule, TenantQuota};
 use model::{Error, Result};
 use pool::{
@@ -56,51 +51,17 @@ fn cmd_backup_run(args: &[OsString], format: OutputFormat) -> Result<()> {
     let mut dataset_id: u64 = 1;
     let mut block_size: usize = DEFAULT_BACKUP_BLOCK_SIZE;
 
-    let mut i = 0;
-    while i < args.len() {
-        match text(&args[i])? {
-            "--backup-dir" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--backup-dir requires a path"))?;
-                backup_dir = Some(PathBuf::from(v));
-                i += 2;
-            }
+    let mut cursor = ArgCursor::new(args);
+    while let Some(flag) = cursor.next_flag()? {
+        match flag {
+            "--backup-dir" => backup_dir = Some(cursor.next_path("--backup-dir requires a path")?),
             "--snapshot-id" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--snapshot-id requires an id"))?;
-                snapshot_id = Some(text(v)?.to_owned());
-                i += 2;
+                snapshot_id = Some(cursor.next_string("--snapshot-id requires an id")?);
             }
-            "--base" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--base requires a snapshot id"))?;
-                base_id = Some(text(v)?.to_owned());
-                i += 2;
-            }
-            "--input" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--input requires a directory"))?;
-                input_dir = Some(PathBuf::from(v));
-                i += 2;
-            }
-            "--dataset-id" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--dataset-id requires a u64"))?;
-                dataset_id = number(v)?;
-                i += 2;
-            }
-            "--block-size" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--block-size requires bytes"))?;
-                block_size = number(v)?;
-                i += 2;
-            }
+            "--base" => base_id = Some(cursor.next_string("--base requires a snapshot id")?),
+            "--input" => input_dir = Some(cursor.next_path("--input requires a directory")?),
+            "--dataset-id" => dataset_id = cursor.next_num("--dataset-id requires a u64")?,
+            "--block-size" => block_size = cursor.next_num("--block-size requires bytes")?,
             _ => return Err(Error::InvalidArgument(BACKUP_USAGE)),
         }
     }
@@ -112,28 +73,19 @@ fn cmd_backup_run(args: &[OsString], format: OutputFormat) -> Result<()> {
     let input_dir = input_dir.ok_or(Error::InvalidArgument("backup run requires --input"))?;
     let objects = collect_backup_objects(&input_dir, dataset_id)?;
     let engine = IncrementalBackupEngine::open(&backup_dir, block_size)?;
-    let now_ms = unix_now_ms();
-    let manifest = engine.create_backup(&snapshot_id, base_id.as_deref(), now_ms, &objects)?;
-    print_output(format, &manifest)
+    let manifest =
+        engine.create_backup(&snapshot_id, base_id.as_deref(), unix_now_ms(), &objects)?;
+    format.present(&manifest)
 }
 
 fn cmd_backup_verify(args: &[OsString], format: OutputFormat) -> Result<()> {
     let mut backup_dir: Option<PathBuf> = None;
     let mut snapshot_id: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match text(&args[i])? {
-            "--backup-dir" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--backup-dir requires a path"))?;
-                backup_dir = Some(PathBuf::from(v));
-                i += 2;
-            }
-            other if snapshot_id.is_none() => {
-                snapshot_id = Some(other.to_owned());
-                i += 1;
-            }
+    let mut cursor = ArgCursor::new(args);
+    while let Some(flag) = cursor.next_flag()? {
+        match flag {
+            "--backup-dir" => backup_dir = Some(cursor.next_path("--backup-dir requires a path")?),
+            other if snapshot_id.is_none() => snapshot_id = Some(other.to_owned()),
             _ => return Err(Error::InvalidArgument(BACKUP_USAGE)),
         }
     }
@@ -145,16 +97,13 @@ fn cmd_backup_verify(args: &[OsString], format: OutputFormat) -> Result<()> {
     ))?;
     let engine = IncrementalBackupEngine::open(&backup_dir, DEFAULT_BACKUP_BLOCK_SIZE)?;
     let report = engine.verify_backup(&snapshot_id)?;
-    print_output(
-        format,
-        &json!({
-            "snapshot_id": report.snapshot_id,
-            "valid": true,
-            "verified_snapshots": report.verified_snapshots,
-            "verified_chunks": report.verified_chunks,
-            "verified_bytes": report.verified_bytes,
-        }),
-    )
+    format.present(&json!({
+        "snapshot_id": report.snapshot_id,
+        "valid": true,
+        "verified_snapshots": report.verified_snapshots,
+        "verified_chunks": report.verified_chunks,
+        "verified_bytes": report.verified_bytes,
+    }))
 }
 
 fn cmd_backup_restore(args: &[OsString], format: OutputFormat) -> Result<()> {
@@ -162,37 +111,17 @@ fn cmd_backup_restore(args: &[OsString], format: OutputFormat) -> Result<()> {
     let mut snapshot_id: Option<String> = None;
     let mut timestamp_ms: Option<u64> = None;
     let mut out_dir: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match text(&args[i])? {
-            "--backup-dir" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--backup-dir requires a path"))?;
-                backup_dir = Some(PathBuf::from(v));
-                i += 2;
-            }
+    let mut cursor = ArgCursor::new(args);
+    while let Some(flag) = cursor.next_flag()? {
+        match flag {
+            "--backup-dir" => backup_dir = Some(cursor.next_path("--backup-dir requires a path")?),
             "--snapshot-id" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--snapshot-id requires an id"))?;
-                snapshot_id = Some(text(v)?.to_owned());
-                i += 2;
+                snapshot_id = Some(cursor.next_string("--snapshot-id requires an id")?);
             }
             "--timestamp-ms" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--timestamp-ms requires epoch ms"))?;
-                timestamp_ms = Some(number(v)?);
-                i += 2;
+                timestamp_ms = Some(cursor.next_num("--timestamp-ms requires epoch ms")?);
             }
-            "--out" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--out requires a directory"))?;
-                out_dir = Some(PathBuf::from(v));
-                i += 2;
-            }
+            "--out" => out_dir = Some(cursor.next_path("--out requires a directory")?),
             _ => return Err(Error::InvalidArgument(BACKUP_USAGE)),
         }
     }
@@ -222,16 +151,13 @@ fn cmd_backup_restore(args: &[OsString], format: OutputFormat) -> Result<()> {
         fs::write(&dst, &obj.payload)?;
         total_bytes = total_bytes.saturating_add(obj.payload.len() as u64);
     }
-    print_output(
-        format,
-        &json!({
-            "snapshot_id": restored.snapshot_id,
-            "created_at_ms": restored.created_at_ms,
-            "restored_objects": restored.objects.len(),
-            "restored_bytes": total_bytes,
-            "out_dir": out_dir,
-        }),
-    )
+    format.present(&json!({
+        "snapshot_id": restored.snapshot_id,
+        "created_at_ms": restored.created_at_ms,
+        "restored_objects": restored.objects.len(),
+        "restored_bytes": total_bytes,
+        "out_dir": out_dir,
+    }))
 }
 
 fn cmd_backup_schedule(
@@ -241,10 +167,7 @@ fn cmd_backup_schedule(
 ) -> Result<()> {
     let ctrl = conn.connect_controller()?;
     match args {
-        [sub] if sub == "list" => {
-            let schedules = ctrl.list_snapshot_schedules()?;
-            print_output(format, &schedules)
-        }
+        [sub] if sub == "list" => format.present(&ctrl.list_snapshot_schedules()?),
         [sub, rest @ ..] if sub == "set" => {
             let mut schedule_id: Option<String> = None;
             let mut dataset: Option<String> = None;
@@ -252,48 +175,19 @@ fn cmd_backup_schedule(
             let mut keep_last: usize = 7;
             let mut max_age_secs: u64 = 604_800;
             let mut enabled = true;
-            let mut i = 0;
-            while i < rest.len() {
-                match text(&rest[i])? {
-                    "--id" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--id requires schedule_id"))?;
-                        schedule_id = Some(text(v)?.to_owned());
-                        i += 2;
-                    }
-                    "--dataset" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--dataset requires name"))?;
-                        dataset = Some(text(v)?.to_owned());
-                        i += 2;
-                    }
+            let mut cursor = ArgCursor::new(rest);
+            while let Some(flag) = cursor.next_flag()? {
+                match flag {
+                    "--id" => schedule_id = Some(cursor.next_string("--id requires schedule_id")?),
+                    "--dataset" => dataset = Some(cursor.next_string("--dataset requires name")?),
                     "--interval-secs" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--interval-secs requires seconds"))?;
-                        interval_secs = number(v)?;
-                        i += 2;
+                        interval_secs = cursor.next_num("--interval-secs requires seconds")?;
                     }
-                    "--keep-last" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--keep-last requires count"))?;
-                        keep_last = number(v)?;
-                        i += 2;
-                    }
+                    "--keep-last" => keep_last = cursor.next_num("--keep-last requires count")?,
                     "--max-age-secs" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--max-age-secs requires seconds"))?;
-                        max_age_secs = number(v)?;
-                        i += 2;
+                        max_age_secs = cursor.next_num("--max-age-secs requires seconds")?;
                     }
-                    "--disabled" => {
-                        enabled = false;
-                        i += 1;
-                    }
+                    "--disabled" => enabled = false,
                     _ => return Err(Error::InvalidArgument(BACKUP_USAGE)),
                 }
             }
@@ -309,8 +203,7 @@ fn cmd_backup_schedule(
                 last_run_ms: None,
             };
             sched.validate()?;
-            let saved = ctrl.upsert_snapshot_schedule(&sched)?;
-            print_output(format, &saved)
+            format.present(&ctrl.upsert_snapshot_schedule(&sched)?)
         }
         _ => Err(Error::InvalidArgument(BACKUP_USAGE)),
     }
@@ -319,10 +212,7 @@ fn cmd_backup_schedule(
 pub fn run_quota(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let ctrl = conn.connect_controller()?;
     match args {
-        [sub] if sub == "list" => {
-            let quotas = ctrl.list_tenant_quotas()?;
-            print_output(format, &quotas)
-        }
+        [sub] if sub == "list" => format.present(&ctrl.list_tenant_quotas()?),
         [sub, tenant_os, rest @ ..] if sub == "set" => {
             let tenant_id = text(tenant_os)?.to_owned();
             let mut soft_bytes: Option<u64> = None;
@@ -330,61 +220,38 @@ pub fn run_quota(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat
             let mut max_iops: u64 = 10_000;
             let mut max_bandwidth_bps: u64 = 512 * 1024 * 1024;
             let mut warn_at_pct: u8 = 80;
-            let mut i = 0;
-            while i < rest.len() {
-                match text(&rest[i])? {
+            let mut cursor = ArgCursor::new(rest);
+            while let Some(flag) = cursor.next_flag()? {
+                match flag {
                     "--soft-bytes" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--soft-bytes requires bytes"))?;
-                        soft_bytes = Some(number(v)?);
-                        i += 2;
+                        soft_bytes = Some(cursor.next_num("--soft-bytes requires bytes")?)
                     }
                     "--hard-bytes" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--hard-bytes requires bytes"))?;
-                        hard_bytes = Some(number(v)?);
-                        i += 2;
+                        hard_bytes = Some(cursor.next_num("--hard-bytes requires bytes")?)
                     }
-                    "--max-iops" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--max-iops requires rate"))?;
-                        max_iops = number(v)?;
-                        i += 2;
-                    }
+                    "--max-iops" => max_iops = cursor.next_num("--max-iops requires rate")?,
                     "--max-bandwidth-bps" => {
-                        let v = rest.get(i + 1).ok_or(Error::InvalidArgument(
-                            "--max-bandwidth-bps requires bytes/sec",
-                        ))?;
-                        max_bandwidth_bps = number(v)?;
-                        i += 2;
+                        max_bandwidth_bps =
+                            cursor.next_num("--max-bandwidth-bps requires bytes/sec")?;
                     }
                     "--warn-at-pct" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--warn-at-pct requires 0..=100"))?;
-                        warn_at_pct = number(v)?;
-                        i += 2;
+                        warn_at_pct = cursor.next_num("--warn-at-pct requires 0..=100")?;
                     }
                     _ => return Err(Error::InvalidArgument(QUOTA_USAGE)),
                 }
             }
             let hard =
                 hard_bytes.ok_or(Error::InvalidArgument("quota set requires --hard-bytes"))?;
-            let soft = soft_bytes.unwrap_or((hard / 100) * u64::from(warn_at_pct));
             let quota = TenantQuota {
                 tenant_id,
-                soft_bytes: soft,
+                soft_bytes: soft_bytes.unwrap_or((hard / 100) * u64::from(warn_at_pct)),
                 hard_bytes: hard,
                 max_iops,
                 max_bandwidth_bps,
                 warn_at_pct,
             };
             quota.validate()?;
-            let saved = ctrl.upsert_tenant_quota(&quota)?;
-            print_output(format, &saved)
+            format.present(&ctrl.upsert_tenant_quota(&quota)?)
         }
         _ => Err(Error::InvalidArgument(QUOTA_USAGE)),
     }
@@ -393,39 +260,21 @@ pub fn run_quota(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat
 pub fn run_ilm(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let ctrl = conn.connect_controller()?;
     match args {
-        [sub] if sub == "list" => {
-            let policies = ctrl.list_ilm_policies()?;
-            print_output(format, &policies)
-        }
+        [sub] if sub == "list" => format.present(&ctrl.list_ilm_policies()?),
         [sub, policy_os, rest @ ..] if sub == "set" => {
             let policy_id = text(policy_os)?.to_owned();
             let mut dataset: Option<String> = None;
             let mut rules: Vec<IlmRule> = Vec::new();
             let mut json_file: Option<PathBuf> = None;
-            let mut i = 0;
-            while i < rest.len() {
-                match text(&rest[i])? {
-                    "--dataset" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--dataset requires name"))?;
-                        dataset = Some(text(v)?.to_owned());
-                        i += 2;
-                    }
+            let mut cursor = ArgCursor::new(rest);
+            while let Some(flag) = cursor.next_flag()? {
+                match flag {
+                    "--dataset" => dataset = Some(cursor.next_string("--dataset requires name")?),
                     "--rule" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--rule requires spec"))?;
-                        rules.push(parse_ilm_rule_spec(text(v)?)?);
-                        i += 2;
+                        rules
+                            .push(cursor.next_parsed("--rule requires spec", parse_ilm_rule_spec)?);
                     }
-                    "--file" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or(Error::InvalidArgument("--file requires JSON path"))?;
-                        json_file = Some(PathBuf::from(v));
-                        i += 2;
-                    }
+                    "--file" => json_file = Some(cursor.next_path("--file requires JSON path")?),
                     _ => return Err(Error::InvalidArgument(ILM_USAGE)),
                 }
             }
@@ -447,8 +296,7 @@ pub fn run_ilm(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
                 }
             };
             policy.validate()?;
-            let saved = ctrl.upsert_ilm_policy(&policy)?;
-            print_output(format, &saved)
+            format.present(&ctrl.upsert_ilm_policy(&policy)?)
         }
         _ => Err(Error::InvalidArgument(ILM_USAGE)),
     }
@@ -464,14 +312,8 @@ pub fn run_upgrade(conn: &ConnectionFlags, args: &[OsString], format: OutputForm
     let target_version = text(ver)?;
     let ctrl = conn.connect_controller()?;
     match text(sub)? {
-        "plan" => {
-            let report = ctrl.upgrade_plan(target_version)?;
-            print_output(format, &report)
-        }
-        "verify" => {
-            let report = ctrl.upgrade_verify(target_version)?;
-            print_output(format, &report)
-        }
+        "plan" => format.present(&ctrl.upgrade_plan(target_version)?),
+        "verify" => format.present(&ctrl.upgrade_verify(target_version)?),
         _ => Err(Error::InvalidArgument(UPGRADE_USAGE)),
     }
 }
@@ -483,17 +325,16 @@ fn parse_ilm_rule_spec(spec: &str) -> Result<IlmRule> {
             "ILM --rule must be <id>:<prefix>:cold=<days>|expire=<days>",
         ));
     }
+    let parse_days = |raw: &str, err: &'static str| -> Result<u32> {
+        raw.parse().map_err(|_| Error::InvalidArgument(err))
+    };
     let action = if let Some(days) = parts[2].strip_prefix("cold=") {
         IlmAction::TransitionCold {
-            after_days: days
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid cold days"))?,
+            after_days: parse_days(days, "invalid cold days")?,
         }
     } else if let Some(days) = parts[2].strip_prefix("expire=") {
         IlmAction::Expire {
-            after_days: days
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid expire days"))?,
+            after_days: parse_days(days, "invalid expire days")?,
         }
     } else {
         return Err(Error::InvalidArgument(

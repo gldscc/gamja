@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::sparse::{
-    BLOCK_SIZE, BlockMaxWandIndex, Bm25Params, LinearNorm,
+    BLOCK_SIZE, BlockMaxWandIndex, Bm25Params, LinearNorm, SparseScoreMode, WandSearchScratch,
     codec::{
         SPARSE_BLOCK_MAGIC, SPARSE_INDEX_MAGIC, SPARSE_LIST_MAGIC, decode_posting_block,
         decode_posting_list, decode_wand_index, encode_posting_block, encode_posting_list,
@@ -9,7 +9,7 @@ use crate::sparse::{
     },
     rrf_fuse, rrf_fuse_detailed,
     tokenizer::{term_id, tokenize_for_bm25, tokenize_unicode_cjk, tokenize_unicode_cjk_tokens},
-    weighted_linear_fuse, weighted_linear_fuse_with_norm,
+    wand_search_lists_with_scratch, weighted_linear_fuse, weighted_linear_fuse_with_norm,
 };
 
 #[test]
@@ -248,4 +248,65 @@ fn hybrid_rrf_and_weighted_linear_fusion_behave_safely() {
         weighted_linear_fuse_with_norm(&dense, &sparse, 0.5, 0.5, true, LinearNorm::Rank, 2);
     assert_eq!(rank_fused.len(), 2);
     assert_eq!(rank_fused[0].id, 20);
+}
+
+#[test]
+fn wand_search_scratch_reuses_buffers_across_bm25_and_dot_queries() {
+    let mut index = BlockMaxWandIndex::with_default_bm25();
+    for doc_id in 0..500u64 {
+        let mut terms = vec![(1u32, 1.0f32 + (doc_id % 3) as f32)];
+        if doc_id % 5 == 0 {
+            terms.push((2, 2.5));
+        }
+        if doc_id % 17 == 1 {
+            terms.push((3, 4.0));
+        }
+        index
+            .upsert_doc(doc_id, &terms, 10 + (doc_id % 8) as u32)
+            .unwrap();
+    }
+
+    let mut scratch = WandSearchScratch::new();
+    assert_eq!(scratch.reserved_bytes(), 0);
+
+    // Duplicate query terms + BM25 scratch reuse across multiple queries.
+    let bm25_q1 = [(1u32, 1u32), (1, 1), (3, 2)];
+    let bm25_q2 = [(2u32, 3u32), (1, 1)];
+    let expected1 = index.search_bm25(&bm25_q1, 6, |_| true).unwrap();
+    let got1 = index
+        .search_bm25_with_scratch(&bm25_q1, 6, |_| true, &mut scratch)
+        .unwrap();
+    assert_eq!(got1, expected1);
+    assert!(scratch.last_stats().docs_scored > 0);
+    assert!(scratch.reserved_bytes() > 0);
+
+    let expected2 = index.search_bm25(&bm25_q2, 4, |id| id % 2 == 0).unwrap();
+    let got2 = index
+        .search_bm25_with_scratch(&bm25_q2, 4, |id| id % 2 == 0, &mut scratch)
+        .unwrap();
+    assert_eq!(got2, expected2);
+
+    // Sparse dot + list-slice helper + invalid query weight fail-closed check.
+    let dot_q = [(1u32, 0.5f32), (1, 0.5), (3, 2.0)];
+    let expected_dot = index.search_sparse_dot(&dot_q, 5, |_| true).unwrap();
+    let got_dot = index
+        .search_sparse_dot_with_scratch(&dot_q, 5, |_| true, &mut scratch)
+        .unwrap();
+    assert_eq!(got_dot, expected_dot);
+
+    let list_refs = [(1.0f32, &index.lists[&1]), (2.0f32, &index.lists[&3])];
+    let got_lists =
+        wand_search_lists_with_scratch(&list_refs, SparseScoreMode::Dot, 5, |_| true, &mut scratch);
+    assert_eq!(got_lists, expected_dot);
+
+    assert!(
+        index
+            .search_sparse_dot_with_scratch(&[(1, -0.1)], 5, |_| true, &mut scratch)
+            .is_err()
+    );
+    assert!(
+        index
+            .search_sparse_dot_with_scratch(&[(1, f32::NAN)], 0, |_| true, &mut scratch)
+            .is_err()
+    );
 }

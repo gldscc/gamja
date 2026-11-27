@@ -17,7 +17,7 @@ pub(super) async fn handle(
     request: RpcRequest,
     store: Arc<dyn StateStore>,
     read_only: bool,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
     // Peek at least the 11-byte request header BEFORE reserving large bodies or
     // executing read-only RBAC denials (e.g., Console on `registry(RO)`).
@@ -96,13 +96,13 @@ async fn handle_load(
     prefix: Vec<u8>,
     body: InboundBody,
     store: Arc<dyn StateStore>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
-    let permit = match work::admit_class(&state, Class::Control, 4 * wire::FRAME_BYTES).await {
+    let permit = match work::admit_class(state, Class::Control, 4 * wire::FRAME_BYTES).await {
         Ok(p) => p,
         Err(e) => return reply_error(e),
     };
-    let bytes = match finish_body(prefix, body, MAX_STATE_KEY_BYTES + 32, &state).await {
+    let bytes = match finish_body(prefix, body, MAX_STATE_KEY_BYTES + 32, state).await {
         Ok(b) => b,
         Err(e) => return reply_error(e),
     };
@@ -140,7 +140,7 @@ async fn handle_save(
     prefix: Bytes,
     body: InboundBody,
     store: Arc<dyn StateStore>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
     let max_stream = state.config.max_stream_bytes.min(MAX_STATE_BYTES as u64);
     let max_body = (state_wire::MAX_SAVE_HEADER_BYTES as u64).saturating_add(max_stream);
@@ -148,7 +148,7 @@ async fn handle_save(
     work::upload_prefixed_class(
         prefix,
         body,
-        &state,
+        state,
         Class::Control,
         state_wire::MAX_SAVE_HEADER_BYTES,
         max_body,
@@ -205,13 +205,13 @@ async fn handle_remove(
     prefix: Vec<u8>,
     body: InboundBody,
     store: Arc<dyn StateStore>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
-    let permit = match work::admit_class(&state, Class::Control, MAX_STATE_KEY_BYTES + 32).await {
+    let permit = match work::admit_class(state, Class::Control, MAX_STATE_KEY_BYTES + 32).await {
         Ok(p) => p,
         Err(e) => return reply_error(e),
     };
-    let bytes = match finish_body(prefix, body, MAX_STATE_KEY_BYTES + 32, &state).await {
+    let bytes = match finish_body(prefix, body, MAX_STATE_KEY_BYTES + 32, state).await {
         Ok(b) => b,
         Err(e) => return reply_error(e),
     };
@@ -229,14 +229,14 @@ async fn handle_list(
     prefix: Vec<u8>,
     body: InboundBody,
     store: Arc<dyn StateStore>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
-    let permit = match work::admit_class(&state, Class::Control, 2 * MAX_STATE_KEY_BYTES + 64).await
+    let permit = match work::admit_class(state, Class::Control, 2 * MAX_STATE_KEY_BYTES + 64).await
     {
         Ok(p) => p,
         Err(e) => return reply_error(e),
     };
-    let bytes = match finish_body(prefix, body, 2 * MAX_STATE_KEY_BYTES + 64, &state).await {
+    let bytes = match finish_body(prefix, body, 2 * MAX_STATE_KEY_BYTES + 64, state).await {
         Ok(b) => b,
         Err(e) => return reply_error(e),
     };
@@ -252,17 +252,17 @@ async fn handle_apply(
     prefix: Vec<u8>,
     body: InboundBody,
     store: Arc<dyn StateStore>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
-    let mut permit = match work::admit_class(&state, Class::Control, prefix.len().max(4096)).await {
+    let mut permit = match work::admit_class(state, Class::Control, prefix.len().max(4096)).await {
         Ok(p) => p,
         Err(e) => return reply_error(e),
     };
-    let bytes = match finish_body(prefix, body, state_wire::MAX_APPLY_BODY_BYTES, &state).await {
+    let bytes = match finish_body(prefix, body, state_wire::MAX_APPLY_BODY_BYTES, state).await {
         Ok(b) => b,
         Err(e) => return reply_error(e),
     };
-    if let Err(e) = permit.extend(&state, bytes.len()) {
+    if let Err(e) = permit.extend(state, bytes.len()) {
         return reply_error(e);
     }
     work::run_message(work::PreparedMessage::new(permit), move || {
@@ -277,13 +277,13 @@ async fn handle_read_inline(
     prefix: Vec<u8>,
     body: InboundBody,
     store: Arc<dyn StateStore>,
-    state: Arc<ServerState>,
+    state: &ServerState,
 ) -> Response<ResponseBody> {
-    let permit = match work::admit_class(&state, Class::Control, 4 * wire::FRAME_BYTES).await {
+    let permit = match work::admit_class(state, Class::Control, 4 * wire::FRAME_BYTES).await {
         Ok(p) => p,
         Err(e) => return reply_error(e),
     };
-    let bytes = match finish_body(prefix, body, wire::MAX_MESSAGE, &state).await {
+    let bytes = match finish_body(prefix, body, wire::MAX_MESSAGE, state).await {
         Ok(b) => b,
         Err(e) => return reply_error(e),
     };

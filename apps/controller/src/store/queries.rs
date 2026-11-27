@@ -16,7 +16,10 @@ use contracts::{
     table::{PartitionDirectorySnapshot, PartitionId, TableId, TableSchema},
 };
 use model::{Error, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use transport::control::Placement;
 
 impl ControllerStore {
@@ -25,15 +28,32 @@ impl ControllerStore {
     }
 
     pub fn get_join_token(&self, token_id: &[u8; 16]) -> Result<Option<JoinTokenRecord>> {
-        Ok(self.snapshot.load().join_tokens.get(token_id).cloned())
+        Ok(self
+            .snapshot
+            .load()
+            .join_tokens
+            .get(token_id)
+            .map(|r| (**r).clone()))
     }
 
     pub fn list_join_tokens(&self) -> Result<Vec<JoinTokenSummary>> {
-        Ok((*self.snapshot.load().join_token_summaries).clone())
+        Ok(self
+            .snapshot
+            .load()
+            .join_token_summaries
+            .iter()
+            .map(|s| (**s).clone())
+            .collect())
     }
 
     pub fn list_agents(&self) -> Result<Vec<AgentRecord>> {
-        Ok((*self.snapshot.load().agents_sorted).clone())
+        Ok(self
+            .snapshot
+            .load()
+            .agents_sorted
+            .iter()
+            .map(|a| (**a).clone())
+            .collect())
     }
 
     pub fn find_agent_by_node_id(&self, node_id: &str) -> Result<Option<AgentRecord>> {
@@ -42,7 +62,7 @@ impl ControllerStore {
             .agents_by_node
             .get(node_id)
             .and_then(|rid| snap.agents_by_replica.get(rid))
-            .cloned())
+            .map(|a| (**a).clone()))
     }
 
     pub fn find_agent_by_replica_id(&self, replica_id: ReplicaId) -> Result<Option<AgentRecord>> {
@@ -51,14 +71,19 @@ impl ControllerStore {
             .load()
             .agents_by_replica
             .get(&replica_id)
-            .cloned())
+            .map(|a| (**a).clone()))
     }
 
     pub fn find_replica_group(
         &self,
         group_id: ReplicaGroupId,
     ) -> Result<Option<ReplicaGroupRecord>> {
-        Ok(self.snapshot.load().replica_groups.get(&group_id).cloned())
+        Ok(self
+            .snapshot
+            .load()
+            .replica_groups
+            .get(&group_id)
+            .map(|g| (**g).clone()))
     }
 
     pub fn list_replica_groups(&self) -> Result<Vec<ReplicaGroupRecord>> {
@@ -67,7 +92,7 @@ impl ControllerStore {
             .load()
             .replica_groups
             .values()
-            .cloned()
+            .map(|g| (**g).clone())
             .collect())
     }
 
@@ -78,17 +103,28 @@ impl ControllerStore {
         shard: u32,
     ) -> Result<Option<Placement>> {
         let key = placement_key_parts(gateway_pool, dataset, shard);
-        Ok(self.snapshot.load().placements.get(&key).cloned())
+        Ok(self
+            .snapshot
+            .load()
+            .placements
+            .get(&key)
+            .map(|p| (**p).clone()))
     }
 
     pub fn list_placements(&self) -> Result<Vec<Placement>> {
-        Ok(self.snapshot.load().placements.values().cloned().collect())
+        Ok(self
+            .snapshot
+            .load()
+            .placements
+            .values()
+            .map(|p| (**p).clone())
+            .collect())
     }
 
     pub fn authorize_placement(&self, placement: &Placement) -> Result<()> {
         placement.validate()?;
         let key = placement_key(placement);
-        if self.snapshot.load().placements.get(&key) != Some(placement) {
+        if self.snapshot.load().placements.get(&key).map(Arc::as_ref) != Some(placement) {
             return Err(Error::Conflict(
                 "controller has no matching approved placement".into(),
             ));
@@ -159,6 +195,22 @@ impl ControllerStore {
             .values()
             .cloned()
             .collect())
+    }
+
+    pub fn list_tables_page(
+        &self,
+        exclusive_start: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<TableSchema>, bool)> {
+        let snap = self.snapshot.load();
+        let mut iter = snap
+            .table_catalog
+            .tables
+            .values()
+            .filter(|t| exclusive_start.is_none_or(|start| t.name.as_str() > start));
+        let page: Vec<TableSchema> = iter.by_ref().take(limit).cloned().collect();
+        let has_more = iter.next().is_some();
+        Ok((page, has_more))
     }
 
     pub fn get_partition_directory(
@@ -241,7 +293,7 @@ impl ControllerStore {
             .load()
             .placement_policies
             .get(policy_id)
-            .cloned())
+            .map(|p| (**p).clone()))
     }
 
     pub fn list_placement_policies(&self) -> Result<Vec<PlacementPolicyRecord>> {
@@ -250,7 +302,7 @@ impl ControllerStore {
             .load()
             .placement_policies
             .values()
-            .cloned()
+            .map(|p| (**p).clone())
             .collect())
     }
 

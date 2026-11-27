@@ -77,17 +77,18 @@ impl LeaseTable {
 
 pub(super) async fn handle(
     request: RpcRequest,
-    directory: Arc<dyn Directory>,
-    upload_activity: Option<Arc<dyn UploadActivity>>,
-    leases: Arc<LeaseTable>,
     role: Option<PeerRole>,
-    state: Arc<ServerState>,
+    state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    work::message_class(request.into_body(), &state, Class::Control, move |bytes| {
+    let state_c = Arc::clone(state);
+    work::message_class(request.into_body(), state, Class::Control, move |bytes| {
+        let Some(cat_cfg) = &state_c.services.catalog else {
+            return Err(Error::InvalidArgument("unknown RPC service path"));
+        };
         dispatch(
-            directory.as_ref(),
-            upload_activity.as_deref(),
-            leases.as_ref(),
+            cat_cfg.directory.as_ref(),
+            cat_cfg.upload_activity.as_deref(),
+            state_c.catalog_leases.as_ref(),
             role,
             bytes,
         )

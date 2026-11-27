@@ -33,6 +33,11 @@ impl OutputFormat {
             Self::Yaml => "yaml",
         }
     }
+
+    /// Render and print `value` to stdout in this output format.
+    pub fn present<T: Serialize>(self, value: &T) -> Result<()> {
+        print_output(self, value)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -101,6 +106,19 @@ pub fn print_output<T: Serialize>(format: OutputFormat, value: &T) -> Result<()>
     Ok(())
 }
 
+/// Parse a JSON string and present it using `format` (`table`, `json`, or `yaml`).
+pub fn print_json_str(format: OutputFormat, raw: &str) -> Result<()> {
+    let val: Value = serde_json::from_str(raw).map_err(|e| Error::Backend(Box::new(e)))?;
+    print_output(format, &val)
+}
+
+/// Parse a JSON byte payload and present it using `format` (`table`, `json`, or `yaml`).
+pub fn print_json_bytes(format: OutputFormat, raw: &[u8], invalid_msg: &'static str) -> Result<()> {
+    let val: Value =
+        serde_json::from_slice(raw).map_err(|_| Error::Corruption(invalid_msg.into()))?;
+    print_output(format, &val)
+}
+
 pub fn render_value(format: OutputFormat, value: &Value) -> Result<String> {
     match format {
         OutputFormat::Json => {
@@ -143,7 +161,7 @@ fn write_yaml_value(out: &mut String, value: &Value, indent: usize, inline_scala
                 out.push_str("- ");
                 match item {
                     Value::Object(map) if !map.is_empty() => {
-                        write_yaml_map_after_dash(out, map, indent + 2);
+                        write_yaml_map_entries(out, map, indent + 2, false);
                     }
                     Value::Array(nested) if !nested.is_empty() => {
                         out.push('\n');
@@ -164,39 +182,19 @@ fn write_yaml_value(out: &mut String, value: &Value, indent: usize, inline_scala
             if !inline_scalar {
                 out.push('\n');
             }
-            for (idx, (k, v)) in map.iter().enumerate() {
-                if idx > 0 || !inline_scalar {
-                    write_indent(out, indent);
-                }
-                write_yaml_key(out, k);
-                out.push(':');
-                match v {
-                    Value::Object(sub) if !sub.is_empty() => {
-                        out.push('\n');
-                        write_yaml_value(out, v, indent + 2, true);
-                    }
-                    Value::Array(arr) if !arr.is_empty() => {
-                        out.push('\n');
-                        write_yaml_value(out, v, indent + 2, true);
-                    }
-                    _ => {
-                        out.push(' ');
-                        write_yaml_value(out, v, indent + 2, true);
-                        out.push('\n');
-                    }
-                }
-            }
+            write_yaml_map_entries(out, map, indent, !inline_scalar);
         }
     }
 }
 
-fn write_yaml_map_after_dash(
+fn write_yaml_map_entries(
     out: &mut String,
     map: &serde_json::Map<String, Value>,
     indent: usize,
+    indent_first: bool,
 ) {
     for (idx, (k, v)) in map.iter().enumerate() {
-        if idx > 0 {
+        if idx > 0 || indent_first {
             write_indent(out, indent);
         }
         write_yaml_key(out, k);
