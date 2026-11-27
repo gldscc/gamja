@@ -383,5 +383,170 @@ fn snapshot_read_bytes_batch_handles_aligned_unaligned_multichunk_and_bounds() -
         snap.read_bytes_batch(&mut [(records[0].0, oversized.as_mut_slice())]),
         Err(Error::InvalidArgument(_))
     ));
+
+    // `read_physical_ranges_batch` & `read_batch_into` scatter out-of-order / adjacent extents accurately.
+    let mut shuffled_idx: Vec<usize> = (0..records.len()).collect();
+    shuffled_idx.reverse();
+    let ranges: Vec<(Address, u32)> = shuffled_idx
+        .iter()
+        .map(|&i| (records[i].0, records[i].1.len() as u32))
+        .collect();
+    let fetched = snap.read_physical_ranges_batch(&ranges)?;
+    assert_eq!(fetched.len(), shuffled_idx.len());
+    for (pos, &orig_idx) in shuffled_idx.iter().enumerate() {
+        assert_eq!(
+            fetched[pos], records[orig_idx].1,
+            "range batch mismatch at {pos}"
+        );
+    }
+
+    let mut into_bufs: Vec<Vec<u8>> = shuffled_idx
+        .iter()
+        .map(|&i| vec![0u8; records[i].1.len()])
+        .collect();
+    {
+        let mut into_reqs: Vec<(Address, &mut [u8])> = shuffled_idx
+            .iter()
+            .zip(into_bufs.iter_mut())
+            .map(|(&i, b)| (records[i].0, b.as_mut_slice()))
+            .collect();
+        snap.read_batch_into(&mut into_reqs)?;
+    }
+    for (pos, &orig_idx) in shuffled_idx.iter().enumerate() {
+        assert_eq!(into_bufs[pos], records[orig_idx].1);
+    }
+    Ok(())
+}
+
+#[test]
+fn prefix_filter_zero_false_negatives_and_zero_page_read_empty_lookups() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("prefix-filter.img");
+    let store = Store::new(Group::create_image(&path, 32 << 20)?, Limits::default())?;
+
+    // 1. Empty store executes negative gets & empty prefix scans with 0 page reads.
+    {
+        let snap = store.snapshot()?;
+        assert!(!snap.may_contain_key(b"missing/key"));
+        assert!(!snap.may_contain_prefix(b"\x82tbl/vec_delta/"));
+        let reads_before = crate::device::read_syscalls();
+        let cache_before = store.inner.cache.page_reads();
+        assert!(snap.get(b"missing/key")?.is_none());
+        assert!(
+            snap.scan_prefix(b"\x82tbl/vec_delta/", None, 32)?
+                .entries
+                .is_empty()
+        );
+        assert_eq!(crate::device::read_syscalls(), reads_before);
+        assert_eq!(store.inner.cache.page_reads(), cache_before);
+    }
+
+    // 2. Insert inline + external (>256B) + >64B prefixes, verify 0 false negatives & 0-read absent vec_delta.
+    let mut long_key = vec![b'L'; 300];
+    long_key[..12].copy_from_slice(b"long/prefix/");
+    store.transaction(|tx| {
+        for i in 0..80u32 {
+            let key = format!("row/{i:04}");
+            tx.put(key.as_bytes(), b"row-val")?;
+        }
+        for i in 0..20u32 {
+            let key = format!("vec_delta/{i:04}");
+            tx.put(key.as_bytes(), b"vd-val")?;
+        }
+        tx.put(&long_key, b"ext-val")?;
+        Ok(())
+    })?;
+
+    {
+        let snap = store.snapshot()?;
+        for i in 0..80u32 {
+            let key = format!("row/{i:04}");
+            assert!(snap.may_contain_key(key.as_bytes()));
+            for plen in 1..=key.len() {
+                assert!(snap.may_contain_prefix(&key.as_bytes()[..plen]));
+            }
+        }
+        assert!(snap.may_contain_key(&long_key));
+        for plen in [1, 5, 12, 64, 128, 300] {
+            assert!(snap.may_contain_prefix(&long_key[..plen]));
+        }
+        assert!(snap.may_contain_prefix(b"vec_delta/"));
+        assert_eq!(snap.scan_prefix(b"vec_delta/", None, 64)?.entries.len(), 20);
+
+        // Absent key/prefix executes with 0 page reads and 0 disk syscalls.
+        let reads_before = crate::device::read_syscalls();
+        let cache_before = store.inner.cache.page_reads();
+        assert!(!snap.may_contain_key(b"absent/exact/key"));
+        assert!(!snap.may_contain_prefix(b"absent_vec_delta/"));
+        assert!(snap.get(b"absent/exact/key")?.is_none());
+        assert!(
+            snap.scan_prefix(b"absent_vec_delta/", None, 16)?
+                .entries
+                .is_empty()
+        );
+        assert_eq!(crate::device::read_syscalls(), reads_before);
+        assert_eq!(store.inner.cache.page_reads(), cache_before);
+    }
+
+    // 3. Overlay interactions: live put, tombstone, and flush.
+    store.put_overlay(b"ovl/item1", b"v1")?;
+    store.delete_overlay(b"row/0001")?;
+    {
+        let snap = store.snapshot()?;
+        assert!(snap.may_contain_key(b"ovl/item1"));
+        assert!(snap.may_contain_prefix(b"ovl/"));
+        assert!(!snap.may_contain_key(b"row/0001"));
+        assert_eq!(snap.scan_prefix(b"ovl/", None, 8)?.entries.len(), 1);
+    }
+    store.flush_delta_overlay()?;
+
+    // 4. Compact/delete all `vec_delta/` entries -> filter rebuilds cleanly -> 0 page reads for empty `vec_delta/`.
+    store.transaction(|tx| {
+        for i in 0..20u32 {
+            let key = format!("vec_delta/{i:04}");
+            tx.delete(key.as_bytes())?;
+        }
+        Ok(())
+    })?;
+    {
+        let snap = store.snapshot()?;
+        assert!(!snap.may_contain_prefix(b"vec_delta/"));
+        let reads_before = crate::device::read_syscalls();
+        let cache_before = store.inner.cache.page_reads();
+        assert!(
+            snap.scan_prefix(b"vec_delta/", None, 32)?
+                .entries
+                .is_empty()
+        );
+        assert_eq!(crate::device::read_syscalls(), reads_before);
+        assert_eq!(store.inner.cache.page_reads(), cache_before);
+        assert!(snap.may_contain_key(&long_key));
+        assert!(snap.may_contain_key(b"ovl/item1"));
+    }
+
+    // 5. Reopen rebuilds filter cleanly with 0 false negatives and 0-page-read empty `vec_delta/`.
+    drop(store);
+    let reopened = Store::open(std::slice::from_ref(&path), Limits::default())?;
+    let snap = reopened.snapshot()?;
+    for i in 0..80u32 {
+        if i == 1 {
+            assert!(snap.get(b"row/0001")?.is_none());
+            continue;
+        }
+        let key = format!("row/{i:04}");
+        assert!(snap.may_contain_key(key.as_bytes()));
+    }
+    assert!(snap.may_contain_key(&long_key));
+    assert!(snap.may_contain_key(b"ovl/item1"));
+    assert!(!snap.may_contain_prefix(b"vec_delta/"));
+    let reads_before = crate::device::read_syscalls();
+    let cache_before = reopened.inner.cache.page_reads();
+    assert!(
+        snap.scan_prefix(b"vec_delta/", None, 32)?
+            .entries
+            .is_empty()
+    );
+    assert_eq!(crate::device::read_syscalls(), reads_before);
+    assert_eq!(reopened.inner.cache.page_reads(), cache_before);
     Ok(())
 }

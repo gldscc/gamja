@@ -108,8 +108,33 @@ pub fn scan_snapshot_prefix(
     prefix: &[u8],
     after_exclusive: Option<&[u8]>,
     forward: bool,
-    visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
 ) -> Result<()> {
+    if forward {
+        if after_exclusive.is_some_and(|a| a >= prefix && !a.starts_with(prefix))
+            || !snap.may_contain_prefix(prefix)
+        {
+            return Ok(());
+        }
+        let mut cursor_buf = after_exclusive.map(<[u8]>::to_vec);
+        loop {
+            let page = snap.scan_prefix(prefix, cursor_buf.as_deref(), MAX_SCAN)?;
+            if page.entries.is_empty() {
+                break;
+            }
+            for (k, v) in &page.entries {
+                if !visit(k, v)? {
+                    return Ok(());
+                }
+            }
+            match page.next_cursor.as_deref() {
+                Some(next) => cursor_buf = Some(next.to_vec()),
+                None => break,
+            }
+        }
+        return Ok(());
+    }
+
     let end = keys::prefix_end(prefix);
     scan_snapshot_range(
         snap,

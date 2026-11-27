@@ -107,9 +107,9 @@ export default function Home() {
             <div>
               <dt>Dense RaBitQ4 Search</dt>
               <dd>
-                <strong>7,847</strong> QPS
+                <strong>19,827</strong> QPS
               </dd>
-              <span className="metric-note">2,048 seeded docs, p99 293.5 us</span>
+              <span className="metric-note">2,048 seeded docs, p50 43.4 us, Recall@10 1.0</span>
             </div>
             <div>
               <dt>Prod Panics (.unwrap)</dt>

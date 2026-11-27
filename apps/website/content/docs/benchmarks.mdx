@@ -1,29 +1,45 @@
 ---
 title: Benchmarks
-description: Observed vector, SIMD, placement, and transport metrics from main (fbde16185), reproduction commands, and honest limits.
+description: Observed vector, KV hotpath, SIMD, placement, and transport metrics (including PR #37 Before vs After), reproduction commands, and honest limits.
 ---
 
-All metrics below were measured directly on `main` (`fbde16185`) in release builds on macOS ARM64 (`m1pro-ci` runner hardware) after Phase 17 optimizations.
+All metrics below were measured directly in release builds on `aarch64` (`m1pro-ci` runner hardware) with `Recall@10 = 1.0` verified against exact brute-force ground truth.
 
-## `--vector-bench` Seeded Hybrid RAG Corpus
+## PR #37 Hotpath Summary
 
-Measured via `apps/bench` (`--vector-bench --json`) using a deterministic seeded corpus on `TableEngine`:
+PR #37 eliminated per-query and per-read overhead across the KV, batch I/O, table/vector, and SIMD layers:
+
+- **`crates/volume` KV & Batch I/O**: `BranchDirectory` fixed-offset binary search + `MemoizedPage` (`OnceLock` 1-shot structural validation), `OverlayWal` `GroupCommitter` coalescing concurrent writer epochs into one contiguous WAL frame + one `sync_data`, `PrefixFilter` split-block Bloom + LCP prefix pruning (`0` false negatives), and `io_uring`/coalesced `read_physical_ranges_batch`.
+- **`crates/table` Vector & Hybrid Search**: `SpfreshIndexGeneration` (`AtomicU64` epoch check replacing per-query B+Tree directory peeks), lock-free `VecDeltaTracker` (`0 ns` clean-empty skip), dense `Vec<u32>` `RecordToDocMap` (`O(1)` doc ID mapping), and coalesced posting/raw-vector batch prefetch.
+- **`crates/vector` SIMD Kernels**: `x86_64` `AVX-512` (`F/BW/VNNI`, `FastScan64`, `dot_i8`, `f16`) -> `AVX2/F16C` -> `scalar`, plus `aarch64` NEON `dotprod` (`vdotq_s32`) and IEEE-754 `FP16` kernels.
+
+## `--vector-bench` Seeded Hybrid RAG Corpus (Before vs After)
+
+Measured via `apps/bench` (`--vector-bench --json`, `seed=1`, `queries=100`) using a deterministic seeded corpus on `TableEngine`:
 
 - **Dense & Hybrid corpus:** `2,048` documents, `dim=128`, `16` clusters, `nprobe=8`, `oversample=4`, `top_k=10`
 - **Multi-vector corpus:** `256` documents, `40` tokens/doc, `4` query tokens, `dim=64`
 - **Selective payload filter:** `16` matched documents out of `2,048` (`< 1%` selectivity)
 
-| Workload | Throughput (QPS) | p50 Latency | p99 Latency | Notes |
-| --- | ---: | ---: | ---: | --- |
-| Dense `SPFresh + FWHT + RaBitQ4 + FastScan32` | `7,847.01` | `111.6 us` | `293.5 us` | SIMD `FastScan32` + raw rerank |
-| Hybrid Dense + BM25 `Block-Max WAND` (`RRF k=60`) | `1,234.06` | — | `1,152.8 us` | Composable single-pass pipeline |
-| Payload Pre-Filter micro (`< 1%`) | `1,844,712 – 1,990,050` | — | `500 – 584 ns` | Bitmap + `PayloadPreFilterExact` |
-| `TableEngine` Pre-Filter E2E (`include_item: false`) | `8,593.00 – 13,753.66` | `66.5 – 108.8 us` | `160.2 – 262.6 us` | `0` `row_key` item hydration reads |
-| `PostFilterIvfBitmap` (high-selectivity baseline) | `22,737.61` | — | `49.9 us` | Cost-based optimizer high-sel leg |
-| Multi-Vector `MaxSim` (`ExactF32`) | `4,112.24 – 4,333.31` | `176.8 – 182.3 us` | `497.3 – 759.1 us` | `\x82ext/mv/` 1-hop extent |
-| Multi-Vector `MaxSim` (`RaBitQ4`) | `5,823.70 – 6,836.28` | `140.9 us` | `282.2 – 312.9 us` | Quantized ColBERT token scoring |
+| Workload | Before (QPS / p50 / p99) | After (QPS / p50 / p99) | Speedup | Recall@10 |
+| --- | ---: | ---: | ---: | ---: |
+| Dense `SPFresh + FWHT + RaBitQ4 + FastScan32` | `7,890` / `110.1 us` / `304.0 us` | `19,827` / `43.4 us` / `135.7 us` | `2.54x` p50 (`2.51x` QPS) | `1.0` |
+| Hybrid Dense + BM25 `Block-Max WAND` (`RRF k=60`) | `1,278` / `740.4 us` / `1.23 ms` | `6,622` / `144.1 us` / `307.7 us` | `5.14x` p50 (`5.18x` QPS) | `1.0` |
+| `TableEngine` Payload Pre-Filter (`< 1%`, `include_item: false`) | `9,242` / `104.2 us` / `173.6 us` | `40,124` / `24.6 us` / `28.0 us` | `4.24x` p50 (`6.20x` p99, `4.34x` QPS) | `1.0` |
+| Multi-Vector `MaxSim` (`ExactF32`) | `5,786` / `160.3 us` / `361.0 us` | `6,517` / `149.1 us` / `251.4 us` | `1.13x` QPS | `1.0` |
+| Multi-Vector `MaxSim` (`RaBitQ4`) | `7,513` / `120.5 us` / `288.8 us` | `8,825` / `106.5 us` / `238.0 us` | `1.17x` QPS | `1.0` |
 
-*(Ranges show variance observed across adjacent release runs before and after final Phase 17 landing on `main`.)*
+Microbenchmark baselines on the same corpus: `PreFilterExact` (`2,001,681 QPS`, `p99=500 ns`) vs `PostFilterIvfBitmap` (`21,652 QPS`, `p99=96.9 us`).
+
+## `--kv-bench` Store Hotpaths (`volume::Store`)
+
+Measured via `apps/bench` (`--kv-bench --json`, `seed=1`) over a fresh sparse `volume::Store` image:
+
+| Phase | Observed Result | p50 Latency | p99 Latency | Notes |
+| --- | ---: | ---: | ---: | --- |
+| KV Point Reads (`200` keys) | `466,789.1 QPS` | `1,292 ns` | `13,333 ns` | `BranchDirectory` + `MemoizedPage` |
+| Negative Lookups (`PrefixFilter`) | `6,122,386.5 QPS` | `125 ns` | `125 ns` | `0` false positives, `0` page reads |
+| `OverlayWal` Group Commit (`4T x 100 ops`) | `526.91 ops/s` | `7.96 ms` | `9.06 ms` | `400` durable ops, `600` reopen-verified keys, `0` errors |
 
 ## SIMD, Placement, and Transport Microbenchmarks
 
@@ -47,10 +63,15 @@ TMPD=$(mktemp -d /tmp/gamja-vec.XXXXXX) && rmdir "$TMPD" && \
   cargo run --offline --locked --release -p bench -- "$TMPD" --vector-bench --json
 rm -rf "$TMPD"
 
-# 2. FastScan32 SIMD vs scalar microbenchmark
+# 2. KV hotpaths & OverlayWal group commit benchmark
+TMPD=$(mktemp -d /tmp/gamja-kv.XXXXXX) && rmdir "$TMPD" && \
+  cargo run --offline --locked --release -p bench -- "$TMPD" --kv-bench --json
+rm -rf "$TMPD"
+
+# 3. FastScan32 SIMD vs scalar microbenchmark
 cargo test --offline --locked --release -p vector fastscan32_microbenchmark_simd_vs_scalar -- --nocapture
 
-# 3. 10,000-node O(log N) placement latency
+# 4. 10,000-node O(log N) placement latency
 cargo test --offline --locked --release -p placement ten_thousand_node_lookup_latency_and_log_n_scaling -- --nocapture
 ```
 

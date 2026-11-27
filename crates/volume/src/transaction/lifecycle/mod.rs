@@ -124,6 +124,7 @@ impl Store {
                 self.inner
                     .last_pending_free_segments
                     .store(stats.free_segments, Ordering::Relaxed);
+                let _ = self.inner.rebuild_filter_if_dirty_deletes(&group);
                 self.inner.finish_online_commit(&group, Ok(()))?;
                 (Ok(Some(stats)), Some(stats.generation))
             }

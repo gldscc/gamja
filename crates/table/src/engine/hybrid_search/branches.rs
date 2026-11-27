@@ -9,7 +9,7 @@ use crate::{
     engine::{
         TableEngine,
         codec::{SpfreshMapEntry, decode_vec_delta_into, to_vector_metric},
-        hybrid_cache::{CachedPayloadIndex, resolve_doc_id_from_snap, resolve_doc_key_from_snap},
+        hybrid_cache::{CachedPayloadIndex, resolve_doc_key_from_snap},
         hybrid_codec::convert_payload_predicate,
         sparse_ops::{SparseScoreMode, merge_query_weights, wand_search_lists_with_scratch},
         vector_search::LoadedSearchList,
@@ -17,8 +17,7 @@ use crate::{
     keys,
 };
 use contracts::table::{
-    MultiVectorIndexSpec, PayloadPredicate, SparseIndexSpec, TableId, TableKey, TableSchema,
-    VectorIndexSpec,
+    MultiVectorIndexSpec, PayloadPredicate, SparseIndexSpec, TableId, TableSchema, VectorIndexSpec,
 };
 use model::Result;
 use std::{
@@ -134,7 +133,7 @@ pub(crate) fn execute_branch(
                         )?)
                     }
                     FilterConstraint::Bitmap(bitset) => {
-                        let raw = engine.search_dense_for_hybrid(
+                        DenseBranchHits::Mapped(engine.search_dense_doc_ids_for_hybrid(
                             snap,
                             table_id,
                             spec,
@@ -143,24 +142,19 @@ pub(crate) fn execute_branch(
                             nprobe,
                             oversample,
                             Some(bitset),
-                        )?;
-                        DenseBranchHits::Mapped(map_dense_keys_to_doc_ids(
-                            snap,
-                            table_id,
-                            raw,
                             Some(&state.cache),
                         )?)
                     }
                 },
                 FilterStage::Unfiltered => {
-                    let raw = engine.search_dense_for_hybrid(
-                        snap, table_id, spec, query, leg_k, nprobe, oversample, None,
-                    )?;
                     if needs_doc_ids {
-                        DenseBranchHits::Mapped(map_dense_keys_to_doc_ids(
-                            snap, table_id, raw, None,
+                        DenseBranchHits::Mapped(engine.search_dense_doc_ids_for_hybrid(
+                            snap, table_id, spec, query, leg_k, nprobe, oversample, None, None,
                         )?)
                     } else {
+                        let raw = engine.search_dense_for_hybrid(
+                            snap, table_id, spec, query, leg_k, nprobe, oversample, None,
+                        )?;
                         DenseBranchHits::Unmapped(raw)
                     }
                 }
@@ -244,6 +238,9 @@ fn score_dense_prefilter_exact(
     let dim = vidx.dimension as usize;
     let metric = to_vector_metric(vidx.metric);
     let spfresh_opt = engine.get_or_open_spfresh_index(snap, table_id, vidx_id)?;
+    let check_vec_delta = !engine
+        .vec_delta_tracker(table_id, vidx_id)
+        .is_clean_empty_at(snap.generation());
     let mut scored: Vec<(u64, f32)> = Vec::with_capacity(matched_ids.len());
     let mut spfresh_pending: Vec<(u64, PostingListId, VectorRecordId)> = if spfresh_opt.is_some() {
         Vec::with_capacity(matched_ids.len())
@@ -259,12 +256,14 @@ fn score_dense_prefilter_exact(
                 None => continue,
             },
         };
-        let vd_key = keys::vec_delta_key(table_id, vidx_id, &key)?;
-        if let Some(raw_vd) = snap.get(&vd_key)? {
-            if decode_vec_delta_into(&raw_vd, dim, vec_buf)? {
-                scored.push((u64::from(doc_id), metric.distance(query, vec_buf)));
+        if check_vec_delta {
+            let vd_key = keys::vec_delta_key(table_id, vidx_id, &key)?;
+            if let Some(raw_vd) = snap.get(&vd_key)? {
+                if decode_vec_delta_into(&raw_vd, dim, vec_buf)? {
+                    scored.push((u64::from(doc_id), metric.distance(query, vec_buf)));
+                }
+                continue;
             }
-            continue;
         }
         if spfresh_opt.is_some() {
             let comp_key = key.encode_composite_key()?;
@@ -280,8 +279,17 @@ fn score_dense_prefilter_exact(
         && let Some(cached) = spfresh_opt.as_ref()
     {
         spfresh_pending.sort_unstable_by_key(|&(_, list_id, _)| list_id);
+        let mut unique_lists: Vec<PostingListId> =
+            Vec::with_capacity(spfresh_pending.len().min(cached.directory.entries.len()));
+        for &(_, list_id, _) in &spfresh_pending {
+            if unique_lists.last().copied() != Some(list_id) {
+                unique_lists.push(list_id);
+            }
+        }
+        cached.prefetch_hot_entries(snap, table_id, vidx_id, &unique_lists)?;
+
         let mut loaded_meta: HashMap<PostingListId, LoadedSearchList> =
-            HashMap::with_capacity(spfresh_pending.len().min(cached.directory.entries.len()));
+            HashMap::with_capacity(unique_lists.len());
         let mut targets: Vec<(PostingListId, usize, VectorRecordId)> =
             Vec::with_capacity(spfresh_pending.len());
         let mut target_doc_ids: Vec<u64> = Vec::with_capacity(spfresh_pending.len());
@@ -313,27 +321,6 @@ fn score_dense_prefilter_exact(
     scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     scored.truncate(cap);
     Ok(scored)
-}
-
-fn map_dense_keys_to_doc_ids(
-    snap: &Snapshot,
-    table_id: TableId,
-    raw_dense: Vec<(f32, TableKey)>,
-    p_cache: Option<&CachedPayloadIndex>,
-) -> Result<Vec<(u64, f32)>> {
-    let mut out = Vec::with_capacity(raw_dense.len());
-    for (dist, key) in raw_dense {
-        let doc_id = if let Some(pc) = p_cache {
-            let comp = key.encode_composite_key()?;
-            pc.key_to_doc.get(&comp).copied()
-        } else {
-            resolve_doc_id_from_snap(snap, table_id, &key)?
-        };
-        if let Some(id) = doc_id {
-            out.push((u64::from(id), dist));
-        }
-    }
-    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]

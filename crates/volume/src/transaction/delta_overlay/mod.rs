@@ -2,6 +2,7 @@
 //! `MemoryLease`-bounded buffering, bulk COW B+Tree merge, and RPO=0 WAL recovery.
 
 mod flush;
+mod group_commit;
 mod snapshot;
 
 use std::{
@@ -131,6 +132,7 @@ impl DeltaOverlayState {
 
 pub(crate) struct DeltaOverlayManager {
     state: OrderedMutex<LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
+    group_committer: group_commit::GroupCommitter,
     published: ArcSwap<OverlaySnapshot>,
     pending_count: AtomicUsize,
     pending_bytes: AtomicUsize,
@@ -181,6 +183,7 @@ impl DeltaOverlayManager {
                                 wal,
                             },
                         ),
+                        group_committer: group_commit::GroupCommitter::new(limits),
                         published: ArcSwap::from(snapshot),
                         pending_count: AtomicUsize::new(pending_count),
                         pending_bytes: AtomicUsize::new(charged),
@@ -208,6 +211,7 @@ impl DeltaOverlayManager {
                     wal,
                 },
             ),
+            group_committer: group_commit::GroupCommitter::new(limits),
             published: ArcSwap::from(snapshot),
             pending_count: AtomicUsize::new(0),
             pending_bytes: AtomicUsize::new(0),
@@ -342,20 +346,38 @@ impl Store {
         if ops.is_empty() {
             return Ok(());
         }
+        let mut added_bytes = 0usize;
+        let mut wal_bytes = 0usize;
         for &op in ops {
             op.validate()?;
-        }
-
-        let mut state = self.inner.delta_overlay.lock_state(&self.inner)?;
-        let _guard = OverlayWriterGuard::enter(&self.inner)?;
-
-        // Compute upper bound for the incoming batch's memory lease expansion.
-        let mut added_bytes = 0usize;
-        for &op in ops {
             added_bytes = added_bytes
                 .checked_add(entry_charge(op.key().len(), op.value()))
                 .ok_or_else(crate::budget::exhausted)?;
+            wal_bytes =
+                wal_bytes
+                    .checked_add(super::overlay_wal::wal_op_bytes(op).ok_or(
+                        Error::InvalidArgument("delta overlay WAL batch exceeds frame limit"),
+                    )?)
+                    .ok_or(Error::InvalidArgument(
+                        "delta overlay WAL batch exceeds frame limit",
+                    ))?;
         }
+        let _guard = OverlayWriterGuard::enter(&self.inner)?;
+        self.inner
+            .delta_overlay
+            .group_committer
+            .submit(self, ops, added_bytes, wal_bytes)
+    }
+
+    pub(super) fn commit_overlay_epoch(
+        &self,
+        ops: &[OverlayOp<'_>],
+        added_bytes: usize,
+    ) -> Result<()> {
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        let mut state = self.inner.delta_overlay.lock_state(&self.inner)?;
         let target_peak = state
             .charged
             .checked_add(added_bytes)

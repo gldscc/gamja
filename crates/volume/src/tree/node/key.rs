@@ -35,12 +35,12 @@ impl Key {
             })
         }
     }
-    pub fn decode(d: &mut Decoder<'_>) -> Result<Self> {
+    pub(in crate::tree) fn decode(d: &mut Decoder<'_>) -> Result<Self> {
         Ok(KeyRef::decode(d)?.owned())
     }
 }
 impl<'a> KeyRef<'a> {
-    pub fn decode(d: &mut Decoder<'a>) -> Result<Self> {
+    pub(in crate::tree) fn decode(d: &mut Decoder<'a>) -> Result<Self> {
         let tag = d.u8()?;
         let length = d.u16()? as usize;
         if length > MAX_KEY_BYTES {

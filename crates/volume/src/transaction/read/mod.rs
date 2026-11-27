@@ -1,19 +1,22 @@
 use std::{sync::Arc, time::Instant};
 
-use super::{Inner, Permit, SnapshotPin, Store, delta_overlay::OverlaySnapshot, fenced};
+use super::{
+    Inner, Permit, PublishedView, SnapshotPin, Store, delta_overlay::OverlaySnapshot, fenced,
+};
 use crate::{
     Address, Error, PAGE_BYTES, Result,
-    budget::{Class, Lease, VIEW_BYTES},
+    budget::{Budget, Class, Lease, VIEW_BYTES},
     device::{Group, SegmentRef, SnapshotReader},
-    page::PageRead,
-    tree::{self, Tree},
+    page::{PageRead, VerifiedPage},
+    tree::{self, Mutation, Tree, filter::PrefixFilter},
 };
+mod batch;
 mod cached;
 mod scan;
 
 pub(super) use scan::{
-    ALLOCATION_OVERHEAD, collect_scan, get_value, next_row, next_row_where, read_payload,
-    retain_row, retain_value,
+    ALLOCATION_OVERHEAD, collect_scan, collect_scan_prefix, get_value, next_row, next_row_where,
+    read_payload, retain_row, retain_value,
 };
 pub use scan::{Scan, Value};
 
@@ -32,6 +35,7 @@ pub(super) fn reserve_cursor(inner: &Inner) -> Result<Lease> {
 pub struct Snapshot {
     pub(super) reader: SnapshotReader,
     pub(super) tree: Tree,
+    pub(super) filter: Arc<PrefixFilter>,
     pub(super) overlay: Arc<OverlaySnapshot>,
     pub(super) inner: Arc<Inner>,
     pub(super) pin: Arc<SnapshotPin>,
@@ -44,11 +48,11 @@ impl Store {
         if self.is_fenced() {
             return Err(fenced());
         }
-        let (reader, overlay, permit, pin) = self
+        let (reader, filter, overlay, permit, pin) = self
             .admit_published_view(None)?
             .ok_or_else(|| Error::Corruption("missing unconditional snapshot view".into()))?;
         let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
-        Ok(self.snapshot_from_reader(permit, memory, reader, overlay, pin))
+        Ok(self.snapshot_from_reader(permit, memory, reader, filter, overlay, pin))
     }
 
     /// Return no new value when the caller cached this key at the exact published generation.
@@ -61,16 +65,17 @@ impl Store {
         if self.is_fenced() {
             return Err(fenced());
         }
-        let Some((reader, overlay, permit, pin)) = self.admit_published_view(Some(generation))?
+        let Some((reader, filter, overlay, permit, pin)) =
+            self.admit_published_view(Some(generation))?
         else {
             return Ok(None);
         };
         let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
-        let view = self.snapshot_from_reader(permit, memory, reader, overlay, pin);
+        let view = self.snapshot_from_reader(permit, memory, reader, filter, overlay, pin);
         Ok(Some((view.generation(), view.get(key)?)))
     }
 
-    /// Atomically load the published `(SnapshotReader, Arc<OverlaySnapshot>)` pair via wait-free
+    /// Atomically load the published `(PublishedView, Arc<OverlaySnapshot>)` pair via wait-free
     /// `ArcSwap` loads and record the pinned generation in `admission.active_views`. Because
     /// publishers commit `published.store(new)` strictly before clearing `delta_overlay`, any
     /// consistent `(overlay1, published, overlay2)` observation with `Arc::ptr_eq(&overlay1, &overlay2)`
@@ -82,6 +87,7 @@ impl Store {
     ) -> Result<
         Option<(
             SnapshotReader,
+            Arc<PrefixFilter>,
             Arc<OverlaySnapshot>,
             Permit,
             Arc<SnapshotPin>,
@@ -102,15 +108,15 @@ impl Store {
                 "raw read-view limit reached".to_owned(),
             ));
         }
-        let (reader, overlay) = loop {
+        let (reader, filter, overlay) = loop {
             let overlay_before = self.inner.delta_overlay.snapshot();
             let published = self.inner.published.load();
-            let reader = published
+            let view = published
                 .as_ref()
                 .ok_or_else(|| Error::ResourceExhausted("raw store is draining".into()))?;
             let overlay_after = self.inner.delta_overlay.snapshot();
             if Arc::ptr_eq(&overlay_before, &overlay_after) {
-                break ((**reader).clone(), overlay_before);
+                break (view.reader.clone(), view.filter.clone(), overlay_before);
             }
         };
         if overlay.is_empty() && skip_if_generation == Some(reader.generation()) {
@@ -120,6 +126,7 @@ impl Store {
         drop(admission);
         Ok(Some((
             reader,
+            filter,
             overlay,
             Permit::new_view(self.inner.clone(), view_id),
             pin,
@@ -131,6 +138,7 @@ impl Store {
         permit: Permit,
         memory: Lease,
         reader: SnapshotReader,
+        filter: Arc<PrefixFilter>,
         overlay: Arc<OverlaySnapshot>,
         pin: Arc<SnapshotPin>,
     ) -> Snapshot {
@@ -138,6 +146,7 @@ impl Store {
         Snapshot {
             reader,
             tree,
+            filter,
             overlay,
             inner: self.inner.clone(),
             pin,
@@ -147,24 +156,42 @@ impl Store {
     }
 }
 
+struct CachedReader<'a> {
+    reader: &'a SnapshotReader,
+    cache: &'a super::cache::Cache,
+    budget: &'a Budget,
+}
+
+impl PageRead for CachedReader<'_> {
+    fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
+        self.cache.read(self.reader, self.budget, address)
+    }
+
+    fn read_verified_page(&self, address: Address) -> Result<VerifiedPage> {
+        self.cache.read_verified(self.reader, self.budget, address)
+    }
+}
+
 impl Inner {
     pub(super) fn published_reader(&self) -> Result<SnapshotReader> {
         if self.fenced.load(std::sync::atomic::Ordering::Acquire) {
             return Err(fenced());
         }
         let view = self.published.load();
-        let reader = view
+        let published = view
             .as_ref()
             .ok_or_else(|| Error::ResourceExhausted("raw store is draining".into()))?;
-        Ok((**reader).clone())
+        Ok(published.reader.clone())
     }
 
     // The caller holds the writer mutex. Construct the reader before publishing wait-free via RCU.
     pub(super) fn finish_online_commit<T>(&self, group: &Group, commit: Result<T>) -> Result<T> {
         let result = commit.and_then(|value| {
             let publish = || {
-                let view = group.snapshot_reader()?;
-                self.published.store(Some(Arc::new(view)));
+                let reader = group.snapshot_reader()?;
+                let filter = self.filter_state.lock().clone();
+                self.published
+                    .store(Some(Arc::new(PublishedView { reader, filter })));
                 Ok::<_, Error>(value)
             };
             publish().map_err(|error| {
@@ -178,6 +205,60 @@ impl Inner {
                 .store(true, std::sync::atomic::Ordering::Release);
         }
         result
+    }
+
+    pub(super) fn finish_online_commit_with_mutations<T>(
+        &self,
+        group: &Group,
+        commit: Result<T>,
+        tree: Tree,
+        mutations: &[Mutation<'_>],
+    ) -> Result<T> {
+        let result = commit.and_then(|value| {
+            let publish = || {
+                let reader = group.snapshot_reader()?;
+                let mut next_filter = (**self.filter_state.lock()).clone();
+                let cached = CachedReader {
+                    reader: &reader,
+                    cache: &self.cache,
+                    budget: &self.budget,
+                };
+                next_filter.apply_mutations(&cached, &tree, mutations)?;
+                let filter = Arc::new(next_filter);
+                *self.filter_state.lock() = filter.clone();
+                self.published
+                    .store(Some(Arc::new(PublishedView { reader, filter })));
+                Ok::<_, Error>(value)
+            };
+            publish().map_err(|error| {
+                Error::OutcomeUnknown(format!(
+                    "durable root could not be published to readers: {error}"
+                ))
+            })
+        });
+        if result.is_err() {
+            self.fenced
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        result
+    }
+
+    pub(super) fn rebuild_filter_if_dirty_deletes(&self, group: &Group) -> Result<()> {
+        let mut guard = self.filter_state.lock();
+        if guard.deletes_since_rebuild() == 0 {
+            return Ok(());
+        }
+        let reader = group.snapshot_reader()?;
+        let tree = Tree::new(reader.root());
+        let cached = CachedReader {
+            reader: &reader,
+            cache: &self.cache,
+            budget: &self.budget,
+        };
+        let mut next = (**guard).clone();
+        next.rebuild_if_dirty_deletes(&cached, &tree)?;
+        *guard = Arc::new(next);
+        Ok(())
     }
 
     // Only after admission has closed and all online users have left.
@@ -248,6 +329,7 @@ impl Snapshot {
         let overlay = inner.delta_overlay.snapshot();
         Ok(Self {
             tree: Tree::new(reader.root()),
+            filter: Arc::new(PrefixFilter::all_present()),
             reader,
             overlay,
             pin,
@@ -275,6 +357,7 @@ impl Snapshot {
         Ok(Self {
             reader: self.reader.clone(),
             tree: self.tree,
+            filter: self.filter.clone(),
             overlay: self.overlay.clone(),
             inner: self.inner.clone(),
             pin,
@@ -324,6 +407,31 @@ impl Snapshot {
             .visit_prefix_changes(previous, &self.tree, self, prefix, visit)
     }
 
+    /// Zero-false-negatives membership check for an exact key in this snapshot.
+    pub fn may_contain_key(&self, key: &[u8]) -> bool {
+        if self.pin.is_revoked() {
+            return true;
+        }
+        if let Some(entry) = self.overlay.get(key) {
+            return entry.is_some();
+        }
+        self.filter.may_contain_key(key)
+    }
+
+    /// Zero-false-negatives membership check for any key starting with `prefix` in this snapshot.
+    pub fn may_contain_prefix(&self, prefix: &[u8]) -> bool {
+        if self.pin.is_revoked() {
+            return true;
+        }
+        if prefix.is_empty() {
+            return !self.filter.is_empty() || self.overlay.has_any_live();
+        }
+        if self.overlay.has_live_prefix(prefix) {
+            return true;
+        }
+        self.filter.may_contain_prefix(prefix)
+    }
+
     pub fn get(&self, key: &[u8]) -> Result<Option<Value>> {
         let started = std::time::Instant::now();
         let result = self.get_measured(key);
@@ -347,6 +455,9 @@ impl Snapshot {
                 Some(bytes) => Ok(Some(retain_value(&self.inner, bytes)?)),
                 None => Ok(None),
             };
+        }
+        if !self.filter.may_contain_key(key) {
+            return Ok(None);
         }
         let _working = self.inner.reserve(
             tree::POINT_WORKING_BYTES + crate::budget::BACKEND_WORKING_BYTES,
@@ -377,6 +488,11 @@ impl Snapshot {
         result
     }
 
+    pub fn scan_prefix(&self, prefix: &[u8], after: Option<&[u8]>, limit: usize) -> Result<Scan> {
+        self.check_pin()?;
+        let _working = reserve_cursor(&self.inner)?;
+        collect_scan_prefix(self, prefix, after, limit)
+    }
     pub fn scan(&self, after: Option<&[u8]>, limit: usize) -> Result<Scan> {
         self.check_pin()?;
         let _working = reserve_cursor(&self.inner)?;
@@ -411,80 +527,6 @@ impl Snapshot {
     pub fn read_bytes(&self, address: Address, output: &mut [u8]) -> Result<()> {
         let _epoch = self.enter_read_epoch()?;
         read_payload(&self.inner, &self.reader, address, output)
-    }
-
-    pub fn read_bytes_batch(&self, requests: &mut [(Address, &mut [u8])]) -> Result<()> {
-        let started = std::time::Instant::now();
-        let mut total_bytes = 0u64;
-        let result = (|| {
-            let _epoch = self.enter_read_epoch()?;
-            if requests.is_empty() {
-                return Ok(());
-            }
-            let limits = self.inner.budget.limits();
-            let max_transfer = limits.max_transfer_bytes;
-            let max_chunk_bytes = (limits.memory_bytes / 4)
-                .max(max_transfer.saturating_add(PAGE_BYTES))
-                .max(PAGE_BYTES);
-            let mut batch: Vec<(Address, &mut [u8])> =
-                Vec::with_capacity(crate::device::direct_io::MAX_BATCH_OPS);
-            let mut batch_aligned_bytes = 0usize;
-
-            for (address, output) in requests.iter_mut() {
-                if output.len() > max_transfer {
-                    return Err(Error::InvalidArgument(
-                        "raw read transfer exceeds configured bound",
-                    ));
-                }
-                if crate::journal::is_segment_address(*address) {
-                    let _working = self
-                        .inner
-                        .reserve(PAGE_BYTES + ALLOCATION_OVERHEAD, Class::General)?;
-                    self.inner.read_journal_segment(*address, output)?;
-                    total_bytes = total_bytes.saturating_add(output.len() as u64);
-                    continue;
-                }
-                let aligned_len = if output.is_empty() {
-                    0
-                } else {
-                    let in_page_offset = (address.offset as usize) & (PAGE_BYTES - 1);
-                    in_page_offset
-                        .checked_add(output.len())
-                        .and_then(|n| n.checked_next_multiple_of(PAGE_BYTES))
-                        .ok_or(Error::InvalidArgument("batched read alignment overflow"))?
-                };
-                if !batch.is_empty()
-                    && (batch.len() >= crate::device::direct_io::MAX_BATCH_OPS
-                        || batch_aligned_bytes.saturating_add(aligned_len) > max_chunk_bytes)
-                {
-                    let _working = self.inner.reserve(
-                        batch_aligned_bytes + PAGE_BYTES + ALLOCATION_OVERHEAD,
-                        Class::General,
-                    )?;
-                    self.reader.read_batch(&mut batch)?;
-                    batch.clear();
-                    batch_aligned_bytes = 0;
-                }
-                total_bytes = total_bytes.saturating_add(output.len() as u64);
-                batch_aligned_bytes = batch_aligned_bytes.saturating_add(aligned_len);
-                batch.push((*address, &mut **output));
-            }
-            if !batch.is_empty() {
-                let _working = self.inner.reserve(
-                    batch_aligned_bytes + PAGE_BYTES + ALLOCATION_OVERHEAD,
-                    Class::General,
-                )?;
-                self.reader.read_batch(&mut batch)?;
-            }
-            Ok(())
-        })();
-        self.inner.metrics.observe(
-            false,
-            if result.is_ok() { total_bytes } else { 0 },
-            started.elapsed(),
-            result.is_err(),
-        );
-        result
     }
 }
 

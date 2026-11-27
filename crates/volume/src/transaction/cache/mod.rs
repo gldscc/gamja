@@ -190,7 +190,7 @@ impl Cache {
         budget: &Budget,
         address: Address,
     ) -> Result<VerifiedPage> {
-        self.read_with(reader, budget, address, MemoizedPage::verified)
+        self.read_with(reader, budget, address, MemoizedPage::verified_arc)
     }
 
     pub(super) fn peek_verified(&self, address: Address) -> Option<VerifiedPage> {
@@ -203,7 +203,7 @@ impl Cache {
             let guard = shard.try_read()?;
             guard.get(address, hash)?
         };
-        let verified = entry.page.verified().ok()?;
+        let verified = MemoizedPage::verified_arc(&entry.page).ok()?;
         entry.record_hit();
         self.hits.fetch_add(1, Ordering::Relaxed);
         Some(verified)
@@ -214,7 +214,7 @@ impl Cache {
         reader: &SnapshotReader,
         budget: &Budget,
         address: Address,
-        consume: impl FnOnce(&MemoizedPage) -> Result<T>,
+        consume: impl FnOnce(&Arc<MemoizedPage>) -> Result<T>,
     ) -> Result<T> {
         let hash = address_hash(address);
         let cached = if self.shards.is_empty() {
@@ -245,7 +245,7 @@ impl Cache {
         #[cfg(test)]
         self.page_reads.fetch_add(1, Ordering::Relaxed);
 
-        let page = MemoizedPage::new(reader.read_page(address)?);
+        let page = Arc::new(MemoizedPage::new(reader.read_page(address)?));
         // Verify before inserting: failed checksums never become cached proofs or entries.
         let result = consume(&page)?;
         if self.shards.is_empty() {
@@ -260,7 +260,7 @@ impl Cache {
         budget: &Budget,
         address: Address,
         hash: u64,
-        page: MemoizedPage,
+        page: Arc<MemoizedPage>,
     ) -> Result<()> {
         let shard = &self.shards[(hash as usize) & self.shard_mask];
         let is_branch = is_branch_page(&page);

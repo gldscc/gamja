@@ -101,6 +101,9 @@ impl<'a> SpfreshMaintainer<'a> {
         };
         self.engine.bridge.before_write(&ctx)?;
 
+        let delta_tracker = self.engine.vec_delta_tracker(table_id, vidx_id);
+        let observed_delta_state = delta_tracker.snapshot_state();
+
         let snap = self.engine.store.snapshot()?;
         let manifest_key = VecIndexManifest::meta_key(table_id, vidx_id)?;
         let old_manifest = match snap.get(&manifest_key)? {
@@ -171,6 +174,7 @@ impl<'a> SpfreshMaintainer<'a> {
         })?;
 
         if delta_keys_to_clear.is_empty() {
+            delta_tracker.mark_clean_empty_if_unchanged(observed_delta_state, snap.generation());
             return Ok(CompactVectorsResp {
                 compacted_vectors: old_manifest.vector_count,
                 segment_bytes: old_manifest.total_bytes,
@@ -180,9 +184,9 @@ impl<'a> SpfreshMaintainer<'a> {
         if pending_upserts.is_empty() && deletes.is_empty() {
             drop(snap);
             self.clear_delta_keys(table_id, &ctx, &delta_keys_to_clear)?;
-            self.engine
-                .bridge
-                .after_commit(&ctx, self.engine.store.generation()?)?;
+            let post_gen = self.engine.store.generation()?;
+            delta_tracker.mark_clean_empty_if_unchanged(observed_delta_state, post_gen);
+            self.engine.bridge.after_commit(&ctx, post_gen)?;
             return Ok(CompactVectorsResp {
                 compacted_vectors: old_manifest.vector_count,
                 segment_bytes: old_manifest.total_bytes,
@@ -475,9 +479,9 @@ impl<'a> SpfreshMaintainer<'a> {
                 .fetch_add(outcome.merges, Ordering::Relaxed);
         }
 
-        self.engine
-            .bridge
-            .after_commit(&ctx, self.engine.store.generation()?)?;
+        let post_gen = self.engine.store.generation()?;
+        delta_tracker.mark_clean_empty_if_unchanged(observed_delta_state, post_gen);
+        self.engine.bridge.after_commit(&ctx, post_gen)?;
         Ok(CompactVectorsResp {
             compacted_vectors: vector_count,
             segment_bytes: final_total_bytes,

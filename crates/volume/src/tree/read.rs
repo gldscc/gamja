@@ -80,6 +80,44 @@ impl Cursor {
         }
         result
     }
+    pub(crate) fn next_prefix_where<R: PageRead + ?Sized>(
+        &mut self,
+        reader: &R,
+        prefix: &[u8],
+        mut include: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let result = (|| {
+            while let Some(entry) = self.next_entry(reader)? {
+                match entry.key {
+                    Key::Inline(bytes) => {
+                        let slice = bytes.as_slice();
+                        if !slice.starts_with(prefix) {
+                            self.finished = true;
+                            return Ok(None);
+                        }
+                        if include(slice) {
+                            return Ok(Some((bytes.into_vec(), entry.value.into_vec(reader)?)));
+                        }
+                    }
+                    external => {
+                        let key = external.read(reader)?;
+                        if !key.starts_with(prefix) {
+                            self.finished = true;
+                            return Ok(None);
+                        }
+                        if include(&key) {
+                            return Ok(Some((key, entry.value.into_vec(reader)?)));
+                        }
+                    }
+                }
+            }
+            Ok(None)
+        })();
+        if result.is_err() {
+            self.finished = true;
+        }
+        result
+    }
     /// Visit matching leaf entries without loading their overflow values.
     pub(crate) fn visit_prefix_value_headers<R: PageRead + ?Sized>(
         &mut self,
@@ -308,6 +346,31 @@ impl Tree {
     }
     pub fn cursor(&self, after: Option<&[u8]>) -> Result<Cursor> {
         Cursor::new(self.root, after, false)
+    }
+    pub(crate) fn cursor_prefix(&self, prefix: &[u8], after: Option<&[u8]>) -> Result<Cursor> {
+        let mut cursor = match after {
+            Some(a) if a >= prefix => Cursor::new(self.root, Some(a), false)?,
+            _ => {
+                let mut c = Cursor::new(self.root, Some(prefix), false)?;
+                c.inclusive = true;
+                c
+            }
+        };
+        if after.is_none_or(|a| a < prefix) {
+            cursor.inclusive = true;
+        }
+        Ok(cursor)
+    }
+    pub(crate) fn visit_keys_sorted<R: PageRead + ?Sized>(
+        &self,
+        reader: &R,
+        mut visit: impl FnMut(&Key) -> Result<()>,
+    ) -> Result<()> {
+        let mut cursor = self.cursor(None)?;
+        while let Some(entry) = cursor.next_entry(reader)? {
+            visit(&entry.key)?;
+        }
+        Ok(())
     }
     pub fn cursor_reverse(&self, before: Option<&[u8]>) -> Result<Cursor> {
         Cursor::new(self.root, before, true)

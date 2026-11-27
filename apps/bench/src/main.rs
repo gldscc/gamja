@@ -1,4 +1,5 @@
 mod backend;
+mod kv_bench;
 mod memory;
 mod metrics;
 mod settings;
@@ -35,6 +36,15 @@ fn main() -> ExitCode {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 vector_bench::human(&report);
+            }
+            Ok(report.errors == 0)
+        }
+        Some(args) if args.kv_bench => {
+            let report = kv_bench::run(&args)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                kv_bench::human(&report);
             }
             Ok(report.errors == 0)
         }

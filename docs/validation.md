@@ -14,7 +14,7 @@ Gamja enforces formatting, strict Cargo dependency DAG isolation, workspace clip
 | **Console Web Gates** | `mise run check:web` | N/A | `npm --prefix crates/dashboard/web run typecheck` + Vitest (`5` files / `26` tests covering EN/KO parity, 0 em-dash/`<select>`/`style={{`/`transition-all`, 3-band Overview, 7-menu User Space, Admin-only `PilotWidget`, strict CSP `ui/dist` gate) + deterministic `vite build` |
 | **Chaos Harness** | `./dev/chaos/run_chaos.sh` | `--quick` (`1`) / `--lab` (`0`) | `6` deterministic fault-injection scenarios with explicit recovery SLOs and RPO=0 invariants ([`dev/chaos/README.md`](../dev/chaos/README.md)) |
 | **Cross-Arch Lint** | `cargo clippy --locked --workspace --all-targets --target x86_64-unknown-linux-gnu -- -D warnings` | N/A | Verifies `x86_64` AVX2/FMA/SSE2 SIMD intrinsics and Linux-only CSI/ioctl paths alongside ARM64 CI |
-| **Benchmarks** | `cargo run --release -p bench -- ...` | Real `volume::Store` sync | Serial closed-loop `native-pool-image` I/O benchmark + `--vector-bench` seeded hybrid RAG / ANN / MaxSim suite ([`apps/bench/README.md`](../apps/bench/README.md)) |
+| **Benchmarks** | `cargo run --release -p bench -- ...` | Real `volume::Store` sync | Serial closed-loop `native-pool-image` I/O benchmark + `--vector-bench` seeded hybrid RAG / ANN / MaxSim suite + `--kv-bench` KV hotpath & `OverlayWal` group-commit suite ([`apps/bench/README.md`](../apps/bench/README.md)) |
 
 ### Component Inner-Loop Commands
 
@@ -41,7 +41,7 @@ Gamja enforces formatting, strict Cargo dependency DAG isolation, workspace clip
 | `disk_full_quota_pressure` | Soft (`80%`) / Hard (`95%`) tenant quota + `98%` physical fill | ILM reclaims on soft threshold; hard/`ENOSPC` fails closed; healthy tenant stays isolated |
 | `rolling_upgrade_under_load` | `ClusterFeatureGate` staged rollout (`batch=1`) + conflicting maintenance op | Continuous writes complete with zero loss; concurrent maintenance guard rejects conflict |
 
-## 4. Vector Benchmark (`--vector-bench`)
+## 4. Vector and KV Benchmarks (`--vector-bench`, `--kv-bench`)
 
 Running `gamja-bench <new-dir> --vector-bench` ([`apps/bench/src/vector_bench.rs`](../apps/bench/src/vector_bench.rs)) constructs a deterministic seeded corpus inside a fresh `TableEngine` (`2,048` 128-d dense + BM25 docs across `16` clusters, `16` `<1%` selectivity needle docs, and `256` 64-d multi-vector docs with `40` tokens/doc) and outputs `vector_result.json` across four workloads:
 
@@ -49,6 +49,10 @@ Running `gamja-bench <new-dir> --vector-bench` ([`apps/bench/src/vector_bench.rs
 2. **Hybrid RRF**: Dense `RaBitQ4` + Sparse BM25 `BlockMaxWandIndex` fused with `RRF(k=60)`.
 3. **Payload Filter Optimizer**: `<1%` selectivity `PreFilter` vs `PostFilter` latency and QPS comparison.
 4. **Multi-Vector `MaxSim`**: `ExactF32` vs `RaBitQ4` late-interaction ColBERT scoring (`4` query tokens).
+
+Running `gamja-bench <new-dir> --kv-bench` ([`apps/bench/src/kv_bench.rs`](../apps/bench/src/kv_bench.rs)) exercises `volume::Store` hotpaths directly and outputs `kv_result.json`: `BranchPage`/`MemoizedPage` cached point reads, `PrefixFilter` negative lookups, 4-thread concurrent `OverlayWal` `GroupCommitter` durability, and reopen key verification.
+
+On `aarch64` release builds (`seed=1`, `queries=100`, Recall@10 = `1.0`), PR #37 KV/Vector hotpaths and batch I/O coalescing improved `dense_rabitq4_fastscan32` from `7,890 -> 19,827 QPS` (`p50 110.1 -> 43.4 us`, `2.54x`), `hybrid_dense_bm25_rrf` from `1,278 -> 6,622 QPS` (`p50 740.4 -> 144.1 us`, `5.14x`), `table_engine_prefilter` from `9,242 -> 40,124 QPS` (`p50 104.2 -> 24.6 us`, `4.24x`), and `multivec_maxsim` (`exact_f32` `5,786 -> 6,517 QPS`, `rabitq4` `7,513 -> 8,825 QPS`), while `--kv-bench` measured `466.8k QPS` point reads (`p50 1,292 ns`), `6.12M QPS` negative lookups (`125 ns`, `0` false positives), and `526.91 ops/s` 4-thread `OverlayWal` group commits (`600` reopen-verified keys, `0` errors).
 
 ## 5. Explicit Validation Boundaries
 

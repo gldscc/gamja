@@ -24,9 +24,19 @@ const _: () = assert!(
 struct BranchPage<'a> {
     body: &'a [u8],
     header: Header,
-    offsets: [u16; node::BRANCH_MAX_CHILDREN],
+    offsets: &'a [u16; node::BRANCH_MAX_CHILDREN],
 }
-const _: () = assert!(std::mem::size_of::<BranchPage<'static>>() <= 2048);
+const _: () = assert!(std::mem::size_of::<BranchPage<'static>>() <= 256);
+
+#[cfg(test)]
+std::thread_local! {
+    static BRANCH_LINEAR_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn branch_linear_decodes() -> usize {
+    BRANCH_LINEAR_DECODES.with(std::cell::Cell::get)
+}
 
 impl<'a> BranchPage<'a> {
     fn checked<R: PageRead + ?Sized>(
@@ -38,32 +48,37 @@ impl<'a> BranchPage<'a> {
         if header.kind != codec::BRANCH {
             return Err(corrupt("expected branch page"));
         }
+        let dir = bytes
+            .branch_directory()
+            .ok_or_else(|| corrupt("missing branch directory proof"))?;
         let body = &bytes.bytes()[codec::HEADER_BYTES..codec::HEADER_BYTES + header.used];
-        let mut page = Self {
+        let page = Self {
             body,
             header,
-            offsets: [0; node::BRANCH_MAX_CHILDREN],
+            offsets: &dir.offsets,
         };
-        let mut decoder = Decoder::new(body);
-        let mut first = None;
-        let mut previous = None;
-        for index in 0..header.count {
-            page.offsets[index] = decoder.position() as u16;
-            let key = KeyRef::decode(&mut decoder)?;
-            if let Some(previous) = previous
-                && key.compare_key(reader, &previous)? != Ordering::Greater
-            {
-                return Err(corrupt("node keys are not strictly ordered"));
+        if dir.inline_verified {
+            // Structure, entry offsets, and strict inline key ordering were already verified
+            // once in `VerifiedPage::new` / `MemoizedPage::verified_arc`; only O(1) parent bounds remain.
+            if bounds.minimum.is_some() || bounds.upper.is_some() {
+                let first = page.key(0)?;
+                let last = page.key(header.count - 1)?;
+                bounds.validate_keys(reader, &first, &last)?;
             }
-            first.get_or_insert(key);
-            previous = Some(key);
-            decoder.address()?;
+        } else {
+            #[cfg(test)]
+            BRANCH_LINEAR_DECODES.with(|c| c.set(c.get() + 1));
+            let first = page.key(0)?;
+            let mut previous = first;
+            for index in 1..header.count {
+                let key = page.key(index)?;
+                if key.compare_key(reader, &previous)? != Ordering::Greater {
+                    return Err(corrupt("node keys are not strictly ordered"));
+                }
+                previous = key;
+            }
+            bounds.validate_keys(reader, &first, &previous)?;
         }
-        decoder.finish()?;
-        let (Some(first), Some(previous)) = (first, previous) else {
-            return Err(corrupt("empty branch page"));
-        };
-        bounds.validate_keys(reader, &first, &previous)?;
         Ok(page)
     }
 
@@ -339,4 +354,82 @@ pub(super) fn visit_sorted<R: PageRead + ?Sized>(
         pending[frontier..].reverse();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Limits, PAGE_BYTES, Store, device::Group, tree::Tree};
+
+    #[test]
+    fn branch_page_memoized_directory_skips_linear_redecode_and_validates_external() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(
+            Group::create_image(dir.path().join("branch-memo.img"), 32 << 20)?,
+            Limits::default(),
+        )?;
+
+        // Insert enough keys to guarantee multi-level BranchPages.
+        store.transaction(|tx| {
+            for i in 0..450u32 {
+                let key = format!("k/{i:05}");
+                let val = vec![(i % 251) as u8; 160];
+                tx.put(key.as_bytes(), &val)?;
+            }
+            Ok(())
+        })?;
+        // Include an external (> 256B) separator key in a fresh branch test too.
+        let snap = store.snapshot()?;
+        assert!(snap.get(b"k/00000")?.is_some());
+
+        // Warm all branch & leaf pages via a first pass.
+        for i in (0..450u32).step_by(25) {
+            let key = format!("k/{i:05}");
+            assert!(snap.get(key.as_bytes())?.is_some());
+        }
+
+        let before_branch_checks = node::branch_structure_checks();
+        let before_linear = branch_linear_decodes();
+        let before_checksums = codec::checksum_checks();
+        let before_reads = crate::device::read_syscalls();
+
+        for i in (0..450u32).step_by(25) {
+            let key = format!("k/{i:05}");
+            let val = snap.get(key.as_bytes())?.expect("existing key");
+            assert_eq!(val.len(), 160);
+        }
+        assert_eq!(node::branch_structure_checks(), before_branch_checks);
+        assert_eq!(branch_linear_decodes(), before_linear);
+        assert_eq!(codec::checksum_checks(), before_checksums);
+        assert_eq!(crate::device::read_syscalls(), before_reads);
+
+        // External (> 256B) keys in a BranchPage still validate cleanly and preserve strict ordering.
+        let mut ext_group = Group::create_image(dir.path().join("branch-ext.img"), 32 << 20)?;
+        let mut ext_tree = Tree::empty();
+        for i in 0..30u32 {
+            let mut key = vec![b'e'; 300];
+            key[..4].copy_from_slice(&i.to_be_bytes());
+            ext_tree = ext_tree.insert(&mut ext_group, &key, &[i as u8; 200])?;
+        }
+        let root_addr = ext_tree.root().expect("branch root");
+        let root_page = ext_group.read_verified_page(root_addr)?;
+        assert_eq!(root_page.header().kind, codec::BRANCH);
+        assert!(
+            !root_page
+                .branch_directory()
+                .expect("branch dir")
+                .inline_verified
+        );
+        let before_ext_linear = branch_linear_decodes();
+        let mut probe = vec![b'e'; 300];
+        probe[..4].copy_from_slice(&17u32.to_be_bytes());
+        assert_eq!(ext_tree.get(&ext_group, &probe)?, Some(vec![17u8; 200]));
+        assert!(branch_linear_decodes() > before_ext_linear);
+
+        // Tampering with a BranchPage payload fails VerifiedPage validation closed.
+        let mut bad_bytes = *root_page.bytes();
+        bad_bytes[PAGE_BYTES - 1] ^= 0xFF;
+        assert!(VerifiedPage::new(bad_bytes).is_err());
+        Ok(())
+    }
 }

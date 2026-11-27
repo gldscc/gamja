@@ -96,6 +96,11 @@ pub struct Activity {
     pub draining: bool,
 }
 
+pub(crate) struct PublishedView {
+    pub(crate) reader: SnapshotReader,
+    pub(crate) filter: Arc<crate::tree::filter::PrefixFilter>,
+}
+
 pub(crate) struct Inner {
     pub journal_segments: [OnceLock<Arc<crate::journal::Segments>>; crate::journal::DEVICES],
     pub(crate) approved_backings: OnceLock<std::collections::BTreeSet<String>>,
@@ -103,7 +108,8 @@ pub(crate) struct Inner {
     pub metrics: crate::telemetry::Metrics,
     pub(crate) delta_overlay: delta_overlay::DeltaOverlayManager,
     pub group: OrderedMutex<LOCK_LEVEL_GROUP, Group>,
-    pub(crate) published: ArcSwapOption<SnapshotReader>,
+    pub(crate) published: ArcSwapOption<PublishedView>,
+    pub(crate) filter_state: parking_lot::Mutex<Arc<crate::tree::filter::PrefixFilter>>,
     pub budget: Budget,
     pub cache: Arc<cache::Cache>,
     pub admission: OrderedMutex<LOCK_LEVEL_ADMISSION, Admission>,
@@ -411,6 +417,8 @@ impl Store {
             lock_domain,
         )?;
         let published = group.snapshot_reader()?;
+        let max_filter_bytes = crate::tree::filter::max_filter_bytes_for_limits(budget.limits());
+        let initial_filter = Arc::new(crate::tree::filter::PrefixFilter::empty(max_filter_bytes));
         let store = Self {
             inner: Arc::new(Inner {
                 journal_segments: std::array::from_fn(|_| OnceLock::new()),
@@ -419,7 +427,11 @@ impl Store {
                 metrics: crate::telemetry::Metrics::with_commit(commit_metrics),
                 delta_overlay,
                 group: OrderedMutex::new_in(lock_domain, group),
-                published: ArcSwapOption::from_pointee(published),
+                published: ArcSwapOption::from_pointee(PublishedView {
+                    reader: published,
+                    filter: initial_filter.clone(),
+                }),
+                filter_state: parking_lot::Mutex::new(initial_filter),
                 budget,
                 cache,
                 admission: OrderedMutex::new_in(lock_domain, Admission::default()),
@@ -444,6 +456,16 @@ impl Store {
                 // Group validates root/witness records; Tree validates the chosen root payload.
                 // Corruption is returned, never hidden by falling back to an older root slot.
                 drop(snapshot.tree.get(&snapshot, &[])?);
+                let built = Arc::new(crate::tree::filter::PrefixFilter::build_from_tree(
+                    &snapshot,
+                    &snapshot.tree,
+                    max_filter_bytes,
+                )?);
+                *store.inner.filter_state.lock() = built.clone();
+                store.inner.published.store(Some(Arc::new(PublishedView {
+                    reader: snapshot.reader.clone(),
+                    filter: built,
+                })));
             }
         }
         Ok(store)
@@ -543,12 +565,24 @@ impl Store {
         self.snapshot()?.scan(after, limit)
     }
 
+    pub fn scan_prefix(&self, prefix: &[u8], after: Option<&[u8]>, limit: usize) -> Result<Scan> {
+        self.snapshot()?.scan_prefix(prefix, after, limit)
+    }
+
     pub fn scan_reverse(&self, before: Option<&[u8]>, limit: usize) -> Result<Scan> {
         self.snapshot()?.scan_reverse(before, limit)
     }
 
     pub fn read_bytes(&self, address: Address, output: &mut [u8]) -> Result<()> {
         self.snapshot()?.read_bytes(address, output)
+    }
+
+    pub fn read_bytes_batch(&self, requests: &mut [(Address, &mut [u8])]) -> Result<()> {
+        self.snapshot()?.read_bytes_batch(requests)
+    }
+
+    pub fn read_physical_ranges_batch(&self, ranges: &[(Address, u32)]) -> Result<Vec<Vec<u8>>> {
+        self.snapshot()?.read_physical_ranges_batch(ranges)
     }
 
     pub fn export(&self, after: Option<&[u8]>) -> Result<Export> {
