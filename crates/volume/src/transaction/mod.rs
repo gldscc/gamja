@@ -1,11 +1,15 @@
 //! One authoritative COW root per Group, with explicit fully drained collection capability.
 //! Writer guards are for trusted bounded metadata operations, never client streams.
 mod cache;
+#[forbid(unsafe_code)]
+mod delta_overlay;
 mod export;
 mod journal_admission;
 mod lifecycle;
 mod maintenance;
 pub use maintenance::Maintenance;
+#[forbid(unsafe_code)]
+mod overlay_wal;
 mod pins;
 mod queue;
 pub use queue::{CommitClassStats, CommitQueueStats};
@@ -34,6 +38,7 @@ use crate::{
 };
 
 pub use cache::CacheTelemetry;
+pub use delta_overlay::{OverlayFlushStats, OverlayOp};
 pub use export::{Export, Row};
 pub use journal_admission::NodeJournalAdmission;
 use pins::SnapshotPin;
@@ -45,6 +50,7 @@ pub use read::{Scan, Snapshot, Value};
 pub use write::Transaction;
 
 /// Verified strictly-ascending lock-order hierarchy for `Store::Inner`.
+pub(crate) const LOCK_LEVEL_DELTA_OVERLAY: u8 = 5;
 pub(crate) const LOCK_LEVEL_GROUP: u8 = 10;
 pub(crate) const LOCK_LEVEL_ADMISSION: u8 = 20;
 pub(crate) const LOCK_LEVEL_PENDING_FREE: u8 = 30;
@@ -96,6 +102,7 @@ pub(crate) struct Inner {
     pub(crate) approved_backings: OnceLock<std::collections::BTreeSet<String>>,
     node_journal_admission: OnceLock<Arc<NodeJournalAdmission>>,
     pub metrics: crate::telemetry::Metrics,
+    pub(crate) delta_overlay: delta_overlay::DeltaOverlayManager,
     pub group: OrderedMutex<LOCK_LEVEL_GROUP, Group>,
     pub(crate) published: ArcSwapOption<SnapshotReader>,
     pub budget: Budget,
@@ -163,6 +170,7 @@ pub(crate) struct Admission {
     collecting: bool,
     last_capacity_sweep: Option<u64>,
     pub writers: usize,
+    pub overlay_writers: usize,
     pub journal_appends: usize,
     journal_slots: Option<usize>,
     pub views: usize,
@@ -217,6 +225,7 @@ impl Admission {
 
     fn is_idle(&self) -> bool {
         self.writers == 0
+            && self.overlay_writers == 0
             && self.journal_appends == 0
             && self.views == 0
             && self.waiters == 0
@@ -395,14 +404,21 @@ impl Store {
         };
         let commit_metrics = Arc::new(crate::telemetry::CommitMetrics::default());
         group.commit_metrics = Some(commit_metrics.clone());
-        let published = group.snapshot_reader()?;
         let lock_domain = LockDomain::fresh();
+        let delta_overlay = delta_overlay::DeltaOverlayManager::open(
+            &mut group,
+            budget.limits(),
+            &budget,
+            lock_domain,
+        )?;
+        let published = group.snapshot_reader()?;
         let store = Self {
             inner: Arc::new(Inner {
                 journal_segments: std::array::from_fn(|_| OnceLock::new()),
                 node_journal_admission: OnceLock::new(),
                 approved_backings: OnceLock::new(),
                 metrics: crate::telemetry::Metrics::with_commit(commit_metrics),
+                delta_overlay,
                 group: OrderedMutex::new_in(lock_domain, group),
                 published: ArcSwapOption::from_pointee(published),
                 budget,

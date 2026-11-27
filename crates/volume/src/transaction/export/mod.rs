@@ -6,6 +6,8 @@ use std::borrow::Borrow;
 /// Values may contain Addresses: copying these bytes is not a self-contained volume rebuild.
 pub struct Export<S = Snapshot> {
     cursor: tree::Cursor,
+    last_overlay_key: Option<Vec<u8>>,
+    stored: Option<Row>,
     snapshot: S,
     _working: Lease,
 }
@@ -38,6 +40,8 @@ impl<S: Borrow<Snapshot>> Export<S> {
         let cursor = view.tree.cursor(after)?;
         Ok(Self {
             cursor,
+            last_overlay_key: after.map(<[u8]>::to_vec),
+            stored: None,
             snapshot,
             _working: working,
         })
@@ -48,7 +52,33 @@ impl<S: Borrow<Snapshot>> Export<S> {
     pub fn next_row(&mut self) -> Result<Option<Row>> {
         let view = self.snapshot.borrow();
         view.check_pin()?;
-        super::read::next_row(view, &view.inner, &mut self.cursor)
+        if view.overlay.is_empty() {
+            return super::read::next_row(view, &view.inner, &mut self.cursor);
+        }
+        let overlay_next = view
+            .overlay
+            .range_scan(self.last_overlay_key.as_deref(), false)
+            .next();
+        if self.stored.is_none() {
+            self.stored =
+                super::read::next_row_where(view, &view.inner, &mut self.cursor, |key| {
+                    !view.overlay.contains_key(key)
+                })?;
+        }
+        let take_overlay = match (overlay_next, self.stored.as_ref()) {
+            (Some((ok, _)), Some(row)) => ok < row.key.as_slice(),
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => return Ok(None),
+        };
+        if take_overlay {
+            let (key, value) = overlay_next.unwrap();
+            let row = super::read::retain_row(&view.inner, key, value)?;
+            self.last_overlay_key = Some(row.key.clone());
+            Ok(Some(row))
+        } else {
+            Ok(self.stored.take())
+        }
     }
     pub fn snapshot(&self) -> &Snapshot {
         self.snapshot.borrow()

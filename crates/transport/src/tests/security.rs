@@ -23,30 +23,32 @@ fn unauthorized_mutations_are_rejected_before_backend_state_changes() -> Result<
     ));
     let mut e = Encoder::request(wire::BEGIN);
     e.request_value(&r)?;
-    let response = raw(server.address(), "/v1/metadata", &e.finish()?, None)?;
-    assert!(response.starts_with(b"HTTP/1.1 401"));
+    let (status, _) = raw(server.address(), "/v1/metadata", &e.finish()?, None)?;
+    assert_eq!(status, 401);
 
     // Auth rejects without waiting for an untrusted 1 GiB body.
-    let mut stream = TcpStream::connect(server.address())?;
-    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-    write!(
-        stream,
-        "POST /v1/metadata HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-gamja-rpc\r\nContent-Length: 1000000000\r\nConnection: close\r\n\r\n"
+    let (status, _) = raw_with_headers(
+        server.address(),
+        "/v1/metadata",
+        &[],
+        None,
+        &[],
+        Some(1_000_000_000),
+        false,
     )?;
-    let mut first = [0; 64];
-    let count = stream.read(&mut first)?;
-    assert!(first[..count].starts_with(b"HTTP/1.1 401"));
+    assert_eq!(status, 401);
 
     // Duplicate Authorization headers are rejected.
-    let mut stream = TcpStream::connect(server.address())?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    write!(
-        stream,
-        "POST /v1/metadata HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 0\r\nContent-Type: application/x-gamja-rpc\r\nConnection: close\r\n\r\n"
+    let (status, _) = raw_with_headers(
+        server.address(),
+        "/v1/metadata",
+        &[],
+        Some(TOKEN),
+        &[("authorization", &format!("Bearer {TOKEN}"))],
+        Some(0),
+        true,
     )?;
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response)?;
-    assert!(response.starts_with(b"HTTP/1.1 401"));
+    assert_eq!(status, 401);
     assert!(matches!(
         backend.decision(DatasetId(7), OperationId(91)),
         Err(Error::NotFound)
@@ -66,9 +68,9 @@ fn malformed_wire_versions_trailing_bytes_and_excess_headers_do_not_execute_muta
     let mut e = Encoder::request(wire::BEGIN);
     e.request_value(&r)?;
     e.u8(255);
-    assert!(
-        raw(server.address(), "/v1/metadata", &e.finish()?, Some(TOKEN))?
-            .starts_with(b"HTTP/1.1 400")
+    assert_eq!(
+        raw(server.address(), "/v1/metadata", &e.finish()?, Some(TOKEN))?.0,
+        400
     );
     assert!(matches!(
         backend.decision(DatasetId(7), OperationId(92)),
@@ -79,9 +81,9 @@ fn malformed_wire_versions_trailing_bytes_and_excess_headers_do_not_execute_muta
     let mut e = Encoder::request(wire::HEAD);
     e.dataset(DatasetId(7));
     e.u32(u32::MAX);
-    assert!(
-        raw(server.address(), "/v1/metadata", &e.finish()?, Some(TOKEN))?
-            .starts_with(b"HTTP/1.1 400")
+    assert_eq!(
+        raw(server.address(), "/v1/metadata", &e.finish()?, Some(TOKEN))?.0,
+        400
     );
 
     // Unsupported wire version does not execute mutations.
@@ -90,8 +92,9 @@ fn malformed_wire_versions_trailing_bytes_and_excess_headers_do_not_execute_muta
     e.request_value(&r)?;
     let mut bytes = e.finish()?;
     bytes[8..10].copy_from_slice(&2u16.to_le_bytes());
-    assert!(
-        raw(server.address(), "/v1/metadata", &bytes, Some(TOKEN))?.starts_with(b"HTTP/1.1 400")
+    assert_eq!(
+        raw(server.address(), "/v1/metadata", &bytes, Some(TOKEN))?.0,
+        400
     );
     assert!(matches!(
         backend.decision(r.dataset_id, r.operation_id),
@@ -103,21 +106,54 @@ fn malformed_wire_versions_trailing_bytes_and_excess_headers_do_not_execute_muta
     let mut e = Encoder::request(wire::BEGIN);
     e.request_value(&r)?;
     let bytes = e.finish()?;
-    let mut stream = TcpStream::connect(server.address())?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    write!(
-        stream,
-        "POST /v1/metadata HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\nContent-Type: application/x-gamja-rpc\r\n",
-        bytes.len()
-    )?;
-    for index in 0..20 {
-        write!(stream, "X-Extra-{index}: value\r\n")?;
+    let extra: Vec<(String, String)> = (0..20)
+        .map(|i| (format!("x-extra-{i}"), "value".to_owned()))
+        .collect();
+    let extra_refs: Vec<(&str, &str)> = extra
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    // Sending > HEADER_COUNT headers via raw GJRPC01 RequestHead fails RequestHead::encode,
+    // so craft a raw GJRPC01 frame with 20 headers directly to test server rejection.
+    {
+        use crate::rpc::frame::{FLAG_FIN, FrameHeader, HEADER_BYTES, ResponseHead};
+        let mut head_body = Vec::new();
+        let path = "/v1/metadata";
+        head_body.extend_from_slice(&(path.len() as u16).to_be_bytes());
+        head_body.extend_from_slice(path.as_bytes());
+        head_body.push(1);
+        head_body.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        head_body.push(extra_refs.len() as u8);
+        for (k, v) in &extra_refs {
+            head_body.extend_from_slice(&(k.len() as u16).to_be_bytes());
+            head_body.extend_from_slice(k.as_bytes());
+            head_body.extend_from_slice(&(v.len() as u16).to_be_bytes());
+            head_body.extend_from_slice(v.as_bytes());
+        }
+        let mut payload = Vec::with_capacity(4 + head_body.len() + bytes.len());
+        payload.extend_from_slice(&(head_body.len() as u32).to_be_bytes());
+        payload.extend_from_slice(&head_body);
+        payload.extend_from_slice(&bytes);
+        let mut stream = TcpStream::connect(server.address())?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let hdr = FrameHeader::new(
+            crate::rpc::frame::QosTier::P1,
+            FLAG_FIN,
+            crate::rpc::frame::opcode::METADATA,
+            1,
+            payload.len() as u32,
+            1024,
+        )?;
+        stream.write_all(&hdr.encode())?;
+        stream.write_all(&payload)?;
+        let mut raw_hdr = [0u8; HEADER_BYTES];
+        stream.read_exact(&mut raw_hdr)?;
+        let resp_hdr = FrameHeader::decode(&raw_hdr)?;
+        let mut resp_payload = vec![0u8; resp_hdr.payload_len as usize];
+        stream.read_exact(&mut resp_payload)?;
+        let (resp_head, _) = ResponseHead::decode(&resp_payload)?;
+        assert_eq!(resp_head.status, 400);
     }
-    stream.write_all(b"\r\n")?;
-    stream.write_all(&bytes)?;
-    let mut response = Vec::new();
-    let _ = stream.read_to_end(&mut response);
-    assert!(response.starts_with(b"HTTP/1.1 431") || response.starts_with(b"HTTP/1.1 400"));
     assert!(matches!(
         backend.decision(r.dataset_id, r.operation_id),
         Err(Error::NotFound)

@@ -477,6 +477,7 @@ impl MockAgentAdmin {
             },
             rpc_addr: "127.0.0.1:7000".into(),
             metrics_addr: Some("127.0.0.1:9090".into()),
+            in_flight_maintenance: Vec::new(),
         };
         let mut io = IoTelemetryCounters {
             reads: 500,

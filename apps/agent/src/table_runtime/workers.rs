@@ -1,7 +1,10 @@
 //! Supervised background table workers (`TtlReaper`, `SpfreshMaintainer`, `GsiApplier`).
 
 use super::TableRuntime;
-use contracts::table::{TableSchema, TableStreamRecord};
+use contracts::{
+    agent::MaintenanceKind,
+    table::{TableSchema, TableStreamRecord},
+};
 use model::{Error, Result};
 use std::{
     sync::Arc,
@@ -107,6 +110,10 @@ impl TableRuntime {
         if self.can_mutate().is_err() {
             return Ok(0);
         }
+        let _guard = self
+            .maintenance
+            .as_ref()
+            .map(|m| m.enter(MaintenanceKind::VectorCompact));
         let tables = self.engine.list_tables()?;
         let maintainer = SpfreshMaintainer::new(&self.engine);
         let mut compacted_total = 0u64;

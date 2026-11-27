@@ -3497,6 +3497,7 @@ dependencies = [
  "onc-xdr",
  "pem-rfc7468",
  "pool",
+ "quinn",
  "ring",
  "rustls",
  "rustls-webpki",
@@ -3507,7 +3508,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-stream",
- "ureq",
  "volume",
  "zeroize",
 ]

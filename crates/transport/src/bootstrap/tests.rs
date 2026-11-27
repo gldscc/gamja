@@ -166,6 +166,11 @@ fn agents_to_endpoints_with_groups_prioritizes_group_leader_and_handles_subquoru
         node_state,
         last_heartbeat_ms: 1000,
         last_status: None,
+        zone: None,
+        media_class: None,
+        tier_role: None,
+        labels: Default::default(),
+        primary_affinity: None,
     };
     let agents = vec![
         mk_agent(r1, "agent-1", 7001, ReplicaRole::Primary, NodeState::Active),

@@ -53,6 +53,15 @@ impl Group {
             inner: Arc::new(Snapshot { root, devices }),
         }
     }
+    pub(crate) fn control_device_info(&self) -> (&Path, bool, [u8; 16]) {
+        let control = &self.devices[0];
+        (
+            &control.physical.path,
+            control.physical.image,
+            self.committed.group,
+        )
+    }
+
     pub fn stats(&self) -> Stats {
         Stats {
             id: self.id(),

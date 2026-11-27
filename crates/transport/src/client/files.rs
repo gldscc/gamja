@@ -38,7 +38,7 @@ impl FilesClient {
     pub(crate) fn with_tls_config(
         config: ClientConfig,
         dataset: Option<DatasetId>,
-        tls: Option<ureq::tls::TlsConfig>,
+        tls: Option<crate::tls::ClientTlsConfig>,
     ) -> Result<Self> {
         let mut connection = Connection::peer(config, tls)?;
         connection.files_dataset = dataset.map(|d| d.0.into());
@@ -319,7 +319,7 @@ impl FilesPort for FilesClient {
             .connection
             .post(files_wire::PATH_READ, body)
             .map_err(FilesError::from)?;
-        if !response.status().is_success() {
+        if !response.is_success() {
             return self
                 .connection
                 .decode(response, |_| {
@@ -334,42 +334,38 @@ impl FilesPort for FilesClient {
         let mut tag: Option<u8> = None;
         let mut copied = 0u64;
         let mut err_buf = Vec::new();
-        wire::stream::decode_bounded(
-            &mut response.into_body().into_reader(),
-            max_bytes,
-            |mut chunk| {
-                if tag.is_none() {
-                    if chunk.is_empty() {
-                        return Ok(());
-                    }
-                    tag = Some(chunk[0]);
-                    chunk = &chunk[1..];
-                    if !matches!(tag, Some(0 | 1)) {
-                        return Err(Error::Corruption("invalid files read stream tag".into()));
-                    }
+        wire::stream::decode_bounded(&mut response.into_reader(), max_bytes, |mut chunk| {
+            if tag.is_none() {
+                if chunk.is_empty() {
+                    return Ok(());
                 }
-                if tag == Some(0) {
-                    if !chunk.is_empty() {
-                        let next = copied.checked_add(chunk.len() as u64).ok_or_else(|| {
-                            Error::Corruption("files read length overflow".into())
-                        })?;
-                        if next > length {
-                            return Err(Error::Corruption(
-                                "files read stream exceeded requested length".into(),
-                            ));
-                        }
-                        output.write_all(chunk)?;
-                        copied = next;
-                    }
-                } else {
-                    if err_buf.len() + chunk.len() > wire::MAX_ERROR + 64 {
-                        return Err(Error::Corruption("files read error exceeds bound".into()));
-                    }
-                    err_buf.extend_from_slice(chunk);
+                tag = Some(chunk[0]);
+                chunk = &chunk[1..];
+                if !matches!(tag, Some(0 | 1)) {
+                    return Err(Error::Corruption("invalid files read stream tag".into()));
                 }
-                Ok(())
-            },
-        )
+            }
+            if tag == Some(0) {
+                if !chunk.is_empty() {
+                    let next = copied
+                        .checked_add(chunk.len() as u64)
+                        .ok_or_else(|| Error::Corruption("files read length overflow".into()))?;
+                    if next > length {
+                        return Err(Error::Corruption(
+                            "files read stream exceeded requested length".into(),
+                        ));
+                    }
+                    output.write_all(chunk)?;
+                    copied = next;
+                }
+            } else {
+                if err_buf.len() + chunk.len() > wire::MAX_ERROR + 64 {
+                    return Err(Error::Corruption("files read error exceeds bound".into()));
+                }
+                err_buf.extend_from_slice(chunk);
+            }
+            Ok(())
+        })
         .map_err(FilesError::from)?;
 
         match tag {
@@ -558,11 +554,7 @@ impl FilesPort for FilesClient {
         });
         let response = self
             .connection
-            .post_body(
-                files_wire::PATH_WRITE,
-                ureq::SendBody::from_reader(&mut body),
-                Some(total_len),
-            )
+            .post_reader(files_wire::PATH_WRITE, &mut body, Some(total_len))
             .map_err(|e| WriteGroupError::Failed {
                 error: FilesError::from(e),
             })?;

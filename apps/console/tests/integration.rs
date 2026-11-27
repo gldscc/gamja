@@ -388,6 +388,7 @@ impl AgentAdmin for MockAgent {
                 activity: StoreActivity::default(),
                 rpc_addr: self.rpc_addr.clone(),
                 metrics_addr: None,
+                in_flight_maintenance: Vec::new(),
             },
             io: IoTelemetryCounters::default(),
             devices: vec![DeviceTelemetry {
@@ -875,6 +876,7 @@ impl AgentAdmin for MockPhase6Agent {
                 activity: StoreActivity::default(),
                 rpc_addr: self.rpc_addr.clone(),
                 metrics_addr: None,
+                in_flight_maintenance: Vec::new(),
             },
             io: IoTelemetryCounters::default(),
             devices: Vec::new(),

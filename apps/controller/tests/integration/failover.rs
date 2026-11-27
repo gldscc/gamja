@@ -1,4 +1,4 @@
-use super::common::{build_single_node_cluster, free_port, group_id, replica_id};
+use super::common::{build_single_node_cluster, free_port, group_id, replica_id, sample_heartbeat};
 use contracts::{
     agent::{
         AgentAdmin, AgentStatus, AgentTelemetry, CapacityAnalysisDto, DeviceOpOutcome,
@@ -7,8 +7,8 @@ use contracts::{
         SealSegmentReport, SealSegmentRequest, StepDownReply, StepDownRequest, StoreActivity,
     },
     controller::{
-        AuditListRequest, DiscoverRequest, ForceRecoverRequest, HeartbeatRequest, JoinTokenSpec,
-        PeerRole, verify_audit_chain,
+        AuditListRequest, DiscoverRequest, ForceRecoverRequest, JoinTokenSpec, PeerRole,
+        WatchTopologyDeltaRequest, verify_audit_chain,
     },
     replication::{
         AuthorityTerm, ReconcileReport, ReplicaGroupId, ReplicaId, ReplicaRole, ReplicationStatus,
@@ -24,8 +24,11 @@ use std::{
     time::{Duration, Instant},
 };
 use transport::{
-    ControllerClient, MultiplexServices, ServerConfig, bootstrap::agents_to_endpoints_with_groups,
-    pki::JoinToken, start_multiplex_tls,
+    ControllerClient, MultiplexServices, ServerConfig,
+    bootstrap::agents_to_endpoints_with_groups,
+    control::{GroupPromotionResult, PromotionAuditRequest},
+    pki::{JoinToken, unix_now_ms},
+    start_multiplex_tls,
 };
 
 struct FailoverMockAgent {
@@ -98,6 +101,7 @@ impl AgentAdmin for FailoverMockAgent {
             activity: StoreActivity::default(),
             rpc_addr: self.rpc_addr.lock().unwrap().clone(),
             metrics_addr: None,
+            in_flight_maintenance: Vec::new(),
         })
     }
 
@@ -175,9 +179,8 @@ struct EnrolledMockAgent {
 
 impl EnrolledMockAgent {
     fn heartbeat(&self) -> Result<()> {
-        self.ctrl.heartbeat(&HeartbeatRequest {
-            status: self.mock.status()?,
-        })?;
+        self.ctrl
+            .heartbeat(&sample_heartbeat(self.mock.status()?))?;
         Ok(())
     }
 
@@ -295,38 +298,68 @@ fn controller_auto_failover_promotes_highest_log_survivor_and_updates_discovery(
     a1.stop_server();
 
     let deadline = Instant::now() + Duration::from_secs(6);
-    let promoted_snap = loop {
+    let epoch_snap = loop {
         let _ = a2.heartbeat();
         let _ = a3.heartbeat();
         let snap = admin.cluster_snapshot()?;
-        if snap.replica_groups[0].leader_replica == replica_id(12)
-            && snap.replica_groups[0].term == AuthorityTerm(2)
-        {
+        let a1_fenced = snap
+            .agents
+            .iter()
+            .any(|a| a.replica_id == replica_id(10) && a.node_state == NodeState::Fenced);
+        if a1_fenced && snap.replica_groups[0].term == AuthorityTerm(2) {
             break snap;
         }
         assert!(
             Instant::now() < deadline,
-            "controller failed to auto-promote highest-log survivor agent-3; group={:?}",
+            "controller failed to commit 1-commit Epoch 1->2 failover; group={:?}",
             snap.replica_groups
         );
         thread::sleep(Duration::from_millis(100));
     };
 
+    assert!(!epoch_snap.replica_groups[0].sub_quorum_fail_closed);
+    // Surviving agents observe Epoch 2 via WatchTopologyDelta and self-promote highest-log survivor `agent-3`.
+    let delta_reply = a3.ctrl.watch_topology_delta(&WatchTopologyDeltaRequest {
+        since_revision: 0,
+        wait_timeout_ms: 0,
+        max_delta_entries: None,
+    })?;
+    assert_eq!(delta_reply.epoch, 2);
+
+    let promote_reply = a3.mock.promote_term(PromoteTermRequest {
+        group: grp,
+        new_term: AuthorityTerm(2),
+        min_required_order: 50,
+        peers: Vec::new(),
+        force_subquorum: false,
+    })?;
+    assert_eq!(promote_reply.leader, replica_id(12));
+
+    let audit_reply = a3.ctrl.report_promotion_audit(&PromotionAuditRequest {
+        epoch: delta_reply.epoch,
+        reporter_node_id: "agent-3".into(),
+        promotions: vec![GroupPromotionResult {
+            group_id: grp,
+            new_leader: replica_id(12),
+            term: AuthorityTerm(2),
+            durable_order: promote_reply.durable_order,
+            surviving_members: vec![replica_id(11), replica_id(12)],
+        }],
+        reported_at_ms: unix_now_ms(),
+    })?;
+    assert_eq!(audit_reply.recorded_promotions, 1);
+
+    let promoted_snap = admin.cluster_snapshot()?;
+    assert_eq!(
+        promoted_snap.replica_groups[0].leader_replica,
+        replica_id(12)
+    );
+    assert_eq!(promoted_snap.replica_groups[0].term, AuthorityTerm(2));
     assert!(!promoted_snap.replica_groups[0].sub_quorum_fail_closed);
     assert!(promoted_snap.replica_groups[0].last_promotion_ms > 0);
     assert!(
         a2.mock.promote_requests().is_empty(),
         "lagging follower agent-2 must never be chosen over highest-log agent-3"
-    );
-    let reqs = a3.mock.promote_requests();
-    assert_eq!(reqs.len(), 1);
-    assert_eq!(reqs[0].new_term, AuthorityTerm(2));
-    assert_eq!(reqs[0].min_required_order, 50);
-    assert!(!reqs[0].force_subquorum);
-    assert_eq!(
-        reqs[0].peers.len(),
-        2,
-        "normal failover must preserve full 3-member peer set for 2-of-3 quorum"
     );
 
     // Verify discovery immediately re-routes gateways to the new Primary `agent-3`.
@@ -337,7 +370,7 @@ fn controller_auto_failover_promotes_highest_log_survivor_and_updates_discovery(
     assert!(eps[0].ready);
     assert!(!eps.iter().any(|e| e.node_id == "agent-1" && e.is_primary));
 
-    // Verify immutable BLAKE3 audit chain includes `auto_failover_promote`.
+    // Verify immutable BLAKE3 audit chain includes `cluster_epoch_advance` and `promotion_audit`.
     let audit = admin.list_audit(&AuditListRequest {
         after_seq: 0,
         limit: 128,
@@ -347,8 +380,13 @@ fn controller_auto_failover_promotes_highest_log_survivor_and_updates_discovery(
         audit
             .entries
             .iter()
-            .any(|e| e.action == "auto_failover_promote" && e.target.ends_with(":agent-3")),
-        "missing auto_failover_promote audit entry: {:?}",
+            .any(|e| e.action == "cluster_epoch_advance"),
+        "missing cluster_epoch_advance audit entry: {:?}",
+        audit.entries
+    );
+    assert!(
+        audit.entries.iter().any(|e| e.action == "promotion_audit"),
+        "missing promotion_audit audit entry: {:?}",
         audit.entries
     );
 
@@ -400,11 +438,11 @@ fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover_breaks_gl
     a2.stop_server();
 
     let deadline = Instant::now() + Duration::from_secs(6);
-    loop {
+    let term_at_subquorum = loop {
         let _ = a3.heartbeat();
         let snap = admin.cluster_snapshot()?;
         if snap.replica_groups[0].sub_quorum_fail_closed {
-            break;
+            break snap.replica_groups[0].term;
         }
         assert!(
             Instant::now() < deadline,
@@ -412,9 +450,24 @@ fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover_breaks_gl
             snap.replica_groups
         );
         thread::sleep(Duration::from_millis(100));
-    }
+    };
 
-    // Wait several more reconciler intervals to prove deduplicated audit & ZERO auto-promotion.
+    let audit_before_wait = admin.list_audit(&AuditListRequest {
+        after_seq: 0,
+        limit: 128,
+    })?;
+    let epoch_advances_before_wait = audit_before_wait
+        .entries
+        .iter()
+        .filter(|e| e.action == "cluster_epoch_advance")
+        .count();
+    assert!(
+        epoch_advances_before_wait >= 1,
+        "expected cluster_epoch_advance when sub-quorum failed closed: {:?}",
+        audit_before_wait.entries
+    );
+
+    // Wait several more reconciler intervals to prove deduplicated epoch advance & ZERO auto-promotion.
     for _ in 0..4 {
         let _ = a3.heartbeat();
         thread::sleep(Duration::from_millis(150));
@@ -422,7 +475,7 @@ fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover_breaks_gl
 
     let snap = admin.cluster_snapshot()?;
     assert!(snap.replica_groups[0].sub_quorum_fail_closed);
-    assert_eq!(snap.replica_groups[0].term, AuthorityTerm(1));
+    assert_eq!(snap.replica_groups[0].term, term_at_subquorum);
     assert_eq!(snap.replica_groups[0].leader_replica, replica_id(20));
     assert!(
         a3.mock.promote_requests().is_empty(),
@@ -441,14 +494,14 @@ fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover_breaks_gl
         limit: 128,
     })?;
     verify_audit_chain(&audit_before.entries, Some([0; 32]))?;
-    let blocked_count = audit_before
+    let epoch_advance_count = audit_before
         .entries
         .iter()
-        .filter(|e| e.action == "auto_failover_blocked_subquorum")
+        .filter(|e| e.action == "cluster_epoch_advance")
         .count();
     assert_eq!(
-        blocked_count, 1,
-        "auto_failover_blocked_subquorum must be deduplicated"
+        epoch_advance_count, epoch_advances_before_wait,
+        "cluster_epoch_advance must be deduplicated when sub-quorum fails closed"
     );
 
     // Manual break-glass MUST reject missing explicit confirmation.
@@ -471,7 +524,7 @@ fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover_breaks_gl
     })?;
     assert!(recovered.ok);
     assert_eq!(recovered.group.leader_replica, replica_id(22));
-    assert_eq!(recovered.group.term, AuthorityTerm(2));
+    assert!(recovered.group.term > term_at_subquorum);
     assert!(!recovered.group.sub_quorum_fail_closed);
     assert_eq!(recovered.group.members, vec![replica_id(22)]);
 

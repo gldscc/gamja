@@ -37,8 +37,20 @@ pub use read::Cursor;
 pub const MAX_DEPTH: usize = 64;
 pub const MAX_KEY_BYTES: usize = 8192;
 pub const MAX_VALUE_BYTES: usize = 65536;
+/// Maximum value byte length stored inline inside a 4 KiB B+Tree leaf page (`GAMJAT02`).
+///
+/// Any value larger than `WISK_KEY_INLINE_MAX_BYTES` (256 bytes, strictly below the
+/// `PAGE_BYTES = 4096` leaf page budget) is stored out-of-line via a physical `Address`
+/// descriptor (`Value::Packed` for exact 4 KiB pages or `Value::External` overflow chains
+/// for all other values, including 8 KiB payloads), while small metadata headers
+/// (`Locator`, `ExtentRef`, `SharedManifest`, `<= 256` bytes) remain inline so
+/// `visit_prefix_value_headers` and `visit_inline_sorted` read them without extra I/O.
+pub const WISK_KEY_INLINE_MAX_BYTES: usize = node::INLINE;
 pub const MAX_SCAN: usize = 128;
 pub const MAX_INLINE_LOOKUPS: usize = 64;
+
+const _: () = assert!(WISK_KEY_INLINE_MAX_BYTES <= crate::PAGE_BYTES);
+const _: () = assert!(WISK_KEY_INLINE_MAX_BYTES == 256);
 /// Conservative requested-heap work allowance; excludes caller input, returned values, backend buffers,
 /// allocator overhead, and a backend-owned cache. It is not a whole-process RSS claim.
 pub const WORKING_BYTES: usize = 2 * 1024 * 1024;

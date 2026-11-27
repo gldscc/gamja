@@ -1,0 +1,486 @@
+//! 3-tier deterministic QoS priority scheduler (`P0 > P1 > P2`) and `MemoryReserve`-backed
+//! credit flow control for `GJRPC01` connections.
+
+use super::frame::{CREDIT_UNIT_BYTES, QosTier, opcode};
+use crate::server::MemoryReserve;
+use crate::wire::{self, agent as agent_wire};
+use model::{Error, Result};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::Notify;
+
+/// Deterministically map a `:7000` route path to its `GJRPC01` opcode.
+pub fn opcode_for_route(path: &str) -> u8 {
+    match path {
+        "/v1/repl/quorum/replicate" => opcode::QUORUM_REPLICATE,
+        "/v1/repl/quorum/fence" => opcode::QUORUM_FENCE,
+        "/v1/repl/quorum/fetch" => opcode::QUORUM_FETCH,
+        "/v1/agent/status" => opcode::AGENT_STATUS,
+        "/v1/agent/admin" => opcode::AGENT_ADMIN,
+        "/v1/control" => opcode::CONTROL,
+
+        "/v1/block" => opcode::BLOCK,
+        "/v1/block/read" => opcode::BLOCK_READ,
+        "/v1/block/admin" => opcode::BLOCK_ADMIN,
+        "/v1/objects" => opcode::OBJECTS,
+        "/v1/objects/read" => opcode::OBJECTS_READ,
+        "/v1/objects/write" => opcode::OBJECTS_WRITE,
+        "/v1/objects/activation" => opcode::OBJECTS_ACTIVATION,
+        "/v1/objects/clone" => opcode::OBJECTS_CLONE,
+        "/v1/files" => opcode::FILES,
+        "/v1/files/read" => opcode::FILES_READ,
+        "/v1/files/write" => opcode::FILES_WRITE,
+        "/v1/state" => opcode::STATE,
+        "/v1/catalog" => opcode::CATALOG,
+        "/v1/metadata" => opcode::METADATA,
+        "/v1/blob/prepare" => opcode::BLOB_PREPARE,
+        "/v1/blob/read" => opcode::BLOB_READ,
+        "/v1/blob/apply" => opcode::BLOB_APPLY,
+        "/v1/table/op" => opcode::TABLE_OP,
+        "/v1/table/split" => opcode::TABLE_SPLIT,
+
+        "/v1/repl/shard/put" => opcode::SHARD_PUT,
+        "/v1/repl/shard/get" => opcode::SHARD_GET,
+        "/v1/repl/shard/get_range" => opcode::SHARD_GET_RANGE,
+        "/v1/repl/shard/head" => opcode::SHARD_HEAD,
+        "/v1/repl/shard/delete" => opcode::SHARD_DELETE,
+        "/v1/agent/telemetry" => opcode::AGENT_TELEMETRY,
+        "/v1/table/admin" => opcode::TABLE_ADMIN,
+
+        _ => opcode::CUSTOM_PATH,
+    }
+}
+
+/// Deterministically map a `:7000` route path to its QoS tier (`P0` / `P1` / `P2`).
+pub fn tier_for_route(path: &str) -> QosTier {
+    tier_for_opcode(opcode_for_route(path))
+}
+
+/// Deterministically map a `:7000` route + optional request wire prefix to its QoS tier.
+///
+/// Inspects `/v1/agent/admin` command bytes so term-promotion / step-down / node-state
+/// execute at `P0`, whereas background GC / reconcile / segment-seal / capacity run at `P2`.
+pub fn tier_for_request(path: &str, wire_prefix: &[u8]) -> QosTier {
+    if path == agent_wire::PATH_ADMIN
+        && wire_prefix.len() >= wire::REQUEST_MAGIC.len() + 3
+        && &wire_prefix[..wire::REQUEST_MAGIC.len()] == wire::REQUEST_MAGIC
+    {
+        let cmd = wire_prefix[wire::REQUEST_MAGIC.len() + 2];
+        return match cmd {
+            agent_wire::CMD_TRIGGER_ONLINE_GC
+            | agent_wire::CMD_TRIGGER_RECONCILE
+            | agent_wire::CMD_SEAL_SEGMENT
+            | agent_wire::CMD_ANALYZE_CAPACITY => QosTier::P2,
+            _ => QosTier::P0,
+        };
+    }
+    tier_for_route(path)
+}
+
+/// Deterministically map a `GJRPC01` opcode to its QoS tier (`P0` / `P1` / `P2`).
+pub fn tier_for_opcode(op: u8) -> QosTier {
+    match op {
+        opcode::CREDIT
+        | opcode::QUORUM_REPLICATE
+        | opcode::QUORUM_FENCE
+        | opcode::QUORUM_FETCH
+        | opcode::AGENT_STATUS
+        | opcode::AGENT_ADMIN
+        | opcode::CONTROL => QosTier::P0,
+
+        opcode::SHARD_PUT
+        | opcode::SHARD_GET
+        | opcode::SHARD_GET_RANGE
+        | opcode::SHARD_HEAD
+        | opcode::SHARD_DELETE
+        | opcode::AGENT_TELEMETRY
+        | opcode::TABLE_ADMIN => QosTier::P2,
+
+        _ => QosTier::P1,
+    }
+}
+
+/// Strict 3-tier priority queue (`P0 > P1 > P2`) feeding a multiplexed connection writer.
+pub struct QosScheduler<T> {
+    queues: Mutex<[VecDeque<T>; 3]>,
+    closed: AtomicBool,
+    notify: Notify,
+}
+
+impl<T> Default for QosScheduler<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> QosScheduler<T> {
+    pub fn new() -> Self {
+        Self {
+            queues: Mutex::new([VecDeque::new(), VecDeque::new(), VecDeque::new()]),
+            closed: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    pub fn push(&self, tier: QosTier, item: T) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::OutcomeUnknown("RPC mux connection closed".into()));
+        }
+        {
+            let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+            if self.closed.load(Ordering::Acquire) {
+                return Err(Error::OutcomeUnknown("RPC mux connection closed".into()));
+            }
+            queues[tier as usize].push_back(item);
+        }
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    pub fn try_pop(&self) -> Option<T> {
+        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        for q in queues.iter_mut() {
+            if let Some(item) = q.pop_front() {
+                return Some(item);
+            }
+        }
+        None
+    }
+
+    pub async fn pop_async(&self) -> Option<T> {
+        loop {
+            let notified = self.notify.notified();
+            if let Some(item) = self.try_pop() {
+                return Some(item);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return self.try_pop();
+            }
+            notified.await;
+        }
+    }
+
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+}
+
+/// Credit-based flow-control gate integrating [`MemoryReserve`] and 4 KiB window permits.
+///
+/// Tracks receive buffer budget (`available_bytes`) so overloaded receivers refuse/stall
+/// excess frames before OOM, and tracks peer send window (`send_window_bytes`) so senders
+/// pause when the peer's advertised credit window hits 0 until replenished via `FLAG_CREDIT`.
+pub struct CreditGate {
+    max_window_bytes: usize,
+    available_bytes: AtomicUsize,
+    send_window_bytes: AtomicUsize,
+    memory_reserve: Option<Arc<MemoryReserve>>,
+    recv_notify: Notify,
+    send_notify: Notify,
+}
+
+impl CreditGate {
+    pub fn new(initial_window_bytes: usize, memory_reserve: Option<Arc<MemoryReserve>>) -> Self {
+        let cap = initial_window_bytes.max(CREDIT_UNIT_BYTES);
+        Self {
+            max_window_bytes: cap,
+            available_bytes: AtomicUsize::new(cap),
+            send_window_bytes: AtomicUsize::new(cap),
+            memory_reserve,
+            recv_notify: Notify::new(),
+            send_notify: Notify::new(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn max_window_bytes(&self) -> usize {
+        self.max_window_bytes
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn available_bytes(&self) -> usize {
+        self.available_bytes.load(Ordering::Acquire)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn send_window_bytes(&self) -> usize {
+        self.send_window_bytes.load(Ordering::Acquire)
+    }
+
+    /// Current receive credit window in 4 KiB units (clamped to `u16::MAX`).
+    pub fn window_units(&self) -> u16 {
+        let bytes = self.available_bytes.load(Ordering::Acquire);
+        (bytes / CREDIT_UNIT_BYTES).min(usize::from(u16::MAX)) as u16
+    }
+
+    /// Non-blocking attempt to reserve `bytes` from receive window + `MemoryReserve`.
+    pub fn try_reserve(self: &Arc<Self>, bytes: usize) -> Result<CreditLease> {
+        if bytes > self.max_window_bytes {
+            return Err(Error::ResourceExhausted(
+                "frame exceeds connection credit window".into(),
+            ));
+        }
+        let mut cur = self.available_bytes.load(Ordering::Acquire);
+        loop {
+            if cur < bytes {
+                return Err(Error::ResourceExhausted(
+                    "GJRPC01 receive credit window exhausted".into(),
+                ));
+            }
+            match self.available_bytes.compare_exchange_weak(
+                cur,
+                cur - bytes,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        let mem = match &self.memory_reserve {
+            Some(reserve) if bytes > 0 => match reserve(bytes) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    self.available_bytes.fetch_add(bytes, Ordering::Release);
+                    self.recv_notify.notify_waiters();
+                    return Err(err);
+                }
+            },
+            _ => None,
+        };
+        Ok(CreditLease {
+            gate: self.clone(),
+            bytes,
+            _memory: mem,
+        })
+    }
+
+    /// Acquire receive credit + `MemoryReserve`, applying backpressure up to `timeout` when empty.
+    pub async fn acquire_receive(
+        self: &Arc<Self>,
+        bytes: usize,
+        timeout: Duration,
+    ) -> Result<CreditLease> {
+        if bytes > self.max_window_bytes {
+            return Err(Error::ResourceExhausted(
+                "frame exceeds connection credit window".into(),
+            ));
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.recv_notify.notified();
+            match self.try_reserve(bytes) {
+                Ok(lease) => return Ok(lease),
+                Err(Error::ResourceExhausted(_))
+                    if self.available_bytes.load(Ordering::Acquire) < bytes =>
+                {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return Err(Error::ResourceExhausted(
+                            "GJRPC01 receive credit backpressure timed out".into(),
+                        ));
+                    }
+                    if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                        return Err(Error::ResourceExhausted(
+                            "GJRPC01 receive credit backpressure timed out".into(),
+                        ));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Consume `bytes` from the peer's advertised send credit window (backpressure when 0).
+    pub async fn consume_send_credit(&self, bytes: usize, timeout: Duration) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let charge = bytes.min(self.max_window_bytes);
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.send_notify.notified();
+            let mut cur = self.send_window_bytes.load(Ordering::Acquire);
+            while cur >= charge {
+                match self.send_window_bytes.compare_exchange_weak(
+                    cur,
+                    cur - charge,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Ok(()),
+                    Err(actual) => cur = actual,
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return Err(Error::OutcomeUnknown(
+                    "GJRPC01 peer send credit window remained 0".into(),
+                ));
+            }
+        }
+    }
+
+    /// Replenish the send window from a peer's `credit_window` advertisement (4 KiB units).
+    pub fn grant_send_credit(&self, units: u16) {
+        if units == 0 {
+            return;
+        }
+        let granted = usize::from(units).saturating_mul(CREDIT_UNIT_BYTES);
+        let mut cur = self.send_window_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_add(granted).min(self.max_window_bytes);
+            match self.send_window_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        self.send_notify.notify_waiters();
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes > 0 {
+            self.available_bytes.fetch_add(bytes, Ordering::Release);
+            self.recv_notify.notify_waiters();
+        }
+    }
+}
+
+/// RAII lease holding connection receive credit and optional [`MemoryReserve`] guard.
+pub struct CreditLease {
+    gate: Arc<CreditGate>,
+    bytes: usize,
+    _memory: Option<Box<dyn Send + Sync>>,
+}
+
+impl CreditLease {
+    #[allow(dead_code)]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for CreditLease {
+    fn drop(&mut self) {
+        self.gate.release(self.bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_tier_mapping_is_deterministic() {
+        assert_eq!(tier_for_route("/v1/repl/quorum/replicate"), QosTier::P0);
+        assert_eq!(tier_for_route("/v1/repl/quorum/fence"), QosTier::P0);
+        assert_eq!(tier_for_route("/v1/agent/status"), QosTier::P0);
+        assert_eq!(tier_for_route("/v1/control"), QosTier::P0);
+
+        assert_eq!(tier_for_route("/v1/table/op"), QosTier::P1);
+        assert_eq!(tier_for_route("/v1/block"), QosTier::P1);
+        assert_eq!(tier_for_route("/v1/objects/write"), QosTier::P1);
+        assert_eq!(tier_for_route("/v1/files/read"), QosTier::P1);
+        assert_eq!(tier_for_route("/v1/metadata"), QosTier::P1);
+
+        assert_eq!(tier_for_route("/v1/repl/shard/put"), QosTier::P2);
+        assert_eq!(tier_for_route("/v1/agent/telemetry"), QosTier::P2);
+        assert_eq!(tier_for_route("/v1/table/admin"), QosTier::P2);
+    }
+
+    #[test]
+    fn qos_scheduler_preempts_p2_and_p1_with_p0() {
+        let sched = QosScheduler::new();
+        sched.push(QosTier::P2, "p2-a").unwrap();
+        sched.push(QosTier::P2, "p2-b").unwrap();
+        sched.push(QosTier::P1, "p1-a").unwrap();
+        sched.push(QosTier::P0, "p0-a").unwrap();
+        sched.push(QosTier::P1, "p1-b").unwrap();
+        sched.push(QosTier::P0, "p0-b").unwrap();
+
+        let mut drained = Vec::new();
+        while let Some(item) = sched.try_pop() {
+            drained.push(item);
+        }
+        assert_eq!(
+            drained,
+            vec!["p0-a", "p0-b", "p1-a", "p1-b", "p2-a", "p2-b"]
+        );
+    }
+
+    #[tokio::test]
+    async fn credit_gate_enforces_backpressure_and_memory_reserve() {
+        let denied = Arc::new(AtomicBool::new(false));
+        let denied_c = denied.clone();
+        let reserve: Arc<MemoryReserve> = Arc::new(move |_| {
+            if denied_c.load(Ordering::Acquire) {
+                return Err(Error::ResourceExhausted("reserve full".into()));
+            }
+            Ok(Box::new(()))
+        });
+        let gate = Arc::new(CreditGate::new(8192, Some(reserve)));
+
+        let lease1 = gate.try_reserve(4096).unwrap();
+        let lease2 = gate.try_reserve(4096).unwrap();
+        assert_eq!(gate.available_bytes(), 0);
+        assert_eq!(gate.window_units(), 0);
+
+        // Window at 0 -> non-blocking reserve fails closed.
+        assert!(matches!(
+            gate.try_reserve(4096),
+            Err(Error::ResourceExhausted(_))
+        ));
+
+        // Async acquire unblocks when lease1 is dropped.
+        let gate_c = gate.clone();
+        let waiter = tokio::spawn(async move {
+            gate_c
+                .acquire_receive(4096, Duration::from_secs(2))
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(lease1);
+        let lease3 = waiter.await.unwrap();
+        drop((lease2, lease3));
+        assert_eq!(gate.available_bytes(), 8192);
+
+        // MemoryReserve rejection restores available_bytes cleanly.
+        denied.store(true, Ordering::Release);
+        assert!(matches!(
+            gate.try_reserve(4096),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert_eq!(gate.available_bytes(), 8192);
+
+        // Send window backpressure blocks when exhausted and resumes on grant_send_credit.
+        gate.consume_send_credit(8192, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(gate.send_window_bytes(), 0);
+        let gate_s = gate.clone();
+        let sender = tokio::spawn(async move {
+            gate_s
+                .consume_send_credit(4096, Duration::from_secs(2))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        gate.grant_send_credit(1);
+        sender.await.unwrap().unwrap();
+    }
+}

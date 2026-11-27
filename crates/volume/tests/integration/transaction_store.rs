@@ -657,3 +657,259 @@ fn auto_floor_20mib_store_and_elastic_reclaim_serve_general_pressure_without_oom
     let system_limits = Limits::from_system();
     system_limits.validate().unwrap();
 }
+
+#[test]
+fn delta_overlay_two_tier_reads_bounded_auto_flush_and_rpo_zero_recovery() {
+    use std::collections::BTreeMap;
+    use volume::OverlayOp;
+
+    // 1. Two-tier lock-free reads (`get`, `scan`, `scan_reverse`, `export`) with puts,
+    // overwrites, tombstones, and >64 delta compaction + pinned snapshot isolation.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overlay-reads.img");
+        let store = create(&path, Limits::default());
+
+        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        store
+            .transaction(|tx| {
+                for i in 0u16..100 {
+                    let key = format!("k/{i:04}").into_bytes();
+                    let val = format!("base-{i:04}").into_bytes();
+                    tx.put(&key, &val)?;
+                    model.insert(key, val);
+                }
+                Ok(())
+            })
+            .unwrap();
+        let gen_base = store.generation().unwrap();
+        let snap_before = store.snapshot().unwrap();
+
+        // Apply >64 overlay mutations (triggers internal delta->base compaction) mixing
+        // overwrites, tombstones, and new keys.
+        for i in 0u16..120 {
+            let key = format!("k/{i:04}").into_bytes();
+            if i % 5 == 0 {
+                store.delete_overlay(&key).unwrap();
+                model.remove(&key);
+            } else if i % 2 == 0 || i >= 100 {
+                let val = format!("overlay-{i:04}").into_bytes();
+                store.put_overlay(&key, &val).unwrap();
+                model.insert(key, val);
+            }
+        }
+        // Further delta writes on top of compacted overlay base (delete-after-put & put-after-delete).
+        store
+            .apply_overlay_batch(&[
+                OverlayOp::Put(b"k/0000", b"resurrected-0000"),
+                OverlayOp::Delete(b"k/0002"),
+                OverlayOp::Put(b"k/0119", b"updated-0119"),
+            ])
+            .unwrap();
+        model.insert(b"k/0000".to_vec(), b"resurrected-0000".to_vec());
+        model.remove(b"k/0002".as_slice());
+        model.insert(b"k/0119".to_vec(), b"updated-0119".to_vec());
+
+        // Still buffered in overlay without committing to the B+Tree yet.
+        assert_eq!(store.generation().unwrap(), gen_base);
+        assert!(store.overlay_pending_ops() > 0);
+        assert_eq!(
+            snap_before.get(b"k/0000").unwrap().unwrap().as_slice(),
+            b"base-0000"
+        );
+        assert_eq!(
+            snap_before.get(b"k/0002").unwrap().unwrap().as_slice(),
+            b"base-0002"
+        );
+        assert!(snap_before.get(b"k/0119").unwrap().is_none());
+
+        // Fresh snapshot sees exact 2-tier merged state across get, forward scan, reverse scan, and export.
+        let snap_merged = store.snapshot().unwrap();
+        assert_eq!(
+            snap_merged.get(b"k/0000").unwrap().unwrap().as_slice(),
+            b"resurrected-0000"
+        );
+        assert!(snap_merged.get(b"k/0002").unwrap().is_none());
+        assert!(snap_merged.get(b"k/0005").unwrap().is_none());
+        assert_eq!(
+            snap_merged.get(b"k/0003").unwrap().unwrap().as_slice(),
+            b"base-0003"
+        );
+        assert_eq!(
+            snap_merged.get(b"k/0119").unwrap().unwrap().as_slice(),
+            b"updated-0119"
+        );
+
+        let expected: Vec<(Vec<u8>, Vec<u8>)> =
+            model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut forward = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = snap_merged.scan(cursor.as_deref(), 13).unwrap();
+            forward.extend(page.entries.clone());
+            cursor = page.next_cursor.clone();
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(forward, expected);
+
+        let mut reverse = Vec::new();
+        let mut rev_cursor = None;
+        loop {
+            let page = snap_merged.scan_reverse(rev_cursor.as_deref(), 11).unwrap();
+            reverse.extend(page.entries.clone());
+            rev_cursor = page.next_cursor.clone();
+            if rev_cursor.is_none() {
+                break;
+            }
+        }
+        let mut expected_rev = expected.clone();
+        expected_rev.reverse();
+        assert_eq!(reverse, expected_rev);
+
+        let mut exported = Vec::new();
+        let mut export = snap_merged.try_clone().unwrap().export(None).unwrap();
+        while let Some(row) = export.next_row().unwrap() {
+            exported.push((row.key().to_vec(), row.value().to_vec()));
+        }
+        assert_eq!(exported, expected);
+
+        // Explicit Bulk COW Merge flushes overlay into B+Tree in one generation bump and clears overlay.
+        let stats = store.flush_delta_overlay().unwrap();
+        assert!(stats.flushed_ops > 0);
+        assert!(stats.flushed_bytes > 0);
+        assert_eq!(stats.generation, gen_base + 1);
+        assert_eq!(store.overlay_pending_ops(), 0);
+        assert_eq!(store.overlay_pending_bytes(), 0);
+        assert_eq!(store.flush_delta_overlay().unwrap().flushed_ops, 0);
+
+        // Old pinned snapshot still sees pre-overlay state; fresh snapshot sees flushed B+Tree.
+        assert_eq!(
+            snap_before.get(b"k/0002").unwrap().unwrap().as_slice(),
+            b"base-0002"
+        );
+        assert!(store.get(b"k/0002").unwrap().is_none());
+        assert_eq!(
+            store.get(b"k/0000").unwrap().unwrap().as_slice(),
+            b"resurrected-0000"
+        );
+    }
+
+    // 2. Bounded MemoryLease auto-triggers Bulk COW Merge when `overlay.bytes >= flush_threshold_bytes`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overlay-autoflush.img");
+        let limits = Limits::for_memory_budget(4 * 1024 * 1024).unwrap();
+        let store = create(&path, limits.clone());
+        assert_eq!(store.overlay_flush_threshold_bytes(), 256 * 1024);
+
+        store.set_overlay_flush_threshold_bytes(16 * 1024).unwrap();
+        let baseline = store.budget_stats();
+        let baseline_general = baseline.used_bytes - baseline.cache_bytes;
+        let gen0 = store.generation().unwrap();
+
+        let payload = vec![0x5Au8; 2048];
+        for i in 0u32..4 {
+            let key = format!("auto/{i:04}");
+            store.put_overlay(key.as_bytes(), &payload).unwrap();
+        }
+        assert_eq!(store.generation().unwrap(), gen0);
+        assert_eq!(store.overlay_pending_ops(), 4);
+        assert!(
+            store.budget_stats().used_bytes - store.budget_stats().cache_bytes > baseline_general
+        );
+
+        // Pushing past 16 KiB automatically triggers Bulk COW Merge into the B+Tree.
+        for i in 4u32..10 {
+            let key = format!("auto/{i:04}");
+            store.put_overlay(key.as_bytes(), &payload).unwrap();
+        }
+        assert!(store.generation().unwrap() > gen0);
+        assert!(store.overlay_pending_bytes() < 16 * 1024);
+        for i in 0u32..10 {
+            let key = format!("auto/{i:04}");
+            assert_eq!(
+                store.get(key.as_bytes()).unwrap().unwrap().as_slice(),
+                payload
+            );
+        }
+        store.flush_delta_overlay().unwrap();
+        assert_eq!(store.overlay_pending_ops(), 0);
+        let after = store.budget_stats();
+        assert_eq!(after.used_bytes - after.cache_bytes, baseline_general);
+    }
+
+    // 3. RPO=0 crash/reopen recovery (including durable WAL sync under GAMJA_TEST_FAST_SYNC=0).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overlay-rpo0.img");
+        let store = create(&path, Limits::default());
+        store
+            .transaction(|tx| {
+                tx.put(b"base/keep", b"from-tree")?;
+                tx.put(b"base/overwrite", b"stale-tree")?;
+                tx.put(b"base/delete", b"doomed-tree")
+            })
+            .unwrap();
+
+        store
+            .apply_overlay_batch(&[
+                OverlayOp::Put(b"base/overwrite", b"fresh-overlay"),
+                OverlayOp::Delete(b"base/delete"),
+                OverlayOp::Put(b"wal/only-1", &[0xCD; 8192]),
+            ])
+            .unwrap();
+        store.put_overlay(b"wal/only-2", b"second-batch").unwrap();
+        assert!(store.overlay_pending_ops() > 0);
+        // Simulate ungraceful crash by dropping Store without flush_delta_overlay() or drain().
+        drop(store);
+
+        let reopened = Store::open(std::slice::from_ref(&path), Limits::default()).unwrap();
+        assert_eq!(
+            reopened.get(b"base/keep").unwrap().unwrap().as_slice(),
+            b"from-tree"
+        );
+        assert_eq!(
+            reopened.get(b"base/overwrite").unwrap().unwrap().as_slice(),
+            b"fresh-overlay"
+        );
+        assert!(reopened.get(b"base/delete").unwrap().is_none());
+        assert_eq!(
+            reopened.get(b"wal/only-1").unwrap().unwrap().as_slice(),
+            &[0xCD; 8192]
+        );
+        assert_eq!(
+            reopened.get(b"wal/only-2").unwrap().unwrap().as_slice(),
+            b"second-batch"
+        );
+
+        let scan = reopened.scan(None, 16).unwrap();
+        let keys: Vec<Vec<u8>> = scan.entries.iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                b"base/keep".to_vec(),
+                b"base/overwrite".to_vec(),
+                b"wal/only-1".to_vec(),
+                b"wal/only-2".to_vec(),
+            ]
+        );
+
+        // Flush, write another WAL batch, crash again, and verify second-epoch WAL recovery.
+        reopened.flush_delta_overlay().unwrap();
+        reopened.put_overlay(b"wal/epoch-2", b"after-ckpt").unwrap();
+        drop(reopened);
+
+        let reopened2 = Store::open(std::slice::from_ref(&path), Limits::default()).unwrap();
+        assert_eq!(
+            reopened2.get(b"wal/epoch-2").unwrap().unwrap().as_slice(),
+            b"after-ckpt"
+        );
+        assert_eq!(
+            reopened2.get(b"wal/only-1").unwrap().unwrap().as_slice(),
+            &[0xCD; 8192]
+        );
+        assert!(reopened2.get(b"base/delete").unwrap().is_none());
+    }
+}

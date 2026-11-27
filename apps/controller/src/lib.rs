@@ -5,14 +5,18 @@
 
 pub mod admin_proxy;
 pub mod api;
+mod api_pki;
 pub mod audit;
+pub mod autopilot_ctrl;
 pub mod ca;
 pub mod config;
 pub mod consensus;
 pub mod failover;
+pub mod liveness;
 pub mod store;
 pub mod table_api;
 pub mod table_split;
+pub mod tree;
 
 use config::{ControllerConfig, ensure_single_node_pki, init_cluster};
 use consensus::{ConsensusEngine, ConsensusRole};
@@ -52,10 +56,11 @@ impl ControllerNode {
         let cert_pem = control::read_file(&pki_dir.join("tls.crt"), 128 * 1024)?.to_vec();
         let key_pem = control::read_file(&pki_dir.join("tls.key"), 128 * 1024)?;
 
-        let store = Arc::new(ControllerStore::open(
+        let store = Arc::new(ControllerStore::open_with_capacity(
             &config.state_dir,
             config.group_id,
             config.replica_id,
+            config.state_capacity_bytes,
         )?);
         let consensus = ConsensusEngine::new(
             config.clone(),

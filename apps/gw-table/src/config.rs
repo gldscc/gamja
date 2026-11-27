@@ -57,6 +57,9 @@ const fn default_clock_skew_secs() -> u64 {
 const fn default_burst_secs() -> u64 {
     5
 }
+const fn default_directory_cache_capacity() -> usize {
+    crate::gateway::gateway_backend::DEFAULT_LRU_CAP
+}
 const fn default_true() -> bool {
     true
 }
@@ -212,6 +215,8 @@ pub struct TableGatewayConfig {
     pub default_wcu: u64,
     #[serde(default = "default_burst_secs")]
     pub burst_seconds: u64,
+    #[serde(default = "default_directory_cache_capacity")]
+    pub directory_cache_capacity: usize,
 }
 
 impl Default for TableGatewayConfig {
@@ -238,6 +243,7 @@ impl Default for TableGatewayConfig {
             default_rcu: 0,
             default_wcu: 0,
             burst_seconds: default_burst_secs(),
+            directory_cache_capacity: default_directory_cache_capacity(),
         }
     }
 }
@@ -349,6 +355,11 @@ impl TableGatewayConfig {
         if let Some(v) = non_empty(&get, "GAMJA_TABLE_REQUIRE_SIGV4") {
             self.require_sigv4 = parse_bool(&v)?;
         }
+        if let Some(v) = non_empty(&get, "GAMJA_TABLE_LRU_CAP") {
+            self.directory_cache_capacity = v
+                .parse()
+                .map_err(|_| Error::InvalidArgument("invalid GAMJA_TABLE_LRU_CAP"))?;
+        }
         if let (Some(ak), Some(sk)) = (
             non_empty(&get, "GAMJA_TABLE_ACCESS_KEY"),
             non_empty(&get, "GAMJA_TABLE_SECRET_KEY"),
@@ -455,6 +466,8 @@ impl TableGatewayConfig {
             || !(5..=600).contains(&self.drain_timeout_seconds)
             || self.burst_seconds == 0
             || self.burst_seconds > 300
+            || self.directory_cache_capacity == 0
+            || self.directory_cache_capacity > 1_048_576
         {
             return Err(Error::InvalidArgument(
                 "invalid gamja-gw-table resource limits",

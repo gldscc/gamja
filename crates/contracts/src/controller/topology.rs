@@ -1,13 +1,52 @@
 use super::{MAX_DISCOVER_WAIT_MS, hex32_serde, validate_node_id};
 use crate::{
-    agent::{AgentStatus, NodeState},
+    agent::{AgentStatus, MAX_AGENT_REASON_BYTES, MaintenanceKind, NodeState},
     replication::{
-        AuthorityTerm, ErasureScheme, MAX_REPLICAS_PER_GROUP, ReplicaGroupId, ReplicaId,
-        ReplicaRole,
+        AuthorityTerm, ErasurePolicy, ErasureScheme, MAX_REPLICAS_PER_GROUP, ReplicaGroupId,
+        ReplicaId, ReplicaRole,
     },
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Maximum entries accepted in a single aggregated liveness report.
+pub const MAX_AGGREGATED_LIVENESS_NODES: usize = 65_536;
+
+/// Maximum drain timeout accepted for `DrainNodeRequest` (1 hour).
+pub const MAX_DRAIN_NODE_TIMEOUT_MS: u64 = 3_600_000;
+
+fn validate_hierarchy_metadata(
+    zone: Option<&str>,
+    media_class: Option<&str>,
+    tier_role: Option<&str>,
+    labels: &BTreeMap<String, String>,
+) -> Result<()> {
+    if let Some(zone) = zone
+        && (zone.is_empty() || zone.len() > 128)
+    {
+        return Err(Error::InvalidArgument("invalid node zone metadata"));
+    }
+    if let Some(media) = media_class
+        && (media.is_empty() || media.len() > 64)
+    {
+        return Err(Error::InvalidArgument("invalid node media_class metadata"));
+    }
+    if let Some(tier) = tier_role
+        && (tier.is_empty() || tier.len() > 64)
+    {
+        return Err(Error::InvalidArgument("invalid node tier_role metadata"));
+    }
+    if labels.len() > 64 {
+        return Err(Error::InvalidArgument("node labels exceed 64 entries"));
+    }
+    for (k, v) in labels {
+        if k.is_empty() || k.len() > 128 || v.len() > 256 {
+            return Err(Error::InvalidArgument("invalid node label key or value"));
+        }
+    }
+    Ok(())
+}
 
 /// Registered `gamja-agent` node entry tracked in controller quorum state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +65,16 @@ pub struct AgentRecord {
     pub last_heartbeat_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_status: Option<AgentStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_role: Option<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_affinity: Option<u8>,
 }
 
 impl AgentRecord {
@@ -40,6 +89,12 @@ impl AgentRecord {
         {
             return Err(Error::InvalidArgument("invalid agent topology record"));
         }
+        validate_hierarchy_metadata(
+            self.zone.as_deref(),
+            self.media_class.as_deref(),
+            self.tier_role.as_deref(),
+            &self.labels,
+        )?;
         Ok(())
     }
 }
@@ -124,6 +179,18 @@ pub struct DiscoverReply {
 #[serde(deny_unknown_fields)]
 pub struct HeartbeatRequest {
     pub status: AgentStatus,
+    #[serde(default)]
+    pub in_flight_maintenance: Vec<MaintenanceKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_role: Option<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_affinity: Option<u8>,
 }
 
 impl HeartbeatRequest {
@@ -133,6 +200,12 @@ impl HeartbeatRequest {
         if self.status.rpc_addr.is_empty() || self.status.rpc_addr.len() > 256 {
             return Err(Error::InvalidArgument("invalid agent heartbeat rpc_addr"));
         }
+        validate_hierarchy_metadata(
+            self.zone.as_deref(),
+            self.media_class.as_deref(),
+            self.tier_role.as_deref(),
+            &self.labels,
+        )?;
         Ok(())
     }
 }
@@ -185,4 +258,260 @@ pub struct ClusterSnapshot {
     #[serde(with = "hex32_serde")]
     pub audit_head_hash: [u8; 32],
     pub captured_at_ms: u64,
+}
+
+/// Epoch-stamped cluster membership map for 10,000+ node control-plane fencing and routing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterMapEpoch {
+    pub epoch: u64,
+    pub revision: u64,
+    pub min_term: u64,
+    #[serde(default)]
+    pub agents: Vec<AgentRecord>,
+    #[serde(default)]
+    pub unavailable_replicas: Vec<ReplicaId>,
+}
+
+impl ClusterMapEpoch {
+    pub fn validate(&self) -> Result<()> {
+        for agent in &self.agents {
+            agent.validate()?;
+        }
+        for replica in &self.unavailable_replicas {
+            replica.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Incremental topology delta emitted between control-plane revisions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopologyDelta {
+    pub from_revision: u64,
+    pub to_revision: u64,
+    pub epoch: u64,
+    #[serde(default)]
+    pub upserted_agents: Vec<AgentRecord>,
+    #[serde(default)]
+    pub removed_agents: Vec<ReplicaId>,
+    #[serde(default)]
+    pub upserted_groups: Vec<ReplicaGroupRecord>,
+    #[serde(default)]
+    pub removed_groups: Vec<ReplicaGroupId>,
+    #[serde(default)]
+    pub unavailable_replicas: Vec<ReplicaId>,
+    #[serde(default)]
+    pub requires_full_resync: bool,
+}
+
+impl TopologyDelta {
+    pub fn validate(&self) -> Result<()> {
+        if self.to_revision < self.from_revision {
+            return Err(Error::InvalidArgument(
+                "topology delta to_revision must be >= from_revision",
+            ));
+        }
+        for agent in &self.upserted_agents {
+            agent.validate()?;
+        }
+        for replica in &self.removed_agents {
+            replica.validate()?;
+        }
+        for group in &self.upserted_groups {
+            group.validate()?;
+        }
+        for group_id in &self.removed_groups {
+            group_id.validate()?;
+        }
+        for replica in &self.unavailable_replicas {
+            replica.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Bounded long-poll watch request for incremental topology deltas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchTopologyDeltaRequest {
+    pub since_revision: u64,
+    #[serde(default)]
+    pub wait_timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_delta_entries: Option<usize>,
+}
+
+impl WatchTopologyDeltaRequest {
+    pub fn validate(&self) -> Result<()> {
+        if self.wait_timeout_ms > MAX_DISCOVER_WAIT_MS {
+            return Err(Error::InvalidArgument(
+                "topology delta wait_timeout_ms exceeds 15s bound",
+            ));
+        }
+        if self.max_delta_entries == Some(0) {
+            return Err(Error::InvalidArgument(
+                "topology delta max_delta_entries must be >= 1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Incremental topology delta or full-resync reply from controller watch endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchTopologyDeltaReply {
+    pub revision: u64,
+    pub epoch: u64,
+    pub leader_id: ReplicaId,
+    pub leader_addr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<TopologyDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_snapshot: Option<ClusterMapEpoch>,
+}
+
+/// Tree-aggregated liveness report forwarded upward by L1/L2 relay nodes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggregatedLivenessReport {
+    pub reporter_node_id: String,
+    pub reported_at_ms: u64,
+    #[serde(default)]
+    pub dead_nodes: Vec<String>,
+    #[serde(default)]
+    pub alive_nodes: Vec<String>,
+    #[serde(default)]
+    pub degraded_nodes: Vec<String>,
+}
+
+impl AggregatedLivenessReport {
+    pub fn validate(&self) -> Result<()> {
+        validate_node_id(&self.reporter_node_id)?;
+        let total = self.dead_nodes.len() + self.alive_nodes.len() + self.degraded_nodes.len();
+        if total > MAX_AGGREGATED_LIVENESS_NODES {
+            return Err(Error::InvalidArgument(
+                "aggregated liveness report exceeds node cap",
+            ));
+        }
+        for node in self
+            .dead_nodes
+            .iter()
+            .chain(&self.alive_nodes)
+            .chain(&self.degraded_nodes)
+        {
+            validate_node_id(node)?;
+        }
+        Ok(())
+    }
+}
+
+/// Quorum-persisted cluster placement and erasure policy configuration record.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementPolicyRecord {
+    pub policy_id: String,
+    #[serde(default)]
+    pub erasure_policy: ErasurePolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier1_replicas: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_media_class: Option<String>,
+    #[serde(default)]
+    pub single_node_disk_ec: bool,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+impl PlacementPolicyRecord {
+    pub fn validate(&self) -> Result<()> {
+        if self.policy_id.is_empty() || self.policy_id.len() > 128 {
+            return Err(Error::InvalidArgument("invalid placement policy_id"));
+        }
+        if let ErasurePolicy::Manual(scheme) = self.erasure_policy {
+            scheme.validate()?;
+        }
+        if let Some(replicas) = self.tier1_replicas
+            && (replicas == 0 || replicas > MAX_REPLICAS_PER_GROUP)
+        {
+            return Err(Error::InvalidArgument(
+                "placement policy tier1_replicas outside 1..=MAX_REPLICAS_PER_GROUP",
+            ));
+        }
+        if let Some(domain) = &self.failure_domain
+            && (domain.is_empty() || domain.len() > 64)
+        {
+            return Err(Error::InvalidArgument(
+                "invalid placement policy failure_domain",
+            ));
+        }
+        if let Some(zone) = &self.required_zone
+            && (zone.is_empty() || zone.len() > 128)
+        {
+            return Err(Error::InvalidArgument(
+                "invalid placement policy required_zone",
+            ));
+        }
+        if let Some(media) = &self.preferred_media_class
+            && (media.is_empty() || media.len() > 64)
+        {
+            return Err(Error::InvalidArgument(
+                "invalid placement policy preferred_media_class",
+            ));
+        }
+        Ok(())
+    }
+}
+
+const fn default_drain_node_timeout_ms() -> u64 {
+    60_000
+}
+
+/// Request to evacuate replica groups from a target storage node prior to maintenance/removal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrainNodeRequest {
+    pub target_node_id: String,
+    #[serde(default = "default_drain_node_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub force: bool,
+}
+
+impl DrainNodeRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_node_id(&self.target_node_id)?;
+        if self.timeout_ms == 0 || self.timeout_ms > MAX_DRAIN_NODE_TIMEOUT_MS {
+            return Err(Error::InvalidArgument(
+                "drain node timeout_ms outside allowed bounds",
+            ));
+        }
+        if self.reason.len() > MAX_AGENT_REASON_BYTES {
+            return Err(Error::InvalidArgument(
+                "drain node reason exceeds maximum length",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Controller reply summarizing node drain admission and remaining replica group evacuations.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrainNodeReply {
+    pub target_node_id: String,
+    pub accepted: bool,
+    pub node_state: NodeState,
+    pub evacuated_groups: u64,
+    pub remaining_groups: u64,
+    #[serde(default)]
+    pub detail: String,
 }

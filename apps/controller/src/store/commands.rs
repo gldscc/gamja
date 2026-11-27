@@ -4,16 +4,20 @@ use crate::{
 };
 use contracts::{
     agent::NodeState,
-    controller::{AgentRecord, AuditEntry, ReplicaGroupRecord},
+    controller::{AgentRecord, AuditEntry, PlacementPolicyRecord, ReplicaGroupRecord},
     replication::{AuthorityTerm, ReplicaId, ReplicaRole},
     table::{PartitionDirectorySnapshot, TableId, TableSchema},
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use transport::control::{Owner, Placement};
+use transport::control::{GroupPromotionResult, Owner, Placement};
+
+const fn default_cluster_epoch() -> u64 {
+    1
+}
 
 /// Durable consensus, discovery revision, and audit-chain cursor persisted in `raft_meta`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RaftMeta {
     pub current_term: u64,
@@ -29,6 +33,26 @@ pub struct RaftMeta {
     pub next_table_id: u64,
     #[serde(default)]
     pub next_partition_id: u64,
+    #[serde(default = "default_cluster_epoch")]
+    pub cluster_epoch: u64,
+}
+
+impl Default for RaftMeta {
+    fn default() -> Self {
+        Self {
+            current_term: 0,
+            voted_for: None,
+            committed_order: 0,
+            applied_order: 0,
+            applied_term: 0,
+            revision: 0,
+            audit_head_seq: 0,
+            audit_head_hash: [0; 32],
+            next_table_id: 0,
+            next_partition_id: 0,
+            cluster_epoch: default_cluster_epoch(),
+        }
+    }
 }
 
 /// Atomic per-agent role/state update applied alongside a Tier 1 failover or recovery commit.
@@ -132,6 +156,37 @@ pub enum ControllerCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<AuditInput>,
     },
+    /// Coalesced group-commit batch executed inside a single Raft replication + single KV commit.
+    Batch { commands: Vec<ControllerCommand> },
+    /// 1-commit ClusterMap Epoch advancement (`E -> E+1`, `min_term = E+1`) fencing failed nodes
+    /// and updating affected replica groups for parallel RPO=0 agent self-promotion.
+    AdvanceClusterEpoch {
+        failed_agents: Vec<ReplicaId>,
+        reason: String,
+        now_ms: u64,
+        audit: AuditInput,
+    },
+    /// Record async batch RPO=0 quorum promotion results from surviving agents after epoch advance.
+    RecordPromotionAudit {
+        epoch: u64,
+        reporter_node_id: String,
+        promotions: Vec<GroupPromotionResult>,
+        reported_at_ms: u64,
+        audit: AuditInput,
+    },
+    /// Persist or update a cluster placement and erasure policy record.
+    UpsertPlacementPolicy {
+        policy: PlacementPolicyRecord,
+        audit: AuditInput,
+    },
+    /// Atomically transition one or more agents' durable `NodeState` (e.g. Active <-> Degraded/Maintenance).
+    SetAgentsState {
+        updates: Vec<(ReplicaId, NodeState)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit: Option<AuditInput>,
+    },
+    /// Online garbage collection of expired join tokens and expired issued certificates.
+    GcExpiredState { now_ms: u64 },
 }
 
 /// Result produced by deterministically applying one `ControllerCommand`.
@@ -145,6 +200,7 @@ pub enum ApplyOutcome {
         kind: RejectedKind,
         message: String,
     },
+    Batch(Vec<ApplyOutcome>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +225,10 @@ impl ApplyOutcome {
                 }
                 RejectedKind::ResourceExhausted => Error::ResourceExhausted(message),
             }),
+            Self::Batch(items) => match items.into_iter().last() {
+                Some(last) => last.into_result(),
+                None => Ok((0, None)),
+            },
         }
     }
 }

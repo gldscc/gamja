@@ -8,8 +8,8 @@ mod settings;
 pub use helpers::{derive_replica_id, encode_hex, parse_hex16};
 pub use replication::{ReplicationConfig, ReplicationPeer, ReplicationRole};
 pub use settings::{
-    BlockConfig, ClusterConfig, EcSettings, GcSettings, MemoryLimits, NfsRootConfig, StaticTlsPem,
-    StorageSettings,
+    BlockConfig, ClusterConfig, EcSettings, GcSettings, MemoryLimits, MicroStoreDiskSettings,
+    NfsRootConfig, StaticTlsPem, StorageSettings,
 };
 
 use contracts::replication::ReplicaId;
@@ -235,6 +235,7 @@ impl AgentConfig {
         self.limits.build()?;
         self.gc.validate()?;
         self.ec.validate()?;
+        self.storage.validate()?;
         if self.devices.is_empty()
             || self.devices.len() > 32
             || self.devices.iter().collect::<BTreeSet<_>>().len() != self.devices.len()

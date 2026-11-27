@@ -42,7 +42,27 @@ impl BlobPort for Watching {
         Ok(())
     }
 }
+fn read_gjrpc_status(stream: &mut TcpStream) -> Result<u16> {
+    use crate::rpc::frame::{FrameHeader, HEADER_BYTES, ResponseHead};
+    loop {
+        let mut raw_hdr = [0u8; HEADER_BYTES];
+        stream.read_exact(&mut raw_hdr)?;
+        let hdr = FrameHeader::decode(&raw_hdr)?;
+        let mut payload = vec![0u8; hdr.payload_len as usize];
+        if !payload.is_empty() {
+            stream.read_exact(&mut payload)?;
+        }
+        if hdr.is_credit() {
+            continue;
+        }
+        let (resp_head, _) = ResponseHead::decode(&payload)?;
+        return Ok(resp_head.status);
+    }
+}
+
 fn admission(workers: usize, connections: usize) -> Result<()> {
+    use crate::rpc::frame::{FLAG_FIN, FrameHeader, QosTier, RequestHead, opcode};
+
     let (started, receiver) = mpsc::channel();
     let backend = Arc::new(Watching {
         started,
@@ -58,12 +78,33 @@ fn admission(workers: usize, connections: usize) -> Result<()> {
     e.dataset(DatasetId(7));
     e.operation(OperationId(1));
     let prefix = e.finish()?;
-    write!(
-        held,
-        "POST /v1/blob/prepare HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/x-gamja-rpc\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        prefix.len() + 1
+    let head = RequestHead {
+        path: "/v1/blob/prepare".to_owned(),
+        declared_len: Some((prefix.len() + 1) as u64),
+        headers: vec![
+            (
+                "content-type".to_owned(),
+                b"application/x-gamja-rpc".to_vec(),
+            ),
+            (
+                "authorization".to_owned(),
+                format!("Bearer {TOKEN}").into_bytes(),
+            ),
+        ],
+    }
+    .encode()?;
+    let mut payload = head;
+    payload.extend_from_slice(&prefix);
+    let hdr = FrameHeader::new(
+        QosTier::P1,
+        0,
+        opcode::BLOB_PREPARE,
+        1,
+        payload.len() as u32,
+        1024,
     )?;
-    held.write_all(&prefix)?;
+    held.write_all(&hdr.encode())?;
+    held.write_all(&payload)?;
     receiver.recv_timeout(Duration::from_secs(2)).unwrap();
     let client = BlobClient::new(server.address(), TOKEN)?;
     assert!(matches!(
@@ -71,15 +112,16 @@ fn admission(workers: usize, connections: usize) -> Result<()> {
         Err(Error::ResourceExhausted(_)) | Err(Error::OutcomeUnknown(_))
     ));
     assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+    let fin = FrameHeader::new(QosTier::P1, FLAG_FIN, opcode::BLOB_PREPARE, 1, 1, 1024)?;
+    held.write_all(&fin.encode())?;
     held.write_all(b"x")?;
-    let mut response = Vec::new();
-    held.read_to_end(&mut response)?;
-    assert!(response.starts_with(b"HTTP/1.1 200"));
+    assert_eq!(read_gjrpc_status(&mut held)?, 200);
     server.shutdown()?;
     Ok(())
 }
 #[test]
 fn admission_bounds_workers_connections_and_keepalive_request_deadlines() -> Result<()> {
+    use crate::rpc::frame::{FLAG_FIN, FrameHeader, QosTier, RequestHead, opcode};
     use model::ObjectCondition;
 
     admission(1, 4)?;
@@ -106,22 +148,53 @@ fn admission_bounds_workers_connections_and_keepalive_request_deadlines() -> Res
     request.dataset(dataset);
     request.string(key)?;
     let request = request.finish()?;
-    let headers = format!(
-        "POST /v1/objects HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/x-gamja-rpc\r\nx-gamja-owner-epoch: 1\r\nContent-Length: {}\r\n\r\n",
-        request.len()
-    );
+    let head = RequestHead {
+        path: "/v1/objects".to_owned(),
+        declared_len: Some(request.len() as u64),
+        headers: vec![
+            (
+                "content-type".to_owned(),
+                b"application/x-gamja-rpc".to_vec(),
+            ),
+            (
+                "authorization".to_owned(),
+                format!("Bearer {TOKEN}").into_bytes(),
+            ),
+            ("x-gamja-owner-epoch".to_owned(), b"1".to_vec()),
+        ],
+    }
+    .encode()?;
+    let mut payload = head.clone();
+    payload.extend_from_slice(&request);
 
-    stream.write_all(headers.as_bytes())?;
-    stream.write_all(&request)?;
-    let first = fixed_response(&mut stream)?;
-    assert!(first.starts_with(b"HTTP/1.1 200"));
+    let hdr1 = FrameHeader::new(
+        QosTier::P1,
+        FLAG_FIN,
+        opcode::OBJECTS,
+        1,
+        payload.len() as u32,
+        1024,
+    )?;
+    stream.write_all(&hdr1.encode())?;
+    stream.write_all(&payload)?;
+    assert_eq!(read_gjrpc_status(&mut stream)?, 200);
 
     std::thread::sleep(Duration::from_millis(180));
-    stream.write_all(headers.as_bytes())?;
-    stream.write_all(&request[..1])?;
+    let mut payload2 = head;
+    payload2.extend_from_slice(&request);
+    let hdr2 = FrameHeader::new(
+        QosTier::P1,
+        FLAG_FIN,
+        opcode::OBJECTS,
+        2,
+        payload2.len() as u32,
+        1024,
+    )?;
+    stream.write_all(&hdr2.encode())?;
+    stream.write_all(&payload2[..1])?;
     std::thread::sleep(Duration::from_millis(180));
-    stream.write_all(&request[1..])?;
-    assert!(fixed_response(&mut stream)?.starts_with(b"HTTP/1.1 200"));
+    stream.write_all(&payload2[1..])?;
+    assert_eq!(read_gjrpc_status(&mut stream)?, 200);
 
     // An idle peer still cannot keep its slot after the latest deadline.
     let mut tail = [0; 1];

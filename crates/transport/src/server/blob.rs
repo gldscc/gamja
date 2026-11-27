@@ -1,12 +1,12 @@
-use super::{ResponseBody, ServerState, limits, reply_error, work};
+use super::{ResponseBody, ServerState, dispatch::RpcRequest, limits, reply_error, work};
 use crate::wire::{self, Decoder, Encoder};
 use contracts::BlobPort;
-use hyper::{Request, Response, body::Incoming};
+use hyper::Response;
 use model::{Error, io::Class};
 use std::sync::Arc;
 
 pub(super) async fn prepare(
-    request: Request<Incoming>,
+    request: RpcRequest,
     service: Arc<dyn BlobPort + Send + Sync>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
@@ -35,7 +35,7 @@ pub(super) async fn prepare(
 }
 
 pub(super) async fn apply(
-    request: Request<Incoming>,
+    request: RpcRequest,
     service: Arc<dyn BlobPort + Send + Sync>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
@@ -53,7 +53,7 @@ pub(super) async fn apply(
 }
 
 pub(super) async fn read(
-    request: Request<Incoming>,
+    request: RpcRequest,
     service: Arc<dyn BlobPort + Send + Sync>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {

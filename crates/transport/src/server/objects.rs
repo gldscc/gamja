@@ -1,10 +1,10 @@
-use super::{ResponseBody, ServerState, limits, reply_error, response, work};
+use super::{
+    ResponseBody, ServerState, dispatch::RpcRequest, limits, limits::InboundBody, reply_error,
+    response, work,
+};
 use crate::wire::{self, Decoder, Encoder};
 use contracts::{ObjectService, shard::ReadRequest};
-use hyper::{
-    HeaderMap, Request, Response,
-    body::{Body, Incoming},
-};
+use hyper::{HeaderMap, Response};
 use model::{Error, ObjectVersion, Result, io::Class};
 use std::{num::NonZeroU64, sync::Arc};
 
@@ -27,7 +27,7 @@ pub(super) fn check_epoch(headers: &HeaderMap, expected: NonZeroU64) -> Result<(
     Ok(())
 }
 
-pub(super) fn activation(body: &Incoming, digest: Option<[u8; 32]>) -> Response<ResponseBody> {
+pub(super) fn activation(body: &InboundBody, digest: Option<[u8; 32]>) -> Response<ResponseBody> {
     if !body.is_end_stream() {
         return reply_error(Error::InvalidArgument(
             "object activation probe requires an empty body",
@@ -42,7 +42,7 @@ pub(super) fn activation(body: &Incoming, digest: Option<[u8; 32]>) -> Response<
 }
 
 pub(super) async fn call(
-    request: Request<Incoming>,
+    request: RpcRequest,
     service: Arc<dyn ObjectService>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
@@ -53,7 +53,7 @@ pub(super) async fn call(
 }
 
 pub(super) async fn clone_op(
-    request: Request<Incoming>,
+    request: RpcRequest,
     service: Arc<dyn ObjectService>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
@@ -159,7 +159,7 @@ fn dispatch(service: &dyn ObjectService, bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub(super) async fn write(
-    request: Request<Incoming>,
+    request: RpcRequest,
     service: Arc<dyn ObjectService>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
@@ -208,7 +208,7 @@ pub(super) async fn write(
 }
 
 pub(super) async fn read(
-    request: Request<Incoming>,
+    request: RpcRequest,
     service: Arc<dyn ObjectService>,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {

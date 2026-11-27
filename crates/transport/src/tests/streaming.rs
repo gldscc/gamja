@@ -3,12 +3,13 @@ use model::Error;
 
 #[test]
 fn streaming_and_buffered_uploads_enforce_wire_frames_and_stream_limits() -> Result<()> {
+    use crate::rpc::frame::{
+        FLAG_FIN, FLAG_RESPONSE, FrameHeader, HEADER_BYTES, QosTier, RequestHead, ResponseHead,
+        opcode,
+    };
     use contracts::ObjectService;
     use model::{ObjectCondition, ObjectInfo};
-    use std::{
-        io::{BufRead, BufReader},
-        net::TcpListener,
-    };
+    use std::net::TcpListener;
 
     // Wire empty-success prefix, stream terminal/frame bounds, and filled-frame propagation.
     assert_eq!(&Encoder::EMPTY_SUCCESS, b"GAMJAS01\x01\x00\x00");
@@ -130,49 +131,65 @@ fn streaming_and_buffered_uploads_enforce_wire_frames_and_stream_limits() -> Res
     let client = crate::ObjectClient::with_config(config, epoch)?;
     let captured = bytes.clone();
     let mock = std::thread::spawn(move || -> Result<ObjectInfo> {
-        let (socket, _) = listener.accept()?;
+        let (mut socket, _) = listener.accept()?;
         socket.set_read_timeout(Some(Duration::from_secs(3)))?;
-        let mut socket = BufReader::new(socket);
-        let mut line = String::new();
-        socket.read_line(&mut line)?;
-        assert_eq!(line, "POST /v1/objects/write HTTP/1.1\r\n");
-        let (mut length, mut authenticated, mut fenced) = (None, false, false);
+        let mut req_payload = Vec::new();
+        let mut head: Option<RequestHead> = None;
+        let stream_id;
         loop {
-            line.clear();
-            assert_ne!(socket.read_line(&mut line)?, 0);
-            if line == "\r\n" {
+            let mut raw_hdr = [0u8; HEADER_BYTES];
+            socket.read_exact(&mut raw_hdr)?;
+            let hdr = FrameHeader::decode(&raw_hdr)?;
+            let mut buf = vec![0u8; hdr.payload_len as usize];
+            if !buf.is_empty() {
+                socket.read_exact(&mut buf)?;
+            }
+            if hdr.is_credit() {
+                continue;
+            }
+            assert_eq!(hdr.opcode, opcode::OBJECTS_WRITE);
+            assert_eq!(hdr.qos, QosTier::P1);
+            if head.is_none() {
+                let (decoded_head, consumed) = RequestHead::decode(&buf)?;
+                assert_eq!(decoded_head.path, "/v1/objects/write");
+                head = Some(decoded_head);
+                req_payload.extend_from_slice(&buf[consumed..]);
+            } else {
+                req_payload.extend_from_slice(&buf);
+            }
+            if hdr.is_fin() {
+                stream_id = hdr.stream_id;
                 break;
             }
-            let (name, value) = line.split_once(':').unwrap();
-            let value = value.trim();
-            match name.to_ascii_lowercase().as_str() {
-                "content-length" => {
-                    assert!(length.replace(value.parse::<usize>().unwrap()).is_none())
-                }
-                "transfer-encoding" => panic!("buffered upload should send a fixed-length body"),
-                "authorization" => authenticated = value == format!("Bearer {TOKEN}"),
-                "x-gamja-owner-epoch" => fenced = value == epoch.to_string(),
-                _ => {}
-            }
         }
-        assert!(authenticated && fenced);
-        let mut length_bytes = [0; 4];
-        socket.read_exact(&mut length_bytes)?;
-        let length_bytes = u32::from_le_bytes(length_bytes) as usize;
+        let head = head.unwrap();
+        let headers = head.to_header_map()?;
+        assert_eq!(
+            headers.get("authorization").and_then(|v| v.to_str().ok()),
+            Some(format!("Bearer {TOKEN}").as_str())
+        );
+        assert_eq!(
+            headers
+                .get("x-gamja-owner-epoch")
+                .and_then(|v| v.to_str().ok()),
+            Some(epoch.to_string().as_str())
+        );
+        let length_bytes = u32::from_le_bytes(req_payload[..4].try_into().unwrap()) as usize;
         assert!(length_bytes <= wire::MAX_OBJECT_WRITE_HEADER);
-        assert_eq!(length, Some(4 + length_bytes + captured.len()));
-        let mut header = vec![0; length_bytes];
-        socket.read_exact(&mut header)?;
-        let (command, mut header) = wire::Decoder::request(&header)?;
+        assert_eq!(
+            head.declared_len,
+            Some((4 + length_bytes + captured.len()) as u64)
+        );
+        assert_eq!(req_payload.len(), 4 + length_bytes + captured.len());
+        let (command, mut header) = wire::Decoder::request(&req_payload[4..4 + length_bytes])?;
         assert_eq!(command, wire::WRITE_OBJECT);
         assert_eq!(header.dataset()?, dataset);
         assert_eq!(header.string()?, key);
         assert_eq!(header.condition()?, ObjectCondition::Missing);
         assert_eq!(header.metadata()?, b"meta");
         header.finish()?;
-        let mut body = vec![0; captured.len()];
-        socket.read_exact(&mut body)?;
-        assert_eq!(body, captured);
+        let body = &req_payload[4 + length_bytes..];
+        assert_eq!(body, captured.as_slice());
 
         let object = ObjectInfo::from_blob(
             CommittedObject {
@@ -182,7 +199,7 @@ fn streaming_and_buffered_uploads_enforce_wire_frames_and_stream_limits() -> Res
                 receipt: PreparedReceipt {
                     dataset_id: dataset,
                     operation_id: OperationId(1),
-                    content_hash: ChunkId::from_bytes(&body),
+                    content_hash: ChunkId::from_bytes(body),
                     logical_bytes: body.len() as u64,
                 },
             },
@@ -191,13 +208,23 @@ fn streaming_and_buffered_uploads_enforce_wire_frames_and_stream_limits() -> Res
         let mut reply = Encoder::response();
         reply.publication_result(&object)?;
         let reply = reply.finish()?;
-        let socket = socket.get_mut();
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            reply.len()
+        let resp_head = ResponseHead {
+            status: 200,
+            headers: Vec::new(),
+        }
+        .encode()?;
+        let mut out = resp_head;
+        out.extend_from_slice(&reply);
+        let resp_hdr = FrameHeader::new(
+            QosTier::P1,
+            FLAG_RESPONSE | FLAG_FIN,
+            opcode::OBJECTS_WRITE,
+            stream_id,
+            out.len() as u32,
+            1024,
         )?;
-        socket.write_all(&reply)?;
+        socket.write_all(&resp_hdr.encode())?;
+        socket.write_all(&out)?;
         Ok(object)
     });
     let actual =
@@ -237,38 +264,88 @@ fn interrupted_and_timed_out_uploads_do_not_publish_and_retry_safely() -> Result
     ));
 
     // 2. Truncated upload never publishes a receipt and allows retry under the same operation id.
-    let mut stream = TcpStream::connect(server.address())?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut e = Encoder::request(wire::PREPARE);
     e.dataset(DatasetId(7));
     e.operation(OperationId(71));
     let mut prefix = e.finish()?;
     prefix.extend_from_slice(b"partial");
-    write!(
-        stream,
-        "POST /v1/blob/prepare HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/x-gamja-rpc\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n"
-    )?;
-    stream.write_all(&prefix)?;
-    stream.shutdown(Shutdown::Write)?;
-    let mut ignored = Vec::new();
-    let _ = stream.read_to_end(&mut ignored);
+    {
+        use crate::rpc::frame::{FrameHeader, QosTier, RequestHead, opcode};
+        let mut stream = TcpStream::connect(server.address())?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let head = RequestHead {
+            path: "/v1/blob/prepare".to_owned(),
+            declared_len: Some(10000),
+            headers: vec![
+                (
+                    "content-type".to_owned(),
+                    b"application/x-gamja-rpc".to_vec(),
+                ),
+                (
+                    "authorization".to_owned(),
+                    format!("Bearer {TOKEN}").into_bytes(),
+                ),
+            ],
+        }
+        .encode()?;
+        let mut payload = head;
+        payload.extend_from_slice(&prefix);
+        let hdr = FrameHeader::new(
+            QosTier::P1,
+            0, // no FLAG_FIN -> truncated upload!
+            opcode::BLOB_PREPARE,
+            1,
+            payload.len() as u32,
+            1024,
+        )?;
+        stream.write_all(&hdr.encode())?;
+        stream.write_all(&payload)?;
+        stream.shutdown(Shutdown::Write)?;
+        let mut ignored = Vec::new();
+        let _ = stream.read_to_end(&mut ignored);
+    }
     let receipt = super::retry_prepare(&client, OperationId(71), b"retry complete")?;
     assert_eq!(receipt.content_hash, ChunkId::from_bytes(b"retry complete"));
 
     // 3. Stalled slow upload is released by request_timeout without publishing success.
-    let mut held = TcpStream::connect(server.address())?;
-    held.set_read_timeout(Some(Duration::from_secs(2)))?;
-    let mut e = Encoder::request(wire::PREPARE);
-    e.dataset(DatasetId(7));
-    e.operation(OperationId(72));
-    let prefix = e.finish()?;
-    write!(
-        held,
-        "POST /v1/blob/prepare HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/x-gamja-rpc\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n"
-    )?;
-    held.write_all(&prefix)?;
-    let mut ignored = Vec::new();
-    let _ = held.read_to_end(&mut ignored);
+    {
+        use crate::rpc::frame::{FrameHeader, QosTier, RequestHead, opcode};
+        let mut held = TcpStream::connect(server.address())?;
+        held.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut e = Encoder::request(wire::PREPARE);
+        e.dataset(DatasetId(7));
+        e.operation(OperationId(72));
+        let prefix = e.finish()?;
+        let head = RequestHead {
+            path: "/v1/blob/prepare".to_owned(),
+            declared_len: Some(10000),
+            headers: vec![
+                (
+                    "content-type".to_owned(),
+                    b"application/x-gamja-rpc".to_vec(),
+                ),
+                (
+                    "authorization".to_owned(),
+                    format!("Bearer {TOKEN}").into_bytes(),
+                ),
+            ],
+        }
+        .encode()?;
+        let mut payload = head;
+        payload.extend_from_slice(&prefix);
+        let hdr = FrameHeader::new(
+            QosTier::P1,
+            0,
+            opcode::BLOB_PREPARE,
+            1,
+            payload.len() as u32,
+            1024,
+        )?;
+        held.write_all(&hdr.encode())?;
+        held.write_all(&payload)?;
+        let mut ignored = Vec::new();
+        let _ = held.read_to_end(&mut ignored);
+    }
     let receipt = client.prepare(DatasetId(7), OperationId(73), &mut &b"new request"[..])?;
     assert_eq!(receipt.logical_bytes, 11);
     assert_eq!(backend.stats()?.prepared_operations, 3);

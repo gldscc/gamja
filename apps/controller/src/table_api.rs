@@ -252,7 +252,7 @@ fn handle_describe_table(
     consensus: &ConsensusEngine,
     req: DescribeTableRequest,
 ) -> ControllerHttpResponse {
-    if let Err(err) = consensus.require_leader() {
+    if let Err(err) = consensus.require_readable_quorum() {
         return propose_error_response(err);
     }
     if let Err(err) = req.validate() {
@@ -274,7 +274,7 @@ fn handle_list_tables(
     consensus: &ConsensusEngine,
     req: ListTablesRequest,
 ) -> ControllerHttpResponse {
-    if let Err(err) = consensus.require_leader() {
+    if let Err(err) = consensus.require_readable_quorum() {
         return propose_error_response(err);
     }
     if let Err(err) = req.validate() {
@@ -358,7 +358,7 @@ fn handle_table_directory(
     consensus: &ConsensusEngine,
     req: TableDirectoryRequest,
 ) -> ControllerHttpResponse {
-    if let Err(err) = consensus.require_leader() {
+    if let Err(err) = consensus.require_readable_quorum() {
         return propose_error_response(err);
     }
     if let Err(err) = req.validate() {

@@ -929,6 +929,11 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
             node_state: contracts::agent::NodeState::Active,
             last_heartbeat_ms: 1,
             last_status: None,
+            zone: None,
+            media_class: None,
+            tier_role: None,
+            labels: Default::default(),
+            primary_affinity: None,
         },
         AgentRecord {
             replica_id: rep2,
@@ -941,6 +946,11 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
             node_state: contracts::agent::NodeState::Active,
             last_heartbeat_ms: 1,
             last_status: None,
+            zone: None,
+            media_class: None,
+            tier_role: None,
+            labels: Default::default(),
+            primary_affinity: None,
         },
     ];
     let groups_v2 = vec![

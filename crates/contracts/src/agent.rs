@@ -26,6 +26,7 @@ pub const MAX_AGENT_REASON_BYTES: usize = 512;
 pub enum NodeState {
     #[default]
     Active,
+    Degraded,
     Cordoned,
     Draining,
     Maintenance,
@@ -36,6 +37,7 @@ impl NodeState {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Active => "active",
+            Self::Degraded => "degraded",
             Self::Cordoned => "cordoned",
             Self::Draining => "draining",
             Self::Maintenance => "maintenance",
@@ -51,11 +53,41 @@ impl NodeState {
             Self::Draining => 2,
             Self::Maintenance => 3,
             Self::Fenced => 4,
+            Self::Degraded => 5,
         }
     }
 }
 
 impl fmt::Display for NodeState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Active background maintenance task kind reported by an agent to guard against conflicting work.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintenanceKind {
+    AutoSealer,
+    Rebalance,
+    Scrub,
+    OnlineGc,
+    VectorCompact,
+}
+
+impl MaintenanceKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoSealer => "auto_sealer",
+            Self::Rebalance => "rebalance",
+            Self::Scrub => "scrub",
+            Self::OnlineGc => "online_gc",
+            Self::VectorCompact => "vector_compact",
+        }
+    }
+}
+
+impl fmt::Display for MaintenanceKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -185,6 +217,8 @@ pub struct AgentStatus {
     pub rpc_addr: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_addr: Option<String>,
+    #[serde(default)]
+    pub in_flight_maintenance: Vec<MaintenanceKind>,
 }
 
 /// Full read-only telemetry payload returned by `/v1/agent/telemetry` for Console & Prometheus.
@@ -554,6 +588,10 @@ mod tests {
     fn agent_dto_validation_enforces_bounds() -> Result<()> {
         assert_eq!(NodeState::Active.code(), 0);
         assert_eq!(NodeState::Fenced.as_str(), "fenced");
+        assert_eq!(NodeState::Degraded.code(), 5);
+        assert_eq!(NodeState::Degraded.as_str(), "degraded");
+        assert_eq!(MaintenanceKind::AutoSealer.as_str(), "auto_sealer");
+        assert_eq!(MaintenanceKind::VectorCompact.to_string(), "vector_compact");
 
         OnlineGcRequest::default().validate()?;
         assert!(

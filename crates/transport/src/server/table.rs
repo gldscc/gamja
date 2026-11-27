@@ -1,14 +1,14 @@
 //! Server handlers for `/v1/table/op`, `/v1/table/admin`, and `/v1/table/split`
 //! using strict `GJTB01` / `GJTBS1` binary framing bounded by `MemoryReserve`.
 
-use super::{ResponseBody, ServerState, work};
+use super::{ResponseBody, ServerState, dispatch::RpcRequest, work};
 use crate::{pki::PeerRole, wire::table as table_wire};
 use contracts::table::{
     MAX_WIRE_FRAME_BYTES, PartitionDirectoryPort, StreamConsumerPort, TableId, TablePort,
     TableRpcRequest, TableRpcResponse, TableSchema, VectorSearchPort, decode_rpc_request,
     encode_rpc_response,
 };
-use hyper::{Request, Response, body::Incoming};
+use hyper::Response;
 use model::{Error, Result, io::Class};
 use std::{sync::Arc, time::Instant};
 
@@ -100,7 +100,7 @@ impl TableServices {
 }
 
 pub(super) async fn op(
-    request: Request<Incoming>,
+    request: RpcRequest,
     services: TableServices,
     role: Option<PeerRole>,
     state: Arc<ServerState>,
@@ -125,7 +125,7 @@ pub(super) async fn op(
 }
 
 pub(super) async fn admin(
-    request: Request<Incoming>,
+    request: RpcRequest,
     services: TableServices,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
@@ -148,7 +148,7 @@ pub(super) async fn admin(
 }
 
 pub(super) async fn split(
-    request: Request<Incoming>,
+    request: RpcRequest,
     services: TableServices,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {

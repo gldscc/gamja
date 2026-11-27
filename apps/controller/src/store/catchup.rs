@@ -7,10 +7,11 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
-
-#[cfg(test)]
-use std::sync::Arc;
 
 #[cfg(test)]
 pub(super) type SyncHook = Arc<dyn Fn() + Send + Sync>;
@@ -22,6 +23,7 @@ pub(super) struct CatchupLog {
     pub(super) append_file: Option<File>,
     pub(super) batches: BTreeMap<u64, (ReplicatedBatch, Bytes)>,
     pub(super) approx_bytes: usize,
+    pub(super) wal_syncs: Arc<AtomicU64>,
     #[cfg(test)]
     pub(super) sync_hook: Option<SyncHook>,
 }
@@ -50,7 +52,12 @@ fn encode_frame(batch: &ReplicatedBatch) -> Result<Bytes> {
 }
 
 impl CatchupLog {
+    #[cfg(test)]
     pub(super) fn open(path: PathBuf) -> Result<Self> {
+        Self::open_with_counter(path, Arc::new(AtomicU64::new(0)))
+    }
+
+    pub(super) fn open_with_counter(path: PathBuf, wal_syncs: Arc<AtomicU64>) -> Result<Self> {
         let mut batches = BTreeMap::new();
         let mut approx_bytes = 0usize;
         if path.is_file() {
@@ -105,6 +112,7 @@ impl CatchupLog {
             append_file: None,
             batches,
             approx_bytes,
+            wal_syncs,
             #[cfg(test)]
             sync_hook: None,
         })
@@ -183,6 +191,7 @@ impl CatchupLog {
                 hook();
             }
             file.sync_all()?;
+            self.wal_syncs.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -237,6 +246,7 @@ impl CatchupLog {
             hook();
         }
         file.sync_all()?;
+        self.wal_syncs.fetch_add(1, Ordering::Relaxed);
         drop(file);
         // Drop the persistent append handle before rename so subsequent appends open the new inode.
         self.append_file = None;

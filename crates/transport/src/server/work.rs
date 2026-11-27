@@ -1,12 +1,13 @@
 //! The bounded blocking handoff used by the owner protocols.
-use super::{ResponseBody, ServerState, limits, reply_error, response};
+use super::{
+    ResponseBody, ServerState,
+    limits::{self, InboundBody},
+    reply_error, response,
+};
 use crate::wire;
 use bytes::Bytes;
 use http_body_util::{BodyExt, StreamBody};
-use hyper::{
-    Response,
-    body::{Body, Incoming},
-};
+use hyper::Response;
 use model::{
     Error, Result,
     io::{
@@ -85,7 +86,7 @@ pub(crate) async fn admit_class(state: &ServerState, class: Class, bytes: usize)
 }
 
 pub(crate) async fn message_class(
-    body: Incoming,
+    body: InboundBody,
     state: &ServerState,
     class: Class,
     dispatch: impl FnOnce(&[u8]) -> Result<Vec<u8>> + Send + 'static,
@@ -94,7 +95,7 @@ pub(crate) async fn message_class(
 }
 
 pub(super) async fn owned_message_class(
-    body: Incoming,
+    body: InboundBody,
     state: &ServerState,
     class: Class,
     dispatch: impl FnOnce(Vec<u8>) -> Result<Vec<u8>> + Send + 'static,
@@ -151,7 +152,7 @@ impl PreparedMessage {
 }
 
 pub(super) async fn prepare_message_class(
-    body: Incoming,
+    body: InboundBody,
     state: &ServerState,
     class: Class,
 ) -> Result<(PreparedMessage, Vec<u8>)> {
@@ -159,14 +160,13 @@ pub(super) async fn prepare_message_class(
 }
 
 pub(super) async fn prepare_message_bounded(
-    body: Incoming,
+    body: InboundBody,
     state: &ServerState,
     class: Class,
     max_bytes: usize,
 ) -> Result<(PreparedMessage, Vec<u8>)> {
     let charged = body
-        .size_hint()
-        .upper()
+        .size_hint_upper()
         .unwrap_or(max_bytes as u64)
         .min(max_bytes as u64) as usize;
     let permit = admit_class(state, class, charged).await?;
@@ -221,7 +221,7 @@ fn trace_header(response: &mut Response<ResponseBody>, trace: Option<&Trace>) {
 }
 
 pub(crate) async fn upload_class(
-    body: Incoming,
+    body: InboundBody,
     state: &ServerState,
     class: Class,
     prefix_limit: usize,
@@ -253,7 +253,7 @@ pub(crate) async fn upload_class(
 
 pub(crate) async fn upload_prefixed_class(
     prefixed: Bytes,
-    body: Incoming,
+    body: InboundBody,
     state: &ServerState,
     class: Class,
     prefix_limit: usize,

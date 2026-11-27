@@ -27,7 +27,7 @@ impl CatalogClient {
 
     pub(crate) fn with_tls_config(
         config: ClientConfig,
-        tls: Option<ureq::tls::TlsConfig>,
+        tls: Option<crate::tls::ClientTlsConfig>,
     ) -> Result<Self> {
         Ok(Self {
             connection: Connection::peer(config, tls)?,

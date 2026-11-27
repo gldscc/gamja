@@ -514,4 +514,51 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn wiskey_inline_threshold_spills_8kib_to_address_and_keeps_128b_inline() -> Result<()> {
+        const { assert!(crate::tree::WISK_KEY_INLINE_MAX_BYTES <= PAGE_BYTES) };
+        assert_eq!(crate::tree::WISK_KEY_INLINE_MAX_BYTES, INLINE);
+
+        let dir = tempfile::tempdir()?;
+        let mut group = Group::create_image(dir.path().join("wiskey"), 32 << 20)?;
+        let small_val = vec![0x11u8; 128];
+        let large_val = vec![0x88u8; 8192];
+
+        let mut tree = Tree::empty();
+        tree = tree.insert(&mut group, b"meta/small", &small_val)?;
+        tree = tree.insert(&mut group, b"meta/large", &large_val)?;
+
+        // Inspect decoded leaf entries directly: 128 B is Inline, 8 KiB is External Address.
+        let root_addr = tree.root().expect("non-empty tree root");
+        let root_page = group.read_verified_page(root_addr)?;
+        let Node::Leaf(entries) = Node::decode(&group, &root_page)? else {
+            panic!("expected single leaf root");
+        };
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(
+            entries[0].value,
+            Value::External { length: 8192, .. }
+        ));
+        assert!(
+            matches!(entries[1].value, Value::Inline(ref b) if b.as_slice() == small_val.as_slice())
+        );
+
+        // `visit_prefix_value_headers` returns inline 128 B slice and None + length for 8 KiB overflow.
+        let mut headers = Vec::new();
+        tree.visit_prefix_value_headers(&group, b"meta/", |key, len, inline| {
+            headers.push((key.to_vec(), len, inline.map(<[u8]>::to_vec)));
+            Ok(())
+        })?;
+        assert_eq!(
+            headers,
+            vec![
+                (b"meta/large".to_vec(), 8192, None),
+                (b"meta/small".to_vec(), 128, Some(small_val.clone())),
+            ]
+        );
+        assert_eq!(tree.get(&group, b"meta/small")?, Some(small_val));
+        assert_eq!(tree.get(&group, b"meta/large")?, Some(large_val));
+        Ok(())
+    }
 }

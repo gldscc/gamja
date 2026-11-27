@@ -8,14 +8,24 @@ use crate::{
         GeneratedKeypair, JoinToken, enroll_pop_message, extract_peer_principal_from_pem,
         generate_keypair_and_pop, renew_pop_message,
     },
+    rpc::http_ctrl::HttpCtrlClient,
     wire::{Decoder, Encoder},
 };
-use contracts::controller::{
-    AdminOpReply, AdminOpRequest, AuditListReply, AuditListRequest, ClusterSnapshot,
-    ConsensusHeartbeat, ConsensusHeartbeatReply, DiscoverReply, DiscoverRequest, EnrollReply,
-    EnrollRequest, ForceRecoverReply, ForceRecoverRequest, HeartbeatReply, HeartbeatRequest,
-    IssuedJoinToken, JoinTokenSpec, JoinTokenSummary, LeaderRedirect, RenewReply, RenewRequest,
-    RevokeJoinTokenRequest, VoteReply, VoteRequest,
+use contracts::{
+    controller::{
+        AdminOpReply, AdminOpRequest, AggregatedLivenessReport, AuditListReply, AuditListRequest,
+        ClusterMapEpoch, ClusterSnapshot, ConsensusHeartbeat, ConsensusHeartbeatReply,
+        DiscoverReply, DiscoverRequest, DrainNodeReply, DrainNodeRequest, EnrollReply,
+        EnrollRequest, ForceRecoverReply, ForceRecoverRequest, HeartbeatReply, HeartbeatRequest,
+        IssuedJoinToken, JoinTokenSpec, JoinTokenSummary, LeaderRedirect, PlacementPolicyRecord,
+        RenewReply, RenewRequest, RevokeJoinTokenRequest, TreePosition, VoteReply, VoteRequest,
+        WatchTopologyDeltaReply, WatchTopologyDeltaRequest, validate_node_id,
+    },
+    events::CloudEvent,
+    replication::{
+        AuthorityTerm, AutoSchemeResolution, ErasurePolicy, ReplicaGroupId, ReplicaId,
+        ReplicateReply, ReplicatedBatch,
+    },
 };
 use model::{ChunkId, Error, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -151,17 +161,13 @@ impl Client {
     }
 
     pub fn connect(settings: &ClientSettings) -> Result<Self> {
-        let authority = settings
-            .address
-            .parse()
-            .map_err(|_| Error::InvalidArgument("invalid control address"))?;
         let token = read_token(&settings.token_file)?;
         let tls = settings.tls.as_ref().map(TlsFiles::read).transpose()?;
         let tls = tls
             .as_ref()
             .map(|[ca, cert, key]| crate::tls::client(ca, cert, key))
             .transpose()?;
-        Ok(Self(Connection::control(authority, token, tls)?))
+        Ok(Self(Connection::control(&settings.address, token, tls)?))
     }
 
     pub fn call(&self, request: &Request) -> Result<()> {
@@ -237,8 +243,122 @@ pub fn read_file(path: &Path, bound: usize) -> Result<Zeroizing<Vec<u8>>> {
 // Slice 5B: Multi-Seed `gamja-controller:7443` mTLS Client with Leader Redirect
 // ---------------------------------------------------------------------------
 
-const MAX_CTRL_REPLY_BYTES: usize = 512 * 1024;
+const MAX_CTRL_REPLY_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_CTRL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Controller acknowledgment for tree-aggregated `POST /v1/ctrl/liveness-delta`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LivenessDeltaReply {
+    pub revision: u64,
+    pub epoch: u64,
+    pub accepted_alive: usize,
+    pub transitions_committed: usize,
+}
+
+/// Per-group RPO=0 self-promotion summary reported by surviving agents after `ClusterMapEpoch` advance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupPromotionResult {
+    pub group_id: ReplicaGroupId,
+    pub new_leader: ReplicaId,
+    pub term: AuthorityTerm,
+    pub durable_order: u64,
+    #[serde(default)]
+    pub surviving_members: Vec<ReplicaId>,
+}
+
+impl GroupPromotionResult {
+    pub fn validate(&self) -> Result<()> {
+        self.group_id.validate()?;
+        self.new_leader.validate()?;
+        self.term.validate()?;
+        for member in &self.surviving_members {
+            member.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Batch promotion audit submission (`POST /v1/ctrl/promotion-audit`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromotionAuditRequest {
+    pub epoch: u64,
+    pub reporter_node_id: String,
+    #[serde(default)]
+    pub promotions: Vec<GroupPromotionResult>,
+    #[serde(default)]
+    pub reported_at_ms: u64,
+}
+
+impl PromotionAuditRequest {
+    pub fn validate(&self) -> Result<()> {
+        if self.epoch == 0 {
+            return Err(Error::InvalidArgument(
+                "promotion audit epoch must be nonzero",
+            ));
+        }
+        validate_node_id(&self.reporter_node_id)?;
+        if self.promotions.len() > 4096 {
+            return Err(Error::InvalidArgument(
+                "promotion audit batch exceeds 4096 groups",
+            ));
+        }
+        for promotion in &self.promotions {
+            promotion.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Controller acknowledgment for `POST /v1/ctrl/promotion-audit`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromotionAuditReply {
+    pub revision: u64,
+    pub epoch: u64,
+    pub recorded_promotions: usize,
+    pub audit_seq: u64,
+}
+
+/// Zero-knob `ErasurePolicy::Auto` resolution status (`POST /v1/ctrl/erasure-status`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErasureStatusReply {
+    pub healthy_nodes: usize,
+    pub policy: ErasurePolicy,
+    pub resolution: AutoSchemeResolution,
+    pub active_policy_id: String,
+}
+
+/// Request for `k = 32` deterministic tree position metadata (`POST /v1/ctrl/tree-position`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreePositionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+}
+
+/// Reply containing deterministic `k = 32` tree routing and current `ClusterMapEpoch`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreePositionReply {
+    pub epoch: u64,
+    pub revision: u64,
+    pub cluster_size: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<TreePosition>,
+    pub cluster_map_epoch: ClusterMapEpoch,
+}
+
+/// Selector for `POST /v1/ctrl/placement-policy/get`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementPolicyGetRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<String>,
+}
 
 #[derive(Deserialize)]
 struct ErrorEnvelope {
@@ -249,7 +369,7 @@ struct ErrorEnvelope {
 struct ControllerClientInner {
     seeds: Vec<String>,
     preferred_leader: Option<String>,
-    agent: ureq::Agent,
+    http: HttpCtrlClient,
     spiffe_uri: Option<String>,
     timeout: Duration,
 }
@@ -352,7 +472,7 @@ impl ControllerClient {
     ) -> Result<Self> {
         let seeds = normalize_seeds(&seeds)?;
         let timeout = DEFAULT_CTRL_TIMEOUT;
-        let agent = build_mtls_agent(ca_pem, cert_pem, key_pem, timeout)?;
+        let http = build_mtls_http_client(ca_pem, cert_pem, key_pem)?;
         let spiffe_uri = extract_peer_principal_from_pem(cert_pem)
             .ok()
             .and_then(|p| p.role.spiffe_uri(&p.node_id).ok());
@@ -360,7 +480,7 @@ impl ControllerClient {
             inner: Arc::new(RwLock::new(ControllerClientInner {
                 seeds,
                 preferred_leader: None,
-                agent,
+                http,
                 spiffe_uri,
                 timeout,
             })),
@@ -392,12 +512,7 @@ impl ControllerClient {
 
     /// Atomically replace mTLS client credentials after live certificate renewal.
     pub fn reload_tls(&self, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8]) -> Result<()> {
-        let timeout = self
-            .inner
-            .read()
-            .map_err(|_| Error::ResourceExhausted("controller client lock poisoned".into()))?
-            .timeout;
-        let next_agent = build_mtls_agent(ca_pem, cert_pem, key_pem, timeout)?;
+        let next_http = build_mtls_http_client(ca_pem, cert_pem, key_pem)?;
         let spiffe_uri = extract_peer_principal_from_pem(cert_pem)
             .ok()
             .and_then(|p| p.role.spiffe_uri(&p.node_id).ok());
@@ -405,7 +520,7 @@ impl ControllerClient {
             .inner
             .write()
             .map_err(|_| Error::ResourceExhausted("controller client lock poisoned".into()))?;
-        guard.agent = next_agent;
+        guard.http = next_http;
         guard.spiffe_uri = spiffe_uri;
         Ok(())
     }
@@ -509,6 +624,69 @@ impl ControllerClient {
         Ok(())
     }
 
+    pub fn watch_topology_delta(
+        &self,
+        request: &WatchTopologyDeltaRequest,
+    ) -> Result<WatchTopologyDeltaReply> {
+        request.validate()?;
+        let extra = Duration::from_millis(request.wait_timeout_ms.saturating_add(5_000));
+        self.post_json("/v1/ctrl/watch-delta", request, Some(extra))
+    }
+
+    pub fn report_liveness_delta(
+        &self,
+        request: &AggregatedLivenessReport,
+    ) -> Result<LivenessDeltaReply> {
+        request.validate()?;
+        self.post_json("/v1/ctrl/liveness-delta", request, None)
+    }
+
+    pub fn advance_drain(&self, request: &DrainNodeRequest) -> Result<DrainNodeReply> {
+        request.validate()?;
+        self.post_json("/v1/ctrl/drain", request, Some(Duration::from_secs(30)))
+    }
+
+    pub fn get_erasure_status(&self) -> Result<ErasureStatusReply> {
+        self.post_json("/v1/ctrl/erasure-status", &serde_json::json!({}), None)
+    }
+
+    pub fn upsert_placement_policy(
+        &self,
+        policy: &PlacementPolicyRecord,
+    ) -> Result<PlacementPolicyRecord> {
+        policy.validate()?;
+        self.post_json("/v1/ctrl/placement-policy", policy, None)
+    }
+
+    pub fn get_placement_policy(&self, policy_id: Option<&str>) -> Result<PlacementPolicyRecord> {
+        let req = PlacementPolicyGetRequest {
+            policy_id: policy_id.map(str::to_owned),
+        };
+        self.post_json("/v1/ctrl/placement-policy/get", &req, None)
+    }
+
+    pub fn report_promotion_audit(
+        &self,
+        request: &PromotionAuditRequest,
+    ) -> Result<PromotionAuditReply> {
+        request.validate()?;
+        self.post_json("/v1/ctrl/promotion-audit", request, None)
+    }
+
+    pub fn tree_position(&self, node_id: Option<&str>) -> Result<TreePositionReply> {
+        if let Some(id) = node_id {
+            validate_node_id(id)?;
+        }
+        let req = TreePositionRequest {
+            node_id: node_id.map(str::to_owned),
+        };
+        self.post_json("/v1/ctrl/tree-position", &req, None)
+    }
+
+    pub fn list_events(&self) -> Result<Vec<CloudEvent>> {
+        self.post_json("/v1/ctrl/events", &serde_json::json!({}), None)
+    }
+
     /// Direct single-peer consensus vote RPC used between `gamja-controller` peers.
     pub fn request_vote_once(
         peer_origin: &str,
@@ -549,6 +727,26 @@ impl ControllerClient {
         )
     }
 
+    /// Direct single-peer controller quorum log replication RPC over `:7443` HTTPS mTLS.
+    pub fn replicate_batch_once(
+        peer_origin: &str,
+        ca_pem: &[u8],
+        cert_pem: &[u8],
+        key_pem: &[u8],
+        batch: &ReplicatedBatch,
+        timeout: Duration,
+    ) -> Result<ReplicateReply> {
+        post_single_peer_json(
+            peer_origin,
+            "/v1/ctrl/consensus/replicate",
+            ca_pem,
+            cert_pem,
+            key_pem,
+            batch,
+            timeout,
+        )
+    }
+
     pub(crate) fn post_json<Req: Serialize, Resp: DeserializeOwned>(
         &self,
         path: &str,
@@ -556,7 +754,7 @@ impl ControllerClient {
         timeout_override: Option<Duration>,
     ) -> Result<Resp> {
         let payload = serde_json::to_vec(req).map_err(|e| Error::Backend(Box::new(e)))?;
-        let (agent, mut queue, base_timeout) = {
+        let (http, mut queue, base_timeout) = {
             let guard = self
                 .inner
                 .read()
@@ -570,7 +768,7 @@ impl ControllerClient {
                     order.push(seed.clone());
                 }
             }
-            (guard.agent.clone(), order, guard.timeout)
+            (guard.http.clone(), order, guard.timeout)
         };
         let timeout = timeout_override.unwrap_or(base_timeout);
         let max_attempts = queue.len().saturating_add(3);
@@ -580,17 +778,15 @@ impl ControllerClient {
         while idx < queue.len() && idx < max_attempts {
             let origin = queue[idx].clone();
             idx += 1;
-            let url = format!("{origin}{path}");
-            let response = agent
-                .post(&url)
-                .header("content-type", "application/json")
-                .config()
-                .timeout_global(Some(timeout))
-                .build()
-                .send(payload.as_slice());
-
-            let resp = match response {
+            let resp = match http.post_json(
+                &origin,
+                path,
+                payload.clone(),
+                MAX_CTRL_REPLY_BYTES,
+                timeout,
+            ) {
                 Ok(r) => r,
+                Err(err @ Error::Corruption(_)) => return Err(err),
                 Err(_) => {
                     self.clear_preferred_if(&origin);
                     last_err = Some(Error::OutcomeUnknown(format!(
@@ -599,21 +795,9 @@ impl ControllerClient {
                     continue;
                 }
             };
-            let status = resp.status().as_u16();
-            let header_leader = resp
-                .headers()
-                .get("x-gamja-leader")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_owned());
-            let mut body = Vec::new();
-            resp.into_body()
-                .into_reader()
-                .take((MAX_CTRL_REPLY_BYTES + 1) as u64)
-                .read_to_end(&mut body)
-                .map_err(|_| Error::OutcomeUnknown("controller reply interrupted".into()))?;
-            if body.len() > MAX_CTRL_REPLY_BYTES {
-                return Err(Error::Corruption("controller reply exceeds limit".into()));
-            }
+            let status = resp.status;
+            let header_leader = resp.leader_hint;
+            let body = resp.body;
 
             if status == 200 {
                 self.set_preferred(origin);
@@ -670,48 +854,28 @@ fn post_single_peer_json<Req: Serialize, Resp: DeserializeOwned>(
     timeout: Duration,
 ) -> Result<Resp> {
     let origin = normalize_origin(peer_origin)?;
-    let agent = build_mtls_agent(ca_pem, cert_pem, key_pem, timeout)?;
+    let http = build_mtls_http_client(ca_pem, cert_pem, key_pem)?;
     let payload = serde_json::to_vec(req).map_err(|e| Error::Backend(Box::new(e)))?;
-    let resp = agent
-        .post(&format!("{origin}{path}"))
-        .header("content-type", "application/json")
-        .send(payload.as_slice())
-        .map_err(|_| Error::OutcomeUnknown("consensus peer unreachable".into()))?;
-    let status = resp.status().as_u16();
-    let mut body = Vec::new();
-    resp.into_body()
-        .into_reader()
-        .take((MAX_CTRL_REPLY_BYTES + 1) as u64)
-        .read_to_end(&mut body)
-        .map_err(|_| Error::OutcomeUnknown("consensus reply interrupted".into()))?;
-    if body.len() > MAX_CTRL_REPLY_BYTES {
-        return Err(Error::Corruption("consensus reply exceeds limit".into()));
+    let resp = http
+        .post_json(&origin, path, payload, MAX_CTRL_REPLY_BYTES, timeout)
+        .map_err(|e| match e {
+            Error::Corruption(_) => e,
+            _ => Error::OutcomeUnknown("consensus peer unreachable".into()),
+        })?;
+    if resp.status != 200 {
+        return Err(decode_http_error(resp.status, &resp.body));
     }
-    if status != 200 {
-        return Err(decode_http_error(status, &body));
-    }
-    serde_json::from_slice(&body)
+    serde_json::from_slice(&resp.body)
         .map_err(|_| Error::Corruption("invalid consensus JSON reply".into()))
 }
 
-fn build_mtls_agent(
+fn build_mtls_http_client(
     ca_pem: &[u8],
     cert_pem: &[u8],
     key_pem: &[u8],
-    timeout: Duration,
-) -> Result<ureq::Agent> {
+) -> Result<HttpCtrlClient> {
     let tls = crate::tls::client(ca_pem, cert_pem, key_pem)?;
-    let config = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .proxy(None)
-        .max_idle_connections(4)
-        .max_response_header_size(16 * 1024)
-        .timeout_global(Some(timeout))
-        .timeout_connect(Some(timeout))
-        .tls_config(tls)
-        .build();
-    Ok(ureq::Agent::new_with_config(config))
+    Ok(HttpCtrlClient::new(tls.http_config))
 }
 
 fn normalize_seeds(seeds: &[String]) -> Result<Vec<String>> {

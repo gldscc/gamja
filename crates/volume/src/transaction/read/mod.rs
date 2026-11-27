@@ -1,6 +1,6 @@
 use std::{fmt, mem::size_of, ops::Deref, sync::Arc, time::Instant};
 
-use super::{Inner, Permit, SnapshotPin, Store, fenced};
+use super::{Inner, Permit, SnapshotPin, Store, delta_overlay::OverlaySnapshot, fenced};
 use crate::{
     Address, Error, PAGE_BYTES, Result,
     budget::{Class, Lease, VIEW_BYTES},
@@ -27,6 +27,7 @@ pub(super) fn reserve_cursor(inner: &Inner) -> Result<Lease> {
 pub struct Snapshot {
     pub(super) reader: SnapshotReader,
     pub(super) tree: Tree,
+    pub(super) overlay: Arc<OverlaySnapshot>,
     pub(super) inner: Arc<Inner>,
     pub(super) pin: Arc<SnapshotPin>,
     _view_memory: Lease,
@@ -38,11 +39,11 @@ impl Store {
         if self.is_fenced() {
             return Err(fenced());
         }
-        let (reader, permit, pin) = self
+        let (reader, overlay, permit, pin) = self
             .admit_published_view(None)?
             .expect("unconditional view");
         let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
-        Ok(self.snapshot_from_reader(permit, memory, reader, pin))
+        Ok(self.snapshot_from_reader(permit, memory, reader, overlay, pin))
     }
 
     /// Return no new value when the caller cached this key at the exact published generation.
@@ -55,23 +56,32 @@ impl Store {
         if self.is_fenced() {
             return Err(fenced());
         }
-        let Some((reader, permit, pin)) = self.admit_published_view(Some(generation))? else {
+        let Some((reader, overlay, permit, pin)) = self.admit_published_view(Some(generation))?
+        else {
             return Ok(None);
         };
         let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
-        let view = self.snapshot_from_reader(permit, memory, reader, pin);
+        let view = self.snapshot_from_reader(permit, memory, reader, overlay, pin);
         Ok(Some((view.generation(), view.get(key)?)))
     }
 
-    /// Atomically load the published `SnapshotReader` from `ArcSwapOption` and record its pinned
-    /// generation in `admission.active_views`. Because publishers execute `published.store(new)`
-    /// strictly BEFORE `min_active_reader_gen()` acquires `admission`, any reader that observes a
-    /// pre-commit `published` generation inside `admission` is guaranteed to be visible to
-    /// `min_active_reader_gen()` before segments can be reclaimed.
+    /// Atomically load the published `(SnapshotReader, Arc<OverlaySnapshot>)` pair via wait-free
+    /// `ArcSwap` loads and record the pinned generation in `admission.active_views`. Because
+    /// publishers commit `published.store(new)` strictly before clearing `delta_overlay`, any
+    /// consistent `(overlay1, published, overlay2)` observation with `Arc::ptr_eq(&overlay1, &overlay2)`
+    /// is linearizable and never misses flushed entries.
+    #[allow(clippy::type_complexity)]
     fn admit_published_view(
         &self,
         skip_if_generation: Option<u64>,
-    ) -> Result<Option<(SnapshotReader, Permit, Arc<SnapshotPin>)>> {
+    ) -> Result<
+        Option<(
+            SnapshotReader,
+            Arc<OverlaySnapshot>,
+            Permit,
+            Arc<SnapshotPin>,
+        )>,
+    > {
         if self.is_fenced() {
             return Err(fenced());
         }
@@ -87,18 +97,25 @@ impl Store {
                 "raw read-view limit reached".to_owned(),
             ));
         }
-        let published = self.inner.published.load();
-        let reader = published
-            .as_ref()
-            .ok_or_else(|| Error::ResourceExhausted("raw store is draining".into()))?;
-        if skip_if_generation == Some(reader.generation()) {
+        let (reader, overlay) = loop {
+            let overlay_before = self.inner.delta_overlay.snapshot();
+            let published = self.inner.published.load();
+            let reader = published
+                .as_ref()
+                .ok_or_else(|| Error::ResourceExhausted("raw store is draining".into()))?;
+            let overlay_after = self.inner.delta_overlay.snapshot();
+            if Arc::ptr_eq(&overlay_before, &overlay_after) {
+                break ((**reader).clone(), overlay_before);
+            }
+        };
+        if overlay.is_empty() && skip_if_generation == Some(reader.generation()) {
             return Ok(None);
         }
-        let reader = (**reader).clone();
         let (view_id, pin) = admission.admit_view(reader.generation(), Instant::now());
         drop(admission);
         Ok(Some((
             reader,
+            overlay,
             Permit::new_view(self.inner.clone(), view_id),
             pin,
         )))
@@ -109,12 +126,14 @@ impl Store {
         permit: Permit,
         memory: Lease,
         reader: SnapshotReader,
+        overlay: Arc<OverlaySnapshot>,
         pin: Arc<SnapshotPin>,
     ) -> Snapshot {
         let tree = Tree::new(reader.root());
         Snapshot {
             reader,
             tree,
+            overlay,
             inner: self.inner.clone(),
             pin,
             _view_memory: memory,
@@ -221,9 +240,11 @@ impl Snapshot {
         }
         let (view_id, pin) = admission.admit_view(reader.generation(), Instant::now());
         drop(admission);
+        let overlay = inner.delta_overlay.snapshot();
         Ok(Self {
             tree: Tree::new(reader.root()),
             reader,
+            overlay,
             pin,
             _view_memory: memory,
             _permit: Permit::new_view(inner.clone(), view_id),
@@ -249,6 +270,7 @@ impl Snapshot {
         Ok(Self {
             reader: self.reader.clone(),
             tree: self.tree,
+            overlay: self.overlay.clone(),
             inner: self.inner.clone(),
             pin,
             _view_memory: memory,
@@ -312,6 +334,15 @@ impl Snapshot {
     }
     fn get_measured(&self, key: &[u8]) -> Result<Option<Value>> {
         self.check_pin()?;
+        if key.len() > tree::MAX_KEY_BYTES {
+            return Err(Error::InvalidArgument("raw key exceeds tree limit"));
+        }
+        if let Some(entry) = self.overlay.get(key) {
+            return match entry {
+                Some(bytes) => Ok(Some(retain_value(&self.inner, bytes)?)),
+                None => Ok(None),
+            };
+        }
         let _working = self.inner.reserve(
             tree::POINT_WORKING_BYTES + crate::budget::BACKEND_WORKING_BYTES,
             Class::General,
@@ -344,12 +375,28 @@ impl Snapshot {
     pub fn scan(&self, after: Option<&[u8]>, limit: usize) -> Result<Scan> {
         self.check_pin()?;
         let _working = reserve_cursor(&self.inner)?;
-        collect_scan(&self.tree, self, &self.inner, after, limit, false)
+        collect_scan(
+            &self.tree,
+            &self.overlay,
+            self,
+            &self.inner,
+            after,
+            limit,
+            false,
+        )
     }
     pub fn scan_reverse(&self, before: Option<&[u8]>, limit: usize) -> Result<Scan> {
         self.check_pin()?;
         let _working = reserve_cursor(&self.inner)?;
-        collect_scan(&self.tree, self, &self.inner, before, limit, true)
+        collect_scan(
+            &self.tree,
+            &self.overlay,
+            self,
+            &self.inner,
+            before,
+            limit,
+            true,
+        )
     }
     pub fn journal_segment_bytes(&self, address: Address) -> Result<u64> {
         self.check_pin()?;
@@ -650,13 +697,17 @@ pub(super) fn retain_row(inner: &Inner, key: &[u8], value: &[u8]) -> Result<supe
 
 pub(super) fn collect_scan(
     tree: &Tree,
+    overlay: &OverlaySnapshot,
     reader: &impl PageRead,
     inner: &Inner,
     after: Option<&[u8]>,
     limit: usize,
     reverse: bool,
 ) -> Result<Scan> {
-    if limit == 0 || limit > tree::MAX_SCAN {
+    if limit == 0
+        || limit > tree::MAX_SCAN
+        || after.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
+    {
         return Err(Error::InvalidArgument(
             "raw scan must contain 1..=128 entries",
         ));
@@ -673,22 +724,69 @@ pub(super) fn collect_scan(
     } else {
         tree.cursor(after)?
     };
-    while entries.len() < limit {
-        let Some(row) = next_row(reader, inner, &mut cursor)? else {
-            break;
-        };
-        if lease
-            .bytes()
-            .checked_sub(tree::MAX_KEY_BYTES)
-            .and_then(|bytes| bytes.checked_add(row.lease.bytes()))
-            .is_none_or(|bytes| bytes > budget.limits().max_result_bytes)
-        {
-            return Err(crate::budget::exhausted());
+    let more = if overlay.is_empty() {
+        while entries.len() < limit {
+            let Some(row) = next_row(reader, inner, &mut cursor)? else {
+                break;
+            };
+            if lease
+                .bytes()
+                .checked_sub(tree::MAX_KEY_BYTES)
+                .and_then(|bytes| bytes.checked_add(row.lease.bytes()))
+                .is_none_or(|bytes| bytes > budget.limits().max_result_bytes)
+            {
+                return Err(crate::budget::exhausted());
+            }
+            entries.push((row.key, row.value));
+            lease.merge(row.lease);
         }
-        entries.push((row.key, row.value));
-        lease.merge(row.lease);
-    }
-    let more = entries.len() == limit && next_row(reader, inner, &mut cursor)?.is_some();
+        entries.len() == limit && next_row(reader, inner, &mut cursor)?.is_some()
+    } else {
+        let mut overlay_iter = overlay.range_scan(after, reverse);
+        let mut overlay_next = overlay_iter.next();
+        let mut stored = None;
+        while entries.len() < limit {
+            if stored.is_none() {
+                stored =
+                    next_row_where(reader, inner, &mut cursor, |key| !overlay.contains_key(key))?;
+            }
+            let take_overlay = match (overlay_next, stored.as_ref()) {
+                (Some((key, _)), Some(row)) => {
+                    if reverse {
+                        key > row.key.as_slice()
+                    } else {
+                        key < row.key.as_slice()
+                    }
+                }
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            let row = if take_overlay {
+                let (key, value) = overlay_next.unwrap();
+                let row = retain_row(inner, key, value)?;
+                overlay_next = overlay_iter.next();
+                row
+            } else {
+                stored.take().unwrap()
+            };
+            if lease
+                .bytes()
+                .checked_sub(tree::MAX_KEY_BYTES)
+                .and_then(|bytes| bytes.checked_add(row.lease.bytes()))
+                .is_none_or(|bytes| bytes > budget.limits().max_result_bytes)
+            {
+                return Err(crate::budget::exhausted());
+            }
+            entries.push((row.key, row.value));
+            lease.merge(row.lease);
+        }
+        entries.len() == limit
+            && (overlay_next.is_some()
+                || stored.is_some()
+                || next_row_where(reader, inner, &mut cursor, |key| !overlay.contains_key(key))?
+                    .is_some())
+    };
     let next_cursor = if more {
         entries.last().map(|(key, _)| key.clone())
     } else {

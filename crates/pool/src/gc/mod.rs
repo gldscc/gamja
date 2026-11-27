@@ -332,7 +332,7 @@ fn visit_group_payloads(
     visit_group_payloads_checked(reader, root, &|| Ok(()), emit)
 }
 
-pub(super) fn visit_group_payloads_checked(
+pub(crate) fn visit_group_payloads_checked(
     reader: &impl volume::page::PageRead,
     root: Option<volume::Address>,
     check: &dyn Fn() -> Result<()>,

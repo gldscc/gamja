@@ -1,7 +1,9 @@
 use super::{
     admin::AgentAdminService,
+    maintenance::ActiveMaintenanceTracker,
     node::AgentNode,
-    workers::{heartbeat_loop, maintenance_loop, online_gc_loop},
+    tree::TreeSyncState,
+    workers::{epoch_watch_loop, heartbeat_loop, maintenance_loop, online_gc_loop, scrubber_loop},
 };
 use crate::{
     block::BlockHandle,
@@ -16,7 +18,7 @@ use contracts::{
     ObjectService, StateStore,
     agent::{AgentAdmin, NodeState},
     containers::Directory,
-    controller::HeartbeatRequest,
+    controller::DiscoverRequest,
     replication::ReplicaGroupId,
     routing::ShardId,
 };
@@ -123,6 +125,22 @@ impl AgentNode {
         };
 
         let heartbeat_wake = ShutdownSignal::new();
+        let maintenance = ActiveMaintenanceTracker::new();
+        let tree_state = Arc::new(TreeSyncState::new(config.node_id.clone()));
+
+        let microstore_config = config
+            .storage
+            .build_microstore_config(config.approval_directory.clone(), limits.clone());
+        let microstore_router = if config.storage.uses_microstore_router() {
+            let disks = config.storage.resolve_microstore_disks(&config.devices);
+            Some(Arc::new(pool::MicroStoreRouter::open(
+                microstore_config.clone(),
+                disks,
+            )?))
+        } else {
+            None
+        };
+
         let replication = config
             .replication
             .as_ref()
@@ -140,6 +158,7 @@ impl AgentNode {
             })
             .transpose()?;
         if let Some(repl) = &replication {
+            repl.set_maintenance_tracker(maintenance.clone());
             *repl_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(repl.clone());
         }
 
@@ -246,15 +265,23 @@ impl AgentNode {
             config.gc.to_online_gc_config(),
         )?);
 
+        let scrubber = Arc::new(pool::BitRotScrubber::new(owner.raw_store())?);
+
         let admin = Arc::new(AgentAdminService {
             node_id: config.node_id.clone(),
             rack: config.rack.clone(),
             replica_id,
             pool_id_hex: encode_hex(&pool_id),
+            zone: config.storage.zone.clone(),
+            media_class: Some(config.storage.media_class_str().to_owned()),
+            tier_role: config.storage.tier_role_str().map(str::to_owned),
+            labels: config.storage.labels.clone(),
+            primary_affinity: config.storage.primary_affinity,
             pool: owner.clone(),
             store: owner.raw_store(),
             online_gc: online_gc.clone(),
             replication: replication.clone(),
+            maintenance: maintenance.clone(),
             join_candidates: config.join_candidates.clone(),
             started: Instant::now(),
             node_state: RwLock::new(NodeState::Active),
@@ -270,8 +297,13 @@ impl AgentNode {
                 .map_or(ReplicaGroupId([1; 16]), |r| r.group_id),
             ..TableRuntimeConfig::default()
         };
-        let table_runtime =
-            TableRuntime::open(owner.raw_store(), owner.runtime().clone(), table_cfg)?;
+        let table_runtime = TableRuntime::open_with_maintenance(
+            owner.raw_store(),
+            owner.runtime().clone(),
+            table_cfg,
+            Arc::new(crate::table_runtime::NoopGsiRecordSink),
+            Some(maintenance.clone()),
+        )?;
         let table_services = TableServices::from_ports(
             table_runtime.clone(),
             table_runtime.clone(),
@@ -445,13 +477,37 @@ impl AgentNode {
                 .reserve_memory(ONLINE_GC_WORKER_STATE_BYTES)?;
             let gc_engine = online_gc.clone();
             let gc_for_stop = online_gc.clone();
+            let gc_maint = maintenance.clone();
             let interval = Duration::from_secs(config.gc.interval_secs);
             let gc_worker = SupervisedWorker::spawn("gamja-online-gc", move |signal| {
-                online_gc_loop(gc_engine, signal, interval, gc_lease);
+                online_gc_loop(gc_engine, gc_maint, signal, interval, gc_lease);
                 Ok(())
             })?
             .with_on_shutdown(move || gc_for_stop.request_stop());
             workers.register(gc_worker);
+        }
+
+        // Bounded `P2` idle bit-rot scrubber worker (`gamja-scrubber`).
+        if config.gc.scrub_interval_secs > 0 {
+            let scrub_lease = owner
+                .raw_store()
+                .reserve_memory(ONLINE_GC_WORKER_STATE_BYTES)?;
+            let scrub_worker_ref = scrubber.clone();
+            let scrub_repl = replication.clone();
+            let scrub_maint = maintenance.clone();
+            let scrub_interval = Duration::from_secs(config.gc.scrub_interval_secs);
+            let scrub_worker = SupervisedWorker::spawn("gamja-scrubber", move |signal| {
+                scrubber_loop(
+                    scrub_worker_ref,
+                    scrub_repl,
+                    scrub_maint,
+                    signal,
+                    scrub_interval,
+                    scrub_lease,
+                );
+                Ok(())
+            })?;
+            workers.register(scrub_worker);
         }
 
         // Background catalog retirement & share orphan maintenance thread.
@@ -465,19 +521,35 @@ impl AgentNode {
         // Supervised table background workers (`TtlReaper`, `SpfreshMaintainer`, `GsiApplier`).
         table_runtime.spawn_workers(&workers)?;
 
-        // Background 5s heartbeat thread when enrolled with gamja-controller.
+        // Background 5s heartbeat thread + k=32 tree topology sync when enrolled with gamja-controller.
         if let Some(ctrl) = bootstrap_handle
             .as_ref()
             .and_then(|h| h.controller().cloned())
         {
             let hb_admin = admin.clone();
+            let hb_tree = tree_state.clone();
             let interval = Duration::from_millis(config.heartbeat_interval_ms);
+            if let Ok(reply) = ctrl.discover(&DiscoverRequest {
+                since_revision: 0,
+                wait_timeout_ms: 0,
+            }) {
+                hb_tree.sync_from_agents(&reply.agents);
+            }
             // Send first heartbeat synchronously (best-effort) so discovery sees the agent immediately.
             if let Ok(status) = hb_admin.status() {
-                let _ = ctrl.heartbeat(&HeartbeatRequest { status });
+                let req = hb_admin.build_heartbeat_request(status);
+                let _ = ctrl.heartbeat(&req);
             }
+            let epoch_ctrl = ctrl.clone();
+            let epoch_admin = admin.clone();
+            let epoch_tree = tree_state.clone();
+            let epoch_repl = replication.clone();
+            workers.spawn("gamja-agent-epoch", move |signal| {
+                epoch_watch_loop(epoch_ctrl, epoch_admin, epoch_tree, epoch_repl, signal);
+                Ok(())
+            })?;
             workers.spawn_with_signal("gamja-agent-hb", heartbeat_wake, move |signal| {
-                heartbeat_loop(ctrl, hb_admin, signal, interval);
+                heartbeat_loop(ctrl, hb_admin, hb_tree, signal, interval);
                 Ok(())
             })?;
         }
@@ -490,6 +562,11 @@ impl AgentNode {
             metrics_addr,
             drain_timeout: Duration::from_secs(config.drain_timeout_seconds),
             pool: Some(owner),
+            microstore_config,
+            microstore: RwLock::new(microstore_router),
+            scrubber,
+            maintenance,
+            tree_state,
             catalog: Some(catalog),
             root_files,
             block_handle: block_handle_slot,

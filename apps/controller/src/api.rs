@@ -14,21 +14,27 @@
 
 use crate::{
     admin_proxy,
-    audit::AuditInput,
-    ca::{self, JoinTokenRecord},
+    api_pki::{
+        handle_authorize_placement, handle_create_placement, handle_enroll, handle_issue_token,
+        handle_list_audit, handle_list_tokens, handle_register_owner, handle_renew,
+        handle_revoke_token,
+    },
+    autopilot_ctrl,
     consensus::{ConsensusEngine, ProposeError},
     failover,
     store::ControllerCommand,
+    tree,
 };
 use contracts::{
     agent::NodeState,
     controller::{
-        AdminOpRequest, AgentRecord, AuditListReply, AuditListRequest, ClusterSnapshot,
-        ConsensusHeartbeat, DiscoverReply, DiscoverRequest, EnrollReply, EnrollRequest,
-        ForceRecoverRequest, HeartbeatReply, HeartbeatRequest, IssuedJoinToken, JoinTokenSpec,
-        LeaderRedirect, PeerRole, RenewReply, RenewRequest, RevokeJoinTokenRequest, VoteRequest,
+        AdminOpRequest, AgentRecord, AggregatedLivenessReport, AuditListRequest, ClusterSnapshot,
+        ConsensusHeartbeat, DiscoverReply, DiscoverRequest, DrainNodeRequest, EnrollRequest,
+        ForceRecoverRequest, HeartbeatReply, HeartbeatRequest, JoinTokenSpec, LeaderRedirect,
+        PeerRole, PlacementPolicyRecord, RenewRequest, RevokeJoinTokenRequest, VoteRequest,
+        WatchTopologyDeltaReply, WatchTopologyDeltaRequest,
     },
-    replication::ReplicaRole,
+    replication::{QuorumReplica, ReplicaRole, ReplicatedBatch},
 };
 use model::Error;
 use serde::{Serialize, de::DeserializeOwned};
@@ -38,15 +44,17 @@ use std::{
 };
 use transport::{
     ControllerHandler, ControllerHttpRequest, ControllerHttpResponse,
-    control::{Owner, Placement},
-    pki::{JoinToken, PeerPrincipal, unix_now_ms, unix_now_secs},
+    control::{
+        Owner, Placement, PlacementPolicyGetRequest, PromotionAuditRequest, TreePositionRequest,
+    },
+    pki::{PeerPrincipal, unix_now_ms},
 };
 
-struct ApiState {
-    consensus: Arc<ConsensusEngine>,
+pub(crate) struct ApiState {
+    pub(crate) consensus: Arc<ConsensusEngine>,
     /// Serializes CA serial allocation + leaf signing + quorum commit so concurrent enrollments
     /// never collide on `next_serial`.
-    ca_sign_lock: Mutex<()>,
+    pub(crate) ca_sign_lock: Mutex<()>,
 }
 
 /// Build the async [`ControllerHandler`] mounted on `:7443`.
@@ -96,6 +104,21 @@ async fn handle_request(
                 Err(_) => error_json(500, "consensus heartbeat worker failed"),
             }
         }
+        "/v1/ctrl/consensus/replicate" => {
+            if let Err(resp) = require_roles(req.peer.as_ref(), &[PeerRole::Controller]) {
+                return resp;
+            }
+            let body: ReplicatedBatch = match parse_json(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let consensus = state.consensus.clone();
+            match tokio::task::spawn_blocking(move || consensus.replicate_batch(&body)).await {
+                Ok(Ok(reply)) => ok_json(&reply),
+                Ok(Err(err)) => error_response(err),
+                Err(_) => error_json(500, "consensus replicate worker failed"),
+            }
+        }
         "/v1/ctrl/enroll" => {
             let body: EnrollRequest = match parse_json(&req.body) {
                 Ok(v) => v,
@@ -127,6 +150,172 @@ async fn handle_request(
                 Err(resp) => return resp,
             };
             handle_discover(state, body).await
+        }
+        "/v1/ctrl/watch-delta" => {
+            if req.peer.is_none() {
+                return error_json(401, "mTLS SPIFFE peer certificate required");
+            }
+            let body: WatchTopologyDeltaRequest = match parse_json(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            handle_watch_delta(state, body).await
+        }
+        "/v1/ctrl/tree-position" => {
+            let peer = match require_roles(
+                req.peer.as_ref(),
+                &[
+                    PeerRole::Agent,
+                    PeerRole::Controller,
+                    PeerRole::Console,
+                    PeerRole::CliAdmin,
+                    PeerRole::GatewayS3,
+                    PeerRole::CsiController,
+                ],
+            ) {
+                Ok(p) => p.clone(),
+                Err(resp) => return resp,
+            };
+            let body: TreePositionRequest = if req.body.is_empty() {
+                TreePositionRequest::default()
+            } else {
+                match parse_json(&req.body) {
+                    Ok(v) => v,
+                    Err(resp) => return resp,
+                }
+            };
+            tokio::task::spawn_blocking(move || {
+                tree::handle_tree_position(&state.consensus, &peer, body)
+            })
+            .await
+            .unwrap_or_else(|_| error_json(500, "tree-position worker failed"))
+        }
+        "/v1/ctrl/liveness-delta" => {
+            if let Err(resp) =
+                require_roles(req.peer.as_ref(), &[PeerRole::Agent, PeerRole::Controller])
+            {
+                return resp;
+            }
+            let body: AggregatedLivenessReport = match parse_json(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            tokio::task::spawn_blocking(move || tree::handle_liveness_delta(&state.consensus, body))
+                .await
+                .unwrap_or_else(|_| error_json(500, "liveness-delta worker failed"))
+        }
+        "/v1/ctrl/promotion-audit" => {
+            if let Err(resp) =
+                require_roles(req.peer.as_ref(), &[PeerRole::Agent, PeerRole::Controller])
+            {
+                return resp;
+            }
+            let body: PromotionAuditRequest = match parse_json(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            tokio::task::spawn_blocking(move || {
+                failover::handle_promotion_audit(&state.consensus, body)
+            })
+            .await
+            .unwrap_or_else(|_| error_json(500, "promotion-audit worker failed"))
+        }
+        "/v1/ctrl/drain" => {
+            let peer = match require_roles(
+                req.peer.as_ref(),
+                &[PeerRole::Controller, PeerRole::Console, PeerRole::CliAdmin],
+            ) {
+                Ok(p) => p.clone(),
+                Err(resp) => return resp,
+            };
+            let body: DrainNodeRequest = match parse_json(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            tokio::task::spawn_blocking(move || {
+                autopilot_ctrl::handle_drain(&state.consensus, &peer, body)
+            })
+            .await
+            .unwrap_or_else(|_| error_json(500, "drain worker failed"))
+        }
+        "/v1/ctrl/placement-policy" => {
+            let peer = match require_roles(
+                req.peer.as_ref(),
+                &[PeerRole::Controller, PeerRole::Console, PeerRole::CliAdmin],
+            ) {
+                Ok(p) => p.clone(),
+                Err(resp) => return resp,
+            };
+            let body: PlacementPolicyRecord = match parse_json(&req.body) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            tokio::task::spawn_blocking(move || {
+                autopilot_ctrl::handle_upsert_placement_policy(&state.consensus, &peer, body)
+            })
+            .await
+            .unwrap_or_else(|_| error_json(500, "placement-policy worker failed"))
+        }
+        "/v1/ctrl/placement-policy/get" => {
+            if let Err(resp) = require_roles(
+                req.peer.as_ref(),
+                &[
+                    PeerRole::Controller,
+                    PeerRole::Console,
+                    PeerRole::CliAdmin,
+                    PeerRole::Agent,
+                    PeerRole::GatewayS3,
+                    PeerRole::CsiController,
+                ],
+            ) {
+                return resp;
+            }
+            let body: PlacementPolicyGetRequest = if req.body.is_empty() {
+                PlacementPolicyGetRequest::default()
+            } else {
+                match parse_json(&req.body) {
+                    Ok(v) => v,
+                    Err(resp) => return resp,
+                }
+            };
+            tokio::task::spawn_blocking(move || {
+                autopilot_ctrl::handle_get_placement_policy(&state.consensus, body)
+            })
+            .await
+            .unwrap_or_else(|_| error_json(500, "placement-policy get worker failed"))
+        }
+        "/v1/ctrl/erasure-status" => {
+            if let Err(resp) = require_roles(
+                req.peer.as_ref(),
+                &[
+                    PeerRole::Controller,
+                    PeerRole::Console,
+                    PeerRole::CliAdmin,
+                    PeerRole::Agent,
+                    PeerRole::GatewayS3,
+                    PeerRole::CsiController,
+                ],
+            ) {
+                return resp;
+            }
+            tokio::task::spawn_blocking(move || {
+                autopilot_ctrl::handle_erasure_status(&state.consensus)
+            })
+            .await
+            .unwrap_or_else(|_| error_json(500, "erasure-status worker failed"))
+        }
+        "/v1/ctrl/events" => {
+            if let Err(resp) = require_roles(
+                req.peer.as_ref(),
+                &[PeerRole::Controller, PeerRole::Console, PeerRole::CliAdmin],
+            ) {
+                return resp;
+            }
+            tokio::task::spawn_blocking(move || {
+                autopilot_ctrl::handle_list_events(&state.consensus)
+            })
+            .await
+            .unwrap_or_else(|_| error_json(500, "events worker failed"))
         }
         "/v1/ctrl/heartbeat" => {
             let peer =
@@ -242,7 +431,7 @@ async fn handle_request(
             .await
             .unwrap_or_else(|_| error_json(500, "admin execute worker failed"))
         }
-        "/v1/ctrl/admin/force-recover" => {
+        "/v1/ctrl/admin/force-recover" | "/v1/ctrl/force-recover" => {
             let peer = match require_roles(
                 req.peer.as_ref(),
                 &[PeerRole::Controller, PeerRole::Console, PeerRole::CliAdmin],
@@ -324,153 +513,11 @@ async fn handle_request(
     }
 }
 
-fn handle_enroll(state: &ApiState, req: EnrollRequest) -> ControllerHttpResponse {
-    if let Err(err) = state.consensus.require_leader() {
-        return propose_error_response(err);
-    }
-    if let Err(err) = req.validate() {
-        return error_response(err);
-    }
-    let _sign_guard = state.ca_sign_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let now_secs = unix_now_secs();
-    let now_ms = now_secs.saturating_mul(1_000);
-
-    let token_rec = match state.consensus.store().get_join_token(&req.token_id) {
-        Ok(Some(rec)) => rec,
-        Ok(None) => return error_json(401, "unknown join token"),
-        Err(err) => return error_response(err),
-    };
-    if let Err(err) = ca::verify_enrollment_request(&token_rec, &req, now_ms) {
-        return error_response(err);
-    }
-    let ca_root = match state.consensus.store().get_ca_root() {
-        Ok(Some(root)) => root,
-        Ok(None) => return error_json(503, "controller Root CA is not initialized"),
-        Err(err) => return error_response(err),
-    };
-    let (signed, cert_record) = match ca::sign_workload_leaf(
-        &ca_root,
-        ca_root.next_serial,
-        token_rec.role,
-        &req.node_id,
-        &req.dns_names,
-        &req.ip_addrs,
-        &req.pubkey_sec1,
-        now_secs,
-    ) {
-        Ok(pair) => pair,
-        Err(err) => return error_response(err),
-    };
-
-    let audit = AuditInput {
-        timestamp_ms: now_ms,
-        actor: req.node_id.clone(),
-        actor_role: token_rec.role,
-        action: "cert_enroll".into(),
-        target: format!("{}:{}", token_rec.role.as_str(), req.node_id),
-        confirmation_digest: None,
-        outcome: "ok".into(),
-        detail: format!("serial={}", signed.serial),
-    };
-
-    let committed = match state.consensus.propose(ControllerCommand::EnrollCert {
-        token_id: req.token_id,
-        now_ms,
-        cert_record,
-        audit,
-    }) {
-        Ok(outcome) => outcome,
-        Err(err) => return propose_error_response(err),
-    };
-    if let Err(err) = committed.into_result() {
-        return error_response(err);
-    }
-
-    ok_json(&EnrollReply {
-        cluster_id: ca_root.cluster_id,
-        role: token_rec.role,
-        node_id: req.node_id,
-        serial: signed.serial,
-        ca_cert_pem: ca_root.root_cert_pem,
-        cert_pem: signed.cert_pem,
-        issued_at_ms: signed.issued_at_ms,
-        expires_at_ms: signed.expires_at_ms,
-    })
-}
-
-fn handle_renew(
-    state: &ApiState,
-    peer: PeerPrincipal,
-    req: RenewRequest,
-) -> ControllerHttpResponse {
-    if let Err(err) = state.consensus.require_leader() {
-        return propose_error_response(err);
-    }
-    if let Err(err) = ca::verify_renewal_request(peer.role, &peer.node_id, &req) {
-        return error_response(err);
-    }
-    let _sign_guard = state.ca_sign_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let now_secs = unix_now_secs();
-    let now_ms = now_secs.saturating_mul(1_000);
-
-    let ca_root = match state.consensus.store().get_ca_root() {
-        Ok(Some(root)) => root,
-        Ok(None) => return error_json(503, "controller Root CA is not initialized"),
-        Err(err) => return error_response(err),
-    };
-    let (signed, cert_record) = match ca::sign_workload_leaf(
-        &ca_root,
-        ca_root.next_serial,
-        peer.role,
-        &peer.node_id,
-        &req.dns_names,
-        &req.ip_addrs,
-        &req.pubkey_sec1,
-        now_secs,
-    ) {
-        Ok(pair) => pair,
-        Err(err) => return error_response(err),
-    };
-
-    let audit = AuditInput {
-        timestamp_ms: now_ms,
-        actor: peer.node_id.clone(),
-        actor_role: peer.role,
-        action: "cert_renew".into(),
-        target: format!("{}:{}", peer.role.as_str(), peer.node_id),
-        confirmation_digest: None,
-        outcome: "ok".into(),
-        detail: format!("serial={}", signed.serial),
-    };
-
-    let committed = match state
-        .consensus
-        .propose(ControllerCommand::RenewCert { cert_record, audit })
-    {
-        Ok(outcome) => outcome,
-        Err(err) => return propose_error_response(err),
-    };
-    if let Err(err) = committed.into_result() {
-        return error_response(err);
-    }
-
-    ok_json(&RenewReply {
-        cluster_id: ca_root.cluster_id,
-        role: peer.role,
-        node_id: peer.node_id,
-        serial: signed.serial,
-        ca_cert_pem: ca_root.root_cert_pem,
-        cert_pem: signed.cert_pem,
-        issued_at_ms: signed.issued_at_ms,
-        expires_at_ms: signed.expires_at_ms,
-    })
-}
-
 async fn handle_discover(state: Arc<ApiState>, req: DiscoverRequest) -> ControllerHttpResponse {
     if let Err(err) = req.validate() {
         return error_response(err);
     }
-    if let Err(err) = state.consensus.require_leader() {
+    if let Err(err) = state.consensus.require_readable_quorum() {
         return propose_error_response(err);
     }
     let mut rx = state.consensus.subscribe_revision();
@@ -491,21 +538,22 @@ async fn handle_discover(state: Arc<ApiState>, req: DiscoverRequest) -> Controll
                 }
                 Ok(Err(_)) => break,
                 Err(_) => {
-                    if !state.consensus.is_leader() || !state.consensus.has_active_quorum() {
+                    if !state.consensus.has_active_quorum() {
                         break;
                     }
                 }
             }
         }
     }
-    if let Err(err) = state.consensus.require_leader() {
-        return propose_error_response(err);
-    }
+    let (_, leader_id, leader_addr) = match state.consensus.require_readable_quorum() {
+        Ok(v) => v,
+        Err(err) => return propose_error_response(err),
+    };
     let consensus = state.consensus.clone();
     tokio::task::spawn_blocking(move || {
         let meta = consensus.store().raft_meta();
         let agents = match consensus.store().list_agents() {
-            Ok(a) => a,
+            Ok(a) => consensus.liveness().merge_agents(a),
             Err(err) => return error_response(err),
         };
         let replica_groups = match consensus.store().list_replica_groups() {
@@ -514,8 +562,8 @@ async fn handle_discover(state: Arc<ApiState>, req: DiscoverRequest) -> Controll
         };
         ok_json(&DiscoverReply {
             revision: meta.revision,
-            leader_id: consensus.config().replica_id,
-            leader_addr: consensus.config().advertise_addr.clone(),
+            leader_id,
+            leader_addr,
             controller_seeds: consensus.config().all_seeds(),
             agents,
             replica_groups,
@@ -523,6 +571,69 @@ async fn handle_discover(state: Arc<ApiState>, req: DiscoverRequest) -> Controll
     })
     .await
     .unwrap_or_else(|_| error_json(500, "discover worker failed"))
+}
+
+async fn handle_watch_delta(
+    state: Arc<ApiState>,
+    req: WatchTopologyDeltaRequest,
+) -> ControllerHttpResponse {
+    if let Err(err) = req.validate() {
+        return error_response(err);
+    }
+    if let Err(err) = state.consensus.require_readable_quorum() {
+        return propose_error_response(err);
+    }
+    let mut rx = state.consensus.subscribe_revision();
+    let current = *rx.borrow();
+    if req.wait_timeout_ms > 0 && current <= req.since_revision {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(req.wait_timeout_ms);
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait_slice = (deadline - now).min(Duration::from_millis(250));
+            match tokio::time::timeout(wait_slice, rx.changed()).await {
+                Ok(Ok(())) => {
+                    if *rx.borrow() > req.since_revision {
+                        break;
+                    }
+                }
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    if !state.consensus.has_active_quorum() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let (_, leader_id, leader_addr) = match state.consensus.require_readable_quorum() {
+        Ok(v) => v,
+        Err(err) => return propose_error_response(err),
+    };
+    let consensus = state.consensus.clone();
+    tokio::task::spawn_blocking(move || {
+        let agents = match consensus.store().list_agents() {
+            Ok(a) => consensus.liveness().merge_agents(a),
+            Err(err) => return error_response(err),
+        };
+        let (revision, epoch, delta, full_snapshot) = consensus.store().watch_topology_delta(
+            req.since_revision,
+            req.max_delta_entries,
+            &agents,
+        );
+        ok_json(&WatchTopologyDeltaReply {
+            revision,
+            epoch,
+            leader_id,
+            leader_addr,
+            delta,
+            full_snapshot,
+        })
+    })
+    .await
+    .unwrap_or_else(|_| error_json(500, "watch-delta worker failed"))
 }
 
 fn handle_agent_heartbeat(
@@ -543,22 +654,17 @@ fn handle_agent_heartbeat(
         );
     }
     let now_ms = unix_now_ms();
-    let existing = state
-        .consensus
-        .store()
+    let store = state.consensus.store();
+    let existing = store
         .find_agent_by_node_id(&req.status.node_id)
         .ok()
         .flatten();
-    let existing_group = req.status.group_id.and_then(|gid| {
-        state
-            .consensus
-            .store()
-            .find_replica_group(gid)
-            .ok()
-            .flatten()
-    });
+    let existing_group = req
+        .status
+        .group_id
+        .and_then(|gid| store.find_replica_group(gid).ok().flatten());
     let desired_state = existing.as_ref().map(|a| a.node_state);
-    let effective_state = match (desired_state, req.status.node_state) {
+    let mut effective_state = match (desired_state, req.status.node_state) {
         (_, NodeState::Fenced) => NodeState::Fenced,
         (Some(NodeState::Fenced), NodeState::Active) => {
             // Allow a restarted/recovered Follower (or current leader) at >= group.term
@@ -574,9 +680,103 @@ fn handle_agent_heartbeat(
                 NodeState::Fenced
             }
         }
+        (Some(NodeState::Active), NodeState::Degraded) => NodeState::Degraded,
+        (Some(NodeState::Degraded), NodeState::Active) => NodeState::Active,
         (Some(prev), _) => prev,
         (None, reported) => reported,
     };
+
+    // Enforce Hard Cascading Isolation Brake if agent transitions Active -> Degraded.
+    if desired_state == Some(NodeState::Active) && effective_state == NodeState::Degraded {
+        let all_agents = state
+            .consensus
+            .liveness()
+            .merge_agents(store.list_agents().unwrap_or_default());
+        let all_groups = store.list_replica_groups().unwrap_or_default();
+        let decision = autopilot_ctrl::evaluate_gray_failure_brake(
+            &state.consensus,
+            &all_agents,
+            &all_groups,
+            &[req.status.replica_id],
+            "agent heartbeat degraded signal",
+        );
+        if decision.allowed.is_empty() {
+            effective_state = NodeState::Active;
+        }
+    }
+
+    let maintenance = if !req.in_flight_maintenance.is_empty() {
+        req.in_flight_maintenance.clone()
+    } else {
+        req.status.in_flight_maintenance.clone()
+    };
+
+    // Record volatile liveness/telemetry in Leader RAM (0 Raft WAL fsyncs, 0 revision bumps).
+    state.consensus.liveness().record_heartbeat(
+        req.status.replica_id,
+        &req.status.node_id,
+        now_ms,
+        maintenance,
+        Some(req.status.clone()),
+        req.status.node_state == NodeState::Degraded,
+    );
+
+    let expected_role = match (&existing_group, req.status.role) {
+        (Some(grp), ReplicaRole::Primary)
+            if req.status.replica_id != grp.leader_replica
+                && (req.status.last_term < grp.term
+                    || (req.status.last_term == grp.term && grp.last_promotion_ms > 0)) =>
+        {
+            ReplicaRole::Follower
+        }
+        (_, r) => r,
+    };
+
+    let group_needs_upsert = match (req.status.group_id, &existing_group) {
+        (Some(_), None) => {
+            req.status.role != ReplicaRole::Standalone && req.status.role == ReplicaRole::Primary
+        }
+        (Some(_), Some(grp)) if req.status.role != ReplicaRole::Standalone => {
+            !grp.members.contains(&req.status.replica_id)
+                || (req.status.last_term > grp.term && req.status.role == ReplicaRole::Primary)
+                || (req.status.last_term < grp.term
+                    && req.status.role == ReplicaRole::Primary
+                    && existing
+                        .as_ref()
+                        .is_none_or(|e| e.node_state != NodeState::Fenced))
+                || (req.status.last_term == grp.term
+                    && req.status.role == ReplicaRole::Primary
+                    && req.status.replica_id != grp.leader_replica
+                    && grp.last_promotion_ms == 0)
+        }
+        _ => false,
+    };
+
+    let durable_changed = existing.as_ref().is_none_or(|ex| {
+        ex.replica_id != req.status.replica_id
+            || ex.pool_id != req.status.pool_id
+            || ex.node_id != req.status.node_id
+            || ex.rack != req.status.rack
+            || ex.rpc_addr != req.status.rpc_addr
+            || ex.metrics_addr != req.status.metrics_addr
+            || ex.role != expected_role
+            || ex.node_state != effective_state
+            || ex.zone != req.zone
+            || ex.media_class != req.media_class
+            || ex.tier_role != req.tier_role
+            || ex.labels != req.labels
+            || ex.primary_affinity != req.primary_affinity
+    });
+
+    if !durable_changed && !group_needs_upsert {
+        let revision = store.raft_meta().revision;
+        return ok_json(&HeartbeatReply {
+            revision,
+            server_time_ms: now_ms,
+            desired_state: desired_state.map(|_| effective_state),
+        });
+    }
+
     let record = AgentRecord {
         replica_id: req.status.replica_id,
         pool_id: req.status.pool_id.clone(),
@@ -588,6 +788,11 @@ fn handle_agent_heartbeat(
         node_state: effective_state,
         last_heartbeat_ms: now_ms,
         last_status: Some(req.status),
+        zone: req.zone,
+        media_class: req.media_class,
+        tier_role: req.tier_role,
+        labels: req.labels,
+        primary_affinity: req.primary_affinity,
     };
     if let Err(err) = record.validate() {
         return error_response(err);
@@ -610,9 +815,10 @@ fn handle_agent_heartbeat(
 }
 
 fn handle_cluster_snapshot(state: &ApiState) -> ControllerHttpResponse {
-    if let Err(err) = state.consensus.require_leader() {
-        return propose_error_response(err);
-    }
+    let (_, leader_id, leader_addr) = match state.consensus.require_readable_quorum() {
+        Ok(v) => v,
+        Err(err) => return propose_error_response(err),
+    };
     let now_ms = unix_now_ms();
     let store = state.consensus.store();
     let meta = store.raft_meta();
@@ -622,7 +828,7 @@ fn handle_cluster_snapshot(state: &ApiState) -> ControllerHttpResponse {
         Err(err) => return error_response(err),
     };
     let agents = match store.list_agents() {
-        Ok(a) => a,
+        Ok(a) => state.consensus.liveness().merge_agents(a),
         Err(err) => return error_response(err),
     };
     let replica_groups = match store.list_replica_groups() {
@@ -639,8 +845,8 @@ fn handle_cluster_snapshot(state: &ApiState) -> ControllerHttpResponse {
         term: contracts::replication::AuthorityTerm(meta.current_term),
         committed_order: meta.committed_order,
         applied_order: meta.applied_order,
-        leader_id: state.consensus.config().replica_id,
-        leader_addr: state.consensus.config().advertise_addr.clone(),
+        leader_id,
+        leader_addr,
         quorum_size: state.consensus.config().quorum(),
         controllers: state.consensus.controller_statuses(),
         agents,
@@ -652,211 +858,6 @@ fn handle_cluster_snapshot(state: &ApiState) -> ControllerHttpResponse {
         audit_head_hash: meta.audit_head_hash,
         captured_at_ms: now_ms,
     })
-}
-
-fn handle_issue_token(
-    state: &ApiState,
-    peer: PeerPrincipal,
-    spec: JoinTokenSpec,
-) -> ControllerHttpResponse {
-    if let Err(err) = state.consensus.require_leader() {
-        return propose_error_response(err);
-    }
-    if let Err(err) = spec.validate() {
-        return error_response(err);
-    }
-    let ca = match state.consensus.store().get_ca_root() {
-        Ok(Some(root)) => root,
-        Ok(None) => return error_json(503, "controller Root CA is not initialized"),
-        Err(err) => return error_response(err),
-    };
-    let token = match JoinToken::generate(ca.ca_sha256_pin) {
-        Ok(t) => t,
-        Err(err) => return error_response(err),
-    };
-    let now_ms = unix_now_ms();
-    let record = JoinTokenRecord {
-        token_id: token.token_id,
-        secret_hash: token.secret_hash(),
-        role: spec.role,
-        node_hint: spec.node_hint.clone(),
-        created_by: peer.node_id.clone(),
-        created_at_ms: now_ms,
-        expires_at_ms: now_ms.saturating_add(spec.ttl_secs.saturating_mul(1_000)),
-        max_uses: spec.max_uses,
-        used_count: 0,
-        revoked: false,
-    };
-    let summary = record.summary();
-    let audit = AuditInput {
-        timestamp_ms: now_ms,
-        actor: peer.node_id,
-        actor_role: peer.role,
-        action: "join_token_issue".into(),
-        target: spec
-            .node_hint
-            .unwrap_or_else(|| format!("role:{}", spec.role.as_str())),
-        confirmation_digest: None,
-        outcome: "ok".into(),
-        detail: format!("max_uses={} ttl_secs={}", spec.max_uses, spec.ttl_secs),
-    };
-    let committed = match state
-        .consensus
-        .propose(ControllerCommand::IssueJoinToken { record, audit })
-    {
-        Ok(o) => o,
-        Err(err) => return propose_error_response(err),
-    };
-    if let Err(err) = committed.into_result() {
-        return error_response(err);
-    }
-    ok_json(&IssuedJoinToken {
-        token: token.encode().to_string(),
-        summary,
-    })
-}
-
-fn handle_list_tokens(state: &ApiState) -> ControllerHttpResponse {
-    if let Err(err) = state.consensus.require_leader() {
-        return propose_error_response(err);
-    }
-    match state.consensus.store().list_join_tokens() {
-        Ok(tokens) => ok_json(&tokens),
-        Err(err) => error_response(err),
-    }
-}
-
-fn handle_revoke_token(
-    state: &ApiState,
-    peer: PeerPrincipal,
-    req: RevokeJoinTokenRequest,
-) -> ControllerHttpResponse {
-    if let Err(err) = state.consensus.require_leader() {
-        return propose_error_response(err);
-    }
-    if let Err(err) = req.validate() {
-        return error_response(err);
-    }
-    let audit = AuditInput {
-        timestamp_ms: unix_now_ms(),
-        actor: peer.node_id,
-        actor_role: peer.role,
-        action: "join_token_revoke".into(),
-        target: format!("{:02x?}", req.token_id),
-        confirmation_digest: None,
-        outcome: "ok".into(),
-        detail: "join token revoked".into(),
-    };
-    let committed = match state.consensus.propose(ControllerCommand::RevokeJoinToken {
-        token_id: req.token_id,
-        audit,
-    }) {
-        Ok(o) => o,
-        Err(err) => return propose_error_response(err),
-    };
-    if let Err(err) = committed.into_result() {
-        return error_response(err);
-    }
-    ok_json(&serde_json::json!({ "revoked": true }))
-}
-
-fn handle_list_audit(state: &ApiState, req: AuditListRequest) -> ControllerHttpResponse {
-    if let Err(err) = state.consensus.require_leader() {
-        return propose_error_response(err);
-    }
-    if let Err(err) = req.validate() {
-        return error_response(err);
-    }
-    match state.consensus.store().list_audit(req.after_seq, req.limit) {
-        Ok((entries, head_seq, head_hash, has_more)) => ok_json(&AuditListReply {
-            entries,
-            head_seq,
-            head_hash,
-            has_more,
-        }),
-        Err(err) => error_response(err),
-    }
-}
-
-fn handle_register_owner(
-    state: &ApiState,
-    peer: PeerPrincipal,
-    owner: Owner,
-) -> ControllerHttpResponse {
-    if let Err(err) = state.consensus.require_leader() {
-        return propose_error_response(err);
-    }
-    if let Err(err) = owner.validate() {
-        return error_response(err);
-    }
-    let audit = AuditInput {
-        timestamp_ms: unix_now_ms(),
-        actor: peer.node_id,
-        actor_role: peer.role,
-        action: "owner_register".into(),
-        target: owner.address.to_string(),
-        confirmation_digest: None,
-        outcome: "ok".into(),
-        detail: format!("dataset={} epoch={}", owner.dataset, owner.epoch),
-    };
-    let committed = match state
-        .consensus
-        .propose(ControllerCommand::RegisterOwner { owner, audit })
-    {
-        Ok(o) => o,
-        Err(err) => return propose_error_response(err),
-    };
-    if let Err(err) = committed.into_result() {
-        return error_response(err);
-    }
-    ok_json(&serde_json::json!({ "ok": true }))
-}
-
-fn handle_create_placement(
-    state: &ApiState,
-    peer: PeerPrincipal,
-    placement: Placement,
-) -> ControllerHttpResponse {
-    if let Err(err) = state.consensus.require_leader() {
-        return propose_error_response(err);
-    }
-    if let Err(err) = placement.validate() {
-        return error_response(err);
-    }
-    let audit = AuditInput {
-        timestamp_ms: unix_now_ms(),
-        actor: peer.node_id,
-        actor_role: peer.role,
-        action: "placement_create".into(),
-        target: format!(
-            "dataset={}/shard={}",
-            placement.owner.dataset, placement.shard
-        ),
-        confirmation_digest: None,
-        outcome: "ok".into(),
-        detail: placement.owner.address.to_string(),
-    };
-    let committed = match state
-        .consensus
-        .propose(ControllerCommand::CreatePlacement { placement, audit })
-    {
-        Ok(o) => o,
-        Err(err) => return propose_error_response(err),
-    };
-    if let Err(err) = committed.into_result() {
-        return error_response(err);
-    }
-    ok_json(&serde_json::json!({ "ok": true }))
-}
-
-fn handle_authorize_placement(state: &ApiState, placement: Placement) -> ControllerHttpResponse {
-    if let Err(err) = state.consensus.require_leader() {
-        return propose_error_response(err);
-    }
-    match state.consensus.store().authorize_placement(&placement) {
-        Ok(()) => ok_json(&serde_json::json!({ "authorized": true })),
-        Err(err) => error_response(err),
-    }
 }
 
 pub(crate) fn require_roles<'a>(

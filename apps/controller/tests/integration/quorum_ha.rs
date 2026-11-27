@@ -1,11 +1,12 @@
 use super::common::{
-    build_three_node_cluster, http_get_plain, replica_id, sample_agent_status, wait_for_leader,
+    build_three_node_cluster, http_get_plain, replica_id, sample_agent_status, sample_heartbeat,
+    wait_for_leader,
 };
 use contracts::{
     agent::NodeState,
     controller::{
-        AdminOpKind, AdminOpRequest, AuditListRequest, DiscoverRequest, HeartbeatRequest,
-        JoinTokenSpec, PeerRole, verify_audit_chain,
+        AdminOpKind, AdminOpRequest, AuditListRequest, DiscoverRequest, JoinTokenSpec, PeerRole,
+        verify_audit_chain,
     },
     replication::ReplicaRole,
 };
@@ -97,15 +98,13 @@ fn three_node_quorum_failover_under_3s_and_two_down_fails_closed() -> Result<()>
         kp_1.key_pem.as_bytes(),
     )?;
     let agent_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 17001));
-    agent_client.heartbeat(&HeartbeatRequest {
-        status: sample_agent_status(
-            replica_id(10),
-            "agent-ha-1",
-            agent_addr,
-            ReplicaRole::Primary,
-            NodeState::Active,
-        ),
-    })?;
+    agent_client.heartbeat(&sample_heartbeat(sample_agent_status(
+        replica_id(10),
+        "agent-ha-1",
+        agent_addr,
+        ReplicaRole::Primary,
+        NodeState::Active,
+    )))?;
 
     // 4. Register placement owner + placement binding.
     let placement = Placement {

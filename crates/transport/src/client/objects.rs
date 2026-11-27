@@ -4,6 +4,7 @@ use crate::{
     wire::{self, Encoder},
 };
 use contracts::{ObjectCloning, ObjectPublication, ObjectService};
+use hyper::header::HeaderValue;
 use model::{
     DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result,
 };
@@ -12,7 +13,6 @@ use std::{
     num::NonZeroU64,
     sync::{Arc, Mutex},
 };
-use ureq::http::HeaderValue;
 
 /// Server-advertised non-destructive object cloning capability parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +53,7 @@ impl ObjectClient {
         config: ClientConfig,
         epoch: Option<NonZeroU64>,
         scope: Option<&str>,
-        tls: Option<ureq::tls::TlsConfig>,
+        tls: Option<crate::tls::ClientTlsConfig>,
     ) -> Result<Self> {
         let client = Self::connect(config, epoch, tls)?;
         match scope {
@@ -77,7 +77,7 @@ impl ObjectClient {
     fn connect(
         config: ClientConfig,
         epoch: Option<NonZeroU64>,
-        tls: Option<ureq::tls::TlsConfig>,
+        tls: Option<crate::tls::ClientTlsConfig>,
     ) -> Result<Self> {
         let mut connection = Connection::peer(config, tls)?;
         connection.object_owner_epoch = epoch.map(|e| e.get().into());
@@ -121,7 +121,7 @@ impl ObjectClient {
         let response = self
             .connection
             .post(wire::OBJECT_ACTIVATION_PATH, &[][..])?;
-        let limit = if response.status().is_success() {
+        let limit = if response.is_success() {
             wire::MAX_OBJECT_ACTIVATION_REPLY
         } else {
             wire::MAX_ERROR_REPLY
@@ -270,14 +270,14 @@ impl ObjectService for ObjectClient {
         e.u64(offset);
         e.u64(length);
         let response = self.connection.post("/v1/objects/read", e.finish()?)?;
-        if !response.status().is_success() {
+        if !response.is_success() {
             return self.connection.decode(response, |_| {
                 Err(Error::Corruption(
                     "unexpected successful error response".into(),
                 ))
             });
         }
-        wire::stream::decode(&mut response.into_body().into_reader(), length, output)
+        wire::stream::decode(&mut response.into_reader(), length, output)
     }
 
     fn delete_object(

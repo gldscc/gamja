@@ -8,6 +8,9 @@ mod workers;
 
 pub use approval::ApprovalWorkers;
 pub use cluster::ReplicationCluster;
+pub use promote::{
+    AsyncPromotionReporter, BatchPromotionReport, GroupPromotionOutcome, promote_groups_parallel,
+};
 pub use workers::{AutoSealWorker, HealerWorker, OrphanGcTickReport, OrphanGcWorker};
 
 use model::{Error, Result};

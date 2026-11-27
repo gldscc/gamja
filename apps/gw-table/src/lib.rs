@@ -12,6 +12,8 @@ pub mod mapper;
 pub mod vector_http;
 
 #[cfg(test)]
+mod lru_tests;
+#[cfg(test)]
 mod tests;
 
 pub use config::TableGatewayConfig;
