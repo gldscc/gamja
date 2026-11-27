@@ -1,34 +1,76 @@
 ---
-title: 접속 방식
-description: S3 객체, NFS 파일, Block 볼륨과 OCI 레지스트리의 지원 범위.
+title: Interfaces
+description: S3, Kubernetes CSI Block with blk-mq/kTLS, NFSv4.0, WebDAV, OCI Registry v1.1.1, and DynamoDB Table + Hybrid Vector RAG.
 ---
 
-## S3 객체
+Gamja exposes six storage protocols through stateless gateways in Zone 1. Run only the gateways your cluster needs.
 
-애플리케이션 데이터와 백업을 버킷·키로 저장합니다. SigV4 인증, 객체 조회·나열·복사, 범위 읽기, 멀티파트 업로드, 체크섬과 조건부 PUT을 지원합니다. AWS IAM 정책 전체가 필요한 환경에서는 필요한 동작을 따로 확인해야 합니다.
+## S3 Object Storage
 
-## NFS 파일
+`gamja-gw-s3` (`:9000` internal, `:443` via TLS edge proxy) implements object storage for application data, backups, and shared datasets:
 
-여러 서버에서 NFSv4.0 over TCP로 폴더를 마운트합니다. 파일 열기와 잠금, 연결 정상화 이후 재전송, lease/grace, 동기 쓰기(FILE_SYNC)를 처리합니다. NFSv4.1 및 GSS는 현재 지원 범위 밖입니다.
+- AWS SigV4 header signing and presigned URLs
+- `GET`, `PUT`, `HEAD`, `DELETE`, `CopyObject`, byte-range reads, and listing
+- Multipart uploads with restart-safe part state
+- Object checksums and conditional `PUT` (`If-Match` / `If-None-Match`)
+- Short-lived STS credentials issued by `gamja-console`
 
-### 같은 파일을 S3와 NFS에서 열기
+**Shared S3 + NFS dataset:** Bind an S3 bucket and an NFS export to the same numeric dataset ID so applications can ingest via S3 and tools can read or edit via POSIX NFS:
 
-다음 설정은 S3의 `shared` 버킷과 NFS export를 같은 데이터셋으로 연결하는 부분입니다. 실제 서버 설정에 병합하세요.
-
-```toml
-[s3.buckets]
-shared = 1
-
-[nfs]
-dataset = 1
+```sh
+GAMJA_BUCKETS="shared=1,objects=2"
+GAMJA_NFS_DATASET=1
 ```
 
-예를 들어 앱은 `s3://shared/incoming/report.csv`에 업로드하고 운영 도구는 마운트한 폴더의 `incoming/report.csv`를 엽니다. 각 접속 경로에 맞는 인증, 권한, 네트워크 설정을 적용하세요.
+*Scope:* Full AWS IAM policy evaluation is not implemented; access control uses OIDC role mappings and scoped S3 credentials.
 
-## Block 볼륨
+## Kubernetes CSI Block
 
-Native Block RPC 클라이언트가 볼륨 ID와 오프셋으로 읽고 씁니다. FLUSH가 성공하면 앞선 쓰기의 내구화를 확인할 수 있습니다. 실제 Kubernetes PVC·CSI 환경의 운영 및 장애 전환 검증은 남아 있습니다.
+`gamja-csi` implements `block.gamja.io` for `ReadWriteOnce` Raw Block PVCs (`volumeMode: Block`) using the Linux kernel block driver in `drivers/block` (`/dev/gamja-block-control` and `/dev/gamja{minor}`):
 
-## OCI 레지스트리
+- **Single kernel data path:** `device.c` uses 32 shared `blk-mq` request tags and a `128 KiB` buffer per disk (splitting into parallel halves for `<= 64 KiB` requests across distinct lanes) over authenticated Linux **kTLS** sockets directly to `gamja-agent:7000`. Staging fails closed if `/dev/gamja-block-control` or kTLS is unavailable.
+- **Durability & fencing:** `FLUSH` waits for all active stripe lanes. If a `WRITE` leaves an ambiguous outcome (`OutcomeUnknown`), the lane fences subsequent I/O until a higher attachment generation passes owner `FLUSH` verification.
+- **Online lane relocation:** `gamja-csi relocate-lane` (`prepare` -> `catch-up` -> `hold` -> `cut-over` -> `resume` -> `complete`) moves a stripe lane between owners while keeping the PVC mounted.
+- **Redfish BMC worker power-loss recovery:** Two consecutive HTTPS Redfish `PowerState: Off` readings trigger an out-of-service node taint, durable owner writer revocation, and optional zero-grace PodGC eviction for opted-in StatefulSets (`storage.gamja.io/fast-failover: "true"`).
 
-CI와 런타임에서 컨테이너 이미지 push·pull을 처리합니다. 재개 가능한 blob 업로드, SHA-256 digest, manifest·index·tag, blob mount와 referrers를 지원합니다. 저장소별 접근 권한을 설정할 수 있습니다.
+*Scope:* Supports single-node writer Raw Block PVCs (`4 KiB` aligned direct I/O) on Linux hosts with `drivers/block` loaded.
+
+## NFSv4 Shared Files
+
+`gamja-gw-nfs` (`:2049` TCP) implements **NFSv4.0** over TCP with stable inodes, directories, hardlinks, symlinks, sparse writes, truncate, atomic rename, `OPEN` state, byte-range locking, replay protection, lease/grace recovery, and synchronous `FILE_SYNC` commits.
+
+- Network access is gated by an explicit `GAMJA_NFS_ALLOWED_PEERS` CIDR allowlist (`AUTH_SYS` is isolated from OIDC).
+- Gateway rolling restarts do not drop `gamja-agent` locks or leases.
+
+*Scope:* NFSv4.1 sessions and Kerberos/GSS authentication are outside the current feature set.
+
+## WebDAV
+
+`gamja-gw-webdav` (`:8081` internal, `/dav/*` via TLS proxy) serves authenticated HTTP/HTTPS WebDAV over the same shared filesystem namespace as NFSv4 and shared S3 buckets:
+
+- OIDC Bearer tokens, short-lived credentials, and console sessions
+- Persistent WebDAV locks (`If` / `Lock-Token` headers), `COPY` / `MOVE`, and custom user properties
+
+## OCI Container Registry
+
+`gamja-gw-registry` (`:5000` internal, `/v2/*` via TLS proxy) targets OCI Distribution v1.1.1 for CI/CD and cluster image pulling:
+
+- Resumable chunked blob uploads and `SHA-256` content digests
+- Manifests, multi-arch image indexes, tags, cross-repository blob mounts, referrers, and deletion
+- Per-repository OIDC group authorization (`GAMJA_REGISTRY_ROLES_JSON`, deny-by-default)
+
+## DynamoDB Table and Hybrid Vector RAG
+
+`gamja-gw-table` (`:8000`) provides a DynamoDB-compatible JSON API (`X-Amz-Target: DynamoDB_20120810.*`) alongside built-in dense, sparse, payload, and multi-vector search endpoints (`/v1/vector/hybrid`, `/v1/vector/multivec`).
+
+| Attribute / Index | Mechanism | Storage Layout |
+| --- | --- | --- |
+| Scalar Items (`S`, `N`, `BOOL`, `SS`) | `CreateTable`, `PutItem`, `GetItem`, `UpdateItem`, `DeleteItem`, `BatchWriteItem`, `Query`, `Scan` | COW B+Tree (`\x82tbl/`) |
+| Dense Vector (`V`) | SPFresh IVF + Fast Walsh-Hadamard Transform (`FWHT`) + `RaBitQ4` + SIMD `FastScan32` + raw rerank | 1-hop `\x82ext/vec/` & `\x82ext/vraw/` |
+| Sparse Vector (`SV`, `BM25`) | `UNICODE_WORD_CJK_2GRAM` BM25 or `PRE_TOKENIZED_SPARSE` (SPLADE) with `Block-Max WAND` | Sharded 1-hop `\x82ext/svec/` |
+| Payload Indexes | `KEYWORD`, `NUMERIC`, `BOOL`, `TAG_SET` bitmaps + cost-based optimizer | Inline bitmaps + `PayloadPreFilterExact` / `PostFilterIvfBitmap` |
+| Multi-Vector (`MV`, ColBERT) | Late-interaction `MaxSim` over `ExactF32` or `RaBitQ4` token matrices | 1-hop `\x82ext/mv/` |
+| Hybrid Fusion | Reciprocal Rank Fusion (`RRF`) or `WeightedLinear` | Composable single-pass pipeline |
+
+- **Zero item hydration on index-only scans:** When `include_item: false`, `PayloadPreFilterExact` scores vectors directly from hot `vec_delta` and SPFresh raw extents with `0` `row_key` item reads.
+- **Cost-based filter planning:** Selective predicates (`< 1%`) route to `PayloadPreFilterExact`; broad predicates route to `PostFilterIvfBitmap`. Pass `"Explain": true` in search requests to inspect the chosen execution path.

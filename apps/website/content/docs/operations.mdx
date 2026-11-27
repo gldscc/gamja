@@ -1,30 +1,88 @@
 ---
-title: 운영
-description: 접속 권한, 부하 점검, drain과 복구 절차.
+title: Operations
+description: Zero-knob ErasurePolicy::Auto, gamja CLI diagnostics, CloudEvents hooks, _gamja_ops telemetry, backups, quotas, rolling upgrades, and Console Autopilot.
 ---
 
-## 사용자와 서비스 연결
+Gamja ships built-in operational tooling across the `gamja` CLI, `gamja-agent`, `gamja-controller`, and `gamja-console` without requiring external databases or sidecar agents.
 
-관리 콘솔을 외부 OIDC와 연결하고 사용자·그룹을 역할과 리소스 범위에 매핑합니다. S3 애플리케이션에 필요한 범위의 자격 증명을 발급하고 OCI는 repository별 권한을 설정합니다. NFS는 마운트가 필요한 네트워크와 호스트에 노출하고 POSIX 권한을 설정합니다.
+## Zero-Knob `ErasurePolicy::Auto`
 
-## 부하와 장치 점검
+Instead of tuning stripe widths manually, `ErasurePolicy::Auto` (`crates/contracts/src/replication/erasure.rs`) derives Tier 1 replication and Tier 2 cold erasure coding deterministically from healthy cluster size:
 
-| 증상 | 먼저 볼 것 |
+| Healthy Nodes | Tier 1 Replicas | Tier 2 Cold Scheme | Notes |
+| --- | --- | --- | --- |
+| `1` | `1` | None (or `RS(2,1)` / `RS(4,2)` if `single_node_disk_ec` & `>= 4` / `>= 6` disks) | Single-node dev/edge |
+| `2` | `2` | None (mirror only) | Dual-node HA |
+| `3–5` | `3` | `RS(2,1)` | 1 parity shard |
+| `6–9` | `3` | `RS(4,2)` | 2 parity shards |
+| `10–15` | `3` | `RS(8,2)` | Lower storage overhead |
+| `16+` | `3` | `LRC(12,2,2)` | Local + global parity for single-rack repair |
+
+A fail-closed guard rejects any policy resolution that would silently downgrade an existing Tier 2 durability floor. Inspect active placement rules with:
+
+```sh
+gamja placement policy
+```
+
+## Operator CLI (`gamja`)
+
+All day-2 administration runs through `gamja` (supports `--output table|json|yaml` and named profiles via `gamja context`):
+
+| Command | Purpose |
 | --- | --- |
-| 읽기·쓰기 지연이 함께 증가 | 물리 장치의 I/O 대기, Pool 간 장치 공유 여부 |
-| 특정 API에서만 거절·재시도가 늘어남 | 해당 프로토콜의 연결·요청 한도, 장치 큐와 writer 대기 |
-| 컨테이너 메모리가 RSS보다 큼 | cgroup의 파일 캐시와 커널 메모리, 프록시를 포함한 전체 사용량 |
-| 남은 공간이 줄어듦 | Pool 여유 공간, GC가 회수할 세그먼트, 장치 용량 |
+| `gamja preflight [--state-dir <dir>]` | Pre-start OS, permissions, kernel/kTLS, and disk alignment checks |
+| `gamja doctor [--state-dir <dir>]` | Live cluster, PKI, lease, replication, and telemetry health audit |
+| `gamja diag --out <bundle.tar.zst>` | Collect redacted configs, telemetry rings, audit tails, and metrics into one archive |
+| `gamja top [--window 1m\|5m\|1h]` | Live IOPS, latency, cache, and queue pressure rollup from `_gamja_ops` |
+| `gamja node <cordon\|uncordon\|drain\|maintenance> <id>` | Drain inflight work and isolate nodes safely before maintenance |
+| `gamja repl <status\|step-down\|promote\|reconcile\|force-recover>` | Inspect or manage shard replication epochs |
+| `gamja gc <node-id> [--dry-run]` | Trigger or preview online epoch garbage collection |
+| `gamja storage <subcommand>` | Offline `pool` & `volume` inspection, image creation, and device checks |
 
-별도 Pool을 만들어도 한 SSD 위에 있으면 I/O 대역폭을 공유합니다. 배치의 영향을 확인할 때는 같은 요청률과 내구성 조건으로 지연과 성공률을 함께 비교합니다.
+## CloudEvents 1.0 and Native Webhooks (`crates/hooks`)
 
-## 업데이트·장치 작업
+`gamja-controller` persists cluster and alert events in a transactional outbox and dispatches them as CloudEvents 1.0 payloads with circuit breakers and a Dead-Letter Queue (DLQ):
 
-1. 작업 대상 Pool과 연결된 프로토콜을 확인합니다.
-2. `native control <socket> drain`으로 새 요청 접수를 중지하고 기존 작업과 체크포인트가 끝나기를 기다립니다.
-3. Drain 성공과 프로세스 종료를 확인한 후 업데이트, 장치 작업 또는 오프라인 GC를 수행합니다. 타임아웃이면 작업 완료 여부부터 확인합니다.
-4. 기존 Pool로 재기동합니다. 상태를 확인하고 승인된 데이터를 읽은 뒤 서비스를 다시 엽니다.
+```sh
+gamja events watch --severity warning --type gamja.storage
+gamja hook add --url https://hooks.example.com/gamja --preset slack --secret-file ./hook.key
+gamja hook test <hook-id>
+gamja hook dlq
+gamja hook replay <dlq-id>
+```
 
-## 재시작 복구와 백업 복원
+Built-in formatters cover raw signed webhooks (`HMAC-SHA256` in `X-Gamja-Signature-256`), Slack, Discord, Microsoft Teams, PagerDuty, and Opsgenie.
 
-재시작 복구는 같은 장치의 승인 로그와 영속 인덱스로 정상 상태를 되찾는 과정입니다. 장치 자체를 잃었을 때의 복원에는 별도로 보관한 백업이 필요합니다. 물리 장치 장애와 클러스터 페일오버에 의존하는 배포는 해당 환경에서 별도로 검증해야 합니다.
+## Telemetry: `_gamja_ops`, `telemetry.ring`, and `:9090/metrics`
+
+- **Non-blocking P2 rollups:** `gamja-agent` samples store, memory, and S3-FIFO cache metrics at `P2` priority and writes `1m`, `5m`, and `1h` rollups into the reserved `_gamja_ops` (`b"\x82ops/"`) keyspace.
+- **`32 MiB` `telemetry.ring` spill buffer:** If the store writer is busy serving `P0`/`P1` client I/O, `P2` telemetry spills into `<state_dir>/telemetry.ring` (capped at `32 MiB`) and drains on the next idle cycle without stalling writes.
+- **Prometheus & Grafana:** Every binary exposes `/livez`, `/readyz`, and `/metrics` on `:9090`. Pre-built dashboards and alert rules live in `deploy/observability/grafana-cluster-overview.json` and `deploy/observability/prometheus-alerts.yaml`.
+
+## Backups, Quotas, and ILM
+
+- **Snapshots & PITR:** `gamja backup run|verify|restore|schedule` manages point-in-time recovery and manifest verification.
+- **Tenant Quotas & Backpressure:** `gamja quota list|set` configures soft (`80%` warning + ILM trigger) and hard (`95%` fail-closed write rejection) limits that isolate noisy tenants from healthy ones.
+- **Lifecycle Management:** `gamja ilm list|set` defines retention and cold-tier transition rules.
+
+## Rolling Upgrades (`ClusterFeatureGate`)
+
+Staged upgrades follow `ClusterFeatureGate` (`dual_read_before_write_promote`) with a cluster-wide maintenance conflict guard that rejects overlapping maintenance operations:
+
+```sh
+gamja upgrade plan --target-version <ver>
+gamja upgrade verify --target-version <ver>
+```
+
+Because gateways (`gw-*`) and `gamja-console` are stateless, you can drain (`GAMJA_DRAIN_TIMEOUT_SECS=30`) and recreate them without restarting `gamja-agent` or dropping NFS/CSI state.
+
+## `gamja-console` and 3-Tier Policy Gate Autopilot
+
+`gamja-console` (`:8080`, served at `/console/`) enforces **4-Layer Guarded Admin Ops** (Admin RBAC, `Origin`/CSRF check, 60-second HMAC 2-step Preview/Confirm, and controller BLAKE3 audit logging).
+
+The AI Ops harness (`crates/autopilot`) is isolated exclusively to `gamja-console` and `gamja ask "<question>"`:
+
+1. **Outbound Scrubber & Coalescer:** Strips secrets and PII before any LLM call and coalesces duplicate alerts over a 60-second window.
+2. **Tier 0 (Read-Only):** Runs deterministic preflight evidence playbooks and reads cluster/telemetry status. **Data-body reads are forbidden at the Rust type/policy boundary.**
+3. **Tier 1 (Bounded Safe Actions):** Permits rate-clamped operational adjustments (`MIN/MAX_REBALANCE_MBPS`, `MIN/MAX_SCRUB_IOPS`) within guardrails.
+4. **Tier 2 (Human Approval Card):** Policy changes (such as `ChangeErasurePolicy`) or destructive actions emit a `HumanApprovalCard` requiring explicit operator confirmation before execution, recorded in a BLAKE3 hash-chained audit log.

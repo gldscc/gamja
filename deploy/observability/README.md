@@ -2,7 +2,7 @@
 
 ## 1. Built-in Standalone Telemetry (Default)
 
-Every Gamja MSA binary (`gamja-controller`, `gamja-agent`, `gamja-console`, `gamja-gw-s3`, `gamja-gw-nfs`, `gamja-gw-registry`, `gamja-gw-webdav`, `gamja-gw-table`, `gamja-csi`) includes a zero-dependency plain-text HTTP/1.1 observability server on port `:9090` (`crates/transport/src/metrics/`).
+All 9 long-running Gamja MSA daemons (`gamja-controller`, `gamja-agent`, `gamja-console`, `gamja-gw-s3`, `gamja-gw-nfs`, `gamja-gw-registry`, `gamja-gw-webdav`, `gamja-gw-table`, `gamja-csi`) run a zero-dependency HTTP/1.1 observability server on port `:9090` (`crates/transport/src/metrics/`).
 
 - **Lock-free & bounded**: `/metrics` and `/readyz` read atomic/lock-free `MetricsSnapshot` state and never acquire the storage writer mutex. Responses are capped at 256 KiB (`MAX_METRICS_REPLY_BYTES`), bounded to 16 concurrent connections, and subject to a 2-second timeout.
 - **Health probes**:

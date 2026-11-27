@@ -1,9 +1,63 @@
 ---
-title: 애니메이션 목차
-description: 저장 엔진 문서의 각 개념 바로 아래에서 2D 애니메이션을 볼 수 있습니다.
+title: Dev & Chaos Lab
+description: mise verification gates, Cargo DAG isolation, deterministic RPO=0 chaos scenarios, RAG SDK examples, and 2D storage scenes.
 ---
 
-- [RAM과 SSD](/docs/architecture/#ram과-ssd)
-- [저널과 쓰기 승인](/docs/architecture/#저널과-쓰기-승인)
-- [체크포인트와 읽기 뷰](/docs/architecture/#체크포인트와-읽기-뷰)
-- [샤드와 장치](/docs/architecture/#샤드와-장치)
+Gamja standardizes builds, tests, chaos fault injection, and deployment validation around `.mise.toml` and `.config/checks/`.
+
+## `mise` Verification Gates
+
+Install the pinned toolchain (`rust 1.99.1`, `python 3.13.18`, `helm 4.3.1`, `docker-compose 2.40.3`, `cargo-nextest`) with `mise install`. All local workflows follow a 3-verb grammar (`build`, `test`, `check`):
+
+| Command | Scope | `GAMJA_TEST_FAST_SYNC` | What It Runs |
+| --- | --- | --- | --- |
+| `mise run build` | 10 MSA binaries | — | Builds `controller`, `agent`, `console`, `gw-{s3,nfs,registry,webdav,table}`, `csi`, `cli` |
+| `mise run check all` | Workspace | — | `cargo fmt --all --check` -> `.config/checks/dag.sh` + `clippy -D warnings` -> `check:deploy` |
+| `mise run check deploy` | Compose & Helm | — | Renders 2-Zone Compose profiles and 3 Helm charts and runs each binary's `check-config` |
+| `mise run test` | Affected crates | `1` (dev/test only) | Incremental loop for changed crates and reverse dependencies |
+| `mise run test:e2e` | 10-binary E2E | `1` (dev/test only) | Multi-process integration across all 10 MSA binaries |
+| `mise run test:fast` | Gate 1 (`fast`) | `1` (dev/test only) | Full workspace fast suite (`669` passed on Linux ARM64 CI) |
+| `mise run test:durability` | Gate 2 (`durability`) | `0` (real OS sync) | Crash, `SIGKILL`, flush-barrier, recovery, and MSA E2E (`136` passed on Linux ARM64 CI) |
+| `mise run test:heavy` | Gate 3 (`heavy`) | `0` (real OS sync) | Nightly soak and stress tests (`--run-ignored only`) |
+
+### Compile-Time Safety Boundary for `GAMJA_TEST_FAST_SYNC`
+
+`GAMJA_TEST_FAST_SYNC=1` speeds up local fast-loop tests by skipping OS `fsync` calls inside the `test-fast-sync` dev feature. `crates/volume/src/device/direct_io/mod.rs` enforces a compile error if `test-fast-sync` is ever enabled in a release build (`not(debug_assertions)`), and Gate 2 (`test:durability`) always enforces `GAMJA_TEST_FAST_SYNC=0`.
+
+## Deterministic Chaos Suite (`dev/chaos/`)
+
+`dev/chaos/scenarios.json` defines six deterministic `RPO = 0` fault-injection scenarios executed by `dev/chaos/run_chaos.sh` with bounded CPU, RAM, and disk envelopes plus `trap` cleanup:
+
+| Scenario | Fault Injected | Key SLO & Invariant |
+| --- | --- | --- |
+| `leader_kill` | `SIGKILL` on active controller leader mid-flight | 1-commit `Epoch E -> E+1` (`<= 1500 ms` election), `0` dual writers, `RPO = 0` |
+| `network_partition_minority` | `100%` bidirectional drop isolating `1/3` or `2/5` zone | Minority fails closed (`<= 1000 ms`); majority continues (`<= 500 ms`) |
+| `gray_failure_nvme_slow` | `450 ms +/- 100 ms` NVMe latency spike on 3 of 10 disks | Cascading isolation brake caps isolated disks at `max(1, healthy/10)` = `1` |
+| `bit_rot_corrupt_shard` | Silent 64-byte flip at offset `4096` on a `k=4, m=2` shard | `P2` `BitRotScrubber` detects and heals via parity (`0` client corruptions) |
+| `disk_full_quota_pressure` | Soft (`80%`), Hard (`95%`), and `98%` disk fill across 2 tenants | Hard quota fails closed (`<= 200 ms`); healthy tenant stays isolated |
+| `rolling_upgrade_under_load` | Staged `batch=1` restart + overlapping maintenance conflict | `ClusterFeatureGate` `dual_read_before_write_promote`; conflict rejected |
+
+Run the suite locally:
+
+```sh
+./dev/chaos/run_chaos.sh --list
+./dev/chaos/run_chaos.sh --dry-run --quick --scenario leader_kill
+./dev/chaos/run_chaos.sh --quick --require-target
+./dev/chaos/run_chaos.sh --lab --require-target   # real OS sync durability mode
+```
+
+## Hybrid Vector RAG Examples (`examples/rag/`)
+
+The `examples/rag/` directory provides copy-pasteable clients with zero third-party runtime dependencies:
+
+- **Python (`examples/rag/python/gamja_rag.py` & `adapters.py`):** `GamjaRagClient`, `GamjaLangChainVectorStore`, and `GamjaLlamaIndexVectorStore` supporting atomic `V` + `SV` + `MV` + payload ingestion, `/v1/vector/hybrid`, and `/v1/vector/multivec`.
+- **TypeScript (`examples/rag/ts/gamja_rag.ts`):** `GamjaRagClient` and `GamjaHybridRetriever` built on standard `fetch`.
+
+## Interactive 2D Storage Scenes
+
+The [Architecture](/docs/architecture/) page embeds four interactive 2D diagrams covering the core durability and concurrency invariants:
+
+- [RAM and SSD](/docs/architecture/#ram-and-ssd)
+- [OverlayWal and Write Approval](/docs/architecture/#overlaywal-and-write-approval)
+- [Checkpoints and Read Views](/docs/architecture/#checkpoints-and-read-views)
+- [Micro-Stores and Physical Disks](/docs/architecture/#micro-stores-and-physical-disks)

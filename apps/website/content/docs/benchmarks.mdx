@@ -1,37 +1,63 @@
 ---
-title: 벤치마크
-description: 2026년 11월 21일 최신 단일 SSD 혼합 부하에서 공유 Pool과 별도 Files Pool을 비교합니다.
+title: Benchmarks
+description: Observed vector, SIMD, placement, and transport metrics from main (fbde16185), reproduction commands, and honest limits.
 ---
 
-이 페이지는 **2026년 11월 21일 혼합 용량 스크리닝** 기록만 사용합니다. 해당 실행에는 현재 빌드와 같은 조건의 MinIO 비교가 없습니다.
+All metrics below were measured directly on `main` (`fbde16185`) in release builds on macOS ARM64 (`m1pro-ci` runner hardware) after Phase 17 optimizations.
 
-## 같은 장치, 다른 Store 배치
+## `--vector-bench` Seeded Hybrid RAG Corpus
 
-검증 환경은 Linux arm64 게스트 ext4, 물리 SSD 한 개입니다. 두 구성이 노드 요청 크레딧 네 개, Store 메모리 총 32 MiB, NFS TCP 연결 두 개, 동일한 NFS FileSync 및 Block FLUSH 의미를 유지했습니다.
+Measured via `apps/bench` (`--vector-bench --json`) using a deterministic seeded corpus on `TableEngine`:
 
-아래는 실제 제공률 편차가 모든 작업에서 2% 이내였던 **18초씩 한 쌍**입니다. 성공 지연 p99는 요청의 약 99%가 이 시간 이내에 완료됐다는 뜻입니다.
+- **Dense & Hybrid corpus:** `2,048` documents, `dim=128`, `16` clusters, `nprobe=8`, `oversample=4`, `top_k=10`
+- **Multi-vector corpus:** `256` documents, `40` tokens/doc, `4` query tokens, `dim=64`
+- **Selective payload filter:** `16` matched documents out of `2,048` (`< 1%` selectivity)
 
-| 요청 | 성공 건/s 공유 → 분리 | 성공 p99 공유 → 분리 |
-| --- | ---: | ---: |
-| Block 4 KiB WRITE+FLUSH | 159.6 → 159.0 | 7.66 → 8.14 ms |
-| S3 1 MiB PUT | 80.0 → 79.9 | 23.08 → 21.37 ms |
-| NFS 64 KiB READ | 99.9 → 99.8 | 7.38 → 6.17 ms |
-| NFS 64 KiB WRITE+fsync | 64.0 → 63.9 | 14.80 → 12.19 ms |
+| Workload | Throughput (QPS) | p50 Latency | p99 Latency | Notes |
+| --- | ---: | ---: | ---: | --- |
+| Dense `SPFresh + FWHT + RaBitQ4 + FastScan32` | `7,847.01` | `111.6 us` | `293.5 us` | SIMD `FastScan32` + raw rerank |
+| Hybrid Dense + BM25 `Block-Max WAND` (`RRF k=60`) | `1,234.06` | — | `1,152.8 us` | Composable single-pass pipeline |
+| Payload Pre-Filter micro (`< 1%`) | `1,844,712 – 1,990,050` | — | `500 – 584 ns` | Bitmap + `PayloadPreFilterExact` |
+| `TableEngine` Pre-Filter E2E (`include_item: false`) | `8,593.00 – 13,753.66` | `66.5 – 108.8 us` | `160.2 – 262.6 us` | `0` `row_key` item hydration reads |
+| `PostFilterIvfBitmap` (high-selectivity baseline) | `22,737.61` | — | `49.9 us` | Cost-based optimizer high-sel leg |
+| Multi-Vector `MaxSim` (`ExactF32`) | `4,112.24 – 4,333.31` | `176.8 – 182.3 us` | `497.3 – 759.1 us` | `\x82ext/mv/` 1-hop extent |
+| Multi-Vector `MaxSim` (`RaBitQ4`) | `5,823.70 – 6,836.28` | `140.9 us` | `282.2 – 312.9 us` | Quantized ColBERT token scoring |
 
-둘 다 관측 구간에서 실패 없이 제공된 요청을 처리했습니다. 부하를 끊은 뒤 강제 종료·재개방에서 해당 셀의 승인 데이터를 검증했습니다.
+*(Ranges show variance observed across adjacent release runs before and after final Phase 17 landing on `main`.)*
 
-## 메모리 사용량
+## SIMD, Placement, and Transport Microbenchmarks
 
-같은 18초 혼합 부하 대조에서 관측한 감자 프로세스의 최고 RSS입니다. RSS는 프로세스의 상주 메모리이며, cgroup 사용량은 파일 캐시 등이 포함된 별도 지표입니다.
+| Component | Operation | Observed Result | Notes |
+| --- | --- | --- | --- |
+| `crates/vector` (`FastScan32`) | `dim=128` LUT scan | `64.8 ns/block` (`1.31x` vs scalar) | Down from `74.9 ns/block` pre-Phase 17 |
+| `crates/vector` (`FastScan32`) | `dim=384` LUT scan | `289.4 ns/block` (`1.24x` vs scalar) | Down from `294.8 ns/block` pre-Phase 17 |
+| `crates/placement` (`N = 10,000` nodes) | `r=1` lookup | `101.1 – 142.1 ns` | `O(log N)` `HierarchicalTree`, 0 heap allocs |
+| `crates/placement` (`N = 10,000` nodes) | `r=3` lookup | `265.2 – 342.6 ns` | Rack/zone disjoint replica selection |
+| `crates/placement` (`N = 10,000` nodes) | `plan_quorum` | `972.1 – 1,564.3 ns` | End-to-end quorum placement plan |
+| `crates/transport` (`GJRPC01`) | `P0` preemption over `P1`/`P2` | `0.018 s` test duration | Verified wire priority preemption |
+| `crates/pool` (`MicroStore`) | 4-disk parallel write + hot add | `0.037 s` test duration | Zero cross-disk mutex contention |
 
-| 측정값 | 공유 Pool | 별도 Files Pool |
-| --- | ---: | ---: |
-| 유휴 최대 프로세스 RSS | 17.6 MiB | 17.3 MiB |
-| 부하 중 최대 프로세스 RSS | 24.1 MiB | 24.2 MiB |
-| 부하 중 최대 cgroup 메모리 | 256.1 MiB | 258.5 MiB |
+## Reproducing Locally
 
-랜딩은 지표별로 두 구성에서 관측한 최대값을 사용합니다. 이 실행에서 압축 전후 바이트는 측정하지 않았습니다.
+Run the exact release benchmarks on your hardware (clean up temporary directories immediately after):
 
-## 결과를 어디까지 읽을 수 있나요?
+```sh
+# 1. Seeded Vector & Hybrid RAG benchmark
+TMPD=$(mktemp -d /tmp/gamja-vec.XXXXXX) && rmdir "$TMPD" && \
+  cargo run --offline --locked --release -p bench -- "$TMPD" --vector-bench --json
+rm -rf "$TMPD"
 
-높은 부하에서 실제 제공률이 맞지 않은 비교와 대조군이 없는 최고 부하 셀은 성능 비교에서 제외했습니다. 위 표는 고정률에서의 지연을 보여줍니다. 최대 지속 처리량이나 풀 분리의 반복 가능한 이득을 확정할 수 없고, 두 물리 SSD로 늘렸을 때의 성능도 측정하지 않았습니다.
+# 2. FastScan32 SIMD vs scalar microbenchmark
+cargo test --offline --locked --release -p vector fastscan32_microbenchmark_simd_vs_scalar -- --nocapture
+
+# 3. 10,000-node O(log N) placement latency
+cargo test --offline --locked --release -p placement ten_thousand_node_lookup_latency_and_log_n_scaling -- --nocapture
+```
+
+For single-image `pool::Pool` storage I/O measurements (`native-pool-image`), `apps/bench` also runs deterministic write/read/range workloads (`cargo run --release -p bench -- /tmp/gamja-bench-new --capacity-bytes 1073741824 --iterations 100 --bytes 1048576 --json`). See `apps/bench/README.md` for JSON schema and bounds.
+
+## Methodology and Honest Limits
+
+- **Synthetic seeded corpus:** `--vector-bench` uses a 2,048-document deterministic corpus (`DIM_DENSE=128`, `NUM_MV_DOCS=256`). It validates relative filter plans, zero-hydration paths, and SIMD kernels, not external recall/QPS rankings on million-scale BEIR or MS MARCO datasets.
+- **Single-host runs:** The numbers above were captured on macOS ARM64 (`release`). OS page cache is not evicted between `--vector-bench` queries, and single-image `gamja-bench` storage tests do not represent multi-host bare-metal NVMe network latency or `O_DIRECT` Raw Block CSI PVC behavior.
+- **Cross-architecture CI:** Every commit is verified on Linux ARM64 (`m1pro-ci`) across `669` fast tests, `136` real-sync durability tests, `40` UI tests, and `6` chaos scenarios (`run_chaos.sh`), plus `x86_64` clippy checks.
