@@ -26,13 +26,22 @@ pub const MAX_ITEM_ATTR_NAME_BYTES: usize = 4096;
 /// Maximum number of elements in a list, map, set, or vector attribute.
 pub const MAX_COLLECTION_LEN: usize = 16_384;
 
+/// Maximum number of `(term_id, weight)` entries in `AttributeValue::SparseVector`.
+pub const MAX_SPARSE_TERMS: usize = 16_384;
+
+/// Maximum number of token embeddings in `AttributeValue::MultiVector`.
+pub const MAX_MULTI_VECTOR_TOKENS: usize = 2_048;
+
+/// Maximum per-token embedding dimension in `AttributeValue::MultiVector`.
+pub const MAX_MULTI_VECTOR_DIM: usize = 4096;
+
 /// Maximum encoded partition key length in bytes.
 pub const MAX_PARTITION_KEY_BYTES: usize = 2048;
 
 /// Maximum encoded sort key length in bytes.
 pub const MAX_SORT_KEY_BYTES: usize = 1024;
 
-/// DynamoDB-compatible attribute value extended with native `f32` embedding vectors (`V`).
+/// DynamoDB-compatible attribute value extended with dense (`V`), sparse (`SV`), and multi-vector (`MV`) embeddings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AttributeValue {
     S(String),
@@ -46,6 +55,10 @@ pub enum AttributeValue {
     Ns(Vec<String>),
     Bs(Vec<Vec<u8>>),
     V(Vec<f32>),
+    #[serde(rename = "SV")]
+    SparseVector(Vec<(u32, f32)>),
+    #[serde(rename = "MV")]
+    MultiVector(Vec<Vec<f32>>),
 }
 
 /// Top-level item document keyed by attribute name.
@@ -110,6 +123,20 @@ impl AttributeValue {
                 }
                 add_bytes(total_bytes, vec.len().saturating_mul(4))?;
             }
+            Self::SparseVector(terms) => {
+                validate_sparse_vector(terms)?;
+                add_bytes(
+                    total_bytes,
+                    4usize.saturating_add(terms.len().saturating_mul(8)),
+                )?;
+            }
+            Self::MultiVector(tokens) => {
+                validate_multi_vector(tokens)?;
+                add_bytes(total_bytes, 4)?;
+                for tok in tokens {
+                    add_bytes(total_bytes, tok.len().saturating_mul(4))?;
+                }
+            }
         }
         Ok(())
     }
@@ -156,6 +183,61 @@ impl AttributeValue {
             )),
         }
     }
+}
+
+pub(crate) fn validate_sparse_vector(terms: &[(u32, f32)]) -> Result<()> {
+    if terms.len() > MAX_SPARSE_TERMS {
+        return Err(Error::InvalidArgument(
+            "sparse vector exceeds maximum of 16384 terms",
+        ));
+    }
+    let mut prev_id: Option<u32> = None;
+    for &(id, weight) in terms {
+        if let Some(prev) = prev_id
+            && id <= prev
+        {
+            return Err(Error::InvalidArgument(
+                "sparse vector term IDs must be strictly ascending and unique",
+            ));
+        }
+        if !weight.is_finite() || weight <= 0.0 {
+            return Err(Error::InvalidArgument(
+                "sparse vector weights must be finite and > 0.0",
+            ));
+        }
+        prev_id = Some(id);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_multi_vector(tokens: &[Vec<f32>]) -> Result<()> {
+    if tokens.is_empty() || tokens.len() > MAX_MULTI_VECTOR_TOKENS {
+        return Err(Error::InvalidArgument(
+            "multi-vector token count must be within 1..=2048",
+        ));
+    }
+    let Some(first) = tokens.first() else {
+        return Err(Error::InvalidArgument("multi-vector must be non-empty"));
+    };
+    let dim = first.len();
+    if dim == 0 || dim > MAX_MULTI_VECTOR_DIM {
+        return Err(Error::InvalidArgument(
+            "multi-vector token dimension must be within 1..=4096",
+        ));
+    }
+    for tok in tokens {
+        if tok.len() != dim {
+            return Err(Error::InvalidArgument(
+                "multi-vector token embeddings must have equal dimensions",
+            ));
+        }
+        if tok.iter().any(|x| !x.is_finite()) {
+            return Err(Error::InvalidArgument(
+                "multi-vector must contain only finite f32 values",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_item_attr_name(name: &str) -> Result<()> {

@@ -281,3 +281,17 @@ export const rejectAutopilotCard = (id, reason, csrf) =>
     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
     body: JSON.stringify({ reason }),
   });
+
+export const hybridSearchTable = (tableName, payload, csrf) =>
+  request(`/console/api/tables/${encodeURIComponent(tableName)}/hybrid-search`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify(payload),
+  });
+
+export const multiVecSearchTable = (tableName, payload, csrf) =>
+  request(`/console/api/tables/${encodeURIComponent(tableName)}/multivec-search`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify(payload),
+  });

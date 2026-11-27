@@ -9,8 +9,11 @@ name = "gamja-bench"
 path = "src/main.rs"
 
 [dependencies]
+contracts = { path = "../../crates/contracts" }
 model = { path = "../../crates/model" }
 pool = { path = "../../crates/pool" }
+table = { path = "../../crates/table" }
+vector = { path = "../../crates/vector" }
 volume = { path = "../../crates/volume" }
 blake3 = "1.8.7"
 serde = { version = "1", features = ["derive"] }

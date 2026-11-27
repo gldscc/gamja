@@ -4,7 +4,10 @@
 mod cache;
 
 pub use cache::ColdPostingCache;
-pub(crate) use cache::{DEFAULT_COLD_CACHE_BYTES, approx_posting_list_mem_bytes};
+pub(crate) use cache::{
+    ColdSparseCache, DEFAULT_COLD_CACHE_BYTES, approx_posting_list_mem_bytes,
+    approx_sparse_bucket_mem_bytes,
+};
 
 use crate::{
     engine::{

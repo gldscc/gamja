@@ -4,32 +4,35 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
 };
-use vector::spfresh::{PostingList, PostingListId};
+use vector::{
+    sparse::PostingList as SparsePostingList,
+    spfresh::{PostingList, PostingListId},
+};
 
 pub(crate) const DEFAULT_COLD_CACHE_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) type ColdCacheKey = (TableId, u32, PostingListId, u64);
 
 #[derive(Clone)]
-struct S3CacheEntry {
-    list: Arc<PostingList>,
+struct S3CacheEntry<V> {
+    value: V,
     bytes: usize,
     freq: u8,
     in_main: bool,
 }
 
-struct S3FifoState {
+struct S3FifoState<V> {
     max_bytes: usize,
     small_bytes: usize,
     main_bytes: usize,
     ghost_bytes: usize,
-    entries: HashMap<ColdCacheKey, S3CacheEntry>,
+    entries: HashMap<ColdCacheKey, S3CacheEntry<V>>,
     small_queue: VecDeque<ColdCacheKey>,
     main_queue: VecDeque<ColdCacheKey>,
     ghost_queue: VecDeque<(ColdCacheKey, usize)>,
     ghost_set: HashSet<ColdCacheKey>,
 }
 
-impl S3FifoState {
+impl<V: Clone> S3FifoState<V> {
     fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
@@ -52,19 +55,19 @@ impl S3FifoState {
         (self.max_bytes / 10).max(1)
     }
 
-    fn get(&mut self, key: &ColdCacheKey) -> Option<Arc<PostingList>> {
+    fn get(&mut self, key: &ColdCacheKey) -> Option<V> {
         let entry = self.entries.get_mut(key)?;
         entry.freq = entry.freq.saturating_add(1).min(3);
-        Some(Arc::clone(&entry.list))
+        Some(entry.value.clone())
     }
 
-    fn insert(&mut self, key: ColdCacheKey, list: Arc<PostingList>, bytes: usize) {
+    fn insert(&mut self, key: ColdCacheKey, value: V, bytes: usize) {
         if self.max_bytes == 0 || bytes > self.max_bytes {
             return;
         }
         if let Some(existing) = self.entries.get_mut(&key) {
             existing.freq = existing.freq.saturating_add(1).min(3);
-            existing.list = list;
+            existing.value = value;
             return;
         }
         while self.total_bytes().saturating_add(bytes) > self.max_bytes {
@@ -78,7 +81,7 @@ impl S3FifoState {
             self.entries.insert(
                 key,
                 S3CacheEntry {
-                    list,
+                    value,
                     bytes,
                     freq: 0,
                     in_main: true,
@@ -90,7 +93,7 @@ impl S3FifoState {
             self.entries.insert(
                 key,
                 S3CacheEntry {
-                    list,
+                    value,
                     bytes,
                     freq: 0,
                     in_main: false,
@@ -199,14 +202,14 @@ impl S3FifoState {
         });
     }
 
-    fn invalidate_index(&mut self, table_id: TableId, vidx_id: u32) {
-        self.invalidate_matching(|tid, vid| tid == table_id && vid == vidx_id);
+    fn invalidate_index(&mut self, table_id: TableId, idx_id: u32) {
+        self.invalidate_matching(|tid, vid| tid == table_id && vid == idx_id);
     }
 }
 
 /// Bounded S3-FIFO (Small FIFO + Main FIFO + Ghost queue) cache for Cold Tier 2 posting lists.
 pub struct ColdPostingCache {
-    state: Mutex<S3FifoState>,
+    state: Mutex<S3FifoState<Arc<PostingList>>>,
 }
 
 impl ColdPostingCache {
@@ -243,6 +246,44 @@ impl ColdPostingCache {
     }
 }
 
+/// Bounded S3-FIFO cache for Cold Tier 2 sharded sparse posting buckets.
+pub(crate) struct ColdSparseCache {
+    state: Mutex<S3FifoState<Arc<BTreeMap<u32, SparsePostingList>>>>,
+}
+
+impl ColdSparseCache {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(S3FifoState::new(max_bytes)),
+        }
+    }
+
+    pub fn get(&self, key: &ColdCacheKey) -> Option<Arc<BTreeMap<u32, SparsePostingList>>> {
+        self.state.lock().get(key)
+    }
+
+    pub fn insert(
+        &self,
+        key: ColdCacheKey,
+        bucket: Arc<BTreeMap<u32, SparsePostingList>>,
+        approx_bytes: usize,
+    ) {
+        self.state.lock().insert(key, bucket, approx_bytes);
+    }
+
+    pub fn invalidate_index(&self, table_id: TableId, sidx_id: u32) {
+        self.state.lock().invalidate_index(table_id, sidx_id);
+    }
+
+    pub fn invalidate_table(&self, table_id: TableId) {
+        self.state
+            .lock()
+            .invalidate_matching(|tid, _| tid == table_id);
+    }
+}
+
+use std::collections::BTreeMap;
+
 pub(crate) fn approx_posting_list_mem_bytes(list: &PostingList) -> usize {
     std::mem::size_of::<PostingList>()
         + list.centroid.len() * 4
@@ -255,4 +296,18 @@ pub(crate) fn approx_posting_list_mem_bytes(list: &PostingList) -> usize {
         + list.rabitq4_metas.len()
         + list.std_codes.len()
         + list.std_metas.len()
+}
+
+pub(crate) fn approx_sparse_bucket_mem_bytes(bucket: &BTreeMap<u32, SparsePostingList>) -> usize {
+    bucket
+        .values()
+        .map(|l| {
+            std::mem::size_of::<SparsePostingList>()
+                + l.blocks
+                    .iter()
+                    .map(|b| std::mem::size_of_val(b) + b.doc_ids.len() * 12)
+                    .sum::<usize>()
+        })
+        .sum::<usize>()
+        .max(64)
 }

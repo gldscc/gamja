@@ -5,11 +5,13 @@
 //! dependencies cross this boundary.
 
 pub mod codec;
+mod codec_hybrid;
 mod codec_req_dec;
 mod codec_req_enc;
 mod codec_resp;
 mod codec_schema;
 mod dto;
+mod dto_hybrid;
 pub mod expr;
 pub mod item;
 mod number;
@@ -37,6 +39,12 @@ pub use dto::{
     TableStreamRecord, TransactId, TransactWriteAction, TransactWriteReq, TransactWriteResp,
     VectorQueryReq, VectorQueryResp, VectorSearchHit,
 };
+pub use dto_hybrid::{
+    ExecutionPath, FusionStrategy, HybridQueryReq, HybridQueryResp, HybridScoredItem,
+    MAX_HYBRID_EF_SEARCH, MAX_PAYLOAD_LIST_LEN, MAX_PAYLOAD_PREDICATE_DEPTH, MAX_PAYLOAD_STR_BYTES,
+    MAX_RRF_K, MAX_TEXT_QUERY_BYTES, MultiVectorQueryReq, MultiVectorQueryResp, PayloadPredicate,
+    PayloadValue, QueryPlanInfo, ScoredTableItem,
+};
 pub use expr::{
     ConditionExpr, DeleteItemReq, DeleteItemResp, FilterExpr, GetItemReq, GetItemResp,
     KeyCondition, MAX_EXPR_ATTR_NAMES, MAX_EXPR_ATTR_VALUES, MAX_EXPR_BYTES, MAX_QUERY_LIMIT,
@@ -45,17 +53,20 @@ pub use expr::{
 };
 pub use item::{
     AttributeValue, Item, KeyScalar, MAX_ATTRIBUTE_DEPTH, MAX_COLLECTION_LEN,
-    MAX_ITEM_ATTR_NAME_BYTES, MAX_ITEM_BYTES, MAX_NUMBER_EXPONENT, MAX_NUMBER_STR_BYTES,
-    MAX_PARTITION_KEY_BYTES, MAX_SORT_KEY_BYTES, TableKey, cmp_number_str, encode_canonical_number,
-    validate_item,
+    MAX_ITEM_ATTR_NAME_BYTES, MAX_ITEM_BYTES, MAX_MULTI_VECTOR_DIM, MAX_MULTI_VECTOR_TOKENS,
+    MAX_NUMBER_EXPONENT, MAX_NUMBER_STR_BYTES, MAX_PARTITION_KEY_BYTES, MAX_SORT_KEY_BYTES,
+    MAX_SPARSE_TERMS, TableKey, cmp_number_str, encode_canonical_number, validate_item,
 };
 pub use partition::{PartitionDirectorySnapshot, PartitionId, PartitionRange};
 pub use ports::{PartitionDirectoryPort, StreamConsumerPort, TablePort, VectorSearchPort};
 pub use schema::{
     AttributeType, DistanceMetric, GlobalSecondaryIndex, KeyAttribute, KeySchema,
-    LocalSecondaryIndex, MAX_GSIS_PER_TABLE, MAX_LSIS_PER_TABLE, MAX_PARTITION_BOUNDARY_BYTES,
-    MAX_PARTITIONS_PER_TABLE, MAX_PROJECTION_ATTRS, MAX_SCHEMA_ATTR_NAME_BYTES,
-    MAX_TABLE_NAME_BYTES, MAX_VECTOR_DIMENSION, MAX_VECTOR_INDEXES_PER_TABLE, MAX_VECTOR_NLIST,
-    MIN_TABLE_NAME_BYTES, Projection, ProvisionedThroughput, QuantizationKind, TableId, TableName,
-    TableSchema, TtlSpec, VectorIndexSpec,
+    LocalSecondaryIndex, MAX_GSIS_PER_TABLE, MAX_LSIS_PER_TABLE, MAX_MULTI_VECTOR_DIMENSION,
+    MAX_MULTI_VECTOR_INDEXES_PER_TABLE, MAX_PARTITION_BOUNDARY_BYTES, MAX_PARTITIONS_PER_TABLE,
+    MAX_PAYLOAD_INDEXES_PER_TABLE, MAX_PROJECTION_ATTRS, MAX_SCHEMA_ATTR_NAME_BYTES,
+    MAX_SPARSE_INDEXES_PER_TABLE, MAX_TABLE_NAME_BYTES, MAX_VECTOR_DIMENSION,
+    MAX_VECTOR_INDEXES_PER_TABLE, MAX_VECTOR_NLIST, MIN_TABLE_NAME_BYTES, MultiVectorIndexSpec,
+    PayloadFieldType, PayloadIndexSpec, Projection, ProvisionedThroughput, QuantizationKind,
+    SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableId, TableName, TableSchema, TtlSpec,
+    VectorCompression, VectorIndexSpec,
 };

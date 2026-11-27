@@ -11,6 +11,10 @@ use crate::{
     autopilot_service::{AskRequest, AutopilotService, RejectRequest, TicketIngestPayload},
     config::ConsoleConfig,
     ops_proxy::{HookTestRequest, OpsProxyService},
+    table_view::{
+        ConsoleHybridSearchRequest, ConsoleMultiVecSearchRequest, execute_hybrid_search,
+        execute_multivec_search,
+    },
 };
 use auth::Authority;
 use bytes::Bytes;
@@ -356,10 +360,55 @@ impl RouterState {
                 let ops = self.ops.clone();
                 to_val(run_blocking(move || ops.erasure_summary()).await?)?
             }
+            ("POST", p) if p.starts_with("/console/api/tables/") => {
+                self.handle_table_search(p, &body_bytes).await?
+            }
             _ => return Err(Error::NotFound),
         };
 
         json_response(&val)
+    }
+
+    async fn handle_table_search(
+        &self,
+        path: &str,
+        body_bytes: &[u8],
+    ) -> Result<serde_json::Value> {
+        let rest = path
+            .strip_prefix("/console/api/tables/")
+            .ok_or(Error::NotFound)?;
+        let provider = self.ops.provider().clone();
+        if let Some(table_name) = rest.strip_suffix("/hybrid-search") {
+            validate_segment_id(table_name)?;
+            let table = table_name.to_owned();
+            let req: ConsoleHybridSearchRequest = parse_json(body_bytes)?;
+            let resp = run_blocking(move || {
+                execute_hybrid_search(
+                    provider.agent_pool(),
+                    provider.controller_client(),
+                    &table,
+                    req,
+                )
+            })
+            .await?;
+            return to_val(resp);
+        }
+        if let Some(table_name) = rest.strip_suffix("/multivec-search") {
+            validate_segment_id(table_name)?;
+            let table = table_name.to_owned();
+            let req: ConsoleMultiVecSearchRequest = parse_json(body_bytes)?;
+            let resp = run_blocking(move || {
+                execute_multivec_search(
+                    provider.agent_pool(),
+                    provider.controller_client(),
+                    &table,
+                    req,
+                )
+            })
+            .await?;
+            return to_val(resp);
+        }
+        Err(Error::NotFound)
     }
 
     async fn handle_sse(&self, query: &str) -> Result<Response<BoxBody>> {
@@ -475,6 +524,7 @@ fn is_wave2_route(path: &str) -> bool {
         || path == "/console/api/hooks"
         || path.starts_with("/console/api/hooks/")
         || path.starts_with("/console/api/ops/")
+        || path.starts_with("/console/api/tables/")
 }
 
 async fn run_blocking<T, F>(f: F) -> Result<T>

@@ -1,12 +1,18 @@
 //! DynamoDB JSON 1.0 schema codec (`CreateTable` and `TableDescription`).
 
+#[path = "dynamo_schema_ext.rs"]
+mod dynamo_schema_ext;
+
 use crate::error::DynamoError;
 use contracts::table::{
     AttributeType, DistanceMetric, GlobalSecondaryIndex, KeyAttribute, KeySchema,
     LocalSecondaryIndex, Projection, ProvisionedThroughput, QuantizationKind, TableId, TableName,
     TableSchema, TtlSpec, VectorIndexSpec,
 };
-use serde_json::Value;
+use dynamo_schema_ext::{
+    append_extended_indexes, decode_multi_vector_index, decode_payload_index, decode_sparse_index,
+};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -100,15 +106,26 @@ pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSchema, usi
         }
     }
 
-    let mut vector_indexes = Vec::new();
-    if let Some(raw_vecs) = obj.get("VectorIndexes") {
-        let arr = raw_vecs
-            .as_array()
-            .ok_or_else(|| DynamoError::validation("VectorIndexes must be an array"))?;
-        for entry in arr {
-            vector_indexes.push(decode_vector_index(entry)?);
-        }
-    }
+    let vector_indexes = decode_index_array(
+        obj.get("VectorIndexes"),
+        "VectorIndexes",
+        decode_vector_index,
+    )?;
+    let sparse_indexes = decode_index_array(
+        obj.get("SparseIndexes"),
+        "SparseIndexes",
+        decode_sparse_index,
+    )?;
+    let payload_indexes = decode_index_array(
+        obj.get("PayloadIndexes"),
+        "PayloadIndexes",
+        decode_payload_index,
+    )?;
+    let multi_vector_indexes = decode_index_array(
+        obj.get("MultiVectorIndexes"),
+        "MultiVectorIndexes",
+        decode_multi_vector_index,
+    )?;
 
     let ttl = match obj.get("TimeToLiveSpecification") {
         Some(raw) => {
@@ -159,6 +176,9 @@ pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSchema, usi
         lsis,
         gsis,
         vector_indexes,
+        sparse_indexes,
+        payload_indexes,
+        multi_vector_indexes,
         ttl,
         throughput,
         created_at_ms: now_ms,
@@ -286,6 +306,48 @@ fn decode_projection(val: Option<&Value>) -> Result<Projection, DynamoError> {
     }
 }
 
+fn decode_index_array<T>(
+    raw: Option<&Value>,
+    field: &str,
+    decode: fn(&Value) -> Result<T, DynamoError>,
+) -> Result<Vec<T>, DynamoError> {
+    let Some(val) = raw else {
+        return Ok(Vec::new());
+    };
+    let arr = val
+        .as_array()
+        .ok_or_else(|| DynamoError::validation(format!("{field} must be an array")))?;
+    arr.iter().map(decode).collect()
+}
+
+fn first_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+}
+
+fn parse_distance_metric(raw: Option<&str>) -> Result<DistanceMetric, DynamoError> {
+    match raw.unwrap_or("COSINE").to_ascii_uppercase().as_str() {
+        "COSINE" => Ok(DistanceMetric::Cosine),
+        "DOT" => Ok(DistanceMetric::Dot),
+        "L2" | "EUCLIDEAN" => Ok(DistanceMetric::L2),
+        other => Err(DynamoError::validation(format!(
+            "unsupported DistanceMetric '{other}'"
+        ))),
+    }
+}
+
+fn parse_quantization(raw: Option<&str>) -> Result<QuantizationKind, DynamoError> {
+    match raw.unwrap_or("FLOAT32").to_ascii_uppercase().as_str() {
+        "FLOAT32" | "F32" => Ok(QuantizationKind::Float32),
+        "FLOAT16" | "F16" => Ok(QuantizationKind::Float16),
+        "INT8" | "INT8SCALAR" | "INT8_SCALAR" => Ok(QuantizationKind::Int8Scalar),
+        "RABITQ4" | "RABITQ" => Ok(QuantizationKind::RaBitQ4),
+        other => Err(DynamoError::validation(format!(
+            "unsupported Quantization '{other}'"
+        ))),
+    }
+}
+
 fn decode_vector_index(val: &Value) -> Result<VectorIndexSpec, DynamoError> {
     let obj = val
         .as_object()
@@ -304,39 +366,8 @@ fn decode_vector_index(val: &Value) -> Result<VectorIndexSpec, DynamoError> {
         .ok_or_else(|| DynamoError::validation("VectorIndex requires Dimension"))?;
     let dimension = u16::try_from(dim_u64)
         .map_err(|_| DynamoError::validation("VectorIndex Dimension exceeds u16"))?;
-    let metric = match obj
-        .get("DistanceMetric")
-        .and_then(Value::as_str)
-        .unwrap_or("COSINE")
-        .to_ascii_uppercase()
-        .as_str()
-    {
-        "COSINE" => DistanceMetric::Cosine,
-        "DOT" => DistanceMetric::Dot,
-        "L2" | "EUCLIDEAN" => DistanceMetric::L2,
-        other => {
-            return Err(DynamoError::validation(format!(
-                "unsupported DistanceMetric '{other}'"
-            )));
-        }
-    };
-    let quantization = match obj
-        .get("Quantization")
-        .and_then(Value::as_str)
-        .unwrap_or("FLOAT32")
-        .to_ascii_uppercase()
-        .as_str()
-    {
-        "FLOAT32" | "F32" => QuantizationKind::Float32,
-        "FLOAT16" | "F16" => QuantizationKind::Float16,
-        "INT8" | "INT8SCALAR" | "INT8_SCALAR" => QuantizationKind::Int8Scalar,
-        "RABITQ4" | "RABITQ" => QuantizationKind::RaBitQ4,
-        other => {
-            return Err(DynamoError::validation(format!(
-                "unsupported Quantization '{other}'"
-            )));
-        }
-    };
+    let metric = parse_distance_metric(obj.get("DistanceMetric").and_then(Value::as_str))?;
+    let quantization = parse_quantization(obj.get("Quantization").and_then(Value::as_str))?;
     let nlist_u64 = obj.get("Nlist").and_then(Value::as_u64).unwrap_or(16);
     let nlist = u16::try_from(nlist_u64)
         .map_err(|_| DynamoError::validation("VectorIndex Nlist exceeds u16"))?;
@@ -443,6 +474,7 @@ pub fn encode_table_description(
             .collect();
         desc["VectorIndexes"] = Value::Array(vec_json);
     }
+    append_extended_indexes(&mut desc, schema);
     if let Some(ttl) = &schema.ttl {
         desc["TimeToLiveDescription"] = serde_json::json!({
             "AttributeName": ttl.attr_name,

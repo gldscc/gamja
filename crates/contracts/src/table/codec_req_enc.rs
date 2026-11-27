@@ -323,6 +323,14 @@ impl Writer<'_> {
                 self.u8(20);
                 self.u64(id.0);
             }
+            TableRpcRequest::HybridQuery(r) => {
+                self.u8(21);
+                self.write_hybrid_query_req(r)?;
+            }
+            TableRpcRequest::MultiVectorQuery(r) => {
+                self.u8(22);
+                self.write_multi_vector_query_req(r)?;
+            }
         }
         Ok(())
     }

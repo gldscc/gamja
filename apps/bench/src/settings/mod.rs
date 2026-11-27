@@ -3,7 +3,7 @@ use serde::Serialize;
 use std::{env, ffi::OsString, path::PathBuf};
 
 pub const MAX_ITERATIONS: usize = 100_000;
-pub const USAGE: &str = "Usage: gamja-bench <NEW-directory> [--iterations N] [--bytes N] [--groups N]\n  [--range-bytes N] [--seed N] [--cache-bytes N] [--capacity-bytes N] [--json] [--native]\n\nSerial closed-loop native storage API benchmark over a NEW regular sparse image.\nExisting paths are always refused. Real block devices, network and production SLOs are not measured.";
+pub const USAGE: &str = "Usage: gamja-bench <NEW-directory> [--iterations N] [--bytes N] [--groups N]\n  [--range-bytes N] [--seed N] [--cache-bytes N] [--capacity-bytes N] [--json] [--native] [--vector-bench]\n\nSerial closed-loop native storage API benchmark (or ANN/Hybrid/MaxSim benchmark with --vector-bench) over a NEW regular sparse image.\nExisting paths are always refused. Real block devices, network and production SLOs are not measured.";
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Settings {
@@ -23,6 +23,7 @@ pub struct Args {
     pub directory: PathBuf,
     pub settings: Settings,
     pub json: bool,
+    pub vector_bench: bool,
 }
 
 pub fn arguments() -> Result<Option<Args>> {
@@ -50,6 +51,7 @@ fn parse(arguments: Vec<OsString>) -> Result<Option<Args>> {
     let mut seed = 1;
     let mut metadata_cache_bytes = 4 * 1024 * 1024;
     let mut json = false;
+    let mut vector_bench = false;
     let mut capacity_bytes = None;
     let mut i = 1;
     let mut seen = std::collections::BTreeSet::new();
@@ -58,9 +60,11 @@ fn parse(arguments: Vec<OsString>) -> Result<Option<Args>> {
         if !seen.insert(option) {
             return Err("duplicate option".into());
         }
-        if option == "--json" || option == "--native" {
+        if option == "--json" || option == "--native" || option == "--vector-bench" {
             if option == "--json" {
                 json = true;
+            } else if option == "--vector-bench" {
+                vector_bench = true;
             }
             i += 1;
             continue;
@@ -96,6 +100,7 @@ fn parse(arguments: Vec<OsString>) -> Result<Option<Args>> {
         directory: PathBuf::from(directory),
         settings,
         json,
+        vector_bench,
     }))
 }
 impl Settings {

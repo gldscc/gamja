@@ -1,0 +1,533 @@
+use crate::{
+    engine::{TableEngine, hybrid_codec::ColdSparseManifest},
+    keys,
+    workers::SpfreshMaintainer,
+};
+use contracts::table::{
+    AttributeType, AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, ConditionExpr,
+    DeleteItemReq, DistanceMetric, ExecutionPath, FusionStrategy, HybridQueryReq, Item,
+    KeyAttribute, KeyScalar, KeySchema, MultiVectorIndexSpec, MultiVectorQueryReq,
+    PayloadFieldType, PayloadIndexSpec, PayloadPredicate, PayloadValue, ProvisionedThroughput,
+    PutItemReq, QuantizationKind, ReturnValues, SparseIndexSpec, SparseMetric, SparseTokenizerMode,
+    TableId, TableKey, TablePort, TableSchema, TransactWriteAction, TransactWriteReq, UpdateExpr,
+    UpdateItemReq, VectorIndexSpec, VectorSearchPort,
+};
+use model::{Error, Result};
+use std::{collections::BTreeMap, sync::Arc};
+use volume::{Limits, Store, device::Group, extent::EXTENT_REF_PREFIX};
+
+fn open_test_store(path: &std::path::Path, size_bytes: u64) -> Result<Arc<Store>> {
+    let group = Group::create_image(path, size_bytes)?;
+    Ok(Arc::new(Store::new(group, Limits::default())?))
+}
+
+fn hybrid_schema(id: TableId, name: &str) -> TableSchema {
+    TableSchema {
+        id,
+        name: name.to_owned(),
+        key_schema: KeySchema {
+            partition_key: KeyAttribute {
+                name: "pk".to_owned(),
+                kind: AttributeType::String,
+            },
+            sort_key: Some(KeyAttribute {
+                name: "sk".to_owned(),
+                kind: AttributeType::Number,
+            }),
+        },
+        lsis: Vec::new(),
+        gsis: Vec::new(),
+        vector_indexes: vec![VectorIndexSpec {
+            name: "dense_idx".to_owned(),
+            vector_attr: "emb".to_owned(),
+            dimension: 4,
+            metric: DistanceMetric::Cosine,
+            quantization: QuantizationKind::RaBitQ4,
+            nlist: 4,
+        }],
+        sparse_indexes: vec![
+            SparseIndexSpec {
+                name: "bm25_idx".to_owned(),
+                attribute: "body".to_owned(),
+                metric: SparseMetric::Bm25 {
+                    k1_millis: 1200,
+                    b_millis: 750,
+                },
+                tokenizer: SparseTokenizerMode::UnicodeWordCjk2Gram,
+            },
+            SparseIndexSpec {
+                name: "splade_idx".to_owned(),
+                attribute: "sv".to_owned(),
+                metric: SparseMetric::DotProduct,
+                tokenizer: SparseTokenizerMode::PreTokenizedSparse,
+            },
+        ],
+        payload_indexes: vec![
+            PayloadIndexSpec {
+                name: "p_cat".to_owned(),
+                attribute: "category".to_owned(),
+                field_type: PayloadFieldType::Keyword,
+            },
+            PayloadIndexSpec {
+                name: "p_price".to_owned(),
+                attribute: "price".to_owned(),
+                field_type: PayloadFieldType::Numeric,
+            },
+            PayloadIndexSpec {
+                name: "p_active".to_owned(),
+                attribute: "active".to_owned(),
+                field_type: PayloadFieldType::Bool,
+            },
+            PayloadIndexSpec {
+                name: "p_tags".to_owned(),
+                attribute: "tags".to_owned(),
+                field_type: PayloadFieldType::TagSet,
+            },
+        ],
+        multi_vector_indexes: vec![
+            MultiVectorIndexSpec {
+                name: "mv_f32".to_owned(),
+                attribute: "mv_exact".to_owned(),
+                dimensions: 4,
+                metric: DistanceMetric::Dot,
+                compression: QuantizationKind::Float32,
+            },
+            MultiVectorIndexSpec {
+                name: "mv_rq4".to_owned(),
+                attribute: "mv_quant".to_owned(),
+                dimensions: 8,
+                metric: DistanceMetric::Dot,
+                compression: QuantizationKind::RaBitQ4,
+            },
+        ],
+        ttl: None,
+        throughput: ProvisionedThroughput::default(),
+        created_at_ms: 1_700_000_000_000,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_hybrid_item(
+    pk: &str,
+    sk: i64,
+    emb: [f32; 4],
+    body: &str,
+    sv: Vec<(u32, f32)>,
+    category: &str,
+    price: i64,
+    active: bool,
+    tags: &[&str],
+) -> Item {
+    let mut item = BTreeMap::new();
+    item.insert("pk".into(), AttributeValue::S(pk.into()));
+    item.insert("sk".into(), AttributeValue::N(sk.to_string()));
+    item.insert("emb".into(), AttributeValue::V(emb.to_vec()));
+    item.insert("body".into(), AttributeValue::S(body.into()));
+    item.insert("sv".into(), AttributeValue::SparseVector(sv));
+    item.insert("category".into(), AttributeValue::S(category.into()));
+    item.insert("price".into(), AttributeValue::N(price.to_string()));
+    item.insert("active".into(), AttributeValue::Bool(active));
+    item.insert(
+        "tags".into(),
+        AttributeValue::Ss(tags.iter().map(|s| (*s).to_owned()).collect()),
+    );
+    item.insert(
+        "mv_exact".into(),
+        AttributeValue::MultiVector(vec![emb.to_vec(), vec![0.0, 1.0, 0.0, 0.0]]),
+    );
+    item.insert(
+        "mv_quant".into(),
+        AttributeValue::MultiVector(vec![
+            vec![emb[0], emb[1], emb[2], emb[3], 0.0, 0.0, 0.0, 0.0],
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        ]),
+    );
+    item
+}
+
+#[test]
+fn hybrid_atomic_crud_cjk_sv_multivec_and_reopen_durability() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("hybrid-crud.img"), 32 << 20)?;
+    let tid = TableId(701);
+    let schema = hybrid_schema(tid, "hybrid-crud");
+
+    {
+        let engine = TableEngine::new(store.clone());
+        engine.create_table(&schema)?;
+
+        engine.put_item(&PutItemReq {
+            table_id: tid,
+            item: make_hybrid_item(
+                "doc",
+                1,
+                [1.0, 0.0, 0.0, 0.0],
+                "서울역 고속철도 rust storage engine",
+                vec![(10, 2.5), (20, 0.8)],
+                "tech",
+                120,
+                true,
+                &["rust", "storage"],
+            ),
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+
+        engine.batch_write(&BatchWriteReq {
+            tables: vec![BatchWriteTableOps {
+                table_id: tid,
+                ops: vec![
+                    BatchWriteOp::Put(make_hybrid_item(
+                        "doc",
+                        2,
+                        [0.0, 1.0, 0.0, 0.0],
+                        "東京タワー 展望台 python web",
+                        vec![(10, 0.2), (30, 3.0)],
+                        "travel",
+                        50,
+                        false,
+                        &["travel", "tokyo"],
+                    )),
+                    BatchWriteOp::Put(make_hybrid_item(
+                        "doc",
+                        3,
+                        [0.7, 0.7, 0.0, 0.0],
+                        "rust async nvme storage 東京タワー",
+                        vec![(20, 1.9), (30, 1.1)],
+                        "tech",
+                        200,
+                        true,
+                        &["rust", "nvme"],
+                    )),
+                ],
+            }],
+        })?;
+
+        // Failed conditional put must leave all indexes untouched.
+        let cond_fail = engine.put_item(&PutItemReq {
+            table_id: tid,
+            item: make_hybrid_item(
+                "doc",
+                99,
+                [0.0, 0.0, 1.0, 0.0],
+                "forbidden",
+                vec![(99, 9.0)],
+                "bad",
+                1,
+                true,
+                &["bad"],
+            ),
+            condition: Some(ConditionExpr {
+                expression: "attribute_exists(pk)".into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::new(),
+            }),
+            return_values: ReturnValues::None,
+        });
+        assert!(matches!(cond_fail, Err(Error::Conflict(_))));
+
+        // Verify 1-hop `\x82ext/svec/` and `\x82ext/mv/` extents exist.
+        let snap = store.snapshot()?;
+        let sidx_id = keys::deterministic_index_id("bm25_idx");
+        let svec_pfx = keys::sparse_extent_index_prefix(tid, sidx_id)?;
+        let mut svec_count = 0usize;
+        crate::engine::store_io::scan_snapshot_prefix(&snap, &svec_pfx, None, true, |k, _| {
+            assert!(k.starts_with(EXTENT_REF_PREFIX));
+            svec_count += 1;
+            Ok(true)
+        })?;
+        assert!(svec_count > 0);
+        drop(snap);
+
+        // Update item 2 via UpdateItem and add item 4 via TransactWrite, then delete item 2.
+        engine.update_item(&UpdateItemReq {
+            table_id: tid,
+            key: TableKey {
+                pk: KeyScalar::String("doc".into()),
+                sk: Some(KeyScalar::Number("2".into())),
+            },
+            update: UpdateExpr {
+                expression: "SET body = :b, price = :p".into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([
+                    (
+                        ":b".into(),
+                        AttributeValue::S("東京タワー updated guide".into()),
+                    ),
+                    (":p".into(), AttributeValue::N("75".into())),
+                ]),
+            },
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+
+        engine.transact_write(&TransactWriteReq {
+            client_request_token: Some("hybrid-tx-1".into()),
+            items: vec![TransactWriteAction::Put {
+                table_id: tid,
+                item: make_hybrid_item(
+                    "doc",
+                    4,
+                    [0.0, 0.0, 0.0, 1.0],
+                    "distributed storage consensus",
+                    vec![(40, 2.0)],
+                    "systems",
+                    300,
+                    true,
+                    &["consensus"],
+                ),
+                condition: None,
+            }],
+        })?;
+
+        engine.delete_item(&DeleteItemReq {
+            table_id: tid,
+            key: TableKey {
+                pk: KeyScalar::String("doc".into()),
+                sk: Some(KeyScalar::Number("2".into())),
+            },
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+    }
+
+    // Reopen fresh TableEngine from persisted volume::Store and verify all query paths!
+    let reopened = TableEngine::new(store.clone());
+
+    // 1. Hybrid RRF with CJK text ("서울역") + dense vector.
+    let cjk_res = reopened.hybrid_query(&HybridQueryReq {
+        table_id: tid,
+        dense_index: Some("dense_idx".into()),
+        dense_vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+        sparse_index: Some("bm25_idx".into()),
+        sparse_vector: None,
+        text_query: Some("서울역 rust".into()),
+        fusion: FusionStrategy::Rrf { k: 60 },
+        payload_filter: None,
+        top_k: 3,
+        nprobe: Some(4),
+        ef_search: None,
+        consistent_read: false,
+        include_item: true,
+        explain: true,
+    })?;
+    assert_eq!(cjk_res.items[0].key.sk, Some(KeyScalar::Number("1".into())));
+    assert!(cjk_res.items[0].dense_rank.is_some());
+    assert!(cjk_res.items[0].sparse_rank.is_some());
+    assert_eq!(
+        cjk_res.plan.expect("plan").execution_path,
+        ExecutionPath::HybridRrf
+    );
+
+    // 2. Explicit SV DotProduct + WeightedLinear fusion + Payload TagContainsAny filter.
+    let sv_res = reopened.hybrid_query(&HybridQueryReq {
+        table_id: tid,
+        dense_index: Some("dense_idx".into()),
+        dense_vector: Some(vec![0.7, 0.7, 0.0, 0.0]),
+        sparse_index: Some("splade_idx".into()),
+        sparse_vector: Some(vec![(20, 1.0), (30, 1.0)]),
+        text_query: None,
+        fusion: FusionStrategy::WeightedLinear {
+            dense_weight: 0.4,
+            sparse_weight: 0.6,
+        },
+        payload_filter: Some(PayloadPredicate::And(vec![
+            PayloadPredicate::BoolEq {
+                attribute: "active".into(),
+                value: true,
+            },
+            PayloadPredicate::Range {
+                attribute: "price".into(),
+                min: Some(150.0),
+                max: Some(250.0),
+            },
+        ])),
+        top_k: 5,
+        nprobe: Some(4),
+        ef_search: None,
+        consistent_read: false,
+        include_item: true,
+        explain: true,
+    })?;
+    assert_eq!(sv_res.items.len(), 1);
+    assert_eq!(sv_res.items[0].key.sk, Some(KeyScalar::Number("3".into())));
+    assert_eq!(
+        sv_res.plan.expect("plan").execution_path,
+        ExecutionPath::PayloadPreFilterExact
+    );
+
+    // 3. MultiVector ExactF32 and RaBitQ4 MaxSim queries (deleted doc 2 must not appear).
+    let mv_exact = reopened.multi_vector_query(&MultiVectorQueryReq {
+        table_id: tid,
+        index_name: "mv_f32".into(),
+        query_vectors: vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]],
+        payload_filter: Some(PayloadPredicate::TagContainsAny {
+            attribute: "tags".into(),
+            tags: vec!["rust".into()],
+        }),
+        top_k: 5,
+        consistent_read: false,
+        include_item: false,
+        explain: true,
+    })?;
+    assert_eq!(mv_exact.items.len(), 2);
+    assert_eq!(
+        mv_exact.items[0].key.sk,
+        Some(KeyScalar::Number("1".into()))
+    );
+    assert_eq!(
+        mv_exact.plan.expect("plan").execution_path,
+        ExecutionPath::MultiVectorMaxSim
+    );
+
+    let mv_rq4 = reopened.multi_vector_query(&MultiVectorQueryReq {
+        table_id: tid,
+        index_name: "mv_rq4".into(),
+        query_vectors: vec![
+            vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        ],
+        payload_filter: None,
+        top_k: 5,
+        consistent_read: false,
+        include_item: false,
+        explain: false,
+    })?;
+    assert_eq!(mv_rq4.items.len(), 3);
+    assert_eq!(mv_rq4.items[0].key.sk, Some(KeyScalar::Number("4".into())));
+
+    // 4. delete_table must remove all `\x82ext/svec/` and `\x82ext/mv/` keys cleanly.
+    reopened.delete_table(tid)?;
+    let snap = store.snapshot()?;
+    let mut leftover = 0usize;
+    crate::engine::store_io::scan_snapshot_prefix(
+        &snap,
+        &keys::sparse_extent_table_prefix(tid)?,
+        None,
+        true,
+        |_, _| {
+            leftover += 1;
+            Ok(true)
+        },
+    )?;
+    crate::engine::store_io::scan_snapshot_prefix(
+        &snap,
+        &keys::mv_extent_table_prefix(tid)?,
+        None,
+        true,
+        |_, _| {
+            leftover += 1;
+            Ok(true)
+        },
+    )?;
+    assert_eq!(leftover, 0);
+    let _ = ColdSparseManifest::meta_key(tid, 1)?;
+    Ok(())
+}
+
+#[test]
+fn cost_based_payload_optimizer_switches_prefilter_vs_postfilter_ivf_bitmap() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("optimizer.img"), 64 << 20)?;
+    let engine = TableEngine::new(store);
+    let tid = TableId(702);
+    let schema = hybrid_schema(tid, "optimizer-tbl");
+    engine.create_table(&schema)?;
+
+    // Insert 400 items: 3 with category="needle" (<1% = 0.75%), 397 with category="haystack" (~99%).
+    for batch_start in (0..400usize).step_by(20) {
+        let ops = (batch_start..batch_start + 20)
+            .map(|i| {
+                let is_needle = i < 3;
+                let angle = (i as f32) * 0.015;
+                let emb = [angle.cos(), angle.sin(), 0.1, 0.0];
+                let cat = if is_needle { "needle" } else { "haystack" };
+                let body = if is_needle {
+                    "needle rare signal"
+                } else {
+                    "haystack bulk document"
+                };
+                BatchWriteOp::Put(make_hybrid_item(
+                    "p",
+                    i as i64,
+                    emb,
+                    body,
+                    vec![(1, 1.0)],
+                    cat,
+                    i as i64,
+                    true,
+                    &[cat],
+                ))
+            })
+            .collect();
+        engine.batch_write(&BatchWriteReq {
+            tables: vec![BatchWriteTableOps { table_id: tid, ops }],
+        })?;
+    }
+
+    // Compact dense vectors into SPFresh IVF posting lists!
+    SpfreshMaintainer::new(&engine).maintain_once(tid, "dense_idx")?;
+
+    // <1% high-selectivity -> PreFilterExact
+    let pre = engine.hybrid_query(&HybridQueryReq {
+        table_id: tid,
+        dense_index: Some("dense_idx".into()),
+        dense_vector: Some(vec![1.0, 0.0, 0.1, 0.0]),
+        sparse_index: Some("bm25_idx".into()),
+        sparse_vector: None,
+        text_query: Some("needle".into()),
+        fusion: FusionStrategy::Rrf { k: 60 },
+        payload_filter: Some(PayloadPredicate::Eq {
+            attribute: "category".into(),
+            value: PayloadValue::Keyword("needle".into()),
+        }),
+        top_k: 5,
+        nprobe: Some(4),
+        ef_search: None,
+        consistent_read: false,
+        include_item: true,
+        explain: true,
+    })?;
+    let pre_plan = pre.plan.expect("explain plan");
+    assert_eq!(
+        pre_plan.execution_path,
+        ExecutionPath::PayloadPreFilterExact
+    );
+    assert_eq!(pre_plan.estimated_candidates, 3);
+    assert!(pre_plan.selectivity_bps < 100);
+    assert_eq!(pre.items.len(), 3);
+
+    // High match count (397/400 = 99.25%) -> PostFilterIvfBitmap
+    let post = engine.hybrid_query(&HybridQueryReq {
+        table_id: tid,
+        dense_index: Some("dense_idx".into()),
+        dense_vector: Some(vec![1.0, 0.0, 0.1, 0.0]),
+        sparse_index: Some("bm25_idx".into()),
+        sparse_vector: None,
+        text_query: Some("haystack".into()),
+        fusion: FusionStrategy::Rrf { k: 60 },
+        payload_filter: Some(PayloadPredicate::Eq {
+            attribute: "category".into(),
+            value: PayloadValue::Keyword("haystack".into()),
+        }),
+        top_k: 5,
+        nprobe: Some(4),
+        ef_search: None,
+        consistent_read: false,
+        include_item: true,
+        explain: true,
+    })?;
+    let post_plan = post.plan.expect("explain plan");
+    assert_eq!(post_plan.execution_path, ExecutionPath::PostFilterIvfBitmap);
+    assert_eq!(post_plan.estimated_candidates, 397);
+    assert!(post_plan.selectivity_bps > 9000);
+    assert_eq!(post.items.len(), 5);
+    for hit in &post.items {
+        let item = hit.item.as_ref().expect("item");
+        assert_eq!(
+            item.get("category"),
+            Some(&AttributeValue::S("haystack".into()))
+        );
+    }
+    Ok(())
+}

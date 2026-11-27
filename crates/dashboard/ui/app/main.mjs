@@ -196,6 +196,24 @@ const state = {
   autopilotAuditPage: 1,
   eventsStreaming: false,
   eventSource: null,
+  workbenchMode: 'hybrid',
+  workbenchTable: '',
+  workbenchDenseIndex: '',
+  workbenchDenseVec: '',
+  workbenchSparseIndex: '',
+  workbenchTextQuery: '',
+  workbenchFusion: 'rrf',
+  workbenchMultiVecIndex: '',
+  workbenchMultiVec: '[[0.1, 0.2], [0.3, 0.4]]',
+  workbenchPayloadAttr: '',
+  workbenchPayloadOp: '',
+  workbenchPayloadVal: '',
+  workbenchPayloadMax: '',
+  workbenchTopK: 10,
+  workbenchExplain: true,
+  workbenchBusy: false,
+  workbenchError: '',
+  workbenchResult: null,
 };
 
 const portal = createPortal({
@@ -284,6 +302,9 @@ function updateSession(session) {
     state.autopilotStatus = null;
     state.autopilotAnswer = null;
     state.autopilotBusy = false;
+    state.workbenchError = '';
+    state.workbenchResult = null;
+    state.workbenchBusy = false;
     closeQuickOpen();
     state.lastMarkup = '';
     $('view').replaceChildren();
@@ -795,6 +816,110 @@ async function refreshOpsAndAutopilot(signal) {
 }
 
 $('view').addEventListener('submit', async (event) => {
+  if (event.target.id === 'workbench-query-form') {
+    event.preventDefault();
+    if (!state.session || state.workbenchBusy) return;
+    const tableName = $('wb-table')?.value || state.workbenchTable || state.selectedTable || '';
+    if (!tableName) return;
+    state.workbenchTable = tableName;
+    state.workbenchTopK = Math.max(1, Math.min(1024, Number($('wb-top-k')?.value) || 10));
+    state.workbenchExplain = $('wb-explain')?.checked !== false;
+    state.workbenchPayloadAttr = $('wb-payload-attr')?.value || '';
+    state.workbenchPayloadOp = $('wb-payload-op')?.value || '';
+    state.workbenchPayloadVal = $('wb-payload-val')?.value?.trim() || '';
+    state.workbenchPayloadMax = $('wb-payload-max')?.value?.trim() || '';
+
+    const parseNumberArray = (raw) => {
+      const trimmed = String(raw || '').trim();
+      if (!trimmed) return null;
+      const parsed = trimmed.startsWith('[')
+        ? JSON.parse(trimmed)
+        : trimmed.split(',').map((v) => Number(v.trim()));
+      if (!Array.isArray(parsed) || !parsed.length || parsed.some((x) => !Number.isFinite(x))) {
+        throw new Error('Vector must contain finite numbers.');
+      }
+      return parsed;
+    };
+
+    const buildPayloadFilter = () => {
+      const attr = state.workbenchPayloadAttr;
+      const op = state.workbenchPayloadOp;
+      const val = state.workbenchPayloadVal;
+      if (!op || !attr) return null;
+      if (op === 'eq') {
+        const num = Number(val);
+        const typed = val !== '' && Number.isFinite(num) && /^-?\d+(\.\d+)?$/.test(val) ? num : val;
+        return { Eq: { attribute: attr, value: typed } };
+      }
+      if (op === 'booleq') {
+        return { BoolEq: { attribute: attr, value: val.toLowerCase() === 'true' } };
+      }
+      if (op === 'range') {
+        const min = val !== '' ? Number(val) : null;
+        const max = state.workbenchPayloadMax !== '' ? Number(state.workbenchPayloadMax) : null;
+        return { Range: { attribute: attr, min, max } };
+      }
+      if (op === 'tag') {
+        const tags = val.split(',').map((s) => s.trim()).filter(Boolean);
+        return { TagContainsAny: { attribute: attr, tags } };
+      }
+      return null;
+    };
+
+    state.workbenchBusy = true;
+    state.workbenchError = '';
+    render();
+    try {
+      const payload_filter = buildPayloadFilter();
+      if (state.workbenchMode === 'multivec') {
+        state.workbenchMultiVecIndex = $('wb-multivec-index')?.value || '';
+        state.workbenchMultiVec = $('wb-multivec-vectors')?.value?.trim() || '';
+        const query_vectors = JSON.parse(state.workbenchMultiVec || '[]');
+        state.workbenchResult = await api.multiVecSearchTable(
+          tableName,
+          {
+            index_name: state.workbenchMultiVecIndex,
+            query_vectors,
+            payload_filter,
+            top_k: state.workbenchTopK,
+            explain: state.workbenchExplain,
+          },
+          state.session.csrf_token,
+        );
+      } else {
+        state.workbenchDenseIndex = $('wb-dense-index')?.value || '';
+        state.workbenchDenseVec = $('wb-dense-vector')?.value?.trim() || '';
+        state.workbenchSparseIndex = $('wb-sparse-index')?.value || '';
+        state.workbenchTextQuery = $('wb-text-query')?.value?.trim() || '';
+        state.workbenchFusion = $('wb-fusion')?.value || 'rrf';
+        const dense_vector = parseNumberArray(state.workbenchDenseVec);
+        const fusion =
+          state.workbenchFusion === 'weighted_linear'
+            ? { WeightedLinear: { dense_weight: 0.7, sparse_weight: 0.3 } }
+            : { Rrf: { k: 60 } };
+        state.workbenchResult = await api.hybridSearchTable(
+          tableName,
+          {
+            dense_index: state.workbenchDenseIndex || null,
+            dense_vector,
+            sparse_index: state.workbenchSparseIndex || null,
+            text_query: state.workbenchTextQuery || null,
+            fusion,
+            payload_filter,
+            top_k: state.workbenchTopK,
+            explain: state.workbenchExplain,
+          },
+          state.session.csrf_token,
+        );
+      }
+    } catch (err) {
+      state.workbenchError = err?.message || 'Vector workbench query failed.';
+    } finally {
+      state.workbenchBusy = false;
+      render();
+    }
+    return;
+  }
   if (event.target.id === 'hook-upsert-form') {
     event.preventDefault();
     if (!state.session) return;
@@ -1187,6 +1312,15 @@ $('view').addEventListener('change', (event) => {
     render();
     return;
   }
+  if (event.target.id === 'wb-table') {
+    state.workbenchTable = event.target.value;
+    state.workbenchDenseIndex = '';
+    state.workbenchSparseIndex = '';
+    state.workbenchMultiVecIndex = '';
+    state.workbenchPayloadAttr = '';
+    render();
+    return;
+  }
   if (event.target.id === 'placement-preset') {
     state.placementPreset = event.target.value;
     if ($('placement-file-row')) $('placement-file-row').hidden = event.target.value !== 'file';
@@ -1336,6 +1470,13 @@ $('view').addEventListener('click', (event) => {
       selectMasterRow(listAttr, detailAttr, stateKey, row.getAttribute(listAttr), cast);
       return;
     }
+  }
+  const wbModeBtn = event.target.closest('[data-wb-mode]');
+  if (wbModeBtn) {
+    state.workbenchMode = wbModeBtn.dataset.wbMode === 'multivec' ? 'multivec' : 'hybrid';
+    state.workbenchError = '';
+    render();
+    return;
   }
   const telWin = event.target.closest('[data-telemetry-window]');
   if (telWin && state.session) {

@@ -15,15 +15,19 @@ use contracts::{
     },
     state::RecordVisit,
     table::{
-        AbortTransactReq, AckCdcReq, AttributeType, BatchGetReq, BatchGetResp, BatchWriteReq,
-        BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
-        DeleteItemResp, DistanceMetric, GetItemReq, GetItemResp, KeyAttribute, KeySchema,
-        PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId, PartitionRange,
-        PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp, ProvisionedThroughput,
-        PutItemReq, PutItemResp, QuantizationKind, QueryReq, QueryResp, ScanReq, ScanResp,
-        StreamConsumerPort, TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema,
-        TransactWriteReq, TransactWriteResp, TtlSpec, UpdateItemReq, UpdateItemResp,
-        VectorIndexSpec, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+        AbortTransactReq, AckCdcReq, AttributeType, AttributeValue, BatchGetReq, BatchGetResp,
+        BatchWriteReq, BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp,
+        DeleteItemReq, DeleteItemResp, DistanceMetric, ExecutionPath, GetItemReq, GetItemResp,
+        HybridQueryReq, HybridQueryResp, HybridScoredItem, KeyAttribute, KeyScalar, KeySchema,
+        MultiVectorIndexSpec, MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectoryPort,
+        PartitionDirectorySnapshot, PartitionId, PartitionRange, PayloadFieldType,
+        PayloadIndexSpec, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp,
+        ProvisionedThroughput, PutItemReq, PutItemResp, QuantizationKind, QueryPlanInfo, QueryReq,
+        QueryResp, ScanReq, ScanResp, ScoredTableItem, SparseIndexSpec, SparseMetric,
+        SparseTokenizerMode, StreamConsumerPort, TableId, TableKey, TableMetricsSnapshot,
+        TableName, TablePort, TableSchema, TransactWriteReq, TransactWriteResp, TtlSpec,
+        UpdateItemReq, UpdateItemResp, VectorIndexSpec, VectorQueryReq, VectorQueryResp,
+        VectorSearchPort,
     },
 };
 use gamja_console::{
@@ -1152,6 +1156,34 @@ impl MockTableService {
                 quantization: QuantizationKind::Int8Scalar,
                 nlist: 8,
             }],
+            sparse_indexes: vec![SparseIndexSpec {
+                name: "bm25_body".into(),
+                attribute: "body".into(),
+                metric: SparseMetric::Bm25 {
+                    k1_millis: 1200,
+                    b_millis: 750,
+                },
+                tokenizer: SparseTokenizerMode::UnicodeWordCjk2Gram,
+            }],
+            payload_indexes: vec![
+                PayloadIndexSpec {
+                    name: "pl_tenant".into(),
+                    attribute: "tenant".into(),
+                    field_type: PayloadFieldType::Keyword,
+                },
+                PayloadIndexSpec {
+                    name: "pl_tags".into(),
+                    attribute: "tags".into(),
+                    field_type: PayloadFieldType::TagSet,
+                },
+            ],
+            multi_vector_indexes: vec![MultiVectorIndexSpec {
+                name: "mv_colbert".into(),
+                attribute: "tok_embs".into(),
+                dimensions: 128,
+                metric: DistanceMetric::Dot,
+                compression: QuantizationKind::RaBitQ4,
+            }],
             ttl: Some(TtlSpec {
                 attr_name: "ttl".into(),
                 enabled: true,
@@ -1255,6 +1287,51 @@ impl VectorSearchPort for MockTableService {
         Ok(CompactVectorsResp {
             compacted_vectors: 42,
             segment_bytes: 8192,
+        })
+    }
+    fn hybrid_query(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
+        let mut item = BTreeMap::new();
+        item.insert("pk".into(), AttributeValue::S("doc-1".into()));
+        item.insert("tenant".into(), AttributeValue::S("acme".into()));
+        Ok(HybridQueryResp {
+            items: vec![HybridScoredItem {
+                key: TableKey {
+                    pk: KeyScalar::String("doc-1".into()),
+                    sk: Some(KeyScalar::Number("1".into())),
+                },
+                item: req.include_item.then_some(item),
+                score: 0.0328,
+                dense_rank: Some(1),
+                sparse_rank: Some(2),
+            }],
+            plan: req.explain.then_some(QueryPlanInfo {
+                execution_path: if req.payload_filter.is_some() {
+                    ExecutionPath::PayloadPreFilterExact
+                } else {
+                    ExecutionPath::HybridRrf
+                },
+                estimated_candidates: 24,
+                selectivity_bps: 75,
+            }),
+        })
+    }
+    fn multi_vector_query(&self, req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
+        let mut item = BTreeMap::new();
+        item.insert("pk".into(), AttributeValue::S("doc-mv".into()));
+        Ok(MultiVectorQueryResp {
+            items: vec![ScoredTableItem {
+                key: TableKey {
+                    pk: KeyScalar::String("doc-mv".into()),
+                    sk: Some(KeyScalar::Number("2".into())),
+                },
+                item: req.include_item.then_some(item),
+                score: 0.914,
+            }],
+            plan: req.explain.then_some(QueryPlanInfo {
+                execution_path: ExecutionPath::MultiVectorMaxSim,
+                estimated_candidates: 16,
+                selectivity_bps: 1000,
+            }),
         })
     }
 }
@@ -1500,6 +1577,30 @@ async fn console_exposes_table_vector_observability_and_guarded_compaction() -> 
         .unwrap();
     assert_eq!(cluster["tables"].as_array().unwrap().len(), 1);
     assert_eq!(cluster["tables"][0]["name"], "docs-vec");
+    assert_eq!(
+        cluster["tables"][0]["sparse_indexes"][0]["name"],
+        "bm25_body"
+    );
+    assert_eq!(cluster["tables"][0]["sparse_indexes"][0]["metric"], "BM25");
+    assert_eq!(
+        cluster["tables"][0]["payload_indexes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        cluster["tables"][0]["payload_indexes"][0]["field_type"],
+        "Keyword"
+    );
+    assert_eq!(
+        cluster["tables"][0]["multi_vector_indexes"][0]["name"],
+        "mv_colbert"
+    );
+    assert_eq!(
+        cluster["tables"][0]["multi_vector_indexes"][0]["compression"],
+        "RaBitQ4"
+    );
     assert_eq!(cluster["tables"][0]["metrics"]["item_count"], 250);
     assert_eq!(cluster["tables"][0]["metrics"]["cdc_events_pending"], 3);
     assert_eq!(cluster["table_telemetry"]["vector_segments"], 2);
@@ -1578,6 +1679,76 @@ async fn console_exposes_table_vector_observability_and_guarded_compaction() -> 
     let exec_json: serde_json::Value = exec.json().await.unwrap();
     assert_eq!(exec_json["ok"], true);
     assert_eq!(table_svc.compactions.lock().unwrap().len(), 1);
+
+    // Hybrid + Multi-Vector Console API routes enforce CSRF/session and return QueryPlanInfo + ranks.
+    let no_csrf_hybrid = client
+        .post(format!(
+            "{origin}/console/api/tables/docs-vec/hybrid-search"
+        ))
+        .header("Origin", &origin)
+        .header("Cookie", &cookie)
+        .json(&serde_json::json!({
+            "sparse_index": "bm25_body",
+            "text_query": "nvme latency"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_csrf_hybrid.status(), 401);
+
+    let hybrid_resp: serde_json::Value = client
+        .post(format!(
+            "{origin}/console/api/tables/docs-vec/hybrid-search"
+        ))
+        .header("Origin", &origin)
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .json(&serde_json::json!({
+            "dense_index": "emb_idx",
+            "dense_vector": [0.1, 0.2, 0.3],
+            "sparse_index": "bm25_body",
+            "text_query": "nvme latency",
+            "payload_filter": { "Eq": { "attribute": "tenant", "value": "acme" } },
+            "top_k": 5,
+            "explain": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hybrid_resp["table"], "docs-vec");
+    assert_eq!(hybrid_resp["items"][0]["dense_rank"], 1);
+    assert_eq!(hybrid_resp["items"][0]["sparse_rank"], 2);
+    assert_eq!(
+        hybrid_resp["plan"]["execution_path"],
+        "PayloadPreFilterExact"
+    );
+    assert_eq!(hybrid_resp["plan"]["selectivity_bps"], 75);
+
+    let mv_resp: serde_json::Value = client
+        .post(format!(
+            "{origin}/console/api/tables/docs-vec/multivec-search"
+        ))
+        .header("Origin", &origin)
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .json(&serde_json::json!({
+            "index_name": "mv_colbert",
+            "query_vectors": [[0.5, 0.5], [0.1, 0.9]],
+            "top_k": 5,
+            "explain": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mv_resp["table"], "docs-vec");
+    assert_eq!(mv_resp["plan"]["execution_path"], "MultiVectorMaxSim");
+    assert_eq!(mv_resp["items"].as_array().unwrap().len(), 1);
 
     node.shutdown().await?;
     rpc_server.shutdown()?;

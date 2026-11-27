@@ -141,6 +141,8 @@ fn attr_size(val: &AttributeValue) -> Option<usize> {
         AttributeValue::Ns(s) => Some(s.len()),
         AttributeValue::Bs(s) => Some(s.len()),
         AttributeValue::V(v) => Some(v.len()),
+        AttributeValue::SparseVector(sv) => Some(sv.len()),
+        AttributeValue::MultiVector(mv) => Some(mv.len()),
         AttributeValue::N(_) | AttributeValue::Bool(_) | AttributeValue::Null => None,
     }
 }
@@ -159,6 +161,8 @@ fn matches_attr_type(val: &AttributeValue, code: &str) -> bool {
             | (AttributeValue::Ns(_), "NS")
             | (AttributeValue::Bs(_), "BS")
             | (AttributeValue::V(_), "V")
+            | (AttributeValue::SparseVector(_), "SV")
+            | (AttributeValue::MultiVector(_), "MV")
     )
 }
 

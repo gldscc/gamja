@@ -6,14 +6,20 @@
 
 pub mod models;
 pub mod prometheus;
+pub mod query;
 #[cfg(test)]
 mod tests;
 
 pub use models::{
-    TableClusterTelemetry, TableKeyAttrView, TableMetricsView, TableOverviewView,
-    TablePartitionView, TableSecondaryIndexView, TableVectorIndexView,
+    TableClusterTelemetry, TableKeyAttrView, TableMetricsView, TableMultiVectorIndexView,
+    TableOverviewView, TablePartitionView, TablePayloadIndexView, TableSecondaryIndexView,
+    TableSparseIndexView, TableVectorIndexView,
 };
 pub use prometheus::parse_prometheus_table_metrics;
+pub use query::{
+    ConsoleHybridSearchRequest, ConsoleHybridSearchResponse, ConsoleMultiVecSearchRequest,
+    ConsoleMultiVecSearchResponse, execute_hybrid_search, execute_multivec_search,
+};
 
 use contracts::table::{
     PartitionDirectoryPort, PartitionDirectorySnapshot, TableId, TableMetricsSnapshot, TablePort,

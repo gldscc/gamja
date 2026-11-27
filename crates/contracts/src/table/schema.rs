@@ -26,8 +26,20 @@ pub const MAX_GSIS_PER_TABLE: usize = 20;
 /// Maximum vector indexes per table.
 pub const MAX_VECTOR_INDEXES_PER_TABLE: usize = 8;
 
+/// Maximum sparse indexes per table.
+pub const MAX_SPARSE_INDEXES_PER_TABLE: usize = 8;
+
+/// Maximum payload inverted indexes per table.
+pub const MAX_PAYLOAD_INDEXES_PER_TABLE: usize = 32;
+
+/// Maximum multi-vector indexes per table.
+pub const MAX_MULTI_VECTOR_INDEXES_PER_TABLE: usize = 8;
+
 /// Maximum vector embedding dimensionality supported by a vector index.
 pub const MAX_VECTOR_DIMENSION: u16 = 16_384;
+
+/// Maximum per-token embedding dimensionality supported by a multi-vector index.
+pub const MAX_MULTI_VECTOR_DIMENSION: u16 = 4096;
 
 /// Maximum coarse IVF centroid lists (`nlist`) per vector index.
 pub const MAX_VECTOR_NLIST: u16 = 16_384;
@@ -263,6 +275,112 @@ pub enum QuantizationKind {
     RaBitQ4,
 }
 
+/// Compression mode alias used by dense and multi-vector index specifications.
+pub type VectorCompression = QuantizationKind;
+
+/// Scoring metric used by a sparse inverted index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SparseMetric {
+    Bm25 { k1_millis: u16, b_millis: u16 },
+    DotProduct,
+}
+
+/// Tokenization mode used when indexing sparse / text attributes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SparseTokenizerMode {
+    UnicodeWordCjk2Gram,
+    PreTokenizedSparse,
+}
+
+/// Specification of a sparse (BM25 / SPLADE) inverted index bound to a table attribute.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SparseIndexSpec {
+    pub name: String,
+    pub attribute: String,
+    pub metric: SparseMetric,
+    pub tokenizer: SparseTokenizerMode,
+}
+
+impl SparseIndexSpec {
+    pub fn validate(&self) -> Result<()> {
+        validate_dynamo_identifier(
+            &self.name,
+            "sparse index name must be 3..=255 ASCII [a-zA-Z0-9_.-]",
+        )?;
+        validate_schema_attr_name(
+            &self.attribute,
+            "sparse attribute name must be 1..=255 UTF-8 bytes",
+        )?;
+        if let SparseMetric::Bm25 { b_millis, .. } = self.metric
+            && b_millis > 1000
+        {
+            return Err(Error::InvalidArgument(
+                "BM25 b_millis must be within 0..=1000",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Field type tracked by a non-PK payload inverted index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PayloadFieldType {
+    Keyword,
+    Numeric,
+    Bool,
+    TagSet,
+}
+
+/// Specification of a non-PK payload inverted index for filtered search.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PayloadIndexSpec {
+    pub name: String,
+    pub attribute: String,
+    pub field_type: PayloadFieldType,
+}
+
+impl PayloadIndexSpec {
+    pub fn validate(&self) -> Result<()> {
+        validate_dynamo_identifier(
+            &self.name,
+            "payload index name must be 3..=255 ASCII [a-zA-Z0-9_.-]",
+        )?;
+        validate_schema_attr_name(
+            &self.attribute,
+            "payload attribute name must be 1..=255 UTF-8 bytes",
+        )
+    }
+}
+
+/// Specification of a multi-vector (ColBERT `MaxSim`) index bound to an `MV` attribute.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MultiVectorIndexSpec {
+    pub name: String,
+    pub attribute: String,
+    pub dimensions: u16,
+    pub metric: DistanceMetric,
+    pub compression: VectorCompression,
+}
+
+impl MultiVectorIndexSpec {
+    pub fn validate(&self) -> Result<()> {
+        validate_dynamo_identifier(
+            &self.name,
+            "multi-vector index name must be 3..=255 ASCII [a-zA-Z0-9_.-]",
+        )?;
+        validate_schema_attr_name(
+            &self.attribute,
+            "multi-vector attribute name must be 1..=255 UTF-8 bytes",
+        )?;
+        if self.dimensions == 0 || self.dimensions > MAX_MULTI_VECTOR_DIMENSION {
+            return Err(Error::InvalidArgument(
+                "multi-vector dimensions must be within 1..=4096",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Specification of a native IVF-quantized vector index bound to a table attribute.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VectorIndexSpec {
@@ -330,6 +448,12 @@ pub struct TableSchema {
     pub lsis: Vec<LocalSecondaryIndex>,
     pub gsis: Vec<GlobalSecondaryIndex>,
     pub vector_indexes: Vec<VectorIndexSpec>,
+    #[serde(default)]
+    pub sparse_indexes: Vec<SparseIndexSpec>,
+    #[serde(default)]
+    pub payload_indexes: Vec<PayloadIndexSpec>,
+    #[serde(default)]
+    pub multi_vector_indexes: Vec<MultiVectorIndexSpec>,
     pub ttl: Option<TtlSpec>,
     pub throughput: ProvisionedThroughput,
     pub created_at_ms: u64,
@@ -338,6 +462,15 @@ pub struct TableSchema {
 impl TableSchema {
     pub fn table_name(&self) -> Result<TableName> {
         TableName::parse(&self.name)
+    }
+
+    fn collides_with_primary_key(&self, attr: &str) -> bool {
+        attr == self.key_schema.partition_key.name
+            || self
+                .key_schema
+                .sort_key
+                .as_ref()
+                .is_some_and(|sk| sk.name == attr)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -360,9 +493,29 @@ impl TableSchema {
                 "table exceeds maximum of 8 vector indexes",
             ));
         }
+        if self.sparse_indexes.len() > MAX_SPARSE_INDEXES_PER_TABLE {
+            return Err(Error::InvalidArgument(
+                "table exceeds maximum of 8 sparse indexes",
+            ));
+        }
+        if self.payload_indexes.len() > MAX_PAYLOAD_INDEXES_PER_TABLE {
+            return Err(Error::InvalidArgument(
+                "table exceeds maximum of 32 payload indexes",
+            ));
+        }
+        if self.multi_vector_indexes.len() > MAX_MULTI_VECTOR_INDEXES_PER_TABLE {
+            return Err(Error::InvalidArgument(
+                "table exceeds maximum of 8 multi-vector indexes",
+            ));
+        }
 
-        let mut index_names =
-            HashSet::with_capacity(self.lsis.len() + self.gsis.len() + self.vector_indexes.len());
+        let total_indexes = self.lsis.len()
+            + self.gsis.len()
+            + self.vector_indexes.len()
+            + self.sparse_indexes.len()
+            + self.payload_indexes.len()
+            + self.multi_vector_indexes.len();
+        let mut index_names = HashSet::with_capacity(total_indexes);
         for lsi in &self.lsis {
             lsi.validate()?;
             if lsi.sort_key.name == self.key_schema.partition_key.name {
@@ -382,18 +535,40 @@ impl TableSchema {
         }
         for vec_idx in &self.vector_indexes {
             vec_idx.validate()?;
-            if vec_idx.vector_attr == self.key_schema.partition_key.name
-                || self
-                    .key_schema
-                    .sort_key
-                    .as_ref()
-                    .is_some_and(|sk| sk.name == vec_idx.vector_attr)
-            {
+            if self.collides_with_primary_key(&vec_idx.vector_attr) {
                 return Err(Error::InvalidArgument(
                     "vector attribute cannot collide with primary key attributes",
                 ));
             }
             if !index_names.insert(vec_idx.name.as_str()) {
+                return Err(Error::InvalidArgument("duplicate index name in table"));
+            }
+        }
+        for sparse_idx in &self.sparse_indexes {
+            sparse_idx.validate()?;
+            if self.collides_with_primary_key(&sparse_idx.attribute) {
+                return Err(Error::InvalidArgument(
+                    "sparse index attribute cannot collide with primary key attributes",
+                ));
+            }
+            if !index_names.insert(sparse_idx.name.as_str()) {
+                return Err(Error::InvalidArgument("duplicate index name in table"));
+            }
+        }
+        for payload_idx in &self.payload_indexes {
+            payload_idx.validate()?;
+            if !index_names.insert(payload_idx.name.as_str()) {
+                return Err(Error::InvalidArgument("duplicate index name in table"));
+            }
+        }
+        for mv_idx in &self.multi_vector_indexes {
+            mv_idx.validate()?;
+            if self.collides_with_primary_key(&mv_idx.attribute) {
+                return Err(Error::InvalidArgument(
+                    "multi-vector attribute cannot collide with primary key attributes",
+                ));
+            }
+            if !index_names.insert(mv_idx.name.as_str()) {
                 return Err(Error::InvalidArgument("duplicate index name in table"));
             }
         }

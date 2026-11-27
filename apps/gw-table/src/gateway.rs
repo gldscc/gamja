@@ -12,7 +12,10 @@ use crate::{
     coordinator_2pc::{PartitionExecutor, TransactCoordinator},
     error::{DYNAMO_JSON_CONTENT_TYPE, DynamoError, DynamoErrorMapper},
     mapper::{TableControlPlane, dispatch_target, inspect_target_auth},
-    vector_http::{VectorGatewayBackend, handle_rest_vector_query},
+    vector_http::{
+        VectorGatewayBackend, extract_table_name_field, handle_rest_hybrid_search,
+        handle_rest_multivec_search, handle_rest_vector_query,
+    },
 };
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
@@ -116,7 +119,7 @@ impl GatewayApp {
                 .await;
         }
 
-        if let Some(table_name) = parse_vector_query_path(path) {
+        if let Some(kind) = parse_rest_vector_route(path) {
             return self
                 .handle_vector_post(
                     method,
@@ -124,7 +127,7 @@ impl GatewayApp {
                     query,
                     &parts.headers,
                     &body_bytes,
-                    table_name.to_owned(),
+                    kind,
                     &req_id,
                 )
                 .await;
@@ -212,7 +215,7 @@ impl GatewayApp {
         query: &str,
         headers: &http::HeaderMap,
         body_bytes: &[u8],
-        table_name: String,
+        kind: RestVectorKind,
         req_id: &str,
     ) -> Response<Full<Bytes>> {
         let json_body: Value = match serde_json::from_slice(body_bytes) {
@@ -224,6 +227,21 @@ impl GatewayApp {
                 );
             }
         };
+        let iam_action = match &kind {
+            RestVectorKind::DenseQuery(_) => "gamjavector:QueryVectors",
+            RestVectorKind::Hybrid(_) => "gamjavector:HybridSearch",
+            RestVectorKind::MultiVec(_) => "gamjavector:MultiVectorSearch",
+        };
+        let table_name = match &kind {
+            RestVectorKind::DenseQuery(t) => t.clone(),
+            RestVectorKind::Hybrid(Some(t)) | RestVectorKind::MultiVec(Some(t)) => t.clone(),
+            RestVectorKind::Hybrid(None) | RestVectorKind::MultiVec(None) => {
+                match extract_table_name_field(&json_body) {
+                    Ok(t) => t.to_owned(),
+                    Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
+                }
+            }
+        };
         if let Err(err) = self
             .verifier
             .verify_and_authorize(
@@ -232,7 +250,7 @@ impl GatewayApp {
                 query,
                 headers,
                 body_bytes,
-                "gamjavector:QueryVectors",
+                iam_action,
                 Some(&table_name),
                 false,
             )
@@ -244,14 +262,28 @@ impl GatewayApp {
         let app = self.clone();
         let result = tokio::time::timeout(
             self.request_timeout,
-            tokio::task::spawn_blocking(move || {
-                handle_rest_vector_query(
-                    &table_name,
+            tokio::task::spawn_blocking(move || match kind {
+                RestVectorKind::DenseQuery(tbl) => handle_rest_vector_query(
+                    &tbl,
                     &json_body,
                     app.executor.as_ref(),
                     app.vector_backend.as_ref(),
                     app.admission.as_ref(),
-                )
+                ),
+                RestVectorKind::Hybrid(opt_tbl) => handle_rest_hybrid_search(
+                    opt_tbl.as_deref(),
+                    &json_body,
+                    app.executor.as_ref(),
+                    app.vector_backend.as_ref(),
+                    app.admission.as_ref(),
+                ),
+                RestVectorKind::MultiVec(opt_tbl) => handle_rest_multivec_search(
+                    opt_tbl.as_deref(),
+                    &json_body,
+                    app.executor.as_ref(),
+                    app.vector_backend.as_ref(),
+                    app.admission.as_ref(),
+                ),
             }),
         )
         .await;
@@ -321,13 +353,39 @@ fn map_blocking_result(
     }
 }
 
-fn parse_vector_query_path(path: &str) -> Option<&str> {
-    let rest = path.strip_prefix("/v1/tables/")?;
-    let table = rest.strip_suffix("/vectors/query")?;
-    if table.is_empty() || table.contains('/') {
-        return None;
+enum RestVectorKind {
+    DenseQuery(String),
+    Hybrid(Option<String>),
+    MultiVec(Option<String>),
+}
+
+fn parse_rest_vector_route(path: &str) -> Option<RestVectorKind> {
+    if path == "/v1/vector/hybrid" {
+        return Some(RestVectorKind::Hybrid(None));
     }
-    Some(table)
+    if path == "/v1/vector/multivec" {
+        return Some(RestVectorKind::MultiVec(None));
+    }
+    let rest = path.strip_prefix("/v1/tables/")?;
+    if let Some(table) = rest.strip_suffix("/vectors/query")
+        && !table.is_empty()
+        && !table.contains('/')
+    {
+        return Some(RestVectorKind::DenseQuery(table.to_owned()));
+    }
+    if let Some(table) = rest.strip_suffix("/vectors/hybrid")
+        && !table.is_empty()
+        && !table.contains('/')
+    {
+        return Some(RestVectorKind::Hybrid(Some(table.to_owned())));
+    }
+    if let Some(table) = rest.strip_suffix("/vectors/multivec")
+        && !table.is_empty()
+        && !table.contains('/')
+    {
+        return Some(RestVectorKind::MultiVec(Some(table.to_owned())));
+    }
+    None
 }
 
 fn json_ok_response(

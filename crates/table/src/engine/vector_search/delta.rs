@@ -1,14 +1,17 @@
 use crate::{
-    engine::{codec::decode_vec_delta_into, store_io::scan_snapshot_prefix},
+    engine::{
+        codec::decode_vec_delta_into, hybrid_cache::resolve_doc_id_from_snap,
+        store_io::scan_snapshot_prefix,
+    },
     keys,
 };
-use contracts::table::{KeyScalar, TableId, TableKey, VectorQueryReq};
+use contracts::table::{KeyScalar, TableId, TableKey};
 use model::Result;
 use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashSet},
 };
-use vector::DistanceMetric;
+use vector::{DistanceMetric, DocBitset};
 use volume::Snapshot;
 
 #[derive(Clone)]
@@ -59,8 +62,10 @@ pub(super) fn scan_hot_vec_delta(
     vidx_id: u32,
     dim: usize,
     metric: DistanceMetric,
-    req: &VectorQueryReq,
+    query: &[f32],
+    cap: usize,
     target_pk: Option<&KeyScalar>,
+    bitset: Option<&DocBitset>,
     shadowed: &mut HashSet<TableKey>,
     candidates: &mut Vec<(f32, TableKey)>,
 ) -> Result<()> {
@@ -68,17 +73,21 @@ pub(super) fn scan_hot_vec_delta(
         Some(pk) => keys::vec_delta_pk_prefix(table_id, vidx_id, pk)?,
         None => keys::vec_delta_index_prefix(table_id, vidx_id)?,
     };
-    let cap = req
-        .top_k
-        .saturating_mul(if req.filter.is_some() { 16 } else { 1 })
-        .max(1);
+    let cap = cap.max(1);
     let mut heap: BinaryHeap<DeltaCandidate> = BinaryHeap::with_capacity(cap.min(256));
     let mut vec_buf = Vec::with_capacity(dim);
 
     scan_snapshot_prefix(snap, &prefix, None, true, |k, v| {
         let key = keys::decode_vec_delta_key(table_id, vidx_id, k)?;
         if decode_vec_delta_into(v, dim, &mut vec_buf)? {
-            let score = metric.distance(&req.vector, &vec_buf);
+            if let Some(bs) = bitset
+                && !resolve_doc_id_from_snap(snap, table_id, &key)?
+                    .is_some_and(|id| bs.contains(id))
+            {
+                shadowed.insert(key);
+                return Ok(true);
+            }
+            let score = metric.distance(query, &vec_buf);
             if heap.len() < cap {
                 shadowed.insert(key.clone());
                 heap.push(DeltaCandidate { score, key });

@@ -58,6 +58,9 @@ fn test_schema(id: u64, name: &str) -> TableSchema {
         lsis: Vec::new(),
         gsis: Vec::new(),
         vector_indexes: Vec::new(),
+        sparse_indexes: Vec::new(),
+        payload_indexes: Vec::new(),
+        multi_vector_indexes: Vec::new(),
         ttl: None,
         throughput: ProvisionedThroughput {
             read_capacity_units: 100,

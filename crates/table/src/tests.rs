@@ -83,6 +83,9 @@ fn make_schema(
             quantization: quant,
             nlist,
         }],
+        sparse_indexes: Vec::new(),
+        payload_indexes: Vec::new(),
+        multi_vector_indexes: Vec::new(),
         ttl: Some(TtlSpec {
             attr_name: "expires_at".to_owned(),
             enabled: true,

@@ -6,13 +6,13 @@ use crate::{server::TableSplitPort, wire::table as table_wire};
 use contracts::table::{
     AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
     CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
-    GetItemReq, GetItemResp, MAX_WIRE_FRAME_BYTES, PartitionDirectoryPort,
-    PartitionDirectorySnapshot, PartitionRange, PollCdcReq, PollCdcResp, PrepareTransactReq,
-    PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp,
-    StreamConsumerPort, TableId, TableMetricsSnapshot, TableName, TablePort, TableRpcRequest,
-    TableRpcResponse, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-    UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort, decode_rpc_response,
-    encode_rpc_request,
+    GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MAX_WIRE_FRAME_BYTES,
+    MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot,
+    PartitionRange, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp, PutItemReq,
+    PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, StreamConsumerPort, TableId,
+    TableMetricsSnapshot, TableName, TablePort, TableRpcRequest, TableRpcResponse, TableSchema,
+    TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
+    VectorQueryResp, VectorSearchPort, decode_rpc_response, encode_rpc_request,
 };
 use model::{Error, Result};
 
@@ -184,6 +184,20 @@ impl VectorSearchPort for TableClient {
     fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
         match self.call_admin(&TableRpcRequest::CompactVectors(req.clone()))? {
             TableRpcResponse::CompactVectors(r) => Ok(r),
+            _ => Err(unexpected_resp()),
+        }
+    }
+
+    fn hybrid_query(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
+        match self.call_op(&TableRpcRequest::HybridQuery(req.clone()))? {
+            TableRpcResponse::HybridQuery(r) => Ok(r),
+            _ => Err(unexpected_resp()),
+        }
+    }
+
+    fn multi_vector_query(&self, req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
+        match self.call_op(&TableRpcRequest::MultiVectorQuery(req.clone()))? {
+            TableRpcResponse::MultiVectorQuery(r) => Ok(r),
             _ => Err(unexpected_resp()),
         }
     }

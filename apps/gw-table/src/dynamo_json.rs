@@ -8,8 +8,9 @@ pub use dynamo_schema::{decode_create_table, deterministic_table_id, encode_tabl
 use crate::error::DynamoError;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use contracts::table::{
-    AttributeValue, Item, KeySchema, MAX_ATTRIBUTE_DEPTH, MAX_VECTOR_DIMENSION, ReturnValues,
-    TableKey, validate_item,
+    AttributeValue, Item, KeySchema, MAX_ATTRIBUTE_DEPTH, MAX_MULTI_VECTOR_DIM,
+    MAX_MULTI_VECTOR_TOKENS, MAX_SPARSE_TERMS, MAX_VECTOR_DIMENSION, ReturnValues, TableKey,
+    validate_item,
 };
 use serde_json::{Map, Number, Value};
 use std::collections::BTreeMap;
@@ -111,6 +112,8 @@ fn decode_attr_inner(val: &Value, depth: usize) -> Result<AttributeValue, Dynamo
             AttributeValue::Bs(out)
         }
         "V" => AttributeValue::V(decode_f32_vector(inner)?),
+        "SV" => AttributeValue::SparseVector(decode_sparse_vector(inner)?),
+        "MV" => AttributeValue::MultiVector(decode_multi_vector(inner)?),
         other => {
             return Err(DynamoError::validation(format!(
                 "unsupported AttributeValue type tag '{other}'"
@@ -138,26 +141,131 @@ fn decode_string_array(val: &Value, tag: &str) -> Result<Vec<String>, DynamoErro
 }
 
 pub fn decode_f32_vector(val: &Value) -> Result<Vec<f32>, DynamoError> {
-    let arr = val
-        .as_array()
-        .ok_or_else(|| DynamoError::validation("vector must be a JSON array of numbers"))?;
-    if arr.is_empty() || arr.len() > MAX_VECTOR_DIMENSION as usize {
-        return Err(DynamoError::validation(
-            "vector dimension must be within 1..=16384",
-        ));
+    decode_f32_slice_bounded(val, MAX_VECTOR_DIMENSION as usize, "vector")
+}
+
+fn decode_f32_slice_bounded(
+    val: &Value,
+    max_dim: usize,
+    label: &str,
+) -> Result<Vec<f32>, DynamoError> {
+    let arr = val.as_array().ok_or_else(|| {
+        DynamoError::validation(format!("{label} must be a JSON array of numbers"))
+    })?;
+    if arr.is_empty() || arr.len() > max_dim {
+        return Err(DynamoError::validation(format!(
+            "{label} dimension must be within 1..={max_dim}"
+        )));
     }
     let mut out = Vec::with_capacity(arr.len());
     for elem in arr {
         let f = elem
             .as_f64()
-            .ok_or_else(|| DynamoError::validation("vector elements must be numbers"))?
+            .ok_or_else(|| DynamoError::validation(format!("{label} elements must be numbers")))?
             as f32;
         if !f.is_finite() {
-            return Err(DynamoError::validation("vector elements must be finite"));
+            return Err(DynamoError::validation(format!(
+                "{label} elements must be finite"
+            )));
         }
         out.push(f);
     }
     Ok(out)
+}
+
+/// Decode sparse vector from `[[term_id, weight], ...]` or `{"term_id": weight}`.
+pub fn decode_sparse_vector(val: &Value) -> Result<Vec<(u32, f32)>, DynamoError> {
+    if let Some(arr) = val.as_array() {
+        if arr.len() > MAX_SPARSE_TERMS {
+            return Err(DynamoError::validation(
+                "sparse vector exceeds maximum of 16384 terms",
+            ));
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        for pair in arr {
+            let elems = pair.as_array().ok_or_else(|| {
+                DynamoError::validation("sparse vector entry must be [term_id, weight]")
+            })?;
+            if elems.len() != 2 {
+                return Err(DynamoError::validation(
+                    "sparse vector entry must have exactly 2 elements [term_id, weight]",
+                ));
+            }
+            let raw_id = elems[0].as_u64().ok_or_else(|| {
+                DynamoError::validation("sparse vector term_id must be an unsigned integer")
+            })?;
+            let term_id = u32::try_from(raw_id)
+                .map_err(|_| DynamoError::validation("sparse vector term_id exceeds u32"))?;
+            let weight = elems[1]
+                .as_f64()
+                .ok_or_else(|| DynamoError::validation("sparse vector weight must be a number"))?
+                as f32;
+            if !weight.is_finite() || weight <= 0.0 {
+                return Err(DynamoError::validation(
+                    "sparse vector weights must be finite and > 0.0",
+                ));
+            }
+            out.push((term_id, weight));
+        }
+        return Ok(out);
+    }
+    if let Some(obj) = val.as_object() {
+        if obj.len() > MAX_SPARSE_TERMS {
+            return Err(DynamoError::validation(
+                "sparse vector exceeds maximum of 16384 terms",
+            ));
+        }
+        let mut out = Vec::with_capacity(obj.len());
+        for (k, raw_w) in obj {
+            let term_id: u32 = k.parse().map_err(|_| {
+                DynamoError::validation("sparse vector object key must be a u32 term_id")
+            })?;
+            let weight = raw_w
+                .as_f64()
+                .ok_or_else(|| DynamoError::validation("sparse vector weight must be a number"))?
+                as f32;
+            if !weight.is_finite() || weight <= 0.0 {
+                return Err(DynamoError::validation(
+                    "sparse vector weights must be finite and > 0.0",
+                ));
+            }
+            out.push((term_id, weight));
+        }
+        out.sort_by_key(|&(id, _)| id);
+        return Ok(out);
+    }
+    Err(DynamoError::validation(
+        "sparse vector must be [[term_id, weight], ...] or {\"term_id\": weight}",
+    ))
+}
+
+/// Decode multi-vector token matrix `[[f32, ...], ...]`.
+pub fn decode_multi_vector(val: &Value) -> Result<Vec<Vec<f32>>, DynamoError> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| DynamoError::validation("multi-vector must be a JSON array of vectors"))?;
+    if arr.is_empty() || arr.len() > MAX_MULTI_VECTOR_TOKENS {
+        return Err(DynamoError::validation(
+            "multi-vector token count must be within 1..=2048",
+        ));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for tok in arr {
+        out.push(decode_f32_slice_bounded(
+            tok,
+            MAX_MULTI_VECTOR_DIM,
+            "multi-vector token",
+        )?);
+    }
+    Ok(out)
+}
+
+fn encode_f32_slice(vec: &[f32]) -> Value {
+    let nums = vec
+        .iter()
+        .filter_map(|&f| Number::from_f64(f64::from(f)).map(Value::Number))
+        .collect();
+    Value::Array(nums)
 }
 
 /// Encode an `AttributeValue` to DynamoDB JSON 1.0.
@@ -211,11 +319,21 @@ pub fn encode_attr_value(val: &AttributeValue) -> Value {
             );
         }
         AttributeValue::V(vec) => {
-            let nums = vec
+            obj.insert("V".into(), encode_f32_slice(vec));
+        }
+        AttributeValue::SparseVector(terms) => {
+            let pairs = terms
                 .iter()
-                .filter_map(|&f| Number::from_f64(f64::from(f)).map(Value::Number))
+                .map(|&(id, w)| {
+                    let w_val = Number::from_f64(f64::from(w)).map_or(Value::Null, Value::Number);
+                    Value::Array(vec![Value::Number(Number::from(id)), w_val])
+                })
                 .collect();
-            obj.insert("V".into(), Value::Array(nums));
+            obj.insert("SV".into(), Value::Array(pairs));
+        }
+        AttributeValue::MultiVector(tokens) => {
+            let rows = tokens.iter().map(|t| encode_f32_slice(t)).collect();
+            obj.insert("MV".into(), Value::Array(rows));
         }
     }
     Value::Object(obj)
@@ -339,5 +457,12 @@ fn estimate_attr_bytes(val: &AttributeValue) -> usize {
         AttributeValue::Ss(ss) | AttributeValue::Ns(ss) => ss.iter().map(String::len).sum(),
         AttributeValue::Bs(bs) => bs.iter().map(Vec::len).sum(),
         AttributeValue::V(v) => v.len().saturating_mul(4),
+        AttributeValue::SparseVector(terms) => 4usize.saturating_add(terms.len().saturating_mul(8)),
+        AttributeValue::MultiVector(tokens) => 4usize.saturating_add(
+            tokens
+                .iter()
+                .map(|t| t.len().saturating_mul(4))
+                .sum::<usize>(),
+        ),
     }
 }

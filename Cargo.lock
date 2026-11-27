@@ -213,11 +213,14 @@ name = "bench"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "contracts",
  "model",
  "pool",
  "serde",
  "serde_json",
+ "table",
  "tempfile",
+ "vector",
  "volume",
 ]
 

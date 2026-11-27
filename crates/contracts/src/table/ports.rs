@@ -1,6 +1,7 @@
 //! Hexagonal ports for table CRUD/transactions, vector search, partition routing, and CDC.
 
 use super::{
+    dto_hybrid::{HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp},
     expr::{
         AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
         CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
@@ -11,7 +12,7 @@ use super::{
     },
     schema::{PartitionDirectorySnapshot, PartitionRange, TableId, TableName, TableSchema},
 };
-use model::Result;
+use model::{Error, Result};
 
 /// Synchronous local/RPC port for item CRUD, queries, scans, batches, and 2PC transactions.
 pub trait TablePort: Send + Sync {
@@ -33,10 +34,20 @@ pub trait TablePort: Send + Sync {
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot>;
 }
 
-/// Vector index search and segment compaction port.
+/// Vector index search, hybrid sparse+dense search, multi-vector search, and segment compaction port.
 pub trait VectorSearchPort: Send + Sync {
     fn vector_query(&self, req: &VectorQueryReq) -> Result<VectorQueryResp>;
     fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp>;
+
+    fn hybrid_query(&self, _req: &HybridQueryReq) -> Result<HybridQueryResp> {
+        Err(Error::InvalidArgument("hybrid_query is not supported"))
+    }
+
+    fn multi_vector_query(&self, _req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
+        Err(Error::InvalidArgument(
+            "multi_vector_query is not supported",
+        ))
+    }
 }
 
 /// Partition directory and table schema metadata lookup port.

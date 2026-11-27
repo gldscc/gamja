@@ -2,6 +2,8 @@ mod backend;
 mod memory;
 mod metrics;
 mod settings;
+mod vector_bench;
+mod vector_bench_data;
 mod workload;
 
 use backend::Backend;
@@ -26,6 +28,15 @@ fn main() -> ExitCode {
         None => {
             println!("{}", settings::USAGE);
             Ok(true)
+        }
+        Some(args) if args.vector_bench => {
+            let report = vector_bench::run(&args)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                vector_bench::human(&report);
+            }
+            Ok(report.errors == 0)
         }
         Some(args) => {
             let report = run(&args)?;

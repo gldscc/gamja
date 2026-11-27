@@ -83,6 +83,14 @@ impl ClusterProvider {
         self
     }
 
+    pub(crate) fn agent_pool(&self) -> &AgentPool {
+        &self.pool
+    }
+
+    pub(crate) fn controller_client(&self) -> Option<&ControllerClient> {
+        self.controller.as_ref()
+    }
+
     pub(super) fn cached_usage(&self) -> Option<StorageUsageReport> {
         let provider = self.usage.as_ref()?;
         {

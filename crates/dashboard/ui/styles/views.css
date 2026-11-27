@@ -1151,3 +1151,65 @@
 .audit-chain-bar {
   padding: 12px 0;
 }
+
+/* Vector & Hybrid Query Workbench */
+.workbench-panel {
+  margin-top: 16px;
+}
+.workbench-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.workbench-form {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.workbench-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+  align-items: end;
+}
+.workbench-grid label {
+  display: grid;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.workbench-grid input[type='text'],
+.workbench-grid input[type='number'],
+.workbench-grid select {
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-control);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+}
+.workbench-wide {
+  grid-column: span 2;
+}
+.workbench-check {
+  display: flex !important;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  color: var(--ink) !important;
+  font-size: 12px !important;
+}
+.workbench-submit-wrap {
+  display: flex;
+  justify-content: flex-end;
+}
+.workbench-plan-bar {
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  margin-bottom: 12px;
+}
+.workbench-hint {
+  font-size: 12px;
+}

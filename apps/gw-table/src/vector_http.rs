@@ -1,5 +1,13 @@
 //! Vector search and compaction HTTP adapters (`GamjaVector_20260101.*` and `POST /v1/tables/{table}/vectors/query`).
 
+#[path = "vector_hybrid.rs"]
+pub(crate) mod vector_hybrid;
+
+pub use vector_hybrid::{
+    handle_rest_hybrid_search, handle_rest_multivec_search, handle_target_hybrid_search,
+    handle_target_multivec_search,
+};
+
 use crate::{
     admission::{TableAdmissionController, read_cost_rcu},
     coordinator_2pc::PartitionExecutor,
@@ -266,7 +274,7 @@ pub fn decode_vector_query_req(
     Ok(req)
 }
 
-fn decode_partition_key_flex(
+pub(crate) fn decode_partition_key_flex(
     val: &Value,
     expected: AttributeType,
 ) -> Result<AttributeValue, DynamoError> {
@@ -299,7 +307,11 @@ fn decode_partition_key_flex(
     }
 }
 
-fn encode_vector_hit(hit: &VectorSearchHit, schema: &TableSchema, pascal_case: bool) -> Value {
+pub(crate) fn encode_vector_hit(
+    hit: &VectorSearchHit,
+    schema: &TableSchema,
+    pascal_case: bool,
+) -> Value {
     let key_json = Value::Object(encode_key(&hit.key, &schema.key_schema));
     let item_json = hit.item.as_ref().map(|it| Value::Object(encode_item(it)));
     if pascal_case {
@@ -321,7 +333,7 @@ fn encode_vector_hit(hit: &VectorSearchHit, schema: &TableSchema, pascal_case: b
     }
 }
 
-fn extract_table_name_field(body: &Value) -> Result<&str, DynamoError> {
+pub(crate) fn extract_table_name_field(body: &Value) -> Result<&str, DynamoError> {
     let obj = body
         .as_object()
         .ok_or_else(|| DynamoError::validation("request body must be a JSON object"))?;
@@ -329,7 +341,7 @@ fn extract_table_name_field(body: &Value) -> Result<&str, DynamoError> {
         .ok_or_else(|| DynamoError::validation("request requires TableName"))
 }
 
-fn get_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+pub(crate) fn get_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
     keys.iter()
         .find_map(|k| obj.get(*k).and_then(Value::as_str))
 }

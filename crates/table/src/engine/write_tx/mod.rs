@@ -4,12 +4,12 @@
 mod tests;
 
 use crate::{
-    engine::{StagedMutation, TableEngine, WriteContext},
+    engine::{StagedMutation, TableEngine, WriteContext, vector_tiering::ColdVectorTierPort},
     keys,
 };
 use contracts::table::TableId;
 use model::{Error, Result};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use volume::{
     Address, PAGE_BYTES, SEGMENT_BYTES, Snapshot, Store,
     extent::{EXTENT_REF_ENCODED_BYTES, EXTENT_REF_PREFIX, ExtentRef},
@@ -59,19 +59,46 @@ pub fn load_extent_snap(snap: &Snapshot, key: &[u8]) -> Result<(ExtentRef, Vec<u
 /// `DurabilityBridge::commit_kv_ops` or `Store::transaction_wait`.
 pub struct TableWriteTx {
     snapshot: Option<Snapshot>,
+    cold_tier: Option<Arc<dyn ColdVectorTierPort>>,
     staged: BTreeMap<Vec<u8>, StagedValue>,
     estimated_bytes: usize,
     tx_ops: usize,
+    hybrid_extent_added: u64,
+    hybrid_extent_removed: u64,
 }
 
 impl TableWriteTx {
     pub fn new(snapshot: Snapshot) -> Self {
         Self {
             snapshot: Some(snapshot),
+            cold_tier: None,
             staged: BTreeMap::new(),
             estimated_bytes: 8,
             tx_ops: 0,
+            hybrid_extent_added: 0,
+            hybrid_extent_removed: 0,
         }
+    }
+
+    pub(crate) fn with_cold_tier(mut self, cold_tier: Option<Arc<dyn ColdVectorTierPort>>) -> Self {
+        self.cold_tier = cold_tier;
+        self
+    }
+
+    pub(crate) fn cold_tier(&self) -> Option<&dyn ColdVectorTierPort> {
+        self.cold_tier.as_deref()
+    }
+
+    pub(crate) fn record_hybrid_extent_delta(&mut self, added: u64, removed: u64) {
+        self.hybrid_extent_added = self.hybrid_extent_added.saturating_add(added);
+        self.hybrid_extent_removed = self.hybrid_extent_removed.saturating_add(removed);
+    }
+
+    pub(crate) fn take_hybrid_extent_delta(&mut self) -> (u64, u64) {
+        let res = (self.hybrid_extent_added, self.hybrid_extent_removed);
+        self.hybrid_extent_added = 0;
+        self.hybrid_extent_removed = 0;
+        res
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -337,7 +364,7 @@ impl TableEngine {
     ) -> Result<T> {
         let _guard = self.write_lock.lock();
         let snap = self.store.snapshot()?;
-        let mut wtx = TableWriteTx::new(snap);
+        let mut wtx = TableWriteTx::new(snap).with_cold_tier(self.cold_tier.clone());
         let out = f(&mut wtx)?;
         self.commit_write_tx_locked(table_id, ctx, wtx)?;
         Ok(out)
@@ -352,6 +379,7 @@ impl TableEngine {
         if wtx.is_empty() {
             return Ok(());
         }
+        let (hybrid_added, hybrid_removed) = wtx.take_hybrid_extent_delta();
         let mutations = wtx.staged_mutations();
         self.bridge.on_tx_staged(ctx, &mutations)?;
         drop(mutations);
@@ -359,6 +387,10 @@ impl TableEngine {
         wtx.drop_snapshot();
         if !self.bridge.commit_kv_ops(table_id, &encoded)? {
             wtx.apply_to_store(&self.store, self.write_timeout)?;
+        }
+        if hybrid_added > 0 || hybrid_removed > 0 {
+            self.vector_perf
+                .adjust_hot_extent_bytes(hybrid_added, hybrid_removed);
         }
         Ok(())
     }
