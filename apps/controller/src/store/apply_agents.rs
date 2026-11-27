@@ -85,12 +85,10 @@ pub(super) fn apply_upsert_agent(
                             record.role = ReplicaRole::Follower;
                         }
                     }
-                } else {
-                    // Strictly higher term observed from a live agent.
+                } else if record.role == ReplicaRole::Primary {
+                    // Strictly higher term observed from a live Primary.
                     grp.term = reported_term;
-                    if record.role == ReplicaRole::Primary {
-                        grp.leader_replica = record.replica_id;
-                    }
+                    grp.leader_replica = record.replica_id;
                     grp_changed = true;
                 }
                 if grp_changed {

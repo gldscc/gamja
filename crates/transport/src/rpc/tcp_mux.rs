@@ -161,8 +161,12 @@ pub(crate) async fn serve_connection<S>(
         run_writer(writer, writer_sched, writer_gate, timeout).await;
     });
 
-    type StreamTx = mpsc::Sender<Result<Bytes>>;
-    let mut active_streams: HashMap<u32, StreamTx> = HashMap::new();
+    #[derive(Clone)]
+    enum StreamSink {
+        Open(mpsc::Sender<Result<Bytes>>),
+        Discarding,
+    }
+    let mut active_streams: HashMap<u32, StreamSink> = HashMap::new();
     let mut request_tasks = tokio::task::JoinSet::new();
 
     loop {
@@ -183,23 +187,32 @@ pub(crate) async fn serve_connection<S>(
             break;
         }
 
-        if let Some(tx) = active_streams.get(&hdr.stream_id).cloned() {
-            if !payload.is_empty() && tx.send(Ok(payload)).await.is_err() {
-                active_streams.remove(&hdr.stream_id);
-            }
+        if let Some(sink) = active_streams.get(&hdr.stream_id).cloned() {
+            let keep_discarding = match sink {
+                StreamSink::Open(tx) => !payload.is_empty() && tx.send(Ok(payload)).await.is_err(),
+                StreamSink::Discarding => true,
+            };
             if hdr.is_fin() {
                 active_streams.remove(&hdr.stream_id);
+            } else if keep_discarding {
+                active_streams.insert(hdr.stream_id, StreamSink::Discarding);
             }
             continue;
         }
 
         let Ok((req_head, head_consumed)) = RequestHead::decode(&payload) else {
+            if !hdr.is_fin() {
+                active_streams.insert(hdr.stream_id, StreamSink::Discarding);
+            }
             let resp =
                 crate::server::reply_error(Error::InvalidArgument("invalid GJRPC01 request head"));
             push_response_frames(&sched, &credit_gate, &hdr, resp).await;
             continue;
         };
         let Ok(headers) = req_head.to_header_map() else {
+            if !hdr.is_fin() {
+                active_streams.insert(hdr.stream_id, StreamSink::Discarding);
+            }
             let resp =
                 crate::server::reply_error(Error::InvalidArgument("invalid GJRPC01 headers"));
             push_response_frames(&sched, &credit_gate, &hdr, resp).await;
@@ -213,7 +226,7 @@ pub(crate) async fn serve_connection<S>(
             let _ = tx.send(Ok(first_body)).await;
         }
         if !hdr.is_fin() {
-            active_streams.insert(hdr.stream_id, tx);
+            active_streams.insert(hdr.stream_id, StreamSink::Open(tx));
         } else {
             drop(tx);
         }

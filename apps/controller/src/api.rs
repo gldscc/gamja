@@ -738,7 +738,7 @@ fn handle_agent_heartbeat(
         }
         (Some(_), Some(grp)) if req.status.role != ReplicaRole::Standalone => {
             !grp.members.contains(&req.status.replica_id)
-                || req.status.last_term > grp.term
+                || (req.status.last_term > grp.term && req.status.role == ReplicaRole::Primary)
                 || (req.status.last_term < grp.term
                     && req.status.role == ReplicaRole::Primary
                     && existing
