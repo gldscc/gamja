@@ -9,7 +9,7 @@ import {
   type UserPage,
   type WorkspaceKind,
 } from '@/components/layout/ConsoleShell';
-import { PilotWidget } from '@/components/pilot/PilotWidget';
+import { isAutopilotActive, PilotWidget } from '@/components/pilot/PilotWidget';
 import { DetailSheet, type DetailNodeAction, type DetailTarget } from '@/components/shared/DetailSheet';
 import { GuardedAdminDialog } from '@/components/shared/GuardedAdminDialog';
 import { ToastProvider, useToast } from '@/components/shared/ToastProvider';
@@ -869,7 +869,7 @@ function ConsoleApp() {
             onOpenChange={setDetailOpen}
             onNodeAction={handleDetailNodeAction}
             onTableAction={handleDetailTableAction}
-            onAskPilot={autopilotStatus?.configured ? handleAskPilotFromDetail : undefined}
+            onAskPilot={isAutopilotActive(autopilotStatus) ? handleAskPilotFromDetail : undefined}
           />
 
           <GuardedAdminDialog

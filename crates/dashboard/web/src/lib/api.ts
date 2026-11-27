@@ -5,6 +5,9 @@ import type {
   AuthStatus,
   AutopilotAskResponse,
   AutopilotContext,
+  AutopilotDecideRequest,
+  AutopilotDecideResponse,
+  AutopilotPrescriptionsResponse,
   AutopilotStatus,
   AutopilotTicketPayload,
   BucketQuotaIlmSummary,
@@ -328,6 +331,14 @@ export const multiVecSearchTable = (
 // AI Ops Pilot (Autopilot Proxy)
 export const getAutopilotStatus = (options?: RequestOptions) =>
   request<AutopilotStatus>('/console/api/autopilot/status', options);
+
+export const getAutopilotPrescriptions = (options?: RequestOptions) =>
+  request<AutopilotPrescriptionsResponse>('/console/api/autopilot/prescriptions', options);
+
+export const runAutopilotDecide = (payload: AutopilotDecideRequest, csrf: string) =>
+  jsonPost<AutopilotDecideResponse>('/console/api/autopilot/decide', payload, csrf, {
+    timeoutMs: 30_000,
+  });
 
 export const askAutopilot = (
   question: string,

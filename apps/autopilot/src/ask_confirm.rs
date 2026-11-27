@@ -2,8 +2,8 @@
 
 use crate::service::{AutopilotService, map_autopilot_err};
 use autopilot::{
-    ApprovalCardStatus, HumanApprovalCard, PolicyDecision, PolicyGate, ScrubReport, Tier2Action,
-    unix_now_ms,
+    ApprovalCardStatus, DecisionPrescription, HumanApprovalCard, PolicyDecision, PolicyGate,
+    ScrubReport, Tier2Action, unix_now_ms,
 };
 use model::{Error, Result};
 use serde::Serialize;
@@ -21,6 +21,8 @@ pub(crate) enum ConversationalDirective {
 #[derive(Clone, Debug, Serialize)]
 pub struct AskResponse {
     pub configured: bool,
+    pub native_decision_enabled: bool,
+    pub llm_enabled: bool,
     pub mode: &'static str,
     pub answer: String,
     pub model_used: Option<String>,
@@ -31,6 +33,7 @@ pub struct AskResponse {
     pub rejected_forbidden_tools: Vec<String>,
     pub scrub_report: ScrubReport,
     pub suggested_prompts: Vec<String>,
+    pub prescriptions_referenced: Vec<String>,
     pub audit_seq: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision_status: Option<&'static str>,
@@ -156,15 +159,19 @@ pub(crate) fn verify_tier2_policy_gate(action: &Tier2Action) -> std::result::Res
 
 pub(crate) fn build_suggested_prompts(
     pending_cards: &[&HumanApprovalCard],
-    configured: bool,
+    prescriptions: &[DecisionPrescription],
+    llm_enabled: bool,
 ) -> Vec<String> {
     let mut prompts = Vec::new();
     for card in pending_cards.iter().take(2) {
         prompts.push(format!("confirm {}", card.card_id));
         prompts.push(format!("reject {}", card.card_id));
     }
+    for rx in prescriptions.iter().rev().take(2) {
+        prompts.push(format!("Explain {}", rx.prescription_id));
+    }
     if prompts.is_empty() {
-        if configured {
+        if llm_enabled {
             prompts.push("Check cluster health and quorum status".to_owned());
             prompts.push("Summarize recent maintenance and scrub activity".to_owned());
         } else {
@@ -175,6 +182,36 @@ pub(crate) fn build_suggested_prompts(
     prompts
 }
 
+pub(crate) fn collect_referenced_prescriptions(
+    prescriptions: &[DecisionPrescription],
+    question: &str,
+    answer: &str,
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    for rx in prescriptions.iter().rev() {
+        if (question.contains(&rx.prescription_id) || answer.contains(&rx.prescription_id))
+            && !ids.contains(&rx.prescription_id)
+        {
+            ids.push(rx.prescription_id.clone());
+        }
+    }
+    for rx in prescriptions.iter().rev().take(8) {
+        if !ids.contains(&rx.prescription_id) {
+            ids.push(rx.prescription_id.clone());
+        }
+    }
+    ids
+}
+
+fn card_prescriptions(prescriptions: &[DecisionPrescription], card_id: &str) -> Vec<String> {
+    prescriptions
+        .iter()
+        .rev()
+        .filter(|rx| rx.approval_card_id.as_deref() == Some(card_id))
+        .map(|rx| rx.prescription_id.clone())
+        .collect()
+}
+
 pub(crate) async fn execute_conversational_directive(
     service: &AutopilotService,
     directive: ConversationalDirective,
@@ -182,8 +219,12 @@ pub(crate) async fn execute_conversational_directive(
 ) -> Result<serde_json::Value> {
     let mut engine = service.engine_lock().await;
     service.record_ask_metric();
-    let configured = engine.is_llm_enabled();
-    let mode = if configured { "enabled" } else { "disabled" };
+    let llm_enabled = engine.is_llm_enabled();
+    let mode = if llm_enabled {
+        "assisted"
+    } else {
+        "native_only"
+    };
     let actor_name = actor
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 128)
@@ -197,8 +238,11 @@ pub(crate) async fn execute_conversational_directive(
     let matched = find_matching_pending_card(engine.approval_cards(), &target_id).cloned();
     let Some(card) = matched else {
         let pending = engine.pending_cards();
+        let rx_list = engine.prescriptions();
         let resp = AskResponse {
-            configured,
+            configured: true,
+            native_decision_enabled: true,
+            llm_enabled,
             mode,
             answer: format!("No pending Tier 2 approval card matched '{target_id}'."),
             model_used: None,
@@ -208,7 +252,8 @@ pub(crate) async fn execute_conversational_directive(
             blocked_cards: Vec::new(),
             rejected_forbidden_tools: Vec::new(),
             scrub_report: Default::default(),
-            suggested_prompts: build_suggested_prompts(&pending, configured),
+            suggested_prompts: build_suggested_prompts(&pending, rx_list, llm_enabled),
+            prescriptions_referenced: collect_referenced_prescriptions(rx_list, &target_id, ""),
             audit_seq: None,
             decision_status: Some("not_found"),
             card: None,
@@ -230,8 +275,11 @@ pub(crate) async fn execute_conversational_directive(
             service.sync_after_card_decision(&engine);
             let audit_seq = engine.audit_log().entries().last().map(|e| e.seq);
             let pending = engine.pending_cards();
+            let rx_list = engine.prescriptions();
             let resp = AskResponse {
-                configured,
+                configured: true,
+                native_decision_enabled: true,
+                llm_enabled,
                 mode,
                 answer: format!(
                     "Confirmation window (60s) expired for '{}' ({}). Card closed and audited (#{}).",
@@ -246,7 +294,8 @@ pub(crate) async fn execute_conversational_directive(
                 blocked_cards: Vec::new(),
                 rejected_forbidden_tools: Vec::new(),
                 scrub_report: Default::default(),
-                suggested_prompts: build_suggested_prompts(&pending, configured),
+                suggested_prompts: build_suggested_prompts(&pending, rx_list, llm_enabled),
+                prescriptions_referenced: card_prescriptions(rx_list, &card.card_id),
                 audit_seq,
                 decision_status: Some("expired"),
                 card: Some(expired_card),
@@ -269,8 +318,11 @@ pub(crate) async fn execute_conversational_directive(
             .and_then(|v| v.as_u64());
         let audit_seq = ctrl_seq.or(local_seq);
         let pending = engine.pending_cards();
+        let rx_list = engine.prescriptions();
         let resp = AskResponse {
-            configured,
+            configured: true,
+            native_decision_enabled: true,
+            llm_enabled,
             mode,
             answer: format!(
                 "Approved and executed Tier 2 action '{}' for '{}' (audit #{}).",
@@ -285,7 +337,8 @@ pub(crate) async fn execute_conversational_directive(
             blocked_cards: Vec::new(),
             rejected_forbidden_tools: Vec::new(),
             scrub_report: Default::default(),
-            suggested_prompts: build_suggested_prompts(&pending, configured),
+            suggested_prompts: build_suggested_prompts(&pending, rx_list, llm_enabled),
+            prescriptions_referenced: card_prescriptions(rx_list, &exec.card.card_id),
             audit_seq,
             decision_status: Some("approved"),
             card: Some(exec.card),
@@ -304,8 +357,11 @@ pub(crate) async fn execute_conversational_directive(
     service.sync_after_card_decision(&engine);
     let audit_seq = engine.audit_log().entries().last().map(|e| e.seq);
     let pending = engine.pending_cards();
+    let rx_list = engine.prescriptions();
     let resp = AskResponse {
-        configured,
+        configured: true,
+        native_decision_enabled: true,
+        llm_enabled,
         mode,
         answer: format!(
             "Rejected Tier 2 action '{}' for '{}' (audit #{}).",
@@ -320,7 +376,8 @@ pub(crate) async fn execute_conversational_directive(
         blocked_cards: Vec::new(),
         rejected_forbidden_tools: Vec::new(),
         scrub_report: Default::default(),
-        suggested_prompts: build_suggested_prompts(&pending, configured),
+        suggested_prompts: build_suggested_prompts(&pending, rx_list, llm_enabled),
+        prescriptions_referenced: card_prescriptions(rx_list, &rejected.card_id),
         audit_seq,
         decision_status: Some("rejected"),
         card: Some(rejected),

@@ -17,7 +17,6 @@ pub(super) struct LoopOutcome {
     pub steps_taken: usize,
     pub step_cap_reached: bool,
     pub final_text: String,
-    pub executed_tier1: Vec<String>,
     pub blocked_cards: Vec<HumanApprovalCard>,
     pub rejected_forbidden_tools: Vec<String>,
     pub scrub_report: ScrubReport,
@@ -54,7 +53,6 @@ impl AutopilotEngine {
             readonly_only,
             maintenance_active,
             now_ms,
-            executed_tier1: Vec::new(),
             blocked_cards: Vec::new(),
             rejected_forbidden_tools: Vec::new(),
             total_scrub: ScrubReport::default(),
@@ -158,7 +156,6 @@ impl AutopilotEngine {
             steps_taken,
             step_cap_reached,
             final_text,
-            executed_tier1: ctx.executed_tier1,
             blocked_cards: ctx.blocked_cards,
             rejected_forbidden_tools: ctx.rejected_forbidden_tools,
             scrub_report: ctx.total_scrub,
@@ -225,7 +222,6 @@ impl AutopilotEngine {
                 let res = self.backend.execute_tier1(&t1).await;
                 let (status, payload) = match res {
                     Ok(val) => {
-                        ctx.executed_tier1.push(action_name.to_owned());
                         let (scrubbed, r) = scrub_json_value(&val);
                         ctx.total_scrub.merge(&r);
                         ("executed", scrubbed.to_string())
@@ -325,7 +321,6 @@ struct LoopRunContext<'a> {
     readonly_only: bool,
     maintenance_active: bool,
     now_ms: u64,
-    executed_tier1: Vec<String>,
     blocked_cards: Vec<HumanApprovalCard>,
     rejected_forbidden_tools: Vec<String>,
     total_scrub: ScrubReport,

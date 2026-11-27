@@ -1,8 +1,8 @@
 # Development Roadmap and Status
 
-This document records the completed milestones landed on `main` (`fbde16185`) and the remaining validation or feature boundaries that have not yet been executed or built. In this document, "completed" means the implementation and automated workspace/CI tests exist on `main`; it does not imply external bare-metal hardware qualification beyond the documented test environments.
+This document records the completed milestones landed on `main` (`fbde16185`, updated through PR #35 `c86d65cfb` and PR #36) and the remaining validation or feature boundaries that have not yet been executed or built. In this document, "completed" means the implementation and automated workspace/CI tests exist; it does not imply external bare-metal hardware qualification beyond the documented test environments.
 
-## Completed Phases (Phases 1–17)
+## Completed Phases (Phases 1–18)
 
 | Phase(s) | Scope Landed on `main` | Key Crates / Apps |
 | --- | --- | --- |
@@ -16,6 +16,7 @@ This document records the completed milestones landed on `main` (`fbde16185`) an
 | **Phases 14–15** | `CloudEvent` transactional outbox + `crates/hooks` webhooks/DLQ; `_gamja_ops` (`b"\x82ops/"`) 60s rollups + `32 MiB` circular `telemetry.ring`; `crates/autopilot` 3-tier Policy Gate + PII/secret scrubber extracted into standalone optional `apps/autopilot` (`gamja-autopilot`, `:8082`); `dev/chaos` 6-scenario harness; `ClusterFeatureGate` rolling upgrades; `gamja` day-2 operability (`doctor`, `preflight`, `diag`, `top`, `events`, `hook`, `backup`, `quota`, `ilm`, `upgrade`, `ask`) | `crates/hooks`, `crates/autopilot`, `apps/autopilot`, `crates/pool`, `apps/console`, `apps/cli`, `dev/chaos/` |
 | **Phase 16** | Hybrid RAG search engine: `Sparse` BM25/SPLADE `BlockMaxWandIndex` + Unicode/CJK 2-gram tokenizer + Cold `LRC(12,2,2)` sparse tiering, `PayloadIndex` cost-based Pre/Post-Filter optimizer, `MultiVectorIndex` ColBERT `MaxSim` (`ExactF32` / `RaBitQ4`), `RRF`/linear fusion, `examples/rag` Python/TypeScript SDKs, `--vector-bench` | `crates/vector`, `crates/table`, `apps/gw-table`, `apps/bench`, `examples/rag/` |
 | **Phase 17** | Workspace-wide refactoring: splitting long files (`<= 650` LOC pre-test modules), eliminating production `.unwrap()` calls, zero-copy hot-path tightening, shared CLI client/output helpers | Workspace-wide (`81` files across `apps/` and `crates/`) |
+| **Phase 18 (PR #35 & PR #36)** | React 19 + TypeScript + Vite + Tailwind CSS v4 + shadcn/ui Console (`crates/dashboard/web/` -> `ui/dist/` under strict `script-src 'self'; style-src 'self'` CSP, 5-axis Admin IA + 7-menu RBAC User Space, live OIDC/SAML/SCIM config, 3-band Overview telemetry); 2-Plane AI Ops separation (`crates/autopilot/src/decision/` Plane 1 pure-Rust Native Decision AI with reloadable JSON `RuleSet`, `DecisionPrescription`, Tier-1 post-action verify & auto-rollback, plus Plane 2 on-demand LLM Admin Pilot grounded with prescriptions & native fallback) | `crates/dashboard`, `apps/console`, `crates/autopilot`, `apps/autopilot`, `apps/controller`, `crates/auth`, `crates/contracts` |
 
 ## Open Items and Unverified Boundaries
 

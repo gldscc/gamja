@@ -1872,7 +1872,10 @@ async fn start_mock_autopilot_server(
                                 200,
                                 serde_json::json!({
                                     "configured": true,
-                                    "mode": "enabled",
+                                    "enabled": true,
+                                    "native_decision_enabled": true,
+                                    "llm_enabled": true,
+                                    "mode": "assisted",
                                     "provider": "openai_compat",
                                     "fast_model": "qwen2.5-7b",
                                     "deep_model": "qwen2.5-32b",
@@ -1888,10 +1891,68 @@ async fn start_mock_autopilot_server(
                                         "latest_summary": "NVMe queue saturation"
                                     }],
                                     "cards": [],
+                                    "prescriptions": [{
+                                        "prescription_id": "rx-000001",
+                                        "incident_id": "inc-000001",
+                                        "rule_id": "builtin-disk-io-slow-scrub-throttle",
+                                        "title": "Throttle background scrub IOPS during NVMe tail-latency spike",
+                                        "root_cause": "Disk I/O contention",
+                                        "confidence_pct": 85,
+                                        "tier": "tier1",
+                                        "recommended_action": "adjust_scrub_iops",
+                                        "rollback_hint": "Restore scrub IOPS",
+                                        "status": "executed",
+                                        "audit_seq": 1,
+                                        "created_at_ms": 1700000000000u64
+                                    }],
+                                    "prescriptions_count": 1,
                                     "pending_count": 0,
                                     "audit_entries": [],
                                     "audit_head_hash": "0123456789abcdef",
                                     "chain_valid": true
+                                }),
+                            ),
+                            (Method::GET, "/v1/autopilot/prescriptions") => (
+                                200,
+                                serde_json::json!({
+                                    "prescriptions": [{
+                                        "prescription_id": "rx-000001",
+                                        "incident_id": "inc-000001",
+                                        "rule_id": "builtin-disk-io-slow-scrub-throttle",
+                                        "title": "Throttle background scrub IOPS during NVMe tail-latency spike",
+                                        "root_cause": "Disk I/O contention",
+                                        "confidence_pct": 85,
+                                        "tier": "tier1",
+                                        "recommended_action": "adjust_scrub_iops",
+                                        "rollback_hint": "Restore scrub IOPS",
+                                        "status": "executed",
+                                        "audit_seq": 1,
+                                        "created_at_ms": 1700000000000u64
+                                    }],
+                                    "total": 1
+                                }),
+                            ),
+                            (Method::POST, "/v1/autopilot/decide") => (
+                                200,
+                                serde_json::json!({
+                                    "prescription": {
+                                        "prescription_id": "rx-000002",
+                                        "incident_id": "decide-1",
+                                        "rule_id": "builtin-sub-quorum-failover",
+                                        "title": "Sub-quorum Raft group requires operator failover approval",
+                                        "root_cause": "Replica group fell below quorum",
+                                        "confidence_pct": 94,
+                                        "tier": "tier2",
+                                        "recommended_action": "force_failover",
+                                        "rollback_hint": "Step down forced leader",
+                                        "status": "pending_approval",
+                                        "approval_card_id": "card-000001",
+                                        "audit_seq": 2,
+                                        "created_at_ms": 1700000001000u64
+                                    },
+                                    "executed_tier1": [],
+                                    "blocked_cards": [{ "card_id": "card-000001" }],
+                                    "suppressed_by_maintenance": false
                                 }),
                             ),
                             (Method::POST, "/v1/autopilot/tickets") => (
@@ -2091,6 +2152,8 @@ async fn console_autopilot_unconfigured_zero_overhead_and_proxies() -> Result<()
     let status: serde_json::Value = status_resp.json().await.unwrap();
     assert_eq!(status["enabled"], false);
     assert_eq!(status["configured"], false);
+    assert_eq!(status["native_decision_enabled"], false);
+    assert_eq!(status["prescriptions"], serde_json::json!([]));
     assert_eq!(status["standalone"], true);
     assert_eq!(status["mode"], "disabled");
     assert_eq!(status["chain_valid"], true);
@@ -2100,6 +2163,30 @@ async fn console_autopilot_unconfigured_zero_overhead_and_proxies() -> Result<()
             .unwrap()
             .contains("GAMJA_AUTOPILOT_URL")
     );
+
+    let rx_unconf: serde_json::Value = client
+        .get(format!("{origin}/console/api/autopilot/prescriptions"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rx_unconf["configured"], false);
+    assert_eq!(rx_unconf["native_decision_enabled"], false);
+    assert_eq!(rx_unconf["prescriptions"], serde_json::json!([]));
+
+    let decide_unconf = client
+        .post(format!("{origin}/console/api/autopilot/decide"))
+        .header("Origin", &origin)
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(decide_unconf.status(), 503);
 
     let ask_resp = client
         .post(format!("{origin}/console/api/autopilot/ask"))
@@ -2363,8 +2450,39 @@ async fn console_autopilot_proxy_forwards_to_standalone_service() -> Result<()> 
         .await
         .unwrap();
     assert_eq!(status["configured"], true);
+    assert_eq!(status["native_decision_enabled"], true);
     assert_eq!(status["fast_model"], "qwen2.5-7b");
     assert_eq!(status["incidents"].as_array().unwrap().len(), 1);
+
+    let rx_feed: serde_json::Value = client
+        .get(format!("{origin}/console/api/autopilot/prescriptions"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rx_feed["total"], 1);
+    assert_eq!(rx_feed["prescriptions"][0]["prescription_id"], "rx-000001");
+
+    let decide_res: serde_json::Value = client
+        .post(format!("{origin}/console/api/autopilot/decide"))
+        .header("Origin", &origin)
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .json(&serde_json::json!({ "subject": "rg-1", "kind": "quorum" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(decide_res["prescription"]["prescription_id"], "rx-000002");
+    assert_eq!(
+        decide_res["prescription"]["approval_card_id"],
+        "card-000001"
+    );
 
     let ticket: serde_json::Value = client
         .post(format!("{origin}/console/api/autopilot/tickets"))
@@ -2442,7 +2560,7 @@ async fn console_autopilot_proxy_forwards_to_standalone_service() -> Result<()> 
     assert_eq!(rejected["card"]["status"], "rejected");
     assert_eq!(rejected["card"]["decided_by"], "admin");
 
-    // Verify all 5 routes hit standalone mock server with x-gamja-actor.
+    // Verify all 7 routes hit standalone mock server with x-gamja-actor.
     {
         let recorded = captured_ap_reqs.lock().unwrap();
         let paths: Vec<&str> = recorded.iter().map(|(_, p, _, _)| p.as_str()).collect();
@@ -2450,6 +2568,8 @@ async fn console_autopilot_proxy_forwards_to_standalone_service() -> Result<()> 
             paths,
             vec![
                 "/v1/autopilot/status",
+                "/v1/autopilot/prescriptions",
+                "/v1/autopilot/decide",
                 "/v1/autopilot/tickets",
                 "/v1/autopilot/ask",
                 "/v1/autopilot/approvals/card-000001/approve",
@@ -3097,6 +3217,16 @@ async fn console_live_external_auth_admin_rbac_autopilot_and_telemetry_bands() -
     let denied_routes: Vec<(reqwest::Method, &str, Option<serde_json::Value>)> = vec![
         (reqwest::Method::GET, "/console/api/autopilot/status", None),
         (
+            reqwest::Method::GET,
+            "/console/api/autopilot/prescriptions",
+            None,
+        ),
+        (
+            reqwest::Method::POST,
+            "/console/api/autopilot/decide",
+            Some(serde_json::json!({})),
+        ),
+        (
             reqwest::Method::POST,
             "/console/api/autopilot/tickets",
             Some(serde_json::json!({"subject":"n1","event_type":"t","summary":"s"})),
@@ -3166,6 +3296,28 @@ async fn console_live_external_auth_admin_rbac_autopilot_and_telemetry_bands() -
         .await
         .unwrap();
     assert_eq!(ap_status_ok.status(), 200);
+
+    let ap_rx_ok = oidc_admin_client
+        .get(format!("{origin}/console/api/autopilot/prescriptions"))
+        .header("Cookie", &oidc_admin_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ap_rx_ok.status(), 200);
+
+    let ap_decide_ok = oidc_admin_client
+        .post(format!("{origin}/console/api/autopilot/decide"))
+        .header("Origin", &origin)
+        .header("Cookie", &oidc_admin_cookie)
+        .header(
+            "X-CSRF-Token",
+            oidc_admin_sess["csrf_token"].as_str().unwrap(),
+        )
+        .json(&serde_json::json!({ "subject": "rg-1", "kind": "quorum" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ap_decide_ok.status(), 200);
 
     // 7. Overview 3-band telemetry fields on BOTH /console/api/cluster/snapshot and /console/api/ops/telemetry.
     for path in [

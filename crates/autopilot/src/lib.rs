@@ -1,14 +1,17 @@
 #![forbid(unsafe_code)]
 //! Console-only AI Ops Harness (`crates/autopilot`) for Gamja.
 //!
-//! Enforces outbound secret/PII scrubbing, deterministic pre-flight playbooks,
-//! 60-second incident coalescing, maintenance conflict guarding, a hard 3-tier
-//! Rust policy gate (forbidding all data-body reads and gating Tier-2 mutations
-//! behind human approval cards), and a tamper-evident BLAKE3 audit hash chain.
+//! 2-Plane Architecture Separation:
+//! - Plane 1 (`decision`): Event-driven pure-Rust Native Decision AI (`0` LLM calls,
+//!   deterministic feature extraction, reloadable JSON rules, bounded Tier-1 auto-remediation
+//!   with post-action verification/auto-rollback, and Tier-2 `HumanApprovalCard` issuance).
+//! - Plane 2 (`engine::AutopilotEngine::ask_operator`): On-demand generative LLM Admin Pilot
+//!   grounded with active `DecisionPrescription`s and BLAKE3 audit context.
 
 pub mod audit;
 pub mod coalescer;
 pub mod config;
+pub mod decision;
 pub mod engine;
 pub mod playbooks;
 pub mod policy;
@@ -24,6 +27,12 @@ pub use config::{
     AutopilotConfig, AutopilotExecutionMode, DEFAULT_COALESCE_WINDOW_SECS, DEFAULT_DEEP_MODEL,
     DEFAULT_FAST_MODEL, DEFAULT_OPENAI_COMPAT_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, LlmProvider,
     MAX_AGENT_STEPS, SecretString, is_explicit_local_url,
+};
+pub use decision::{
+    ClusterFeatureVector, CoalescedDecisionOutcome, CompareOp, DecisionEngine, DecisionEvalResult,
+    DecisionPrescription, DecisionRule, FeatureMetric, PrescriptionStatus, RuleActionSpec,
+    RuleCondition, RuleSet, Tier1Template, Tier2Template, VerificationCheck, VerificationOutcome,
+    verify_post_action_snapshot,
 };
 pub use engine::{
     ApprovedCardExecution, AutopilotEngine, AutopilotError, OperatorAnswer, TicketOutcome,

@@ -17,7 +17,7 @@ HTTPS :443 ──▶ Caddy ──▶ gamja-gw-s3      :9000 ─┐
 TCP :2049  ──▶           gamja-gw-nfs      :2049 ─┤
 HTTP :8000 ──▶           gamja-gw-table    :8000 ─┤   mTLS (:7443)
 K8s Worker ──▶ blk-mq/kTLS ── gamja-csi          ─┴──▶ gamja-controller (Raft, k=32 tree, CA)
-                                                   └─▶ gamja-autopilot  (:8082, optional, sole LLM egress)
+                                                   └─▶ gamja-autopilot  (:8082, optional 2-plane AI Ops, sole LLM egress)
 ```
 
 ## 11-Binary MSA and Cargo DAG Isolation
@@ -33,8 +33,8 @@ Every binary has a single responsibility and strict compile-time dependency boun
 | `gamja-gw-registry` | `:5000` | Stateless OCI v1.1.1 gateway | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, other protocols |
 | `gamja-gw-webdav` | `:8081` | Stateless WebDAV gateway | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, other protocols |
 | `gamja-gw-table` | `:8000` | Stateless DynamoDB + Vector gateway | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, other protocols |
-| `gamja-console` | `:8080` | Stateless internal web UI, Guarded Admin Ops, optional proxy via `GAMJA_AUTOPILOT_URL` (0 LLM keys/egress) | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, `objects`, `autopilot` |
-| `gamja-autopilot` | `:8082` | Optional headless AI Ops outbox subscriber + 3-tier Policy Gate (sole `GAMJA_AI_API_KEY` & LLM egress) | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, `s3`, `nfs`, `registry`, `webdav`, `auth`, `dashboard`, `hooks` |
+| `gamja-console` | `:8080` | Stateless React 19 + shadcn/ui console (strict CSP, 5-axis Admin + 7-menu User Space), Guarded Admin Ops, optional proxy via `GAMJA_AUTOPILOT_URL` (0 LLM keys/egress) | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, `objects`, `autopilot` |
+| `gamja-autopilot` | `:8082` | Optional 2-plane AI Ops daemon: Plane 1 pure-Rust Native Decision AI (`0` steady-state LLM calls) + Plane 2 on-demand LLM Admin Pilot (sole `GAMJA_AI_API_KEY` & LLM egress) | `pool`, `volume`, `kv`, `erasure`, `table`, `vector`, `s3`, `nfs`, `registry`, `webdav`, `auth`, `dashboard`, `hooks` |
 | `gamja-csi` | Unix sock | Kubernetes Raw Block CSI Controller & Node (`drivers/block` kTLS) | `pool`, `table`, `vector`, `s3`, `nfs`, `registry`, `webdav`, `autopilot` |
 | `gamja` | CLI | Operator admin, diagnostics, `ask`, offline `storage` tools | `table`, `vector`, `s3`, `nfs`, `registry`, `webdav`, `autopilot` |
 

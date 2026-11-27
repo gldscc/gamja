@@ -17,7 +17,7 @@ Gamja is a distributed storage engine written in Rust. It serves six storage int
 ## Design Principles
 
 - **Zero external databases.** Metadata, chunk indexes, leases, locks, and vector indexes live in a single copy-on-write engine (`volume::Store` + `kv`). There is no external etcd, FoundationDB, SQLite, or key-value dependency.
-- **11-binary MSA isolation.** Control (`gamja-controller` on `:7443`) and data (`gamja-agent` on `:7000`) are separated from stateless protocol gateways (`gamja-gw-*`), `gamja-console` (`:8080`, zero LLM keys/egress), the optional standalone AI Ops service `gamja-autopilot` (`:8082`), `gamja-csi`, and the operator CLI (`gamja`). `.config/checks/dag.sh` verifies Cargo dependency boundaries across all 11 binaries on every build.
+- **11-binary MSA isolation.** Control (`gamja-controller` on `:7443`) and data (`gamja-agent` on `:7000`) are separated from stateless protocol gateways (`gamja-gw-*`), the React 19 + shadcn/ui `gamja-console` (`:8080`, strict CSP, 5-axis Admin IA + 7-menu RBAC User Space, zero LLM keys/egress), the optional 2-plane AI Ops daemon `gamja-autopilot` (`:8082`, pure-Rust Native Decision AI + on-demand LLM Admin Pilot), `gamja-csi`, and the operator CLI (`gamja`). `.config/checks/dag.sh` verifies Cargo dependency boundaries across all 11 binaries on every build.
 - **Safety without runtime surprises.** Every workspace crate outside audited arch-isolated SIMD and `io_uring` leaves compiles with `#![forbid(unsafe_code)]`. Non-test code across 935 Rust files contains `0` `.unwrap()` or `.expect()` calls.
 - **RPO=0 write approval.** Client writes flush payload bytes and an explicit approval proof in `OverlayWal` before returning `ACK`. Checkpointing merges deltas into the COW B+Tree asynchronously without blocking reads or stalling healthy disks.
 - **Zero-knob erasure tiering.** `ErasurePolicy::Auto` scales Tier 1 quorum (`1..=3` replicas) and Tier 2 cold erasure coding from `RS(2,1)` up to `LRC(12,2,2)` based on healthy cluster size, while blocking silent durability downgrades fail-closed.
@@ -28,7 +28,7 @@ Gamja fits teams that want one storage deployment for object, file, block, conta
 
 ## Honest Scope and Limits
 
-Gamja's correctness and crash-recovery guarantees are verified on macOS ARM64 and Linux ARM64 CI (`669` fast tests, `136` durability tests with real OS sync, `40` console UI tests, and `6` deterministic chaos scenarios on `main`). Several areas remain outside current qualification:
+Gamja's correctness and crash-recovery guarantees are verified on macOS ARM64 and Linux ARM64 CI (`669` fast tests and `136` durability tests on `fbde16185`, `26` React Console Vitest + strict CSP tests on `c86d65cfb`, and `6` deterministic chaos scenarios). Several areas remain outside current qualification:
 
 - Multi-host bare-metal NVMe long-duration soak testing
 - External vector benchmarks on BEIR or MS MARCO (current numbers use a deterministic seeded 2,048-document corpus)
@@ -40,6 +40,6 @@ Gamja's correctness and crash-recovery guarantees are verified on macOS ARM64 an
 - [Quickstart](/docs/quickstart/) — Boot the 2-Zone MSA stack in Docker Compose or Helm, or run the Hybrid Vector RAG example.
 - [Architecture](/docs/architecture/) — Control vs. data plane, `GJRPC01`, Micro-Stores, `OverlayWal`, `ErasurePolicy::Auto`, and `O(log N)` placement.
 - [Interfaces](/docs/interfaces/) — Protocol coverage, shared S3/NFS datasets, `drivers/block`, and DynamoDB + Hybrid Vector RAG.
-- [Operations](/docs/operations/) — `gamja` CLI diagnostics, CloudEvents webhooks, `_gamja_ops`, PITR backups, `ClusterFeatureGate`, and 3-tier Policy Gate autopilot.
+- [Operations](/docs/operations/) — `gamja` CLI diagnostics, CloudEvents webhooks, `_gamja_ops`, PITR backups, `ClusterFeatureGate`, React 19 Console, and 2-plane AI Autopilot.
 - [Benchmarks](/docs/benchmarks/) — Measured `main` latencies, QPS, and reproduction commands.
 - [Dev & Chaos Lab](/docs/lab/) — `mise` verification gates, `dev/chaos` fault injection, and `examples/rag/`.

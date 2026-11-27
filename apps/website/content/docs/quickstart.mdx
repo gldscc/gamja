@@ -47,7 +47,7 @@ curl --cacert ./local-ca.crt https://localhost/console/
 
 Optional gateways run via Compose profiles (`--profile nfs`, `--profile registry`, `--profile webdav`, `--profile table`) after issuing tokens for `gateway-nfs`, `gateway-registry`, `gateway-webdav`, or `gateway-table`.
 
-- **Optional AI Autopilot overlay:** combine `-f compose.yaml -f compose.autopilot.yaml` to run `gamja-autopilot` (`:8082`, holding `GAMJA_AI_API_KEY` and external LLM egress); optionally set `GAMJA_AUTOPILOT_URL=http://gamja-autopilot:8082` on `gamja-console` to proxy UI requests.
+- **Optional 2-Plane AI Autopilot overlay:** combine `-f compose.yaml -f compose.autopilot.yaml` to run `gamja-autopilot` (`:8082`: Plane 1 pure-Rust Native Decision AI works offline with zero keys, while Plane 2 generative Admin Pilot uses `GAMJA_AI_API_KEY` when set and falls back to native prescriptions when unset); set `GAMJA_AUTOPILOT_URL=http://gamja-autopilot:8082` on `gamja-console` to enable the Admin-only `Pilot` drawer proxy.
 - **Controller-free single-node dev:** combine `-f compose.yaml -f compose.direct.yaml` to connect gateways directly to `gamja-agent:7000` using static mTLS certs in `./secrets/direct-tls`.
 - **3-node HA quorum lab:** combine `-f compose.yaml -f compose.ha.yaml` to test `r=3 / q=2` leader election (`< 3s` failover) and `control_outage` data-plane continuity.
 

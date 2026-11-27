@@ -11,21 +11,21 @@ Gamja enforces formatting, strict Cargo dependency DAG isolation, workspace clip
 | **Gate 2 — Durability** | `mise run test:durability` | `GAMJA_TEST_FAST_SYNC=0` | Real OS `fsync`/`fdatasync` crash, `SIGKILL`, flush-barrier, commit-metrics, device replacement, Online GC, failover, 2-tier replication, and MSA E2E suites (`136` tests under `--profile durability`) |
 | **Gate 3 — Heavy Soak** | `mise run test:heavy` | `GAMJA_TEST_FAST_SYNC=0` | Nightly `#[ignore = "heavy: ..."]` stress tests (parallel 8 MiB budget uploads, long random B+Tree mutations) under `--profile heavy --run-ignored only` |
 | **MSA E2E Smoke** | `mise run test:e2e` | `GAMJA_TEST_FAST_SYNC=1` | Real multi-process 11-binary `msa_e2e::` and `table_vector_e2e::` suites in `gamja` |
-| **Console UI Contracts** | `node --test crates/dashboard/tests/ui.mjs` | N/A | `40` automated tests verifying dashboard rendering, i18n (EN/KO), SPFresh/RaBitQ4/BM25/MaxSim telemetry, and guarded admin UI flows |
+| **Console Web Gates** | `mise run check:web` | N/A | `npm --prefix crates/dashboard/web run typecheck` + Vitest (`5` files / `26` tests covering EN/KO parity, 0 em-dash/`<select>`/`style={{`/`transition-all`, 3-band Overview, 7-menu User Space, Admin-only `PilotWidget`, strict CSP `ui/dist` gate) + deterministic `vite build` |
 | **Chaos Harness** | `./dev/chaos/run_chaos.sh` | `--quick` (`1`) / `--lab` (`0`) | `6` deterministic fault-injection scenarios with explicit recovery SLOs and RPO=0 invariants ([`dev/chaos/README.md`](../dev/chaos/README.md)) |
 | **Cross-Arch Lint** | `cargo clippy --locked --workspace --all-targets --target x86_64-unknown-linux-gnu -- -D warnings` | N/A | Verifies `x86_64` AVX2/FMA/SSE2 SIMD intrinsics and Linux-only CSI/ioctl paths alongside ARM64 CI |
 | **Benchmarks** | `cargo run --release -p bench -- ...` | Real `volume::Store` sync | Serial closed-loop `native-pool-image` I/O benchmark + `--vector-bench` seeded hybrid RAG / ANN / MaxSim suite ([`apps/bench/README.md`](../apps/bench/README.md)) |
 
 ### Component Inner-Loop Commands
 
-`.config/checks/run.sh` routes `build`, `test`, and `check` across `affected` (default), `changed`, any MSA alias (`controller`, `agent`, `console`, `autopilot`, `gw-s3`, `gw-table`, `gw-nfs`, `gw-registry`, `gw-webdav`, `csi`, `cli`), or any workspace crate (`volume`, `pool`, `vector`, `table`, etc.). See [`.config/checks/README.md`](../.config/checks/README.md).
+`.config/checks/run.sh` routes `build`, `test`, and `check` across `affected` (default), `changed`, `web` (the React Console frontend in `crates/dashboard/web`), any MSA alias (`controller`, `agent`, `console`, `autopilot`, `gw-s3`, `gw-table`, `gw-nfs`, `gw-registry`, `gw-webdav`, `csi`, `cli`), or any workspace crate (`volume`, `pool`, `vector`, `table`, etc.). See [`.config/checks/README.md`](../.config/checks/README.md).
 
 ## 2. CI Execution (`m1pro-ci`)
 
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs on the self-hosted `m1pro-ci` runner (`macOS` host running a Colima Linux ARM64 Docker daemon) via [`.github/ci/run.sh`](../.github/ci/run.sh):
 
 1. Every run mounts a fresh Docker volume at `/tmp` so tests execute on real Linux `ext4` (enabling `O_DIRECT`, `statx(DIOALIGN)`, and `io_uring`, avoiding `overlayfs`/`virtiofs` quirks).
-2. On PRs and `main` pushes, the `ci` job executes `check:fmt` → `check:lint` → `build bins` + `test:fast` → `ui.mjs` → `test:durability` → `check:deploy`.
+2. On PRs and `main` pushes, the `ci` job executes `check:fmt` → `check:lint` → `build bins` + `test:fast` → `console-web` (`npm ci`, `typecheck`, `test`, `build`, `git diff --exit-code -- crates/dashboard/ui/dist`) → `test:durability` → `check:deploy`.
 3. On the nightly schedule (`0 18 * * *` UTC), `heavy-nightly` executes `test:heavy` followed by `test:durability` with `GAMJA_TEST_FAST_SYNC=0`.
 
 ## 3. Chaos Scenarios (`dev/chaos`)
