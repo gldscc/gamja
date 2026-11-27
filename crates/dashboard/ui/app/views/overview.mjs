@@ -1,6 +1,7 @@
 import { bytes, byteText, number, latency, percent, escapeHtml as e, icon, badge } from '../format.mjs';
 import { ioChart, capacityBars } from '../charts.mjs';
 import { deviceTable, formatUsageBytes, resolveUsageSummary, services } from './shared.mjs';
+import { erasureAutoBanner } from './ops.mjs';
 import { keyValueList } from './primitives.mjs';
 import { t } from '../i18n.mjs';
 
@@ -33,8 +34,15 @@ function healthVerdict(s, ratio) {
 
 export function overview(
   s,
-  { minutes = 15, overviewDevicePage = 1, overviewServicePage = 1 } = {},
+  state = {},
 ) {
+  const {
+    minutes = 15,
+    overviewDevicePage = 1,
+    overviewServicePage = 1,
+    erasureStatus = null,
+    clusterSnapshot = null,
+  } = state || {};
   const v = s.volume,
     p = s.performance,
     m = s.memory,
@@ -117,5 +125,6 @@ export function overview(
   <div class="overview-charts"><section class="panel io-panel"><div class="panel-heading"><div><h2>${e(t('overview.store_ops'))}</h2></div><div class="segmented" role="group" aria-label="${e(t('overview.time_range'))}">${[15, 60, 360].map((n) => `<button data-range="${n}" class="${minutes === n ? 'active' : ''}" aria-pressed="${minutes === n}">${n === 15 ? '15m' : n === 60 ? '1h' : '6h'}</button>`).join('')}</div></div><div class="panel-body"><div class="io-summary"><div class="io-summary-values"><div><span>${icon('arrow-down')}${e(t('overview.read'))}</span><strong>${number(p.read_iops)}<small>ops/s</small></strong></div><div><span>${icon('arrow-up')}${e(t('overview.write'))}</span><strong>${number(p.write_iops)}<small>ops/s</small></strong></div></div><div class="legend"><span><i class="legend-mark"></i>${e(t('overview.read'))}</span><span><i class="legend-mark secondary"></i>${e(t('overview.write'))}</span></div></div>${ioChart(history, minutes, s.captured_at_ms)}<div class="chart-footer"><span class="chart-note">${e(s.source === 'preview' ? t('overview.sample_data') : t('overview.chart_note'))}</span></div></div></section>
   <section class="panel capacity-panel"><div class="panel-heading"><div><h2>${e(t('overview.capacity'))}</h2></div>${icon('disk')}</div><div class="panel-body"><div><div class="capacity-total">${bytes(v.capacity_bytes).value}<span>${bytes(v.capacity_bytes).unit}</span></div><div class="capacity-legend"><span><i class="square"></i>${e(t('overview.committed'))} ${number(ratio, 1)}%</span><span><i class="square empty"></i>${e(t('overview.unwritten'))}</span></div></div><div class="capacity-bars">${capacityBars(s.devices)}</div><div class="capacity-row"><span>${e(t('overview.committed'))}</span><strong>${byteText(v.committed_bytes)}</strong></div><div class="capacity-row"><span>${e(t('overview.unwritten_range'))}</span><strong>${byteText(Math.max(0, v.capacity_bytes - v.committed_bytes))}</strong></div><div class="capacity-row"><span>${e(t('overview.devices'))}</span><strong>${s.devices.length} ${e(t('overview.devices_count'))}</strong></div></div></section></div>
   ${usageOverviewHtml}
+  ${erasureAutoBanner(erasureStatus, s, clusterSnapshot)}
   <div class="overview-bottom"><section class="panel device-panel"><div class="panel-heading"><div><h2>${e(t('overview.devices'))} <span class="muted">${s.devices.length}</span></h2></div><a class="text-button" href="#/admin/volumes">${e(t('overview.view_all'))} ${icon('chevron')}</a></div>${deviceTable(s.devices, { compact: true, page: overviewDevicePage, scope: 'OverviewDevices', pageSize: 4 })}</section><section class="panel"><div class="panel-heading"><div><h2>${e(t('overview.services'))}</h2></div></div>${services(s.services, { page: overviewServicePage, scope: 'OverviewServices', pageSize: 4 })}<div class="health-note">${runtimeMeta}</div></section></div>`;
 }

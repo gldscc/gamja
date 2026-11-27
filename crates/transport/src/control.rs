@@ -39,6 +39,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub use crate::control_ops::{
+    HookDlqReplayRequest, HookIdRequest, OutboxListRequest, TelemetryQueryRequest,
+    UpgradeTargetRequest,
+};
 pub use crate::control_tables::{
     CreateTableReply, CreateTableRequest, DeleteTableReply, DeleteTableRequest, DescribeTableReply,
     DescribeTableRequest, ListTablesReply, ListTablesRequest, SplitPartitionReply,

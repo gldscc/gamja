@@ -2,6 +2,7 @@ import { badge, byteText, escapeHtml as e, number, percent } from '../format.mjs
 import { pageWindow, pagination } from '../controls/pagination.mjs';
 import { t } from '../i18n.mjs';
 import { tablesPanel } from './tables.mjs';
+import { erasureAutoBanner } from './ops.mjs';
 import {
   actionPicker,
   detailPaneItem,
@@ -649,6 +650,7 @@ export function cluster(_snapshot, state = {}) {
   });
   return `<div class="cluster-layout">
     ${clusterSummaryBar(c, agents, audit)}
+    ${erasureAutoBanner(state.erasureStatus || null, _snapshot, c)}
     <section class="cluster-agents">
       <div class="section-toolbar"><div><h2>${e(t('cluster.agents'))} (${filtered.length})</h2></div></div>
       ${masterDetail({ toolbarHtml, rowsHtml: listHtml, detailHtml, footerHtml: pagination('Nodes', nodeP) })}

@@ -1,5 +1,6 @@
 use super::{
     AGENTS, AUDIT_LOG, MAX_RECORDS, REPLICA_GROUPS,
+    apply_ops::append_outbox_event_in_tx,
     commands::{AgentRoleUpdate, ApplyOutcome, RaftMeta, RejectedKind},
     decode_guard, encode,
     snapshot::SnapshotDelta,
@@ -8,6 +9,7 @@ use crate::audit::{AuditInput, append_audit_entry};
 use contracts::{
     agent::NodeState,
     controller::{AgentRecord, ReplicaGroupRecord},
+    events::{CloudEvent, EventSeverity},
     replication::{AuthorityTerm, MAX_REPLICAS_PER_GROUP, ReplicaRole},
 };
 use model::{Error, Result};
@@ -146,7 +148,12 @@ pub(super) fn apply_upsert_agent(
     }
 
     let mut tbl = tx.open_table(AGENTS)?;
-    if tbl.get(record.replica_id.as_bytes().as_slice())?.is_none() && tbl.len()? >= MAX_RECORDS {
+    let prev_state = decode_guard::<AgentRecord>(
+        tbl.get(record.replica_id.as_bytes().as_slice())?,
+        "corrupt agents record",
+    )?
+    .map(|r| r.node_state);
+    if prev_state.is_none() && tbl.len()? >= MAX_RECORDS {
         return Ok((
             ApplyOutcome::Rejected {
                 kind: RejectedKind::ResourceExhausted,
@@ -157,6 +164,44 @@ pub(super) fn apply_upsert_agent(
     }
     let bytes = encode(&record)?;
     tbl.insert(record.replica_id.as_bytes().as_slice(), bytes.as_slice())?;
+    drop(tbl);
+    if let Some(prev) = prev_state
+        && prev != record.node_state
+    {
+        let sev = match record.node_state {
+            NodeState::Fenced | NodeState::Degraded => EventSeverity::Warning,
+            _ => EventSeverity::Info,
+        };
+        let evt_type = if matches!(record.node_state, NodeState::Degraded | NodeState::Fenced) {
+            "io.gamja.node.quarantined"
+        } else if matches!(
+            record.node_state,
+            NodeState::Maintenance | NodeState::Draining | NodeState::Cordoned
+        ) {
+            "io.gamja.node.maintenance_changed"
+        } else {
+            "io.gamja.node.state_changed"
+        };
+        let evt = CloudEvent::new(
+            format!(
+                "agent-hb-{}-{}-{}",
+                record.node_id,
+                record.last_heartbeat_ms,
+                record.node_state.as_str()
+            ),
+            "gamja-controller/heartbeat",
+            evt_type,
+            record.last_heartbeat_ms,
+            record.node_id.clone(),
+            sev,
+            serde_json::json!({
+                "replica_id": record.replica_id.to_hex(),
+                "from": prev.as_str(),
+                "to": record.node_state.as_str(),
+            }),
+        );
+        let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, record.last_heartbeat_ms)?;
+    }
     delta.agents.push(*record);
     meta.revision = meta.revision.saturating_add(1);
     Ok((
@@ -220,7 +265,29 @@ pub(super) fn apply_commit_failover_update(
             }
         }
     }
+    let failover_group = delta.replica_groups.first().cloned();
     let entry = if let Some(audit_input) = audit {
+        if let Some(grp) = failover_group {
+            let evt = CloudEvent::new(
+                format!(
+                    "failover-{}-{}",
+                    grp.group_id.to_hex(),
+                    audit_input.timestamp_ms
+                ),
+                format!("gamja-controller/{}", audit_input.actor),
+                "io.gamja.failover.completed",
+                audit_input.timestamp_ms,
+                grp.group_id.to_hex(),
+                EventSeverity::Warning,
+                serde_json::json!({
+                    "group_id": grp.group_id.to_hex(),
+                    "leader_replica": grp.leader_replica.to_hex(),
+                    "term": grp.term.0,
+                    "sub_quorum_fail_closed": grp.sub_quorum_fail_closed,
+                }),
+            );
+            let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit_input.timestamp_ms)?;
+        }
         let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
         Some(Box::new(append_audit_entry(
             &mut audit_tbl,

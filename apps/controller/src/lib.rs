@@ -12,7 +12,10 @@ pub mod ca;
 pub mod config;
 pub mod consensus;
 pub mod failover;
+pub mod hooks_ctrl;
 pub mod liveness;
+pub mod ops_api;
+pub mod ops_ctrl;
 pub mod store;
 pub mod table_api;
 pub mod table_split;
@@ -30,7 +33,7 @@ use std::{ffi::OsString, net::SocketAddr, path::Path, sync::Arc, time::Duration}
 use store::ControllerStore;
 use transport::{
     ControllerClient, MetricsServerHandle, MetricsSnapshot, MultiplexServices, ServerConfig,
-    ServerHandle,
+    ServerHandle, SupervisedWorker,
     control::{self, Client, Request},
     start_controller_tls, start_metrics_server,
 };
@@ -41,6 +44,7 @@ pub struct ControllerNode {
     store: Arc<ControllerStore>,
     consensus: Arc<ConsensusEngine>,
     failover: Option<FailoverReconciler>,
+    hooks_worker: Option<SupervisedWorker>,
     server: Option<ServerHandle>,
     metrics: Option<MetricsServerHandle>,
 }
@@ -105,12 +109,14 @@ impl ControllerNode {
 
         consensus.start_background()?;
         let failover = Some(FailoverReconciler::start(consensus.clone())?);
+        let hooks_worker = Some(hooks_ctrl::start_outbox_dispatcher(consensus.clone())?);
 
         Ok(Self {
             config,
             store,
             consensus,
             failover,
+            hooks_worker,
             server: Some(server),
             metrics,
         })
@@ -161,6 +167,9 @@ impl ControllerNode {
     fn stop_inner(&mut self) -> Result<()> {
         if let Some(failover) = self.failover.take() {
             failover.shutdown();
+        }
+        if let Some(hooks_worker) = self.hooks_worker.take() {
+            let _ = hooks_worker.shutdown();
         }
         self.consensus.shutdown();
         if let Some(metrics) = self.metrics.take() {

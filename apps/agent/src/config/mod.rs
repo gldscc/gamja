@@ -4,12 +4,16 @@ mod env;
 mod helpers;
 mod replication;
 mod settings;
+mod zero_knob;
 
 pub use helpers::{derive_replica_id, encode_hex, parse_hex16};
 pub use replication::{ReplicationConfig, ReplicationPeer, ReplicationRole};
 pub use settings::{
     BlockConfig, ClusterConfig, EcSettings, GcSettings, MemoryLimits, MicroStoreDiskSettings,
     NfsRootConfig, StaticTlsPem, StorageSettings,
+};
+pub use zero_knob::{
+    ZeroKnobRuntimeTuning, resolve_zero_knob_limits, resolve_zero_knob_limits_from,
 };
 
 use contracts::replication::ReplicaId;

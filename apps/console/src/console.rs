@@ -2,19 +2,23 @@
 
 use crate::{
     admin::{AdminGuard, AdminOpExecuteRequest, AdminOpPreviewRequest},
+    autopilot_service::{AutopilotService, autopilot_config_from_env},
     config::ConsoleConfig,
+    http_router::{ConsoleHttpServer, RouterConfig, start_router},
+    ops_proxy::OpsProxyService,
     provider::{ClusterProvider, ConsoleUsageProvider},
     registry_view::RemoteRegistryView,
     uploads::RemoteUploads,
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
 };
 use auth::http::console::{ConsoleAsset, ConsoleUi};
+use autopilot::AutopilotConfig;
 use contracts::{ObjectService, files::FilesPort};
 use dashboard::{Dashboard, Settings as DashboardSettings};
 use model::{DatasetId, Error, Result};
 use std::{
     future::Future,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     pin::Pin,
     sync::{
         Arc,
@@ -133,6 +137,7 @@ pub struct ConsoleNode {
     metrics_addr: Option<SocketAddr>,
     drain_timeout: Duration,
     ready: Arc<AtomicBool>,
+    router: Option<ConsoleHttpServer>,
     server: Option<auth::http::RunningServer>,
     authority: Option<Arc<auth::Authority>>,
     uploads_engine: Option<s3::Gateway>,
@@ -144,6 +149,15 @@ impl ConsoleNode {
     /// Bootstrap via `GAMJA_CONTROLLER` or `GAMJA_AGENT`, wire stateless remote console/storage
     /// providers + 4-layer guarded admin ops, and start `:8080` HTTP + optional `:9090` probes.
     pub async fn start(config: ConsoleConfig) -> Result<Self> {
+        let autopilot_cfg = autopilot_config_from_env()?;
+        Self::start_with_autopilot_config(config, autopilot_cfg).await
+    }
+
+    /// Start `ConsoleNode` with an explicit [`AutopilotConfig`] (e.g. for integration tests).
+    pub async fn start_with_autopilot_config(
+        config: ConsoleConfig,
+        autopilot_config: AutopilotConfig,
+    ) -> Result<Self> {
         config.validate()?;
         std::fs::create_dir_all(&config.upload_work_directory)?;
 
@@ -212,9 +226,17 @@ impl ConsoleNode {
         .await?;
         let admin = Arc::new(AdminGuard::new(
             pool.clone(),
-            controller,
+            controller.clone(),
             config.allow_direct_admin,
         )?);
+        let autopilot = Arc::new(AutopilotService::with_config(
+            autopilot_config,
+            provider.clone(),
+            controller.clone(),
+            pool.clone(),
+            config.allow_direct_admin,
+        )?);
+        let ops_proxy = Arc::new(OpsProxyService::new(provider.clone(), controller)?);
         let console_ui: Arc<dyn ConsoleUi> = Arc::new(ConsoleApp {
             dashboard,
             provider,
@@ -252,11 +274,23 @@ impl ConsoleNode {
 
         let authority = auth::Authority::new(identity_state, auth_cfg).await?;
         let drain_timeout = Duration::from_secs(config.drain_timeout_seconds);
+        let internal_bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let server = authority
             .clone()
-            .serve_with_shutdown_timeout(config.bind, drain_timeout)
+            .serve_with_shutdown_timeout(internal_bind, drain_timeout)
             .await?;
-        let http_addr = server.local_addr();
+        let router_cfg = RouterConfig::from_console(&config)?;
+        let router = start_router(
+            config.bind,
+            server.local_addr(),
+            authority.clone(),
+            autopilot,
+            ops_proxy,
+            router_cfg,
+            drain_timeout,
+        )
+        .await?;
+        let http_addr = router.local_addr();
 
         let ready = Arc::new(AtomicBool::new(true));
         let (metrics, metrics_addr) =
@@ -267,6 +301,7 @@ impl ConsoleNode {
             metrics_addr,
             drain_timeout,
             ready,
+            router: Some(router),
             server: Some(server),
             authority: Some(authority),
             uploads_engine: Some(uploads_engine),
@@ -290,6 +325,9 @@ impl ConsoleNode {
         self.ready.store(false, Ordering::Release);
         if let Some(metrics) = &self.metrics {
             metrics.set_ready(false);
+        }
+        if let Some(router) = self.router.take() {
+            capture_error(&mut failure, router.shutdown().await);
         }
         if let Some(server) = self.server.take() {
             capture_error(&mut failure, server.shutdown().await);

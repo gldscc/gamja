@@ -1,0 +1,331 @@
+//! 60-second Event Bus Incident Coalescer and Maintenance Conflict Guard.
+
+use contracts::events::{CloudEvent, EventSeverity};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// Normalized alert fed into [`IncidentCoalescer`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertEvent {
+    pub event_id: String,
+    pub cluster: String,
+    pub zone: String,
+    pub subject: String,
+    pub event_type: String,
+    pub severity: EventSeverity,
+    pub timestamp_ms: u64,
+    pub summary: String,
+    #[serde(default)]
+    pub details: serde_json::Value,
+}
+
+impl AlertEvent {
+    /// Convert a canonical [`CloudEvent`] into an [`AlertEvent`] with cluster/zone context.
+    pub fn from_cloud_event(
+        event: &CloudEvent,
+        cluster: impl Into<String>,
+        zone: impl Into<String>,
+    ) -> Self {
+        let summary = event
+            .data
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{} on {}", event.event_type, event.subject));
+        Self {
+            event_id: event.id.clone(),
+            cluster: cluster.into(),
+            zone: zone.into(),
+            subject: event.subject.clone(),
+            event_type: event.event_type.clone(),
+            severity: event.severity,
+            timestamp_ms: event.time_ms,
+            summary,
+            details: event.data.clone(),
+        }
+    }
+}
+
+/// Root ticket representing one coalesced incident across correlated/flapping alerts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoalescedIncident {
+    pub incident_id: String,
+    pub cluster: String,
+    pub zone: String,
+    pub subject: String,
+    pub first_seen_ms: u64,
+    pub last_seen_ms: u64,
+    pub alert_count: usize,
+    pub suppressed_duplicates: usize,
+    pub max_severity: EventSeverity,
+    pub event_types: Vec<String>,
+    pub root_event_id: String,
+    pub correlated_event_ids: Vec<String>,
+    pub latest_summary: String,
+}
+
+/// Outcome of ingesting an alert into [`IncidentCoalescer`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoalesceDecision {
+    NewRoot(CoalescedIncident),
+    SuppressedDuplicate {
+        incident_id: String,
+        alert_count: usize,
+        suppressed_duplicates: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct IncidentKey {
+    cluster: String,
+    zone: String,
+    subject: String,
+}
+
+/// Groups correlated/flapping alerts on `(cluster, zone, subject)` inside a `window_ms` window.
+#[derive(Clone, Debug)]
+pub struct IncidentCoalescer {
+    window_ms: u64,
+    next_seq: u64,
+    active: HashMap<IncidentKey, CoalescedIncident>,
+}
+
+impl IncidentCoalescer {
+    pub fn new(window_secs: u64) -> Self {
+        Self {
+            window_ms: window_secs.max(1).saturating_mul(1000),
+            next_seq: 1,
+            active: HashMap::new(),
+        }
+    }
+
+    pub fn window_ms(&self) -> u64 {
+        self.window_ms
+    }
+
+    pub fn active_incidents(&self) -> Vec<&CoalescedIncident> {
+        self.active.values().collect()
+    }
+
+    pub fn get(&self, incident_id: &str) -> Option<&CoalescedIncident> {
+        self.active
+            .values()
+            .find(|inc| inc.incident_id == incident_id)
+    }
+
+    /// Ingest an alert, opening a root ticket or suppressing a duplicate within the window.
+    pub fn ingest(&mut self, alert: &AlertEvent) -> CoalesceDecision {
+        let key = IncidentKey {
+            cluster: alert.cluster.clone(),
+            zone: alert.zone.clone(),
+            subject: alert.subject.clone(),
+        };
+
+        if let Some(existing) = self.active.get_mut(&key) {
+            let within_window = alert.timestamp_ms >= existing.first_seen_ms
+                && alert.timestamp_ms.saturating_sub(existing.first_seen_ms) <= self.window_ms;
+            if within_window {
+                existing.last_seen_ms = existing.last_seen_ms.max(alert.timestamp_ms);
+                existing.alert_count += 1;
+                existing.suppressed_duplicates += 1;
+                if alert.severity > existing.max_severity {
+                    existing.max_severity = alert.severity;
+                }
+                if !existing.event_types.contains(&alert.event_type) {
+                    existing.event_types.push(alert.event_type.clone());
+                }
+                if !existing.correlated_event_ids.contains(&alert.event_id) {
+                    existing.correlated_event_ids.push(alert.event_id.clone());
+                }
+                existing.latest_summary = alert.summary.clone();
+                return CoalesceDecision::SuppressedDuplicate {
+                    incident_id: existing.incident_id.clone(),
+                    alert_count: existing.alert_count,
+                    suppressed_duplicates: existing.suppressed_duplicates,
+                };
+            }
+        }
+
+        let incident_id = format!("inc-{:06}", self.next_seq);
+        self.next_seq += 1;
+        let incident = CoalescedIncident {
+            incident_id,
+            cluster: alert.cluster.clone(),
+            zone: alert.zone.clone(),
+            subject: alert.subject.clone(),
+            first_seen_ms: alert.timestamp_ms,
+            last_seen_ms: alert.timestamp_ms,
+            alert_count: 1,
+            suppressed_duplicates: 0,
+            max_severity: alert.severity,
+            event_types: vec![alert.event_type.clone()],
+            root_event_id: alert.event_id.clone(),
+            correlated_event_ids: vec![alert.event_id.clone()],
+            latest_summary: alert.summary.clone(),
+        };
+        self.active.insert(key, incident.clone());
+        CoalesceDecision::NewRoot(incident)
+    }
+}
+
+/// Categories of planned maintenance that suppress autonomous remediation/failover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintenanceKind {
+    Drain,
+    RollingUpgrade,
+    ScrubWindow,
+}
+
+/// Active maintenance window marker tracked by [`MaintenanceConflictGuard`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintenanceMarker {
+    pub marker_id: String,
+    pub kind: MaintenanceKind,
+    pub cluster: String,
+    pub zone: Option<String>,
+    pub subject: Option<String>,
+    pub started_at_ms: u64,
+    pub expires_at_ms: Option<u64>,
+    pub reason: String,
+}
+
+impl MaintenanceMarker {
+    pub fn is_active_at(&self, now_ms: u64) -> bool {
+        now_ms >= self.started_at_ms && self.expires_at_ms.is_none_or(|exp| now_ms <= exp)
+    }
+
+    pub fn matches_scope(&self, cluster: &str, zone: Option<&str>, subject: Option<&str>) -> bool {
+        if self.cluster != cluster {
+            return false;
+        }
+        if let Some(m_zone) = self.zone.as_deref()
+            && zone != Some(m_zone)
+        {
+            return false;
+        }
+        if let Some(m_subject) = self.subject.as_deref()
+            && subject != Some(m_subject)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Guards against autonomous remediation/failover during active planned maintenance.
+#[derive(Clone, Debug, Default)]
+pub struct MaintenanceConflictGuard {
+    in_flight_maintenance: Vec<MaintenanceMarker>,
+}
+
+impl MaintenanceConflictGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_marker(&mut self, marker: MaintenanceMarker) {
+        self.in_flight_maintenance
+            .retain(|m| m.marker_id != marker.marker_id);
+        self.in_flight_maintenance.push(marker);
+    }
+
+    pub fn clear_marker(&mut self, marker_id: &str) -> bool {
+        let before = self.in_flight_maintenance.len();
+        self.in_flight_maintenance
+            .retain(|m| m.marker_id != marker_id);
+        self.in_flight_maintenance.len() != before
+    }
+
+    pub fn prune_expired(&mut self, now_ms: u64) {
+        self.in_flight_maintenance
+            .retain(|m| m.expires_at_ms.is_none_or(|exp| now_ms <= exp));
+    }
+
+    pub fn in_flight_markers(&self) -> &[MaintenanceMarker] {
+        &self.in_flight_maintenance
+    }
+
+    /// Returns the first active maintenance marker matching `(cluster, zone, subject)` at `now_ms`.
+    pub fn active_conflict(
+        &self,
+        cluster: &str,
+        zone: Option<&str>,
+        subject: Option<&str>,
+        now_ms: u64,
+    ) -> Option<&MaintenanceMarker> {
+        self.in_flight_maintenance
+            .iter()
+            .find(|m| m.is_active_at(now_ms) && m.matches_scope(cluster, zone, subject))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_alert(id: &str, ts: u64) -> AlertEvent {
+        AlertEvent {
+            event_id: id.to_owned(),
+            cluster: "prod-kr".to_owned(),
+            zone: "az-a".to_owned(),
+            subject: "node-01".to_owned(),
+            event_type: "io.gamja.disk.io_slow".to_owned(),
+            severity: EventSeverity::Warning,
+            timestamp_ms: ts,
+            summary: "nvme0 p99 > 200ms".to_owned(),
+            details: serde_json::Value::Null,
+        }
+    }
+
+    #[test]
+    fn coalescer_groups_within_60s_and_splits_after() {
+        let mut coalescer = IncidentCoalescer::new(60);
+        assert!(matches!(
+            coalescer.ingest(&sample_alert("e1", 10_000)),
+            CoalesceDecision::NewRoot(_)
+        ));
+        assert!(matches!(
+            coalescer.ingest(&sample_alert("e2", 40_000)),
+            CoalesceDecision::SuppressedDuplicate {
+                alert_count: 2,
+                suppressed_duplicates: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            coalescer.ingest(&sample_alert("e3", 71_000)),
+            CoalesceDecision::NewRoot(_)
+        ));
+    }
+
+    #[test]
+    fn maintenance_guard_matches_cluster_and_node_markers() {
+        let mut guard = MaintenanceConflictGuard::new();
+        guard.register_marker(MaintenanceMarker {
+            marker_id: "m1".to_owned(),
+            kind: MaintenanceKind::RollingUpgrade,
+            cluster: "prod-kr".to_owned(),
+            zone: Some("az-a".to_owned()),
+            subject: None,
+            started_at_ms: 1_000,
+            expires_at_ms: Some(10_000),
+            reason: "rolling v2.1".to_owned(),
+        });
+        assert!(
+            guard
+                .active_conflict("prod-kr", Some("az-a"), Some("node-01"), 5_000)
+                .is_some()
+        );
+        assert!(
+            guard
+                .active_conflict("prod-kr", Some("az-b"), Some("node-02"), 5_000)
+                .is_none()
+        );
+        assert!(
+            guard
+                .active_conflict("prod-kr", Some("az-a"), Some("node-01"), 11_000)
+                .is_none()
+        );
+    }
+}

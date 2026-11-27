@@ -218,3 +218,66 @@ export const containerCommand = (command, csrf, options = {}) =>
     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
     body: JSON.stringify(command),
   });
+
+export const getErasureStatus = (options) => request('/console/api/ops/erasure', options);
+export const getOpsTelemetry = (window = '1m', options) =>
+  request(`/console/api/ops/telemetry?${new URLSearchParams({ window })}`, options);
+export const getOutboxEvents = ({ since_seq = 0, limit = 50 } = {}, options = {}) =>
+  request(
+    `/console/api/events/outbox?${new URLSearchParams({
+      since_seq: String(since_seq),
+      limit: String(limit),
+    })}`,
+    options,
+  );
+export const getHooks = (options) => request('/console/api/hooks', options);
+export const upsertHook = (hook, csrf) =>
+  request('/console/api/hooks', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify(hook),
+  });
+export const deleteHook = (id, csrf) =>
+  request(`/console/api/hooks/${encodeURIComponent(id)}/delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: '{}',
+  });
+export const testHook = (payload, csrf) =>
+  request('/console/api/hooks/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify(payload),
+  });
+export const getHookDlq = (options) => request('/console/api/hooks/dlq', options);
+export const replayHookDlq = (id, csrf) =>
+  request(`/console/api/hooks/dlq/${encodeURIComponent(id)}/replay`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: '{}',
+  });
+export const getAutopilotStatus = (options) => request('/console/api/autopilot/status', options);
+export const askAutopilot = (question, csrf, context = null) =>
+  request('/console/api/autopilot/ask', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify(context ? { question, context } : { question }),
+  });
+export const ingestAutopilotTicket = (payload, csrf) =>
+  request('/console/api/autopilot/tickets', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify(payload),
+  });
+export const approveAutopilotCard = (id, csrf) =>
+  request(`/console/api/autopilot/approvals/${encodeURIComponent(id)}/approve`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: '{}',
+  });
+export const rejectAutopilotCard = (id, reason, csrf) =>
+  request(`/console/api/autopilot/approvals/${encodeURIComponent(id)}/reject`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify({ reason }),
+  });

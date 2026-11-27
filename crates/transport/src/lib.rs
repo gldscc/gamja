@@ -4,6 +4,7 @@
 pub mod bootstrap;
 pub mod client;
 pub mod control;
+mod control_ops;
 mod control_tables;
 pub mod gateway;
 pub mod metrics;

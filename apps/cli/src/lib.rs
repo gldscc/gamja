@@ -7,38 +7,61 @@
 //!
 //! This binary provides:
 //! - Remote cluster & agent administration (`status`, `nodes`, `join-token`, `audit`, `node`,
-//!   `repl`, `gc`, `topology`, `probe`) over `ControllerClient` (`:7443`) and `AgentClient` (`:7000`).
+//!   `repl`, `gc`, `topology`, `placement`, `table`, `probe`) over `ControllerClient` (`:7443`)
+//!   and `AgentClient` (`:7000`).
+//! - Day-2 operability, DX & lifecycle (`context`, `completions`, `preflight`, `doctor`, `diag`,
+//!   `top`, `events`, `hook`, `backup`, `quota`, `ilm`, `upgrade`, `ask`).
 //! - Offline local storage maintenance (`storage ...`) over `pool` & `volume`.
 
+pub mod completions;
+pub mod context;
+pub mod diag;
+pub mod http_client;
+pub mod lifecycle_cmd;
+pub mod ops_cmd;
+pub mod output;
 pub mod probe;
 pub mod remote;
 pub mod storage;
 pub mod table_cmd;
 
 use model::{Error, Result};
+use output::{OutputFormat, extract_global_flags};
 use std::{env, ffi::OsString, process::ExitCode, str::FromStr};
 
 pub const HARD_CUT_SERVE_ERROR: &str = "monolithic embedded server (`gamja native serve` / `gamja native check-config`) has been hard-cut removed in Gamja MSA; run standalone `gamja-controller`, `gamja-agent`, `gamja-gw-{s3,nfs,registry,webdav}`, `gamja-console`, and `gamja-csi` binaries instead";
 
 const USAGE: &str = "Usage:
+  gamja [--output table|json|yaml] [--context <name>] <command> [args...]
+
+Cluster & Node Administration:
   gamja status [--controller <url> --pki-dir <dir> | --agent <host:port>]
   gamja nodes [--controller <url> --pki-dir <dir> | --agent <host:port>]
   gamja join-token issue <role> [--node-id <id>] [--ttl <secs>] [--max-uses <n>]
-  gamja join-token list
-  gamja join-token revoke <token-32hex>
+  gamja join-token list | revoke <token-32hex>
   gamja audit [--after-seq <n>] [--limit <n>]
   gamja node <cordon|uncordon|drain|maintenance> <node-id> [reason]
-  gamja repl status [node-id]
-  gamja repl step-down <node-id> <group-32hex> <expected-term> [--timeout-ms <ms>]
-  gamja repl promote <node-id> <group-32hex> <new-term> <min-order>
-  gamja repl reconcile <node-id>
+  gamja repl <status|step-down|promote|reconcile|force-recover> ...
   gamja gc <node-id> [--dry-run] [--timeout-ms <ms>]
-  gamja topology <plan|plan-quorum|plan-stripe> <inventory.json>
-  gamja table list [--limit <n>] [--start-after <table-name>]
-  gamja table describe <table>
-  gamja table split-partition <table> <partition-id> [--split-key <value> | --split-key-hex <hex>] [--expected-epoch <n>]
-  gamja table compact-vectors <table> <index> [--partition-id <id>]
+  gamja placement policy [policy-id]
+  gamja topology <plan|plan-quorum|plan-stripe> [inventory.json]
+  gamja table <list|describe|split-partition|compact-vectors> ...
   gamja probe <http://127.0.0.1:9090/readyz|livez>
+
+Operability, Observability & Lifecycle:
+  gamja context <list|use|set|delete> ...
+  gamja completions <bash|zsh|fish>
+  gamja preflight [--state-dir <dir>]
+  gamja doctor [--state-dir <dir>]
+  gamja diag --out <bundle.tar.zst> [--state-dir <dir>] [--config <file>]
+  gamja top [--window 1m|5m|1h] [--once]
+  gamja events watch [--since-seq <n>] [--severity info|warning|critical] [--type <prefix>] [--once] [--sse <url>]
+  gamja hook <list|add|delete|test|dlq|replay> ...
+  gamja backup <run|verify|restore|schedule> ...
+  gamja quota <list|set> ...
+  gamja ilm <list|set> ...
+  gamja upgrade <plan|verify> --target-version <ver>
+  gamja ask \"<question>\" [--console <http://host:8080>]
   gamja storage <subcommand> [args...]
 
 Note: `gamja native serve` and `gamja native check-config` have been hard-cut removed;
@@ -100,7 +123,12 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 pub fn run_args(args: &[OsString]) -> Result<()> {
-    match args {
+    let (global, positional) = extract_global_flags(args)?;
+    let ctx_output = resolve_context_output(global.context.as_deref())?;
+    let legacy_format = global.output.or(ctx_output).unwrap_or(OutputFormat::Json);
+    let dx_format = global.output.or(ctx_output).unwrap_or(OutputFormat::Table);
+
+    match positional.as_slice() {
         [] => {
             println!("{USAGE}");
             Ok(())
@@ -109,6 +137,8 @@ pub fn run_args(args: &[OsString]) -> Result<()> {
             println!("{USAGE}");
             Ok(())
         }
+        [cmd, shell] if cmd == "completions" => completions::run(text(shell)?),
+        [cmd, rest @ ..] if cmd == "context" => context::run(rest, dx_format),
         [cmd, rest @ ..] if cmd == "storage" => storage::run(rest),
         [cmd, url] if cmd == "probe" => probe::run(text(url)?),
         [cmd, rest @ ..]
@@ -127,8 +157,41 @@ pub fn run_args(args: &[OsString]) -> Result<()> {
                 )
             ) =>
         {
-            remote::run(text(cmd)?, rest)
+            remote::run_with_options(text(cmd)?, rest, global.context.as_deref(), legacy_format)
+        }
+        [cmd, rest @ ..]
+            if matches!(
+                cmd.to_str(),
+                Some(
+                    "preflight"
+                        | "doctor"
+                        | "diag"
+                        | "top"
+                        | "events"
+                        | "hook"
+                        | "placement"
+                        | "backup"
+                        | "quota"
+                        | "ilm"
+                        | "upgrade"
+                        | "ask"
+                )
+            ) =>
+        {
+            remote::run_with_options(text(cmd)?, rest, global.context.as_deref(), dx_format)
         }
         _ => Err(Error::InvalidArgument(USAGE)),
     }
+}
+
+fn resolve_context_output(ctx_name: Option<&str>) -> Result<Option<OutputFormat>> {
+    let file = context::ContextsFile::load_default()?;
+    let Some((_, profile)) = file.resolve(ctx_name)? else {
+        return Ok(None);
+    };
+    profile
+        .output
+        .as_deref()
+        .map(OutputFormat::parse)
+        .transpose()
 }

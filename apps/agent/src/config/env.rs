@@ -180,6 +180,42 @@ impl AgentConfig {
                     .map_err(|_| Error::InvalidArgument("invalid GAMJA_PRIMARY_AFFINITY"))?,
             );
         }
+        if let Some(v) = non_empty(&get, "GAMJA_MAX_CONNECTIONS") {
+            self.storage.max_connections = Some(
+                v.parse()
+                    .map_err(|_| Error::InvalidArgument("invalid GAMJA_MAX_CONNECTIONS"))?,
+            );
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_MEMTABLE_BUDGET_BYTES") {
+            self.storage.memtable_budget_bytes = Some(
+                v.parse()
+                    .map_err(|_| Error::InvalidArgument("invalid GAMJA_MEMTABLE_BUDGET_BYTES"))?,
+            );
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_WAL_GROUP_COMMIT_MAX") {
+            self.storage.wal_group_commit_max = Some(
+                v.parse()
+                    .map_err(|_| Error::InvalidArgument("invalid GAMJA_WAL_GROUP_COMMIT_MAX"))?,
+            );
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_REBUILD_IOPS_CAP") {
+            self.storage.rebuild_iops_cap = Some(
+                v.parse()
+                    .map_err(|_| Error::InvalidArgument("invalid GAMJA_REBUILD_IOPS_CAP"))?,
+            );
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_SCRUB_IOPS_CAP") {
+            self.storage.scrub_iops_cap = Some(
+                v.parse()
+                    .map_err(|_| Error::InvalidArgument("invalid GAMJA_SCRUB_IOPS_CAP"))?,
+            );
+        }
+        if let Some(v) = non_empty(&get, "GAMJA_BACKGROUND_WORKER_THREADS") {
+            self.storage.background_worker_threads =
+                Some(v.parse().map_err(|_| {
+                    Error::InvalidArgument("invalid GAMJA_BACKGROUND_WORKER_THREADS")
+                })?);
+        }
         if let Some(v) = non_empty(&get, "GAMJA_EC_AUTO_SEAL_ENABLED") {
             self.ec.auto_seal_enabled = parse_bool(&v)?;
         }

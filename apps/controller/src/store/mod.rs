@@ -7,18 +7,22 @@
 mod apply;
 mod apply_agents;
 mod apply_autopilot;
+mod apply_ops;
 mod apply_tables;
 mod catchup;
 mod commands;
 mod queries;
+mod queries_ops;
 mod replication;
 mod snapshot;
 
 #[cfg(test)]
 mod tests;
 
-pub use commands::{AgentRoleUpdate, ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind};
-pub use snapshot::{PartitionDirectory, TableCatalog};
+pub use commands::{
+    AgentRoleUpdate, ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind, StoredHookConfig,
+};
+pub use snapshot::{PartitionDirectory, TableCatalog, default_cluster_feature_gate};
 
 use crate::config::{DEFAULT_STATE_CAPACITY_BYTES, MIN_STATE_CAPACITY_BYTES};
 use arc_swap::ArcSwap;
@@ -74,9 +78,21 @@ pub(super) const PARTITION_DIRECTORIES: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("partition_directories");
 pub(super) const PLACEMENT_POLICIES: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("placement_policies");
+pub(super) const OUTBOX_EVENTS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("outbox_events");
+pub(super) const HOOK_CONFIGS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("hook_configs");
+pub(super) const HOOK_DLQ: TableDefinition<&[u8], &[u8]> = TableDefinition::new("hook_dlq");
+pub(super) const TENANT_QUOTAS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("tenant_quotas");
+pub(super) const ILM_POLICIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("ilm_policies");
+pub(super) const SNAPSHOT_SCHEDULES: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("snapshot_schedules");
+pub(super) const OPS_STATE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("ops_state");
 
+pub(super) const MAX_OUTBOX_EVENTS: usize = 4096;
 pub(super) const META_KEY: &[u8] = b"meta";
 pub(super) const CA_ROOT_KEY: &[u8] = b"root";
+pub(super) const OPS_FEATURE_GATE_KEY: &[u8] = b"feature_gate";
 
 /// Durable controller storage engine (KV database + bounded 4 MiB catch-up log).
 pub struct ControllerStore {
@@ -87,6 +103,8 @@ pub struct ControllerStore {
     pub(in crate::store) db: Database,
     pub(in crate::store) inner: Mutex<StoreInner>,
     pub(in crate::store) snapshot: ArcSwap<ControllerReadSnapshot>,
+    pub(in crate::store) outbox_tx:
+        tokio::sync::broadcast::Sender<contracts::events::OutboxEventRecord>,
 }
 
 pub(in crate::store) struct StoreInner {
@@ -139,12 +157,20 @@ impl ControllerStore {
         tx.open_table(TABLE_CATALOG)?;
         tx.open_table(PARTITION_DIRECTORIES)?;
         tx.open_table(PLACEMENT_POLICIES)?;
+        tx.open_table(OUTBOX_EVENTS)?;
+        tx.open_table(HOOK_CONFIGS)?;
+        tx.open_table(HOOK_DLQ)?;
+        tx.open_table(TENANT_QUOTAS)?;
+        tx.open_table(ILM_POLICIES)?;
+        tx.open_table(SNAPSHOT_SCHEDULES)?;
+        tx.open_table(OPS_STATE)?;
         tx.commit()?;
 
         let meta = read_raft_meta(&db)?;
         let wal_syncs = Arc::new(AtomicU64::new(0));
         let log = CatchupLog::open_with_counter(log_path, wal_syncs.clone())?;
         let initial_snapshot = build_snapshot_from_db(&db, &meta, &log)?;
+        let (outbox_tx, _) = tokio::sync::broadcast::channel(512);
 
         let store = Self {
             group_id,
@@ -154,6 +180,7 @@ impl ControllerStore {
             db,
             inner: Mutex::new(StoreInner { meta, log }),
             snapshot: ArcSwap::from_pointee(initial_snapshot),
+            outbox_tx,
         };
 
         // Replay any already-committed entries from catchup.log that had not yet applied to KV.

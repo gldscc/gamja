@@ -15,6 +15,7 @@ pub mod files;
 pub mod frames;
 mod local;
 pub mod object_meta;
+pub mod ops;
 pub mod puts;
 pub mod registry;
 pub mod replication;

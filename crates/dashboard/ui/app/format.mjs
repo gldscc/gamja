@@ -95,6 +95,16 @@ export function badge(state) {
     brake_active: 'Brake active',
     brakes_clear: 'Brakes clear',
     blocked: 'Blocked',
+    approved: 'Approved',
+    rejected: 'Rejected',
+    verified: 'Verified',
+    tampered: 'Tampered',
+    enabled: 'Enabled',
+    auto: 'Auto',
+    manual: 'Manual',
+    info: 'Info',
+    warning: 'Warning',
+    critical: 'Critical',
   };
-  return `<span class="badge ${['fenced', 'failed', 'shrunk', 'unreachable', 'sub_quorum_fail_closed', 'pin_expired', 'brake_active', 'blocked'].includes(state) ? 'dark' : ['unavailable', 'disabled', 'not_supported', 'pin_warning'].includes(state) ? 'outline' : ''}"><span class="status-dot"></span>${escapeHtml(labels[state] || state || 'Unknown')}</span>`;
+  return `<span class="badge ${['fenced', 'failed', 'shrunk', 'unreachable', 'sub_quorum_fail_closed', 'pin_expired', 'brake_active', 'blocked', 'critical', 'tampered', 'rejected'].includes(state) ? 'dark' : ['unavailable', 'disabled', 'not_supported', 'pin_warning', 'warning', 'manual'].includes(state) ? 'outline' : ''}"><span class="status-dot"></span>${escapeHtml(labels[state] || state || 'Unknown')}</span>`;
 }

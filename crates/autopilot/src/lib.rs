@@ -1,0 +1,45 @@
+#![forbid(unsafe_code)]
+//! Console-only AI Ops Harness (`crates/autopilot`) for Gamja.
+//!
+//! Enforces outbound secret/PII scrubbing, deterministic pre-flight playbooks,
+//! 60-second incident coalescing, maintenance conflict guarding, a hard 3-tier
+//! Rust policy gate (forbidding all data-body reads and gating Tier-2 mutations
+//! behind human approval cards), and a tamper-evident BLAKE3 audit hash chain.
+
+pub mod audit;
+pub mod coalescer;
+pub mod config;
+pub mod engine;
+pub mod playbooks;
+pub mod policy;
+pub mod provider;
+pub mod scrubber;
+
+pub use audit::{AuditEntry, AuditIntegrityError, AuditLog, GENESIS_PREV_HASH};
+pub use coalescer::{
+    AlertEvent, CoalesceDecision, CoalescedIncident, IncidentCoalescer, MaintenanceConflictGuard,
+    MaintenanceKind, MaintenanceMarker,
+};
+pub use config::{
+    AutopilotConfig, AutopilotExecutionMode, DEFAULT_COALESCE_WINDOW_SECS, DEFAULT_DEEP_MODEL,
+    DEFAULT_FAST_MODEL, DEFAULT_OPENAI_COMPAT_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, LlmProvider,
+    MAX_AGENT_STEPS, SecretString, is_explicit_local_url,
+};
+pub use engine::{
+    ApprovedCardExecution, AutopilotEngine, AutopilotError, OperatorAnswer, TicketOutcome,
+    unix_now_ms,
+};
+pub use playbooks::{
+    BoxFuture, ClusterBackend, EvidenceBundle, EvidenceItem, MAX_EVIDENCE_VALUE_BYTES,
+    MAX_PREFLIGHT_ITEMS, PlaybookKind, collect_preflight_evidence,
+};
+pub use policy::{
+    ActionTier, ApprovalCardStatus, FunctionSchema, HumanApprovalCard, MAX_REBALANCE_MBPS,
+    MAX_SCRUB_IOPS, MIN_REBALANCE_MBPS, MIN_SCRUB_IOPS, PolicyDecision, PolicyGate, Tier0Tool,
+    Tier1Action, Tier2Action, ToolDefinition, ToolRegistry,
+};
+pub use provider::{
+    ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage, LlmClient, ModelTier,
+    ProviderError, ToolCall, ToolCallFunction,
+};
+pub use scrubber::{RedactionKind, ScrubOutcome, ScrubReport, scrub_json_value, scrub_outbound};

@@ -6,8 +6,11 @@
 //! guarded administrative operations.
 
 pub mod admin;
+pub mod autopilot_service;
 pub mod config;
 pub mod console;
+pub mod http_router;
+pub mod ops_proxy;
 pub mod provider;
 pub mod registry_view;
 pub mod table_admin;

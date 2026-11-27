@@ -269,6 +269,14 @@ pub fn isolate_gray_failure_candidates(
             })?;
         let _ = committed.into_result()?;
     }
+    if decision.brake_triggered {
+        for evt in &decision.events {
+            let _ = consensus.propose(ControllerCommand::RecordOutboxEvent {
+                event: evt.clone(),
+                created_at_ms: evt.time_ms,
+            });
+        }
+    }
 
     Ok(decision)
 }

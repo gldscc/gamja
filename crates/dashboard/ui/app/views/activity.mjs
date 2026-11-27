@@ -1,6 +1,7 @@
 import { number, byteText, duration, icon, badge, escapeHtml as e } from '../format.mjs';
 import { pageWindow, pagination } from '../controls/pagination.mjs';
 import { t } from '../i18n.mjs';
+import { autopilotPanel, observabilityHooksPanel } from './ops.mjs';
 import {
   detailPaneItem,
   keyValueList,
@@ -203,5 +204,5 @@ export function activity(s, state = {}) {
     footerHtml: pagination('Operations', p),
   });
 
-  return `${summaryHtml}${jobsMasterDetail}${auditSection}`;
+  return `${summaryHtml}${jobsMasterDetail}${auditSection}${observabilityHooksPanel(state)}${autopilotPanel(state)}`;
 }
